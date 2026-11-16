@@ -142,10 +142,26 @@ class DSV4DSparkDraftModel(DSparkDraftModel):
                 }
             )
             if len(candidates) != 1:
-                raise FileNotFoundError(
-                    f"{embedding_key!r} not found in any index.json under "
-                    f"{model_path} (embedding candidates: {candidates})"
+                # ModelSlim/W8A8 targets publish the top-level target embedding
+                # as ``embed.weight`` (no ``embed_tokens``). Accept only exact
+                # top-level aliases so ``mtp.*.embed.weight`` / markov / engram
+                # embeddings can never be selected by a suffix match.
+                top_level = sorted(
+                    {
+                        key
+                        for weight_map in weight_maps
+                        for key in weight_map
+                        if key in ("embed.weight", "model.embed.weight")
+                    }
                 )
+                if len(top_level) == 1:
+                    candidates = top_level
+                else:
+                    raise FileNotFoundError(
+                        f"{embedding_key!r} not found in any index.json under "
+                        f"{model_path} (embedding candidates: {candidates}; "
+                        f"top-level candidates: {top_level})"
+                    )
             embedding_key = candidates[0]
 
         ckpt_file = None

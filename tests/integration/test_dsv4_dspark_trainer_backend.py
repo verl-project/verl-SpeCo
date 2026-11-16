@@ -624,6 +624,61 @@ def test_dsv4_load_embedding_handles_multiple_index_and_nested_key(tmp_path):
     )
 
 
+def test_dsv4_load_embedding_falls_back_to_top_level_embed_weight(tmp_path):
+    """ModelSlim/W8A8 targets expose ``embed.weight`` instead of ``embed_tokens``."""
+
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    model = DSV4DSparkDraftModel(_tiny_dsv4_config())
+    embed = torch.arange(128 * 64, dtype=torch.float32).reshape(128, 64)
+    # A decoy with the same suffix must never be picked by the fallback.
+    decoy = torch.full_like(embed, -1)
+    safetensors_torch.save_file(
+        {"embed.weight": embed, "mtp.0.embed.weight": decoy},
+        str(tmp_path / "a.safetensors"),
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "embed.weight": "a.safetensors",
+                    "mtp.0.embed.weight": "a.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    model.load_embedding(str(tmp_path))
+
+    torch.testing.assert_close(
+        model.embed_tokens.weight, embed.to(model.embed_tokens.weight.dtype)
+    )
+
+
+def test_dsv4_load_embedding_rejects_ambiguous_top_level_aliases(tmp_path):
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    model = DSV4DSparkDraftModel(_tiny_dsv4_config())
+    embed = torch.zeros(128, 64)
+    safetensors_torch.save_file(
+        {"embed.weight": embed, "model.embed.weight": embed.clone()},
+        str(tmp_path / "a.safetensors"),
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "embed.weight": "a.safetensors",
+                    "model.embed.weight": "a.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(FileNotFoundError, match="top-level candidates"):
+        model.load_embedding(str(tmp_path))
+
+
 def test_dsv4_training_cfg_view_maps_dspark_keys():
     view = dsv4_backend._DSV4TrainingCfgView(
         {
