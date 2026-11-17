@@ -59,6 +59,8 @@ from verl_speco.producer.target_config import (
     resolve_strict_local_num_hidden_layers,
 )
 from verl_speco.standalone_layer_ids import (
+    drafter_variant_from_config,
+    flatten_released_config,
     normalize_standalone_layer_ids,
     resolve_checkpoint_layer_ids,
 )
@@ -127,6 +129,9 @@ _ALGORITHM_BLOCK_SIZE_KEYS = {
 _DSV4_NUM_TARGET_LAYERS_KEY = (
     "actor_rollout_ref.rollout.drafter.training.dsv4_dspark_num_target_layers"
 )
+# DSV4 DSpark architecture variant (auto|v4|v41); controls the aux layer-ID
+# convention (V4.1 uses ``dspark_target_layer_ids`` verbatim, without the +1).
+_DRAFTER_VARIANT_KEY = "actor_rollout_ref.rollout.drafter.training.dsv4_dspark_variant"
 _MAX_STEPS_KEY = "actor_rollout_ref.rollout.drafter.training.max_steps"
 _BATCH_SIZE_PER_GPU_KEY = (
     "actor_rollout_ref.rollout.drafter.training.batch_size_per_gpu"
@@ -418,7 +423,7 @@ def _local_drafter_config(training_args: Sequence[str]) -> dict[str, Any]:
         loaded = json.loads(config_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError):
         return {}
-    return loaded if isinstance(loaded, dict) else {}
+    return flatten_released_config(loaded) if isinstance(loaded, dict) else {}
 
 
 def _checkpoint_target_layer_ids(
@@ -548,9 +553,42 @@ def _resolve_layer_ids(
         target_ids,
         vllm_ids,
         default_vllm_ids=_DEFAULT_VLLM_AUX_LAYER_IDS,
+        variant=_resolve_drafter_variant(training_args),
         num_hidden_layers=num_hidden_layers,
     )
     return normalized_vllm_ids, normalized_target_ids
+
+
+def _resolve_drafter_variant(training_args: Sequence[str]) -> str | None:
+    """Resolve the DSV4 DSpark variant for the aux layer-ID convention.
+
+    Prefers the explicit Hydra override; otherwise reads the drafter checkpoint
+    ``config.json`` (the released DeepSeek-V4.1 config carries
+    ``model_type=deepseek_v41``). This mirrors the trainer backend's
+    auto-detection so the ``+1`` offset is not mis-applied when the override is
+    omitted.
+    """
+    override = _find_override(training_args, _DRAFTER_VARIANT_KEY)
+    if override is not None and str(override).strip().lower() != "auto":
+        return str(override)
+    for key in (_DRAFTER_PATH_KEY, _MODEL_PATH_KEY):
+        path = _strip_quotes(_find_override(training_args, key) or "")
+        if not path:
+            continue
+        config_path = os.path.join(path, "config.json")
+        if not os.path.exists(config_path):
+            continue
+        try:
+            with open(config_path, encoding="utf-8") as f:
+                cfg = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(cfg, dict):
+            continue
+        detected = drafter_variant_from_config(flatten_released_config(cfg))
+        if detected is not None:
+            return detected
+    return override
 
 
 def _parse_vllm_endpoints(env: Mapping[str, str]) -> tuple[str, ...]:
@@ -1864,10 +1902,27 @@ def build_pipeline_commands(
     block_size = _find_override(training_args, block_size_key, normalize_key=True) or (
         "8" if config.algorithm == "DFLASH2" else "16"
     )
+    # The producer re-derives the aux layer-ID convention from
+    # ``dsv4_dspark_variant`` in its own Hydra config, where the raw value is
+    # still "auto" (speco_base default). "auto" would apply the v4 +1 offset
+    # and either fail the convention check against the launcher-resolved
+    # verbatim [37, 38, 39] IDs or silently capture features on the wrong
+    # layers — so write the RESOLVED variant (explicit override or the
+    # checkpoint's model_type) back into the producer's training config.
+    resolved_variant = (
+        _resolve_drafter_variant(training_args)
+        if config.algorithm == "DSV4_DSPARK"
+        else None
+    )
     producer_overrides = [
         f"{_DATA_SOURCE_KEY}={config.data_source}",
         f"{_ALGORITHM_KEY}={config.algorithm}",
         f"{block_size_key}={block_size}",
+        *(
+            [f"{_DRAFTER_VARIANT_KEY}={resolved_variant}"]
+            if resolved_variant is not None
+            else []
+        ),
         "actor_rollout_ref.rollout.drafter.training.preserve_prompt_hidden_states="
         + (
             _find_override(

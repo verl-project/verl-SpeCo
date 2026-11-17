@@ -98,7 +98,6 @@ python -m verl_speco.draft_train_launcher \
     actor_rollout_ref.rollout.drafter.training.dsv4_dspark_backbone_q_lora_rank=1024 \
     actor_rollout_ref.rollout.drafter.training.dsv4_dspark_backbone_o_lora_rank=1024 \
     actor_rollout_ref.rollout.drafter.training.dsv4_dspark_backbone_o_groups=8 \
-    actor_rollout_ref.rollout.drafter.training.dsv4_dspark_backbone_window_size=128 \
     actor_rollout_ref.rollout.drafter.training.dsv4_dspark_backbone_n_shared_experts=1 \
     actor_rollout_ref.rollout.drafter.training.dsv4_dspark_enable_ep=${ENABLE_EP} \
     actor_rollout_ref.rollout.drafter.training.dsv4_dspark_ep_no_fsdp=${EP_NO_FSDP} \

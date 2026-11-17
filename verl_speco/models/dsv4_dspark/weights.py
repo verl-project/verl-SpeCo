@@ -134,7 +134,11 @@ class ReleasedDraftLoadResult:
         return bool(self.loaded)
 
 
-def map_released_key(key: str, n_draft_layers: int = 3) -> str | None:
+def map_released_key(
+    key: str, n_draft_layers: int = 3, variant: str = "v4"
+) -> str | None:
+    variant = str(variant or "v4").lower()
+    is_v41 = variant == "v41"
     if key.endswith(".scale"):
         return None
     if key.endswith("_offset"):
@@ -170,17 +174,41 @@ def map_released_key(key: str, n_draft_layers: int = 3) -> str | None:
     if rest in ("embed.weight", "embed_tokens.weight", "head.weight"):
         return None
     if rest.startswith("markov_head."):
+        if is_v41:
+            # DeepSeek-V4.1 releases the low-rank Markov matrices under
+            # ``markov_head.embed`` / ``markov_head.head``; the training model
+            # (and vLLM) use ``markov_w1`` / ``markov_w2``.
+            leaf = rest[len("markov_head.") :]
+            if leaf == "embed.weight":
+                return "markov_head.markov_w1.weight"
+            if leaf == "head.weight":
+                return "markov_head.markov_w2.weight"
         return rest
     if rest in ("confidence_head.proj.weight", "confidence_head.proj.bias"):
         return rest
+    if is_v41 and rest == "confidence_head.weight":
+        # Some DeepSeek-V4.1 packagings ship the confidence head without the
+        # ``.proj`` infix; vLLM remaps ``confidence_head.weight`` ->
+        # ``confidence_head.proj.weight``, so mirror that here.
+        return "confidence_head.proj.weight"
     hh = re.match(r"^hc_head_(fn|base|scale)$", rest)
     if hh:
+        # DeepSeek-V4-only; DeepSeek-V4.1 ships no learned hc_head. Some V4.1
+        # packagings retain stale hc_head tensors — drop them (mirroring the
+        # exporter) instead of failing the load with "no matching parameter".
+        if is_v41:
+            return None
         return f"hc_head.hc_{hh.group(1)}"
     hc = re.match(r"^hc_(attn|ffn)_(fn|base|scale)$", rest)
     if hc:
         return f"layers.{stage}.{_HC_SITE['hc_' + hc.group(1)]}.{hc.group(2)}"
     if rest.startswith("ffn.gate."):
-        return f"layers.{stage}.ffn.router.{rest[len('ffn.gate.') :]}"
+        leaf = rest[len("ffn.gate.") :]
+        if is_v41 and leaf == "bias_vl":
+            # Vision-router bias shipped alongside the DeepSeek-V4.1 target MoE;
+            # the text draft router has no such parameter.
+            return None
+        return f"layers.{stage}.ffn.router.{leaf}"
 
     expert_m = re.match(r"^ffn\.experts\.(\d+)\.(w[123])\.weight$", rest)
     if expert_m:
@@ -216,7 +244,9 @@ def single_instance_key_rank(key: str, mapped: str, n_draft_layers: int) -> tupl
     return (0 if stage == canonical else 1, stage, key)
 
 
-def select_confidence_head_stage(keys, n_draft_layers: int) -> int | None:
+def select_confidence_head_stage(
+    keys, n_draft_layers: int, variant: str = "v4"
+) -> int | None:
     """Select the single stage for confidence-head metadata and weights.
 
     Prefer the canonical last draft stage among weight-bearing stages (or
@@ -228,7 +258,7 @@ def select_confidence_head_stage(keys, n_draft_layers: int) -> int | None:
     for key in keys:
         if not isinstance(key, str):
             continue
-        mapped = map_released_key(key, n_draft_layers)
+        mapped = map_released_key(key, n_draft_layers, variant)
         if mapped is not None and mapped.startswith("confidence_head."):
             confidence_keys.append((key, mapped))
     if not confidence_keys:
@@ -380,6 +410,7 @@ def load_released_draft(
     ep_rank: int | None = None,
     experts_per_rank: int | None = None,
     allow_missing_confidence_head: bool = False,
+    variant: str | None = None,
 ):
     """Load released DSV4 DSpark weights (mtp.* namespace) into our model.
 
@@ -403,6 +434,10 @@ def load_released_draft(
         allow_missing_confidence_head: allow a model with a confidence head to
             keep its freshly initialized head when the checkpoint has no head
             weight (default False; fresh-head training opts in explicitly).
+        variant: DSV4 DSpark architecture spelling (``v4``/``v41``/``deepseek_v41``
+            ...). When omitted it is auto-detected from the package's
+            ``config.json`` ``model_type`` (DeepSeek-V4.1 → ``v41``), so the
+            released-key remapping cannot silently run under the V4 convention.
     """
     import json
     import os
@@ -431,13 +466,31 @@ def load_released_draft(
     model_config = getattr(model, "config", None)
     total_experts = getattr(model_config, "dsv4_n_routed_experts", None)
 
-    # Load quantization config if available
+    # Load quantization config if available; the same file also carries the
+    # released ``model_type`` used to auto-detect the architecture variant.
     quant_cfg: dict = {}
     config_path = os.path.join(checkpoint_path, "config.json")
     if os.path.exists(config_path):
         with open(config_path) as f:
             cfg = json.load(f)
         quant_cfg = cfg.get("quantization_config") or {}
+        if variant is None:
+            # Flatten exactly like the config path
+            # (``DSV4DSparkConfig.from_dsv4_dspark_dict``): DeepSeek-V4.1
+            # packages may nest ``model_type`` (and the draft fields) under
+            # ``text_config``; detecting on the raw top level would silently
+            # fall back to the v4 key mapping (markov_w1/w2 vs
+            # markov_head.embed/head, stale hc_head_*) and break the load.
+            from verl_speco.standalone_layer_ids import (
+                drafter_variant_from_config,
+                flatten_released_config,
+            )
+
+            variant = drafter_variant_from_config(flatten_released_config(cfg))
+    if variant is None:
+        # No config.json (or no recognizable model_type): keep the historical
+        # V4 default so existing plain-DSV4 packages keep loading unchanged.
+        variant = "v4"
 
     block_size = tuple(quant_cfg.get("weight_block_size", [128, 128]))
 
@@ -551,7 +604,7 @@ def load_released_draft(
                     continue
                 # No blanket ``_scale``/``.scale`` skip here: ``map_released_key``
                 # drops quantization scales while keeping the mHC scale params.
-                mapped = map_released_key(key, n_draft_layers)
+                mapped = map_released_key(key, n_draft_layers, variant)
                 if mapped is None:
                     continue
 
@@ -638,7 +691,7 @@ def load_released_draft(
     ]
     if confidence_keys:
         selected_stage = select_confidence_head_stage(
-            [key for key, _mapped in confidence_keys], n_draft_layers
+            [key for key, _mapped in confidence_keys], n_draft_layers, variant
         )
         assert selected_stage is not None
         dropped_confidence = [

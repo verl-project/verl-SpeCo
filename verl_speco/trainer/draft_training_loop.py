@@ -50,6 +50,8 @@ from verl_speco.config import (
     validate_timeout,
 )
 from verl_speco.standalone_layer_ids import (
+    drafter_layer_id_shift,
+    drafter_variant_from_config,
     normalize_standalone_layer_ids,
     resolve_checkpoint_layer_ids,
 )
@@ -3971,7 +3973,6 @@ _VARIANT_RUNTIME_ALIASES: dict[str, tuple[str, tuple[str, ...]]] = {
             "dsv4_q_lora_rank",
             "dsv4_o_lora_rank",
             "dsv4_o_groups",
-            "dsv4_window_size",
             "dsv4_rope_theta",
             "dsv4_rope_factor",
             "dsv4_original_seq_len",
@@ -4102,8 +4103,17 @@ def _assert_standalone_layer_migration(
     source_config = _load_source_drafter_config(trainer)
     if source_config is None:
         return
+    training_cfg = trainer.config.rollout.drafter.training
+    # DeepSeek-V4.1 uses ``dspark_target_layer_ids`` verbatim; the released
+    # source config's ``model_type`` is the most authoritative variant signal.
+    variant = drafter_variant_from_config(source_config) or (
+        drafter_variant_from_config(training_cfg)
+    )
     _, expected_vllm_ids = normalize_standalone_layer_ids(
-        backend_type, launcher_layer_ids, None
+        backend_type,
+        launcher_layer_ids,
+        None,
+        variant=variant,
     )
     depth = _target_depth_for_layer_validation(trainer)
     child_keys = tuple(
@@ -4395,6 +4405,16 @@ def _rewrite_standalone_block_runtime_config(
         backend_type, (None, ())
     )
     source_runtime_config = _load_source_drafter_config(trainer)
+    # DeepSeek-V4.1 uses ``dspark_target_layer_ids`` verbatim (its vLLM
+    # auxiliary IDs equal the decoder IDs); DeepSeek-V4 keeps the +1 offset.
+    # Same precedence and canonicalisation as
+    # ``_assert_standalone_layer_migration`` (source checkpoint first, then the
+    # training config) via the single source of truth — a raw "auto" or an
+    # uncanonical spelling must not silently select the v4 offset.
+    variant = drafter_variant_from_config(source_runtime_config) or (
+        drafter_variant_from_config(training_config)
+    )
+    aux_layer_id_offset = 1 if drafter_layer_id_shift(backend_type, variant) else 0
     training_dflash_config = training_config.get("dflash_config")
     training_variant_config = (
         training_config.get(variant_child_key) if variant_child_key else None
@@ -4414,7 +4434,9 @@ def _rewrite_standalone_block_runtime_config(
     )
     launcher_target_layer_ids = _standalone_training_layer_ids(trainer, backend_type)
     if launcher_target_layer_ids is not None:
-        expected_vllm_ids = [layer_id + 1 for layer_id in launcher_target_layer_ids]
+        expected_vllm_ids = [
+            layer_id + aux_layer_id_offset for layer_id in launcher_target_layer_ids
+        ]
         source_vllm_ids = _source_vllm_aux_layer_ids(source_runtime_config)
         saved_layer_ids = (
             [int(layer_id) for layer_id in training_target_layer_ids]
@@ -4633,10 +4655,11 @@ def _rewrite_standalone_block_runtime_config(
     if training_decoder_layer_ids is not None:
         # Training and runtime configs use zero-based decoder-layer indices.
         # vLLM's EAGLE auxiliary alias addresses layer outputs, so it is the
-        # same capture plan shifted by one.
+        # same capture plan shifted by one -- except DeepSeek-V4.1, which reads
+        # the attention *inputs* of ``dspark_target_layer_ids`` verbatim.
         runtime_target_layer_ids = list(training_decoder_layer_ids)
         runtime_config["eagle_aux_hidden_state_layer_ids"] = [
-            layer_id + 1 for layer_id in training_decoder_layer_ids
+            layer_id + aux_layer_id_offset for layer_id in training_decoder_layer_ids
         ]
         runtime_config["target_layer_ids"] = runtime_target_layer_ids
         dflash_config["target_layer_ids"] = runtime_target_layer_ids

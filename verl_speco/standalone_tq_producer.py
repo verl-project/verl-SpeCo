@@ -532,6 +532,7 @@ def validate_producer_config(config: Any, *, allow_native: bool = False) -> str:
         algorithm,
         producer_cfg.get("target_layer_ids"),
         producer_cfg.get("vllm_aux_hidden_state_layer_ids"),
+        variant=training_cfg.get("dsv4_dspark_variant"),
         num_hidden_layers=resolve_local_num_hidden_layers(
             producer_cfg.get("target_model_id")
         ),
@@ -1273,6 +1274,7 @@ async def run_producer(
             algorithm,
             producer_cfg.get("target_layer_ids"),
             producer_cfg.get("vllm_aux_hidden_state_layer_ids"),
+            variant=drafter_cfg.get("dsv4_dspark_variant"),
             num_hidden_layers=resolve_local_num_hidden_layers(
                 producer_cfg.get("target_model_id")
             ),

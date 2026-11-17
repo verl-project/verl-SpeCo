@@ -1875,3 +1875,125 @@ def test_load_released_draft_strict_completeness_with_ep_rank(tmp_path, monkeypa
         model.layers[0].ffn.experts.w1[0],
         full_model.layers[0].ffn.experts.w1.detach()[2].to(torch.float32),
     )
+
+
+def _tiny_v41_model():
+    _require_dsv4_model_stack()
+    from verl_speco.models.dsv4_dspark import DSV4DSparkConfig, DSV4DSparkDraftModel
+
+    config = DSV4DSparkConfig(
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        vocab_size=128,
+        rms_norm_eps=1e-6,
+        max_position_embeddings=128,
+        target_hidden_size=64,
+        target_num_hidden_layers=8,
+        num_context_layers=2,
+        target_layer_ids=[5, 6],
+        mask_token_id=127,
+        block_size=4,
+        num_anchors=2,
+        markov_rank=8,
+        dsv4_num_heads=4,
+        dsv4_head_dim=16,
+        dsv4_rope_head_dim=8,
+        dsv4_q_lora_rank=16,
+        dsv4_o_lora_rank=16,
+        dsv4_o_groups=2,
+        dsv4_n_routed_experts=4,
+        dsv4_n_activated_experts=2,
+        dsv4_moe_inter_dim=32,
+        dsv4_hc_mult=2,
+        dsv4_dspark_variant="v41",
+    )
+    return DSV4DSparkDraftModel(config)
+
+
+def test_load_released_draft_v41_package_end_to_end(tmp_path):
+    """A synthetic bf16 DeepSeek-V4.1 package loads end-to-end (N1).
+
+    Pins the V4.1 released-load contract: embed/markov(``embed``/``head``
+    spelling)/mHC weights load, the vision-router ``bias_vl`` and any stale
+    ``hc_head_*`` tensors are dropped, and the delayed backbone produces
+    finite output with the loaded weights.
+    """
+
+    _require_dsv4_model_stack()
+    model = _tiny_v41_model()
+    assert model.is_v41 and not hasattr(model, "hc_head")
+
+    markov_w1 = model.markov_head.markov_w1.weight.detach().clone().add_(0.25)
+    markov_w2 = model.markov_head.markov_w2.weight.detach().clone().add_(0.25)
+    tensors = {
+        "embed.weight": model.embed_tokens.weight.detach().clone().add_(0.5),
+        "mtp.0.main_proj.weight": model.fc.weight.detach().clone().add_(0.5),
+        # Final norm at the last stage (canonical exporting layout).
+        "mtp.1.norm.weight": model.norm.weight.detach().clone().add_(0.25),
+        "mtp.0.ffn.gate.weight": model.layers[0].ffn.router.weight.detach().clone(),
+        "mtp.0.ffn.gate.bias": model.layers[0].ffn.router.bias.detach().clone(),
+        # Vision-router bias: no text-draft counterpart -> dropped.
+        "mtp.0.ffn.gate.bias_vl": torch.zeros(4),
+        # V4.1 low-rank Markov spelling.
+        "mtp.1.markov_head.embed.weight": markov_w1,
+        "mtp.1.markov_head.head.weight": markov_w2,
+        "mtp.0.hc_attn_fn": model.layers[0].attn_hc.fn.detach().clone().add_(0.1),
+        "mtp.0.hc_ffn_scale": model.layers[0].ffn_hc.scale.detach().clone().add_(0.1),
+        # Stale V4-only key: dropped for v41 (must not fail the load).
+        "mtp.1.hc_head_fn": torch.zeros(8, 128),
+        "mtp.0.ffn.experts.0.w1.weight": model.layers[0]
+        .ffn.experts.w1.detach()[0]
+        .clone(),
+    }
+    _write_index(tmp_path, tensors)
+    # No explicit variant: the loader must auto-detect v41 from the package
+    # config. DeepSeek-V4.1 packages may nest ``model_type`` under
+    # ``text_config`` (no top-level model_type at all), so the loader must
+    # flatten exactly like the config path (M2) instead of silently falling
+    # back to the v4 key mapping.
+    (tmp_path / "config.json").write_text(
+        json.dumps({"text_config": {"model_type": "deepseek_v41"}}), encoding="utf-8"
+    )
+
+    result = load_released_draft(
+        model, str(tmp_path), n_draft_layers=2, target_dtype=torch.float32
+    )
+
+    assert "embed_tokens.weight" in result.loaded
+    assert "fc.weight" in result.loaded
+    assert result.loaded["markov_head.markov_w1.weight"] == (
+        "mtp.1.markov_head.embed.weight"
+    )
+    assert result.loaded["markov_head.markov_w2.weight"] == (
+        "mtp.1.markov_head.head.weight"
+    )
+    assert "layers.0.attn_hc.fn" in result.loaded
+    assert result.loaded["norm.weight"] == "mtp.1.norm.weight"
+    assert "layers.0.ffn_hc.scale" in result.loaded
+    torch.testing.assert_close(model.markov_head.markov_w1.weight, markov_w1)
+    torch.testing.assert_close(
+        model.embed_tokens.weight,
+        tensors["embed.weight"].to(model.embed_tokens.weight.dtype),
+    )
+    # Dropped keys are neither loaded nor reported missing.
+    dropped = [key for key, _ in result.missing] + [key for key, _ in result.skipped]
+    assert not any("bias_vl" in key or "hc_head" in key for key in dropped)
+
+    # Loaded weights drive a finite delayed-backbone forward.
+    model.eval()
+    bsz, draft_len, ctx_len = 1, 2, 3
+    with torch.no_grad():
+        out = model(
+            draft_input_ids=None,
+            context_feature=torch.randn(bsz, ctx_len, 64),
+            draft_position_ids=torch.arange(draft_len).unsqueeze(0),
+            context_position_ids=torch.arange(ctx_len).unsqueeze(0),
+            dense_attention_mask=torch.ones(
+                bsz, 1, draft_len, ctx_len + draft_len, dtype=torch.bool
+            ),
+            noise_embedding=torch.randn(bsz, draft_len, 64),
+        )
+    assert torch.isfinite(out).all()

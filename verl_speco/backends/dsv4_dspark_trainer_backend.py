@@ -38,7 +38,12 @@ from verl_speco.models.dsv4_dspark.weights import (
     single_instance_key_rank,
     stage_of_released_key,
 )
-from verl_speco.standalone_layer_ids import resolve_checkpoint_layer_ids
+from verl_speco.standalone_layer_ids import (
+    canonical_dsv4_variant,
+    drafter_variant_from_config,
+    flatten_released_config,
+    resolve_checkpoint_layer_ids,
+)
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 
 logger = logging.getLogger(__name__)
@@ -425,7 +430,11 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
         # suffix before delegating.
         state = dict(normalized_state) if normalized_state else {}
         n_draft_layers = int(getattr(drafter_config, "num_hidden_layers", 3))
-        selected_stage = select_confidence_head_stage(state, n_draft_layers)
+        variant = (
+            canonical_dsv4_variant(getattr(drafter_config, "dsv4_dspark_variant", None))
+            or "v4"
+        )
+        selected_stage = select_confidence_head_stage(state, n_draft_layers, variant)
         confidence_suffixes = (
             "confidence_head.proj.weight",
             "confidence_head.proj.bias",
@@ -435,16 +444,13 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
         for key in list(state):
             if not key.startswith("mtp."):
                 continue
-            if not any(key.endswith(suffix) for suffix in confidence_suffixes):
+            mapped = map_released_key(key, n_draft_layers, variant)
+            if mapped not in confidence_suffixes:
                 continue
-            mapped = map_released_key(key, n_draft_layers)
-            if (
-                mapped not in confidence_suffixes
-                or stage_of_released_key(key) != selected_stage
-            ):
+            if stage_of_released_key(key) != selected_stage:
                 del state[key]
         for key, value in list(state.items()):
-            mapped = map_released_key(key, n_draft_layers)
+            mapped = map_released_key(key, n_draft_layers, variant)
             if mapped in confidence_suffixes and mapped not in state:
                 state[mapped] = value
         # The released DSV4 DSpark confidence head carries only the weight (no
@@ -468,8 +474,13 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
     ):
         training_cfg = self.config.rollout.drafter.training
         source_cfg = getattr(drafter_config, "_source_checkpoint_config", None) or {}
+        # DeepSeek-V4.1 nests the draft fields under ``text_config``; look there
+        # too so the checkpoint's noise token is recognised and the training
+        # default does not silently override it.
+        source_text_cfg = source_cfg.get("text_config")
+        source_text_cfg = source_text_cfg if isinstance(source_text_cfg, dict) else {}
         checkpoint_provides_mask = any(
-            source_cfg.get(key) is not None
+            source_cfg.get(key) is not None or source_text_cfg.get(key) is not None
             for key in (
                 "mask_token_id",
                 "dspark_noise_token_id",
@@ -492,8 +503,13 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             int(target_depth_value) if target_depth_value is not None else None
         )
         target_layer_ids_cfg = training_cfg.get("dsv4_dspark_target_layer_ids", None)
+        flattened_source_cfg = (
+            flatten_released_config(source_cfg)
+            if isinstance(source_cfg, dict)
+            else source_cfg
+        )
         resolved_source_layer_ids = resolve_checkpoint_layer_ids(
-            source_cfg, num_hidden_layers=target_depth
+            flattened_source_cfg, num_hidden_layers=target_depth
         )
         checkpoint_layer_ids: list[int] | None = None
         nested_checkpoint_key: str | None = None
@@ -673,6 +689,35 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
     def _build_fallback_config(self, target_hf_config):
         training_cfg = self.config.rollout.drafter.training
         target_text_config = getattr(target_hf_config, "text_config", target_hf_config)
+        # Architecture variant for the random-init (no checkpoint config) path.
+        # ``auto``/unknown defaults to ``v4`` so existing DeepSeek-V4-Flash runs
+        # are unchanged; DeepSeek-V4.1 requires an explicit ``dsv4_dspark_variant``.
+        variant = drafter_variant_from_config(training_cfg) or "v4"
+        is_v41 = variant == "v41"
+        bb = {
+            "q_lora_rank": 1280 if is_v41 else 1024,
+            "o_lora_rank": 1024,
+            # DeepSeek-V4.1's draft MoE is narrower than the target MoE.
+            "n_routed_experts": 128 if is_v41 else 256,
+            "n_activated_experts": 3 if is_v41 else 6,
+            "moe_inter_dim": 2304 if is_v41 else 2048,
+        }
+        # DeepSeek-V4.1's draft layers are pure sliding-window (window 128) with
+        # plain RoPE; DeepSeek-V4 keeps the sink-attention / YaRN defaults.
+        extra: dict = (
+            {"use_sliding_window": True, "sliding_window": 128} if is_v41 else {}
+        )
+
+        def _pick(key: str, default):
+            """Variant default, unless the config sets the key explicitly.
+
+            The shared ``speco_base.yaml`` leaves these variant-dependent dims
+            ``null`` so a V4.1 run does not inherit the V4 defaults; a non-null
+            value is treated as an explicit override.
+            """
+            value = training_cfg.get(key)
+            return default if value is None else value
+
         hidden_size_cfg = training_cfg.get("dsv4_dspark_hidden_size", None)
         hidden_size = int(
             hidden_size_cfg
@@ -718,6 +763,13 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 "(indices must be in "
                 f"[0, {target_num_hidden_layers - 1}]); set the correct "
                 "target-layer IDs explicitly."
+            )
+        if is_v41 and training_cfg.get("dsv4_dspark_backbone_rope_factor") is not None:
+            logger.warning(
+                "DSV4 DSpark: ignoring dsv4_dspark_backbone_rope_factor=%s for "
+                "the v41 variant — its draft layers are pure sliding-window "
+                "with PLAIN RoPE, so serving forces factor=1.0.",
+                training_cfg.get("dsv4_dspark_backbone_rope_factor"),
             )
         return DSV4DSparkConfig(
             hidden_size=hidden_size,
@@ -768,20 +820,23 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 training_cfg.get("dsv4_dspark_backbone_rope_head_dim", 64)
             ),
             dsv4_q_lora_rank=int(
-                training_cfg.get("dsv4_dspark_backbone_q_lora_rank", 1024)
+                _pick("dsv4_dspark_backbone_q_lora_rank", bb["q_lora_rank"])
             ),
             dsv4_o_lora_rank=int(
-                training_cfg.get("dsv4_dspark_backbone_o_lora_rank", 1024)
+                _pick("dsv4_dspark_backbone_o_lora_rank", bb["o_lora_rank"])
             ),
             dsv4_o_groups=int(training_cfg.get("dsv4_dspark_backbone_o_groups", 8)),
-            dsv4_window_size=int(
-                training_cfg.get("dsv4_dspark_backbone_window_size", 128)
-            ),
             dsv4_rope_theta=float(
                 training_cfg.get("dsv4_dspark_backbone_rope_theta", 10000.0)
             ),
-            dsv4_rope_factor=float(
-                training_cfg.get("dsv4_dspark_backbone_rope_factor", 16.0)
+            dsv4_rope_factor=(
+                # The v41 draft layers are pure sliding-window with PLAIN RoPE
+                # (serving forces factor=1.0), so an explicit YaRN override
+                # cannot be honored — make the discard visible instead of
+                # silently dropping it (the speco_base default is 16.0).
+                1.0
+                if is_v41
+                else float(training_cfg.get("dsv4_dspark_backbone_rope_factor", 16.0))
             ),
             dsv4_original_seq_len=int(
                 training_cfg.get("dsv4_dspark_backbone_original_seq_len", 65536)
@@ -793,16 +848,19 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 training_cfg.get("dsv4_dspark_backbone_beta_slow", 1.0)
             ),
             dsv4_n_routed_experts=int(
-                training_cfg.get("dsv4_dspark_backbone_n_routed_experts", 256)
+                _pick("dsv4_dspark_backbone_n_routed_experts", bb["n_routed_experts"])
             ),
             dsv4_n_shared_experts=int(
                 training_cfg.get("dsv4_dspark_backbone_n_shared_experts", 1)
             ),
             dsv4_n_activated_experts=int(
-                training_cfg.get("dsv4_dspark_backbone_n_activated_experts", 6)
+                _pick(
+                    "dsv4_dspark_backbone_n_activated_experts",
+                    bb["n_activated_experts"],
+                )
             ),
             dsv4_moe_inter_dim=int(
-                training_cfg.get("dsv4_dspark_backbone_moe_inter_dim", 2048)
+                _pick("dsv4_dspark_backbone_moe_inter_dim", bb["moe_inter_dim"])
             ),
             dsv4_score_func=str(
                 training_cfg.get("dsv4_dspark_backbone_score_func", "sqrtsoftplus")
@@ -818,11 +876,15 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 training_cfg.get("dsv4_dspark_backbone_hc_sinkhorn_iters", 20)
             ),
             dsv4_hc_eps=float(training_cfg.get("dsv4_dspark_backbone_hc_eps", 1e-6)),
+            dsv4_dspark_variant=variant,
+            **extra,
         )
 
     def _confidence_head_policy(self, drafter_config, training_cfg):
         """Return (checkpoint declares head, training requests head)."""
         source_cfg = getattr(drafter_config, "_source_checkpoint_config", None) or {}
+        if isinstance(source_cfg, dict):
+            source_cfg = flatten_released_config(source_cfg)
         enable_value = source_cfg.get("enable_confidence_head")
         if enable_value is not None:
             checkpoint_declares_head = bool(enable_value)
@@ -918,6 +980,32 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
         else:
             drafter_config = self._build_fallback_config(target_hf_config)
 
+        if isinstance(drafter_config, DSV4DSparkConfig) and config_path:
+            # The model variant comes from the checkpoint config while the aux
+            # layer-ID convention (launcher/producer) comes from the YAML
+            # override. An explicit override that disagrees with the loaded
+            # checkpoint would train v4 math on v41 features (or vice versa)
+            # silently — fail closed. "auto"/unset defers to the checkpoint.
+            explicit_variant = canonical_dsv4_variant(
+                training_cfg.get("dsv4_dspark_variant")
+            )
+            checkpoint_variant = canonical_dsv4_variant(
+                getattr(drafter_config, "dsv4_dspark_variant", None)
+            )
+            if (
+                explicit_variant is not None
+                and checkpoint_variant is not None
+                and explicit_variant != checkpoint_variant
+            ):
+                raise ValueError(
+                    f"DSV4 DSpark variant mismatch: training override "
+                    f"dsv4_dspark_variant={explicit_variant!r} but the "
+                    f"checkpoint config derives {checkpoint_variant!r} "
+                    f"(model_type). The model math and the aux layer-ID "
+                    "convention must agree; fix the override or point at the "
+                    "matching checkpoint."
+                )
+
         if not isinstance(drafter_config, DSV4DSparkConfig):
             raise TypeError(
                 f"DSV4 DSpark config is not a DSV4DSparkConfig: {type(drafter_config)}"
@@ -968,6 +1056,10 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 ep_rank, experts_per_rank = self._released_load_ep_context(
                     drafter_config
                 )
+                # ``drafter_config.dsv4_dspark_variant`` is canonical (v4/v41).
+                variant = str(
+                    getattr(drafter_config, "dsv4_dspark_variant", "v4") or "v4"
+                ).lower()
                 checkpoint_declares_confidence_head, training_requests_head = (
                     self._confidence_head_policy(drafter_config, training_cfg)
                 )
@@ -983,6 +1075,7 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                     ep_rank=ep_rank,
                     experts_per_rank=experts_per_rank,
                     allow_missing_confidence_head=allow_missing_confidence_head,
+                    variant=variant,
                 )
                 logger.info(
                     "DSV4 DSpark: released weight load coverage loaded=%d missing=%d "
