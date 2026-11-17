@@ -13,13 +13,24 @@
 # limitations under the License.
 """
 Modeling components and configuration helpers for supported drafter families.
+
+Implementations are imported lazily (PEP 562): ``from verl_speco.models import
+X`` keeps working, while leaf imports such as
+``verl_speco.models.dsv4_dspark.weights`` no longer drag in the whole drafter
+stack (dflash -> transformers -> torch_npu probe) — CPU-only environments and
+pure mapping/dequantization tests stay importable.
 """
 
-# Import specific implementations for direct access
-from .dflash import DFlashConfig, DFlashDraftModel
-from .eagle.llama_eagle import LlamaForCausalLMEagle3
-from .auto import AutoDraftModelConfig, AutoEagle3DraftModel
-from .target import TargetHead
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:  # pragma: no cover - static-analysis only
+    from .auto import AutoDraftModelConfig, AutoEagle3DraftModel
+    from .dflash import DFlashConfig, DFlashDraftModel
+    from .eagle.llama_eagle import LlamaForCausalLMEagle3
+    from .target import TargetHead
 
 # __all__ defines what is exported when someone does 'from modeling import *'
 __all__ = [
@@ -30,3 +41,26 @@ __all__ = [
     "AutoEagle3DraftModel",
     "TargetHead",
 ]
+
+_EXPORTS = {
+    "DFlashConfig": ("verl_speco.models.dflash", "DFlashConfig"),
+    "DFlashDraftModel": ("verl_speco.models.dflash", "DFlashDraftModel"),
+    "LlamaForCausalLMEagle3": (
+        "verl_speco.models.eagle.llama_eagle",
+        "LlamaForCausalLMEagle3",
+    ),
+    "AutoDraftModelConfig": ("verl_speco.models.auto", "AutoDraftModelConfig"),
+    "AutoEagle3DraftModel": ("verl_speco.models.auto", "AutoEagle3DraftModel"),
+    "TargetHead": ("verl_speco.models.target", "TargetHead"),
+}
+
+
+def __getattr__(name: str):
+    if name not in _EXPORTS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr = _EXPORTS[name]
+    return getattr(importlib.import_module(module_name), attr)
+
+
+def __dir__() -> list[str]:
+    return sorted(__all__)

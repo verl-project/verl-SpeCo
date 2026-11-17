@@ -14,7 +14,12 @@
 
 import pytest
 
-from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
+from verl_speco.standalone_layer_ids import (
+    canonical_dsv4_variant,
+    drafter_layer_id_shift,
+    drafter_variant_from_config,
+    normalize_standalone_layer_ids,
+)
 
 
 @pytest.mark.parametrize("algorithm", ["DSPARK", "DFLASH", "DFLASH2", "DOMINO"])
@@ -43,3 +48,79 @@ def test_eagle3_keeps_training_and_vllm_ids_identical() -> None:
 def test_layer_id_mismatch_is_rejected() -> None:
     with pytest.raises(ValueError, match="algorithm convention"):
         normalize_standalone_layer_ids("DSPARK", [0, 8], [1, 10])
+
+
+def test_drafter_variant_from_config() -> None:
+    # Explicit training variant wins.
+    assert drafter_variant_from_config({"dsv4_dspark_variant": "v41"}) == "v41"
+    assert drafter_variant_from_config({"dsv4_dspark_variant": "v4"}) == "v4"
+    # Spellings are canonicalised to v41/v4.
+    assert drafter_variant_from_config({"dsv4_dspark_variant": "v4.1"}) == "v41"
+    assert drafter_variant_from_config({"dsv4_dspark_variant": "deepseek_v41"}) == "v41"
+    # Released config: model_type drives the detection.
+    assert drafter_variant_from_config({"model_type": "deepseek_v41"}) == "v41"
+    assert drafter_variant_from_config({"model_type": "deepseek_v41_text"}) == "v41"
+    assert drafter_variant_from_config({"model_type": "deepseek_v4"}) == "v4"
+    # ``auto``/unknown fall through to None so the caller keeps its default.
+    assert drafter_variant_from_config({"dsv4_dspark_variant": "auto"}) is None
+    assert drafter_variant_from_config({"model_type": "dsv4_dspark"}) is None
+    assert drafter_variant_from_config({}) is None
+    assert drafter_variant_from_config(None) is None
+
+
+def test_canonical_variant_spellings() -> None:
+    assert canonical_dsv4_variant("v41") == "v41"
+    assert canonical_dsv4_variant("v4.1") == "v41"
+    assert canonical_dsv4_variant("deepseek_v41") == "v41"
+    assert canonical_dsv4_variant("deepseek_v41_text") == "v41"
+    assert canonical_dsv4_variant("v4") == "v4"
+    assert canonical_dsv4_variant("deepseek_v4") == "v4"
+    assert canonical_dsv4_variant("auto") is None
+    assert canonical_dsv4_variant("") is None
+    assert canonical_dsv4_variant(None) is None
+
+
+def test_drafter_variant_config_drives_layer_id_shift() -> None:
+    # A released V4.1 config (no explicit variant) must yield the no-shift
+    # convention without requiring a CLI override.
+    variant = drafter_variant_from_config({"model_type": "deepseek_v41"})
+    assert drafter_layer_id_shift("DSV4_DSPARK", variant) is False
+    v4_variant = drafter_variant_from_config({"model_type": "deepseek_v4"})
+    assert drafter_layer_id_shift("DSV4_DSPARK", v4_variant) is True
+
+
+def test_dsv4_defaults_to_v4_shift() -> None:
+    # DeepSeek-V4 / unknown variant keeps the +1 aux layer-ID convention.
+    assert drafter_layer_id_shift("DSV4_DSPARK") is True
+    assert drafter_layer_id_shift("DSV4_DSPARK", "v4") is True
+    assert drafter_layer_id_shift("DSV4_DSPARK", "auto") is True
+    assert normalize_standalone_layer_ids("DSV4_DSPARK", [40, 41, 42], None) == (
+        (40, 41, 42),
+        (41, 42, 43),
+    )
+
+
+def test_dsv41_uses_target_layer_ids_verbatim() -> None:
+    # DeepSeek-V4.1 reads attention *inputs*: the vLLM aux IDs equal the decoder
+    # IDs (no +1), so ``dspark_target_layer_ids`` is used as-is.
+    assert drafter_layer_id_shift("DSV4_DSPARK", "v41") is False
+    assert drafter_layer_id_shift("DSV4_DSPARK", "v4.1") is False
+    # The released source config's ``model_type`` is also accepted.
+    assert drafter_layer_id_shift("DSV4_DSPARK", "deepseek_v41") is False
+    assert drafter_layer_id_shift("DSV4_DSPARK", "deepseek_v41_text") is False
+    # Preferred spelling: pass ``variant`` and let the helper derive the shift.
+    assert normalize_standalone_layer_ids(
+        "DSV4_DSPARK", [37, 38, 39], None, variant="v41"
+    ) == ((37, 38, 39), (37, 38, 39))
+    # The shift also drives the supplied-vLLM-ID validation.
+    assert normalize_standalone_layer_ids(
+        "DSV4_DSPARK", None, [37, 38, 39], variant="v41"
+    ) == ((37, 38, 39), (37, 38, 39))
+    with pytest.raises(ValueError, match="algorithm convention"):
+        normalize_standalone_layer_ids(
+            "DSV4_DSPARK", [37, 38, 39], [38, 39, 40], variant="v41"
+        )
+    # The legacy explicit ``shift`` spelling stays supported (explicit wins).
+    assert normalize_standalone_layer_ids(
+        "DSV4_DSPARK", [37, 38, 39], None, shift=False
+    ) == ((37, 38, 39), (37, 38, 39))

@@ -32,12 +32,28 @@ _dequant_fp8 = dsv4_weights._dequant_fp8
 load_released_draft = dsv4_weights.load_released_draft
 
 
+def _require_dsv4_model_stack() -> None:
+    """Skip model-building tests where the modeling chain is unusable.
+
+    The package lazy-imports the modeling (see ``dsv4_dspark/__init__``), so the
+    pure mapping/dequantization tests below run everywhere; these guards keep
+    sandboxes with a broken transformers/torch_npu stack clean instead of
+    erroring.
+    """
+
+    pytest.importorskip("verl_speco.models.dsv4_dspark.modeling_dsv4_dspark")
+
+
+def _require_backend_stack() -> None:
+    pytest.importorskip("verl_speco.backends.dsv4_dspark_trainer_backend")
+
+
 def test_map_released_key_covers_every_namespace():
     assert map_released_key("embed.weight") == "embed_tokens.weight"
     assert map_released_key("head.weight") == "lm_head.weight"
     assert map_released_key("mtp.0.main_proj.weight") == "fc.weight"
     assert map_released_key("mtp.0.main_norm.weight") == "hidden_norm.weight"
-    assert map_released_key("mtp.1.norm.weight") == "norm.weight"
+    assert map_released_key("mtp.2.norm.weight") == "norm.weight"
     assert map_released_key("mtp.0.markov_head.markov_w1.weight") == (
         "markov_head.markov_w1.weight"
     )
@@ -53,6 +69,57 @@ def test_map_released_key_covers_every_namespace():
     # Non-draft keys are skipped.
     assert map_released_key("layers.0.foo.weight") is None
     assert map_released_key("mtp.0.ffn.experts.0.w1.scale") is None
+
+
+def test_map_released_key_accepts_single_instance_from_any_stage():
+    """Single-instance keys map from any ``mtp.{i}`` stage, mirroring vLLM's
+    permissive ``_remap_dspark_name`` (its comment documents the expected
+    layout: main at stage 0, head-stack at the last stage); the loader resolves
+    multi-stage duplicates deterministically instead of failing the load."""
+    assert map_released_key("mtp.0.main_proj.weight") == "fc.weight"
+    assert map_released_key("mtp.2.main_proj.weight") == "fc.weight"
+    assert map_released_key("mtp.1.main_norm.weight") == "hidden_norm.weight"
+    assert map_released_key("mtp.0.norm.weight") == "norm.weight"
+    assert map_released_key("mtp.1.norm.weight") == "norm.weight"
+    assert map_released_key("mtp.2.norm.weight") == "norm.weight"
+
+
+def test_load_released_draft_resolves_duplicate_single_instances(tmp_path, caplog):
+    """A package carrying several copies of a single-instance param must load
+    deterministically (canonical exporting stage first) instead of depending
+    on shard iteration order, with the dropped copies logged."""
+    import logging as _logging
+
+    model = _tiny_dsv4_model()  # 2 draft layers -> norm canonical stage = 1
+    fc_stage0 = model.fc.weight.detach().clone()
+    fc_stage1 = model.fc.weight.detach().clone().add_(1.0)
+    norm_stage0 = model.norm.weight.detach().clone()
+    norm_stage1 = model.norm.weight.detach().clone().add_(1.0)
+    tensors = {
+        "embed.weight": model.embed_tokens.weight.detach().clone(),
+        "mtp.0.main_proj.weight": fc_stage0,
+        "mtp.1.main_proj.weight": fc_stage1,
+        "mtp.0.norm.weight": norm_stage0,
+        "mtp.1.norm.weight": norm_stage1,
+        "mtp.0.ffn.gate.weight": model.layers[0].ffn.router.weight.detach().clone(),
+    }
+    _write_index(tmp_path, tensors)
+
+    with caplog.at_level(
+        _logging.WARNING, logger="verl_speco.models.dsv4_dspark.weights"
+    ):
+        result = load_released_draft(
+            model, str(tmp_path), n_draft_layers=2, target_dtype=torch.float32
+        )
+
+    # Canonical stage wins deterministically: main <- stage 0, norm <- last (1).
+    torch.testing.assert_close(model.fc.weight, fc_stage0)
+    torch.testing.assert_close(model.norm.weight, norm_stage1)
+    assert result.loaded["fc.weight"] == "mtp.0.main_proj.weight"
+    assert result.loaded["norm.weight"] == "mtp.1.norm.weight"
+    dropped = " ".join(record.getMessage() for record in caplog.records)
+    assert "mtp.1.main_proj.weight" in dropped
+    assert "mtp.0.norm.weight" in dropped
 
 
 def test_expand_scale_standard_block():
@@ -84,6 +151,7 @@ def test_dequant_fp8_block_scale():
 
 
 def _tiny_dsv4_model():
+    _require_dsv4_model_stack()
     from verl_speco.models.dsv4_dspark import DSV4DSparkConfig, DSV4DSparkDraftModel
 
     config = DSV4DSparkConfig(
@@ -120,11 +188,12 @@ def _tiny_dsv4_model():
 def test_load_released_draft_bf16(tmp_path):
     model = _tiny_dsv4_model()
     released = {
+        "embed.weight": model.embed_tokens.weight.detach().clone(),
         "mtp.0.main_proj.weight": model.fc.weight.detach().clone(),
         "mtp.0.ffn.gate.weight": model.layers[0].ffn.router.weight.detach().clone(),
-        "mtp.0.ffn.experts.0.w1.weight": model.layers[
-            0
-        ].ffn.experts.w1.detach()[0].clone(),
+        "mtp.0.ffn.experts.0.w1.weight": model.layers[0]
+        .ffn.experts.w1.detach()[0]
+        .clone(),
     }
     # Perturb so a successful load is observable.
     for value in released.values():
@@ -132,17 +201,17 @@ def test_load_released_draft_bf16(tmp_path):
     safetensors_torch.save_file(released, str(tmp_path / "model-00001.safetensors"))
     (tmp_path / "model.safetensors.index.json").write_text(
         json.dumps(
-            {
-                "weight_map": {
-                    key: "model-00001.safetensors" for key in released
-                }
-            }
+            {"weight_map": {key: "model-00001.safetensors" for key in released}}
         ),
         encoding="utf-8",
     )
 
     loaded = load_released_draft(
-        model, str(tmp_path), n_draft_layers=2, verbose=False, target_dtype=torch.float32
+        model,
+        str(tmp_path),
+        n_draft_layers=2,
+        verbose=False,
+        target_dtype=torch.float32,
     )
 
     assert loaded
@@ -218,8 +287,12 @@ def test_load_released_draft_requires_essential_key(tmp_path):
         load_released_draft(model, str(tmp_path), n_draft_layers=2)
 
 
-def test_load_released_draft_routes_experts_to_owner_rank(tmp_path):
+def test_load_released_draft_routes_experts_to_owner_rank(tmp_path, monkeypatch):
     from verl_speco.models.dsv4_dspark.backbone import moe_ep
+
+    # The ambient EP context is global; restore it after the test so later
+    # model constructions (other test files) are not silently EP-sliced.
+    monkeypatch.setattr(moe_ep, "_EP", None)
 
     # 4 global experts over 2 ranks -> rank 1 builds 2 local experts at slots 0,1.
     moe_ep.configure(group=None, rank=1, size=2, experts_per_rank=2)
@@ -227,14 +300,19 @@ def test_load_released_draft_routes_experts_to_owner_rank(tmp_path):
     assert model.layers[0].ffn.experts.w1.shape[0] == 2
     expert_shape = tuple(model.layers[0].ffn.experts.w1.shape[1:])
 
-    tensors = {"mtp.0.main_proj.weight": model.fc.weight.detach().clone()}
+    tensors = {
+        "embed.weight": model.embed_tokens.weight.detach().clone(),
+        "mtp.0.main_proj.weight": model.fc.weight.detach().clone(),
+    }
     for expert_idx in range(4):
         tensors[f"mtp.0.ffn.experts.{expert_idx}.w1.weight"] = torch.full(
             expert_shape, float(expert_idx)
         )
     _write_index(tmp_path, tensors)
 
-    load_released_draft(model, str(tmp_path), n_draft_layers=2, target_dtype=torch.float32)
+    load_released_draft(
+        model, str(tmp_path), n_draft_layers=2, target_dtype=torch.float32
+    )
 
     # Rank 1 owns global experts 2 and 3; they land in local slots 0 and 1.
     torch.testing.assert_close(
@@ -246,6 +324,7 @@ def test_load_released_draft_routes_experts_to_owner_rank(tmp_path):
 
 
 def test_dsv4_load_draft_state_dict_selects_mtp_index(tmp_path):
+    _require_backend_stack()
     from verl_speco.backends.dsv4_dspark_trainer_backend import (
         DSV4DSparkTrainerBackend,
     )
@@ -264,9 +343,7 @@ def test_dsv4_load_draft_state_dict_selects_mtp_index(tmp_path):
         str(tmp_path / "main.safetensors"),
     )
     (tmp_path / "quant_model_weights.safetensors.index.json").write_text(
-        json.dumps(
-            {"weight_map": {"layers.0.attn.wq_a.weight": "main.safetensors"}}
-        ),
+        json.dumps({"weight_map": {"layers.0.attn.wq_a.weight": "main.safetensors"}}),
         encoding="utf-8",
     )
 
@@ -280,6 +357,7 @@ def test_load_released_draft_rejects_mismatched_ep_context(tmp_path):
     _write_index(
         tmp_path,
         {
+            "embed.weight": model.embed_tokens.weight.detach().clone(),
             "mtp.0.main_proj.weight": model.fc.weight.detach().clone(),
             "mtp.0.ffn.experts.0.w1.weight": torch.zeros_like(
                 model.layers[0].ffn.experts.w1[0]
@@ -298,6 +376,7 @@ def test_load_released_draft_rejects_mismatched_ep_context(tmp_path):
 
 
 def test_dsv4_load_draft_state_dict_merges_split_mtp_indices(tmp_path):
+    _require_backend_stack()
     from verl_speco.backends.dsv4_dspark_trainer_backend import (
         DSV4DSparkTrainerBackend,
     )
@@ -393,6 +472,7 @@ def test_load_released_draft_loads_mhc_scale_params(tmp_path):
     _write_index(
         tmp_path,
         {
+            "embed.weight": model.embed_tokens.weight.detach().clone(),
             "mtp.0.main_proj.weight": model.fc.weight.detach().clone(),
             "mtp.0.hc_attn_scale": attn_scale,
             "mtp.0.hc_head_scale": head_scale,
@@ -408,6 +488,7 @@ def test_load_released_draft_loads_mhc_scale_params(tmp_path):
 
 
 def test_dsv4_key_mapping_roundtrip_exhaustive():
+    _require_dsv4_model_stack()
     from verl_speco.models.dsv4_dspark import DSV4DSparkConfig, DSV4DSparkDraftModel
     from verl_speco.tools.convert_checkpoint import _map_key
 
@@ -474,13 +555,14 @@ def test_convert_checkpoint_end_to_end():
     # Every emitted key maps back to a model parameter name (round-trip).
     for key in out:
         assert key.startswith("mtp.") or key in ("embed.weight", "head.weight"), key
-        mapped = map_released_key(key)
+        mapped = map_released_key(key, 2)
         assert mapped is not None, key
     # Only the (unused) lm_head is expected to be skipped, if present at all.
     assert all("freqs_cis" not in key for key in skipped)
 
 
 def _tiny_dsv4_model_with_confidence():
+    _require_dsv4_model_stack()
     from verl_speco.models.dsv4_dspark import DSV4DSparkConfig, DSV4DSparkDraftModel
 
     config = DSV4DSparkConfig(
@@ -522,6 +604,7 @@ def test_load_released_draft_zeroes_bias_for_biasless_confidence_head(tmp_path):
     _write_index(
         tmp_path,
         {
+            "embed.weight": model.embed_tokens.weight.detach().clone(),
             "mtp.0.main_proj.weight": model.fc.weight.detach().clone(),
             # Bias-less released head: weight only.
             "mtp.0.confidence_head.proj.weight": model.confidence_head.proj.weight.detach().clone(),
@@ -536,6 +619,7 @@ def test_load_released_draft_zeroes_bias_for_biasless_confidence_head(tmp_path):
 
 
 def test_dsv4_load_draft_state_dict_filters_shards_in_single_combined_index(tmp_path):
+    _require_backend_stack()
     from verl_speco.backends.dsv4_dspark_trainer_backend import (
         DSV4DSparkTrainerBackend,
     )
@@ -567,6 +651,7 @@ def test_dsv4_load_draft_state_dict_filters_shards_in_single_combined_index(tmp_
 
 
 def test_dsv4_load_draft_state_metadata_reads_only_drafter_keys(tmp_path):
+    _require_backend_stack()
     from verl_speco.backends.dsv4_dspark_trainer_backend import (
         DSV4DSparkTrainerBackend,
         _TensorMeta,
@@ -603,6 +688,7 @@ def test_dsv4_load_draft_state_metadata_reads_only_drafter_keys(tmp_path):
 
 
 def test_dsv4_load_draft_state_metadata_tolerates_missing_shard(tmp_path):
+    _require_backend_stack()
     from verl_speco.backends.dsv4_dspark_trainer_backend import (
         DSV4DSparkTrainerBackend,
     )
@@ -635,6 +721,7 @@ def test_load_released_draft_dequant_fp8_with_weight_scale_key(tmp_path):
     _write_index(
         tmp_path,
         {
+            "embed.weight": model.embed_tokens.weight.detach().clone(),
             "mtp.0.main_proj.weight": model.fc.weight.detach().clone(),
             "mtp.0.ffn.experts.0.w1.weight": torch.ones(
                 expert_shape, dtype=torch.float8_e4m3fn
@@ -745,9 +832,7 @@ def test_convert_checkpoint_merges_ep_expert_slices(tmp_path):
     assert merged["layers.0.ffn.experts.w1"].shape == (4, 3, 2)
     # Rank r owns experts [r*local, (r+1)*local): rank0 rows 0-1, rank1 rows 2-3.
     torch.testing.assert_close(merged["layers.0.ffn.experts.w1"][0], torch.zeros(3, 2))
-    torch.testing.assert_close(
-        merged["layers.0.ffn.experts.w1"][1], torch.ones(3, 2)
-    )
+    torch.testing.assert_close(merged["layers.0.ffn.experts.w1"][1], torch.ones(3, 2))
     torch.testing.assert_close(
         merged["layers.0.ffn.experts.w1"][2], torch.full((3, 2), 10.0)
     )
@@ -780,18 +865,14 @@ def test_convert_checkpoint_merge_rejects_wrong_expert_count(tmp_path):
     ep_dir = tmp_path / "ep_experts"
     ep_dir.mkdir()
     # ...but only one 2-expert slice is present -> merged rows 2 != 4.
-    torch.save(
-        {"layers.0.ffn.experts.w1": torch.zeros(2, 3, 2)}, ep_dir / "rank_0.pt"
-    )
+    torch.save({"layers.0.ffn.experts.w1": torch.zeros(2, 3, 2)}, ep_dir / "rank_0.pt")
     sd = _load_state_dict(tmp_path)
 
     with pytest.raises(SystemExit, match="n_routed_experts"):
         _merge_ep_expert_slices(sd, ep_dir)
 
 
-def test_convert_checkpoint_merge_validates_against_config_rows(
-    tmp_path, capsys
-):
+def test_convert_checkpoint_merge_validates_against_config_rows(tmp_path, capsys):
     from verl_speco.tools.convert_checkpoint import (
         _load_state_dict,
         _merge_ep_expert_slices,
@@ -805,9 +886,7 @@ def test_convert_checkpoint_merge_validates_against_config_rows(
     )
     ep_dir = tmp_path / "ep_experts"
     ep_dir.mkdir()
-    torch.save(
-        {"layers.0.ffn.experts.w1": torch.zeros(2, 3, 2)}, ep_dir / "rank_0.pt"
-    )
+    torch.save({"layers.0.ffn.experts.w1": torch.zeros(2, 3, 2)}, ep_dir / "rank_0.pt")
     sd = _load_state_dict(tmp_path)
 
     merged = _merge_ep_expert_slices(sd, ep_dir, expected_expert_rows=2)
@@ -846,3 +925,168 @@ def test_convert_checkpoint_inspect_ignores_malformed_config(
     convert_checkpoint.main()
 
     assert "Sample mtp.* keys" in capsys.readouterr().out
+
+
+def test_load_released_draft_requires_embedding(tmp_path):
+    # The released-load path never calls load_embedding, so a package without
+    # top-level ``embed.weight`` must fail loudly instead of silently training
+    # (and exporting) a random embedding.
+    model = _tiny_dsv4_model()
+    _write_index(
+        tmp_path,
+        {
+            "mtp.0.main_proj.weight": model.fc.weight.detach().clone(),
+            "mtp.0.ffn.gate.weight": model.layers[0].ffn.router.weight.detach().clone(),
+        },
+    )
+    with pytest.raises(ValueError, match="embed_tokens.weight"):
+        load_released_draft(model, str(tmp_path), n_draft_layers=2)
+
+
+def _tiny_v41_model():
+    _require_dsv4_model_stack()
+    from verl_speco.models.dsv4_dspark import DSV4DSparkConfig, DSV4DSparkDraftModel
+
+    config = DSV4DSparkConfig(
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        vocab_size=128,
+        rms_norm_eps=1e-6,
+        max_position_embeddings=128,
+        target_hidden_size=64,
+        target_num_hidden_layers=8,
+        num_context_layers=2,
+        target_layer_ids=[5, 6],
+        mask_token_id=127,
+        block_size=4,
+        num_anchors=2,
+        markov_rank=8,
+        dsv4_num_heads=4,
+        dsv4_head_dim=16,
+        dsv4_rope_head_dim=8,
+        dsv4_q_lora_rank=16,
+        dsv4_o_lora_rank=16,
+        dsv4_o_groups=2,
+        dsv4_n_routed_experts=4,
+        dsv4_n_activated_experts=2,
+        dsv4_moe_inter_dim=32,
+        dsv4_hc_mult=2,
+        dsv4_dspark_variant="v41",
+    )
+    return DSV4DSparkDraftModel(config)
+
+
+def test_load_released_draft_v41_package_end_to_end(tmp_path):
+    """A synthetic bf16 DeepSeek-V4.1 package loads end-to-end (N1).
+
+    Pins the V4.1 released-load contract: embed/markov(``embed``/``head``
+    spelling)/mHC weights load, the vision-router ``bias_vl`` and any stale
+    ``hc_head_*`` tensors are dropped, and the delayed backbone produces
+    finite output with the loaded weights.
+    """
+
+    _require_dsv4_model_stack()
+    model = _tiny_v41_model()
+    assert model.is_v41 and not hasattr(model, "hc_head")
+
+    markov_w1 = model.markov_head.markov_w1.weight.detach().clone().add_(0.25)
+    markov_w2 = model.markov_head.markov_w2.weight.detach().clone().add_(0.25)
+    tensors = {
+        "embed.weight": model.embed_tokens.weight.detach().clone().add_(0.5),
+        "mtp.0.main_proj.weight": model.fc.weight.detach().clone().add_(0.5),
+        # Final norm at the last stage (canonical exporting layout).
+        "mtp.1.norm.weight": model.norm.weight.detach().clone().add_(0.25),
+        "mtp.0.ffn.gate.weight": model.layers[0].ffn.router.weight.detach().clone(),
+        "mtp.0.ffn.gate.bias": model.layers[0].ffn.router.bias.detach().clone(),
+        # Vision-router bias: no text-draft counterpart -> dropped.
+        "mtp.0.ffn.gate.bias_vl": torch.zeros(4),
+        # V4.1 low-rank Markov spelling.
+        "mtp.1.markov_head.embed.weight": markov_w1,
+        "mtp.1.markov_head.head.weight": markov_w2,
+        "mtp.0.hc_attn_fn": model.layers[0].attn_hc.fn.detach().clone().add_(0.1),
+        "mtp.0.hc_ffn_scale": model.layers[0].ffn_hc.scale.detach().clone().add_(0.1),
+        # Stale V4-only key: dropped for v41 (must not fail the load).
+        "mtp.1.hc_head_fn": torch.zeros(8, 128),
+        "mtp.0.ffn.experts.0.w1.weight": model.layers[0]
+        .ffn.experts.w1.detach()[0]
+        .clone(),
+    }
+    _write_index(tmp_path, tensors)
+    # No explicit variant: the loader must auto-detect v41 from the package
+    # config. DeepSeek-V4.1 packages may nest ``model_type`` under
+    # ``text_config`` (no top-level model_type at all), so the loader must
+    # flatten exactly like the config path (M2) instead of silently falling
+    # back to the v4 key mapping.
+    (tmp_path / "config.json").write_text(
+        json.dumps({"text_config": {"model_type": "deepseek_v41"}}), encoding="utf-8"
+    )
+
+    result = load_released_draft(
+        model, str(tmp_path), n_draft_layers=2, target_dtype=torch.float32
+    )
+
+    assert "embed_tokens.weight" in result.loaded
+    assert "fc.weight" in result.loaded
+    assert result.loaded["markov_head.markov_w1.weight"] == (
+        "mtp.1.markov_head.embed.weight"
+    )
+    assert result.loaded["markov_head.markov_w2.weight"] == (
+        "mtp.1.markov_head.head.weight"
+    )
+    assert "layers.0.attn_hc.fn" in result.loaded
+    assert result.loaded["norm.weight"] == "mtp.1.norm.weight"
+    assert "layers.0.ffn_hc.scale" in result.loaded
+    torch.testing.assert_close(model.markov_head.markov_w1.weight, markov_w1)
+    torch.testing.assert_close(
+        model.embed_tokens.weight,
+        tensors["embed.weight"].to(model.embed_tokens.weight.dtype),
+    )
+    # Dropped keys are neither loaded nor reported missing.
+    dropped = [key for key, _ in result.missing] + [key for key, _ in result.skipped]
+    assert not any("bias_vl" in key or "hc_head" in key for key in dropped)
+
+    # Loaded weights drive a finite delayed-backbone forward.
+    model.eval()
+    bsz, draft_len, ctx_len = 1, 2, 3
+    with torch.no_grad():
+        out = model(
+            draft_input_ids=None,
+            context_feature=torch.randn(bsz, ctx_len, 64),
+            draft_position_ids=torch.arange(draft_len).unsqueeze(0),
+            context_position_ids=torch.arange(ctx_len).unsqueeze(0),
+            dense_attention_mask=torch.ones(
+                bsz, 1, draft_len, ctx_len + draft_len, dtype=torch.bool
+            ),
+            noise_embedding=torch.randn(bsz, draft_len, 64),
+        )
+    assert torch.isfinite(out).all()
+
+
+def test_load_draft_state_dict_rejects_conflicting_indexes(tmp_path):
+    _require_backend_stack()
+    from verl_speco.backends.dsv4_dspark_trainer_backend import (
+        DSV4DSparkTrainerBackend,
+    )
+
+    backend = DSV4DSparkTrainerBackend.__new__(DSV4DSparkTrainerBackend)
+    safetensors_torch.save_file(
+        {"mtp.0.ffn.gate.weight": torch.zeros(4, 64)},
+        str(tmp_path / "a.safetensors"),
+    )
+    safetensors_torch.save_file(
+        {"mtp.0.ffn.gate.weight": torch.zeros(4, 64)},
+        str(tmp_path / "b.safetensors"),
+    )
+    for shard in ("a.safetensors", "b.safetensors"):
+        (tmp_path / f"{shard}.index.json").write_text(
+            json.dumps({"weight_map": {"mtp.0.ffn.gate.weight": shard}}),
+            encoding="utf-8",
+        )
+
+    # Two indexes disagree about where the drafter tensor lives: the metadata
+    # scan and the loader could read different shard sets -> fail closed.
+    with pytest.raises(ValueError, match="conflicting index"):
+        backend._load_draft_state_dict(str(tmp_path))

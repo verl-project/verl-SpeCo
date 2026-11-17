@@ -14,6 +14,7 @@ through a variable-split all-to-all and the local FFN is applied per rank.
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 
@@ -23,6 +24,15 @@ import torch.distributed as dist
 from .kernels import register_kernel
 from .moe import _MOE_OP, GroupedExperts, swiglu_grouped
 from .moe_grouped_gemm import _fused_permute_dispatch_npu, _grouped_matmul
+
+logger = logging.getLogger(__name__)
+
+# Rate limit for the non-finite-gradient warning below: sanitization stays
+# (a single bad all-to-all chunk must not kill a long training run), but the
+# events are counted and logged so a real numerical divergence is visible
+# instead of silently degrading the gradients.
+_NONFINITE_GRAD_LOG_LIMIT = 3
+_nonfinite_grad_events = 0
 
 
 @dataclass
@@ -60,7 +70,17 @@ class _AllToAll(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, g):
+        global _nonfinite_grad_events
         if not torch.isfinite(g).all():
+            _nonfinite_grad_events += 1
+            if _nonfinite_grad_events <= _NONFINITE_GRAD_LOG_LIMIT:
+                logger.warning(
+                    "MoE all-to-all backward produced non-finite gradients "
+                    "(event #%d, shape %s); sanitizing with nan_to_num — "
+                    "investigate the drafter MoE for divergence",
+                    _nonfinite_grad_events,
+                    tuple(g.shape),
+                )
             g = torch.nan_to_num(g, nan=0.0, posinf=0.0, neginf=0.0)
         gx = g.new_empty([sum(ctx.in_splits), *g.shape[1:]])
         dist.all_to_all_single(

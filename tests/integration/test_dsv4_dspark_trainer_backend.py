@@ -23,9 +23,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-dsv4_backend = pytest.importorskip(
-    "verl_speco.backends.dsv4_dspark_trainer_backend"
-)
+dsv4_backend = pytest.importorskip("verl_speco.backends.dsv4_dspark_trainer_backend")
 dsv4_models = pytest.importorskip("verl_speco.models.dsv4_dspark")
 dsv4_weights = pytest.importorskip("verl_speco.models.dsv4_dspark.weights")
 dspark_backend = pytest.importorskip("verl_speco.backends.dspark_trainer_backend")
@@ -63,7 +61,6 @@ def _tiny_dsv4_config(**overrides) -> DSV4DSparkConfig:
         dsv4_q_lora_rank=16,
         dsv4_o_lora_rank=16,
         dsv4_o_groups=2,
-        dsv4_window_size=128,
         dsv4_rope_theta=10000.0,
         dsv4_rope_factor=16.0,
         dsv4_original_seq_len=65536,
@@ -93,9 +90,7 @@ def _tiny_training_model(**overrides) -> DSparkTrainingModel:
         distribution_loss_impl="eager",
     )
     kwargs.update(overrides)
-    return DSparkTrainingModel(
-        draft_model=DSV4DSparkDraftModel(config), **kwargs
-    )
+    return DSparkTrainingModel(draft_model=DSV4DSparkDraftModel(config), **kwargs)
 
 
 # --------------------------------------------------------------------------- #
@@ -211,11 +206,60 @@ def test_dsv4_normalize_config_overrides_num_context_layers():
     config = _tiny_dsv4_config()
     config.num_context_layers = 5
 
-    normalized = backend._normalize_dflash_config(
-        config, _target_hf_config(), None, ""
-    )
+    normalized = backend._normalize_dflash_config(config, _target_hf_config(), None, "")
 
     assert normalized.num_context_layers == 2
+    assert normalized.target_layer_ids == [5, 6]
+
+
+def test_dsv4_normalize_config_warns_when_checkpoint_wins_target_layer_ids(caplog):
+    """M4: a checkpoint-provided target_layer_ids intentionally wins over the
+    training override — but the override being dropped must be logged."""
+    import logging as _logging
+
+    training_cfg = _fallback_training_cfg()
+    training_cfg["dsv4_dspark_target_layer_ids"] = [5, 6]
+    backend = _backend(training_cfg)
+    config = _tiny_dsv4_config()
+    # The checkpoint path already carries its own selection.
+    config.target_layer_ids = [1, 3]
+
+    with caplog.at_level(
+        _logging.WARNING, logger="verl_speco.backends.dsv4_dspark_trainer_backend"
+    ):
+        normalized = backend._normalize_dflash_config(
+            config, _target_hf_config(), None, ""
+        )
+
+    # The checkpoint selection survives; the override is dropped with a warning.
+    assert normalized.target_layer_ids == [1, 3]
+    assert any(
+        "ignoring the training override" in record.message
+        and "[1, 3]" in record.message
+        and "[5, 6]" in record.message
+        for record in caplog.records
+    )
+
+    # Identical values must NOT warn (no spurious noise).
+    config.target_layer_ids = [5, 6]
+    caplog.clear()
+    with caplog.at_level(
+        _logging.WARNING, logger="verl_speco.backends.dsv4_dspark_trainer_backend"
+    ):
+        backend._normalize_dflash_config(config, _target_hf_config(), None, "")
+    assert not any(
+        "ignoring the training override" in r.message for r in caplog.records
+    )
+
+
+def test_dsv4_normalize_config_fills_target_layer_ids_from_training_default(caplog):
+    training_cfg = _fallback_training_cfg()
+    training_cfg["dsv4_dspark_target_layer_ids"] = [5, 6]
+    backend = _backend(training_cfg)
+    config = _tiny_dsv4_config()
+    config.target_layer_ids = None
+
+    normalized = backend._normalize_dflash_config(config, _target_hf_config(), None, "")
     assert normalized.target_layer_ids == [5, 6]
 
 
@@ -230,9 +274,7 @@ def test_dsv4_confidence_topology_reads_dsv4_keys():
     )
     config = _tiny_dsv4_config(enable_confidence_head=False)
 
-    normalized = backend._normalize_dflash_config(
-        config, _target_hf_config(), None, ""
-    )
+    normalized = backend._normalize_dflash_config(config, _target_hf_config(), None, "")
 
     assert normalized.enable_confidence_head is True
     assert normalized.confidence_head_with_markov is True
@@ -395,17 +437,13 @@ def test_dsv4_l1_loss_uses_target_last_hidden_states():
 def test_dsv4_released_key_mapping():
     assert dsv4_weights.map_released_key("mtp.0.main_proj.weight") == "fc.weight"
     assert (
-        dsv4_weights.map_released_key("mtp.0.main_norm.weight")
-        == "hidden_norm.weight"
+        dsv4_weights.map_released_key("mtp.0.main_norm.weight") == "hidden_norm.weight"
     )
     assert (
         dsv4_weights.map_released_key("mtp.1.ffn.experts.3.w2.weight")
         == "layers.1.ffn.experts.w2_idx_3"
     )
-    assert (
-        dsv4_weights.map_released_key("mtp.2.hc_head_fn")
-        == "hc_head.hc_fn"
-    )
+    assert dsv4_weights.map_released_key("mtp.2.hc_head_fn") == "hc_head.hc_fn"
     assert dsv4_weights.map_released_key("layers.0.foo.weight") is None
     assert dsv4_weights.map_released_key("mtp.0.ffn.gate.weight") == (
         "layers.0.ffn.router.weight"
@@ -509,9 +547,7 @@ def test_dsv4_normalize_applies_training_mask_token_id():
     backend = _backend(training)
     config = _tiny_dsv4_config(mask_token_id=127)
 
-    normalized = backend._normalize_dflash_config(
-        config, _target_hf_config(), None, ""
-    )
+    normalized = backend._normalize_dflash_config(config, _target_hf_config(), None, "")
 
     assert normalized.mask_token_id == 12345
 
@@ -775,7 +811,6 @@ def test_dsv4_training_cfg_view_maps_dspark_keys():
     assert view.get("dspark_missing_key", "default") == "default"
 
 
-
 def test_dsv4_standalone_export_writes_dsv4_dspark_config(tmp_path):
     from verl_speco.trainer.draft_training_loop import (
         _rewrite_standalone_block_runtime_config,
@@ -1014,7 +1049,6 @@ def test_dsv4_confidence_head_detected_in_mtp_namespaced_state():
     assert model.confidence_head.proj.in_features == 64 + 8
 
 
-
 def test_dsv4_routed_expert_count_rejects_training_checkpoint_mismatch():
     from verl_speco.backends.dsv4_ep_utils import resolve_routed_expert_count
 
@@ -1165,7 +1199,9 @@ def test_dsv4_rope_is_batch_invariant():
     ctx_feat = torch.randn(bsz, ctx, 64)
     draft_ids = torch.randint(0, 100, (bsz, n))
     # Distinct per-row draft positions (mirrors per-sample anchor sampling).
-    draft_pos = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7], [20, 21, 22, 23, 24, 25, 26, 27]])
+    draft_pos = torch.tensor(
+        [[0, 1, 2, 3, 4, 5, 6, 7], [20, 21, 22, 23, 24, 25, 26, 27]]
+    )
     ctx_pos = torch.arange(ctx).unsqueeze(0).expand(bsz, -1).contiguous()
     mask = torch.ones(bsz, 1, n, ctx + n, dtype=torch.bool)
 
@@ -1197,9 +1233,7 @@ def test_dsv4_router_init_is_non_degenerate():
     router = model.layers[0].ffn.router
     assert router.weight.std().item() > 0
     _, indices = router(torch.randn(256, 64))
-    assert set(indices.flatten().tolist()) == set(
-        range(router.n_routed_experts)
-    )
+    assert set(indices.flatten().tolist()) == set(range(router.n_routed_experts))
 
 
 def test_dsv4_build_model_wires_ce_target_source():
@@ -1218,3 +1252,120 @@ def test_dsv4_build_model_wires_ce_target_source():
 
     assert model.ce_target_source == "target_argmax"
     assert model.confidence_target_mode == "probabilistic"
+
+
+def test_dsv4_random_init_pins_global_seed():
+    # Regression (P1-3): with random_init every rank skips weight loading and
+    # the EP paths never broadcast non-expert params (fully_shard without
+    # sync_module_states; EP+DDP all-reduces gradients only). Without pinning
+    # the seed in build_model, each rank's diverged ambient RNG state would
+    # silently produce a different attention/norm/mHC/router/embedding.
+    def _build_with_dirty_rng():
+        backend = _backend(dict(_fallback_training_cfg()))
+        backend.config.rollout.drafter.model_path = ""
+        backend._get_target_hf_config = _target_hf_config
+        backend._build_target_lm_head = lambda *args, **kwargs: None
+        backend._skip_weight_loading = True
+        torch.manual_seed(123)
+        torch.rand(777)  # simulate rank-specific ambient RNG consumption
+        model, _ = backend.build_model()
+        return model
+
+    m1, m2 = _build_with_dirty_rng(), _build_with_dirty_rng()
+    state1, state2 = m1.state_dict(), m2.state_dict()
+    assert set(state1) == set(state2) and state1
+    for key in state1:
+        torch.testing.assert_close(state1[key], state2[key], msg=key)
+
+
+def test_dsv4_skip_loading_builds_real_head_for_confidence_only():
+    # Regression (P2-3): a random-init run with ONLY the confidence loss set
+    # still needs a real target head (the greedy confidence target reads
+    # target logits); an empty placeholder made the targets garbage.
+    training = dict(_fallback_training_cfg())
+    training["dsv4_dspark_confidence_loss_alpha"] = 0.2
+    backend = _backend(training)
+    backend.config.rollout.drafter.model_path = ""
+    backend._get_target_hf_config = _target_hf_config
+    sentinel = object()
+    backend._build_target_lm_head = lambda *a, **k: sentinel
+    backend._skip_weight_loading = True
+
+    _model, _ = backend.build_model()
+
+    assert backend.target_lm_head is sentinel
+
+
+def test_dsv4_confidence_head_alpha_alone_enables_loss():
+    # Regression (P2-2): the topology resolver reads head_alpha (via
+    # _DSV4TrainingCfgView) while the loss weight used only loss_alpha — a
+    # head_alpha-only run built AND loaded the head but silently froze it.
+    # The weight must mirror the DSpark base max(head_alpha, loss_alpha).
+    training = dict(_fallback_training_cfg())
+    training["dsv4_dspark_confidence_head_alpha"] = 0.3
+    backend = _backend(training)
+    backend.config.rollout.drafter.model_path = ""
+    backend._get_target_hf_config = _target_hf_config
+    backend._build_target_lm_head = lambda *a, **k: None
+    backend._skip_weight_loading = True
+
+    model, _ = backend.build_model()
+
+    assert model.confidence_head_alpha == 0.3
+    assert model.confidence_loss_enabled is True
+
+
+def test_dsv4_variant_override_must_match_checkpoint(tmp_path):
+    # Regression (M1): the model variant derives from the checkpoint config
+    # while the aux layer-ID convention derives from the YAML override. An
+    # explicit override that disagrees with the checkpoint would train v4 math
+    # on v41 features (or vice versa) silently — fail closed instead.
+    training = dict(_fallback_training_cfg())
+    training["dsv4_dspark_variant"] = "v4"
+    backend = _backend(training)
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    # Tiny dims: the config path honours the checkpoint's draft-section values,
+    # so full-size defaults would allocate a production-sized MoE.
+    (ckpt / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "deepseek_v41",
+                "text_config": {
+                    "hidden_size": 64,
+                    "intermediate_size": 128,
+                    "num_hidden_layers": 8,
+                    "num_attention_heads": 4,
+                    "head_dim": 16,
+                    "qk_rope_head_dim": 8,
+                    "q_lora_rank": 16,
+                    "o_lora_rank": 16,
+                    "o_groups": 2,
+                    "rms_norm_eps": 1e-6,
+                    "vocab_size": 128,
+                    "moe_intermediate_size": 32,
+                    "n_routed_experts": 4,
+                    "num_experts_per_tok": 2,
+                    "dspark_target_layer_ids": [5, 6],
+                    "dspark_noise_token_id": 127,
+                    "dspark_n_routed_experts": 4,
+                    "dspark_num_experts_per_tok": 2,
+                },
+            }
+        )
+    )
+    backend.config.rollout.drafter.model_path = str(ckpt)
+    backend._get_target_hf_config = _target_hf_config
+
+    with pytest.raises(ValueError, match="variant mismatch"):
+        backend.build_model()
+
+    # A matching override passes the check (no exception from the comparison).
+    training["dsv4_dspark_variant"] = "v41"
+    backend = _backend(training)
+    backend.config.rollout.drafter.model_path = str(ckpt)
+    backend._get_target_hf_config = _target_hf_config
+    backend._build_target_lm_head = lambda *a, **k: None
+    backend._skip_weight_loading = True
+    _model, drafter_config = backend.build_model()
+    assert drafter_config.is_v41 is True

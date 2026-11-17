@@ -237,6 +237,85 @@ def _training_args() -> list[str]:
     ]
 
 
+def _dsv4_pipeline_args(tmp_path, *, extra_args: list[str] | None = None) -> list[str]:
+    """DSV4_DSPARK pipeline args with a readable target config.
+
+    The capture plan resolves the target's num_hidden_layers fail-closed, so a
+    local config.json is required.
+    """
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "config.json").write_text(json.dumps({"num_hidden_layers": 40}))
+    return [
+        *_training_args(),
+        "actor_rollout_ref.rollout.drafter.speculative_algorithm=DSV4_DSPARK",
+        f"actor_rollout_ref.model.path={target}",
+        "actor_rollout_ref.rollout.drafter.training.dsv4_dspark_target_layer_ids=[37,38,39]",
+        *(extra_args or []),
+    ]
+
+
+def test_dsv4_variant_auto_resolved_from_checkpoint_is_forwarded_to_producer(
+    tmp_path,
+):
+    """The producer re-derives the aux layer-ID convention from its own Hydra
+    config, where ``dsv4_dspark_variant`` is still the raw "auto" default. It
+    would apply the V4 +1 offset against the launcher's verbatim [37, 38, 39]
+    IDs. The launcher must write the RESOLVED variant (explicit override or the
+    checkpoint's model_type) into the producer command.
+    """
+    ckpt = tmp_path / "dsv41-ckpt"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_text(json.dumps({"model_type": "deepseek_v41"}))
+    args = _dsv4_pipeline_args(
+        tmp_path,
+        extra_args=[f"actor_rollout_ref.rollout.drafter.model_path={ckpt}"],
+    )
+    commands = build_pipeline_commands(
+        resolve_pipeline_config(args, environ={}),
+        args,
+        ray_address="10.0.0.1:6379",
+        env={},
+    )
+
+    assert (
+        "actor_rollout_ref.rollout.drafter.training.dsv4_dspark_variant=v41"
+        in commands.producer_overrides
+    )
+
+
+def test_dsv4_variant_explicit_override_forwarded_and_dspark_unaffected(tmp_path):
+    args = _dsv4_pipeline_args(
+        tmp_path,
+        extra_args=[
+            "actor_rollout_ref.rollout.drafter.training.dsv4_dspark_variant=v41"
+        ],
+    )
+    commands = build_pipeline_commands(
+        resolve_pipeline_config(args, environ={}),
+        args,
+        ray_address="10.0.0.1:6379",
+        env={},
+    )
+    assert (
+        "actor_rollout_ref.rollout.drafter.training.dsv4_dspark_variant=v41"
+        in commands.producer_overrides
+    )
+
+    dspark_commands = build_pipeline_commands(
+        resolve_pipeline_config(_training_args(), environ={}),
+        _training_args(),
+        ray_address="10.0.0.1:6379",
+        env={},
+    )
+    assert not any(
+        item.startswith(
+            "actor_rollout_ref.rollout.drafter.training.dsv4_dspark_variant="
+        )
+        for item in dspark_commands.producer_overrides
+    )
+
+
 def test_pipeline_config_derives_transport_identity_from_training_args() -> None:
     config = resolve_pipeline_config(_training_args(), environ={})
 
@@ -574,6 +653,17 @@ def test_target_final_layer_id_uses_local_model_config(tmp_path) -> None:
     )
 
     assert _target_final_layer_id(str(tmp_path), (2, 10, 20)) == 48
+
+
+def test_target_final_layer_id_dsv4_requires_model_config(tmp_path) -> None:
+    # The Qwen3 registry heuristic (max + 3) is meaningless for DeepSeek
+    # targets: fail closed instead of silently mis-sizing the capture plan
+    # (a 40-layer V4.1 target would resolve to 42).
+    with pytest.raises(ValueError, match="DSV4_DSPARK"):
+        _target_final_layer_id(str(tmp_path), (37, 38, 39), algorithm="DSV4_DSPARK")
+    # Non-DSV4 algorithms keep the registry fallback.
+    assert _target_final_layer_id(str(tmp_path), (2, 10, 20)) == 23
+    assert _target_final_layer_id(str(tmp_path), (2, 10, 20), algorithm="DSPARK") == 23
 
 
 def test_vllm_capture_layer_ids_appends_missing_final_output() -> None:

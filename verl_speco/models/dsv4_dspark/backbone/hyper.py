@@ -58,8 +58,25 @@ def place(
     post: torch.Tensor,
     comb: torch.Tensor,
 ) -> torch.Tensor:
+    """Place a sublayer output back into the ``hc_mult`` residual streams.
+
+    Serving semantics (vLLM ``hc_post_fused_cpu`` / ``mhc_post_tilelang`` /
+    eager ``mhc_post_torch``):
+
+        new_stream[j] = post[j] * sublayer_out + sum_i comb[i, j] * stream[i]
+
+    ``comb`` is indexed ``[source_stream, output_stream]`` (row-major from the
+    pre op, Sinkhorn-normalised on both axes), so the mixture contracts over
+    comb's FIRST axis. The einsum makes that contraction axis explicit and
+    stays layout-agnostic: the previous hand-written
+    ``sum(comb.unsqueeze(-1) * streams.unsqueeze(-2), dim=2)`` encodes the same
+    math for the production 4D stream layout ``[b, s, hc, h]`` but silently
+    changes meaning for other leading-dim ranks, so the explicit form is
+    preferred. The mixture is accumulated in fp32 (matching serving/fp32
+    precision) and cast back to the stream dtype.
+    """
     placed = post.unsqueeze(-1) * out.unsqueeze(-2)
-    mixed = torch.sum(comb.unsqueeze(-1) * residual_streams.unsqueeze(-2), dim=2)
+    mixed = torch.einsum("...ij,...ih->...jh", comb.float(), residual_streams.float())
     return (placed + mixed).type_as(out)
 
 
