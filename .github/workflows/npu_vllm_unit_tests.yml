@@ -66,7 +66,7 @@ on:
         default: "8"
         type: string
       tensor_parallel_size:
-        description: Rollout tensor parallel size (defaults to 2 on the 8-NPU runner)
+        description: Rollout tensor parallel size (defaults to the selected drafter's CI topology)
         required: false
         type: string
       sequence_parallel_size:
@@ -94,7 +94,7 @@ env:
   SPECO_DEFAULT_TRAIN_FILE: ${{ vars.SPECO_TRAIN_FILE || '/root/.cache/huggingface/hub/datasets--BytedTsinghua-SIA--DAPO-Math-17k/snapshots/65877096c24ffa7abc4e4fa5edb95cf3413a5674/data/dapo-math-17k.parquet' }}
   SPECO_DEFAULT_TEST_FILE: ${{ vars.SPECO_TEST_FILE || '/root/.cache/huggingface/hub/datasets--BytedTsinghua-SIA--AIME-2024/snapshots/aa49075e24ad594b79fdf0bdcefa735c2181be67/data/aime-2024.parquet' }}
   SPECO_DEFAULT_ACCELERATOR_COUNT: ${{ vars.SPECO_ACCELERATOR_COUNT || '8' }}
-  SPECO_DEFAULT_TENSOR_PARALLEL_SIZE: ${{ vars.SPECO_TENSOR_PARALLEL_SIZE || '2' }}
+  SPECO_DEFAULT_TENSOR_PARALLEL_SIZE: ${{ vars.SPECO_TENSOR_PARALLEL_SIZE || '1' }}
   SPECO_DEFAULT_SEQUENCE_PARALLEL_SIZE: ${{ vars.SPECO_SEQUENCE_PARALLEL_SIZE || '1' }}
 
 jobs:
@@ -123,6 +123,8 @@ jobs:
           - drafter: dspark
             enable_training: true
             disable_eagle3_torch_compile: false
+            # Match the DSpark example's TP and reduce host memory at draft publication.
+            tensor_parallel_size: '2'
 
     steps:
       - name: Check out verl-SpeCo
@@ -227,7 +229,7 @@ jobs:
           SPECO_CI_RESULT_PATH: outputs/npu-ci/${{ matrix.drafter }}/result.json
           SPECO_CKPT_DIR: ${{ vars.SPECO_CKPT_DIR || format('outputs/npu-ci/{0}/checkpoints', matrix.drafter) }}
           SPECO_ACCELERATOR_COUNT: ${{ inputs.accelerator_count || env.SPECO_DEFAULT_ACCELERATOR_COUNT }}
-          SPECO_TENSOR_PARALLEL_SIZE: ${{ inputs.tensor_parallel_size || env.SPECO_DEFAULT_TENSOR_PARALLEL_SIZE }}
+          SPECO_TENSOR_PARALLEL_SIZE: ${{ inputs.tensor_parallel_size || vars.SPECO_TENSOR_PARALLEL_SIZE || matrix.tensor_parallel_size || env.SPECO_DEFAULT_TENSOR_PARALLEL_SIZE }}
           SPECO_SEQUENCE_PARALLEL_SIZE: ${{ inputs.sequence_parallel_size || env.SPECO_DEFAULT_SEQUENCE_PARALLEL_SIZE }}
           SPECO_ENABLE_TRAINING: ${{ matrix.enable_training && (github.event_name != 'workflow_dispatch' || inputs.run_training) && 'true' || 'false' }}
           SPECO_CI_VARIABLES_JSON: ${{ toJSON(vars) }}
@@ -247,15 +249,7 @@ jobs:
           SPECO_TRAINING_INTERVAL_STEPS: ${{ vars.SPECO_TRAINING_INTERVAL_STEPS }}
           SPECO_PUBLISH_INTERVAL_STEPS: ${{ vars.SPECO_PUBLISH_INTERVAL_STEPS }}
           SPECO_DATALOADER_NUM_WORKERS: ${{ vars.SPECO_DATALOADER_NUM_WORKERS }}
-          # The 32 GiB runners share each NPU between training and rollout.
-          # Bound graph profiling and leave room to restore the KV cache after training.
-          SPECO_EXTRA_HYDRA_ARGS: |
-            actor_rollout_ref.rollout.gpu_memory_utilization=0.55
-            actor_rollout_ref.rollout.max_num_seqs=8
-            actor_rollout_ref.rollout.max_num_batched_tokens=2048
-            actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_capture_sizes=[1,2,4,8,16,32,64]
-            actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.max_cudagraph_capture_size=64
-            ${{ inputs.extra_hydra_args || vars.SPECO_EXTRA_HYDRA_ARGS }}
+          SPECO_EXTRA_HYDRA_ARGS: ${{ inputs.extra_hydra_args || vars.SPECO_EXTRA_HYDRA_ARGS }}
         run: bash ci/run_example_test.sh npu vllm "${{ matrix.drafter }}"
 
       - name: Collect runtime diagnostics
