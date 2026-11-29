@@ -499,14 +499,32 @@ def test_npu_workflow_default_topology_and_configured_device_count(drafter) -> N
     assert count == "8"
     matrix = workflow["jobs"]["example"]["strategy"]["matrix"]["include"]
     case = next(entry for entry in matrix if entry["drafter"] == drafter)
-    tensor_parallel_size = case.get("tensor_parallel_size", "1")
-    assert tensor_parallel_size == ("2" if drafter == "dspark" else "1")
+    assert "tensor_parallel_size" not in case
+    assert workflow["env"]["SPECO_DEFAULT_TENSOR_PARALLEL_SIZE"] == (
+        "${{ vars.SPECO_TENSOR_PARALLEL_SIZE || '2' }}"
+    )
+    run_env = next(
+        step["env"] for step in workflow["jobs"]["example"]["steps"]
+        if step["name"] == "Run example script"
+    )
+    assert run_env["SPECO_TENSOR_PARALLEL_SIZE"] == (
+        "${{ inputs.tensor_parallel_size || env.SPECO_DEFAULT_TENSOR_PARALLEL_SIZE }}"
+    )
+    profile = run_env["SPECO_EXTRA_HYDRA_ARGS"].splitlines()
+    assert profile.pop() == "${{ inputs.extra_hydra_args || vars.SPECO_EXTRA_HYDRA_ARGS }}"
+    tensor_parallel_size = "2"
     stdout = _dry_run(
         drafter,
         platform="npu",
         accelerator_count=count,
         tensor_parallel_size=tensor_parallel_size,
+        extra_hydra_args="\n".join(profile),
     )
+    assert "actor_rollout_ref.rollout.drafter.vllm.draft_tensor_parallel_size=2" in stdout
+    assert "actor_rollout_ref.rollout.gpu_memory_utilization=0.55" in stdout
+    assert "actor_rollout_ref.rollout.max_num_seqs=8" in stdout
+    assert "actor_rollout_ref.rollout.max_num_batched_tokens=2048" in stdout
+    assert "max_cudagraph_capture_size=64" in stdout
     assert "trainer.n_gpus_per_node=8" in stdout
     assert f"actor_rollout_ref.rollout.tensor_model_parallel_size={tensor_parallel_size}" in stdout
     assert "ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7" in stdout
