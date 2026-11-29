@@ -386,13 +386,16 @@ def test_standalone_entry_resumes_decay_plan(tmp_path, monkeypatch, stop):
         loop.DrafterBaseTrainer, "training_step_from_batch", train_batch
     )
 
+    feature_dir = tmp_path / "features"
+    feature_dir.mkdir()
+
     def run(name, max_steps, *overrides):
         rates.clear()
         prefix = "actor_rollout_ref.rollout.drafter."
         config = compose_runtime_config(
             [
                 prefix + f"checkpoint_path={tmp_path / name}",
-                prefix + f"training.feature_store.path={tmp_path}",
+                prefix + f"training.feature_store.path={feature_dir}",
                 prefix + f"training.max_steps={max_steps}",
                 prefix + "training.feature_store.repeat=false",
                 prefix + "training.lr_scheduler_type=cosine",
