@@ -350,6 +350,12 @@ def test_raw_format_and_directory_are_required(dataset, tmp_path):
             [0],
             ["actor_rollout_ref.rollout.drafter.training.dflash_block_size=2"],
         ),
+        (
+            "DFLASH2",
+            "dflash_aux",
+            [0],
+            ["actor_rollout_ref.rollout.drafter.training.dflash2_block_size=2"],
+        ),
         ("EAGLE3", "eagle3_aux_plus_last", [1], []),
     ],
 )

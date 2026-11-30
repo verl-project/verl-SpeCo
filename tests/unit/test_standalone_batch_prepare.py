@@ -375,7 +375,7 @@ def _contract(algorithm="DSPARK", *, reuse_final=False):
         target_num_hidden_layers=4,
         hidden_states_layout=(
             "eagle3_aux_plus_last" if algorithm == "EAGLE3" else
-            "dflash_aux" if algorithm == "DFLASH" else "dflash_aux_plus_last"
+            "dflash_aux" if algorithm in {"DFLASH", "DFLASH2"} else "dflash_aux_plus_last"
         ),
         dtype=torch.bfloat16, target_model_id="target", target_model_revision="rev",
         tokenizer_fingerprint="tokens", require_full_alignment=True,
@@ -420,6 +420,93 @@ def test_node_frame_roundtrips_real_prepared_batches(tmp_path, read_local_frame,
             assert torch.equal(result[key], value)
         else:
             assert result[key] == value
+
+
+@pytest.mark.parametrize("packing", [False, True])
+def test_dflash2_owned_windows_match_full_batch_optimizer(tmp_path, monkeypatch, packing):
+    import asyncio
+    from copy import deepcopy
+    from queue import Queue
+
+    import verl_speco.trainer.base_trainer as trainer_module
+    from verl_speco.backends.dflash2_trainer_backend import (
+        DFlash2TrainerBackend,
+        DFlash2TrainingModel,
+    )
+    from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
+    from verl_speco.trainer.draft_training_loop import (
+        _execute_owned_reference_batch,
+        _reference_training_step_across_ranks,
+    )
+    from verl_speco.trainer.tq_feature_store import ReadyEntry, ReferenceFeatureStore
+    from verl_speco.trainer.tq_sample_source import TQLocalBatch
+    from verl_speco.transport.drafter_sample_protocol import make_sample_key
+
+    monkeypatch.setattr(trainer_module, "device_name", "cpu")
+    device = torch.device("cpu")
+    contract = _contract("DFLASH2")
+    tags = [
+        _sample(tmp_path, contract, length=length, index=index)[0]
+        for index, length in enumerate((11, 8))
+    ]
+    config = DFlash2Config(
+        hidden_size=8, intermediate_size=16, num_attention_heads=2,
+        num_key_value_heads=2, num_hidden_layers=1, vocab_size=32,
+        num_target_layers=4, num_context_layers=2, target_hidden_size=2,
+        target_layer_ids=[0, 1], block_size=4, mask_token_id=31,
+        conv_group_size=4, selector_rank=6, selector_top_k=16,
+    )
+    torch.manual_seed(55)
+    model = DFlash2TrainingModel(
+        draft_model=DFlash2DraftModel(config), block_size=4, num_anchors=4,
+        loss_decay_gamma=2.0,
+    )
+    owned_model = deepcopy(model)
+    backend = DFlash2TrainerBackend.__new__(DFlash2TrainerBackend)
+    backend.config = SimpleNamespace(rollout=SimpleNamespace(drafter=SimpleNamespace(
+        training={"mode": "offline", "feature_store": {"type": "ray_reference"}},
+    )))
+    backend.target_lm_head = SimpleNamespace(fc=torch.nn.Linear(8, 32, bias=False))
+
+    def make_trainer(current):
+        trainer = make_cpu_trainer(current, lr=0.01, distributed=False)
+        trainer.backend, trainer.config, trainer.rank = backend, backend.config, 0
+        return trainer
+
+    baseline, owned = make_trainer(model), make_trainer(owned_model)
+    full = prepare_standalone_cpu_batch(
+        tags, contract, pin_memory=False, streaming=True, packing=packing, block_size=4,
+    )
+    torch.manual_seed(38)
+    with torch.no_grad(), torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        diagnostics = backend.compute_loss(
+            model, baseline._stage_standalone_cpu_batch(full), 0,
+        )["diagnostics"]
+    assert 0 < diagnostics["selector_weight_count"] < diagnostics["ce_weighted_token_count"]
+    torch.manual_seed(38)
+    assert asyncio.run(_reference_training_step_across_ranks(baseline, full, 0, device=device))
+
+    store = ReferenceFeatureStore({"run_id": "run", "ray": {"address": "unused"}})
+    store.connect()
+    entries = [ReadyEntry(make_sample_key(SampleMetadata.from_dict(tag)), tag) for tag in tags]
+    keys = [entry.key for entry in entries]
+    assignment = TQLocalBatch(keys, [], keys, file_entries=entries, plan_id=0, receipt_token="receipt")
+    events, counts = Queue(), {}
+    torch.manual_seed(38)
+    try:
+        assert asyncio.run(_execute_owned_reference_batch(
+            owned, store, assignment, 0, rank=0, device=device, events=events,
+            transport_config={}, token_counts=counts, packing=packing, packing_block_size=4,
+        ))
+    finally:
+        store.close()
+    assert baseline.optimizer_steps_total == owned.optimizer_steps_total == 1
+    assert events.get_nowait()["kind"] == "training_materialized"
+    assert counts["window_statistics_input_positions"] == counts["window_train_input_positions"] > 0
+    for name, expected in model.named_parameters():
+        torch.testing.assert_close(
+            owned_model.get_parameter(name), expected, rtol=0.003, atol=0.0002, msg=name,
+        )
 
 
 def test_owned_window_uses_configured_shared_file_root(tmp_path):

@@ -358,7 +358,7 @@ class ScheduledFeatureDataLoader:
                         .get("feature_contract", {})
                         .get("algorithm", "")
                     ).upper()
-                    not in {"DSPARK", "DSV4_DSPARK", "DFLASH", "EAGLE3"}
+                    not in {"DSPARK", "DSV4_DSPARK", "DFLASH", "DFLASH2", "EAGLE3"}
                     or any(
                         bool(group) == (rank in padding_ranks)
                         for rank, group in enumerate(wire_assignments)

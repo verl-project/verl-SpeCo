@@ -49,6 +49,7 @@ class DFlash2TrainingModel(DFlashTrainingModel):
     """
 
     _no_split_modules = ["DFlashDecoderLayer"]
+    _auxiliary_on_empty = True
 
     def __init__(self, *args, selector_loss_weight: float = 1.0, **kwargs):
         super().__init__(*args, **kwargs)
@@ -71,12 +72,19 @@ class DFlash2TrainingModel(DFlashTrainingModel):
         active_logits,
         active_targets,
         active_weights,
+        loss_scale=None,
     ):
         selector = self.draft_model.candidate_selector
         if self.selector_loss_weight <= 0:
             return None, {}
 
         device = active_hidden.device
+        if active_logits is None:
+            # Keep the selector in the DDP graph on padding ranks and windows
+            # where all labels were masked.
+            active_logits = active_hidden.new_empty(
+                (0, selector.successor_codebook.num_embeddings)
+            )
         top_k = min(selector.top_k, active_logits.shape[-1])
         # Detach the backbone inputs. The selector is an auxiliary head that
         # re-ranks whatever the drafter already produced, so its objective must
@@ -95,8 +103,7 @@ class DFlash2TrainingModel(DFlashTrainingModel):
         # row predicts. Block-relative position 0 is the anchor and never carries
         # loss weight, so index - 1 stays inside the sequence for every active row.
         predecessor_indices = (safe_label_indices - 1).clamp(min=0)
-        bsz, n_blocks, block_size = safe_label_indices.shape
-        flat_predecessor_indices = predecessor_indices.reshape(bsz, -1)
+        flat_predecessor_indices = predecessor_indices.flatten(1)
         predecessor_ids = torch.gather(input_ids, 1, flat_predecessor_indices)
         predecessor_ids = predecessor_ids.reshape(-1)[active_mask]
 
@@ -123,9 +130,9 @@ class DFlash2TrainingModel(DFlashTrainingModel):
             * learnable.to(torch.float32)
             * finite.to(torch.float32)
         )
-        selector_loss = (per_row * row_weights).sum() / row_weights.sum().clamp(
-            min=1e-6
-        )
+        loss_sum = (per_row * row_weights).sum()
+        weight_count = row_weights.sum()
+        selector_loss = loss_sum / weight_count.clamp_min(1e-6)
 
         with torch.no_grad():
             scored = learnable & finite
@@ -137,8 +144,8 @@ class DFlash2TrainingModel(DFlashTrainingModel):
             # the lift is selector_correct_count - selector_base_correct_count.
             metrics = {
                 "selector_loss": selector_loss.detach().float(),
-                "selector_loss_sum": (per_row * row_weights).sum().detach().float(),
-                "selector_weight_count": row_weights.sum().detach().float(),
+                "selector_loss_sum": loss_sum.detach().float(),
+                "selector_weight_count": weight_count.detach().float(),
                 "selector_correct_count": (
                     (torch.argmax(scores, dim=-1) == row_targets) & scored
                 )
@@ -155,7 +162,8 @@ class DFlash2TrainingModel(DFlashTrainingModel):
                     float(active_targets.numel()), dtype=torch.float32, device=device
                 ),
             }
-        return self.selector_loss_weight * selector_loss, metrics
+        loss = selector_loss if loss_scale is None else loss_sum * loss_scale
+        return self.selector_loss_weight * loss, metrics
 
 
 class DFlash2TrainerBackend(DFlashTrainerBackend):
@@ -363,7 +371,7 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
             target_model_path, target_hf_config
         )
         training_cfg = self.config.rollout.drafter.training
-        return DFlash2TrainingModel(
+        training_model = DFlash2TrainingModel(
             draft_model=draft_model,
             block_size=block_size,
             num_anchors=int(
@@ -383,7 +391,14 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
                     getattr(drafter_config, "selector_loss_weight", 1.0),
                 )
             ),
-        ), drafter_config
+        )
+        if training_model.selector_loss_weight <= 0 and (
+            (training_cfg.get("feature_store") or {}).get("type")
+            in {"ray_reference", "tq"}
+        ):
+            # Standalone DDP expects every trainable parameter to enter backward.
+            draft_model.candidate_selector.requires_grad_(False)
+        return training_model, drafter_config
 
 
 __all__ = ["DFlash2TrainerBackend", "DFlash2TrainingModel"]

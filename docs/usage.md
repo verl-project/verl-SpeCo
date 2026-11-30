@@ -372,7 +372,7 @@ for the launch commands and runtime requirements.
 
 ## Separate Draft Model Training
 
-verl-SpeCo also supports standalone DSpark draft-model training from a finite
+verl-SpeCo supports standalone DSpark and DFlash2 draft-model training from a finite
 verl-style prompt Parquet or prompt/response JSONL/Parquet file. For prompt-only
 rows, a producer asks the target vLLM service to generate the response while
 extracting prompt/output hidden states. By default the consumer receives
@@ -401,6 +401,32 @@ bash examples/run_qwen3-8b_drafter_dspark_separate_training.sh \
 ```
 
 When omitted, the HTTP request model name defaults to `MODEL_PATH`.
+
+For DFlash2, start the target vLLM services on devices 0 and 1 with the
+auxiliary layer outputs used by the CE and candidate-selector objectives.
+
+```bash
+MODEL_PATH=/path/to/Qwen3-8B VLLM_DEVICES=0,1 \
+  VLLM_HIDDEN_STATE_LAYER_IDS='[1,9,17,25,33]' \
+  bash tools/run_qwen3-8b_drafter_hidden_state_vllm.sh
+```
+
+Start training on devices 2 and 3. Leave `DRAFTER_PATH` empty for a cold start.
+
+```bash
+MODEL_PATH=/path/to/Qwen3-8B TRAIN_FILE=/path/to/train.jsonl \
+  DRAFT_CKPTS_DIR=/path/to/dflash2-checkpoints \
+  bash examples/run_qwen3-8b_drafter_dflash2_separate_training.sh
+```
+
+To train DFlash2 from saved features, set `DATA_SOURCE=saved_hidden` and point
+`TRAIN_FILE` at the raw hidden dataset directory. The launcher reads the layer
+IDs from the capture metadata. Both sources use the same Ray scheduler,
+Consumer prefetch and document-aware packing. On file-backed Ray references,
+`REFERENCE_OWNED_WINDOWS=true` enables per-anchor window reads with separate
+normalization for CE and selector loss.
+For a fresh hidden capture against the DFlash2 service above, set
+`INCLUDE_FINAL_HIDDEN=false` in `tools/run_standalone_data_generation.sh`.
 
 Standalone input also accepts JSON arrays of records in `.json` files
 (case-insensitive), including ShareGPT rows

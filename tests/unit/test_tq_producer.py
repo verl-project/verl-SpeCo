@@ -2268,10 +2268,16 @@ async def _release_reference_batch(actor, batch, plan_id, receipt_token):
     await actor.release_references(actor._incarnation, plan_id, receipt_token, keys)
 
 
-def test_ordered_reference_publication_preserves_input_order_with_bounded_window(tmp_path, reference_config):
+@pytest.mark.parametrize("algorithm", ["DSPARK", "DFLASH2"])
+def test_ordered_reference_publication_preserves_input_order_with_bounded_window(
+    tmp_path, reference_config, algorithm,
+):
     source = tmp_path / "input.jsonl"
     _write_input(source)
     config = reference_config(source)
+    drafter = config["actor_rollout_ref"]["rollout"]["drafter"]
+    drafter["speculative_algorithm"] = algorithm
+    drafter["training"]["dflash2_block_size"] = 2
     options = config["speco"]["standalone_tq_producer"]
     options.update(deterministic_publication=True, max_ordered_inflight=2, max_samples=4)
     completed, published = [], []
@@ -2283,6 +2289,12 @@ def test_ordered_reference_publication_preserves_input_order_with_bounded_window
             path.write_bytes(b"reference")
             return VllmResponse(str(path), "http://vllm:8000/v1")
     async def submit(entries):
+        for item in entries:
+            contract = item["tag"]["feature_contract"]
+            assert contract["algorithm"] == algorithm
+            assert contract["hidden_states_layout"] == (
+                "dflash_aux" if algorithm == "DFLASH2" else "dflash_aux_plus_last"
+            )
         published.extend(int(item["tag"]["sequence_no"]) for item in entries)
     async def run():
         return await asyncio.wait_for(run_producer(
