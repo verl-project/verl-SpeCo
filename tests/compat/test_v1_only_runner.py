@@ -17,7 +17,7 @@ import importlib.util
 import sys
 from pathlib import Path
 from types import ModuleType
-from unittest.mock import Mock
+from unittest.mock import Mock, create_autospec
 
 import pytest
 from omegaconf import OmegaConf
@@ -131,6 +131,19 @@ def test_original_recipe_flags_reach_correct_runner(
 
     upstream.run_ppo = run_ppo
     main.run(config)
+
+
+def test_native_v1_baseline_ignores_specopd_with_drafter_disabled(upstream):
+    config = OmegaConf.load(Path(main.__file__).parent / "config" / "speco_base.yaml")
+    config.actor_rollout_ref.rollout.drafter.training.specopd.enable = True
+    upstream.run_ppo = create_autospec(lambda config, task_runner_class: None)
+
+    main.run(config)
+
+    upstream.run_ppo.assert_called_once_with(config, task_runner_class=upstream.TaskRunnerV1)
+    assert config.trainer.use_v1 and config.transfer_queue.enable
+    assert "drafter" not in config.actor_rollout_ref.rollout
+    assert "speco" not in config
 
 
 @pytest.mark.parametrize(

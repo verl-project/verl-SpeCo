@@ -348,18 +348,21 @@ def run(config) -> None:
     bypass = should_bypass_speco(config)
     if has_only_v1_runner(main_ppo):
         from omegaconf import OmegaConf
-        from verl_speco.specopd_config import spec_opd_enabled, specopd_training_config
 
-        if spec_opd_enabled(specopd_training_config(config)):
-            raise ValueError(
-                "SpecOPD on V1-only verl is unsupported; use release/v0.9.0 "
-                "with trainer.use_v1=true and trainer.v1.trainer_mode=sync"
-            )
         if not bypass:
+            from verl_speco.specopd_config import (
+                spec_opd_enabled,
+                specopd_training_config,
+            )
             from verl_speco.trainer.v1.training_config import (
                 validate_v1_training_config,
             )
 
+            if spec_opd_enabled(specopd_training_config(config)):
+                raise ValueError(
+                    "SpecOPD on V1-only verl is unsupported; use release/v0.9.0 "
+                    "with trainer.use_v1=true and trainer.v1.trainer_mode=sync"
+                )
             validate_v1_training_config(config)
 
         # Older recipes explicitly disable both. run_ppo reads the queue flag
