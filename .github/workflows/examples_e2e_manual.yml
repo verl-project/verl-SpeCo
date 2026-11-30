@@ -36,6 +36,7 @@ on:
           - examples/run_qwen3-8b-lk-loss_drafter_eagle3_vllm.sh
           - examples/run_qwen3-8b_actor_veomni_drafter_dspark_vllm.sh
           - examples/run_qwen3-8b_actor_veomni_drafter_dspark_vllm_npu.sh
+          - examples/run_qwen3-8b_drafter_dflash2_separate_training.sh
           - examples/run_qwen3-8b_drafter_dflash2_sglang.sh
           - examples/run_qwen3-8b_drafter_dflash2_vllm.sh
           - examples/run_qwen3-8b_drafter_dflash_sglang.sh
