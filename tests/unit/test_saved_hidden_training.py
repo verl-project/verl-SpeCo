@@ -294,6 +294,48 @@ def test_shuffled_resume_replays_only_unconsumed_occurrences(dataset, tmp_path):
         asyncio.run(collect(config))
 
 
+def test_dflash2_saved_hidden_resume_validates_producer_recipe(dataset, tmp_path):
+    from verl_speco.trainer.standalone_resume import producer_data_recipe
+
+    root, _ = dataset
+    manifest = root / "manifest.jsonl"
+    entries = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines()]
+    for entry in entries:
+        entry["feature_contract"].update(
+            algorithm="DFLASH2", hidden_states_layout="dflash_aux", target_layer_ids=[0]
+        )
+    manifest.write_text(
+        "".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8"
+    )
+    _, config, _ = pipeline(
+        dataset,
+        [
+            "actor_rollout_ref.rollout.drafter.speculative_algorithm=DFLASH2",
+            "actor_rollout_ref.rollout.drafter.training.dflash2_block_size=2",
+        ],
+    )
+    producer = config.speco.standalone_tq_producer
+    producer.update(shuffle=True, shuffle_seed=7, max_samples=5)
+    checkpoint = tmp_path / "checkpoint"
+    save_standalone_resume(
+        checkpoint,
+        [0, 2],
+        optimizer_step=1,
+        input_path=root,
+        producer_shuffle={
+            "shuffle": True,
+            "shuffle_seed": 7,
+            "data_recipe": producer_data_recipe(producer),
+        },
+    )
+    producer.resume_checkpoint_path = str(checkpoint)
+    _, resumed = asyncio.run(collect(config))
+    assert [item["tag"]["sequence_no"] for item in resumed] == [1, 3, 4, 5, 6]
+    producer.min_supervised_tokens = 2
+    with pytest.raises(ValueError, match="Producer data recipe changed"):
+        asyncio.run(collect(config))
+
+
 def test_directory_resume_detects_manifest_mutation(dataset, tmp_path):
     _, config, _ = pipeline(dataset)
     checkpoint = tmp_path / "checkpoint"

@@ -859,6 +859,7 @@ async def _publish_saved_hidden(
         shuffle=shuffle,
         shuffle_seed=seed,
         consumed_sequence_nos=consumed,
+        data_recipe=producer_data_recipe(producer_cfg),
     )
     budget = int(producer_cfg.get("max_samples", 0) or 0)
     if budget < 0:
