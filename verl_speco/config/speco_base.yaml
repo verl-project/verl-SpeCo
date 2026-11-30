@@ -458,6 +458,9 @@ actor_rollout_ref:
         dflash_num_hidden_layers: 1
         dflash_mask_token_id: null
         dflash_target_layer_ids: null
+        # Shared DFlash/DFlash2 preprocessing crop. Zero keeps the full sequence;
+        # a positive value crops around the response boundary. Full sequences
+        # can require more training memory.
         dflash_max_window: 512
         dflash_loss_mode: full_vocab
         dflash_sampled_ce_negatives: 0

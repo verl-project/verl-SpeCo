@@ -284,11 +284,19 @@ def test_dflash2_training_model_adds_selector_loss() -> None:
 
 
 @pytest.mark.parametrize("max_window, expected_rows", [(0, 600), (512, 512)])
-def test_dflash2_preprocessing_respects_full_sequence_window(max_window, expected_rows):
+@pytest.mark.parametrize("algorithm", ["DFLASH", "DFLASH2"])
+def test_dflash_family_preprocessing_respects_full_sequence_window(
+    algorithm, max_window, expected_rows,
+):
     torch = pytest.importorskip("torch")
     from types import SimpleNamespace
 
     backend = _dflash2_backend(dflash_max_window=max_window)
+    if algorithm == "DFLASH":
+        from verl_speco.backends.dflash_trainer_backend import DFlashTrainerBackend
+
+        backend.config.rollout.drafter.speculative_algorithm = algorithm
+        backend = DFlashTrainerBackend(backend.config, None)
     item = {
         "input_ids": torch.arange(600).remainder(32),
         "hidden_states": torch.randn(600, 16),
@@ -302,6 +310,9 @@ def test_dflash2_preprocessing_respects_full_sequence_window(max_window, expecte
     assert batch["ids"][0].size(0) == expected_rows
     assert batch["h_states"][0].size(0) == expected_rows
     assert batch["masks"][0].size(0) == expected_rows
+    if max_window == 0:
+        torch.testing.assert_close(batch["ids"][0], item["input_ids"])
+        torch.testing.assert_close(batch["masks"][0], item["loss_mask"])
 
 
 def test_dflash2_padding_keeps_selector_in_backward_graph() -> None:
