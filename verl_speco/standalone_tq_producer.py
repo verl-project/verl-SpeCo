@@ -745,6 +745,11 @@ async def _publish_saved_hidden(
 
     plain = _plain_config(config)
     producer_cfg, training_cfg, tq_cfg = _config_sections(config)
+    deterministic_publication = producer_cfg.get("deterministic_publication", False)
+    if type(deterministic_publication) is not bool:
+        raise ValueError("deterministic_publication must be a boolean")
+    if producer_cfg.get("source_proportional_field") is not None:
+        raise ValueError("saved_hidden does not support source_proportional_field")
     if (
         plain["speco"]["draft_training"].get("data_transport", "ray_reference")
         != "ray_reference"
@@ -859,6 +864,7 @@ async def _publish_saved_hidden(
         shuffle=shuffle,
         shuffle_seed=seed,
         consumed_sequence_nos=consumed,
+        deterministic_publication=deterministic_publication,
         data_recipe=producer_data_recipe(producer_cfg),
     )
     budget = int(producer_cfg.get("max_samples", 0) or 0)

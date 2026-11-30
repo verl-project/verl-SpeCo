@@ -336,6 +336,30 @@ def test_dflash2_saved_hidden_resume_validates_producer_recipe(dataset, tmp_path
         asyncio.run(collect(config))
 
 
+def test_saved_hidden_resume_preserves_deterministic_publication(dataset, tmp_path):
+    _, config, _ = pipeline(dataset)
+    producer = config.speco.standalone_tq_producer
+    producer.update(deterministic_publication=True, max_samples=2)
+    checkpoint = tmp_path / "checkpoint"
+    save_standalone_resume(
+        checkpoint, [0], optimizer_step=1, input_path=dataset[0],
+        producer_shuffle={"shuffle": False, "shuffle_seed": 42, "deterministic_publication": True},
+    )
+    producer.resume_checkpoint_path = str(checkpoint)
+    _, resumed = asyncio.run(collect(config))
+    assert [item["tag"]["sequence_no"] for item in resumed] == [1, 2]
+    producer.deterministic_publication = False
+    with pytest.raises(ValueError, match="deterministic publication"):
+        asyncio.run(collect(config))
+
+
+def test_saved_hidden_rejects_source_proportional_order(dataset):
+    _, config, _ = pipeline(dataset)
+    config.speco.standalone_tq_producer.source_proportional_field = "source"
+    with pytest.raises(ValueError, match="saved_hidden does not support source_proportional_field"):
+        asyncio.run(collect(config))
+
+
 def test_directory_resume_detects_manifest_mutation(dataset, tmp_path):
     _, config, _ = pipeline(dataset)
     checkpoint = tmp_path / "checkpoint"

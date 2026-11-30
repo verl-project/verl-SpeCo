@@ -1060,6 +1060,77 @@ def test_owned_sampled_ce_with_no_negatives_preserves_rng(tmp_path, monkeypatch)
         loss_mode="sampled_ce", negatives=0)
 
 
+def _dflash2_two_rank_worker(rank, port, directory, output):
+    import asyncio
+    from copy import deepcopy
+    from contextlib import nullcontext
+    import verl_speco.trainer.base_trainer as trainer_module
+    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainerBackend, DFlash2TrainingModel
+    from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
+    from verl_speco.trainer.draft_training_loop import _owned_reference_training_step, _reference_training_step_across_ranks
+    with gloo_process_group(rank, f"tcp://127.0.0.1:{port}", timeout=45):
+        torch.amp.autocast = lambda *args, **kwargs: nullcontext()
+        path = Path(directory) / str(rank)
+        path.mkdir()
+        contract = _contract("DFLASH2")
+        tag, _ = _sample(path, contract, length=11 if rank == 0 else 6)
+        config = DFlash2Config(
+            hidden_size=8, intermediate_size=16, num_attention_heads=2,
+            num_key_value_heads=2, num_hidden_layers=1, vocab_size=32,
+            num_target_layers=4, num_context_layers=2, target_hidden_size=2,
+            target_layer_ids=[0, 1], block_size=4, mask_token_id=31,
+            conv_group_size=4, selector_rank=6, selector_top_k=16,
+        )
+        torch.manual_seed(55)
+        model = DFlash2TrainingModel(draft_model=DFlash2DraftModel(config),
+                                     block_size=4, num_anchors=4, loss_decay_gamma=2.0)
+        baseline_model = deepcopy(model)
+        backend = DFlash2TrainerBackend.__new__(DFlash2TrainerBackend)
+        backend.config = SimpleNamespace(rollout=SimpleNamespace(drafter=SimpleNamespace(
+            training={"mode": "offline", "feature_store": {"type": "ray_reference"}})))
+        backend.target_lm_head = SimpleNamespace(fc=torch.nn.Linear(8, 32, bias=False))
+        trainer_module.device_name = "cpu"
+        def make_trainer(raw):
+            wrapped = torch.nn.parallel.DistributedDataParallel(raw)
+            trainer = make_cpu_trainer(wrapped, lr=0.01, distributed=True)
+            trainer.backend, trainer.config, trainer.rank = backend, backend.config, rank
+            return trainer
+        owned, baseline = make_trainer(model), make_trainer(baseline_model)
+        captured = {}
+        for name, trainer in (("owned", owned), ("baseline", baseline)):
+            original_step = trainer.optimizer.step
+            def capture_step(*args, _name=name, _trainer=trainer, _step=original_step, **kwargs):
+                captured[_name] = [
+                    None if param.grad is None else param.grad.detach().clone()
+                    for param in _trainer.model.module.parameters()
+                ]
+                return _step(*args, **kwargs)
+            trainer.optimizer.step = capture_step
+        full = prepare_standalone_cpu_batch([tag], contract, pin_memory=False, streaming=True)
+        torch.manual_seed(38)
+        with torch.no_grad(), torch.amp.autocast("cpu", dtype=torch.bfloat16):
+            diagnostics = backend.compute_loss(baseline.model, baseline._stage_standalone_cpu_batch(full), 0)["diagnostics"]
+        coverage = float(diagnostics["selector_weight_count"])
+        torch.manual_seed(38)
+        assert asyncio.run(_reference_training_step_across_ranks(baseline, full, 0, device=torch.device("cpu")))
+        torch.manual_seed(38)
+        assert asyncio.run(_owned_reference_training_step(owned, [tag], contract, 0, device=torch.device("cpu")))
+        difference = max(float((a - b).abs().max()) for a, b in zip(model.parameters(), baseline_model.parameters(), strict=True))
+        assert all((a is None) == (b is None) for a, b in zip(captured["owned"], captured["baseline"], strict=True))
+        grad_difference = max(float((a - b).abs().max())
+                              for a, b in zip(captured["owned"], captured["baseline"], strict=True)
+                              if a is not None and b is not None)
+        output.put((rank, difference, coverage, grad_difference))
+
+
+def test_dflash2_owned_windows_match_two_rank_training(tmp_path):
+    rows = collect_gloo_workers(_dflash2_two_rank_worker,
+        lambda rank, port, output: (rank, port, str(tmp_path), output), count=2, timeout=90, join_timeout=20)
+    assert all(row[1] < 0.0002 for row in rows)
+    assert rows[0][2] != rows[1][2]
+    assert all(row[3] < 0.001 for row in rows), rows
+
+
 def _owned_file_step_gloo_worker(rank, port, directory, fail, output):
     import asyncio
     from copy import deepcopy
