@@ -191,7 +191,7 @@ jobs:
   npu:
     needs: select
     if: needs.select.outputs.platform == 'npu'
-    runs-on: [linux-aarch64-a2-8]
+    runs-on: [linux-aarch64-a2b3-8]
     environment: speco-npu-ci
     env:
       SPECO_EXAMPLE_VERL_REF: ${{ inputs.example == 'examples/run_qwen3-8b-specopd_drafter_dspark_vllm_npu.sh' && 'release/v0.9.0' || inputs.verl_ref }}

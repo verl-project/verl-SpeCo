@@ -11,8 +11,7 @@ The repository uses five CI workflow layers:
 The hardware workflows require self-hosted runner labels:
 
 - GPU: `self-hosted`, `linux`, `x64`, `gpu`
-- NPU vLLM examples: `linux-aarch64-a2b3-8` (8 Ascend 910B3 devices)
-- Manual NPU end-to-end examples: `linux-aarch64-a2-8`
+- NPU vLLM and manual NPU end-to-end examples: `linux-aarch64-a2b3-8` (8 Ascend 910B3 devices)
 
 The NPU vLLM workflow targets an 8-card NPU runner by default and sets
 `SPECO_ACCELERATOR_COUNT=8` unless the GitHub environment variable or manual
