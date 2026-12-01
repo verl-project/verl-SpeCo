@@ -1,6 +1,6 @@
 # verl-SpeCo Usage Guide
 
-Last updated: 11/19/2026
+Last updated: 11/28/2026
 
 Use the version and runtime guidance below to install SpeCo and run online co-training or standalone drafter training. For the project overview and architecture, see the [README](../README.md).
 
@@ -13,7 +13,7 @@ Install the upstream `verl` release branch specified in
 [`verl_speco/config/speco_base.yaml`](.././verl_speco/config/speco_base.yaml).
 By default, unsupported `verl` versions produce a warning. Set
 `VERL_SPECO_STRICT_VERL=1` to fail closed when the importable `verl` does not
-match either the release/v0.8.0 or release/v0.9.0 API contract. The repository
+match the release/v0.8.0, release/v0.9.0, or V1-only API contract described below. The repository
 keeps release/v0.8.0 as the default and CI baseline; release/v0.9.0 is an
 additive compatibility path used by native vLLM MRV2 deployments.
 
@@ -217,6 +217,28 @@ DSpark checkpoint in `drafter.model_path`. Keep `rollout.spec_steps=1` and
 
 ### verl V1 runner (Phase 1)
 
+On V1-only verl, SpeCo enables the V1 runner and TransferQueue before Ray
+starts, including when the original recipe explicitly disables them. The
+driver preserves the chosen rollout backend and drafter settings. For online
+training, use `--config-name=speco_v1_trainer` with vLLM, or explicitly set
+`actor_rollout_ref.rollout.drafter.training.collect_hidden_states_from_old_logprob=true`
+in a compatible recipe. Disable SGL hidden-state collection and old-logprob
+bypass. These collection requirements apply only to online drafter training.
+SpecOPD requires the 0.9 V1 sync trainer.
+
+On NPU, the vLLM import guard checks the installed verl patch for the legacy
+`FusedMoE` symbol so downstream trainer shims do not select the patch. Online
+drafter workers initialize MegatronAdaptor before receiving training RPCs when
+the installed adapter provides its NVRx compatibility patch and NVRx is missing
+its version attribute. This includes FSDP2 actors that pass Megatron objects.
+
+The V1 API probe covers 0.x release lines starting at 0.10 (including dev and
+RC builds). The tested baseline is verl
+`499cbe6d3a741de605c6aaf495c4bd13c1ac1fff` with TransferQueue 0.1.12.
+Hardware coverage is synchronous DSpark on vLLM with a fixed or online
+drafter. Async modes, checkpoint restore, and later releases require separate
+validation. Unknown major versions follow the standard warning/strict policy.
+
 On `release/v0.9.0`, SPECO can now enter verl's native V1
 `TransferQueue` trainer with `trainer.use_v1=true`. Fixed-drafter serving and
 online DSpark drafter training support `sync`, `colocate_async`, and
@@ -391,6 +413,34 @@ SPECO_VLLM_ENDPOINTS='[http://127.0.0.1:8000/v1,http://127.0.0.1:8001/v1]' \
   DRAFT_CKPTS_DIR=/path/to/dspark-checkpoints \
   bash examples/run_qwen3-8b_drafter_dspark_separate_training.sh
 ```
+
+If the target service uses a custom `--served-model-name`, pass its name as
+`speco.standalone_tq_producer.vllm_model` when launching training:
+
+```bash
+bash examples/run_qwen3-8b_drafter_dspark_separate_training.sh \
+  speco.standalone_tq_producer.vllm_model=my-served-qwen3
+```
+
+When omitted, the HTTP request model name defaults to `MODEL_PATH`.
+
+Standalone input also accepts JSON arrays of records in `.json` files
+(case-insensitive), including ShareGPT rows
+with top-level `tools` and `conversations` containing `from`/`value` messages.
+`human` is mapped to `user`, and the final assistant message supplies the
+supervised response. Text such as `<tool_call>...</tool_call>` is preserved.
+The tools schema is passed to the target tokenizer's chat template and, when
+enabled, to the server-side `/render` boundary calls. Rows without `tools`
+retain the existing rendering behavior. Both sequential and shuffled reading
+support JSON arrays, including UTF-8 BOM files. `speco.standalone_tq_producer.max_json_array_bytes` optionally bounds the encoded
+file size before parsing in both reading modes. It defaults to `0` (unlimited);
+set `67108864` for a 64 MiB limit. Parsed Python objects
+consume more memory than the encoded file. `max_indexed_records` additionally
+limits shuffled array records after parsing; `max_jsonl_line_bytes` applies only
+to JSONL. Convert larger datasets to JSONL or Parquet. `tools` requires a
+chat-message prompt; string prompts with `tools` are rejected. Non-Parquet files
+with other extensions, including files without
+an extension, retain line-by-line JSONL parsing and its per-record error policy.
 
 Streaming standalone training runs the Producer as a Ray actor and the Consumer
 as a Ray WorkerGroup. `speco.draft_training.data_transport=ray_reference` is the
@@ -684,6 +734,37 @@ hash `metadata.json` and `manifest.jsonl`. Resume skips consumed occurrences and
 rejects changed indexes or shuffle settings. Treat the dataset as immutable during
 training; tensor files themselves are not content-hashed by this cursor. Supply an
 existing drafter checkpoint through the usual drafter `model_path` to resume.
+
+Content-verified model caches (`drafter.training.target_model_cache_content_identity=true`)
+must be expanded local directories without symlinks. Standard HuggingFace
+`snapshots/<revision>` trees link files into `blobs`; first copy the snapshot to a
+separate local directory with `cp -rL <snapshot> <expanded-model>` and use that
+directory as the target model path. Saved-hidden `metadata.json` and
+`manifest.jsonl` must also be regular files without symlinks.
+
+`speco.standalone_tq_producer.reference_lease_journal_path` is optional. On POSIX
+it requires Linux with `/proc/self/fd` mounted. Put the SQLite file in an absolute,
+symlink-free directory owned by the training user with exactly mode `0700`.
+With the target vLLM service already running, create or secure a dedicated private
+directory. Set `SPECO_VLLM_ENDPOINTS` to that service's actual host and port, and
+pass the complete SQLite path together with reference credits and rank acknowledgements:
+
+```bash
+mkdir -p /tmp/speco-leases
+chmod 700 /tmp/speco-leases
+SPECO_VLLM_ENDPOINTS='[http://<host>:<port>/v1]' \
+  MODEL_PATH=/path/to/Qwen3-8B \
+  TRAIN_FILE=/path/to/train.jsonl \
+  DRAFT_CKPTS_DIR=/path/to/dspark-checkpoints \
+  bash examples/run_qwen3-8b_drafter_dspark_separate_training.sh \
+    speco.standalone_tq_producer.reference_lease_journal_path=/tmp/speco-leases/leases.sqlite \
+    speco.standalone_tq_producer.max_published_references=1024 \
+    speco.draft_training.scheduler.per_rank_reference_ack=true
+```
+
+Directly using `/tmp/leases.sqlite` or a group-readable shared job directory is
+rejected. Create a private subdirectory instead of changing permissions on a shared directory.
+Keep unresolved journals for fencing/reconciliation before reusing their paths.
 
 ## Configuration
 
