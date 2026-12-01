@@ -27,6 +27,8 @@ import os
 
 import hydra
 
+logger = logging.getLogger(__name__)
+
 
 def drafter_diagnostic_env() -> dict[str, str]:
     """Explicitly propagate opt-in diagnostics to the Ray actor tree."""
@@ -335,7 +337,10 @@ def run(config) -> None:
     from verl.trainer import main_ppo
     from verl.utils.device import auto_set_device
 
-    from verl_speco.integration.compat import check_compatible_verl, has_only_v1_runner
+    from verl_speco.integration.compat import (
+        check_compatible_verl,
+        resolve_task_runner_api,
+    )
 
     check_compatible_verl()
     auto_set_device(config)
@@ -346,23 +351,19 @@ def run(config) -> None:
         config = migrate_legacy_reward_impl(config)
 
     bypass = should_bypass_speco(config)
-    if has_only_v1_runner(main_ppo):
+    runner_api = resolve_task_runner_api(main_ppo)
+    if not bypass:
+        from verl_speco.specopd_config import validate_specopd_runner
+
+        validate_specopd_runner(config, runner_api)
+    if runner_api == "v1-only":
         from omegaconf import OmegaConf
 
         if not bypass:
-            from verl_speco.specopd_config import (
-                spec_opd_enabled,
-                specopd_training_config,
-            )
             from verl_speco.trainer.v1.training_config import (
                 validate_v1_training_config,
             )
 
-            if spec_opd_enabled(specopd_training_config(config)):
-                raise ValueError(
-                    "SpecOPD on V1-only verl is unsupported; use release/v0.9.0 "
-                    "with trainer.use_v1=true and trainer.v1.trainer_mode=sync"
-                )
             validate_v1_training_config(config)
 
         # Older recipes explicitly disable both. run_ppo reads the queue flag
@@ -370,7 +371,7 @@ def run(config) -> None:
         if _config_get(config, "trainer", "use_v1") is False or (
             _config_get(config, "transfer_queue", "enable") is False
         ):
-            logging.getLogger(__name__).warning(
+            logger.warning(
                 "Detected V1-only verl; enabling trainer.use_v1 and transfer_queue.enable before Ray initialization"
             )
         OmegaConf.update(config, "trainer.use_v1", True, force_add=True)
