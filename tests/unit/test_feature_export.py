@@ -324,6 +324,11 @@ def test_window_batch_shares_pending_until_last_copy(tmp_path, monkeypatch):
 
     (tmp_path / "live").touch()
     queue = FeatureExportQueue()
+    from verl_speco.integration.vllm_rollout_capture import _CopyGroupFence
+    from unittest.mock import Mock
+
+    stream = Mock()
+    fence = _CopyGroupFence(stream)
     seen = []
     pending_counts = []
 
@@ -337,13 +342,15 @@ def test_window_batch_shares_pending_until_last_copy(tmp_path, monkeypatch):
             assert queue.reserve(8)
             append(
                 tmp_path,
-                {"_window_plan": {}, "capture_timing": {}},
+                {"_window_plan": {}, "_copy_fence": fence, "capture_timing": {}},
                 size=8,
-                wait=lambda: None,
+                wait=fence.synchronize,
                 owners=(),
             )
         assert len(list(tmp_path.glob("*.pending"))) == 1
     queue.close()
+    stream.record_event.assert_called_once_with()
+    stream.record_event.return_value.synchronize.assert_called_once_with()
     assert seen == [3, 3, 3] and pending_counts == [1, 1, 1]
     assert not list(tmp_path.glob("*.pending"))
     assert queue._pending == queue._bytes == 0

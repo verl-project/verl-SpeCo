@@ -14,7 +14,10 @@
 """Lossless CPU tensor transport through Ray's NumPy object-store path."""
 
 import math
+import os
+import tempfile
 import warnings
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -152,3 +155,36 @@ def decode_cpu_tensors(payload):
 
 def tensor_payload_bytes(tensors):
     return sum(t.numel() * t.element_size() for t in tensors.values())
+
+
+def save_versioned_head(path, payload):
+    """Keep the Ray wire representation off the pickle path for local snapshots."""
+    path = Path(path)
+    if "head_wire" in payload:
+        decoded = decode_cpu_tensors(payload["head_wire"])
+        if set(decoded) != {"weight"} or encode_cpu_tensors(decoded) is None:
+            raise ValueError("Invalid target head wire")
+        # Only the private file uses this representation. Native tensor storage
+        # is written directly and can be mapped without unpickling a NumPy array.
+        payload = {**payload, "head_wire": decoded["weight"]}
+    fd, temporary = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    os.close(fd)
+    try:
+        torch.save(payload, temporary)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def load_versioned_head(path, version):
+    """Map the immutable snapshot and restore the original worker transport."""
+    payload = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    if payload.get("source_target_version") != version:
+        raise RuntimeError("Serving target head version mismatch")
+    weight = payload.get("head_wire")
+    if torch.is_tensor(weight):
+        wire = encode_cpu_tensors({"weight": weight})
+        if wire is None:
+            raise ValueError("Invalid mapped target head")
+        payload["head_wire"] = wire
+    return payload

@@ -1943,7 +1943,8 @@ def test_v1_sync_idle_worker_accepts_rollout_capture():
     SpecoV1Mixin._speco_validate_v1_training_config(config)
 
 
-def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable():
+def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(monkeypatch):
+    from pathlib import Path
     import torch
     from types import SimpleNamespace
 
@@ -1980,6 +1981,18 @@ def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable():
     trainer.checkpoint_manager = SimpleNamespace(update_weights=publish)
     trainer._speco_install_async_head_snapshots()
     try:
+        def fail_save(payload, path):
+            Path(path).write_bytes(b"incomplete snapshot")
+            raise OSError("snapshot write failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(torch, "save", fail_save)
+            with pytest.raises(OSError, match="snapshot write failed"):
+                trainer.checkpoint_manager.update_weights(0)
+        assert calls == ["snapshot"]
+        assert not trainer._speco_async_head_paths
+        assert not list(Path(trainer._speco_async_head_directory.name).iterdir())
+        calls.clear()
         trainer.checkpoint_manager.update_weights(0)
         trainer.checkpoint_manager.update_weights(1)
         assert calls == ["snapshot", ("publish", 0), "snapshot", ("publish", 1)]

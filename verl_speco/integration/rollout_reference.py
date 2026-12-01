@@ -40,6 +40,8 @@ class ReferencePrefetcher:
         self._executor = ThreadPoolExecutor(
             max_workers=workers, thread_name_prefix="rollout-consume"
         )
+        self._lock = threading.RLock()
+        self._active = 0
         self._jobs = {}
         self._waiting = {}
         self.sync_resolves = 0
@@ -49,38 +51,90 @@ class ReferencePrefetcher:
 
     @staticmethod
     def identity(reference):
+        sample = reference.get("plan", {}).get("sample_id")
+        if sample is not None:
+            return (reference["plan"].get("run_id"), sample)
         return json.dumps(reference, sort_keys=True, separators=(",", ":"))
 
-    def submit(self, reference, *, defer=False):
-        if self._closed:
-            raise RuntimeError("Reference prefetcher is closed")
-        key = self.identity(reference)
-        if key in self._jobs:
-            return True
+    def _check_existing(self, key, reference):
+        job = self._jobs.get(key)
+        original = job[2] if job is not None else self._waiting.get(key)
+        if original is not None and original != reference:
+            raise RuntimeError("Conflicting duplicate rollout reference identity")
+
+    def _prepare(self, key, reference):
+        retained = None
+        try:
+            result = self._resolve(reference)
+            if reference.get("kind") == "speco_rollout_reference_v1":
+                import torch
+
+                # Views may retain a larger backing storage or share one.
+                storages = {
+                    tensor.untyped_storage().data_ptr(): tensor.untyped_storage().nbytes()
+                    for tensor in (result or {}).values()
+                    if torch.is_tensor(tensor)
+                }
+                retained = sum(storages.values())
+            return result
+        finally:
+            with self._lock:
+                job = self._jobs.get(key)
+                if job is not None and retained is not None:
+                    future, peak, descriptor = job
+                    self._jobs[key] = (future, retained, descriptor)
+                    self._bytes += retained - peak
+                self._active -= 1
+                if not self._closed:
+                    self._refill()
+
+    def _admit(self, key, reference):
         size = 2 * int(reference.get("budget", {}).get("bytes", 0))
         if (
             size < 0
-            or len(self._jobs) >= self.capacity
+            or self._active >= self.capacity
+            or (size == 0 and len(self._jobs) >= self.capacity)
             or self._bytes + size > self.max_bytes
         ):
-            if defer:
-                self._waiting.setdefault(key, None)
             return False
-        self._waiting.pop(key, None)
-        self._jobs[key] = (self._executor.submit(self._resolve, json.loads(key)), size)
+        future = self._executor.submit(self._prepare, key, reference)
+        self._active += 1
+        self._jobs[key] = (future, size, reference)
         self._bytes += size
         return True
 
+    def submit(self, reference, *, defer=False):
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Reference prefetcher is closed")
+            key = self.identity(reference)
+            self._check_existing(key, reference)
+            if key in self._jobs:
+                return True
+            # Isolate the queued descriptor from changes to the caller's control record.
+            snapshot = self._waiting.get(key)
+            if snapshot is None:
+                snapshot = json.loads(json.dumps(reference))
+            if self._admit(key, snapshot):
+                self._waiting.pop(key, None)
+                return True
+            if defer:
+                self._waiting[key] = snapshot
+            return False
+
     def _refill(self):
         for key in tuple(self._waiting):
-            if len(self._jobs) >= self.capacity:
+            if self._active >= self.capacity:
                 break
-            self.submit(json.loads(key))
+            if self._admit(key, self._waiting[key]):
+                del self._waiting[key]
 
     def take(self, reference):
         key = self.identity(reference)
-        self._waiting.pop(key, None)
-        job = self._jobs.pop(key, None)
+        with self._lock:
+            self._check_existing(key, reference)
+            self._waiting.pop(key, None)
+            job = self._jobs.pop(key, None)
         if job is None:
             started = time.perf_counter()
             self.sync_resolves += 1
@@ -88,47 +142,58 @@ class ReferencePrefetcher:
                 return self._resolve(reference)
             finally:
                 self.sync_resolve_s += time.perf_counter() - started
-        future, size = job
+        future, size, _ = job
         started = time.perf_counter()
         try:
             return future.result()
         finally:
             self.future_wait_s += time.perf_counter() - started
-            self._bytes -= size
-            self._refill()
+            with self._lock:
+                self._bytes -= size
+                self._refill()
 
     def boundary_metrics(self):
-        ready = len(self.ready())
-        return {
-            "drafter/reference_ready_at_boundary": ready,
-            "drafter/reference_inflight_at_boundary": len(self._jobs) - ready,
-            "drafter/reference_waiting_at_boundary": len(self._waiting),
-            "drafter/reference_prefetch_reserved_bytes": self._bytes,
-        }
+        with self._lock:
+            ready = len(self.ready())
+            return {
+                "drafter/reference_ready_at_boundary": ready,
+                "drafter/reference_inflight_at_boundary": len(self._jobs) - ready,
+                "drafter/reference_waiting_at_boundary": len(self._waiting),
+                "drafter/reference_prefetch_reserved_bytes": self._bytes,
+            }
 
     def ready(self):
-        return tuple(key for key, (future, _) in self._jobs.items() if future.done())
+        with self._lock:
+            return tuple(
+                key for key, (future, _, _) in self._jobs.items() if future.done()
+            )
 
     def drain_ready(self, references):
         """Transfer only completed work; preserve original batch selection/order."""
-        eligible = {self.identity(ref) for ref in references}
+        eligible = {}
+        for ref in references:
+            key = self.identity(ref)
+            with self._lock:
+                self._check_existing(key, ref)
+            eligible[key] = ref
         return {
-            key: self.take(json.loads(key)) for key in self.ready() if key in eligible
+            key: self.take(eligible[key]) for key in self.ready() if key in eligible
         }
 
     def close(self):
-        self._closed = True
-        self._waiting.clear()
+        with self._lock:
+            self._closed = True
+            self._waiting.clear()
         self._executor.shutdown(wait=True, cancel_futures=True)
         jobs, self._jobs = self._jobs, {}
         self._bytes = 0
         failures = []
-        for key, (future, _) in jobs.items():
+        for future, _, reference in jobs.values():
             if not future.cancelled():
                 try:
                     future.result()
                 except Exception as exc:
-                    sample = json.loads(key).get("plan", {}).get("sample_id")
+                    sample = reference.get("plan", {}).get("sample_id")
                     failures.append((sample, exc))
         if failures:
             logger.error(
@@ -165,7 +230,7 @@ def _ledger_lock(root):
                 fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
-def _reserve(plan, *, window_bytes=None):
+def _reserve(plan, *, window_bytes=None, chunk_bytes=None):
     from verl_speco.integration.vllm_rollout_capture import capture_root
 
     limit = int(os.getenv("SPECO_REFERENCE_MAX_BYTES", str(256 << 20)))
@@ -176,7 +241,14 @@ def _reserve(plan, *, window_bytes=None):
         if window_bytes <= 0 or window_bytes > allowance:
             return None
         allowance = window_bytes
-    root = capture_root() / ".reference-budget"
+    pool = ".reference-budget"
+    if chunk_bytes is not None:
+        pool = ".reference-chunk-budget"
+        limit = int(os.getenv("SPECO_REFERENCE_CHUNK_MAX_BYTES", str(256 << 20)))
+        allowance = max(chunk_bytes, allowance)
+        if allowance > limit:
+            return None
+    root = capture_root() / pool
     ledger = root / _OWNER
     with _ledger_lock(root):
         ledger.mkdir(parents=True, exist_ok=True)
@@ -185,7 +257,10 @@ def _reserve(plan, *, window_bytes=None):
             return None
         ticket = ledger / f"{uuid.uuid4().hex}.reservation"
         ticket.write_text(str(allowance))
-    return {"owner": _OWNER, "ticket": ticket.name, "bytes": allowance}
+    reservation = {"owner": _OWNER, "ticket": ticket.name, "bytes": allowance}
+    if chunk_bytes is not None:
+        reservation["chunks"] = True
+    return reservation
 
 
 def _release(reference):
@@ -205,19 +280,32 @@ def _release(reference):
         or any(c not in "0123456789abcdef" for c in ticket.removesuffix(".reservation"))
     ):
         raise RuntimeError("Invalid reference budget identity")
-    root = capture_root() / ".reference-budget"
+    root = capture_root() / (
+        ".reference-chunk-budget" if budget.get("chunks") else ".reference-budget"
+    )
     with _ledger_lock(root):
         (root / owner / ticket).unlink(missing_ok=True)
 
 
 def submit(plan, prompt, response, request_id, target_version):
-    """Transfer a fixed-window handle; inline fallback never assembles a second file."""
-    if not plan.get("window_store"):
+    """Publish a fixed window or an immutable chunk spool without assembling tensors."""
+    if not (plan.get("window_store") or plan.get("reference_capacity_fallback")):
         return None
     from verl_speco.integration.vllm_rollout_capture import plan_directory
     from verl_speco.transport.drafter_sample_protocol import validate_rollout_reference
 
-    metadata = plan_directory(plan) / "window.meta"
+    directory = plan_directory(plan)
+    if plan.get("reference_capacity_fallback") and not plan.get("window_store"):
+        # All generate callbacks have returned. A pending marker owns any
+        # still-growing file; do not charge a partially written chunk archive.
+        if any(directory.glob("*.pending")) or (directory / "skipped").exists():
+            return None
+        size = sum(p.stat().st_size for p in directory.iterdir() if p.is_file())
+        budget = _reserve(plan, chunk_bytes=size)
+        if budget is None:
+            return None
+        plan["reference_budget"] = budget
+    metadata = directory / "window.meta"
     budget = plan.get("reference_budget") or (
         json.loads(metadata.read_text())["budget"]
         if metadata.exists()
@@ -342,7 +430,8 @@ def resolve(reference, timeout=120):
 
     if reference.get("kind") != "speco_rollout_reference_v1":
         return reference
-    if not reference.get("plan", {}).get("window_store"):
+    chunks = reference.get("budget", {}).get("chunks") is True
+    if not reference.get("plan", {}).get("window_store") and not chunks:
         raise ValueError(
             "Legacy assembled references are unsupported; use inline capture or fixed windows"
         )
@@ -353,6 +442,27 @@ def resolve(reference, timeout=120):
         )
     plan = reference["plan"]
     directory = plan_directory(plan)
+    if chunks:
+        from verl_speco.integration.vllm_rollout_capture import (
+            CaptureReplayConflict,
+            load_sample,
+        )
+
+        try:
+            result = load_sample(plan, reference["prompt"], reference["response"])
+        except CaptureReplayConflict:
+            if os.getenv("SPECO_CAPTURE_VERIFY_TRANSPORT") == "1":
+                raise
+            logger.warning("Skipping conflicting chunk reference %s", plan["sample_id"])
+            return None
+        if result is None:
+            return None
+        result.update(
+            request_id=reference["request_id"],
+            target_version=reference["target_version"],
+            _speco_reference_capacity_fallback=True,
+        )
+        return _merge_evidence(result, reference)
     started = time.perf_counter()
     deadline = time.monotonic() + timeout
     _check_export_error(directory, plan)
@@ -364,7 +474,19 @@ def resolve(reference, timeout=120):
         return None
     while True:
         _check_export_error(directory, plan)
-        if (directory / "skipped").exists():
+        try:
+            skip_reason = (directory / "skipped").read_text().strip()
+        except FileNotFoundError:
+            pass
+        else:
+            logger.warning(
+                "[rollout reference] event=skip reason=%s sample=%s request=%s step=%s target=%s",
+                skip_reason or "unspecified",
+                plan["sample_id"],
+                reference["request_id"],
+                plan["global_step"],
+                reference["target_version"],
+            )
             return None
         if (directory / "window.ready").exists() and not any(
             directory.glob("*.pending")
@@ -572,20 +694,8 @@ def committed_reference_metrics(outcome, dispatch_rows, references):
 
 def acknowledge_batch(references):
     """Preserve individual durable ACKs and stop on the first failed source."""
-    started = time.perf_counter()
-    finished = 0
-    try:
-        for reference in references:
-            acknowledge(reference)
-            finished += 1
-    finally:
-        logger.warning(
-            "[rollout reference] event=ack_batch step=%s completed=%s total=%s seconds=%.6f",
-            references[0]["global_step"],
-            finished,
-            len(references),
-            time.perf_counter() - started,
-        )
+    for reference in references:
+        acknowledge(reference)
 
 
 def acknowledge(reference):
@@ -638,9 +748,10 @@ def acknowledge(reference):
     _release(reference)
     _write_receipt(reference, "RELEASED")
     logger.warning(
-        "[rollout reference] event=ack sample=%s target=%s",
+        "[rollout reference] event=ack sample=%s target=%s receipt=%s",
         reference["plan"]["sample_id"],
         reference["target_version"],
+        record["state"],
     )
 
 
@@ -688,7 +799,12 @@ def recover_stopped_root(root, *, preparation_stopped=False):
         )
 
     # Validate journal and ledger paths before cleanup can follow one of them.
-    for name in (".reference-budget", ".reference-transactions", ".reference-acks"):
+    for name in (
+        ".reference-budget",
+        ".reference-chunk-budget",
+        ".reference-transactions",
+        ".reference-acks",
+    ):
         journal = root / name
         for entry in (journal, *journal.rglob("*")):
             if entry.is_symlink() or entry.resolve() != entry:
@@ -742,9 +858,10 @@ def recover_stopped_root(root, *, preparation_stopped=False):
 
     # Legacy tickets contain only a byte count. Release them only when every
     # sample directory in this stopped root has been accounted for.
-    budget = root / ".reference-budget"
     tickets = 0
-    if budget.is_dir() and not unresolved:
+    for budget in (root / ".reference-budget", root / ".reference-chunk-budget"):
+        if not budget.is_dir() or unresolved:
+            continue
         with _ledger_lock(budget):
             for ticket in budget.glob("*/*.reservation"):
                 if ticket.resolve() != ticket or ticket.is_symlink():

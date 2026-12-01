@@ -128,18 +128,25 @@ def validate_rollout_samples(batch, global_step, *, allow_stale=False):
             raise ValueError("V1 rollout hidden rows are invalid or nonfinite")
 
 
-def validate_async_rollout_versions(samples, head_paths, current_step):
-    """Reject ambiguous provenance before any worker receives a sample."""
-    versions = {s.get("target_version") for s in samples if s is not None}
-    if versions and (None in versions or len(versions) != 1):
+def validate_async_rollout_versions(
+    samples, head_paths, current_step, *, allow_mixed=False
+):
+    """Validate each source and snapshot. Dispatch requires one source version."""
+    versions = set()
+    for sample in samples:
+        if sample is None:
+            continue
+        version = sample.get("target_version")
+        if version is None:
+            raise RuntimeError(
+                "Async rollout batch requires one explicit target version"
+            )
+        if type(version) is not int or not 0 <= version <= int(current_step):
+            raise RuntimeError("Invalid or future async rollout target version")
+        versions.add(version)
+    if not allow_mixed and len(versions) > 1:
         raise RuntimeError("Async rollout batch requires one explicit target version")
-    source = next(iter(versions)) if versions else None
-    if source is not None and (
-        type(source) is not int or source < 0 or source > int(current_step)
-    ):
-        raise RuntimeError("Invalid or future async rollout target version")
-    if source is not None and (
-        source not in head_paths or not head_paths[source].is_file()
-    ):
-        raise RuntimeError("Async rollout target head snapshot is missing")
-    return source
+    for version in versions:
+        if version not in head_paths or not head_paths[version].is_file():
+            raise RuntimeError("Async rollout target head snapshot is missing")
+    return next(iter(versions)) if len(versions) == 1 else None

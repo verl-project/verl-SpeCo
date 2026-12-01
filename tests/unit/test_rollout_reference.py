@@ -757,3 +757,200 @@ def test_stopped_root_retains_unidentified_window_budget(tmp_path, monkeypatch):
     result = reference.recover_stopped_root(tmp_path, preparation_stopped=True)
     assert result["unresolved"] == [source.name]
     assert list(tmp_path.rglob("*.reservation"))
+
+
+def test_prefetch_rejects_changed_tokens_for_same_sample():
+    pool = reference.ReferencePrefetcher(capacity=1, resolver=lambda ref: ref)
+    first = {"plan": {"sample_id": "one"}, "response": [1]}
+    queued = {"plan": {"sample_id": "two"}, "response": [2]}
+    try:
+        assert pool.submit(first)
+        assert not pool.submit(queued, defer=True)
+        for descriptor in (first, queued):
+            altered = {**descriptor, "response": [9]}
+            with pytest.raises(RuntimeError, match="Conflicting duplicate"):
+                pool.take(altered)
+        assert pool.take(first) == first
+        assert pool.take(queued) == queued
+    finally:
+        pool.close()
+
+
+def test_finished_prefetch_admits_waiter_before_consumer_takes_result():
+    import threading
+
+    release = threading.Event()
+    second_started = threading.Event()
+
+    def resolve(ref):
+        if ref["id"] == 1:
+            assert release.wait(5)
+        else:
+            second_started.set()
+        return ref["id"]
+
+    refs = [{"id": i, "budget": {"bytes": 10}} for i in (1, 2)]
+    pool = reference.ReferencePrefetcher(capacity=1, max_bytes=40, resolver=resolve)
+    try:
+        assert pool.submit(refs[0], defer=True)
+        assert not pool.submit(refs[1], defer=True)
+        release.set()
+        assert second_started.wait(5)
+        assert pool.boundary_metrics()["drafter/reference_prefetch_reserved_bytes"] == 40
+        assert [pool.take(ref) for ref in refs] == [1, 2]
+        assert pool._bytes == 0
+    finally:
+        release.set()
+        pool.close()
+
+
+def test_completed_window_accounts_shared_tensor_storage_once():
+    import threading
+
+    gate = threading.Event()
+    storage = torch.zeros(8, dtype=torch.float32)
+    refs = [
+        {"kind": "speco_rollout_reference_v1", "plan": {"sample_id": str(i)}, "budget": {"bytes": 64}}
+        for i in range(2)
+    ]
+
+    def resolve(ref):
+        assert gate.wait(5)
+        return {"a": storage[:1], "b": storage[1:]}
+
+    pool = reference.ReferencePrefetcher(capacity=1, max_bytes=160, resolver=resolve)
+    try:
+        assert pool.submit(refs[0], defer=True)
+        assert not pool.submit(refs[1], defer=True)
+        gate.set()
+        pool._jobs[pool.identity(refs[0])][0].result(timeout=5)
+        pool._jobs[pool.identity(refs[1])][0].result(timeout=5)
+        assert pool.boundary_metrics()["drafter/reference_prefetch_reserved_bytes"] == 64
+        for ref in refs:
+            pool.take(ref)
+        assert pool._bytes == 0
+    finally:
+        gate.set()
+        pool.close()
+
+def test_late_references_choose_largest_compatible_group(tmp_path):
+    from types import SimpleNamespace as NS
+    import torch
+    from verl_speco.trainer.v1.speco_mixin import SpecoV1Mixin
+
+    trainer = NS(global_steps=3, _speco_async_head_paths={2: tmp_path / "head"})
+    trainer._speco_async_head_paths[2].touch()
+    trainer._speco_drafter_schedule_config = lambda: NS(sample_last_n_steps=20)
+
+    def row(identity, version):
+        return {"_speco_sample_id": identity, "global_step": 2, "target_version": version,
+                "hidden_states": torch.ones(1, 1, 2)}
+
+    rows = [row("a", 2), row("b", 2)]
+    receipts = {"a": "receipt-a", "b": "receipt-b"}
+    route = SpecoV1Mixin._speco_route_late_references
+    metrics = {}
+    route(trainer, NS(non_tensor_batch={"drafter_sample": rows}), receipts,
+          NS(reason="interval_not_reached", collect=False), metrics)
+    assert not receipts and metrics["drafter/late_reference_pending"] == 2
+    trainer.global_steps = 4
+    receipts["c"] = "receipt-c"
+    selected = route(trainer, NS(non_tensor_batch={"drafter_sample": [row("c", 3)]}),
+                     receipts, NS(reason="collection_enabled", collect=True), metrics)
+    assert selected.non_tensor_batch["drafter_sample"] == rows
+    assert receipts == {"a": "receipt-a", "b": "receipt-b"}
+    assert metrics["drafter/late_reference_selected"] == 2
+    assert trainer._speco_late_references["c"][1] == "receipt-c"
+
+
+@pytest.mark.parametrize("next_step,used", [(6, True), (24, False)])
+def test_late_reference_retains_receipt_until_use_or_expiry(tmp_path, next_step, used):
+    from types import SimpleNamespace as NS
+    from verl_speco.trainer.v1.speco_mixin import SpecoV1Mixin
+
+    path = tmp_path / "head"
+    path.touch()
+    old = {"_speco_sample_id": "old", "target_version": 2, "global_step": 2}
+    current = {"_speco_sample_id": "new", "target_version": 3, "global_step": 3}
+    trainer = NS(global_steps=4, _speco_async_head_paths={2: path, 3: path},
+                 _speco_late_references={"old": (old, "receipt-old", 16)},
+                 _speco_drafter_schedule_config=lambda: NS(sample_last_n_steps=20))
+    plan = NS(collect=True, reason="collection_enabled")
+    route = SpecoV1Mixin._speco_route_late_references
+    receipts = {"new": "receipt-new"}
+    metrics = {}
+    result = route(trainer, NS(non_tensor_batch={"drafter_sample": [current]}),
+                   receipts, plan, metrics)
+    assert result.non_tensor_batch["drafter_sample"] == [current]
+    assert receipts == {"new": "receipt-new"}
+    assert metrics["drafter/late_reference_retained"] == 1
+    trainer.global_steps = next_step
+    receipts = {}
+    result = route(trainer, NS(non_tensor_batch={"drafter_sample": []}), receipts, plan, metrics)
+    assert result.non_tensor_batch["drafter_sample"] == ([old] if used else [])
+    assert receipts == {"old": "receipt-old"}
+    assert not trainer._speco_late_references
+
+
+def test_mixed_arrivals_retain_reference_and_inline_until_next_dispatch(tmp_path):
+    from types import SimpleNamespace as NS
+    from verl_speco.trainer.v1.feature_adapter import validate_async_rollout_versions
+    from verl_speco.trainer.v1.speco_mixin import SpecoV1Mixin
+
+    head = tmp_path / "head"
+    head.touch()
+    paths = {1: head, 2: head}
+    trainer = NS(global_steps=4, _speco_async_head_paths=paths,
+                 _speco_drafter_schedule_config=lambda: NS(sample_last_n_steps=20))
+    rows = [{"_speco_sample_id": key, "global_step": 3, "target_version": version}
+            for key, version in (("a", 1), ("inline", 1), ("b", 2), ("c", 2))]
+    validate_async_rollout_versions(rows, paths, 4, allow_mixed=True)
+    with pytest.raises(RuntimeError, match="missing"):
+        validate_async_rollout_versions(rows, {1: head}, 4, allow_mixed=True)
+    with pytest.raises(RuntimeError, match="one explicit"):
+        validate_async_rollout_versions(rows, paths, 4)
+    receipts = {key: key for key in ("a", "b", "c")}
+    plan = NS(collect=True, reason="collection_enabled")
+    metrics = {}
+    route = SpecoV1Mixin._speco_route_late_references
+
+    def dispatch(samples):
+        batch = NS(non_tensor_batch={"drafter_sample": samples})
+        return route(trainer, batch, receipts, plan, metrics).non_tensor_batch["drafter_sample"]
+
+    assert dispatch(rows) == rows[2:]
+    assert receipts == {"b": "b", "c": "c"}
+    receipts.clear()
+    trainer.global_steps = 6
+    assert dispatch([]) == rows[:2]
+    assert receipts == {"a": "a"}
+    receipts.clear()
+    assert dispatch([]) == []
+    assert not receipts
+
+def test_interval_skip_buffers_inline_within_capacity(monkeypatch, tmp_path):
+    from types import SimpleNamespace as NS
+    import torch
+    from verl_speco.trainer.v1.speco_mixin import SpecoV1Mixin
+
+    monkeypatch.setenv("SPECO_REFERENCE_PREFETCH_MAX_BYTES", "4")
+    head = tmp_path / "head"
+    head.touch()
+    trainer = NS(global_steps=3, _speco_async_head_paths={2: head},
+                 _speco_drafter_schedule_config=lambda: NS(sample_last_n_steps=20))
+    rows = [{"_speco_sample_id": key, "global_step": 2, "target_version": 2,
+             "hidden_states": torch.zeros(1, dtype=torch.float32)} for key in ("inline", "ref")]
+    receipts = {"ref": "receipt"}
+    metrics = {}
+    route = SpecoV1Mixin._speco_route_late_references
+    route(trainer, NS(non_tensor_batch={"drafter_sample": rows}), receipts,
+          NS(reason="interval_not_reached", collect=False), metrics)
+    assert metrics["drafter/late_reference_pending"] == 1
+    assert metrics["drafter/late_reference_capacity_skipped"] == 1
+    assert receipts == {"ref": "receipt"}
+    receipts.clear()
+    trainer.global_steps = 4
+    result = route(trainer, NS(non_tensor_batch={"drafter_sample": []}), receipts,
+                   NS(reason="collection_enabled", collect=True), metrics)
+    assert result.non_tensor_batch["drafter_sample"] == rows[:1]
+    assert not receipts

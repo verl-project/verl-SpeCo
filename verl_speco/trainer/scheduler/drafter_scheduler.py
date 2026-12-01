@@ -3520,6 +3520,9 @@ class DrafterScheduler:
             and context.data_status is None
         )
 
+    def has_pending_training_quota(self) -> bool:
+        return self._training_quota_debt_steps > 0
+
     def training_quota_blocks_collection(
         self,
         global_step: object,
@@ -3569,9 +3572,10 @@ class DrafterScheduler:
         ):
             return
         collection_step = _as_int(plan.source_global_step)
-        if self._training_quota_collection_step is None:
-            self._training_quota_collection_step = collection_step
-        elif self._training_quota_collection_step != collection_step:
+        if (
+            self._training_quota_collection_step is not None
+            and self._training_quota_collection_step != collection_step
+        ):
             raise RuntimeError(
                 "A new drafter collection completed while the previous "
                 "training quota was still active: "
@@ -3595,6 +3599,8 @@ class DrafterScheduler:
             config=config,
             advance_completed_cycle=True,
         )
+        if self._training_quota_debt_steps > 0:
+            self._training_quota_collection_step = collection_step
 
     def _register_training_quota_cycle(
         self,
@@ -4057,7 +4063,8 @@ class DrafterScheduler:
     def needs_idle_optimizer_bootstrap(self, config: DrafterScheduleConfig) -> bool:
         """Model prewarm alone must not delay the first real optimizer quota."""
         return bool(
-            self._training_quota_debt_steps > 0
+            not config.rollout_versioned_heads
+            and self._training_quota_debt_steps > 0
             and self._training_quota_debt_steps
             >= self._training_quota_target_steps(config)
             and self._training_quota_data_version is not None
@@ -4711,6 +4718,7 @@ class DrafterScheduler:
             )
             if (
                 cold_writer_first_real_plan
+                and not config.rollout_versioned_heads
                 and config.training_quota_allow_critical_path_fallback
             ):
                 # An unmeasured first optimizer update can take tens of seconds.

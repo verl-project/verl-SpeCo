@@ -1640,6 +1640,12 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             and target_batches is not None
             and known_batches is not None
             and known_batches >= max(int(target_batches), 1)
+            # A retained replay buffer cannot seed a new rollout quota.
+            and (
+                not config.training_quota_enable
+                or not config.rollout_versioned_heads
+                or self._speco_get_drafter_scheduler().has_pending_training_quota()
+            )
         ):
             plan = replace(plan, collect=False, reason="buffer_target_reached")
             print(
@@ -4243,6 +4249,8 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         idle_continuation_plan: TrainingPlan | None = None,
         force_quota_completion: bool = False,
     ):
+        scheduler = self._speco_get_drafter_scheduler()
+        schedule_config = self._speco_drafter_schedule_config()
         head_metrics: dict[str, Any] = {}
         source = getattr(self, "_speco_rollout_collected_target", None)
         if (
@@ -4272,6 +4280,17 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             if (
                 training.get("collect_hidden_states_from_vllm", False)
                 and mode in {"sync", "colocate_async", "separate_async"}
+                # Async capture retains an immutable serving-version snapshot.
+                # Only dispatch it to training workers on a training opportunity.
+                and (
+                    mode == "sync"
+                    or (
+                        training.get("mode", "online") != "collect_only"
+                        and scheduler.training_opportunity(
+                            self.global_steps, schedule_config
+                        ).due
+                    )
+                )
                 and (
                     local_updates == 1
                     or int(getattr(self, "local_trigger_step", 0)) == 0
@@ -4293,10 +4312,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     )
                 self._speco_rollout_prepared_head_step = int(self.global_steps)
         started = time.perf_counter()
-        event = self._speco_get_drafter_scheduler().on_before_actor_update(
+        event = scheduler.on_before_actor_update(
             BeforeActorUpdateContext(
                 schedule_context=self._speco_drafter_schedule_context(),
-                config=self._speco_drafter_schedule_config(),
+                config=schedule_config,
                 allow_quota_topup=allow_quota_topup,
                 drafter_frozen=bool(getattr(self, "_speco_drafter_frozen", False)),
                 idle_continuation_plan=idle_continuation_plan,
@@ -6004,16 +6023,19 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 owner_count = max(owner_count, int(routed_owner_count))
         return max(int(owner_count), 1)
 
-    def _speco_collect_generation_samples(self, gen_batch_output: Any) -> int:
+    def _speco_collect_generation_samples(
+        self, gen_batch_output: Any, *, collection_plan=None
+    ) -> int:
         self._speco_last_raw_drafter_samples = 0
         direct_collected = int(getattr(self, "_speco_direct_collected_samples", 0) or 0)
         self._speco_last_collected_samples = direct_collected
         self._speco_last_collected_step = (
             int(self.global_steps) if direct_collected > 0 else None
         )
-        collection_plan = self._speco_plan_drafter_collection(
-            self._speco_rollout_collection_source()
-        )
+        if collection_plan is None:
+            collection_plan = self._speco_plan_drafter_collection(
+                self._speco_rollout_collection_source()
+            )
         self._speco_log_drafter_collection_plan(collection_plan)
         self._speco_last_collect_interval_matched = int(
             collection_plan.collect_interval_matched
@@ -6083,12 +6105,17 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             return 0
 
         dispatch_bucket_count = self._speco_dispatch_bucket_count()
-        bubble_owner_ranks = self._speco_bubble_collection_owner_ranks()
+        owner_ranks = self._speco_bubble_collection_owner_ranks()
+        if not owner_ranks and self.__dict__.get("_speco_async_head_paths") is not None:
+            # Rollout replicas and drafter data owners are separate. A full-group
+            # update needs data on every owner even when only one replica exported.
+            mapping = self._speco_owner_route_mapping()
+            if mapping:
+                owner_ranks = tuple(sorted({int(rank) for rank in mapping}))
         routed_owners = None
-        if bubble_owner_ranks:
+        if owner_ranks:
             routed_owners = [
-                bubble_owner_ranks[index % len(bubble_owner_ranks)]
-                for index in range(len(samples))
+                owner_ranks[index % len(owner_ranks)] for index in range(len(samples))
             ]
             for index, sample in enumerate(samples):
                 sample.setdefault("source_replica_rank", sample.get("replica_rank"))
@@ -6365,19 +6392,17 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             and source is not None
             and source[0] == int(self.global_steps)
         ):
-            import torch
+            from verl_speco.integration.tensor_wire import load_versioned_head
 
             if source[1] not in async_paths:
                 raise RuntimeError("Missing immutable serving target head")
-            payload = torch.load(
-                async_paths[source[1]], map_location="cpu", weights_only=False
-            )
-            if payload.get("source_target_version") != source[1]:
-                raise RuntimeError("Serving target head version mismatch")
+            load_started = time.perf_counter()
+            payload = load_versioned_head(async_paths[source[1]], source[1])
+            load_seconds = time.perf_counter() - load_started
             return self._speco_dispatch_target_lm_head_payload(
                 payload,
                 sync_started=sync_started,
-                fetch_elapsed=0.0,
+                fetch_elapsed=load_seconds,
                 selected_rows=0,
                 source_vocab_size=0,
             )

@@ -53,7 +53,9 @@ def test_window_publishes_before_request_completion_without_chunk_archives(
         load_window(tmp_path)
 
 
-def test_window_rejects_conflicting_replay(tmp_path, monkeypatch):
+@pytest.mark.parametrize("strict", [False, True])
+def test_window_rejects_conflicting_replay(tmp_path, monkeypatch, strict, caplog):
+    monkeypatch.setenv("SPECO_CAPTURE_VERIFY_TRANSPORT", "1" if strict else "0")
     monkeypatch.setattr(capture, "capture_root", lambda: tmp_path)
     plan = {"start": 0, "end": 2, "sample_id": "s"}
     payload = {
@@ -66,8 +68,16 @@ def test_window_rejects_conflicting_replay(tmp_path, monkeypatch):
     }
     write_window(tmp_path, payload, plan)
     payload["token_ids"][0] = 2
-    with pytest.raises(RuntimeError, match="Conflicting"):
+    if strict:
+        with pytest.raises(RuntimeError, match="previous_fragment position=0 first_token=1 next_token=2"):
+            write_window(tmp_path, payload, plan)
+    else:
         write_window(tmp_path, payload, plan)
+        assert "previous_fragment position=0 first_token=1 next_token=2" in caplog.text
+        assert (tmp_path / "skipped").exists()
+        payload["positions"][0] = 1
+        write_window(tmp_path, payload, plan)
+        assert not (tmp_path / "window.ready").exists()
 
 
 def test_window_budget_exhaustion_is_visible_not_partial_success(tmp_path, monkeypatch):
@@ -307,6 +317,7 @@ def test_sparse_window_flushes_once_and_rejects_conflicting_fragment(
     import numpy as np
 
     monkeypatch.setattr(capture, "capture_root", lambda: tmp_path)
+    monkeypatch.setenv("SPECO_CAPTURE_VERIFY_TRANSPORT", "1")
     flushes = []
     original = np.memmap.flush
 
@@ -341,3 +352,30 @@ def test_sparse_window_flushes_once_and_rejects_conflicting_fragment(
     result, _ = load_window(tmp_path)
     assert result["token_ids"].tolist() == [10, 11, 12]
     assert len(flushes) == 1
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_overlapping_prefix_keeps_exact_conflict_position(tmp_path, monkeypatch, sparse):
+    monkeypatch.setenv("SPECO_CAPTURE_VERIFY_TRANSPORT", "1")
+    monkeypatch.setattr(capture, "capture_root", lambda: tmp_path)
+    plan = {"sample_id": "r", "start": 10, "end": 15}
+    positions = [10, 12] if sparse else [10, 11, 12]
+    first = {
+        "positions": torch.tensor(positions), "token_ids": torch.tensor(positions),
+        "hidden_states": torch.ones(len(positions), 2, dtype=torch.bfloat16),
+        "layer_ids": [1], "layout": "aux", "last_hidden_norm": "post_norm",
+        "_decode_span": (0, 13, 0, 10, len(positions)), "_submitted_at": 2.0,
+    }
+    write_window(tmp_path, first, plan)
+    incoming = dict(first, positions=torch.arange(10, 14), token_ids=torch.arange(10, 14),
+                    hidden_states=torch.ones(4, 2, dtype=torch.bfloat16),
+                    _decode_span=(0, 14, 0, 10, 4), _submitted_at=1.0)
+    incoming["hidden_states"][2, 1] = 3
+    with pytest.raises(RuntimeError, match="position=12") as error:
+        write_window(tmp_path, incoming, plan)
+    detail = str(error.value)
+    assert "compared_position_bounds=[10,13)" in detail
+    assert f"distinct_positions_compared={len(positions)} " in detail
+    assert "incoming_submit=1.0" in detail
+    expected = "None" if sparse else "((0, 13, 0, 10, 3), 2.0)"
+    assert f"previous_decode_and_submit={expected}" in detail
+    assert not (tmp_path / "window.ready").exists()

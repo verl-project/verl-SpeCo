@@ -335,13 +335,38 @@ def capture_sampled_rows(
 
     group = (
         queue.window_batch()
-        if any(plan.get("window_store") for _, _, plan in selected)
+        if any(
+            plan.get("window_store") or plan.get("reference_capacity_fallback")
+            for _, _, plan in selected
+        )
         else nullcontext(None)
     )
     with group as pending:
         _export_selected_rows(
             runner, state, sampler_output, selected, layer_ids, queue, pending
         )
+
+
+class _CopyGroupFence:
+    def __init__(self, stream):
+        self.stream = stream
+        self.event = None
+        self.recorded = False
+        self.complete = False
+
+    def record(self):
+        self.recorded = True
+        try:
+            self.event = self.stream.record_event()
+        except RuntimeError:
+            # The worker still owns the pinned buffers. Fall back to waiting
+            # on the stream, so the normal per-window failure cleanup can run.
+            logger.exception("Unable to record grouped rollout copy event")
+
+    def synchronize(self):
+        if not self.complete:
+            (self.event if self.event is not None else self.stream).synchronize()
+            self.complete = True
 
 
 def _export_selected_rows(
@@ -351,17 +376,30 @@ def _export_selected_rows(
 
     batch = runner.input_batch
     timing_stride = int(os.getenv("SPECO_CAPTURE_GPU_TIMING_STRIDE", "0"))
+    fence = None
+    counts = getattr(sampler_output, "speco_num_sampled", None)
+    rejected_counts = getattr(sampler_output, "speco_num_rejected", None)
+    if rejected_counts is not None:
+        counts = rejected_counts
+    iteration_counts = None
     for index, request_id, plan in selected:
         directory = plan_directory(plan)
         # The frontend owns this directory. Cancellation removes the live marker.
+        if not (directory / "live").exists():
+            continue
         if (
-            not (directory / "live").exists()
-            or (directory / "error").exists()
+            (directory / "error").exists()
             or (directory / "skipped").exists()
             # A recomputed request may revisit this range long after its
             # immutable training window has already been published.
             or (plan.get("window_store") and (directory / "window.ready").exists())
         ):
+            # V2 keeps a worker-local map of live request IDs. Once this
+            # exact plan is terminal, later decode iterations need no adapter
+            # or filesystem probes for it. Already submitted copies still drain.
+            plans = getattr(runner, "_speco_capture_plans", None)
+            if plans is not None and plans.get(request_id) is plan:
+                del plans[request_id]
             continue
         begin = int(runner.query_start_loc.np[index])
         scheduled = int(state.scheduler_output.num_scheduled_tokens[request_id])
@@ -398,7 +436,7 @@ def _export_selected_rows(
         size += (hi - lo) * (runner.input_ids.gpu.element_size() + 8) * 3
         size += 16  # owned device/host acceptance-count scalar
         if not queue.reserve(size):
-            (directory / "skipped").touch()
+            (directory / "skipped").write_text("export_capacity")
             logger.warning(
                 "Skipped capture sample %s: export capacity exhausted",
                 plan["sample_id"],
@@ -410,7 +448,13 @@ def _export_selected_rows(
         gpu_start = gpu_copy_start = None
         try:
             snapshot_submit_started = time.perf_counter()
-            if parts[0].is_cuda and (
+            device = parts[0].device
+            device_api = (
+                torch.get_device_module(device)
+                if device.type in {"cuda", "npu"}
+                else None
+            )
+            if device_api is not None and (
                 os.getenv("SPECO_CAPTURE_DIAGNOSTICS") == "1"
                 or (
                     plan.get("window_store")
@@ -418,21 +462,32 @@ def _export_selected_rows(
                     and next(_GPU_TIMING_SEQUENCE) % timing_stride == 0
                 )
             ):
-                gpu_start = torch.cuda.Event(enable_timing=True)
-                gpu_start.record(torch.cuda.current_stream(parts[0].device))
+                gpu_start = device_api.Event(enable_timing=True)
+                gpu_start.record(device_api.current_stream(device))
             # cat and clone run on the forward stream, so next graph execution
             # cannot overwrite their source before these snapshots are complete.
             snapshot = torch.cat(parts, dim=-1).detach()
             token_snapshot = runner.input_ids.gpu[selection].detach().clone()
             snapshot_host_s = time.perf_counter() - snapshot_submit_started
-            sampled = sampler_output.sampled_token_ids[index]
-            counts = getattr(sampler_output, "speco_num_sampled", None)
-            count_snapshot = (
-                counts[index].detach().clone()
-                if counts is not None
-                else ((sampled >= 0) & (sampled < batch.vocab_size)).sum()
-            )
-            if os.getenv("SPECO_CAPTURE_GPU_FILTER") == "1":
+            if counts is None:
+                sampled = sampler_output.sampled_token_ids[index]
+                count_snapshot = ((sampled >= 0) & (sampled < batch.vocab_size)).sum()
+            elif len(selected) == 1:
+                count_snapshot = counts[index].detach().clone()
+            else:
+                # One owned count vector per decode iteration. Slice views keep
+                # the snapshot alive even if the runner reuses its sampler output.
+                if iteration_counts is None:
+                    iteration_counts = counts[: len(batch.req_ids)].detach().clone()
+                count_snapshot = iteration_counts[index]
+            if (
+                rejected_counts is not None
+                and os.getenv("SPECO_CAPTURE_GPU_FILTER") == "1"
+            ):
+                keep = (scheduled - count_snapshot).clamp(min=0, max=scheduled)
+                mask = torch.arange(lo, hi, device=device) < start + keep
+                snapshot, token_snapshot = snapshot[mask], token_snapshot[mask]
+            elif os.getenv("SPECO_CAPTURE_GPU_FILTER") == "1":
                 snapshot, token_snapshot = filter_accepted_snapshot(
                     snapshot,
                     token_snapshot,
@@ -444,33 +499,48 @@ def _export_selected_rows(
                 )
             captured_rows = snapshot.shape[0]
             d2h_submit_started = time.perf_counter()
-            if snapshot.is_cuda:
+            if device_api is not None:
                 from verl_speco.producer.capture_buffer_pool import CaptureBufferPool
 
                 pool = getattr(runner, "_speco_capture_buffer_pool", None)
                 if pool is None:
                     pool = runner._speco_capture_buffer_pool = CaptureBufferPool()
                 ready = pool.acquire_event(snapshot.device, gpu_start is not None)
-                ready.record(torch.cuda.current_stream(snapshot.device))
+                ready.record(device_api.current_stream(device))
                 stream = getattr(runner, "_speco_capture_copy_stream", None)
                 if stream is None:
-                    stream = runner._speco_capture_copy_stream = torch.cuda.Stream(
-                        device=snapshot.device
+                    stream = runner._speco_capture_copy_stream = device_api.Stream(
+                        device=device
                     )
                 hidden = pool.acquire(snapshot)
                 ids = pool.acquire(token_snapshot)
                 count = pool.acquire(count_snapshot)
                 owned_buffers = (hidden, ids, count)
                 stream.wait_event(ready)
-                with torch.cuda.stream(stream):
+                with device_api.stream(stream):
                     if gpu_start is not None:
-                        gpu_copy_start = torch.cuda.Event(enable_timing=True)
+                        gpu_copy_start = device_api.Event(enable_timing=True)
                         gpu_copy_start.record(stream)
                     hidden.copy_(snapshot, non_blocking=True)
                     ids.copy_(token_snapshot, non_blocking=True)
                     count.copy_(count_snapshot, non_blocking=True)
-                    done = pool.acquire_event(snapshot.device, gpu_start is not None)
-                    done.record(stream)
+                    grouped = (
+                        pending is not None
+                        and (
+                            plan.get("window_store")
+                            or plan.get("reference_capacity_fallback")
+                        )
+                        and gpu_start is None
+                    )
+                    if grouped:
+                        if fence is None or fence.recorded:
+                            fence = _CopyGroupFence(stream)
+                        done = fence
+                    else:
+                        done = pool.acquire_event(
+                            snapshot.device, gpu_start is not None
+                        )
+                        done.record(stream)
                 snapshot.record_stream(stream)
                 token_snapshot.record_stream(stream)
                 count_snapshot.record_stream(stream)
@@ -479,7 +549,7 @@ def _export_selected_rows(
                     pool=pool,
                     buffers=owned_buffers,
                     device=snapshot.device,
-                    events=(ready, done),
+                    events=(ready,) if grouped else (ready, done),
                     timing=gpu_start is not None,
                 ):
                     pool.release(buffers)
@@ -495,7 +565,7 @@ def _export_selected_rows(
                     - snapshot_submit_started,
                     "snapshot_host_s": snapshot_host_s,
                     "d2h_submit_host_s": time.perf_counter() - d2h_submit_started
-                    if snapshot.is_cuda
+                    if device_api is not None
                     else 0.0,
                     "export_bytes": sum(
                         t.numel() * t.element_size() for t in (hidden, ids, count)
@@ -506,9 +576,11 @@ def _export_selected_rows(
                 "layer_ids": layer_ids,
                 "layout": plan["layout"],
                 "last_hidden_norm": "post_norm",
-                "positions": torch.arange(lo, lo + captured_rows),
                 "sample_id": plan["sample_id"],
             }
+
+            if device_api is not None and grouped:
+                payload["_copy_fence"] = fence
 
             def finish_copy(
                 event=done,
@@ -516,24 +588,23 @@ def _export_selected_rows(
                 accepted=count,
                 offset=start,
                 first_position=lo,
+                num_rows=captured_rows,
                 fixed_window=bool(plan.get("window_store")),
                 total=scheduled,
                 draft_count=drafts,
+                native_rejections=rejected_counts is not None,
                 snapshot_start=gpu_start,
-                snapshot_end=ready if snapshot.is_cuda else None,
+                snapshot_end=ready if device_api is not None else None,
                 copy_start=gpu_copy_start,
-                original_hidden=snapshot,
-                original_ids=token_snapshot,
-                original_count=count_snapshot,
-                verify_transport=os.getenv("SPECO_CAPTURE_VERIFY_TRANSPORT") == "1",
+                originals=[snapshot, token_snapshot, count_snapshot]
+                if os.getenv("SPECO_CAPTURE_VERIFY_TRANSPORT") == "1"
+                else None,
             ):
                 if event is not None:
                     event.synchronize()
-                if verify_transport:
-                    for value, original in (
-                        (data["hidden_states"], original_hidden),
-                        (data["token_ids"], original_ids),
-                        (accepted, original_count),
+                if originals is not None:
+                    for value, original in zip(
+                        (data["hidden_states"], data["token_ids"], accepted), originals
                     ):
                         if not torch.equal(
                             value.contiguous().reshape(-1).view(torch.uint8),
@@ -546,6 +617,7 @@ def _export_selected_rows(
                             raise RuntimeError(
                                 "Runner snapshot and CPU export differ bitwise"
                             )
+                    originals.clear()
                     data["transport_snapshot_verified"] = True
                 if snapshot_start is not None:
                     data["capture_timing"].update(
@@ -553,21 +625,37 @@ def _export_selected_rows(
                         d2h_gpu_s=copy_start.elapsed_time(event) / 1000,
                     )
                 # Read the scalar only after D2H completes, outside the runner.
-                keep = confirmed_row_count(total, draft_count, int(accepted))
+                count_value = int(accepted)
+                if native_rejections:
+                    if not 0 <= count_value <= total:
+                        raise RuntimeError("Invalid native rejected row count")
+                    keep = total - count_value
+                else:
+                    keep = confirmed_row_count(total, draft_count, count_value)
+                length = min(num_rows, max(0, offset + keep - first_position))
                 if fixed_window:
-                    # The CPU window writer finishes before the pinned buffers recycle.
-                    # Positions form a contiguous prefix, so a slice needs no gather.
-                    length = max(0, offset + keep - first_position)
-                    for field in ("hidden_states", "token_ids", "positions"):
-                        data[field] = data[field][:length]
-                    return
-                valid = data["positions"] < offset + keep
-                for field in ("hidden_states", "token_ids", "positions"):
-                    data[field] = data[field][valid]
+                    # Already on the background writer after the copy fence.
+                    data["_decode_span"] = (
+                        offset,
+                        total,
+                        total - keep,
+                        first_position,
+                        length,
+                    )
+                data["positions"] = torch.arange(
+                    first_position, first_position + length
+                )
+                for field in ("hidden_states", "token_ids"):
+                    # Chunk serialization must not retain a large backing storage.
+                    prefix = data[field][:length]
+                    data[field] = prefix if fixed_window else prefix.clone()
 
             submit = (
                 pending
-                if plan.get("window_store") and pending is not None
+                if pending is not None
+                and (
+                    plan.get("window_store") or plan.get("reference_capacity_fallback")
+                )
                 else queue.submit_reserved
             )
             submit(
@@ -575,8 +663,16 @@ def _export_selected_rows(
                 payload,
                 size=size,
                 wait=finish_copy,
-                owners=(snapshot, token_snapshot, count_snapshot, hidden, ids, count),
+                owners=(
+                    hidden,
+                    ids,
+                    count,
+                ),  # GPU lifetimes are guarded by record_stream.
             )
+            submitted = getattr(runner, "_speco_submitted_by_step", None)
+            if submitted is not None:
+                step = plan["global_step"]
+                submitted[step] = submitted.get(step, 0) + 1
             if os.getenv("SPECO_CAPTURE_DIAGNOSTICS") == "1" or logger.isEnabledFor(
                 logging.DEBUG
             ):
@@ -596,7 +692,9 @@ def _export_selected_rows(
             # Copies may have been launched before a submission error. Wait
             # before dropping pinned buffers and releasing their reservation.
             try:
-                if done is not None:
+                if isinstance(done, _CopyGroupFence):
+                    stream.synchronize()
+                elif done is not None:
                     done.synchronize()
                 elif stream is not None:
                     stream.synchronize()
@@ -731,6 +829,10 @@ def install_runner_capture() -> None:
     capture_trace("runner_hooks_installed version=%s file=%s", installed, __file__)
 
 
+class CaptureReplayConflict(RuntimeError):
+    """Overlapping chunks disagree about a captured row."""
+
+
 def load_sample(
     plan: dict[str, Any], prompt: list[int], response: list[int]
 ) -> dict[str, Any] | None:
@@ -835,7 +937,16 @@ def load_sample(
             if p in rows:
                 # Fail closed rather than silently choosing stale replay data.
                 if rows[p][1] != token or not torch.equal(rows[p][0], h):
-                    raise RuntimeError("Conflicting recomputed capture position")
+                    previous, previous_token = rows[p]
+                    expected = prompt + response
+                    delta = None
+                    if previous.shape == h.shape and h.numel():
+                        delta = (previous.float() - h.float()).abs().max().item()
+                    raise CaptureReplayConflict(
+                        f"position={p} first_token={previous_token} next_token={token} "
+                        f"expected_token={expected[p] if 0 <= p < len(expected) else None} "
+                        f"max_abs_hidden_diff={delta}"
+                    )
             rows[p] = (h, token)
     tokens = prompt + response
     positions = list(range(start, end))
@@ -1003,13 +1114,15 @@ async def generate_with_capture(
         return await generate(*args, **kwargs)
     # Replica-local admission happens before any await, so concurrent requests
     # cannot exceed the configured per-step sample/token budgets.
-    budget = getattr(server, "_speco_capture_budget", None)
-    if budget is None or budget[0] != step:
-        budget = server._speco_capture_budget = [step, 0, 0]
+    # Async requests from an earlier collection step may arrive after a newer one.
+    budgets = getattr(server, "_speco_capture_budgets", None)
+    if budgets is None:
+        budgets = server._speco_capture_budgets = {}
+    budget = budgets.setdefault(step, [0, 0])
     sample_limit = int(training.get("max_collect_samples_per_step_per_replica", 16))
     token_limit = int(training.get("max_collect_tokens_per_step_per_replica", 16384))
     if (
-        budget[1] == 0
+        budget[0] == 0
         and getattr(server, "_speco_capture_budget_logged_step", None) != step
     ):
         logger.warning(
@@ -1033,9 +1146,9 @@ async def generate_with_capture(
         / 2**64
     )
     reason = None
-    if sample_limit > 0 and budget[1] >= sample_limit:
+    if sample_limit > 0 and budget[0] >= sample_limit:
         reason = "sample_budget"
-    elif token_limit > 0 and budget[2] + rows > token_limit:
+    elif token_limit > 0 and budget[1] + rows > token_limit:
         reason = "token_budget"
     elif fraction >= float(training.get("collection_sample_rate", 1.0)):
         reason = "sample_rate"
@@ -1047,8 +1160,8 @@ async def generate_with_capture(
                 step,
                 server.replica_rank,
                 reason,
+                budget[0],
                 budget[1],
-                budget[2],
                 sample_limit,
                 token_limit,
             )
@@ -1061,8 +1174,8 @@ async def generate_with_capture(
             server.replica_rank,
         )
         return await generate(*args, **kwargs)
-    budget[1] += 1
-    budget[2] += rows
+    budget[0] += 1
+    budget[1] += rows
     plan["target_version"] = serving_step
     plan["request_id"] = request_id
     plan["layout"] = resolve_drafter_hidden_states_layout(
@@ -1121,6 +1234,14 @@ async def generate_with_capture(
         if training.get("vllm_capture_reference", False):
             from verl_speco.integration.rollout_reference import submit
 
+            if plan.get("reference_capacity_fallback") and any(
+                directory.glob("*.pending")
+            ):
+                # The final spool size is known only after worker-owned writes finish.
+                # Leave chunk deserialization and sample assembly to the consumer.
+                from verl_speco.producer.feature_export import wait_for_exports
+
+                await asyncio.to_thread(wait_for_exports, directory)
             reference = submit(
                 plan, prompt, list(output.token_ids), request_id, serving_step
             )
@@ -1137,9 +1258,24 @@ async def generate_with_capture(
                 reference_owned = True
                 return output
         load_started = time.perf_counter()
-        sample = await asyncio.to_thread(
-            load_sample, plan, prompt, list(output.token_ids)
-        )
+        try:
+            sample = await asyncio.to_thread(
+                load_sample, plan, prompt, list(output.token_ids)
+            )
+        except CaptureReplayConflict as exc:
+            if os.getenv("SPECO_CAPTURE_VERIFY_TRANSPORT") == "1":
+                raise
+            output.extra_fields["_speco_capture_skipped_replay_conflict"] = 1
+            output.extra_fields["_speco_capture_rows"] = 0
+            logger.warning(
+                "Skipping drafter sample after conflicting replay: request=%s sample=%s step=%s replica=%s %s",
+                request_id,
+                plan["sample_id"],
+                step,
+                server.replica_rank,
+                exc,
+            )
+            return output
         output.extra_fields["_speco_capture_skipped_capacity"] = int(
             (directory / "skipped").exists()
         )

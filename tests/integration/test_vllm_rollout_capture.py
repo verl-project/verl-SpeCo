@@ -477,6 +477,93 @@ def test_frontend_collects_once_without_replay(directory, serving_step):
     assert list(directory.iterdir()) == []
 
 
+@pytest.mark.parametrize("chunk_limit", [0, 1 << 20])
+def test_capacity_fallback_chunk_handoff(directory, monkeypatch, chunk_limit):
+    from verl_speco.integration import rollout_reference as references
+
+    monkeypatch.setenv("SPECO_REFERENCE_MAX_BYTES", "65536")
+    monkeypatch.setenv("SPECO_REFERENCE_SAMPLE_BYTES", "65536")
+    monkeypatch.setenv("SPECO_REFERENCE_CHUNK_MAX_BYTES", str(chunk_limit))
+    occupied = references._reserve({})
+    assert occupied is not None
+    server = NS(global_steps=1, replica_rank=0, config=NS(response_length=2))
+    training = {
+        capture.CAPTURE_FLAG: True,
+        "collect_interval_steps": 1,
+        "vllm_capture_reference": True,
+        "hidden_state_window_tokens_per_sample": 2,
+        "hidden_state_window_min_rows": 1,
+    }
+
+    async def generate(prompt_ids, sampling_params, request_id):
+        p = sampling_params["extra_args"][capture.CAPTURE_KEY]
+        assert p["reference_capacity_fallback"]
+        runner, state = runner_and_state([p], [2], [[3, 4]], [1])
+        capture.capture_sampled_rows(
+            runner, state, NS(sampled_token_ids=torch.tensor([[4, 5]]))
+        )
+        return NS(token_ids=[4, 5], stop_reason="completed", extra_fields={})
+
+    output = asyncio.run(
+        capture.generate_with_capture(
+            server,
+            generate,
+            ([1, 2, 3], {"max_tokens": 2}, "request"),
+            {},
+            {"speculative_algorithm": "EAGLE3", "training": training},
+        )
+    )
+    sample = output.extra_fields["drafter_sample"]
+    if chunk_limit:
+        handle = sample
+        assert handle["budget"]["chunks"]
+        prefetch = references.ReferencePrefetcher()
+        try:
+            assert prefetch.submit(handle)
+            sample = prefetch.take(handle)
+        finally:
+            prefetch.close()
+        references.begin_collection([handle])
+        references.finish_collection([handle], collected=True)
+        references.acknowledge(handle)
+        assert not capture.plan_directory(handle["plan"]).exists()
+        assert not list((directory / ".reference-chunk-budget").rglob("*.reservation"))
+    assert sample["request_id"] == "request" and sample["target_version"] == 1
+    assert sample["_speco_reference_capacity_fallback"]
+    assert sample["hidden_positions"].tolist() == [[2, 3]]
+    references._release({"budget": occupied})
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_frontend_conflicting_replay_preserves_generation(
+    directory, monkeypatch, strict
+):
+    monkeypatch.setenv("SPECO_CAPTURE_VERIFY_TRANSPORT", "1" if strict else "0")
+    server = NS(global_steps=5, replica_rank=0, config=NS(response_length=2))
+    drafter = {"speculative_algorithm": "EAGLE3", "training": {
+        capture.CAPTURE_FLAG: True, "collect_interval_steps": 5,
+        "hidden_state_window_tokens_per_sample": 2, "hidden_state_window_min_rows": 1}}
+
+    async def generate(prompt_ids, sampling_params, request_id):
+        p = sampling_params["extra_args"][capture.CAPTURE_KEY]
+        for offset in (0, 1):
+            runner, state = runner_and_state([p], [2], [[3, 4]], [1])
+            state.aux_hidden_states[0].add_(offset)
+            capture.capture_sampled_rows(runner, state, NS(sampled_token_ids=torch.tensor([[4, 5]])))
+        return NS(token_ids=[4, 5], stop_reason="completed", extra_fields={})
+
+    call = capture.generate_with_capture(server, generate, ([1, 2, 3], {"max_tokens": 2}, "r"), {}, drafter)
+    if strict:
+        with pytest.raises(capture.CaptureReplayConflict, match="expected_token=3"):
+            asyncio.run(call)
+    else:
+        result = asyncio.run(call)
+        assert result.token_ids == [4, 5]
+        assert result.extra_fields["_speco_capture_skipped_replay_conflict"] == 1
+        assert "drafter_sample" not in result.extra_fields
+    assert list(directory.iterdir()) == []
+
+
 def test_frontend_failure_cleans_up(directory):
     server = NS(global_steps=5, replica_rank=0, config=NS(response_length=2))
     drafter = {
@@ -594,7 +681,9 @@ def test_capture_config_does_not_gate_algorithm_names(algorithm):
     )
 
 
-def test_v2_adapter_uses_native_acceptance_counts(directory, monkeypatch):
+@pytest.mark.parametrize("gpu_filter", ["0", "1"])
+def test_v2_adapter_uses_native_acceptance_counts(directory, monkeypatch, gpu_filter):
+    monkeypatch.setenv("SPECO_CAPTURE_GPU_FILTER", gpu_filter)
     import sys
     import types
     from verl_speco.integration.vllm_rollout_capture_v2 import capture_v2_rows
@@ -602,12 +691,12 @@ def test_v2_adapter_uses_native_acceptance_counts(directory, monkeypatch):
     module = types.ModuleType("vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils")
     module.get_eagle3_aux_layers_from_config = lambda _: (1, 3)
     monkeypatch.setitem(sys.modules, module.__name__, module)
-    p = plan(end=4)
+    p = plan(end=5)
     open_plan(p)
     old, state = runner_and_state([p], [2], [[3, 4, 99]], [2])
     batch = NS(
         req_ids=["r0"],
-        num_draft_tokens_per_req=[2],
+        num_draft_tokens_per_req=[0],
         num_computed_tokens_np=[2],
         query_start_loc_np=[0, 3],
         num_scheduled_tokens=[3],
@@ -629,8 +718,31 @@ def test_v2_adapter_uses_native_acceptance_counts(directory, monkeypatch):
         torch.tensor([1]),
     )
     capture_v2_rows(runner, state, result)
-    sample = capture.load_sample(p, [1, 2, 3], [4, 5])
-    assert sample["hidden_positions"].tolist() == [[2, 3]]
+    from verl_speco.producer.feature_export import wait_for_exports
+
+    wait_for_exports(capture.plan_directory(p))
+    chunks = list(capture.plan_directory(p).glob("*.pt"))
+    assert len(chunks) == 1
+    assert torch.load(chunks[0], weights_only=True)["positions"].tolist() == [2, 3]
+    (capture.plan_directory(p) / "skipped").write_text("replay_conflict")
+    capture_v2_rows(runner, state, result)
+    assert not runner._speco_capture_plans
+    assert list(capture.plan_directory(p).glob("*.pt")) == chunks
+
+
+@pytest.mark.parametrize("terminal", ["window.ready", "skipped", "error"])
+def test_v2_retires_terminal_reference_after_window(directory, terminal):
+    from verl_speco.integration.vllm_rollout_capture_v2 import capture_v2_rows
+
+    p = dict(plan(end=4), window_store=True)
+    open_plan(p)
+    runner = NS(_speco_capture_plans={"r": p})
+    state = NS(input_batch=NS(req_ids=["r"], num_computed_tokens_np=[4], num_scheduled_tokens=[1]))
+    capture_v2_rows(runner, state, None)
+    assert runner._speco_capture_plans == {"r": p}
+    (capture.plan_directory(p) / terminal).touch()
+    capture_v2_rows(runner, state, None)
+    assert not runner._speco_capture_plans
 
 
 def test_final_request_score_is_attached_before_idle_event(monkeypatch):
@@ -699,3 +811,45 @@ def test_device_acceptance_compaction_matches_cpu_filter(
     expected = tokens < confirmed_row_count(scheduled, drafts, accepted)
     assert torch.equal(actual_h, hidden[expected])
     assert torch.equal(actual_t, tokens[expected])
+
+def test_interleaved_collection_steps_share_original_step_budget(directory):
+    server = NS(global_steps=4, replica_rank=0, config=NS(response_length=4))
+    training = {
+        capture.CAPTURE_FLAG: True,
+        "collect_interval_steps": 2,
+        "max_collect_samples_per_step_per_replica": 1,
+        "hidden_state_window_tokens_per_sample": 2,
+        "hidden_state_window_min_rows": 1,
+    }
+    admitted = []
+
+    async def generate(prompt_ids, sampling_params, request_id):
+        admitted.append(capture.CAPTURE_KEY in sampling_params.get("extra_args", {}))
+        return NS(token_ids=[], stop_reason="aborted", extra_fields={})
+
+    for index, step in enumerate([2, 4, 2]):
+        asyncio.run(capture.generate_with_capture(
+            server, generate, ([1, 2, 3], {"max_tokens": 2}, str(index)), {},
+            {"speculative_algorithm": "EAGLE3", "training": training}, collection_step=step,
+        ))
+    assert admitted == [True, True, False]
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_v2_only_registers_plans_on_tp_writer(monkeypatch, rank):
+    from verl_speco.integration.vllm_rollout_capture_v2 import install_v2_capture
+
+    class Runner:
+        def add_requests(self, output):
+            return output
+
+        _remove_request = sample_tokens = sample = add_requests
+
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu.model_runner", NS(GPUModelRunner=Runner))
+    monkeypatch.setitem(sys.modules, "vllm.distributed", NS(get_tp_group=lambda: NS(rank_in_group=rank)))
+    install_v2_capture()
+    runner = Runner()
+    runner.vllm_config = NS(parallel_config=NS(tensor_parallel_size=2))
+    plan = {"start": 2, "end": 4}
+    output = NS(scheduled_new_reqs=[NS(req_id="r", sampling_params=NS(extra_args={capture.CAPTURE_KEY: plan}))])
+    assert runner.add_requests(output) is output
+    assert runner._speco_capture_plans == ({"r": plan} if rank == 0 else {})

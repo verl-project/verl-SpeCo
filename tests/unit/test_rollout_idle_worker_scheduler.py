@@ -1025,6 +1025,9 @@ def test_first_optimizer_quota_starts_at_ready_safe_point_on_longer_group(
         data_status=replace(_status("0"), data_version=2), global_step=2, config=config
     )
     assert scheduler.needs_idle_optimizer_bootstrap(config)
+    assert not scheduler.needs_idle_optimizer_bootstrap(
+        replace(config, rollout_versioned_heads=True)
+    )
     plan = scheduler._plan_training_quota_topup(
         replace(_context(), global_step=2), config
     )
@@ -2364,6 +2367,12 @@ def test_quota_cold_idle_writer_without_deadline_requires_bootstrap(
     )
 
     plan = scheduler.prepare_training_plan(_context(), config)
+
+    rollout_plan = scheduler.prepare_training_plan(
+        _context(), replace(config, rollout_versioned_heads=True)
+    )
+    assert not rollout_plan.launch
+    assert rollout_plan.reason == "cold_writer_wait_for_runtime_deadline"
 
     # Legacy/model prewarm flags cannot prove optimizer initialization.
     assert not plan.launch

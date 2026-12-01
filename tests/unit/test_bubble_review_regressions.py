@@ -2847,7 +2847,17 @@ def test_directly_committed_rollout_still_registers_head_source():
 
 
 @pytest.mark.parametrize("mode", ["colocate_async", "separate_async"])
-def test_rollout_head_admission_ignores_unused_sync_local_updates(mode):
+@pytest.mark.parametrize(
+    "interval,training_mode,expect_head",
+    [
+        (2, "online", True),
+        (100, "online", False),
+        (2, "collect_only", False),
+    ],
+)
+def test_rollout_head_admission_ignores_unused_sync_local_updates(
+    mode, interval, training_mode, expect_head
+):
     def nested(config, path, default):
         node = config
         for key in path:
@@ -2879,22 +2889,28 @@ def test_rollout_head_admission_ignores_unused_sync_local_updates(mode):
     driver._speco_rollout_collected_target = (2, 1)
     driver._speco_rollout_idle_worker_enabled = lambda: False
     driver._speco_drafter_training_config = lambda: {
-        "collect_hidden_states_from_vllm": True
+        "collect_hidden_states_from_vllm": True,
+        "mode": training_mode,
     }
     calls = []
     driver._speco_start_target_lm_head_weight_sync = lambda plan: (
         calls.append("head") or {"drafter/target_lm_head_synced": 1},
         None,
     )
-    driver._speco_drafter_schedule_context = driver._speco_drafter_schedule_config = (
-        lambda: None
+    driver._speco_drafter_schedule_context = lambda: None
+    driver._speco_drafter_schedule_config = lambda: DrafterScheduleConfig(
+        training_interval_steps=interval
     )
     driver._speco_get_drafter_scheduler = lambda: SimpleNamespace(
+        training_opportunity=DrafterScheduler().training_opportunity,
         on_before_actor_update=lambda context: calls.append("schedule")
-        or SimpleNamespace(metrics={})
+        or SimpleNamespace(metrics={}),
     )
     driver._speco_on_before_actor_update()
-    assert calls == ["head", "schedule"]
+    assert calls == (["head", "schedule"] if expect_head else ["schedule"])
+    assert getattr(driver, "_speco_rollout_prepared_head_step", None) == (
+        2 if expect_head else None
+    )
 
 
 def test_rollout_replay_plan_pins_data_head_while_actor_plan_keeps_current_head():

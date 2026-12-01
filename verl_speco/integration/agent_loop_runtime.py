@@ -42,6 +42,7 @@ _DEFAULT_EXTRA_KEYS = {
     "extras": None,
     "drafter_sample": None,
     "_speco_capture_skipped_capacity": None,
+    "_speco_capture_skipped_replay_conflict": None,
     "_speco_capture_rows": None,
     "_speco_acceptance_engine_fallback": False,
     SPECO_STUDENT_DECODE_TIME_KEY: None,
@@ -146,12 +147,24 @@ def _ensure_extra_field_defaults(result: Any, inputs: Any = None) -> Any:
                 "drafter_sample",
                 "_speco_capture_rows",
                 "_speco_capture_skipped_capacity",
+                "_speco_capture_skipped_replay_conflict",
             }:
                 continue
-            values = np.empty(len(items), dtype=object)
+            if len(items) != batch_len:
+                continue
+            existing = non_tensor_batch.get(key)
+            aligned = (
+                isinstance(existing, (list, tuple, np.ndarray))
+                and getattr(existing, "ndim", 1) > 0
+                and len(existing) == batch_len
+            )
+            values = np.empty(batch_len, dtype=object)
             for index, item in enumerate(items):
                 fields = getattr(item, "extra_fields", None) or {}
-                values[index] = fields.get(key, default)
+                values[index] = fields.get(
+                    key,
+                    existing[index] if aligned and existing is not None else default,
+                )
             non_tensor_batch[key] = values
 
     for key in _DEFAULT_EXTRA_KEYS:

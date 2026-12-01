@@ -160,6 +160,11 @@ class SpecoV1Mixin(V1BubbleMixin):
     def _speco_init_state(self):
         from verl_speco.trainer.scheduler import DrafterRuntimeState, DrafterScheduler
 
+        print(
+            f"[speco trainer capture init] pid={os.getpid()} file={__file__} "
+            f"SPECO_CAPTURE_DIAGNOSTICS={os.getenv('SPECO_CAPTURE_DIAGNOSTICS')!r}",
+            flush=True,
+        )
         self.device_name = getattr(
             self, "device_name", self.config.trainer.get("device", "cuda")
         )
@@ -1104,10 +1109,12 @@ class SpecoV1Mixin(V1BubbleMixin):
             original = manager.update_weights
 
             def update(version, *args, _original=original, **kwargs):
-                import torch
+                from verl_speco.integration.tensor_wire import save_versioned_head
 
                 version = int(version)
+                fetch_seconds = save_seconds = 0.0
                 if version not in self._speco_async_head_paths:
+                    fetch_started = time.perf_counter()
                     payload = self._first_non_null(
                         self._ray_get_if_needed(
                             self.actor_rollout_wg.get_actor_lm_head_weight(
@@ -1116,6 +1123,7 @@ class SpecoV1Mixin(V1BubbleMixin):
                         )
                         or []
                     )
+                    fetch_seconds = time.perf_counter() - fetch_started
                     if not isinstance(payload, dict):
                         raise RuntimeError(
                             "Async rollout requires a metadata-bearing target head"
@@ -1123,9 +1131,20 @@ class SpecoV1Mixin(V1BubbleMixin):
                     payload = dict(payload)
                     payload["source_target_version"] = version
                     path = Path(self._speco_async_head_directory.name) / f"{version}.pt"
-                    torch.save(payload, path)
+                    save_started = time.perf_counter()
+                    save_versioned_head(path, payload)
+                    save_seconds = time.perf_counter() - save_started
                     self._speco_async_head_paths[version] = path
-                return _original(version, *args, **kwargs)
+                update_started = time.perf_counter()
+                result = _original(version, *args, **kwargs)
+                update_seconds = time.perf_counter() - update_started
+                print(
+                    f"[speco async target publish] version={version} "
+                    f"head_fetch_s={fetch_seconds:.6f} head_save_s={save_seconds:.6f} "
+                    f"upstream_update_weights_s={update_seconds:.6f}",
+                    flush=True,
+                )
+                return result
 
             manager.update_weights = update
 
@@ -1205,13 +1224,7 @@ class SpecoV1Mixin(V1BubbleMixin):
             prefetcher.close()
         finalizer = self.__dict__.get("_speco_reference_finalizer")
         if finalizer is not None:
-            started = time.perf_counter()
             finalizer.drain()
-            logger.warning(
-                "[rollout reference] event=cleanup_drain step=%s seconds=%.6f",
-                self.global_steps,
-                time.perf_counter() - started,
-            )
         if self.__dict__.get("_speco_sync_reference_receipts"):
             raise RuntimeError(
                 "PPO step ended with unresolved reference commit receipts"
@@ -1638,6 +1651,30 @@ class SpecoV1Mixin(V1BubbleMixin):
         if rollout_capture:
             from verl_speco.integration.rollout_reference import resolve
 
+            if os.getenv("SPECO_CAPTURE_DIAGNOSTICS") == "1":
+                rows = []
+                for index, cell in enumerate(request_fields):
+                    fields = cell if isinstance(cell, dict) else {}
+                    sample = fields.get("drafter_sample")
+                    metadata = sample if isinstance(sample, dict) else {}
+                    plan = metadata.get("plan") or {}
+                    rows.append(
+                        {
+                            "row": index,
+                            "padding": padding[index],
+                            "request_id": fields.get("_speco_vllm_request_id"),
+                            "has_sample": sample is not None,
+                            "sample_request_id": metadata.get("request_id"),
+                            "sample_id": metadata.get("_speco_sample_id")
+                            or plan.get("sample_id"),
+                        }
+                    )
+                print(
+                    f"[speco TQ capture] step={self.global_steps} batch_rows={len(result)} "
+                    f"metadata_rows={len(request_fields)} rows={json.dumps(rows, default=str)}",
+                    flush=True,
+                )
+
             cache = self.__dict__.setdefault("_speco_sync_reference_cache", {})
             if cache.get("step") != self.global_steps:
                 cache.clear()
@@ -1770,6 +1807,90 @@ class SpecoV1Mixin(V1BubbleMixin):
             # freeze windows use per-request, per-serving-revision projections.
             self._speco_populate_request_accept_len_records(evidence)
 
+    def _speco_route_late_references(self, evidence, receipts, plan, metrics):
+        """Keep bounded, validated CPU samples with their original receipts until consumed or expired."""
+        from types import SimpleNamespace
+        from verl_speco.trainer.v1.feature_adapter import (
+            validate_async_rollout_versions,
+        )
+
+        pending = self.__dict__.setdefault("_speco_late_references", {})
+        current = [
+            s for s in evidence.non_tensor_batch["drafter_sample"] if s is not None
+        ]
+        from collections import Counter
+
+        if (
+            any(s["_speco_sample_id"] in pending for s in current)
+            or pending.keys() & receipts.keys()
+        ):
+            raise RuntimeError("Duplicate rollout reference across PPO steps")
+        interval_skip = plan.reason == "interval_not_reached"
+        age_limit = self._speco_drafter_schedule_config().sample_last_n_steps
+        eligible = []
+        released = 0
+        for identity, (sample, reference, _) in list(pending.items()):
+            if self.global_steps - sample["global_step"] >= age_limit or not (
+                plan.collect or interval_skip
+            ):
+                if reference is not None:
+                    receipts[identity] = reference
+                del pending[identity]
+                released += 1
+            elif plan.collect:
+                eligible.append(sample)
+        metrics["drafter/late_reference_input_inline"] = sum(
+            s["_speco_sample_id"] not in receipts for s in current
+        )
+        if plan.collect:
+            eligible.extend(
+                s for s in current if self.global_steps - s["global_step"] < age_limit
+            )
+        counts = Counter(sample["target_version"] for sample in eligible)
+        if counts:
+            version = max(counts, key=lambda v: (counts[v], v))
+            eligible = [s for s in eligible if s["target_version"] == version]
+            validate_async_rollout_versions(
+                eligible, self._speco_async_head_paths, self.global_steps
+            )
+        selected = {sample["_speco_sample_id"] for sample in eligible}
+        carried = selected.intersection(pending)
+        for identity in carried:
+            reference = pending.pop(identity)[1]
+            if reference is not None:
+                receipts[identity] = reference
+
+        limit = int(os.getenv("SPECO_REFERENCE_PREFETCH_MAX_BYTES", str(256 << 20)))
+        retained = sum(entry[2] for entry in pending.values())
+        capacity_skips = 0
+        if interval_skip or plan.collect:
+            for sample in current:
+                identity = sample["_speco_sample_id"]
+                if (
+                    identity in selected
+                    or self.global_steps - sample["global_step"] >= age_limit
+                ):
+                    continue
+                storages = {
+                    value.untyped_storage().data_ptr(): value.untyped_storage().nbytes()
+                    for value in sample.values()
+                    if hasattr(value, "untyped_storage")
+                }
+                size = sum(storages.values())
+                if retained + size > limit or len(pending) >= 1024:
+                    capacity_skips += 1
+                    continue
+                pending[identity] = (sample, receipts.pop(identity, None), size)
+                retained += size
+        metrics["drafter/late_reference_released_unused"] = released
+        metrics["drafter/late_reference_capacity_skipped"] = capacity_skips
+        metrics["drafter/late_reference_selected"] = len(carried)
+        metrics["drafter/late_reference_retained"] = len(pending)
+        if interval_skip:
+            metrics["drafter/late_reference_pending"] = len(pending)
+            return evidence
+        return SimpleNamespace(non_tensor_batch={"drafter_sample": eligible})
+
     def _compute_old_log_prob(self, batch, metrics, *, _reference_resume=False):
         # Only the opt-in sync reference path changes ordering: give serving
         # background preparation the parent old-logprob compute window. This
@@ -1799,8 +1920,8 @@ class SpecoV1Mixin(V1BubbleMixin):
                 select_fields=["extra_fields"],
             ).get("extra_fields", [])
             prefetch_admitted = prefetch_deferred = 0
+            tags = getattr(batch, "tags", [])
             for index, cell in enumerate(controls):
-                tags = getattr(batch, "tags", [])
                 if index < len(tags) and tags[index].get("is_padding", False):
                     continue
                 cell = getattr(cell, "data", cell)
@@ -1884,6 +2005,12 @@ class SpecoV1Mixin(V1BubbleMixin):
 
             validation_started = time.perf_counter()
             async_capture = self._speco_async_rollout_capture_enabled()
+            route_versions = (
+                parent_computed
+                and async_capture
+                and int(getattr(self, "parameter_sync_step", 1)) == 1
+                and not self._speco_rollout_idle_worker_enabled()
+            )
             if async_capture:
                 from verl_speco.trainer.v1.feature_adapter import (
                     validate_async_rollout_versions,
@@ -1893,6 +2020,7 @@ class SpecoV1Mixin(V1BubbleMixin):
                     evidence.non_tensor_batch.get("drafter_sample", []),
                     self._speco_async_head_paths,
                     self.global_steps,
+                    allow_mixed=route_versions,
                 )
             validate_rollout_samples(
                 evidence, self.global_steps, allow_stale=async_capture
@@ -1904,6 +2032,18 @@ class SpecoV1Mixin(V1BubbleMixin):
             if parent_computed:
                 self._speco_last_collection_outcome = None
             receipts = self.__dict__.get("_speco_sync_reference_receipts", {})
+            capture_plan = None
+            collection_evidence = evidence
+            if route_versions:
+                receipts = self.__dict__.setdefault(
+                    "_speco_sync_reference_receipts", {}
+                )
+                capture_plan = self._speco_plan_drafter_collection(
+                    self._speco_rollout_collection_source()
+                )
+                collection_evidence = self._speco_route_late_references(
+                    evidence, receipts, capture_plan, metrics
+                )
             transaction_references = list(receipts.values()) if parent_computed else []
             if transaction_references:
                 from verl_speco.integration.rollout_reference import begin_collection
@@ -1923,7 +2063,12 @@ class SpecoV1Mixin(V1BubbleMixin):
             if parent_computed:
                 self._speco_reference_dispatch_rows = dispatch_rows
             try:
-                collected = self._speco_collect_generation_samples(evidence)
+                if capture_plan is None:
+                    collected = self._speco_collect_generation_samples(evidence)
+                else:
+                    collected = self._speco_collect_generation_samples(
+                        collection_evidence, collection_plan=capture_plan
+                    )
             finally:
                 self.__dict__.pop("_speco_reference_dispatch_rows", None)
             if parent_computed:
@@ -2833,6 +2978,20 @@ class SpecoV1Mixin(V1BubbleMixin):
                 logger.exception("Reference cleanup failed in %s", name)
                 if first_cleanup_error is None:
                     first_cleanup_error = exc
+        pending = self.__dict__.get("_speco_late_references", {})
+        if pending:
+            from verl_speco.integration.rollout_reference import (
+                acknowledge_batch,
+                begin_collection,
+                finish_collection,
+            )
+
+            references = [ref for _, ref, _ in pending.values() if ref is not None]
+            if references:
+                begin_collection(references)
+                finish_collection(references, collected=False)
+                acknowledge_batch(references)
+            pending.clear()
         if primary_error is None and first_cleanup_error is not None:
             raise first_cleanup_error
 

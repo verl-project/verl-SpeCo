@@ -152,6 +152,12 @@ class FeatureExportQueue:
                 return
             group = tuple(jobs)
             jobs.clear()
+            # All eligible copies in this runner group use the same copy stream.
+            # Record only after the last copy has been enqueued.
+            fences = {job[1].pop("_copy_fence", None) for job in group}
+            for fence in fences:
+                if fence is not None:
+                    fence.record()
             try:
                 self._executor.submit(self._write_group, group)
             except RuntimeError:
@@ -160,7 +166,12 @@ class FeatureExportQueue:
 
         def append(directory, payload, *, size, wait, owners):
             started = time.perf_counter()
-            marker = self._retain_window_marker(Path(directory))
+            if payload.get("_window_plan") is not None:
+                marker = self._retain_window_marker(Path(directory))
+            else:
+                # Individual chunk files use the marker stem as their filename.
+                marker = Path(directory) / f"{uuid.uuid4().hex}.pending"
+                marker.touch()
             payload["capture_timing"]["pending_marker_host_s"] = (
                 time.perf_counter() - started
             )
@@ -177,7 +188,7 @@ class FeatureExportQueue:
         for job in jobs:
             job[1]["capture_timing"]["group_size"] = len(jobs)
             try:
-                self._write(*job, shared_marker=True)
+                self._write(*job, shared_marker=job[1].get("_window_plan") is not None)
             except Exception:
                 # Cleanup failures in one window must not strand sibling reservations.
                 logger.exception("Window export cleanup failed for %s", job[0])
@@ -213,6 +224,7 @@ class FeatureExportQueue:
             if window_plan is not None:
                 from verl_speco.producer.rollout_window_store import write_window
 
+                payload["_submitted_at"] = submitted
                 write_window(marker.parent, payload, window_plan)
                 return
             if self.pack_chunks:

@@ -26,6 +26,8 @@ _WINDOW_LOCKS: weakref.WeakValueDictionary[Path, LockType] = (
 )
 # Bounded process-local diagnostic totals, independent of sample lifetime.
 _STEP_TOTALS: OrderedDict[tuple, Counter] = OrderedDict()
+# Diagnostics only: latest completed contiguous fragment for active windows.
+_LAST_FRAGMENT: OrderedDict[Path, tuple] = OrderedDict()
 logger = logging.getLogger(__name__)
 
 
@@ -35,6 +37,54 @@ def _sha(path):
         for block in iter(lambda: stream.read(1 << 20), b""):
             value.update(block)
     return value.hexdigest()
+
+
+def _reject_replay(
+    directory, plan, source, positions, old_ids, new_ids, old_bits, new_bits, payload
+):
+    strict = os.getenv("SPECO_CAPTURE_VERIFY_TRANSPORT") == "1"
+    if not strict:
+        (directory / "skipped").write_text("replay_conflict")
+    if not strict and plan.get("global_step") is not None:
+        step_key = (plan.get("run_id"), plan["global_step"])
+        with _LOCK:
+            totals = _STEP_TOTALS.setdefault(step_key, Counter())
+            _STEP_TOTALS.move_to_end(step_key)
+            if len(_STEP_TOTALS) > 8:
+                _STEP_TOTALS.popitem(last=False)
+            totals["replay_conflicts"] += 1
+            count = totals["replay_conflicts"]
+        if count > 1:
+            logger.debug("Skipped conflicting rollout sample %s", plan["sample_id"])
+            return
+    mismatch = (old_ids != new_ids) | np.any(old_bits != new_bits, axis=1)
+    row = int(np.flatnonzero(mismatch)[0])
+    previous = torch.from_numpy(old_bits[row].copy()).view(torch.bfloat16).float()
+    incoming = torch.from_numpy(new_bits[row].copy()).view(torch.bfloat16).float()
+    with _LOCK:
+        previous_fragment = _LAST_FRAGMENT.pop(directory, None)
+    # A later non-overlapping write may be the only entry left in the cache.
+    # Report provenance only when the recorded write actually owned this row.
+    if previous_fragment is not None:
+        span, _ = previous_fragment
+        if (
+            source != "previous_fragment"
+            or not span[3] <= positions[row] < span[3] + span[4]
+        ):
+            previous_fragment = None
+    reason = (
+        f"Conflicting window replay sample={plan['sample_id']} step={plan.get('global_step')} "
+        f"source={source} position={int(positions[row])} "
+        f"first_token={int(old_ids[row])} next_token={int(new_ids[row])} "
+        f"max_abs_hidden_diff={(previous - incoming).abs().max().item()} "
+        f"request={plan.get('request_id')} incoming_decode={payload.get('_decode_span')} "
+        f"compared_position_bounds=[{int(positions.min())},{int(positions.max()) + 1}) "
+        f"distinct_positions_compared={np.unique(positions).size} "
+        f"previous_decode_and_submit={previous_fragment} incoming_submit={payload.get('_submitted_at')}"
+    )
+    if strict:
+        raise RuntimeError(reason)
+    logger.warning("[rollout window] event=skip reason=replay_conflict %s", reason)
 
 
 def write_window(directory, payload, plan):
@@ -155,7 +205,7 @@ def write_window(directory, payload, plan):
 
             budget = plan.get("reference_budget") or _reserve(plan)
             if budget is None:
-                (directory / "skipped").touch()
+                (directory / "skipped").write_text("byte_capacity")
                 logger.warning(
                     "[rollout window] event=skip reason=byte_capacity sample=%s",
                     plan["sample_id"],
@@ -223,17 +273,51 @@ def write_window(directory, payload, plan):
                 not np.array_equal(token_ids, token_ids[first][inverse])
                 or not np.array_equal(bits, bits[first][inverse])
             ):
-                raise RuntimeError("Conflicting window replay")
+                _reject_replay(
+                    directory,
+                    plan,
+                    "within_fragment",
+                    positions.numpy(),
+                    token_ids[first][inverse],
+                    token_ids,
+                    bits[first][inverse],
+                    bits,
+                    payload,
+                )
+                return
         present = coverage[target].astype(bool)
-        if present.any() and (
-            not np.array_equal(token_values[indices[present]], token_ids[present])
-            or not np.array_equal(values[indices[present]], bits[present])
-        ):
-            raise RuntimeError("Conflicting window replay")
+        if present.any():
+            # Recomputed prefixes commonly overlap all but the last row. A
+            # slice compares those BF16 bits in place, avoiding two hidden-sized
+            # indexed copies per comparison. Sparse coverage uses exact indices.
+            matched = np.flatnonzero(present)
+            if contiguous and matched[-1] - matched[0] + 1 == len(matched):
+                incoming = slice(matched[0], matched[-1] + 1)
+                stored = slice(indices[matched[0]], indices[matched[-1]] + 1)
+            else:
+                incoming = matched
+                stored = indices[matched]
+            old_tokens, new_tokens = token_values[stored], token_ids[incoming]
+            old_bits, new_bits = values[stored], bits[incoming]
+            if not np.array_equal(old_tokens, new_tokens) or not np.array_equal(
+                old_bits, new_bits
+            ):
+                _reject_replay(
+                    directory,
+                    plan,
+                    "previous_fragment",
+                    positions.numpy()[incoming],
+                    old_tokens,
+                    new_tokens,
+                    old_bits,
+                    new_bits,
+                    payload,
+                )
+                return
         values[target] = bits
         token_values[target] = token_ids
         coverage[target] = 1
-        complete = bool(np.all(coverage))
+        complete = bool(coverage[-1] and coverage[0] and np.all(coverage))
         write_elapsed = time.perf_counter() - write_started
         flush_elapsed = 0.0
         if complete:
@@ -243,6 +327,14 @@ def write_window(directory, payload, plan):
         del coverage, token_values, values, mapping
         step_key = (plan.get("run_id"), plan.get("global_step"))
         with _LOCK:
+            span = payload.get("_decode_span")
+            if not complete and contiguous and span is not None:
+                _LAST_FRAGMENT[directory] = (span, payload.get("_submitted_at"))
+                _LAST_FRAGMENT.move_to_end(directory)
+                if len(_LAST_FRAGMENT) > 1024:
+                    _LAST_FRAGMENT.popitem(last=False)
+            else:
+                _LAST_FRAGMENT.pop(directory, None)
             totals = _STEP_TOTALS.setdefault(step_key, Counter())
             _STEP_TOTALS.move_to_end(step_key)
             if len(_STEP_TOTALS) > 8:

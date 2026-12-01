@@ -613,7 +613,7 @@ def validate_rollout_reference(reference):
         raise ValueError("Rollout reference requires serving target version")
     if not isinstance(reference.get("request_id"), str) or not reference["request_id"]:
         raise ValueError("Rollout reference requires request identity")
-    if plan.get("window_store"):
+    if plan.get("window_store") or (reference.get("budget") or {}).get("chunks"):
         import os
 
         current_run = os.environ.get("SPECO_CAPTURE_RUN_ID")
@@ -638,7 +638,7 @@ def validate_rollout_reference(reference):
         ):
             raise ValueError("Invalid rollout window range")
 
-    if plan.get("window_store"):
+    if plan.get("window_store") or (reference.get("budget") or {}).get("chunks"):
         for name in ("prompt", "response"):
             tokens = reference.get(name)
             if not isinstance(tokens, list) or any(

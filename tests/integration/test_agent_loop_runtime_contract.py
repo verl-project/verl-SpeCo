@@ -488,6 +488,25 @@ def test_missing_segment_provenance_or_counters_does_not_fabricate_evidence():
     assert fields["_speco_drafter_revision_stats"] is None
 
 
+@pytest.mark.parametrize("resumed", [False, True])
+def test_partial_client_returns_attached_drafter_sample(resumed):
+    sample = {"_speco_sample_id": "captured", "request_id": "completed"}
+
+    class Client:
+        async def generate(self):
+            if resumed:
+                record_serving_segment(SimpleNamespace(token_ids=[1], extra_fields={}))
+            record_serving_segment(SimpleNamespace(
+                token_ids=[2], extra_fields={"drafter_sample": sample, "_speco_capture_rows": 512}
+            ))
+            return SimpleNamespace(extra_fields={"drafter_sample": None})
+
+    patch_partial_rollout_client(Client)
+    fields = asyncio.run(Client().generate()).extra_fields
+    assert fields["drafter_sample"] is sample
+    assert fields["_speco_capture_rows"] == 512
+
+
 @pytest.mark.parametrize("fail", [False, True])
 def test_partial_client_context_is_per_request_and_restored_after_failure(fail):
     class Client:
@@ -703,3 +722,12 @@ def test_vllm_manager_preserves_native_transfer_queue_worker(monkeypatch, alread
     else:
         assert issubclass(manager.agent_loop_workers_class, QueueWorker)
         assert manager.agent_loop_workers_class.write_to_queue(None) == "queued"
+
+def test_capture_alignment_preserves_parent_sample_and_explicit_skip():
+    result = SimpleNamespace(non_tensor_batch={"drafter_sample": ["saved", "old"]})
+    inputs = [SimpleNamespace(extra_fields={}), SimpleNamespace(extra_fields={
+        "drafter_sample": None, "_speco_capture_skipped_replay_conflict": True,
+    })]
+    agent_loop_runtime._ensure_extra_field_defaults(result, inputs)
+    assert result.non_tensor_batch["drafter_sample"].tolist() == ["saved", None]
+    assert result.non_tensor_batch["_speco_capture_skipped_replay_conflict"].tolist() == [None, True]
