@@ -16,7 +16,7 @@
 import importlib.util
 import sys
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from unittest.mock import Mock, create_autospec
 
 import pytest
@@ -151,7 +151,7 @@ def test_native_v1_baseline_ignores_specopd_with_drafter_disabled(upstream):
     [
         ("vllm", True, False, "collect_hidden_states_from_old_logprob=true"),
         ("sglang", True, False, "rollout.name=vllm"),
-        ("vllm", True, True, "SpecOPD.*v1-only"),
+        ("vllm", True, True, "SpecOPD on V1-only"),
     ],
 )
 def test_legacy_recipe_errors_before_ray(upstream, backend, needing_training, specopd, expected):
@@ -181,7 +181,7 @@ def test_legacy_runner_still_uses_installed_base(upstream, monkeypatch, api):
         upstream.TaskRunner = LegacyRunner
     else:
         _module(monkeypatch, "verl.trainer.main_ppo_v0", BaseTaskRunner=LegacyRunner)
-    assert compat.resolve_task_runner_api(upstream) == api
+    assert not compat.has_only_v1_runner(upstream)
     adapter = _load_runner(monkeypatch)
     assert adapter._VERL_TASK_RUNNER_API == api
     assert issubclass(adapter.SpecoTaskRunner, LegacyRunner)
@@ -268,101 +268,3 @@ def test_unknown_major_is_not_accepted_via_stale_legacy_metadata(monkeypatch):
     monkeypatch.setattr(compat, "_read_imported_verl_version", lambda: "1.0.0rc1")
     monkeypatch.setattr(compat, "_read_distribution_vcs_info", lambda: (None, "release/v0.9.0"))
     assert not compat.resolve_verl_compatibility().supported
-
-
-def test_empty_v0_shim_uses_available_runner_exports(upstream, monkeypatch):
-    _module(monkeypatch, "verl.trainer.main_ppo_v0")
-    assert compat.resolve_task_runner_api(upstream) == "v1-only"
-    assert _load_runner(monkeypatch)._VERL_TASK_RUNNER_API == "v1-only"
-    upstream.TaskRunner = type("LegacyRunner", (), {})
-    assert issubclass(_load_runner(monkeypatch).SpecoTaskRunner, upstream.TaskRunner)
-
-
-def test_native_only_v0_shim_preserves_baseline_but_cannot_extend_runner(
-    upstream, monkeypatch
-):
-    _module(monkeypatch, "verl.trainer.main_ppo_v0", TaskRunner=object())
-    assert compat.resolve_task_runner_api(upstream) == "0.9"
-    with pytest.raises(ImportError, match="main_ppo_v0.BaseTaskRunner"):
-        _load_runner(monkeypatch)
-
-
-def test_runner_probe_propagates_missing_transitive_dependency(upstream, monkeypatch):
-    missing = ModuleNotFoundError("missing dependency", name="broken_dependency")
-    monkeypatch.setattr(
-        compat, "importlib", SimpleNamespace(import_module=Mock(side_effect=missing))
-    )
-    with pytest.raises(ModuleNotFoundError) as err:
-        compat.resolve_task_runner_api(upstream)
-    assert err.value is missing
-
-
-@pytest.mark.parametrize(
-    ("version", "revision", "expected"),
-    [
-        ("0.8.0", "release/v0.9.0", "0.8.0"),
-        ("0.9.0.dev0", "release/v0.8.0", "0.9.0"),
-        (None, "release/v0.9.0", "0.9.0"),
-    ],
-)
-def test_imported_release_selects_api_contract(
-    monkeypatch, version, revision, expected
-):
-    monkeypatch.setattr(compat, "_read_imported_verl_version", lambda: version)
-    monkeypatch.setattr(compat, "_read_distribution_vcs_info", lambda: (None, revision))
-    check = Mock(return_value=())
-    monkeypatch.setattr(compat, "_missing_required_api", check)
-    assert compat.resolve_verl_compatibility().supported
-    check.assert_called_once_with(expected)
-
-
-def test_v1_sync_api_checks_how_driver_calls_methods(upstream, monkeypatch):
-    class Trainer:
-        def init(self, optional=None):
-            pass
-
-        def fit(self, *, manager):
-            pass
-
-        def close_dataloaders(self):
-            pass
-
-    name = "verl.trainer.ppo.v1"
-    _module(monkeypatch, name, PPOTrainerSync=Trainer)
-    monkeypatch.setitem(
-        compat.REQUIRED_VERL_API_BY_RELEASE,
-        compat.V1_VERSION_RANGE,
-        ((name, ("PPOTrainerSync",)),),
-    )
-    missing = compat._missing_required_api(compat.V1_VERSION_RANGE)
-    assert len(missing) == 1 and "PPOTrainerSync.fit" in missing[0]
-    Trainer.fit = lambda self, renamed, optional=None: None
-    assert compat._missing_required_api(compat.V1_VERSION_RANGE) == ()
-
-
-@pytest.mark.parametrize(
-    ("api", "use_v1", "mode", "expected"),
-    [
-        ("0.8", True, "sync", "0.8 verl runner layout"),
-        ("0.9", False, "sync", "trainer.use_v1=true"),
-        ("0.9", True, "separate_async", "trainer_mode=sync"),
-    ],
-)
-def test_specopd_runner_preflight_does_not_start_ray(
-    upstream, monkeypatch, api, use_v1, mode, expected
-):
-    if api == "0.8":
-        upstream.TaskRunner = type("LegacyRunner", (), {})
-    else:
-        _module(monkeypatch, "verl.trainer.main_ppo_v0", BaseTaskRunner=object)
-    config = OmegaConf.load(Path(main.__file__).parent / "config" / "speco_base.yaml")
-    OmegaConf.update(config, "trainer.use_v1", use_v1, force_add=True)
-    OmegaConf.update(config, "trainer.v1.trainer_mode", mode, force_add=True)
-    drafter = config.actor_rollout_ref.rollout.drafter
-    drafter.enable = drafter.enable_drafter_training = True
-    drafter.training.specopd.enable = True
-    upstream.run_ppo = Mock()
-    with pytest.raises(ValueError, match=expected):
-        main.run(config)
-    upstream.run_ppo.assert_not_called()
-    sys.modules["ray"].remote.assert_not_called()

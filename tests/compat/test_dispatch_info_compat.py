@@ -13,18 +13,88 @@
 # limitations under the License.
 """Cover legacy and structured verl worker routing metadata."""
 
+import ast
 import sys
 import types
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
-from verl_speco.workers.dispatch import (
-    make_nd_compute_dispatch_fn,
-    normalize_collect_mask,
-    normalize_dispatch_ranks,
-)
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def load_nodes(path, names, class_name=None):
+    tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
+    body = tree.body
+    if class_name:
+        body = next(
+            n.body for n in body if isinstance(n, ast.ClassDef) and n.name == class_name
+        )
+    nodes = [n for n in body if isinstance(n, ast.FunctionDef) and n.name in names]
+    if class_name:
+        nodes = [
+            ast.ClassDef(
+                name="Subject", bases=[], keywords=[], body=nodes, decorator_list=[]
+            )
+        ]
+    module = ast.Module(
+        body=[
+            ast.ImportFrom(
+                module="__future__", names=[ast.alias(name="annotations")], level=0
+            ),
+            *nodes,
+        ],
+        type_ignores=[],
+    )
+    namespace = {
+        "_DRAFTER_TARGET_SYNC_MESH": "target",
+        "os": SimpleNamespace(cpu_count=lambda: 2),
+    }
+    exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
+    return namespace
+
+
+@pytest.mark.parametrize("structured", [False, True])
+def test_owner_and_target_sync_routing(structured):
+    ranks = [0, 0, 1, 1, 2, 2]
+    mask = [True, False, True, False, False, False]
+    dispatch = (
+        [SimpleNamespace(dp_rank=n, is_mp_src=i % 2 == 0) for i, n in enumerate(ranks)]
+        if structured
+        else ranks
+    )
+    collect = [SimpleNamespace(is_collect=v) for v in mask] if structured else mask
+    names = {
+        "_speco_owner_route_mapping",
+        "_speco_owner_route_collect_mask",
+        "_speco_dispatch_bucket_count",
+        "_speco_owner_bucket_count",
+        "_speco_build_drafter_target_lm_head_sync_args",
+    }
+    cls = load_nodes(
+        "verl_speco/trainer/speco_ray_trainer.py", names, "SpecoRayPPOTrainer"
+    )["Subject"]
+    trainer = cls()
+    trainer.global_steps = 5
+    trainer.drafter_wg = SimpleNamespace(
+        _dispatch_info={},
+        _collect_info={},
+        _query_dispatch_info=lambda _: dispatch,
+        _query_collect_info=lambda _: collect,
+    )
+    assert trainer._speco_dispatch_bucket_count() == 3
+    assert trainer._speco_owner_bucket_count() == 2
+    assert trainer._speco_owner_route_collect_mask() == mask
+    payload = {"weight": "tensor"}
+    assert trainer._speco_build_drafter_target_lm_head_sync_args(payload) == (
+        [payload] * 3,
+        [5] * 3,
+        3,
+    )
+    assert trainer.drafter_wg._dispatch_info["drafter_owner_route"] is dispatch
+    assert trainer.drafter_wg._collect_info["drafter_owner_route"] is collect
 
 
 @pytest.mark.parametrize("structured", [False, True])
@@ -45,7 +115,15 @@ def test_worker_dispatch_and_collect(structured):
     group._collect_info = {}
     group._query_dispatch_info = lambda _: dispatch
     group._query_collect_info = lambda _: collect
-    route = make_nd_compute_dispatch_fn("route")
+    namespace = load_nodes(
+        "verl_speco/workers/speco_worker.py",
+        {
+            "_dispatch_nd_compute",
+            "_collect_nd_compute",
+            "_dispatch_lazy_compute",
+            "_collect_lazy_compute",
+        },
+    )
     worker_module = types.ModuleType("verl.single_controller.base.worker_group")
     worker_module.WorkerGroup = WorkerGroup
     ray_module = types.ModuleType("verl.utils.ray_utils")
@@ -54,24 +132,14 @@ def test_worker_dispatch_and_collect(structured):
         sys.modules,
         {worker_module.__name__: worker_module, ray_module.__name__: ray_module},
     ):
-        args, kwargs = route["dispatch_fn"](group, [10, 20], token=["a", "b"])
+        args, kwargs = namespace["_dispatch_lazy_compute"](
+            "route", group, [10, 20], token=["a", "b"]
+        )
         assert args == ([10, 10, 20, 20],)
         assert kwargs == {"token": ["a", "a", "b", "b"]}
-        assert route["collect_fn"](group, [11, 12, 21, 22]) == [
+        assert namespace["_collect_lazy_compute"]("route", group, [11, 12, 21, 22]) == [
             11,
             21,
         ]
     assert group._dispatch_info["route"] is dispatch
     assert group._collect_info["route"] is collect
-
-
-@pytest.mark.parametrize("bad_rank", [None, True, -1, 0.5, "1", object()])
-def test_dispatch_rank_reports_invalid_worker(bad_rank):
-    with pytest.raises(ValueError, match="actor.*worker 1.*dp_rank"):
-        normalize_dispatch_ranks("actor", [0, SimpleNamespace(dp_rank=bad_rank)])
-
-
-@pytest.mark.parametrize("invalid", [None, 2, "False", SimpleNamespace(other=False)])
-def test_collect_flag_reports_invalid_worker(invalid):
-    with pytest.raises(ValueError, match="train.*worker 1.*is_collect"):
-        normalize_collect_mask("train", [True, invalid])

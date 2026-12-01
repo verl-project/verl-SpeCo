@@ -1,6 +1,6 @@
 # verl-SpeCo Usage Guide
 
-Last updated: 11/30/2026
+Last updated: 11/28/2026
 
 Use the version and runtime guidance below to install SpeCo and run online co-training or standalone drafter training. For the project overview and architecture, see the [README](../README.md).
 
@@ -30,17 +30,6 @@ git clone https://github.com/verl-project/verl-SpeCo.git
 cd verl-SpeCo
 pip install -e .
 ```
-
-For the tested V1-only configuration, use the upstream verl commit recorded in
-SpeCo’s `REQUIRED_VERL.txt` under `V1_VERL_TESTED_COMMIT`.
-In the SpeCo checkout, install the matching queue dependency:
-
-```bash
-uv pip install -e . 'TransferQueue==0.1.12'
-```
-
-The `transfer-queue` extra pins 0.1.10 for the verl 0.9 configuration.
-See [V1 runner coverage](#verl-v1-runner-phase-1) for the supported training modes.
 
 The editable install exposes the `verl_speco` package without modifying
 `PYTHONPATH`. It also installs the `verl-speco`, `verl-speco-draft-train`, and

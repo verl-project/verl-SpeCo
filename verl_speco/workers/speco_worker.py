@@ -30,6 +30,7 @@ from collections import deque
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Optional, cast
 
 import numpy as np
@@ -56,7 +57,6 @@ from verl_speco.rl_insight_bridge import (
     log_scalar_metrics as _rl_insight_log_scalar_metrics,
     trace_state as _rl_insight_trace_state,
 )
-from verl_speco.workers.dispatch import make_nd_compute_dispatch_fn
 from verl_speco.trainer.feature_store import DraftFeatureSample, TorchShardFeatureStore
 
 from verl_speco.integration.verify_trace import TRACE_KEY
@@ -353,6 +353,85 @@ def build_drafter_training_device_mesh(
         mesh=torch.tensor(layout.replica_training_ranks, dtype=torch.int64),
         mesh_dim_names=("dp", "sp"),
     )
+
+
+def _dispatch_nd_compute(
+    dp_rank_mapping: list[int], dp_size, worker_group, *args, **kwargs
+):
+    from verl.single_controller.base.worker_group import WorkerGroup
+    from verl.utils.ray_utils import parallel_put
+
+    assert isinstance(worker_group, WorkerGroup)
+
+    def dispatch_value(value):
+        if not isinstance(value, (tuple, list)):
+            return [value for _ in range(worker_group.world_size)]
+        assert len(value) == dp_size
+        max_workers = max(1, min(len(value), os.cpu_count()))
+        value_refs = parallel_put(value, max_workers=max_workers)
+        return [value_refs[dp_rank_mapping[i]] for i in range(worker_group.world_size)]
+
+    all_args = [dispatch_value(arg) for arg in args]
+    all_kwargs = {key: dispatch_value(value) for key, value in kwargs.items()}
+
+    return tuple(all_args), all_kwargs
+
+
+def _collect_nd_compute(collect_mask: list[bool], worker_group, output):
+    from verl.single_controller.base.worker_group import WorkerGroup
+
+    assert isinstance(worker_group, WorkerGroup)
+    assert len(output) == worker_group.world_size
+    return [
+        output[global_rank]
+        for global_rank in range(worker_group.world_size)
+        if collect_mask[global_rank]
+    ]
+
+
+def _dispatch_lazy_compute(mesh_name, worker_group, *args, **kwargs):
+    from verl.single_controller.base.worker_group import WorkerGroup
+
+    assert isinstance(worker_group, WorkerGroup)
+
+    if mesh_name not in worker_group._dispatch_info:
+        worker_group._dispatch_info[mesh_name] = worker_group._query_dispatch_info(
+            mesh_name
+        )
+        assert len(worker_group._dispatch_info[mesh_name]) == worker_group.world_size
+
+    dp_rank_mapping = [
+        int(getattr(info, "dp_rank", info))
+        for info in worker_group._dispatch_info[mesh_name]
+    ]
+    dp_size = max(dp_rank_mapping) + 1
+    return _dispatch_nd_compute(dp_rank_mapping, dp_size, worker_group, *args, **kwargs)
+
+
+def _collect_lazy_compute(mesh_name, worker_group, *args, **kwargs):
+    from verl.single_controller.base.worker_group import WorkerGroup
+
+    assert isinstance(worker_group, WorkerGroup)
+    assert mesh_name in worker_group._dispatch_info
+
+    if mesh_name not in worker_group._collect_info:
+        worker_group._collect_info[mesh_name] = worker_group._query_collect_info(
+            mesh_name
+        )
+        assert len(worker_group._collect_info[mesh_name]) == worker_group.world_size
+
+    collect_mask = [
+        bool(getattr(info, "is_collect", info))
+        for info in worker_group._collect_info[mesh_name]
+    ]
+    return _collect_nd_compute(collect_mask, worker_group, *args, **kwargs)
+
+
+def make_nd_compute_dispatch_fn(mesh_name):
+    return {
+        "dispatch_fn": partial(_dispatch_lazy_compute, mesh_name),
+        "collect_fn": partial(_collect_lazy_compute, mesh_name),
+    }
 
 
 def _resolve_drafter_init_backend(device_name: str) -> str:

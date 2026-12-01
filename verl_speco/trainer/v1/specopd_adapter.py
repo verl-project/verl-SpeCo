@@ -5,7 +5,6 @@
 import os
 from functools import partial
 
-from verl_speco.workers.dispatch import normalize_dispatch_ranks
 from verl_speco.specopd_config import spec_opd_enabled, specopd_training_config
 
 
@@ -55,9 +54,7 @@ def _native_trunk_log_prob(trainer, batch, trunk, *, calculate_entropy):
     )
     worker_group = trainer.actor_rollout_wg
     # V1 _balance_batch initializes the native dispatch map before old-logprob.
-    dp_size = (
-        max(normalize_dispatch_ranks("actor", worker_group._dispatch_info["actor"])) + 1
-    )
+    dp_size = max(worker_group._dispatch_info["actor"]) + 1
     subset = upsample_batch_to_divisible_size(
         subset, dp_size, trainer.tokenizer.eos_token_id
     )

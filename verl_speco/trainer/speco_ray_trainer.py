@@ -37,7 +37,6 @@ from verl.single_controller.ray import RayClassWithInitArgs
 from verl.trainer.ppo.utils import Role
 from verl.utils import tensordict_utils as tu
 from verl.workers.utils.padding import left_right_2_no_padding, no_padding_2_padding
-from verl_speco.integration.compat import import_optional_verl_module
 from verl_speco.integration.agent_loop_runtime import (
     SPECO_AGENT_LOOP_MANAGER_CLASS,
     SPECO_STUDENT_DECODE_TIME_KEY,
@@ -135,23 +134,21 @@ from verl_speco.trainer.scheduler import (
     TrainingPlan,
 )
 from verl_speco.workers import SpecoWorker
-from verl_speco.workers.dispatch import normalize_collect_mask, normalize_dispatch_ranks
 
 
 from verl_speco.integration.verify_trace import TRACE_KEY
 
-_legacy_trainer = import_optional_verl_module("verl.trainer.ppo.ray_trainer")
-if hasattr(_legacy_trainer, "RayPPOTrainer"):
+try:
     from verl.trainer.ppo.ray_trainer import RayPPOTrainer
-else:
+except ModuleNotFoundError as exc:
+    if exc.name != "verl.trainer.ppo.ray_trainer":
+        raise
 
     class RayPPOTrainer:  # type: ignore[no-redef]
         """V1 binds shared hook methods without constructing a legacy trainer."""
 
         def __init__(self, *args, **kwargs):
-            raise RuntimeError(
-                "Legacy SpeCo training requires verl.trainer.ppo.ray_trainer.RayPPOTrainer"
-            )
+            raise RuntimeError("The installed verl only supports the V1 training path")
 
 
 logger = logging.getLogger(__file__)
@@ -6051,7 +6048,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 dispatch_info["drafter_owner_route"] = mapping
         if mapping is None:
             return None
-        return normalize_dispatch_ranks("drafter_owner_route", mapping)
+        return [int(getattr(info, "dp_rank", info)) for info in mapping]
 
     def _speco_owner_route_collect_mask(self):
         worker_group = self.drafter_wg
@@ -6067,7 +6064,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 collect_info["drafter_owner_route"] = collect_mask
         if collect_mask is None:
             return None
-        return normalize_collect_mask("drafter_owner_route", collect_mask)
+        return [bool(getattr(info, "is_collect", info)) for info in collect_mask]
 
     def _speco_dispatch_bucket_count(self) -> int | None:
         mapping = self._speco_owner_route_mapping()
@@ -6233,10 +6230,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             return payload, source_step, 1
 
         target_sync_bucket_count = (
-            max(
-                normalize_dispatch_ranks(_DRAFTER_TARGET_SYNC_MESH, target_sync_mapping)
-            )
-            + 1
+            max(int(getattr(info, "dp_rank", info)) for info in target_sync_mapping) + 1
         )
         payload_buckets = [payload for _ in range(target_sync_bucket_count)]
         global_step_buckets = [source_step for _ in range(target_sync_bucket_count)]

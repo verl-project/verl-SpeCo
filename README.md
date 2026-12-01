@@ -77,8 +77,7 @@ See [runtime compatibility](docs/usage.md#runtime-compatibility) for supported d
 For packaged installs, the release workflow builds a wheel and a source
 distribution and uploads them to [GitHub Releases](https://github.com/verl-project/verl-SpeCo/releases).
 Follow the [installation guide](docs/usage.md#installation) to set up a compatible
-upstream verl checkout and rollout runtime. For synchronous DSpark on V1-only verl,
-see the [tested upstream revision and TransferQueue version](docs/usage.md#verl-v1-runner-phase-1).
+upstream verl checkout and rollout runtime.
 
 ### Online Co-Training
 
