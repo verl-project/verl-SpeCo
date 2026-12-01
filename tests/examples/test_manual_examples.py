@@ -167,6 +167,7 @@ def test_manual_workflow_defaults_equal_automatic_workflow():
     manual = yaml.load(
         (workflows / "examples_e2e_manual.yml").read_text(), Loader=yaml.BaseLoader
     )
+    assert manual["jobs"]["npu"]["runs-on"] == automatic["jobs"]["example"]["runs-on"]
     for key in [
         "TARGET_MODEL",
         "EAGLE3_DRAFT_MODEL",
