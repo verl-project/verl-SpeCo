@@ -53,6 +53,10 @@ from verl_speco.producer.input_reader import (
     tokenize_record_with_render_boundary,
 )
 from verl_speco.producer.metrics import ProducerDiagnostics, producer_window_metrics
+from verl_speco.producer.target_config import (
+    resolve_local_num_hidden_layers,
+    resolve_num_hidden_layers_from_config,
+)
 from verl_speco.producer.vllm_feature_client import (
     RawVllmFeature,
     VllmEndpoint,
@@ -2560,10 +2564,19 @@ async def _drain_pending_samples(
 
 
 def _load_target_depth(model_path: str, trust_remote_code: bool) -> int:
+    depth = resolve_local_num_hidden_layers(model_path)
+    if depth is not None:
+        return depth
+
     from transformers import AutoConfig
 
     config = AutoConfig.from_pretrained(model_path, trust_remote_code=trust_remote_code)
-    return int(getattr(config, "text_config", config).num_hidden_layers)
+    depth = resolve_num_hidden_layers_from_config(config)
+    if depth is None:
+        raise ValueError(
+            f"Target model config has no valid positive num_hidden_layers: {model_path}"
+        )
+    return depth
 
 
 def _reference_tag(request, response, contract, run_id, tq_cfg):
