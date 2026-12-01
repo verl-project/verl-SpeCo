@@ -524,6 +524,14 @@ actor_rollout_ref:
         dspark_lk_loss_type: alpha
         dspark_lk_hybrid_eta: 3.0
         dspark_l1_chunk_size: 0
+        # Forward-backward unified chunked LM-head + joint CE/TV/Confidence loss:
+        # "auto" enables it on eligible full-vocab DSpark configs when fused
+        # CUDA/Ascend Triton loss is available; "true" forces it when eligible
+        # (including eager chunked fallback); "false" keeps the legacy full-logits path.
+        dspark_fused_chunked_loss: auto
+        # Active rows per chunk for dspark_fused_chunked_loss (0 derives from
+        # dspark_l1_chunk_size or falls back to 1024).
+        dspark_fused_chunk_size: 1024
         dspark_debug_log: false
         dspark_debug_log_first_n: 2
         dspark_debug_log_interval: 100
