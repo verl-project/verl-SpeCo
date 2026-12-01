@@ -20,11 +20,10 @@ own API contract and does not export the legacy PPO trainer.
 from __future__ import annotations
 
 import importlib
-import importlib.util
+import inspect
 import json
 import logging
 import os
-import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib import metadata
@@ -221,6 +220,24 @@ def _missing_required_api(
         for symbol in symbols:
             if not hasattr(module, symbol):
                 missing.append(f"{module_name}.{symbol}")
+            elif release_version == V1_VERSION_RANGE and symbol == "PPOTrainerSync":
+                # Check the positional calls the sync driver makes. Accept additional
+                # optional arguments, decorators and renamed positional parameters.
+                for method, args in (
+                    ("init", ()),
+                    ("fit", (None,)),
+                    ("close_dataloaders", ()),
+                ):
+                    fn = getattr(module.PPOTrainerSync, method, None)
+                    if not callable(fn):
+                        missing.append(
+                            f"{module_name}.{symbol}.{method} (not callable)"
+                        )
+                        continue
+                    try:
+                        inspect.signature(fn).bind(None, *args)
+                    except (TypeError, ValueError) as exc:
+                        missing.append(f"{module_name}.{symbol}.{method} ({exc})")
     return tuple(missing)
 
 
@@ -238,14 +255,26 @@ def _version_matches_release(version: str | None, allowed_version: str) -> bool:
         return False
 
 
-def has_only_v1_runner(main_ppo) -> bool:
-    """0.9 also exports TaskRunnerV1, but still has a separate V0 module."""
-    if not hasattr(main_ppo, "TaskRunnerV1") or hasattr(main_ppo, "TaskRunner"):
-        return False
-    v0_module = "verl.trainer.main_ppo_v0"
-    if v0_module in sys.modules:
-        return sys.modules[v0_module] is None
-    return importlib.util.find_spec(v0_module) is None
+def import_optional_verl_module(name: str):
+    """A missing dependency inside an installed module is an installation error."""
+    try:
+        return importlib.import_module(name)
+    except ModuleNotFoundError as exc:
+        if exc.name != name:
+            raise
+        return None
+
+
+def resolve_task_runner_api(main_ppo) -> str:
+    """Identify the native entrypoints, including backports with a V0 shim."""
+    v0 = import_optional_verl_module("verl.trainer.main_ppo_v0")
+    if hasattr(v0, "BaseTaskRunner") or hasattr(v0, "TaskRunner"):
+        return "0.9"
+    if hasattr(main_ppo, "TaskRunner"):
+        return "0.8"
+    if hasattr(main_ppo, "TaskRunnerV1"):
+        return "v1-only"
+    raise ImportError("verl exposes no supported PPO task runner")
 
 
 def resolve_verl_compatibility(
@@ -275,15 +304,24 @@ def resolve_verl_compatibility(
         None,
     )
     # Editable installs can retain old VCS metadata after the checkout changes.
-    release_version = matched_branch_version or matched_version
-    if matched_version == V1_VERSION_RANGE:
-        release_version = matched_version
-    elif version is not None:
+    release_version = matched_version
+    if version is None:
+        release_version = matched_branch_version
+    else:
         try:
-            if Version(version).major >= 1:
-                release_version = None
+            Version(version)
         except InvalidVersion:
-            pass
+            release_version = matched_branch_version
+    if (
+        matched_branch_version
+        and matched_version
+        and matched_branch_version != matched_version
+    ):
+        logger.warning(
+            "Imported verl %s differs from distribution revision %s; checking the imported version's API",
+            version,
+            requested_revision,
+        )
     missing_api = (
         _missing_required_api(release_version) if release_version is not None else ()
     )

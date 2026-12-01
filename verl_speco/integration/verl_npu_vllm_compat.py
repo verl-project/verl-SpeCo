@@ -11,24 +11,24 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""NPU compatibility for verl 0.8/0.9 vLLM imports and checkpoints."""
+"""NPU compatibility for installed verl/vLLM runtimes and checkpoints."""
 
 from __future__ import annotations
 
+import ast
 import functools
 import importlib
-import importlib.util
 import inspect
 import logging
-from importlib import resources
 from pathlib import Path
 import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from importlib import import_module
+from importlib.resources import files as package_files
+from importlib.util import find_spec
 from typing import Any, cast
-
-from packaging import version
 
 from verl_speco.trainer.checkpoint import (
     format_checkpoint_memory_snapshot,
@@ -41,8 +41,6 @@ logger = logging.getLogger(__name__)
 _VERL_NPU_VLLM_PATCH_MODULE = "verl.utils.vllm.npu_vllm_patch"
 _VLLM_FUSED_MOE_PACKAGE = "vllm.model_executor.layers.fused_moe"
 _VLLM_FUSED_MOE_LAYER_MODULE = "vllm.model_executor.layers.fused_moe.layer"
-# Backward-compatible name used by the release/v0.8.0 import path and tests.
-_VLLM_FUSED_MOE_MODULE = _VLLM_FUSED_MOE_PACKAGE
 _VERL_FSDP_ENGINE_MODULE = "verl.workers.engine.fsdp.transformer_impl"
 _IMPORT_COMPAT_APPLIED = False
 _NPU_CHECKPOINT_RECLAIM_APPLIED = False
@@ -67,7 +65,7 @@ def _module_available(module_name: str) -> bool:
     if module_name in sys.modules:
         return True
     try:
-        return importlib.util.find_spec(module_name) is not None
+        return find_spec(module_name) is not None
     except (ImportError, AttributeError, ValueError):
         return False
 
@@ -76,7 +74,7 @@ def _unavailable_fused_moe(*args, **kwargs):
     del args, kwargs
     raise RuntimeError(
         "FusedMoE is unavailable in this vLLM build; the temporary symbol only "
-        "allows verl release/v0.9.0 to skip its inapplicable legacy NPU patch"
+        "allows verl to import its legacy NPU patch"
     )
 
 
@@ -87,55 +85,30 @@ def _unused_factory_weight_loader(*args, **kwargs):
     )
 
 
-def _uses_verl_v090_runner() -> bool:
-    """Identify the moved legacy runner without importing accelerator modules."""
-
-    return _module_available("verl.trainer.main_ppo_v0")
-
-
 def _needs_legacy_fused_moe_guard() -> bool:
-    """Read the installed patch before importing verl.utils.vllm executes it.
-
-    Backports can retain either trainer layout. Only patches referencing the
-    removed vLLM symbol need the temporary exports below. If source is not
-    available, retain the legacy guard for compatibility with packaged builds.
-    """
+    """Inspect the patch without importing verl.utils.vllm and executing it."""
     try:
-        patch = resources.files("verl") / "utils" / "vllm" / "npu_vllm_patch.py"
-        return "FusedMoE" in patch.read_text(encoding="utf-8")
-    except (OSError, TypeError, ModuleNotFoundError):
+        patch = package_files("verl") / "utils" / "vllm" / "npu_vllm_patch.py"
+        return _patch_uses_fused_moe(patch.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, TypeError, ModuleNotFoundError, SyntaxError):
+        # A sourceless downstream build can still need the legacy exports.
         return True
 
 
-def _install_verl_v080_npu_vllm_import_compat(
-    module_importer: Callable[[str], Any],
-) -> bool:
-    """Import verl 0.8's NPU patch around its obsolete factory attribute."""
-
-    vllm = module_importer("vllm")
-    if version.parse(str(getattr(vllm, "__version__", "0"))) < version.parse("0.18.0"):
-        return False
-
-    fused_moe_module = module_importer(_VLLM_FUSED_MOE_MODULE)
-    fused_moe = getattr(fused_moe_module, "FusedMoE", None)
-    if (
-        fused_moe is None
-        or isinstance(fused_moe, type)
-        or hasattr(fused_moe, "weight_loader")
-    ):
-        return False
-
-    fused_moe.weight_loader = _unused_factory_weight_loader
-    try:
-        module_importer(_VERL_NPU_VLLM_PATCH_MODULE)
-    finally:
-        if getattr(fused_moe, "weight_loader", None) is _unused_factory_weight_loader:
-            del fused_moe.weight_loader
-    return True
+@functools.lru_cache(maxsize=1)
+def _patch_uses_fused_moe(source: str) -> bool:
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ImportFrom) and any(
+            alias.name == "FusedMoE" for alias in node.names
+        ):
+            return True
+        if isinstance(node, ast.Attribute) and node.attr == "FusedMoE":
+            return True
+    return False
 
 
 @contextmanager
-def _temporary_verl_v090_fused_moe_import(
+def _temporary_fused_moe_import(
     module_importer: Callable[[str], Any],
 ) -> Iterator[None]:
     """Provide temporary symbols expected by verl's legacy NPU patch.
@@ -198,31 +171,18 @@ def install_verl_npu_vllm_import_compat(
     if not _needs_legacy_fused_moe_guard():
         return False
 
-    runner_api = "0.9" if _uses_verl_v090_runner() else "0.8"
-    if runner_api == "0.9":
-        with _temporary_verl_v090_fused_moe_import(module_importer):
-            module_importer(_VERL_NPU_VLLM_PATCH_MODULE)
-    elif not _install_verl_v080_npu_vllm_import_compat(module_importer):
-        # Some downstream 0.9 builds retain ``verl.trainer.main_ppo`` rather
-        # than ``main_ppo_v0``.  The layout check above consequently identifies
-        # them as 0.8, while their NPU patch still unconditionally accesses
-        # ``FusedMoE.weight_loader``.  Do not leave that import to the Ray HTTP
-        # actor: retry it with the version-independent temporary namespace
-        # compatibility used for 0.9.
-        runner_api = "fallback"
-        with _temporary_verl_v090_fused_moe_import(module_importer):
-            module_importer(_VERL_NPU_VLLM_PATCH_MODULE)
+    with _temporary_fused_moe_import(module_importer):
+        module_importer(_VERL_NPU_VLLM_PATCH_MODULE)
     _IMPORT_COMPAT_APPLIED = True
     logger.warning(
-        "Applied verl NPU vLLM import compatibility for legacy runner API %s",
-        runner_api,
+        "Applied legacy FusedMoE import compatibility for the installed verl NPU patch"
     )
     return True
 
 
 def install_npu_megatron_import_compat() -> bool:
     """Initialize the installed NPU adapter before unpickling Megatron tensors."""
-    spec = importlib.util.find_spec("megatron_adaptor")
+    spec = find_spec("megatron_adaptor")
     # Looking up the dotted module with find_spec would execute the adapter's
     # top-level initializer, which patches Megatron globally in this process.
     if spec is None or not any(
@@ -231,7 +191,7 @@ def install_npu_megatron_import_compat() -> bool:
     ):
         return False
     try:
-        nvrx = importlib.import_module("nvidia_resiliency_ext")
+        nvrx = import_module("nvidia_resiliency_ext")
     except ModuleNotFoundError as exc:
         if exc.name == "nvidia_resiliency_ext":
             return False
@@ -239,7 +199,7 @@ def install_npu_megatron_import_compat() -> bool:
     if hasattr(nvrx, "__version__"):
         return False
     try:
-        importlib.import_module("megatron_adaptor")
+        import_module("megatron_adaptor")
     except Exception as exc:
         raise RuntimeError(
             "Could not initialize MegatronAdaptor for NPU online drafter training "
