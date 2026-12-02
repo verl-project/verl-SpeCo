@@ -8641,12 +8641,16 @@ class DrafterBaseTrainer:
         # in full parameter precision (critical for BF16 comm hooks to avoid
         # repeatedly rounding accumulated gradients) and all-reduce once on the
         # final micro-batch. DDP.no_sync() must wrap both forward and backward.
+        from contextlib import nullcontext as _ddp_nullcontext
+
         use_ddp_no_sync = (
             accumulation_index + 1 < accumulation_steps
-            and self._is_ddp_wrapped()
+            and bool(getattr(self, "_is_ddp_wrapped", lambda: False)())
             and callable(getattr(self.model, "no_sync", None))
         )
-        grad_sync_context = self.model.no_sync() if use_ddp_no_sync else nullcontext()
+        grad_sync_context = (
+            self.model.no_sync() if use_ddp_no_sync else _ddp_nullcontext()
+        )
 
         # Forward pass.
         from verl_speco.trainer.performance_diagnostics import training_stage_clock
