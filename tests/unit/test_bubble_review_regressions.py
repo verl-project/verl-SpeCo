@@ -22,6 +22,7 @@ from verl_speco.trainer.scheduler import (
     IdleWindowConfidence,
     TrainingDataStatus,
 )
+from verl_speco.workers.dispatch import normalize_dispatch_ranks
 
 
 def _methods(path, class_name, names, **namespace):
@@ -224,6 +225,7 @@ def test_delayed_head_dispatch_keeps_captured_version(mesh, blocking_finish):
         time=time,
         cast=cast,
         Any=Any,
+        normalize_dispatch_ranks=normalize_dispatch_ranks,
         _DRAFTER_TARGET_SYNC_MESH="test-target-sync",
         _SPECO_TARGET_LM_HEAD_READY_VERSION_LIMIT=2,
     )
