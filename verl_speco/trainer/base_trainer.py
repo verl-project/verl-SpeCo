@@ -2068,9 +2068,28 @@ class DrafterBaseTrainer:
         if restored_trainer_state is not None:
             scheduler_state = restored_trainer_state.get("lr_scheduler")
             if self.lr_scheduler is not None and isinstance(scheduler_state, dict):
-                self.lr_scheduler.load_state_dict(scheduler_state)
+                # Only the step counter is restored. The scheduler was built with
+                # last_epoch = resume_steps - 1 (via _resume_optimizer_steps), and
+                # a full load_state_dict would clobber the *configured* schedule
+                # (base_lrs / decay_steps / warmup_steps / min_lr_ratio) with
+                # whatever the checkpoint was saved under.
+                restored_epoch = self._restore_lr_scheduler_epoch(scheduler_state)
+                if restored_epoch is not None:
+                    current_epoch = int(self.lr_scheduler.last_epoch)
+                    if restored_epoch != current_epoch:
+                        raise RuntimeError(
+                            "Drafter checkpoint lr_scheduler.last_epoch does not match "
+                            f"optimizer_steps_total: scheduler={restored_epoch} "
+                            f"expected={current_epoch}"
+                        )
+                    for param_group, lr in zip(
+                        self.optimizer.param_groups,
+                        self.lr_scheduler.get_lr(),
+                        strict=True,
+                    ):
+                        param_group["lr"] = float(lr)
                 restored_optimizer_lrs = [
-                    float(lr) for lr in self.lr_scheduler.get_last_lr()
+                    float(lr) for lr in self.lr_scheduler.get_lr()
                 ]
             if restored_optimizer_lrs is not None:
                 if len(restored_optimizer_lrs) != len(self.optimizer.param_groups):
@@ -2763,6 +2782,32 @@ class DrafterBaseTrainer:
                     exc,
                 )
         return manifest
+
+    @staticmethod
+    def _restore_lr_scheduler_epoch(scheduler_state: dict[str, Any]) -> int | None:
+        """Restore only ``last_epoch`` from a checkpointed scheduler state.
+
+        Returns the restored epoch, or ``None`` when the state carries no usable
+        counter (legacy checkpoints). Every other attribute -- ``base_lrs``,
+        ``decay_steps``, ``warmup_steps``, ``min_lr_ratio`` -- stays at the value
+        the *current* run configured; torch's ``load_state_dict`` would overwrite
+        all of them via ``__dict__.update``.
+        """
+        raw_epoch = scheduler_state.get("last_epoch")
+        if raw_epoch is None:
+            return None
+        try:
+            epoch = int(raw_epoch)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(
+                "Drafter checkpoint lr_scheduler.last_epoch is not an integer: "
+                f"{raw_epoch!r}"
+            ) from exc
+        if epoch < -1:
+            raise RuntimeError(
+                f"Drafter checkpoint lr_scheduler.last_epoch is out of range: {epoch}"
+            )
+        return epoch
 
     def _load_optimizer_checkpoint(
         self, checkpoint_path: str, metadata: dict[str, Any]
