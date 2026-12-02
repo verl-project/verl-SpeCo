@@ -992,6 +992,27 @@ def test_collection_writer_pins_data_without_initializing_optimizer():
     assert resources.worker_ids == ("2", "3")
 
 
+@pytest.mark.parametrize("remaining, expected", [(20.0, ("2", "3")), (0.0, ("0", "1"))])
+def test_rollout_bootstrap_routes_to_confirmed_window_or_existing_fallback(
+    remaining, expected
+):
+    scheduler = _scheduler_with_statuses(("0", "1", "2", "3"))
+    scheduler._metadata_idle_training_groups = (("0", "1"), ("2", "3"))
+    scheduler._replica_idle_worker_groups = {0: ("0", "1"), 1: ("2", "3")}
+    for worker in ("2", "3"):
+        scheduler.on_worker_event(
+            RolloutWorkerEvent(
+                RolloutWorkerEventType.WORKER_IDLE,
+                worker_id=worker,
+                replica_rank=1,
+                memory_released=True,
+                must_be_ready_at=time.time() + remaining,
+            )
+        )
+    assert scheduler.prepare_collection_writer_group(_auto_idle_config(2)) == expected
+    assert scheduler._idle_worker_writer_state_version is None
+
+
 def test_collection_writer_does_not_bypass_blocked_migration():
     scheduler = DrafterScheduler()
     scheduler._metadata_idle_training_groups = (("0",), ("1",))
@@ -4762,7 +4783,7 @@ def test_trainer_can_skip_reclaim_drain_when_configured() -> None:
 @pytest.mark.skipif(SpecoRayPPOTrainer is None, reason="ray/verl is not installed")
 def test_post_generation_event_drain_never_launches_new_training() -> None:
     trainer = _trainer_with_idle_config()
-    trainer._speco_drain_rollout_idle_events = lambda: {
+    trainer._speco_drain_rollout_idle_events = lambda **kwargs: {
         "bubble/runtime_worker_events_drained": 1
     }
     trainer._speco_try_launch_rollout_idle_training = lambda: pytest.fail(
@@ -5450,3 +5471,53 @@ def test_overdue_quota_topup_preserves_debt_with_adaptive_budget(adaptive_steps)
     assert plan.planned_optimizer_steps == 3
     assert plan.required_target_version == 10
     assert plan.reason == "quota_forced_completion_ready"
+
+
+@pytest.mark.skipif(SpecoRayPPOTrainer is None, reason="ray/verl is not installed")
+@pytest.mark.parametrize(
+    "allow_launch,writer,expected",
+    [
+        (True, ("0", "1"), ["idle", "migration", "commit"]),
+        (True, None, ["idle", "commit"]),
+        (False, None, ["commit", "idle"]),
+    ],
+)
+def test_rollout_boundary_checks_idle_before_routing_first_samples(
+    monkeypatch, allow_launch, writer, expected
+):
+    from types import SimpleNamespace
+    from verl_speco.trainer import speco_ray_trainer
+
+    trainer = _trainer_with_idle_config()
+    calls = []
+    trainer._speco_runtime_idle_callback_verified = False
+    scheduler = SimpleNamespace(
+        _writer_boundary_migration_allowed=True,
+        idle_writer_group=lambda: writer,
+        _training_quota_collection_step=None,
+        has_pending_training_quota=lambda: False,
+        rollout_generation_tail_complete=lambda: False,
+        on_worker_event=lambda event: calls.append("idle") or {},
+    )
+    trainer._speco_get_drafter_scheduler = lambda: scheduler
+    trainer._speco_drafter_schedule_config = lambda: SimpleNamespace(
+        rollout_versioned_heads=True,
+        training_quota_enable=True,
+        idle_worker_writer_migration_enable=True,
+    )
+    trainer._speco_migrate_idle_writer_if_useful = (
+        lambda config: calls.append("migration") or {}
+    )
+    trainer._speco_commit_runtime_drafter_samples = (
+        lambda events: calls.append("commit") or {}
+    )
+    monkeypatch.setattr(
+        speco_ray_trainer,
+        "drain_rollout_idle_events",
+        lambda name: [
+            {"event_type": speco_ray_trainer.DRAFTER_SAMPLE_READY_EVENT},
+            {"event_type": RolloutWorkerEventType.WORKER_IDLE.value},
+        ],
+    )
+    trainer._speco_drain_rollout_idle_events(allow_launch=allow_launch)
+    assert calls == expected

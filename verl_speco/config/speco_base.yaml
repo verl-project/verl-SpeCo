@@ -795,7 +795,8 @@ actor_rollout_ref:
             admission_timeout_seconds: 300
             # Experimental: enable only after validating an equal-topology
             # subgroup state handoff and its end-to-end cost on the target host.
-            writer_migration_enable: false
+            # null enables migration for vLLM rollout collection only.
+            writer_migration_enable: null
             writer_migration_history_steps: 4
             writer_migration_min_idle_gain_sec: 1.0
             writer_migration_cost_margin: 2.0

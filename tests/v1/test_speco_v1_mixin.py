@@ -2118,7 +2118,7 @@ def test_direct_owner_cursor_advances_only_after_commit():
                  _ray_get_if_needed=lambda x: x, _speco_bubble_training_lock=nullcontext,
                  _speco_rollout_collection_source=lambda: "vllm",
                  _speco_plan_drafter_collection=lambda _: NS(collect=True, collection_id="c"),
-                 _speco_bubble_collection_owner_ranks=lambda: (2, 3),
+                 _speco_bubble_collection_owner_ranks=lambda *, rollout_bootstrap: (2, 3),
                  _speco_sglang_collection_owner_count=lambda *args: 4,
                  _speco_dispatch_bucket_count=lambda: 4,
                  _speco_get_drafter_scheduler=lambda: scheduler, _speco_execute_collection=execute)
@@ -2128,3 +2128,30 @@ def test_direct_owner_cursor_advances_only_after_commit():
             trainer, [{"sample_id": identity, "global_step": step, "sample_ref": {"replica_rank": 0}}]
         )
     assert routed == [2, 3, 3, 2]
+
+def test_rollout_commit_invalidates_stale_bubble_batch_count():
+    from types import SimpleNamespace
+    from verl_speco.trainer.speco_ray_trainer import (
+        DrafterCollectionSource,
+        SpecoRayPPOTrainer,
+    )
+
+    outcome = SimpleNamespace(collected=True, reason="collected", elapsed_sec=0.0)
+    trainer = SimpleNamespace(
+        _speco_last_known_trainable_batches=4,
+        _speco_rollout_idle_worker_enabled=lambda: True,
+        _speco_drafter_schedule_config=lambda: None,
+    )
+
+    def register(*args):
+        assert trainer._speco_last_known_trainable_batches is None
+
+    scheduler = SimpleNamespace(
+        on_collection_ready=lambda *args: outcome,
+        record_collection_outcome=register,
+    )
+    trainer._speco_get_drafter_scheduler = lambda: scheduler
+    plan = SimpleNamespace(source=DrafterCollectionSource.VLLM, source_global_step=4)
+    payload = SimpleNamespace(raw_samples=1)
+    outcome.collected_samples = 1
+    assert SpecoRayPPOTrainer._speco_execute_collection(trainer, plan, payload) is outcome

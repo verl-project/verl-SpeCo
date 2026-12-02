@@ -604,10 +604,12 @@ class DrafterScheduler:
 
         return self._current_idle_writer_group(assign_default=False)
 
-    def prepare_collection_writer_group(self) -> tuple[str, ...] | None:
+    def prepare_collection_writer_group(
+        self, config: DrafterScheduleConfig | None = None
+    ) -> tuple[str, ...] | None:
         """Pin the initial data destination, not initialized optimizer state.
 
-        Call only after a nonempty old-logprob sample set has been selected.
+        Call only after a nonempty sample set has been selected.
         Routing the complete pool once avoids discarding other replicas' data
         when the first quota is bootstrapped on a single writer group.
         """
@@ -620,7 +622,21 @@ class DrafterScheduler:
             or self._idle_worker_writer_state_version is not None
         ):
             return None
-        writer_group = self._best_idle_bootstrap_group()
+        if config is not None and not self._metadata_idle_training_groups:
+            return None
+        if config is not None and not self.rollout_generation_tail_complete():
+            resources = self.select_idle_training_resources(
+                config, bootstrap_probe=True
+            )
+            if resources.available:
+                writer_group = resources.worker_ids
+        if writer_group is None:
+            if config is None:
+                writer_group = self._best_idle_bootstrap_group()
+            else:
+                legal_groups = self._idle_training_groups(config)
+                if legal_groups:
+                    writer_group = self._best_idle_bootstrap_group(legal_groups)
         if writer_group:
             self._idle_worker_writer_group = writer_group
             self._idle_worker_bootstrap_collection_group = writer_group
@@ -1250,11 +1266,13 @@ class DrafterScheduler:
             config, worker_ids=group
         )
 
-    def _best_idle_bootstrap_group(self) -> tuple[str, ...] | None:
+    def _best_idle_bootstrap_group(self, groups=None) -> tuple[str, ...] | None:
         """Choose the replica most likely to consume the next idle window."""
 
         candidates = []
-        for raw_group in self._metadata_idle_training_groups:
+        for raw_group in (
+            self._metadata_idle_training_groups if groups is None else groups
+        ):
             group = _normalize_worker_id_group(raw_group)
             if group and group not in self._disabled_replica_local_idle_groups:
                 candidates.append(group)
@@ -2843,7 +2861,10 @@ class DrafterScheduler:
         *,
         now: float | None = None,
         continuation: bool = False,
+        bootstrap_probe: bool = False,
+        probe_only: bool = False,
     ) -> AvailableTrainingResources:
+        """Select a group, optionally without consuming idle admission state."""
         now = time.time() if now is None else now
         if (
             self._idle_worker_suspended_until_step is not None
@@ -2852,7 +2873,8 @@ class DrafterScheduler:
         ):
             return AvailableTrainingResources(False, "generation_slowdown_cooldown")
         if (
-            self._idle_worker_suspended_until_step is not None
+            not probe_only
+            and self._idle_worker_suspended_until_step is not None
             and self._last_observed_global_step is not None
             and self._last_observed_global_step
             >= self._idle_worker_suspended_until_step
@@ -3047,7 +3069,16 @@ class DrafterScheduler:
                 worker_ids=group,
                 continuation=continuation,
             )
-            if minimum_window < min_idle_window_sec and not continuation:
+            if bootstrap_probe and (
+                source == "bootstrap_minimum"
+                or group not in self._metadata_idle_training_groups
+            ):
+                continue
+            if (
+                minimum_window < min_idle_window_sec
+                and not continuation
+                and not bootstrap_probe
+            ):
                 retry_window = self._historical_idle_readmission_window(
                     config, group, now=now
                 )
@@ -3148,9 +3179,19 @@ class DrafterScheduler:
                 chosen_source,
             ) = max(
                 ready_candidates,
-                key=lambda item: (item[2], min(item[4], default=0.0), -item[0]),
+                key=lambda item: (
+                    item[2],
+                    (
+                        self._effective_historical_idle_window_sec(worker_ids=item[1])
+                        or 0.0
+                    )
+                    if bootstrap_probe
+                    else 0.0,
+                    min(item[4], default=0.0),
+                    -item[0],
+                ),
             )
-            if chosen_source == "historical_survival":
+            if chosen_source == "historical_survival" and not probe_only:
                 rank = self._replica_ranks_for_worker_group(chosen_group)[0]
                 self._idle_readmission_attempts[chosen_group] = {
                     worker: self._idle_workers[worker].generation_epoch

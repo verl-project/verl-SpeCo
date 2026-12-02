@@ -3525,8 +3525,31 @@ class DrafterBaseTrainer:
             else None
         )
         pending_source_vocab_size = self._pending_target_lm_head_source_vocab_size
+        prepare_on_host = False
+        if (
+            defer_device_apply
+            and versioned_rollout
+            and getattr(self, "_bubble_time_enabled", False)
+            and global_step is not None
+            and getattr(self, "_active_training_target_version", None) is None
+            and self._pending_target_lm_head_row_indices is None
+            and (
+                not protected_target_versions
+                or int(global_step) in protected_target_versions
+            )
+        ):
+            head = self._target_lm_head_module()
+            prepare_on_host = (
+                head is not None
+                and head.weight.device.type == "cpu"
+                and tuple(head.weight.shape) == weight_shape
+            )
+        # Prepare the dense CPU head during prefetch. Activation still moves
+        # the head to the device after the training lease is acquired.
         applied = (
-            False if defer_device_apply else self._apply_pending_target_lm_head_weight()
+            self._apply_pending_target_lm_head_weight()
+            if not defer_device_apply or prepare_on_host
+            else False
         )
         return {
             "accepted": True,
@@ -8909,7 +8932,38 @@ class DrafterBaseTrainer:
             ) from failures[0][1]
         return not failures
 
-    def local_writer_state(self, *, export: bool = False):
+    @staticmethod
+    def _writer_tensor_bytes(value, *, export=False):
+        if torch.is_tensor(value):
+            if export and value.device.type != "cpu":
+                raise RuntimeError("Writer migration requires CPU training state")
+            return value.numel() * value.element_size()
+        if isinstance(value, dict):
+            return sum(
+                DrafterBaseTrainer._writer_tensor_bytes(v, export=export)
+                for v in value.values()
+            )
+        if isinstance(value, (list, tuple, deque)):
+            return sum(
+                DrafterBaseTrainer._writer_tensor_bytes(v, export=export) for v in value
+            )
+        return 0
+
+    def prepare_writer_optimizer_size(self, version):
+        if (
+            self.optimizer is None
+            or self._training_active
+            or self._active_training_reservation_id
+        ):
+            return
+        self._writer_optimizer_size = (
+            (version, self.optimizer_steps_total, id(self.optimizer)),
+            self._writer_tensor_bytes(self.optimizer.state_dict()),
+        )
+
+    def local_writer_state(
+        self, *, export: bool = False, version=None, include_size=True
+    ):
         """Portable CPU shards for an equal-topology quota-boundary handoff."""
         if (
             self.model is None
@@ -8926,12 +8980,18 @@ class DrafterBaseTrainer:
             for p in parameters.values()
         ):
             return None
+        if not export and not include_size:
+            return {"device_resident": self._training_device_resident}
         parameter_names = {id(p): name for name, p in parameters.items()}
         groups = [
             [parameter_names[id(p)] for p in group["params"]]
             for group in self.optimizer.param_groups
         ]
-        optimizer = self.optimizer.state_dict()
+        cache_key = (version, self.optimizer_steps_total, id(self.optimizer))
+        cached_key, optimizer_bytes = getattr(self, "_writer_optimizer_size", (None, 0))
+        if export or cached_key != cache_key:
+            optimizer = self.optimizer.state_dict()
+            optimizer_bytes = self._writer_tensor_bytes(optimizer, export=export)
         buffers = {
             f"{prefix}.{name}".lstrip("."): buffer
             for prefix, module in self.model.named_modules()
@@ -8945,23 +9005,12 @@ class DrafterBaseTrainer:
             "sessions": getattr(self, "_training_replay_sessions", {}),
         }
 
-        def tensor_bytes(value):
-            if torch.is_tensor(value):
-                if export and value.device.type != "cpu":
-                    raise RuntimeError("Writer migration requires CPU training state")
-                return value.numel() * value.element_size()
-            if isinstance(value, dict):
-                return sum(tensor_bytes(v) for v in value.values())
-            if isinstance(value, (list, tuple, deque)):
-                return sum(tensor_bytes(v) for v in value)
-            return 0
-
         size = (
-            tensor_bytes(parameters)
-            + tensor_bytes(buffers)
-            + tensor_bytes(optimizer)
-            + tensor_bytes(snapshots)
-            + tensor_bytes(self.data_buffer.get_all_data())
+            self._writer_tensor_bytes(parameters, export=export)
+            + self._writer_tensor_bytes(buffers, export=export)
+            + optimizer_bytes
+            + self._writer_tensor_bytes(snapshots, export=export)
+            + self._writer_tensor_bytes(self.data_buffer.get_all_data(), export=export)
         )
         if not export:
             return {
@@ -9038,6 +9087,7 @@ class DrafterBaseTrainer:
             buffers = dict(self.model.named_buffers())
             for name, source in state["buffers"].items():
                 buffers[name].copy_(source)
+        self._writer_optimizer_size = None, 0
         self.optimizer.load_state_dict(deepcopy(state["optimizer"]))
         if self.lr_scheduler is not None and state["lr_scheduler"] is not None:
             self.lr_scheduler.load_state_dict(state["lr_scheduler"])

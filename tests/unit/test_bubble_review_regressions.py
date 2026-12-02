@@ -198,7 +198,9 @@ def test_merged_dspark_publish_filters_only_untrained_confidence_head(
     )
     worker._frozen_param_names = []
     parameter = SimpleNamespace(requires_grad=confidence_alpha > 0)
-    draft = SimpleNamespace(confidence_head=SimpleNamespace(parameters=lambda: [parameter]))
+    draft = SimpleNamespace(
+        confidence_head=SimpleNamespace(parameters=lambda: [parameter])
+    )
     worker._get_pretrained_export_model = lambda: (draft, ())
     for name in (
         "draft_model.confidence_head.proj.weight",
@@ -2965,3 +2967,52 @@ def test_rollout_historical_head_does_not_fetch_current_actor_weights():
     )
     assert pending is None
     assert metrics["drafter/target_lm_head_snapshot_reused"] == 1
+
+
+@pytest.mark.parametrize(
+    "bubble,active,prepared",
+    [(True, None, True), (True, 1, False), (False, None, False)],
+)
+def test_rollout_head_prefetch_prepares_only_inactive_bubble_cpu_head(
+    bubble, active, prepared
+):
+    torch = pytest.importorskip("torch")
+    cls = _methods(
+        "verl_speco/trainer/base_trainer.py",
+        "DrafterBaseTrainer",
+        {"sync_target_lm_head_weight", "select_target_lm_head_version"},
+        torch=torch,
+        logger=logging.getLogger(__name__),
+    )
+    obj = cls()
+    obj._rollout_versioned_heads = True
+    obj._bubble_time_enabled = bubble
+    obj._active_training_target_version = active
+    obj.rank = 0
+    obj._applied_target_lm_head_weight_step = None
+    obj._target_lm_head_snapshots = {}
+    obj._target_lm_head_snapshot_limit = 2
+    head = torch.nn.Linear(2, 3, bias=False)
+    obj._target_lm_head_module = lambda: head
+    applied = []
+
+    def apply():
+        applied.append(obj._target_lm_head_weight_step)
+        with torch.no_grad():
+            head.weight.copy_(obj._pending_target_lm_head_weight)
+        obj._applied_target_lm_head_weight_step = obj._target_lm_head_weight_step
+        return True
+
+    obj._apply_pending_target_lm_head_weight = apply
+    weight = torch.ones(3, 2)
+    result = obj.sync_target_lm_head_weight(
+        weight, global_step=2, defer_device_apply=True
+    )
+    assert result["applied"] is prepared
+    assert applied == ([2] if prepared else [])
+    assert obj.select_target_lm_head_version(2)
+    if prepared:
+        assert obj._pending_target_lm_head_weight is None
+        assert torch.equal(head.weight, weight)
+    else:
+        assert obj._pending_target_lm_head_weight is not None

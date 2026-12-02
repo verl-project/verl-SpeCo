@@ -342,7 +342,9 @@ class DrafterScheduleConfig:
                 idle_get("keep_hot_between_plans", False)
             ),
             idle_worker_writer_migration_enable=bool(
-                idle_get("writer_migration_enable", False)
+                get("collect_hidden_states_from_vllm", False)
+                if idle_get("writer_migration_enable", None) is None
+                else idle_get("writer_migration_enable", None)
             ),
             idle_worker_writer_migration_history_steps=max(
                 int(idle_get("writer_migration_history_steps", 4)), 3

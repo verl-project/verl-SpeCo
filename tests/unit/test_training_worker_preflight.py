@@ -176,7 +176,9 @@ def test_parking_failure_continues_cleanup_and_retains_residency(
     assert trainer._training_device_resident
 
 
-def test_cpu_writer_handoff_preserves_adam_scheduler_and_next_update() -> None:
+def test_cpu_writer_handoff_preserves_adam_scheduler_and_next_update(
+    monkeypatch,
+) -> None:
     import torch
 
     def trainer(seed):
@@ -206,6 +208,15 @@ def test_cpu_writer_handoff_preserves_adam_scheduler_and_next_update() -> None:
         obj.training_steps += 1
 
     step(source)
+    expected = source.local_writer_state(version=2)
+    source.prepare_writer_optimizer_size(2)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            source.optimizer,
+            "state_dict",
+            lambda: pytest.fail("unexpected optimizer rescan"),
+        )
+        assert source.local_writer_state(version=2) == expected
     target.load_writer_state(source.local_writer_state(export=True))
     assert target.optimizer_steps_total == 1
     assert target.lr_scheduler.state_dict() == source.lr_scheduler.state_dict()

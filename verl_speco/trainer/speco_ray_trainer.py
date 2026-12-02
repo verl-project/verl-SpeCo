@@ -2821,7 +2821,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             self._speco_bubble_lock = lock
         return lock
 
-    def _speco_drain_rollout_idle_events(self) -> dict[str, Any]:
+    def _speco_drain_rollout_idle_events(self, *, allow_launch=False) -> dict[str, Any]:
         name = self._speco_rollout_idle_event_bus_name()
         metrics: dict[str, Any] = {}
         events = drain_rollout_idle_events(name)
@@ -2843,15 +2843,27 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             )
             target.append(event)
 
-        # Commit samples first even when SAMPLE_READY and WORKER_IDLE arrive in
-        # one drain.  The scheduler can then only observe the newly versioned
-        # buffer after the collection transaction has completed.
         if getattr(self, "_speco_drafter_frozen", False):
             metrics["bubble/frozen_samples_discarded"] = len(sample_events)
             sample_events = []
-        sample_metrics = self._speco_commit_runtime_drafter_samples(sample_events)
-        for key, value in sample_metrics.items():
-            metrics[key] = metrics.get(key, 0) + value
+        before_collection = False
+        if sample_events and allow_launch:
+            config = self._speco_drafter_schedule_config()
+            scheduler = self._speco_get_drafter_scheduler()
+            first_rollout_collection = (
+                config.rollout_versioned_heads and scheduler.idle_writer_group() is None
+            )
+            before_collection = first_rollout_collection or (
+                config.rollout_versioned_heads
+                and config.training_quota_enable
+                and config.idle_worker_writer_migration_enable
+                and scheduler._writer_boundary_migration_allowed
+                and not scheduler.has_pending_training_quota()
+                and scheduler._training_quota_collection_step is None
+                and not getattr(self, "_speco_checkpoint_in_progress", False)
+            )
+        if not before_collection:
+            metrics.update(self._speco_commit_runtime_drafter_samples(sample_events))
 
         for event in lifecycle_events:
             scheduler = self._speco_get_drafter_scheduler()
@@ -2896,6 +2908,13 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     int(getattr(self, "_speco_runtime_idle_events_this_generation", 0))
                     + 1
                 )
+        if before_collection:
+            if (
+                not first_rollout_collection
+                and not scheduler.rollout_generation_tail_complete()
+            ):
+                metrics.update(self._speco_migrate_idle_writer_if_useful(config))
+            metrics.update(self._speco_commit_runtime_drafter_samples(sample_events))
         if sample_events:
             self._speco_runtime_sample_events_this_generation = int(
                 getattr(self, "_speco_runtime_sample_events_this_generation", 0)
@@ -2975,7 +2994,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             if not collection_plan.collect:
                 metrics["bubble/direct_sample_not_planned"] = len(samples)
                 return metrics
-            owner_ranks = tuple(self._speco_bubble_collection_owner_ranks() or ())
+            owner_ranks = tuple(
+                self._speco_bubble_collection_owner_ranks(rollout_bootstrap=True) or ()
+            )
             route_key = (current_step, owner_ranks)
             previous_key, offset = self.__dict__.get(
                 "_speco_direct_owner_cursor", (None, 0)
@@ -3452,7 +3473,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 "bubble/training_blocked_by_validation": 1,
             }
         with self._speco_bubble_training_lock():
-            metrics = self._speco_drain_rollout_idle_events()
+            metrics = self._speco_drain_rollout_idle_events(allow_launch=allow_launch)
             metrics.update(self._speco_release_completed_rollout_training_lease())
             retry_admission = False
             if (
@@ -3916,11 +3937,21 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             not source
             or scheduler._idle_worker_writer_state_version is None
             or not scheduler._writer_boundary_migration_allowed
-            or scheduler._training_quota_debt_steps <= 0
         ):
             return {}
         required_version = scheduler._training_quota_data_version
-        if required_version is None or (
+        between_rollout_quotas = (
+            config.rollout_versioned_heads
+            and config.training_quota_enable
+            and required_version is None
+            and scheduler._training_quota_debt_steps == 0
+            and scheduler._training_quota_collection_step is None
+        )
+        if not between_rollout_quotas and (
+            scheduler._training_quota_debt_steps <= 0 or required_version is None
+        ):
+            return {}
+        if required_version is not None and (
             not config.use_logits
             and not self._speco_target_lm_head_ready_for_workers(
                 required_version, source
@@ -3938,10 +3969,33 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         )
         if getattr(self, "_speco_writer_migration_failed_attempt", None) == attempt:
             return {**metrics, "bubble/writer_migration_retry_suppressed": 1}
+        groups = scheduler._metadata_idle_training_groups
+        version = scheduler._idle_worker_writer_state_version
+
+        def target_resources(target_group):
+            try:
+                scheduler._idle_worker_writer_state_version = None
+                scheduler._metadata_idle_training_groups = (target_group,)
+                return scheduler.select_idle_training_resources(config, probe_only=True)
+            finally:
+                scheduler._idle_worker_writer_state_version = version
+                scheduler._metadata_idle_training_groups = groups
+
+        if config.rollout_versioned_heads and not target_resources(target).available:
+            if between_rollout_quotas:
+                prep_key = (tuple(source), scheduler._latest_published_drafter_version)
+                if self.__dict__.get("_speco_writer_size_prefetch_key") != prep_key:
+                    group = self._require_speco_worker_group()
+                    group.prepare_drafter_writer_size(list(source), prep_key[1])
+                    self._speco_writer_size_prefetch_key = prep_key
+            return {**metrics, "bubble/writer_migration_target_not_idle": 1}
         group = self._require_speco_worker_group()
         participants = tuple(dict.fromkeys(source + target))
         metadata = self._ray_get_if_needed(
-            group.export_drafter_writer_state(list(participants))
+            group.export_drafter_writer_state(
+                list(participants),
+                size_workers=list(source) if config.rollout_versioned_heads else None,
+            )
         )
         metadata = [item for item in metadata if isinstance(item, dict)]
         if (
@@ -3991,23 +4045,16 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         needed = total_switch_cost + scheduler._effective_idle_batch_estimate_sec(
             config, target
         ) * scheduler._idle_gradient_accumulation_steps(config, target)
-        # Pick only the approved target and charge the transfer before launch.
-        version = scheduler._idle_worker_writer_state_version
-        groups = scheduler._metadata_idle_training_groups
-        try:
-            scheduler._idle_worker_writer_state_version = None
-            scheduler._metadata_idle_training_groups = (target,)
-            resources = scheduler.select_idle_training_resources(config)
-        finally:
-            scheduler._idle_worker_writer_state_version = version
-            scheduler._metadata_idle_training_groups = groups
+        resources = target_resources(target)
         if not resources.available or resources.minimum_idle_window_sec <= needed:
             return {**metrics, "bubble/writer_migration_window_too_small": 1}
         if resident_source:
             # Never offload a hot source while its colocated rollout is busy.
             try:
                 scheduler._metadata_idle_training_groups = (source,)
-                source_resources = scheduler.select_idle_training_resources(config)
+                source_resources = scheduler.select_idle_training_resources(
+                    config, probe_only=True
+                )
             finally:
                 scheduler._metadata_idle_training_groups = groups
             if (
@@ -4579,6 +4626,15 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             self._speco_last_collection_outcome = exc.outcome
             self._speco_idle_completion_error = exc
             raise
+        # The last inspection may describe the previous target version or
+        # writer group. Recheck the buffer before using it to stop collection
+        # for the quota that this commit can open.
+        if (
+            outcome.collected
+            and plan.source is DrafterCollectionSource.VLLM
+            and self._speco_rollout_idle_worker_enabled()
+        ):
+            self._speco_last_known_trainable_batches = None
         scheduler.record_collection_outcome(
             plan,
             outcome,
@@ -6136,7 +6192,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             return 0
 
         dispatch_bucket_count = self._speco_dispatch_bucket_count()
-        owner_ranks = self._speco_bubble_collection_owner_ranks()
+        owner_ranks = self._speco_bubble_collection_owner_ranks(rollout_bootstrap=True)
         if not owner_ranks and self.__dict__.get("_speco_async_head_paths") is not None:
             # Rollout replicas and drafter data owners are separate. A full-group
             # update needs data on every owner even when only one replica exported.
@@ -6252,7 +6308,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         return max(dispatch_bucket_count - 1, 1)
 
     def _speco_bubble_collection_owner_ranks(
-        self, *, bootstrap: bool = False
+        self, *, bootstrap: bool = False, rollout_bootstrap: bool = False
     ) -> tuple[int, ...] | None:
         """Route every Bubble sample to the logical single-writer group.
 
@@ -6271,6 +6327,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         writer_group = (
             scheduler.prepare_collection_writer_group() if bootstrap else None
         )
+        if rollout_bootstrap:
+            config = self._speco_drafter_schedule_config()
+            if config.rollout_versioned_heads:
+                writer_group = scheduler.prepare_collection_writer_group(config)
         writer_group = writer_group or scheduler.target_lm_head_sync_worker_ids(
             full_collective_fallback=bool(
                 self._speco_drafter_schedule_config().idle_worker_full_collective_fallback

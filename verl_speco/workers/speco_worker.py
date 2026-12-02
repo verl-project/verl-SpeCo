@@ -3727,11 +3727,24 @@ class SpecoWorker(Worker):
             "stage_timings_sec": stage_timings,
         }
 
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
+    def prepare_drafter_writer_size(self, worker_ids, version):
+        if (
+            str(self.rank) in worker_ids
+            and self.trainer is not None
+            and self.last_trained_step == version
+        ):
+            self.trainer.prepare_writer_optimizer_size(version)
+
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def export_drafter_writer_state(self, worker_ids, export=False):
+    def export_drafter_writer_state(self, worker_ids, export=False, size_workers=None):
         if str(self.rank) not in worker_ids or self.trainer is None:
             return None
-        state = self.trainer.local_writer_state(export=export)
+        state = self.trainer.local_writer_state(
+            export=export,
+            version=self.last_trained_step,
+            include_size=size_workers is None or str(self.rank) in size_workers,
+        )
         if state is None:
             return {"rank": self.rank, "available": False}
         if export:
