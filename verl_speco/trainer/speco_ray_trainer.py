@@ -2975,9 +2975,19 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             if not collection_plan.collect:
                 metrics["bubble/direct_sample_not_planned"] = len(samples)
                 return metrics
+            owner_ranks = tuple(self._speco_bubble_collection_owner_ranks() or ())
+            route_key = (current_step, owner_ranks)
+            previous_key, offset = self.__dict__.get(
+                "_speco_direct_owner_cursor", (None, 0)
+            )
+            if previous_key != route_key:
+                offset = 0
             routed_owners = (
-                [owner_ranks[index % len(owner_ranks)] for index in range(len(samples))]
-                if (owner_ranks := self._speco_bubble_collection_owner_ranks())
+                [
+                    owner_ranks[(offset + i) % len(owner_ranks)]
+                    for i in range(len(samples))
+                ]
+                if owner_ranks
                 else None
             )
             payload = self._speco_get_drafter_scheduler().prepare_collection_payload(
@@ -3003,6 +3013,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     "bubble/direct_sample_rejected", 0
                 ) + len(samples)
                 return metrics
+            if owner_ranks:
+                self._speco_direct_owner_cursor = (
+                    route_key,
+                    (offset + outcome.collected_samples) % len(owner_ranks),
+                )
             self._speco_direct_sample_ids.update(sample_ids)
             self._speco_direct_collected_samples += outcome.collected_samples
             self._speco_last_collected_samples = self._speco_direct_collected_samples

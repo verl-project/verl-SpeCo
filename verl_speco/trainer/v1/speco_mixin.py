@@ -1013,6 +1013,11 @@ class SpecoV1Mixin(V1BubbleMixin):
             prefix="speco-versioned-head-"
         )
         self._speco_async_head_paths = {}
+        training = self.config.actor_rollout_ref.rollout.get("drafter", {}).get(
+            "training", {}
+        )
+        # A rollout can collect under the PPO step following its serving version.
+        history = max(1, int(training.get("sample_last_n_steps", 2))) + 1
         for name in ("checkpoint_manager", "standalone_checkpoint_manager"):
             manager = getattr(self, name, None)
             if manager is None:
@@ -1049,6 +1054,20 @@ class SpecoV1Mixin(V1BubbleMixin):
                 update_started = time.perf_counter()
                 result = _original(version, *args, **kwargs)
                 update_seconds = time.perf_counter() - update_started
+                cutoff = max(
+                    version - history + 1, self.__dict__.get("_speco_head_cutoff", 0)
+                )
+                pinned = {
+                    sample["target_version"]
+                    for sample, _, _ in self.__dict__.get(
+                        "_speco_late_references", {}
+                    ).values()
+                }
+                for old_version, old_path in list(self._speco_async_head_paths.items()):
+                    if old_version < cutoff and old_version not in pinned:
+                        old_path.unlink(missing_ok=True)
+                        del self._speco_async_head_paths[old_version]
+                self._speco_head_cutoff = cutoff
                 print(
                     f"[speco async target publish] version={version} "
                     f"head_fetch_s={fetch_seconds:.6f} head_save_s={save_seconds:.6f} "
@@ -1942,8 +1961,24 @@ class SpecoV1Mixin(V1BubbleMixin):
                     validate_async_rollout_versions,
                 )
 
+                # Keep PPO row alignment and let the normal receipt path ACK expired references.
+                rows = evidence.non_tensor_batch.get("drafter_sample", [])
+                cutoff = self.__dict__.get("_speco_head_cutoff", 0)
+                expired = 0
+                for index, sample in enumerate(rows):
+                    version = (
+                        sample.get("target_version") if sample is not None else None
+                    )
+                    if (
+                        type(version) is int
+                        and 0 <= version < cutoff
+                        and version not in self._speco_async_head_paths
+                    ):
+                        rows[index] = None
+                        expired += 1
+                metrics["drafter/expired_head_samples"] = expired
                 validate_async_rollout_versions(
-                    evidence.non_tensor_batch.get("drafter_sample", []),
+                    rows,
                     self._speco_async_head_paths,
                     self.global_steps,
                     allow_mixed=route_versions,

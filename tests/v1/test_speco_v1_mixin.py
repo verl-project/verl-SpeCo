@@ -2007,6 +2007,14 @@ def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(monke
             ].item()
             == 1
         )
+        history = max(1, int(config.actor_rollout_ref.rollout.drafter.training.get("sample_last_n_steps", 2))) + 1
+        trainer._speco_late_references = {"pending": ({"target_version": 0}, None, 0)}
+        trainer.checkpoint_manager.update_weights(history)
+        assert trainer._speco_async_head_paths[0].is_file()
+        trainer._speco_late_references.clear()
+        trainer.checkpoint_manager.update_weights(history + 1)
+        assert not (Path(trainer._speco_async_head_directory.name) / "0.pt").exists()
+        assert 0 not in trainer._speco_async_head_paths
     finally:
         trainer._speco_async_head_directory.cleanup()
 
@@ -2091,3 +2099,32 @@ def test_fit_continues_cleanup_and_preserves_first_error(training_failed):
     ):
         Harness().fit(object())
     assert events == ["checkpoint", "shutdown", "reference"]
+
+def test_direct_owner_cursor_advances_only_after_commit():
+    from contextlib import nullcontext
+    from types import SimpleNamespace as NS
+    from verl_speco.trainer.speco_ray_trainer import SpecoRayPPOTrainer
+
+    routed = []
+    outcomes = iter([True, False, True, True])
+
+    def execute(plan, owners):
+        routed.extend(owners)
+        ok = next(outcomes)
+        return NS(collected=ok, collected_samples=int(ok), reason="test")
+
+    scheduler = NS(prepare_collection_payload=lambda **kw: kw["owners"])
+    trainer = NS(global_steps=2, _speco_direct_sample_ids=set(), _speco_direct_collected_samples=0,
+                 _ray_get_if_needed=lambda x: x, _speco_bubble_training_lock=nullcontext,
+                 _speco_rollout_collection_source=lambda: "vllm",
+                 _speco_plan_drafter_collection=lambda _: NS(collect=True, collection_id="c"),
+                 _speco_bubble_collection_owner_ranks=lambda: (2, 3),
+                 _speco_sglang_collection_owner_count=lambda *args: 4,
+                 _speco_dispatch_bucket_count=lambda: 4,
+                 _speco_get_drafter_scheduler=lambda: scheduler, _speco_execute_collection=execute)
+    for step, identity in [(2, "a"), (2, "b"), (2, "b"), (4, "c")]:
+        trainer.global_steps = step
+        SpecoRayPPOTrainer._speco_commit_runtime_drafter_samples(
+            trainer, [{"sample_id": identity, "global_step": step, "sample_ref": {"replica_rank": 0}}]
+        )
+    assert routed == [2, 3, 3, 2]
