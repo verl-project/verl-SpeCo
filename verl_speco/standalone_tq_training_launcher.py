@@ -53,6 +53,7 @@ from verl_speco.draft_train_launcher import (
 from verl_speco.integration.oldlogprob_layer_ids import (
     resolve_drafter_hidden_states_layout,
 )
+from verl_speco.producer.target_config import resolve_local_num_hidden_layers
 from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
 
 
@@ -620,24 +621,36 @@ def _verify_local_model_cache(source: str, cache: str) -> None:
 
 
 def _target_final_layer_id(model_path: str, target_layer_ids: Sequence[int]) -> int:
-    """Resolve the final transformer-layer output ID from a local HF config."""
+    """Resolve the final transformer-layer output ID from a local HF config.
 
-    config_path = Path(model_path) / "config.json"
-    if config_path.is_file():
-        try:
-            model_config = json.loads(config_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValueError(f"Cannot read target model config: {config_path}") from exc
-        for candidate in (
-            model_config.get("num_hidden_layers"),
-            (model_config.get("text_config") or {}).get("num_hidden_layers"),
-        ):
-            if candidate is not None and int(candidate) > 0:
-                return int(candidate)
-        raise ValueError(f"Target model config has no num_hidden_layers: {config_path}")
+    The local read follows the canonical rule shared with the TQ Producer
+    (``verl_speco.producer.target_config``); see issue #169. Non-local model ids
+    keep the ``max(target_layer_ids) + 3`` fallback used by dry runs and model
+    registry entries.
+
+    A local model directory whose ``config.json`` exists but exposes no usable
+    positive ``num_hidden_layers`` also falls back, because the shared resolver
+    must stay lenient for the Producer's ``AutoConfig`` path. That case is
+    logged rather than raised so a broken local config is never handled
+    silently (RFC #169 §10).
+    """
+
+    depth = resolve_local_num_hidden_layers(model_path)
+    if depth is not None:
+        return depth
+
+    fallback = max(int(layer_id) for layer_id in target_layer_ids) + 3
+    if (Path(model_path) / "config.json").is_file():
+        logger.warning(
+            "Target model config %s exposes no usable positive num_hidden_layers; "
+            "falling back to max(target_layer_ids) + 3 = %d. Verify the local "
+            "config.json if this model should have a known depth.",
+            model_path,
+            fallback,
+        )
     # Keep dry-run and model-registry IDs usable. The configured Qwen3-4B/8B
     # vLLM outputs end at 33 and use transformer output 36 as the final state.
-    return max(int(layer_id) for layer_id in target_layer_ids) + 3
+    return fallback
 
 
 def _vllm_capture_layer_ids(
@@ -1882,12 +1895,9 @@ def build_pipeline_commands(
             "use_logits": False,
         }
         bind_raw_hidden_contract(capture, expected)
-        if Path(config.model_path, "config.json").is_file():
-            depth = _target_final_layer_id(
-                config.model_path, config.vllm_aux_hidden_state_layer_ids
-            )
-            if capture.get("target_num_hidden_layers") != depth:
-                raise ValueError("Saved hidden target model depth mismatch")
+        depth = resolve_local_num_hidden_layers(config.model_path)
+        if depth is not None and capture.get("target_num_hidden_layers") != depth:
+            raise ValueError("Saved hidden target model depth mismatch")
     consumer_internal.extend(
         [
             f"{_TQ_PREFIX}.expected_feature.algorithm={config.algorithm}",
