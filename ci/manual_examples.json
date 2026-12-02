@@ -24,6 +24,7 @@
   "examples/run_qwen3-8b-vat_drafter_dspark_vllm.sh": "gpu",
   "examples/run_qwen3-8b_actor_veomni_drafter_dspark_vllm.sh": "gpu",
   "examples/run_qwen3-8b_actor_veomni_drafter_dspark_vllm_npu.sh": "npu",
+  "examples/run_qwen3-8b_drafter_dflash2_separate_training.sh": "npu",
   "examples/run_qwen3-8b_drafter_dflash2_sglang.sh": "gpu",
   "examples/run_qwen3-8b_drafter_dflash2_vllm.sh": "gpu",
   "examples/run_qwen3-8b_drafter_dflash_sglang.sh": "gpu",

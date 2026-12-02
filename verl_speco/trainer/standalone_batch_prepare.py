@@ -154,11 +154,12 @@ def _validate_reference_contracts(tags, feature_contract, store):
         "DSPARK",
         "DSV4_DSPARK",
         "DFLASH",
+        "DFLASH2",
         "LILICORR",
         "EAGLE3",
     } or (feature_contract.use_logits):
         raise ValueError(
-            "Reference prefetch supports DSPARK/DSV4_DSPARK/DFLASH/"
+            "Reference prefetch supports DSPARK/DSV4_DSPARK/DFLASH/DFLASH2/"
             "LILICORR/EAGLE3 hidden supervision only"
         )
     if not feature_contract.require_full_alignment:
@@ -168,6 +169,7 @@ def _validate_reference_contracts(tags, feature_contract, store):
         # DSV4-Flash DSpark shares the DSpark block-drafter context layouts.
         "DSV4_DSPARK": {"dflash_aux", "dflash_aux_plus_last"},
         "DFLASH": {"dflash_aux", "dflash_aux_plus_last"},
+        "DFLASH2": {"dflash_aux"},
         # LiLiCorr uses the same aux(+final) supervision as DFlash.
         "LILICORR": {"dflash_aux", "dflash_aux_plus_last"},
         "EAGLE3": {"eagle3_aux_plus_last"},
@@ -346,7 +348,8 @@ def prepare_owned_anchor_window(
         if hidden_states_store is not None
         else FileHiddenStatesStore()
     )
-    if _validate_reference_contracts([tag], feature_contract, store) != "DSPARK":
+    algorithm = _validate_reference_contracts([tag], feature_contract, store)
+    if algorithm not in {"DSPARK", "DFLASH2"}:
         raise ValueError(
             "Owned anchor windows currently require the block training backend"
         )
@@ -377,7 +380,7 @@ def prepare_owned_anchor_window(
         [anchor - source_start],
         [True],
         block_size=block_size,
-        label_shift=1,
+        label_shift=int(algorithm == "DSPARK"),
         windows=windows,
         world_size=1,
     )[0][0]
@@ -389,14 +392,10 @@ def prepare_owned_anchor_window(
     ):
         raise ValueError("Owned window omits required context or labels")
     mask = tag["request"]["loss_mask"]
-    supervised = (
-        torch.tensor(
-            [mask[positions[anchor]], mask[positions[min(anchor + 1, source_end - 1)]]],
-            dtype=torch.float32,
-        )
-        > 0
-    )
-    if anchor + 1 >= source_end or not bool(supervised.all()):
+    if mask[positions[anchor]] <= 0 or (
+        algorithm == "DSPARK"
+        and (anchor + 1 >= source_end or mask[positions[anchor + 1]] <= 0)
+    ):
         raise ValueError("Owned window anchor is not supervised")
     deadline = time.monotonic() + read_timeout
     if max_output_bytes:
@@ -418,7 +417,7 @@ def prepare_owned_anchor_window(
     chunk = _prepare_chunk(
         tag,
         feature_contract=feature_contract,
-        algorithm="DSPARK",
+        algorithm=algorithm,
         max_window=None,
         store=store,
         read_deadline=deadline,
@@ -458,7 +457,10 @@ def scan_owned_anchor_inputs(
         if hidden_states_store is not None
         else FileHiddenStatesStore()
     )
-    if _validate_reference_contracts([tag], feature_contract, store) != "DSPARK":
+    if _validate_reference_contracts([tag], feature_contract, store) not in {
+        "DSPARK",
+        "DFLASH2",
+    }:
         raise ValueError(
             "Owned anchor scanning currently requires the block training backend"
         )
@@ -560,9 +562,10 @@ def sample_owned_anchor_windows(
         )
         for tag in tags
     ]
+    algorithm = feature_contract.algorithm.upper()
     lengths, placements, shape = _stream_plan(
         tags,
-        algorithm="DSPARK",
+        algorithm=algorithm,
         packing=packing,
         block_size=packing_block_size,
         max_packed_len=max_packed_len,
@@ -649,7 +652,7 @@ def sample_owned_anchor_windows(
                 [anchor - offset],
                 [True],
                 block_size=model.block_size,
-                label_shift=1,
+                label_shift=int(algorithm == "DSPARK"),
                 windows=windows,
                 world_size=1,
             )[0][0]

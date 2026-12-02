@@ -436,6 +436,7 @@ def feature_from_vllm_payload(
     if algorithm not in {
         "EAGLE3",
         "DFLASH",
+        "DFLASH2",
         "DSPARK",
         "DSV4_DSPARK",
         "LILICORR",

@@ -30,6 +30,7 @@ torch = pytest.importorskip("torch")
 from verl_speco.producer.vllm_feature_client import RawVllmFeature, VllmResponse
 from verl_speco.standalone_tq_producer import (
     _drain_pending_samples,
+    _load_target_depth,
     run_producer,
     validate_producer_config,
 )
@@ -2231,6 +2232,106 @@ def test_eagle3_filters_short_reference_and_fills_batch_budget(tmp_path, monkeyp
     assert batch["input_ids"].shape == (1, 6)
 
 
+def test_load_target_depth_prefers_local_config(tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "deepseek_v41",
+                "text_config": {"num_hidden_layers": 40},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def fail_autoconfig(*args, **kwargs):
+        raise AssertionError("AutoConfig should not be called for a local config")
+
+    monkeypatch.setattr("transformers.AutoConfig.from_pretrained", fail_autoconfig)
+
+    assert _load_target_depth(str(tmp_path), False) == 40
+
+
+def test_load_target_depth_accepts_top_level_config(tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text(
+        json.dumps({"num_hidden_layers": 12}), encoding="utf-8"
+    )
+
+    def fail_autoconfig(*args, **kwargs):
+        raise AssertionError("AutoConfig should not be called for a local config")
+
+    monkeypatch.setattr("transformers.AutoConfig.from_pretrained", fail_autoconfig)
+
+    assert _load_target_depth(str(tmp_path), True) == 12
+
+
+def test_load_target_depth_falls_back_to_autoconfig(tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text("{not-json", encoding="utf-8")
+
+    class _TextConfig:
+        num_hidden_layers = 7
+
+    class _Config:
+        text_config = _TextConfig()
+
+    monkeypatch.setattr(
+        "transformers.AutoConfig.from_pretrained",
+        lambda *args, **kwargs: _Config(),
+    )
+
+    assert _load_target_depth(str(tmp_path), True) == 7
+
+
+def test_load_target_depth_uses_top_level_when_text_config_lacks_depth(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {"text_config": {"model_type": "deepseek_v41"}, "num_hidden_layers": 9}
+        ),
+        encoding="utf-8",
+    )
+
+    def fail_autoconfig(*args, **kwargs):
+        raise AssertionError("AutoConfig should not be called for a local config")
+
+    monkeypatch.setattr("transformers.AutoConfig.from_pretrained", fail_autoconfig)
+
+    assert _load_target_depth(str(tmp_path), False) == 9
+
+
+def test_load_target_depth_ignores_unparseable_local_value(tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text(
+        json.dumps({"num_hidden_layers": "not-a-number"}), encoding="utf-8"
+    )
+
+    class _TextConfig:
+        num_hidden_layers = 7
+
+    class _Config:
+        text_config = _TextConfig()
+
+    monkeypatch.setattr(
+        "transformers.AutoConfig.from_pretrained",
+        lambda *args, **kwargs: _Config(),
+    )
+
+    assert _load_target_depth(str(tmp_path), True) == 7
+
+
+def test_load_target_depth_skips_non_positive_local_value(tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text(
+        json.dumps({"text_config": {"num_hidden_layers": 0}, "num_hidden_layers": 9}),
+        encoding="utf-8",
+    )
+
+    def fail_autoconfig(*args, **kwargs):
+        raise AssertionError("AutoConfig should not be called for a local config")
+
+    monkeypatch.setattr("transformers.AutoConfig.from_pretrained", fail_autoconfig)
+
+    assert _load_target_depth(str(tmp_path), False) == 9
+
+
 @pytest.fixture
 def reference_config(monkeypatch):
     monkeypatch.setattr("verl_speco.standalone_tq_producer._load_target_depth", lambda *args: 32)
@@ -2268,10 +2369,16 @@ async def _release_reference_batch(actor, batch, plan_id, receipt_token):
     await actor.release_references(actor._incarnation, plan_id, receipt_token, keys)
 
 
-def test_ordered_reference_publication_preserves_input_order_with_bounded_window(tmp_path, reference_config):
+@pytest.mark.parametrize("algorithm", ["DSPARK", "DFLASH2"])
+def test_ordered_reference_publication_preserves_input_order_with_bounded_window(
+    tmp_path, reference_config, algorithm,
+):
     source = tmp_path / "input.jsonl"
     _write_input(source)
     config = reference_config(source)
+    drafter = config["actor_rollout_ref"]["rollout"]["drafter"]
+    drafter["speculative_algorithm"] = algorithm
+    drafter["training"]["dflash2_block_size"] = 2
     options = config["speco"]["standalone_tq_producer"]
     options.update(deterministic_publication=True, max_ordered_inflight=2, max_samples=4)
     completed, published = [], []
@@ -2283,6 +2390,12 @@ def test_ordered_reference_publication_preserves_input_order_with_bounded_window
             path.write_bytes(b"reference")
             return VllmResponse(str(path), "http://vllm:8000/v1")
     async def submit(entries):
+        for item in entries:
+            contract = item["tag"]["feature_contract"]
+            assert contract["algorithm"] == algorithm
+            assert contract["hidden_states_layout"] == (
+                "dflash_aux" if algorithm == "DFLASH2" else "dflash_aux_plus_last"
+            )
         published.extend(int(item["tag"]["sequence_no"]) for item in entries)
     async def run():
         return await asyncio.wait_for(run_producer(
