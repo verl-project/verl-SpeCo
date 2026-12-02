@@ -47,6 +47,7 @@ from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
 from verl_speco.standalone_ray_runtime import put_queue
 from verl_speco.trainer.base_trainer import (
     DrafterBaseTrainer,
+    normalize_ddp_comm_dtype,
     resolve_drafter_strategy,
 )
 from verl_speco.trainer.draft_dataset import (
@@ -471,6 +472,11 @@ def _standalone_recipe(
         selected["step"] = int(training_cfg.get("step", 0) or 0)
     if training_cfg.get("reference_owned_windows", False):
         selected["reference_owned_windows"] = True
+    ddp_comm_dtype = normalize_ddp_comm_dtype(
+        training_cfg.get("ddp_comm_dtype", "fp32")
+    )
+    if ddp_comm_dtype != "fp32":
+        selected["ddp_comm_dtype"] = ddp_comm_dtype
     feature_store = training_cfg.get("feature_store") or {}
     selected["feature_store"] = {
         key: feature_store.get(key)

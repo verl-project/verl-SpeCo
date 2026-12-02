@@ -884,6 +884,36 @@ def test_resume_recipe_binds_training_semantics_but_allows_operational_changes()
                                    7, {"world_size": 2, "recipe": recipe})
 
 
+def test_resume_recipe_tracks_ddp_comm_dtype_but_allows_bucket_tuning():
+    from copy import deepcopy
+    from verl_speco.trainer.draft_training_loop import (
+        _standalone_recipe,
+        _validate_resume_training_plan,
+    )
+
+    base = {"strategy": "ddp", "lr": 1e-4}
+    recipe = _standalone_recipe(base, "/logical-target")
+    metadata = {"optimizer_step": 3, "training_plan": {"world_size": 2, "recipe": recipe}}
+
+    # Operational bucket knobs and explicit default fp32 keep backward compatibility.
+    tuned = deepcopy(base)
+    tuned["ddp_gradient_as_bucket_view"] = True
+    tuned["ddp_bucket_cap_mb"] = 128
+    tuned["ddp_comm_dtype"] = "fp32"
+    assert _standalone_recipe(tuned, "/logical-target") == recipe
+
+    # Switching communication dtype to bf16 alters reduction numerics and recipe.
+    bf16 = deepcopy(tuned)
+    bf16["ddp_comm_dtype"] = "bfloat16"
+    bf16_recipe = _standalone_recipe(bf16, "/logical-target")
+    assert bf16_recipe["settings"]["ddp_comm_dtype"] == "bf16"
+    assert bf16_recipe == _standalone_recipe({**base, "ddp_comm_dtype": "bf16"}, "/logical-target")
+    with pytest.raises(ValueError, match="training plan changed"):
+        _validate_resume_training_plan(
+            metadata, 3, {"world_size": 2, "recipe": bf16_recipe}
+        )
+
+
 def test_resume_recipe_resolves_omegaconf_values():
     from omegaconf import OmegaConf
     from verl_speco.trainer.draft_training_loop import _standalone_recipe
