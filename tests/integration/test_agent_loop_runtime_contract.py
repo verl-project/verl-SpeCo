@@ -724,6 +724,7 @@ def test_vllm_manager_preserves_native_transfer_queue_worker(monkeypatch, alread
         assert manager.agent_loop_workers_class.write_to_queue(None) == "queued"
 
 def test_capture_alignment_preserves_parent_sample_and_explicit_skip():
+    pytest.importorskip("numpy")
     result = SimpleNamespace(non_tensor_batch={"drafter_sample": ["saved", "old"]})
     inputs = [SimpleNamespace(extra_fields={}), SimpleNamespace(extra_fields={
         "drafter_sample": None, "_speco_capture_skipped_replay_conflict": True,
