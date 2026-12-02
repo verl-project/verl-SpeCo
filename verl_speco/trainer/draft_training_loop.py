@@ -395,8 +395,102 @@ def _acquire_checkpoint_directory_across_ranks(directory, enabled, *, rank, devi
     return lease
 
 
+def _effective_ddp_comm_dtype(
+    training_cfg: Any,
+    *,
+    drafter_strategy: str | None = None,
+    world_size: int | None = None,
+) -> str:
+    """Return the active DDP communication dtype for recipe/resume tracking.
+
+    The BF16 DDP comm hook is only installed when the resolved drafter strategy
+    is ``'ddp'`` and gradient reduction spans more than one rank. Non-DDP
+    strategies (e.g. FSDP2) and single-rank DDP return ``'fp32'`` so changing
+    an inactive ``ddp_comm_dtype`` knob does not reject checkpoint resume.
+    """
+    strategy = (
+        str(drafter_strategy).strip().lower()
+        if drafter_strategy is not None
+        else str(training_cfg.get("strategy") or "").strip().lower()
+    )
+    if strategy != "ddp":
+        return "fp32"
+    if world_size is not None and int(world_size) <= 1:
+        return "fp32"
+    return normalize_ddp_comm_dtype(training_cfg.get("ddp_comm_dtype", "fp32"))
+
+
+def _plan_ddp_comm_dtype(training_plan: Any) -> str:
+    """Extract effective DDP communication dtype from a training plan dict."""
+    if not isinstance(training_plan, dict):
+        return "fp32"
+    recipe = training_plan.get("recipe")
+    if not isinstance(recipe, dict):
+        return "fp32"
+    settings = recipe.get("settings")
+    if not isinstance(settings, dict):
+        return "fp32"
+    return normalize_ddp_comm_dtype(settings.get("ddp_comm_dtype", "fp32"))
+
+
+def _validate_resume_ddp_comm_dtype(
+    metadata: Any, training_plan: dict[str, Any]
+) -> None:
+    """Reject resume when effective DDP gradient communication dtype changed."""
+    if not isinstance(metadata, dict):
+        return
+    saved_plan = metadata.get("training_plan")
+    current_dtype = _plan_ddp_comm_dtype(training_plan)
+    if not isinstance(saved_plan, dict):
+        if current_dtype != "fp32":
+            raise ValueError(
+                "Standalone resume training plan changed: checkpoint predates "
+                "DDP communication dtype tracking (default fp32), cannot "
+                f"resume with ddp_comm_dtype={current_dtype!r}"
+            )
+        return
+    saved_dtype = _plan_ddp_comm_dtype(saved_plan)
+    if saved_dtype != current_dtype:
+        raise ValueError(
+            "Standalone resume training plan changed: "
+            f"ddp_comm_dtype saved={saved_dtype!r}, current={current_dtype!r}"
+        )
+
+
+def _load_file_store_resume(
+    model_path: Any,
+    *,
+    input_path: Any,
+    current_fingerprint: Any,
+    initial_optimizer_step: int,
+    training_plan: dict[str, Any],
+) -> tuple[set[int], dict[str, Any] | None]:
+    """Load file-store resume sidecar and validate effective DDP comm dtype."""
+    consumed_sequence_nos, resume_metadata = load_standalone_resume(
+        model_path,
+        input_path=input_path,
+        current_fingerprint=current_fingerprint,
+    )
+    if resume_metadata is not None:
+        _validate_resume_ddp_comm_dtype(resume_metadata, training_plan)
+    elif initial_optimizer_step > 0:
+        current_dtype = _plan_ddp_comm_dtype(training_plan)
+        if current_dtype != "fp32":
+            raise ValueError(
+                "Standalone resume training plan changed: checkpoint restored "
+                "optimizer state without standalone_resume.json (predates BF16 "
+                "DDP communication compression); cannot resume with "
+                f"ddp_comm_dtype={current_dtype!r}"
+            )
+    return consumed_sequence_nos, resume_metadata
+
+
 def _standalone_recipe(
-    training_cfg: Any, target_model_path: str | None
+    training_cfg: Any,
+    target_model_path: str | None,
+    *,
+    drafter_strategy: str | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Capture configuration that changes training data, numerics or optimizer state."""
     explicit = {
@@ -472,8 +566,10 @@ def _standalone_recipe(
         selected["step"] = int(training_cfg.get("step", 0) or 0)
     if training_cfg.get("reference_owned_windows", False):
         selected["reference_owned_windows"] = True
-    ddp_comm_dtype = normalize_ddp_comm_dtype(
-        training_cfg.get("ddp_comm_dtype", "fp32")
+    ddp_comm_dtype = _effective_ddp_comm_dtype(
+        training_cfg,
+        drafter_strategy=drafter_strategy,
+        world_size=world_size,
     )
     if ddp_comm_dtype != "fp32":
         selected["ddp_comm_dtype"] = ddp_comm_dtype
@@ -569,7 +665,14 @@ def _standalone_recipe(
     }
 
 
-def _standalone_recipe_across_ranks(training_cfg, target_model_path, world_size):
+def _standalone_recipe_across_ranks(
+    training_cfg,
+    target_model_path,
+    world_size,
+    *,
+    drafter_strategy: str | None = None,
+    ddp_world_size: int | None = None,
+):
     """Reject local recipe failures or mismatches before ranks continue training."""
     recipe, error = None, None
     try:
@@ -590,7 +693,12 @@ def _standalone_recipe_across_ranks(training_cfg, target_model_path, world_size)
             raise ValueError(
                 "trainable_snapshot_initialization_path must be a nonempty path or null"
             )
-        recipe = _standalone_recipe(training_cfg, target_model_path)
+        recipe = _standalone_recipe(
+            training_cfg,
+            target_model_path,
+            drafter_strategy=drafter_strategy,
+            world_size=world_size if ddp_world_size is None else ddp_world_size,
+        )
     except Exception as exc:  # All ranks must reach the same startup collective.
         error = f"{type(exc).__name__}: {exc}"
     local = {
@@ -624,8 +732,10 @@ def _validate_resume_training_plan(
         # Checkpoints created before tail support always used the drop policy.
         saved_plan = {**saved_plan, "tail_policy": "drop"}
     if isinstance(saved_plan, dict) and "recipe" not in saved_plan:
-        # Legacy sidecars did not record these settings. Check their known
-        # fields but cannot retroactively establish recipe equivalence.
+        # Legacy sidecars did not record these settings (and predated BF16
+        # DDP compression). Reject enabling BF16 compression on legacy
+        # checkpoints while keeping default-precision resume compatible.
+        _validate_resume_ddp_comm_dtype(metadata, training_plan)
         training_plan = {
             key: value for key, value in training_plan.items() if key != "recipe"
         }
@@ -1171,7 +1281,11 @@ async def _run_standalone_draft_training_async(
         "balance_by_tokens": scheduler_cfg.get("balance_by_tokens", False),
         "tail_policy": scheduler_cfg.get("tail_policy", "drop"),
         "recipe": _standalone_recipe_across_ranks(
-            training_cfg, draft_config.model.get("path"), world_size
+            training_cfg,
+            draft_config.model.get("path"),
+            world_size,
+            drafter_strategy=resolve_drafter_strategy(draft_config),
+            ddp_world_size=trainer._full_training_world_size(),
         ),
     }
     retention_keep = training_cfg.get("checkpoint_retention_keep_last", 0)
@@ -1325,10 +1439,12 @@ async def _run_standalone_draft_training_async(
             and resume_enabled
             and resume_input_path is not None
         ):
-            consumed_sequence_nos, resume_metadata = load_standalone_resume(
+            consumed_sequence_nos, resume_metadata = _load_file_store_resume(
                 drafter_cfg.get("model_path"),
                 input_path=resume_input_path,
                 current_fingerprint=resume_input_fingerprint,
+                initial_optimizer_step=initial_optimizer_step,
+                training_plan=trainer._standalone_training_plan,
             )
             if initial_optimizer_step > 0 and resume_metadata is None:
                 if feature_store_type in {"tq", "ray_reference"}:
