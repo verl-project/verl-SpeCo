@@ -420,8 +420,67 @@ def _effective_ddp_comm_dtype(
     return normalize_ddp_comm_dtype(training_cfg.get("ddp_comm_dtype", "fp32"))
 
 
+def _recipe_sha256(settings: dict[str, Any]) -> str:
+    encoded = json.dumps(
+        settings, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+    if len(encoded) > 65536:
+        raise ValueError("Standalone training recipe exceeds 64 KiB")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _is_inactive_saved_ddp_comm_dtype(
+    saved_plan: dict[str, Any], settings: dict[str, Any]
+) -> bool:
+    """Return True when a saved recipe recorded ``ddp_comm_dtype`` on an inactive DDP run."""
+    if "ddp_comm_dtype" not in settings:
+        return False
+    saved_world_size = saved_plan.get("world_size")
+    if (
+        saved_world_size is not None
+        and not isinstance(saved_world_size, bool)
+        and int(saved_world_size) <= 1
+    ):
+        return True
+    saved_strategy = settings.get("strategy")
+    if isinstance(saved_strategy, str) and saved_strategy.strip():
+        if saved_strategy.strip().lower() != "ddp":
+            return True
+    return False
+
+
+def _normalize_saved_training_plan_ddp_comm_dtype(saved_plan: Any) -> Any:
+    """Strip inactive ``ddp_comm_dtype`` entries from saved training plans.
+
+    Older revisions recorded ``ddp_comm_dtype`` unconditionally in
+    ``recipe.settings`` even for single-rank runs or non-DDP strategies (such
+    as FSDP2) where no DDP comm hook is installed. Removing that inactive key
+    and recomputing ``recipe.sha256`` (when the original hash matched
+    ``settings``) preserves same-config resume compatibility while still
+    enforcing exact dtype matching for active multi-rank DDP checkpoints.
+    """
+    if not isinstance(saved_plan, dict):
+        return saved_plan
+    recipe = saved_plan.get("recipe")
+    if not isinstance(recipe, dict):
+        return saved_plan
+    settings = recipe.get("settings")
+    if not isinstance(settings, dict) or not _is_inactive_saved_ddp_comm_dtype(
+        saved_plan, settings
+    ):
+        return saved_plan
+    cleaned_settings = {
+        key: value for key, value in settings.items() if key != "ddp_comm_dtype"
+    }
+    cleaned_recipe = {**recipe, "settings": cleaned_settings}
+    if "sha256" in recipe and recipe["sha256"] == _recipe_sha256(settings):
+        cleaned_recipe["sha256"] = _recipe_sha256(cleaned_settings)
+    return {**saved_plan, "recipe": cleaned_recipe}
+
+
 def _plan_ddp_comm_dtype(training_plan: Any) -> str:
     """Extract effective DDP communication dtype from a training plan dict."""
+    training_plan = _normalize_saved_training_plan_ddp_comm_dtype(training_plan)
     if not isinstance(training_plan, dict):
         return "fp32"
     recipe = training_plan.get("recipe")
@@ -653,14 +712,9 @@ def _standalone_recipe(
         return value
 
     normalized = plain(selected)
-    encoded = json.dumps(
-        normalized, sort_keys=True, separators=(",", ":"), allow_nan=False
-    ).encode("utf-8")
-    if len(encoded) > 65536:
-        raise ValueError("Standalone training recipe exceeds 64 KiB")
     return {
         "version": 1,
-        "sha256": hashlib.sha256(encoded).hexdigest(),
+        "sha256": _recipe_sha256(normalized),
         "settings": normalized,
     }
 
@@ -723,7 +777,12 @@ def _validate_resume_training_plan(
         raise ValueError(
             "Standalone resume progress does not match restored optimizer step"
         )
-    saved_plan = metadata.get("training_plan")
+    # Always verify effective DDP comm dtype, including legacy sidecars missing
+    # training_plan or recipe (which predated BF16 DDP compression).
+    _validate_resume_ddp_comm_dtype(metadata, training_plan)
+    saved_plan = _normalize_saved_training_plan_ddp_comm_dtype(
+        metadata.get("training_plan")
+    )
     if (
         isinstance(saved_plan, dict)
         and "tail_policy" not in saved_plan
@@ -732,10 +791,8 @@ def _validate_resume_training_plan(
         # Checkpoints created before tail support always used the drop policy.
         saved_plan = {**saved_plan, "tail_policy": "drop"}
     if isinstance(saved_plan, dict) and "recipe" not in saved_plan:
-        # Legacy sidecars did not record these settings (and predated BF16
-        # DDP compression). Reject enabling BF16 compression on legacy
-        # checkpoints while keeping default-precision resume compatible.
-        _validate_resume_ddp_comm_dtype(metadata, training_plan)
+        # Legacy sidecars did not record these settings. Check their known
+        # fields but cannot retroactively establish recipe equivalence.
         training_plan = {
             key: value for key, value in training_plan.items() if key != "recipe"
         }

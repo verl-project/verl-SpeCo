@@ -7994,7 +7994,7 @@ class DrafterBaseTrainer:
         # final micro-batch. DDP.no_sync() must wrap both forward and backward.
         use_ddp_no_sync = (
             accumulation_index + 1 < accumulation_steps
-            and self._is_ddp_wrapped()
+            and bool(getattr(self, "_is_ddp_wrapped", lambda: False)())
             and callable(getattr(self.model, "no_sync", None))
         )
         grad_sync_context = self.model.no_sync() if use_ddp_no_sync else nullcontext()
