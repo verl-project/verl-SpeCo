@@ -1225,7 +1225,7 @@ def _validate_vllm_dflash_drafter_config(
 
 
 _LILICORR_SERVABLE_ARCHITECTURES = frozenset(
-    {"LiLiCorrDraftModel", "LiLiCorrSpeculator", "Qwen3LiLiCorrModel"}
+    {"LiLiCorrDraftModel", "LiLiCorrSpeculator"}
 )
 
 
@@ -1279,7 +1279,11 @@ def _validate_vllm_lilicorr_drafter_config(
         )
     topk = config.get("lilicorr_candidate_topk", nested.get("lilicorr_candidate_topk"))
     if topk is not None:
-        topk = int(topk)
+        if isinstance(topk, bool) or not isinstance(topk, int):
+            raise ValueError(
+                f"{engine} LILICORR lilicorr_candidate_topk must be an integer, "
+                f"got {topk!r} in {config_path}."
+            )
         if topk < 1 or topk > 16 or topk & (topk - 1):
             raise ValueError(
                 f"{engine} LILICORR requires lilicorr_candidate_topk to be a power "
@@ -1835,9 +1839,10 @@ def _should_force_eager(drafter_cfg: dict[str, Any]) -> bool:
     )
     if explicit is not None:
         return bool(_bool_or_none(explicit))
-    if _drafter_algorithm(drafter_cfg) == "LILICORR" and _is_vllm_ascend_runtime_hint():
-        # vllm-ascend's LiLiCorr speculator raises on graph mode outright
-        # (worker/v2/spec_decode/lilicorr/speculator.py), so opt out by default.
+    if _drafter_algorithm(drafter_cfg) == "LILICORR":
+        # LiLiCorr's speculator uses a custom tree-attention path that does not
+        # support CUDA graph / piecewise compilation on either vllm-ascend or
+        # the GPU vLLM path, so opt out by default on all runtimes.
         return True
     return False
 

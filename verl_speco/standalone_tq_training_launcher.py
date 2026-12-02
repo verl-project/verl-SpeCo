@@ -106,10 +106,6 @@ _ALGORITHM_TARGET_LAYER_IDS_KEYS = {
 }
 _ALGORITHM_BLOCK_SIZE_KEYS = {
     "LILICORR": "actor_rollout_ref.rollout.drafter.training.lilicorr_block_size",
-    "DSPARK": "actor_rollout_ref.rollout.drafter.training.dspark_block_size",
-    "DSV4_DSPARK": "actor_rollout_ref.rollout.drafter.training.dsv4_dspark_block_size",
-    "DOMINO": "actor_rollout_ref.rollout.drafter.training.domino_block_size",
-    "DFLASH2": "actor_rollout_ref.rollout.drafter.training.dflash2_block_size",
 }
 _MAX_STEPS_KEY = "actor_rollout_ref.rollout.drafter.training.max_steps"
 _BATCH_SIZE_PER_GPU_KEY = (

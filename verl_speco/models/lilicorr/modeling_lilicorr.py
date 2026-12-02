@@ -27,6 +27,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 from verl_speco.models.dflash import DFlashDraftModel, DFlashRMSNorm
 from verl_speco.models.lilicorr.configuration_lilicorr import LiLiCorrConfig
@@ -302,7 +303,12 @@ def compute_lattice_terms(
     are materialized.
     """
     topk = head.candidate_topk
-    assert block_size == head.block_size
+    if block_size != head.block_size:
+        raise ValueError(
+            f"compute_lattice_terms block_size={block_size} != head.block_size="
+            f"{head.block_size}; build_model must validate that lilicorr_block_size "
+            "matches the checkpoint block_size."
+        )
     bsz, nb, block, _ = draft_hidden.shape
     device = draft_hidden.device
 
@@ -316,19 +322,20 @@ def compute_lattice_terms(
     orac_sum = torch.zeros((), dtype=torch.float32, device=device)
     orac_total = torch.zeros((), dtype=torch.float32, device=device)
 
-    for b0 in range(0, nb, max(int(chunk_blocks), 1)):
-        b1 = min(b0 + max(int(chunk_blocks), 1), nb)
-        cb = b1 - b0
-        dh = draft_hidden[:, b0:b1]  # [bsz, cb, block, H]
-        th = target_hidden[:, b0:b1]
+    def _chunk_terms(
+        dh,
+        th,
+        hidden_s,
+        anchor_hidden_chunk,
+        anchor_valid_chunk,
+        smask,
+        vblock,
+    ):
         logits = F.linear(dh, lm_head_weight)  # [bsz, cb, block, V]
         target_logits = F.linear(th, lm_head_weight)
-
-        n = bsz * cb
+        n = dh.shape[0] * dh.shape[1]
         logits_s = logits.reshape(n, block, -1)[:, 1:]  # [n, S, V]
         tgt_s = target_logits.reshape(n, block, -1)[:, 1:]
-        hidden_s = dh.reshape(n, block, -1)[:, 1:]  # [n, S, H]
-        smask = slot_mask[:, b0:b1].reshape(n, block)[:, 1:].bool()
 
         with torch.no_grad():
             candidate_ids = logits_s.topk(topk, dim=-1).indices  # [n, S, K]
@@ -337,17 +344,17 @@ def compute_lattice_terms(
             gt_in_lattice = gt_hits.any(-1)
             gt_index = gt_hits.float().argmax(-1)  # [n, S]
 
-        candidate_log_probs = logits_s.gather(
-            -1, candidate_ids
-        ).float() - torch.logsumexp(logits_s.float(), dim=-1, keepdim=True)
-
-        vblock = valid_block[:, b0:b1].reshape(n)
+        # Avoid materializing a full fp32 [n, S, V] copy: compute log_softmax
+        # in-place (bf16) then gather only the K candidates to fp32.
+        candidate_log_probs = (
+            F.log_softmax(logits_s, dim=-1).gather(-1, candidate_ids).float()
+        )
         log_start, log_pair = head(
             embed_tokens(candidate_ids).detach(),
             candidate_log_probs,
             hidden_s,
-            anchor_hidden[:, b0:b1].reshape(n, -1),
-            anchor_valid[:, b0:b1].reshape(n),
+            anchor_hidden_chunk,
+            anchor_valid_chunk,
         )
 
         prev_gt = gt_index[:, :-1, None, None].expand(-1, -1, 1, topk)
@@ -358,13 +365,13 @@ def compute_lattice_terms(
 
         supervised = (gt_in_lattice.long().cumprod(-1).bool() & vblock[:, None]).float()
         ce = -log_p.gather(-1, gt_index.unsqueeze(-1)).squeeze(-1)
-        ce_num = ce_num + (ce * supervised).sum()
+        ce_chunk = (ce * supervised).sum()
 
         cand_target_logits = tgt_s.gather(-1, candidate_ids).float()
         gt_target_logit = cand_target_logits.gather(-1, gt_index.unsqueeze(-1))
         rejection = (gt_target_logit - cand_target_logits).clamp_min(0.0)
-        pen_num = pen_num + ((log_p.exp() * rejection).sum(-1) * supervised).sum()
-        sup_count = sup_count + supervised.sum()
+        pen_chunk = ((log_p.exp() * rejection).sum(-1) * supervised).sum()
+        sup_chunk = supervised.sum()
 
         with torch.no_grad():
             current = log_start.argmax(-1)
@@ -379,18 +386,79 @@ def compute_lattice_terms(
                 -1, torch.stack(picks, dim=1).unsqueeze(-1)
             ).squeeze(-1)
             eval_mask = smask & vblock[:, None]
-            for correct, kind in (
-                (selected_ids == gt_ids, "eal"),
-                (candidate_ids[..., 0] == gt_ids, "top1"),
-                (gt_in_lattice, "oracle"),
-            ):
-                s, t = _accepted_length_counts(correct, eval_mask)
-                if kind == "eal":
-                    eal_sum, eal_total = eal_sum + s, eal_total + t
-                elif kind == "top1":
-                    top1_sum, top1_total = top1_sum + s, top1_total + t
-                else:
-                    orac_sum, orac_total = orac_sum + s, orac_total + t
+            eal_chunk = _accepted_length_counts(selected_ids == gt_ids, eval_mask)
+            top1_chunk = _accepted_length_counts(
+                candidate_ids[..., 0] == gt_ids, eval_mask
+            )
+            orac_chunk = _accepted_length_counts(gt_in_lattice, eval_mask)
+
+        return (
+            ce_chunk,
+            pen_chunk,
+            sup_chunk,
+            eal_chunk[0],
+            eal_chunk[1],
+            top1_chunk[0],
+            top1_chunk[1],
+            orac_chunk[0],
+            orac_chunk[1],
+        )
+
+    step = max(int(chunk_blocks), 1)
+    for b0 in range(0, nb, step):
+        b1 = min(b0 + step, nb)
+        cb = b1 - b0
+        dh = draft_hidden[:, b0:b1]  # [bsz, cb, block, H]
+        th = target_hidden[:, b0:b1]
+        n = bsz * cb
+        hidden_s = dh.reshape(n, block, -1)[:, 1:]  # [n, S, H]
+        smask = slot_mask[:, b0:b1].reshape(n, block)[:, 1:].bool()
+        vblock = valid_block[:, b0:b1].reshape(n)
+        anchor_hidden_chunk = anchor_hidden[:, b0:b1].reshape(n, -1)
+        anchor_valid_chunk = anchor_valid[:, b0:b1].reshape(n)
+
+        chunk_args = (
+            dh,
+            th,
+            hidden_s,
+            anchor_hidden_chunk,
+            anchor_valid_chunk,
+            smask,
+            vblock,
+        )
+        if torch.is_grad_enabled() and dh.requires_grad:
+            # Recompute each chunk during backward instead of retaining the
+            # full [n, S, V] logits graph, which is what bounds peak memory.
+            (
+                ce_chunk,
+                pen_chunk,
+                sup_chunk,
+                eal_s,
+                eal_t,
+                top1_s,
+                top1_t,
+                orac_s,
+                orac_t,
+            ) = checkpoint(_chunk_terms, *chunk_args, use_reentrant=False)
+        else:
+            (
+                ce_chunk,
+                pen_chunk,
+                sup_chunk,
+                eal_s,
+                eal_t,
+                top1_s,
+                top1_t,
+                orac_s,
+                orac_t,
+            ) = _chunk_terms(*chunk_args)
+
+        ce_num = ce_num + ce_chunk
+        pen_num = pen_num + pen_chunk
+        sup_count = sup_count + sup_chunk
+        eal_sum, eal_total = eal_sum + eal_s, eal_total + eal_t
+        top1_sum, top1_total = top1_sum + top1_s, top1_total + top1_t
+        orac_sum, orac_total = orac_sum + orac_s, orac_total + orac_t
 
     denom = sup_count.clamp_min(1.0)
     ce_loss = ce_num / denom

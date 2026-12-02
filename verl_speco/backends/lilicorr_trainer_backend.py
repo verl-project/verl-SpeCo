@@ -109,17 +109,20 @@ class LiLiCorrTrainingModel(DFlashTrainingModel):
         draft_blocks = draft_hidden.view(bsz, n_blocks, block, -1)
         target_blocks = aligned_target_hidden.view(bsz, n_blocks, block, -1)
 
-        # ``base_loss_mask`` already zeroes the anchor column, so the lattice's
-        # "all slots supervised" test has to read the gathered label mask
-        # instead; the anchor only bounds the block, it is not a slot.
-        slot_mask = (original_loss_mask.view(bsz, n_blocks, block) > 0) & (
+        # ``base_loss_mask`` additionally zeroes rows where raw-target
+        # normalization failed (bad_target_rows), so those non-finite/clipped
+        # target-hidden rows are excluded from the lattice teacher. The anchor
+        # column (offset 0) is already sliced off by ``[:, :, 1:]`` in
+        # ``valid_block``, so base_loss_mask's anchor zeroing does not interfere.
+        slot_mask = (base_loss_mask.view(bsz, n_blocks, block) > 0) & (
             valid_label_mask.view(bsz, n_blocks, block)
         )
 
         # Context row immediately before the anchor token, projected exactly like
         # the context the draft attends to. Positions outside the context window
         # are invalid anchors (the block layout already drops them).
-        prev_pos = (anchor_positions - 1).clamp(min=0, max=seq_len - 1)
+        context_len = context_feature.size(1)
+        prev_pos = (anchor_positions - 1).clamp(min=0, max=context_len - 1)
         anchor_valid = (anchor_positions > 0) & (anchor_positions < seq_len)
         if document_ids is not None:
             doc_len = document_ids.shape[1]
@@ -138,12 +141,14 @@ class LiLiCorrTrainingModel(DFlashTrainingModel):
             slot_mask[:, :, 1:].all(-1) & block_keep_mask.bool() & anchor_valid & doc_ok
         )
 
-        # [1, seq, H] -- bsz-1 context rows -> [bsz, nb, H]. A zeroed row still
-        # projects to a bias, so an invalid anchor is masked head-side too.
-        context_rows = context_feature[0]
-        anchor_hidden = context_rows.index_select(0, prev_pos.reshape(-1)).reshape(
-            bsz, n_blocks, -1
-        )
+        # Gather per-sample context rows: context_feature is [bsz, seq, H], so
+        # each sample's anchor comes from its own context row, not batch 0.
+        # A zeroed (invalid) row still projects to a bias, which the head-side
+        # anchor_valid mask suppresses.
+        context_dim = context_feature.size(-1)
+        anchor_hidden = context_feature.gather(
+            1, prev_pos.unsqueeze(-1).expand(-1, -1, context_dim)
+        )  # [bsz, nb, H]
 
         chunk = self.lilicorr_loss_chunk_anchors or n_blocks
         loss, metrics = compute_lattice_terms(
@@ -175,16 +180,64 @@ class LiLiCorrTrainerBackend(DFlashTrainerBackend):
         value = training_cfg.get(lilicorr_key, None)
         if value is not None:
             return value
-        return training_cfg.get(dflash_key, default)
+        value = training_cfg.get(dflash_key, None)
+        if value is not None:
+            return value
+        return default
 
     def preprocess_individual_items(self, items, device, model_config):
         # The base DFlash preprocessor crops to ``dflash_max_window``; LiLiCorr
         # exposes its own window key so the two families stay independently
-        # tunable. Map it just for the duration of this call.
-        window = self.config.rollout.drafter.training.get("lilicorr_max_window", None)
+        # tunable. Map it just for the duration of this call and restore the
+        # previous value afterwards so other consumers are not affected.
+        training_cfg = self.config.rollout.drafter.training
+        window = training_cfg.get("lilicorr_max_window", None)
+        saved = training_cfg.get("dflash_max_window", None)
+        had_key = "dflash_max_window" in training_cfg
         if window is not None:
-            self.config.rollout.drafter.training["dflash_max_window"] = int(window)
-        return super().preprocess_individual_items(items, device, model_config)
+            training_cfg["dflash_max_window"] = int(window)
+        try:
+            return super().preprocess_individual_items(items, device, model_config)
+        finally:
+            if had_key:
+                training_cfg["dflash_max_window"] = saved
+            elif "dflash_max_window" in training_cfg:
+                del training_cfg["dflash_max_window"]
+
+    def _normalize_draft_state_dict(self, state_dict):
+        # Released LiLiCorr checkpoints may prefix the head with ``model.``;
+        # strip it before the base aliasing/validation so every head weight
+        # reaches the model.
+        stripped = {}
+        for key, value in state_dict.items():
+            normalized_key = key[len("model.") :] if key.startswith("model.") else key
+            stripped[normalized_key] = value
+        return super()._normalize_draft_state_dict(stripped)
+
+    def _validate_normalized_state(
+        self,
+        draft_model,
+        normalized_state: dict,
+        model_path: str,
+    ) -> None:
+        """Reject checkpoints whose lattice head weights are incomplete.
+
+        The base gate only knows the DFlash backbone and silently drops
+        unrecognized keys; a LiLiCorr checkpoint without the full
+        ``lilicorr.*`` head would leave part of the lattice head randomly
+        initialized.
+        """
+        model_keys = {
+            key for key in draft_model.state_dict() if key.startswith("lilicorr.")
+        }
+        missing = sorted(key for key in model_keys if key not in normalized_state)
+        if missing:
+            raise ValueError(
+                f"LiLiCorr checkpoint at {model_path} is missing lattice-head "
+                f"weights: {missing[:8]}{'...' if len(missing) > 8 else ''}. "
+                "The checkpoint must be a trained LiLiCorr drafter, not a plain "
+                "DFlash model."
+            )
 
     def _build_fallback_config(self, target_hf_config):
         training_cfg = self.config.rollout.drafter.training
@@ -266,10 +319,13 @@ class LiLiCorrTrainerBackend(DFlashTrainerBackend):
                 training_cfg.get("lilicorr_sliding_window", None), num_hidden_layers
             ),
             block_size=int(training_cfg.get("lilicorr_block_size", 16)),
-            num_anchors=int(training_cfg.get("lilicorr_num_anchors", 512)),
+            num_anchors=int(training_cfg.get("lilicorr_num_anchors", 128)),
             loss_decay_gamma=float(training_cfg.get("lilicorr_loss_decay_gamma", 7.0)),
             lilicorr_candidate_topk=int(training_cfg.get("lilicorr_candidate_topk", 8)),
-            lilicorr_hidden_size=training_cfg.get("lilicorr_head_hidden_size", 1024),
+            lilicorr_hidden_size=training_cfg.get(
+                "lilicorr_hidden_size",
+                training_cfg.get("lilicorr_head_hidden_size", 1024),
+            ),
             lilicorr_factor_dim=int(training_cfg.get("lilicorr_factor_dim", 1024)),
             lilicorr_num_layers=int(training_cfg.get("lilicorr_num_layers", 2)),
             lilicorr_num_heads=int(training_cfg.get("lilicorr_num_heads", 8)),
@@ -308,6 +364,38 @@ class LiLiCorrTrainerBackend(DFlashTrainerBackend):
             drafter_config, target_hf_config, normalized_state, spec_model_path
         )
 
+        training_cfg = self.config.rollout.drafter.training
+        requested_block_size = int(
+            training_cfg.get("lilicorr_block_size", drafter_config.block_size)
+        )
+        if requested_block_size != int(drafter_config.block_size):
+            raise ValueError(
+                "LiLiCorr lilicorr_block_size="
+                f"{requested_block_size} does not match the checkpoint/derived "
+                f"block_size={drafter_config.block_size} at {spec_model_path}."
+            )
+        # Fail-closed: LiLiCorr requires hidden-state supervision, not logits.
+        if training_cfg.get("use_logits", False):
+            raise ValueError(
+                "LiLiCorr requires hidden-state supervision (use_logits=False); "
+                "the lattice head reads the target's final hidden states for the "
+                "ground-truth argmax and the distractor penalty."
+            )
+        # Fail-closed: LiLiCorr does not support Draft-OPD or VAT objectives.
+        if (training_cfg.get("drafter_opd", {}) or {}).get("enable", False):
+            raise ValueError(
+                "LiLiCorr does not support Draft-OPD; disable "
+                "drafter.training.drafter_opd.enable."
+            )
+        if (
+            str(training_cfg.get("dflash_per_position_loss_weight", "")).lower()
+            == "vat"
+        ):
+            raise ValueError(
+                "LiLiCorr does not support the VAT objective; use the DFlash "
+                "or DSpark backend for drafter.training.dflash_per_position_loss_weight=vat."
+            )
+
         draft_model = LiLiCorrDraftModel(deepcopy(drafter_config))
         if (
             spec_model_path
@@ -323,7 +411,6 @@ class LiLiCorrTrainerBackend(DFlashTrainerBackend):
         self.target_lm_head = self._build_target_lm_head(
             target_model_path, target_hf_config
         )
-        training_cfg = self.config.rollout.drafter.training
         # The standalone vLLM reference producer sends the target's *raw*
         # residual stream for the final-layer teacher; normalizing it needs the
         # verifier's final norm, exactly like the DFlash backend.
@@ -357,7 +444,7 @@ class LiLiCorrTrainerBackend(DFlashTrainerBackend):
             num_anchors=int(
                 training_cfg.get(
                     "lilicorr_num_anchors",
-                    getattr(drafter_config, "num_anchors", 512),
+                    getattr(drafter_config, "num_anchors", 128),
                 )
             ),
             loss_decay_gamma=float(

@@ -56,14 +56,12 @@ def prepare_standalone_cpu_batch(
         "DSPARK",
         "DSV4_DSPARK",
         "DFLASH",
-        "DFLASH2",
-        "DOMINO",
         "LILICORR",
         "EAGLE3",
     } or (feature_contract.use_logits):
         raise ValueError(
-            "Reference prefetch supports DSPARK/DSV4_DSPARK/DFLASH/DFLASH2/"
-            "DOMINO/LILICORR/EAGLE3 hidden supervision only"
+            "Reference prefetch supports DSPARK/DSV4_DSPARK/DFLASH/"
+            "LILICORR/EAGLE3 hidden supervision only"
         )
     if not feature_contract.require_full_alignment:
         raise ValueError("Reference prefetch requires full feature alignment")
@@ -72,10 +70,7 @@ def prepare_standalone_cpu_batch(
         # DSV4-Flash DSpark shares the DSpark block-drafter context layouts.
         "DSV4_DSPARK": {"dflash_aux", "dflash_aux_plus_last"},
         "DFLASH": {"dflash_aux", "dflash_aux_plus_last"},
-        # LiLiCorr/DFlash2/Domino are DFlash variants (lattice/selector/prefix
-        # heads on the same aux(+final) supervision).
-        "DFLASH2": {"dflash_aux", "dflash_aux_plus_last"},
-        "DOMINO": {"dflash_aux", "dflash_aux_plus_last"},
+        # LiLiCorr uses the same aux(+final) supervision as DFlash.
         "LILICORR": {"dflash_aux", "dflash_aux_plus_last"},
         "EAGLE3": {"eagle3_aux_plus_last"},
     }

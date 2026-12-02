@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+﻿#!/usr/bin/env bash
 # Copyright 2026 Bytedance Ltd. and/or its affiliates
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -95,7 +95,7 @@ OPTIMIZER_OFFLOAD=${OPTIMIZER_OFFLOAD:-false}
 # launcher stores them minus one in dflash_config.target_layer_ids
 # ([2,10,18,26,34] -> [1,9,17,25,33]).
 LILICORR_BLOCK_SIZE=${LILICORR_BLOCK_SIZE:-16}
-LILICORR_NUM_ANCHORS=${LILICORR_NUM_ANCHORS:-512}
+LILICORR_NUM_ANCHORS=${LILICORR_NUM_ANCHORS:-128}
 LILICORR_MAX_WINDOW=${LILICORR_MAX_WINDOW:-3120}
 LILICORR_LOSS_DECAY_GAMMA=${LILICORR_LOSS_DECAY_GAMMA:-7.0}
 LILICORR_NUM_TARGET_LAYERS=${LILICORR_NUM_TARGET_LAYERS:-5}
@@ -103,7 +103,7 @@ LILICORR_NUM_HIDDEN_LAYERS=${LILICORR_NUM_HIDDEN_LAYERS:-5}
 VLLM_AUX_HIDDEN_STATE_LAYER_IDS=${VLLM_AUX_HIDDEN_STATE_LAYER_IDS:-'[2,10,18,26,34]'}
 LILICORR_MASK_TOKEN_ID=${LILICORR_MASK_TOKEN_ID:-151669}
 LILICORR_CANDIDATE_TOPK=${LILICORR_CANDIDATE_TOPK:-8}
-LILICORR_HEAD_HIDDEN_SIZE=${LILICORR_HEAD_HIDDEN_SIZE:-1024}
+LILICORR_HIDDEN_SIZE=${LILICORR_HIDDEN_SIZE:-1024}
 LILICORR_FACTOR_DIM=${LILICORR_FACTOR_DIM:-1024}
 LILICORR_NUM_LAYERS=${LILICORR_NUM_LAYERS:-2}
 LILICORR_NUM_HEADS=${LILICORR_NUM_HEADS:-8}
@@ -171,7 +171,7 @@ PYTHONUNBUFFERED=1 "${PYTHON_BIN}" -m verl_speco.standalone_tq_training_launcher
     speco.standalone_tq_producer.vllm_aux_hidden_state_layer_ids=${VLLM_AUX_HIDDEN_STATE_LAYER_IDS} \
     actor_rollout_ref.rollout.drafter.training.lilicorr_mask_token_id=${LILICORR_MASK_TOKEN_ID} \
     actor_rollout_ref.rollout.drafter.training.lilicorr_candidate_topk=${LILICORR_CANDIDATE_TOPK} \
-    actor_rollout_ref.rollout.drafter.training.lilicorr_head_hidden_size=${LILICORR_HEAD_HIDDEN_SIZE} \
+    actor_rollout_ref.rollout.drafter.training.lilicorr_hidden_size=${LILICORR_HIDDEN_SIZE} \
     actor_rollout_ref.rollout.drafter.training.lilicorr_factor_dim=${LILICORR_FACTOR_DIM} \
     actor_rollout_ref.rollout.drafter.training.lilicorr_num_layers=${LILICORR_NUM_LAYERS} \
     actor_rollout_ref.rollout.drafter.training.lilicorr_num_heads=${LILICORR_NUM_HEADS} \

@@ -1214,6 +1214,7 @@ class DrafterBaseTrainer:
             "dspark",
             "dsv4_dspark",
             "domino",
+            "lilicorr",
         }
 
     def _online_input_tail_rows(self) -> int:
@@ -2089,6 +2090,10 @@ class DrafterBaseTrainer:
         # scheduler's base_lrs must be built from the *configured* base, not
         # from the restored value, otherwise every resumed step runs at a
         # wrongly-scaled LR (observed as min_lr_ratio * base).
+        # NOTE (PR #168 review P1-5): this changes resume semantics for ALL
+        # drafter algorithms, not just LiLiCorr. It is tracked for a follow-up
+        # split PR with resume-scenario tests (lr_decay_steps / min_lr_ratio /
+        # warmup) and a version guard for the private _step_count attribute.
         configured_base_lrs = [
             float(param_group["lr"]) for param_group in self.optimizer.param_groups
         ]
@@ -5859,7 +5864,7 @@ class DrafterBaseTrainer:
             self.config.rollout.drafter.training.get("lk_temperature", 1.0) or 1.0
         )
         block_distribution_loss_enabled = (
-            self.backend.model_type in {"dspark", "dsv4_dspark", "dflash"}
+            self.backend.model_type in {"dspark", "dsv4_dspark", "dflash", "lilicorr"}
             and resolve_drafter_hidden_states_layout(
                 self.backend.model_type.upper(), self.config.rollout.drafter.training
             )

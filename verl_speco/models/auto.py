@@ -13,6 +13,7 @@
 # limitations under the License.
 import json
 import os
+from typing import Union
 
 from transformers import AutoModelForCausalLM as AutoModelForCausalLMBase
 from transformers import (
@@ -144,7 +145,7 @@ class AutoDraftModel(AutoModelForCausalLMBase):
     @classmethod
     def from_pretrained(
         cls,
-        pretrained_model_name_or_path: str | os.PathLike[str],
+        pretrained_model_name_or_path: Union[str, os.PathLike[str]],
         *model_args,
         **kwargs,
     ):

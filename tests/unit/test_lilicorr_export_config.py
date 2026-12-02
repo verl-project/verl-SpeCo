@@ -44,6 +44,7 @@ def test_export_writes_vllm_servable_config(tmp_path):
         "lilicorr_vector_eps": 1e-4,
         "sample_from_anchor": False,
         "causal": True,
+        "target_model_type": "qwen3",
         "dflash_config": {"block_size": 16},
     }
     (tmp_path / "config.json").write_text(json.dumps(training_config))

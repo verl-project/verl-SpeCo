@@ -1723,26 +1723,51 @@ def _sync_standalone_export_error(
     return failed
 
 
-def _training_block_size(trainer: DrafterBaseTrainer, backend_type: str) -> int | None:
-    training_cfg = getattr(
-        getattr(getattr(trainer, "config", None), "rollout", None), "drafter", None
+_QWEN_TARGET_MODEL_TYPES = frozenset({"qwen2", "qwen3", "qwen2_moe", "qwen3_moe"})
+
+
+def _resolve_target_model_type(
+    trainer: DrafterBaseTrainer,
+    runtime_config: dict[str, Any],
+    training_config: dict[str, Any],
+) -> str:
+    """Resolve the target family written into a LiLiCorr runtime config.
+
+    A LiLiCorr checkpoint keeps the target-family ``model_type`` so
+    transformers AutoConfig can parse it; vLLM dispatches on the architecture.
+    Fail closed instead of hardcoding ``qwen3`` when the target is unknown.
+    """
+    for source in (runtime_config, training_config):
+        value = source.get("target_model_type")
+        if value:
+            return str(value).strip().lower()
+
+    backend = getattr(trainer, "backend", None)
+    getter = getattr(backend, "_get_target_hf_config", None)
+    if callable(getter):
+        try:
+            target_hf_config = getter()
+        except Exception:  # noqa: BLE001
+            target_hf_config = None
+        if target_hf_config is not None:
+            for config in (
+                target_hf_config,
+                getattr(target_hf_config, "text_config", None),
+            ):
+                model_type = (
+                    getattr(config, "model_type", None) if config is not None else None
+                )
+                if model_type:
+                    return str(model_type).strip().lower()
+
+    current = runtime_config.get("model_type")
+    if current in _QWEN_TARGET_MODEL_TYPES:
+        return str(current).strip().lower()
+
+    raise ValueError(
+        "Cannot determine the target model family for LiLiCorr export; "
+        "set a Qwen-family target_model_type or keep a Qwen target config."
     )
-    training_cfg = getattr(training_cfg, "training", None)
-    if training_cfg is None:
-        return None
-    keys = (
-        f"{backend_type}_block_size",
-        "dflash_block_size",
-    )
-    for key in keys:
-        value = (
-            training_cfg.get(key, None)
-            if hasattr(training_cfg, "get")
-            else getattr(training_cfg, key, None)
-        )
-        if value is not None:
-            return int(value)
-    return None
 
 
 def _rewrite_standalone_block_runtime_config(
@@ -1891,20 +1916,20 @@ def _rewrite_standalone_block_runtime_config(
         runtime_config["model_type"] = "qwen3"
         runtime_config["architectures"] = ["Qwen3DSparkModel"]
 
-    if backend_type in {"dflash", "dflash2"}:
-        # Match the released z-lab layout: target-family model_type (transformers
-        # AutoConfig cannot parse the training-only names) and a top-level
-        # block_size so serving can bound num_speculative_tokens.
-        runtime_config["model_type"] = "qwen3"
-        block_size = _training_block_size(trainer, backend_type)
-        if block_size is not None:
-            runtime_config["block_size"] = int(block_size)
     if backend_type == "lilicorr":
-        # Match the released checkpoint layout: ``model_type`` stays the target
-        # family ("qwen3") so transformers AutoConfig can parse it, and vLLM
-        # dispatches to the lattice head from the architecture name. Keep the
-        # full verifier vocabulary (lilicorr cannot d2t).
-        runtime_config["model_type"] = "qwen3"
+        # Match the released checkpoint layout: ``model_type`` stays a target
+        # family so transformers AutoConfig can parse it, and vLLM dispatches
+        # to the lattice head from the architecture name. Keep the full
+        # verifier vocabulary (lilicorr cannot d2t).
+        target_model_type = _resolve_target_model_type(
+            trainer, runtime_config, training_config
+        )
+        if target_model_type not in _QWEN_TARGET_MODEL_TYPES:
+            raise ValueError(
+                "LiLiCorr export requires a Qwen-family target; got "
+                f"target_model_type={target_model_type!r}."
+            )
+        runtime_config["model_type"] = target_model_type
         runtime_config["architectures"] = ["LiLiCorrDraftModel"]
         runtime_config["draft_vocab_size"] = runtime_config.get(
             "vocab_size", runtime_config.get("draft_vocab_size")
