@@ -256,10 +256,7 @@ class ResponseClient:
                 )
             )
             self.inflight.append(0)
-        self.slots = [
-            asyncio.Semaphore(per_endpoint)
-            for _ in self.clients
-        ]
+        self.slots = [asyncio.Semaphore(per_endpoint) for _ in self.clients]
 
     async def close(self):
         await asyncio.gather(*(client.aclose() for client in self.clients))
@@ -607,12 +604,12 @@ async def _sglang_rollout_hidden_components(config, stack, validated=None):
 
     from verl_speco.producer.input_reader import SampleFilteredError
     from verl_speco.producer.sglang_feature_client import (
-        SglangFeatureClientPool,
+        SGLangFeatureClientPool,
         TorchShardResumeWriter,
         read_and_validate_trace,
     )
 
-    pool = SglangFeatureClientPool(
+    pool = SGLangFeatureClientPool(
         list(sglang["endpoints"]),
         contract=contract,
         max_inflight_requests=int(sglang["concurrency"]),
@@ -745,9 +742,7 @@ async def _sglang_rollout_hidden_components(config, stack, validated=None):
         timings["request"] = perf_counter() - started
         timings.update(response.timings)
         timings["output_tokens"] = len(response.output_ids)
-        timings["verify_rounds"] = int(
-            response.meta_info.get("spec_verify_ct", 0) or 0
-        )
+        timings["verify_rounds"] = int(response.meta_info.get("spec_verify_ct", 0) or 0)
 
         started = perf_counter()
         async with file_slots:
@@ -853,9 +848,7 @@ def _resume_state(config, output):
         )
     from verl_speco.producer.hidden_states_store import repair_jsonl_tail
 
-    repair_jsonl_tail(
-        output / "manifest.jsonl" if task == "hidden" else output
-    )
+    repair_jsonl_tail(output / "manifest.jsonl" if task == "hidden" else output)
     if task == "hidden":
         from verl_speco.producer.hidden_states_store import load_raw_hidden_manifest
 

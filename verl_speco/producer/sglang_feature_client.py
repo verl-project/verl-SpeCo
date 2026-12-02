@@ -36,7 +36,7 @@ VALID_RS_FILTERS = ("off", "split_rows", "split_shadow")
 
 
 @dataclass(frozen=True)
-class SglangDFlash2Contract:
+class SGLangDFlash2Contract:
     """Target/drafter layout verified against SGLang and captured trace rows."""
 
     target_layer_ids: tuple[int, ...]
@@ -51,7 +51,7 @@ class SglangDFlash2Contract:
 
 
 @dataclass(frozen=True)
-class SglangRolloutResponse:
+class SGLangRolloutResponse:
     """Completed SGLang `/generate` response paired with its capture handle."""
 
     capture_id: str
@@ -69,7 +69,7 @@ def _is_nonneg_int(value: Any) -> bool:
 def load_dflash2_contract(
     target_model_path: str | Path,
     draft_model_path: str | Path,
-) -> SglangDFlash2Contract:
+) -> SGLangDFlash2Contract:
     """Read target hidden size and DFlash2 draft metadata from local checkpoints."""
     target_dir = Path(target_model_path)
     draft_dir = Path(draft_model_path)
@@ -114,7 +114,7 @@ def load_dflash2_contract(
             f"DFlash2 capture requires a positive integer block_size in {draft_config_path}"
         )
 
-    return SglangDFlash2Contract(
+    return SGLangDFlash2Contract(
         target_layer_ids=tuple(layers),
         block_size=int(block_size),
         target_hidden_size=int(hidden_size),
@@ -130,11 +130,13 @@ def validate_sglang_sampling(
     expected_rs_filter: str | None,
 ) -> dict[str, Any]:
     """Validate and normalize sampling parameters before dispatching to SGLang."""
-    normalized = {
-        key: value for key, value in sampling.items() if value is not None
-    }
+    normalized = {key: value for key, value in sampling.items() if value is not None}
     max_new_tokens = normalized.get("max_new_tokens")
-    if not _is_nonneg_int(max_new_tokens) or max_new_tokens <= 0:
+    if (
+        max_new_tokens is None
+        or not _is_nonneg_int(max_new_tokens)
+        or max_new_tokens <= 0
+    ):
         raise ValueError("sglang.sampling.max_new_tokens must be a positive integer")
     if expected_rs_filter is not None and expected_rs_filter not in VALID_RS_FILTERS:
         raise ValueError(
@@ -169,7 +171,7 @@ def validate_sglang_sampling(
 
 def validate_sglang_server_info(
     server: Mapping[str, Any],
-    contract: SglangDFlash2Contract,
+    contract: SGLangDFlash2Contract,
     *,
     capture_mode: str,
     expected_rs_filter: str | None,
@@ -216,14 +218,14 @@ def validate_sglang_server_info(
                 )
 
 
-class SglangFeatureClientPool:
+class SGLangFeatureClientPool:
     """Bounded least-inflight HTTP pool for native SGLang `/generate` endpoints."""
 
     def __init__(
         self,
         endpoints: list[str],
         *,
-        contract: SglangDFlash2Contract,
+        contract: SGLangDFlash2Contract,
         max_inflight_requests: int,
         per_endpoint_concurrency: int,
         request_timeout: float = 600.0,
@@ -292,8 +294,7 @@ class SglangFeatureClientPool:
             for endpoint in self.endpoints
         ]
         self.slots = [
-            asyncio.Semaphore(self.per_endpoint_concurrency)
-            for _ in self.endpoints
+            asyncio.Semaphore(self.per_endpoint_concurrency) for _ in self.endpoints
         ]
         self.inflight = [0 for _ in self.endpoints]
 
@@ -339,9 +340,9 @@ class SglangFeatureClientPool:
         sampling: Mapping[str, Any],
         *,
         sample_id: str | None = None,
-    ) -> SglangRolloutResponse:
+    ) -> SGLangRolloutResponse:
         if not self.clients:
-            raise RuntimeError("SglangFeatureClientPool.start() must be called first")
+            raise RuntimeError("SGLangFeatureClientPool.start() must be called first")
 
         previous: int | None = None
         timings = {
@@ -370,9 +371,9 @@ class SglangFeatureClientPool:
             global_wait_started = perf_counter()
             async with self.global_semaphore:
                 timings["global_wait"] += perf_counter() - global_wait_started
-                candidates = [
-                    i for i in range(len(self.clients)) if i != previous
-                ] or [0]
+                candidates = [i for i in range(len(self.clients)) if i != previous] or [
+                    0
+                ]
                 index = min(candidates, key=lambda i: (self.inflight[i], i))
                 previous = index
                 self.inflight[index] += 1
@@ -418,7 +419,7 @@ class SglangFeatureClientPool:
                             f"SGLang request {capture_id} ran {verify_rounds} verify rounds "
                             f"(required >= {self.min_verify_rounds})"
                         )
-                    return SglangRolloutResponse(
+                    return SGLangRolloutResponse(
                         capture_id=capture_id,
                         endpoint_url=self.endpoints[index],
                         prompt_ids=prompt_ids,
@@ -435,14 +436,14 @@ class SglangFeatureClientPool:
                 finally:
                     self.inflight[index] -= 1
 
-        raise RuntimeError("Unreachable retry exhaustion in SglangFeatureClientPool")
+        raise RuntimeError("Unreachable retry exhaustion in SGLangFeatureClientPool")
 
 
 def read_and_validate_trace(
     *,
     trace_dir: Path,
-    response: SglangRolloutResponse,
-    contract: SglangDFlash2Contract,
+    response: SGLangRolloutResponse,
+    contract: SGLangDFlash2Contract,
     expected_rs_filter: str | None,
     min_supervised_tokens: int,
     validate_outputs: bool,
@@ -499,27 +500,35 @@ def read_and_validate_trace(
                     f"Expected rs_filter={expected_rs_filter!r}, got {rs_filter!r} at {path}"
                 )
             if (
-                not torch.is_tensor(ids)
+                ids is None
+                or not torch.is_tensor(ids)
                 or ids.ndim != 1
                 or ids.dtype != torch.int64
                 or not ids.numel()
             ):
                 raise ValueError(f"Invalid token_ids tensor at {path}")
             if (
-                not torch.is_tensor(hidden)
+                hidden is None
+                or not torch.is_tensor(hidden)
                 or hidden.shape != (ids.numel(), contract.width)
                 or hidden.dtype != torch.bfloat16
             ):
+                if hidden is not None and torch.is_tensor(hidden):
+                    hidden_desc: Any = tuple(hidden.shape)
+                else:
+                    hidden_desc = type(hidden)
                 raise ValueError(
                     f"Unexpected hidden_states shape/dtype at {path}: "
-                    f"got {tuple(hidden.shape) if torch.is_tensor(hidden) else type(hidden)}, "
-                    f"{getattr(hidden, 'dtype', None)}, expected ({ids.numel()}, {contract.width}), bfloat16"
+                    f"got {hidden_desc}, {getattr(hidden, 'dtype', None)}, "
+                    f"expected ({ids.numel()}, {contract.width}), bfloat16"
                 )
 
             end = offset + int(ids.numel())
             if offset < len(prompt_ids):
                 if phase != "prefill" or end > len(prompt_ids):
-                    raise ValueError(f"Invalid prefill span [{offset}, {end}) at {path}")
+                    raise ValueError(
+                        f"Invalid prefill span [{offset}, {end}) at {path}"
+                    )
             elif phase != "verify" or int(ids.numel()) > contract.block_size:
                 raise ValueError(f"Invalid verify span [{offset}, {end}) at {path}")
 
