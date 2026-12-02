@@ -344,3 +344,118 @@ def test_accumulation_uses_combined_valid_token_mean(monkeypatch) -> None:
     # (1 + 6) / (1 + 3) = 1.75; averaging micro-batch means would be 1.5.
     assert trainer.model.weight.item() == pytest.approx(-1.75)
     assert trainer._last_optimizer_valid_tokens == 4
+
+
+def test_ddp_accumulation_enters_no_sync_only_on_non_final_micro_batches(
+    monkeypatch,
+) -> None:
+    from contextlib import contextmanager
+
+    torch = pytest.importorskip("torch")
+    base_trainer = pytest.importorskip(
+        "verl_speco.trainer.base_trainer",
+        reason="drafter accumulation needs the trainer dependency stack",
+    )
+    monkeypatch.setattr(base_trainer, "device_name", "cpu")
+
+    events: list[str] = []
+
+    class _FakeDDPModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.tensor(0.0))
+            self.in_no_sync = False
+
+        @contextmanager
+        def no_sync(self):
+            self.in_no_sync = True
+            events.append("enter_no_sync")
+            try:
+                yield
+            finally:
+                self.in_no_sync = False
+                events.append("exit_no_sync")
+
+    class _Backend:
+        model_type = "test"
+
+        def compute_loss(self, model, batch, _pad_size):
+            events.append(f"fwd:no_sync={model.in_no_sync}")
+            total = model.weight * batch["factor"].float()
+            total.register_hook(
+                lambda grad: events.append(f"bwd:no_sync={model.in_no_sync}") or grad
+            )
+            return {
+                "total_local_vloss": total * 0.0,
+                "total_local_ploss": total,
+                "local_num_tokens": batch["tokens"].float(),
+                "v_weight": 0.0,
+                "p_weight": 1.0,
+            }
+
+    trainer = base_trainer.DrafterBaseTrainer.__new__(base_trainer.DrafterBaseTrainer)
+    trainer.model = _FakeDDPModel()
+    trainer.backend = _Backend()
+    trainer.optimizer = torch.optim.SGD(trainer.model.parameters(), lr=1.0)
+    trainer.lr_scheduler = None
+    trainer.use_ulysses_sp = False
+    trainer.training_steps = 0
+    trainer.optimizer_steps_total = 0
+    trainer._bubble_time_enabled = False
+    trainer.rollout_dp_rank = 0
+    trainer.rank = 0
+    trainer._current_pad_size = 0
+    trainer._current_accumulation_valid_tokens = 0.0
+    trainer._current_accumulation_vloss_sum = 0.0
+    trainer._current_accumulation_ploss_sum = 0.0
+    trainer._last_optimizer_valid_tokens = 0
+    trainer.record_training_timing = lambda *_a, **_kw: None
+    trainer._record_dflash_training_metrics = lambda *_a, **_kw: None
+    trainer._get_sp_group = lambda: None
+    trainer._get_sp_local_rank = lambda: 0
+    trainer._is_ep_active = lambda: False
+    trainer._is_ddp_wrapped = lambda: True
+    trainer._clip_training_grad_norm = lambda: torch.nn.utils.clip_grad_norm_(
+        trainer.model.parameters(), max_norm=float("inf")
+    )
+    trainer._reduce_loss_metrics = MethodType(
+        lambda _self, l_v, l_p, l_n: (l_v, l_p, l_n, 1), trainer
+    )
+
+    async def _run() -> None:
+        # Micro-batch 0 (non-final) enters no_sync across both forward and backward.
+        assert await trainer._training_step_on_batch(
+            {"tokens": torch.tensor(1.0), "factor": torch.tensor(2.0)},
+            1,
+            accumulation_steps=2,
+            accumulation_index=0,
+        )
+        # Micro-batch 1 (final) runs with sync enabled.
+        assert await trainer._training_step_on_batch(
+            {"tokens": torch.tensor(1.0), "factor": torch.tensor(4.0)},
+            1,
+            accumulation_steps=2,
+            accumulation_index=1,
+        )
+        # Early return (zero tokens) still exits no_sync cleanly.
+        assert not await trainer._training_step_on_batch(
+            {"tokens": torch.tensor(0.0), "factor": torch.tensor(1.0)},
+            2,
+            accumulation_steps=2,
+            accumulation_index=0,
+        )
+
+    asyncio.run(_run())
+
+    assert trainer.model.in_no_sync is False
+    assert events == [
+        "enter_no_sync",
+        "fwd:no_sync=True",
+        "bwd:no_sync=True",
+        "exit_no_sync",
+        "fwd:no_sync=False",
+        "bwd:no_sync=False",
+        "enter_no_sync",
+        "fwd:no_sync=True",
+        "exit_no_sync",
+    ]
