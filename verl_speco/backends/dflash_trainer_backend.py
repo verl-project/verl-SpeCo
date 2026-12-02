@@ -320,6 +320,8 @@ def _document_boundary_validity(
 
 
 class DFlashTrainingModel(nn.Module):
+    _auxiliary_on_empty = False
+
     """Training wrapper around DFlashDraftModel.
 
     This class is deliberately kept in the backend module rather than the model
@@ -430,9 +432,10 @@ class DFlashTrainingModel(nn.Module):
         safe_label_indices: torch.Tensor,
         active_mask: torch.Tensor,
         active_hidden: torch.Tensor,
-        active_logits: torch.Tensor,
+        active_logits: torch.Tensor | None,
         active_targets: torch.Tensor,
         active_weights: torch.Tensor,
+        loss_scale: torch.Tensor | None,
     ) -> tuple[torch.Tensor | None, dict[str, torch.Tensor]]:
         """Extra loss term contributed by a DFlash variant's own head.
 
@@ -696,6 +699,11 @@ class DFlashTrainingModel(nn.Module):
         target_hidden_is_raw: bool = False,
         hidden_source: str | None = None,
         opd_trace: torch.Tensor | None = None,
+        *,
+        preselected_anchor_positions: torch.Tensor | None = None,
+        preselected_anchor_keep_mask: torch.Tensor | None = None,
+        preselected_ce_scale: torch.Tensor | None = None,
+        preselected_selector_scale: torch.Tensor | None = None,
     ):
         bsz, seq_len = input_ids.shape
         device = input_ids.device
@@ -705,9 +713,13 @@ class DFlashTrainingModel(nn.Module):
             label_mask = loss_mask
         label_len = label_ids.shape[1]
         context_feature = self.draft_model.extract_context_feature(hidden_states_list)
-        anchor_positions, block_keep_mask = self._sample_anchor_positions(
-            label_len, label_mask, device, document_ids=document_ids
-        )
+        if preselected_anchor_positions is None:
+            anchor_positions, block_keep_mask = self._sample_anchor_positions(
+                label_len, label_mask, device, document_ids=document_ids
+            )
+        else:
+            anchor_positions = preselected_anchor_positions
+            block_keep_mask = preselected_anchor_keep_mask
         if self.opd_objective is not None:
             anchor_positions, block_keep_mask, observed, visible, rejected = (
                 self.opd_objective.plan(anchor_positions, block_keep_mask, opd_trace)
@@ -845,6 +857,7 @@ class DFlashTrainingModel(nn.Module):
         lk_forward_kl_sum = torch.zeros((), dtype=torch.float32, device=device)
         lk_tv_sum = torch.zeros((), dtype=torch.float32, device=device)
         finite_loss = torch.zeros(0, dtype=torch.bool, device=device)
+        active_logits = None
         active_loss_weights = active_weights
         vat_loss = flat_hidden[:0].sum()
         vat_metrics = {}
@@ -923,7 +936,11 @@ class DFlashTrainingModel(nn.Module):
             local_ce_den = active_loss_weights.sum()
             valid_token_count = local_ce_den.clamp(min=1e-6)
             local_ploss_sum = (active_loss * active_loss_weights).sum()
-            loss = local_ploss_sum / valid_token_count
+            loss = (
+                local_ploss_sum / valid_token_count
+                if preselected_ce_scale is None
+                else local_ploss_sum * preselected_ce_scale
+            )
 
         ce_loss = loss
         lk_loss = local_ploss_sum.new_zeros(())
@@ -1019,7 +1036,7 @@ class DFlashTrainingModel(nn.Module):
         )
         loss = loss + vat_loss
         auxiliary_metrics: dict[str, torch.Tensor] = {}
-        if active_targets.numel() > 0:
+        if active_logits is not None or self._auxiliary_on_empty:
             auxiliary_loss, auxiliary_metrics = self._auxiliary_loss(
                 input_ids=input_ids,
                 safe_label_indices=safe_label_indices,
@@ -1028,6 +1045,7 @@ class DFlashTrainingModel(nn.Module):
                 active_logits=active_logits,
                 active_targets=active_targets,
                 active_weights=active_weights,
+                loss_scale=preselected_selector_scale,
             )
             if auxiliary_loss is not None:
                 loss = loss + auxiliary_loss
@@ -1039,7 +1057,7 @@ class DFlashTrainingModel(nn.Module):
             quality_token_count = torch.zeros((), dtype=torch.float32, device=device)
             quality_topk = 5
             quality_step_stats = []
-            if active_targets.numel() > 0:
+            if active_logits is not None:
                 quality_mask = finite_loss
                 quality_token_count = quality_mask.float().sum()
                 if self.loss_mode in {"restricted_ce", "sampled_ce"}:
@@ -1841,7 +1859,9 @@ class DFlashTrainerBackend:
                 "DFlash",
             )
             nonzero = torch.nonzero(item_loss_mask)
-            if nonzero.numel() > 0:
+            if max_window == 0:
+                start, end = 0, ids.size(0)
+            elif nonzero.numel() > 0:
                 r_start = nonzero[0, 0]
                 start = torch.clamp(
                     r_start - (max_window // 2),
@@ -1925,6 +1945,16 @@ class DFlashTrainerBackend:
                 "hidden_source": batch["hidden_source"],
             }
 
+        part_kwargs = {
+            name: batch[name]
+            for name in (
+                "preselected_anchor_positions",
+                "preselected_anchor_keep_mask",
+                "preselected_ce_scale",
+                "preselected_selector_scale",
+            )
+            if name in batch
+        }
         loss, accuracy, loss_pp, acc_pp, count_pp, diagnostics = model(
             input_ids=batch["input_ids"],
             hidden_states_list=hidden_states_list,
@@ -1936,11 +1966,16 @@ class DFlashTrainerBackend:
             label_ids=batch.get("label_ids"),
             label_mask=batch.get("label_mask"),
             **target_norm_kwargs,
+            **part_kwargs,
         )
         local_num_tokens = count_pp.sum().to(loss.device, dtype=loss.dtype)
         return {
             "total_local_vloss": torch.tensor(0.0, device=batch["input_ids"].device),
-            "total_local_ploss": loss * local_num_tokens,
+            "total_local_ploss": (
+                loss
+                if "preselected_ce_scale" in part_kwargs
+                else loss * local_num_tokens
+            ),
             "local_num_tokens": local_num_tokens,
             "v_weight": 0.0,
             "p_weight": 1.0,

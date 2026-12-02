@@ -294,6 +294,72 @@ def test_shuffled_resume_replays_only_unconsumed_occurrences(dataset, tmp_path):
         asyncio.run(collect(config))
 
 
+def test_dflash2_saved_hidden_resume_validates_producer_recipe(dataset, tmp_path):
+    from verl_speco.trainer.standalone_resume import producer_data_recipe
+
+    root, _ = dataset
+    manifest = root / "manifest.jsonl"
+    entries = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines()]
+    for entry in entries:
+        entry["feature_contract"].update(
+            algorithm="DFLASH2", hidden_states_layout="dflash_aux", target_layer_ids=[0]
+        )
+    manifest.write_text(
+        "".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8"
+    )
+    _, config, _ = pipeline(
+        dataset,
+        [
+            "actor_rollout_ref.rollout.drafter.speculative_algorithm=DFLASH2",
+            "actor_rollout_ref.rollout.drafter.training.dflash2_block_size=2",
+        ],
+    )
+    producer = config.speco.standalone_tq_producer
+    producer.update(shuffle=True, shuffle_seed=7, max_samples=5)
+    checkpoint = tmp_path / "checkpoint"
+    save_standalone_resume(
+        checkpoint,
+        [0, 2],
+        optimizer_step=1,
+        input_path=root,
+        producer_shuffle={
+            "shuffle": True,
+            "shuffle_seed": 7,
+            "data_recipe": producer_data_recipe(producer),
+        },
+    )
+    producer.resume_checkpoint_path = str(checkpoint)
+    _, resumed = asyncio.run(collect(config))
+    assert [item["tag"]["sequence_no"] for item in resumed] == [1, 3, 4, 5, 6]
+    producer.min_supervised_tokens = 2
+    with pytest.raises(ValueError, match="Producer data recipe changed"):
+        asyncio.run(collect(config))
+
+
+def test_saved_hidden_resume_preserves_deterministic_publication(dataset, tmp_path):
+    _, config, _ = pipeline(dataset)
+    producer = config.speco.standalone_tq_producer
+    producer.update(deterministic_publication=True, max_samples=2)
+    checkpoint = tmp_path / "checkpoint"
+    save_standalone_resume(
+        checkpoint, [0], optimizer_step=1, input_path=dataset[0],
+        producer_shuffle={"shuffle": False, "shuffle_seed": 42, "deterministic_publication": True},
+    )
+    producer.resume_checkpoint_path = str(checkpoint)
+    _, resumed = asyncio.run(collect(config))
+    assert [item["tag"]["sequence_no"] for item in resumed] == [1, 2]
+    producer.deterministic_publication = False
+    with pytest.raises(ValueError, match="deterministic publication"):
+        asyncio.run(collect(config))
+
+
+def test_saved_hidden_rejects_source_proportional_order(dataset):
+    _, config, _ = pipeline(dataset)
+    config.speco.standalone_tq_producer.source_proportional_field = "source"
+    with pytest.raises(ValueError, match="saved_hidden does not support source_proportional_field"):
+        asyncio.run(collect(config))
+
+
 def test_directory_resume_detects_manifest_mutation(dataset, tmp_path):
     _, config, _ = pipeline(dataset)
     checkpoint = tmp_path / "checkpoint"
@@ -349,6 +415,12 @@ def test_raw_format_and_directory_are_required(dataset, tmp_path):
             "dflash_aux",
             [0],
             ["actor_rollout_ref.rollout.drafter.training.dflash_block_size=2"],
+        ),
+        (
+            "DFLASH2",
+            "dflash_aux",
+            [0],
+            ["actor_rollout_ref.rollout.drafter.training.dflash2_block_size=2"],
         ),
         ("EAGLE3", "eagle3_aux_plus_last", [1], []),
     ],
