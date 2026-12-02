@@ -2085,18 +2085,6 @@ class DrafterBaseTrainer:
             drafter_train_config["_resume_optimizer_steps"] = resume_optimizer_steps
 
         self.optimizer = self.backend.setup_optimizer(self.model, drafter_train_config)
-        # Capture the configured LR before the optimizer checkpoint restore
-        # overwrites param_groups["lr"] with the checkpointed value. The LR
-        # scheduler's base_lrs must be built from the *configured* base, not
-        # from the restored value, otherwise every resumed step runs at a
-        # wrongly-scaled LR (observed as min_lr_ratio * base).
-        # NOTE (PR #168 review P1-5): this changes resume semantics for ALL
-        # drafter algorithms, not just LiLiCorr. It is tracked for a follow-up
-        # split PR with resume-scenario tests (lr_decay_steps / min_lr_ratio /
-        # warmup) and a version guard for the private _step_count attribute.
-        configured_base_lrs = [
-            float(param_group["lr"]) for param_group in self.optimizer.param_groups
-        ]
         restored_trainer_state = None
         restored_optimizer_lrs = None
         if resume_enabled and resume_metadata.get("optimizer") is not None:
@@ -2112,24 +2100,9 @@ class DrafterBaseTrainer:
         if restored_trainer_state is not None:
             scheduler_state = restored_trainer_state.get("lr_scheduler")
             if self.lr_scheduler is not None and isinstance(scheduler_state, dict):
-                # Restore only the epoch counter. torch's full load_state_dict
-                # would also clobber this fresh scheduler's hyperparameters
-                # (decay_steps/warmup/min_lr_ratio) with whatever schedule the
-                # checkpoint was saved under -- e.g. a legacy lr_decay_steps=100
-                # run would pin every resumed step to min_lr forever.
-                if "last_epoch" in scheduler_state:
-                    self.lr_scheduler.last_epoch = int(scheduler_state["last_epoch"])
-                if "_step_count" in scheduler_state:
-                    self.lr_scheduler._step_count = (
-                        int(scheduler_state["_step_count"]) + 1
-                    )
-                for param_group, base_lr in zip(
-                    self.optimizer.param_groups, configured_base_lrs, strict=True
-                ):
-                    param_group["initial_lr"] = base_lr
-                self.lr_scheduler.base_lrs = list(configured_base_lrs)
+                self.lr_scheduler.load_state_dict(scheduler_state)
                 restored_optimizer_lrs = [
-                    float(lr) for lr in self.lr_scheduler.get_lr()
+                    float(lr) for lr in self.lr_scheduler.get_last_lr()
                 ]
             if restored_optimizer_lrs is not None:
                 if len(restored_optimizer_lrs) != len(self.optimizer.param_groups):
@@ -6582,7 +6555,7 @@ class DrafterBaseTrainer:
                 device=dev,
             )
         elif (
-            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark"}
+            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark", "lilicorr"}
             and target_last_hidden_state_chunks
         ):
             batch["target_last_hidden_states"] = target_last_hidden_states
@@ -6613,7 +6586,7 @@ class DrafterBaseTrainer:
             peagle_last_hidden_states = batch["last_hidden_states"]
             peagle_seq_lengths = batch["seq_lengths"]
         elif (
-            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark"}
+            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark", "lilicorr"}
             and "target_last_hidden_states" in batch
         ):
             target_last_hidden_states = batch["target_last_hidden_states"]
@@ -6660,7 +6633,8 @@ class DrafterBaseTrainer:
                                 target_logz, (0, pad_size), value=0.0
                             )
                 elif (
-                    self.backend.model_type in {"dflash", "dspark", "dsv4_dspark"}
+                    self.backend.model_type
+                    in {"dflash", "dspark", "dsv4_dspark", "lilicorr"}
                     and "target_last_hidden_states" in batch
                 ):
                     target_last_hidden_states = torch.nn.functional.pad(
@@ -6685,7 +6659,8 @@ class DrafterBaseTrainer:
                             target_logz, dim=1, padding=False
                         )
             elif (
-                self.backend.model_type in {"dflash", "dspark", "dsv4_dspark"}
+                self.backend.model_type
+                in {"dflash", "dspark", "dsv4_dspark", "lilicorr"}
                 and "target_last_hidden_states" in batch
             ):
                 target_last_hidden_states = slice_input_tensor(
@@ -6722,7 +6697,7 @@ class DrafterBaseTrainer:
             batch["last_hidden_states"] = peagle_last_hidden_states
             batch["seq_lengths"] = peagle_seq_lengths
         elif (
-            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark"}
+            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark", "lilicorr"}
             and target_last_hidden_state_chunks
         ):
             batch["target_last_hidden_states"] = target_last_hidden_states
@@ -7903,6 +7878,7 @@ class DrafterBaseTrainer:
             "dspark",
             "dsv4_dspark",
             "dflash2",
+            "lilicorr",
         } and getattr(self.backend, "enable_standalone_training_metrics", False):
             # Log the actual globally reduced optimization objective, including
             # the backend's CE/L1 weights and token normalization.

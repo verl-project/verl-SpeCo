@@ -82,10 +82,8 @@ def _inputs(seed: int = 1):
     return {
         "draft_hidden": draft_hidden,
         "lm_head_weight": None,
-        "target_ids": None,
         "aligned_target_hidden": target_hidden,
         "base_loss_mask": base_loss_mask,
-        "original_loss_mask": base_loss_mask.clone(),
         "valid_label_mask": valid_label_mask,
         "block_keep_mask": block_keep_mask,
         "anchor_positions": anchor_positions,
@@ -143,3 +141,23 @@ def test_bsz2_batch0_context_affects_loss():
 def test_is_block_drafter_backend_includes_lilicorr():
     trainer = SimpleNamespace(backend=SimpleNamespace(model_type="lilicorr"))
     assert DrafterBaseTrainer._is_block_drafter_backend(trainer) is True
+
+
+def test_bad_target_rows_are_excluded_from_lattice():
+    model, lm_head_weight = _tiny_model()
+
+    def metrics(**overrides):
+        kwargs = _inputs()
+        kwargs.update(overrides)
+        kwargs["lm_head_weight"] = lm_head_weight
+        with torch.no_grad():
+            return model._block_lattice_loss(**kwargs)[1]
+
+    full = metrics()
+    masked = _inputs()["base_loss_mask"]
+    masked[0, 1] = 0
+    excluded = metrics(base_loss_mask=masked)
+    assert (
+        excluded["lilicorr_supervised_token_count"]
+        < full["lilicorr_supervised_token_count"]
+    )

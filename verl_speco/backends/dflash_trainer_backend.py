@@ -990,10 +990,8 @@ class DFlashTrainingModel(nn.Module):
             lattice_loss, lattice_metrics = self._block_lattice_loss(
                 draft_hidden=draft_hidden,
                 lm_head_weight=lm_head_weight,
-                target_ids=target_ids,
                 aligned_target_hidden=aligned_target_hidden,
                 base_loss_mask=base_loss_mask,
-                original_loss_mask=original_loss_mask,
                 valid_label_mask=valid_label_mask,
                 block_keep_mask=block_keep_mask,
                 anchor_positions=anchor_positions,
