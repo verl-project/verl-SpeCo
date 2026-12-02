@@ -129,3 +129,62 @@ def test_ddp_synchronizes_over_full_training_mesh(tmp_path) -> None:
         nprocs=WORLD_SIZE,
         join=True,
     )
+
+
+def _run_bucket_view_and_bf16_hook(rank: int, world_size: int, port: int) -> None:
+    from verl_speco.trainer.base_trainer import ddp_bf16_allreduce_comm_hook
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group("gloo", rank=rank, world_size=world_size)
+    try:
+        torch.manual_seed(0)
+        raw = torch.nn.Sequential(
+            torch.nn.Linear(8, 8, bias=False),
+            torch.nn.Linear(8, 4, bias=False),
+        )
+        ddp_model = torch.nn.parallel.DistributedDataParallel(
+            raw,
+            process_group=dist.group.WORLD,
+            broadcast_buffers=False,
+            gradient_as_bucket_view=True,
+            bucket_cap_mb=64.0,
+        )
+        ddp_model.register_comm_hook(
+            state=dist.group.WORLD,
+            hook=ddp_bf16_allreduce_comm_hook,
+        )
+        optimizer = torch.optim.AdamW(ddp_model.parameters(), lr=1e-3)
+
+        local_input = torch.full((2, 8), float(rank + 1))
+        loss = (ddp_model(local_input) ** 2).sum()
+        loss.backward()
+
+        grad_norm = torch.nn.utils.clip_grad_norm_(ddp_model.parameters(), max_norm=1.0)
+        assert torch.isfinite(grad_norm)
+        for param in raw.parameters():
+            assert param.grad is not None
+            assert param.grad.dtype == torch.float32
+            gathered = [torch.empty_like(param.grad) for _ in range(world_size)]
+            dist.all_gather(gathered, param.grad)
+            for other in gathered[1:]:
+                assert torch.allclose(gathered[0], other, atol=1e-6)
+
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_ddp_bucket_view_and_bf16_comm_hook_synchronize() -> None:
+    if not dist.is_available() or not dist.is_gloo_available():
+        pytest.skip("gloo backend is required for the DDP regression test")
+    import torch.multiprocessing as mp
+
+    port = _free_port()
+    mp.spawn(
+        _run_bucket_view_and_bf16_hook,
+        args=(2, port),
+        nprocs=2,
+        join=True,
+    )

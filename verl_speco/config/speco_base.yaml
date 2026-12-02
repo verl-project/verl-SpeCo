@@ -354,6 +354,19 @@ actor_rollout_ref:
         # DDP (strategy=ddp) graph traversal for unused parameters. Off by
         # default: it is only needed when a trainable param can miss a gradient.
         ddp_find_unused_parameters: false
+        # Expose DDP parameter gradients as views into the communication buckets
+        # instead of allocating a duplicate full-model gradient copy. Saves one
+        # full copy of trainable gradient memory and avoids per-step bucket copies.
+        ddp_gradient_as_bucket_view: true
+        # Optional DDP AllReduce bucket size cap in MiB. null keeps PyTorch's
+        # default (25 MiB). Larger caps (e.g. 64 or 128) reduce collective launch
+        # overhead on large drafters at the cost of coarser overlap.
+        ddp_bucket_cap_mb: null
+        # DDP gradient AllReduce communication dtype ("fp32" | "bf16"). "fp32"
+        # keeps full-precision reduction; "bf16" registers PyTorch's
+        # bf16_compress_hook to halve AllReduce traffic while keeping master
+        # weights and local accumulation in FP32.
+        ddp_comm_dtype: fp32
         lr: 1e-5
         # Optimizer for drafter training. "adamw" keeps the historical single
         # AdamW over all trainable params. "muon" applies Muon to 2D hidden

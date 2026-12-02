@@ -201,6 +201,47 @@ def resolve_drafter_strategy(config) -> str:
     return str(strategy or "").lower()
 
 
+_DDP_COMM_DTYPE_ALIASES = {
+    "fp32": "fp32",
+    "float32": "fp32",
+    "bf16": "bf16",
+    "bfloat16": "bf16",
+}
+
+
+def normalize_ddp_comm_dtype(value: Any) -> str:
+    """Normalize ``ddp_comm_dtype`` to ``'fp32'`` or ``'bf16'``."""
+    if value is None:
+        return "fp32"
+    if not isinstance(value, str):
+        raise ValueError(f"ddp_comm_dtype must be 'fp32' or 'bf16', got {value!r}")
+    normalized = _DDP_COMM_DTYPE_ALIASES.get(value.strip().lower())
+    if normalized is None:
+        raise ValueError(
+            f"Unsupported ddp_comm_dtype={value!r}; expected 'fp32' or 'bf16'"
+        )
+    return normalized
+
+
+def ddp_bf16_allreduce_comm_hook(
+    process_group: dist.ProcessGroup,
+    bucket: dist.GradBucket,
+) -> torch.futures.Future[torch.Tensor]:
+    """DDP comm hook that all-reduces gradient buckets in BF16.
+
+    Delegates to :func:`torch.distributed.algorithms.ddp_comm_hooks.default_hooks.bf16_compress_hook`
+    so non-CUDA backends that natively support BF16 ``all_reduce`` (such as
+    Ascend NPU HCCL and CPU Gloo in tests) are not blocked by PyTorch's
+    ``DistributedDataParallel._check_comm_hook`` name check, which only
+    whitelists CUDA/NCCL and XPU/XCCL.
+    """
+    from torch.distributed.algorithms.ddp_comm_hooks import (
+        default_hooks as ddp_default_hooks,
+    )
+
+    return ddp_default_hooks.bf16_compress_hook(process_group, bucket)
+
+
 @torch.no_grad()
 def _clip_dtensor_grad_norm_(
     parameters,
@@ -1088,6 +1129,38 @@ class DrafterBaseTrainer:
             )
         )
 
+    def _drafter_ddp_gradient_as_bucket_view(self) -> bool:
+        value = self.config.rollout.drafter.training.get(
+            "ddp_gradient_as_bucket_view", True
+        )
+        if value is None:
+            return True
+        if not isinstance(value, bool):
+            raise ValueError(
+                f"ddp_gradient_as_bucket_view must be a boolean, got {value!r}"
+            )
+        return value
+
+    def _drafter_ddp_bucket_cap_mb(self) -> Optional[float]:
+        value = self.config.rollout.drafter.training.get("ddp_bucket_cap_mb", None)
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(
+                f"ddp_bucket_cap_mb must be a positive number or null, got {value!r}"
+            )
+        bucket_cap_mb = float(value)
+        if not math.isfinite(bucket_cap_mb) or bucket_cap_mb <= 0:
+            raise ValueError(
+                f"ddp_bucket_cap_mb must be positive and finite, got {value!r}"
+            )
+        return bucket_cap_mb
+
+    def _drafter_ddp_comm_dtype(self) -> str:
+        return normalize_ddp_comm_dtype(
+            self.config.rollout.drafter.training.get("ddp_comm_dtype", "fp32")
+        )
+
     def _is_ddp_wrapped(self) -> bool:
         return isinstance(self.model, torch.nn.parallel.DistributedDataParallel)
 
@@ -1876,22 +1949,60 @@ class DrafterBaseTrainer:
         # B. 获取全量状态用于 FSDP 初始化
 
         # C. 模型并行包装
+        if self._drafter_strategy() == "ddp":
+            ddp_gradient_as_bucket_view = self._drafter_ddp_gradient_as_bucket_view()
+            ddp_bucket_cap_mb = self._drafter_ddp_bucket_cap_mb()
+            ddp_comm_dtype = self._drafter_ddp_comm_dtype()
+        else:
+            ddp_gradient_as_bucket_view = True
+            ddp_bucket_cap_mb = None
+            ddp_comm_dtype = "fp32"
+
         if (
             self._drafter_strategy() == "ddp"
             and self._full_training_group() is not None
             and self._full_training_world_size() > 1
             and dist.is_initialized()
         ):
+            ddp_group = self._full_training_group()
+            ddp_kwargs: dict[str, Any] = {
+                "process_group": ddp_group,
+                "find_unused_parameters": self._drafter_ddp_find_unused_parameters(),
+                "broadcast_buffers": False,
+                "gradient_as_bucket_view": ddp_gradient_as_bucket_view,
+            }
+            if ddp_bucket_cap_mb is not None:
+                ddp_kwargs["bucket_cap_mb"] = ddp_bucket_cap_mb
             logger.info(
-                "[drafter-ddp] wrapping drafter in DDP over %s ranks",
+                "[drafter-ddp] wrapping drafter in DDP over %s ranks "
+                "(gradient_as_bucket_view=%s, bucket_cap_mb=%s, comm_dtype=%s)",
                 self._full_training_world_size(),
+                ddp_gradient_as_bucket_view,
+                ddp_bucket_cap_mb if ddp_bucket_cap_mb is not None else "default",
+                ddp_comm_dtype,
             )
             self.model = torch.nn.parallel.DistributedDataParallel(
                 raw_model,
-                process_group=self._full_training_group(),
-                find_unused_parameters=self._drafter_ddp_find_unused_parameters(),
-                broadcast_buffers=False,
+                **ddp_kwargs,
             )
+            if ddp_comm_dtype == "bf16":
+                non_fp32_params = [
+                    name
+                    for name, param in raw_model.named_parameters()
+                    if param.requires_grad and param.dtype != torch.float32
+                ]
+                if non_fp32_params:
+                    logger.warning(
+                        "[drafter-ddp] ddp_comm_dtype='bf16' registered on model "
+                        "with %s non-fp32 trainable param(s) (first=%s); "
+                        "bf16_compress_hook is primarily intended for fp32 GradBuckets",
+                        len(non_fp32_params),
+                        non_fp32_params[0],
+                    )
+                self.model.register_comm_hook(
+                    state=ddp_group,
+                    hook=ddp_bf16_allreduce_comm_hook,
+                )
         elif use_fsdp2:
             fsdp_config = self._resolve_fsdp_config()
             mp_policy = MixedPrecisionPolicy(
