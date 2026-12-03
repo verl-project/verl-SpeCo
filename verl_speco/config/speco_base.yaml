@@ -471,6 +471,14 @@ actor_rollout_ref:
         # alpha: -log acceptance; adaptive_hybrid: lambda * KL + (1-lambda) * TV.
         dflash_lk_loss_type: alpha
         dflash_lk_hybrid_eta: 3.0
+        # Standalone TV / Bebop e2e TV loss (requires dflash_aux_plus_last).
+        dflash_tv_loss_alpha: 0.0
+        # e2e_tv: Bebop multi-step expected acceptance length; tv: per-position weighted TV.
+        dflash_tv_loss_type: e2e_tv
+        dflash_tv_temperature: 1.0
+        dflash_tv_chunk_size: 1024
+        # auto | fused | eager. Fused uses the native CUDA/Ascend Triton kernel.
+        dflash_distribution_loss_impl: auto
         dflash_per_position_loss_weight: fixed_exp_decay
         dflash_dpace_alpha: 0.5
         dspark_block_size: 7
@@ -640,6 +648,22 @@ actor_rollout_ref:
         dflash2_selector_rank: 256
         dflash2_selector_top_k: 16
         dflash2_selector_loss_weight: 1.0
+        # ce: hard-label top-k CE (default); tv: exact top-k TV against target probs.
+        dflash2_selector_loss_type: ce
+        # null inherits dflash2_tv_temperature.
+        dflash2_selector_tv_temperature: null
+        # Backbone loss weights and Bebop TV / e2e TV knobs (requires dflash_aux_plus_last when tv/lk > 0).
+        dflash2_ce_loss_alpha: 1.0
+        dflash2_tv_loss_alpha: 0.0
+        dflash2_tv_loss_type: e2e_tv
+        dflash2_tv_temperature: 1.0
+        dflash2_tv_chunk_size: 1024
+        dflash2_distribution_loss_impl: auto
+        dflash2_lk_loss_alpha: 0.0
+        dflash2_lk_loss_type: alpha
+        dflash2_lk_hybrid_eta: 3.0
+        dflash2_per_position_loss_weight: fixed_exp_decay
+        dflash2_dpace_alpha: 0.5
         # EAGLE-1 / EAGLE-2 draft training (single-step feature regression +
         # full-vocab soft-CE distillation against the frozen target head).
         eagle1_num_hidden_layers: 1
