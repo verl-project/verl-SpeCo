@@ -11,7 +11,7 @@ block-loss code under verl_speco/backends/lilicorr_trainer_backend.py are a
 port and adaptation of:
 
   speculators
-  https://github.com/NVIDIA/speculators
+  https://github.com/vllm-project/speculators
   commit d8c73a88
   Apache License, Version 2.0
 
