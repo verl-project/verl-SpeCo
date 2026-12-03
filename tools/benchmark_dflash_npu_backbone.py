@@ -146,6 +146,7 @@ _MODE_ENVS: dict[str, dict[str, str]] = {
         "VERL_SPECO_DFLASH_NPU_ROPE": "0",
         "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "0",
         "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT": "0",
+        "VERL_SPECO_DFLASH_NPU_BLOCK_IMPL": "bmm",
     },
     "npu_rms_rope_only": {
         "VERL_SPECO_DFLASH_NPU_ATTENTION": "0",
@@ -153,6 +154,7 @@ _MODE_ENVS: dict[str, dict[str, str]] = {
         "VERL_SPECO_DFLASH_NPU_ROPE": "1",
         "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "1",
         "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT": "0",
+        "VERL_SPECO_DFLASH_NPU_BLOCK_IMPL": "bmm",
     },
     "npu_split": {
         "VERL_SPECO_DFLASH_NPU_ATTENTION": "1",
@@ -160,6 +162,15 @@ _MODE_ENVS: dict[str, dict[str, str]] = {
         "VERL_SPECO_DFLASH_NPU_ROPE": "1",
         "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "1",
         "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT": "0",
+        "VERL_SPECO_DFLASH_NPU_BLOCK_IMPL": "bmm",
+    },
+    "npu_split_fa_blk": {
+        "VERL_SPECO_DFLASH_NPU_ATTENTION": "1",
+        "VERL_SPECO_DFLASH_NPU_RMS_NORM": "1",
+        "VERL_SPECO_DFLASH_NPU_ROPE": "1",
+        "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "1",
+        "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT": "0",
+        "VERL_SPECO_DFLASH_NPU_BLOCK_IMPL": "fa",
     },
     "npu_split_per_doc": {
         "VERL_SPECO_DFLASH_NPU_ATTENTION": "1",
@@ -167,6 +178,15 @@ _MODE_ENVS: dict[str, dict[str, str]] = {
         "VERL_SPECO_DFLASH_NPU_ROPE": "1",
         "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "1",
         "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT": "1",
+        "VERL_SPECO_DFLASH_NPU_BLOCK_IMPL": "bmm",
+    },
+    "npu_split_per_doc_fa_blk": {
+        "VERL_SPECO_DFLASH_NPU_ATTENTION": "1",
+        "VERL_SPECO_DFLASH_NPU_RMS_NORM": "1",
+        "VERL_SPECO_DFLASH_NPU_ROPE": "1",
+        "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "1",
+        "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT": "1",
+        "VERL_SPECO_DFLASH_NPU_BLOCK_IMPL": "fa",
     },
     "npu_split_per_doc_no_kv_fuse": {
         "VERL_SPECO_DFLASH_NPU_ATTENTION": "1",
@@ -174,6 +194,7 @@ _MODE_ENVS: dict[str, dict[str, str]] = {
         "VERL_SPECO_DFLASH_NPU_ROPE": "1",
         "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "0",
         "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT": "1",
+        "VERL_SPECO_DFLASH_NPU_BLOCK_IMPL": "bmm",
     },
 }
 
@@ -332,11 +353,22 @@ def _run_one_step(
     _sync(device_mod)
     t1 = time.perf_counter()
 
-    (out * batch["grad_out"].to(out.dtype)).sum().backward()
+    (out * batch["grad_out"].to(out.dtype)).mean().backward()
 
     _sync(device_mod)
     t2 = time.perf_counter()
     return out.detach(), (t1 - t0) * 1000.0, (t2 - t1) * 1000.0
+
+
+def _cosine_and_rel_err(a: torch.Tensor, b: torch.Tensor) -> tuple[float, float]:
+    af = a.float().reshape(-1)
+    bf = b.float().reshape(-1)
+    denom = bf.norm().clamp_min(1e-12)
+    rel = float((af - bf).norm().item() / denom.item())
+    cos = float(
+        torch.nn.functional.cosine_similarity(af.unsqueeze(0), bf.unsqueeze(0)).item()
+    )
+    return cos, rel
 
 
 def _verify_parity(
@@ -383,25 +415,23 @@ def _verify_parity(
             device_mod=device_mod,
         )
         out_diff = (out.float() - ref_out.float()).abs()
-        max_grad_diff = 0.0
-        mean_grad_diff_sum = 0.0
-        grad_count = 0
+        out_cos, out_rel = _cosine_and_rel_err(out, ref_out)
+        min_grad_cos = 1.0
+        max_grad_rel = 0.0
         worst_param = ""
         for name, param in test_model.named_parameters():
             if name not in ref_grads or param.grad is None:
                 continue
-            gdiff = (param.grad.detach().float() - ref_grads[name]).abs()
-            gmax = float(gdiff.max().item())
-            mean_grad_diff_sum += float(gdiff.mean().item())
-            grad_count += 1
-            if gmax > max_grad_diff:
-                max_grad_diff = gmax
+            g_cos, g_rel = _cosine_and_rel_err(param.grad.detach(), ref_grads[name])
+            if g_cos < min_grad_cos:
+                min_grad_cos = g_cos
                 worst_param = name
+            if g_rel > max_grad_rel:
+                max_grad_rel = g_rel
         print(
             f"  mode={mode:<28} | out_max={out_diff.max().item():.3e} "
-            f"out_mean={out_diff.mean().item():.3e} | "
-            f"grad_max={max_grad_diff:.3e} ({worst_param}) "
-            f"grad_mean={mean_grad_diff_sum / max(grad_count, 1):.3e} | "
+            f"out_rel={out_rel:.3e} out_cos={out_cos:.6f} | "
+            f"grad_max_rel={max_grad_rel:.3e} min_grad_cos={min_grad_cos:.6f} ({worst_param}) | "
             f"finite={bool(torch.isfinite(out).all())}"
         )
 
@@ -448,13 +478,21 @@ def main() -> None:
     use_autocast = device.type in {"npu", "cuda"} and args.param_dtype == "fp32"
 
     if args.mode == "all":
-        modes = ["eager", "npu_split", "npu_split_per_doc"]
+        modes = [
+            "eager",
+            "npu_split",
+            "npu_split_fa_blk",
+            "npu_split_per_doc",
+            "npu_split_per_doc_fa_blk",
+        ]
         if args.ablation:
             modes = [
                 "eager",
                 "npu_rms_rope_only",
                 "npu_split",
+                "npu_split_fa_blk",
                 "npu_split_per_doc",
+                "npu_split_per_doc_fa_blk",
                 "npu_split_per_doc_no_kv_fuse",
             ]
     else:

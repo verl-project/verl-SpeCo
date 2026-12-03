@@ -80,10 +80,12 @@ def _reference_dense_attention(
     return out_bn.transpose(1, 2).contiguous()
 
 
+@pytest.mark.parametrize("block_impl", ["bmm", "fa"])
 @pytest.mark.parametrize("enable_per_doc", [False, True])
 @pytest.mark.parametrize("sliding_window", [None, 5, 0])
 @pytest.mark.parametrize("nq,nkv", [(8, 2), (4, 4)])
 def test_split_attention_matches_dense_sdpa_packed_b1(
+    block_impl: str,
     enable_per_doc: bool,
     sliding_window: int | None,
     nq: int,
@@ -95,7 +97,8 @@ def test_split_attention_matches_dense_sdpa_packed_b1(
     scale = 1.0 / math.sqrt(head_dim)
 
     # 3 packed docs with internal -1 hole and trailing padding, anchor at doc
-    # start (0 context keys), valid mid-doc anchors, and trailing dummy blocks.
+    # start (0 context keys), valid mid-doc anchors, an internal dummy block
+    # inside doc 1 (exercising all_have_ctx=False), and trailing dummy blocks.
     document_ids = torch.tensor(
         [
             [
@@ -132,8 +135,8 @@ def test_split_attention_matches_dense_sdpa_packed_b1(
             ]
         ]
     )
-    anchors = torch.tensor([[0, 4, 8, 12, 17, 22, 0, 0]])
-    keep = torch.tensor([[True, True, True, True, True, True, False, False]])
+    anchors = torch.tensor([[0, 4, 9, 0, 13, 19, 24, 0]])
+    keep = torch.tensor([[True, True, True, False, True, True, True, False]])
 
     q_ref = torch.randn(bsz, draft_len, nq, head_dim, requires_grad=True)
     kc_ref = torch.randn(bsz, ctx_len, nkv, head_dim, requires_grad=True)
@@ -173,13 +176,23 @@ def test_split_attention_matches_dense_sdpa_packed_b1(
         assert spec.doc_slices == ()
     elif enable_per_doc:
         assert spec.doc_slices is not None and len(spec.doc_slices) == 3
+        assert spec.doc_slices[0].all_have_ctx is True
+        assert spec.doc_slices[1].all_have_ctx is False
+        assert spec.doc_slices[2].all_have_ctx is True
         assert spec.ctx_atten_mask is None
     else:
         assert spec.doc_slices is None
         assert spec.ctx_atten_mask is not None
 
     out_sp = dflash_split_attention(
-        q_sp, kc_sp, vc_sp, kd_sp, vd_sp, spec=spec, scale=scale
+        q_sp,
+        kc_sp,
+        vc_sp,
+        kd_sp,
+        vd_sp,
+        spec=spec,
+        scale=scale,
+        block_impl=block_impl,
     )
 
     grad_out = torch.randn_like(out_ref)
@@ -577,9 +590,10 @@ def test_bf16_split_attention_handles_fp32_grad_output() -> None:
         assert torch.isfinite(g).all()
 
 
+@pytest.mark.parametrize("block_impl", ["bmm", "fa"])
 @pytest.mark.parametrize("grad_tuple_len", [4, 5])
 def test_mocked_torch_npu_fusion_attention_contract(
-    monkeypatch, grad_tuple_len: int
+    monkeypatch, block_impl: str, grad_tuple_len: int
 ) -> None:
     """Verify exact CANN 8.5/9.0 kwargs & return unpacking for npu_fusion_attention[_grad]."""
     fwd_calls: list[dict] = []
@@ -670,7 +684,15 @@ def test_mocked_torch_npu_fusion_attention_contract(
         enable_per_doc_context=True,
     )
     out_npu = dflash_split_attention(
-        q, kc, vc, kd, vd, spec=spec, scale=scale, context_backend="npu"
+        q,
+        kc,
+        vc,
+        kd,
+        vd,
+        spec=spec,
+        scale=scale,
+        context_backend="npu",
+        block_impl=block_impl,
     )
     out_ref = _reference_dense_attention(
         q_ref,
@@ -690,8 +712,9 @@ def test_mocked_torch_npu_fusion_attention_contract(
     (out_npu * grad_out).sum().backward()
     (out_ref * grad_out).sum().backward()
 
-    assert len(fwd_calls) == 2  # 2 active docs with has_ctx=True
-    assert len(bwd_calls) == 2
+    expected_calls = 3 if block_impl == "fa" else 2
+    assert len(fwd_calls) == expected_calls  # 2 active docs (+ 1 block FA if fa)
+    assert len(bwd_calls) == expected_calls
     torch.testing.assert_close(out_npu, out_ref, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(q.grad, q_ref.grad, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(kc.grad, kc_ref.grad, rtol=1e-5, atol=1e-5)
