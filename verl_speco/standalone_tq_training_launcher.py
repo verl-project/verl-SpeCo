@@ -629,28 +629,29 @@ def _target_final_layer_id(model_path: str, target_layer_ids: Sequence[int]) -> 
     registry entries.
 
     A local model directory whose ``config.json`` exists but exposes no usable
-    positive ``num_hidden_layers`` also falls back, because the shared resolver
-    must stay lenient for the Producer's ``AutoConfig`` path. That case is
-    logged rather than raised so a broken local config is never handled
-    silently (RFC #169 §10).
+    positive ``num_hidden_layers`` is still a hard error: the ``+ 3`` heuristic
+    has no fixed relationship to the true depth, so guessing here could request
+    a middle layer while the Producer resolves the real depth through
+    ``AutoConfig``. Failing closed keeps the bug at launch time instead of
+    silently training on the wrong final layer (RFC #169 §5.4, §10). The shared
+    resolver stays lenient; the strict local-directory policy lives here and is
+    covered by tests.
     """
 
     depth = resolve_local_num_hidden_layers(model_path)
     if depth is not None:
         return depth
 
-    fallback = max(int(layer_id) for layer_id in target_layer_ids) + 3
-    if (Path(model_path) / "config.json").is_file():
-        logger.warning(
-            "Target model config %s exposes no usable positive num_hidden_layers; "
-            "falling back to max(target_layer_ids) + 3 = %d. Verify the local "
-            "config.json if this model should have a known depth.",
-            model_path,
-            fallback,
+    config_path = Path(model_path) / "config.json"
+    if config_path.is_file():
+        raise ValueError(
+            "Target model config %s exists but exposes no usable positive "
+            "num_hidden_layers (a positive integer under text_config or at the "
+            "top level is required)" % config_path
         )
     # Keep dry-run and model-registry IDs usable. The configured Qwen3-4B/8B
     # vLLM outputs end at 33 and use transformer output 36 as the final state.
-    return fallback
+    return max(int(layer_id) for layer_id in target_layer_ids) + 3
 
 
 def _vllm_capture_layer_ids(

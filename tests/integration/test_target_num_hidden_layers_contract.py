@@ -316,45 +316,51 @@ def test_launcher_non_local_fallback_is_unchanged() -> None:
     assert target_final_layer_id("Qwen/Qwen3-4B", (1, 9, 17, 25, 33)) == 36
 
 
-def test_launcher_malformed_local_config_uses_non_local_fallback(
-    tmp_path: Path, caplog
-) -> None:
-    """The shared resolver skips invalid configs, so the launcher falls back.
+def test_launcher_malformed_local_config_fails_closed(tmp_path: Path) -> None:
+    """A broken local config is an error, not a silent ``+3`` guess.
 
-    The fallback must never be silent: a local config that exists but has no
-    usable depth is reported through a warning (RFC #169 §10).
+    The ``max(target_layer_ids) + 3`` heuristic has no fixed relationship to the
+    true depth, so falling back here could request a middle layer while the
+    Producer resolves the real depth through ``AutoConfig`` (RFC #169 §5.4,
+    §10). The failing local directory is reported before capture begins.
     """
     target_final_layer_id = _import_launcher_layer_resolver()
 
-    (tmp_path / "config.json").write_text("{not-json", encoding="utf-8")
+    config_path = tmp_path / "config.json"
+    config_path.write_text("{not-json", encoding="utf-8")
 
-    with caplog.at_level("WARNING"):
-        assert target_final_layer_id(str(tmp_path), (1, 9, 17, 25, 33)) == 36
-
-    assert any(
-        "no usable positive num_hidden_layers" in record.message
-        for record in caplog.records
-    )
+    with pytest.raises(
+        ValueError, match="no usable positive num_hidden_layers"
+    ) as excinfo:
+        target_final_layer_id(str(tmp_path), (1, 9, 17, 25, 33))
+    assert str(config_path) in str(excinfo.value)
 
 
-def test_launcher_depthless_local_config_warns_before_falling_back(
-    tmp_path: Path, caplog
-) -> None:
+def test_launcher_depthless_local_config_fails_closed(tmp_path: Path) -> None:
+    """A local config without a usable depth is rejected, not guessed."""
     target_final_layer_id = _import_launcher_layer_resolver()
 
     _write_config(tmp_path, {"text_config": {"num_hidden_layers": 0}})
 
-    with caplog.at_level("WARNING"):
-        assert target_final_layer_id(str(tmp_path), (1, 9, 17, 25, 33)) == 36
-
-    assert any(
-        "no usable positive num_hidden_layers" in record.message
-        for record in caplog.records
-    )
+    with pytest.raises(ValueError, match="no usable positive num_hidden_layers"):
+        target_final_layer_id(str(tmp_path), (1, 9, 17, 25, 33))
 
 
-def test_launcher_non_local_id_does_not_warn(tmp_path: Path, caplog) -> None:
-    """Hub ids have no local config, so the documented fallback is not a warning."""
+def test_parallel_local_config_on_the_other_path_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """Non-object and non-positive payloads on the local path also fail closed."""
+    target_final_layer_id = _import_launcher_layer_resolver()
+
+    non_object = tmp_path / "non-object"
+    non_object.mkdir()
+    (non_object / "config.json").write_text("[1, 2, 3]", encoding="utf-8")
+    with pytest.raises(ValueError, match="no usable positive num_hidden_layers"):
+        target_final_layer_id(str(non_object), (1, 9, 17, 25, 33))
+
+
+def test_launcher_non_local_id_uses_documented_fallback(tmp_path: Path, caplog) -> None:
+    """Hub ids have no local config, so the documented fallback still applies."""
     target_final_layer_id = _import_launcher_layer_resolver()
 
     with caplog.at_level("WARNING"):
@@ -364,3 +370,58 @@ def test_launcher_non_local_id_does_not_warn(tmp_path: Path, caplog) -> None:
         "no usable positive num_hidden_layers" in record.message
         for record in caplog.records
     )
+
+
+def test_broken_local_config_does_not_silently_diverge_from_producer(
+    tmp_path: Path,
+) -> None:
+    """A broken local config must not yield a launcher depth that disagrees with
+    the Producer's ``AutoConfig`` depth.
+
+    The Producer skips the local file and asks ``AutoConfig``, which can resolve
+    the real depth (here 40). The launcher must not fall back to
+    ``max(target_layer_ids) + 3`` (here 36) and quietly request a middle layer;
+    it raises instead so the divergence surfaces before capture.
+    """
+    load_target_depth = _import_producer_loader()
+    target_final_layer_id = _import_launcher_layer_resolver()
+
+    # A local config the shared resolver rejects, but which AutoConfig would
+    # otherwise interpret with the real depth.
+    _write_config(tmp_path, {"text_config": {"num_hidden_layers": 0}})
+
+    resolved = resolve_local_num_hidden_layers(tmp_path)
+    assert resolved is None  # the shared resolver is lenient
+
+    heuristic = max((1, 9, 17, 25, 33)) + 3
+    assert heuristic != 40
+
+    with pytest.raises(ValueError, match="no usable positive num_hidden_layers"):
+        target_final_layer_id(str(tmp_path), (1, 9, 17, 25, 33))
+
+    # The Producer still has its own AutoConfig fallback path available; ensure
+    # it is reachable (not raising) for the same shape when AutoConfig can read
+    # the depth. Stub AutoConfig to return the real depth rather than network.
+    import sys
+    import types
+
+    fake = types.ModuleType("transformers")
+
+    class _Cfg:
+        text_config = None
+        num_hidden_layers = 40
+
+        @classmethod
+        def from_pretrained(cls, *_a, **_k):
+            return cls()
+
+    fake.AutoConfig = _Cfg
+    previous = sys.modules.get("transformers")
+    sys.modules["transformers"] = fake
+    try:
+        assert load_target_depth(str(tmp_path), False) == 40
+    finally:
+        if previous is None:
+            sys.modules.pop("transformers", None)
+        else:
+            sys.modules["transformers"] = previous
