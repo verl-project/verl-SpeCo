@@ -135,6 +135,8 @@ from verl_speco.trainer.scheduler import (
 from verl_speco.workers import SpecoWorker
 
 
+from verl_speco.integration.verify_trace import TRACE_KEY
+
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
@@ -200,7 +202,7 @@ _POLICY_MODEL_NON_TENSOR_KEYS = {
     "_speco_vllm_request_completion_index",
     "_speco_vllm_request_elapsed_sec",
     "_verl_request_mean_accept_len",
-    "_speco_verify_trace",
+    TRACE_KEY,
 }
 
 
@@ -5818,7 +5820,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 ),
             }
             if opd_enabled:
-                traces = batch.non_tensor_batch.get("_speco_verify_trace")
+                traces = batch.non_tensor_batch.get(TRACE_KEY)
                 if traces is None or traces[batch_idx] is None:
                     request_id = (
                         request_ids[batch_idx] if request_ids is not None else None
@@ -5830,7 +5832,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                         f"trace_column_present={traces is not None}. "
                         "Check vLLM scheduler capture and agent-loop trace transport."
                     )
-                sample["_speco_verify_trace"] = traces[batch_idx]
+                sample[TRACE_KEY] = traces[batch_idx]
                 sample["response_mask"] = (
                     response_mask_tensor[batch_idx][response_mask][:response_len]
                     .detach()
@@ -6438,11 +6440,21 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             if reference_transport
             else {}
         )
-        payload_refs = get_actor_lm_head_weight(
-            row_indices,
-            keep_model_on_device=keep_actor_model_on_device,
-            **reference_kwargs,
+        cached_head = (
+            self.__dict__.get("_speco_v1_opd_head_payload")
+            if self.__dict__.get("_speco_v1_opd_head_version") == int(self.global_steps)
+            else None
         )
+        if cached_head is not None:
+            if row_indices is not None or async_head_only:
+                raise ValueError("Draft-OPD cached proximal head requires full synchronous export")
+            payload_refs = [cached_head]
+        else:
+            payload_refs = get_actor_lm_head_weight(
+                row_indices,
+                keep_model_on_device=keep_actor_model_on_device,
+                **reference_kwargs,
+            )
         fetch_submit_elapsed = time.perf_counter() - fetch_started
         bubble_prefetch = (
             training_plan is None

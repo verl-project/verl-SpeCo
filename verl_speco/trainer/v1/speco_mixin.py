@@ -30,6 +30,8 @@ from verl_speco.trainer.bubble_lifecycle import BUBBLE_RUNTIME_FIELDS
 from verl_speco.trainer.v1.bubble_mixin import V1BubbleMixin
 from verl_speco.rl_insight_bridge import trace_state as _rl_insight_trace_state
 
+from verl_speco.integration.verify_trace import TRACE_KEY
+
 logger = logging.getLogger(__name__)
 
 # RL-Insight trace lane for the trainer-side phases owned by the V1 lifecycle.
@@ -1462,7 +1464,10 @@ class SpecoV1Mixin(V1BubbleMixin):
     def _speco_rollout_admission_rpc(self, method, *args, include_hybrid=False):
         import ray
 
-        if self.config.trainer.v1.get("trainer_mode", "sync") == "separate_async":
+        if (
+            self._speco_v1_opd_config()
+            and self.config.trainer.v1.get("trainer_mode", "sync") == "separate_async"
+        ):
             servers = list(self.standalone_server_manager.server_handles)
             if include_hybrid:
                 # Upstream also pools hybrid servers during the initial warmup.
@@ -1635,6 +1640,8 @@ class SpecoV1Mixin(V1BubbleMixin):
         import numpy as np
 
         request_fields = [getattr(cell, "data", cell) for cell in cells]
+        if self._speco_v1_opd_config() and len(request_fields) != len(result):
+            raise ValueError("Draft-OPD request metadata row count differs from batch")
         # Upstream balances V1 batches with synthetic zero-loss trajectories.
         # Their extra_fields are copied from a real trajectory, including its
         # request ID/counters. Keep those actor rows, but never count them as
@@ -1650,7 +1657,7 @@ class SpecoV1Mixin(V1BubbleMixin):
         )
         for key in (
             "_verl_request_mean_accept_len",
-            "_speco_verify_trace",
+            TRACE_KEY,
             "_speco_vllm_request_id",
             "_speco_vllm_request_verify_rounds",
             "_speco_vllm_request_accepted_tokens",
@@ -1667,7 +1674,7 @@ class SpecoV1Mixin(V1BubbleMixin):
             if len(values) == len(result):
                 result.non_tensor_batch[key] = np.asarray(values, dtype=object)
         if self._speco_v1_opd_config():
-            from verl_speco.integration.verify_trace import TRACE_KEY, trace_staleness
+            from verl_speco.integration.verify_trace import trace_staleness
 
             target = int(self.global_steps) - 1
             revision = self.__dict__.get("_speco_v1_opd_drafter_revision", 0)
@@ -1676,8 +1683,10 @@ class SpecoV1Mixin(V1BubbleMixin):
                     len(result), dtype=int
                 )
             for index, trace in enumerate(result.non_tensor_batch[TRACE_KEY]):
-                if trace is None:
+                if padding[index]:
                     continue
+                if trace is None:
+                    raise ValueError(f"Draft-OPD verification trace missing for row {index}")
                 tag = tags[index].get("min_global_steps") if index < len(tags) else None
                 policy, drafter, mixed = trace_staleness(
                     trace,
@@ -1823,6 +1832,8 @@ class SpecoV1Mixin(V1BubbleMixin):
                 self._speco_v1_opd_counts = {}
             for name, count in {
                 **self._speco_last_opd_stale_samples_skipped,
+                "collection_rows": int((~data_proto.non_tensor_batch["_speco_v1_is_padding"]).sum()),
+                "collection_selected": collect_plan["selected_count"] if collect_plan else 0,
                 "mixed_revision_turns": data_proto.non_tensor_batch[
                     "_speco_opd_mixed_revision_turns"
                 ].sum(),
@@ -2040,7 +2051,19 @@ class SpecoV1Mixin(V1BubbleMixin):
             worker.save_model_to_cpu(0)
         with self._speco_v1_old_policy():
             output = worker.compute_log_prob(control)
-            self._speco_v1_cache_old_policy_head()
+            if self._speco_v1_opd_config():
+                key = int(self.global_steps)
+                if self.__dict__.get("_speco_v1_opd_head_version") != key:
+                    payloads = self._ray_get_if_needed(
+                        worker.get_actor_lm_head_weight(None)
+                    ) or []
+                    payload = self._first_non_null(payloads)
+                    if payload is None:
+                        raise RuntimeError("Draft-OPD proximal LM head export returned no payload")
+                    self._speco_v1_opd_head_payload = payload
+                    self._speco_v1_opd_head_version = key
+            else:
+                self._speco_v1_cache_old_policy_head()
             return output
 
     @contextmanager
@@ -2071,6 +2094,10 @@ class SpecoV1Mixin(V1BubbleMixin):
             return start(self, training_plan)
         # Separate-async's final local update sees a newer actor. Export the
         # head from the same proximal snapshot that produced the features.
+        if self._speco_rollout_idle_worker_enabled():
+            raise ValueError("Draft-OPD proximal head export requires sync execution")
+        if self.__dict__.get("_speco_v1_opd_head_version") == int(self.global_steps):
+            return start(self, training_plan)
         with self._speco_v1_old_policy():
             return start(self, training_plan)
 

@@ -97,6 +97,8 @@ def _forward_block_metrics(
             if (
                 key.rsplit("/", 1)[-1] not in _BLOCK_METRIC_PASSTHROUGH_SUFFIXES
                 and key.partition("/")[2] not in _OPD_METRIC_PASSTHROUGH_SUFFIXES
+                and key not in {"opd/replay_candidates", "opd/replay_eligible",
+                                "opd/replay_skipped_legacy", "opd/replay_skipped_stale"}
             ):
                 continue
             value = _metric_float(raw_value)

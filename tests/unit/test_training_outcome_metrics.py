@@ -258,3 +258,10 @@ def test_from_execution_forwards_draft_opd_metrics_for_both_backends() -> None:
     assert "dspark/opd/not_a_metric" not in _forward_block_metrics(
         [{"dspark/opd/not_a_metric": 1, "dspark/other/trace_blocks": 2}]
     )
+
+
+def test_replay_filter_counters_survive_training_outcome():
+    assert _forward_block_metrics([
+        {"opd/replay_skipped_legacy": 3, "opd/replay_eligible": 7},
+        {"opd/replay_skipped_legacy": 1, "opd/replay_eligible": 5},
+    ]) == {"opd/replay_skipped_legacy": 2, "opd/replay_eligible": 6}

@@ -24,13 +24,15 @@ import types
 from functools import wraps
 from typing import Any, cast
 
+from verl_speco.integration.verify_trace import TRACE_KEY
+
 logger = logging.getLogger(__file__)
 
 _PATCHED = False
 SPECO_STUDENT_DECODE_TIME_KEY = "speco_student_decode_time_s"
 SPECO_TEACHER_PREFILL_TIME_KEY = "speco_teacher_prefill_time_s"
 _DEFAULT_EXTRA_KEYS = {
-    "_speco_verify_trace": None,
+    TRACE_KEY: None,
     "_speco_vllm_spec_decode_accepted_tokens": None,
     "_speco_vllm_spec_decode_drafts": None,
     "turn_scores": None,
@@ -369,11 +371,13 @@ async def _speco_worker_run_agent_loop(
 def _speco_merge_agent_loop_traces(worker, output):
     from verl_speco.integration.verify_trace import merge_turn_traces_for_outputs
 
-    value = getattr(worker, "config", {})
-    for key in ("actor_rollout_ref", "rollout", "drafter", "training", "drafter_opd"):
-        value = value.get(key, {}) if hasattr(value, "get") else getattr(value, key, {})
-        value = value or {}
-    opd = value
+    from verl_speco.integration.oldlogprob_layer_ids import _get_nested
+
+    opd = _get_nested(
+        getattr(worker, "config", {}),
+        ("actor_rollout_ref", "rollout", "drafter", "training", "drafter_opd"),
+        {},
+    ) or {}
     merge_turn_traces_for_outputs(output, opd_enabled=bool(opd.get("enable", False)))
 
 

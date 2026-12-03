@@ -2103,3 +2103,24 @@ def test_dspark_hard_sample_ratio_matrix(candidate, sample, expected_hard):
         assert torch.equal(batch.batch[key], value)
     if candidate:
         assert int(plan["collect_mask"][80:].sum()) > 0
+
+
+@pytest.mark.parametrize("cached_version, expected_exports", [(1, 0), (0, 1)])
+def test_proximal_head_payload_reuse_is_version_bound(cached_version, expected_exports):
+    trainer = _trainer({"training_interval_steps": 1}, step=1)
+    trainer.config.actor_rollout_ref.rollout.drafter.speculative_algorithm = "DSPARK"
+    cached = {"weight": "proximal"}
+    exports = []
+    received = []
+    trainer._speco_v1_opd_head_version = cached_version
+    trainer._speco_v1_opd_head_payload = cached
+    trainer._speco_get_drafter_target_lm_head_row_selection = lambda: None
+    def export(rows, **kwargs):
+        exports.append(True)
+        return [{"weight": "current"}]
+    trainer._speco_actor_rollout_method = lambda name: export
+    trainer._speco_build_drafter_target_lm_head_sync_args = lambda value: (value, 1, 1)
+    trainer.speco_sync_target_lm_head_weight = lambda value, global_step=None: received.append(value)
+    trainer._speco_sync_target_lm_head_weight()
+    assert len(exports) == expected_exports
+    assert received[0]["weight"] == ("proximal" if cached_version == 1 else "current")

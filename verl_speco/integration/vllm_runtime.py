@@ -56,6 +56,8 @@ from verl_speco.integration.drafter_config_env import (
 )
 from verl_speco.trainer.checkpoint import trim_process_host_memory
 
+from verl_speco.integration.verify_trace import TRACE_KEY
+
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 _ACCEPTANCE_HOOK_STATUS: tuple[bool, bool, bool] | None = None
@@ -3171,15 +3173,43 @@ def patch_vllm_request_acceptance_stats() -> bool:
                                 # A core-generated abort can bypass the scheduler's
                                 # terminal output. Mirror each emitted step once so
                                 # RequestState can finalize the delivered prefix.
+                                request = self.requests.get(request_id)
+                                initialized = bool(getattr(
+                                    request, "_speco_trace_header_initialized", False
+                                ))
+                                delta = {
+                                    "response_length": trace["response_length"],
+                                    "steps": trace["steps"][-1:],
+                                }
+                                if not initialized:
+                                    delta.update({
+                                        key: trace[key] for key in
+                                        ("layout", "num_spec_tokens", "prompt_length")
+                                    })
                                 _attach_vllm_request_stats_to_trace_headers(
-                                    engine_core_output,
-                                    {
-                                        TRACE_DELTA_KEY: {
-                                            **trace,
-                                            "steps": trace["steps"][-1:],
-                                        }
-                                    },
+                                    engine_core_output, {TRACE_DELTA_KEY: delta}
                                 )
+                                if request is not None:
+                                    request._speco_trace_header_initialized = True
+                        elif not capture and engine_core_output.new_token_ids:
+                            # Native abort outputs bypass Scheduler.update_from_output.
+                            # Retain cumulative counters in the frontend for the
+                            # delivered prefix even when Draft-OPD capture is off.
+                            item = _speco_vllm_request_stats_store(self).get(
+                                str(request_id), {}
+                            )
+                            _attach_vllm_request_stats_to_trace_headers(
+                                engine_core_output,
+                                {
+                                    key: item.get(key, 0)
+                                    for key in (
+                                        "verify_rounds",
+                                        "draft_tokens",
+                                        "accepted_tokens",
+                                        "invalid_spec_tokens",
+                                    )
+                                },
+                            )
                 if finished_outputs:
                     summaries, _ = _pop_vllm_request_stats_for_ids(
                         self,
@@ -3324,6 +3354,8 @@ def patch_vllm_request_acceptance_stats() -> bool:
                 _set_vllm_request_stats_on_output(
                     request_output, summaries, completion_order
                 )
+                if not getattr(request_output, "finished", True):
+                    return request_output
                 _stage_vllm_request_stats_for_rollout_output(
                     request_id, summaries, completion_order
                 )
@@ -3679,10 +3711,8 @@ def _vllm_request_accept_fields_from_summaries(
         f"{SPECO_VLLM_REQUEST_STATS_EXTRA_PREFIX}_elapsed_sec": elapsed_sec,
         "_verl_request_mean_accept_len": mean_accept_len,
     }
-    if any("_speco_verify_trace" in summaries[rid] for rid in ordered_ids):
-        fields["_speco_verify_trace"] = [
-            summaries[rid].get("_speco_verify_trace") for rid in ordered_ids
-        ]
+    if any(TRACE_KEY in summaries[rid] for rid in ordered_ids):
+        fields[TRACE_KEY] = [summaries[rid].get(TRACE_KEY) for rid in ordered_ids]
     return fields
 
 
@@ -4193,26 +4223,38 @@ class _SpecoVLLMHttpServerMixin:
     async def speco_close_rollout_admission(self):
         self._speco_rollout_admission().close()
 
-    async def speco_wait_rollout_idle(self, abort_racing_requests=False):
-        admission = self._speco_rollout_admission()
-        if not abort_racing_requests:
-            await admission.wait_idle()
-            return
-
+    async def speco_wait_rollout_idle(self, abort_racing_requests=False, timeout_s=120.0):
         import asyncio
+        import math
 
-        while True:
-            try:
-                await asyncio.wait_for(admission.wait_idle(), timeout=0.05)
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError("rollout drain timeout_s must be finite and positive")
+        admission = self._speco_rollout_admission()
+
+        async def drain():
+            if not abort_racing_requests:
+                await admission.wait_idle()
                 return
-            except asyncio.TimeoutError:
-                # An already-admitted RPC can submit to the paused engine
-                # after the first abort (for example after a LoRA RPC).
-                result = await self.abort_all_requests(reset_prefix_cache=False)
-                if result and result.get("error"):
-                    raise RuntimeError(
-                        f"Unable to drain Draft-OPD rollout: {result['error']}"
-                    )
+            while True:
+                try:
+                    await asyncio.wait_for(admission.wait_idle(), timeout=0.05)
+                    return
+                except asyncio.TimeoutError:
+                    result = await self.abort_all_requests(reset_prefix_cache=False)
+                    if result and result.get("error"):
+                        raise RuntimeError(
+                            f"Unable to drain Draft-OPD rollout: {result['error']}"
+                        )
+
+        try:
+            await asyncio.wait_for(drain(), timeout=timeout_s)
+        except asyncio.TimeoutError as exc:
+            raise RuntimeError(
+                f"Rollout drain timed out after {timeout_s}s; "
+                f"active_requests={admission.active_requests}; "
+                f"target_revision={getattr(self, 'global_steps', None)}; "
+                f"drafter_revision={getattr(self, '_speco_serving_drafter_revision', None)}"
+            ) from exc
 
     async def speco_resume_rollout_admission(self):
         self._speco_rollout_admission().resume()

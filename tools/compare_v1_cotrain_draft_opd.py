@@ -75,7 +75,9 @@ def sync_recipe(args):
 
 def async_recipe(args):
     script = (
-        ROOT / f"examples/dspark_mrv2/run_qwen3-4b_drafter_dspark_{args.mode}_vllm.sh"
+        ROOT / (f"examples/dspark_mrv2/run_qwen3-4b_drafter_dspark_{args.mode}_vllm.sh"
+                if args.backend == "dspark" else
+                f"examples/run_qwen3-4b-opd_v1_drafter_dflash_{args.mode}_vllm.sh")
     )
     common = [
         f"actor_rollout_ref.model.path={args.model}",
@@ -205,8 +207,6 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--compose-only", action="store_true")
     args = parser.parse_args()
-    if args.mode != "sync" and args.backend != "dspark":
-        parser.error("The existing V1 async examples use DSpark")
     if min(args.max_policy_staleness, args.max_drafter_staleness) < 0:
         parser.error("Staleness limits must be nonnegative")
     if args.temperature is None:

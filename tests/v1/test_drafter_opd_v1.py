@@ -212,7 +212,7 @@ def trace(layout):
     }
 
 
-def tq_batch(monkeypatch, evidence, *, mode="sync", step=1, revision=0, policy_tag=0):
+def tq_batch(monkeypatch, evidence, *, mode="sync", step=1, revision=0, policy_tag=0, opd=True, truncate=False):
     # Deliberately long synthetic padding: it must not rely on the short-row rule.
     data = {
         "prompts": torch.tensor([[11, 12], [31, 32]]),
@@ -224,6 +224,9 @@ def tq_batch(monkeypatch, evidence, *, mode="sync", step=1, revision=0, policy_t
         {TRACE_KEY: evidence, "_speco_vllm_request_id": "real"},
         {TRACE_KEY: evidence},
     ]
+
+    if truncate:
+        fields.pop()
 
     def get(**kwargs):
         return (
@@ -237,6 +240,7 @@ def tq_batch(monkeypatch, evidence, *, mode="sync", step=1, revision=0, policy_t
     )
     trainer = SpecoV1Mixin()
     trainer.config = config()
+    trainer.config.actor_rollout_ref.rollout.drafter.training.drafter_opd.enable = opd
     trainer.config.trainer.v1.trainer_mode = mode
     trainer.global_steps = step
     trainer._speco_v1_opd_drafter_revision = revision
@@ -341,7 +345,7 @@ def test_all_padding_returns_no_collection_plan(monkeypatch):
 
 
 def test_missing_real_trace_still_fails_with_request_id(monkeypatch):
-    batch = tq_batch(monkeypatch, None)
+    batch = tq_batch(monkeypatch, None, opd=False)
     trainer = _oldlogprob_collect_plan_trainer()
     trainer._speco_drafter_training_config()["drafter_opd"] = {"enable": True}
     plan = trainer._speco_build_oldlogprob_collect_plan(batch)
@@ -400,6 +404,10 @@ def test_buffer_rechecks_revisions_when_training_advances():
         }
     }
     assert trainer._filter_opd_training_data([old, fresh, {}]) == [fresh]
+    assert trainer._opd_replay_filter_counts == {
+        "replay_candidates": 3, "replay_skipped_stale": 1,
+        "replay_eligible": 1, "replay_skipped_legacy": 1,
+    }
     opd.max_policy_staleness = 2
     assert trainer._filter_opd_training_data([old, fresh]) == [fresh]
     opd.max_drafter_staleness = 2
@@ -438,6 +446,11 @@ def test_separate_async_exports_head_from_same_snapshot_as_hidden_states(monkeyp
         def clear_cpu_model(self, slot):
             seen.append(("clear", slot))
 
+        def get_actor_lm_head_weight(self, rows):
+            assert self.policy == 0
+            seen.append("export")
+            return ["head"]
+
         def compute_log_prob(self, control):
             assert self.policy == 0
 
@@ -446,10 +459,14 @@ def test_separate_async_exports_head_from_same_snapshot_as_hidden_states(monkeyp
     trainer.config.trainer.v1.trainer_mode = "separate_async"
     trainer.local_trigger_step = 1
     trainer.actor_rollout_wg = Worker()
-    trainer._speco_v1_cache_old_policy_head = lambda: None
+    trainer.global_steps = 2
+    trainer._ray_get_if_needed = lambda value: value
+    trainer._first_non_null = SpecoRayPPOTrainer._first_non_null
+    trainer._speco_rollout_idle_worker_enabled = lambda: False
 
     def start(self, training_plan):
-        assert self.actor_rollout_wg.policy == 0
+        assert self._speco_v1_opd_head_version == self.global_steps
+        assert self._speco_v1_opd_head_payload == "head"
         return "head"
 
     monkeypatch.setattr(
@@ -459,7 +476,7 @@ def test_separate_async_exports_head_from_same_snapshot_as_hidden_states(monkeyp
     assert trainer.actor_rollout_wg.policy == 1
     assert trainer._speco_start_target_lm_head_weight_sync(None) == "head"
     assert trainer.actor_rollout_wg.policy == 1
-    assert seen == [("save", 1), ("clear", 1)] * 2
+    assert seen == [("save", 1), "export", ("clear", 1)]
 
 
 @pytest.mark.parametrize("mode", ["sync", "colocate_async", "separate_async"])
@@ -519,12 +536,15 @@ def test_serving_revision_advances_only_after_publication(mode, published):
 
 
 @pytest.mark.parametrize("layout", ["dflash", "dspark"])
+@pytest.mark.parametrize("capture", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
 def test_engine_abort_delivers_verified_prefix_and_resumes_at_prefill(
-    monkeypatch, layout
+    monkeypatch, layout, capture, stream
 ):
     from verl_speco.integration import vllm_runtime as runtime
     from verl_speco.integration.partial_rollout_stats import (
         patch_partial_rollout_client,
+        record_serving_segment,
     )
     from verl_speco.integration.verify_trace import (
         collect_turn_trace,
@@ -536,8 +556,16 @@ def test_engine_abort_delivers_verified_prefix_and_resumes_at_prefill(
         num_spec_tokens = 3
         num_sampled_tokens_per_step = 1
 
+        def make_spec_decoding_stats(self, stats, drafts, accepted, invalid, rid):
+            return stats
+
         def update_from_output(self, scheduled, model_output):
             ids = model_output.sampled_token_ids[0]
+            drafts = len(scheduled.scheduled_spec_decode_tokens["internal"])
+            if drafts:
+                self.make_spec_decoding_stats(
+                    None, drafts, len(ids) - 1, {}, "internal"
+                )
             self.requests["internal"]._output_token_ids.extend(ids)
             return {
                 0: SimpleNamespace(
@@ -555,6 +583,8 @@ def test_engine_abort_delivers_verified_prefix_and_resumes_at_prefill(
         def make_request_output(self, finish_reason):
             if finish_reason:
                 return SimpleNamespace(request_id="external", finished=True)
+            if stream:
+                return SimpleNamespace(request_id="external", finished=False)
             return None
 
     class Processor:
@@ -579,7 +609,7 @@ def test_engine_abort_delivers_verified_prefix_and_resumes_at_prefill(
         "_load_env_drafter_config",
         lambda: {
             "speculative_algorithm": layout.upper(),
-            "training": {"drafter_opd": {"capture_verify_trace": True}},
+            "training": {"drafter_opd": {"capture_verify_trace": capture}},
         },
     )
     assert runtime.patch_vllm_request_acceptance_stats()
@@ -620,8 +650,12 @@ def test_engine_abort_delivers_verified_prefix_and_resumes_at_prefill(
             stop_reason="aborted" if abort else "completed",
             token_ids=scheduler.requests["internal"]._output_token_ids,
         )
-        finish_serving_trace(output, prompt, version, version, target_version=version)
-        collect_turn_trace(output)
+        if capture:
+            finish_serving_trace(
+                output, prompt, version, version, target_version=version
+            )
+            collect_turn_trace(output)
+        record_serving_segment(output)
         return output
 
     class FullyAsyncClient:
@@ -650,6 +684,12 @@ def test_engine_abort_delivers_verified_prefix_and_resumes_at_prefill(
         merge_turn_traces(output)
     finally:
         TURN_TRACES.reset(token)
+    assert output.extra_fields["_speco_vllm_request_verify_rounds"] == 2
+    assert output.extra_fields["_speco_vllm_request_accepted_tokens"] == 2
+    assert output.extra_fields["_verl_request_mean_accept_len"] == 2.0
+    if not capture:
+        assert TRACE_KEY not in output.extra_fields
+        return
     evidence = output.extra_fields[TRACE_KEY]
     first, last = evidence["turns"]
     assert evidence["target_revision_min"] == 2
@@ -685,6 +725,8 @@ def test_rollout_boundary_drains_requests_submitted_after_first_abort(monkeypatc
     events = []
 
     async def fake_wait_for(awaitable, timeout):
+        if timeout != 0.05:
+            return await awaitable
         if not events:
             awaitable.close()
             raise asyncio.TimeoutError
@@ -777,9 +819,19 @@ def test_update_actor_forwards_opd_metrics(layout):
 
 
 def test_padding_excluded_from_non_opd_training_too(monkeypatch):
-    batch = tq_batch(monkeypatch, None)
+    batch = tq_batch(monkeypatch, None, opd=False)
     trainer = _oldlogprob_collect_plan_trainer()
     assert isinstance(trainer, SpecoRayPPOTrainer)
     plan = trainer._speco_build_oldlogprob_collect_plan(batch)
     assert plan is None  # real row has only two assistant tokens (< hidden_rows)
     assert trainer._speco_last_oldlogprob_padding_skipped == 1
+
+
+def test_tq_missing_trace_fails_before_collection(monkeypatch):
+    with pytest.raises(ValueError, match="trace missing for row 0"):
+        tq_batch(monkeypatch, None)
+
+
+def test_tq_metadata_length_mismatch_is_diagnostic(monkeypatch):
+    with pytest.raises(ValueError, match="metadata row count"):
+        tq_batch(monkeypatch, trace("dflash"), truncate=True)

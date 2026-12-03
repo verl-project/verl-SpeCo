@@ -59,10 +59,22 @@ from verl_speco.integration.oldlogprob_layer_ids import (
     resolve_drafter_hidden_states_layout,
 )
 
+from verl_speco.integration.verify_trace import TRACE_KEY
+
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
 device_name = get_device_name()
+
+_VAT_METRIC_KEYS = (
+    "kd_loss",
+    "accept_loss",
+    "self_cov_loss",
+    "ce_loss",
+    "mean_accepted",
+    "sim_vs_obs_visible_accept_gap",
+)
+_OPD_METRIC_KEYS = ("loss", "trace_blocks", "random_blocks", "visible_tokens")
 
 _ALIGNMENT_DEBUG_ENV = "VERL_DRAFTER_ALIGNMENT_DEBUG"
 _ALIGNMENT_DEBUG_EVERY_N_STEPS_ENV = "VERL_DRAFTER_ALIGNMENT_DEBUG_EVERY_N_STEPS"
@@ -839,6 +851,12 @@ class DrafterBaseTrainer:
             self.training_group_world_size > 1
             and self.ulysses_sequence_parallel_size > 1
         )
+        if self.use_ulysses_sp and training_cfg.get("drafter_opd", {}).get(
+            "enable", False
+        ):
+            raise ValueError(
+                "Draft-OPD does not support Ulysses sequence parallelism > 1"
+            )
         setattr(self.backend, "use_ulysses_sp", self.use_ulysses_sp)
         self.use_native_dp_sp = (
             self.training_group_world_size > 1 and self.dp_group_world_size > 1
@@ -1291,6 +1309,7 @@ class DrafterBaseTrainer:
         return training_cfg.get(f"dflash_{suffix}", default)
 
     def reset_training_metrics(self) -> None:
+        self._opd_replay_filter_counts = {}
         self._training_metric_sums = {}
         self._training_metric_steps = 0
         self._training_sample_draws = 0
@@ -1299,7 +1318,10 @@ class DrafterBaseTrainer:
     def get_training_metrics(self) -> dict[str, float]:
         sums = dict(self._training_metric_sums)
         steps = max(int(self._training_metric_steps), 1)
-        metrics: dict[str, float] = {}
+        metrics: dict[str, float] = {
+            f"opd/{key}": float(value)
+            for key, value in getattr(self, "_opd_replay_filter_counts", {}).items()
+        }
         for key, value in sums.items():
             if key.startswith("timing_s/drafter_"):
                 metrics[key] = value
@@ -1308,21 +1330,14 @@ class DrafterBaseTrainer:
             metrics[f"{prefix}/loss"] = sums[f"{prefix}/loss"] / steps
         vat_batches = sums.get(f"{prefix}/vat/batch_count", 0.0)
         if vat_batches > 0:
-            for key in (
-                "kd_loss",
-                "accept_loss",
-                "self_cov_loss",
-                "ce_loss",
-                "mean_accepted",
-                "sim_vs_obs_visible_accept_gap",
-            ):
+            for key in _VAT_METRIC_KEYS:
                 if f"{prefix}/vat/{key}" in sums:
                     metrics[f"{prefix}/vat/{key}"] = (
                         sums[f"{prefix}/vat/{key}"] / vat_batches
                     )
         opd_batches = sums.get(f"{prefix}/opd/batch_count", 0.0)
         if opd_batches > 0:
-            for key in ("loss", "trace_blocks", "random_blocks", "visible_tokens"):
+            for key in _OPD_METRIC_KEYS:
                 metrics[f"{prefix}/opd/{key}"] = (
                     sums[f"{prefix}/opd/{key}"] / opd_batches
                 )
@@ -1529,23 +1544,9 @@ class DrafterBaseTrainer:
             "sampled_vocab_size": f"{prefix}/sampled_vocab_size",
             "loss_mode_id": f"{prefix}/loss_mode_id",
         }
-        for key in (
-            "kd_loss",
-            "accept_loss",
-            "self_cov_loss",
-            "ce_loss",
-            "mean_accepted",
-            "batch_count",
-            "sim_vs_obs_visible_accept_gap",
-        ):
+        for key in (*_VAT_METRIC_KEYS, "batch_count"):
             scalar_keys[f"vat/{key}"] = f"{prefix}/vat/{key}"
-        for key in (
-            "loss",
-            "trace_blocks",
-            "random_blocks",
-            "visible_tokens",
-            "batch_count",
-        ):
+        for key in (*_OPD_METRIC_KEYS, "batch_count"):
             scalar_keys[f"opd/{key}"] = f"{prefix}/opd/{key}"
         vector_keys = {
             "loss_sum_per_position": f"{prefix}/loss_sum_per_position",
@@ -2646,16 +2647,21 @@ class DrafterBaseTrainer:
         save_error = None
         try:
             import torch.distributed.checkpoint as dcp
+            from verl_speco.trainer.auxiliary_state import DrafterAuxiliaryState
+
+            auxiliary = DrafterAuxiliaryState(self.model)
+            has_auxiliary = bool(auxiliary.state_dict())
 
             dcp.save(
                 {
+                    **({"auxiliary_model": auxiliary} if has_auxiliary else {}),
                     "optimizer": _DrafterOptimizerState(
                         self.model,
                         self.optimizer,
                         self._checkpoint_process_group()
                         if self._use_replica_local_bubble_group()
                         else None,
-                    )
+                    ),
                 },
                 checkpoint_id=temporary_path,
                 process_group=self._checkpoint_process_group(),
@@ -2693,6 +2699,8 @@ class DrafterBaseTrainer:
                 self.fsdp_device_mesh.size() if self.fsdp_device_mesh is not None else 1
             ),
         }
+        if has_auxiliary:
+            manifest["auxiliary_model"] = True
         if is_leader:
             try:
                 total_bytes = sum(
@@ -2728,6 +2736,21 @@ class DrafterBaseTrainer:
 
         try:
             import torch.distributed.checkpoint as dcp
+            from verl_speco.trainer.auxiliary_state import DrafterAuxiliaryState
+
+            auxiliary = DrafterAuxiliaryState(self.model)
+            if auxiliary.state_dict():
+                if not metadata["optimizer"].get("auxiliary_model", False):
+                    raise ValueError(
+                        "Checkpoint is missing VAT acceptance-head weights; "
+                        "disable resume_trainer_state_from_checkpoint to start fresh"
+                    )
+                # Restore auxiliary parameters before applying their optimizer moments.
+                dcp.load(
+                    {"auxiliary_model": auxiliary},
+                    checkpoint_id=optimizer_path,
+                    process_group=self._checkpoint_process_group(),
+                )
 
             dcp.load(
                 {
@@ -4711,9 +4734,7 @@ class DrafterBaseTrainer:
                     batch.get("_verl_request_mean_accept_len"),
                     i,
                 ),
-                "_speco_verify_trace": _batch_item_value(
-                    batch.get("_speco_verify_trace"), i
-                ),
+                TRACE_KEY: _batch_item_value(batch.get(TRACE_KEY), i),
                 "_speco_vllm_request_id": _batch_item_value(
                     batch.get("_speco_vllm_request_id"), i
                 ),
@@ -4761,15 +4782,15 @@ class DrafterBaseTrainer:
                     else None
                 ),
             }
-            if data_item["_speco_verify_trace"] is not None:
+            if data_item[TRACE_KEY] is not None:
                 from verl_speco.integration.verify_trace import align_trace_to_prompt
 
                 if cpu_prompts is None:
                     raise ValueError(
                         "Draft-OPD collection requires prompt token coordinates"
                     )
-                data_item["_speco_verify_trace"] = align_trace_to_prompt(
-                    data_item["_speco_verify_trace"], cpu_prompts[i].numel()
+                data_item[TRACE_KEY] = align_trace_to_prompt(
+                    data_item[TRACE_KEY], cpu_prompts[i].numel()
                 )
                 if batch.get("response_mask") is None:
                     raise ValueError(
@@ -6793,10 +6814,15 @@ class DrafterBaseTrainer:
         target = int(self.current_rl_step) - 1
         opd = self.config.rollout.drafter.training.drafter_opd
         eligible = []
+        counts = self.__dict__.setdefault("_opd_replay_filter_counts", {})
+        def count(key):
+            counts[key] = counts.get(key, 0) + 1
         for item in items:
+            count("replay_candidates")
             trace = item.get(TRACE_KEY)
             # A buffer restored from older code may lack version evidence.
             if not trace or "target_revision_min" not in trace:
+                count("replay_skipped_legacy")
                 continue
             policy_lag, drafter_lag, _ = trace_staleness(
                 trace, target_version=target, drafter_revision=revision
@@ -6805,6 +6831,9 @@ class DrafterBaseTrainer:
                 "max_policy_staleness", 0
             ) and drafter_lag <= opd.get("max_drafter_staleness", 0):
                 eligible.append(item)
+                count("replay_eligible")
+            else:
+                count("replay_skipped_stale")
         return eligible
 
     def prepare_training_batch(

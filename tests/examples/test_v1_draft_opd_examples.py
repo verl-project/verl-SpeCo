@@ -191,12 +191,13 @@ def test_comparison_configs_without_shell(tmp_path, backend, matched):
     "mode, gpu_local_steps", [("colocate_async", 1), ("separate_async", 2)]
 )
 @pytest.mark.parametrize("matched", [True, False])
+@pytest.mark.parametrize("backend", ["dflash", "dspark"])
 def test_async_comparison_composes_native_v1_recipe(
-    tmp_path, mode, gpu_local_steps, matched
+    tmp_path, mode, gpu_local_steps, matched, backend
 ):
     args = argparse.Namespace(
         mode=mode,
-        backend="dspark",
+        backend=backend,
         model="/models/target",
         drafter="/models/draft",
         train_file="/data/train.parquet",
@@ -217,7 +218,9 @@ def test_async_comparison_composes_native_v1_recipe(
         script = Path(cmd[1])
         assert (
             script
-            == ROOT / f"examples/dspark_mrv2/run_qwen3-4b_drafter_dspark_{mode}_vllm.sh"
+            == ROOT / (f"examples/dspark_mrv2/run_qwen3-4b_drafter_dspark_{mode}_vllm.sh"
+                       if backend == "dspark" else
+                       f"examples/run_qwen3-4b-opd_v1_drafter_dflash_{mode}_vllm.sh")
         )
         cfg = compose_source(script, cmd[2:])
         assert cfg.trainer.v1.trainer_mode == mode
@@ -231,8 +234,8 @@ def test_async_comparison_composes_native_v1_recipe(
     treatment = second.actor_rollout_ref.rollout.drafter.training
     assert first.actor_rollout_ref.rollout.drafter.enable_drafter_training
     assert not baseline.drafter_opd.enable
-    assert baseline.dspark_loss_mode == ("full_vocab" if matched else "restricted_ce")
+    assert baseline[f"{backend}_loss_mode"] == ("full_vocab" if matched or backend == "dflash" else "restricted_ce")
     assert treatment.drafter_opd.enable and treatment.drafter_opd.capture_verify_trace
     assert treatment.drafter_opd.max_policy_staleness == 1
-    assert treatment.dspark_loss_mode == "full_vocab"
+    assert treatment[f"{backend}_loss_mode"] == "full_vocab"
     assert first.trainer.default_local_dir != second.trainer.default_local_dir
