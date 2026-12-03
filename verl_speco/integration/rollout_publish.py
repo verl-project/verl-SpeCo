@@ -1496,6 +1496,12 @@ class DraftWeightPublishMixin:
         with _without_speco_drafter_rollout_config(self):
             result = super().init_model(*args, **kwargs)
         validate_oldlogprob_hidden_runtime_for_worker(self)
+        if os.getenv("SPECO_ACTOR_PRESYNC_CACHE_TRIM", "0") == "1":
+            from verl_speco.integration.actor_presync_cache import (
+                install_actor_presync_cache_trim,
+            )
+
+            install_actor_presync_cache_trim(self)
         from verl_speco.integration.phase_timing import (
             install_engine_phase_timing,
             install_ref_worker_phase_timing,
