@@ -1486,6 +1486,8 @@ class DrafterBaseTrainer:
             metrics["drafter/dspark_history_head_versions"] = float(
                 len(self._target_lm_head_snapshots)
             )
+            # Logical bytes referenced by this rank; shared snapshots can
+            # appear in more than one rank's metrics.
             metrics["drafter/dspark_history_head_cpu_bytes"] = float(
                 sum(
                     tensor.numel() * tensor.element_size()
@@ -1498,7 +1500,7 @@ class DrafterBaseTrainer:
             if head is not None:
                 metrics["drafter/dspark_history_head_device_bytes"] = float(
                     head.weight.numel() * head.weight.element_size()
-                    if head.weight.device.type != "cpu"
+                    if head.weight.device.type not in {"cpu", "meta"}
                     else 0
                 )
         metrics["drafter/optimizer_steps_total"] = float(self.optimizer_steps_total)
@@ -4037,6 +4039,9 @@ class DrafterBaseTrainer:
     @torch.no_grad()
     def _apply_pending_target_lm_head_weight(self) -> bool:
         if self._pending_target_lm_head_weight is None:
+            # Selecting the already-applied version does not stage new weights.
+            if getattr(self, "_parked_target_lm_head_source", None) is not None:
+                self._restore_parked_target_lm_head(self.runtime_device)
             return False
 
         lm_head = self._target_lm_head_module()
@@ -5585,6 +5590,8 @@ class DrafterBaseTrainer:
                 cast_hidden_bfloat=False,
                 flatten_hidden=False,
             )
+            if kept_indices is not None:
+                kept_indices.extend(range(len(chunks)))
             return (
                 batch["input_ids"],
                 batch["loss_mask"],
@@ -8260,6 +8267,35 @@ class DrafterBaseTrainer:
                     loss_dict = self.backend.compute_loss(
                         self.model, loss_batch, pad_size
                     )
+            l_v = loss_dict["total_local_vloss"]
+            l_p = loss_dict["total_local_ploss"]
+            l_n = loss_dict["local_num_tokens"]
+            if padding_batch:
+                # Keep the backward graph on ranks with fewer teacher revisions.
+                l_v, l_p, l_n = l_v * 0, l_p * 0, l_n * 0
+            elif history_sample_ids is not None and float(l_n.detach().item()) > 0:
+                ids = batch.get("_speco_sample_ids", ())
+                indices = loss_dict["active_sample_indices"].tolist()
+                if any(index < 0 or index >= len(ids) for index in indices):
+                    raise IndexError("DSpark history sample coverage index out of range")
+                history_sample_ids.extend(ids[index] for index in indices)
+            if history:
+                # Use a fixed schema so padding and real ranks reduce the same
+                # tensors. Padding contributes neither hits nor denominators.
+                diagnostics = loss_dict.get("diagnostics", {})
+                zero = l_n.detach().new_zeros(())
+                history_accuracy = {
+                    "diagnostics": {
+                        name: zero if padding_batch else diagnostics.get(name, zero)
+                        for name in (
+                            "correct_count",
+                            "eval_token_count",
+                            "top1_correct_count",
+                            "top5_correct_count",
+                            "quality_token_count",
+                        )
+                    }
+                }
         except Exception as exc:
             if not history:
                 raise
@@ -8267,19 +8303,10 @@ class DrafterBaseTrainer:
         if history:
             self._require_dspark_history_ready(error, "forward")
         assert loss_dict is not None
-        l_v = loss_dict["total_local_vloss"]
-        l_p = loss_dict["total_local_ploss"]
-        l_n = loss_dict["local_num_tokens"]
         step_accuracy: dict[str, Any] = {}
-        if padding_batch:
-            # Keep the backward graph on ranks with fewer teacher revisions.
-            l_v, l_p, l_n = l_v * 0, l_p * 0, l_n * 0
-        elif history_sample_ids is not None and float(l_n.detach().item()) > 0:
-            ids = batch.get("_speco_sample_ids", ())
-            history_sample_ids.extend(
-                ids[index] for index in loss_dict["active_sample_indices"].tolist()
-            )
-        if not history and not getattr(self, "combine_standalone_metrics", False):
+        if history:
+            step_accuracy = self._record_dflash_training_metrics(history_accuracy) or {}
+        elif not getattr(self, "combine_standalone_metrics", False):
             step_accuracy = self._record_dflash_training_metrics(loss_dict) or {}
         self.record_training_timing(
             "timing_s/drafter_forward_loss", training_stage_clock(self) - forward_ts

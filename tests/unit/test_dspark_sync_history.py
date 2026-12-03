@@ -45,6 +45,7 @@ def trainer_class(device_name):
         if isinstance(node, ast.ClassDef) and node.name == "DrafterBaseTrainer"
     )
     names = {
+        "_apply_pending_target_lm_head_weight",
         "_copy_full_target_lm_head",
         "_park_target_lm_head",
         "_restore_parked_target_lm_head",
@@ -113,15 +114,17 @@ def test_parked_head_retains_its_exact_snapshot_through_pruning(monkeypatch):
     assert trainer._parked_target_lm_head_source is None
 
 
-def exercise_history(device, mesh=None):
+def exercise_history(device, mesh=None, *, use_ddp=False):
     trainer = trainer_class(device.type)()
-    distributed = mesh is not None
+    distributed = mesh is not None or use_ddp
     rank = dist.get_rank() if distributed else 0
     trainer.rank = rank
     model = torch.nn.Linear(2, 2, bias=False, device=device)
     with torch.no_grad():
         model.weight.fill_(0.5)
-    if distributed:
+    if use_ddp:
+        model = torch.nn.parallel.DistributedDataParallel(model)
+    elif distributed:
         from torch.distributed.fsdp import fully_shard
 
         fully_shard(model, mesh=mesh)
@@ -173,7 +176,12 @@ def exercise_history(device, mesh=None):
             "local_num_tokens": weight,
             "v_weight": 0.0,
             "p_weight": 1.0,
-            "active_sample_indices": torch.arange(4, device=device),
+            "active_sample_indices": (
+                torch.tensor([4], device=device)
+                if version == trainer.invalid_coverage_version
+                else torch.arange(4, device=device)
+            ),
+            "diagnostics": {"eval_token_count": torch.tensor(4, device=device)},
         }
 
     def reduce_metrics(*values):
@@ -190,6 +198,14 @@ def exercise_history(device, mesh=None):
     trainer._sample_training_items = lambda items, size, _: items[:size]
     trainer.backend = SimpleNamespace(model_type="dspark", compute_loss=compute_loss)
     trainer.fail_version = None
+    trainer.invalid_coverage_version = None
+    metric_counts = []
+
+    def record_metrics(result):
+        metric_counts.append(result["diagnostics"]["eval_token_count"].item())
+        return {}
+
+    trainer._record_dflash_training_metrics = record_metrics
 
     versions = list(range(1, 6))
     local_versions = versions[:-1] if rank % 2 else versions
@@ -215,8 +231,22 @@ def exercise_history(device, mesh=None):
     assert trainer._dspark_history_micro_batches == 5 * len(local_versions)
     assert trainer._training_sample_draws == 5 * 4 * len(local_versions)
     assert len(trainer._training_unique_sample_ids) == 4 * len(local_versions)
-    actual_weight = model.weight.full_tensor() if distributed else model.weight
+    actual_weight = model.module.weight if use_ddp else model.weight
+    if mesh is not None:
+        actual_weight = actual_weight.full_tensor()
     torch.testing.assert_close(actual_weight[:, 0].mean().item(), expected, rtol=0, atol=0.003)
+
+    assert metric_counts.count(4) == 5 * len(local_versions)
+    assert metric_counts.count(0) == 5 * (len(versions) - len(local_versions))
+
+    if rank == 0:
+        trainer.invalid_coverage_version = 2
+    assert not asyncio.run(trainer.training_step(5))
+    assert trainer.optimizer_steps_total == trainer.lr_scheduler.last_epoch == 5
+    if rank == 0:
+        assert trainer.last_training_error["type"] == "IndexError"
+    assert all(parameter.grad is None for parameter in model.parameters())
+    trainer.invalid_coverage_version = None
 
     if rank == 0:
         trainer.fail_version = 2
@@ -243,6 +273,26 @@ def test_history_objective_and_atomic_commit():
     exercise_history(torch.device("cpu"))
 
 
+def _history_gloo_worker(rank, port, output):
+    from standalone_test_utils import gloo_process_group
+
+    with gloo_process_group(rank, f"tcp://127.0.0.1:{port}", timeout=30):
+        exercise_history(torch.device("cpu"), use_ddp=True)
+        output.put((rank, "ok"))
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="Gloo is unavailable")
+def test_one_rank_invalid_coverage_stops_both_history_workers():
+    from standalone_test_utils import collect_gloo_workers
+
+    assert sorted(
+        collect_gloo_workers(
+            _history_gloo_worker, lambda rank, port, output: (rank, port, output),
+            count=2, timeout=60, join_timeout=10,
+        )
+    ) == [(0, "ok"), (1, "ok")]
+
+
 if __name__ == "__main__":
     import torch_npu  # noqa: F401
     from torch.distributed.device_mesh import init_device_mesh
@@ -257,3 +307,21 @@ if __name__ == "__main__":
         exercise_history(device, mesh)
     finally:
         dist.destroy_process_group()
+
+
+
+def test_reusing_applied_head_restores_parked_weights_without_pending_copy():
+    trainer = trainer_class("cpu")()
+    trainer.runtime_device = torch.device("cpu")
+    trainer._pending_target_lm_head_weight = None
+    trainer._parked_target_lm_head_source = torch.tensor(
+        [[1, 2], [3, 4]], dtype=torch.bfloat16
+    )
+    trainer._applied_target_lm_head_weight_step = 7
+    head = torch.nn.Linear(2, 2, bias=False, device="meta").requires_grad_(False)
+    trainer._target_lm_head_module = lambda: head
+
+    assert not trainer._apply_pending_target_lm_head_weight()
+    torch.testing.assert_close(head.weight, torch.tensor([[1., 2.], [3., 4.]]))
+    assert trainer._parked_target_lm_head_source is None
+    assert trainer._applied_target_lm_head_weight_step == 7
