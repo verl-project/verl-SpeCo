@@ -3931,6 +3931,7 @@ class DrafterBaseTrainer:
             torch.empty_like(head.weight, device="meta"), requires_grad=False
         )
         self._parked_target_lm_head_source = source
+        self._parked_target_lm_head_version = version
         return True
 
     @torch.no_grad()

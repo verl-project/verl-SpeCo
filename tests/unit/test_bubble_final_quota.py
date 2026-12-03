@@ -290,3 +290,90 @@ def test_final_actor_hook_trains_and_publishes_before_returning_to_save(monkeypa
             "validation",
         ]
         assert output.meta_info["metrics"]["bubble/final_quota_completed"] == 1
+
+
+@pytest.mark.parametrize("capacity_error", ["budget", "put", "spill", "ack", None])
+def test_dspark_history_capacity_skips_unpublished_samples(capacity_error):
+    import logging
+
+    import ray
+
+    from verl_speco.trainer.data_buffer import DataBuffer
+
+    cls = _methods(
+        "verl_speco/trainer/speco_ray_trainer.py",
+        "SpecoRayPPOTrainer",
+        {"_speco_capture_dspark_history_head", "_speco_can_publish_dspark_history_head"},
+        ray=SimpleNamespace(
+            exceptions=ray.exceptions,
+            get_runtime_context=lambda: SimpleNamespace(get_node_id=lambda: "driver"),
+            nodes=lambda: [
+                {"NodeID": node, "Alive": True, "Resources": {"object_store_memory": capacity}}
+                for node, capacity in (
+                    ("driver", 400),
+                    ("worker", 250 if capacity_error == "budget" else 400),
+                )
+            ],
+        ),
+        logger=logging.getLogger(__name__),
+    )
+    driver = cls()
+    driver.global_steps = driver._speco_last_collected_step = 2
+    driver._speco_dspark_history_enabled = lambda: True
+    driver._speco_has_collected_drafter_samples_this_step = lambda: True
+    driver._ray_get_if_needed = lambda value: value
+
+    buffer = DataBuffer()
+    buffer.update_rl_step(1)
+    buffer.add_batch({"target_version": 1, "_drafter_reserved_by": "active-plan"})
+    buffer.update_rl_step(2)
+    buffer.add_batch({"target_version": 2, "_speco_global_sample_id": "new"})
+    calls = []
+
+    def discard(version):
+        calls.append(("discard", version))
+        return [buffer.discard_target_version(version)]
+
+    driver._require_speco_worker_group = lambda: SimpleNamespace(
+        # Two ranks on one node share the same 100-byte version.
+        get_dspark_history_head_usage=lambda: [
+            {"node_id": "worker", "versions": {1: 100}},
+            {"node_id": "worker", "versions": {1: 100}},
+        ],
+        discard_dspark_history_version=discard,
+    )
+
+    def start(*, history_capture):
+        assert history_capture
+        if not driver._speco_can_publish_dspark_history_head(50):
+            return {"drafter/history_head_capacity_skipped": 1}, None
+        calls.append("put")
+        if capacity_error == "put":
+            raise ray.exceptions.ObjectStoreFullError("store filled after admission")
+        if capacity_error == "spill":
+            raise ray.exceptions.OutOfDiskError("object spill disk filled")
+        return {}, {"refs": ["snapshot"]}
+
+    def finish(pending):
+        calls.append("ack")
+        if capacity_error == "ack":
+            raise ray.exceptions.ObjectStoreFullError("worker store filled after admission")
+        return {"drafter/target_lm_head_synced": 1}
+
+    driver._speco_start_target_lm_head_weight_sync = start
+    driver._speco_finish_target_lm_head_weight_sync = finish
+
+    metrics = driver._speco_capture_dspark_history_head()
+    assert buffer.get_all_data()[0]["_drafter_reserved_by"] == "active-plan"
+    if capacity_error is None:
+        assert metrics == {"drafter/target_lm_head_synced": 1}
+        assert calls == ["put", "ack"]
+        assert len(buffer.get_all_data()) == 2
+    else:
+        assert metrics["drafter/history_head_capacity_skipped"] == 1
+        assert metrics["drafter/target_lm_head_synced"] == 0
+        assert calls[-1] == ("discard", 2)
+        assert [sample["target_version"] for sample in buffer.get_all_data()] == [1]
+        assert buffer.add_batch({"target_version": 2, "_speco_global_sample_id": "new"})
+    if capacity_error == "budget":
+        assert calls == [("discard", 2)]

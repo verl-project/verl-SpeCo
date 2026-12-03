@@ -1991,6 +1991,35 @@ class SpecoWorker(Worker):
         return acknowledge(result)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def get_dspark_history_head_usage(self):
+        trainer = self.trainer
+        if not self.in_drafter_train_group or not getattr(
+            trainer, "dspark_history_window", 0
+        ):
+            return None
+        versions = {
+            version: snapshot["weight"].nbytes
+            for version, snapshot in trainer._target_lm_head_snapshots.items()
+        }
+        parked = trainer._parked_target_lm_head_source
+        if parked is not None:
+            versions.setdefault(trainer._parked_target_lm_head_version, parked.nbytes)
+        return {"node_id": ray.get_runtime_context().get_node_id(), "versions": versions}
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def discard_dspark_history_version(self, version: int):
+        trainer = self.trainer
+        if not self.in_drafter_train_group or not getattr(
+            trainer, "dspark_history_window", 0
+        ):
+            return 0
+        removed = trainer.data_buffer.discard_target_version(version)
+        if removed:
+            trainer._mark_buffer_changed()
+        trainer._prune_dspark_history_heads()
+        return removed
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def get_drafter_target_lm_head_row_indices(self):
         if (
             not self.enable_drafter

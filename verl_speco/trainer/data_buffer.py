@@ -244,10 +244,19 @@ class DataBuffer:
 
     def discard_before_step(self, min_step: int) -> int:
         """Release expired samples except those held by active training."""
+        return self._discard_unprotected(lambda sample: int(sample["step"]) < min_step)
+
+    def discard_target_version(self, version: int) -> int:
+        """Discard samples whose teacher snapshot could not be published."""
+        return self._discard_unprotected(
+            lambda sample: sample.get("target_version") == version
+        )
+
+    def _discard_unprotected(self, discard) -> int:
         kept = [
             sample
             for sample in self.buffer
-            if int(sample["step"]) >= min_step
+            if not discard(sample)
             or sample.get("_drafter_reserved_by") is not None
             or sample.get("_drafter_replay_pinned", False)
         ]

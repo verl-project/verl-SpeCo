@@ -4432,13 +4432,32 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         ):
             # Export and acknowledge the immutable head before PPO can
             # mutate the actor, including on collection-only steps.
-            head_metrics, pending_head = self._speco_start_target_lm_head_weight_sync(
-                history_capture=True
-            )
-            if pending_head is not None:
-                head_metrics.update(
-                    self._speco_finish_target_lm_head_weight_sync(pending_head)
+            try:
+                head_metrics, pending_head = self._speco_start_target_lm_head_weight_sync(
+                    history_capture=True
                 )
+                if pending_head is not None:
+                    head_metrics.update(
+                        self._speco_finish_target_lm_head_weight_sync(pending_head)
+                    )
+            except (ray.exceptions.ObjectStoreFullError, ray.exceptions.OutOfDiskError):
+                logger.warning(
+                    "Ray object store could not publish DSpark head", exc_info=True
+                )
+                head_metrics = {"drafter/history_head_capacity_skipped": 1}
+            if head_metrics.get("drafter/history_head_capacity_skipped"):
+                version = int(self.global_steps)
+                removed = self._ray_get_if_needed(
+                    self._require_speco_worker_group().discard_dspark_history_version(
+                        version
+                    )
+                )
+                logger.warning(
+                    "Skipping DSpark history version %s: object store capacity, discarded samples=%s",
+                    version,
+                    removed,
+                )
+                return {**head_metrics, "drafter/target_lm_head_synced": 0}
             if not head_metrics.get("drafter/target_lm_head_synced"):
                 raise RuntimeError(
                     f"DSpark history: no teacher head exported for RL step {self.global_steps}"
@@ -6273,6 +6292,35 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         global_step_buckets = [source_step for _ in range(target_sync_bucket_count)]
         return payload_buckets, global_step_buckets, target_sync_bucket_count
 
+    def _speco_can_publish_dspark_history_head(self, new_bytes: int) -> bool:
+        """Budget immutable head copies per Ray node, including the publishing node."""
+        records = self._ray_get_if_needed(
+            self._require_speco_worker_group().get_dspark_history_head_usage()
+        )
+        workers = [record for record in (records or []) if record is not None]
+        if not workers:
+            return False
+        owner_node = ray.get_runtime_context().get_node_id()
+        by_node: dict[str, dict[int, int]] = {owner_node: {}}
+        for record in workers:
+            local = by_node.setdefault(record["node_id"], {})
+            for version, size in record["versions"].items():
+                local[version] = max(local.get(version, 0), size)
+                owner = by_node[owner_node]
+                owner[version] = max(owner.get(version, 0), size)
+
+        capacities = {
+            node["NodeID"]: int(node["Resources"].get("object_store_memory", 0))
+            for node in ray.nodes()
+            if node["Alive"]
+        }
+        # Reserve half of each store for other Ray objects (rollout, etc.).
+        # This is a head budget, not an atomic reservation of live free space.
+        return all(
+            sum(versions.values()) + new_bytes <= capacities.get(node_id, 0) // 2
+            for node_id, versions in by_node.items()
+        )
+
     def _speco_start_target_lm_head_weight_sync(
         self,
         training_plan: TrainingPlan | None = None,
@@ -6538,6 +6586,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
 
         if history_capture:
             weight = payload.get("weight")
+            if torch.is_tensor(weight) and not self._speco_can_publish_dspark_history_head(
+                weight.nbytes
+            ):
+                return {"drafter/history_head_capacity_skipped": 1}, None
             if (
                 torch.is_tensor(weight)
                 and weight.device.type == "cpu"
