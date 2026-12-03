@@ -5819,10 +5819,9 @@ class DrafterBaseTrainer:
             fields["next_token_loss_mask"] = cast(torch.Tensor, next_token_loss_mask)
         return fields, num_packed
 
-    def _validate_dspark_target_head_revision(self, items) -> None:
-        """Reject online teacher features that do not match the applied head."""
+    def _dspark_requires_target_head_revision(self) -> bool:
         if self.backend.model_type != "dspark":
-            return
+            return False
         training = self.config.rollout.drafter.training
         if (
             training.get("mode", "online") == "offline"
@@ -5832,8 +5831,8 @@ class DrafterBaseTrainer:
                 or training.get("collect_hidden_states_from_sgl", False)
             )
         ):
-            return
-        uses_teacher_distribution = (
+            return False
+        return (
             float(
                 training.get(
                     "dspark_l1_loss_alpha",
@@ -5847,7 +5846,32 @@ class DrafterBaseTrainer:
             or str(training.get("ce_target_source", "labels") or "labels").lower()
             == "target_argmax"
         )
-        if not uses_teacher_distribution:
+
+    def _sync_sgl_uses_single_head(self) -> bool:
+        training = self.config.rollout.drafter.training
+        return (
+            self.use_data_buffer
+            and not getattr(self, "_bubble_time_enabled", False)
+            and not getattr(self, "dspark_history_window", 0)
+            and bool(training.get("collect_hidden_states_from_sgl", False))
+            and not training.get("collect_hidden_states_from_old_logprob", False)
+            and self._dspark_requires_target_head_revision()
+        )
+
+    @staticmethod
+    def _filter_samples_for_head(items, version):
+        if version is None:
+            return []
+        return [
+            item
+            for item in items
+            if item.get("target_version") is not None
+            and int(item["target_version"]) == int(version)
+        ]
+
+    def _validate_dspark_target_head_revision(self, items) -> None:
+        """Reject online teacher features that do not match the applied head."""
+        if not self._dspark_requires_target_head_revision():
             return
         applied_version = getattr(self, "_applied_target_lm_head_weight_step", None)
         queued_version = getattr(self, "_target_lm_head_weight_step", None)
@@ -5956,7 +5980,11 @@ class DrafterBaseTrainer:
                 available_data = self.data_buffer.get_data_from_last_n_steps(
                     buffer_steps
                 )
-            # Filter out items that are already in the active accumulation set, if any.
+            if self._sync_sgl_uses_single_head():
+                available_data = self._filter_samples_for_head(
+                    available_data,
+                    getattr(self, "_applied_target_lm_head_weight_step", None),
+                )
             if len(available_data) < effective_batch_size:
                 if len(available_data) >= min_items_for_batch:
                     items = available_data
@@ -5981,6 +6009,11 @@ class DrafterBaseTrainer:
                 min_sample_step=min_sample_step,
                 max_sample_step=max_sample_step,
             )
+            if self._sync_sgl_uses_single_head():
+                current_step_data = self._filter_samples_for_head(
+                    current_step_data,
+                    getattr(self, "_applied_target_lm_head_weight_step", None),
+                )
             if len(current_step_data) < effective_batch_size:
                 if len(current_step_data) >= min_items_for_batch:
                     items = current_step_data
@@ -7391,8 +7424,6 @@ class DrafterBaseTrainer:
         effective_min_sample_step = min_sample_step
         effective_max_sample_step = max_sample_step
         if not bubble:
-            # Sync retains main's complete cross-step pool and head version.
-            # Single-version replay is a Bubble quota constraint, not a Sync filter.
             if self.use_data_buffer and buffer_data:
                 if min_sample_step is not None or max_sample_step is not None:
                     trainable_data = self._filter_training_data_by_step(
@@ -7424,6 +7455,13 @@ class DrafterBaseTrainer:
                     current_step if max_sample_step is None else max_sample_step
                 )
             selected_target_version = getattr(self, "_target_lm_head_weight_step", None)
+            if self._sync_sgl_uses_single_head():
+                # Sync plans against the head that will be exported for this step.
+                # The sampler checks the revision actually applied after activation.
+                selected_target_version = current_step
+                trainable_data = self._filter_samples_for_head(
+                    trainable_data, selected_target_version
+                )
         elif self.use_data_buffer and buffer_data:
             requested_target_version = (
                 None if target_version is None else int(target_version)
