@@ -1416,6 +1416,21 @@ class DrafterBaseTrainer:
                     sums.get(f"{prefix}/lk_{metric_name}_sum", 0.0)
                     / lk_diagnostic_tokens
                 )
+        tv_weight = sums.get(f"{prefix}/tv_weighted_token_count", 0.0)
+        if tv_weight > 0:
+            metrics[f"{prefix}/tv_loss"] = (
+                sums.get(f"{prefix}/tv_loss_sum", 0.0) / tv_weight
+            )
+        tv_tokens = sums.get(f"{prefix}/tv_token_count", 0.0)
+        if tv_tokens > 0:
+            metrics[f"{prefix}/tv_overlap"] = (
+                sums.get(f"{prefix}/tv_overlap_sum", 0.0) / tv_tokens
+            )
+        tv_e2e_blocks = sums.get(f"{prefix}/tv_e2e_block_count", 0.0)
+        if tv_e2e_blocks > 0:
+            metrics[f"{prefix}/tv_e2e_accept_len"] = (
+                sums.get(f"{prefix}/tv_e2e_accept_len_sum", 0.0) / tv_e2e_blocks
+            )
         confidence_tokens = sums.get(f"{prefix}/confidence_weighted_token_count", 0.0)
         if confidence_tokens > 0:
             metrics[f"{prefix}/confidence_loss"] = (
@@ -1435,6 +1450,9 @@ class DrafterBaseTrainer:
             f"{prefix}/l1_weighted_token_count",
             f"{prefix}/lk_weighted_token_count",
             f"{prefix}/lk_diagnostic_token_count",
+            f"{prefix}/tv_weighted_token_count",
+            f"{prefix}/tv_token_count",
+            f"{prefix}/tv_e2e_block_count",
             f"{prefix}/confidence_weighted_token_count",
             f"{prefix}/quality_token_count",
             f"{prefix}/accepted_length_sum",
@@ -1552,6 +1570,12 @@ class DrafterBaseTrainer:
             "lk_kl_weight_sum": f"{prefix}/lk_kl_weight_sum",
             "lk_forward_kl_sum": f"{prefix}/lk_forward_kl_sum",
             "lk_tv_sum": f"{prefix}/lk_tv_sum",
+            "tv_loss_sum": f"{prefix}/tv_loss_sum",
+            "tv_weighted_token_count": f"{prefix}/tv_weighted_token_count",
+            "tv_overlap_sum": f"{prefix}/tv_overlap_sum",
+            "tv_token_count": f"{prefix}/tv_token_count",
+            "tv_e2e_accept_len_sum": f"{prefix}/tv_e2e_accept_len_sum",
+            "tv_e2e_block_count": f"{prefix}/tv_e2e_block_count",
             "sanitized_rows": f"{prefix}/sanitized_rows",
             "masked_rows": f"{prefix}/masked_rows",
             "sampled_vocab_size": f"{prefix}/sampled_vocab_size",
@@ -5879,7 +5903,7 @@ class DrafterBaseTrainer:
             self.config.rollout.drafter.training.get("lk_temperature", 1.0) or 1.0
         )
         block_distribution_loss_enabled = (
-            self.backend.model_type in {"dspark", "dsv4_dspark", "dflash"}
+            self.backend.model_type in {"dspark", "dsv4_dspark", "dflash", "dflash2"}
             and resolve_drafter_hidden_states_layout(
                 self.backend.model_type.upper(), self.config.rollout.drafter.training
             )
@@ -6597,7 +6621,7 @@ class DrafterBaseTrainer:
                 device=dev,
             )
         elif (
-            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark"}
+            self.backend.model_type in {"dflash", "dflash2", "dspark", "dsv4_dspark"}
             and target_last_hidden_state_chunks
         ):
             batch["target_last_hidden_states"] = target_last_hidden_states
@@ -6628,7 +6652,7 @@ class DrafterBaseTrainer:
             peagle_last_hidden_states = batch["last_hidden_states"]
             peagle_seq_lengths = batch["seq_lengths"]
         elif (
-            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark"}
+            self.backend.model_type in {"dflash", "dflash2", "dspark", "dsv4_dspark"}
             and "target_last_hidden_states" in batch
         ):
             target_last_hidden_states = batch["target_last_hidden_states"]
@@ -6675,7 +6699,8 @@ class DrafterBaseTrainer:
                                 target_logz, (0, pad_size), value=0.0
                             )
                 elif (
-                    self.backend.model_type in {"dflash", "dspark", "dsv4_dspark"}
+                    self.backend.model_type
+                    in {"dflash", "dflash2", "dspark", "dsv4_dspark"}
                     and "target_last_hidden_states" in batch
                 ):
                     target_last_hidden_states = torch.nn.functional.pad(
@@ -6700,7 +6725,8 @@ class DrafterBaseTrainer:
                             target_logz, dim=1, padding=False
                         )
             elif (
-                self.backend.model_type in {"dflash", "dspark", "dsv4_dspark"}
+                self.backend.model_type
+                in {"dflash", "dflash2", "dspark", "dsv4_dspark"}
                 and "target_last_hidden_states" in batch
             ):
                 target_last_hidden_states = slice_input_tensor(
@@ -6737,7 +6763,7 @@ class DrafterBaseTrainer:
             batch["last_hidden_states"] = peagle_last_hidden_states
             batch["seq_lengths"] = peagle_seq_lengths
         elif (
-            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark"}
+            self.backend.model_type in {"dflash", "dflash2", "dspark", "dsv4_dspark"}
             and target_last_hidden_state_chunks
         ):
             batch["target_last_hidden_states"] = target_last_hidden_states

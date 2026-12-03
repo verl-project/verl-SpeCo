@@ -32,6 +32,7 @@ from verl_speco.backends.lk_loss import (
     negative_log_acceptance_loss,
 )
 from verl_speco.backends.lr_scheduler import build_drafter_lr_scheduler
+from verl_speco.backends.opd_distribution import token_total_variation
 from verl_speco.backends.optimizers import build_drafter_optimizer
 from verl_speco.backends.target_hidden import (
     gather_aligned_target_hidden,
@@ -343,6 +344,11 @@ class DFlashTrainingModel(nn.Module):
         sampled_ce_negatives: int = 0,
         ce_loss_alpha: float = 1.0,
         lk_loss_alpha: float = 0.0,
+        tv_loss_alpha: float = 0.0,
+        tv_loss_type: str = "e2e_tv",
+        tv_temperature: float = 1.0,
+        tv_chunk_size: int = 1024,
+        distribution_loss_impl: str = "auto",
         per_position_loss_weight: str = "fixed_exp_decay",
         dpace_alpha: float = 0.5,
         lk_temperature: float = 1.0,
@@ -373,6 +379,30 @@ class DFlashTrainingModel(nn.Module):
         self.sampled_ce_negatives = max(int(sampled_ce_negatives), 0)
         self.ce_loss_alpha = float(ce_loss_alpha)
         self.lk_loss_alpha = float(lk_loss_alpha)
+        self.tv_loss_alpha = float(tv_loss_alpha)
+        if not math.isfinite(self.tv_loss_alpha) or self.tv_loss_alpha < 0:
+            raise ValueError(
+                f"tv_loss_alpha must be finite and non-negative, got {tv_loss_alpha!r}"
+            )
+        self.tv_loss_type = str(tv_loss_type or "e2e_tv").strip().lower()
+        if self.tv_loss_type not in {"tv", "e2e_tv"}:
+            raise ValueError(
+                f"tv_loss_type must be 'tv' or 'e2e_tv', got {tv_loss_type!r}"
+            )
+        self.tv_temperature = float(tv_temperature)
+        if not math.isfinite(self.tv_temperature) or self.tv_temperature <= 0:
+            raise ValueError(
+                f"tv_temperature must be finite and positive, got {tv_temperature!r}"
+            )
+        self.tv_chunk_size = max(int(tv_chunk_size or 0), 0)
+        self.distribution_loss_impl = (
+            str(distribution_loss_impl or "auto").strip().lower()
+        )
+        if self.distribution_loss_impl not in {"auto", "fused", "eager"}:
+            raise ValueError(
+                "distribution_loss_impl must be 'auto', 'fused', or 'eager', "
+                f"got {distribution_loss_impl!r}"
+            )
         self.per_position_loss_weight = (
             str(per_position_loss_weight or "fixed_exp_decay").strip().lower()
         )
@@ -435,7 +465,9 @@ class DFlashTrainingModel(nn.Module):
         active_logits: torch.Tensor | None,
         active_targets: torch.Tensor,
         active_weights: torch.Tensor,
-        loss_scale: torch.Tensor | None,
+        loss_scale: torch.Tensor | None = None,
+        active_target_hidden: torch.Tensor | None = None,
+        lm_head_weight: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | None, dict[str, torch.Tensor]]:
         """Extra loss term contributed by a DFlash variant's own head.
 
@@ -526,6 +558,33 @@ class DFlashTrainingModel(nn.Module):
             )
         lk_loss = negative_log_acceptance_loss(draft_probs, target_probs)
         return zero, zero, zero, (lk_loss * weights).sum(), zero
+
+    def _tv_chunk_from_logits(
+        self,
+        draft_logits: torch.Tensor,
+        target_hidden: torch.Tensor,
+        lm_head_weight: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute per-token full-vocab TV distance from materialized draft logits."""
+        with torch.no_grad():
+            target_logits = F.linear(target_hidden, lm_head_weight)
+        return token_total_variation(
+            draft_logits,
+            target_logits,
+            proposal_temperature=self.tv_temperature,
+            target_temperature=self.tv_temperature,
+            implementation=self.distribution_loss_impl,
+        )
+
+    def _tv_chunk_from_hidden(
+        self,
+        draft_hidden: torch.Tensor,
+        target_hidden: torch.Tensor,
+        lm_head_weight: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute per-token full-vocabulary TV distance from draft hidden states."""
+        draft_logits = F.linear(draft_hidden, lm_head_weight)
+        return self._tv_chunk_from_logits(draft_logits, target_hidden, lm_head_weight)
 
     def _dpace_weight_mask(
         self,
@@ -856,6 +915,12 @@ class DFlashTrainingModel(nn.Module):
         lk_kl_weight_sum = torch.zeros((), dtype=torch.float32, device=device)
         lk_forward_kl_sum = torch.zeros((), dtype=torch.float32, device=device)
         lk_tv_sum = torch.zeros((), dtype=torch.float32, device=device)
+        local_tv_sum = torch.zeros((), dtype=torch.float32, device=device)
+        local_tv_den = torch.zeros((), dtype=torch.float32, device=device)
+        tv_overlap_sum = torch.zeros((), dtype=torch.float32, device=device)
+        tv_token_count = torch.zeros((), dtype=torch.float32, device=device)
+        tv_e2e_accept_len_sum = torch.zeros((), dtype=torch.float32, device=device)
+        tv_e2e_block_count = torch.zeros((), dtype=torch.float32, device=device)
         finite_loss = torch.zeros(0, dtype=torch.bool, device=device)
         active_logits = None
         active_loss_weights = active_weights
@@ -914,7 +979,15 @@ class DFlashTrainingModel(nn.Module):
                     else F.linear(active_hidden, lm_head_weight)
                 )
                 ce_targets = active_targets
-            active_loss = F.cross_entropy(active_logits, ce_targets, reduction="none")
+            if self.ce_loss_alpha > 0:
+                active_loss = F.cross_entropy(
+                    active_logits, ce_targets, reduction="none"
+                )
+            else:
+                with torch.no_grad():
+                    active_loss = F.cross_entropy(
+                        active_logits, ce_targets, reduction="none"
+                    )
             finite_loss = torch.isfinite(active_loss)
             sanitized_rows = (~finite_loss).sum().to(dtype=torch.float32)
             active_loss = torch.where(
@@ -999,7 +1072,150 @@ class DFlashTrainingModel(nn.Module):
                 else:
                     local_lk_sum = weighted_a
                 lk_loss = local_lk_sum / local_lk_den.clamp(min=1e-6)
-        loss = (ce_loss * self.ce_loss_alpha) + (lk_loss * self.lk_loss_alpha)
+
+        tv_loss = flat_hidden[:0].sum()
+        if (
+            self.tv_loss_alpha > 0
+            and active_targets.numel() > 0
+            and not (
+                self.opd_objective is not None
+                and self.opd_objective.loss_type == "e2e_tv"
+            )
+        ):
+            if active_target_hidden is None or aligned_target_hidden is None:
+                raise ValueError(
+                    "DFlash TV loss requires target_last_hidden_states. "
+                    "Enable dflash_aux_plus_last hidden-state collection."
+                )
+            score_full_visible_prefix = (
+                self.tv_loss_type == "e2e_tv"
+                and self.front_position_count > 0
+                and self.front_position_weight <= 0
+            )
+            if score_full_visible_prefix:
+                # Zeroing front-position loss weights must not break prefix survival
+                # for later draft slots: compute TV across the full visible prefix
+                # and weight the e2e objective on positively weighted slots.
+                tv_source_mask = base_loss_mask.reshape(-1) > 0
+                tv_source_hidden = flat_hidden[tv_source_mask]
+                tv_source_target = aligned_target_hidden.reshape(
+                    -1, aligned_target_hidden.size(-1)
+                )[tv_source_mask]
+                tv_idx = (
+                    torch.isfinite(tv_source_hidden).all(dim=-1)
+                    & torch.isfinite(tv_source_target).all(dim=-1)
+                ).nonzero(as_tuple=True)[0]
+                use_logits_input = False
+                tv_draft_input = tv_source_hidden[tv_idx]
+                tv_target_hidden = tv_source_target[tv_idx]
+            else:
+                tv_source_mask = active_mask
+                tv_idx = (
+                    finite_loss & torch.isfinite(active_target_hidden).all(dim=-1)
+                ).nonzero(as_tuple=True)[0]
+                use_logits_input = (
+                    self.loss_mode == "full_vocab" and active_logits is not None
+                )
+                tv_draft_input = (
+                    active_logits[tv_idx]
+                    if use_logits_input and active_logits is not None
+                    else active_hidden[tv_idx]
+                )
+                tv_target_hidden = active_target_hidden[tv_idx]
+            tv_count = int(tv_idx.numel())
+            if tv_count > 0:
+                chunk = self.tv_chunk_size if self.tv_chunk_size > 0 else tv_count
+                tv_chunks = []
+                tv_fn = (
+                    self._tv_chunk_from_logits
+                    if use_logits_input
+                    else self._tv_chunk_from_hidden
+                )
+                for start in range(0, tv_count, chunk):
+                    end = min(start + chunk, tv_count)
+                    tv_args = (
+                        tv_draft_input[start:end],
+                        tv_target_hidden[start:end],
+                        lm_head_weight,
+                    )
+                    tv_chunk = (
+                        checkpoint(tv_fn, *tv_args, use_reentrant=False)
+                        if torch.is_grad_enabled()
+                        else tv_fn(*tv_args)
+                    )
+                    tv_chunks.append(tv_chunk.float())
+                tv_values = torch.cat(tv_chunks, dim=0)
+                tv_finite = torch.isfinite(tv_values)
+                tv_values_safe = torch.where(
+                    tv_finite, tv_values, torch.zeros_like(tv_values)
+                )
+                tv_token_count = tv_finite.float().sum().detach()
+                tv_overlap_sum = (
+                    ((1.0 - tv_values_safe).clamp(0.0, 1.0) * tv_finite.float())
+                    .sum()
+                    .detach()
+                )
+
+                source_flat_indices = tv_source_mask.nonzero(as_tuple=True)[0]
+                tv_flat_indices = source_flat_indices[tv_idx]
+                tv_grid = (
+                    torch.zeros(
+                        base_loss_mask.numel(), dtype=torch.float32, device=device
+                    )
+                    .scatter(0, tv_flat_indices, tv_values_safe)
+                    .view_as(base_loss_mask)
+                )
+                tv_valid_flat = torch.zeros(
+                    base_loss_mask.numel(), dtype=torch.bool, device=device
+                )
+                tv_valid_flat[tv_flat_indices] = tv_finite
+                tv_valid_grid = tv_valid_flat.view_as(base_loss_mask)
+                valid_prefix = tv_valid_grid[..., 1:].long().cumprod(dim=-1)
+                valid_prefix_bool = valid_prefix.bool()
+                alpha = (1.0 - tv_grid[..., 1:]).clamp(0.0, 1.0)
+                safe_alpha = torch.where(
+                    valid_prefix_bool, alpha, torch.ones_like(alpha)
+                )
+                survival = safe_alpha.cumprod(dim=-1) * valid_prefix.float()
+                prefix_counts = valid_prefix.float().sum(dim=-1)
+                valid_blocks = prefix_counts > 0
+                expected_accept_len = survival.sum(dim=-1)
+                tv_e2e_accept_len_sum = (
+                    (expected_accept_len * valid_blocks.float()).sum().detach()
+                )
+                tv_e2e_block_count = valid_blocks.float().sum().detach()
+
+                if self.tv_loss_type == "e2e_tv":
+                    if score_full_visible_prefix:
+                        loss_pos_mask = valid_prefix_bool & (weight_mask[..., 1:] > 0)
+                        loss_pos_float = loss_pos_mask.float()
+                        loss_counts = loss_pos_float.sum(dim=-1)
+                        loss_blocks = loss_counts > 0
+                        per_block_e2e = 1.0 - (survival * loss_pos_float).sum(
+                            dim=-1
+                        ) / loss_counts.clamp_min(1.0)
+                        local_tv_den = loss_blocks.float().sum()
+                        local_tv_sum = (per_block_e2e * loss_blocks.float()).sum()
+                    else:
+                        per_block_e2e = 1.0 - (
+                            expected_accept_len / prefix_counts.clamp_min(1.0)
+                        )
+                        local_tv_den = valid_blocks.float().sum()
+                        local_tv_sum = (per_block_e2e * valid_blocks.float()).sum()
+                    tv_loss = local_tv_sum / local_tv_den.clamp_min(1.0)
+                else:
+                    tv_weights = active_loss_weights[tv_idx].float() * tv_finite.float()
+                    local_tv_den = tv_weights.sum()
+                    local_tv_sum = (tv_values_safe * tv_weights).sum()
+                    tv_loss = local_tv_sum / local_tv_den.clamp_min(1e-6)
+
+        loss = flat_hidden[:0].sum()
+        if self.ce_loss_alpha > 0:
+            loss = loss + (ce_loss * self.ce_loss_alpha)
+        if self.lk_loss_alpha > 0:
+            loss = loss + (lk_loss * self.lk_loss_alpha)
+        if self.tv_loss_alpha > 0:
+            loss = loss + (tv_loss * self.tv_loss_alpha)
 
         if self.opd_objective is not None and self.opd_objective.loss_type == "e2e_tv":
             opd_logits = (
@@ -1046,6 +1262,8 @@ class DFlashTrainingModel(nn.Module):
                 active_targets=active_targets,
                 active_weights=active_weights,
                 loss_scale=preselected_selector_scale,
+                active_target_hidden=active_target_hidden,
+                lm_head_weight=lm_head_weight,
             )
             if auxiliary_loss is not None:
                 loss = loss + auxiliary_loss
@@ -1212,6 +1430,12 @@ class DFlashTrainingModel(nn.Module):
                 "lk_kl_weight_sum": lk_kl_weight_sum,
                 "lk_forward_kl_sum": lk_forward_kl_sum,
                 "lk_tv_sum": lk_tv_sum,
+                "tv_loss_sum": local_tv_sum.detach(),
+                "tv_weighted_token_count": local_tv_den.detach(),
+                "tv_overlap_sum": tv_overlap_sum,
+                "tv_token_count": tv_token_count,
+                "tv_e2e_accept_len_sum": tv_e2e_accept_len_sum,
+                "tv_e2e_block_count": tv_e2e_block_count,
                 "sanitized_rows": sanitized_rows,
                 "masked_rows": masked_rows,
                 "loss_sum_per_position": loss_sum_per_position,
@@ -1728,6 +1952,13 @@ class DFlashTrainerBackend:
             ),
             ce_loss_alpha=float(training_cfg.get("dflash_ce_loss_alpha", 1.0)),
             lk_loss_alpha=float(training_cfg.get("dflash_lk_loss_alpha", 0.0)),
+            tv_loss_alpha=float(training_cfg.get("dflash_tv_loss_alpha", 0.0)),
+            tv_loss_type=str(training_cfg.get("dflash_tv_loss_type", "e2e_tv")),
+            tv_temperature=float(training_cfg.get("dflash_tv_temperature", 1.0)),
+            tv_chunk_size=int(training_cfg.get("dflash_tv_chunk_size", 1024)),
+            distribution_loss_impl=str(
+                training_cfg.get("dflash_distribution_loss_impl", "auto")
+            ),
             per_position_loss_weight=str(
                 training_cfg.get("dflash_per_position_loss_weight", "fixed_exp_decay")
             ),
@@ -1897,7 +2128,7 @@ class DFlashTrainerBackend:
             res["h_states"].append(full_h[start:hidden_end, :expected_hidden_dim])
             res["masks"].append(item_loss_mask[start:end])
             if target_last_h is not None:
-                res["target_last_h_states"].append(target_last_h[start:end])
+                res["target_last_h_states"].append(target_last_h[start:hidden_end])
             else:
                 res["target_last_h_states"].append(None)
         return res

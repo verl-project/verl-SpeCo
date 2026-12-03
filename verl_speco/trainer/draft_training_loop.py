@@ -4011,6 +4011,17 @@ def _standalone_step_metrics(
             metrics["train/top1_acc"] = float(raw_metrics[f"{prefix}/top1_acc"])
         if f"{prefix}/top5_acc" in raw_metrics:
             metrics["train/top5_acc"] = float(raw_metrics[f"{prefix}/top5_acc"])
+        for raw_key, train_key in (
+            ("tv_loss", "train/tv_loss"),
+            ("tv_overlap", "train/tv_overlap"),
+            ("tv_e2e_accept_len", "train/tv_e2e_accept_len"),
+            ("ce_loss", "train/ce_loss"),
+            ("selector_loss", "train/selector_loss"),
+            ("selector_accuracy", "train/selector_acc"),
+        ):
+            full_key = f"{prefix}/{raw_key}"
+            if full_key in raw_metrics:
+                metrics[train_key] = float(raw_metrics[full_key])
         for idx, value in enumerate(pred_losses):
             metrics[f"train/ploss_{idx}"] = float(value)
         for idx, value in enumerate(pred_accuracies):
@@ -4032,6 +4043,12 @@ def _log_standalone_step_metrics(metrics: dict[str, float], *, rank: int) -> Non
     fields = [f"step={int(metrics.get('train/step', 0.0))}"]
     for key, label in (
         ("train/avg_loss", "avg_loss"),
+        ("train/tv_loss", "tv_loss"),
+        ("train/tv_overlap", "tv_overlap"),
+        ("train/tv_e2e_accept_len", "tv_e2e_accept_len"),
+        ("train/ce_loss", "ce_loss"),
+        ("train/selector_loss", "selector_loss"),
+        ("train/selector_acc", "selector_acc"),
         ("train/avg_acc", "avg_acc"),
         ("train/top1_acc", "top1"),
         ("train/top5_acc", "top5"),
