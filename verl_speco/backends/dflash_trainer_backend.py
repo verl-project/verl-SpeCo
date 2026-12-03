@@ -41,8 +41,10 @@ from verl_speco.backends.target_hidden import (
 from verl_speco.models.dflash import (
     DFlashConfig,
     DFlashDraftModel,
+    build_dflash_split_attention_specs,
     build_target_layer_ids,
     resolve_rope_theta,
+    should_use_dflash_split_attention,
 )
 from verl_speco.models.dflash.flex_attention import compile_friendly_create_block_mask
 from verl_speco.models.target.target_head import TargetHead
@@ -781,15 +783,30 @@ class DFlashTrainingModel(nn.Module):
             anchor_positions, seq_len
         )
 
-        block_mask, dense_attention_mask = build_dflash_attention_masks(
-            anchor_positions=anchor_positions,
-            block_keep_mask=block_keep_mask,
-            ctx_len=seq_len,
-            block_size=self.block_size,
-            device=device,
-            windows=_resolve_sliding_windows(self.draft_model.config),
-            document_ids=document_ids,
-        )
+        windows = _resolve_sliding_windows(self.draft_model.config)
+        if should_use_dflash_split_attention(self.draft_model, device):
+            block_mask, dense_attention_mask = None, None
+            extra_model_kwargs = {
+                "split_attention_spec": build_dflash_split_attention_specs(
+                    anchor_positions=anchor_positions,
+                    block_keep_mask=block_keep_mask,
+                    ctx_len=seq_len,
+                    block_size=self.block_size,
+                    windows=windows,
+                    document_ids=document_ids,
+                )
+            }
+        else:
+            block_mask, dense_attention_mask = build_dflash_attention_masks(
+                anchor_positions=anchor_positions,
+                block_keep_mask=block_keep_mask,
+                ctx_len=seq_len,
+                block_size=self.block_size,
+                device=device,
+                windows=windows,
+                document_ids=document_ids,
+            )
+            extra_model_kwargs = {}
 
         draft_hidden = self.draft_model(
             draft_input_ids=None,
@@ -799,6 +816,7 @@ class DFlashTrainingModel(nn.Module):
             block_mask=block_mask,
             dense_attention_mask=dense_attention_mask,
             noise_embedding=noise_embedding,
+            **extra_model_kwargs,
         )
         label_offsets = self._cached_arange(
             "label_offsets", self.block_size, device, view_shape=(1, 1, -1)
