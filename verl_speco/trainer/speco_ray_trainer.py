@@ -17,6 +17,7 @@ import dataclasses
 import hashlib
 import json
 import logging
+
 import math
 import os
 import time
@@ -33,7 +34,6 @@ import torch
 from omegaconf import open_dict
 from verl import DataProto
 from verl.single_controller.ray import RayClassWithInitArgs
-from verl.trainer.ppo.ray_trainer import RayPPOTrainer
 from verl.trainer.ppo.utils import Role
 from verl.utils import tensordict_utils as tu
 from verl.workers.utils.padding import left_right_2_no_padding, no_padding_2_padding
@@ -106,6 +106,7 @@ from verl_speco.integration.vllm_runtime import (
 from verl_speco.rl_insight_bridge import trace_state as _rl_insight_trace_state
 from verl_speco.trainer.bubble_profiler import inject_bubble_metrics
 from verl_speco.trainer.hard_sample_selection import partition_hard_candidates
+from verl_speco.trainer.standalone_resume import parse_bool_setting
 from verl_speco.trainer.scheduler import (
     AcceptanceFeedback,
     AfterActorUpdateContext,
@@ -136,6 +137,19 @@ from verl_speco.workers import SpecoWorker
 
 
 from verl_speco.integration.verify_trace import TRACE_KEY
+
+try:
+    from verl.trainer.ppo.ray_trainer import RayPPOTrainer
+except ModuleNotFoundError as exc:
+    if exc.name != "verl.trainer.ppo.ray_trainer":
+        raise
+
+    class RayPPOTrainer:  # type: ignore[no-redef]
+        """V1 binds shared hook methods without constructing a legacy trainer."""
+
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("The installed verl only supports the V1 training path")
+
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -1425,7 +1439,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             resume_setting = training_cfg.get(
                 "resume_lr_scheduler_from_checkpoint", True
             )
-        if not bool(resume_setting):
+        if resume_setting is None:
+            return
+        if not parse_bool_setting(resume_setting, default=False):
             return
 
         resume_step = self._speco_resume_global_step_hint()
@@ -6063,7 +6079,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             mapping = worker_group._query_dispatch_info("drafter_owner_route")
             if isinstance(dispatch_info, dict):
                 dispatch_info["drafter_owner_route"] = mapping
-        return mapping
+        if mapping is None:
+            return None
+        return [int(getattr(info, "dp_rank", info)) for info in mapping]
 
     def _speco_owner_route_collect_mask(self):
         worker_group = self.drafter_wg
@@ -6077,7 +6095,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             collect_mask = worker_group._query_collect_info("drafter_owner_route")
             if isinstance(collect_info, dict):
                 collect_info["drafter_owner_route"] = collect_mask
-        return collect_mask
+        if collect_mask is None:
+            return None
+        return [bool(getattr(info, "is_collect", info)) for info in collect_mask]
 
     def _speco_dispatch_bucket_count(self) -> int | None:
         mapping = self._speco_owner_route_mapping()
@@ -6243,7 +6263,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             return payload, source_step, 1
 
         target_sync_bucket_count = (
-            max(int(dp_rank) for dp_rank in target_sync_mapping) + 1
+            max(int(getattr(info, "dp_rank", info)) for info in target_sync_mapping) + 1
         )
         payload_buckets = [payload for _ in range(target_sync_bucket_count)]
         global_step_buckets = [source_step for _ in range(target_sync_bucket_count)]
@@ -7831,7 +7851,14 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             metrics.update(snapshot_metrics)
             self._speco_publish_snapshot_prefetch_metrics = {}
         if getattr(self, "_speco_ci_result", None) is not None:
-            self._speco_ci_result.record_metrics(metrics)
+            from verl_speco.specopd_config import (
+                spec_opd_enabled,
+                specopd_training_config,
+            )
+
+            # SpecOPD records its update and acknowledged publication together.
+            if not spec_opd_enabled(specopd_training_config(self.config)):
+                self._speco_ci_result.record_metrics(metrics)
         return metrics
 
     def _speco_update_output_metrics(self, output: Any, metrics: dict[str, Any]):

@@ -28,8 +28,11 @@ from typing import Any, cast
 
 from verl_speco.trainer.bubble_lifecycle import BUBBLE_RUNTIME_FIELDS
 from verl_speco.trainer.v1.bubble_mixin import V1BubbleMixin
+from verl_speco.trainer.v1 import specopd_adapter
+from verl_speco.trainer.v1.training_config import validate_v1_training_config
 from verl_speco.rl_insight_bridge import trace_state as _rl_insight_trace_state
 
+from verl_speco.integration.specopd_protocol import PROPOSAL_KEY
 from verl_speco.integration.verify_trace import TRACE_KEY
 
 logger = logging.getLogger(__name__)
@@ -944,85 +947,7 @@ class SpecoV1Mixin(V1BubbleMixin):
     @staticmethod
     def _speco_validate_v1_training_config(config) -> None:
         SpecoV1Mixin._speco_validate_v1_drafter_opd_config(config)
-        drafter = config.actor_rollout_ref.rollout.get("drafter", {}) or {}
-        training = drafter.get("training", {}) or {}
-        if not bool(drafter.get("enable", False)) or not bool(
-            drafter.get("enable_drafter_training", False)
-        ):
-            return
-        from verl_speco.trainer.scheduler import DrafterScheduleConfig
-
-        bubble = (
-            DrafterScheduleConfig.from_mapping(training).execution_strategy.value
-            == "rollout_idle_worker"
-        )
-        mode = str(config.trainer.v1.get("trainer_mode", "sync"))
-        idle = (training.get("scheduler", {}) or {}).get("idle_worker", {}) or {}
-        if bubble and idle.get("v1_head_preparation_enable", False):
-            raise ValueError(
-                "v1_head_preparation_enable is no longer supported; remove the "
-                "override or set it to false. Quota heads are prepared by training preflight."
-            )
-        if bubble and mode != "sync":
-            raise ValueError(
-                "V1 Bubble Time supports only trainer_mode=sync; "
-                "disable rollout_idle_worker for async training"
-            )
-        if (
-            bubble
-            and str(training.get("mode", "online")).strip().lower() == "collect_only"
-        ):
-            raise ValueError(
-                "V1 Bubble Time does not support training.mode=collect_only; "
-                "use online training or disable rollout_idle_worker"
-            )
-        if bubble and not bool(training.get("save_full_drafter_checkpoint", True)):
-            raise ValueError(
-                "V1 Bubble Time requires save_full_drafter_checkpoint=true "
-                "to restore drafter weights and state from a joint checkpoint"
-            )
-        local_updates = int(
-            (config.trainer.v1.get(mode, {}) or {}).get("parameter_sync_step", 1)
-        )
-        if bubble and local_updates > 1:
-            # Sync updates pi after each local batch.
-            # A global-step head key would alias distinct policy snapshots.
-            raise ValueError(
-                f"V1 Bubble {mode} requires parameter_sync_step=1: multiple local "
-                "actor updates would mix policy/head snapshots under one quota "
-                "version"
-            )
-        if bool(training.get("collect_hidden_states_from_sgl", False)):
-            raise ValueError(
-                "verl V1 online SPECO training currently requires "
-                "collect_hidden_states_from_sgl=false; use old-logprob collection"
-            )
-        if not bool(training.get("collect_hidden_states_from_old_logprob", False)):
-            raise ValueError(
-                "verl V1 online SPECO training requires "
-                "training.collect_hidden_states_from_old_logprob=true"
-            )
-        rollout_correction = config.algorithm.get("rollout_correction", None)
-        if rollout_correction and bool(rollout_correction.get("bypass_mode", False)):
-            raise ValueError(
-                "Phase-1 V1 online SPECO training is incompatible with "
-                "algorithm.rollout_correction.bypass_mode=true because hidden "
-                "states must be collected from actor old-logprob inference"
-            )
-        if str(config.actor_rollout_ref.rollout.get("name", "")).lower() != "vllm":
-            raise ValueError(
-                "Phase-1 V1 online SPECO training supports rollout.name=vllm only"
-            )
-        freeze = training.get("drafter_convergence_freeze", {}) or {}
-        if (
-            not bubble
-            and freeze.get("enabled", False)
-            and str(config.trainer.v1.get("trainer_mode", "sync"))
-            not in {"sync", "colocate_async"}
-        ):
-            raise ValueError(
-                "V1 marginal-utility freeze requires sync or colocate_async for fixed-target paired probes"
-            )
+        validate_v1_training_config(config)
 
     def _setup(self):
         self._speco_validate_v1_training_config(self.config)
@@ -1040,10 +965,14 @@ class SpecoV1Mixin(V1BubbleMixin):
             resume_state = training.get("resume_trainer_state_from_checkpoint")
             if resume_state is None:
                 resume_state = training.get("resume_lr_scheduler_from_checkpoint", True)
-            if (
-                not bool(resume_state)
-                and self._speco_resume_global_step_hint() is not None
-            ):
+            from verl_speco.trainer.standalone_resume import parse_bool_setting
+
+            resume_enabled = (
+                False
+                if resume_state is None
+                else parse_bool_setting(resume_state, default=False)
+            )
+            if not resume_enabled and self._speco_resume_global_step_hint() is not None:
                 raise ValueError(
                     "V1 Bubble Time requires resume_trainer_state_from_checkpoint=true "
                     "when resuming a checkpoint to restore the matching drafter weights and state"
@@ -1216,6 +1145,15 @@ class SpecoV1Mixin(V1BubbleMixin):
         }
 
     def on_step_end(self):
+        if specopd_adapter.enabled(self):
+            result = super().on_step_end()
+            value = specopd_adapter.driver(self)
+            value.finish_step()
+            self._pending_sync_metrics = {
+                **(getattr(self, "_pending_sync_metrics", None) or {}),
+                **value.metrics,
+            }
+            return result
         if self._speco_rollout_idle_worker_enabled():
             started = time.perf_counter()
             upstream_seconds = 0.0
@@ -1655,7 +1593,9 @@ class SpecoV1Mixin(V1BubbleMixin):
         result.non_tensor_batch["_speco_v1_is_padding"] = np.asarray(
             padding, dtype=bool
         )
+        result.non_tensor_batch["_specopd_padding"] = np.asarray(padding, dtype=bool)
         for key in (
+            PROPOSAL_KEY,
             "_verl_request_mean_accept_len",
             TRACE_KEY,
             "_speco_vllm_request_id",
@@ -1754,6 +1694,10 @@ class SpecoV1Mixin(V1BubbleMixin):
             self._speco_populate_request_accept_len_records(evidence)
 
     def _compute_old_log_prob(self, batch, metrics):
+        if specopd_adapter.enabled(self):
+            if specopd_adapter.driver(self).update_due:
+                return specopd_adapter.old_log_prob(self, batch, metrics)
+            return super()._compute_old_log_prob(batch, metrics)
         evidence = None
         if self._speco_rollout_idle_worker_enabled():
             _, evidence = self._speco_v1_batch_data(batch)
@@ -2347,6 +2291,19 @@ class SpecoV1Mixin(V1BubbleMixin):
         return result
 
     def _update_actor(self, batch, metrics):
+        if specopd_adapter.enabled(self):
+            value = specopd_adapter.driver(self)
+            drafter_started = time.perf_counter()
+            value.before_actor_update()
+            actor_started = time.perf_counter()
+            result = super()._update_actor(batch, metrics)
+            actor_elapsed = time.perf_counter() - actor_started
+            metrics.update(value.metrics)
+            metrics["timing_s/actor_update_without_drafter"] = actor_elapsed
+            metrics["timing_s/specopd_before_actor_update"] = (
+                actor_started - drafter_started
+            )
+            return result
         if not self._speco_online_enabled_from_config(self.config):
             return super()._update_actor(batch, metrics)
         if self._speco_rollout_idle_worker_enabled():
@@ -2520,6 +2477,11 @@ class SpecoV1Mixin(V1BubbleMixin):
             time.perf_counter() - started,
         )
 
+    def _submit_batch_to_rollout(self, batch):
+        if specopd_adapter.enabled(self):
+            batch = specopd_adapter.prepare_rollout(self, batch)
+        return super()._submit_batch_to_rollout(batch)
+
     def prepare_for_fit(self, agent_loop_manager) -> None:
         """Run expensive V1 activation/warmup before entering trainer.fit()."""
 
@@ -2579,9 +2541,20 @@ class SpecoV1Mixin(V1BubbleMixin):
                 if self._speco_freeze_policy is None:
                     raise RuntimeError("V1 async freeze requires an initialized policy")
                 if self._speco_freeze_branch_config().get("enabled", False):
-                    from verl.trainer.ppo.v1.trainer_base import _tq_supports_checkpoint
+                    from verl.trainer.ppo.v1 import trainer_base
 
-                    if not _tq_supports_checkpoint():
+                    check = getattr(trainer_base, "_tq_supports_checkpoint", None)
+                    if check is None:
+                        # V1-only verl calls these APIs directly.
+                        import transfer_queue as tq
+
+                        supported = all(
+                            callable(getattr(tq, op, None))
+                            for op in ("save_checkpoint", "load_checkpoint")
+                        )
+                    else:
+                        supported = check()
+                    if not supported:
                         raise RuntimeError(
                             "V1 async freeze branch requires TransferQueue checkpoint/reissue support"
                         )
@@ -2591,6 +2564,8 @@ class SpecoV1Mixin(V1BubbleMixin):
                 )
         if self._speco_v1_async_rollout_enabled():
             self._speco_run_async_prefit_rollout_warmup(agent_loop_manager)
+        if specopd_adapter.enabled(self):
+            specopd_adapter.driver(self).bootstrap()
         self._speco_prepared_for_fit = True
 
     def _reissue_inflight_prompts(self, *args, **kwargs):
