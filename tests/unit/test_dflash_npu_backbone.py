@@ -80,12 +80,10 @@ def _reference_dense_attention(
     return out_bn.transpose(1, 2).contiguous()
 
 
-@pytest.mark.parametrize("block_impl", ["bmm", "fa"])
 @pytest.mark.parametrize("enable_per_doc", [False, True])
 @pytest.mark.parametrize("sliding_window", [None, 5, 0])
 @pytest.mark.parametrize("nq,nkv", [(8, 2), (4, 4)])
 def test_split_attention_matches_dense_sdpa_packed_b1(
-    block_impl: str,
     enable_per_doc: bool,
     sliding_window: int | None,
     nq: int,
@@ -192,7 +190,6 @@ def test_split_attention_matches_dense_sdpa_packed_b1(
         vd_sp,
         spec=spec,
         scale=scale,
-        block_impl=block_impl,
     )
 
     grad_out = torch.randn_like(out_ref)
@@ -590,10 +587,9 @@ def test_bf16_split_attention_handles_fp32_grad_output() -> None:
         assert torch.isfinite(g).all()
 
 
-@pytest.mark.parametrize("block_impl", ["bmm", "fa"])
 @pytest.mark.parametrize("grad_tuple_len", [4, 5])
 def test_mocked_torch_npu_fusion_attention_contract(
-    monkeypatch, block_impl: str, grad_tuple_len: int
+    monkeypatch, grad_tuple_len: int
 ) -> None:
     """Verify exact CANN 8.5/9.0 kwargs & return unpacking for npu_fusion_attention[_grad]."""
     fwd_calls: list[dict] = []
@@ -692,7 +688,6 @@ def test_mocked_torch_npu_fusion_attention_contract(
         spec=spec,
         scale=scale,
         context_backend="npu",
-        block_impl=block_impl,
     )
     out_ref = _reference_dense_attention(
         q_ref,
@@ -712,9 +707,8 @@ def test_mocked_torch_npu_fusion_attention_contract(
     (out_npu * grad_out).sum().backward()
     (out_ref * grad_out).sum().backward()
 
-    expected_calls = 3 if block_impl == "fa" else 2
-    assert len(fwd_calls) == expected_calls  # 2 active docs (+ 1 block FA if fa)
-    assert len(bwd_calls) == expected_calls
+    assert len(fwd_calls) == 2  # 2 active docs with has_ctx=True
+    assert len(bwd_calls) == 2
     torch.testing.assert_close(out_npu, out_ref, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(q.grad, q_ref.grad, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(kc.grad, kc_ref.grad, rtol=1e-5, atol=1e-5)

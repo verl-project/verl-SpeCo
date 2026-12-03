@@ -146,7 +146,6 @@ _MODE_ENVS: dict[str, dict[str, str]] = {
         "VERL_SPECO_DFLASH_NPU_ROPE": "0",
         "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "0",
         "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT": "0",
-        "VERL_SPECO_DFLASH_NPU_BLOCK_IMPL": "bmm",
     },
     "npu_rms_rope_only": {
         "VERL_SPECO_DFLASH_NPU_ATTENTION": "0",
@@ -154,7 +153,6 @@ _MODE_ENVS: dict[str, dict[str, str]] = {
         "VERL_SPECO_DFLASH_NPU_ROPE": "1",
         "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "1",
         "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT": "0",
-        "VERL_SPECO_DFLASH_NPU_BLOCK_IMPL": "bmm",
     },
     "npu_split": {
         "VERL_SPECO_DFLASH_NPU_ATTENTION": "1",
@@ -162,15 +160,6 @@ _MODE_ENVS: dict[str, dict[str, str]] = {
         "VERL_SPECO_DFLASH_NPU_ROPE": "1",
         "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "1",
         "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT": "0",
-        "VERL_SPECO_DFLASH_NPU_BLOCK_IMPL": "bmm",
-    },
-    "npu_split_fa_blk": {
-        "VERL_SPECO_DFLASH_NPU_ATTENTION": "1",
-        "VERL_SPECO_DFLASH_NPU_RMS_NORM": "1",
-        "VERL_SPECO_DFLASH_NPU_ROPE": "1",
-        "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "1",
-        "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT": "0",
-        "VERL_SPECO_DFLASH_NPU_BLOCK_IMPL": "fa",
     },
     "npu_split_per_doc": {
         "VERL_SPECO_DFLASH_NPU_ATTENTION": "1",
@@ -178,15 +167,6 @@ _MODE_ENVS: dict[str, dict[str, str]] = {
         "VERL_SPECO_DFLASH_NPU_ROPE": "1",
         "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "1",
         "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT": "1",
-        "VERL_SPECO_DFLASH_NPU_BLOCK_IMPL": "bmm",
-    },
-    "npu_split_per_doc_fa_blk": {
-        "VERL_SPECO_DFLASH_NPU_ATTENTION": "1",
-        "VERL_SPECO_DFLASH_NPU_RMS_NORM": "1",
-        "VERL_SPECO_DFLASH_NPU_ROPE": "1",
-        "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "1",
-        "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT": "1",
-        "VERL_SPECO_DFLASH_NPU_BLOCK_IMPL": "fa",
     },
     "npu_split_per_doc_no_kv_fuse": {
         "VERL_SPECO_DFLASH_NPU_ATTENTION": "1",
@@ -194,7 +174,6 @@ _MODE_ENVS: dict[str, dict[str, str]] = {
         "VERL_SPECO_DFLASH_NPU_ROPE": "1",
         "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "0",
         "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT": "1",
-        "VERL_SPECO_DFLASH_NPU_BLOCK_IMPL": "bmm",
     },
 }
 
@@ -478,21 +457,13 @@ def main() -> None:
     use_autocast = device.type in {"npu", "cuda"} and args.param_dtype == "fp32"
 
     if args.mode == "all":
-        modes = [
-            "eager",
-            "npu_split",
-            "npu_split_fa_blk",
-            "npu_split_per_doc",
-            "npu_split_per_doc_fa_blk",
-        ]
+        modes = ["eager", "npu_split", "npu_split_per_doc"]
         if args.ablation:
             modes = [
                 "eager",
                 "npu_rms_rope_only",
                 "npu_split",
-                "npu_split_fa_blk",
                 "npu_split_per_doc",
-                "npu_split_per_doc_fa_blk",
                 "npu_split_per_doc_no_kv_fuse",
             ]
     else:

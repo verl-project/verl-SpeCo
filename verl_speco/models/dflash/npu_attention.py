@@ -35,12 +35,11 @@ This module implements an exact split formulation in contiguous ``BSND`` layout:
   optional per-document contiguous slicing when ``B == 1`` and packed
   ``document_ids`` isolate multiple documents) using ``sparse_mode=1`` and
   ``inner_precise=0`` (guaranteed non-empty rows via safe key-0 unmasking).
-- **Block-local branch**: supports both zero-copy ``BSND``
-  ``torch_npu.npu_fusion_attention`` over ``[B * num_blocks, K, Nq, D]``
-  (``block_impl="fa"``) and zero-repeat GQA ``torch.bmm`` over
-  ``[B * num_blocks * Nkv, G * K, K]`` with saved local probabilities
-  (``block_impl="bmm"``, skipping ``QK^T`` recomputation in backward).
-- **Exact merge & backward**: FP32 online-softmax statistics merge producing
+- **Block-local branch**: exact zero-repeat GQA ``torch.bmm`` over
+  ``[B * num_blocks * Nkv, G * K, K]`` with exact ``safe_self`` masking for
+  dummy anchors and saved local block probabilities (``~2 MB`` per layer) so
+  backward recovers exact global weights without recomputing ``QK^T`` or ``exp``.
+- **Exact merge & backward**: single batched FP32 online-softmax merge producing
   exact global ``(O_global, softmax_max_global, softmax_sum_global)``, paired
   with a custom ``torch.autograd.Function`` that passes the merged global
   statistics into ``torch_npu.npu_fusion_attention_grad`` (CANN 8.5 & 9.0
@@ -143,19 +142,6 @@ def npu_per_doc_context_enabled() -> bool:
 def dflash_fuse_kv_input_enabled() -> bool:
     """Return True when context/draft hidden states are concatenated before KV proj."""
     return _env_flag_enabled("VERL_SPECO_DFLASH_FUSE_KV_INPUT", default=True)
-
-
-def dflash_block_attn_impl() -> str:
-    """Select block-local draft attention implementation: ``'fa'`` or ``'bmm'``.
-
-    Defaults to ``'bmm'`` (saved-probability zero-recompute GQA bmm), and can be
-    switched to ``'fa'`` (``npu_fusion_attention`` on ``[B*num_blocks, K, N, D]``)
-    via ``VERL_SPECO_DFLASH_NPU_BLOCK_IMPL=fa`` for direct A/B benchmarking.
-    """
-    raw = os.environ.get("VERL_SPECO_DFLASH_NPU_BLOCK_IMPL", "").strip().lower()
-    if raw in {"fa", "fusion_attention"}:
-        return "fa"
-    return "bmm"
 
 
 def should_use_dflash_split_attention(draft_model, device: torch.device) -> bool:
@@ -282,7 +268,7 @@ class _DocContextSlice:
     # [1, q_end - q_start] bool, True iff row sees >= 1 real context key.
     row_has_ctx: torch.Tensor
     # True when every row inside [q_start, q_end) sees >= 1 real context key,
-    # enabling zero-SelectV2 forward merge and zero-copy backward slicing.
+    # enabling zero-SelectV2, zero-copy backward slicing.
     all_have_ctx: bool = False
 
 
@@ -299,13 +285,10 @@ class DFlashSplitAttentionSpec:
     # or doc_slices is used.
     ctx_atten_mask: Optional[torch.Tensor]
     # [B, draft_len] bool (True iff row has >= 1 allowed context key), or None
-    # when ctx_len == 0 or doc_slices is used.
+    # when ctx_len == 0 or doc_slices is empty.
     row_has_ctx: Optional[torch.Tensor]
     # [1, 1, block_size, block_size] bool identity mask for dummy safe_self rows.
     eye_mask: torch.Tensor
-    # Optional [B * num_blocks, 1, block_size, block_size] bool mask (True = mask out)
-    # precomputed once per step and reused across layers when block_impl == "fa".
-    blk_atten_mask: Optional[torch.Tensor] = None
     # Optional disjoint per-document context slices for packed B == 1 sequences.
     # None -> use full ctx_atten_mask; () -> no row attends to any context token.
     doc_slices: Optional[tuple[_DocContextSlice, ...]] = None
@@ -320,13 +303,15 @@ def _try_plan_per_doc_context_slices_direct(
     num_blocks: int,
     block_size: int,
     sliding_window: int | None,
-) -> Optional[tuple[_DocContextSlice, ...]]:
+) -> tuple[Optional[tuple[_DocContextSlice, ...]], Optional[torch.Tensor]]:
     """Plan packed ``B == 1`` per-doc slices in one tiny D2H transfer and build
     only the small per-doc masks (never materializing the full ``[1, num_blocks, ctx_len]``
     mask when per-doc slicing is selected).
+
+    Returns ``(doc_slices, global_row_has_ctx)``.
     """
     if anchor_positions.shape[0] != 1 or ctx_len <= 0 or num_blocks <= 0:
-        return None
+        return None, None
 
     device = anchor_positions.device
     # Pack doc_ids, anchors, keep into ONE tiny 1D D2H transfer (~20 KB for
@@ -358,7 +343,7 @@ def _try_plan_per_doc_context_slices_direct(
             bounds[1] = pos + 1
 
     if len(doc_kv_bounds) < 2:
-        return None
+        return None, None
 
     # Verify document key spans are pairwise disjoint (contiguous packed docs,
     # allowing internal -1 holes that stay masked inside the per-doc atten_mask).
@@ -368,7 +353,7 @@ def _try_plan_per_doc_context_slices_direct(
     )
     for prev_span, cur_span in zip(sorted_kv_spans[:-1], sorted_kv_spans[1:]):
         if prev_span[1] > cur_span[0]:
-            return None
+            return None, None
 
     # Compute exact per-block has_ctx on CPU in O(num_blocks) without waiting for
     # a full NPU ctx_allowed tensor.
@@ -380,7 +365,7 @@ def _try_plan_per_doc_context_slices_direct(
             continue
         anchor = anchors_list[blk_idx]
         if anchor < 0 or anchor >= ctx_len:
-            return None
+            return None, None
         if anchor == 0:
             continue
         doc_id = doc_ids_list[anchor]
@@ -411,10 +396,10 @@ def _try_plan_per_doc_context_slices_direct(
             bounds[1] = blk_idx + 1
 
     if not has_any_ctx:
-        return ()
+        return (), None
 
     if len(doc_blk_bounds) < 2 or len(doc_blk_bounds) > _MAX_PER_DOC_SLICES:
-        return None
+        return None, None
 
     sorted_blk_spans = sorted(
         ((bounds[0], bounds[1], doc_id) for doc_id, bounds in doc_blk_bounds.items()),
@@ -422,7 +407,7 @@ def _try_plan_per_doc_context_slices_direct(
     )
     for prev_span, cur_span in zip(sorted_blk_spans[:-1], sorted_blk_spans[1:]):
         if prev_span[1] > cur_span[0]:
-            return None
+            return None, None
 
     draft_len = num_blocks * block_size
     full_area = draft_len * ctx_len
@@ -432,14 +417,20 @@ def _try_plan_per_doc_context_slices_direct(
         sliced_area += ((blk_end - blk_start) * block_size) * (kv_end - kv_start)
 
     if sliced_area > _PER_DOC_AREA_RATIO_THRESHOLD * full_area:
-        return None
+        return None, None
+
+    global_block_has_ctx = torch.tensor(
+        [block_has_ctx_list], dtype=torch.bool, device=device
+    )
+    global_row_has_ctx = _expand_blocks_to_rows_2d(global_block_has_ctx, block_size)
 
     slices: list[_DocContextSlice] = []
     for blk_start, blk_end, doc_id in sorted_blk_spans:
         kv_start, kv_end = doc_kv_bounds[doc_id]
-        n_blk_d = blk_end - blk_start
         kv_len_d = kv_end - kv_start
         all_have_ctx = all(block_has_ctx_list[blk_start:blk_end])
+        q_start = blk_start * block_size
+        q_end = blk_end * block_size
 
         sub_anchors = anchor_positions[:, blk_start:blk_end]
         sub_keep = keep_bool[:, blk_start:blk_end]
@@ -457,28 +448,24 @@ def _try_plan_per_doc_context_slices_direct(
 
         if all_have_ctx:
             sub_atten_mask = _expand_blocks_to_mask_4d(~sub_allowed, block_size)
-            sub_row_has_ctx = torch.ones(
-                (1, n_blk_d * block_size), dtype=torch.bool, device=device
-            )
         else:
-            sub_block_has_ctx = sub_allowed.any(dim=-1)
+            sub_block_has_ctx = global_block_has_ctx[:, blk_start:blk_end]
             safe_sub_allowed = sub_allowed.clone()
             safe_sub_allowed[..., 0] = safe_sub_allowed[..., 0] | (~sub_block_has_ctx)
             sub_atten_mask = _expand_blocks_to_mask_4d(~safe_sub_allowed, block_size)
-            sub_row_has_ctx = _expand_blocks_to_rows_2d(sub_block_has_ctx, block_size)
 
         slices.append(
             _DocContextSlice(
-                q_start=blk_start * block_size,
-                q_end=blk_end * block_size,
+                q_start=q_start,
+                q_end=q_end,
                 kv_start=kv_start,
                 kv_end=kv_end,
                 atten_mask=sub_atten_mask,
-                row_has_ctx=sub_row_has_ctx,
+                row_has_ctx=global_row_has_ctx[:, q_start:q_end],
                 all_have_ctx=all_have_ctx,
             )
         )
-    return tuple(slices)
+    return tuple(slices), global_row_has_ctx
 
 
 def build_dflash_split_attention_spec(
@@ -498,13 +485,6 @@ def build_dflash_split_attention_spec(
         1, 1, block_size, block_size
     )
     keep_bool = block_keep_mask.to(dtype=torch.bool).contiguous()
-    blk_atten_mask = (
-        (
-            (~keep_bool.reshape(bsz * num_blocks))[:, None, None, None] & (~eye_mask)
-        ).contiguous()
-        if num_blocks > 0
-        else None
-    )
 
     if ctx_len <= 0 or num_blocks <= 0:
         return DFlashSplitAttentionSpec(
@@ -515,7 +495,6 @@ def build_dflash_split_attention_spec(
             ctx_atten_mask=None,
             row_has_ctx=None,
             eye_mask=eye_mask,
-            blk_atten_mask=blk_atten_mask,
             doc_slices=() if ctx_len <= 0 else None,
         )
 
@@ -524,9 +503,8 @@ def build_dflash_split_attention_spec(
         if enable_per_doc_context is None
         else bool(enable_per_doc_context)
     )
-    doc_slices: Optional[tuple[_DocContextSlice, ...]] = None
     if use_per_doc and document_ids is not None and bsz == 1:
-        doc_slices = _try_plan_per_doc_context_slices_direct(
+        doc_slices, global_row_has_ctx = _try_plan_per_doc_context_slices_direct(
             anchor_positions=anchor_positions,
             keep_bool=keep_bool,
             document_ids=document_ids,
@@ -535,19 +513,17 @@ def build_dflash_split_attention_spec(
             block_size=block_size,
             sliding_window=sliding_window,
         )
-
-    if doc_slices is not None:
-        return DFlashSplitAttentionSpec(
-            ctx_len=ctx_len,
-            num_blocks=num_blocks,
-            block_size=block_size,
-            block_keep_mask=keep_bool,
-            ctx_atten_mask=None,
-            row_has_ctx=None,
-            eye_mask=eye_mask,
-            blk_atten_mask=blk_atten_mask,
-            doc_slices=doc_slices,
-        )
+        if doc_slices is not None:
+            return DFlashSplitAttentionSpec(
+                ctx_len=ctx_len,
+                num_blocks=num_blocks,
+                block_size=block_size,
+                block_keep_mask=keep_bool,
+                ctx_atten_mask=None,
+                row_has_ctx=global_row_has_ctx,
+                eye_mask=eye_mask,
+                doc_slices=doc_slices,
+            )
 
     # Full-context path: compute block-level visibility [B, num_blocks, ctx_len]
     # and expand without RepeatInterleave.
@@ -583,7 +559,6 @@ def build_dflash_split_attention_spec(
         ctx_atten_mask=ctx_atten_mask,
         row_has_ctx=row_has_ctx,
         eye_mask=eye_mask,
-        blk_atten_mask=blk_atten_mask,
         doc_slices=None,
     )
 
@@ -628,7 +603,7 @@ def _context_attention_forward(
     scale: float,
     backend: str,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Run attention in ``BSND`` and return ``(out, m_fp32, s_fp32)``.
+    """Run context attention in ``BSND`` and return ``(out, m_fp32, s_fp32)``.
 
     ``m_fp32`` and ``s_fp32`` have shape ``[B, Nq, Sq]`` in FP32.
     """
@@ -686,7 +661,7 @@ def _context_attention_backward(
     scale: float,
     backend: str,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Run attention backward in ``BSND`` with global softmax stats."""
+    """Run context attention backward in ``BSND`` with global softmax stats."""
     nq = q.shape[2]
     if backend == "npu":
         torch_npu = _get_torch_npu()
@@ -807,8 +782,7 @@ def _block_local_bmm_forward(
     m_blk = scores.max(dim=-1).values
     exp_blk = torch.exp(scores - m_blk.unsqueeze(-1))
     s_blk = exp_blk.sum(dim=-1)
-    p_blk_f = exp_blk / s_blk.unsqueeze(-1)
-    p_blk_q = p_blk_f.to(v_g.dtype)
+    p_blk_q = (exp_blk / s_blk.unsqueeze(-1)).to(v_g.dtype)
     p_blk_bmm = p_blk_q.reshape(num_total_blocks * nkv, groups * block_size, block_size)
     o_blk = (
         torch.bmm(p_blk_bmm, v_g)
@@ -920,98 +894,6 @@ def _block_local_bmm_backward(
     return dq_blk, dk_draft, dv_draft
 
 
-def _block_local_fa_forward(
-    q: torch.Tensor,
-    k_draft: torch.Tensor,
-    v_draft: torch.Tensor,
-    *,
-    num_blocks: int,
-    block_size: int,
-    blk_atten_mask: torch.Tensor,
-    scale: float,
-    backend: str,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Zero-copy BSND ``npu_fusion_attention`` over ``[B * num_blocks, K, N, D]``."""
-    bsz, draft_len, nq, head_dim = q.shape
-    nkv = k_draft.shape[2]
-    num_total_blocks = bsz * num_blocks
-
-    q_blk = q.view(num_total_blocks, block_size, nq, head_dim)
-    k_blk = k_draft.view(num_total_blocks, block_size, nkv, head_dim)
-    v_blk = v_draft.view(num_total_blocks, block_size, nkv, head_dim)
-    o_blk_4d, m_blk_3d, s_blk_3d = _context_attention_forward(
-        q_blk, k_blk, v_blk, blk_atten_mask, scale, backend
-    )
-    o_blk = o_blk_4d.view(bsz, draft_len, nq, head_dim)
-    m_blk = (
-        m_blk_3d.view(bsz, num_blocks, nq, block_size)
-        .transpose(1, 2)
-        .reshape(bsz, nq, draft_len)
-    )
-    s_blk = (
-        s_blk_3d.view(bsz, num_blocks, nq, block_size)
-        .transpose(1, 2)
-        .reshape(bsz, nq, draft_len)
-    )
-    return o_blk, m_blk, s_blk
-
-
-def _block_local_fa_backward(
-    q: torch.Tensor,
-    k_draft: torch.Tensor,
-    v_draft: torch.Tensor,
-    d_out: torch.Tensor,
-    o_global: torch.Tensor,
-    m_global: torch.Tensor,
-    s_global: torch.Tensor,
-    *,
-    num_blocks: int,
-    block_size: int,
-    blk_atten_mask: torch.Tensor,
-    scale: float,
-    backend: str,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Zero-copy BSND ``npu_fusion_attention_grad`` over ``[B * num_blocks, K, N, D]``."""
-    bsz, draft_len, nq, head_dim = q.shape
-    nkv = k_draft.shape[2]
-    num_total_blocks = bsz * num_blocks
-
-    q_blk = q.view(num_total_blocks, block_size, nq, head_dim)
-    k_blk = k_draft.view(num_total_blocks, block_size, nkv, head_dim)
-    v_blk = v_draft.view(num_total_blocks, block_size, nkv, head_dim)
-    dy_blk = d_out.view(num_total_blocks, block_size, nq, head_dim)
-    out_blk = o_global.view(num_total_blocks, block_size, nq, head_dim)
-    m_blk = (
-        m_global.view(bsz, nq, num_blocks, block_size)
-        .transpose(1, 2)
-        .reshape(num_total_blocks, nq, block_size)
-        .contiguous()
-    )
-    s_blk = (
-        s_global.view(bsz, nq, num_blocks, block_size)
-        .transpose(1, 2)
-        .reshape(num_total_blocks, nq, block_size)
-        .contiguous()
-    )
-    dq_4d, dk_4d, dv_4d = _context_attention_backward(
-        q_blk,
-        k_blk,
-        v_blk,
-        dy_blk,
-        out_blk,
-        blk_atten_mask,
-        m_blk,
-        s_blk,
-        scale,
-        backend,
-    )
-    return (
-        dq_4d.view(bsz, draft_len, nq, head_dim),
-        dk_4d.view(bsz, draft_len, nkv, head_dim),
-        dv_4d.view(bsz, draft_len, nkv, head_dim),
-    )
-
-
 def _merge_ctx_and_blk(
     o_ctx: torch.Tensor,
     m_ctx: torch.Tensor,
@@ -1019,33 +901,27 @@ def _merge_ctx_and_blk(
     o_blk: torch.Tensor,
     m_blk: torch.Tensor,
     s_blk: torch.Tensor,
-    row_has_ctx: Optional[torch.Tensor],
+    row_has_ctx: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Numerically stable online-softmax merge of context and block outputs.
+    """Single batched online-softmax merge of context and block outputs.
 
-    When ``row_has_ctx is None`` every row is guaranteed to have valid context,
-    skipping all ``torch.where`` (``SelectV2``) ops. Because ``w_ctx, w_blk``
-    are non-negative convex weights summing to 1, blending ``o_ctx`` and
-    ``o_blk`` in ``o_ctx.dtype`` avoids two 32 MB FP32 full-tensor casts.
+    Because ``w_ctx, w_blk`` are non-negative convex weights summing to 1,
+    blending ``o_ctx`` and ``o_blk`` in ``o_ctx.dtype`` avoids two 32 MB FP32
+    full-tensor casts per layer.
     """
+    has_ctx_bn = row_has_ctx[:, None, :]
     m_pair = torch.maximum(m_ctx, m_blk)
-    if row_has_ctx is None:
-        alpha_ctx = s_ctx * torch.exp(m_ctx - m_pair)
-        alpha_blk = s_blk * torch.exp(m_blk - m_pair)
-        m_global = m_pair
-    else:
-        has_ctx_bn = row_has_ctx[:, None, :]
-        alpha_ctx = torch.where(
-            has_ctx_bn,
-            s_ctx * torch.exp(m_ctx - m_pair),
-            torch.zeros_like(s_ctx),
-        )
-        alpha_blk = torch.where(
-            has_ctx_bn,
-            s_blk * torch.exp(m_blk - m_pair),
-            s_blk,
-        )
-        m_global = torch.where(has_ctx_bn, m_pair, m_blk)
+    alpha_ctx = torch.where(
+        has_ctx_bn,
+        s_ctx * torch.exp(m_ctx - m_pair),
+        torch.zeros_like(s_ctx),
+    )
+    alpha_blk = torch.where(
+        has_ctx_bn,
+        s_blk * torch.exp(m_blk - m_pair),
+        s_blk,
+    )
+    m_global = torch.where(has_ctx_bn, m_pair, m_blk)
     s_global = alpha_ctx + alpha_blk
     w_ctx = alpha_ctx / s_global
     w_blk = alpha_blk / s_global
@@ -1068,7 +944,6 @@ class _DFlashSplitAttentionFunction(torch.autograd.Function):
         spec: DFlashSplitAttentionSpec,
         scale: float,
         context_backend: str,
-        block_impl: str,
     ) -> torch.Tensor:
         q_c = q.contiguous()
         k_ctx_c = k_ctx.contiguous()
@@ -1082,35 +957,20 @@ class _DFlashSplitAttentionFunction(torch.autograd.Function):
             ctx.spec = spec
             ctx.scale = scale
             ctx.context_backend = context_backend
-            ctx.block_impl = block_impl
             ctx.has_context_work = False
             ctx.save_for_backward(q_c, k_ctx_c, v_ctx_c, k_draft_c, v_draft_c)
             return out
 
-        if block_impl == "fa":
-            assert spec.blk_atten_mask is not None
-            o_blk, m_blk, s_blk = _block_local_fa_forward(
-                q_c,
-                k_draft_c,
-                v_draft_c,
-                num_blocks=spec.num_blocks,
-                block_size=spec.block_size,
-                blk_atten_mask=spec.blk_atten_mask,
-                scale=scale,
-                backend=context_backend,
-            )
-            p_blk_local = torch.empty(0, dtype=q_c.dtype, device=q_c.device)
-        else:
-            o_blk, m_blk, s_blk, p_blk_local = _block_local_bmm_forward(
-                q_c,
-                k_draft_c,
-                v_draft_c,
-                num_blocks=spec.num_blocks,
-                block_size=spec.block_size,
-                block_keep_mask=spec.block_keep_mask,
-                eye_mask=spec.eye_mask,
-                scale=scale,
-            )
+        o_blk, m_blk, s_blk, p_blk_local = _block_local_bmm_forward(
+            q_c,
+            k_draft_c,
+            v_draft_c,
+            num_blocks=spec.num_blocks,
+            block_size=spec.block_size,
+            block_keep_mask=spec.block_keep_mask,
+            eye_mask=spec.eye_mask,
+            scale=scale,
+        )
 
         has_context_work = spec.ctx_len > 0 and not (
             spec.doc_slices is not None and len(spec.doc_slices) == 0
@@ -1123,74 +983,46 @@ class _DFlashSplitAttentionFunction(torch.autograd.Function):
             w_blk_global = torch.ones_like(m_blk)
             m_ctx_raw = torch.empty(0, dtype=torch.float32, device=q_c.device)
             s_ctx_raw = torch.empty(0, dtype=torch.float32, device=q_c.device)
-        elif spec.doc_slices is not None:
-            o_global = o_blk.clone()
-            m_global = m_blk.clone()
-            s_global = s_blk.clone()
-            w_blk_global = (
-                torch.ones_like(m_blk)
-                if block_impl != "fa"
-                else torch.empty(0, dtype=torch.float32, device=q_c.device)
-            )
-            needs_raw_ctx_stats = any(not sl.all_have_ctx for sl in spec.doc_slices)
-            if needs_raw_ctx_stats:
+        else:
+            if spec.doc_slices is not None:
+                o_ctx = torch.zeros_like(q_c)
                 m_ctx_raw = torch.zeros(
                     (bsz, nq, draft_len), dtype=torch.float32, device=q_c.device
                 )
                 s_ctx_raw = torch.ones(
                     (bsz, nq, draft_len), dtype=torch.float32, device=q_c.device
                 )
-            else:
-                m_ctx_raw = torch.empty(0, dtype=torch.float32, device=q_c.device)
-                s_ctx_raw = torch.empty(0, dtype=torch.float32, device=q_c.device)
-
-            for doc_slice in spec.doc_slices:
-                qs, qe = doc_slice.q_start, doc_slice.q_end
-                ks, ke = doc_slice.kv_start, doc_slice.kv_end
-                q_s = q_c[:, qs:qe].contiguous()
-                k_s = k_ctx_c[:, ks:ke].contiguous()
-                v_s = v_ctx_c[:, ks:ke].contiguous()
-                o_s, m_s, s_s = _context_attention_forward(
-                    q_s, k_s, v_s, doc_slice.atten_mask, scale, context_backend
-                )
-                o_m, m_m, s_m, w_blk_s = _merge_ctx_and_blk(
-                    o_s,
-                    m_s,
-                    s_s,
-                    o_blk[:, qs:qe],
-                    m_blk[:, :, qs:qe],
-                    s_blk[:, :, qs:qe],
-                    None if doc_slice.all_have_ctx else doc_slice.row_has_ctx,
-                )
-                o_global[:, qs:qe] = o_m
-                m_global[:, :, qs:qe] = m_m
-                s_global[:, :, qs:qe] = s_m
-                if block_impl != "fa":
-                    w_blk_global[:, :, qs:qe] = w_blk_s
-                if not doc_slice.all_have_ctx:
+                for doc_slice in spec.doc_slices:
+                    qs, qe = doc_slice.q_start, doc_slice.q_end
+                    ks, ke = doc_slice.kv_start, doc_slice.kv_end
+                    q_s = q_c[:, qs:qe].contiguous()
+                    k_s = k_ctx_c[:, ks:ke].contiguous()
+                    v_s = v_ctx_c[:, ks:ke].contiguous()
+                    o_s, m_s, s_s = _context_attention_forward(
+                        q_s, k_s, v_s, doc_slice.atten_mask, scale, context_backend
+                    )
+                    o_ctx[:, qs:qe] = o_s
                     m_ctx_raw[:, :, qs:qe] = m_s
                     s_ctx_raw[:, :, qs:qe] = s_s
-        else:
-            assert spec.ctx_atten_mask is not None
+            else:
+                assert spec.ctx_atten_mask is not None
+                o_ctx, m_ctx_raw, s_ctx_raw = _context_attention_forward(
+                    q_c,
+                    k_ctx_c,
+                    v_ctx_c,
+                    spec.ctx_atten_mask,
+                    scale,
+                    context_backend,
+                )
+
             assert spec.row_has_ctx is not None
-            o_ctx, m_ctx_raw, s_ctx_raw = _context_attention_forward(
-                q_c,
-                k_ctx_c,
-                v_ctx_c,
-                spec.ctx_atten_mask,
-                scale,
-                context_backend,
-            )
             o_global, m_global, s_global, w_blk_global = _merge_ctx_and_blk(
                 o_ctx, m_ctx_raw, s_ctx_raw, o_blk, m_blk, s_blk, spec.row_has_ctx
             )
-            if block_impl == "fa":
-                w_blk_global = torch.empty(0, dtype=torch.float32, device=q_c.device)
 
         ctx.spec = spec
         ctx.scale = scale
         ctx.context_backend = context_backend
-        ctx.block_impl = block_impl
         ctx.has_context_work = has_context_work
         if any(ctx.needs_input_grad[:5]):
             ctx.save_for_backward(
@@ -1214,7 +1046,6 @@ class _DFlashSplitAttentionFunction(torch.autograd.Function):
         spec: DFlashSplitAttentionSpec = ctx.spec
         scale: float = ctx.scale
         context_backend: str = ctx.context_backend
-        block_impl: str = ctx.block_impl
         saved = ctx.saved_tensors
 
         if len(saved) == 5:
@@ -1225,7 +1056,6 @@ class _DFlashSplitAttentionFunction(torch.autograd.Function):
                 torch.zeros_like(v_ctx_c),
                 torch.zeros_like(k_draft_c),
                 torch.zeros_like(v_draft_c),
-                None,
                 None,
                 None,
                 None,
@@ -1247,35 +1077,18 @@ class _DFlashSplitAttentionFunction(torch.autograd.Function):
         ) = saved
         d_out = grad_output.to(dtype=q_c.dtype).contiguous()
 
-        if block_impl == "fa":
-            assert spec.blk_atten_mask is not None
-            dq_blk, dk_draft, dv_draft = _block_local_fa_backward(
-                q_c,
-                k_draft_c,
-                v_draft_c,
-                d_out,
-                o_global,
-                m_global,
-                s_global,
-                num_blocks=spec.num_blocks,
-                block_size=spec.block_size,
-                blk_atten_mask=spec.blk_atten_mask,
-                scale=scale,
-                backend=context_backend,
-            )
-        else:
-            dq_blk, dk_draft, dv_draft = _block_local_bmm_backward(
-                q_c,
-                k_draft_c,
-                v_draft_c,
-                d_out,
-                o_global,
-                p_blk_local,
-                w_blk_global,
-                num_blocks=spec.num_blocks,
-                block_size=spec.block_size,
-                scale=scale,
-            )
+        dq_blk, dk_draft, dv_draft = _block_local_bmm_backward(
+            q_c,
+            k_draft_c,
+            v_draft_c,
+            d_out,
+            o_global,
+            p_blk_local,
+            w_blk_global,
+            num_blocks=spec.num_blocks,
+            block_size=spec.block_size,
+            scale=scale,
+        )
 
         if not ctx.has_context_work:
             return (
@@ -1284,7 +1097,6 @@ class _DFlashSplitAttentionFunction(torch.autograd.Function):
                 torch.zeros_like(v_ctx_c),
                 dk_draft,
                 dv_draft,
-                None,
                 None,
                 None,
                 None,
@@ -1346,7 +1158,6 @@ class _DFlashSplitAttentionFunction(torch.autograd.Function):
                 None,
                 None,
                 None,
-                None,
             )
 
         assert spec.ctx_atten_mask is not None
@@ -1383,7 +1194,6 @@ class _DFlashSplitAttentionFunction(torch.autograd.Function):
             None,
             None,
             None,
-            None,
         )
 
 
@@ -1397,7 +1207,6 @@ def dflash_split_attention(
     spec: DFlashSplitAttentionSpec,
     scale: float,
     context_backend: str = "auto",
-    block_impl: str | None = None,
 ) -> torch.Tensor:
     """Compute exact DFlash dual-source attention in ``BSND`` layout.
 
@@ -1411,14 +1220,11 @@ def dflash_split_attention(
         scale: Attention logit scale (``1 / sqrt(head_dim)``).
         context_backend: ``"auto"`` (uses ``"npu"`` on NPU devices and
             ``"eager_ref"`` otherwise), ``"npu"``, or ``"eager_ref"``.
-        block_impl: ``"bmm"`` or ``"fa"``; defaults to
-            :func:`dflash_block_attn_impl`.
     """
     if context_backend == "auto":
         resolved_backend = "npu" if q.device.type == "npu" else "eager_ref"
     else:
         resolved_backend = context_backend
-    resolved_block_impl = dflash_block_attn_impl() if block_impl is None else block_impl
     return _DFlashSplitAttentionFunction.apply(
         q,
         k_ctx,
@@ -1428,5 +1234,4 @@ def dflash_split_attention(
         spec,
         float(scale),
         resolved_backend,
-        resolved_block_impl,
     )
