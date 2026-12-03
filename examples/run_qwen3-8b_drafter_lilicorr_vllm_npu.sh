@@ -38,7 +38,9 @@ TRAIN_LOGGERS=${TRAIN_LOGGERS:-'["console"]'}
 
 draft_train_gpus_per_node=${TRAIN_GPUS:-2}
 
-DATA_SOURCE=${DATA_SOURCE:-online} # online | saved_hidden
+# LiLiCorr currently supports online hidden-state sampling only. saved_hidden
+# reference training is rejected by the launcher; see docs/usage.md.
+DATA_SOURCE=${DATA_SOURCE:-online} # online only for LiLiCorr
 MODEL_PATH=${MODEL_PATH:-/path/to/Qwen3-8B}
 TRAIN_FILE=${TRAIN_FILE:-/path/to/train_file.jsonl}
 DRAFTER_PATH=${DRAFTER_PATH:-}

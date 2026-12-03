@@ -1,0 +1,21 @@
+THIRD-PARTY NOTICES
+
+This repository is distributed under the Apache License, Version 2.0 (see
+LICENSE).
+
+LiLiCorr training and modeling code
+------------------------------------
+
+Files under verl_speco/models/lilicorr/ and the LiLiCorr lattice-head and
+block-loss code under verl_speco/backends/lilicorr_trainer_backend.py are a
+port and adaptation of:
+
+  speculators
+  https://github.com/NVIDIA/speculators
+  commit d8c73a88
+  Apache License, Version 2.0
+
+The speculators LiLiCorr implementation is itself derived from NVIDIA ModelOpt.
+The upstream copyright and Apache-2.0 license notices are retained in the
+source-file headers. This notice is provided for attribution and does not
+modify the Apache-2.0 license terms.

@@ -1248,16 +1248,8 @@ async def _run_standalone_draft_training_async(
         )
         activated = await trainer.activate_training_model()
         if not activated:
-            err = getattr(trainer, "last_activation_error", None)
-            logger.error(
-                "[standalone rank=%s] activate_training_model returned False: "
-                "last_activation_error=%r",
-                rank,
-                err,
-            )
             raise RuntimeError(
-                f"Failed to activate standalone drafter trainer on rank={rank}: "
-                f"last_activation_error={err}"
+                f"Failed to activate standalone drafter trainer on rank={rank}"
             )
         logger.info(
             "[standalone rank=%s] drafter model activated elapsed=%.3fs",
@@ -4378,7 +4370,7 @@ def _validate_reference_part_loss_recipe(trainer):
     """Refuse known non-additive model recipes until their reduction is implemented."""
     backend = getattr(trainer, "backend", None)
     model_type = getattr(backend, "model_type", None)
-    if model_type not in {"dspark", "dflash2"}:
+    if model_type not in {"dspark", "dflash2", "lilicorr"}:
         if getattr(backend, "reference_parts_additive", False) is True:
             return
         raise ValueError("Reference part loss recipe is not validated for this backend")
@@ -6014,15 +6006,8 @@ def _next_batch_across_ranks(
         timings["rank_ready_sync_time"] = time.perf_counter() - sync_started
     if any_failed:
         if local_error is not None:
-            logger.error(
-                "[standalone rank=%s] local batch error: %r",
-                rank,
-                local_error,
-                exc_info=local_error,
-            )
             raise RuntimeError(
-                f"Standalone target-feature producer failed on rank={rank}: "
-                f"{type(local_error).__name__}: {local_error}; "
+                f"Standalone target-feature producer failed on rank={rank}; "
                 "all ranks are stopping before the next training collective"
             ) from local_error
         raise RuntimeError(

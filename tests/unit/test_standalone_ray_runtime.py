@@ -2893,7 +2893,7 @@ def test_driver_validates_retried_metadata_batch_identity(monkeypatch, conflict)
 
 @pytest.mark.parametrize("tail_count,algorithm,ack_mode", [
     (1, "DSPARK", "valid"), (1, "DFLASH", "valid"), (1, "EAGLE3", "valid"),
-    (1, "DFLASH2", "valid"),
+    (1, "DFLASH2", "valid"), (1, "LILICORR", "valid"),
     (1, "UNKNOWN", "valid"), (3, "DSPARK", "valid"),
     (1, "DSPARK", "missing"), (1, "DSPARK", "stale"),
     (1, "DSPARK", "missing_applied"), (1, "DSPARK", "stale_applied"),

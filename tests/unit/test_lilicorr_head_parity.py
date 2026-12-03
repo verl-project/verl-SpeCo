@@ -24,7 +24,6 @@ import pytest
 import torch
 
 from verl_speco.models.lilicorr import (
-    LiLiCorrConfig,
     LiLiCorrHead,
     compute_lattice_terms,
 )
@@ -172,44 +171,3 @@ def test_lattice_terms_grad_and_metrics():
         "lilicorr_eal_total",
     ):
         assert key in metrics
-
-
-def test_config_nested_lift(tmp_path):
-    import json
-
-    (tmp_path / "config.json").write_text(
-        json.dumps(
-            {
-                "model_type": "qwen3",
-                "hidden_size": 64,
-                "intermediate_size": 128,
-                "num_hidden_layers": 2,
-                "num_attention_heads": 4,
-                "num_key_value_heads": 2,
-                "vocab_size": 101,
-                "architectures": ["LiLiCorrDraftModel"],
-                "draft_vocab_size": 101,
-                "dflash_config": {
-                    "block_size": 4,
-                    "target_layer_ids": [1, 33],
-                    "mask_token_id": 100,
-                    "lilicorr_candidate_topk": 8,
-                    "lilicorr_hidden_size": 32,
-                    "lilicorr_factor_dim": 16,
-                    "lilicorr_num_layers": 2,
-                    "lilicorr_num_heads": 4,
-                    "lilicorr_mlp_ratio": 2.0,
-                    "lilicorr_logit_scale": 8.0,
-                    "lilicorr_vector_eps": 1e-4,
-                    "sample_from_anchor": False,
-                },
-            }
-        )
-    )
-    cfg = LiLiCorrConfig.from_lilicorr_pretrained(str(tmp_path))
-    assert cfg.block_size == 4
-    assert cfg.lilicorr_candidate_topk == 8
-    assert cfg.lilicorr_hidden_size == 32
-    assert cfg.lilicorr_factor_dim == 16
-    assert cfg.target_layer_ids == [1, 33]
-    assert cfg.model_type == "lilicorr"

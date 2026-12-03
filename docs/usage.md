@@ -196,7 +196,10 @@ vLLM dispatch on the checkpoint's `LiLiCorrDraftModel` architecture. The
 checkpoint must keep the full verifier vocabulary, use
 `num_speculative_tokens = lilicorr_block_size - 1`, and run with eager mode
 (forced by the overlay). SGLang does not ship a LiLiCorr speculator; the
-overlay rejects that combination.
+overlay rejects that combination. LiLiCorr currently supports only
+`DATA_SOURCE=online` in the standalone recipe; `saved_hidden` is rejected with a
+message that points back to online training or to a DSpark/DFlash/DFlash2/EAGLE3
+saved-hidden recipe.
 
 For vLLM DSpark on GPU, use vLLM main. The NPU example uses vLLM's V1 engine
 with the native vLLM-Ascend ModelRunnerV2 DSpark implementation. The pinned

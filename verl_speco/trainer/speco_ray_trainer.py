@@ -6137,7 +6137,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             _get_nested(drafter_cfg, ("speculative_algorithm",), "") or ""
         ).upper()
         if (
-            algorithm in {"DSPARK", "DFLASH"}
+            algorithm in {"DSPARK", "DFLASH", "LILICORR"}
             and resolve_drafter_hidden_states_layout(algorithm, training_cfg)
             == "dflash_aux_plus_last"
         ):

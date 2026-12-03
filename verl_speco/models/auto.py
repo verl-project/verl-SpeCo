@@ -13,8 +13,8 @@
 # limitations under the License.
 import json
 import os
-from typing import Union
 
+from typing import Union
 from transformers import AutoModelForCausalLM as AutoModelForCausalLMBase
 from transformers import (
     LlamaConfig,
@@ -24,6 +24,7 @@ from transformers import (
 
 from .dflash import DFlashConfig
 from .eagle.llama_eagle import LlamaForCausalLMEagle3
+
 
 _EAGLE3_ARCHITECTURE_ALIASES = {
     "LlamaForCausalLMEagle3",
@@ -52,7 +53,6 @@ _DFLASH2_ARCHITECTURE_ALIASES = {
 _LILICORR_ARCHITECTURE_ALIASES = {
     "LiLiCorrDraftModel",
     "LiLiCorrSpeculator",
-    "Qwen3LiLiCorrModel",
 }
 
 

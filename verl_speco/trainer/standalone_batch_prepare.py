@@ -349,7 +349,7 @@ def prepare_owned_anchor_window(
         else FileHiddenStatesStore()
     )
     algorithm = _validate_reference_contracts([tag], feature_contract, store)
-    if algorithm not in {"DSPARK", "DFLASH2"}:
+    if algorithm not in {"DSPARK", "DFLASH2", "LILICORR"}:
         raise ValueError(
             "Owned anchor windows currently require the block training backend"
         )
@@ -460,6 +460,7 @@ def scan_owned_anchor_inputs(
     if _validate_reference_contracts([tag], feature_contract, store) not in {
         "DSPARK",
         "DFLASH2",
+        "LILICORR",
     }:
         raise ValueError(
             "Owned anchor scanning currently requires the block training backend"

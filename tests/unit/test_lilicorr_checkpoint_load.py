@@ -15,9 +15,13 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
+from omegaconf import OmegaConf
 
+from verl_speco.backends import lilicorr_trainer_backend as backend_module
 from verl_speco.backends.lilicorr_trainer_backend import LiLiCorrTrainerBackend
 from verl_speco.models.lilicorr import LiLiCorrConfig, LiLiCorrDraftModel
 
@@ -79,3 +83,105 @@ def test_complete_state_passes():
     _backend()._validate_normalized_state(
         draft_model, draft_model.state_dict(), "released-checkpoint"
     )
+
+
+def test_build_model_fallback_uses_checkpoint_block_size(tmp_path, monkeypatch):
+    draft_path = tmp_path / "draft"
+    draft_path.mkdir()
+    (draft_path / "config.json").write_text("{}")
+    backend = object.__new__(LiLiCorrTrainerBackend)
+    backend.config = OmegaConf.create(
+        {
+            "model": {"path": str(tmp_path / "target")},
+            "rollout": {
+                "drafter": {
+                    "model_path": str(draft_path),
+                    "training": {},
+                }
+            },
+        }
+    )
+    drafter_config = _tiny_model().config
+    drafter_config.block_size = 8
+    monkeypatch.setattr(
+        backend_module.LiLiCorrConfig,
+        "from_lilicorr_pretrained",
+        staticmethod(lambda path: drafter_config),
+    )
+    monkeypatch.setattr(backend, "_get_target_hf_config", lambda: None)
+    monkeypatch.setattr(
+        backend, "_normalize_dflash_config", lambda config, *args: config
+    )
+    monkeypatch.setattr(backend, "_load_draft_state_dict", lambda path: {})
+    monkeypatch.setattr(backend, "_normalize_draft_state_dict", lambda state: state)
+    monkeypatch.setattr(backend, "_load_draft_checkpoint", lambda *args, **kwargs: None)
+    monkeypatch.setattr(backend, "_build_target_lm_head", lambda *args: None)
+    fake_draft = SimpleNamespace(
+        load_embedding=lambda *args: None,
+        freeze_embedding=lambda: None,
+    )
+    monkeypatch.setattr(backend_module, "LiLiCorrDraftModel", lambda config: fake_draft)
+    captured = {}
+
+    class FakeTrainingModel:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(backend_module, "LiLiCorrTrainingModel", FakeTrainingModel)
+
+    model, _ = backend.build_model()
+
+    assert isinstance(model, FakeTrainingModel)
+    assert captured["block_size"] == 8
+
+
+def test_build_model_rejects_explicit_block_size_mismatch(tmp_path, monkeypatch):
+    draft_path = tmp_path / "draft"
+    draft_path.mkdir()
+    (draft_path / "config.json").write_text("{}")
+    backend = object.__new__(LiLiCorrTrainerBackend)
+    backend.config = OmegaConf.create(
+        {
+            "model": {"path": str(tmp_path / "target")},
+            "rollout": {
+                "drafter": {
+                    "model_path": str(draft_path),
+                    "training": {"lilicorr_block_size": 16},
+                }
+            },
+        }
+    )
+    drafter_config = _tiny_model().config
+    drafter_config.block_size = 8
+    monkeypatch.setattr(
+        backend_module.LiLiCorrConfig,
+        "from_lilicorr_pretrained",
+        staticmethod(lambda path: drafter_config),
+    )
+    monkeypatch.setattr(backend, "_get_target_hf_config", lambda: None)
+    monkeypatch.setattr(
+        backend, "_normalize_dflash_config", lambda config, *args: config
+    )
+    monkeypatch.setattr(backend, "_load_draft_state_dict", lambda path: {})
+    monkeypatch.setattr(backend, "_normalize_draft_state_dict", lambda state: state)
+
+    with pytest.raises(ValueError, match="does not match the checkpoint"):
+        backend.build_model()
+
+
+def test_checkpoint_load_strips_model_prefix_and_filters_shapes(tmp_path):
+    source = _tiny_model()
+    state = source.state_dict()
+    on_disk = {f"model.{key}": value.clone() for key, value in state.items()}
+    on_disk["model.lilicorr.unexpected"] = torch.zeros(3, 7)
+    torch.save(on_disk, tmp_path / "pytorch_model.bin")
+
+    loaded = _tiny_model()
+    with torch.no_grad():
+        for param in loaded.parameters():
+            param.zero_()
+    _backend()._load_draft_checkpoint(loaded, str(tmp_path))
+
+    loaded_state = loaded.state_dict()
+    for key, expected in state.items():
+        torch.testing.assert_close(loaded_state[key], expected)

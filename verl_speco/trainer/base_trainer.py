@@ -1851,7 +1851,15 @@ class DrafterBaseTrainer:
         pending_target_weight = self._pending_target_lm_head_weight
         if (
             getattr(self.backend, "model_type", None)
-            in {"eagle3", "dflash", "dflash2", "dspark", "dsv4_dspark", "domino"}
+            in {
+                "eagle3",
+                "dflash",
+                "dflash2",
+                "dspark",
+                "dsv4_dspark",
+                "domino",
+                "lilicorr",
+            }
             and torch.is_tensor(pending_target_weight)
             and pending_target_weight.dim() == 2
         ):

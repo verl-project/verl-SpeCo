@@ -135,7 +135,6 @@ def test_directory_launch_uses_manifest_layers_and_no_online_services(
     dataset, monkeypatch
 ):
     from verl_speco import standalone_ray_runtime as runtime
-    from verl_speco import standalone_tq_training_launcher as launcher
 
     from verl_speco.producer import hidden_states_store
 
@@ -299,7 +298,9 @@ def test_dflash2_saved_hidden_resume_validates_producer_recipe(dataset, tmp_path
 
     root, _ = dataset
     manifest = root / "manifest.jsonl"
-    entries = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines()]
+    entries = [
+        json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines()
+    ]
     for entry in entries:
         entry["feature_contract"].update(
             algorithm="DFLASH2", hidden_states_layout="dflash_aux", target_layer_ids=[0]
@@ -342,8 +343,15 @@ def test_saved_hidden_resume_preserves_deterministic_publication(dataset, tmp_pa
     producer.update(deterministic_publication=True, max_samples=2)
     checkpoint = tmp_path / "checkpoint"
     save_standalone_resume(
-        checkpoint, [0], optimizer_step=1, input_path=dataset[0],
-        producer_shuffle={"shuffle": False, "shuffle_seed": 42, "deterministic_publication": True},
+        checkpoint,
+        [0],
+        optimizer_step=1,
+        input_path=dataset[0],
+        producer_shuffle={
+            "shuffle": False,
+            "shuffle_seed": 42,
+            "deterministic_publication": True,
+        },
     )
     producer.resume_checkpoint_path = str(checkpoint)
     _, resumed = asyncio.run(collect(config))
@@ -356,7 +364,24 @@ def test_saved_hidden_resume_preserves_deterministic_publication(dataset, tmp_pa
 def test_saved_hidden_rejects_source_proportional_order(dataset):
     _, config, _ = pipeline(dataset)
     config.speco.standalone_tq_producer.source_proportional_field = "source"
-    with pytest.raises(ValueError, match="saved_hidden does not support source_proportional_field"):
+    with pytest.raises(
+        ValueError, match="saved_hidden does not support source_proportional_field"
+    ):
+        asyncio.run(collect(config))
+
+
+def test_lilicorr_saved_hidden_launcher_points_to_online(dataset):
+    with pytest.raises(ValueError, match="does not support saved_hidden.*online"):
+        pipeline(
+            dataset,
+            ["actor_rollout_ref.rollout.drafter.speculative_algorithm=LILICORR"],
+        )
+
+
+def test_lilicorr_saved_hidden_producer_points_to_online(dataset):
+    _, config, _ = pipeline(dataset)
+    config.actor_rollout_ref.rollout.drafter.speculative_algorithm = "LILICORR"
+    with pytest.raises(ValueError, match="does not support saved_hidden.*online"):
         asyncio.run(collect(config))
 
 
@@ -480,12 +505,18 @@ def test_saved_filter_preserves_original_occurrence_numbers(dataset, raw_capture
         for entry in entries:
             stored = entry["feature_contract"]
             entry["feature_contract"] = {
-                name: stored[name] for name in (
-                    "target_model_id", "target_model_revision", "tokenizer_fingerprint",
-                    "target_num_hidden_layers", "vllm_aux_hidden_state_layer_ids",
+                name: stored[name]
+                for name in (
+                    "target_model_id",
+                    "target_model_revision",
+                    "tokenizer_fingerprint",
+                    "target_num_hidden_layers",
+                    "vllm_aux_hidden_state_layer_ids",
                 )
             }
-            entry["feature_contract"].update(contract_type="raw_capture", include_final_hidden=True)
+            entry["feature_contract"].update(
+                contract_type="raw_capture", include_final_hidden=True
+            )
     entries[1]["request"]["loss_mask"] = [0.0, 0.0, 0.0, 1.0]
     manifest.write_text("".join(json.dumps(entry) + "\n" for entry in entries))
     _, producer, _ = pipeline(dataset)
@@ -513,7 +544,9 @@ def test_saved_checkpoint_relocation_and_weight_replacement(dataset, raw_capture
     entries = load_raw_hidden_manifest(root)
     if raw_capture:
         for entry in entries:
-            entry["feature_contract"].update(contract_type="raw_capture", include_final_hidden=True)
+            entry["feature_contract"].update(
+                contract_type="raw_capture", include_final_hidden=True
+            )
         manifest.write_text(
             "".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8"
         )
@@ -522,9 +555,13 @@ def test_saved_checkpoint_relocation_and_weight_replacement(dataset, raw_capture
 
     _, producer, consumer = pipeline((root, relocated))
     _, references = asyncio.run(collect(producer))
-    assert Path(references[0]["tag"]["feature_contract"]["target_model_id"]) == relocated
+    assert (
+        Path(references[0]["tag"]["feature_contract"]["target_model_id"]) == relocated
+    )
     assert Path(consumer.actor_rollout_ref.model.path) == relocated
-    assert load_raw_hidden_manifest(root)[0]["feature_contract"]["target_model_id"] == str(target)
+    assert load_raw_hidden_manifest(root)[0]["feature_contract"][
+        "target_model_id"
+    ] == str(target)
 
     for checkpoint in (target, relocated):
         (checkpoint / "model.safetensors").write_bytes(b"checkpoint-b")

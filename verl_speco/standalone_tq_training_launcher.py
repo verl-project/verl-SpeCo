@@ -1482,7 +1482,9 @@ def build_pipeline_commands(
 
         if config.algorithm not in {"DSPARK", "DFLASH", "DFLASH2", "EAGLE3"}:
             raise ValueError(
-                "saved_hidden supports DSPARK, DFLASH, DFLASH2 and EAGLE3 reference training"
+                f"{config.algorithm} does not support saved_hidden reference "
+                "training; set speco.draft_training.data_source=online, or use "
+                "DSPARK/DFLASH/DFLASH2/EAGLE3 for saved_hidden reference training"
             )
         use_logits = (
             _find_override(
@@ -2307,7 +2309,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         finally:
             ray_session.close()
     except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
-        logger.exception("Standalone TQ training failed: %s", exc)
+        logger.error("Standalone TQ training failed: %s", exc)
         return 2
 
 

@@ -30,12 +30,12 @@ from verl_speco.models.lilicorr import LiLiCorrHead, compute_lattice_terms
 _GOLDEN_PATH = os.path.join(os.path.dirname(__file__), "data", "lilicorr_golden.json")
 
 
-def _head() -> LiLiCorrHead:
+def _head(*, candidate_topk: int = 2) -> LiLiCorrHead:
     torch.manual_seed(7)
     head = LiLiCorrHead(
         model_hidden_size=8,
         block_size=4,
-        candidate_topk=2,
+        candidate_topk=candidate_topk,
         hidden_size=8,
         factor_dim=4,
         num_layers=1,
@@ -86,7 +86,7 @@ def test_head_matches_golden_tensors():
 
 def test_lattice_terms_match_golden_metrics():
     golden = json.load(open(_GOLDEN_PATH, encoding="utf-8"))
-    head = _head()
+    head = _head(candidate_topk=17)
     embed = torch.nn.Embedding(17, 8)
     lm_head = torch.nn.Linear(8, 17, bias=False)
     torch.manual_seed(5)
@@ -111,6 +111,9 @@ def test_lattice_terms_match_golden_metrics():
     assert torch.allclose(
         loss, torch.tensor(golden["lattice"]["loss"]), atol=1e-5, rtol=1e-5
     )
+    assert metrics["lilicorr_supervised_token_count"].item() > 0
+    assert metrics["lilicorr_ce_sum"].item() > 0
+    assert metrics["lilicorr_penalty_sum"].item() > 0
     for key, expected in golden["lattice"].items():
         if key == "loss":
             continue

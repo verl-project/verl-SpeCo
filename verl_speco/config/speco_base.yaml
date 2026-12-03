@@ -649,6 +649,7 @@ actor_rollout_ref:
         lilicorr_num_anchors: 128
         lilicorr_loss_decay_gamma: 7.0
         lilicorr_max_window: 3072
+        lilicorr_sliding_window: null
         lilicorr_num_hidden_layers: 5
         lilicorr_num_target_layers: 5
         lilicorr_backbone_hidden_size: null

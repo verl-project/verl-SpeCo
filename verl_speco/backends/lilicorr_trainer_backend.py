@@ -45,6 +45,47 @@ from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 logger = logging.getLogger(__name__)
 
 
+def _lilicorr_sliding_window(training_cfg) -> object:
+    window = training_cfg.get("lilicorr_sliding_window", None)
+    if window is None:
+        window = training_cfg.get("dflash_sliding_window", None)
+    return window
+
+
+def _reject_lilicorr_loss_override(training_cfg, key: str, default) -> None:
+    value = training_cfg.get(key, default)
+    if value is None:
+        value = default
+    if isinstance(default, bool):
+        current, expected = bool(value), bool(default)
+    elif isinstance(default, (int, float)):
+        current, expected = float(value), float(default)
+    else:
+        current = str(value).strip().lower()
+        expected = str(default).strip().lower()
+    if current != expected:
+        raise ValueError(
+            f"LiLiCorr does not support {key}={value!r}; use DFlash/DSpark "
+            "or remove the override."
+        )
+
+
+def _validate_lilicorr_loss_config(training_cfg) -> None:
+    _reject_lilicorr_loss_override(training_cfg, "dflash_front_position_weight", 1.0)
+    _reject_lilicorr_loss_override(training_cfg, "dflash_front_position_count", 0)
+    _reject_lilicorr_loss_override(
+        training_cfg, "dflash_per_position_loss_weight", "fixed_exp_decay"
+    )
+    _reject_lilicorr_loss_override(training_cfg, "dflash_ce_loss_alpha", 1.0)
+    _reject_lilicorr_loss_override(training_cfg, "dflash_lk_loss_alpha", 0.0)
+    _reject_lilicorr_loss_override(training_cfg, "dflash_dpace_alpha", 0.5)
+    _reject_lilicorr_loss_override(training_cfg, "lk_temperature", 1.0)
+    _reject_lilicorr_loss_override(training_cfg, "dflash_lk_loss_type", "alpha")
+    _reject_lilicorr_loss_override(training_cfg, "dflash_lk_hybrid_eta", 3.0)
+    _reject_lilicorr_loss_override(training_cfg, "lk_chunk_size", 1024)
+    _reject_lilicorr_loss_override(training_cfg, "dflash_loss_mode", "full_vocab")
+
+
 class LiLiCorrTrainingModel(DFlashTrainingModel):
     """DFlash training wrapper plus the LiLiCorr lattice objective.
 
@@ -88,7 +129,7 @@ class LiLiCorrTrainingModel(DFlashTrainingModel):
         context_feature,
         document_ids,
         seq_len,
-        target_hidden_is_raw,
+        **kwargs,
     ):
         if aligned_target_hidden is None:
             raise ValueError(
@@ -314,16 +355,13 @@ class LiLiCorrTrainerBackend(DFlashTrainerBackend):
             # The draft backbone has its own layer count; the target's
             # layer_types list cannot be copied verbatim (length must match).
             **_sliding_window_config(
-                training_cfg.get("lilicorr_sliding_window", None), num_hidden_layers
+                _lilicorr_sliding_window(training_cfg), num_hidden_layers
             ),
             block_size=int(training_cfg.get("lilicorr_block_size", 16)),
             num_anchors=int(training_cfg.get("lilicorr_num_anchors", 128)),
             loss_decay_gamma=float(training_cfg.get("lilicorr_loss_decay_gamma", 7.0)),
             lilicorr_candidate_topk=int(training_cfg.get("lilicorr_candidate_topk", 8)),
-            lilicorr_hidden_size=training_cfg.get(
-                "lilicorr_hidden_size",
-                training_cfg.get("lilicorr_head_hidden_size", 1024),
-            ),
+            lilicorr_hidden_size=int(training_cfg.get("lilicorr_hidden_size") or 1024),
             lilicorr_factor_dim=int(training_cfg.get("lilicorr_factor_dim", 1024)),
             lilicorr_num_layers=int(training_cfg.get("lilicorr_num_layers", 2)),
             lilicorr_num_heads=int(training_cfg.get("lilicorr_num_heads", 8)),
@@ -393,6 +431,7 @@ class LiLiCorrTrainerBackend(DFlashTrainerBackend):
                 "LiLiCorr does not support the VAT objective; use the DFlash "
                 "or DSpark backend for drafter.training.dflash_per_position_loss_weight=vat."
             )
+        _validate_lilicorr_loss_config(training_cfg)
 
         draft_model = LiLiCorrDraftModel(deepcopy(drafter_config))
         if (
@@ -438,7 +477,9 @@ class LiLiCorrTrainerBackend(DFlashTrainerBackend):
             target_hidden_clip_value=float(clip)
             if clip is not None and float(clip) > 0
             else None,
-            block_size=int(training_cfg.get("lilicorr_block_size", 16)),
+            block_size=int(
+                training_cfg.get("lilicorr_block_size", drafter_config.block_size)
+            ),
             num_anchors=int(
                 training_cfg.get(
                     "lilicorr_num_anchors",

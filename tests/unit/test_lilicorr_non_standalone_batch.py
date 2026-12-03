@@ -34,10 +34,20 @@ def _model_type_sets() -> list[set[str]]:
             isinstance(node, ast.Compare)
             and len(node.ops) == 1
             and isinstance(node.ops[0], ast.In)
-            and isinstance(node.left, ast.Attribute)
-            and node.left.attr == "model_type"
             and isinstance(node.comparators[0], ast.Set)
         ):
+            continue
+        left = node.left
+        is_model_type = isinstance(left, ast.Attribute) and left.attr == "model_type"
+        if not is_model_type and isinstance(left, ast.Call):
+            is_model_type = (
+                isinstance(left.func, ast.Name)
+                and left.func.id == "getattr"
+                and len(left.args) >= 2
+                and isinstance(left.args[1], ast.Constant)
+                and left.args[1].value == "model_type"
+            )
+        if not is_model_type:
             continue
         values = {
             element.value
