@@ -1,6 +1,6 @@
-# External services are managed by the user; this command never starts vLLM.
+# External services are managed by the user; this command never starts vLLM or SGLang.
 standalone_data_generation:
-  task: responses # responses | hidden (unnormalized standalone_raw_hidden dataset)
+  task: responses # responses | hidden | sglang_rollout_hidden
   input_path: ???
   output_path: ???
   resume: true
@@ -26,6 +26,7 @@ standalone_data_generation:
     temperature: 0.7
     top_p: 0.95
     seed: null
+    allow_length_truncation: false # set true to accept finish_reason=length (e.g. fixed-token rollout)
   hidden:
     target_model_path: null
     tokenizer_path: null # defaults to target_model_path
@@ -40,3 +41,33 @@ standalone_data_generation:
     max_sequence_length: 8192
     hidden_states_store:
       backend: file # connector files must be accessible from this process
+  sglang:
+    endpoints: [http://127.0.0.1:19811]
+    concurrency: 4
+    per_endpoint_concurrency: 4
+    request_timeout: 600
+    max_retries: 2
+    endpoint_cooldown: 2
+    capture_mode: trace_dir # trace_dir (native Ascend prefill/verify capture)
+    trace_dir: null # shared absolute trace directory matching DFLASH2_FEATURE_TRACE_DIR
+    trace_id_delivery: custom_params # custom_params (capture patch) | rid (legacy prepare script)
+    keep_failed_traces: true # retain trace segments on validation failure for diagnosis
+    target_model_path: null
+    draft_model_path: null
+    tokenizer_path: null # defaults to target_model_path when input lacks prompt_ids
+    trust_remote_code: false
+    verify_server_paths: true # verify /server_info target/draft paths match local config
+    expected_rs_filter: split_rows # split_rows | off | split_shadow | null
+    sampling:
+      max_new_tokens: 128
+      temperature: 0.8
+      top_k: 20
+      top_p: 0.9
+      ignore_eos: false
+    max_sequence_length: 512 # prompt_ids + max_new_tokens upper bound
+    min_verify_rounds: 1
+    min_supervised_tokens: 1
+    output_format: torch_shard # torch_shard (consumed by verl_speco.draft_train_launcher)
+    max_samples_per_shard: 8
+    file_concurrency: 4 # dedicated trace-reader workers, independent of HTTP concurrency
+    validate_outputs: false # optional full hidden NaN/Inf scan
