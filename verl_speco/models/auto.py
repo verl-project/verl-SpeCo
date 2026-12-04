@@ -50,6 +50,11 @@ _DFLASH2_ARCHITECTURE_ALIASES = {
     "Qwen3DFlash2Model",
 }
 
+_LILICORR_ARCHITECTURE_ALIASES = {
+    "LiLiCorrDraftModel",
+    "LiLiCorrSpeculator",
+}
+
 
 def _normalize_int_list(value):
     if value is None:
@@ -243,6 +248,7 @@ class AutoDraftModelConfig:
             and architecture not in _DSV4_DSPARK_ARCHITECTURE_ALIASES
             and architecture not in _DOMINO_ARCHITECTURE_ALIASES
             and architecture not in _DFLASH2_ARCHITECTURE_ALIASES
+            and architecture not in _LILICORR_ARCHITECTURE_ALIASES
         ):
             raise ValueError(f"Architecture {architecture} not supported")
 
@@ -278,6 +284,15 @@ class AutoDraftModelConfig:
             config["architectures"] = ["DFlash2DraftModel"]
         elif architecture in _EAGLE3_ARCHITECTURE_ALIASES:
             config = _normalize_eagle3_config_dict(config)
+        elif architecture in _LILICORR_ARCHITECTURE_ALIASES:
+            from .lilicorr import LiLiCorrConfig
+
+            config_class = LiLiCorrConfig
+            nested = config.get("dflash_config") or {}
+            for key, value in nested.items():
+                config.setdefault(key, value)
+            config["model_type"] = LiLiCorrConfig.model_type
+            config["architectures"] = ["LiLiCorrDraftModel"]
 
         if config_class is None:
             raise ValueError(f"Architecture {architecture} not supported")

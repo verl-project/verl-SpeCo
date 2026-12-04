@@ -555,6 +555,30 @@ def test_owned_reference_window_reads_exact_rows_and_retains_source(tmp_path, mo
     assert Path(tag["hidden_states_path"]).exists()
 
 
+def test_lilicorr_owned_reference_window_is_supported(tmp_path):
+    from verl_speco.trainer.standalone_batch_prepare import (
+        prepare_owned_anchor_window,
+        scan_owned_anchor_inputs,
+    )
+
+    contract = _contract("LILICORR")
+    tag, _ = _sample(tmp_path, contract, length=12)
+    scanned = scan_owned_anchor_inputs(tag, contract, max_window=5)
+    part = prepare_owned_anchor_window(
+        tag,
+        contract,
+        start=scanned["feature_window"][0],
+        end=scanned["feature_window"][1],
+        anchor=scanned["feature_window"][0] + 2,
+        block_size=2,
+        windows=[3],
+        source_window=scanned["feature_window"],
+    )
+    assert part["input_ids"].shape[-1] == (
+        scanned["feature_window"][1] - scanned["feature_window"][0]
+    )
+
+
 def test_owned_reference_window_respects_cropped_source(tmp_path):
     from verl_speco.trainer.standalone_batch_prepare import prepare_owned_anchor_window, scan_owned_anchor_inputs
     contract = _contract("DSPARK")

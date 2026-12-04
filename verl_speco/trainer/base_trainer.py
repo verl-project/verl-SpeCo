@@ -1231,6 +1231,7 @@ class DrafterBaseTrainer:
             "dspark",
             "dsv4_dspark",
             "domino",
+            "lilicorr",
         }
 
     def _online_input_tail_rows(self) -> int:
@@ -1254,7 +1255,14 @@ class DrafterBaseTrainer:
 
     def _block_drafter_metric_prefix(self) -> str:
         model_type = str(getattr(self.backend, "model_type", "dflash") or "dflash")
-        if model_type in {"dspark", "dsv4_dspark", "domino", "eagle3", "dflash2"}:
+        if model_type in {
+            "dspark",
+            "dsv4_dspark",
+            "domino",
+            "eagle3",
+            "dflash2",
+            "lilicorr",
+        }:
             return model_type
         return "dflash"
 
@@ -1359,6 +1367,30 @@ class DrafterBaseTrainer:
             metrics[f"{prefix}/selector_loss"] = (
                 sums[f"{prefix}/selector_loss_sum"] / selector_weight
             )
+        # LiLiCorr candidate-lattice head: CE/penalty are pooled scalars, the
+        # EAL triple is a block-weighted accepted length.
+        lilicorr_ce_total = sums.get(f"{prefix}/lilicorr_ce_total", 0.0)
+        if lilicorr_ce_total > 0:
+            metrics[f"{prefix}/lilicorr_ce"] = (
+                sums.get(f"{prefix}/lilicorr_ce_sum", 0.0) / lilicorr_ce_total
+            )
+            metrics[f"{prefix}/lilicorr_penalty"] = sums.get(
+                f"{prefix}/lilicorr_penalty_sum", 0.0
+            ) / max(sums.get(f"{prefix}/lilicorr_penalty_total", 0.0), 1e-12)
+        for lilicorr_name in (
+            "lilicorr_eal",
+            "lilicorr_top1_eal",
+            "lilicorr_oracle_eal",
+        ):
+            total = sums.get(f"{prefix}/{lilicorr_name}_total", 0.0)
+            if total > 0:
+                metrics[f"{prefix}/{lilicorr_name}"] = (
+                    sums.get(f"{prefix}/{lilicorr_name}_sum", 0.0) / total
+                )
+        if f"{prefix}/lilicorr_supervised_token_count" in sums:
+            metrics[f"{prefix}/lilicorr_supervised_tokens"] = sums[
+                f"{prefix}/lilicorr_supervised_token_count"
+            ]
         selector_tokens = sums.get(f"{prefix}/selector_token_count", 0.0)
         if selector_tokens > 0:
             metrics[f"{prefix}/selector_accuracy"] = (
@@ -1556,6 +1588,18 @@ class DrafterBaseTrainer:
             "masked_rows": f"{prefix}/masked_rows",
             "sampled_vocab_size": f"{prefix}/sampled_vocab_size",
             "loss_mode_id": f"{prefix}/loss_mode_id",
+            # LiLiCorr candidate-lattice head.
+            "lilicorr_ce_sum": f"{prefix}/lilicorr_ce_sum",
+            "lilicorr_ce_total": f"{prefix}/lilicorr_ce_total",
+            "lilicorr_penalty_sum": f"{prefix}/lilicorr_penalty_sum",
+            "lilicorr_penalty_total": f"{prefix}/lilicorr_penalty_total",
+            "lilicorr_eal_sum": f"{prefix}/lilicorr_eal_sum",
+            "lilicorr_eal_total": f"{prefix}/lilicorr_eal_total",
+            "lilicorr_top1_eal_sum": f"{prefix}/lilicorr_top1_eal_sum",
+            "lilicorr_top1_eal_total": f"{prefix}/lilicorr_top1_eal_total",
+            "lilicorr_oracle_eal_sum": f"{prefix}/lilicorr_oracle_eal_sum",
+            "lilicorr_oracle_eal_total": f"{prefix}/lilicorr_oracle_eal_total",
+            "lilicorr_supervised_token_count": f"{prefix}/lilicorr_supervised_token_count",
         }
         for key in (*_VAT_METRIC_KEYS, "batch_count"):
             scalar_keys[f"vat/{key}"] = f"{prefix}/vat/{key}"
@@ -1633,6 +1677,27 @@ class DrafterBaseTrainer:
                     strict=False,
                 )
             ],
+            # LiLiCorr candidate-lattice head: the *_sum entries are already
+            # pooled scalars (total == 1), the EAL triple is sum/total so the
+            # ratio is the block-weighted accepted length.
+            "lilicorr_ce": scalar("lilicorr_ce_sum"),
+            "lilicorr_penalty": scalar("lilicorr_penalty_sum"),
+            "lilicorr_eal": (
+                scalar("lilicorr_eal_sum") / scalar("lilicorr_eal_total")
+                if scalar("lilicorr_eal_total") > 0
+                else float("nan")
+            ),
+            "lilicorr_top1_eal": (
+                scalar("lilicorr_top1_eal_sum") / scalar("lilicorr_top1_eal_total")
+                if scalar("lilicorr_top1_eal_total") > 0
+                else float("nan")
+            ),
+            "lilicorr_oracle_eal": (
+                scalar("lilicorr_oracle_eal_sum") / scalar("lilicorr_oracle_eal_total")
+                if scalar("lilicorr_oracle_eal_total") > 0
+                else float("nan")
+            ),
+            "lilicorr_supervised_tokens": scalar("lilicorr_supervised_token_count"),
         }
 
     def _record_dflash_training_metrics(
@@ -1786,7 +1851,15 @@ class DrafterBaseTrainer:
         pending_target_weight = self._pending_target_lm_head_weight
         if (
             getattr(self.backend, "model_type", None)
-            in {"eagle3", "dflash", "dflash2", "dspark", "dsv4_dspark", "domino"}
+            in {
+                "eagle3",
+                "dflash",
+                "dflash2",
+                "dspark",
+                "dsv4_dspark",
+                "domino",
+                "lilicorr",
+            }
             and torch.is_tensor(pending_target_weight)
             and pending_target_weight.dim() == 2
         ):
@@ -5879,7 +5952,7 @@ class DrafterBaseTrainer:
             self.config.rollout.drafter.training.get("lk_temperature", 1.0) or 1.0
         )
         block_distribution_loss_enabled = (
-            self.backend.model_type in {"dspark", "dsv4_dspark", "dflash"}
+            self.backend.model_type in {"dspark", "dsv4_dspark", "dflash", "lilicorr"}
             and resolve_drafter_hidden_states_layout(
                 self.backend.model_type.upper(), self.config.rollout.drafter.training
             )
@@ -6597,7 +6670,7 @@ class DrafterBaseTrainer:
                 device=dev,
             )
         elif (
-            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark"}
+            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark", "lilicorr"}
             and target_last_hidden_state_chunks
         ):
             batch["target_last_hidden_states"] = target_last_hidden_states
@@ -6628,7 +6701,7 @@ class DrafterBaseTrainer:
             peagle_last_hidden_states = batch["last_hidden_states"]
             peagle_seq_lengths = batch["seq_lengths"]
         elif (
-            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark"}
+            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark", "lilicorr"}
             and "target_last_hidden_states" in batch
         ):
             target_last_hidden_states = batch["target_last_hidden_states"]
@@ -6675,7 +6748,8 @@ class DrafterBaseTrainer:
                                 target_logz, (0, pad_size), value=0.0
                             )
                 elif (
-                    self.backend.model_type in {"dflash", "dspark", "dsv4_dspark"}
+                    self.backend.model_type
+                    in {"dflash", "dspark", "dsv4_dspark", "lilicorr"}
                     and "target_last_hidden_states" in batch
                 ):
                     target_last_hidden_states = torch.nn.functional.pad(
@@ -6700,7 +6774,8 @@ class DrafterBaseTrainer:
                             target_logz, dim=1, padding=False
                         )
             elif (
-                self.backend.model_type in {"dflash", "dspark", "dsv4_dspark"}
+                self.backend.model_type
+                in {"dflash", "dspark", "dsv4_dspark", "lilicorr"}
                 and "target_last_hidden_states" in batch
             ):
                 target_last_hidden_states = slice_input_tensor(
@@ -6737,7 +6812,7 @@ class DrafterBaseTrainer:
             batch["last_hidden_states"] = peagle_last_hidden_states
             batch["seq_lengths"] = peagle_seq_lengths
         elif (
-            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark"}
+            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark", "lilicorr"}
             and target_last_hidden_state_chunks
         ):
             batch["target_last_hidden_states"] = target_last_hidden_states
@@ -7979,6 +8054,7 @@ class DrafterBaseTrainer:
             "dspark",
             "dsv4_dspark",
             "dflash2",
+            "lilicorr",
         } and getattr(self.backend, "enable_standalone_training_metrics", False):
             # Log the actual globally reduced optimization objective, including
             # the backend's CE/L1 weights and token normalization.
