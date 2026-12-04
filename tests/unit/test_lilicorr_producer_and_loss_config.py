@@ -70,6 +70,9 @@ def test_lilicorr_token_config_keeps_block_budget_and_prompt_context():
         ("dflash_lk_hybrid_eta", 4.0),
         ("lk_chunk_size", 2048),
         ("dflash_loss_mode", "restricted_ce"),
+        ("dflash_loss_decay_gamma", 8.0),
+        ("dflash_num_anchors", 128),
+        ("dflash_block_size", 8),
     ],
 )
 def test_lilicorr_rejects_non_default_dflash_loss_config(key, value):
@@ -91,6 +94,9 @@ def test_lilicorr_accepts_default_dflash_loss_config():
             "dflash_lk_hybrid_eta": 3.0,
             "lk_chunk_size": 1024,
             "dflash_loss_mode": "full_vocab",
+            "dflash_loss_decay_gamma": 7.0,
+            "dflash_num_anchors": 512,
+            "dflash_block_size": 16,
         }
     )
 

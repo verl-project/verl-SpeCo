@@ -18,7 +18,9 @@ lattice head is a *block-shaped* objective (candidates per slot, teacher-forced
 predecessor, greedy walk for metrics), so it plugs into the block-layout hook
 ``DFlashTrainingModel._block_lattice_loss`` instead of the flattened
 ``_auxiliary_loss``. Everything else — anchor sampling, FSDP/DDP, Muon, LR, TQ,
-checkpoints — is inherited unchanged.
+checkpoints — is inherited unchanged. The lattice objective and head wiring are
+adapted from speculators' ``models/lilicorr`` (commit d8c73a88, Apache-2.0,
+itself ported from NVIDIA ModelOpt).
 """
 
 from __future__ import annotations
@@ -84,6 +86,9 @@ def _validate_lilicorr_loss_config(training_cfg) -> None:
     _reject_lilicorr_loss_override(training_cfg, "dflash_lk_hybrid_eta", 3.0)
     _reject_lilicorr_loss_override(training_cfg, "lk_chunk_size", 1024)
     _reject_lilicorr_loss_override(training_cfg, "dflash_loss_mode", "full_vocab")
+    _reject_lilicorr_loss_override(training_cfg, "dflash_loss_decay_gamma", 7.0)
+    _reject_lilicorr_loss_override(training_cfg, "dflash_num_anchors", 512)
+    _reject_lilicorr_loss_override(training_cfg, "dflash_block_size", 16)
 
 
 class LiLiCorrTrainingModel(DFlashTrainingModel):
@@ -129,8 +134,10 @@ class LiLiCorrTrainingModel(DFlashTrainingModel):
         context_feature,
         document_ids,
         seq_len,
-        **kwargs,
+        target_hidden_is_raw,
     ):
+        # The DFlash base hook normalizes raw targets before this override runs.
+        _ = target_hidden_is_raw
         if aligned_target_hidden is None:
             raise ValueError(
                 "LiLiCorr needs the target's final hidden states: enable "

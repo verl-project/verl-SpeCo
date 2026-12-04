@@ -1482,9 +1482,11 @@ def build_pipeline_commands(
 
         if config.algorithm not in {"DSPARK", "DFLASH", "DFLASH2", "EAGLE3"}:
             raise ValueError(
-                f"{config.algorithm} does not support saved_hidden reference "
-                "training; set speco.draft_training.data_source=online, or use "
-                "DSPARK/DFLASH/DFLASH2/EAGLE3 for saved_hidden reference training"
+                "saved_hidden supports DSPARK, DFLASH, DFLASH2 and EAGLE3 "
+                "reference training; "
+                f"{config.algorithm} does not support saved_hidden. Set "
+                "speco.draft_training.data_source=online, or use one of the "
+                "supported algorithms."
             )
         use_logits = (
             _find_override(

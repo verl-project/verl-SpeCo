@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 
+import pytest
 import torch
 
 from verl_speco.models.lilicorr import LiLiCorrHead, compute_lattice_terms
@@ -49,6 +50,11 @@ def _head(*, candidate_topk: int = 2) -> LiLiCorrHead:
         for param in head.parameters():
             param.normal_(std=0.1)
     return head
+
+
+def test_head_rejects_invalid_candidate_topk():
+    with pytest.raises(ValueError, match="power of two <= 16"):
+        _head(candidate_topk=17)
 
 
 def test_head_matches_golden_tensors():
@@ -86,9 +92,9 @@ def test_head_matches_golden_tensors():
 
 def test_lattice_terms_match_golden_metrics():
     golden = json.load(open(_GOLDEN_PATH, encoding="utf-8"))
-    head = _head(candidate_topk=17)
-    embed = torch.nn.Embedding(17, 8)
-    lm_head = torch.nn.Linear(8, 17, bias=False)
+    head = _head(candidate_topk=8)
+    embed = torch.nn.Embedding(8, 8)
+    lm_head = torch.nn.Linear(8, 8, bias=False)
     torch.manual_seed(5)
     draft_hidden = torch.randn(2, 2, 4, 8)
     target_hidden = torch.randn(2, 2, 4, 8)

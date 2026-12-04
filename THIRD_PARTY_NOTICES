@@ -16,6 +16,6 @@ port and adaptation of:
   Apache License, Version 2.0
 
 The speculators LiLiCorr implementation is itself derived from NVIDIA ModelOpt.
-The upstream copyright and Apache-2.0 license notices are retained in the
-source-file headers. This notice is provided for attribution and does not
-modify the Apache-2.0 license terms.
+The upstream project and license are identified above; the ported source files
+carry an upstream attribution note and retain the Apache-2.0 license. This
+notice is provided for attribution and does not modify the Apache-2.0 terms.

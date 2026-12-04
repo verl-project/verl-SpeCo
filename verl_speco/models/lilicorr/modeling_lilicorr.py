@@ -125,6 +125,14 @@ class LiLiCorrHead(nn.Module):
     ):
         super().__init__()
         hidden_size = hidden_size or model_hidden_size
+        if (
+            candidate_topk < 1
+            or candidate_topk > 16
+            or candidate_topk & (candidate_topk - 1)
+        ):
+            raise ValueError(
+                f"candidate_topk must be a power of two <= 16, got {candidate_topk}"
+            )
         self.block_size = block_size
         self.num_slots = block_size - 1
         self.candidate_topk = candidate_topk
@@ -299,8 +307,9 @@ def compute_lattice_terms(
     from the draft logits' top-K, ground truth from the target logits' argmax,
     candidate log-probs are recomputed online so the backbone gets gradient, and
     only slots whose ground truth is in the lattice with every earlier slot hit
-    are supervised. Chunked over blocks because ``[blocks*block, vocab]`` logits
-    are materialized.
+    are supervised. Chunked because ``[rows, block, vocab]`` logits are
+    materialized; ``chunk_blocks`` is a per-chunk row budget, divided by ``bsz``
+    so a padded or unpacked batch does not multiply the peak.
     """
     topk = head.candidate_topk
     if block_size != head.block_size:
@@ -404,7 +413,13 @@ def compute_lattice_terms(
             orac_chunk[1],
         )
 
-    step = max(int(chunk_blocks), 1)
+    # ``chunk_blocks`` is the row budget for the largest [rows, S, V] tensors.
+    # A chunk consumes ``bsz * step`` rows, so divide the budget by the batch
+    # size to keep the per-chunk rows bounded when packing is disabled or the
+    # batch is padded. When bsz exceeds the budget, one block per sample is the
+    # smallest possible chunk.
+    row_budget = max(int(chunk_blocks), 1)
+    step = max(row_budget // max(bsz, 1), 1)
     for b0 in range(0, nb, step):
         b1 = min(b0 + step, nb)
         cb = b1 - b0

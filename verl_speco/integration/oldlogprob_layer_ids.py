@@ -203,12 +203,11 @@ def eagle3_num_aux_hidden_states_from_config(config: Any) -> int | None:
 def _dflash_target_layer_ids_from_config(
     config: Any, *, algorithm: str = ""
 ) -> list[int] | None:
+    lilicorr_nested = None
     if algorithm == "LILICORR":
         lilicorr_nested = _normalize_layer_ids(
             _get_nested(config, ("training", "lilicorr_target_layer_ids"), None)
         )
-        if lilicorr_nested is not None:
-            return lilicorr_nested
     top_level = _normalize_layer_ids(_get_nested(config, ("target_layer_ids",), None))
     nested = _normalize_layer_ids(
         _get_nested(config, ("dflash_config", "target_layer_ids"), None)
@@ -232,6 +231,18 @@ def _dflash_target_layer_ids_from_config(
         raise ValueError(
             f"DFlash target_layer_ids conflict with dspark_config.target_layer_ids: {nested} != {dspark_nested}"
         )
+    if lilicorr_nested is not None:
+        for label, other in (
+            ("top-level target_layer_ids", top_level),
+            ("dflash_config.target_layer_ids", nested),
+            ("dspark_config.target_layer_ids", dspark_nested),
+        ):
+            if other is not None and other != lilicorr_nested:
+                raise ValueError(
+                    "training.lilicorr_target_layer_ids conflicts with "
+                    f"{label}: {lilicorr_nested} != {other}"
+                )
+        return lilicorr_nested
     if top_level is not None:
         return top_level
     return nested if nested is not None else dspark_nested

@@ -58,15 +58,15 @@
     ]
   },
   "lattice": {
-    "loss": 0.9636021852493286,
-    "lilicorr_ce_sum": 2.8541533946990967,
+    "loss": 0.6796691417694092,
+    "lilicorr_ce_sum": 2.0914759635925293,
     "lilicorr_ce_total": 1.0,
-    "lilicorr_penalty_sum": 1.0002552270889282,
+    "lilicorr_penalty_sum": 0.6272006630897522,
     "lilicorr_penalty_total": 1.0,
     "lilicorr_supervised_token_count": 12.0,
-    "lilicorr_eal_sum": 4.0,
+    "lilicorr_eal_sum": 7.0,
     "lilicorr_eal_total": 4.0,
-    "lilicorr_top1_eal_sum": 5.0,
+    "lilicorr_top1_eal_sum": 4.0,
     "lilicorr_top1_eal_total": 4.0,
     "lilicorr_oracle_eal_sum": 16.0,
     "lilicorr_oracle_eal_total": 4.0

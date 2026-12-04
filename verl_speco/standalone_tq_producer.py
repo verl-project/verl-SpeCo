@@ -767,9 +767,11 @@ async def _publish_saved_hidden(
     algorithm = str(training_cfg["speculative_algorithm"]).upper()
     if algorithm not in {"DSPARK", "DFLASH", "DFLASH2", "EAGLE3"}:
         raise ValueError(
-            f"{algorithm} does not support saved_hidden reference training; set "
-            "speco.draft_training.data_source=online, or use "
-            "DSPARK/DFLASH/DFLASH2/EAGLE3 for saved_hidden reference training"
+            "saved_hidden supports DSPARK, DFLASH, DFLASH2 and EAGLE3 "
+            "reference training; "
+            f"{algorithm} does not support saved_hidden. Set "
+            "speco.draft_training.data_source=online, or use one of the "
+            "supported algorithms."
         )
     if training_cfg.get("use_logits", False):
         raise ValueError(

@@ -711,10 +711,9 @@ def test_dspark_default_oldlogprob_layout_collects_final_hidden() -> None:
 
 
 def test_lilicorr_oldlogprob_layout_and_full_vocab_row_selection() -> None:
-    trainer = _trainer(
-        {"dflash_loss_mode": "restricted_ce", "target_lm_head_row_restricted_sync": True},
-        step=1,
-    )
+    # LiLiCorr must stay on full-vocabulary sync even when the trainer-side
+    # row-restricted flag is enabled; build_model rejects restricted_ce.
+    trainer = _trainer({"target_lm_head_row_restricted_sync": True}, step=1)
     trainer.config.actor_rollout_ref.rollout.drafter.speculative_algorithm = "LILICORR"
 
     assert trainer._speco_oldlogprob_hidden_layout() == "dflash_aux_plus_last"
