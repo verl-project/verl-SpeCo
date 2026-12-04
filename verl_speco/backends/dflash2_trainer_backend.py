@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 from copy import deepcopy
 
@@ -51,9 +52,33 @@ class DFlash2TrainingModel(DFlashTrainingModel):
     _no_split_modules = ["DFlashDecoderLayer"]
     _auxiliary_on_empty = True
 
-    def __init__(self, *args, selector_loss_weight: float = 1.0, **kwargs):
+    def __init__(
+        self,
+        *args,
+        selector_loss_weight: float = 1.0,
+        selector_loss_type: str = "ce",
+        selector_tv_temperature: float | None = None,
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
         self.selector_loss_weight = float(selector_loss_weight)
+        self.selector_loss_type = str(selector_loss_type or "ce").strip().lower()
+        if self.selector_loss_type not in {"ce", "tv"}:
+            raise ValueError(
+                "selector_loss_type must be 'ce' or 'tv', "
+                f"got {selector_loss_type!r}"
+            )
+        resolved_sel_temp = (
+            self.tv_temperature
+            if selector_tv_temperature is None
+            else float(selector_tv_temperature)
+        )
+        if not math.isfinite(resolved_sel_temp) or resolved_sel_temp <= 0:
+            raise ValueError(
+                "selector_tv_temperature must be finite and positive, "
+                f"got {selector_tv_temperature!r}"
+            )
+        self.selector_tv_temperature = resolved_sel_temp
         if self.loss_mode != "full_vocab":
             raise ValueError(
                 "DFlash2's candidate selector scores real vocabulary ids, so it "
@@ -73,6 +98,8 @@ class DFlash2TrainingModel(DFlashTrainingModel):
         active_targets,
         active_weights,
         loss_scale=None,
+        active_target_hidden=None,
+        lm_head_weight=None,
     ):
         selector = self.draft_model.candidate_selector
         if self.selector_loss_weight <= 0:
@@ -111,25 +138,66 @@ class DFlash2TrainingModel(DFlashTrainingModel):
             selector_hidden, unary.float(), candidates, predecessor_ids
         )
 
-        # The selector can only learn on rows whose ground truth survived the
-        # drafter's own top-k; elsewhere there is no correct choice to make.
-        # Those rows are zero-weighted rather than sliced out, so the autograd
-        # graph covers the same parameters on every rank. Slicing here would
-        # make the selector parameters receive gradients only on the ranks that
-        # happened to have coverage this step, which desyncs the FSDP2/DDP
-        # gradient reduction.
+        # Coverage tracking uses the ground-truth token's presence in top-k.
         target_hits = candidates == active_targets.unsqueeze(-1)
         learnable = target_hits.any(dim=-1)
-        # argmax over an all-False row yields 0; the row is masked out below.
+        # argmax over an all-False row yields 0; the row is masked out in CE mode.
         row_targets = torch.argmax(target_hits.int(), dim=-1)
-        per_row = F.cross_entropy(scores, row_targets, reduction="none")
-        finite = torch.isfinite(per_row)
-        per_row = torch.where(finite, per_row, torch.zeros_like(per_row))
-        row_weights = (
-            active_weights.float()
-            * learnable.to(torch.float32)
-            * finite.to(torch.float32)
-        )
+        if self.selector_loss_type == "tv":
+            if active_target_hidden is None or lm_head_weight is None:
+                raise ValueError(
+                    "DFlash2 selector_loss_type='tv' requires "
+                    "target_last_hidden_states "
+                    "(hidden_states_layout='dflash_aux_plus_last') and lm_head_weight."
+                )
+            temp = self.selector_tv_temperature
+            n_rows = int(candidates.shape[0])
+            if n_rows > 0:
+                chunk = self.tv_chunk_size if self.tv_chunk_size > 0 else n_rows
+                cand_prob_chunks = []
+                with torch.no_grad():
+                    for start in range(0, n_rows, chunk):
+                        end = min(start + chunk, n_rows)
+                        t_logits = (
+                            F.linear(
+                                active_target_hidden[start:end], lm_head_weight
+                            ).float()
+                            / temp
+                        )
+                        logz = torch.logsumexp(t_logits, dim=-1, keepdim=True)
+                        cand_logits = torch.gather(t_logits, -1, candidates[start:end])
+                        cand_prob_chunks.append(torch.exp(cand_logits - logz))
+                target_cand_probs = torch.cat(cand_prob_chunks, dim=0)
+            else:
+                target_cand_probs = scores.new_empty(
+                    scores.shape, dtype=torch.float32
+                )
+            selector_probs = torch.softmax(scores.float() / temp, dim=-1)
+            # The selector's proposal distribution is supported exclusively on
+            # ``candidates``, so exact full-vocabulary TV distance equals
+            # 1 - sum_{b in candidates} min(p_target(b), q_selector(b)).
+            per_row = 1.0 - torch.minimum(selector_probs, target_cand_probs).sum(dim=-1)
+            finite = torch.isfinite(per_row) & torch.isfinite(
+                active_target_hidden
+            ).all(dim=-1)
+            per_row = torch.where(finite, per_row, torch.zeros_like(per_row))
+            row_weights = active_weights.float() * finite.to(torch.float32)
+        else:
+            # The selector can only learn on rows whose ground truth survived the
+            # drafter's own top-k; elsewhere there is no correct choice to make.
+            # Those rows are zero-weighted rather than sliced out, so the autograd
+            # graph covers the same parameters on every rank. Slicing here would
+            # make the selector parameters receive gradients only on the ranks that
+            # happened to have coverage this step, which desyncs the FSDP2/DDP
+            # gradient reduction.
+            per_row = F.cross_entropy(scores, row_targets, reduction="none")
+            finite = torch.isfinite(per_row)
+            per_row = torch.where(finite, per_row, torch.zeros_like(per_row))
+            row_weights = (
+                active_weights.float()
+                * learnable.to(torch.float32)
+                * finite.to(torch.float32)
+            )
         loss_sum = (per_row * row_weights).sum()
         weight_count = row_weights.sum()
         selector_loss = loss_sum / weight_count.clamp_min(1e-6)
@@ -371,8 +439,33 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
             target_model_path, target_hf_config
         )
         training_cfg = self.config.rollout.drafter.training
+        verifier_norm = None
+        tq_expected = training_cfg.get("transfer_queue", {}).get("expected_feature", {})
+        if (
+            training_cfg.get("mode") == "offline"
+            and training_cfg.get("feature_store", {}).get("type")
+            in {"tq", "ray_reference"}
+            and not training_cfg.get("use_logits", False)
+            and tq_expected.get("payload_kind") == "vllm_reference"
+            and tq_expected.get("hidden_states_layout") == "dflash_aux_plus_last"
+        ):
+            from verl_speco.trainer.target_feature_replay import load_vllm_final_norm
+
+            verifier_norm = load_vllm_final_norm(
+                target_model_path,
+                dtype=torch.bfloat16,
+                trust_remote_code=bool(
+                    self.config.model.get("trust_remote_code", False)
+                ),
+            )
+        clip = training_cfg.get("hidden_state_clip_value", 1.0e4)
+        selector_tv_temp_cfg = training_cfg.get("dflash2_selector_tv_temperature", None)
         training_model = DFlash2TrainingModel(
             draft_model=draft_model,
+            verifier_norm=verifier_norm,
+            target_hidden_clip_value=float(clip)
+            if clip is not None and float(clip) > 0
+            else None,
             block_size=block_size,
             num_anchors=int(
                 training_cfg.get(
@@ -385,11 +478,127 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
                     getattr(drafter_config, "loss_decay_gamma", 7.0),
                 )
             ),
+            front_position_weight=float(
+                self._training_value(
+                    training_cfg,
+                    "dflash2_front_position_weight",
+                    "dflash_front_position_weight",
+                    1.0,
+                )
+            ),
+            front_position_count=int(
+                self._training_value(
+                    training_cfg,
+                    "dflash2_front_position_count",
+                    "dflash_front_position_count",
+                    0,
+                )
+            ),
+            ce_loss_alpha=float(
+                self._training_value(
+                    training_cfg,
+                    "dflash2_ce_loss_alpha",
+                    "dflash_ce_loss_alpha",
+                    1.0,
+                )
+            ),
+            lk_loss_alpha=float(
+                self._training_value(
+                    training_cfg,
+                    "dflash2_lk_loss_alpha",
+                    "dflash_lk_loss_alpha",
+                    0.0,
+                )
+            ),
+            lk_temperature=float(training_cfg.get("lk_temperature", 1.0)),
+            lk_loss_type=str(
+                self._training_value(
+                    training_cfg,
+                    "dflash2_lk_loss_type",
+                    "dflash_lk_loss_type",
+                    "alpha",
+                )
+            ),
+            lk_hybrid_eta=float(
+                self._training_value(
+                    training_cfg,
+                    "dflash2_lk_hybrid_eta",
+                    "dflash_lk_hybrid_eta",
+                    3.0,
+                )
+            ),
+            lk_chunk_size=int(training_cfg.get("lk_chunk_size", 1024)),
+            tv_loss_alpha=float(
+                self._training_value(
+                    training_cfg,
+                    "dflash2_tv_loss_alpha",
+                    "dflash_tv_loss_alpha",
+                    0.0,
+                )
+            ),
+            tv_loss_type=str(
+                self._training_value(
+                    training_cfg,
+                    "dflash2_tv_loss_type",
+                    "dflash_tv_loss_type",
+                    "e2e_tv",
+                )
+            ),
+            tv_temperature=float(
+                self._training_value(
+                    training_cfg,
+                    "dflash2_tv_temperature",
+                    "dflash_tv_temperature",
+                    1.0,
+                )
+            ),
+            tv_chunk_size=int(
+                self._training_value(
+                    training_cfg,
+                    "dflash2_tv_chunk_size",
+                    "dflash_tv_chunk_size",
+                    1024,
+                )
+            ),
+            distribution_loss_impl=str(
+                self._training_value(
+                    training_cfg,
+                    "dflash2_distribution_loss_impl",
+                    "dflash_distribution_loss_impl",
+                    "auto",
+                )
+            ),
+            per_position_loss_weight=str(
+                self._training_value(
+                    training_cfg,
+                    "dflash2_per_position_loss_weight",
+                    "dflash_per_position_loss_weight",
+                    "fixed_exp_decay",
+                )
+            ),
+            dpace_alpha=float(
+                self._training_value(
+                    training_cfg,
+                    "dflash2_dpace_alpha",
+                    "dflash_dpace_alpha",
+                    0.5,
+                )
+            ),
+            vat_config=training_cfg.get("vat", {}),
+            drafter_opd_config=training_cfg.get("drafter_opd", {}),
             selector_loss_weight=float(
                 training_cfg.get(
                     "dflash2_selector_loss_weight",
                     getattr(drafter_config, "selector_loss_weight", 1.0),
                 )
+            ),
+            selector_loss_type=str(
+                training_cfg.get("dflash2_selector_loss_type", "ce")
+            ),
+            selector_tv_temperature=(
+                float(selector_tv_temp_cfg)
+                if selector_tv_temp_cfg is not None
+                else None
             ),
         )
         if training_model.selector_loss_weight <= 0 and (

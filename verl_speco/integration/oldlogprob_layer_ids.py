@@ -98,7 +98,7 @@ def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> s
     if algorithm not in DFLASH_FAMILY_ALGORITHMS:
         return "eagle3_aux_plus_last"
     if (
-        algorithm in {"DFLASH", "DSPARK"}
+        algorithm in {"DFLASH", "DFLASH2", "DSPARK"}
         and str(
             _get_nested(
                 training_cfg,
@@ -109,7 +109,7 @@ def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> s
         == "vat"
     ):
         return "dflash_aux_plus_last"
-    if algorithm in {"DFLASH", "DSPARK"} and _get_nested(
+    if algorithm in {"DFLASH", "DFLASH2", "DSPARK"} and _get_nested(
         training_cfg, ("drafter_opd", "enable"), False
     ):
         return "dflash_aux_plus_last"
@@ -143,11 +143,35 @@ def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> s
             == "target_argmax"
         ):
             return "dflash_aux_plus_last"
-    if (
-        algorithm == "DFLASH"
-        and float(_get_nested(training_cfg, ("dflash_lk_loss_alpha",), 0.0) or 0.0) > 0
+    if algorithm == "DFLASH" and (
+        float(_get_nested(training_cfg, ("dflash_lk_loss_alpha",), 0.0) or 0.0) > 0
+        or float(_get_nested(training_cfg, ("dflash_tv_loss_alpha",), 0.0) or 0.0) > 0
     ):
         return "dflash_aux_plus_last"
+    if algorithm == "DFLASH2":
+        dflash2_tv_alpha = _get_nested(training_cfg, ("dflash2_tv_loss_alpha",), None)
+        if dflash2_tv_alpha is None:
+            dflash2_tv_alpha = _get_nested(training_cfg, ("dflash_tv_loss_alpha",), 0.0)
+        dflash2_lk_alpha = _get_nested(training_cfg, ("dflash2_lk_loss_alpha",), None)
+        if dflash2_lk_alpha is None:
+            dflash2_lk_alpha = _get_nested(training_cfg, ("dflash_lk_loss_alpha",), 0.0)
+        if (
+            float(dflash2_tv_alpha or 0.0) > 0
+            or float(dflash2_lk_alpha or 0.0) > 0
+            or (
+                float(
+                    _get_nested(training_cfg, ("dflash2_selector_loss_weight",), 1.0)
+                    or 0.0
+                )
+                > 0
+                and str(
+                    _get_nested(training_cfg, ("dflash2_selector_loss_type",), "ce")
+                    or "ce"
+                ).lower()
+                == "tv"
+            )
+        ):
+            return "dflash_aux_plus_last"
     return "dflash_aux"
 
 
