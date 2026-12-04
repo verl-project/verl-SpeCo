@@ -4433,8 +4433,8 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             # Export and acknowledge the immutable head before PPO can
             # mutate the actor, including on collection-only steps.
             try:
-                head_metrics, pending_head = self._speco_start_target_lm_head_weight_sync(
-                    history_capture=True
+                head_metrics, pending_head = (
+                    self._speco_start_target_lm_head_weight_sync(history_capture=True)
                 )
                 if pending_head is not None:
                     head_metrics.update(
@@ -6586,9 +6586,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
 
         if history_capture:
             weight = payload.get("weight")
-            if torch.is_tensor(weight) and not self._speco_can_publish_dspark_history_head(
-                weight.nbytes
-            ):
+            if torch.is_tensor(
+                weight
+            ) and not self._speco_can_publish_dspark_history_head(weight.nbytes):
                 return {"drafter/history_head_capacity_skipped": 1}, None
             if (
                 torch.is_tensor(weight)

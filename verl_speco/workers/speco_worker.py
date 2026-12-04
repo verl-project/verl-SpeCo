@@ -2004,7 +2004,10 @@ class SpecoWorker(Worker):
         parked = trainer._parked_target_lm_head_source
         if parked is not None:
             versions.setdefault(trainer._parked_target_lm_head_version, parked.nbytes)
-        return {"node_id": ray.get_runtime_context().get_node_id(), "versions": versions}
+        return {
+            "node_id": ray.get_runtime_context().get_node_id(),
+            "versions": versions,
+        }
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def discard_dspark_history_version(self, version: int):

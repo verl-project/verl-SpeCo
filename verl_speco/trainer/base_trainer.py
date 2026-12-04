@@ -8277,7 +8277,9 @@ class DrafterBaseTrainer:
                 ids = batch.get("_speco_sample_ids", ())
                 indices = loss_dict["active_sample_indices"].tolist()
                 if any(index < 0 or index >= len(ids) for index in indices):
-                    raise IndexError("DSpark history sample coverage index out of range")
+                    raise IndexError(
+                        "DSpark history sample coverage index out of range"
+                    )
                 history_sample_ids.extend(ids[index] for index in indices)
             if history:
                 # Use a fixed schema so padding and real ranks reduce the same
