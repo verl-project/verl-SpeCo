@@ -78,15 +78,12 @@ def _config_get(config, *path, default=None):
 
 def configure_reference_run(config) -> None:
     """Give reference files a run-scoped shared root and a fresh ownership epoch."""
-    if not _config_get(
-        config,
-        "actor_rollout_ref",
-        "rollout",
-        "drafter",
-        "training",
-        "vllm_capture_reference",
-        default=False,
-    ):
+    from verl_speco.trainer.v1.training_config import rollout_reference_enabled
+
+    training = _config_get(
+        config, "actor_rollout_ref", "rollout", "drafter", "training", default={}
+    )
+    if not rollout_reference_enabled(training):
         return
     import uuid
     from pathlib import Path

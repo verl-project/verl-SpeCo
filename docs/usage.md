@@ -268,6 +268,56 @@ enable those options with this overlay yet. Online drafter training requires
 actor old-logprob inference, so it rejects
 `algorithm.rollout_correction.bypass_mode=true`.
 
+#### vLLM rollout hidden-state collection
+
+The [DSpark GPU example](../examples/run_qwen3-8b_drafter_dspark_vllm_rollout.sh)
+uses verl V1 and vLLM ModelRunnerV2 with TP=2. V1 trainer modes include
+`sync`, `colocate_async` and `separate_async`. Asynchronous capture requires
+`parameter_sync_step=1`, and V1 Bubble Time requires the synchronous trainer.
+The worker hooks support ModelRunnerV1 and ModelRunnerV2 where the installed
+vLLM exposes the expected sampler API. Capture requires replicated full-width
+hidden states, and only TP rank zero exports within each replica. Pipeline
+parallel and prefill context parallel capture require size 1. Treat other
+algorithm, version and hardware combinations as requiring separate validation.
+
+Set `training.collect_hidden_states_from_vllm=true` and disable old-logprob
+and SGLang hidden collection. The PPO actor still computes old log probabilities.
+With `training.vllm_capture_reference=true`, set
+`SPECO_CAPTURE_EXPORT_ROOT` to an absolute writable path visible to every
+producer and consumer. For multiple hosts use a shared filesystem. Startup
+creates a run-specific directory with `run.json`.
+
+The worker exports accepted hidden rows into file-backed windows. TransferQueue
+carries the reference. The trainer can prefetch it during actor old-logprob
+compute and, with `training.vllm_capture_pending_policy=defer`, finish
+collection before updating the actor. The consumer validates the sample and
+records its collection outcome before ACK releases the window and reservation.
+Recoverable per-sample export and I/O failures skip the auxiliary drafter sample.
+Version and identity checks still apply.
+
+| Setting | Default and scope |
+| --- | --- |
+| `SPECO_CAPTURE_EXPORT_MAX_BYTES` | 512 MiB per worker for in-flight export |
+| `SPECO_CAPTURE_EXPORT_MAX_PENDING` | 256 per worker. An explicit value counts individual fragments |
+| `SPECO_REFERENCE_MAX_BYTES` | 256 MiB for the run's fixed-window reservations |
+| `SPECO_REFERENCE_SAMPLE_BYTES` | 64 MiB initial per-window reservation when width is unknown |
+| `SPECO_REFERENCE_CHUNK_MAX_BYTES` | 256 MiB for chunk fallback reservations |
+| `SPECO_REFERENCE_PREFETCH_CAPACITY` / `SPECO_REFERENCE_PREFETCH_MAX_BYTES` | 4 tasks / 256 MiB per prefetcher |
+| `training.vllm_capture_gpu_window_max_bytes` | 0. A positive budget enables experimental CUDA V2 DSpark GPU window staging |
+| `SPECO_ASYNC_HEAD_MAX_BYTES` | 0 disables the explicit snapshot byte cap. Disk snapshots still check available space before weight publication |
+
+Async target-head snapshots use the system temporary directory (`TMPDIR` on
+Linux). Size it for the retained full heads and the next snapshot. Memory
+storage requires an explicit byte cap. Snapshot installation precedes publication
+so a rollout cannot observe a serving version without its teacher head.
+
+After stopping the associated run and all its writers, recover the specific
+run directory containing `run.json`.
+
+```bash
+python -m verl_speco.integration.rollout_reference --recover-stopped --root /shared/capture/<run-id>
+```
+
 #### DSpark MRV2 Launch Examples
 
 ModelRunnerV2 (MRV2) refers to the rollout engine. The V1 trainer is selected

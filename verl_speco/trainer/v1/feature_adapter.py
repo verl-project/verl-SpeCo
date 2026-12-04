@@ -147,6 +147,9 @@ def validate_async_rollout_versions(
     if not allow_mixed and len(versions) > 1:
         raise RuntimeError("Async rollout batch requires one explicit target version")
     for version in versions:
-        if version not in head_paths or not head_paths[version].is_file():
+        snapshot = head_paths.get(version)
+        if snapshot is None or (
+            not isinstance(snapshot, dict) and not snapshot.is_file()
+        ):
             raise RuntimeError("Async rollout target head snapshot is missing")
     return next(iter(versions)) if len(versions) == 1 else None

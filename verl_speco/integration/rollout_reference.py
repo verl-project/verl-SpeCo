@@ -170,15 +170,24 @@ class ReferencePrefetcher:
 
     def drain_ready(self, references):
         """Transfer only completed work; preserve original batch selection/order."""
-        eligible = {}
-        for ref in references:
-            key = self.identity(ref)
-            with self._lock:
+        with self._lock:
+            eligible = {}
+            for ref in references:
+                key = self.identity(ref)
                 self._check_existing(key, ref)
-            eligible[key] = ref
-        return {
-            key: self.take(eligible[key]) for key in self.ready() if key in eligible
-        }
+                eligible[key] = ref
+            completed = {
+                key: job
+                for key, job in self._jobs.items()
+                if key in eligible and job[0].done()
+            }
+            # Inspect every outcome before removing any successful job.
+            results = {key: job[0].result() for key, job in completed.items()}
+            for key, (_, size, _) in completed.items():
+                del self._jobs[key]
+                self._bytes -= size
+            self._refill()
+            return results
 
     def close(self):
         with self._lock:
@@ -252,11 +261,25 @@ def _reserve(plan, *, window_bytes=None, chunk_bytes=None):
     ledger = root / _OWNER
     with _ledger_lock(root):
         ledger.mkdir(parents=True, exist_ok=True)
-        used = sum(int(p.read_text()) for p in root.glob("*/*.reservation"))
+        used = 0
+        for ticket in root.glob("*/*.reservation"):
+            try:
+                reserved = int(ticket.read_text())
+                if reserved <= 0:
+                    raise ValueError("Nonpositive reservation")
+            except ValueError:
+                logger.warning("Invalid rollout reservation ticket: %s", ticket)
+                return None
+            used += reserved
         if used + allowance > limit:
             return None
         ticket = ledger / f"{uuid.uuid4().hex}.reservation"
-        ticket.write_text(str(allowance))
+        temporary = ticket.with_suffix(".tmp")
+        try:
+            temporary.write_text(str(allowance))
+            os.replace(temporary, ticket)
+        finally:
+            temporary.unlink(missing_ok=True)
     reservation = {"owner": _OWNER, "ticket": ticket.name, "bytes": allowance}
     if chunk_bytes is not None:
         reservation["chunks"] = True
@@ -338,7 +361,7 @@ def submit(plan, prompt, response, request_id, target_version):
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(temporary, directory / "reference.json")
-    logger.warning(
+    logger.debug(
         "[rollout reference] event=submit sample=%s target=%s",
         plan["sample_id"],
         target_version,
@@ -346,7 +369,7 @@ def submit(plan, prompt, response, request_id, target_version):
     return reference
 
 
-def _ready_tag(reference, prompt, response, directory):
+def _ready_tag(reference, prompt, response, directory, *, end):
     from verl_speco.transport.drafter_sample_protocol import (
         SampleMetadata,
         PROTOCOL_SCHEMA_VERSION,
@@ -356,7 +379,7 @@ def _ready_tag(reference, prompt, response, directory):
 
     plan = reference["plan"]
     sequence = prompt + response
-    positions = list(range(plan["start"], plan["end"]))
+    positions = list(range(plan["start"], end))
     tag = make_reference_tag(
         SampleMetadata(
             PROTOCOL_SCHEMA_VERSION,
@@ -407,15 +430,33 @@ def _merge_evidence(result, reference):
     return result
 
 
+class RolloutSampleExportError(RuntimeError):
+    pass
+
+
+class RolloutSampleTimeout(TimeoutError):
+    pass
+
+
 def _check_export_error(directory, plan):
     try:
         detail = (directory / "error").read_text(encoding="utf-8")
     except FileNotFoundError:
         return
-    raise RuntimeError(
+    raise RolloutSampleExportError(
         f"Window export failed step={plan.get('global_step')} sample={plan['sample_id']}"
         + (f": {detail}" if detail else "")
     )
+
+
+def resolve_for_training(reference):
+    try:
+        return resolve(reference)
+    except (RolloutSampleExportError, OSError) as exc:
+        if os.getenv("SPECO_CAPTURE_VERIFY_TRANSPORT") == "1":
+            raise
+        logger.warning("Skipping rollout sample: %s", exc)
+        return None
 
 
 def resolve(reference, timeout=120):
@@ -466,13 +507,16 @@ def resolve(reference, timeout=120):
     started = time.perf_counter()
     deadline = time.monotonic() + timeout
     _check_export_error(directory, plan)
-    if len(reference["prompt"]) + len(reference["response"]) - 1 < plan["end"]:
+    end = min(plan["end"], len(reference["prompt"]) + len(reference["response"]) - 1)
+    if end - plan["start"] < int(plan.get("min_rows", 1)):
         logger.warning(
             "[rollout reference] event=skip reason=short_response sample=%s",
             plan["sample_id"],
         )
         return None
     while True:
+        # A writer publishes its terminal status before removing its marker.
+        drained = not any(directory.glob("*.pending"))
         _check_export_error(directory, plan)
         try:
             skip_reason = (directory / "skipped").read_text().strip()
@@ -488,10 +532,24 @@ def resolve(reference, timeout=120):
                 reference["target_version"],
             )
             return None
-        if (directory / "window.ready").exists() and not any(
-            directory.glob("*.pending")
-        ):
-            break
+        if drained:
+            if (directory / "window.ready").exists():
+                break
+            if end < plan["end"] and (directory / "window.meta").exists():
+                from verl_speco.producer.rollout_window_store import seal_short_window
+
+                if not seal_short_window(directory, end):
+                    logger.warning(
+                        "Skipping short rollout window with missing rows: %s",
+                        plan["sample_id"],
+                    )
+                    return None
+                break
+        if drained and (directory / "gpu_window.final").exists():
+            logger.warning(
+                "Skipping incomplete finalized GPU window: %s", plan["sample_id"]
+            )
+            return None
         if time.monotonic() >= deadline:
             logger.error(
                 "[rollout reference] event=timeout sample=%s target=%s directory=%s",
@@ -499,7 +557,9 @@ def resolve(reference, timeout=120):
                 reference["target_version"],
                 directory,
             )
-            raise TimeoutError("Rollout reference not ready or export root not shared")
+            raise RolloutSampleTimeout(
+                "Rollout reference not ready or export root not shared"
+            )
         time.sleep(0.005)
     ready_wait = time.perf_counter() - started
     manifest_path = directory / "manifest.ready"
@@ -522,7 +582,7 @@ def resolve(reference, timeout=120):
     if manifest.get("direct_window") is not True:
         raise RuntimeError("Invalid rollout window manifest schema")
     # Load and clone once. Recovery publishes only after all data and identity
-    # checks pass, without a second complete file read or assembled copy.
+    # checks pass, without loading the window again for recovery.
     window, _ = load_window(directory)
     metadata = window["metadata"]
     if "budget" in reference and metadata.get("budget") != reference["budget"]:
@@ -540,9 +600,11 @@ def resolve(reference, timeout=120):
         raise RuntimeError("Window manifest token identity mismatch")
     if (metadata["start"], metadata["end"]) != (plan["start"], plan["end"]):
         raise RuntimeError("Window position range mismatch")
+    if metadata.get("clipped_end", metadata["end"]) != end:
+        raise RuntimeError("Window completion range mismatch")
     if not hidden_states_are_finite(window["hidden_states"]):
-        raise RuntimeError("Window contains non-finite hidden states")
-    _ready_tag(reference, prompt, response, directory)
+        raise RolloutSampleExportError("Window contains non-finite hidden states")
+    _ready_tag(reference, prompt, response, directory, end=end)
     sequence = prompt + response
     positions = window["positions"].tolist()
     if any(
@@ -561,7 +623,7 @@ def resolve(reference, timeout=120):
         "hidden_layer_ids": metadata["layer_ids"],
         "last_hidden_state_norm": metadata["norm"],
         "hidden_position_start": metadata["start"],
-        "hidden_position_end": metadata["end"],
+        "hidden_position_end": end,
         "hidden_source": "vllm_rollout",
         "_speco_sample_id": plan["sample_id"],
         "global_step": plan["global_step"],
@@ -677,9 +739,48 @@ def committed_reference_metrics(outcome, dispatch_rows, references):
     require_collection_commit(outcome)
     if len(dispatch_rows) != getattr(outcome, "collected_samples", 0):
         raise RuntimeError("Partial rollout dispatch; retaining reference sources")
+    references = list(references)
     reference_ids = {ref["plan"]["sample_id"] for ref in references}
     committed = reference_ids.intersection(dispatch_rows)
+    from collections import Counter
+    from verl_speco.integration.vllm_rollout_capture import plan_directory
+
+    # Inspect only rejected sources, before ACK removes their terminal markers.
+    rejected = Counter()
+    seen = set(committed)
+    for ref in references:
+        plan = ref["plan"]
+        if plan["sample_id"] in seen:
+            continue
+        seen.add(plan["sample_id"])
+        reason = "other"
+        if ref.get("kind") == "speco_rollout_reference_v1":
+            directory = plan_directory(plan)
+            try:
+                marker = (directory / "skipped").read_text().strip()
+                if marker in {
+                    "export_bytes",
+                    "export_pending",
+                    "export_capacity",
+                    "replay_conflict",
+                    "byte_capacity",
+                }:
+                    reason = marker
+            except OSError:
+                if (directory / "error").exists():
+                    reason = "export_error"
+                elif min(
+                    plan["end"], len(ref["prompt"]) + len(ref["response"]) - 1
+                ) - plan["start"] < plan.get("min_rows", 1):
+                    reason = "short_response"
+                elif (
+                    not ref.get("budget", {}).get("chunks")
+                    and not (directory / "window.ready").exists()
+                ):
+                    reason = "incomplete"
+        rejected[f"drafter/rollout_rejected_{reason}"] += 1
     return committed, {
+        **rejected,
         "drafter/rollout_reference_committed": len(committed),
         "drafter/rollout_inline_committed": len(dispatch_rows) - len(committed),
         "drafter/rollout_capacity_fallback_committed": sum(
@@ -704,17 +805,10 @@ def acknowledge(reference):
 
     from verl_speco.integration.vllm_rollout_capture import plan_directory, capture_root
 
-    # READY does not guarantee every export worker has completed its finally
-    # block. Never remove source mappings while a pending writer still owns them.
     directory = plan_directory(reference["plan"])
-    deadline = time.monotonic() + 120
-    while any(directory.glob("*.pending")):
-        if time.monotonic() >= deadline:
-            raise TimeoutError("ACK refused while export writers remain pending")
-        time.sleep(0.005)
-    if (directory / "error").exists():
-        raise RuntimeError("ACK refused: window export failed; source retained")
     transaction = _receipt_path(reference)
+    if (directory / "error").exists() and not transaction.exists():
+        raise RuntimeError("ACK refused: window export failed; source retained")
     if not transaction.exists():
         raise RuntimeError("ACK refused: missing collection receipt; source retained")
     record = json.loads(transaction.read_text())
@@ -724,6 +818,24 @@ def acknowledge(reference):
         raise RuntimeError(
             "ACK refused for uncommitted or mismatched reference transaction"
         )
+    if (directory / "error").exists() and record["state"] not in {
+        "SKIPPED",
+        "RELEASED",
+    }:
+        raise RuntimeError("ACK refused: window export failed; source retained")
+    # A skipped sample can still have a live writer. Retain the durable
+    # receipt and reservation for stopped-run recovery in that case.
+    if record["state"] == "SKIPPED" and any(directory.glob("*.pending")):
+        logger.warning(
+            "Deferring skipped rollout cleanup while writers remain pending: %s",
+            directory,
+        )
+        return
+    deadline = time.monotonic() + 120
+    while any(directory.glob("*.pending")):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("ACK refused while export writers remain pending")
+        time.sleep(0.005)
     journal = capture_root() / ".reference-acks"
     journal.mkdir(parents=True, exist_ok=True)
     temporary = journal / f"{uuid.uuid4().hex}.tmp"
@@ -894,7 +1006,16 @@ if __name__ == "__main__":
     parser.add_argument("--recover-stopped", action="store_true", required=True)
     parser.add_argument("--root", required=True)
     args = parser.parse_args()
-    os.environ["SPECO_CAPTURE_EXPORT_ROOT"] = str(Path(args.root).resolve())
+    root = Path(args.root).resolve()
+    identity = root / "run.json"
+    if identity.is_symlink():
+        raise RuntimeError("Linked run identity file")
+    if identity.is_file():
+        run_id = json.loads(identity.read_text())["run_id"]
+        if not isinstance(run_id, str) or not run_id:
+            raise RuntimeError("Invalid stopped-run identity")
+        os.environ["SPECO_CAPTURE_RUN_ID"] = run_id
+    os.environ["SPECO_CAPTURE_EXPORT_ROOT"] = str(root)
     result = recover_stopped_root(args.root, preparation_stopped=args.recover_stopped)
     print(json.dumps(result))
     raise SystemExit(1 if result["unresolved"] else 0)

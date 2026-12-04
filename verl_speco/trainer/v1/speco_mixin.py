@@ -28,7 +28,10 @@ from typing import Any, cast
 from verl_speco.trainer.bubble_lifecycle import BUBBLE_RUNTIME_FIELDS
 from verl_speco.trainer.v1.bubble_mixin import V1BubbleMixin
 from verl_speco.trainer.v1 import specopd_adapter
-from verl_speco.trainer.v1.training_config import validate_v1_training_config
+from verl_speco.trainer.v1.training_config import (
+    rollout_reference_enabled,
+    validate_v1_training_config,
+)
 from verl_speco.rl_insight_bridge import trace_state as _rl_insight_trace_state
 
 from verl_speco.integration.specopd_protocol import PROPOSAL_KEY
@@ -1013,11 +1016,45 @@ class SpecoV1Mixin(V1BubbleMixin):
             prefix="speco-versioned-head-"
         )
         self._speco_async_head_paths = {}
+        max_head_bytes = int(os.getenv("SPECO_ASYNC_HEAD_MAX_BYTES", "0"))
+        if max_head_bytes < 0:
+            raise ValueError("SPECO_ASYNC_HEAD_MAX_BYTES must be nonnegative")
+        memory_heads = os.getenv("SPECO_ASYNC_HEAD_STORAGE", "disk")
+        if memory_heads not in {"disk", "memory"}:
+            raise ValueError("SPECO_ASYNC_HEAD_STORAGE must be disk or memory")
+        if memory_heads == "memory" and max_head_bytes == 0:
+            raise ValueError("Memory head storage requires SPECO_ASYNC_HEAD_MAX_BYTES")
+        memory_sizes = {}
         training = self.config.actor_rollout_ref.rollout.get("drafter", {}).get(
             "training", {}
         )
         # A rollout can collect under the PPO step following its serving version.
         history = max(1, int(training.get("sample_last_n_steps", 2))) + 1
+
+        def prune_heads(cutoff, publishing_version):
+            pinned = {
+                sample["target_version"]
+                for sample, _, _ in self.__dict__.get(
+                    "_speco_late_references", {}
+                ).values()
+            }
+            collected_target = getattr(self, "_speco_rollout_collected_target", None)
+            if collected_target is not None and collected_target[0] == int(
+                self.global_steps
+            ):
+                pinned.add(collected_target[1])
+            for old_version, old_path in list(self._speco_async_head_paths.items()):
+                if (
+                    old_version < cutoff
+                    and old_version not in pinned
+                    and old_version != publishing_version
+                ):
+                    if memory_heads == "memory":
+                        del memory_sizes[old_version]
+                    else:
+                        old_path.unlink(missing_ok=True)
+                    del self._speco_async_head_paths[old_version]
+
         for name in ("checkpoint_manager", "standalone_checkpoint_manager"):
             manager = getattr(self, name, None)
             if manager is None:
@@ -1029,6 +1066,9 @@ class SpecoV1Mixin(V1BubbleMixin):
 
                 version = int(version)
                 fetch_seconds = save_seconds = 0.0
+                # Reclaim snapshots whose retention period already expired
+                # before reserving disk for a new serving version.
+                prune_heads(self.__dict__.get("_speco_head_cutoff", 0), version)
                 if version not in self._speco_async_head_paths:
                     fetch_started = time.perf_counter()
                     payload = self._first_non_null(
@@ -1047,26 +1087,61 @@ class SpecoV1Mixin(V1BubbleMixin):
                     payload = dict(payload)
                     payload["source_target_version"] = version
                     path = Path(self._speco_async_head_directory.name) / f"{version}.pt"
+                    if max_head_bytes or memory_heads == "disk":
+                        from shutil import disk_usage
+
+                        retained_bytes = 0
+                        if max_head_bytes:
+                            retained_bytes = (
+                                sum(memory_sizes.values())
+                                if memory_heads == "memory"
+                                else sum(
+                                    head.stat().st_size
+                                    for head in self._speco_async_head_paths.values()
+                                )
+                            )
+                        weight = payload.get("weight")
+                        if "head_wire" in payload:
+                            from verl_speco.integration.tensor_wire import (
+                                decode_cpu_tensors,
+                            )
+
+                            weight = decode_cpu_tensors(payload["head_wire"])["weight"]
+                        required_bytes = weight.numel() * weight.element_size() + 65536
+                        # Keep room for both the fetched payload and the
+                        # immutable copy while the snapshot is being installed.
+                        install_bytes = (
+                            2 * required_bytes
+                            if memory_heads == "memory"
+                            else required_bytes
+                        )
+                        if (
+                            max_head_bytes
+                            and retained_bytes + install_bytes > max_head_bytes
+                        ) or (
+                            memory_heads == "disk"
+                            and required_bytes > disk_usage(path.parent).free
+                        ):
+                            raise RuntimeError(
+                                "Insufficient async target-head snapshot budget before weight publication"
+                            )
                     save_started = time.perf_counter()
-                    save_versioned_head(path, payload)
+                    if memory_heads == "memory":
+                        from copy import deepcopy
+
+                        self._speco_async_head_paths[version] = deepcopy(payload)
+                        memory_sizes[version] = required_bytes
+                    else:
+                        save_versioned_head(path, payload)
+                        self._speco_async_head_paths[version] = path
                     save_seconds = time.perf_counter() - save_started
-                    self._speco_async_head_paths[version] = path
                 update_started = time.perf_counter()
                 result = _original(version, *args, **kwargs)
                 update_seconds = time.perf_counter() - update_started
                 cutoff = max(
                     version - history + 1, self.__dict__.get("_speco_head_cutoff", 0)
                 )
-                pinned = {
-                    sample["target_version"]
-                    for sample, _, _ in self.__dict__.get(
-                        "_speco_late_references", {}
-                    ).values()
-                }
-                for old_version, old_path in list(self._speco_async_head_paths.items()):
-                    if old_version < cutoff and old_version not in pinned:
-                        old_path.unlink(missing_ok=True)
-                        del self._speco_async_head_paths[old_version]
+                prune_heads(cutoff, version)
                 self._speco_head_cutoff = cutoff
                 print(
                     f"[speco async target publish] version={version} "
@@ -1157,7 +1232,13 @@ class SpecoV1Mixin(V1BubbleMixin):
             }
             return result
         if self.__dict__.get("_speco_reference_deferred_batch") is not None:
-            raise RuntimeError("PPO step ended with uncommitted deferred references")
+            # Critic warmup can bypass the actor update hook entirely.
+            metrics = {}
+            self._speco_finish_deferred_reference_collection(metrics)
+            self._pending_sync_metrics = {
+                **(getattr(self, "_pending_sync_metrics", None) or {}),
+                **metrics,
+            }
         prefetcher = self.__dict__.pop("_speco_reference_prefetcher", None)
         if prefetcher is not None:
             prefetcher.close()
@@ -1589,7 +1670,7 @@ class SpecoV1Mixin(V1BubbleMixin):
             ).get("collect_hidden_states_from_vllm", False)
         )
         if rollout_capture:
-            from verl_speco.integration.rollout_reference import resolve
+            from verl_speco.integration.rollout_reference import resolve_for_training
 
             if os.getenv("SPECO_CAPTURE_DIAGNOSTICS") == "1":
                 rows = []
@@ -1659,7 +1740,7 @@ class SpecoV1Mixin(V1BubbleMixin):
                     signatures[identity] = signature
                     if identity not in cache:
                         if prefetcher is None:
-                            cache[identity] = resolve(reference)
+                            cache[identity] = resolve_for_training(reference)
                         else:
                             key = prefetcher.identity(reference)
                             cache[identity] = (
@@ -1844,7 +1925,7 @@ class SpecoV1Mixin(V1BubbleMixin):
             self.config.actor_rollout_ref.rollout.get("drafter", {}).get("training", {})
             or {}
         )
-        parent_computed = bool(reference_training.get("vllm_capture_reference", False))
+        parent_computed = rollout_reference_enabled(reference_training)
         parent_result = batch if _reference_resume else None
         if parent_computed and not _reference_resume:
             if self.__dict__.get("_speco_reference_deferred_batch") is not None:
@@ -1854,11 +1935,16 @@ class SpecoV1Mixin(V1BubbleMixin):
             # Fetch only control handles on the trainer thread. Background jobs
             # perform file/CPU work and never touch TQ or actor collectives.
             import transfer_queue as tq
-            from verl_speco.integration.rollout_reference import ReferencePrefetcher
+            from verl_speco.integration.rollout_reference import (
+                ReferencePrefetcher,
+                resolve_for_training,
+            )
 
             prefetcher = self.__dict__.get("_speco_reference_prefetcher")
             if prefetcher is None:
-                prefetcher = self._speco_reference_prefetcher = ReferencePrefetcher()
+                prefetcher = self._speco_reference_prefetcher = ReferencePrefetcher(
+                    resolver=resolve_for_training
+                )
             controls = tq.kv_batch_get(
                 keys=batch.keys,
                 partition_id=batch.partition_id,

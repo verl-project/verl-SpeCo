@@ -9,8 +9,8 @@ from types import SimpleNamespace as NS
 import pytest
 torch = pytest.importorskip("torch")
 
-from verl_speco.integration import vllm_rollout_capture as capture
-from verl_speco.trainer.scheduler import (
+from verl_speco.integration import vllm_rollout_capture as capture  # noqa: E402
+from verl_speco.trainer.scheduler import (  # noqa: E402
     DrafterCollectionContext,
     DrafterCollectionSource,
     DrafterScheduleConfig,
@@ -495,6 +495,13 @@ def test_capacity_fallback_chunk_handoff(directory, monkeypatch, chunk_limit):
         "hidden_state_window_min_rows": 1,
     }
 
+    from verl_speco.integration.oldlogprob_layer_ids import (
+        resolve_drafter_hidden_states_layout,
+    )
+
+    layout = resolve_drafter_hidden_states_layout("EAGLE3", training)
+    server._speco_window_widths = {layout: 8}
+
     async def generate(prompt_ids, sampling_params, request_id):
         p = sampling_params["extra_args"][capture.CAPTURE_KEY]
         assert p["reference_capacity_fallback"]
@@ -812,7 +819,13 @@ def test_device_acceptance_compaction_matches_cpu_filter(
     assert torch.equal(actual_h, hidden[expected])
     assert torch.equal(actual_t, tokens[expected])
 
-def test_interleaved_collection_steps_share_original_step_budget(directory):
+@pytest.mark.parametrize(
+    "factor, expected",
+    [(1, [True, True, False, False]), (2, [True, True, True, False])],
+)
+def test_interleaved_collection_steps_share_original_step_budget(
+    directory, factor, expected
+):
     server = NS(global_steps=4, replica_rank=0, config=NS(response_length=4))
     training = {
         capture.CAPTURE_FLAG: True,
@@ -827,12 +840,20 @@ def test_interleaved_collection_steps_share_original_step_budget(directory):
         admitted.append(capture.CAPTURE_KEY in sampling_params.get("extra_args", {}))
         return NS(token_ids=[], stop_reason="aborted", extra_fields={})
 
-    for index, step in enumerate([2, 4, 2]):
-        asyncio.run(capture.generate_with_capture(
-            server, generate, ([1, 2, 3], {"max_tokens": 2}, str(index)), {},
-            {"speculative_algorithm": "EAGLE3", "training": training}, collection_step=step,
-        ))
-    assert admitted == [True, True, False]
+    training["vllm_capture_attempt_multiplier"] = factor
+    for index, step in enumerate([2, 4, 2, 2]):
+        asyncio.run(
+            capture.generate_with_capture(
+                server,
+                generate,
+                ([1, 2, 3], {"max_tokens": 2}, str(index)),
+                {},
+                {"speculative_algorithm": "EAGLE3", "training": training},
+                collection_step=step,
+            )
+        )
+    assert admitted == expected
+
 
 @pytest.mark.parametrize("rank", [0, 1])
 def test_v2_only_registers_plans_on_tp_writer(monkeypatch, rank):
@@ -853,3 +874,493 @@ def test_v2_only_registers_plans_on_tp_writer(monkeypatch, rank):
     output = NS(scheduled_new_reqs=[NS(req_id="r", sampling_params=NS(extra_args={capture.CAPTURE_KEY: plan}))])
     assert runner.add_requests(output) is output
     assert runner._speco_capture_plans == ({"r": plan} if rank == 0 else {})
+
+
+@pytest.mark.parametrize("profile_every", ["0", "1"])
+def test_v2_capture_failure_preserves_sample(directory, monkeypatch, profile_every):
+    from verl_speco.integration import vllm_rollout_capture_v2 as v2
+
+    class Runner:
+        def sample(self, output):
+            return output
+
+        add_requests = _remove_request = sample_tokens = sample
+
+    def fail(*args):
+        raise RuntimeError("capture failed")
+
+    monkeypatch.setenv("SPECO_CAPTURE_V2_REPORT_EVERY", profile_every)
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu.model_runner", NS(GPUModelRunner=Runner))
+    monkeypatch.setattr(v2, "capture_v2_rows", fail)
+    monkeypatch.setattr(capture, "plan_directory", lambda plan: directory)
+    v2.install_v2_capture()
+    runner = Runner()
+    runner._speco_capture_v2_state = NS(input_batch=NS(req_ids=["r"]))
+    runner._speco_capture_plans = {"r": {"sample_id": "sample"}}
+    output = object()
+    assert runner.sample(output) is output
+    assert (directory / "error").exists()
+
+
+@pytest.mark.parametrize("oversized", [False, True])
+def test_first_reference_uses_worker_width(directory, monkeypatch, oversized):
+    from verl_speco.integration import rollout_reference as refs
+    from verl_speco.producer.feature_export import wait_for_exports
+
+    monkeypatch.setenv("SPECO_REFERENCE_SAMPLE_BYTES", "4096" if oversized else "65536")
+    monkeypatch.setenv("SPECO_REFERENCE_MAX_BYTES", "65536")
+    monkeypatch.setenv("SPECO_REFERENCE_CHUNK_MAX_BYTES", str(1 << 20))
+    server = NS(global_steps=1, replica_rank=0, config=NS(response_length=2))
+    training = {
+        capture.CAPTURE_FLAG: True,
+        "collect_interval_steps": 1,
+        "vllm_capture_reference": True,
+        "hidden_state_window_tokens_per_sample": 2,
+        "hidden_state_window_min_rows": 1,
+    }
+
+    async def generate(prompt_ids, sampling_params, request_id):
+        p = dict(sampling_params["extra_args"][capture.CAPTURE_KEY])
+        assert p["window_store"]
+        runner, state = runner_and_state([p], [2], [[3, 4]], [1])
+        state.hidden_states = state.hidden_states.bfloat16()
+        state.aux_hidden_states = [h.bfloat16() for h in state.aux_hidden_states]
+        capture.capture_sampled_rows(
+            runner, state, NS(sampled_token_ids=torch.tensor([[4, 5]]))
+        )
+        wait_for_exports(capture.plan_directory(p))
+        return NS(token_ids=[4, 5], stop_reason="completed", extra_fields={})
+
+    output = asyncio.run(
+        capture.generate_with_capture(
+            server,
+            generate,
+            ([1, 2, 3], {"max_tokens": 2}, "request"),
+            {},
+            {"speculative_algorithm": "EAGLE3", "training": training},
+        )
+    )
+    handle = output.extra_fields["drafter_sample"]
+    assert bool(handle["budget"].get("chunks")) == oversized
+    sample = refs.resolve_for_training(handle)
+    assert sample["hidden_positions"].tolist() == [[2, 3]]
+    assert (
+        server._speco_window_widths[handle["plan"]["layout"]]
+        == sample["hidden_states"].shape[-1]
+    )
+    refs.begin_collection([handle])
+    refs.finish_collection([handle], collected=True)
+    refs.acknowledge(handle)
+    assert not list(directory.rglob("*.reservation"))
+
+
+@pytest.mark.parametrize(
+    "explicit,byte_limit,reason",
+    [(False, 200, None), (True, 200, "export_pending"), (False, 100, "export_bytes")],
+)
+def test_window_group_capacity(directory, monkeypatch, explicit, byte_limit, reason):
+    from verl_speco.integration.rollout_reference import committed_reference_metrics
+
+    monkeypatch.setenv("SPECO_CAPTURE_PACK_CHUNKS", "1")
+    if explicit:
+        monkeypatch.setenv("SPECO_CAPTURE_EXPORT_MAX_PENDING", "1")
+    else:
+        monkeypatch.delenv("SPECO_CAPTURE_EXPORT_MAX_PENDING", raising=False)
+    queue = capture.export_queue()
+    queue.max_pending = 1
+    queue.max_bytes = byte_limit
+    plans = [plan(end=3, window_store=True, sample_id=c * 32) for c in "ab"]
+    for item in plans:
+        open_plan(item)
+    runner, state = runner_and_state(plans, [2, 2], [[3], [3]], [0, 0])
+    state.hidden_states = state.hidden_states.bfloat16()
+    state.aux_hidden_states = [h.bfloat16() for h in state.aux_hidden_states]
+    capture.capture_sampled_rows(
+        runner, state, NS(sampled_token_ids=torch.tensor([[4], [4]]))
+    )
+    queue.close()
+    assert queue._pending == queue._bytes == 0
+    assert (capture.plan_directory(plans[0]) / "window.ready").exists()
+    second = capture.plan_directory(plans[1])
+    if reason is None:
+        assert (second / "window.ready").exists()
+    else:
+        assert (second / "skipped").read_text() == reason
+        ref = {"kind": "speco_rollout_reference_v1", "plan": plans[1]}
+        _, metrics = committed_reference_metrics(None, {}, [ref])
+        assert metrics[f"drafter/rollout_rejected_{reason}"] == 1
+
+@pytest.mark.parametrize("gap", [False, True])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+def test_shared_window_copy_preserves_positions_and_graph_ownership(
+    directory, monkeypatch, gap, device
+):
+    from collections import Counter
+    from verl_speco.producer.rollout_window_store import load_window
+
+    monkeypatch.setenv("SPECO_CAPTURE_VERIFY_TRANSPORT", "1")
+    monkeypatch.delenv("SPECO_CAPTURE_GPU_FILTER", raising=False)
+    plans = [
+        plan(end=5, window_store=True),
+        plan(start=3, end=5, window_store=True, sample_id="b" * 32),
+    ]
+    for p in plans:
+        open_plan(p)
+    # The second request starts before its window in the sparse case.
+    runner, state = runner_and_state(
+        plans,
+        [2, 2 if gap else 3],
+        [[11, 12, 13], [99, 21, 22] if gap else [21, 22]],
+        [2, 1],
+    )
+    runner._speco_capture_costs = Counter()
+    layers = [
+        h.to(device=device, dtype=torch.bfloat16)
+        for h in [*state.aux_hidden_states, state.hidden_states]
+    ]
+    state.aux_hidden_states, state.hidden_states = layers[:-1], layers[-1]
+    runner.input_ids.gpu = runner.input_ids.gpu.to(device)
+    expected = torch.cat(layers, dim=-1).cpu()
+    rejected = torch.tensor([0, 0], device=device)
+    capture.capture_sampled_rows(runner, state, NS(speco_num_rejected=rejected))
+    for layer in layers:
+        layer.fill_(-1)
+    runner.input_ids.gpu.zero_()
+    rejected.fill_(99)
+    queue = capture.export_queue()
+    queue.close()
+    assert queue._bytes == queue._pending == 0
+    assert runner._speco_capture_costs["copy_groups"] == 1
+    assert runner._speco_capture_costs["grouped_fragments"] == 2
+    for p, tokens, rows in zip(
+        plans, [[11, 12, 13], [21, 22]], [expected[:3], expected[-2:]]
+    ):
+        sample, _ = load_window(capture.plan_directory(p))
+        assert sample["token_ids"].tolist() == tokens
+        assert sample["positions"].tolist() == list(range(p["start"], p["end"]))
+        assert torch.equal(sample["hidden_states"], rows)
+
+
+def test_shared_copy_filters_each_request_and_releases_on_sibling_error(
+    directory, monkeypatch
+):
+    from verl_speco.producer import rollout_window_store
+
+    seen = {}
+
+    def record(path, payload, plan):
+        seen[plan["sample_id"]] = payload["token_ids"].tolist()
+        if plan["sample_id"].startswith("a"):
+            raise RuntimeError("injected writer failure")
+
+    monkeypatch.setattr(rollout_window_store, "write_window", record)
+    monkeypatch.delenv("SPECO_CAPTURE_GPU_FILTER", raising=False)
+    plans = [plan(window_store=True, sample_id=c * 32) for c in "abc"]
+    for p in plans:
+        open_plan(p)
+    runner, state = runner_and_state(
+        plans, [2] * 3, [[1, 2, 3], [4, 5], [6, 7]], [2, 1, 1]
+    )
+    queue = capture.export_queue()
+    queue.count_window_groups = False
+    capture.capture_sampled_rows(
+        runner, state, NS(speco_num_rejected=torch.tensor([2, 0, 2]))
+    )
+    queue.close()
+    assert seen == {"a" * 32: [1], "b" * 32: [4, 5]}
+    assert (capture.plan_directory(plans[0]) / "error").exists()
+    assert not list(directory.rglob("*.pending"))
+    assert queue._bytes == queue._pending == 0
+
+
+def test_shared_copy_rolls_back_failed_submission(directory, monkeypatch):
+    plans = [plan(window_store=True, sample_id=c * 32) for c in "ab"]
+    for p in plans:
+        open_plan(p)
+    runner, state = runner_and_state(plans, [2, 2], [[1], [2]], [0, 0])
+    queue = capture.export_queue()
+
+    def fail(*args):
+        raise RuntimeError("injected submit failure")
+
+    monkeypatch.setattr(queue._executor, "submit", fail)
+    with pytest.raises(RuntimeError, match="injected submit failure"):
+        capture.capture_sampled_rows(
+            runner, state, NS(speco_num_rejected=torch.zeros(2))
+        )
+    assert not list(directory.rglob("*.pending"))
+    assert queue._bytes == queue._pending == 0
+
+
+def test_failed_window_refunds_once_and_keeps_attempt_totals(directory):
+    budget = capture._StepBudget()
+    budget.reserve(directory, 5)
+    budget.published.add(directory)
+    marker = directory / "last.pending"
+    marker.touch()
+    budget.refresh()
+    assert budget.samples == 1
+    (directory / "skipped").write_text("export_bytes")
+    marker.unlink()
+    budget.refresh()
+    budget.finish(directory, True)
+    assert (budget.samples, budget.rows) == (0, 0)
+    assert (budget.attempts, budget.attempted_rows) == (1, 5)
+
+
+def test_active_window_wins_last_slot(directory, monkeypatch):
+    monkeypatch.setenv("SPECO_CAPTURE_EXPORT_MAX_PENDING", "1")
+    plans = [plan(end=3, window_store=True, sample_id=c * 32) for c in "ab"]
+    for p in plans:
+        open_plan(p)
+    runner, state = runner_and_state(plans, [2, 2], [[1], [2]], [0, 0])
+    runner._speco_active_windows = {"r1"}
+    state.hidden_states = state.hidden_states.half()
+    state.aux_hidden_states = [h.half() for h in state.aux_hidden_states]
+    capture.capture_sampled_rows(runner, state, NS(speco_num_rejected=torch.zeros(2)))
+    queue = capture.export_queue()
+    queue.close()
+    assert (
+        capture.plan_directory(plans[0]) / "skipped"
+    ).read_text() == "export_pending"
+    assert (capture.plan_directory(plans[1]) / "window.ready").exists()
+    metrics = queue.resource_metrics()
+    assert metrics["export_peak_pending"] == 1
+    assert metrics["export_bytes_inflight"] == 0
+    assert metrics["shared_groups_total"] == 1
+
+
+def test_failed_group_does_not_invalidate_next_group(directory, monkeypatch):
+    plans = [plan(end=3, window_store=True, sample_id=c * 32) for c in "abcde"]
+    for p in plans:
+        open_plan(p)
+    runner, state = runner_and_state(plans, [2] * 5, [[1]] * 5, [0] * 5)
+    runner._speco_isolate_capture_errors = True
+    runner._speco_capture_plans = dict(zip(runner.input_batch.req_ids, plans))
+    state.hidden_states = state.hidden_states.half()
+    state.aux_hidden_states = [h.half() for h in state.aux_hidden_states]
+    queue = capture.export_queue()
+    submit = queue.submit_shared_windows
+
+    def fail_first(entries, **kwargs):
+        if len(entries) == 4:
+            raise OSError("injected group failure")
+        submit(entries, **kwargs)
+
+    monkeypatch.setattr(queue, "submit_shared_windows", fail_first)
+    capture.capture_sampled_rows(runner, state, NS(speco_num_rejected=torch.zeros(5)))
+    queue.close()
+    assert all((capture.plan_directory(p) / "error").exists() for p in plans[:4])
+    assert (capture.plan_directory(plans[-1]) / "window.ready").exists()
+    assert set(runner._speco_capture_plans) == {"r4"}
+    assert queue._bytes == queue._pending == 0
+
+
+def test_ready_window_frees_active_slot_but_keeps_sample_charge(directory):
+    budget = capture._StepBudget()
+    budget.reserve(directory, 8)
+    (directory / "window.ready").touch()
+    budget.refresh()
+    assert budget.active_count == 0
+    assert (budget.samples, budget.rows) == (1, 8)
+    budget.finish(directory, True)
+    assert (budget.active_count, budget.samples, budget.rows) == (0, 0, 0)
+
+
+def test_sparse_capture_combines_adjacent_runs_without_gap_tokens(
+    directory, monkeypatch
+):
+    from collections import Counter
+    from verl_speco.producer.rollout_window_store import load_window
+
+    monkeypatch.delenv("SPECO_CAPTURE_GPU_FILTER", raising=False)
+    plans = [plan(end=3, window_store=True, sample_id=c * 32) for c in "abc"]
+    for p in plans:
+        open_plan(p)
+    runner, state = runner_and_state(
+        [plans[0], plans[1], None, plans[2]], [2] * 4, [[1], [2], [99], [3]], [0] * 4
+    )
+    runner._speco_capture_costs = Counter()
+    state.hidden_states = state.hidden_states.half()
+    state.aux_hidden_states = [h.half() for h in state.aux_hidden_states]
+    capture.capture_sampled_rows(runner, state, NS(speco_num_rejected=torch.zeros(4)))
+    capture.export_queue().close()
+    assert runner._speco_capture_costs["sparse_copy_groups"] == 1
+    assert runner._speco_capture_costs["snapshot_runs"] == 2
+    for token, p in enumerate(plans, 1):
+        sample, _ = load_window(capture.plan_directory(p))
+        assert sample["token_ids"].tolist() == [token]
+
+
+def test_v2_invalid_plan_isolated_before_selection(directory):
+    from verl_speco.integration.vllm_rollout_capture_v2 import capture_v2_rows
+
+    bad = plan()
+    good = plan(sample_id="b" * 32, start=10, end=12)
+    for item in (bad, good):
+        open_plan(item)
+    del bad["end"]
+    runner = NS(_speco_capture_plans={"bad": bad, "good": good})
+    batch = NS(
+        req_ids=["bad", "good"],
+        num_computed_tokens_np=[0, 0],
+        num_scheduled_tokens=[1, 1],
+    )
+    capture_v2_rows(runner, NS(input_batch=batch), None)
+    assert runner._speco_capture_plans == {"good": good}
+    assert (capture.plan_directory(bad) / "error").exists()
+    assert not (capture.plan_directory(good) / "error").exists()
+
+def test_gpu_window_accumulator_preserves_accepted_rows_and_flags_replay(directory):
+    p = plan(end=5, window_store=True)
+    open_plan(p)
+    runner, state = runner_and_state([p], [2], [[11, 12, 13]], [2])
+    state.aux_hidden_states = [layer.half() for layer in state.aux_hidden_states]
+    state.hidden_states = state.hidden_states.half()
+    item = next(capture._candidate_rows(
+        runner, state, [(0, "r0", p)], capture.export_queue(), [1, 3]
+    ))
+    window = capture._GpuCaptureWindow(item, [1, 3], 1024)
+    window.add(item, torch.tensor(1))
+    assert window.coverage.tolist() == [True, True, False]
+    assert window.tokens[:2].tolist() == [11, 12]
+    expected = torch.cat([*state.aux_hidden_states, state.hidden_states], dim=-1)
+    assert torch.equal(window.hidden[:2], expected[:2])
+    window.add(item, torch.tensor(0))
+    assert window.coverage.all() and not window.conflict
+    state.aux_hidden_states[0][0, 0] += 1
+    window.add(item, torch.tensor(0))
+    assert window.conflict
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_gpu_window_flush_publishes_one_window(directory, monkeypatch):
+    from collections import Counter
+
+    from verl_speco.producer.rollout_window_store import load_window
+
+    monkeypatch.delenv("SPECO_CAPTURE_GPU_FILTER", raising=False)
+    monkeypatch.delenv("SPECO_CAPTURE_VERIFY_TRANSPORT", raising=False)
+    p = plan(end=5, window_store=True, gpu_window_max_bytes=1 << 20)
+    open_plan(p)
+    runner, state = runner_and_state([p], [2], [[11, 12, 13]], [2])
+    state.aux_hidden_states = [layer.to(device="cuda", dtype=torch.bfloat16)
+                               for layer in state.aux_hidden_states]
+    state.hidden_states = state.hidden_states.to(device="cuda", dtype=torch.bfloat16)
+    runner.input_ids.gpu = runner.input_ids.gpu.cuda()
+    runner._speco_gpu_window_owner = runner
+    runner._speco_gpu_windows = {}
+    runner._speco_gpu_window_fallback = set()
+    runner._speco_gpu_window_copies = []
+    runner._speco_gpu_window_peak = 0
+    runner._speco_capture_costs = Counter()
+    expected = torch.cat([*state.aux_hidden_states, state.hidden_states], dim=-1).cpu()
+    capture.capture_sampled_rows(
+        runner, state, NS(speco_num_rejected=torch.zeros(1, device="cuda", dtype=torch.int32))
+    )
+    assert not (capture.plan_directory(p) / "window.ready").exists()
+    capture.flush_gpu_capture_window(runner, "r0")
+    queue = capture.export_queue()
+    queue.close()
+    result, _ = load_window(capture.plan_directory(p))
+    assert result["token_ids"].tolist() == [11, 12, 13]
+    assert torch.equal(result["hidden_states"], expected)
+    assert runner._speco_capture_costs["gpu_window_exports"] == 1
+    assert not list(directory.rglob("*.pending"))
+    assert queue._bytes == queue._pending == 0
+
+
+def test_gpu_window_flush_marks_failure_before_releasing_pending(
+    directory, monkeypatch
+):
+    p = plan(window_store=True)
+    open_plan(p)
+    path = capture.plan_directory(p)
+    queue = capture.export_queue()
+    marker = queue._retain_window_marker(path)
+    runner = NS(
+        _speco_gpu_windows={"r0": NS(directory=path, plan=p, marker=marker)},
+        _speco_gpu_window_fallback=set(),
+        _speco_capture_plans={"r0": p},
+    )
+    release = queue._release_window_marker
+
+    def fail(*args):
+        raise OSError("injected export failure")
+
+    def assert_terminal(marker):
+        assert marker.exists()
+        assert (path / "error").exists()
+        release(marker)
+
+    monkeypatch.setattr(capture, "_flush_gpu_capture_window", fail)
+    monkeypatch.setattr(queue, "_release_window_marker", assert_terminal)
+    with pytest.raises(OSError, match="injected export failure"):
+        capture.flush_gpu_capture_window(runner, "r0")
+    assert not marker.exists()
+    assert not runner._speco_gpu_windows
+    assert not runner._speco_capture_plans
+
+
+def test_gpu_window_over_export_hard_limit_uses_fragment_path(directory, monkeypatch):
+    monkeypatch.delenv("SPECO_CAPTURE_GPU_FILTER", raising=False)
+    monkeypatch.delenv("SPECO_CAPTURE_VERIFY_TRANSPORT", raising=False)
+    p = plan(window_store=True, gpu_window_max_bytes=1 << 20)
+    open_plan(p)
+    path = capture.plan_directory(p)
+    queue = capture.export_queue()
+    queue.max_bytes = 64
+    layer = NS(
+        device=NS(type="cuda"),
+        dtype=torch.float16,
+        shape=(4, 8),
+        element_size=lambda: 2,
+    )
+    owner = NS(
+        _speco_gpu_windows={},
+        _speco_gpu_window_fallback=set(),
+        _speco_gpu_window_copies=[],
+    )
+    runner = NS(_speco_gpu_window_owner=owner)
+    item = NS(
+        request_id="r0",
+        plan=p,
+        lo=p["start"],
+        layers=[layer],
+        tokens=torch.ones(4, dtype=torch.int32),
+    )
+
+    def unexpected(*args):
+        pytest.fail("oversized window allocated GPU staging")
+
+    monkeypatch.setattr(capture, "_GpuCaptureWindow", unexpected)
+    assert not capture._stage_gpu_window(runner, item, NS(speco_num_rejected=[0]), [1])
+    assert owner._speco_gpu_window_fallback == {"r0"}
+    assert not list(path.glob("*.pending"))
+    assert queue._bytes == queue._pending == 0
+
+@pytest.mark.parametrize("failure", [OSError("io unavailable"), TimeoutError("export timeout")])
+def test_frontend_keeps_successful_generation_after_export_failure(directory, monkeypatch, failure):
+    server = NS(global_steps=1, replica_rank=0, config=NS(response_length=2))
+    training = {
+        capture.CAPTURE_FLAG: True,
+        "collect_interval_steps": 1,
+        "hidden_state_window_tokens_per_sample": 2,
+        "hidden_state_window_min_rows": 1,
+    }
+    monkeypatch.delenv("SPECO_CAPTURE_VERIFY_TRANSPORT", raising=False)
+
+    async def generate(prompt_ids, sampling_params, request_id):
+        return NS(token_ids=[4, 5], stop_reason="completed", extra_fields={})
+
+    def fail(*args):
+        raise failure
+
+    monkeypatch.setattr(capture, "load_sample", fail)
+    result = asyncio.run(capture.generate_with_capture(
+        server, generate, ([1, 2, 3], {"max_tokens": 2}, "request"), {},
+        {"speculative_algorithm": "EAGLE3", "training": training},
+    ))
+    assert result.token_ids == [4, 5]
+    assert result.extra_fields == {"_speco_capture_skipped_export_error": 1}
+    assert not list(directory.iterdir())

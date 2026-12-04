@@ -73,6 +73,7 @@ class FeatureExportQueue:
         self, *, max_bytes=256 << 20, max_pending=16, workers=2, pack_chunks=False
     ):
         self.pack_chunks = pack_chunks
+        self.count_window_groups = False
         self._pack_lock = threading.Lock()
         self._pack_index = {}
         self._window_markers = {}
@@ -81,27 +82,52 @@ class FeatureExportQueue:
         self.max_pending = max_pending
         self._bytes = 0
         self._pending = 0
+        self._peak_bytes = self._peak_pending = 0
+        self._shared_groups = 0
+        self._queue_seconds = self._hold_seconds = 0.0
         self._lock = threading.Lock()
         self._executor = ThreadPoolExecutor(
             max_workers=workers, thread_name_prefix="speco-feature-export"
         )
 
     def reserve(self, size):
-        with self._lock:
-            if (
-                size < 0
-                or (self.max_bytes is not None and self._bytes + size > self.max_bytes)
-                or (self.max_pending is not None and self._pending >= self.max_pending)
-            ):
-                return False
-            self._bytes += size
-            self._pending += 1
-            return True
+        return self.reserve_failure(size) is None
 
-    def release(self, size):
+    def reserve_failure(self, size, *, new_task=True):
+        """Reserve atomically, returning the limiting resource on rejection."""
+        with self._lock:
+            if size < 0 or (
+                self.max_bytes is not None and self._bytes + size > self.max_bytes
+            ):
+                return "export_bytes"
+            if (
+                new_task
+                and self.max_pending is not None
+                and self._pending >= self.max_pending
+            ):
+                return "export_pending"
+            self._bytes += size
+            self._pending += int(new_task)
+            self._peak_bytes = max(self._peak_bytes, self._bytes)
+            self._peak_pending = max(self._peak_pending, self._pending)
+            return None
+
+    def resource_metrics(self):
+        with self._lock:
+            return dict(
+                export_bytes_inflight=self._bytes,
+                export_pending_inflight=self._pending,
+                export_peak_bytes=self._peak_bytes,
+                export_peak_pending=self._peak_pending,
+                shared_groups_total=self._shared_groups,
+                producer_queue_s_total=self._queue_seconds,
+                shared_buffer_hold_s_total=self._hold_seconds,
+            )
+
+    def release(self, size, *, task_done=True):
         with self._lock:
             self._bytes -= size
-            self._pending -= 1
+            self._pending -= int(task_done)
 
     def submit_reserved(
         self, directory, payload, *, size, wait=lambda: None, owners=()
@@ -142,6 +168,48 @@ class FeatureExportQueue:
             else:
                 self._window_markers[directory] = marker, count - 1
 
+    def submit_shared_windows(self, entries, *, size, slots, recycle):
+        """Keep the entire slab charged until every sibling has finished reading it."""
+        jobs = []
+        try:
+            for directory, payload, wait in entries:
+                started = time.perf_counter()
+                try:
+                    marker = self._retain_window_marker(directory)
+                except FileNotFoundError:
+                    if (directory / "live").exists():
+                        raise
+                    continue
+                payload["_release_slot"] = False
+                jobs.append((marker, payload, 0, wait, (), time.perf_counter()))
+                payload["capture_timing"]["pending_marker_host_s"] = (
+                    time.perf_counter() - started
+                )
+            self._executor.submit(
+                self._write_shared_windows, jobs, size, slots, recycle
+            )
+        except BaseException:
+            for job in jobs:
+                self._release_window_marker(job[0])
+            raise
+
+    def _write_shared_windows(self, jobs, size, slots, recycle):
+        started = time.perf_counter()
+        submitted = jobs[0][-1] if jobs else started
+        try:
+            self._write_group(jobs)
+        finally:
+            try:
+                if recycle is not None:
+                    recycle()
+            finally:
+                with self._lock:
+                    self._shared_groups += 1
+                    self._queue_seconds += started - submitted
+                    self._hold_seconds += time.perf_counter() - submitted
+                    self._bytes -= size
+                    self._pending -= slots
+
     @contextmanager
     def window_batch(self):
         """Submit small groups per runner call, retaining per-window cancellation markers."""
@@ -152,12 +220,6 @@ class FeatureExportQueue:
                 return
             group = tuple(jobs)
             jobs.clear()
-            # All eligible copies in this runner group use the same copy stream.
-            # Record only after the last copy has been enqueued.
-            fences = {job[1].pop("_copy_fence", None) for job in group}
-            for fence in fences:
-                if fence is not None:
-                    fence.record()
             try:
                 self._executor.submit(self._write_group, group)
             except RuntimeError:
@@ -185,6 +247,14 @@ class FeatureExportQueue:
             dispatch()
 
     def _write_group(self, jobs):
+        # Hold the first reservation until the last copy in this task drains.
+        # Explicit per-fragment limits still reserve and release every slot.
+        if len(jobs) > 1:
+            first, last = jobs[0][1], jobs[-1][1]
+            first["_release_slot"], last["_release_slot"] = (
+                last.get("_release_slot", True),
+                first.get("_release_slot", True),
+            )
         for job in jobs:
             job[1]["capture_timing"]["group_size"] = len(jobs)
             try:
@@ -197,6 +267,7 @@ class FeatureExportQueue:
         self, marker, payload, size, wait, owners, submitted, *, shared_marker=False
     ):
         temporary = marker.with_suffix(".tmp")
+        release_slot = payload.pop("_release_slot", True)
         recycle = payload.pop("_capture_recycle", None)
         window_plan = payload.pop("_window_plan", None)
         copy_complete = False
@@ -226,6 +297,8 @@ class FeatureExportQueue:
 
                 payload["_submitted_at"] = submitted
                 write_window(marker.parent, payload, window_plan)
+                return
+            if (marker.parent / "skipped").exists():
                 return
             if self.pack_chunks:
                 self._write_pack(marker, payload)
@@ -296,7 +369,7 @@ class FeatureExportQueue:
                     if recycle is not None and copy_complete:
                         recycle()
                 finally:
-                    self.release(size)
+                    self.release(size, task_done=release_slot)
 
     def _write_pack(self, marker, payload):
         import torch

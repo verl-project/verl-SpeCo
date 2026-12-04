@@ -3,6 +3,7 @@
 """Bounded host-buffer reuse; callers release only after D2H and serialization."""
 
 import threading
+import time
 
 
 class CaptureBufferPool:
@@ -13,19 +14,56 @@ class CaptureBufferPool:
         self._events = {}
         self._lock = threading.Lock()
 
-    def acquire(self, tensor):
-        import torch
-
-        key = (tuple(tensor.shape), tensor.dtype)
+    def _take(self, shape, dtype):
+        key = (shape, dtype)
         with self._lock:
             entries = self._free.get(key)
-            if entries:
-                result = entries.pop()
-                self._bytes -= result.numel() * result.element_size()
-                if not entries:
-                    del self._free[key]
-                return result
-        return torch.empty_like(tensor, device="cpu", pin_memory=True)
+            if not entries:
+                return None
+            result = entries.pop()
+            self._bytes -= result.numel() * result.element_size()
+            if not entries:
+                del self._free[key]
+            return result
+
+    def acquire(self, tensor, *, stats=None):
+        cached = self._take(tuple(tensor.shape), tensor.dtype)
+        if cached is not None:
+            if stats is not None:
+                stats["pool_hits"] += 1
+            return cached
+        return self._allocate(tensor, stats)
+
+    @staticmethod
+    def _allocate(tensor, stats):
+        import torch
+
+        started = time.perf_counter() if stats is not None else None
+        result = torch.empty_like(tensor, device="cpu", pin_memory=True)
+        if stats is not None:
+            stats["pool_allocations"] += 1
+            stats["pool_alloc_host_s"] += time.perf_counter() - started
+        return result
+
+    def acquire_rows(self, tensor, queue, stats=None):
+        """Borrow a larger cached slab only if its unused rows fit the export budget."""
+        rows = tensor.shape[0]
+        exact = self._take(tuple(tensor.shape), tensor.dtype)
+        if exact is not None:
+            if stats is not None:
+                stats["pool_hits"] += 1
+            return exact, 0
+        capacity = 1 << (rows - 1).bit_length()
+        if 0 < rows < capacity:
+            slab = self._take((capacity, *tensor.shape[1:]), tensor.dtype)
+            if slab is not None:
+                extra = (slab.numel() - tensor.numel()) * tensor.element_size()
+                if queue.reserve_failure(extra, new_task=False) is None:
+                    if stats is not None:
+                        stats["pool_larger_hits"] += 1
+                    return slab, extra
+                self.release([slab])
+        return self._allocate(tensor, stats), 0
 
     def release(self, tensors):
         with self._lock:

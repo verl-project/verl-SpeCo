@@ -268,6 +268,35 @@ def test_capture_pool_reuses_only_released_buffers_and_is_bounded():
     assert pool._bytes == 0 and not pool._free
 
 
+@pytest.mark.parametrize("available", [0, 8])
+def test_capture_pool_charges_spare_rows_and_recycles_full_slab(monkeypatch, available):
+    from collections import Counter
+
+    from verl_speco.producer.capture_buffer_pool import CaptureBufferPool
+
+    pool = CaptureBufferPool()
+    cached = torch.full((4, 2), -1.0)
+    source = torch.ones(3, 2)
+    pool.release([cached])
+    queue = FeatureExportQueue(max_bytes=24 + available, max_pending=1)
+    assert queue.reserve(24)
+    monkeypatch.setattr(pool, "_allocate", lambda tensor, stats: torch.empty_like(tensor))
+    stats = Counter()
+    slab, extra = pool.acquire_rows(source, queue, stats)
+    assert extra == available
+    assert (slab is cached) == bool(available)
+    assert stats["pool_larger_hits"] == int(bool(available))
+    assert queue._bytes == 24 + available and queue._pending == 1
+    visible = slab[: source.shape[0]]
+    visible.copy_(source)
+    assert torch.equal(visible, source)
+    assert torch.all(cached[-1] == -1)
+    pool.release([slab])
+    queue.release(24 + extra)
+    assert queue._bytes == queue._pending == 0
+    assert pool.acquire(cached) is cached
+
+
 def test_capture_event_pool_does_not_reuse_until_explicit_release(monkeypatch):
     from verl_speco.producer.capture_buffer_pool import CaptureBufferPool
 
@@ -324,11 +353,6 @@ def test_window_batch_shares_pending_until_last_copy(tmp_path, monkeypatch):
 
     (tmp_path / "live").touch()
     queue = FeatureExportQueue()
-    from verl_speco.integration.vllm_rollout_capture import _CopyGroupFence
-    from unittest.mock import Mock
-
-    stream = Mock()
-    fence = _CopyGroupFence(stream)
     seen = []
     pending_counts = []
 
@@ -342,15 +366,13 @@ def test_window_batch_shares_pending_until_last_copy(tmp_path, monkeypatch):
             assert queue.reserve(8)
             append(
                 tmp_path,
-                {"_window_plan": {}, "_copy_fence": fence, "capture_timing": {}},
+                {"_window_plan": {}, "capture_timing": {}},
                 size=8,
-                wait=fence.synchronize,
+                wait=lambda: None,
                 owners=(),
             )
         assert len(list(tmp_path.glob("*.pending"))) == 1
     queue.close()
-    stream.record_event.assert_called_once_with()
-    stream.record_event.return_value.synchronize.assert_called_once_with()
     assert seen == [3, 3, 3] and pending_counts == [1, 1, 1]
     assert not list(tmp_path.glob("*.pending"))
     assert queue._pending == queue._bytes == 0

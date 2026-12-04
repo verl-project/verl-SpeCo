@@ -6,13 +6,17 @@ import functools
 import logging
 import os
 import time
+from collections import Counter
 from types import SimpleNamespace as NS
 
 
 def capture_v2_rows(runner, state, result):
     from verl_speco.integration.vllm_rollout_capture import (
+        _fail_capture,
         capture_sampled_rows,
         capture_detail,
+        discard_gpu_capture_window,
+        flush_gpu_capture_window,
         plan_directory,
     )
 
@@ -24,26 +28,35 @@ def capture_v2_rows(runner, state, result):
         plan = plans.get(request_id)
         if not plan:
             continue
-        start = int(batch.num_computed_tokens_np[index])
-        scheduled = int(batch.num_scheduled_tokens[index])
-        end = int(plan["end"])
-        if start >= end:
-            # The accepted prefix can be recomputed after preemption. Retire
-            # only published immutable windows, and probe sparsely on long decodes.
-            if (
-                plan.get("window_store")
-                and scheduled > 0
-                and (start == end or start // 128 != (start + scheduled) // 128)
-            ):
-                directory = plan_directory(plan)
-                if any(
-                    (directory / marker).is_file()
-                    for marker in ("window.ready", "skipped", "error")
+        try:
+            start = int(batch.num_computed_tokens_np[index])
+            scheduled = int(batch.num_scheduled_tokens[index])
+            end = int(plan["end"])
+            if start >= end:
+                flush_gpu_capture_window(runner, request_id)
+                # The accepted prefix can be recomputed after preemption. Retire
+                # only published immutable windows, and probe sparsely on long decodes.
+                if (
+                    plan.get("window_store")
+                    and scheduled > 0
+                    and (start == end or start // 128 != (start + scheduled) // 128)
                 ):
-                    del plans[request_id]
-            continue
-        if scheduled > 0 and start + scheduled > int(plan["start"]):
-            selected.append((index, request_id, plan))
+                    directory = plan_directory(plan)
+                    if any(
+                        (directory / marker).is_file()
+                        for marker in ("window.ready", "skipped", "error")
+                    ):
+                        del plans[request_id]
+                continue
+            if scheduled > 0 and start + scheduled > int(plan["start"]):
+                selected.append((index, request_id, plan))
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "Invalid capture row request=%s", request_id
+            )
+            _fail_capture(runner, request_id, plan)
+            discard_gpu_capture_window(runner, request_id)
+    runner._speco_capture_affected = [request_id for _, request_id, _ in selected]
     if not selected:
         return
     from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
@@ -78,8 +91,24 @@ def capture_v2_rows(runner, state, result):
     adapter._speco_capture_buffer_pool = getattr(
         runner, "_speco_capture_buffer_pool", None
     )
+    adapter._speco_isolate_capture_errors = True
+    adapter._speco_active_windows = runner.__dict__.setdefault(
+        "_speco_active_windows", set()
+    )
+    adapter._speco_active_windows.intersection_update(plans)
+    if any(plan.get("gpu_window_max_bytes", 0) > 0 for _, _, plan in selected):
+        if not hasattr(runner, "_speco_gpu_windows"):
+            runner._speco_gpu_windows = {}
+            runner._speco_gpu_window_fallback = set()
+            runner._speco_gpu_window_peak = 0
+            runner._speco_gpu_window_copies = []
+        adapter._speco_gpu_window_owner = runner
     stats = getattr(runner, "_speco_capture_v2_stats", None)
     if stats is not None:
+        adapter._speco_submitted_bytes = runner.__dict__.setdefault(
+            "_speco_submitted_bytes", {}
+        )
+        adapter._speco_capture_costs = runner._speco_capture_costs
         adapter._speco_submitted_by_step = stats[4]
         for _, _, plan in selected:
             step = plan["global_step"]
@@ -158,7 +187,25 @@ def install_v2_capture():
 
     @functools.wraps(remove)
     def wrapped_remove(self, req_id, *args, **kwargs):
+        if req_id in getattr(self, "_speco_gpu_windows", {}):
+            from verl_speco.integration.vllm_rollout_capture import (
+                _fail_capture,
+                flush_gpu_capture_window,
+            )
+
+            try:
+                flush_gpu_capture_window(self, req_id)
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "GPU window export failed request=%s", req_id
+                )
+                plan = getattr(self, "_speco_capture_plans", {}).get(req_id)
+                if plan:
+                    _fail_capture(self, req_id, plan)
+        getattr(self, "_speco_gpu_window_fallback", set()).discard(req_id)
         getattr(self, "_speco_capture_plans", {}).pop(req_id, None)
+        getattr(self, "_speco_active_windows", set()).discard(req_id)
+        getattr(self, "_speco_submitted_bytes", {}).pop(req_id, None)
         return remove(self, req_id, *args, **kwargs)
 
     @functools.wraps(tokens)
@@ -171,12 +218,32 @@ def install_v2_capture():
         finally:
             self._speco_capture_v2_state = None
 
+    def capture_safely(runner, state, result):
+        from verl_speco.integration.vllm_rollout_capture import (
+            _fail_capture,
+            discard_gpu_capture_window,
+        )
+
+        # A runner-wide failure before selection can invalidate any live row.
+        runner._speco_capture_affected = state.input_batch.req_ids
+        try:
+            capture_v2_rows(runner, state, result)
+        except Exception:
+            logging.getLogger(__name__).exception("vLLM V2 feature capture failed")
+            for request_id in runner._speco_capture_affected:
+                plan = runner._speco_capture_plans.get(request_id)
+                if plan:
+                    _fail_capture(runner, request_id, plan)
+                    discard_gpu_capture_window(runner, request_id)
+        finally:
+            runner._speco_capture_affected = ()
+
     @functools.wraps(sample)
     def wrapped_sample(self, *args, **kwargs):
         result = sample(self, *args, **kwargs)
         state = getattr(self, "_speco_capture_v2_state", None)
         if state is not None and getattr(self, "_speco_capture_plans", None):
-            capture_v2_rows(self, state, result)
+            capture_safely(self, state, result)
         return result
 
     # Optional per-worker diagnostics. Time only the capture adapter on the
@@ -190,18 +257,25 @@ def install_v2_capture():
             state = getattr(self, "_speco_capture_v2_state", None)
             stats = getattr(self, "_speco_capture_v2_stats", None)
             if stats is None:
+                self._speco_capture_costs = Counter()
                 stats = self._speco_capture_v2_stats = [0, 0, 0.0, {}, {}]
             stats[0] += 1
             if state is not None and getattr(self, "_speco_capture_plans", None):
                 started = time.perf_counter()
-                capture_v2_rows(self, state, result)
+                capture_safely(self, state, result)
                 stats[1] += 1
                 stats[2] += time.perf_counter() - started
             if stats[0] >= report_every:
+                from verl_speco.integration.vllm_rollout_capture import _EXPORT_QUEUE
+
+                if _EXPORT_QUEUE is not None:
+                    self._speco_capture_costs.update(_EXPORT_QUEUE.resource_metrics())
                 logging.getLogger(__name__).warning(
-                    "[rollout V2] sample_calls=%d calls_with_plans=%d capture_adapter_host_s=%.6f window_hits_by_step=%s submitted_fragments_by_step=%s",
+                    "[rollout V2] sample_calls=%d calls_with_plans=%d capture_adapter_host_s=%.6f window_hits_by_step=%s submitted_fragments_by_step=%s capture_costs=%s",
                     *stats,
+                    dict(self._speco_capture_costs),
                 )
+                self._speco_capture_costs.clear()
                 stats[:] = [0, 0, 0.0, {}, {}]
             return result
 

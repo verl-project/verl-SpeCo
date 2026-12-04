@@ -178,7 +178,11 @@ def save_versioned_head(path, payload):
 
 def load_versioned_head(path, version):
     """Map the immutable snapshot and restore the original worker transport."""
-    payload = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    payload = (
+        dict(path)
+        if isinstance(path, dict)
+        else torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    )
     if payload.get("source_target_version") != version:
         raise RuntimeError("Serving target head version mismatch")
     weight = payload.get("head_wire")

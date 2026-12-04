@@ -9,7 +9,7 @@ from verl_speco.integration import vllm_rollout_capture as capture
 
 
 @pytest.fixture
-def window_reference(tmp_path, monkeypatch):
+def window_reference(tmp_path, monkeypatch, request):
     from verl_speco.producer.rollout_window_store import write_window
 
     directory = tmp_path / ("a" * 32)
@@ -29,7 +29,9 @@ def window_reference(tmp_path, monkeypatch):
     write_window(
         directory,
         {
-            "hidden_states": torch.ones(2, 3, dtype=torch.bfloat16),
+            "hidden_states": torch.ones(
+                2, 3, dtype=getattr(request, "param", torch.bfloat16)
+            ),
             "positions": torch.tensor([0, 1]),
             "token_ids": torch.tensor([1, 2]),
             "layer_ids": [1],
@@ -57,6 +59,42 @@ def test_background_reference_roundtrip_and_cleanup(window_reference):
     assert directory.exists()
     reference.begin_collection([handle])
     reference.finish_collection([handle], collected=True)
+    reference.acknowledge(handle)
+    assert not directory.exists()
+
+
+@pytest.mark.parametrize("window_reference", [torch.float16], indirect=True)
+def test_fp16_reference_roundtrip(window_reference):
+    handle, _ = window_reference
+    result = reference.resolve(handle)
+    assert result["hidden_states"].dtype == torch.float16
+    assert torch.equal(
+        result["hidden_states"], torch.ones(1, 2, 3, dtype=torch.float16)
+    )
+
+
+def test_training_can_ack_skipped_export_failure(window_reference):
+    handle, directory = window_reference
+    (directory / "error").write_text("sample export failed")
+    assert reference.resolve_for_training(handle) is None
+    reference.begin_collection([handle])
+    reference.finish_collection([handle], collected=False)
+    reference.acknowledge(handle)
+    assert not directory.exists()
+
+
+def test_training_timeout_retains_pending_writer_files(window_reference, monkeypatch):
+    handle, directory = window_reference
+    pending = directory / "writer.pending"
+    pending.touch()
+    resolve = reference.resolve
+    monkeypatch.setattr(reference, "resolve", lambda item: resolve(item, timeout=0))
+    assert reference.resolve_for_training(handle) is None
+    reference.begin_collection([handle])
+    reference.finish_collection([handle], collected=False)
+    reference.acknowledge(handle)
+    assert pending.exists()
+    pending.unlink()
     reference.acknowledge(handle)
     assert not directory.exists()
 
@@ -147,6 +185,7 @@ def test_short_window_returns_without_waiting_for_ready(tmp_path, monkeypatch):
             "target_version": 0,
             "start": 0,
             "end": 8,
+            "min_rows": 2,
         },
         "request_id": "r",
         "target_version": 0,
@@ -154,6 +193,49 @@ def test_short_window_returns_without_waiting_for_ready(tmp_path, monkeypatch):
         "response": [2],
     }
     assert reference.resolve(handle, timeout=0) is None
+
+
+@pytest.mark.parametrize("rows", [1, 2])
+def test_early_eos_resolves_complete_prefix(tmp_path, monkeypatch, rows):
+    from verl_speco.producer.rollout_window_store import write_window
+
+    directory = tmp_path / ("b" * 32)
+    directory.mkdir()
+    monkeypatch.setattr(capture, "plan_directory", lambda plan: directory)
+    monkeypatch.setattr(capture, "capture_root", lambda: tmp_path)
+    plan = {
+        "sample_id": directory.name,
+        "global_step": 2,
+        "replica_rank": 0,
+        "window_store": True,
+        "start": 0,
+        "end": 8,
+        "min_rows": 2,
+        "request_id": "request",
+        "target_version": 1,
+    }
+    hidden = torch.ones(2, 3, dtype=torch.bfloat16)
+    write_window(
+        directory,
+        {
+            "hidden_states": hidden[:rows],
+            "positions": torch.arange(rows),
+            "token_ids": torch.arange(1, rows + 1),
+            "layer_ids": [1],
+            "layout": "aux",
+            "last_hidden_norm": "post_norm",
+        },
+        plan,
+    )
+    assert not (directory / "window.ready").exists()
+    handle = reference.submit(plan, [1], [2, 3], "request", 1)
+    result = reference.resolve(handle, timeout=0)
+    if rows == 1:
+        assert result is None
+        assert not (directory / "window.ready").exists()
+        return
+    assert result["hidden_position_end"] == 2
+    assert torch.equal(result["hidden_states"], hidden.unsqueeze(0))
 
 
 def test_direct_window_has_no_second_background_writer(window_reference, monkeypatch):
@@ -188,7 +270,7 @@ def test_failed_cleanup_retains_budget_for_retry(tmp_path, monkeypatch):
     assert list(tmp_path.rglob("*.reservation"))
 
 
-@pytest.mark.parametrize("policy", ["wait", "defer"])
+@pytest.mark.parametrize("policy", ["wait", "defer", "critic_warmup"])
 def test_sync_reference_parent_runs_once_before_resolution(monkeypatch, policy):
     from types import SimpleNamespace
     from verl_speco.trainer.v1.speco_mixin import SpecoV1Mixin
@@ -236,6 +318,9 @@ def test_sync_reference_parent_runs_once_before_resolution(monkeypatch, policy):
     )
 
     class Parent:
+        def on_step_end(self):
+            calls.append("step_end")
+
         def _compute_old_log_prob(self, batch, metrics):
             assert preparing.wait(5)
             calls.append("parent")
@@ -245,6 +330,15 @@ def test_sync_reference_parent_runs_once_before_resolution(monkeypatch, policy):
     class Harness(SpecoV1Mixin, Parent):
         def __getattr__(self, name):
             raise AttributeError(name)
+
+        def _speco_sync_rollout_capture_gate(self):
+            pass
+
+        def _speco_prefetch_sync_cpu_snapshot(self):
+            pass
+
+        def _speco_finalize_v1_drafter_publish(self):
+            return {}
 
         def _speco_rollout_idle_worker_enabled(self):
             return False
@@ -268,7 +362,7 @@ def test_sync_reference_parent_runs_once_before_resolution(monkeypatch, policy):
                 "drafter": {
                     "training": {
                         "vllm_capture_reference": True,
-                        "vllm_capture_pending_policy": policy,
+                        "vllm_capture_pending_policy": "wait" if policy == "wait" else "defer",
                         "collect_hidden_states_from_vllm": True,
                     }
                 }
@@ -287,8 +381,15 @@ def test_sync_reference_parent_runs_once_before_resolution(monkeypatch, policy):
         trainer._speco_finish_deferred_reference_collection(metrics)
         assert trainer._speco_reference_deferred_batch is None
         assert metrics["timing_s/drafter_reference_collection_tail"] >= 0
-    assert calls == ["parent", "resolve", "validate", "collect"]
-    trainer._speco_reference_prefetcher.close()
+    if policy == "critic_warmup":
+        assert calls == ["parent"]
+        trainer.on_step_end()
+        assert trainer._speco_reference_deferred_batch is None
+        assert calls == ["parent", "resolve", "validate", "collect", "step_end"]
+        assert "_speco_reference_prefetcher" not in trainer.__dict__
+    else:
+        assert calls == ["parent", "resolve", "validate", "collect"]
+        trainer._speco_reference_prefetcher.close()
 
 
 def test_prefetch_is_bounded_and_overlaps_parent_work():
@@ -358,6 +459,19 @@ def test_reference_budget_is_shared_by_worker_processes(tmp_path, monkeypatch):
         admitted = list(pool.map(reserve, range(6)))
     assert sum(admitted) == 2
     assert len(list(tmp_path.glob(".reference-budget/*/*.reservation"))) == 2
+
+
+def test_corrupt_reservation_falls_back_until_stopped_recovery(tmp_path, monkeypatch):
+    monkeypatch.setattr(capture, "capture_root", lambda: tmp_path)
+    budget = reference._reserve({})
+    assert budget is not None
+    ticket = tmp_path / ".reference-budget" / budget["owner"] / budget["ticket"]
+    ticket.write_text("")
+    assert reference._reserve({}) is None
+    assert ticket.is_file()
+    result = reference.recover_stopped_root(tmp_path, preparation_stopped=True)
+    assert result["orphan_tickets"] == 1
+    assert reference._reserve({}) is not None
 
 
 def test_reference_budget_rejects_parent_directory_identity(tmp_path, monkeypatch):
@@ -511,6 +625,29 @@ def test_drain_ready_never_waits_or_changes_other_batch_ownership():
         pool.close()
 
 
+def test_drain_ready_preserves_success_when_another_future_fails():
+    def prepare(ref):
+        if ref["id"] == 2:
+            raise RuntimeError("invalid transaction")
+        return ref["id"]
+
+    pool = reference.ReferencePrefetcher(resolver=prepare)
+    first, second = {"id": 1}, {"id": 2}
+    try:
+        for ref in (first, second):
+            assert pool.submit(ref)
+        pool._jobs[pool.identity(first)][0].result(timeout=5)
+        with pytest.raises(RuntimeError, match="invalid transaction"):
+            pool._jobs[pool.identity(second)][0].result(timeout=5)
+        with pytest.raises(RuntimeError, match="invalid transaction"):
+            pool.drain_ready([first, second])
+        assert pool.take(first) == 1
+        with pytest.raises(RuntimeError, match="invalid transaction"):
+            pool.take(second)
+    finally:
+        pool.close()
+
+
 def test_reference_run_scopes_files_and_forwards_epoch_without_changing_actor_runs(
     tmp_path, monkeypatch
 ):
@@ -526,13 +663,14 @@ def test_reference_run_scopes_files_and_forwards_epoch_without_changing_actor_ru
 
     assert os.environ["SPECO_CAPTURE_EXPORT_ROOT"] == str(tmp_path)
     assert "SPECO_CAPTURE_RUN_ID" not in os.environ
-    configure_reference_run(
-        {
-            "actor_rollout_ref": {
-                "rollout": {"drafter": {"training": {"vllm_capture_reference": True}}}
-            }
-        }
-    )
+    training = {"vllm_capture_reference": True, "vllm_capture_pending_policy": "defer"}
+    config = {"actor_rollout_ref": {"rollout": {"drafter": {"training": training}}}}
+    monkeypatch.delenv("SPECO_CAPTURE_EXPORT_ROOT")
+    configure_reference_run(config)
+    assert "SPECO_CAPTURE_RUN_ID" not in os.environ
+    monkeypatch.setenv("SPECO_CAPTURE_EXPORT_ROOT", str(tmp_path))
+    training["collect_hidden_states_from_vllm"] = True
+    configure_reference_run(config)
     epoch = os.environ["SPECO_CAPTURE_RUN_ID"]
     assert os.environ["SPECO_CAPTURE_EXPORT_ROOT"] == str(tmp_path / epoch)
     assert (tmp_path / epoch / "run.json").exists()
@@ -749,6 +887,42 @@ def test_stopped_root_recovers_unpublished_window_and_orphan_ticket(window_refer
     )
 
 
+@pytest.mark.parametrize("ambient_run", [None, "foreign", "recorded"])
+def test_recovery_cli_uses_root_run_identity(
+    window_reference, monkeypatch, ambient_run
+):
+    import os
+    import subprocess
+    import sys
+
+    handle, directory = window_reference
+    root = directory.parent
+    (root / "run.json").write_text(json.dumps({"run_id": "recorded"}))
+    handle["plan"]["run_id"] = "recorded"
+    (directory / "reference.json").write_text(json.dumps(handle))
+    if ambient_run is None:
+        monkeypatch.delenv("SPECO_CAPTURE_RUN_ID", raising=False)
+    else:
+        monkeypatch.setenv("SPECO_CAPTURE_RUN_ID", ambient_run)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "verl_speco.integration.rollout_reference",
+            "--recover-stopped",
+            "--root",
+            str(root),
+        ],
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["recovered_references"] == 1
+    assert not directory.exists()
+
+
 def test_stopped_root_retains_unidentified_window_budget(tmp_path, monkeypatch):
     monkeypatch.setattr(capture, "capture_root", lambda: tmp_path)
     source = tmp_path / ("b" * 32)
@@ -796,7 +970,9 @@ def test_finished_prefetch_admits_waiter_before_consumer_takes_result():
         assert not pool.submit(refs[1], defer=True)
         release.set()
         assert second_started.wait(5)
-        assert pool.boundary_metrics()["drafter/reference_prefetch_reserved_bytes"] == 40
+        assert (
+            pool.boundary_metrics()["drafter/reference_prefetch_reserved_bytes"] == 40
+        )
         assert [pool.take(ref) for ref in refs] == [1, 2]
         assert pool._bytes == 0
     finally:
@@ -810,7 +986,11 @@ def test_completed_window_accounts_shared_tensor_storage_once():
     gate = threading.Event()
     storage = torch.zeros(8, dtype=torch.float32)
     refs = [
-        {"kind": "speco_rollout_reference_v1", "plan": {"sample_id": str(i)}, "budget": {"bytes": 64}}
+        {
+            "kind": "speco_rollout_reference_v1",
+            "plan": {"sample_id": str(i)},
+            "budget": {"bytes": 64},
+        }
         for i in range(2)
     ]
 
@@ -825,13 +1005,16 @@ def test_completed_window_accounts_shared_tensor_storage_once():
         gate.set()
         pool._jobs[pool.identity(refs[0])][0].result(timeout=5)
         pool._jobs[pool.identity(refs[1])][0].result(timeout=5)
-        assert pool.boundary_metrics()["drafter/reference_prefetch_reserved_bytes"] == 64
+        assert (
+            pool.boundary_metrics()["drafter/reference_prefetch_reserved_bytes"] == 64
+        )
         for ref in refs:
             pool.take(ref)
         assert pool._bytes == 0
     finally:
         gate.set()
         pool.close()
+
 
 def test_late_references_choose_largest_compatible_group(tmp_path):
     from types import SimpleNamespace as NS
@@ -843,20 +1026,34 @@ def test_late_references_choose_largest_compatible_group(tmp_path):
     trainer._speco_drafter_schedule_config = lambda: NS(sample_last_n_steps=20)
 
     def row(identity, version):
-        return {"_speco_sample_id": identity, "global_step": 2, "target_version": version,
-                "hidden_states": torch.ones(1, 1, 2)}
+        return {
+            "_speco_sample_id": identity,
+            "global_step": 2,
+            "target_version": version,
+            "hidden_states": torch.ones(1, 1, 2),
+        }
 
     rows = [row("a", 2), row("b", 2)]
     receipts = {"a": "receipt-a", "b": "receipt-b"}
     route = SpecoV1Mixin._speco_route_late_references
     metrics = {}
-    route(trainer, NS(non_tensor_batch={"drafter_sample": rows}), receipts,
-          NS(reason="interval_not_reached", collect=False), metrics)
+    route(
+        trainer,
+        NS(non_tensor_batch={"drafter_sample": rows}),
+        receipts,
+        NS(reason="interval_not_reached", collect=False),
+        metrics,
+    )
     assert not receipts and metrics["drafter/late_reference_pending"] == 2
     trainer.global_steps = 4
     receipts["c"] = "receipt-c"
-    selected = route(trainer, NS(non_tensor_batch={"drafter_sample": [row("c", 3)]}),
-                     receipts, NS(reason="collection_enabled", collect=True), metrics)
+    selected = route(
+        trainer,
+        NS(non_tensor_batch={"drafter_sample": [row("c", 3)]}),
+        receipts,
+        NS(reason="collection_enabled", collect=True),
+        metrics,
+    )
     assert selected.non_tensor_batch["drafter_sample"] == rows
     assert receipts == {"a": "receipt-a", "b": "receipt-b"}
     assert metrics["drafter/late_reference_selected"] == 2
@@ -872,21 +1069,31 @@ def test_late_reference_retains_receipt_until_use_or_expiry(tmp_path, next_step,
     path.touch()
     old = {"_speco_sample_id": "old", "target_version": 2, "global_step": 2}
     current = {"_speco_sample_id": "new", "target_version": 3, "global_step": 3}
-    trainer = NS(global_steps=4, _speco_async_head_paths={2: path, 3: path},
-                 _speco_late_references={"old": (old, "receipt-old", 16)},
-                 _speco_drafter_schedule_config=lambda: NS(sample_last_n_steps=20))
+    trainer = NS(
+        global_steps=4,
+        _speco_async_head_paths={2: path, 3: path},
+        _speco_late_references={"old": (old, "receipt-old", 16)},
+        _speco_drafter_schedule_config=lambda: NS(sample_last_n_steps=20),
+    )
     plan = NS(collect=True, reason="collection_enabled")
     route = SpecoV1Mixin._speco_route_late_references
     receipts = {"new": "receipt-new"}
     metrics = {}
-    result = route(trainer, NS(non_tensor_batch={"drafter_sample": [current]}),
-                   receipts, plan, metrics)
+    result = route(
+        trainer,
+        NS(non_tensor_batch={"drafter_sample": [current]}),
+        receipts,
+        plan,
+        metrics,
+    )
     assert result.non_tensor_batch["drafter_sample"] == [current]
     assert receipts == {"new": "receipt-new"}
     assert metrics["drafter/late_reference_retained"] == 1
     trainer.global_steps = next_step
     receipts = {}
-    result = route(trainer, NS(non_tensor_batch={"drafter_sample": []}), receipts, plan, metrics)
+    result = route(
+        trainer, NS(non_tensor_batch={"drafter_sample": []}), receipts, plan, metrics
+    )
     assert result.non_tensor_batch["drafter_sample"] == ([old] if used else [])
     assert receipts == {"old": "receipt-old"}
     assert not trainer._speco_late_references
@@ -900,10 +1107,15 @@ def test_mixed_arrivals_retain_reference_and_inline_until_next_dispatch(tmp_path
     head = tmp_path / "head"
     head.touch()
     paths = {1: head, 2: head}
-    trainer = NS(global_steps=4, _speco_async_head_paths=paths,
-                 _speco_drafter_schedule_config=lambda: NS(sample_last_n_steps=20))
-    rows = [{"_speco_sample_id": key, "global_step": 3, "target_version": version}
-            for key, version in (("a", 1), ("inline", 1), ("b", 2), ("c", 2))]
+    trainer = NS(
+        global_steps=4,
+        _speco_async_head_paths=paths,
+        _speco_drafter_schedule_config=lambda: NS(sample_last_n_steps=20),
+    )
+    rows = [
+        {"_speco_sample_id": key, "global_step": 3, "target_version": version}
+        for key, version in (("a", 1), ("inline", 1), ("b", 2), ("c", 2))
+    ]
     validate_async_rollout_versions(rows, paths, 4, allow_mixed=True)
     with pytest.raises(RuntimeError, match="missing"):
         validate_async_rollout_versions(rows, {1: head}, 4, allow_mixed=True)
@@ -916,7 +1128,9 @@ def test_mixed_arrivals_retain_reference_and_inline_until_next_dispatch(tmp_path
 
     def dispatch(samples):
         batch = NS(non_tensor_batch={"drafter_sample": samples})
-        return route(trainer, batch, receipts, plan, metrics).non_tensor_batch["drafter_sample"]
+        return route(trainer, batch, receipts, plan, metrics).non_tensor_batch[
+            "drafter_sample"
+        ]
 
     assert dispatch(rows) == rows[2:]
     assert receipts == {"b": "b", "c": "c"}
@@ -928,6 +1142,7 @@ def test_mixed_arrivals_retain_reference_and_inline_until_next_dispatch(tmp_path
     assert dispatch([]) == []
     assert not receipts
 
+
 def test_interval_skip_buffers_inline_within_capacity(monkeypatch, tmp_path):
     from types import SimpleNamespace as NS
     import torch
@@ -936,21 +1151,80 @@ def test_interval_skip_buffers_inline_within_capacity(monkeypatch, tmp_path):
     monkeypatch.setenv("SPECO_REFERENCE_PREFETCH_MAX_BYTES", "4")
     head = tmp_path / "head"
     head.touch()
-    trainer = NS(global_steps=3, _speco_async_head_paths={2: head},
-                 _speco_drafter_schedule_config=lambda: NS(sample_last_n_steps=20))
-    rows = [{"_speco_sample_id": key, "global_step": 2, "target_version": 2,
-             "hidden_states": torch.zeros(1, dtype=torch.float32)} for key in ("inline", "ref")]
+    trainer = NS(
+        global_steps=3,
+        _speco_async_head_paths={2: head},
+        _speco_drafter_schedule_config=lambda: NS(sample_last_n_steps=20),
+    )
+    rows = [
+        {
+            "_speco_sample_id": key,
+            "global_step": 2,
+            "target_version": 2,
+            "hidden_states": torch.zeros(1, dtype=torch.float32),
+        }
+        for key in ("inline", "ref")
+    ]
     receipts = {"ref": "receipt"}
     metrics = {}
     route = SpecoV1Mixin._speco_route_late_references
-    route(trainer, NS(non_tensor_batch={"drafter_sample": rows}), receipts,
-          NS(reason="interval_not_reached", collect=False), metrics)
+    route(
+        trainer,
+        NS(non_tensor_batch={"drafter_sample": rows}),
+        receipts,
+        NS(reason="interval_not_reached", collect=False),
+        metrics,
+    )
     assert metrics["drafter/late_reference_pending"] == 1
     assert metrics["drafter/late_reference_capacity_skipped"] == 1
     assert receipts == {"ref": "receipt"}
     receipts.clear()
     trainer.global_steps = 4
-    result = route(trainer, NS(non_tensor_batch={"drafter_sample": []}), receipts,
-                   NS(reason="collection_enabled", collect=True), metrics)
+    result = route(
+        trainer,
+        NS(non_tensor_batch={"drafter_sample": []}),
+        receipts,
+        NS(reason="collection_enabled", collect=True),
+        metrics,
+    )
     assert result.non_tensor_batch["drafter_sample"] == rows[:1]
     assert not receipts
+
+@pytest.mark.parametrize("terminal", ["skipped", "error"])
+def test_terminal_status_published_just_before_last_marker_removal(
+    window_reference, monkeypatch, terminal
+):
+    handle, directory = window_reference
+    marker = directory / "last.pending"
+    marker.touch()
+    original = type(directory).glob
+
+    def drain(path, pattern, *args, **kwargs):
+        if path == directory and pattern == "*.pending" and marker.exists():
+            (directory / terminal).write_text("late writer failure")
+            marker.unlink()
+        return original(path, pattern, *args, **kwargs)
+
+    monkeypatch.setattr(type(directory), "glob", drain)
+    if terminal == "error":
+        with pytest.raises(reference.RolloutSampleExportError):
+            reference.resolve(handle)
+    else:
+        assert reference.resolve(handle) is None
+
+@pytest.mark.parametrize("verify", [False, True])
+def test_consumer_skips_recoverable_window_io_only_in_normal_mode(window_reference, monkeypatch, verify):
+    from verl_speco.producer import rollout_window_store
+
+    monkeypatch.setenv("SPECO_CAPTURE_VERIFY_TRANSPORT", str(int(verify)))
+
+    def fail(*args):
+        raise OSError("window storage unavailable")
+
+    monkeypatch.setattr(rollout_window_store, "load_window", fail)
+    handle, _ = window_reference
+    if verify:
+        with pytest.raises(OSError, match="window storage unavailable"):
+            reference.resolve_for_training(handle)
+    else:
+        assert reference.resolve_for_training(handle) is None

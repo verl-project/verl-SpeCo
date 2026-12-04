@@ -17,7 +17,6 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from verl_speco.producer.hidden_states_store import FileHiddenStatesStore
 from verl_speco.producer.feature_export import hidden_states_are_finite
 
 _LOCK = threading.Lock()
@@ -59,8 +58,16 @@ def _reject_replay(
             return
     mismatch = (old_ids != new_ids) | np.any(old_bits != new_bits, axis=1)
     row = int(np.flatnonzero(mismatch)[0])
-    previous = torch.from_numpy(old_bits[row].copy()).view(torch.bfloat16).float()
-    incoming = torch.from_numpy(new_bits[row].copy()).view(torch.bfloat16).float()
+    previous = (
+        torch.from_numpy(old_bits[row].copy())
+        .view(payload["hidden_states"].dtype)
+        .float()
+    )
+    incoming = (
+        torch.from_numpy(new_bits[row].copy())
+        .view(payload["hidden_states"].dtype)
+        .float()
+    )
     with _LOCK:
         previous_fragment = _LAST_FRAGMENT.pop(directory, None)
     # A later non-overlapping write may be the only entry left in the cache.
@@ -198,8 +205,8 @@ def write_window(directory, payload, plan):
                 payload.get("transport_snapshot_verified", False)
             ),
         }
-        if hidden.dtype != torch.bfloat16:
-            raise RuntimeError("Window store requires BF16 capture")
+        if hidden.dtype not in (torch.bfloat16, torch.float16):
+            raise RuntimeError("Window store requires BF16 or FP16 capture")
         if not descriptor.exists():
             from verl_speco.integration.rollout_reference import _reserve
 
@@ -223,7 +230,7 @@ def write_window(directory, payload, plan):
             offset = 0
             for name, dtype, shape, size in zip(
                 ("hidden_states", "token_ids", "coverage"),
-                ("BF16", "I64", "U8"),
+                ("BF16" if hidden.dtype == torch.bfloat16 else "F16", "I64", "U8"),
                 ([rows, width], [rows], [rows]),
                 sizes,
             ):
@@ -288,7 +295,7 @@ def write_window(directory, payload, plan):
         present = coverage[target].astype(bool)
         if present.any():
             # Recomputed prefixes commonly overlap all but the last row. A
-            # slice compares those BF16 bits in place, avoiding two hidden-sized
+            # slice compares those 16-bit values in place, avoiding two hidden-sized
             # indexed copies per comparison. Sparse coverage uses exact indices.
             matched = np.flatnonzero(present)
             if contiguous and matched[-1] - matched[0] + 1 == len(matched):
@@ -370,7 +377,7 @@ def write_window(directory, payload, plan):
             )
             temporary = directory / "window.tmp"
             temporary.write_text(json.dumps(metadata))
-            logger.warning(
+            logger.debug(
                 "[rollout window] event=ready sample=%s rows=%s bytes=%s",
                 plan["sample_id"],
                 rows,
@@ -379,8 +386,36 @@ def write_window(directory, payload, plan):
             os.replace(temporary, directory / "window.ready")
 
 
+def seal_short_window(directory, end):
+    """Publish a terminal prefix after the request's export jobs have drained."""
+    metadata = json.loads((directory / "window.meta").read_text())
+    from uuid import uuid4
+
+    from safetensors import safe_open
+
+    if not metadata["start"] < end <= metadata["end"]:
+        raise RuntimeError("Invalid clipped window range")
+    path = directory / "window.safetensors"
+    retained_rows = end - metadata["start"]
+    with safe_open(str(path), framework="pt", device="cpu") as data:
+        coverage = data.get_slice("coverage")
+        if coverage.get_shape() != [metadata["end"] - metadata["start"]]:
+            raise RuntimeError("Invalid window coverage shape")
+        if not bool((coverage[:retained_rows] == 1).all()):
+            return False
+    metadata["clipped_end"] = end
+    metadata["digests"] = {"window.safetensors": _sha(path)}
+
+    temporary = directory / f"window-{uuid4().hex}.tmp"
+    temporary.write_text(json.dumps(metadata))
+    os.replace(temporary, directory / "window.ready")
+    return True
+
+
 def load_window(reference, *, timeout=120):
-    """Rollout metadata adapter around the existing producer file store."""
+    """Verify and decode the same immutable window bytes."""
+    from safetensors.torch import load
+
     directory = Path(reference)
     metadata = json.loads((directory / "window.ready").read_text())
     if (
@@ -390,33 +425,41 @@ def load_window(reference, *, timeout=120):
         )
         or metadata["width"] <= 0
         or metadata["start"] < 0
-        or metadata.get("dtype") != str(torch.bfloat16)
+        or metadata.get("dtype") not in (str(torch.bfloat16), str(torch.float16))
     ):
         raise RuntimeError("Invalid window tensor contract metadata")
     path = directory / "window.safetensors"
-    if metadata["digests"] != {"window.safetensors": _sha(path)}:
+    data = path.read_bytes()
+    if metadata["digests"] != {"window.safetensors": hashlib.sha256(data).hexdigest()}:
         raise RuntimeError("Window checksum mismatch")
-    payload, size = FileHiddenStatesStore(wait_for_writer=False).load(
-        str(path), timeout=timeout
-    )
+    size = len(data)
+    payload = load(data)
+    del data
     rows = metadata["end"] - metadata["start"]
     if (
         rows <= 0
         or metadata["rows"] != rows
         or payload["hidden_states"].shape != (rows, metadata["width"])
-        or payload["hidden_states"].dtype != torch.bfloat16
+        or str(payload["hidden_states"].dtype) != metadata["dtype"]
         or payload["token_ids"].shape != (rows,)
         or payload["token_ids"].dtype != torch.int64
         or payload["coverage"].shape != (rows,)
         or payload["coverage"].dtype != torch.uint8
     ):
         raise RuntimeError("Invalid window tensor contract")
-    if not bool((payload.pop("coverage") == 1).all()):
+    clipped_end = metadata.get("clipped_end", metadata["end"])
+    if (
+        type(clipped_end) is not int
+        or not metadata["start"] < clipped_end <= metadata["end"]
+    ):
+        raise RuntimeError("Invalid clipped window range")
+    retained_rows = clipped_end - metadata["start"]
+    if not bool((payload.pop("coverage")[:retained_rows] == 1).all()):
         raise RuntimeError("Incomplete window coverage")
     # The training sample owns its memory before source ACK/removal.
     return {
-        "hidden_states": payload["hidden_states"].clone(),
-        "token_ids": payload["token_ids"].clone(),
-        "positions": torch.arange(metadata["start"], metadata["end"]),
+        "hidden_states": payload["hidden_states"][:retained_rows].clone(),
+        "token_ids": payload["token_ids"][:retained_rows].clone(),
+        "positions": torch.arange(metadata["start"], clipped_end),
         "metadata": metadata,
     }, size

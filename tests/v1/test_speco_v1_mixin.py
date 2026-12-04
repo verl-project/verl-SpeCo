@@ -1943,11 +1943,16 @@ def test_v1_sync_idle_worker_accepts_rollout_capture():
     SpecoV1Mixin._speco_validate_v1_training_config(config)
 
 
-def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(monkeypatch):
+@pytest.mark.parametrize("storage", ["disk", "memory"])
+def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(monkeypatch, storage):
     from pathlib import Path
     import torch
     from types import SimpleNamespace
 
+    from verl_speco.integration.tensor_wire import load_versioned_head
+
+    monkeypatch.setenv("SPECO_ASYNC_HEAD_STORAGE", storage)
+    monkeypatch.setenv("SPECO_ASYNC_HEAD_MAX_BYTES", str((1 << 20) if storage == "memory" else 0))
     calls = []
     weight = torch.tensor([1.0])
     config = _config(mode="colocate_async")
@@ -1985,24 +1990,34 @@ def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(monke
             Path(path).write_bytes(b"incomplete snapshot")
             raise OSError("snapshot write failed")
 
-        with monkeypatch.context() as patch:
-            patch.setattr(torch, "save", fail_save)
-            with pytest.raises(OSError, match="snapshot write failed"):
-                trainer.checkpoint_manager.update_weights(0)
-        assert calls == ["snapshot"]
-        assert not trainer._speco_async_head_paths
-        assert not list(Path(trainer._speco_async_head_directory.name).iterdir())
+        if storage == "disk":
+            with monkeypatch.context() as patch:
+                patch.setattr(torch, "save", fail_save)
+                with pytest.raises(OSError, match="snapshot write failed"):
+                    trainer.checkpoint_manager.update_weights(0)
+            assert calls == ["snapshot"]
+            assert not trainer._speco_async_head_paths
+            assert not list(Path(trainer._speco_async_head_directory.name).iterdir())
+        if storage == "disk":
+            import shutil
+
+            with monkeypatch.context() as patch:
+                patch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(free=0))
+                with pytest.raises(RuntimeError, match="snapshot budget"):
+                    trainer.checkpoint_manager.update_weights(0)
+            assert not trainer._speco_async_head_paths
+            assert all(call == "snapshot" for call in calls)
         calls.clear()
         trainer.checkpoint_manager.update_weights(0)
         trainer.checkpoint_manager.update_weights(1)
         assert calls == ["snapshot", ("publish", 0), "snapshot", ("publish", 1)]
-        old = torch.load(trainer._speco_async_head_paths[0], weights_only=False)
-        new = torch.load(trainer._speco_async_head_paths[1], weights_only=False)
+        old = load_versioned_head(trainer._speco_async_head_paths[0], 0)
+        new = load_versioned_head(trainer._speco_async_head_paths[1], 1)
         assert old["source_target_version"] == 0 and old["weight"].item() == 1
         assert new["source_target_version"] == 1 and new["weight"].item() == 2
         # A prefetched version-zero request must still resolve version zero.
         assert (
-            torch.load(trainer._speco_async_head_paths[0], weights_only=False)[
+            load_versioned_head(trainer._speco_async_head_paths[0], 0)[
                 "weight"
             ].item()
             == 1
@@ -2010,9 +2025,16 @@ def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(monke
         history = max(1, int(config.actor_rollout_ref.rollout.drafter.training.get("sample_last_n_steps", 2))) + 1
         trainer._speco_late_references = {"pending": ({"target_version": 0}, None, 0)}
         trainer.checkpoint_manager.update_weights(history)
-        assert trainer._speco_async_head_paths[0].is_file()
+        assert 0 in trainer._speco_async_head_paths
+        if storage == "memory":
+            assert not list(Path(trainer._speco_async_head_directory.name).iterdir())
         trainer._speco_late_references.clear()
+        trainer.global_steps = history + 1
+        trainer._speco_rollout_collected_target = (trainer.global_steps, 0)
         trainer.checkpoint_manager.update_weights(history + 1)
+        assert 0 in trainer._speco_async_head_paths
+        trainer.global_steps += 1
+        trainer.checkpoint_manager.update_weights(history + 2)
         assert not (Path(trainer._speco_async_head_directory.name) / "0.pt").exists()
         assert 0 not in trainer._speco_async_head_paths
     finally:
@@ -2029,12 +2051,14 @@ def test_reference_capture_uses_existing_v1_mode_contract(mode):
     SpecoV1Mixin._speco_validate_v1_training_config(config)
 
 
-def test_reference_capture_still_rejects_actor_collection():
+def test_actor_collection_ignores_inactive_reference_options():
     config = _config()
     training = config.actor_rollout_ref.rollout.drafter.training
     training["vllm_capture_reference"] = True
-    with pytest.raises(ValueError, match="vLLM hidden collection"):
-        SpecoV1Mixin._speco_validate_v1_training_config(config)
+    training["vllm_capture_pending_policy"] = "defer"
+    training["collect_hidden_states_from_vllm"] = False
+    training["collect_hidden_states_from_old_logprob"] = True
+    SpecoV1Mixin._speco_validate_v1_training_config(config)
 
 
 def test_reference_pending_policy_is_validated():

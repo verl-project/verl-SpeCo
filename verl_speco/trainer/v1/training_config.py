@@ -15,6 +15,14 @@
 """Configuration checks shared by the driver and V1 trainers."""
 
 
+def rollout_reference_enabled(training) -> bool:
+    """Reference transport applies only to vLLM rollout collection."""
+    return bool(
+        training.get("collect_hidden_states_from_vllm", False)
+        and training.get("vllm_capture_reference", False)
+    )
+
+
 def validate_v1_training_config(config) -> None:
     drafter = config.actor_rollout_ref.rollout.get("drafter", {}) or {}
     training = drafter.get("training", {}) or {}
@@ -66,9 +74,7 @@ def validate_v1_training_config(config) -> None:
             "version"
         )
     rollout_capture = bool(training.get("collect_hidden_states_from_vllm", False))
-    if training.get("vllm_capture_reference", False) and not rollout_capture:
-        raise ValueError("Reference capture requires vLLM hidden collection")
-    if training.get("vllm_capture_reference", False):
+    if rollout_reference_enabled(training):
         from verl_speco.trainer.scheduler import DrafterScheduler
 
         DrafterScheduler.reference_collection_boundary(training)
