@@ -1932,8 +1932,13 @@ class SpecoWorker(Worker):
                 )
 
         if "target_head_ref" in payload:
-            if not getattr(self.trainer, "_bubble_time_enabled", False):
-                raise RuntimeError("Reference head transport is restricted to Bubble")
+            if not (
+                getattr(self.trainer, "_bubble_time_enabled", False)
+                or getattr(self.trainer, "dspark_history_window", 0)
+            ):
+                raise RuntimeError(
+                    "Target head references require Bubble or DSpark history"
+                )
             from verl_speco.integration.rollout_publish import (
                 resolve_target_head_reference,
             )
@@ -1984,6 +1989,38 @@ class SpecoWorker(Worker):
                 result,
             )
         return acknowledge(result)
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def get_dspark_history_head_usage(self):
+        trainer = self.trainer
+        if not self.in_drafter_train_group or not getattr(
+            trainer, "dspark_history_window", 0
+        ):
+            return None
+        versions = {
+            version: snapshot["weight"].nbytes
+            for version, snapshot in trainer._target_lm_head_snapshots.items()
+        }
+        parked = trainer._parked_target_lm_head_source
+        if parked is not None:
+            versions.setdefault(trainer._parked_target_lm_head_version, parked.nbytes)
+        return {
+            "node_id": ray.get_runtime_context().get_node_id(),
+            "versions": versions,
+        }
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def discard_dspark_history_version(self, version: int):
+        trainer = self.trainer
+        if not self.in_drafter_train_group or not getattr(
+            trainer, "dspark_history_window", 0
+        ):
+            return 0
+        removed = trainer.data_buffer.discard_target_version(version)
+        if removed:
+            trainer._mark_buffer_changed()
+        trainer._prune_dspark_history_heads()
+        return removed
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def get_drafter_target_lm_head_row_indices(self):
@@ -2837,6 +2874,7 @@ class SpecoWorker(Worker):
             if isinstance(training_plan, dict)
             else "sync"
         )
+        dspark_history = bool(getattr(self.trainer, "dspark_history_window", 0))
         publish_leader = (
             self.is_drafter_group_leader
             if execution_strategy == "rollout_idle_worker"
@@ -3309,6 +3347,26 @@ class SpecoWorker(Worker):
                                     "message": str(step_error),
                                 }
                             )
+                        if (
+                            not step_ok
+                            and execution_strategy == "sync"
+                            and dspark_history
+                        ):
+                            history_error = training_error or (
+                                result["errors"][-1] if step_error else {}
+                            )
+                            if _is_oom_error(history_error):
+                                reason = "dspark_history_oom"
+                            elif (
+                                history_error.get("type") == "DSparkHistoryVersionError"
+                            ):
+                                reason = "dspark_history_teacher_version_error"
+                            elif history_error:
+                                reason = "dspark_history_batch_failed"
+                            else:
+                                reason = "no_trainable_batch"
+                            result["reason"] = result["stop_reason"] = reason
+                            break
                         if not step_ok and execution_strategy == "sync":
                             # Main's Sync path attempts the remaining batches and
                             # retains prior errors for the CI contract checker.
@@ -3415,6 +3473,10 @@ class SpecoWorker(Worker):
                     result["optimizer_warmup_steps"],
                 )
                 result.update(self.trainer.get_training_metrics())
+                if dspark_history:
+                    result["dspark_history_replica_leader"] = (
+                        self.is_drafter_group_leader
+                    )
                 if self.is_drafter_group_leader:
                     logger.warning(
                         "[drafter data used] rl_step=%s replica=%s "

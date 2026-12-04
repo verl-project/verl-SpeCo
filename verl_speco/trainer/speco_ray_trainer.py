@@ -105,6 +105,7 @@ from verl_speco.integration.vllm_runtime import (
 )
 from verl_speco.rl_insight_bridge import trace_state as _rl_insight_trace_state
 from verl_speco.trainer.bubble_profiler import inject_bubble_metrics
+from verl_speco.trainer.data_buffer import dspark_history_window
 from verl_speco.trainer.hard_sample_selection import partition_hard_candidates
 from verl_speco.trainer.standalone_resume import parse_bool_setting
 from verl_speco.trainer.scheduler import (
@@ -4405,9 +4406,64 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             # pending prefetch; the post-actor gate checks readiness separately.
             return {"drafter/target_lm_head_synced": 0}
         self._speco_set_drafter_global_step()
+        if self._speco_dspark_history_enabled():
+            # The collection step already exported its pre-update head.
+            return {}
         metrics, pending = self._speco_start_target_lm_head_weight_sync(training_plan)
         self._pending_target_lm_head_sync = pending
         return metrics
+
+    def _speco_dspark_history_enabled(self) -> bool:
+        return bool(
+            dspark_history_window(
+                self._speco_drafter_config() or {},
+                sync=self._speco_drafter_schedule_config().execution_strategy.value
+                == "sync",
+            )
+        )
+
+    def _speco_capture_dspark_history_head(self) -> dict[str, Any]:
+        """Snapshot the same actor revision used by this step's old-logprob forward."""
+        if (
+            self._speco_dspark_history_enabled()
+            and not getattr(self, "_speco_drafter_frozen", False)
+            and self._speco_has_collected_drafter_samples_this_step()
+            and self._speco_last_collected_step == int(self.global_steps)
+        ):
+            # Export and acknowledge the immutable head before PPO can
+            # mutate the actor, including on collection-only steps.
+            try:
+                head_metrics, pending_head = (
+                    self._speco_start_target_lm_head_weight_sync(history_capture=True)
+                )
+                if pending_head is not None:
+                    head_metrics.update(
+                        self._speco_finish_target_lm_head_weight_sync(pending_head)
+                    )
+            except (ray.exceptions.ObjectStoreFullError, ray.exceptions.OutOfDiskError):
+                logger.warning(
+                    "Ray object store could not publish DSpark head", exc_info=True
+                )
+                head_metrics = {"drafter/history_head_capacity_skipped": 1}
+            if head_metrics.get("drafter/history_head_capacity_skipped"):
+                version = int(self.global_steps)
+                removed = self._ray_get_if_needed(
+                    self._require_speco_worker_group().discard_dspark_history_version(
+                        version
+                    )
+                )
+                logger.warning(
+                    "Skipping DSpark history version %s: object store capacity, discarded samples=%s",
+                    version,
+                    removed,
+                )
+                return {**head_metrics, "drafter/target_lm_head_synced": 0}
+            if not head_metrics.get("drafter/target_lm_head_synced"):
+                raise RuntimeError(
+                    f"DSpark history: no teacher head exported for RL step {self.global_steps}"
+                )
+            return head_metrics
+        return {}
 
     def _speco_gate_bubble_quota_topup(
         self, plan: TrainingPlan
@@ -6236,9 +6292,40 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         global_step_buckets = [source_step for _ in range(target_sync_bucket_count)]
         return payload_buckets, global_step_buckets, target_sync_bucket_count
 
+    def _speco_can_publish_dspark_history_head(self, new_bytes: int) -> bool:
+        """Budget immutable head copies per Ray node, including the publishing node."""
+        records = self._ray_get_if_needed(
+            self._require_speco_worker_group().get_dspark_history_head_usage()
+        )
+        workers = [record for record in (records or []) if record is not None]
+        if not workers:
+            return False
+        owner_node = ray.get_runtime_context().get_node_id()
+        by_node: dict[str, dict[int, int]] = {owner_node: {}}
+        for record in workers:
+            local = by_node.setdefault(record["node_id"], {})
+            for version, size in record["versions"].items():
+                local[version] = max(local.get(version, 0), size)
+                owner = by_node[owner_node]
+                owner[version] = max(owner.get(version, 0), size)
+
+        capacities = {
+            node["NodeID"]: int(node["Resources"].get("object_store_memory", 0))
+            for node in ray.nodes()
+            if node["Alive"]
+        }
+        # Reserve half of each store for other Ray objects (rollout, etc.).
+        # This is a head budget, not an atomic reservation of live free space.
+        return all(
+            sum(versions.values()) + new_bytes <= capacities.get(node_id, 0) // 2
+            for node_id, versions in by_node.items()
+        )
+
     def _speco_start_target_lm_head_weight_sync(
         self,
         training_plan: TrainingPlan | None = None,
+        *,
+        history_capture: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         sync_started = time.perf_counter()
         training_cfg = self._speco_drafter_training_config()
@@ -6497,6 +6584,26 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 )
             return metrics, None
 
+        if history_capture:
+            weight = payload.get("weight")
+            if torch.is_tensor(
+                weight
+            ) and not self._speco_can_publish_dspark_history_head(weight.nbytes):
+                return {"drafter/history_head_capacity_skipped": 1}, None
+            if (
+                torch.is_tensor(weight)
+                and weight.device.type == "cpu"
+                and weight.dtype == torch.bfloat16
+                and weight.ndim == 2
+                and weight.is_contiguous()
+                and payload.get("row_indices") is None
+            ):
+                from verl_speco.integration.rollout_publish import (
+                    pack_target_head_reference,
+                )
+
+                payload = pack_target_head_reference(payload, int(self.global_steps))
+            payload = {**payload, "require_target_head_ack": True}
         metrics, pending = self._speco_dispatch_target_lm_head_payload(
             payload,
             sync_started=sync_started,
@@ -6931,15 +7038,21 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 else {"fallback_reason": "worker_metadata_missing"},
             )
         referenced = isinstance(payload, dict) and "target_head_ref" in payload
-        if referenced and not self._speco_rollout_idle_worker_enabled():
-            raise RuntimeError("Reference head dispatch is restricted to Bubble")
-        if referenced and (
-            target_version is None
-            or payload.get("target_version") != int(target_version)
-        ):
-            raise RuntimeError(
-                "Bubble target head reference does not match its quota version"
-            )
+        if referenced:
+            bubble = self._speco_rollout_idle_worker_enabled()
+            if not bubble and not self._speco_dspark_history_enabled():
+                raise RuntimeError(
+                    "Target head references require Bubble or DSpark history"
+                )
+            if target_version is None and not bubble:
+                target_version = int(self.global_steps)
+            if target_version is None or payload.get("target_version") != int(
+                target_version
+            ):
+                version_kind = "quota" if bubble else "history"
+                raise RuntimeError(
+                    f"Target head reference does not match its {version_kind} version"
+                )
         # Reconstructing supervision from last hidden states requires a fresh
         # target head for every drafter backend. Stage the payload on CPU while
         # the actor updates, then apply it when the drafter activates.
@@ -6971,7 +7084,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             payload_arg, global_step=global_step_arg
         )
         dispatch_elapsed = time.perf_counter() - dispatch_started
-        if referenced:
+        if referenced and self._speco_rollout_idle_worker_enabled():
             logger.warning(
                 "[BubbleTime] target_head_reference_dispatched: target_version=%s "
                 "workers=%s bytes=%s driver_tensor_materialized=0 submit_s=%.4f",
@@ -7013,6 +7126,8 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             "pre_dispatch_elapsed": dispatch_started - sync_started,
             "defer_device_apply": defer_device_apply,
             "target_worker_ids": target_worker_ids,
+            "require_target_head_ack": isinstance(payload, dict)
+            and bool(payload.get("require_target_head_ack", False)),
         }
         return metrics, pending
 
@@ -7066,7 +7181,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
 
         wait_started = time.perf_counter()
         acknowledgements = self._ray_get_if_needed(pending.get("refs"))
-        if self._speco_rollout_idle_worker_enabled():
+        if self._speco_rollout_idle_worker_enabled() or pending.get(
+            "require_target_head_ack"
+        ):
             self._speco_validate_target_lm_head_acks(
                 acknowledgements,
                 pending.get("target_version", pending.get("global_step")),
@@ -8832,6 +8949,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             collection_outcome = getattr(self, "_speco_last_collection_outcome", None)
             if isinstance(collection_outcome, CollectionOutcome):
                 metrics.update(collection_outcome.metrics())
+            metrics.update(self._speco_capture_dspark_history_head())
             if self._speco_rollout_idle_worker_enabled():
                 # Advance an already-finished previous prefetch before deciding
                 # whether the current collected version needs a new one. This
@@ -8857,6 +8975,12 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             if training_plan is None:
                 raise RuntimeError(
                     "Drafter before-actor-update event returned no training plan"
+                )
+            if training_plan.launch and self._speco_dspark_history_enabled():
+                # A collection interval can leave this step without new data.
+                # Historical groups verify their exact heads worker-side.
+                training_plan = dataclasses.replace(
+                    training_plan, required_target_version=None
                 )
             metrics.update(before_actor_event.metrics or {})
             self._speco_log_drafter_training_plan(training_plan, metrics)

@@ -1645,7 +1645,9 @@ def test_dflash_aux_plus_last_reference_batch_keeps_raw_final(tmp_path):
     assert batch["hidden_source"] == "standalone_vllm_reference"
 
 
-def _old_pack(chunks, block_size, limit, *, preserve=False, next_labels=False):
+def _old_pack(
+    chunks, block_size, limit, *, preserve=False, next_labels=False, kept_indices=None
+):
     # Execute the unchanged production packer without importing distributed/model
     # dependencies. This checks parity against actual legacy code, not a copy.
     source = Path(__file__).parents[2] / "verl_speco/trainer/base_trainer.py"
@@ -1665,7 +1667,9 @@ def _old_pack(chunks, block_size, limit, *, preserve=False, next_labels=False):
     keys = ["input_ids", "loss_mask", "hidden_states", "position_ids", "target_last_hidden_states"]
     extra = ([[c["input_ids"] + 1 for c in chunks], [c["loss_mask"] for c in chunks]]
              if next_labels else [])
-    return namespace[method.name](trainer, *[[c[k] for c in chunks] for k in keys], *extra)
+    return namespace[method.name](
+        trainer, *[[c[k] for c in chunks] for k in keys], *extra, kept_indices=kept_indices
+    )
 
 
 @pytest.mark.parametrize("limit", [0, 16])
@@ -1706,7 +1710,11 @@ def test_document_packing_uses_multiple_rows_without_dropping_samples(tmp_path):
     for tag in [a, b]:
         single = prepare_standalone_cpu_batch([tag], contract, pin_memory=False)
         chunks.append({k: v.squeeze(0) for k, v in single.items() if isinstance(v, torch.Tensor)})
-    packed = _old_pack(chunks, 4, 8, preserve=True, next_labels=True)
+    kept_indices = []
+    packed = _old_pack(
+        chunks, 4, 8, preserve=True, next_labels=True, kept_indices=kept_indices
+    )
+    assert [a, b] == [(a, b)[i] for i in kept_indices]
     assert packed[-1] == 2
     torch.testing.assert_close(packed[0], batch["input_ids"])
     torch.testing.assert_close(packed[5], batch["document_ids"])
