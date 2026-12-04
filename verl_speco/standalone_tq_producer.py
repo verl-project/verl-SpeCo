@@ -16,12 +16,10 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import math
 import os
 import time
-from pathlib import Path
 from collections import Counter, deque
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -55,6 +53,10 @@ from verl_speco.producer.input_reader import (
     tokenize_record_with_render_boundary,
 )
 from verl_speco.producer.metrics import ProducerDiagnostics, producer_window_metrics
+from verl_speco.producer.target_config import (
+    resolve_local_num_hidden_layers,
+    resolve_num_hidden_layers_from_config,
+)
 from verl_speco.producer.vllm_feature_client import (
     RawVllmFeature,
     VllmEndpoint,
@@ -2588,35 +2590,22 @@ async def _drain_pending_samples(
 
 def _load_target_depth(model_path: str, trust_remote_code: bool) -> int:
     # DeepSeek-V4.1 ships a custom ``deepseek_v41`` config that public
-    # Transformers does not know yet. The producer only needs the depth, so
-    # read a local config.json directly and fall back to AutoConfig for hub
-    # ids / remote-code checkpoints.
-    config_path = Path(model_path) / "config.json"
-    if config_path.is_file():
-        try:
-            raw = json.loads(config_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            raw = None
-        if isinstance(raw, dict):
-            text_config = raw.get("text_config")
-            candidates = []
-            if isinstance(text_config, dict):
-                candidates.append(text_config.get("num_hidden_layers"))
-            candidates.append(raw.get("num_hidden_layers"))
-            for depth in candidates:
-                if depth is None:
-                    continue
-                try:
-                    value = int(depth)
-                except (TypeError, ValueError):
-                    continue
-                if value > 0:
-                    return value
+    # Transformers does not know yet. The depth rule lives in one shared
+    # resolver (issue #169) so the launcher and hidden-feature capture agree;
+    # AutoConfig remains the fallback for hub ids / remote-code checkpoints.
+    depth = resolve_local_num_hidden_layers(model_path)
+    if depth is not None:
+        return depth
 
     from transformers import AutoConfig
 
     config = AutoConfig.from_pretrained(model_path, trust_remote_code=trust_remote_code)
-    return int(getattr(config, "text_config", config).num_hidden_layers)
+    depth = resolve_num_hidden_layers_from_config(config)
+    if depth is None:
+        raise ValueError(
+            f"Target model config exposes no positive num_hidden_layers: {model_path}"
+        )
+    return depth
 
 
 def _reference_tag(request, response, contract, run_id, tq_cfg):
