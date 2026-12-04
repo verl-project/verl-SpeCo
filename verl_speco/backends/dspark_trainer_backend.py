@@ -110,6 +110,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
         debug_log_interval: int = 100,
         verifier_norm: Optional[torch.nn.Module] = None,
         target_hidden_clip_value: Optional[float] = None,
+        response_window_sampling: bool = False,
     ):
         super().__init__(
             draft_model=draft_model,
@@ -129,6 +130,8 @@ class DSparkTrainingModel(DFlashTrainingModel):
             lk_loss_type=lk_loss_type,
             lk_hybrid_eta=lk_hybrid_eta,
         )
+        self.response_window_sampling = response_window_sampling
+        self.min_anchor_gap = self.block_size
         self.ce_loss_alpha = float(ce_loss_alpha)
         self.verifier_norm = (
             verifier_norm.eval().requires_grad_(False)
@@ -232,6 +235,71 @@ class DSparkTrainingModel(DFlashTrainingModel):
         self._distribution_loss_by_device[device_key] = use_fused
         return use_fused
 
+    def _sample_window_anchors(self, context_len, loss_mask, next_token_loss_mask):
+        """Sample complete response blocks with a bounded gap between anchors."""
+        bsz = loss_mask.shape[0]
+        device = loss_mask.device
+        labels = loss_mask if next_token_loss_mask is None else next_token_loss_mask
+        label_shift = int(next_token_loss_mask is None)
+        last_anchor = min(context_len, labels.shape[1] - label_shift) - self.block_size
+        if last_anchor < 0:
+            shape = (bsz, self.num_anchors)
+            return torch.zeros(shape, dtype=torch.long, device=device), torch.zeros(
+                shape, dtype=torch.bool, device=device
+            )
+        positions = torch.arange(last_anchor + 1, device=device)
+        valid = loss_mask[:, positions] > 0.5
+        for offset in range(label_shift, label_shift + self.block_size):
+            valid = valid & (labels[:, positions + offset] > 0.5)
+
+        def right_limits(gap):
+            limits = []
+            upper = torch.full_like(gap, last_anchor)
+            for _ in range(self.num_anchors):
+                upper = torch.where(
+                    valid & (positions <= upper[:, None]), positions, -1
+                ).amax(dim=1)
+                limits.append(upper)
+                upper = upper - gap
+            return limits
+
+        # Reserve enough room to the right and preserve the configured gap when it fits.
+        gap = torch.full((bsz,), self.min_anchor_gap, device=device, dtype=torch.long)
+        latest = right_limits(gap)
+        relax = ((loss_mask > 0.5).sum(dim=1) < 512) & (latest[-1] < 0)
+        candidate_count = valid.sum(dim=1)
+        short_gap = ((candidate_count - 1) // max(self.num_anchors - 1, 1)).clamp(
+            1, self.min_anchor_gap
+        )
+        gap = torch.where(relax, short_gap, gap)
+        latest = [
+            torch.where(relax, short, normal)
+            for short, normal in zip(right_limits(gap), latest, strict=True)
+        ]
+        # Draw one target per stratum of the candidate span. Choosing the
+        # nearest feasible anchor keeps the gap and reserves space for later anchors.
+        first = torch.where(valid, positions, last_anchor + 1).amin(dim=1)
+        span = (latest[0] - first + 1).clamp_min(0)
+        count = (torch.stack(latest, dim=1) >= 0).sum(dim=1)
+        jitter = torch.rand((bsz, self.num_anchors), device=device)
+        selected = []
+        active = []
+        lower = torch.zeros_like(gap)
+        for slot, upper in enumerate(reversed(latest)):
+            eligible = (
+                valid & (positions >= lower[:, None]) & (positions <= upper[:, None])
+            )
+            has_anchor = upper >= 0
+            ordinal = count - self.num_anchors + slot
+            target = first + span * (ordinal + jitter[:, slot]) / count.clamp_min(1)
+            distance = (positions - target[:, None]).abs()
+            index = distance.masked_fill(~eligible, torch.inf).argmin(dim=1)
+            anchor = positions[index]
+            selected.append(torch.where(has_anchor, anchor, 0))
+            active.append(has_anchor)
+            lower = torch.where(has_anchor, anchor + gap, lower)
+        return torch.stack(selected, dim=1), torch.stack(active, dim=1)
+
     def _sample_anchor_positions(
         self,
         seq_len: int,
@@ -239,7 +307,18 @@ class DSparkTrainingModel(DFlashTrainingModel):
         device: torch.device,
         document_ids: Optional[torch.Tensor] = None,
         next_token_loss_mask: Optional[torch.Tensor] = None,
+        context_len: int | None = None,
     ):
+        if getattr(self, "response_window_sampling", False):
+            if document_ids is not None:
+                raise ValueError(
+                    "DSpark response-window sampling requires unpacked training samples"
+                )
+            return self._sample_window_anchors(
+                seq_len if context_len is None else context_len,
+                loss_mask,
+                next_token_loss_mask,
+            )
         bsz = loss_mask.shape[0]
         uses_aligned_next_tokens = next_token_loss_mask is not None
         num_candidates = max(seq_len if uses_aligned_next_tokens else seq_len - 1, 0)
@@ -344,6 +423,18 @@ class DSparkTrainingModel(DFlashTrainingModel):
             next_mask = next_token_loss_mask if aligned else label_mask
             next_index = safe if aligned else safe + 1
             selected &= torch.gather(next_mask, 1, next_index) > 0.5
+            if getattr(self, "response_window_sampling", False):
+                if document_ids is not None:
+                    raise ValueError(
+                        "DSpark response-window sampling requires unpacked training samples"
+                    )
+                last_index = next_index + self.block_size - 1
+                selected &= (last_index < next_mask.size(1)) & (
+                    safe + self.block_size <= seq_len
+                )
+                for offset in range(1, self.block_size):
+                    index = (next_index + offset).clamp(max=next_mask.size(1) - 1)
+                    selected &= torch.gather(next_mask, 1, index) > 0.5
             if document_ids is not None:
                 docs = torch.gather(document_ids, 1, safe)
                 tail = (safe + self.block_size - 1 + (0 if aligned else 1)).clamp(
@@ -842,13 +933,19 @@ class DSparkTrainingModel(DFlashTrainingModel):
         context_position_ids, draft_position_ids = self._create_position_ids(
             anchor_positions, seq_len
         )
+        windows = _resolve_sliding_windows(self.draft_model.config)
+        if getattr(self, "response_window_sampling", False):
+            # The bound applies independently to each anchor and each layer.
+            windows = [
+                2048 if window is None else min(window, 2048) for window in windows
+            ]
         block_mask, dense_attention_mask = build_dflash_attention_masks(
             anchor_positions=anchor_positions,
             block_keep_mask=block_keep_mask,
             ctx_len=seq_len,
             block_size=self.block_size,
             device=device,
-            windows=_resolve_sliding_windows(self.draft_model.config),
+            windows=windows,
             document_ids=document_ids,
         )
 
@@ -986,6 +1083,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 device,
                 document_ids=document_ids,
                 next_token_loss_mask=next_token_loss_mask,
+                context_len=seq_len,
             )
         else:
             anchor_positions, block_keep_mask = self._validate_preselected_anchors(
@@ -2079,6 +2177,9 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
                 training_cfg.get("dspark_confidence_loss_alpha", 0.0)
             ),
             l1_chunk_size=int(training_cfg.get("dspark_l1_chunk_size", 0)),
+            response_window_sampling=bool(
+                training_cfg.get("dspark_response_window_sampling", False)
+            ),
             distribution_loss_impl=str(
                 training_cfg.get("dspark_distribution_loss_impl", "auto")
             ),
