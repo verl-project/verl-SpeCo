@@ -1,0 +1,872 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+from __future__ import annotations
+
+import copy
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from verl_speco.ops.dspark_fused_chunked_loss import fused_chunked_dspark_vocab_loss
+
+
+def _reference_vocab_loss(
+    *,
+    active_hidden: torch.Tensor,
+    markov_in: torch.Tensor | None,
+    markov_w2: torch.Tensor | None,
+    lm_head: torch.Tensor,
+    target_hidden: torch.Tensor | None,
+    labels: torch.Tensor,
+    weights: torch.Tensor,
+    ce_alpha: float,
+    l1_alpha: float,
+    compute_greedy: bool,
+):
+    logits = F.linear(active_hidden, lm_head)
+    if markov_in is not None and markov_w2 is not None:
+        logits = logits + F.linear(markov_in, markov_w2)
+    ce_raw = F.cross_entropy(logits.float(), labels, reduction="none")
+    ce_den = weights.float().sum().clamp(min=1e-6)
+    ce_loss = (ce_raw * weights.float()).sum() / ce_den
+
+    tv_raw = torch.zeros_like(ce_raw)
+    greedy_acc = torch.zeros_like(ce_raw)
+    l1_loss = ce_loss.new_zeros(())
+    if target_hidden is not None:
+        target_valid = torch.isfinite(target_hidden).all(dim=-1)
+        safe_th = torch.where(
+            target_valid.unsqueeze(-1), target_hidden, torch.zeros_like(target_hidden)
+        )
+        t_logits = F.linear(safe_th, lm_head)
+        dp = torch.softmax(logits.float(), dim=-1)
+        tp = torch.softmax(t_logits.float(), dim=-1)
+        l1_dist = (dp - tp).abs().sum(dim=-1)
+        tv_raw = 0.5 * l1_dist
+        if compute_greedy:
+            greedy_acc = torch.where(
+                target_valid,
+                tp.gather(-1, logits.argmax(dim=-1, keepdim=True)).squeeze(-1),
+                torch.zeros_like(tv_raw),
+            )
+        if l1_alpha > 0:
+            l1_w = weights.float() * target_valid.float()
+            l1_loss = (l1_dist * l1_w).sum() / l1_w.sum().clamp(min=1e-6)
+
+    loss = ce_alpha * ce_loss + l1_alpha * l1_loss
+    top1 = logits.argmax(dim=-1)
+    top5 = logits.topk(min(5, logits.size(-1)), dim=-1).indices
+    top5_hits = top5.eq(labels.unsqueeze(-1)).any(dim=-1).float().sum()
+    return loss, ce_raw, tv_raw, greedy_acc, top1, top5_hits
+
+
+@pytest.mark.parametrize("with_markov", [True, False])
+@pytest.mark.parametrize("l1_alpha", [0.45, 0.0])
+@pytest.mark.parametrize("compute_greedy", [False, True])
+@pytest.mark.parametrize("chunk_size", [5, 16])
+def test_fused_chunked_vocab_loss_exact_forward_and_grad_parity(
+    with_markov: bool,
+    l1_alpha: float,
+    compute_greedy: bool,
+    chunk_size: int,
+):
+    torch.manual_seed(123)
+    n, h_dim, r_dim, vocab = 19, 16, 6, 47
+    lm_head = torch.randn(vocab, h_dim, dtype=torch.float32) * 0.2
+    h0 = torch.randn(n, h_dim, dtype=torch.float32)
+    m0 = torch.randn(n, r_dim, dtype=torch.float32) * 0.2 if with_markov else None
+    w2_0 = torch.randn(vocab, r_dim, dtype=torch.float32) * 0.2 if with_markov else None
+    has_target = l1_alpha > 0.0 or compute_greedy
+    th = torch.randn(n, h_dim, dtype=torch.float32) if has_target else None
+    if th is not None:
+        # Inject one non-finite target row to verify exact masking parity.
+        th[3, 0] = float("nan")
+    labels = torch.randint(0, vocab, (n,), dtype=torch.long)
+    weights = torch.rand(n, dtype=torch.float32) + 0.1
+    upstream_scale = 2.75
+
+    # Reference
+    h_ref = h0.clone().requires_grad_(True)
+    m_ref = m0.clone().requires_grad_(True) if m0 is not None else None
+    w2_ref = w2_0.clone().requires_grad_(True) if w2_0 is not None else None
+    loss_ref, ce_ref, tv_ref, greedy_ref, top1_ref, top5_ref = _reference_vocab_loss(
+        active_hidden=h_ref,
+        markov_in=m_ref,
+        markov_w2=w2_ref,
+        lm_head=lm_head,
+        target_hidden=th,
+        labels=labels,
+        weights=weights,
+        ce_alpha=0.1,
+        l1_alpha=l1_alpha,
+        compute_greedy=compute_greedy,
+    )
+    (loss_ref * upstream_scale).backward()
+
+    # Fused chunked (eager backend on CPU)
+    h_fus = h0.clone().requires_grad_(True)
+    m_fus = m0.clone().requires_grad_(True) if m0 is not None else None
+    w2_fus = w2_0.clone().requires_grad_(True) if w2_0 is not None else None
+    # Pass raw ``th`` (still containing NaN on row 3!) to prove no 0*NaN leakage.
+    finite_th = torch.isfinite(th).all(dim=-1) if th is not None else None
+    loss_fus, ce_fus, tv_fus, greedy_fus, top1_fus, top5_fus, tv_valid_fus = (
+        fused_chunked_dspark_vocab_loss(
+            active_hidden=h_fus,
+            markov_in=m_fus,
+            markov_w2_weight=w2_fus,
+            lm_head_weight=lm_head,
+            active_target_hidden=th,
+            ce_targets=labels,
+            active_weights=weights,
+            finite_target_hidden=finite_th,
+            ce_loss_alpha=0.1,
+            l1_loss_alpha=l1_alpha,
+            has_target=has_target,
+            compute_greedy=compute_greedy,
+            compute_top5=True,
+            chunk_size=chunk_size,
+            use_triton=False,
+        )
+    )
+    (loss_fus * upstream_scale).backward()
+
+    torch.testing.assert_close(loss_fus, loss_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(ce_fus, ce_ref, atol=1e-5, rtol=1e-5)
+    if has_target:
+        assert finite_th is not None
+        assert torch.equal(tv_valid_fus, finite_th)
+        assert torch.isfinite(tv_fus).all()
+        torch.testing.assert_close(
+            tv_fus[finite_th], tv_ref[finite_th], atol=1e-5, rtol=1e-5
+        )
+        if compute_greedy:
+            assert torch.isfinite(greedy_fus).all()
+            torch.testing.assert_close(
+                greedy_fus[finite_th], greedy_ref[finite_th], atol=1e-5, rtol=1e-5
+            )
+    assert torch.equal(top1_fus, top1_ref)
+    torch.testing.assert_close(top5_fus, top5_ref, atol=0.0, rtol=0.0)
+    assert torch.isfinite(h_fus.grad).all()
+    torch.testing.assert_close(h_fus.grad, h_ref.grad, atol=1e-5, rtol=1e-5)
+    if with_markov:
+        assert m_fus is not None and m_ref is not None
+        assert w2_fus is not None and w2_ref is not None
+        assert torch.isfinite(m_fus.grad).all() and torch.isfinite(w2_fus.grad).all()
+        torch.testing.assert_close(m_fus.grad, m_ref.grad, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(w2_fus.grad, w2_ref.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_fused_chunked_vocab_loss_tv_only_and_confidence_only():
+    torch.manual_seed(321)
+    n, h_dim, vocab = 11, 8, 29
+    lm_head = torch.randn(vocab, h_dim) * 0.2
+    h0 = torch.randn(n, h_dim)
+    th = torch.randn(n, h_dim)
+    th[2, 0] = float("nan")
+    labels = torch.randint(0, vocab, (n,))
+    weights = torch.rand(n) + 0.1
+    finite_th = torch.isfinite(th).all(dim=-1)
+
+    # 1) TV-only (ce_alpha=0.0, l1_alpha=0.9)
+    h_ref = h0.clone().requires_grad_(True)
+    loss_ref, _, _, _, _, _ = _reference_vocab_loss(
+        active_hidden=h_ref,
+        markov_in=None,
+        markov_w2=None,
+        lm_head=lm_head,
+        target_hidden=th,
+        labels=labels,
+        weights=weights,
+        ce_alpha=0.0,
+        l1_alpha=0.9,
+        compute_greedy=False,
+    )
+    loss_ref.backward()
+
+    h_fus = h0.clone().requires_grad_(True)
+    loss_fus, _, tv_fus, _, _, _, tv_valid = fused_chunked_dspark_vocab_loss(
+        active_hidden=h_fus,
+        markov_in=None,
+        markov_w2_weight=None,
+        lm_head_weight=lm_head,
+        active_target_hidden=th,
+        ce_targets=labels,
+        active_weights=weights,
+        finite_target_hidden=finite_th,
+        ce_loss_alpha=0.0,
+        l1_loss_alpha=0.9,
+        has_target=True,
+        compute_greedy=False,
+        compute_top5=False,
+        chunk_size=4,
+        use_triton=False,
+    )
+    loss_fus.backward()
+    torch.testing.assert_close(loss_fus, loss_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(h_fus.grad, h_ref.grad, atol=1e-5, rtol=1e-5)
+    assert torch.isfinite(tv_fus).all()
+    assert torch.equal(tv_valid, finite_th)
+
+    # 2) Confidence-only (ce_alpha=0.0, l1_alpha=0.0): no vocab backward needed.
+    h_conf = h0.clone().requires_grad_(True)
+    loss_conf, _, tv_conf, greedy_conf, top1_conf, _, tv_valid_conf = (
+        fused_chunked_dspark_vocab_loss(
+            active_hidden=h_conf,
+            markov_in=None,
+            markov_w2_weight=None,
+            lm_head_weight=lm_head,
+            active_target_hidden=th,
+            ce_targets=labels,
+            active_weights=weights,
+            finite_target_hidden=finite_th,
+            ce_loss_alpha=0.0,
+            l1_loss_alpha=0.0,
+            has_target=True,
+            compute_greedy=True,
+            compute_top5=False,
+            chunk_size=4,
+            use_triton=False,
+        )
+    )
+    assert float(loss_conf.item()) == 0.0
+    assert torch.isfinite(tv_conf).all() and torch.isfinite(greedy_conf).all()
+    assert top1_conf.shape == (n,)
+    assert torch.equal(tv_valid_conf, finite_th)
+
+
+def test_fused_chunked_vocab_loss_no_grad_eval_mode():
+    torch.manual_seed(7)
+    n, h_dim, vocab = 12, 8, 24
+    lm_head = torch.randn(vocab, h_dim)
+    h = torch.randn(n, h_dim)
+    th = torch.randn(n, h_dim)
+    labels = torch.randint(0, vocab, (n,))
+    weights = torch.ones(n)
+    with torch.no_grad():
+        loss, ce, tv, greedy, top1, top5, tv_valid = fused_chunked_dspark_vocab_loss(
+            active_hidden=h,
+            markov_in=None,
+            markov_w2_weight=None,
+            lm_head_weight=lm_head,
+            active_target_hidden=th,
+            ce_targets=labels,
+            active_weights=weights,
+            finite_target_hidden=torch.ones(n, dtype=torch.bool),
+            ce_loss_alpha=0.1,
+            l1_loss_alpha=0.45,
+            has_target=True,
+            compute_greedy=True,
+            compute_top5=False,
+            chunk_size=4,
+            use_triton=False,
+        )
+    assert not loss.requires_grad
+    assert torch.isfinite(loss)
+    assert (
+        ce.shape == (n,)
+        and tv.shape == (n,)
+        and greedy.shape == (n,)
+        and top1.shape == (n,)
+    )
+    assert top5.item() == 0.0
+    assert tv_valid.all()
+
+
+def test_tv_grad_normalization_disjoint_invalid_draft_and_target_rows():
+    """Review P1 #2: disjoint invalid draft row & invalid target row must keep exact TV grad."""
+    lm_head = torch.eye(2, dtype=torch.float32)
+    # Row 0: draft invalid only; Row 1: target invalid only; Row 2: both valid.
+    h0 = torch.tensor(
+        [[float("nan"), 0.0], [0.2, -0.3], [0.5, -0.5]], dtype=torch.float32
+    )
+    th = torch.tensor(
+        [[0.1, -0.1], [float("nan"), 0.0], [-0.4, 0.6]], dtype=torch.float32
+    )
+    labels = torch.tensor([0, 1, 0], dtype=torch.long)
+    weights = torch.ones(3, dtype=torch.float32)
+
+    # Exact reference on finite subsets
+    h_ref = h0.clone().requires_grad_(True)
+    logits_ref = F.linear(
+        torch.where(torch.isfinite(h_ref), h_ref, torch.zeros_like(h_ref)), lm_head
+    )
+    ce_all = F.cross_entropy(logits_ref, labels, reduction="none")
+    finite_draft = torch.isfinite(h0).all(dim=-1)
+    finite_target = torch.isfinite(th).all(dim=-1)
+    ce_loss_ref = (ce_all[finite_draft] * weights[finite_draft]).sum() / weights[
+        finite_draft
+    ].sum()
+    dist_valid = finite_draft & finite_target
+    dp_ref = torch.softmax(logits_ref[dist_valid], dim=-1)
+    tp_ref = torch.softmax(F.linear(th[dist_valid], lm_head), dim=-1)
+    l1_loss_ref = (dp_ref - tp_ref).abs().sum(dim=-1).mean()
+    loss_ref = 0.1 * ce_loss_ref + 0.9 * l1_loss_ref
+    loss_ref.backward()
+
+    h_fus = h0.clone().requires_grad_(True)
+    loss_fus, _, _, _, _, _, tv_valid = fused_chunked_dspark_vocab_loss(
+        active_hidden=h_fus,
+        markov_in=None,
+        markov_w2_weight=None,
+        lm_head_weight=lm_head,
+        active_target_hidden=th,
+        ce_targets=labels,
+        active_weights=weights,
+        finite_target_hidden=finite_target,
+        ce_loss_alpha=0.1,
+        l1_loss_alpha=0.9,
+        has_target=True,
+        compute_greedy=False,
+        compute_top5=False,
+        chunk_size=2,
+        use_triton=False,
+    )
+    loss_fus.backward()
+
+    assert torch.equal(tv_valid, finite_target)
+    torch.testing.assert_close(loss_fus, loss_ref, atol=1e-5, rtol=1e-5)
+    assert torch.isfinite(h_fus.grad).all()
+    torch.testing.assert_close(h_fus.grad[1:], h_ref.grad[1:], atol=1e-5, rtol=1e-5)
+
+
+def test_fp16_grad_scaler_upstream_scale_does_not_overflow():
+    """Review P2 #4: GradScaler default scale 65536 (> FP16 max 65504) must not overflow."""
+    lm_head = torch.eye(2, dtype=torch.float16)
+    h_fus = torch.zeros(1, 2, dtype=torch.float16, requires_grad=True)
+    m_fus = torch.zeros(1, 2, dtype=torch.float16, requires_grad=True)
+    w2_fus = torch.eye(2, dtype=torch.float16, requires_grad=True)
+    labels = torch.tensor([0], dtype=torch.long)
+    weights = torch.ones(1, dtype=torch.float32)
+
+    loss_fus, *_ = fused_chunked_dspark_vocab_loss(
+        active_hidden=h_fus,
+        markov_in=m_fus,
+        markov_w2_weight=w2_fus,
+        lm_head_weight=lm_head,
+        active_target_hidden=None,
+        ce_targets=labels,
+        active_weights=weights,
+        finite_target_hidden=None,
+        ce_loss_alpha=1.0,
+        l1_loss_alpha=0.0,
+        has_target=False,
+        compute_greedy=False,
+        compute_top5=False,
+        chunk_size=1,
+        use_triton=False,
+    )
+    (loss_fus * 65536.0).backward()
+
+    expected = torch.tensor([[-32768.0, 32768.0]], dtype=torch.float16)
+    assert torch.isfinite(h_fus.grad).all()
+    assert torch.isfinite(m_fus.grad).all()
+    assert torch.isfinite(w2_fus.grad).all()
+    torch.testing.assert_close(h_fus.grad, expected, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(m_fus.grad, expected, atol=0.0, rtol=0.0)
+
+
+def test_fp16_target_projection_overflow_excluded_from_l1_and_grad():
+    """Review P2 #5 + #2: finite target_hidden overflowing in FP16 projection must be masked."""
+    lm_head = torch.tensor([[1000.0, 0.0], [-1000.0, 0.0]], dtype=torch.float16)
+    # Row 0: finite target_hidden [100, 0] -> target_logits [inf, -inf] in FP16!
+    # Row 1: finite target_hidden [0.001, 0] -> target_logits [1.0, -1.0] (valid).
+    h0 = torch.tensor([[0.0, 0.0], [-0.0005, 0.0]], dtype=torch.float16)
+    th = torch.tensor([[100.0, 0.0], [0.001, 0.0]], dtype=torch.float16)
+    labels = torch.tensor([0, 0], dtype=torch.long)
+    weights = torch.ones(2, dtype=torch.float32)
+    finite_th = torch.isfinite(th).all(dim=-1)
+    assert (
+        finite_th.all()
+    )  # Input hidden is finite; overflow happens during projection!
+
+    # Reference: only row 1 has valid target logits.
+    h_ref = h0.clone().requires_grad_(True)
+    dl_ref = F.linear(h_ref, lm_head).float()
+    tl_ref_row1 = F.linear(th[1:2], lm_head).float()
+    ce_ref = F.cross_entropy(dl_ref, labels, reduction="none").mean()
+    dp1 = torch.softmax(dl_ref[1:2], dim=-1)
+    tp1 = torch.softmax(tl_ref_row1, dim=-1)
+    l1_ref = (dp1 - tp1).abs().sum(dim=-1).mean()
+    loss_ref = 0.1 * ce_ref + 0.9 * l1_ref
+    loss_ref.backward()
+
+    h_fus = h0.clone().requires_grad_(True)
+    loss_fus, _, tv_fus, _, _, _, tv_valid = fused_chunked_dspark_vocab_loss(
+        active_hidden=h_fus,
+        markov_in=None,
+        markov_w2_weight=None,
+        lm_head_weight=lm_head,
+        active_target_hidden=th,
+        ce_targets=labels,
+        active_weights=weights,
+        finite_target_hidden=finite_th,
+        ce_loss_alpha=0.1,
+        l1_loss_alpha=0.9,
+        has_target=True,
+        compute_greedy=True,
+        compute_top5=False,
+        chunk_size=2,
+        use_triton=False,
+    )
+    loss_fus.backward()
+
+    assert torch.equal(tv_valid, torch.tensor([False, True]))
+    torch.testing.assert_close(loss_fus, loss_ref, atol=1e-3, rtol=1e-3)
+    assert torch.isfinite(h_fus.grad).all()
+    torch.testing.assert_close(
+        h_fus.grad.float(), h_ref.grad.float(), atol=5e-2, rtol=1e-2
+    )
+
+
+def test_eager_identical_distributions_produce_zero_tv_grad():
+    """Review P2 #6: identical draft/target logits [0, 1.375] must yield exact zero TV grad."""
+    lm_head = torch.eye(2, dtype=torch.float32)
+    h = torch.tensor([[0.0, 1.375]], dtype=torch.float32, requires_grad=True)
+    th = torch.tensor([[0.0, 1.375]], dtype=torch.float32)
+    labels = torch.tensor([1], dtype=torch.long)
+    weights = torch.ones(1, dtype=torch.float32)
+
+    loss, _, tv, _, _, _, tv_valid = fused_chunked_dspark_vocab_loss(
+        active_hidden=h,
+        markov_in=None,
+        markov_w2_weight=None,
+        lm_head_weight=lm_head,
+        active_target_hidden=th,
+        ce_targets=labels,
+        active_weights=weights,
+        finite_target_hidden=torch.ones(1, dtype=torch.bool),
+        ce_loss_alpha=0.0,
+        l1_loss_alpha=1.0,
+        has_target=True,
+        compute_greedy=False,
+        compute_top5=False,
+        chunk_size=1,
+        use_triton=False,
+    )
+    loss.backward()
+
+    assert tv_valid.all()
+    torch.testing.assert_close(tv, torch.zeros_like(tv), atol=1e-6, rtol=0.0)
+    torch.testing.assert_close(h.grad, torch.zeros_like(h.grad), atol=1e-6, rtol=0.0)
+
+
+@pytest.mark.parametrize("with_markov", [False, True])
+def test_cpu_bf16_autocast_with_fp32_inputs_does_not_raise(with_markov: bool):
+    """Review P2 #7: forced chunked eager under CPU BF16 autocast with FP32 inputs."""
+    torch.manual_seed(11)
+    n, h_dim, r_dim, vocab = 6, 8, 4, 16
+    lm_head = torch.randn(vocab, h_dim, dtype=torch.float32) * 0.1
+    h = torch.randn(n, h_dim, dtype=torch.float32, requires_grad=True)
+    m = (
+        (torch.randn(n, r_dim, dtype=torch.float32) * 0.1).requires_grad_(True)
+        if with_markov
+        else None
+    )
+    w2 = (
+        (torch.randn(vocab, r_dim, dtype=torch.float32) * 0.1).requires_grad_(True)
+        if with_markov
+        else None
+    )
+    th = torch.randn(n, h_dim, dtype=torch.float32)
+    labels = torch.randint(0, vocab, (n,))
+    weights = torch.ones(n, dtype=torch.float32)
+
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        loss, _, _, _, _, _, _ = fused_chunked_dspark_vocab_loss(
+            active_hidden=h,
+            markov_in=m,
+            markov_w2_weight=w2,
+            lm_head_weight=lm_head,
+            active_target_hidden=th,
+            ce_targets=labels,
+            active_weights=weights,
+            finite_target_hidden=torch.ones(n, dtype=torch.bool),
+            ce_loss_alpha=0.1,
+            l1_loss_alpha=0.45,
+            has_target=True,
+            compute_greedy=True,
+            compute_top5=True,
+            chunk_size=4,
+            use_triton=False,
+        )
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert (
+        h.grad is not None
+        and h.grad.dtype == torch.float32
+        and torch.isfinite(h.grad).all()
+    )
+    if with_markov:
+        assert m is not None and m.grad is not None and torch.isfinite(m.grad).all()
+        assert w2 is not None and w2.grad is not None and torch.isfinite(w2.grad).all()
+
+
+@pytest.mark.parametrize("markov_head_type", ["vanilla", "gated", "none"])
+@pytest.mark.parametrize("conf_mode", ["probabilistic", "greedy"])
+def test_dspark_training_model_full_parity_legacy_vs_fused_chunked(
+    markov_head_type: str,
+    conf_mode: str,
+):
+    dspark_backend = pytest.importorskip("verl_speco.backends.dspark_trainer_backend")
+    dspark_models = pytest.importorskip("verl_speco.models.dspark")
+    DSparkTrainingModel = dspark_backend.DSparkTrainingModel
+    DSparkConfig = dspark_models.DSparkConfig
+    DSparkDraftModel = dspark_models.DSparkDraftModel
+
+    torch.manual_seed(99)
+    cfg = DSparkConfig(
+        vocab_size=32,
+        mask_token_id=31,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=8,
+        target_layer_ids=[0, 1],
+        num_context_layers=2,
+        num_target_layers=2,
+        target_hidden_size=16,
+        block_size=4,
+        markov_rank=0 if markov_head_type == "none" else 6,
+        markov_head_type="vanilla" if markov_head_type == "none" else markov_head_type,
+        confidence_head_alpha=1.0,
+        confidence_head_with_markov=(markov_head_type != "none"),
+    )
+    base_draft = DSparkDraftModel(cfg)
+    common_kwargs = dict(
+        block_size=4,
+        num_anchors=4,
+        ce_loss_alpha=0.1,
+        l1_loss_alpha=0.45,
+        confidence_head_alpha=1.0,
+        l1_chunk_size=8,
+        distribution_loss_impl="eager",
+        confidence_target_mode=conf_mode,
+    )
+    legacy = DSparkTrainingModel(
+        draft_model=copy.deepcopy(base_draft),
+        fused_chunked_loss="false",
+        **common_kwargs,
+    )
+    fused = DSparkTrainingModel(
+        draft_model=copy.deepcopy(base_draft),
+        fused_chunked_loss="true",
+        fused_chunk_size=6,
+        **common_kwargs,
+    )
+
+    input_ids = torch.randint(0, 31, (1, 20))
+    hidden_list = [torch.randn(1, 20, 16), torch.randn(1, 20, 16)]
+    loss_mask = torch.ones(1, 20)
+    lm_head_weight = torch.randn(32, 16) * 0.1
+    target_last_hidden = torch.randn(1, 20, 16)
+
+    # Identical RNG seed so anchor sampling selects the exact same anchors!
+    torch.manual_seed(2026)
+    loss_leg, acc_leg, _, _, _, diag_leg = legacy(
+        input_ids=input_ids,
+        hidden_states_list=hidden_list,
+        loss_mask=loss_mask,
+        lm_head_weight=lm_head_weight,
+        target_last_hidden_states=target_last_hidden,
+    )
+    loss_leg.backward()
+
+    torch.manual_seed(2026)
+    loss_fus, acc_fus, _, _, _, diag_fus = fused(
+        input_ids=input_ids,
+        hidden_states_list=hidden_list,
+        loss_mask=loss_mask,
+        lm_head_weight=lm_head_weight,
+        target_last_hidden_states=target_last_hidden,
+    )
+    loss_fus.backward()
+
+    torch.testing.assert_close(loss_fus, loss_leg, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(acc_fus, acc_leg, atol=1e-5, rtol=1e-5)
+    for key in (
+        "ce_loss_sum",
+        "l1_loss_sum",
+        "confidence_loss_sum",
+        "confidence_accept_rate_sum",
+        "top1_correct_count",
+        "top5_correct_count",
+    ):
+        torch.testing.assert_close(diag_fus[key], diag_leg[key], atol=1e-4, rtol=1e-4)
+
+    for (name_l, p_l), (name_f, p_f) in zip(
+        legacy.named_parameters(), fused.named_parameters(), strict=True
+    ):
+        assert name_l == name_f
+        if p_l.grad is None:
+            assert p_f.grad is None
+        else:
+            assert p_f.grad is not None
+            torch.testing.assert_close(p_f.grad, p_l.grad, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("conf_mode", ["probabilistic", "greedy"])
+def test_dspark_training_model_nan_draft_hidden_row_does_not_corrupt_confidence_head(
+    conf_mode: str,
+):
+    """Review P1 #1: one NaN row in draft_hidden must not taint confidence head grads or diag."""
+    dspark_backend = pytest.importorskip("verl_speco.backends.dspark_trainer_backend")
+    dspark_models = pytest.importorskip("verl_speco.models.dspark")
+    DSparkTrainingModel = dspark_backend.DSparkTrainingModel
+    DSparkConfig = dspark_models.DSparkConfig
+    DSparkDraftModel = dspark_models.DSparkDraftModel
+
+    torch.manual_seed(101)
+    cfg = DSparkConfig(
+        vocab_size=32,
+        mask_token_id=31,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=8,
+        target_layer_ids=[0, 1],
+        num_context_layers=2,
+        num_target_layers=2,
+        target_hidden_size=16,
+        block_size=4,
+        markov_rank=0,
+        markov_head_type="vanilla",
+        confidence_head_alpha=1.0,
+        confidence_head_with_markov=False,
+    )
+    base_draft = DSparkDraftModel(cfg)
+    common_kwargs = dict(
+        block_size=4,
+        num_anchors=4,
+        ce_loss_alpha=0.1,
+        l1_loss_alpha=0.45,
+        confidence_head_alpha=1.0,
+        l1_chunk_size=8,
+        distribution_loss_impl="eager",
+        confidence_target_mode=conf_mode,
+    )
+    legacy = DSparkTrainingModel(
+        draft_model=copy.deepcopy(base_draft),
+        fused_chunked_loss="false",
+        **common_kwargs,
+    )
+    fused = DSparkTrainingModel(
+        draft_model=copy.deepcopy(base_draft),
+        fused_chunked_loss="true",
+        fused_chunk_size=6,
+        **common_kwargs,
+    )
+
+    def _inject_one_nan_row(_module, _inputs, output):
+        out = output.clone()
+        out[:, 0, :] = float("nan")
+        return out
+
+    legacy.draft_model.register_forward_hook(_inject_one_nan_row)
+    fused.draft_model.register_forward_hook(_inject_one_nan_row)
+
+    input_ids = torch.randint(0, 31, (1, 20))
+    hidden_list = [torch.randn(1, 20, 16), torch.randn(1, 20, 16)]
+    loss_mask = torch.ones(1, 20)
+    lm_head_weight = torch.randn(32, 16) * 0.1
+    target_last_hidden = torch.randn(1, 20, 16)
+
+    torch.manual_seed(2026)
+    loss_leg, *_, diag_leg = legacy(
+        input_ids=input_ids,
+        hidden_states_list=hidden_list,
+        loss_mask=loss_mask,
+        lm_head_weight=lm_head_weight,
+        target_last_hidden_states=target_last_hidden,
+    )
+    loss_leg.backward()
+
+    torch.manual_seed(2026)
+    loss_fus, *_, diag_fus = fused(
+        input_ids=input_ids,
+        hidden_states_list=hidden_list,
+        loss_mask=loss_mask,
+        lm_head_weight=lm_head_weight,
+        target_last_hidden_states=target_last_hidden,
+    )
+    loss_fus.backward()
+
+    torch.testing.assert_close(loss_fus, loss_leg, atol=1e-5, rtol=1e-5)
+    assert torch.isfinite(diag_fus["confidence_pred_mean_sum"])
+    assert torch.isfinite(diag_fus["confidence_accept_rate_sum"])
+    torch.testing.assert_close(
+        diag_fus["confidence_pred_mean_sum"],
+        diag_leg["confidence_pred_mean_sum"],
+        atol=1e-4,
+        rtol=1e-4,
+    )
+    torch.testing.assert_close(
+        diag_fus["confidence_accept_rate_sum"],
+        diag_leg["confidence_accept_rate_sum"],
+        atol=1e-4,
+        rtol=1e-4,
+    )
+    for name, p_f in fused.draft_model.confidence_head.named_parameters():
+        p_l = dict(legacy.draft_model.confidence_head.named_parameters())[name]
+        assert p_f.grad is not None and torch.isfinite(p_f.grad).all(), f"NaN in {name}"
+        torch.testing.assert_close(p_f.grad, p_l.grad, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("conf_mode", ["probabilistic", "greedy"])
+def test_dspark_training_model_fp16_target_projection_overflow_excluded_from_conf_and_l1(
+    conf_mode: str,
+):
+    """Review P2 #5 in DSparkTrainingModel: overflowed target_logits excluded from L1 & conf."""
+    dspark_backend = pytest.importorskip("verl_speco.backends.dspark_trainer_backend")
+    dspark_models = pytest.importorskip("verl_speco.models.dspark")
+    DSparkTrainingModel = dspark_backend.DSparkTrainingModel
+    DSparkConfig = dspark_models.DSparkConfig
+    DSparkDraftModel = dspark_models.DSparkDraftModel
+
+    torch.manual_seed(202)
+    cfg = DSparkConfig(
+        vocab_size=32,
+        mask_token_id=31,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=8,
+        target_layer_ids=[0, 1],
+        num_context_layers=2,
+        num_target_layers=2,
+        target_hidden_size=16,
+        block_size=4,
+        markov_rank=0,
+        markov_head_type="vanilla",
+        confidence_head_alpha=1.0,
+        confidence_head_with_markov=False,
+    )
+    draft = DSparkDraftModel(cfg).to(dtype=torch.float16)
+    model = DSparkTrainingModel(
+        draft_model=draft,
+        block_size=4,
+        num_anchors=2,
+        ce_loss_alpha=0.1,
+        l1_loss_alpha=0.45,
+        confidence_head_alpha=1.0,
+        distribution_loss_impl="eager",
+        confidence_target_mode=conf_mode,
+        fused_chunked_loss="true",
+        fused_chunk_size=4,
+    )
+    input_ids = torch.randint(0, 31, (1, 16))
+    hidden_list = [
+        torch.randn(1, 16, 16, dtype=torch.float16) * 0.01,
+        torch.randn(1, 16, 16, dtype=torch.float16) * 0.01,
+    ]
+    loss_mask = torch.ones(1, 16)
+    # Huge lm_head rows so finite target_last_hidden rows with large magnitude overflow FP16.
+    lm_head_weight = torch.randn(32, 16, dtype=torch.float16) * 50.0
+    target_last_hidden = torch.randn(1, 16, 16, dtype=torch.float16) * 0.001
+    # Make first half of target positions overflow FP16 after projection while remaining finite!
+    target_last_hidden[:, :8, :] = 1000.0
+    assert torch.isfinite(target_last_hidden).all()
+
+    torch.manual_seed(303)
+    loss, *_, diag = model(
+        input_ids=input_ids,
+        hidden_states_list=hidden_list,
+        loss_mask=loss_mask,
+        lm_head_weight=lm_head_weight,
+        target_last_hidden_states=target_last_hidden,
+    )
+    loss.backward()
+
+    assert torch.isfinite(loss)
+    # Overflowed target rows must be dropped from BOTH L1 and confidence denominators.
+    assert diag["l1_weighted_token_count"] < diag["ce_weighted_token_count"]
+    assert diag["confidence_weighted_token_count"] < diag["ce_weighted_token_count"]
+    for name, p in model.named_parameters():
+        if p.grad is not None:
+            assert torch.isfinite(p.grad).all(), f"non-finite grad on {name}"
+
+
+def test_dspark_fused_chunked_eligibility_guards():
+    """Verify fused chunked loss falls back cleanly for incompatible upstream modes."""
+    dspark_backend = pytest.importorskip("verl_speco.backends.dspark_trainer_backend")
+    dspark_models = pytest.importorskip("verl_speco.models.dspark")
+    DSparkTrainingModel = dspark_backend.DSparkTrainingModel
+    DSparkConfig = dspark_models.DSparkConfig
+    DSparkDraftModel = dspark_models.DSparkDraftModel
+
+    cfg = DSparkConfig(
+        vocab_size=32,
+        mask_token_id=31,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=8,
+        target_layer_ids=[0, 1],
+        num_context_layers=2,
+        num_target_layers=2,
+        target_hidden_size=16,
+        block_size=4,
+        markov_rank=4,
+    )
+    lm_frozen = torch.randn(32, 16)
+    lm_trainable = torch.randn(32, 16, requires_grad=True)
+
+    model = DSparkTrainingModel(
+        draft_model=DSparkDraftModel(cfg),
+        block_size=4,
+        num_anchors=2,
+        fused_chunked_loss="auto",
+    )
+    assert not model._can_use_fused_chunked_loss(
+        lm_head_weight=lm_frozen, use_fused_loss=False
+    )
+    assert model._can_use_fused_chunked_loss(
+        lm_head_weight=lm_frozen, use_fused_loss=True
+    )
+    assert not model._can_use_fused_chunked_loss(
+        lm_head_weight=lm_trainable, use_fused_loss=True
+    )
+    assert not model._can_use_fused_chunked_loss(
+        lm_head_weight=lm_frozen, use_fused_loss=True, has_preselected_scales=True
+    )
+
+    model_dpace = DSparkTrainingModel(
+        draft_model=DSparkDraftModel(cfg),
+        block_size=4,
+        num_anchors=2,
+        per_position_loss_weight="dpace",
+        fused_chunked_loss="true",
+    )
+    assert not model_dpace._can_use_fused_chunked_loss(
+        lm_head_weight=lm_frozen, use_fused_loss=True
+    )
+
+    model_argmax = DSparkTrainingModel(
+        draft_model=DSparkDraftModel(cfg),
+        block_size=4,
+        num_anchors=2,
+        ce_target_source="target_argmax",
+        fused_chunked_loss="true",
+    )
+    assert not model_argmax._can_use_fused_chunked_loss(
+        lm_head_weight=lm_frozen, use_fused_loss=True
+    )
