@@ -1327,7 +1327,7 @@ class DrafterBaseTrainer:
         return training_cfg.get(f"dflash_{suffix}", default)
 
     def reset_training_metrics(self) -> None:
-        self._opd_replay_filter_counts = {}
+        self._opd_replay_filter_counts: dict[str, int] = {}
         self._training_metric_sums = {}
         self._training_metric_steps = 0
         self._training_sample_draws = 0
@@ -6927,8 +6927,10 @@ class DrafterBaseTrainer:
         opd = self.config.rollout.drafter.training.drafter_opd
         eligible = []
         counts = self.__dict__.setdefault("_opd_replay_filter_counts", {})
+
         def count(key):
             counts[key] = counts.get(key, 0) + 1
+
         for item in items:
             count("replay_candidates")
             trace = item.get(TRACE_KEY)

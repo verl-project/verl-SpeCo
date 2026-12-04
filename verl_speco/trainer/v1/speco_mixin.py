@@ -918,9 +918,9 @@ class SpecoV1Mixin(V1BubbleMixin):
                 f"drafter_opd.{key} to be a nonnegative integer",
             )
         if opd.get("max_drafter_staleness", 0) == 0:
-            publish_period = int(schedule.publish_interval_steps or 0)
+            publish_period = int(cast(Any, schedule.publish_interval_steps or 0))
             train_period = schedule.training_interval_steps
-            train_period = 1 if train_period is None else int(train_period)
+            train_period = 1 if train_period is None else int(cast(Any, train_period))
             require(
                 publish_period <= 1
                 or (
@@ -1626,7 +1626,9 @@ class SpecoV1Mixin(V1BubbleMixin):
                 if padding[index]:
                     continue
                 if trace is None:
-                    raise ValueError(f"Draft-OPD verification trace missing for row {index}")
+                    raise ValueError(
+                        f"Draft-OPD verification trace missing for row {index}"
+                    )
                 tag = tags[index].get("min_global_steps") if index < len(tags) else None
                 policy, drafter, mixed = trace_staleness(
                     trace,
@@ -1776,8 +1778,12 @@ class SpecoV1Mixin(V1BubbleMixin):
                 self._speco_v1_opd_counts = {}
             for name, count in {
                 **self._speco_last_opd_stale_samples_skipped,
-                "collection_rows": int((~data_proto.non_tensor_batch["_speco_v1_is_padding"]).sum()),
-                "collection_selected": collect_plan["selected_count"] if collect_plan else 0,
+                "collection_rows": int(
+                    (~data_proto.non_tensor_batch["_speco_v1_is_padding"]).sum()
+                ),
+                "collection_selected": collect_plan["selected_count"]
+                if collect_plan
+                else 0,
                 "mixed_revision_turns": data_proto.non_tensor_batch[
                     "_speco_opd_mixed_revision_turns"
                 ].sum(),
@@ -1998,12 +2004,15 @@ class SpecoV1Mixin(V1BubbleMixin):
             if self._speco_v1_opd_config():
                 key = int(self.global_steps)
                 if self.__dict__.get("_speco_v1_opd_head_version") != key:
-                    payloads = self._ray_get_if_needed(
-                        worker.get_actor_lm_head_weight(None)
-                    ) or []
+                    payloads = (
+                        self._ray_get_if_needed(worker.get_actor_lm_head_weight(None))
+                        or []
+                    )
                     payload = self._first_non_null(payloads)
                     if payload is None:
-                        raise RuntimeError("Draft-OPD proximal LM head export returned no payload")
+                        raise RuntimeError(
+                            "Draft-OPD proximal LM head export returned no payload"
+                        )
                     self._speco_v1_opd_head_payload = payload
                     self._speco_v1_opd_head_version = key
             else:

@@ -392,11 +392,14 @@ def _speco_merge_agent_loop_traces(worker, output):
 
     from verl_speco.integration.oldlogprob_layer_ids import _get_nested
 
-    opd = _get_nested(
-        getattr(worker, "config", {}),
-        ("actor_rollout_ref", "rollout", "drafter", "training", "drafter_opd"),
-        {},
-    ) or {}
+    opd = (
+        _get_nested(
+            getattr(worker, "config", {}),
+            ("actor_rollout_ref", "rollout", "drafter", "training", "drafter_opd"),
+            {},
+        )
+        or {}
+    )
     merge_turn_traces_for_outputs(output, opd_enabled=bool(opd.get("enable", False)))
 
 

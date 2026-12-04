@@ -74,10 +74,10 @@ def sync_recipe(args):
 
 
 def async_recipe(args):
-    script = (
-        ROOT / (f"examples/dspark_mrv2/run_qwen3-4b_drafter_dspark_{args.mode}_vllm.sh"
-                if args.backend == "dspark" else
-                f"examples/run_qwen3-4b-opd_v1_drafter_dflash_{args.mode}_vllm.sh")
+    script = ROOT / (
+        f"examples/dspark_mrv2/run_qwen3-4b_drafter_dspark_{args.mode}_vllm.sh"
+        if args.backend == "dspark"
+        else f"examples/run_qwen3-4b-opd_v1_drafter_dflash_{args.mode}_vllm.sh"
     )
     common = [
         f"actor_rollout_ref.model.path={args.model}",

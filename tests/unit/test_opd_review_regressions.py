@@ -1,3 +1,5 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+# Licensed under the Apache License, Version 2.0 (the "License");
 """Regression contracts for PR 159 lifecycle review."""
 import asyncio
 import json

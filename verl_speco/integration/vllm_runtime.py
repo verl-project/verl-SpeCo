@@ -3218,18 +3218,28 @@ def patch_vllm_request_acceptance_stats() -> bool:
                                 # terminal output. Mirror each emitted step once so
                                 # RequestState can finalize the delivered prefix.
                                 request = self.requests.get(request_id)
-                                initialized = bool(getattr(
-                                    request, "_speco_trace_header_initialized", False
-                                ))
+                                initialized = bool(
+                                    getattr(
+                                        request,
+                                        "_speco_trace_header_initialized",
+                                        False,
+                                    )
+                                )
                                 delta = {
                                     "response_length": trace["response_length"],
                                     "steps": trace["steps"][-1:],
                                 }
                                 if not initialized:
-                                    delta.update({
-                                        key: trace[key] for key in
-                                        ("layout", "num_spec_tokens", "prompt_length")
-                                    })
+                                    delta.update(
+                                        {
+                                            key: trace[key]
+                                            for key in (
+                                                "layout",
+                                                "num_spec_tokens",
+                                                "prompt_length",
+                                            )
+                                        }
+                                    )
                                 _attach_vllm_request_stats_to_trace_headers(
                                     engine_core_output, {TRACE_DELTA_KEY: delta}
                                 )
@@ -4282,7 +4292,9 @@ class _SpecoVLLMHttpServerMixin:
     async def speco_close_rollout_admission(self):
         self._speco_rollout_admission().close()
 
-    async def speco_wait_rollout_idle(self, abort_racing_requests=False, timeout_s=120.0):
+    async def speco_wait_rollout_idle(
+        self, abort_racing_requests=False, timeout_s=120.0
+    ):
         import asyncio
         import math
 

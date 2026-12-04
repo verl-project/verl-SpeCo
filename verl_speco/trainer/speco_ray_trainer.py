@@ -6467,7 +6467,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         )
         if cached_head is not None:
             if row_indices is not None or async_head_only:
-                raise ValueError("Draft-OPD cached proximal head requires full synchronous export")
+                raise ValueError(
+                    "Draft-OPD cached proximal head requires full synchronous export"
+                )
             payload_refs = [cached_head]
         else:
             payload_refs = get_actor_lm_head_weight(

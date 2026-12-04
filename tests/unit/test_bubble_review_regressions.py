@@ -873,7 +873,7 @@ def _status_trainer(
     cls = _methods(
         "verl_speco/trainer/base_trainer.py",
         "DrafterBaseTrainer",
-        {"get_training_data_status", "_filter_training_data_by_step"},
+        {"get_training_data_status", "_filter_training_data_by_step", "_filter_opd_training_data"},
         torch=SimpleNamespace(is_tensor=lambda value: False),
     )
     worker = cls()
@@ -932,7 +932,7 @@ def test_sync_batch_sampling_honors_the_same_status_bounds(use_buffer):
     cls = _methods(
         "verl_speco/trainer/base_trainer.py",
         "DrafterBaseTrainer",
-        {"_prepare_training_batch", "_filter_training_data_by_step"},
+        {"_prepare_training_batch", "_filter_training_data_by_step", "_filter_opd_training_data"},
         random=random,
     )
     worker = cls()
@@ -1413,7 +1413,7 @@ def _head_lifecycle_worker():
             "sync_target_lm_head_weight",
             "select_target_lm_head_version",
             "get_training_data_status",
-            "_filter_training_data_by_step",
+            "_filter_training_data_by_step", "_filter_opd_training_data",
             "reserve_training_data",
             "finalize_training_data_reservation",
             "release_training_data_reservation",

@@ -1,10 +1,13 @@
 # Copyright 2026 Bytedance Ltd. and/or its affiliates
 # Licensed under the Apache License, Version 2.0 (the "License");
 import argparse
+import base64
 import importlib.util
 import os
 import re
 import shlex
+import shutil
+import sys
 from pathlib import Path
 import subprocess
 
@@ -14,11 +17,37 @@ from verl_speco.trainer.v1.speco_mixin import SpecoV1Mixin
 from tests.examples.test_example_scripts import _require_working_bash
 
 ROOT = Path(__file__).resolve().parents[2]
+CONFIG_DIR = ROOT / "verl_speco/config"
 spec = importlib.util.spec_from_file_location(
     "compare_v1", ROOT / "tools/compare_v1_cotrain_draft_opd.py"
 )
 compare = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(compare)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def source_config_tree(tmp_path_factory):
+    """Compose source YAML without importing the optional upstream runtime."""
+    global CONFIG_DIR
+    candidates = [Path(os.environ["VERL_SPECO_UPSTREAM_ROOT"])] if os.environ.get("VERL_SPECO_UPSTREAM_ROOT") else []
+    candidates.extend(Path(entry) for entry in sys.path if entry)
+    upstream = next((base / "verl/trainer/config" for base in candidates
+                     if (base / "verl/trainer/config/ppo_trainer.yaml").is_file()), None)
+    if upstream is None:
+        pytest.skip("configuration contracts require an upstream verl source checkout")
+    original = CONFIG_DIR
+    CONFIG_DIR = tmp_path_factory.mktemp("v1-config")
+    shutil.copytree(upstream, CONFIG_DIR, dirs_exist_ok=True)
+    shutil.copytree(original, CONFIG_DIR, dirs_exist_ok=True)
+    for path in CONFIG_DIR.rglob("*.yaml"):
+        text = path.read_text(encoding="utf-8").replace(
+            "pkg://verl.trainer.config", CONFIG_DIR.as_uri()
+        )
+        path.write_text(text, encoding="utf-8")
+    try:
+        yield
+    finally:
+        CONFIG_DIR = original
 
 
 def capture(script, extra=()):
@@ -28,15 +57,18 @@ def capture(script, extra=()):
         [
             bash,
             "-c",
-            'python3() { printf "%s\\0" "$@"; }; source "$1" "${@:2}"',
-            "capture",
-            path,
-            *extra,
+            'python3() { printf "%s\\0" "$@"; }; '
+            'mapfile -d "" -t extra < <(printf "%s" "$SPECO_TEST_ARGS" | base64 -d); '
+            'source "$SPECO_TEST_SCRIPT" "${extra[@]}"',
         ],
         capture_output=True,
         check=True,
         env={
             **os.environ,
+            "SPECO_TEST_SCRIPT": path,
+            "SPECO_TEST_ARGS": base64.b64encode(
+                b"".join(arg.encode() + b"\0" for arg in extra)
+            ).decode(),
             "MODEL_PATH": "/models/target",
             "DRAFTER_PATH": "/models/draft",
         },
@@ -45,7 +77,7 @@ def capture(script, extra=()):
     assert args[:2] == ["-m", "verl_speco.main"]
     assert "--config-name=speco_v1_trainer" in args
     with initialize_config_dir(
-        version_base=None, config_dir=str(ROOT / "verl_speco/config")
+        version_base=None, config_dir=str(CONFIG_DIR)
     ):
         cfg = compose(
             config_name="speco_v1_trainer",
@@ -141,7 +173,7 @@ def compose_source(script, extra=()):
             overrides.extend(expand(arg) for arg in shlex.split(line) if "=" in arg)
     overrides.extend(arg for arg in extra if not arg.startswith("--"))
     with initialize_config_dir(
-        version_base=None, config_dir=str(ROOT / "verl_speco/config")
+        version_base=None, config_dir=str(CONFIG_DIR)
     ):
         cfg = compose(config_name="speco_v1_trainer", overrides=overrides)
     SpecoV1Mixin._speco_validate_v1_training_config(cfg)
