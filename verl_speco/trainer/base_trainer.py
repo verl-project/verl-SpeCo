@@ -4414,6 +4414,18 @@ class DrafterBaseTrainer:
             if cpu_target_logz.dim() == 1:
                 cpu_target_logz = cpu_target_logz.unsqueeze(0)
 
+        window_loss_mask = batch.get("speco_window_loss_mask")
+        if window_loss_mask is not None:
+            if (
+                not torch.is_tensor(window_loss_mask)
+                or window_loss_mask.dtype != torch.bool
+                or window_loss_mask.shape != cpu_input_ids.shape
+            ):
+                raise ValueError(
+                    "DSpark window loss mask must be boolean and aligned to input IDs"
+                )
+            window_loss_mask = window_loss_mask.detach().cpu()
+
         batch_size = cpu_input_ids.size(0)
 
         input_seq_length = cpu_input_ids.size(1)
@@ -4677,6 +4689,8 @@ class DrafterBaseTrainer:
                 ).float()
             else:
                 full_loss_mask[:] = 1.0
+            if window_loss_mask is not None:
+                full_loss_mask.copy_(window_loss_mask[i])
 
             target_logprobs_item = None
             target_start = None
