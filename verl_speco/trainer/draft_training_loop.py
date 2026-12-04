@@ -953,6 +953,9 @@ async def _run_standalone_draft_training_async(
     draft_config = config.actor_rollout_ref
     drafter_cfg = draft_config.rollout.drafter
     training_cfg = drafter_cfg.training
+    max_steps = int(training_cfg.get("max_steps", training_cfg.get("step", 1000)) or 0)
+    with open_dict(training_cfg):
+        training_cfg["_standalone_max_steps"] = max_steps
     resume_format = training_cfg.get("checkpoint_resume_format", "tensor")
     if not isinstance(resume_format, str) or resume_format not in {"tensor", "gzip"}:
         raise ValueError("checkpoint_resume_format must be tensor or gzip")
@@ -1187,7 +1190,6 @@ async def _run_standalone_draft_training_async(
     # declares another layer-ID convention. The export path repeats this check
     # while rewriting the runtime config, but only on the writer thread.
     _assert_standalone_layer_migration(trainer, getattr(backend, "model_type", None))
-    max_steps = int(training_cfg.get("max_steps", training_cfg.get("step", 1000)) or 0)
     save_interval = int(training_cfg.get("save_interval_steps", 0) or 0)
     snapshot_interval = training_cfg.get("trainable_snapshot_interval_steps", 0)
     snapshot_max_bytes = training_cfg.get("trainable_snapshot_max_bytes", 0)
