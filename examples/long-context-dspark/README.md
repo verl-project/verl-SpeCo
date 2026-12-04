@@ -35,16 +35,51 @@ bash examples/long-context-dspark/run_qwen3.6-35b_drafter_dspark_separate_traini
 
 Training defaults to devices `0,1,2,3`; set `TRAIN_DEVICES` to change them. The script uses FSDP2 with four training devices, keeps the full feature sequence, and sets the producer sequence limit to 81,920 tokens. It runs 100 smoke-test steps and does not save a final checkpoint.
 
+## Training configuration
+
+The example uses 512 anchors by default. Set `DSPARK_NUM_ANCHORS` to adjust the maximum number of sampled anchors per packed row:
+
+```bash
+export DSPARK_NUM_ANCHORS=256
+bash examples/long-context-dspark/run_qwen3.6-35b_drafter_dspark_separate_training.sh
+```
+
+To limit each anchor's attention to a 2,048-token sliding window, append the following override to the training command:
+
+```bash
+actor_rollout_ref.rollout.drafter.training.dspark_sliding_window=2048
+```
+
+The normal NPU training path still loads and projects the full context; this setting changes the attention mask and does not by itself shorten context hidden states or K/V. `DSPARK_MAX_WINDOW=0` keeps the trainer-side input sequence intact.
+
+### Owned windows with saved hidden states
+
+For offline `DATA_SOURCE=saved_hidden` training, `reference_owned_windows` samples anchors using the packed batch layout, then loads and trains on one anchor window at a time, accumulating gradients before one optimizer update. With sliding-window attention on every draft layer, this can reduce the context loaded for each part. It may be slower due to repeated reads and forward/backward passes.
+
+Add these overrides to the standalone training command:
+
+```bash
+actor_rollout_ref.rollout.drafter.training.reference_owned_windows=true \
+actor_rollout_ref.rollout.drafter.training.dspark_sliding_window=2048 \
+actor_rollout_ref.rollout.drafter.training.transfer_queue.consumer_batch_workers=0 \
+actor_rollout_ref.rollout.drafter.training.transfer_queue.consumer_prefetch_batches=4 \
+actor_rollout_ref.rollout.drafter.training.transfer_queue.consumer_prefetch_host_bytes=0 \
+actor_rollout_ref.rollout.drafter.training.transfer_queue.consumer_device_prefetch_bytes=0
+```
+
+Use a saved-hidden dataset directory as `TRAIN_FILE`, keep `DSPARK_MAX_WINDOW=0`, and keep `gradient_accumulation_steps=1`. Owned windows require scheduled file-backed references and a supported DSpark loss configuration. The online wrapper above fixes `DATA_SOURCE=online`; use the standalone training script directly for saved-hidden data. The owned-windows configuration has not been tested in the reported experiment.
+
 ## Experiment and memory use
 
-The reported experiment used prompts of 32k–64k in length selected from [LongBench v2](https://huggingface.co/datasets/zai-org/LongBench-v2). With Qwen3.6-35B-A3B and FSDP2 across four training devices:
+The reported saved-hidden experiment used prompts of 32k–64k in length selected from [LongBench v2](https://huggingface.co/datasets/zai-org/LongBench-v2), with Qwen3.6-35B-A3B and FSDP2 across four training devices:
 
-| Batch size per device | Observed result |
-| --- | --- |
-| 2 | Ran successfully |
-| 3 | Out of memory |
+| Anchors | Batch size per device | Observed result |
+| --- | --- | --- |
+| 512 | 2 | Ran successfully |
+| 512 | 3 | Out of memory |
+| 256 | 3 | Ran successfully |
 
-The training script uses a batch size of 2 based on this result. Memory requirements depend on the hardware and input lengths.
+The example wrapper uses batch size 2. Memory requirements depend on the hardware, data and configuration.
 
 ## Validation status
 
