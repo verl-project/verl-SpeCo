@@ -355,32 +355,100 @@ def _run_one_step(
     return out.detach(), (t1 - t0) * 1000.0, (t2 - t1) * 1000.0
 
 
-def _cosine_and_rel_err(a: torch.Tensor, b: torch.Tensor) -> tuple[float, float]:
-    # Compute parity metrics in scale-normalized CPU FP64 so tiny gradients
-    # (e.g. 1e-10..1e-30 under mean() loss) neither suffer F.cosine_similarity's
-    # eps=1e-8 bias nor FP32 norm underflow, without invoking FP64 ops on NPU.
-    af = a.detach().to(device="cpu", dtype=torch.float64).reshape(-1)
-    bf = b.detach().to(device="cpu", dtype=torch.float64).reshape(-1)
-    if not bool(torch.isfinite(af).all().item()) or not bool(
-        torch.isfinite(bf).all().item()
-    ):
-        return float("nan"), float("nan")
-    if af.numel() == 0:
+_PARITY_CHUNK_ELEMS = 1 << 20  # 1M elems = 8 MiB per FP64 chunk (~16 MiB peak host RAM)
+
+
+def _default_parity_tolerances(*, low_precision: bool) -> dict[str, float]:
+    if low_precision:
+        return {
+            "min_out_cos": 0.999,
+            "max_out_rel": 0.05,
+            "min_grad_cos": 0.995,
+            "max_grad_rel": 0.10,
+        }
+    return {
+        "min_out_cos": 0.99999,
+        "max_out_rel": 1e-3,
+        "min_grad_cos": 0.9999,
+        "max_grad_rel": 1e-2,
+    }
+
+
+def _cosine_and_rel_err(
+    a: torch.Tensor, b: torch.Tensor, *, chunk_size: int = _PARITY_CHUNK_ELEMS
+) -> tuple[float, float]:
+    """Compute scale-normalized cosine similarity and relative L2 error in CPU FP64.
+
+    Streams large parameters (e.g. ``[4096, 20480]``) in fixed-size chunks so
+    peak host memory stays ~16 MiB instead of multi-GiB while avoiding both
+    ``F.cosine_similarity``'s ``eps=1e-8`` bias and FP32 norm underflow (and
+    without invoking FP64 kernels on NPU).
+    """
+    a_flat = a.detach().reshape(-1)
+    b_flat = b.detach().reshape(-1)
+    if a_flat.numel() != b_flat.numel():
+        raise ValueError(f"Tensor size mismatch: {a_flat.numel()} vs {b_flat.numel()}")
+    numel = a_flat.numel()
+    if numel == 0:
         return 1.0, 0.0
-    max_abs = float(max(af.abs().max().item(), bf.abs().max().item()))
-    if max_abs == 0.0:
-        return 1.0, 0.0
-    af_s = af / max_abs
-    bf_s = bf / max_abs
-    a_norm = float(af_s.norm().item())
-    b_norm = float(bf_s.norm().item())
-    diff_norm = float((af_s - bf_s).norm().item())
+
+    if numel <= chunk_size:
+        ac = a_flat.to(device="cpu", dtype=torch.float64)
+        bc = b_flat.to(device="cpu", dtype=torch.float64)
+        if not bool(torch.isfinite(ac).all().item()) or not bool(
+            torch.isfinite(bc).all().item()
+        ):
+            return float("nan"), float("nan")
+        max_abs = float(max(ac.abs().max().item(), bc.abs().max().item()))
+        if max_abs == 0.0:
+            return 1.0, 0.0
+        ac.div_(max_abs)
+        bc.div_(max_abs)
+        sum_aa = float(torch.dot(ac, ac).item())
+        sum_bb = float(torch.dot(bc, bc).item())
+        sum_ab = float(torch.dot(ac, bc).item())
+        ac.sub_(bc)
+        sum_diff2 = float(torch.dot(ac, ac).item())
+    else:
+        max_abs = 0.0
+        for start in range(0, numel, chunk_size):
+            end = min(start + chunk_size, numel)
+            ac = a_flat[start:end].to(device="cpu", dtype=torch.float64)
+            bc = b_flat[start:end].to(device="cpu", dtype=torch.float64)
+            if not bool(torch.isfinite(ac).all().item()) or not bool(
+                torch.isfinite(bc).all().item()
+            ):
+                return float("nan"), float("nan")
+            chunk_max = max(float(ac.abs().max().item()), float(bc.abs().max().item()))
+            if chunk_max > max_abs:
+                max_abs = chunk_max
+        if max_abs == 0.0:
+            return 1.0, 0.0
+        sum_aa = 0.0
+        sum_bb = 0.0
+        sum_ab = 0.0
+        sum_diff2 = 0.0
+        for start in range(0, numel, chunk_size):
+            end = min(start + chunk_size, numel)
+            ac = a_flat[start:end].to(device="cpu", dtype=torch.float64)
+            bc = b_flat[start:end].to(device="cpu", dtype=torch.float64)
+            ac.div_(max_abs)
+            bc.div_(max_abs)
+            sum_aa += float(torch.dot(ac, ac).item())
+            sum_bb += float(torch.dot(bc, bc).item())
+            sum_ab += float(torch.dot(ac, bc).item())
+            ac.sub_(bc)
+            sum_diff2 += float(torch.dot(ac, ac).item())
+
+    a_norm = math.sqrt(sum_aa)
+    b_norm = math.sqrt(sum_bb)
+    diff_norm = math.sqrt(sum_diff2)
     if b_norm == 0.0:
         return 0.0, float("inf")
     rel = diff_norm / b_norm
     if a_norm == 0.0:
         return 0.0, rel
-    cos = float((af_s * bf_s).sum().item() / (a_norm * b_norm))
+    cos = sum_ab / (a_norm * b_norm)
     cos = max(-1.0, min(1.0, cos))
     return cos, rel
 
@@ -390,6 +458,11 @@ def _compare_parity(
     ref_out: torch.Tensor,
     test_grads: dict[str, torch.Tensor | None],
     ref_grads: dict[str, torch.Tensor],
+    *,
+    min_out_cos: float = 0.999,
+    max_out_rel: float = 0.05,
+    min_grad_cos: float = 0.995,
+    max_grad_rel: float = 0.10,
 ) -> dict[str, object]:
     out_finite = bool(torch.isfinite(out).all().item())
     ref_out_finite = bool(torch.isfinite(ref_out).all().item())
@@ -404,8 +477,8 @@ def _compare_parity(
     missing_grads: list[str] = []
     extra_grads: list[str] = []
     nonfinite_grads: list[str] = []
-    min_grad_cos = 1.0
-    max_grad_rel = 0.0
+    min_grad_cos_val = 1.0
+    max_grad_rel_val = 0.0
     worst_param = ""
     compared = 0
 
@@ -418,50 +491,64 @@ def _compare_parity(
             torch.isfinite(ref_grad).all().item()
         ):
             nonfinite_grads.append(name)
-            min_grad_cos = float("nan")
-            max_grad_rel = float("nan")
+            min_grad_cos_val = float("nan")
+            max_grad_rel_val = float("nan")
             worst_param = name
             continue
         compared += 1
         g_cos, g_rel = _cosine_and_rel_err(grad, ref_grad)
         if math.isnan(g_cos) or math.isnan(g_rel):
             nonfinite_grads.append(name)
-            min_grad_cos = float("nan")
-            max_grad_rel = float("nan")
+            min_grad_cos_val = float("nan")
+            max_grad_rel_val = float("nan")
             worst_param = name
             continue
-        if not math.isnan(min_grad_cos) and g_cos < min_grad_cos:
-            min_grad_cos = g_cos
+        if not math.isnan(min_grad_cos_val) and g_cos < min_grad_cos_val:
+            min_grad_cos_val = g_cos
             worst_param = name
-        if not math.isnan(max_grad_rel) and g_rel > max_grad_rel:
-            max_grad_rel = g_rel
+        if not math.isnan(max_grad_rel_val) and g_rel > max_grad_rel_val:
+            max_grad_rel_val = g_rel
 
     for name, grad in test_grads.items():
         if grad is not None and name not in ref_grads:
             extra_grads.append(name)
 
     if not ref_grads:
-        min_grad_cos = float("nan")
-        max_grad_rel = float("nan")
+        min_grad_cos_val = float("nan")
+        max_grad_rel_val = float("nan")
     elif missing_grads and compared == 0 and not nonfinite_grads:
-        min_grad_cos = float("nan")
-        max_grad_rel = float("nan")
+        min_grad_cos_val = float("nan")
+        max_grad_rel_val = float("nan")
         worst_param = missing_grads[0]
 
     grads_ok = not nonfinite_grads and not missing_grads and not extra_grads
     finite = out_finite and ref_out_finite and grads_ok and bool(ref_grads)
+
+    tol_failures: list[str] = []
+    if math.isnan(out_cos) or out_cos < min_out_cos:
+        tol_failures.append(f"out_cos={out_cos:.6f}<{min_out_cos}")
+    if math.isnan(out_rel) or out_rel > max_out_rel:
+        tol_failures.append(f"out_rel={out_rel:.3e}>{max_out_rel:.3e}")
+    if math.isnan(min_grad_cos_val) or min_grad_cos_val < min_grad_cos:
+        tol_failures.append(f"min_grad_cos={min_grad_cos_val:.6f}<{min_grad_cos}")
+    if math.isnan(max_grad_rel_val) or max_grad_rel_val > max_grad_rel:
+        tol_failures.append(f"grad_max_rel={max_grad_rel_val:.3e}>{max_grad_rel:.3e}")
+
+    passed = finite and not tol_failures
     return {
         "out_max": out_max,
         "out_rel": out_rel,
         "out_cos": out_cos,
         "out_finite": out_finite,
-        "max_grad_rel": max_grad_rel,
-        "min_grad_cos": min_grad_cos,
+        "max_grad_rel": max_grad_rel_val,
+        "min_grad_cos": min_grad_cos_val,
         "worst_param": worst_param,
         "missing_grads": missing_grads,
         "extra_grads": extra_grads,
         "nonfinite_grads": nonfinite_grads,
+        "tol_failures": tol_failures,
         "finite": finite,
+        "passed": passed,
     }
 
 
@@ -475,8 +562,18 @@ def _verify_parity(
     use_autocast: bool,
     device: torch.device,
     device_mod,
+    tolerances: dict[str, float] | None = None,
 ) -> bool:
-    print("\n[Parity Check] comparing outputs & gradients against eager dense SDPA...")
+    tol = (
+        tolerances
+        if tolerances is not None
+        else _default_parity_tolerances(low_precision=use_autocast)
+    )
+    print(
+        "\n[Parity Check] comparing outputs & gradients against eager dense SDPA "
+        f"(tol: out_cos>={tol['min_out_cos']}, out_rel<={tol['max_out_rel']:.1e}, "
+        f"grad_cos>={tol['min_grad_cos']}, grad_rel<={tol['max_grad_rel']:.1e})..."
+    )
     ref_model = deepcopy(base_model).to(device)
     ref_out, _, _ = _run_one_step(
         ref_model,
@@ -513,8 +610,8 @@ def _verify_parity(
             name: (param.grad.detach() if param.grad is not None else None)
             for name, param in test_model.named_parameters()
         }
-        stats = _compare_parity(out, ref_out, test_grads, ref_grads)
-        if not stats["finite"]:
+        stats = _compare_parity(out, ref_out, test_grads, ref_grads, **tol)
+        if not stats["passed"]:
             all_ok = False
         extra_notes: list[str] = []
         if stats["missing_grads"]:
@@ -523,13 +620,15 @@ def _verify_parity(
             extra_notes.append(f"extra_grads={len(stats['extra_grads'])}")
         if stats["nonfinite_grads"]:
             extra_notes.append(f"nonfinite_grads={len(stats['nonfinite_grads'])}")
+        if stats["tol_failures"]:
+            extra_notes.append(f"tol_fail=[{', '.join(stats['tol_failures'])}]")
         suffix = f" | {' '.join(extra_notes)}" if extra_notes else ""
         print(
             f"  mode={mode:<28} | out_max={stats['out_max']:.3e} "
             f"out_rel={stats['out_rel']:.3e} out_cos={stats['out_cos']:.6f} | "
             f"grad_max_rel={stats['max_grad_rel']:.3e} "
             f"min_grad_cos={stats['min_grad_cos']:.6f} ({stats['worst_param']}) | "
-            f"finite={stats['finite']}{suffix}"
+            f"finite={stats['finite']} passed={stats['passed']}{suffix}"
         )
     return all_ok
 
@@ -570,6 +669,10 @@ def main() -> None:
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--iters", type=int, default=8)
     parser.add_argument("--skip-parity", action="store_true")
+    parser.add_argument("--min-out-cos", type=float, default=None)
+    parser.add_argument("--max-out-rel", type=float, default=None)
+    parser.add_argument("--min-grad-cos", type=float, default=None)
+    parser.add_argument("--max-grad-rel", type=float, default=None)
     args = parser.parse_args()
 
     device, device_mod = _detect_device()
@@ -631,6 +734,17 @@ def main() -> None:
             hidden_size=args.hidden_size,
             device=device,
         )
+        tolerances = _default_parity_tolerances(
+            low_precision=use_autocast or args.param_dtype == "bf16"
+        )
+        if args.min_out_cos is not None:
+            tolerances["min_out_cos"] = args.min_out_cos
+        if args.max_out_rel is not None:
+            tolerances["max_out_rel"] = args.max_out_rel
+        if args.min_grad_cos is not None:
+            tolerances["min_grad_cos"] = args.min_grad_cos
+        if args.max_grad_rel is not None:
+            tolerances["max_grad_rel"] = args.max_grad_rel
         parity_ok = _verify_parity(
             base_model,
             parity_batch,
@@ -640,11 +754,12 @@ def main() -> None:
             use_autocast=use_autocast,
             device=device,
             device_mod=device_mod,
+            tolerances=tolerances,
         )
         if not parity_ok:
             print(
-                "[Parity Check] FAILED: non-finite, missing, or unexpected "
-                "outputs/gradients detected.",
+                "[Parity Check] FAILED: output/gradient parity exceeded "
+                "tolerances or contained non-finite/missing/unexpected tensors.",
                 file=sys.stderr,
             )
             raise SystemExit(1)

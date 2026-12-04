@@ -732,6 +732,8 @@ def _context_attention_backward(
     softmax_sum_1: torch.Tensor,
     scale: float,
     backend: str,
+    *,
+    keep_dq_fp32: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run context attention backward in ``BSND`` with global softmax stats."""
     nq = q.shape[2]
@@ -739,11 +741,26 @@ def _context_attention_backward(
         torch_npu = _get_torch_npu()
         softmax_max_8 = softmax_max_1.unsqueeze(-1).expand(-1, -1, -1, 8).contiguous()
         softmax_sum_8 = softmax_sum_1.unsqueeze(-1).expand(-1, -1, -1, 8).contiguous()
+        dy_scale: Optional[torch.Tensor] = None
+        dy_in = dy
+        if keep_dq_fp32 and dy.dtype == torch.float16 and dy.numel() > 0:
+            # npu_fusion_attention_grad emits dq in query.dtype (FP16) and is
+            # strictly linear in dy. Pre-scaling large GradScaler dy on device
+            # (zero D2H sync) prevents FP16 overflow inside the context branch
+            # before merging with FP32 dq_blk.
+            with torch.amp.autocast(device_type=q.device.type, enabled=False):
+                dy_max = dy.float().abs().amax()
+                dy_scale = torch.where(
+                    torch.isfinite(dy_max),
+                    dy_max.clamp_min(1.0),
+                    torch.ones_like(dy_max),
+                )
+                dy_in = (dy.float() / dy_scale).to(dy.dtype).contiguous()
         grad_res = torch_npu.npu_fusion_attention_grad(
             q,
             k_ctx,
             v_ctx,
-            dy,
+            dy_in,
             nq,
             "BSND",
             atten_mask=atten_mask,
@@ -757,7 +774,15 @@ def _context_attention_backward(
             inner_precise=0,
             sparse_mode=1,
         )
-        return grad_res[0], grad_res[1], grad_res[2]
+        dq, dk, dv = grad_res[0], grad_res[1], grad_res[2]
+        if dy_scale is not None:
+            with torch.amp.autocast(device_type=q.device.type, enabled=False):
+                dq = dq.float() * dy_scale
+                dk = (dk.float() * dy_scale).to(k_ctx.dtype)
+                dv = (dv.float() * dy_scale).to(v_ctx.dtype)
+        elif keep_dq_fp32:
+            dq = dq.float()
+        return dq, dk, dv
 
     if backend == "eager_ref":
         bsz, s_ctx, nkv, head_dim = k_ctx.shape
@@ -779,7 +804,12 @@ def _context_attention_backward(
             dp = torch.matmul(dy_bn.float(), v_bn.float().transpose(-1, -2))
             ds = probs * (dp - delta) * scale
 
-            dq = torch.matmul(ds, k_bn.float()).to(q.dtype).transpose(1, 2).contiguous()
+            dq_f32 = torch.matmul(ds, k_bn.float())
+            dq = (
+                (dq_f32 if keep_dq_fp32 else dq_f32.to(q.dtype))
+                .transpose(1, 2)
+                .contiguous()
+            )
             dk_rep = torch.matmul(ds.transpose(-1, -2), q_bn.float())
             dv_rep = torch.matmul(probs.transpose(-1, -2), dy_bn.float())
             dk = (
@@ -841,13 +871,26 @@ def _block_local_bmm_forward(
         .reshape(num_total_blocks * nkv, block_size, head_dim)
     )
 
+    use_fp32_fp16_guard = torch.float16 in (q.dtype, k_draft.dtype, v_draft.dtype)
     with torch.amp.autocast(device_type=q.device.type, enabled=False):
-        scores = (
-            torch.bmm(q_g, k_g.transpose(1, 2))
-            .view(num_total_blocks, nq, block_size, block_size)
-            .float()
-            * scale
-        )
+        # For FP16 inputs, accumulate QK^T in FP32 before applying ``scale`` so
+        # unscaled dot products exceeding FP16 max (65504) cannot overflow to
+        # Inf/NaN when scaled scores are finite. BF16 shares FP32's exponent
+        # range and stays on native BF16 Cube bmm.
+        if use_fp32_fp16_guard:
+            scores = (
+                torch.bmm(q_g.float(), k_g.float().transpose(1, 2)).view(
+                    num_total_blocks, nq, block_size, block_size
+                )
+                * scale
+            )
+        else:
+            scores = (
+                torch.bmm(q_g, k_g.transpose(1, 2))
+                .view(num_total_blocks, nq, block_size, block_size)
+                .float()
+                * scale
+            )
         dummy_offdiag = (~block_keep_mask.reshape(num_total_blocks))[
             :, None, None, None
         ] & (~eye_mask)
@@ -856,16 +899,29 @@ def _block_local_bmm_forward(
         m_blk = scores.max(dim=-1).values
         exp_blk = torch.exp(scores - m_blk.unsqueeze(-1))
         s_blk = exp_blk.sum(dim=-1)
-        p_blk_q = (exp_blk / s_blk.unsqueeze(-1)).to(v_g.dtype)
-        p_blk_bmm = p_blk_q.reshape(
-            num_total_blocks * nkv, groups * block_size, block_size
-        )
-        o_blk = (
-            torch.bmm(p_blk_bmm, v_g)
-            .view(num_total_blocks, nkv, groups, block_size, head_dim)
-            .permute(0, 3, 1, 2, 4)
-            .reshape(bsz, draft_len, nq, head_dim)
-        )
+        p_blk_f32 = exp_blk / s_blk.unsqueeze(-1)
+        p_blk_q = p_blk_f32.to(v_g.dtype)
+        if use_fp32_fp16_guard:
+            p_blk_bmm = p_blk_f32.reshape(
+                num_total_blocks * nkv, groups * block_size, block_size
+            )
+            o_blk = (
+                torch.bmm(p_blk_bmm, v_g.float())
+                .to(v_draft.dtype)
+                .view(num_total_blocks, nkv, groups, block_size, head_dim)
+                .permute(0, 3, 1, 2, 4)
+                .reshape(bsz, draft_len, nq, head_dim)
+            )
+        else:
+            p_blk_bmm = p_blk_q.reshape(
+                num_total_blocks * nkv, groups * block_size, block_size
+            )
+            o_blk = (
+                torch.bmm(p_blk_bmm, v_g)
+                .view(num_total_blocks, nkv, groups, block_size, head_dim)
+                .permute(0, 3, 1, 2, 4)
+                .reshape(bsz, draft_len, nq, head_dim)
+            )
     m_blk_bn = (
         m_blk.view(bsz, num_blocks, nq, block_size)
         .transpose(1, 2)
@@ -891,6 +947,7 @@ def _block_local_bmm_backward(
     num_blocks: int,
     block_size: int,
     scale: float,
+    keep_dq_fp32: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Exact global-LSE backward for block-diagonal draft attention without QK^T recompute."""
     bsz, draft_len, nq, head_dim = q.shape
@@ -959,7 +1016,8 @@ def _block_local_bmm_backward(
                 num_total_blocks * nkv, groups * block_size, block_size
             )
             dv_g = torch.bmm(p_g_f32.transpose(1, 2), d_out_g_f32).to(v_draft.dtype)
-            dq_g = torch.bmm(ds_blk_f32, k_g.float()).to(q.dtype)
+            dq_g_f32 = torch.bmm(ds_blk_f32, k_g.float())
+            dq_g = dq_g_f32 if keep_dq_fp32 else dq_g_f32.to(q.dtype)
             dk_g = torch.bmm(ds_blk_f32.transpose(1, 2), q_g.float()).to(k_draft.dtype)
         else:
             ds_blk = ds_blk_f32.to(q.dtype)
@@ -969,6 +1027,8 @@ def _block_local_bmm_backward(
             # Contracting over G * K in bmm directly accumulates GQA head gradients for K/V.
             dv_g = torch.bmm(p_g_bmm.transpose(1, 2), d_out_g)
             dq_g = torch.bmm(ds_blk, k_g)
+            if keep_dq_fp32:
+                dq_g = dq_g.float()
             dk_g = torch.bmm(ds_blk.transpose(1, 2), q_g)
 
     dq_blk = (
@@ -1171,6 +1231,7 @@ class _DFlashSplitAttentionFunction(torch.autograd.Function):
             w_blk_global,
         ) = saved
         d_out = grad_output.to(dtype=q_c.dtype).contiguous()
+        keep_dq_fp32 = q_c.dtype == torch.float16 and ctx.has_context_work
 
         dq_blk, dk_draft, dv_draft = _block_local_bmm_backward(
             q_c,
@@ -1183,6 +1244,7 @@ class _DFlashSplitAttentionFunction(torch.autograd.Function):
             num_blocks=spec.num_blocks,
             block_size=spec.block_size,
             scale=scale,
+            keep_dq_fp32=keep_dq_fp32,
         )
 
         if not ctx.has_context_work:
@@ -1240,10 +1302,13 @@ class _DFlashSplitAttentionFunction(torch.autograd.Function):
                     s_s,
                     scale,
                     context_backend,
+                    keep_dq_fp32=keep_dq_fp32,
                 )
                 dq_total[:, qs:qe].add_(dq_s)
                 dk_ctx[:, ks:ke] = dk_s
                 dv_ctx[:, ks:ke] = dv_s
+            if keep_dq_fp32:
+                dq_total = dq_total.to(q_c.dtype)
             return (
                 dq_total,
                 dk_ctx,
@@ -1278,10 +1343,14 @@ class _DFlashSplitAttentionFunction(torch.autograd.Function):
             s_ctx_grad,
             scale,
             context_backend,
+            keep_dq_fp32=keep_dq_fp32,
         )
 
+        dq_merged = dq_ctx + dq_blk
+        if keep_dq_fp32:
+            dq_merged = dq_merged.to(q_c.dtype)
         return (
-            dq_ctx + dq_blk,
+            dq_merged,
             dk_ctx,
             dv_ctx,
             dk_draft,
