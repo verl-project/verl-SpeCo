@@ -229,6 +229,23 @@ def spec_opd_enabled(training):
     return (training.get("specopd") or {}).get("enable", False)
 
 
+def validate_specopd_runner(config, runner_api: str | None = None) -> None:
+    """Reject unsupported upstream layouts before Ray and on direct runner entry."""
+    if not spec_opd_enabled(specopd_training_config(config)):
+        return
+    if runner_api is not None and runner_api != "0.9":
+        raise ValueError(
+            f"SpecOPD does not support the {runner_api} verl runner layout. "
+            "Use release/v0.9.0 with trainer.use_v1=true and trainer.v1.trainer_mode=sync."
+        )
+
+    trainer = config.get("trainer", {})
+    if not trainer.get("use_v1", False):
+        raise ValueError("SpecOPD requires trainer.use_v1=true")
+    if trainer.get("v1", {}).get("trainer_mode", "sync") != "sync":
+        raise ValueError("SpecOPD V1 requires trainer_mode=sync")
+
+
 def specopd_loss_weights(training, algorithm):
     """Read the existing drafter CE and distribution-loss coefficients."""
     if algorithm.lower() != "dspark":
@@ -244,7 +261,7 @@ def specopd_loss_weights(training, algorithm):
     return distribution, ce
 
 
-def validate_specopd_config(config):
+def validate_specopd_config(config, *, runner_api: str | None = None):
     actor = config.get("actor_rollout_ref", {})
     rollout = actor.get("rollout", {})
     drafter = rollout.get("drafter", {}) or {}
@@ -339,16 +356,13 @@ def validate_specopd_config(config):
         "probabilistic",
     }:
         raise ValueError("SpecOPD draft_sample_method must be greedy or probabilistic")
+    validate_specopd_runner(config, runner_api)
     trainer = config.get("trainer", {})
-    if not trainer.get("use_v1", False):
-        raise ValueError("SpecOPD requires trainer.use_v1=true")
     if trainer.get("critic_warmup", 0) > 0:
         raise ValueError(
             "SpecOPD requires critic_warmup=0 so every collected step updates the actor"
         )
     v1 = trainer.get("v1", {})
-    if v1.get("trainer_mode", "sync") != "sync":
-        raise ValueError("SpecOPD V1 requires trainer_mode=sync")
     if v1.get("separate_async", {}).get("parameter_sync_step", 1) != 1:
         raise ValueError("SpecOPD V1 requires parameter_sync_step=1")
     if config.get("algorithm", {}).get("filter_groups", {}).get("enable", False):

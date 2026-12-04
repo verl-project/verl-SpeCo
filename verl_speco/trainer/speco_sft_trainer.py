@@ -62,7 +62,8 @@ from verl_speco.integration.oldlogprob_runtime import (
     OLD_LOGPROB_OWNER_RANK_KEY,
     OLD_LOGPROB_SAMPLE_INDICES_KEY,
 )
-from verl_speco.workers.speco_worker import SpecoWorker
+from verl_speco.workers.dispatch import normalize_dispatch_ranks
+from verl_speco.workers.speco_worker import DRAFTER_OWNER_ROUTE_MESH, SpecoWorker
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_SPECO_LOGGING_LEVEL", "WARN"))
@@ -201,21 +202,18 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
         # 查询真实的 owner_count（必须在 init_model() 之后，因为 dispatch info
         # 在 _ensure_training_group_initialized() 中注册，该方法由 init_model() 调用）
         try:
-            from verl_speco.workers.speco_worker import DRAFTER_OWNER_ROUTE_MESH
-
             mapping = self.drafter_wg._query_dispatch_info(DRAFTER_OWNER_ROUTE_MESH)
-            if mapping:
-                self._speco_owner_count_cache = max(int(r) for r in mapping) + 1
-                logger.info(
-                    f"Drafter owner_route mesh dp_size={self._speco_owner_count_cache} (mapping={mapping})"
-                )
-            else:
-                self._speco_owner_count_cache = 1
         except Exception as e:
             logger.warning(
-                f"Failed to query owner_count from drafter_wg: {e}, defaulting to 1"
+                "Failed to query owner_count from drafter_wg: %s, defaulting to 1", e
             )
             self._speco_owner_count_cache = 1
+        else:
+            ranks = normalize_dispatch_ranks(DRAFTER_OWNER_ROUTE_MESH, mapping or ())
+            self._speco_owner_count_cache = max(ranks, default=0) + 1
+            logger.info(
+                "Drafter owner_route mesh dp_size=%s", self._speco_owner_count_cache
+            )
 
     def _require_speco_worker_group(self):
         """获取 SpecoWorker group，若未初始化则抛出异常。
@@ -1700,9 +1698,8 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
                             [item.size()[0] for item in data["input_ids"]]
                         )
                         global_seqlen_lst = calculate_workload(global_seqlen_lst)
-                        dp_size = (
-                            max(self.training_client._query_dispatch_info("train")) + 1
-                        )
+                        mapping = self.training_client._query_dispatch_info("train")
+                        dp_size = max(normalize_dispatch_ranks("train", mapping)) + 1
                         global_partition_lst = get_seqlen_balanced_partitions(
                             global_seqlen_lst, k_partitions=dp_size, equal_size=True
                         )

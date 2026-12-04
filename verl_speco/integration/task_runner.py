@@ -21,33 +21,29 @@ from pprint import pprint
 
 import ray
 from omegaconf import OmegaConf
+from verl.trainer import main_ppo
 from verl.trainer.ppo.utils import (
     need_critic,
     need_reference_policy,
 )
 from verl.utils.config import validate_config
+from verl_speco.integration.compat import resolve_task_runner_api
 from verl_speco.integration.opd_cotrain import validate_sync_opd_cotrain_config
 
-try:
+_VERL_TASK_RUNNER_API = resolve_task_runner_api(main_ppo)
+if _VERL_TASK_RUNNER_API == "0.9":
+    from verl.trainer import main_ppo_v0
+
+    if not hasattr(main_ppo_v0, "BaseTaskRunner"):
+        raise ImportError(
+            "SpeCo requires verl.trainer.main_ppo_v0.BaseTaskRunner to extend the legacy runner"
+        )
     from verl.trainer.main_ppo_v0 import BaseTaskRunner as _TaskRunnerBase
-except ModuleNotFoundError as exc:
-    if exc.name != "verl.trainer.main_ppo_v0":
-        raise
-    from verl.trainer import main_ppo
-
-    if hasattr(main_ppo, "TaskRunner"):
-        from verl.trainer.main_ppo import TaskRunner as _TaskRunnerBase
-
-        _VERL_TASK_RUNNER_API = "0.8"
-    elif hasattr(main_ppo, "TaskRunnerV1"):
-        # TaskRunnerV1 is already a Ray actor. SpeCo wraps its own driver
-        # exactly once and delegates training to the upstream V1 trainer.
-        _TaskRunnerBase = object
-        _VERL_TASK_RUNNER_API = "v1-only"
-    else:
-        raise ImportError("verl exposes no supported PPO task runner") from exc
+elif _VERL_TASK_RUNNER_API == "0.8":
+    from verl.trainer.main_ppo import TaskRunner as _TaskRunnerBase
 else:
-    _VERL_TASK_RUNNER_API = "0.9"
+    # TaskRunnerV1 is already a Ray actor. Wrap the SpeCo driver exactly once.
+    _TaskRunnerBase = object
 
 logger = logging.getLogger(__name__)
 
@@ -188,11 +184,7 @@ class SpecoTaskRunner(_TaskRunnerBase):
             torch.set_num_threads(threads)
             configure_verl_logging()
 
-        specopd = validate_specopd_config(config)
-        if specopd.enable and _VERL_TASK_RUNNER_API != "0.9":
-            raise RuntimeError(
-                "SpecOPD requires verl release/v0.9.0 for the V1 trainer"
-            )
+        validate_specopd_config(config, runner_api=_VERL_TASK_RUNNER_API)
         validate_sync_opd_cotrain_config(config)
         from verl_speco.integration.compat import check_compatible_verl
 
