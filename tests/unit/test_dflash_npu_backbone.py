@@ -13,8 +13,10 @@
 # limitations under the License.
 from __future__ import annotations
 
+import importlib.util
 import math
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -784,9 +786,57 @@ def test_should_use_dflash_split_attention_gating(monkeypatch) -> None:
             },
         )
     )
-    dsv4_like = SimpleNamespace(
-        config=cfg
-    )  # Does not declare _supports_dflash_split_attention
+    dflash2 = DFlash2DraftModel(
+        DFlash2Config(
+            **{
+                k: getattr(cfg, k)
+                for k in (
+                    "hidden_size",
+                    "intermediate_size",
+                    "num_hidden_layers",
+                    "num_attention_heads",
+                    "num_key_value_heads",
+                    "head_dim",
+                    "vocab_size",
+                    "num_target_layers",
+                    "num_context_layers",
+                    "target_hidden_size",
+                    "target_num_hidden_layers",
+                    "target_layer_ids",
+                )
+            },
+            block_size=4,
+            conv_kernel_size=2,
+            conv_group_size=4,
+        )
+    )
+
+    class _DenseOnlySubclass(DFlashDraftModel):
+        """Subclass that inherits _supports_dflash_split_attention=True but drops the kwarg."""
+
+        def forward(
+            self,
+            draft_input_ids,
+            context_feature,
+            draft_position_ids,
+            context_position_ids,
+            block_mask=None,
+            dense_attention_mask=None,
+            noise_embedding=None,
+        ):
+            return super().forward(
+                draft_input_ids,
+                context_feature,
+                draft_position_ids,
+                context_position_ids,
+                block_mask=block_mask,
+                dense_attention_mask=dense_attention_mask,
+                noise_embedding=noise_embedding,
+            )
+
+    dense_only_sub = _DenseOnlySubclass(cfg)
+    ddp_wrapped = SimpleNamespace(module=dflash)
+    compiled_wrapped = SimpleNamespace(_orig_mod=dflash)
 
     npu_dev = SimpleNamespace(type="npu")
     cpu_dev = torch.device("cpu")
@@ -794,11 +844,342 @@ def test_should_use_dflash_split_attention_gating(monkeypatch) -> None:
     assert should_use_dflash_split_attention(dflash, npu_dev) is True
     assert should_use_dflash_split_attention(dspark, npu_dev) is True
     assert should_use_dflash_split_attention(domino, npu_dev) is True
-    assert should_use_dflash_split_attention(dsv4_like, npu_dev) is False
+    assert should_use_dflash_split_attention(dflash2, npu_dev) is True
+    assert should_use_dflash_split_attention(ddp_wrapped, npu_dev) is True
+    assert should_use_dflash_split_attention(compiled_wrapped, npu_dev) is True
+    assert should_use_dflash_split_attention(dense_only_sub, npu_dev) is False
     assert should_use_dflash_split_attention(dflash, cpu_dev) is False
 
     monkeypatch.setenv("VERL_SPECO_DFLASH_NPU_ATTENTION", "0")
     assert should_use_dflash_split_attention(dflash, npu_dev) is False
+
+
+def test_should_use_dflash_split_attention_rejects_real_dsv4(monkeypatch) -> None:
+    dsv4_models = pytest.importorskip("verl_speco.models.dsv4_dspark")
+    fake_torch_npu = SimpleNamespace(
+        npu_fusion_attention=lambda *a, **k: None,
+        npu_fusion_attention_grad=lambda *a, **k: None,
+    )
+    monkeypatch.setattr(npu_attn_mod, "_TORCH_NPU_MODULE", fake_torch_npu)
+    monkeypatch.delenv("VERL_SPECO_DFLASH_NPU_ATTENTION", raising=False)
+
+    dsv4_cfg = dsv4_models.DSV4DSparkConfig(
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        vocab_size=128,
+        rms_norm_eps=1e-6,
+        max_position_embeddings=128,
+        target_hidden_size=64,
+        target_num_hidden_layers=8,
+        num_context_layers=2,
+        target_layer_ids=[5, 6],
+        mask_token_id=127,
+        block_size=4,
+        num_anchors=2,
+        markov_rank=8,
+        markov_head_type="vanilla",
+        dsv4_num_heads=4,
+        dsv4_head_dim=16,
+        dsv4_rope_head_dim=8,
+        dsv4_q_lora_rank=16,
+        dsv4_o_lora_rank=16,
+        dsv4_o_groups=2,
+        dsv4_window_size=128,
+        dsv4_rope_theta=10000.0,
+        dsv4_rope_factor=16.0,
+        dsv4_original_seq_len=65536,
+        dsv4_beta_fast=32.0,
+        dsv4_beta_slow=1.0,
+        dsv4_n_routed_experts=4,
+        dsv4_n_shared_experts=1,
+        dsv4_n_activated_experts=2,
+        dsv4_moe_inter_dim=32,
+        dsv4_score_func="sqrtsoftplus",
+        dsv4_route_scale=1.5,
+        dsv4_swiglu_limit=10.0,
+        dsv4_hc_mult=2,
+        dsv4_hc_sinkhorn_iters=20,
+        dsv4_hc_eps=1e-6,
+    )
+    dsv4 = dsv4_models.DSV4DSparkDraftModel(dsv4_cfg)
+    npu_dev = SimpleNamespace(type="npu")
+
+    assert dsv4._supports_dflash_split_attention is False
+    assert should_use_dflash_split_attention(dsv4, npu_dev) is False
+    assert (
+        should_use_dflash_split_attention(SimpleNamespace(module=dsv4), npu_dev)
+        is False
+    )
+
+
+def test_block_local_backward_fp16_large_grad_and_bf16_k1_zero_grad() -> None:
+    """Regression: block-local dp_blk & delta_global must accumulate in FP32."""
+    spec = build_dflash_split_attention_spec(
+        anchor_positions=torch.tensor([[0]]),
+        block_keep_mask=torch.tensor([[True]]),
+        ctx_len=0,
+        block_size=1,
+        sliding_window=None,
+    )
+    scale = 1.0 / math.sqrt(128)
+
+    # 1) FP16 K=1 with large upstream gradient (e.g. GradScaler): output == V,
+    #    so exact dQ = dK = 0 and dV = grad_out without FP16 overflow to inf.
+    k_ctx_fp16 = torch.empty(1, 0, 2, 128, dtype=torch.float16)
+    v_ctx_fp16 = torch.empty(1, 0, 2, 128, dtype=torch.float16)
+    for v_fill in (1.0, 128.0):
+        q = torch.ones(1, 1, 2, 128, dtype=torch.float16, requires_grad=True)
+        kd = torch.ones(1, 1, 2, 128, dtype=torch.float16, requires_grad=True)
+        vd = torch.full((1, 1, 2, 128), v_fill, dtype=torch.float16, requires_grad=True)
+        out = dflash_split_attention(
+            q, k_ctx_fp16, v_ctx_fp16, kd, vd, spec=spec, scale=scale
+        )
+        grad_out = torch.full_like(out, 1024.0)
+        out.backward(grad_out)
+
+        assert torch.isfinite(q.grad).all()
+        assert torch.isfinite(kd.grad).all()
+        assert torch.isfinite(vd.grad).all()
+        assert torch.equal(q.grad, torch.zeros_like(q.grad))
+        assert torch.equal(kd.grad, torch.zeros_like(kd.grad))
+        torch.testing.assert_close(vd.grad, grad_out, rtol=0.0, atol=0.0)
+
+    # 2) BF16 random K=1 with GQA: dp_blk and delta_global both accumulate in FP32,
+    #    eliminating BF16 truncation drift that produced ~O(1e-2) spurious dQ/dK.
+    torch.manual_seed(0)
+    q_bf = torch.randn(1, 1, 8, 128, dtype=torch.bfloat16, requires_grad=True)
+    kd_bf = torch.randn(1, 1, 2, 128, dtype=torch.bfloat16, requires_grad=True)
+    vd_bf = torch.randn(1, 1, 2, 128, dtype=torch.bfloat16, requires_grad=True)
+    k_ctx_bf = torch.empty(1, 0, 2, 128, dtype=torch.bfloat16)
+    v_ctx_bf = torch.empty(1, 0, 2, 128, dtype=torch.bfloat16)
+    out_bf = dflash_split_attention(
+        q_bf, k_ctx_bf, v_ctx_bf, kd_bf, vd_bf, spec=spec, scale=scale
+    )
+    out_bf.backward(torch.randn_like(out_bf))
+    assert torch.isfinite(q_bf.grad).all()
+    assert torch.isfinite(kd_bf.grad).all()
+    assert q_bf.grad.abs().max().item() < 1e-5
+    assert kd_bf.grad.abs().max().item() < 1e-5
+
+    # 3) FP16 K=4 with GradScaler-sized upstream gradient stays finite and accurate.
+    spec_k4 = build_dflash_split_attention_spec(
+        anchor_positions=torch.tensor([[0]]),
+        block_keep_mask=torch.tensor([[True]]),
+        ctx_len=0,
+        block_size=4,
+        sliding_window=None,
+    )
+    torch.manual_seed(1)
+    q_k4 = torch.randn(1, 4, 4, 128, dtype=torch.float16, requires_grad=True)
+    kd_k4 = torch.randn(1, 4, 2, 128, dtype=torch.float16, requires_grad=True)
+    vd_k4 = torch.randn(1, 4, 2, 128, dtype=torch.float16, requires_grad=True)
+    grad_k4 = torch.randn(1, 4, 4, 128, dtype=torch.float16) * 1024.0
+    out_k4 = dflash_split_attention(
+        q_k4, k_ctx_fp16, v_ctx_fp16, kd_k4, vd_k4, spec=spec_k4, scale=scale
+    )
+    out_k4.backward(grad_k4)
+
+    q_ref = q_k4.detach().float().requires_grad_(True)
+    kd_ref = kd_k4.detach().float().requires_grad_(True)
+    vd_ref = vd_k4.detach().float().requires_grad_(True)
+    out_ref = dflash_split_attention(
+        q_ref,
+        k_ctx_fp16.float(),
+        v_ctx_fp16.float(),
+        kd_ref,
+        vd_ref,
+        spec=spec_k4,
+        scale=scale,
+    )
+    out_ref.backward(grad_k4.float())
+    assert torch.isfinite(q_k4.grad).all()
+    assert torch.isfinite(kd_k4.grad).all()
+    assert torch.isfinite(vd_k4.grad).all()
+    torch.testing.assert_close(q_k4.grad.float(), q_ref.grad, rtol=2e-2, atol=2.0)
+    torch.testing.assert_close(kd_k4.grad.float(), kd_ref.grad, rtol=2e-2, atol=2.0)
+    torch.testing.assert_close(vd_k4.grad.float(), vd_ref.grad, rtol=2e-2, atol=2.0)
+
+
+def test_rotary_mul_npu_backward_shape_guards(monkeypatch) -> None:
+    """Verify A2/A3 forward+backward BS1D shape gates in _can_use_npu_rotary_mul."""
+    fake_torch_npu = SimpleNamespace(
+        npu_rotary_mul=lambda x, r1, r2, rotary_mode="half": x
+    )
+    monkeypatch.setattr(npu_attn_mod, "_TORCH_NPU_MODULE", fake_torch_npu)
+    monkeypatch.delenv("VERL_SPECO_DFLASH_NPU_ROPE", raising=False)
+
+    def _fake_npu(shape, dtype=torch.bfloat16, requires_grad=False):
+        return SimpleNamespace(
+            device=SimpleNamespace(type="npu"),
+            ndim=len(shape),
+            shape=shape,
+            dtype=dtype,
+            requires_grad=requires_grad,
+            element_size=lambda: torch.empty((), dtype=dtype).element_size(),
+        )
+
+    # Valid BSND + BS1D with B < S.
+    assert npu_attn_mod._can_use_npu_rotary_mul(
+        _fake_npu((1, 8, 32, 128)),
+        _fake_npu((1, 8, 1, 128)),
+        _fake_npu((1, 8, 1, 128)),
+    )
+    # Short-sequence batch B > S and B == S must reject BS1D broadcast.
+    assert not npu_attn_mod._can_use_npu_rotary_mul(
+        _fake_npu((4, 2, 32, 128)),
+        _fake_npu((4, 2, 1, 128)),
+        _fake_npu((4, 2, 1, 128)),
+    )
+    assert not npu_attn_mod._can_use_npu_rotary_mul(
+        _fake_npu((4, 4, 32, 128)),
+        _fake_npu((4, 4, 1, 128)),
+        _fake_npu((4, 4, 1, 128)),
+    )
+    assert not npu_attn_mod._can_use_npu_rotary_mul(
+        _fake_npu((1, 1, 32, 128)),
+        _fake_npu((1, 1, 1, 128)),
+        _fake_npu((1, 1, 1, 128)),
+    )
+    # 1S1D and non-broadcast BSND have no B < S restriction.
+    assert npu_attn_mod._can_use_npu_rotary_mul(
+        _fake_npu((4, 2, 32, 128)),
+        _fake_npu((1, 2, 1, 128)),
+        _fake_npu((1, 2, 1, 128)),
+    )
+    assert npu_attn_mod._can_use_npu_rotary_mul(
+        _fake_npu((4, 2, 32, 128)),
+        _fake_npu((4, 2, 32, 128)),
+        _fake_npu((4, 2, 32, 128)),
+    )
+    # cos/sin requires_grad enforces B * N <= 1024.
+    assert not npu_attn_mod._can_use_npu_rotary_mul(
+        _fake_npu((64, 128, 32, 128)),
+        _fake_npu((64, 128, 1, 128), requires_grad=True),
+        _fake_npu((64, 128, 1, 128)),
+    )
+    assert npu_attn_mod._can_use_npu_rotary_mul(
+        _fake_npu((16, 128, 32, 128)),
+        _fake_npu((16, 128, 1, 128), requires_grad=True),
+        _fake_npu((16, 128, 1, 128)),
+    )
+    # Mismatched cos/sin shapes or partial head_dim must fall back.
+    assert not npu_attn_mod._can_use_npu_rotary_mul(
+        _fake_npu((1, 8, 32, 128)),
+        _fake_npu((1, 8, 1, 64)),
+        _fake_npu((1, 8, 1, 64)),
+    )
+    assert not npu_attn_mod._can_use_npu_rotary_mul(
+        _fake_npu((1, 8, 32, 128)),
+        _fake_npu((1, 8, 1, 128)),
+        _fake_npu((1, 8, 32, 128)),
+    )
+
+
+def _load_benchmark_module():
+    script_path = (
+        Path(__file__).resolve().parents[2]
+        / "tools"
+        / "benchmark_dflash_npu_backbone.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "benchmark_dflash_npu_backbone", script_path
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_benchmark_parity_detects_nan_and_missing_grads() -> None:
+    bench = _load_benchmark_module()
+    ref_out = torch.tensor([1.0, 2.0, 3.0])
+    ref_grads = {
+        "weight": torch.tensor([1.0, -2.0, 0.5]),
+        "bias": torch.tensor([0.25, -0.5]),
+    }
+
+    ok = bench._compare_parity(
+        ref_out.clone(),
+        ref_out,
+        {k: v.clone() for k, v in ref_grads.items()},
+        ref_grads,
+    )
+    assert ok["finite"] is True
+    assert ok["missing_grads"] == []
+    assert ok["nonfinite_grads"] == []
+    assert ok["min_grad_cos"] == pytest.approx(1.0)
+    assert ok["max_grad_rel"] == pytest.approx(0.0)
+
+    # All-NaN weight gradient + missing (None) bias gradient must fail clearly.
+    bad = bench._compare_parity(
+        ref_out.clone(),
+        ref_out,
+        {"weight": torch.full_like(ref_grads["weight"], float("nan")), "bias": None},
+        ref_grads,
+    )
+    assert bad["finite"] is False
+    assert bad["nonfinite_grads"] == ["weight"]
+    assert bad["missing_grads"] == ["bias"]
+    assert math.isnan(bad["min_grad_cos"])
+    assert math.isnan(bad["max_grad_rel"])
+
+    # Missing gradient alone (with finite matching remaining grads) must fail.
+    missing_only = bench._compare_parity(
+        ref_out.clone(),
+        ref_out,
+        {"weight": ref_grads["weight"].clone(), "bias": None},
+        ref_grads,
+    )
+    assert missing_only["finite"] is False
+    assert missing_only["missing_grads"] == ["bias"]
+
+    # Inf gradient and unexpected extra gradient must also fail.
+    inf_extra = bench._compare_parity(
+        ref_out.clone(),
+        ref_out,
+        {
+            "weight": torch.full_like(ref_grads["weight"], float("inf")),
+            "bias": ref_grads["bias"].clone(),
+            "extra": torch.ones(2),
+        },
+        ref_grads,
+    )
+    assert inf_extra["finite"] is False
+    assert inf_extra["nonfinite_grads"] == ["weight"]
+    assert inf_extra["extra_grads"] == ["extra"]
+
+
+def test_benchmark_ablation_modes_are_consistent() -> None:
+    bench = _load_benchmark_module()
+    envs = bench._MODE_ENVS
+
+    assert "npu_rms_rope_only" not in envs
+    assert envs["npu_rms_only"] == {
+        "VERL_SPECO_DFLASH_NPU_ATTENTION": "0",
+        "VERL_SPECO_DFLASH_NPU_RMS_NORM": "1",
+        "VERL_SPECO_DFLASH_NPU_ROPE": "0",
+        "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "0",
+        "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT": "0",
+    }
+    assert envs["npu_rms_kv_fuse"] == {
+        "VERL_SPECO_DFLASH_NPU_ATTENTION": "0",
+        "VERL_SPECO_DFLASH_NPU_RMS_NORM": "1",
+        "VERL_SPECO_DFLASH_NPU_ROPE": "0",
+        "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "1",
+        "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT": "0",
+    }
+    # npu_split_per_doc_no_rope isolates fused RoPE on the split path where it runs.
+    diff_keys = {
+        k
+        for k in envs["npu_split_per_doc"]
+        if envs["npu_split_per_doc"][k] != envs["npu_split_per_doc_no_rope"][k]
+    }
+    assert diff_keys == {"VERL_SPECO_DFLASH_NPU_ROPE"}
+    assert envs["npu_split_per_doc_no_rope"]["VERL_SPECO_DFLASH_NPU_ROPE"] == "0"
+    assert envs["npu_split_per_doc"]["VERL_SPECO_DFLASH_NPU_ROPE"] == "1"
 
 
 def test_rms_norm_and_rotary_mul_npu_guards(monkeypatch) -> None:

@@ -51,6 +51,7 @@ Also provides Ascend 910B guarded wrappers for ``torch_npu.npu_rms_norm`` and
 
 from __future__ import annotations
 
+import inspect
 import os
 from dataclasses import dataclass
 from typing import Optional
@@ -144,12 +145,43 @@ def dflash_fuse_kv_input_enabled() -> bool:
     return _env_flag_enabled("VERL_SPECO_DFLASH_FUSE_KV_INPUT", default=True)
 
 
+def _unwrap_draft_model(draft_model):
+    """Unwrap common wrappers (DDP ``.module``, ``torch.compile`` ``._orig_mod``)."""
+    unwrapped = draft_model
+    seen: set[int] = set()
+    while id(unwrapped) not in seen:
+        seen.add(id(unwrapped))
+        next_mod = getattr(unwrapped, "module", None)
+        if next_mod is None:
+            next_mod = getattr(unwrapped, "_orig_mod", None)
+        if next_mod is None or next_mod is unwrapped:
+            break
+        unwrapped = next_mod
+    return unwrapped
+
+
+def _forward_accepts_split_attention_spec(model) -> bool:
+    """Return True when ``model.forward`` accepts ``split_attention_spec``."""
+    forward = getattr(model, "forward", None)
+    if forward is None:
+        return False
+    try:
+        params = inspect.signature(forward).parameters
+    except (TypeError, ValueError):
+        return True
+    if "split_attention_spec" in params:
+        return True
+    return any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+
+
 def should_use_dflash_split_attention(draft_model, device: torch.device) -> bool:
     """Return True when ``draft_model`` on ``device`` should use NPU split attention."""
     if device.type != "npu":
         return False
-    unwrapped = getattr(draft_model, "module", draft_model)
+    unwrapped = _unwrap_draft_model(draft_model)
     if not getattr(unwrapped, "_supports_dflash_split_attention", False):
+        return False
+    if not _forward_accepts_split_attention_spec(unwrapped):
         return False
     if not npu_split_attention_available():
         return False
@@ -206,28 +238,67 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
 
 
+def _can_use_npu_rotary_mul(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> bool:
+    """Check A2/A3 forward + backward contract for ``torch_npu.npu_rotary_mul``.
+
+    In ``BSND`` half mode on Atlas A2/A3, ``aclnnRotaryPositionEmbeddingGrad``
+    requires:
+    - ``B, N < 1000``, ``0 < D < 896``, ``D`` even and 32-byte aligned,
+    - ``cos.shape == sin.shape`` matching ``(B, S, 1, D)``, ``(1, S, 1, D)``,
+      or ``(B, S, N, D)``,
+    - ``B < S`` for ``BS1D`` broadcast (when ``N > 1``), and
+    - ``B * N <= 1024`` whenever ``cos`` or ``sin`` requires gradients.
+    """
+    if (
+        x.device.type != "npu"
+        or x.ndim != 4
+        or cos.ndim != 4
+        or sin.ndim != 4
+        or x.dtype not in _NPU_SUPPORTED_FLOAT_DTYPES
+        or cos.shape != sin.shape
+    ):
+        return False
+    bsz, seq_len, num_heads, head_dim = x.shape
+    if (
+        bsz <= 0
+        or bsz >= 1000
+        or seq_len <= 0
+        or num_heads <= 0
+        or num_heads >= 1000
+        or head_dim <= 0
+        or head_dim >= 896
+        or head_dim % 2 != 0
+        or (head_dim * x.element_size()) % 32 != 0
+    ):
+        return False
+    cos_shape = tuple(cos.shape)
+    is_bsnd = cos_shape == (bsz, seq_len, num_heads, head_dim)
+    is_bs1d = cos_shape == (bsz, seq_len, 1, head_dim)
+    is_1s1d = cos_shape == (1, seq_len, 1, head_dim)
+    if not (is_bsnd or is_bs1d or is_1s1d):
+        return False
+    # For BS1D broadcast (N > 1), A2/A3 aclnnRotaryPositionEmbeddingGrad
+    # documents B < S (and B == 1 with S == 1 also fails the BSND check).
+    if is_bs1d and not is_bsnd and bsz >= seq_len:
+        return False
+    if (cos.requires_grad or sin.requires_grad) and (bsz * num_heads > 1024):
+        return False
+    return npu_rotary_mul_available()
+
+
 def apply_dflash_rotary_emb(
     x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
 ) -> torch.Tensor:
     """Apply half-mode RoPE to 4D ``[B, S, N, D]`` tensors with ``[B, S, 1, D]`` cos/sin.
 
     Uses ``torch_npu.npu_rotary_mul(..., rotary_mode="half")`` on Ascend NPU
-    when shape, alignment (32-byte last dim), and dtype satisfy A2 constraints;
-    otherwise falls back to eager ``(x * cos) + (rotate_half(x) * sin)``.
+    when shape, alignment (32-byte last dim), and forward/backward A2/A3
+    broadcast constraints hold; otherwise falls back to eager
+    ``(x * cos) + (rotate_half(x) * sin)``.
     """
-    if (
-        x.device.type == "npu"
-        and x.ndim == 4
-        and cos.ndim == 4
-        and sin.ndim == 4
-        and x.dtype in _NPU_SUPPORTED_FLOAT_DTYPES
-        and x.shape[0] < 1000
-        and x.shape[2] < 1000
-        and 0 < x.shape[-1] < 896
-        and x.shape[-1] % 2 == 0
-        and (x.shape[-1] * x.element_size()) % 32 == 0
-        and npu_rotary_mul_available()
-    ):
+    if _can_use_npu_rotary_mul(x, cos, sin):
         torch_npu = _get_torch_npu()
         return torch_npu.npu_rotary_mul(x, cos, sin, rotary_mode="half")
     return (x * cos) + (_rotate_half(x) * sin)
@@ -850,17 +921,20 @@ def _block_local_bmm_backward(
     )
     p_g_blk = p_blk_local.float() * w_blk_4d
 
+    # Compute both dot products in FP32 before subtraction so:
+    # 1) FP16 inputs under GradScaler (e.g. large d_out) cannot overflow to inf
+    #    before casting to FP32, and
+    # 2) dp_blk and delta_global share identical accumulation precision so
+    #    exact zero-gradient cases (e.g. K == 1 with no context) cancel cleanly.
     delta_global = (
-        (d_out * o_global)
-        .sum(dim=-1, dtype=torch.float32)
+        (d_out.float() * o_global.float())
+        .sum(dim=-1)
         .view(bsz, num_blocks, block_size, nq)
         .permute(0, 1, 3, 2)
         .reshape(num_total_blocks, nq, block_size, 1)
     )
-    dp_blk = (
-        torch.bmm(d_out_g, v_g.transpose(1, 2))
-        .view(num_total_blocks, nq, block_size, block_size)
-        .float()
+    dp_blk = torch.bmm(d_out_g.float(), v_g.float().transpose(1, 2)).view(
+        num_total_blocks, nq, block_size, block_size
     )
     ds_blk = (
         (p_g_blk * (dp_blk - delta_global) * scale)

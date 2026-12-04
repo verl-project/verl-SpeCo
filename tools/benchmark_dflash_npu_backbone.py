@@ -27,6 +27,7 @@ Runs directly on a single Ascend 910B NPU (or CPU/GPU for smoke tests) without v
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import statistics
 import sys
@@ -147,10 +148,17 @@ _MODE_ENVS: dict[str, dict[str, str]] = {
         "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "0",
         "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT": "0",
     },
-    "npu_rms_rope_only": {
+    "npu_rms_only": {
         "VERL_SPECO_DFLASH_NPU_ATTENTION": "0",
         "VERL_SPECO_DFLASH_NPU_RMS_NORM": "1",
-        "VERL_SPECO_DFLASH_NPU_ROPE": "1",
+        "VERL_SPECO_DFLASH_NPU_ROPE": "0",
+        "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "0",
+        "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT": "0",
+    },
+    "npu_rms_kv_fuse": {
+        "VERL_SPECO_DFLASH_NPU_ATTENTION": "0",
+        "VERL_SPECO_DFLASH_NPU_RMS_NORM": "1",
+        "VERL_SPECO_DFLASH_NPU_ROPE": "0",
         "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "1",
         "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT": "0",
     },
@@ -165,6 +173,13 @@ _MODE_ENVS: dict[str, dict[str, str]] = {
         "VERL_SPECO_DFLASH_NPU_ATTENTION": "1",
         "VERL_SPECO_DFLASH_NPU_RMS_NORM": "1",
         "VERL_SPECO_DFLASH_NPU_ROPE": "1",
+        "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "1",
+        "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT": "1",
+    },
+    "npu_split_per_doc_no_rope": {
+        "VERL_SPECO_DFLASH_NPU_ATTENTION": "1",
+        "VERL_SPECO_DFLASH_NPU_RMS_NORM": "1",
+        "VERL_SPECO_DFLASH_NPU_ROPE": "0",
         "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "1",
         "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT": "1",
     },
@@ -270,8 +285,9 @@ def _run_one_step(
     device_mod,
 ) -> tuple[torch.Tensor, float, float]:
     ctx_len = batch["ctx_pos"].shape[1]
-    use_split = mode.startswith("npu_split")
-    enable_per_doc = "per_doc" in mode
+    mode_env = _MODE_ENVS[mode]
+    use_split = mode_env["VERL_SPECO_DFLASH_NPU_ATTENTION"] == "1"
+    enable_per_doc = mode_env["VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT"] == "1"
 
     model.zero_grad(set_to_none=True)
     _sync(device_mod)
@@ -342,12 +358,100 @@ def _run_one_step(
 def _cosine_and_rel_err(a: torch.Tensor, b: torch.Tensor) -> tuple[float, float]:
     af = a.float().reshape(-1)
     bf = b.float().reshape(-1)
-    denom = bf.norm().clamp_min(1e-12)
-    rel = float((af - bf).norm().item() / denom.item())
+    if not bool(torch.isfinite(af).all().item()) or not bool(
+        torch.isfinite(bf).all().item()
+    ):
+        return float("nan"), float("nan")
+    a_norm = float(af.norm().item())
+    b_norm = float(bf.norm().item())
+    if a_norm == 0.0 and b_norm == 0.0:
+        return 1.0, 0.0
+    denom = max(b_norm, 1e-12)
+    rel = float((af - bf).norm().item() / denom)
     cos = float(
         torch.nn.functional.cosine_similarity(af.unsqueeze(0), bf.unsqueeze(0)).item()
     )
     return cos, rel
+
+
+def _compare_parity(
+    out: torch.Tensor,
+    ref_out: torch.Tensor,
+    test_grads: dict[str, torch.Tensor | None],
+    ref_grads: dict[str, torch.Tensor],
+) -> dict[str, object]:
+    out_finite = bool(torch.isfinite(out).all().item())
+    ref_out_finite = bool(torch.isfinite(ref_out).all().item())
+    if out_finite and ref_out_finite:
+        out_max = float((out.float() - ref_out.float()).abs().max().item())
+        out_cos, out_rel = _cosine_and_rel_err(out, ref_out)
+    else:
+        out_max = float("nan")
+        out_cos = float("nan")
+        out_rel = float("nan")
+
+    missing_grads: list[str] = []
+    extra_grads: list[str] = []
+    nonfinite_grads: list[str] = []
+    min_grad_cos = 1.0
+    max_grad_rel = 0.0
+    worst_param = ""
+    compared = 0
+
+    for name, ref_grad in ref_grads.items():
+        grad = test_grads.get(name)
+        if grad is None:
+            missing_grads.append(name)
+            continue
+        if not bool(torch.isfinite(grad).all().item()) or not bool(
+            torch.isfinite(ref_grad).all().item()
+        ):
+            nonfinite_grads.append(name)
+            min_grad_cos = float("nan")
+            max_grad_rel = float("nan")
+            worst_param = name
+            continue
+        compared += 1
+        g_cos, g_rel = _cosine_and_rel_err(grad, ref_grad)
+        if math.isnan(g_cos) or math.isnan(g_rel):
+            nonfinite_grads.append(name)
+            min_grad_cos = float("nan")
+            max_grad_rel = float("nan")
+            worst_param = name
+            continue
+        if not math.isnan(min_grad_cos) and g_cos < min_grad_cos:
+            min_grad_cos = g_cos
+            worst_param = name
+        if not math.isnan(max_grad_rel) and g_rel > max_grad_rel:
+            max_grad_rel = g_rel
+
+    for name, grad in test_grads.items():
+        if grad is not None and name not in ref_grads:
+            extra_grads.append(name)
+
+    if not ref_grads:
+        min_grad_cos = float("nan")
+        max_grad_rel = float("nan")
+    elif missing_grads and compared == 0 and not nonfinite_grads:
+        min_grad_cos = float("nan")
+        max_grad_rel = float("nan")
+        worst_param = missing_grads[0]
+
+    grads_ok = not nonfinite_grads and not missing_grads and not extra_grads
+    finite = out_finite and ref_out_finite and grads_ok and bool(ref_grads)
+    return {
+        "out_max": out_max,
+        "out_rel": out_rel,
+        "out_cos": out_cos,
+        "out_finite": out_finite,
+        "max_grad_rel": max_grad_rel,
+        "min_grad_cos": min_grad_cos,
+        "worst_param": worst_param,
+        "missing_grads": missing_grads,
+        "extra_grads": extra_grads,
+        "nonfinite_grads": nonfinite_grads,
+        "finite": finite,
+    }
 
 
 def _verify_parity(
@@ -393,25 +497,25 @@ def _verify_parity(
             device=device,
             device_mod=device_mod,
         )
-        out_diff = (out.float() - ref_out.float()).abs()
-        out_cos, out_rel = _cosine_and_rel_err(out, ref_out)
-        min_grad_cos = 1.0
-        max_grad_rel = 0.0
-        worst_param = ""
-        for name, param in test_model.named_parameters():
-            if name not in ref_grads or param.grad is None:
-                continue
-            g_cos, g_rel = _cosine_and_rel_err(param.grad.detach(), ref_grads[name])
-            if g_cos < min_grad_cos:
-                min_grad_cos = g_cos
-                worst_param = name
-            if g_rel > max_grad_rel:
-                max_grad_rel = g_rel
+        test_grads = {
+            name: (param.grad.detach() if param.grad is not None else None)
+            for name, param in test_model.named_parameters()
+        }
+        stats = _compare_parity(out, ref_out, test_grads, ref_grads)
+        extra_notes: list[str] = []
+        if stats["missing_grads"]:
+            extra_notes.append(f"missing_grads={len(stats['missing_grads'])}")
+        if stats["extra_grads"]:
+            extra_notes.append(f"extra_grads={len(stats['extra_grads'])}")
+        if stats["nonfinite_grads"]:
+            extra_notes.append(f"nonfinite_grads={len(stats['nonfinite_grads'])}")
+        suffix = f" | {' '.join(extra_notes)}" if extra_notes else ""
         print(
-            f"  mode={mode:<28} | out_max={out_diff.max().item():.3e} "
-            f"out_rel={out_rel:.3e} out_cos={out_cos:.6f} | "
-            f"grad_max_rel={max_grad_rel:.3e} min_grad_cos={min_grad_cos:.6f} ({worst_param}) | "
-            f"finite={bool(torch.isfinite(out).all())}"
+            f"  mode={mode:<28} | out_max={stats['out_max']:.3e} "
+            f"out_rel={stats['out_rel']:.3e} out_cos={stats['out_cos']:.6f} | "
+            f"grad_max_rel={stats['max_grad_rel']:.3e} "
+            f"min_grad_cos={stats['min_grad_cos']:.6f} ({stats['worst_param']}) | "
+            f"finite={stats['finite']}{suffix}"
         )
 
 
@@ -428,7 +532,7 @@ def main() -> None:
     parser.add_argument(
         "--ablation",
         action="store_true",
-        help="Include intermediate ablation modes (npu_rms_rope_only, no_kv_fuse).",
+        help="Include intermediate ablation modes (npu_rms_only, npu_rms_kv_fuse, no_rope, no_kv_fuse).",
     )
     parser.add_argument("--ctx-lens", type=int, nargs="+", default=[2048, 3736])
     parser.add_argument("--num-anchors", type=int, default=512)
@@ -461,10 +565,12 @@ def main() -> None:
         if args.ablation:
             modes = [
                 "eager",
-                "npu_rms_rope_only",
+                "npu_rms_only",
+                "npu_rms_kv_fuse",
                 "npu_split",
-                "npu_split_per_doc",
+                "npu_split_per_doc_no_rope",
                 "npu_split_per_doc_no_kv_fuse",
+                "npu_split_per_doc",
             ]
     else:
         modes = [args.mode]

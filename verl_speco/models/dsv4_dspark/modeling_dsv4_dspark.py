@@ -30,6 +30,9 @@ from .configuration_dsv4_dspark import DSV4DSparkConfig, resolve_norm_topk_prob
 class DSV4DSparkDraftModel(DSparkDraftModel):
     config_class = DSV4DSparkConfig
     _no_split_modules = ["MhcDecoderBlock"]
+    # DSV4 overrides ``forward`` with its own latent/sink attention backbone
+    # that accepts ``dense_attention_mask`` only, not ``split_attention_spec``.
+    _supports_dflash_split_attention = False
     # Registered in __init__ as a non-persistent buffer; annotated so mypy can
     # type _rebuild_freqs' device read.
     freqs_cis: torch.Tensor
