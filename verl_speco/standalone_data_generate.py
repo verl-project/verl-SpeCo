@@ -315,6 +315,10 @@ async def _hidden_components(config, stack):
         tokenize_record,
         tokenize_record_with_render_boundary,
     )
+    from verl_speco.producer.target_config import (
+        resolve_local_num_hidden_layers,
+        resolve_num_hidden_layers_from_config,
+    )
     from verl_speco.producer.vllm_feature_client import (
         VllmEndpoint,
         VllmFeatureClientPool,
@@ -335,14 +339,21 @@ async def _hidden_components(config, stack):
         tokenizer_path,
         trust_remote_code=hidden["trust_remote_code"],
     )
-    model_config = await asyncio.to_thread(
-        AutoConfig.from_pretrained,
-        str(checkpoint_path),
-        trust_remote_code=bool(hidden["trust_remote_code"]),
+    target_depth = await asyncio.to_thread(
+        resolve_local_num_hidden_layers, checkpoint_path
     )
-    target_depth = int(
-        getattr(model_config, "text_config", model_config).num_hidden_layers
-    )
+    if target_depth is None:
+        model_config = await asyncio.to_thread(
+            AutoConfig.from_pretrained,
+            str(checkpoint_path),
+            trust_remote_code=bool(hidden["trust_remote_code"]),
+        )
+        target_depth = resolve_num_hidden_layers_from_config(model_config)
+        if target_depth is None:
+            raise ValueError(
+                "Target model config exposes no positive num_hidden_layers: "
+                f"{checkpoint_path}"
+            )
     aux_ids = [int(value) for value in hidden["vllm_aux_hidden_state_layer_ids"]]
     if (
         not aux_ids
