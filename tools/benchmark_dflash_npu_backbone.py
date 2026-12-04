@@ -356,21 +356,32 @@ def _run_one_step(
 
 
 def _cosine_and_rel_err(a: torch.Tensor, b: torch.Tensor) -> tuple[float, float]:
-    af = a.float().reshape(-1)
-    bf = b.float().reshape(-1)
+    # Compute parity metrics in scale-normalized CPU FP64 so tiny gradients
+    # (e.g. 1e-10..1e-30 under mean() loss) neither suffer F.cosine_similarity's
+    # eps=1e-8 bias nor FP32 norm underflow, without invoking FP64 ops on NPU.
+    af = a.detach().to(device="cpu", dtype=torch.float64).reshape(-1)
+    bf = b.detach().to(device="cpu", dtype=torch.float64).reshape(-1)
     if not bool(torch.isfinite(af).all().item()) or not bool(
         torch.isfinite(bf).all().item()
     ):
         return float("nan"), float("nan")
-    a_norm = float(af.norm().item())
-    b_norm = float(bf.norm().item())
-    if a_norm == 0.0 and b_norm == 0.0:
+    if af.numel() == 0:
         return 1.0, 0.0
-    denom = max(b_norm, 1e-12)
-    rel = float((af - bf).norm().item() / denom)
-    cos = float(
-        torch.nn.functional.cosine_similarity(af.unsqueeze(0), bf.unsqueeze(0)).item()
-    )
+    max_abs = float(max(af.abs().max().item(), bf.abs().max().item()))
+    if max_abs == 0.0:
+        return 1.0, 0.0
+    af_s = af / max_abs
+    bf_s = bf / max_abs
+    a_norm = float(af_s.norm().item())
+    b_norm = float(bf_s.norm().item())
+    diff_norm = float((af_s - bf_s).norm().item())
+    if b_norm == 0.0:
+        return 0.0, float("inf")
+    rel = diff_norm / b_norm
+    if a_norm == 0.0:
+        return 0.0, rel
+    cos = float((af_s * bf_s).sum().item() / (a_norm * b_norm))
+    cos = max(-1.0, min(1.0, cos))
     return cos, rel
 
 
@@ -464,7 +475,7 @@ def _verify_parity(
     use_autocast: bool,
     device: torch.device,
     device_mod,
-) -> None:
+) -> bool:
     print("\n[Parity Check] comparing outputs & gradients against eager dense SDPA...")
     ref_model = deepcopy(base_model).to(device)
     ref_out, _, _ = _run_one_step(
@@ -483,6 +494,7 @@ def _verify_parity(
         if param.grad is not None
     }
 
+    all_ok = True
     for mode in modes:
         if mode == "eager":
             continue
@@ -502,6 +514,8 @@ def _verify_parity(
             for name, param in test_model.named_parameters()
         }
         stats = _compare_parity(out, ref_out, test_grads, ref_grads)
+        if not stats["finite"]:
+            all_ok = False
         extra_notes: list[str] = []
         if stats["missing_grads"]:
             extra_notes.append(f"missing_grads={len(stats['missing_grads'])}")
@@ -517,6 +531,7 @@ def _verify_parity(
             f"min_grad_cos={stats['min_grad_cos']:.6f} ({stats['worst_param']}) | "
             f"finite={stats['finite']}{suffix}"
         )
+    return all_ok
 
 
 def main() -> None:
@@ -616,7 +631,7 @@ def main() -> None:
             hidden_size=args.hidden_size,
             device=device,
         )
-        _verify_parity(
+        parity_ok = _verify_parity(
             base_model,
             parity_batch,
             modes=modes,
@@ -626,6 +641,13 @@ def main() -> None:
             device=device,
             device_mod=device_mod,
         )
+        if not parity_ok:
+            print(
+                "[Parity Check] FAILED: non-finite, missing, or unexpected "
+                "outputs/gradients detected.",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
 
     model = base_model.to(device)
     for ctx_len in args.ctx_lens:

@@ -708,13 +708,14 @@ def _context_attention_forward(
         q_bn = q.transpose(1, 2)
         k_bn = k_ctx.transpose(1, 2).repeat_interleave(groups, dim=1)
         v_bn = v_ctx.transpose(1, 2).repeat_interleave(groups, dim=1)
-        scores = torch.matmul(q_bn.float(), k_bn.float().transpose(-1, -2)) * scale
-        scores = scores.masked_fill(atten_mask, float("-inf"))
-        m = scores.max(dim=-1).values
-        exp_s = torch.exp(scores - m.unsqueeze(-1))
-        s = exp_s.sum(dim=-1)
-        probs = (exp_s / s.unsqueeze(-1)).to(v_bn.dtype)
-        out = torch.matmul(probs, v_bn).transpose(1, 2).contiguous()
+        with torch.amp.autocast(device_type=q.device.type, enabled=False):
+            scores = torch.matmul(q_bn.float(), k_bn.float().transpose(-1, -2)) * scale
+            scores = scores.masked_fill(atten_mask, float("-inf"))
+            m = scores.max(dim=-1).values
+            exp_s = torch.exp(scores - m.unsqueeze(-1))
+            s = exp_s.sum(dim=-1)
+            probs = (exp_s / s.unsqueeze(-1)).to(v_bn.dtype)
+            out = torch.matmul(probs, v_bn).transpose(1, 2).contiguous()
         return out, m.contiguous(), s.contiguous()
 
     raise ValueError(f"Unsupported DFlash split context backend: {backend!r}")
@@ -767,33 +768,34 @@ def _context_attention_backward(
         dy_bn = dy.transpose(1, 2)
         out_bn = attn_in.transpose(1, 2)
 
-        scores = torch.matmul(q_bn.float(), k_bn.float().transpose(-1, -2)) * scale
-        scores = scores.masked_fill(atten_mask, float("-inf"))
-        probs = torch.exp(
-            scores - softmax_max_1.unsqueeze(-1)
-        ) / softmax_sum_1.unsqueeze(-1)
-        probs = probs.masked_fill(atten_mask, 0.0)
-        delta = (dy_bn.float() * out_bn.float()).sum(dim=-1, keepdim=True)
-        dp = torch.matmul(dy_bn.float(), v_bn.float().transpose(-1, -2))
-        ds = probs * (dp - delta) * scale
+        with torch.amp.autocast(device_type=q.device.type, enabled=False):
+            scores = torch.matmul(q_bn.float(), k_bn.float().transpose(-1, -2)) * scale
+            scores = scores.masked_fill(atten_mask, float("-inf"))
+            probs = torch.exp(
+                scores - softmax_max_1.unsqueeze(-1)
+            ) / softmax_sum_1.unsqueeze(-1)
+            probs = probs.masked_fill(atten_mask, 0.0)
+            delta = (dy_bn.float() * out_bn.float()).sum(dim=-1, keepdim=True)
+            dp = torch.matmul(dy_bn.float(), v_bn.float().transpose(-1, -2))
+            ds = probs * (dp - delta) * scale
 
-        dq = torch.matmul(ds, k_bn.float()).to(q.dtype).transpose(1, 2).contiguous()
-        dk_rep = torch.matmul(ds.transpose(-1, -2), q_bn.float())
-        dv_rep = torch.matmul(probs.transpose(-1, -2), dy_bn.float())
-        dk = (
-            dk_rep.view(bsz, nkv, groups, s_ctx, head_dim)
-            .sum(dim=2)
-            .to(k_ctx.dtype)
-            .transpose(1, 2)
-            .contiguous()
-        )
-        dv = (
-            dv_rep.view(bsz, nkv, groups, s_ctx, head_dim)
-            .sum(dim=2)
-            .to(v_ctx.dtype)
-            .transpose(1, 2)
-            .contiguous()
-        )
+            dq = torch.matmul(ds, k_bn.float()).to(q.dtype).transpose(1, 2).contiguous()
+            dk_rep = torch.matmul(ds.transpose(-1, -2), q_bn.float())
+            dv_rep = torch.matmul(probs.transpose(-1, -2), dy_bn.float())
+            dk = (
+                dk_rep.view(bsz, nkv, groups, s_ctx, head_dim)
+                .sum(dim=2)
+                .to(k_ctx.dtype)
+                .transpose(1, 2)
+                .contiguous()
+            )
+            dv = (
+                dv_rep.view(bsz, nkv, groups, s_ctx, head_dim)
+                .sum(dim=2)
+                .to(v_ctx.dtype)
+                .transpose(1, 2)
+                .contiguous()
+            )
         return dq, dk, dv
 
     raise ValueError(f"Unsupported DFlash split context backend: {backend!r}")
@@ -839,28 +841,31 @@ def _block_local_bmm_forward(
         .reshape(num_total_blocks * nkv, block_size, head_dim)
     )
 
-    scores = (
-        torch.bmm(q_g, k_g.transpose(1, 2))
-        .view(num_total_blocks, nq, block_size, block_size)
-        .float()
-        * scale
-    )
-    dummy_offdiag = (~block_keep_mask.reshape(num_total_blocks))[
-        :, None, None, None
-    ] & (~eye_mask)
-    scores = scores.masked_fill(dummy_offdiag, float("-inf"))
+    with torch.amp.autocast(device_type=q.device.type, enabled=False):
+        scores = (
+            torch.bmm(q_g, k_g.transpose(1, 2))
+            .view(num_total_blocks, nq, block_size, block_size)
+            .float()
+            * scale
+        )
+        dummy_offdiag = (~block_keep_mask.reshape(num_total_blocks))[
+            :, None, None, None
+        ] & (~eye_mask)
+        scores = scores.masked_fill(dummy_offdiag, float("-inf"))
 
-    m_blk = scores.max(dim=-1).values
-    exp_blk = torch.exp(scores - m_blk.unsqueeze(-1))
-    s_blk = exp_blk.sum(dim=-1)
-    p_blk_q = (exp_blk / s_blk.unsqueeze(-1)).to(v_g.dtype)
-    p_blk_bmm = p_blk_q.reshape(num_total_blocks * nkv, groups * block_size, block_size)
-    o_blk = (
-        torch.bmm(p_blk_bmm, v_g)
-        .view(num_total_blocks, nkv, groups, block_size, head_dim)
-        .permute(0, 3, 1, 2, 4)
-        .reshape(bsz, draft_len, nq, head_dim)
-    )
+        m_blk = scores.max(dim=-1).values
+        exp_blk = torch.exp(scores - m_blk.unsqueeze(-1))
+        s_blk = exp_blk.sum(dim=-1)
+        p_blk_q = (exp_blk / s_blk.unsqueeze(-1)).to(v_g.dtype)
+        p_blk_bmm = p_blk_q.reshape(
+            num_total_blocks * nkv, groups * block_size, block_size
+        )
+        o_blk = (
+            torch.bmm(p_blk_bmm, v_g)
+            .view(num_total_blocks, nkv, groups, block_size, head_dim)
+            .permute(0, 3, 1, 2, 4)
+            .reshape(bsz, draft_len, nq, head_dim)
+        )
     m_blk_bn = (
         m_blk.view(bsz, num_blocks, nq, block_size)
         .transpose(1, 2)
@@ -914,41 +919,57 @@ def _block_local_bmm_backward(
         .reshape(num_total_blocks * nkv, groups * block_size, head_dim)
     )
 
-    w_blk_4d = (
-        w_blk.view(bsz, nq, num_blocks, block_size)
-        .transpose(1, 2)
-        .reshape(num_total_blocks, nq, block_size, 1)
-    )
-    p_g_blk = p_blk_local.float() * w_blk_4d
+    # Disable ambient autocast so explicit FP32 bmm/reductions are never
+    # silently downcast when callers invoke backward() inside an autocast scope.
+    with torch.amp.autocast(device_type=q.device.type, enabled=False):
+        w_blk_4d = (
+            w_blk.view(bsz, nq, num_blocks, block_size)
+            .transpose(1, 2)
+            .reshape(num_total_blocks, nq, block_size, 1)
+        )
+        p_g_blk = p_blk_local.float() * w_blk_4d
 
-    # Compute both dot products in FP32 before subtraction so:
-    # 1) FP16 inputs under GradScaler (e.g. large d_out) cannot overflow to inf
-    #    before casting to FP32, and
-    # 2) dp_blk and delta_global share identical accumulation precision so
-    #    exact zero-gradient cases (e.g. K == 1 with no context) cancel cleanly.
-    delta_global = (
-        (d_out.float() * o_global.float())
-        .sum(dim=-1)
-        .view(bsz, num_blocks, block_size, nq)
-        .permute(0, 1, 3, 2)
-        .reshape(num_total_blocks, nq, block_size, 1)
-    )
-    dp_blk = torch.bmm(d_out_g.float(), v_g.float().transpose(1, 2)).view(
-        num_total_blocks, nq, block_size, block_size
-    )
-    ds_blk = (
-        (p_g_blk * (dp_blk - delta_global) * scale)
-        .to(q.dtype)
-        .reshape(num_total_blocks * nkv, groups * block_size, block_size)
-    )
-    p_g_bmm = p_g_blk.to(d_out.dtype).reshape(
-        num_total_blocks * nkv, groups * block_size, block_size
-    )
+        # Compute both dot products in FP32 before subtraction so:
+        # 1) FP16 inputs under GradScaler (e.g. large d_out) cannot overflow to inf
+        #    before casting to FP32, and
+        # 2) dp_blk and delta_global share identical accumulation precision so
+        #    exact zero-gradient cases (e.g. K == 1 with no context) cancel cleanly.
+        delta_global = (
+            (d_out.float() * o_global.float())
+            .sum(dim=-1)
+            .view(bsz, num_blocks, block_size, nq)
+            .permute(0, 1, 3, 2)
+            .reshape(num_total_blocks, nq, block_size, 1)
+        )
+        d_out_g_f32 = d_out_g.float()
+        dp_blk = torch.bmm(d_out_g_f32, v_g.float().transpose(1, 2)).view(
+            num_total_blocks, nq, block_size, block_size
+        )
+        ds_blk_f32 = (p_g_blk * (dp_blk - delta_global) * scale).reshape(
+            num_total_blocks * nkv, groups * block_size, block_size
+        )
 
-    # Contracting over G * K in bmm directly accumulates GQA head gradients for K/V.
-    dv_g = torch.bmm(p_g_bmm.transpose(1, 2), d_out_g)
-    dq_g = torch.bmm(ds_blk, k_g)
-    dk_g = torch.bmm(ds_blk.transpose(1, 2), q_g)
+        # Keep intermediate dS/P gradient matmuls in FP32 for FP16 inputs so
+        # large GradScaler-scaled gradients (e.g. |ds_blk| > 65504) cannot
+        # overflow to Inf/NaN before multiplying Q/K/dO and cancelling/scaling
+        # back into FP16 range. BF16 shares FP32's 8-bit exponent range and
+        # stays on native BF16 Cube bmm.
+        if torch.float16 in (q.dtype, k_draft.dtype, v_draft.dtype, d_out.dtype):
+            p_g_f32 = p_g_blk.reshape(
+                num_total_blocks * nkv, groups * block_size, block_size
+            )
+            dv_g = torch.bmm(p_g_f32.transpose(1, 2), d_out_g_f32).to(v_draft.dtype)
+            dq_g = torch.bmm(ds_blk_f32, k_g.float()).to(q.dtype)
+            dk_g = torch.bmm(ds_blk_f32.transpose(1, 2), q_g.float()).to(k_draft.dtype)
+        else:
+            ds_blk = ds_blk_f32.to(q.dtype)
+            p_g_bmm = p_g_blk.to(d_out.dtype).reshape(
+                num_total_blocks * nkv, groups * block_size, block_size
+            )
+            # Contracting over G * K in bmm directly accumulates GQA head gradients for K/V.
+            dv_g = torch.bmm(p_g_bmm.transpose(1, 2), d_out_g)
+            dq_g = torch.bmm(ds_blk, k_g)
+            dk_g = torch.bmm(ds_blk.transpose(1, 2), q_g)
 
     dq_blk = (
         dq_g.view(num_total_blocks, nkv, groups, block_size, head_dim)
