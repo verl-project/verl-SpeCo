@@ -5772,6 +5772,14 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
         def _speco_wake_up_hook(*args, **kwargs):
             result = _orig_wake_up(instance, *args, **kwargs)
             tags = kwargs.get("tags", args[0] if args else None)
+            if tags is None or "kv_cache" in tags:
+                # Ascend wake can remap KV cache buffers. Refresh the cached
+                # pointers before the next scheduler step uses them.
+                runner = getattr(instance, "model_runner", None)
+                block_tables = getattr(runner, "block_tables", None)
+                refresh = getattr(block_tables, "init_block_table_layout_tensors", None)
+                if callable(refresh):
+                    refresh()
             wakes_weights = tags is None or "weights" in tags
             if not wakes_weights:
                 return result

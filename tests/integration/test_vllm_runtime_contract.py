@@ -1129,6 +1129,37 @@ def test_vllm_npu_memory_snapshot_tolerates_missing_apis() -> None:
     assert extension._speco_format_npu_memory_snapshot({}) == "unavailable"
 
 
+@pytest.mark.parametrize(
+    ("tags", "expected"),
+    [
+        (None, ["wake", "refresh", "restore"]),
+        (["kv_cache"], ["wake", "refresh"]),
+        (["weights"], ["wake", "restore"]),
+    ],
+)
+def test_vllm_wake_refreshes_block_tables_only_for_kv_cache(tags, expected):
+    events = []
+
+    class Worker(SpecoVLLMColocateWorkerExtension):
+        def wake_up(self, tags=None):
+            events.append("wake")
+            return "ready"
+
+        def _speco_restore_draft_for_wake(self, tags=None):
+            events.append("restore")
+            return None, 0
+
+    worker = Worker()
+    worker.model_runner = SimpleNamespace(
+        block_tables=SimpleNamespace(
+            init_block_table_layout_tensors=lambda: events.append("refresh")
+        )
+    )
+
+    assert worker.wake_up(tags=tags) == "ready"
+    assert events == expected
+
+
 def test_vllm_level1_wake_keeps_online_draft_revision(monkeypatch) -> None:
     extension, _, _ = _revision_runtime_extension()
     extension._speco_draft_runtime_revision = 3
