@@ -362,3 +362,11 @@ class _BackboneConfig:
         self.hc_mult = int(config.dsv4_hc_mult)
         self.hc_sinkhorn_iters = int(config.dsv4_hc_sinkhorn_iters)
         self.hc_eps = float(config.dsv4_hc_eps)
+        # Serving contract: renormalize = config.norm_topk_prob (default True)
+        # reaches the fused top-k for every scoring func. Forward it explicitly
+        # — the backbone reads plain attributes, and a missed forward here
+        # silently reverts Router's renormalization to the default. An explicit
+        # null must count as "unset" (bool(None) would be False and wrongly
+        # fail-close the default sqrtsoftplus router).
+        _norm_topk_prob = getattr(config, "norm_topk_prob", None)
+        self.norm_topk_prob = True if _norm_topk_prob is None else bool(_norm_topk_prob)
