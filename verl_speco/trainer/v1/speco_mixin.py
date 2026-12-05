@@ -1392,11 +1392,16 @@ class SpecoV1Mixin(V1BubbleMixin):
         from verl.trainer.ppo.utils import Role
         from verl_speco.workers import SpecoWorker
 
-        actor_role = (
-            Role.ActorRolloutRef
-            if Role.ActorRolloutRef in self.role_worker_mapping
-            else Role.ActorRollout
+        actor_role = next(
+            (
+                role
+                for role in (Role.Actor, Role.ActorRolloutRef, Role.ActorRollout)
+                if role in self.role_worker_mapping
+            ),
+            None,
         )
+        if actor_role is None:
+            raise RuntimeError("SPECO V1 drafter requires an Actor resource pool")
         resource_pool = self.resource_pool_manager.get_resource_pool(actor_role)
         worker_cls = self.speco_worker_cls or SpecoWorker
         remote_worker_cls = (
