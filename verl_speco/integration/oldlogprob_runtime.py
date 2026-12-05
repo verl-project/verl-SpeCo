@@ -1048,12 +1048,21 @@ def _install_oldlogprob_training_worker_postprocess_patch() -> bool:
                 if indices:
                     result["_speco_microbatch_indices"] = indices
 
-                # Determine full-batch size from indices for ref remapping.
-                # indices is a list of lists: [[full_idx, ...], ...] per micro-batch.
-                full_batch_size = 0
-                if indices:
-                    for partition in indices:
-                        full_batch_size += len(partition)
+                collecting = _tensor_key_present(data, OLD_LOGPROB_COLLECT_MASK_KEY)
+                row_indices = indices
+                if collecting and not row_indices and output_lst:
+                    # Fixed micro-batches are equal-sized contiguous slices.
+                    # Count empty capture micro-batches as well to retain row order.
+                    rows_per_batch, remainder = divmod(len(data), len(output_lst))
+                    if remainder or not rows_per_batch:
+                        raise RuntimeError(
+                            "SPECO fixed micro-batches do not cover the actor batch"
+                        )
+                    row_indices = [
+                        range(start, start + rows_per_batch)
+                        for start in range(0, len(data), rows_per_batch)
+                    ]
+                full_batch_size = sum(map(len, row_indices)) if row_indices else 0
 
                 # Merge ObjectRef keys across micro-batches.
                 # refs/metas are lists indexed by local batch_idx;
@@ -1067,7 +1076,9 @@ def _install_oldlogprob_training_worker_postprocess_patch() -> bool:
                     if not isinstance(o, dict):
                         continue
                     mb_indices = (
-                        indices[mb_idx] if (indices and mb_idx < len(indices)) else None
+                        row_indices[mb_idx]
+                        if row_indices and mb_idx < len(row_indices)
+                        else None
                     )
 
                     # refs and metas: remap local → full-batch
@@ -1114,11 +1125,15 @@ def _install_oldlogprob_training_worker_postprocess_patch() -> bool:
                                 ]
                             chunk_meta_merged.append(cm)
 
-                if refs_merged is not None and any(r is not None for r in refs_merged):
+                if collecting and full_batch_size:
+                    # Every DP shard must expose the same keys for TensorDict cat.
+                    if refs_merged is None:
+                        refs_merged = [None] * full_batch_size
+                    if metas_merged is None:
+                        metas_merged = [None] * full_batch_size
+                if refs_merged is not None:
                     result[OLD_LOGPROB_HIDDEN_REFS_KEY] = refs_merged
-                if metas_merged is not None and any(
-                    m is not None for m in metas_merged
-                ):
+                if metas_merged is not None:
                     result[OLD_LOGPROB_HIDDEN_REF_META_KEY] = metas_merged
                 if chunk_refs_merged:
                     result[OLD_LOGPROB_HIDDEN_CHUNK_REFS_KEY] = chunk_refs_merged

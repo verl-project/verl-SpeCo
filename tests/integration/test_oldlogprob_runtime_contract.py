@@ -738,3 +738,58 @@ def test_hidden_export_preserves_source_owner_and_hidden_slices(monkeypatch):
         torch.testing.assert_close(
             stored[refs[row]][start : start + length], hidden[row]
         )
+
+
+def test_megatron_aggregation_preserves_fixed_microbatch_rows(monkeypatch):
+    runtime = oldlogprob_runtime
+    refs_key = runtime.OLD_LOGPROB_HIDDEN_REFS_KEY
+    meta_key = runtime.OLD_LOGPROB_HIDDEN_REF_META_KEY
+
+    class Worker:
+        def _postprocess_output(self, output):
+            return output
+
+    class CollectionBatch(list):
+        def keys(self):
+            return (runtime.OLD_LOGPROB_COLLECT_MASK_KEY,)
+
+    engine_workers = SimpleNamespace(TrainingWorker=Worker)
+    engine_utils = SimpleNamespace(
+        postprocess_batch_func=lambda output_lst, indices, data: {"model_output": {}}
+    )
+
+    def import_module(name):
+        if name == "verl.workers.engine_workers":
+            return engine_workers
+        if name == "verl.workers.engine.utils":
+            return engine_utils
+        raise ImportError(name)
+
+    monkeypatch.setattr(runtime.importlib, "import_module", import_module)
+    monkeypatch.setattr(runtime, "_POSTPROCESS_PATCHED", False)
+    assert runtime._install_oldlogprob_training_worker_postprocess_patch()
+
+    batch = CollectionBatch([None] * 6)
+    meta_a = {"source_batch_index": 1}
+    meta_b = {"source_batch_index": 4}
+    outputs = [
+        {refs_key: [None, "ref-a"], meta_key: [None, meta_a]},
+        {},
+        {refs_key: ["ref-b", None], meta_key: [meta_b, None]},
+    ]
+    fixed = engine_utils.postprocess_batch_func(outputs, None, batch)
+    assert fixed[refs_key] == [None, "ref-a", None, None, "ref-b", None]
+    assert fixed[meta_key] == [None, meta_a, None, None, meta_b, None]
+
+    empty = engine_utils.postprocess_batch_func([{}, {}, {}], None, batch)
+    assert empty[refs_key] == [None] * 6
+    assert empty[meta_key] == [None] * 6
+
+    ordinary = engine_utils.postprocess_batch_func([{}, {}, {}], None, list(batch))
+    assert refs_key not in ordinary and meta_key not in ordinary
+
+    indices = [[2, 0], [3, 1], [5, 4]]
+    dynamic = engine_utils.postprocess_batch_func(outputs, indices, batch)
+    assert dynamic[refs_key] == ["ref-a", None, None, None, None, "ref-b"]
+    assert dynamic[meta_key] == [meta_a, None, None, None, None, meta_b]
+    assert dynamic["_speco_microbatch_indices"] == indices
