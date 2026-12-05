@@ -331,6 +331,9 @@ class V1BubbleMixin:
                 wall_started,
                 self._speco_bubble_clock().now(),
             )
+        sync_emb = getattr(self, "_speco_sync_target_embeddings_weight", None)
+        if callable(sync_emb):
+            metrics.update(sync_emb(None))
         self._speco_record_rollout_idle_metrics(metrics)
 
     def _speco_finish_target_lm_head_weight_sync(self, pending):

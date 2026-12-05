@@ -1458,6 +1458,115 @@ def export_actor_lm_head_weight(
     )
 
 
+def export_actor_embedding_weight(worker: Any) -> Optional[dict]:
+    """Export the actor's input embedding weight (``embed_tokens.weight``)."""
+    from verl_speco.trainer.target_embedding_sync import (
+        extract_actor_embedding_weight,
+        extract_embedding_from_named_tensors,
+        is_fsdp1_module,
+        resolve_embedding_parameter,
+    )
+
+    if (
+        not getattr(worker, "_is_actor", False)
+        or getattr(worker, "actor", None) is None
+    ):
+        return None
+    torch = _torch_module()
+    config = getattr(worker, "config", None)
+    actor_backend = actor_training_backend_name(config)
+    rank = getattr(worker, "rank", None)
+    engine = getattr(worker.actor, "engine", None)
+    has_lora = any(
+        _get_nested(config, (*prefix, "model", "lora_rank"), 0)
+        or _get_nested(config, (*prefix, "model", "lora_adapter_path"), None)
+        for prefix in ((), ("actor_rollout_ref",))
+    )
+
+    def _payload(name: str, weight: Any, strategy: str) -> Optional[dict]:
+        if weight is None:
+            return None
+        return {
+            "name": name,
+            "weight": weight,
+            "source_vocab_size": int(weight.shape[0]),
+            "export_strategy": strategy,
+        }
+
+    if _is_veomni_actor_worker(worker):
+        module = getattr(engine, "module", None) if engine is not None else None
+        if engine is None or module is None:
+            raise RuntimeError("VeOmni embedding export requires an initialized engine")
+        restore_cpu = bool(getattr(engine, "_is_offload_param", False))
+        offload_model = None
+        if restore_cpu:
+            from verl.workers.engine.veomni.utils import (
+                load_veomni_model_to_gpu,
+                offload_veomni_model_to_cpu,
+            )
+
+            offload_model = offload_veomni_model_to_cpu
+            load_veomni_model_to_gpu(module)
+        try:
+            name, weight = extract_actor_embedding_weight(module, rank=rank)
+        finally:
+            if restore_cpu and offload_model is not None:
+                offload_model(module)
+        return _payload(name, weight, "veomni_direct")
+
+    get_per_tensor_param = getattr(engine, "get_per_tensor_param", None)
+    use_engine = bool(has_lora or actor_backend == "megatron")
+    if use_engine and not callable(get_per_tensor_param):
+        if actor_backend == "megatron":
+            raise NotImplementedError(
+                "Megatron target embedding sync requires "
+                "actor.engine.get_per_tensor_param()"
+            )
+        raise RuntimeError(
+            "LoRA target embedding sync requires actor.engine.get_per_tensor_param()"
+        )
+
+    if not use_engine:
+        for cand in _actor_module_candidates(worker):
+            if not isinstance(cand, torch.nn.Module):
+                continue
+            if is_fsdp1_module(cand):
+                name, weight = extract_actor_embedding_weight(cand, rank=rank)
+                return _payload(name, weight, "direct_fsdp1")
+            try:
+                _, param = resolve_embedding_parameter(cand)
+            except ValueError as exc:
+                if "Ambiguous" in str(exc):
+                    raise
+                continue
+            is_dtensor = callable(getattr(param, "full_tensor", None))
+            if (
+                actor_backend == "fsdp2"
+                and not is_dtensor
+                and callable(get_per_tensor_param)
+            ):
+                break
+            name, weight = extract_actor_embedding_weight(cand, rank=rank)
+            return _payload(
+                name, weight, "direct_dtensor" if is_dtensor else "direct_module"
+            )
+
+    if callable(get_per_tensor_param):
+        per_tensor_param, _ = get_per_tensor_param(
+            layered_summon=getattr(worker, "layered_summon", False),
+            base_sync_done=True,
+        )
+        name, selected = extract_embedding_from_named_tensors(per_tensor_param)
+        if rank not in (None, 0):
+            return None
+        weight = selected.detach().to(device="cpu", copy=True).contiguous()
+        return _payload(name, weight, "engine_full_param")
+
+    raise ValueError(
+        "Unable to locate actor input embedding weight (embed_tokens.weight)"
+    )
+
+
 class DraftWeightPublishMixin:
     """Mixin for external actor-rollout workers that publish SPECO draft weights."""
 
@@ -1588,6 +1697,10 @@ class DraftWeightPublishMixin:
                 reason,
             )
         return payload
+
+    @register(dispatch_mode=getattr(Dispatch, "ONE_TO_ALL", None))
+    def get_actor_embedding_weight(self):
+        return export_actor_embedding_weight(self)
 
     @register(dispatch_mode=getattr(Dispatch, "ONE_TO_ALL", None))
     def get_actor_lm_head_export_capability(self):

@@ -2007,6 +2007,37 @@ class SpecoWorker(Worker):
         return acknowledge(result)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def sync_target_embeddings_weight(
+        self, payload: Optional[dict], global_step: Optional[int] = None
+    ):
+        if not self.enable_drafter:
+            return {"accepted": False, "applied": False, "reason": "disabled"}
+        if not self.in_drafter_train_group or self.trainer is None:
+            return {
+                "accepted": False,
+                "applied": False,
+                "reason": "not_in_training_group",
+            }
+        if not payload:
+            return {"accepted": False, "applied": False, "reason": "missing_payload"}
+        weight = payload.get("weight")
+        defer_device_apply = bool(payload.get("defer_device_apply", False))
+        result = self.trainer.sync_target_embeddings_weight(
+            weight,
+            global_step=global_step,
+            defer_device_apply=defer_device_apply,
+        )
+        if self.is_drafter_group_leader:
+            logger.debug(
+                "[speco target embedding sync] replica=%s source=%s step=%s res=%s",
+                self.replica_rank,
+                payload.get("name"),
+                global_step,
+                result,
+            )
+        return result
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def get_drafter_target_lm_head_row_indices(self):
         if (
             not self.enable_drafter
@@ -3592,6 +3623,12 @@ class SpecoWorker(Worker):
                     }
                 )
                 result.update(getattr(self.trainer, "_gpu_transfer_metrics", {}))
+                embed_sync_metrics = getattr(
+                    self.trainer, "_last_target_embedding_sync_metrics", None
+                )
+                if embed_sync_metrics:
+                    result.update(embed_sync_metrics)
+                    self.trainer._last_target_embedding_sync_metrics = {}
                 if coordinated_idle:
                     received_perf = getattr(
                         self, "_drafter_reclaim_received_perf", None

@@ -826,6 +826,22 @@ class DrafterBaseTrainer:
             )
         )
         self._protected_target_lm_head_versions: set[int] = set()
+        self._pending_target_embedding_weight: Any = None
+        self._target_embedding_weight_step: int | None = None
+        self._applied_target_embedding_weight_step: int | None = None
+        self._last_target_embedding_sync_metrics: dict[str, float | int] = {}
+        from verl_speco.trainer.target_embedding_sync import (
+            ensure_frozen_draft_embeddings,
+            parse_target_embedding_sync_config,
+        )
+
+        self._target_embedding_sync_config = parse_target_embedding_sync_config(
+            self.config.rollout.drafter.training
+        )
+        if self._target_embedding_sync_config.enabled:
+            ensure_frozen_draft_embeddings(
+                bool(getattr(self.backend, "trains_draft_embeddings", False))
+            )
         self._active_training_reservation_id: str | None = None
         self._active_training_target_version: int | None = None
         self._last_prepared_training_items: list[dict[str, Any]] = []
@@ -3276,6 +3292,10 @@ class DrafterBaseTrainer:
 
             if self._training_active and self.model is not None:
                 timed("apply_active_head", self._apply_pending_target_lm_head_weight)
+                timed(
+                    "apply_active_embeddings",
+                    self._apply_pending_target_embedding_weight,
+                )
                 logger.debug(
                     f"[DrafterTrainer rank {getattr(self, 'rank', -1)}] activate_training_model reused active model "
                     f"elapsed={time.time() - start_ts:.2f}s"
@@ -3378,6 +3398,11 @@ class DrafterBaseTrainer:
             )
             activation_stage = "apply_pending_target_head_on_device"
             timed("apply_device_head", self._apply_pending_target_lm_head_weight)
+            activation_stage = "apply_pending_target_embeddings"
+            timed(
+                "apply_device_embeddings",
+                self._apply_pending_target_embedding_weight,
+            )
 
             # 先标记初始化完成，然后开启 active 开关，确保训练循环不会读到中间状态
             self._training_initialized = True
@@ -3566,6 +3591,79 @@ class DrafterBaseTrainer:
             "selected_rows": selected_rows,
             "source_vocab_size": pending_source_vocab_size,
         }
+
+    def sync_target_embeddings_weight(
+        self,
+        weight: torch.Tensor,
+        global_step: Optional[int] = None,
+        defer_device_apply: bool = False,
+    ) -> dict[str, Any]:
+        """Sync the Actor's input embedding weight into the frozen drafter."""
+        from verl_speco.trainer.target_embedding_sync import (
+            ensure_frozen_draft_embeddings,
+            validate_embedding_weight,
+        )
+
+        trains_emb = bool(
+            getattr(getattr(self, "backend", None), "trains_draft_embeddings", False)
+        )
+        ensure_frozen_draft_embeddings(trains_emb)
+        if weight is None:
+            return {"accepted": False, "applied": False, "reason": "missing_weight"}
+        source = validate_embedding_weight(weight, label="source embedding")
+        self._pending_target_embedding_weight = (
+            source.detach().to(device="cpu", copy=True).contiguous()
+        )
+        self._target_embedding_weight_step = global_step
+        first_param = (
+            next(self.model.parameters(), None) if self.model is not None else None
+        )
+        fsdp1_offloaded = bool(
+            self.model is not None
+            and isinstance(self.model, FSDP)
+            and first_param is not None
+            and first_param.device.type == "cpu"
+        )
+        if defer_device_apply or self.model is None or fsdp1_offloaded:
+            return {
+                "accepted": True,
+                "applied": False,
+                "pending": True,
+                "deferred": bool(defer_device_apply or fsdp1_offloaded),
+                "global_step": global_step,
+                "shape": tuple(source.shape),
+            }
+        applied = self._apply_pending_target_embedding_weight()
+        assert applied is not None
+        return applied
+
+    def _apply_pending_target_embedding_weight(self) -> dict[str, Any] | None:
+        pending = getattr(self, "_pending_target_embedding_weight", None)
+        if pending is None or self.model is None:
+            return None
+        from verl_speco.trainer.target_embedding_sync import (
+            apply_target_embedding_weight,
+        )
+
+        trains_emb = bool(
+            getattr(getattr(self, "backend", None), "trains_draft_embeddings", False)
+        )
+        result = apply_target_embedding_weight(
+            self.model,
+            pending,
+            trains_draft_embeddings=trains_emb,
+            global_step=getattr(self, "_target_embedding_weight_step", None),
+        )
+        self._applied_target_embedding_weight_step = getattr(
+            self, "_target_embedding_weight_step", None
+        )
+        self._pending_target_embedding_weight = None
+        self._last_target_embedding_sync_metrics = {
+            "drafter/embed_synced": 1,
+            "drafter/embed_sync_l2_diff": float(result["l2_diff"]),
+            "drafter/embed_sync_max_abs_diff": float(result["max_abs_diff"]),
+        }
+        return result
 
     def select_target_lm_head_version(self, global_step: int) -> bool:
         """Stage the exact cached actor head required by buffered samples."""

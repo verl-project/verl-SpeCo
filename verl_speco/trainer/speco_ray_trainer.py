@@ -1045,6 +1045,13 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             payload, global_step=global_step
         )
 
+    def speco_sync_target_embeddings_weight(
+        self, payload: Any, global_step: Any = None
+    ):
+        return self._require_speco_worker_group().sync_target_embeddings_weight(
+            payload, global_step=global_step
+        )
+
     def speco_get_drafter_target_lm_head_row_indices(self):
         return (
             self._require_speco_worker_group().get_drafter_target_lm_head_row_indices()
@@ -4563,6 +4570,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         self._speco_set_drafter_global_step()
         metrics, pending = self._speco_start_target_lm_head_weight_sync(training_plan)
         self._pending_target_lm_head_sync = pending
+        sync_emb = getattr(self, "_speco_sync_target_embeddings_weight", None)
+        if callable(sync_emb):
+            metrics.update(sync_emb(training_plan))
         return metrics
 
     def _speco_gate_bubble_quota_topup(
@@ -7630,6 +7640,50 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             metrics.update(self._speco_finish_target_lm_head_weight_sync(pending))
         return metrics
 
+    def _speco_sync_target_embeddings_weight(
+        self, training_plan: TrainingPlan | None = None
+    ) -> dict[str, Any]:
+        from verl_speco.trainer.target_embedding_sync import (
+            aggregate_embedding_sync_metrics,
+            parse_target_embedding_sync_config,
+        )
+
+        sync_cfg = parse_target_embedding_sync_config(
+            self._speco_drafter_training_config()
+        )
+        if not sync_cfg.enabled:
+            return {}
+        if training_plan is not None and not training_plan.launch:
+            return {"drafter/embed_synced": 0}
+        global_step = getattr(self, "global_steps", None)
+        if not sync_cfg.should_sync(global_step):
+            return {"drafter/embed_synced": 0}
+
+        sync_started = time.perf_counter()
+        get_actor_embedding = self._speco_actor_rollout_method(
+            "get_actor_embedding_weight"
+        )
+        payloads = self._ray_get_if_needed(get_actor_embedding()) or []
+        payload = self._first_non_null(payloads)
+        if payload is None:
+            return {
+                "drafter/embed_synced": 0,
+                "timing_s/drafter_sync_target_embeddings": (
+                    time.perf_counter() - sync_started
+                ),
+            }
+        dispatch_payload = dict(payload)
+        if self._speco_rollout_idle_worker_enabled():
+            dispatch_payload["defer_device_apply"] = True
+        results = self._ray_get_if_needed(
+            self.speco_sync_target_embeddings_weight(
+                dispatch_payload, global_step=global_step
+            )
+        )
+        return aggregate_embedding_sync_metrics(
+            results, elapsed_sec=time.perf_counter() - sync_started
+        )
+
     def _speco_train_drafter(
         self, training_plan: TrainingPlan
     ) -> tuple[bool, dict[str, Any]]:
@@ -9424,6 +9478,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                         f"{cache_metrics.get('timing_s/drafter_target_lm_head_fetch_submit', 0.0):.3f}",
                         flush=True,
                     )
+            if self._speco_rollout_idle_worker_enabled():
+                sync_emb = getattr(self, "_speco_sync_target_embeddings_weight", None)
+                if callable(sync_emb):
+                    metrics.update(sync_emb(None))
             metrics.update(
                 self._speco_park_drafter_training_memory("before_update_actor")
             )
