@@ -18,6 +18,7 @@ from __future__ import annotations
 from verl_speco.regular_file import regular_file
 
 import gzip
+import math
 import tempfile
 from contextlib import nullcontext
 import hashlib
@@ -591,6 +592,34 @@ def parse_bool_setting(value: Any, *, default: bool) -> bool:
     raise ValueError(f"Expected a boolean setting, got {value!r}")
 
 
+def validate_eval_state(state: Any) -> dict[str, Any]:
+    """Validate serialized best-checkpoint tracking state stored in resume metadata."""
+    if not isinstance(state, Mapping):
+        raise ValueError("Standalone resume eval_state must be a JSON object")
+    metric_name = state.get("metric_name")
+    mode = state.get("mode")
+    best_value = state.get("best_value")
+    best_step = state.get("best_step")
+    if not isinstance(metric_name, str) or not metric_name.strip():
+        raise ValueError(f"Invalid eval_state metric_name: {metric_name!r}")
+    if mode not in {"min", "max"}:
+        raise ValueError(f"Invalid eval_state mode: {mode!r}")
+    if (
+        isinstance(best_value, bool)
+        or not isinstance(best_value, (int, float))
+        or not math.isfinite(float(best_value))
+    ):
+        raise ValueError(f"Invalid eval_state best_value: {best_value!r}")
+    if isinstance(best_step, bool) or not isinstance(best_step, int) or best_step < 0:
+        raise ValueError(f"Invalid eval_state best_step: {best_step!r}")
+    return {
+        "metric_name": metric_name.strip(),
+        "mode": str(mode),
+        "best_value": float(best_value),
+        "best_step": int(best_step),
+    }
+
+
 def save_standalone_resume(
     checkpoint_path: str | os.PathLike[str],
     consumed_sequence_nos: Iterable[int] | torch.Tensor,
@@ -606,6 +635,7 @@ def save_standalone_resume(
     data_progress: dict[str, Any] | None = None,
     loader_config: dict[str, Any] | None = None,
     input_fingerprint: dict[str, Any] | None = None,
+    eval_state: Mapping[str, Any] | None = None,
 ) -> None:
     if not isinstance(storage_format, str) or storage_format not in {"tensor", "gzip"}:
         raise ValueError("Standalone resume storage_format must be tensor or gzip")
@@ -738,6 +768,8 @@ def save_standalone_resume(
             metadata["data_loader"] = {
                 str(key): value for key, value in loader_config.items()
             }
+        if eval_state is not None:
+            metadata["eval_state"] = validate_eval_state(eval_state)
         metadata_path = checkpoint_dir / RESUME_METADATA_NAME
         metadata_temporary = (
             checkpoint_dir / f".{RESUME_METADATA_NAME}.{uuid.uuid4().hex}.incomplete"
@@ -790,6 +822,8 @@ def load_standalone_resume(
         _load_reference_lease_snapshot(
             checkpoint_dir, metadata["reference_lease_snapshot_sha256"]
         )
+    if "eval_state" in metadata and metadata["eval_state"] is not None:
+        metadata["eval_state"] = validate_eval_state(metadata["eval_state"])
     version = metadata.get("schema_version")
     if type(version) is not int or version not in {
         RESUME_SCHEMA_VERSION,
