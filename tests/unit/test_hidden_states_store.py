@@ -575,6 +575,27 @@ def test_shared_root_replacement_between_validation_and_open_is_rejected(tmp_pat
             getattr(store, operation)(str(reference))
 
 
+def test_regular_file_writable_open_uses_read_write_flags(tmp_path, monkeypatch):
+    import os
+
+    from verl_speco.regular_file import regular_file
+
+    flags: list[int] = []
+    real_open = os.open
+
+    def tracked_open(path, flags_arg, *args, **kwargs):
+        flags.append(flags_arg)
+        return real_open(path, flags_arg, *args, **kwargs)
+
+    path = tmp_path / "sample.lock"
+    path.write_bytes(b"lock")
+    monkeypatch.setattr(os, "open", tracked_open)
+    with regular_file(path, writable=True) as stream:
+        assert stream.read() == b"lock"
+
+    assert any(flag & os.O_ACCMODE == os.O_RDWR for flag in flags)
+
+
 @pytest.mark.parametrize("change", [None, "modify", "replace"])
 def test_file_tensor_bytes_reuses_pinned_file_and_detects_changes(tmp_path, monkeypatch, change):
     import os

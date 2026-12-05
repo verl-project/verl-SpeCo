@@ -31,6 +31,7 @@ class _ChatTokenizer:
     pad_token_id = None
     unk_token_id = 0
     bos_token = ""
+    chat_template = "dummy"
 
     def __call__(
         self,
@@ -192,4 +193,42 @@ def test_cleaner_requires_user_after_leading_system() -> None:
         "assistant",
     ]
     assert stats["dropped_role_turns"] == 1
+
+
+def test_developer_role_is_preserved_and_not_mapped_to_assistant() -> None:
+    from verl_speco.data.parse import clean_conversation_roles
+
+    cleaned, stats = clean_conversation_roles(
+        [
+            {"role": "system", "content": "global policy"},
+            {"role": "developer", "content": "developer instructions"},
+            {"role": "user", "content": "question"},
+            {"role": "assistant", "content": "answer"},
+        ]
+    )
+    assert [message["role"] for message in cleaned] == [
+        "system",
+        "developer",
+        "user",
+        "assistant",
+    ]
+    assert stats["mapped_roles"] == 0
+    assert stats["dropped_role_turns"] == 0
+
+
+def test_empty_conversation_and_missing_user_return_none() -> None:
+    parser = GeneralParser(
+        _ChatTokenizer(), TEMPLATE_REGISTRY.get("qwen"), parser_strict_roles=False
+    )
+    assert parser.parse([], max_length=128) is None
+    assert (
+        parser.parse(
+            [
+                {"role": "system", "content": "only system"},
+                {"role": "assistant", "content": "no user"},
+            ],
+            max_length=128,
+        )
+        is None
+    )
 

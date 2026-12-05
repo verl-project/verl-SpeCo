@@ -1,0 +1,161 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Data-pipeline robustness fixtures from the Phase 1 data batch."""
+
+from __future__ import annotations
+
+import types
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from verl_speco.data.preprocessing import (  # noqa: E402
+    _parse_tool_column,
+    build_eagle3_dataset,
+    preprocess_conversations,
+)
+from verl_speco.data.template import TEMPLATE_REGISTRY  # noqa: E402
+
+
+class _ChatTokenizer:
+    pad_token_id = None
+    unk_token_id = 0
+    bos_token = ""
+    chat_template = "dummy"
+    truncation_side = "right"
+
+    def __init__(self) -> None:
+        self.template_kwargs: dict = {}
+
+    def encode(self, text, add_special_tokens=False, truncation=True, max_length=None):
+        ids = [ord(char) % 251 for char in text]
+        return ids[:max_length] if truncation and max_length is not None else ids
+
+    def __call__(
+        self,
+        text,
+        max_length=None,
+        truncation=True,
+        return_tensors=None,
+        add_special_tokens=False,
+        **kwargs,
+    ):
+        return types.SimpleNamespace(
+            input_ids=torch.tensor(
+                [self.encode(text, max_length=max_length)], dtype=torch.long
+            )
+        )
+
+    def apply_chat_template(
+        self,
+        messages,
+        tokenize=False,
+        add_generation_prompt=False,
+        tools=None,
+        **kwargs,
+    ):
+        self.template_kwargs = dict(kwargs)
+        parts = []
+        for message in messages:
+            role = message["role"]
+            content = message.get("content", "")
+            if role in ("system", "developer"):
+                parts.append(content)
+            elif role == "user":
+                parts.append(f"<|im_start|>user\n{content}<|im_end|>\n")
+            elif role == "assistant":
+                parts.append(f"<|im_start|>assistant\n{content}<|im_end|>\n")
+        return "".join(parts)
+
+
+def test_parse_tool_column_accepts_native_lists_and_json_strings() -> None:
+    native = [{"type": "function", "function": {"name": "lookup"}}]
+    parsed = _parse_tool_column(
+        [native, '[{"type": "function", "function": {"name": "search"}}]', None],
+        3,
+    )
+
+    assert parsed[0] == native
+    assert parsed[1][0]["function"]["name"] == "search"
+    assert parsed[2] == []
+
+
+def test_none_template_kwargs_are_filtered() -> None:
+    tokenizer = _ChatTokenizer()
+    template = TEMPLATE_REGISTRY.get("qwen")
+    results = preprocess_conversations(
+        tokenizer,
+        [
+            [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+            ]
+        ],
+        template,
+        max_length=128,
+        extra_column=[1],
+        null_column=[None],
+    )
+
+    assert len(results["input_ids"]) == 1
+    assert tokenizer.template_kwargs["extra_column"] == 1
+    assert "null_column" not in tokenizer.template_kwargs
+
+
+def test_left_truncation_is_rejected() -> None:
+    tokenizer = _ChatTokenizer()
+    tokenizer.truncation_side = "left"
+    with pytest.raises(ValueError, match="truncation_side='right'"):
+        preprocess_conversations(
+            tokenizer,
+            [[{"role": "user", "content": "hi"}]],
+            TEMPLATE_REGISTRY.get("qwen"),
+            max_length=128,
+        )
+
+
+def test_empty_conversations_are_skipped() -> None:
+    tokenizer = _ChatTokenizer()
+    results = preprocess_conversations(
+        tokenizer,
+        [None, []],
+        TEMPLATE_REGISTRY.get("qwen"),
+        max_length=128,
+    )
+    assert results["input_ids"] == []
+
+
+def test_preformatted_dataset_accepts_native_tools_column() -> None:
+    from datasets import Dataset
+
+    tokenizer = _ChatTokenizer()
+    dataset = Dataset.from_dict(
+        {
+            "text": ["<|im_start|>assistant\nhello<|im_end|>"],
+            "tools": [[{"type": "function", "function": {"name": "lookup"}}]],
+        }
+    )
+
+    processed = build_eagle3_dataset(
+        dataset,
+        tokenizer,
+        chat_template="qwen",
+        max_length=64,
+        num_proc=1,
+        is_preformatted=True,
+    )
+
+    assert len(processed) == 1
+    assert len(processed[0]["input_ids"]) > 0

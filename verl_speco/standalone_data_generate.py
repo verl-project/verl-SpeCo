@@ -302,6 +302,7 @@ async def _hidden_components(config, stack):
         checkpoint_fingerprint,
         resolve_checkpoint_path,
     )
+    from verl_speco.data.render_boundary import RenderRouteError
     from verl_speco.producer.hidden_states_store import (
         RawHiddenDatasetWriter,
         build_hidden_states_store,
@@ -421,6 +422,10 @@ async def _hidden_components(config, stack):
                     record, tokenizer, token_config, render_fn
                 )
             except SampleFilteredError:
+                raise
+            except RenderRouteError:
+                # A missing/misconfigured render route cannot be fixed per row;
+                # falling back would silently change tokenization semantics.
                 raise
             except Exception as exc:  # noqa: BLE001 - match Producer local-tokenizer fallback
                 logger.warning(
