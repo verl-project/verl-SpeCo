@@ -92,14 +92,19 @@ def test_dflash_empty_target_and_flat_gather(monkeypatch):
 
 
 @pytest.mark.parametrize("standalone_metrics", [None, False, True])
-@pytest.mark.parametrize("lk_loss_type", ["alpha", "adaptive_hybrid"])
+@pytest.mark.parametrize("lk_loss_type", ["alpha", "adaptive_hybrid", "neg_log_overlap"])
 def test_eagle3_lk_metrics_ignore_log_cadence(standalone_metrics, lk_loss_type):
-    from verl_speco.backends.lk_loss import adaptive_hybrid_acceptance_loss, negative_log_acceptance_loss
+    from verl_speco.backends.lk_loss import (
+        adaptive_hybrid_acceptance_loss,
+        negative_log_acceptance_loss,
+        negative_log_overlap_loss,
+    )
 
     path = "verl_speco/backends/eagle3_trainer_backend.py"
     compute = load_function(path, "compute_loss", math=math,
                             adaptive_hybrid_acceptance_loss=adaptive_hybrid_acceptance_loss,
                             negative_log_acceptance_loss=negative_log_acceptance_loss,
+                            negative_log_overlap_loss=negative_log_overlap_loss,
                             _masked_soft_cross_entropy=load_function(path, "_masked_soft_cross_entropy"))
     class Config(dict):
         __getattr__ = dict.__getitem__

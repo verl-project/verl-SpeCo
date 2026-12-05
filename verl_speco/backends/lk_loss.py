@@ -104,9 +104,32 @@ def negative_log_acceptance_loss(
     draft_probs: torch.Tensor, target_probs: torch.Tensor
 ) -> torch.Tensor:
     acceptance = torch.minimum(draft_probs.float(), target_probs.float()).sum(dim=-1)
-    # Clamp at float32 tiny (not a coarse epsilon) so gradients survive early
-    # training when the draft/target overlap is still very small.
-    return -torch.log(acceptance.clamp_min(torch.finfo(torch.float32).tiny))
+    # Select before taking the log: log(0) would produce -inf on the forward
+    # pass and can leak NaNs through the backward graph. Zero-acceptance rows
+    # contribute a finite zero loss instead of a saturated ~87 constant.
+    positive = acceptance > 0
+    log_acceptance = torch.log(
+        torch.where(positive, acceptance, torch.ones_like(acceptance))
+    )
+    return -torch.where(positive, log_acceptance, torch.zeros_like(log_acceptance))
+
+
+def negative_log_overlap_loss(
+    draft_probs: torch.Tensor, target_probs: torch.Tensor
+) -> torch.Tensor:
+    """Return ``-log sum_v min(p_v, q_v)`` computed in log space.
+
+    Unlike :func:`negative_log_acceptance_loss`, this keeps a non-zero gradient
+    when the overlap is extremely small: the minimum is taken over finite log
+    probabilities instead of clamping the final scalar overlap to a coarse
+    epsilon. The tiny clamp only guards exact zeros (masked vocabulary rows).
+    """
+
+    tiny = torch.finfo(torch.float32).tiny
+    log_draft = torch.log(draft_probs.float().clamp_min(tiny))
+    log_target = torch.log(target_probs.float().clamp_min(tiny))
+    log_overlap = torch.logsumexp(torch.minimum(log_draft, log_target), dim=-1)
+    return -log_overlap
 
 
 def adaptive_hybrid_loss_components(

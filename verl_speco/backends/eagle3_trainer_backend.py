@@ -27,6 +27,7 @@ from verl_speco.backends.lk_loss import (
     adaptive_hybrid_acceptance_loss,
     full_vocab_subset_probs,
     negative_log_acceptance_loss,
+    negative_log_overlap_loss,
 )
 from verl_speco.backends.lr_scheduler import build_drafter_lr_scheduler
 from verl_speco.backends.optimizers import build_drafter_optimizer
@@ -1092,10 +1093,10 @@ class Eagle3TrainerBackend:
         lk_loss_type = str(
             self.config.rollout.drafter.training.get("eagle3_lk_loss_type", "alpha")
         ).lower()
-        if lk_loss_type not in {"alpha", "adaptive_hybrid"}:
+        if lk_loss_type not in {"alpha", "adaptive_hybrid", "neg_log_overlap"}:
             raise ValueError(
-                "eagle3_lk_loss_type must be 'alpha' or 'adaptive_hybrid', "
-                f"got {lk_loss_type!r}"
+                "eagle3_lk_loss_type must be 'alpha', 'adaptive_hybrid' or "
+                f"'neg_log_overlap', got {lk_loss_type!r}"
             )
         lk_hybrid_eta = float(
             self.config.rollout.drafter.training.get("eagle3_lk_hybrid_eta", 3.0)
@@ -1495,10 +1496,16 @@ class Eagle3TrainerBackend:
                                     lk_diagnostics[key].detach() * count
                                 )
                     else:
-                        per_token_lk_loss = negative_log_acceptance_loss(
-                            draft_lk_p,
-                            target_lk_p,
-                        )
+                        if lk_loss_type == "neg_log_overlap":
+                            per_token_lk_loss = negative_log_overlap_loss(
+                                draft_lk_p,
+                                target_lk_p,
+                            )
+                        else:
+                            per_token_lk_loss = negative_log_acceptance_loss(
+                                draft_lk_p,
+                                target_lk_p,
+                            )
                         per_token_lk_loss = torch.where(
                             valid_position,
                             per_token_lk_loss,

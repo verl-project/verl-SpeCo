@@ -21,6 +21,7 @@ from verl_speco.backends.lk_loss import (  # noqa: E402
     adaptive_hybrid_acceptance_loss,
     full_vocab_subset_probs,
     negative_log_acceptance_loss,
+    negative_log_overlap_loss,
 )
 
 
@@ -46,6 +47,70 @@ def test_negative_log_acceptance_loss_backpropagates():
     assert torch.isfinite(loss)
     assert draft_logits.grad is not None
     assert torch.isfinite(draft_logits.grad).all()
+
+
+def test_negative_log_acceptance_loss_selects_before_log_on_zero_overlap():
+    """A disjoint row must be a finite zero, not -log(0) or a saturated clamp."""
+    draft_probs = torch.tensor([[1.0, 0.0]], requires_grad=True)
+    target_probs = torch.tensor([[0.0, 1.0]])
+
+    loss = negative_log_acceptance_loss(draft_probs, target_probs)
+    assert torch.equal(loss, torch.zeros_like(loss))
+    loss.sum().backward()
+    assert draft_probs.grad is not None
+    assert torch.isfinite(draft_probs.grad).all()
+
+
+def test_negative_log_overlap_loss_matches_log_space_overlap():
+    draft_probs = torch.tensor([[0.6, 0.1, 0.3]], dtype=torch.float32)
+    target_probs = torch.tensor([[0.45, 0.4, 0.15]], dtype=torch.float32)
+
+    loss = negative_log_overlap_loss(draft_probs, target_probs)
+
+    overlap = torch.minimum(draft_probs, target_probs).sum(dim=-1)
+    assert torch.allclose(loss, -overlap.log())
+
+
+def test_negative_log_overlap_loss_keeps_tiny_overlap_gradient_nonzero():
+    draft_probs = torch.tensor([[1.0 - 1e-20, 1e-20]], requires_grad=True)
+    target_probs = torch.tensor([[0.0, 1.0]], dtype=torch.float32)
+
+    loss = negative_log_overlap_loss(draft_probs, target_probs).sum()
+    loss.backward()
+
+    assert torch.isfinite(loss)
+    assert draft_probs.grad is not None
+    assert torch.isfinite(draft_probs.grad).all()
+    assert draft_probs.grad.abs().sum() > 0
+
+
+def test_dflash_lk_chunk_supports_negative_log_overlap():
+    from types import SimpleNamespace
+
+    from verl_speco.backends.dflash_trainer_backend import DFlashTrainingModel
+
+    draft = torch.nn.Identity()
+    draft.config = SimpleNamespace()
+    model = DFlashTrainingModel(
+        draft,
+        block_size=2,
+        num_anchors=2,
+        lk_loss_alpha=1.0,
+        lk_loss_type="neg_log_overlap",
+    )
+    draft_logits = torch.tensor([[0.2, -0.3, 0.7]], dtype=torch.float32)
+    target_logits = torch.tensor([[-0.1, 0.4, 0.2]], dtype=torch.float32)
+    weights = torch.tensor([2.0], dtype=torch.float32)
+    lm_head_weight = torch.eye(3, dtype=torch.float32)
+
+    terms = model._lk_chunk_terms(draft_logits, target_logits, weights, lm_head_weight)
+
+    draft_probs = torch.softmax(draft_logits, dim=-1)
+    target_probs = torch.softmax(target_logits, dim=-1)
+    log_overlap = torch.logsumexp(
+        torch.minimum(draft_probs.log(), target_probs.log()), dim=-1
+    )
+    torch.testing.assert_close(terms[3], (-log_overlap * weights).sum())
 
 
 def test_full_vocab_subset_probs_uses_actor_log_partition():

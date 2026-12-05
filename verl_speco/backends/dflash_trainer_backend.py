@@ -30,6 +30,7 @@ from verl_speco.backends.dpace_loss import dpace_position_weights
 from verl_speco.backends.lk_loss import (
     adaptive_hybrid_loss_components,
     negative_log_acceptance_loss,
+    negative_log_overlap_loss,
 )
 from verl_speco.backends.lr_scheduler import build_drafter_lr_scheduler
 from verl_speco.backends.optimizers import build_drafter_optimizer
@@ -390,10 +391,10 @@ class DFlashTrainingModel(nn.Module):
                 f"lk_temperature must be finite and positive, got {lk_temperature!r}"
             )
         self.lk_loss_type = str(lk_loss_type or "alpha").strip().lower()
-        if self.lk_loss_type not in {"alpha", "adaptive_hybrid"}:
+        if self.lk_loss_type not in {"alpha", "adaptive_hybrid", "neg_log_overlap"}:
             raise ValueError(
-                "lk_loss_type must be 'alpha' or 'adaptive_hybrid', "
-                f"got {lk_loss_type!r}"
+                "lk_loss_type must be 'alpha', 'adaptive_hybrid' or "
+                f"'neg_log_overlap', got {lk_loss_type!r}"
             )
         self.lk_chunk_size = max(int(lk_chunk_size or 0), 0)
         self.lk_hybrid_eta = float(lk_hybrid_eta)
@@ -524,7 +525,10 @@ class DFlashTrainingModel(nn.Module):
                 (forward_kl * weights).sum(),
                 (tv * weights).sum(),
             )
-        lk_loss = negative_log_acceptance_loss(draft_probs, target_probs)
+        if self.lk_loss_type == "neg_log_overlap":
+            lk_loss = negative_log_overlap_loss(draft_probs, target_probs)
+        else:
+            lk_loss = negative_log_acceptance_loss(draft_probs, target_probs)
         return zero, zero, zero, (lk_loss * weights).sum(), zero
 
     def _dpace_weight_mask(

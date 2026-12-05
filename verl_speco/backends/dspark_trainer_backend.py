@@ -34,6 +34,7 @@ from verl_speco.backends.dflash_trainer_backend import (
 from verl_speco.backends.lk_loss import (
     adaptive_hybrid_loss_components,
     negative_log_acceptance_loss,
+    negative_log_overlap_loss,
 )
 from verl_speco.backends.target_hidden import gather_aligned_target_hidden
 from verl_speco.models.dflash import resolve_rope_theta
@@ -667,10 +668,16 @@ class DSparkTrainingModel(DFlashTrainingModel):
                     )
                     weighted_tv_sum = weighted_tv_sum + (tv * weights_chunk).sum()
                 else:
-                    lk_loss = negative_log_acceptance_loss(
-                        draft_lk_probs,
-                        target_lk_probs,
-                    )
+                    if self.lk_loss_type == "neg_log_overlap":
+                        lk_loss = negative_log_overlap_loss(
+                            draft_lk_probs,
+                            target_lk_probs,
+                        )
+                    else:
+                        lk_loss = negative_log_acceptance_loss(
+                            draft_lk_probs,
+                            target_lk_probs,
+                        )
                     lk_sum = lk_sum + (lk_loss * weights_chunk).sum()
 
             if confidence_enabled:
