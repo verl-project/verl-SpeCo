@@ -534,13 +534,17 @@ class DFlashTrainingModel(nn.Module):
         finite_loss: torch.Tensor,
         active_mask: torch.Tensor,
         base_loss_mask: torch.Tensor,
+        sequence_anchor_count: torch.Tensor | None = None,
     ) -> torch.Tensor:
         ce_grid = torch.zeros_like(base_loss_mask, dtype=torch.float32)
         ce_grid.view(-1)[active_mask] = per_token_ce.detach().float()
         valid_mask = base_loss_mask.clone()
         valid_mask.view(-1)[active_mask] *= finite_loss.to(valid_mask.dtype)
         return dpace_position_weights(
-            ce_grid, valid_mask, dpace_alpha=self.dpace_alpha
+            ce_grid,
+            valid_mask,
+            dpace_alpha=self.dpace_alpha,
+            sequence_anchor_count=sequence_anchor_count,
         ).to(dtype=base_loss_mask.dtype)
 
     def _sample_anchor_positions(
@@ -704,6 +708,7 @@ class DFlashTrainingModel(nn.Module):
         preselected_anchor_keep_mask: torch.Tensor | None = None,
         preselected_ce_scale: torch.Tensor | None = None,
         preselected_selector_scale: torch.Tensor | None = None,
+        dpace_anchor_count: torch.Tensor | None = None,
     ):
         bsz, seq_len = input_ids.shape
         device = input_ids.device
@@ -921,11 +926,20 @@ class DFlashTrainingModel(nn.Module):
                 finite_loss, active_loss, torch.zeros_like(active_loss)
             )
             if self.per_position_loss_weight == "dpace":
+                if dpace_anchor_count is not None and (
+                    not torch.is_tensor(dpace_anchor_count)
+                    or dpace_anchor_count.numel() != 1
+                    or dpace_anchor_count.device != device
+                    or not bool(torch.isfinite(dpace_anchor_count).all())
+                    or not bool((dpace_anchor_count >= 0).all())
+                ):
+                    raise ValueError("Invalid D-PACE sequence anchor count")
                 weight_mask = self._dpace_weight_mask(
                     per_token_ce=active_loss,
                     finite_loss=finite_loss,
                     active_mask=active_mask,
                     base_loss_mask=base_loss_mask,
+                    sequence_anchor_count=dpace_anchor_count,
                 )
                 flat_weights = weight_mask.view(-1)
                 active_weights = flat_weights[active_mask]
@@ -1952,6 +1966,7 @@ class DFlashTrainerBackend:
                 "preselected_anchor_keep_mask",
                 "preselected_ce_scale",
                 "preselected_selector_scale",
+                "dpace_anchor_count",
             )
             if name in batch
         }
@@ -1968,7 +1983,10 @@ class DFlashTrainerBackend:
             **target_norm_kwargs,
             **part_kwargs,
         )
-        local_num_tokens = count_pp.sum().to(loss.device, dtype=loss.dtype)
+        local_num_tokens = diagnostics.get("ce_weighted_token_count")
+        if not torch.is_tensor(local_num_tokens):
+            local_num_tokens = count_pp.sum()
+        local_num_tokens = local_num_tokens.to(loss.device, dtype=loss.dtype)
         return {
             "total_local_vloss": torch.tensor(0.0, device=batch["input_ids"].device),
             "total_local_ploss": (

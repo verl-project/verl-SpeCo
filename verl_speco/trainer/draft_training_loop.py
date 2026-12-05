@@ -4657,6 +4657,7 @@ async def _owned_reference_training_step(
             read_timeout=read_timeout,
             max_output_bytes=max_host_bytes,
             hidden_states_store=hidden_states_store,
+            dpace_anchor_count=plan.get("dpace_anchor_count"),
         )
         for plan in plans
     ]
@@ -4928,6 +4929,7 @@ def _node_owned_window_parts(
                     read_timeout=read_timeout,
                     max_output_bytes=max_host_bytes,
                     hidden_states_store=hidden_states_store,
+                    dpace_anchor_count=plan.get("dpace_anchor_count"),
                 )
             return batch, 0.0
 

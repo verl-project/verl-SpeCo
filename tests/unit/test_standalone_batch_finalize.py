@@ -688,7 +688,10 @@ def _gloo_real_reference_parts_worker(rank, port, results, mode, strategy):
             reference = backend.compute_loss(baseline, original, 0)
             if confidence:
                 diagnostic = reference["diagnostics"]
-                assert 0 < diagnostic["confidence_weighted_token_count"] < diagnostic["ce_weighted_token_count"]
+                # D-PACE scales each sequence by 1/A_b, so the CE denominator is
+                # no longer guaranteed to exceed the confidence row count.
+                assert 0 < diagnostic["confidence_weighted_token_count"]
+                assert 0 < diagnostic["ce_weighted_token_count"]
             denominator = reference["local_num_tokens"].detach().clone()
             if adaptive:
                 dist.all_reduce(denominator)
@@ -715,6 +718,11 @@ def _gloo_real_reference_parts_worker(rank, port, results, mode, strategy):
             trainer._stage_standalone_cpu_batch = lambda batch: batch
         parts = ([make_batch(0, 6, [3], [True]), make_batch(6, 12, [9], [True])] if rank == 0 else
                  [make_batch(3, 9, [6], [True]), make_batch(3, 9, [6], [False])])
+        if mode.startswith("dpace"):
+            # Each part contains one anchor, but the full-batch D-PACE scale is
+            # 1/A_b for the original sequence.
+            for part in parts:
+                part["dpace_anchor_count"] = torch.tensor(float(len(selected)))
         if mode == "invalid_anchor" and rank == 1:
             parts[0]["preselected_anchor_positions"] = torch.tensor([[99]])
         if mode == "invalid_hidden" and rank == 1:

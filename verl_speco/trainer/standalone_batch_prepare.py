@@ -330,6 +330,7 @@ def prepare_owned_anchor_window(
     read_timeout=30.0,
     max_output_bytes=0,
     hidden_states_store=None,
+    dpace_anchor_count=None,
 ):
     """Read one file-backed owned window for an already sampled anchor.
 
@@ -353,8 +354,14 @@ def prepare_owned_anchor_window(
         or read_timeout <= 0
         or type(max_output_bytes) is not int
         or max_output_bytes < 0
+        or (
+            dpace_anchor_count is not None
+            and (type(dpace_anchor_count) is not int or dpace_anchor_count < 1)
+        )
     ):
-        raise ValueError("Invalid owned-window read timeout or byte limit")
+        raise ValueError(
+            "Invalid owned-window read timeout, byte limit, or D-PACE anchor count"
+        )
     positions = tag["request"]["feature_positions"]
     if source_window is None:
         source_window = (0, len(positions))
@@ -426,6 +433,10 @@ def prepare_owned_anchor_window(
         [[anchor - start]], dtype=torch.long
     )
     batch["preselected_anchor_keep_mask"] = torch.ones((1, 1), dtype=torch.bool)
+    if dpace_anchor_count is not None:
+        batch["dpace_anchor_count"] = torch.tensor(
+            float(dpace_anchor_count), dtype=torch.float32
+        )
     batch["hidden_source"] = "standalone_vllm_reference"
     batch["_speco_pad_size"] = 0
     if feature_contract.hidden_states_layout.endswith("_plus_last"):
@@ -616,6 +627,7 @@ def sample_owned_anchor_windows(
     )
     positions = anchors.detach().cpu().tolist()
     active = keep.detach().cpu().tolist()
+    row_anchor_counts = [sum(row) for row in active]
     result = []
     by_row = [[] for _ in range(shape[0])]
     for index, (length, (row, offset, _, _)) in enumerate(
@@ -658,6 +670,7 @@ def sample_owned_anchor_windows(
                     "start": source_start + plan["start"],
                     "end": source_start + plan["end"],
                     "source_window": (source_start, source_end),
+                    "dpace_anchor_count": row_anchor_counts[row],
                 }
             )
     return anchors, keep, result

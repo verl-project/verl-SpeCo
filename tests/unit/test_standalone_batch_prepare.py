@@ -963,7 +963,10 @@ def test_owned_file_training_matches_full_batch_optimizer(tmp_path, monkeypatch,
         if confidence_mode == "all_invalid":
             assert diagnostics["confidence_weighted_token_count"] == 0 < diagnostics["ce_weighted_token_count"]
         else:
-            assert 0 < diagnostics["confidence_weighted_token_count"] < diagnostics["ce_weighted_token_count"]
+            # D-PACE now scales each sequence by 1/A_b, so the CE denominator
+            # can be smaller than the unweighted confidence row count.
+            assert 0 < diagnostics["confidence_weighted_token_count"]
+            assert 0 < diagnostics["ce_weighted_token_count"]
     torch.manual_seed(38)
     assert asyncio.run(_reference_training_step_across_ranks(baseline, full, 0, device=torch.device("cpu")))
     baseline_rng = torch.random.get_rng_state().clone()

@@ -57,3 +57,62 @@ def test_dpace_rejects_invalid_smoothing(alpha: float):
 def test_dpace_rejects_shape_mismatch():
     with pytest.raises(ValueError, match="identical shapes"):
         dpace_position_weights(torch.zeros(1, 2), torch.ones(1, 3))
+
+
+def test_dpace_normalizes_by_valid_anchor_count_per_sequence():
+    """Two sequences with different anchor counts contribute equal total weight."""
+    per_token_ce = torch.zeros(2, 2, 4)
+    loss_mask = torch.tensor(
+        [
+            [[0.0, 1.0, 1.0, 1.0], [0.0, 1.0, 1.0, 1.0]],  # A_0 = 2
+            [[0.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0]],  # A_1 = 1
+        ]
+    )
+
+    weights = dpace_position_weights(per_token_ce, loss_mask, dpace_alpha=0.5)
+
+    # Smoothed confidence is 1.0 at every valid position, so an unnormalized
+    # block has weights [0, 3, 2, 1] (the anchor column stays masked). Sequence
+    # 0 has two valid anchors and must halve each block; sequence 1 has one and
+    # must keep it.
+    expected_seq0 = torch.tensor([0.0, 1.5, 1.0, 0.5, 0.0, 1.5, 1.0, 0.5])
+    expected_seq1 = torch.tensor([0.0, 3.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+    expected = torch.stack(
+        [
+            expected_seq0.reshape(2, 4),
+            expected_seq1.reshape(2, 4),
+        ]
+    )
+    torch.testing.assert_close(weights, expected)
+    torch.testing.assert_close(weights[0].sum(), weights[1].sum(), rtol=0, atol=0)
+
+
+def test_dpace_explicit_anchor_count_lets_split_parts_reuse_sequence_scale():
+    """Owned reference parts carry one anchor but must apply the full A_b."""
+    per_token_ce = torch.zeros(1, 1, 4)
+    loss_mask = torch.tensor([[[0.0, 1.0, 1.0, 1.0]]])
+
+    auto = dpace_position_weights(per_token_ce, loss_mask, dpace_alpha=0.5)
+    explicit = dpace_position_weights(
+        per_token_ce,
+        loss_mask,
+        dpace_alpha=0.5,
+        sequence_anchor_count=torch.tensor(2.0),
+    )
+
+    torch.testing.assert_close(explicit, auto * 0.5)
+
+
+def test_dpace_all_padding_sequence_keeps_zero_weight():
+    per_token_ce = torch.zeros(2, 2, 4)
+    loss_mask = torch.tensor(
+        [
+            [[0.0, 1.0, 1.0, 1.0], [0.0, 1.0, 1.0, 1.0]],
+            [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]],
+        ]
+    )
+
+    weights = dpace_position_weights(per_token_ce, loss_mask, dpace_alpha=0.5)
+
+    assert weights[1].count_nonzero().item() == 0
+    assert weights[0].count_nonzero().item() > 0

@@ -886,6 +886,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
         preselected_ce_scale: Optional[torch.Tensor] = None,
         preselected_restricted_vocab: Optional[torch.Tensor] = None,
         specopd_batch: Optional[dict] = None,
+        dpace_anchor_count: Optional[torch.Tensor] = None,
         *,
         preselected_selector_scale: Optional[torch.Tensor] = None,
     ):
@@ -1292,11 +1293,20 @@ class DSparkTrainingModel(DFlashTrainingModel):
             )
             ce_active_weights = active_weights
             if self.per_position_loss_weight == "dpace":
+                if dpace_anchor_count is not None and (
+                    not torch.is_tensor(dpace_anchor_count)
+                    or dpace_anchor_count.numel() != 1
+                    or dpace_anchor_count.device != device
+                    or not bool(torch.isfinite(dpace_anchor_count).all())
+                    or not bool((dpace_anchor_count >= 0).all())
+                ):
+                    raise ValueError("Invalid D-PACE sequence anchor count")
                 ce_weight_mask = self._dpace_weight_mask(
                     per_token_ce=active_loss,
                     finite_loss=finite_loss,
                     active_mask=active_mask,
                     base_loss_mask=base_loss_mask,
+                    sequence_anchor_count=dpace_anchor_count,
                 )
                 ce_active_weights = ce_weight_mask.reshape(-1)[active_mask]
             active_loss_weights = ce_active_weights * finite_loss.to(
@@ -2375,6 +2385,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             "preselected_lk_scale",
             "preselected_ce_scale",
             "preselected_restricted_vocab",
+            "dpace_anchor_count",
         ):
             if key in batch:
                 anchor_kwargs[key] = batch[key]
