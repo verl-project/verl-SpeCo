@@ -105,23 +105,42 @@ def allocator_metadata(device_module):
 
 
 def accelerator_runtime_metadata():
-    """Read CUDA metadata only after initialization; never initialize or fence it."""
+    """Read accelerator metadata without initializing or fencing the device."""
     import torch
 
-    result = {"cuda_initialized": torch.cuda.is_initialized()}
-    if result["cuda_initialized"]:
-        device = torch.cuda.current_device()
-        free, total = torch.cuda.mem_get_info(device)
-        props = torch.cuda.get_device_properties(device)
-        result["cuda"] = {
-            "device": device,
-            "name": props.name,
-            "uuid": str(getattr(props, "uuid", "unavailable")),
-            "allocated_bytes": torch.cuda.memory_allocated(device),
-            "reserved_bytes": torch.cuda.memory_reserved(device),
-            "device_free_bytes": free,
-            "device_total_bytes": total,
-        }
+    from verl_speco.utils.device import accelerator_type, device_module, mem_get_info
+
+    kind = accelerator_type()
+    cuda_initialized = False
+    cuda_module = getattr(torch, "cuda", None)
+    if cuda_module is not None:
+        try:
+            cuda_initialized = bool(cuda_module.is_initialized())
+        except (AttributeError, RuntimeError):
+            cuda_initialized = False
+    # Keep the legacy key on every backend: rollout diagnostics assert it on
+    # CPU-only runners where no accelerator block is emitted.
+    result = {"accelerator": kind, "cuda_initialized": cuda_initialized}
+    if kind == "cpu":
+        return result
+    module = device_module()
+    initialized = getattr(module, "is_initialized", None)
+    if callable(initialized) and not bool(initialized()):
+        return result
+    device = module.current_device()
+    free, total = mem_get_info(device)
+    props = module.get_device_properties(device)
+    result[kind] = {
+        "device": device,
+        "name": props.name,
+        "uuid": str(getattr(props, "uuid", "unavailable")),
+        "allocated_bytes": module.memory_allocated(device),
+        "reserved_bytes": module.memory_reserved(device),
+        "device_free_bytes": free,
+        "device_total_bytes": total,
+    }
+    if kind == "cuda":
+        result["cuda_initialized"] = cuda_initialized
     return result
 
 

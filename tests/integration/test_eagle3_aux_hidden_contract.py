@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -40,6 +41,41 @@ def _minimal_eagle3_config(**overrides) -> dict:
     }
     config.update(overrides)
     return config
+
+
+def test_eagle3_attention_backend_accepts_eager_fallback() -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.auto import AutoDraftModelConfig
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    config = AutoDraftModelConfig._config_mapping[
+        "LlamaForCausalLMEagle3"
+    ].from_dict(_minimal_eagle3_config())
+    model = LlamaForCausalLMEagle3(config, attention_backend="eager")
+
+    assert model.attention_backend == "sdpa"
+
+
+def test_eagle3_auto_backend_stays_sdpa(monkeypatch) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.auto import AutoDraftModelConfig
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    # Even when CUDA is the current accelerator, auto must not select the flex
+    # path before the training forward supplies its KV cache and dense mask.
+    monkeypatch.setattr(
+        torch,
+        "accelerator",
+        SimpleNamespace(current_accelerator=lambda: torch.device("cuda")),
+    )
+    config = AutoDraftModelConfig._config_mapping[
+        "LlamaForCausalLMEagle3"
+    ].from_dict(_minimal_eagle3_config(attention_backend="auto"))
+    model = LlamaForCausalLMEagle3(config)
+
+    assert model.attention_backend == "sdpa"
 
 
 def test_qwen3_eagle3_config_alias_preserves_five_target_layers(tmp_path) -> None:

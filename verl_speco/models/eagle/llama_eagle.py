@@ -1459,11 +1459,30 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
     config_class = LlamaConfig
     _no_split_modules = ["LlamaDecoderLayer"]
 
-    def __init__(self, config, quant_config=None, attention_backend="sdpa") -> None:
+    def __init__(self, config, quant_config=None, attention_backend=None) -> None:
         super().__init__(config)
 
         self.config = config
         self.quant_config = quant_config
+        requested_backend = attention_backend or getattr(
+            config, "attention_backend", "auto"
+        )
+        requested_backend = str(requested_backend or "auto").strip().lower()
+        if requested_backend == "auto":
+            # The EAGLE3 training forward does not provide the KV cache or 2D
+            # padding mask that LlamaFlexAttention requires, so keep auto on
+            # the portable SDPA path until flex training inputs are wired in.
+            requested_backend = "sdpa"
+        elif requested_backend == "eager":
+            # EAGLE3's SDPA path is torch's math/eager-capable kernel and is the
+            # portable fallback on backends without a fused SDPA implementation.
+            requested_backend = "sdpa"
+        if requested_backend not in {"sdpa", "flex_attention", "fa"}:
+            raise ValueError(
+                "EAGLE3 attention_backend must be auto, flex_attention, sdpa, "
+                f"eager or fa, got {requested_backend!r}"
+            )
+        self.attention_backend = requested_backend
 
         self.vocab_size = config.vocab_size
         self.draft_vocab_size = getattr(config, "draft_vocab_size", config.vocab_size)
@@ -1474,7 +1493,9 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
         self.embed_tokens = nn.Embedding(
             config.vocab_size, config.hidden_size, config.pad_token_id
         )
-        self.midlayer = LlamaDecoderLayer(config, attention_backend=attention_backend)
+        self.midlayer = LlamaDecoderLayer(
+            config, attention_backend=self.attention_backend
+        )
 
         self.fc = torch.nn.Linear(
             self.target_hidden_size * self.num_aux_hidden_states,
