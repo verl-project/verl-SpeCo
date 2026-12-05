@@ -203,6 +203,21 @@ def configure_drafter_runtime_env(config) -> dict[str, str]:
     return {SPECO_DRAFTER_CONFIG_ENV: payload}
 
 
+def configure_actor_presync_cache_runtime_env(config) -> dict[str, str]:
+    """Forward an explicit trim setting to Ray, including prestarted clusters."""
+    from omegaconf import OmegaConf
+
+    name = "SPECO_ACTOR_PRESYNC_CACHE_TRIM"
+    path = ("ray_kwargs", "ray_init", "runtime_env", "env_vars", name)
+    value = _config_get(config, *path, default=os.getenv(name))
+    if value is None:
+        return {}
+
+    value = str(value)
+    OmegaConf.update(config, ".".join(path), value, force_add=True)
+    return {name: value}
+
+
 def configure_compile_cache_runtime_env(config) -> dict[str, str]:
     """Forward explicit compiler cache paths; never choose or create a directory."""
     from omegaconf import OmegaConf
@@ -411,6 +426,7 @@ def run(config) -> None:
     diagnostic_env = {
         **configure_drafter_runtime_env(config),
         **configure_compile_cache_runtime_env(config),
+        **configure_actor_presync_cache_runtime_env(config),
         **drafter_diagnostic_env(),
     }
     if diagnostic_env:
