@@ -1,0 +1,115 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The DSV4 router must renormalize exactly like the serving contract.
+
+Serving reads ``config.norm_topk_prob`` (default true) for the fused top-k
+renormalization. Training previously assumed the default unconditionally, so a
+checkpoint shipping ``norm_topk_prob=false`` trained a different routing
+distribution than it served.
+"""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from verl_speco.models.dsv4_dspark import _BackboneConfig
+from verl_speco.models.dsv4_dspark.backbone.moe import Router
+
+
+def _backbone_config(**overrides):
+    values = dict(
+        hidden_size=8,
+        rms_norm_eps=1e-6,
+        num_hidden_layers=2,
+        dsv4_num_heads=2,
+        dsv4_head_dim=4,
+        dsv4_rope_head_dim=2,
+        dsv4_q_lora_rank=4,
+        dsv4_o_lora_rank=4,
+        dsv4_o_groups=1,
+        dsv4_rope_theta=10000.0,
+        dsv4_rope_factor=1.0,
+        dsv4_original_seq_len=4096,
+        dsv4_beta_fast=32.0,
+        dsv4_beta_slow=1.0,
+        dsv4_n_routed_experts=4,
+        dsv4_n_shared_experts=1,
+        dsv4_n_activated_experts=2,
+        dsv4_moe_inter_dim=16,
+        dsv4_score_func="softmax",
+        dsv4_route_scale=1.0,
+        dsv4_swiglu_limit=10.0,
+        dsv4_hc_mult=4,
+        dsv4_hc_sinkhorn_iters=20,
+        dsv4_hc_eps=1e-6,
+    )
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def _router(score_func="softmax", norm_topk_prob=None):
+    cfg = SimpleNamespace(
+        n_activated_experts=2,
+        route_scale=1.0,
+        score_func=score_func,
+        n_routed_experts=4,
+        hidden_size=8,
+    )
+    if norm_topk_prob is not None:
+        cfg.norm_topk_prob = norm_topk_prob
+    return Router(cfg)
+
+
+def test_backbone_config_forwards_norm_topk_prob():
+    """The plain-attribute backbone config must carry the serving flag."""
+    assert (
+        _BackboneConfig(_backbone_config(norm_topk_prob=False)).norm_topk_prob is False
+    )
+    assert _BackboneConfig(_backbone_config(norm_topk_prob=True)).norm_topk_prob is True
+    # An explicit null counts as "unset"; the serving default is true.
+    assert _BackboneConfig(_backbone_config(norm_topk_prob=None)).norm_topk_prob is True
+
+
+def test_backbone_config_defaults_to_serving_true_when_absent():
+    assert _BackboneConfig(_backbone_config()).norm_topk_prob is True
+
+
+def test_router_softmax_renormalizes_only_when_configured():
+    torch.manual_seed(0)
+    inputs = torch.randn(5, 8)
+
+    default = _router("softmax")
+    assert default.renormalize is True
+    weights_default, _ = default(inputs)
+    assert torch.allclose(weights_default.sum(-1), torch.ones(5), atol=1e-5)
+
+    disabled = _router("softmax", norm_topk_prob=False)
+    assert disabled.renormalize is False
+    weights_disabled, _ = disabled(inputs)
+    # Top-2 of a 4-way softmax cannot sum to one without renormalization.
+    assert not torch.allclose(weights_disabled.sum(-1), torch.ones(5), atol=1e-5)
+
+
+def test_router_sqrtsoftplus_always_renormalizes():
+    torch.manual_seed(0)
+    router = _router("sqrtsoftplus")
+    assert router.renormalize is True
+    weights, _ = router(torch.randn(5, 8))
+    assert torch.allclose(weights.sum(-1), torch.ones(5), atol=1e-5)
+
+
+def test_router_rejects_unnormalized_non_softmax_scoring():
+    """Serving asserts "DeepseekV4 routing always renormalizes" for sqrtsoftplus."""
+    with pytest.raises(ValueError, match="norm_topk_prob=true"):
+        _router("sqrtsoftplus", norm_topk_prob=False)

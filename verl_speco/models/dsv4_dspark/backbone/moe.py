@@ -35,6 +35,17 @@ class Router(nn.Module):
         self.topk = cfg.n_activated_experts
         self.route_scale = cfg.route_scale
         self.score_func = cfg.score_func
+        # Serving renormalizes the selected top-k weights according to the
+        # checkpoint's ``norm_topk_prob`` flag (default True). Forward it
+        # explicitly: a packaging that sets it false must be reproduced in
+        # training, not silently trained against the serving default.
+        self.renormalize = bool(getattr(cfg, "norm_topk_prob", True))
+        if self.score_func != "softmax" and not self.renormalize:
+            raise ValueError(
+                f"scoring_func={self.score_func!r} requires norm_topk_prob=true "
+                "(the serving router always renormalizes); refusing to train a "
+                "routing scale that serving cannot reproduce."
+            )
         self.weight = nn.Parameter(torch.empty(cfg.n_routed_experts, cfg.hidden_size))
         # Explicit init: an uninitialized ``torch.empty`` router gives degenerate
         # (constant or garbage) logits, collapsing every token onto the same few
@@ -59,7 +70,11 @@ class Router(nn.Module):
         selection = scores + self.bias.float()
         indices = selection.topk(self.topk, dim=-1)[1]
         weights = scores.gather(1, indices)
-        if self.score_func != "softmax":
+        # Serving contract: the returned weight is the UNBIASED score (bias
+        # steers selection only — noaux_tc). sqrtsoftplus weights are always
+        # renormalized; softmax weights are renormalized exactly when the
+        # checkpoint sets ``norm_topk_prob`` (vllm_topk_softmax(..., renormalize)).
+        if self.score_func != "softmax" or self.renormalize:
             weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-8)
         weights = weights * self.route_scale
         if self._balance and self.training:
