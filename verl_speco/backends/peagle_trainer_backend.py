@@ -119,6 +119,11 @@ class PEagleTrainingModel(nn.Module):
             getattr(draft.config, "mask_token_id", draft.vocab_size - 1)
         )
         selected_token_ids = draft.selected_token_ids().to(input_ids.device)
+        draft_to_target = torch.arange(
+            draft.draft_vocab_size, device=input_ids.device, dtype=torch.long
+        ) + draft.d2t.to(input_ids.device, dtype=torch.long)
+        target_vocab_size = int(draft.t2d.numel())
+        t2d = draft.t2d.to(input_ids.device, dtype=torch.bool)
 
         batch_size, seq_len = input_ids.shape
         device = input_ids.device
@@ -162,6 +167,9 @@ class PEagleTrainingModel(nn.Module):
                     attention_mask[b].sum().clamp_min(1).reshape(1).to(device)
                 )
             loss_positions = row_loss_mask[0, orig_positions].bool()
+            true_labels = torch.full_like(input_ids[b], -1)
+            true_labels[:-1] = input_ids[b, 1:]
+            labels = true_labels[orig_positions]
 
             is_depth0 = depth == 0
             mask_hidden_proj = draft.masked_projected_hidden()  # [1, H]
@@ -201,12 +209,14 @@ class PEagleTrainingModel(nn.Module):
             loss_num = loss_num + (elementwise * mask_f).sum()
             loss_den = loss_den + mask_f.sum()
             with torch.no_grad():
+                safe_labels = labels.clamp(min=0, max=target_vocab_size - 1)
+                in_vocab = (
+                    (labels >= 0) & (labels < target_vocab_size) & t2d[safe_labels]
+                )
+                draft_target_top1 = draft_to_target[logits.argmax(dim=-1)]
                 correct = (
                     correct
-                    + (
-                        (logits.argmax(dim=-1) == draft_target_logits.argmax(dim=-1))
-                        & loss_positions
-                    )
+                    + ((draft_target_top1 == labels) & in_vocab & loss_positions)
                     .float()
                     .sum()
                 )

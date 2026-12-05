@@ -117,6 +117,8 @@ def test_eagle3_lk_metrics_ignore_log_cadence(standalone_metrics, lk_loss_type):
     logits = torch.nn.Parameter(torch.zeros(1, 2, 3))
     class Model:
         t2d = torch.ones(3, dtype=torch.bool)
+        d2t = torch.zeros(3, dtype=torch.long)
+        draft_vocab_size = 3
         def __call__(self, **kw):
             return dict(logits=[logits], position_masks=[torch.ones(1, 2)])
     batch = dict(input_ids=torch.zeros(1, 2, dtype=torch.long), hidden_states=torch.zeros(1, 2, 3),
