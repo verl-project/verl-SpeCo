@@ -1482,6 +1482,28 @@ def test_dspark_target_argmax_ce_requires_target_hidden_states():
         )
 
 
+def test_from_dspark_dict_loads_yarn_checkpoint_with_context_length() -> None:
+    pytest.importorskip("transformers")
+    from verl_speco.models.dspark.configuration_dspark import DSparkConfig
+
+    config = DSparkConfig.from_dspark_dict(
+        {
+            "max_position_embeddings": 262144,
+            "rope_parameters": {
+                "rope_type": "yarn",
+                "rope_theta": 10000000.0,
+                "factor": 32.0,
+                "original_max_position_embeddings": 8192,
+                "beta_fast": 32.0,
+                "beta_slow": 1.0,
+            },
+        }
+    )
+
+    assert config.max_position_embeddings == 262144
+    assert config.rope_theta == 10000000.0
+
+
 def test_from_dspark_dict_normalizes_transformer_layer_config() -> None:
     config = DSparkConfig.from_dspark_dict(
         {
