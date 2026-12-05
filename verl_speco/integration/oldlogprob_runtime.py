@@ -333,9 +333,8 @@ def _oldlogprob_hidden_object_ref_enabled(micro_batch: Any) -> bool:
 
 
 def _is_sparse_sp_non_source_context(context: dict[str, Any]) -> bool:
-    return (
-        bool(context.get("sparse_sp_merge"))
-        and int(context.get("sp_rank", 0) or 0) != 0
+    return bool(context.get("sparse_sp_merge")) and (
+        int(context.get("sp_rank", 0) or 0) != 0 or context.get("cp_rank", 0) != 0
     )
 
 
@@ -1775,6 +1774,16 @@ def _select_rows_from_local_hidden(context: dict[str, Any], hidden: Any):
 
     started = time.perf_counter()
     hidden = _extract_hidden_tensor(hidden)
+    if context.get("cp_size", 1) > 1 and (
+        hidden is None
+        or hidden.dim() != 2
+        or hidden.size(0) != context.get("cp_local_hidden_rows")
+    ):
+        shape = tuple(hidden.shape) if hidden is not None else None
+        raise RuntimeError(
+            f"SPECO CP hidden shape {shape} does not match packed shard rows "
+            f"{context.get('cp_local_hidden_rows')}"
+        )
     try:
         if hidden is None:
             return None
@@ -2127,10 +2136,22 @@ def _merge_sp_selected(context: dict[str, Any], selected: Any):
         if context.get("sparse_sp_merge") and context.get("sp_group") is not None:
             started = time.perf_counter()
             gathered = _gather_sparse_sp_selected_to_source(context, selected)
+            use_cp = context.get("cp_size", 1) > 1
+            if use_cp:
+                from .oldlogprob_cp import merge_cp_rows
+
+                selected = merge_cp_rows(
+                    context,
+                    gathered,
+                    selected["rows"].device,
+                    _gather_sparse_sp_selected_to_source,
+                )
             context.setdefault("timing_us", {}).setdefault("sp_merge", 0.0)
             context["timing_us"]["sp_merge"] += (
                 time.perf_counter() - started
             ) * 1_000_000.0
+            if use_cp:
+                return selected, None
             if gathered is None:
                 return None, None
             rows, batch_indices, row_indices = gathered
@@ -2984,7 +3005,13 @@ def _build_megatron_selection_context(
     local_3d_batch_indices = []
     local_3d_seq_positions = []
     selected_owner_rows: dict[int, list[int]] = {}
-    for batch_idx in range(batch_size):
+    # CP-local positions are set by the model pre-hook from PackedSeqParams.
+    use_packed_cp_layout = (
+        mpu is not None
+        and mpu.is_initialized()
+        and mpu.get_context_parallel_world_size() > 1
+    )
+    for batch_idx in range(0 if use_packed_cp_layout else batch_size):
         if not bool(collect_mask[batch_idx].item()):
             continue
         if compact_selected:
@@ -3190,6 +3217,11 @@ def _install_megatron_hidden_hooks(engine: Any, model: Any, micro_batch: Any) ->
         "stage_capture_keys": stage_capture_keys,
         "num_global_layers": num_global_layers,
     }
+    mpu = _megatron_mpu()
+    if mpu is not None and mpu.is_initialized():
+        from .oldlogprob_cp import install_packed_mapping
+
+        install_packed_mapping(model, context, micro_batch, mpu)
     for key, module in required_modules.items():
         context["handles"].append(
             module.register_forward_hook(_make_capture_hook(context, key))

@@ -793,3 +793,27 @@ def test_megatron_aggregation_preserves_fixed_microbatch_rows(monkeypatch):
     assert dynamic[refs_key] == ["ref-a", None, None, None, None, "ref-b"]
     assert dynamic[meta_key] == [meta_a, None, None, None, None, meta_b]
     assert dynamic["_speco_microbatch_indices"] == indices
+
+@pytest.mark.parametrize(
+    ("layout", "expected_positions"),
+    [
+        ("contiguous", ((0, 1, 2, 3), (4, 5, 6, 7), (8, 9, 10, 11), (12, 13, 14, 15))),
+        ("zigzag", ((0, 1, 2, 3), (12, 13, 14, 15), (4, 5, 6, 7), (8, 9, 10, 11))),
+    ],
+)
+def test_packed_cp_hidden_windows_preserve_requested_positions(
+    layout, expected_positions
+):
+    from verl_speco.integration.oldlogprob_cp import packed_row_map
+
+    requests = [(0, index, index) for index in range(16)]
+    for rank, expected in enumerate(expected_positions):
+        cp_rank, tp_rank = divmod(rank, 2)
+        rows, positions, batch_indices, requested_rows = packed_row_map(
+            [0, 16], layout, 2, cp_rank, 2, tp_rank, requests
+        )
+
+        assert rows == 4
+        assert positions == [0, 1, 2, 3]
+        assert batch_indices == [0, 0, 0, 0]
+        assert tuple(requested_rows) == expected
