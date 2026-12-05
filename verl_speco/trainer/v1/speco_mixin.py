@@ -53,6 +53,23 @@ def _plain_config(value):
         return value
 
 
+def _serialize_v1_worker_drafter_config(drafter_config):
+    """Serialize the drafter payload with its runtime sidecar locator.
+
+    V1's actor worker wrapper replaces ``VERL_SPECO_DRAFTER_CONFIG`` inside
+    the worker process. Preserve the run-scoped acceptance directory there so
+    the spawned vLLM EngineCore inherits the same locator as the trainer.
+    """
+    from verl_speco.integration.drafter_config_env import (
+        serialize_worker_drafter_config,
+    )
+
+    payload = _plain_config(drafter_config or {})
+    if not isinstance(payload, dict):
+        payload = {}
+    return serialize_worker_drafter_config(payload)
+
+
 def _unwrap_remote(cls):
     return getattr(cls, "__ray_actor_class__", cls)
 
@@ -88,9 +105,7 @@ class SpecoV1Mixin(V1BubbleMixin):
         vLLM rollout already has the required IPC receiver.  Add the narrow
         publish facade before the standalone replicas are created.
         """
-        serialized_drafter_config = json.dumps(
-            _plain_config(drafter_config or {}), sort_keys=True
-        )
+        serialized_drafter_config = _serialize_v1_worker_drafter_config(drafter_config)
         cached = getattr(
             SpecoV1Mixin, "_speco_v1_standalone_publish_worker_remote", None
         )
@@ -963,7 +978,7 @@ class SpecoV1Mixin(V1BubbleMixin):
         )
 
         for role, worker_cls in list(self.role_worker_mapping.items()):
-            if role not in {Role.ActorRollout, Role.ActorRolloutRef}:
+            if role not in {Role.Actor, Role.ActorRollout, Role.ActorRolloutRef}:
                 continue
             raw = _unwrap_remote(worker_cls)
             bases = []
@@ -981,9 +996,8 @@ class SpecoV1Mixin(V1BubbleMixin):
                 {
                     "__module__": __name__,
                     "__doc__": raw.__doc__,
-                    "_speco_drafter_config_env": json.dumps(
-                        _plain_config(drafter_config or rollout.get("drafter", {})),
-                        sort_keys=True,
+                    "_speco_drafter_config_env": _serialize_v1_worker_drafter_config(
+                        drafter_config or rollout.get("drafter", {})
                     ),
                 },
             )

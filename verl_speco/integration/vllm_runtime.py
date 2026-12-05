@@ -4865,6 +4865,13 @@ class _SpecoVLLMHttpServerActorClass:
             if name in os.environ:
                 env_vars.setdefault(name, os.environ[name])
         env_vars[self._SETUP_HOOK_ENV_VAR] = self._SETUP_HOOK_PATH
+        # The HTTP server is a new Ray actor, not a child process of the
+        # rollout WorkerDict. Ray does not inherit WorkerDict's process env.
+        # Its EngineCore/model workers do inherit the HTTP actor env, so carry
+        # the run-scoped acceptance sidecar locator across this actor boundary.
+        drafter_env = get_drafter_config_env()
+        if drafter_env and _vllm_spec_decode_sidecar_dir():
+            env_vars.setdefault(SPECO_DRAFTER_CONFIG_ENV, drafter_env)
         runtime_env["env_vars"] = env_vars
         # Ray serializes per-actor runtime_env values as JSON before starting
         # the worker.  A callable works for ray.init(), but remains a raw
