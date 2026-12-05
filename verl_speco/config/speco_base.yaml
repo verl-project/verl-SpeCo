@@ -475,6 +475,8 @@ actor_rollout_ref:
         dflash_dpace_alpha: 0.5
         dspark_block_size: 7
         dspark_num_anchors: 32
+        # Sample full response blocks with up to 2048 available prefix tokens.
+        dspark_response_window_sampling: false
         dspark_loss_decay_gamma: 7.0
         # Hard pool: lowest request acceptance lengths among eligible scored rows.
         dspark_hard_candidate_ratio: 0.0
