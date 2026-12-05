@@ -196,6 +196,63 @@ def test_peagle_oov_labels_are_counted_as_misses(monkeypatch) -> None:
     assert float(correct) == 1.0
 
 
+def test_peagle_attention_backend_sdpa_and_eager_match() -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from copy import deepcopy
+
+    from verl_speco.models.peagle import LlamaForCausalLMPeagle
+
+    config = _tiny_peagle_config()
+    config.attention_backend = "sdpa"
+    model = LlamaForCausalLMPeagle(config).eval()
+    eager = deepcopy(model)
+    eager.config.attention_backend = "eager"
+
+    n = 4
+    anchor_pos = torch.arange(n)
+    depth = torch.zeros(n, dtype=torch.long)
+    mask = model.build_peagle_block_mask(
+        anchor_pos=anchor_pos,
+        depth=depth,
+        lengths=torch.tensor([n]),
+        total_seq_len=n,
+    )
+    assert isinstance(mask, torch.Tensor)
+    input_ids = torch.arange(n).unsqueeze(0)
+    hidden = torch.randn(1, n, config.hidden_size)
+    position_ids = torch.arange(n).unsqueeze(0)
+
+    kwargs = dict(
+        sampled_input_ids=input_ids,
+        sampled_projected_hidden=hidden,
+        position_ids=position_ids,
+        block_mask=mask,
+    )
+    with torch.no_grad():
+        sdpa_out = model.forward_peagle(**kwargs)
+        eager_out = eager.forward_peagle(**kwargs)
+
+    torch.testing.assert_close(sdpa_out, eager_out, rtol=1e-4, atol=1e-4)
+
+
+def test_peagle_auto_backend_is_dense_off_cuda() -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.peagle import LlamaForCausalLMPeagle
+
+    config = _tiny_peagle_config()
+    config.attention_backend = "auto"
+    model = LlamaForCausalLMPeagle(config)
+    mask = model.build_peagle_block_mask(
+        anchor_pos=torch.arange(4),
+        depth=torch.zeros(4, dtype=torch.long),
+        lengths=torch.tensor([4]),
+        total_seq_len=4,
+    )
+    assert isinstance(mask, torch.Tensor)
+
+
 def test_peagle_model_modules() -> None:
     pytest.importorskip("torch")
     pytest.importorskip("transformers")

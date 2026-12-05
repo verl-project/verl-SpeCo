@@ -26,6 +26,8 @@ from torch.distributed.checkpoint.state_dict import (
 )
 from torch.distributed.tensor import DTensor
 
+from verl_speco.utils.device import current_stream_sync
+
 logger = logging.getLogger(__name__)
 
 
@@ -127,7 +129,7 @@ def export_fsdp2_publish_state(
     # The CPU snapshot must be complete before serialization or later training.
     wait_started = time.perf_counter()
     for device in async_devices:
-        torch.cuda.current_stream(device).synchronize()
+        current_stream_sync(device)
     wait_s = time.perf_counter() - wait_started
     stats = {
         "entries": len(result),

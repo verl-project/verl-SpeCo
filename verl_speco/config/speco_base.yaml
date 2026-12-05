@@ -618,6 +618,9 @@ actor_rollout_ref:
         dsv4_dspark_random_init: false
         # EAGLE3 target layers whose hidden states are concatenated as drafter input.
         eagle3_target_layer_ids: null
+        # Draft attention backend: auto (CUDA flex / other SDPA), flex_attention,
+        # sdpa, or fa (EAGLE3 only). NPU should use sdpa/auto.
+        eagle3_attention_backend: auto
         # P-EAGLE (parallel drafting: COD-subsampled multi-depth forward + KL loss).
         peagle_num_draft_layers: 4
         peagle_num_aux_hidden_states: 3
@@ -627,6 +630,9 @@ actor_rollout_ref:
         peagle_down_sample_ratio_min: 0.2
         peagle_mask_token_id: null
         peagle_fc_norm: false
+        # auto -> flex_attention on CUDA, SDPA elsewhere; explicit overrides:
+        # flex_attention | sdpa | eager (NPU should use auto/sdpa).
+        peagle_attention_backend: auto
         # Domino (DFlash variant: causal GRU correction head + dual-logit curriculum).
         # Unset keys fall back to the matching dflash_* value.
         domino_block_size: 16
