@@ -2841,12 +2841,15 @@ def _find_megatron_layers_and_final_norm(engine: Any, model: Any):
         if eu is not None and all(eu is not existing for existing in roots):
             roots.append(eu)
 
-    # mcore GPTModel layout: decoder.layers + decoder.final_layernorm
+    # A multimodal wrapper can register a vision stack before the text decoder.
+    # Intermediate pipeline stages can legitimately lack the final language norm.
     for root in roots:
-        layers = _get_module_by_path(root, "decoder.layers")
-        if isinstance(layers, (nn.ModuleList, list, tuple)) and len(layers) > 0:
-            final_norm = _get_module_by_path(root, "decoder.final_layernorm")
-            if final_norm is not None:
+        for decoder_path in ("language_model.decoder", "decoder"):
+            layers = _get_module_by_path(root, f"{decoder_path}.layers")
+            if isinstance(layers, (nn.ModuleList, list, tuple)) and len(layers) > 0:
+                final_norm = _get_module_by_path(
+                    root, f"{decoder_path}.final_layernorm"
+                )
                 return list(layers), final_norm
 
     # Fallback: search named_modules for a ModuleList ending in "layers" or "h"
@@ -2854,6 +2857,14 @@ def _find_megatron_layers_and_final_norm(engine: Any, model: Any):
     # attribute names.
     for root in roots:
         for name, child in root.named_modules():
+            if set(name.split(".")) & {
+                "image_encoder",
+                "vision_encoder",
+                "vision_model",
+                "vision_tower",
+                "visual",
+            }:
+                continue
             if not isinstance(child, (nn.ModuleList, list, tuple)) or len(child) <= 0:
                 continue
             if not (name.endswith("layers") or name.endswith("h")):

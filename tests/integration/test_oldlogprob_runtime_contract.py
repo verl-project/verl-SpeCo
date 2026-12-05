@@ -817,3 +817,26 @@ def test_packed_cp_hidden_windows_preserve_requested_positions(
         assert positions == [0, 1, 2, 3]
         assert batch_indices == [0, 0, 0, 0]
         assert tuple(requested_rows) == expected
+
+
+@pytest.mark.parametrize("vision_field", ["vision_model", "visual"])
+@pytest.mark.parametrize("with_final_norm", [False, True])
+def test_megatron_capture_selects_language_decoder(vision_field, with_final_norm):
+    torch = pytest.importorskip("torch")
+    nn = torch.nn
+    model = nn.Module()
+    vision_stack = nn.Module()
+    vision_stack.layers = nn.ModuleList([nn.Identity()])
+    setattr(model, vision_field, vision_stack)
+    model.language_model = nn.Module()
+    decoder = model.language_model.decoder = nn.Module()
+    decoder.layers = nn.ModuleList([nn.Identity(), nn.Identity()])
+    if with_final_norm:
+        decoder.final_layernorm = nn.Identity()
+
+    layers, norm = oldlogprob_runtime._find_megatron_layers_and_final_norm(
+        SimpleNamespace(), model
+    )
+
+    assert layers == list(decoder.layers)
+    assert norm is getattr(decoder, "final_layernorm", None)
