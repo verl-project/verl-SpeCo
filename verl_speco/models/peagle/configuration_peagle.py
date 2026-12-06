@@ -15,6 +15,8 @@
 
 from transformers import LlamaConfig
 
+from ..rope_config import resolve_rope_config
+
 
 PEAGLE_ATTENTION_BACKENDS = {"auto", "flex_attention", "sdpa", "eager"}
 
@@ -68,6 +70,12 @@ class PeagleConfig(LlamaConfig):
     ):
         super().__init__(**kwargs)
         self.attention_backend = normalize_peagle_attention_backend(attention_backend)
+        rope_base, rope_scaling = resolve_rope_config(self)
+        self.rope_theta = rope_base
+        if rope_scaling is not None:
+            # Flatten v5/nested RoPE into the old LlamaRotaryEmbedding schema.
+            self.rope_scaling = rope_scaling
+            self.rope_parameters = {**rope_scaling, "rope_theta": rope_base}
         self.num_draft_layers = int(num_draft_layers)
         self.target_hidden_size = (
             int(target_hidden_size)

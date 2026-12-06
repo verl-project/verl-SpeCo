@@ -24,6 +24,7 @@ from transformers import (
 
 from .dflash import DFlashConfig
 from .eagle.llama_eagle import LlamaForCausalLMEagle3
+from .rope_config import strip_mrope_config
 
 
 _EAGLE3_ARCHITECTURE_ALIASES = {
@@ -185,6 +186,9 @@ def eagle3_draft_config_from_target(
         )
 
     config = target_config.to_dict()
+    # The draft is text-only and receives 2-D position ids. A copied VL mRoPE
+    # config would select LlamaMutiRotaryEmbedding and expect 3-D positions.
+    strip_mrope_config(config)
     config.update(
         {
             "architectures": ["LlamaForCausalLMEagle3"],

@@ -19,6 +19,8 @@ from typing import Any, Optional
 
 from transformers import PretrainedConfig
 
+from verl_speco.models.rope_config import resolve_rope_config
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_ROPE_THETA = 10000.0
@@ -67,33 +69,16 @@ def _warn_once_if_scaling_is_ignored(source: Any, rope_parameters: Any) -> None:
 
 
 def resolve_rope_theta(source: Any, default: float = DEFAULT_ROPE_THETA) -> float:
-    """Resolve the RoPE base from a config that may nest it under ``rope_parameters``.
+    """Resolve the RoPE base from a v4/v5 config, including nested rope blocks.
 
-    transformers 5 moved the RoPE base out of a top-level ``rope_theta`` and into
-    a ``rope_parameters`` dict. Released DFlash-family drafter checkpoints and
-    modern target configs carry only the nested spelling, so reading
-    ``rope_theta`` alone silently falls back to ``default``, which is three orders
-    of magnitude off for a model trained at 1e7. A top-level value still wins, so
-    a config this overlay wrote itself round-trips unchanged.
-    ``verl_speco.integration.sglang_patch`` bridges the same split on the serving
-    side.
-
-    Args:
-        source: A config object or a raw config mapping.
-        default: RoPE base to use when neither spelling carries one.
-
-    Returns:
-        float: The resolved RoPE base.
+    transformers 5 moved the base into ``rope_parameters``; Laguna-style configs
+    further nest it per layer type. Both spellings are flattened through
+    :func:`verl_speco.models.rope_config.resolve_rope_config`.
     """
-    rope_parameters = _lookup(source, "rope_parameters")
-    _warn_once_if_scaling_is_ignored(source, rope_parameters)
-    top_level = _lookup(source, "rope_theta")
-    if top_level is not None:
-        return float(top_level)
-    nested = _lookup(rope_parameters, "rope_theta")
-    if nested is not None:
-        return float(nested)
-    return float(default)
+
+    _warn_once_if_scaling_is_ignored(source, _lookup(source, "rope_parameters"))
+    base, _scaling = resolve_rope_config(source, default)
+    return base
 
 
 class DFlashConfig(PretrainedConfig):
