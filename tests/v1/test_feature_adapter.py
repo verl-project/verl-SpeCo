@@ -173,3 +173,24 @@ def test_async_prefetched_versions_reject_missing_mixed_and_future_heads(tmp_pat
     head.unlink()
     with pytest.raises(RuntimeError, match="missing"):
         validate_async_rollout_versions([{"target_version": 0}], {0: head}, 2)
+
+
+def test_versioned_head_reuses_readonly_wire_and_copies_mutable_storage():
+    import torch
+    from verl_speco.integration.tensor_wire import (
+        copy_versioned_head,
+        encode_cpu_tensors,
+    )
+
+    weight = torch.tensor([1.0])
+    wire = encode_cpu_tensors({"weight": weight})
+    entry = next(iter(wire.values()))["weight"]
+    payload = {"head_wire": wire, "weight": None}
+    copied = copy_versioned_head(payload)
+    copied_entry = next(iter(copied["head_wire"].values()))["weight"]
+    assert copied_entry["data"] is not entry["data"]
+    entry["data"].setflags(write=False)
+    copied = copy_versioned_head(payload)
+    copied_entry = next(iter(copied["head_wire"].values()))["weight"]
+    assert copied_entry is not entry
+    assert copied_entry["data"] is entry["data"]

@@ -1943,8 +1943,12 @@ def test_v1_sync_idle_worker_accepts_rollout_capture():
     SpecoV1Mixin._speco_validate_v1_training_config(config)
 
 
-@pytest.mark.parametrize("storage", ["disk", "memory", "background", "background_failure"])
-def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(monkeypatch, storage):
+@pytest.mark.parametrize(
+    "storage", ["disk", "memory", "background", "background_failure"]
+)
+def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(
+    monkeypatch, storage
+):
     from pathlib import Path
     import torch
     from types import SimpleNamespace
@@ -1955,9 +1959,13 @@ def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(monke
     background = storage in {"background", "background_failure"}
     if background:
         storage = "disk"
-    monkeypatch.setenv("SPECO_ASYNC_HEAD_WRITE_MAX_BYTES", str((1 << 20) if background else 0))
+    monkeypatch.setenv(
+        "SPECO_ASYNC_HEAD_WRITE_MAX_BYTES", str((1 << 20) if background else 0)
+    )
     monkeypatch.setenv("SPECO_ASYNC_HEAD_STORAGE", storage)
-    monkeypatch.setenv("SPECO_ASYNC_HEAD_MAX_BYTES", str((1 << 20) if storage == "memory" else 0))
+    monkeypatch.setenv(
+        "SPECO_ASYNC_HEAD_MAX_BYTES", str((1 << 20) if storage == "memory" else 0)
+    )
     calls = []
     weight = torch.tensor([1.0])
     config = _config(mode="colocate_async")
@@ -1987,6 +1995,7 @@ def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(monke
         calls.append(("publish", version))
         weight.add_(1)
         if version == 9:
+
             async def fail_after_await():
                 raise RuntimeError("partial publication")
 
@@ -2034,7 +2043,12 @@ def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(monke
                 assert calls[-1] == ("publish", 1)
                 assert isinstance(trainer._speco_async_head_paths[0], dict)
                 assert Path(trainer._speco_async_head_paths[1]).is_file()
-                assert load_versioned_head(trainer._speco_async_head_paths[0], 0)["weight"].item() == 1
+                assert (
+                    load_versioned_head(trainer._speco_async_head_paths[0], 0)[
+                        "weight"
+                    ].item()
+                    == 1
+                )
         finally:
             release.set()
             assert finished.wait(10)
@@ -2042,6 +2056,7 @@ def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(monke
         return
     trainer._speco_install_async_head_snapshots()
     try:
+
         def fail_save(payload, path):
             Path(path).write_bytes(b"incomplete snapshot")
             raise OSError("snapshot write failed")
@@ -2063,6 +2078,16 @@ def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(monke
                     trainer.checkpoint_manager.update_weights(0)
             assert not trainer._speco_async_head_paths
             assert all(call == "snapshot" for call in calls)
+        if storage == "disk":
+            with monkeypatch.context() as patch:
+                patch.setenv("SPECO_ASYNC_HEAD_MAX_BYTES", "1")
+                trainer.checkpoint_manager.update_weights = publish
+                trainer._speco_install_async_head_snapshots()
+                with pytest.raises(RuntimeError, match="configured_max_bytes=1"):
+                    trainer.checkpoint_manager.update_weights(0)
+                assert ("publish", 0) not in calls
+            trainer.checkpoint_manager.update_weights = publish
+            trainer._speco_install_async_head_snapshots()
         calls.clear()
         trainer.checkpoint_manager.update_weights(0)
         trainer.checkpoint_manager.update_weights(1)
@@ -2073,30 +2098,44 @@ def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(monke
         assert new["source_target_version"] == 1 and new["weight"].item() == 2
         # A prefetched version-zero request must still resolve version zero.
         assert (
-            load_versioned_head(trainer._speco_async_head_paths[0], 0)[
-                "weight"
-            ].item()
+            load_versioned_head(trainer._speco_async_head_paths[0], 0)["weight"].item()
             == 1
         )
-        history = max(1, int(config.actor_rollout_ref.rollout.drafter.training.get("sample_last_n_steps", 2))) + 1
-        trainer._speco_late_references = {"pending": ({"target_version": 0}, None, 0)}
+        history = (
+            max(
+                1,
+                int(
+                    config.actor_rollout_ref.rollout.drafter.training.get(
+                        "sample_last_n_steps", 2
+                    )
+                ),
+            )
+            + 1
+        )
+        trainer.global_steps = history
+        trainer._speco_late_references = {
+            "pending": ({"global_step": history, "target_version": 0}, None, 0)
+        }
         trainer.checkpoint_manager.update_weights(history)
-        assert 0 in trainer._speco_async_head_paths
+        late_head = load_versioned_head(trainer._speco_async_head_paths[0], 0)
+        assert late_head["weight"].item() == 1
         if storage == "memory":
             assert not list(Path(trainer._speco_async_head_directory.name).iterdir())
-        trainer._speco_late_references.clear()
         trainer.global_steps = history + 1
         trainer._speco_rollout_collected_target = (trainer.global_steps, 0)
         trainer.checkpoint_manager.update_weights(history + 1)
         assert 0 in trainer._speco_async_head_paths
-        trainer.global_steps += 1
+        trainer.global_steps = history * 2
         trainer.checkpoint_manager.update_weights(history + 2)
         assert not (Path(trainer._speco_async_head_directory.name) / "0.pt").exists()
         assert 0 not in trainer._speco_async_head_paths
         import asyncio
 
+        pending_publication = trainer.checkpoint_manager.update_weights(9)
+        with pytest.raises(RuntimeError, match="still in progress"):
+            trainer.checkpoint_manager.update_weights(10)
         with pytest.raises(RuntimeError, match="partial publication"):
-            asyncio.run(trainer.checkpoint_manager.update_weights(9))
+            asyncio.run(pending_publication)
         assert 9 in trainer._speco_async_head_paths
         before_retry = calls.copy()
         for version in (9, 10):
@@ -2190,6 +2229,7 @@ def test_fit_continues_cleanup_and_preserves_first_error(training_failed):
         Harness().fit(object())
     assert events == ["checkpoint", "shutdown", "reference"]
 
+
 def test_direct_owner_cursor_advances_only_after_commit():
     from contextlib import nullcontext
     from types import SimpleNamespace as NS
@@ -2204,20 +2244,34 @@ def test_direct_owner_cursor_advances_only_after_commit():
         return NS(collected=ok, collected_samples=int(ok), reason="test")
 
     scheduler = NS(prepare_collection_payload=lambda **kw: kw["owners"])
-    trainer = NS(global_steps=2, _speco_direct_sample_ids=set(), _speco_direct_collected_samples=0,
-                 _ray_get_if_needed=lambda x: x, _speco_bubble_training_lock=nullcontext,
-                 _speco_rollout_collection_source=lambda: "vllm",
-                 _speco_plan_drafter_collection=lambda _: NS(collect=True, collection_id="c"),
-                 _speco_bubble_collection_owner_ranks=lambda *, rollout_bootstrap: (2, 3),
-                 _speco_sglang_collection_owner_count=lambda *args: 4,
-                 _speco_dispatch_bucket_count=lambda: 4,
-                 _speco_get_drafter_scheduler=lambda: scheduler, _speco_execute_collection=execute)
+    trainer = NS(
+        global_steps=2,
+        _speco_direct_sample_ids=set(),
+        _speco_direct_collected_samples=0,
+        _ray_get_if_needed=lambda x: x,
+        _speco_bubble_training_lock=nullcontext,
+        _speco_rollout_collection_source=lambda: "vllm",
+        _speco_plan_drafter_collection=lambda _: NS(collect=True, collection_id="c"),
+        _speco_bubble_collection_owner_ranks=lambda *, rollout_bootstrap: (2, 3),
+        _speco_sglang_collection_owner_count=lambda *args: 4,
+        _speco_dispatch_bucket_count=lambda: 4,
+        _speco_get_drafter_scheduler=lambda: scheduler,
+        _speco_execute_collection=execute,
+    )
     for step, identity in [(2, "a"), (2, "b"), (2, "b"), (4, "c")]:
         trainer.global_steps = step
         SpecoRayPPOTrainer._speco_commit_runtime_drafter_samples(
-            trainer, [{"sample_id": identity, "global_step": step, "sample_ref": {"replica_rank": 0}}]
+            trainer,
+            [
+                {
+                    "sample_id": identity,
+                    "global_step": step,
+                    "sample_ref": {"replica_rank": 0},
+                }
+            ],
         )
     assert routed == [2, 3, 3, 2]
+
 
 def test_rollout_commit_invalidates_stale_bubble_batch_count():
     from types import SimpleNamespace
@@ -2244,4 +2298,6 @@ def test_rollout_commit_invalidates_stale_bubble_batch_count():
     plan = SimpleNamespace(source=DrafterCollectionSource.VLLM, source_global_step=4)
     payload = SimpleNamespace(raw_samples=1)
     outcome.collected_samples = 1
-    assert SpecoRayPPOTrainer._speco_execute_collection(trainer, plan, payload) is outcome
+    assert (
+        SpecoRayPPOTrainer._speco_execute_collection(trainer, plan, payload) is outcome
+    )

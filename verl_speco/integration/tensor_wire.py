@@ -157,6 +157,31 @@ def tensor_payload_bytes(tensors):
     return sum(t.numel() * t.element_size() for t in tensors.values())
 
 
+def copy_versioned_head(payload):
+    """Copy mutable head data and reuse immutable CPU wire storage."""
+    from copy import deepcopy
+
+    wire = payload.get("head_wire")
+    if payload.get("weight") is None and isinstance(wire, dict):
+        entries = wire.get(_MARKER)
+        if (
+            isinstance(entries, dict)
+            and entries
+            and all(
+                isinstance(entry, dict)
+                and isinstance(entry.get("data"), np.ndarray)
+                and not entry["data"].flags.writeable
+                for entry in entries.values()
+            )
+        ):
+            decode_cpu_tensors(wire)
+            return deepcopy(
+                payload,
+                {id(entry["data"]): entry["data"] for entry in entries.values()},
+            )
+    return deepcopy(payload)
+
+
 def save_versioned_head(path, payload):
     """Keep the Ray wire representation off the pickle path for local snapshots."""
     path = Path(path)
