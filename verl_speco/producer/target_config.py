@@ -71,9 +71,9 @@ def _as_positive_int(candidate: Any) -> int | None:
         value = int(candidate)
         return value if value > 0 else None
     if isinstance(candidate, numbers.Real):
-        value = float(candidate)
-        if math.isfinite(value) and value > 0 and value.is_integer():
-            return int(value)
+        real_value = float(candidate)
+        if math.isfinite(real_value) and real_value > 0 and real_value.is_integer():
+            return int(real_value)
         return None
     if isinstance(candidate, str):
         stripped = candidate.strip()

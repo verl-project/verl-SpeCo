@@ -58,6 +58,8 @@ def _reject_lilicorr_loss_override(training_cfg, key: str, default) -> None:
     value = training_cfg.get(key, default)
     if value is None:
         value = default
+    current: object
+    expected: object
     if isinstance(default, bool):
         current, expected = bool(value), bool(default)
     elif isinstance(default, (int, float)):
@@ -117,7 +119,7 @@ class LiLiCorrTrainingModel(DFlashTrainingModel):
         self.lilicorr_w_ce = float(lilicorr_w_ce)
         self.lilicorr_w_pen = float(lilicorr_w_pen)
         self.lilicorr_loss_chunk_anchors = (
-            None if loss_chunk_anchors in (None, 0) else int(loss_chunk_anchors)
+            int(loss_chunk_anchors) if loss_chunk_anchors else None
         )
 
     # Name-shadowing the base's ``None`` class attribute makes the block hook run.

@@ -1413,6 +1413,10 @@ def test_local_cache_command_preserves_logical_model_identity(tmp_path):
     original, cache = tmp_path / "source", tmp_path / "cache"
     original.mkdir()
     cache.mkdir()
+    for path in (original, cache):
+        (path / "config.json").write_text(
+            json.dumps({"num_hidden_layers": 36}), encoding="utf-8"
+        )
     args = [*_training_args(), f"actor_rollout_ref.model.path={original.as_posix()}",
             f"speco.draft_training.local_target_cache_path={cache.as_posix()}"]
     config = resolve_pipeline_config(args, environ={})
@@ -1458,6 +1462,10 @@ def test_corrupted_model_cache_never_starts_service(monkeypatch, tmp_path):
     source, cache = tmp_path / "source", tmp_path / "cache"
     source.mkdir()
     cache.mkdir()
+    for path in (source, cache):
+        (path / "config.json").write_text(
+            json.dumps({"num_hidden_layers": 36}), encoding="utf-8"
+        )
     (source / "weights.bin").write_bytes(b"good")
     (cache / "weights.bin").write_bytes(b"evil")
     args = [*_training_args(), f"actor_rollout_ref.model.path={source.as_posix()}",
@@ -1480,6 +1488,10 @@ def test_ray_pipeline_starts_vllm_from_verified_local_cache(monkeypatch, tmp_pat
     source, cache = tmp_path / "source", tmp_path / "cache"
     source.mkdir()
     cache.mkdir()
+    for path in (source, cache):
+        (path / "config.json").write_text(
+            json.dumps({"num_hidden_layers": 36}), encoding="utf-8"
+        )
     (source / "weights.bin").write_bytes(b"weights")
     (cache / "weights.bin").write_bytes(b"weights")
     args = [*_training_args(), f"actor_rollout_ref.model.path={source.as_posix()}",

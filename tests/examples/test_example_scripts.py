@@ -28,6 +28,8 @@ PPO_EXAMPLES = [
     if not script.name.endswith("_separate_training.sh")
     and not script.name.endswith("_sft.sh")
     and "_eval" not in script.name
+    # LiLiCorr uses the standalone TQ launcher, not verl_speco.main.
+    and "lilicorr" not in script.name
 ]
 
 

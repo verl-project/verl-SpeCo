@@ -29,7 +29,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
-from verl_speco.models.dflash import DFlashDraftModel, DFlashRMSNorm
+from verl_speco.models.dflash import DFlashConfig, DFlashDraftModel, DFlashRMSNorm
 from verl_speco.models.lilicorr.configuration_lilicorr import LiLiCorrConfig
 
 __all__ = [
@@ -245,7 +245,7 @@ class LiLiCorrHead(nn.Module):
 class LiLiCorrDraftModel(DFlashDraftModel):
     """DFlash backbone plus the LiLiCorr candidate-lattice head."""
 
-    config_class = LiLiCorrConfig
+    config_class: type[DFlashConfig] = LiLiCorrConfig
 
     def __init__(self, config: LiLiCorrConfig):
         super().__init__(config=config)
