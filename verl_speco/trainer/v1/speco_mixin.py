@@ -316,7 +316,9 @@ class SpecoV1Mixin(V1BubbleMixin):
             )
             wait_started = time.perf_counter()
             waited = self._speco_wait_pending_drafter_publish()
-            metrics["timing_s/drafter_v1_publish_submit"] = wait_started - submit_started
+            metrics["timing_s/drafter_v1_publish_submit"] = (
+                wait_started - submit_started
+            )
             metrics["timing_s/drafter_v1_publish_confirm"] = (
                 time.perf_counter() - wait_started
             )
@@ -1208,7 +1210,8 @@ class SpecoV1Mixin(V1BubbleMixin):
                 def finish_publication():
                     update_seconds = time.perf_counter() - update_started
                     cutoff = max(
-                        version - history + 1, self.__dict__.get("_speco_head_cutoff", 0)
+                        version - history + 1,
+                        self.__dict__.get("_speco_head_cutoff", 0),
                     )
                     prune_heads(cutoff, version)
                     self._speco_head_cutoff = cutoff
@@ -1218,7 +1221,9 @@ class SpecoV1Mixin(V1BubbleMixin):
                             sum(memory_sizes.values())
                             if memory_heads == "memory"
                             else sum(
-                                memory_sizes[v] if isinstance(path, dict) else path.stat().st_size
+                                memory_sizes[v]
+                                if isinstance(path, dict)
+                                else path.stat().st_size
                                 for v, path in paths.items()
                             )
                         )
@@ -1241,6 +1246,7 @@ class SpecoV1Mixin(V1BubbleMixin):
                     failed_publication_version = version
                     raise
                 if isawaitable(result):
+
                     async def await_publication():
                         nonlocal failed_publication_version
                         try:

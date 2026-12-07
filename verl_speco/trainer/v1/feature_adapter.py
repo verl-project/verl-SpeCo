@@ -70,7 +70,9 @@ def _rollout_hidden_isfinite(hidden):
     return hidden_states_are_finite(hidden)
 
 
-def validate_rollout_samples(batch, global_step, *, allow_stale=False, reject_misaligned=False):
+def validate_rollout_samples(
+    batch, global_step, *, allow_stale=False, reject_misaligned=False
+):
     """Fail closed on stale or misrouted TQ side-channel samples."""
     import torch
 
