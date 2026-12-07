@@ -28,6 +28,7 @@ launch/producer paths can share it without extra dependencies or import cycles.
 from __future__ import annotations
 
 import json
+import math
 import numbers
 import os
 from collections.abc import Mapping
@@ -58,16 +59,22 @@ _LEAF_TYPES: tuple[type, ...] = (
 def _as_positive_int(candidate: Any) -> int | None:
     """Return ``candidate`` as a positive ``int``, or ``None`` when unusable.
 
-    ``bool`` is rejected even though it is an ``int`` subclass, and ``float`` is
-    rejected rather than truncated so that ``40.5`` never silently becomes a
-    different depth. Strings are accepted only when they are plain decimal
-    digits, which keeps JSON quirks such as ``"40"`` working.
+    ``bool`` is rejected even though it is an ``int`` subclass. Integral
+    floats such as ``36.0`` are accepted for backward compatibility, and
+    fractional floats such as ``36.5`` are rejected rather than truncated.
+    Strings are accepted only when they are plain decimal digits, which keeps
+    JSON quirks such as ``"40"`` working.
     """
     if candidate is None or isinstance(candidate, bool):
         return None
     if isinstance(candidate, numbers.Integral):
         value = int(candidate)
         return value if value > 0 else None
+    if isinstance(candidate, numbers.Real):
+        value = float(candidate)
+        if math.isfinite(value) and value > 0 and value.is_integer():
+            return int(value)
+        return None
     if isinstance(candidate, str):
         stripped = candidate.strip()
         if stripped.isascii() and stripped.isdecimal():

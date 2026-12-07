@@ -2592,10 +2592,24 @@ def _load_target_depth(model_path: str, trust_remote_code: bool) -> int:
     # DeepSeek-V4.1 ships a custom ``deepseek_v41`` config that public
     # Transformers does not know yet. The depth rule lives in one shared
     # resolver (issue #169) so the launcher and hidden-feature capture agree;
-    # AutoConfig remains the fallback for hub ids / remote-code checkpoints.
+    # AutoConfig remains the fallback for hub ids / remote-code checkpoints,
+    # not for an existing local directory with an unusable config.
     depth = resolve_local_num_hidden_layers(model_path)
     if depth is not None:
         return depth
+
+    config_path = os.path.join(os.fspath(model_path), "config.json")
+    if os.path.isdir(model_path):
+        if os.path.isfile(config_path):
+            raise ValueError(
+                f"Target model config {config_path} exists but exposes no usable "
+                "positive num_hidden_layers (a positive integer under text_config "
+                "or at the top level is required)"
+            )
+        raise ValueError(
+            f"Target model directory {model_path} has no config.json; refusing "
+            "the AutoConfig fallback for an existing local directory"
+        )
 
     from transformers import AutoConfig
 

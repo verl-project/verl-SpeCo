@@ -2264,9 +2264,14 @@ def test_load_target_depth_accepts_top_level_config(tmp_path, monkeypatch):
     assert _load_target_depth(str(tmp_path), True) == 12
 
 
-def test_load_target_depth_falls_back_to_autoconfig(tmp_path, monkeypatch):
+def test_load_target_depth_rejects_malformed_local_config(tmp_path):
     (tmp_path / "config.json").write_text("{not-json", encoding="utf-8")
 
+    with pytest.raises(ValueError, match="exists but exposes no usable"):
+        _load_target_depth(str(tmp_path), True)
+
+
+def test_load_target_depth_falls_back_to_autoconfig_for_non_local_id(monkeypatch):
     class _TextConfig:
         num_hidden_layers = 7
 
@@ -2278,7 +2283,7 @@ def test_load_target_depth_falls_back_to_autoconfig(tmp_path, monkeypatch):
         lambda *args, **kwargs: _Config(),
     )
 
-    assert _load_target_depth(str(tmp_path), True) == 7
+    assert _load_target_depth("Qwen/Qwen3-4B", True) == 7
 
 
 def test_load_target_depth_uses_top_level_when_text_config_lacks_depth(
@@ -2299,23 +2304,13 @@ def test_load_target_depth_uses_top_level_when_text_config_lacks_depth(
     assert _load_target_depth(str(tmp_path), False) == 9
 
 
-def test_load_target_depth_ignores_unparseable_local_value(tmp_path, monkeypatch):
+def test_load_target_depth_rejects_unparseable_local_value(tmp_path):
     (tmp_path / "config.json").write_text(
         json.dumps({"num_hidden_layers": "not-a-number"}), encoding="utf-8"
     )
 
-    class _TextConfig:
-        num_hidden_layers = 7
-
-    class _Config:
-        text_config = _TextConfig()
-
-    monkeypatch.setattr(
-        "transformers.AutoConfig.from_pretrained",
-        lambda *args, **kwargs: _Config(),
-    )
-
-    assert _load_target_depth(str(tmp_path), True) == 7
+    with pytest.raises(ValueError, match="exists but exposes no usable"):
+        _load_target_depth(str(tmp_path), True)
 
 
 def test_load_target_depth_skips_non_positive_local_value(tmp_path, monkeypatch):

@@ -645,12 +645,19 @@ def _resolve_strict_local_depth(model_path: str) -> int | None:
     if depth is not None:
         return depth
 
-    config_path = Path(model_path) / "config.json"
+    model_dir = Path(model_path)
+    config_path = model_dir / "config.json"
     if config_path.is_file():
         raise ValueError(
             "Target model config %s exists but exposes no usable positive "
             "num_hidden_layers (a positive integer under text_config or at the "
             "top level is required)" % config_path
+        )
+    if model_dir.is_dir():
+        raise ValueError(
+            "Target model directory %s has no config.json; refusing the "
+            "max(target_layer_ids) + 3 fallback for an existing local directory"
+            % model_dir
         )
     return None
 
