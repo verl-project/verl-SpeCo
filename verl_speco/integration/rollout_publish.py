@@ -1458,10 +1458,15 @@ def export_actor_lm_head_weight(
     )
 
 
-def export_actor_embedding_weight(worker: Any) -> Optional[dict]:
+def export_actor_embedding_weight(
+    worker: Any, row_indices: Any = None
+) -> Optional[dict]:
     """Export the actor's input embedding weight (``embed_tokens.weight``)."""
     from verl_speco.trainer.target_embedding_sync import (
-        extract_actor_embedding_weight,
+        _normalize_row_indices,
+        _slice_rows_for_export,
+        actor_uses_lora,
+        extract_actor_embedding_snapshot,
         extract_embedding_from_named_tensors,
         is_fsdp1_module,
         resolve_embedding_parameter,
@@ -1477,21 +1482,18 @@ def export_actor_embedding_weight(worker: Any) -> Optional[dict]:
     actor_backend = actor_training_backend_name(config)
     rank = getattr(worker, "rank", None)
     engine = getattr(worker.actor, "engine", None)
-    has_lora = any(
-        _get_nested(config, (*prefix, "model", "lora_rank"), 0)
-        or _get_nested(config, (*prefix, "model", "lora_adapter_path"), None)
-        for prefix in ((), ("actor_rollout_ref",))
-    )
+    if actor_uses_lora(config):
+        raise ValueError(
+            "sync_target_embeddings is incompatible with LoRA actors "
+            "(lora_rank / lora_adapter_path): base actor embeddings are frozen "
+            "and LoRA adapter-only export does not contain embed_tokens.weight"
+        )
+    norm_rows = _normalize_row_indices(row_indices)
 
-    def _payload(name: str, weight: Any, strategy: str) -> Optional[dict]:
-        if weight is None:
+    def _payload(snap: Optional[dict], strategy: str) -> Optional[dict]:
+        if snap is None:
             return None
-        return {
-            "name": name,
-            "weight": weight,
-            "source_vocab_size": int(weight.shape[0]),
-            "export_strategy": strategy,
-        }
+        return {**snap, "export_strategy": strategy}
 
     if _is_veomni_actor_worker(worker):
         module = getattr(engine, "module", None) if engine is not None else None
@@ -1508,22 +1510,20 @@ def export_actor_embedding_weight(worker: Any) -> Optional[dict]:
             offload_model = offload_veomni_model_to_cpu
             load_veomni_model_to_gpu(module)
         try:
-            name, weight = extract_actor_embedding_weight(module, rank=rank)
+            snap = extract_actor_embedding_snapshot(
+                module, rank=rank, row_indices=norm_rows
+            )
         finally:
             if restore_cpu and offload_model is not None:
                 offload_model(module)
-        return _payload(name, weight, "veomni_direct")
+        return _payload(snap, "veomni_direct")
 
     get_per_tensor_param = getattr(engine, "get_per_tensor_param", None)
-    use_engine = bool(has_lora or actor_backend == "megatron")
+    use_engine = bool(actor_backend == "megatron")
     if use_engine and not callable(get_per_tensor_param):
-        if actor_backend == "megatron":
-            raise NotImplementedError(
-                "Megatron target embedding sync requires "
-                "actor.engine.get_per_tensor_param()"
-            )
-        raise RuntimeError(
-            "LoRA target embedding sync requires actor.engine.get_per_tensor_param()"
+        raise NotImplementedError(
+            "Megatron target embedding sync requires "
+            "actor.engine.get_per_tensor_param()"
         )
 
     if not use_engine:
@@ -1531,8 +1531,10 @@ def export_actor_embedding_weight(worker: Any) -> Optional[dict]:
             if not isinstance(cand, torch.nn.Module):
                 continue
             if is_fsdp1_module(cand):
-                name, weight = extract_actor_embedding_weight(cand, rank=rank)
-                return _payload(name, weight, "direct_fsdp1")
+                snap = extract_actor_embedding_snapshot(
+                    cand, rank=rank, row_indices=norm_rows
+                )
+                return _payload(snap, "direct_fsdp1")
             try:
                 _, param = resolve_embedding_parameter(cand)
             except ValueError as exc:
@@ -1546,9 +1548,11 @@ def export_actor_embedding_weight(worker: Any) -> Optional[dict]:
                 and callable(get_per_tensor_param)
             ):
                 break
-            name, weight = extract_actor_embedding_weight(cand, rank=rank)
+            snap = extract_actor_embedding_snapshot(
+                cand, rank=rank, row_indices=norm_rows
+            )
             return _payload(
-                name, weight, "direct_dtensor" if is_dtensor else "direct_module"
+                snap, "direct_dtensor" if is_dtensor else "direct_module"
             )
 
     if callable(get_per_tensor_param):
@@ -1559,8 +1563,22 @@ def export_actor_embedding_weight(worker: Any) -> Optional[dict]:
         name, selected = extract_embedding_from_named_tensors(per_tensor_param)
         if rank not in (None, 0):
             return None
-        weight = selected.detach().to(device="cpu", copy=True).contiguous()
-        return _payload(name, weight, "engine_full_param")
+        sliced, exported_rows, source_vocab = _slice_rows_for_export(
+            selected, norm_rows
+        )
+        weight = sliced.detach().to(device="cpu", copy=True).contiguous()
+        return _payload(
+            {
+                "name": name,
+                "weight": weight,
+                "row_indices": exported_rows,
+                "source_vocab_size": source_vocab,
+                "selected_rows": (
+                    int(exported_rows.numel()) if exported_rows is not None else 0
+                ),
+            },
+            "engine_full_param",
+        )
 
     raise ValueError(
         "Unable to locate actor input embedding weight (embed_tokens.weight)"
@@ -1699,8 +1717,14 @@ class DraftWeightPublishMixin:
         return payload
 
     @register(dispatch_mode=getattr(Dispatch, "ONE_TO_ALL", None))
-    def get_actor_embedding_weight(self):
-        return export_actor_embedding_weight(self)
+    def get_actor_embedding_weight(self, row_indices: Any = None):
+        return export_actor_embedding_weight(self, row_indices=row_indices)
+
+    @register(dispatch_mode=getattr(Dispatch, "ONE_TO_ALL", None), blocking=False)
+    def get_actor_embedding_weight_async(self, row_indices: Any = None):
+        # Export remains serialized on the actor worker; caller must fence
+        # completion before mutating actor weights during PPO update.
+        return export_actor_embedding_weight(self, row_indices=row_indices)
 
     @register(dispatch_mode=getattr(Dispatch, "ONE_TO_ALL", None))
     def get_actor_lm_head_export_capability(self):

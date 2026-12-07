@@ -331,9 +331,21 @@ class V1BubbleMixin:
                 wall_started,
                 self._speco_bubble_clock().now(),
             )
-        sync_emb = getattr(self, "_speco_sync_target_embeddings_weight", None)
-        if callable(sync_emb):
-            metrics.update(sync_emb(None))
+        if (
+            callable(getattr(self, "_speco_target_embedding_sync_enabled", None))
+            and self._speco_target_embedding_sync_enabled()
+        ):
+            emb_metrics, pending_emb = self._speco_start_target_embedding_weight_sync(
+                None, async_prefetch=True
+            )
+            metrics.update(emb_metrics)
+            if pending_emb is not None:
+                self._pending_target_embedding_sync = pending_emb
+                # Fence only the actor-side export before separate_async's
+                # finally block restores live weights; worker dispatch stays async.
+                metrics.update(
+                    self._speco_poll_target_embedding_prefetch(block_fetch=True)
+                )
         self._speco_record_rollout_idle_metrics(metrics)
 
     def _speco_finish_target_lm_head_weight_sync(self, pending):

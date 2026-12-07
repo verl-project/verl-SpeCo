@@ -64,11 +64,8 @@ def load_checkpoint(model_path: str, key: str) -> torch.Tensor:
         return state_dict[key]
 
 
-_EMBEDDING_KEY_CANDIDATES = (
-    "model.language_model.embed_tokens.weight",
-    "language_model.model.embed_tokens.weight",
-    "model.text_model.embed_tokens.weight",
-    "model.embed_tokens.weight",
+from verl_speco.trainer.target_embedding_sync import (
+    CANONICAL_EMBEDDING_PARAM_NAMES as _EMBEDDING_KEY_CANDIDATES,
 )
 
 

@@ -402,9 +402,16 @@ actor_rollout_ref:
         target_lm_head_row_restricted_sync: true
         # Optional online co-training sync of Actor input embeddings into the
         # frozen drafter embedding table (disabled by default for zero overhead).
+        # Captures pre-update Actor embeddings at global_step (pi_old) and
+        # includes embed_tokens.weight in drafter hot publish payloads.
         sync_target_embeddings: false
         # Sync Actor embeddings every N global steps when enabled (>= 1).
         sync_target_embeddings_interval: 1
+        # Restrict embedding transfer to unique input_ids observed in the
+        # active training buffer (falls back to full vocab when unavailable).
+        # Default false so hot-published drafter embeddings remain consistent
+        # across the full vocabulary for unseen rollout tokens.
+        sync_target_embeddings_row_restricted: false
         logits_topk: 128
         logits_sparse_min_intersection: 1
         logits_sparse_min_mass: null

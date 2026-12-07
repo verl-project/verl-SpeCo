@@ -2010,22 +2010,45 @@ class SpecoWorker(Worker):
     def sync_target_embeddings_weight(
         self, payload: Optional[dict], global_step: Optional[int] = None
     ):
+        worker_id = str(self.rank)
+
+        def acknowledge(res: dict) -> dict:
+            enriched = dict(res)
+            enriched.setdefault("worker_id", worker_id)
+            return enriched
+
         if not self.enable_drafter:
-            return {"accepted": False, "applied": False, "reason": "disabled"}
+            return acknowledge(
+                {"accepted": False, "applied": False, "reason": "disabled"}
+            )
         if not self.in_drafter_train_group or self.trainer is None:
-            return {
-                "accepted": False,
-                "applied": False,
-                "reason": "not_in_training_group",
-            }
+            return acknowledge(
+                {
+                    "accepted": False,
+                    "applied": False,
+                    "reason": "not_in_training_group",
+                }
+            )
         if not payload:
-            return {"accepted": False, "applied": False, "reason": "missing_payload"}
+            return acknowledge(
+                {"accepted": False, "applied": False, "reason": "missing_payload"}
+            )
+        target_worker_ids = payload.get("target_worker_ids")
+        if target_worker_ids and worker_id not in {
+            str(wid) for wid in target_worker_ids
+        }:
+            return acknowledge(
+                {"accepted": False, "applied": False, "reason": "not_target_worker"}
+            )
         weight = payload.get("weight")
         defer_device_apply = bool(payload.get("defer_device_apply", False))
         result = self.trainer.sync_target_embeddings_weight(
             weight,
             global_step=global_step,
             defer_device_apply=defer_device_apply,
+            row_indices=payload.get("row_indices"),
+            source_vocab_size=payload.get("source_vocab_size"),
+            protected_target_versions=payload.get("protected_target_versions"),
         )
         if self.is_drafter_group_leader:
             logger.debug(
@@ -2035,7 +2058,20 @@ class SpecoWorker(Worker):
                 global_step,
                 result,
             )
-        return result
+        return acknowledge(result)
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def get_drafter_target_embedding_row_indices(self):
+        if (
+            not self.enable_drafter
+            or not self.in_drafter_train_group
+            or self.trainer is None
+        ):
+            return None
+        getter = getattr(self.trainer, "get_target_embedding_row_indices", None)
+        if not callable(getter):
+            return None
+        return getter()
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def get_drafter_target_lm_head_row_indices(self):
@@ -2774,6 +2810,10 @@ class SpecoWorker(Worker):
             return result
         started = time.perf_counter()
         trainer._apply_pending_target_lm_head_weight()
+        if getattr(trainer, "_pending_target_embedding_weight", None) is not None:
+            trainer._apply_pending_target_embedding_weight(
+                record_for_training_rpc=True
+            )
         # A device-copy enqueue is not proof of an applied head. This fence is
         # scoped to the writer at the safe point, not the rollout idle window.
         if hasattr(trainer.device_module, "synchronize"):
@@ -3627,8 +3667,21 @@ class SpecoWorker(Worker):
                     self.trainer, "_last_target_embedding_sync_metrics", None
                 )
                 if embed_sync_metrics:
-                    result.update(embed_sync_metrics)
-                    self.trainer._last_target_embedding_sync_metrics = {}
+                    metrics_step = getattr(
+                        self.trainer, "_last_target_embedding_sync_metrics_step", None
+                    )
+                    plan_step = training_plan.get(
+                        "required_target_version",
+                        training_plan.get("source_global_step"),
+                    )
+                    if (
+                        metrics_step is None
+                        or plan_step is None
+                        or int(metrics_step) == int(plan_step)
+                    ):
+                        result.update(embed_sync_metrics)
+                        self.trainer._last_target_embedding_sync_metrics = {}
+                        self.trainer._last_target_embedding_sync_metrics_step = None
                 if coordinated_idle:
                     received_perf = getattr(
                         self, "_drafter_reclaim_received_perf", None
