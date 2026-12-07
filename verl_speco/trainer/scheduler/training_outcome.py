@@ -89,6 +89,11 @@ def _forward_block_metrics(
 ) -> dict[str, float]:
     """Mean of whitelisted ``<prefix>/<suffix>`` scalars across worker results.
 
+    ``opd/replay_*`` remain per-worker mean filter-visit counts. They are
+    not unique dataset counts: replicated TP/SP ranks and repeated optimizer
+    draws can observe the same sample, so summing ranks would overcount.
+    Status/preflight queries do not record visits.
+
     Keys are kept verbatim (including their block prefix) so DSpark's
     ``dspark/confidence_*`` and DFlash's ``dflash/...`` metrics retain their
     namespace. Non-numeric values are skipped.

@@ -1,11 +1,11 @@
 # Draft-OPD 适配 verl V1 Trainer 设计文档
 
-Last updated: 2026-11-19
+Last updated: 2026-12-07
 
 状态：草案 v0.1。范围：把已在 legacy trainer（`SpecoRayPPOTrainer`）上交付的 Draft-OPD L1（真实验证轨迹 + CE/E2E-TV，可叠加 VAT）接入 `--config-name=speco_v1_trainer` 的 V1 trainer（上游 `release/v0.9.0` 的 `verl.trainer.ppo.v1`）。
 前置文档：`docs/draft_opd_vat_spark_design.md`（算法设计）、`docs/drafter_opd_gpu_implementation.md`（legacy L1 实现）、`docs/bubble_time_v1.md`（V1 生命周期）。
 
-本文所有结论来自静态阅读本仓库和 `.pytest_cache/review-ci/upstream-verl`（上游 V1 源码快照），没有运行 GPU/NPU 实验。
+本文最初的设计结论来自静态阅读本仓库和上游 V1 源码快照。下方的实现状态包含后续 CPU 回归验证；PR 中由提交者报告的 GPU 性能结果与这些 CPU 验证分开说明，不视为由本文测试复现。
 
 ---
 
@@ -109,7 +109,7 @@ for item in outputs:
 
 - 单个输出：行为与现有 `merge_turn_traces` 完全相同（同样做全量 digest 校验，失败报错）。
 - 多个输出：对每个 turn，按 `prefix_digest` 与 `prompt_length + response_length` 找到 token 前缀与之匹配的输出（`ids[:end]` 的 digest 相等），归入该输出。一个 turn 匹配零个输出时报错（证据丢失）。匹配多个输出时，归入最后一个匹配的输出，且不允许重复使用。
-- P1 中多输出仍通过配置项 `drafter_opd.allow_multi_output_agent_loop=false` 默认拒绝：检测到 list 长度大于 1 时报错，说明需要 P3。匹配逻辑先实现并测试，打开开关前需要用真实多输出 loop 验证。
+- 当前版本仅支持单输出（含 singleton list）；OPD 开启或存在 turn trace 时，list 长度大于 1 直接报错。不存在 `allow_multi_output_agent_loop` 开关，多输出支持需要独立实现与验证。
 
 这样单输出路径零行为变化，多输出路径从 `AttributeError` 变为明确报错。
 
@@ -168,7 +168,7 @@ GPU 冒烟：两个新示例各跑 3–5 步，成功标准是 `<算法>/opd/tra
 定义两个按样本计算的滞后量，在 `_speco_v1_batch_data` 中从 TQ tag 与 trace 读出并写入 `non_tensor_batch`：
 
 - **target 滞后** `policy_lag = (global_steps - 1) - min_global_steps`。`min_global_steps` 是上游 tag（`agent_loop_tq.py:216`），表示生成该轨迹最早使用的权重版本。old-logprob 在 sync/colocate_async 使用 step 开始时的 actor，在 separate_async 使用快照槽 0，三者都对应版本 `global_steps - 1`。实现时要用测试固定这个对应关系：V1 sync 下 `policy_lag` 恒为 0。
-- **drafter 滞后** `drafter_lag = 当前 drafter 版本 - min(各段 drafter_revision_min)`。需要先让 serving revision 在普通训练中也有意义：drafter_opd 开启时，在 `_speco_finalize_v1_drafter_publish` 成功发布后调用已有的 `speco_set_serving_drafter_revision`（freeze 路径已经这样做，`speco_mixin.py:304-313`）。某段 `min != max` 时，说明请求中途换了 drafter，按 `max` 侧的滞后保守计算，并计入 `opd/mixed_revision_turns`。
+- **drafter 滞后** `drafter_lag = 当前 drafter 版本 - min(各段 drafter_revision_min)`。需要先让 serving revision 在普通训练中也有意义：drafter_opd 开启时，在 `_speco_finalize_v1_drafter_publish` 成功发布后调用已有的 `speco_set_serving_drafter_revision`（freeze 路径已经这样做，`speco_mixin.py:304-313`）。某段 `min != max` 时，说明请求中途换了 drafter，按最老 revision（各段 `lo` 的最小值）计算最大滞后，并计入 `opd/mixed_revision_turns`。
 
 新增配置（`training.drafter_opd`）：
 
@@ -179,7 +179,7 @@ max_drafter_staleness: 0    # 允许的 drafter 滞后
 
 门控规则：超过阈值的**样本**在采集计划中被排除，与 padding 一样不进入候选，并计入 `opd/stale_samples_skipped_{policy,drafter}`。**不**退化为 random anchor：legacy 的原则是 trace 缺失或无效就报错、不捏造证据；过期证据属于预期状态，丢弃比降级更不容易混淆实验。async 模式下默认阈值仍为 0，用户显式调大后才训练过期样本，并在指标中看到比例。
 
-P2 放开的配置：`trainer_mode ∈ {colocate_async, separate_async}`；`use_data_buffer=true` 仅在设置了 staleness 阈值时允许，且 replay 时按同一规则过滤（复用 `data_status_policy` 按 version 淘汰）。
+P2 放开的配置：`trainer_mode ∈ {colocate_async, separate_async}`；async 允许 `use_data_buffer=true`，policy/drafter staleness 阈值默认均为 0，也可显式设置非负整数；replay 在每次训练 batch 准备时重新按两条版本阈值过滤。sync 仍要求关闭 buffer 或 `sample_last_n_steps=1`。
 
 ### 6.3 发布时序
 
@@ -212,7 +212,7 @@ P2 放开的配置：`trainer_mode ∈ {colocate_async, separate_async}`；`use_
 | `verl_speco/integration/verify_trace.py` | `merge_turn_traces_for_outputs` | P1 |
 | `verl_speco/integration/agent_loop_runtime.py` | 两处 `_agent_loop_postprocess` 包装支持 list | P1 |
 | `verl_speco/integration/vllm_runtime.py` | 零 token 段不再 `KeyError`；abort 段长度一致性（视验证结果） | P2 |
-| `verl_speco/config/speco_base.yaml` | `drafter_opd.allow_multi_output_agent_loop`、`max_policy_staleness`、`max_drafter_staleness` | P1/P2 |
+| `verl_speco/config/speco_base.yaml` | `max_policy_staleness`、`max_drafter_staleness`；多输出直接拒绝 | P1/P2 |
 | `examples/run_qwen3-8b-opd_v1_drafter_{dflash,dspark}_vllm.sh` | 新增 V1 sync 示例 | P1 |
 | `tests/v1/test_drafter_opd_v1.py`（新增）、`tests/examples/test_example_scripts.py`、`ci/manual_examples.json` | 5.6 与 6.4 的测试 | P1/P2 |
 | `docs/drafter_opd_gpu_implementation.md` | 增加 V1 小节，链接本文 | P1 |
@@ -233,3 +233,33 @@ P2 放开的配置：`trainer_mode ∈ {colocate_async, separate_async}`；`use_
 
 - P1 是否需要覆盖多输出 agent loop？如果不需要，5.2 只做"list 长度大于 1 时报错"，匹配逻辑推迟到 P3。
 - async 模式下的默认 staleness 阈值（本文建议为 0，即只训练完全 on-policy 的样本，这在 colocate_async 下可能导致大部分样本被丢弃）。
+
+
+## Reviewer follow-up (2026-12-07)
+
+当前实现只支持 vLLM、old-logprob hidden collection、同步 drafter 执行与发布。
+Draft-OPD 与 SpecOPD 互斥；`separate_async.hybrid_rollout.enable_switch=true`
+尚不支持，配置初始化即拒绝。SGL hidden collection、`use_logits=true`、非法 OPD
+objective 参数也在 worker 创建前拒绝。
+
+- batch 转换先跳过 padding、空 prompt、长度不足 `train_rows + 1` 的 response，
+  再校验 trace 与版本。空 abort 不贡献 trace turn；可收集行缺 trace 仍报错，附带
+  step、batch index 和 request ID。
+- separate_async 只在最后一个 local update 的训练机会缓存 proximal head。
+  sync/colocate 使用 actor update 前已有的 head 导出；无训练机会的 collection 不导出。
+  缓存与正常导出均使用全词表和 VeOmni/NPU 的 `keep_model_on_device` 语义。
+- abort drain 默认有 120 秒总时限（含 abort RPC）；非 abort 的自然 drain 默认不设时限。
+  可显式提供正数 timeout；超时报 active request 数及两种 revision。
+- 外部/core abort 的 scheduler `finish_requests` 钩子清理 request store，不依赖再次
+  schedule；后续 finished-ID 清理幂等。streaming delta 不清理活跃请求。
+- `get_training_data_status/stats` 不记录 replay filter 次数。`opd/replay_*` 表示
+  每次训练 batch 准备中候选池的过滤访问次数，同一 item 可被多次访问；不是消费量或
+  唯一样本数。多 worker 汇总保持 **per-worker mean**，避免 TP/SP 复制样本被求和放大。
+  旧 trace 缺任一必要版本字段记 legacy skip；已存在但非法的版本报错，不静默吞掉。
+  初始 `current_rl_step=0` 的 target revision 采用 0。
+- colocate 自定义 sample-end 边界在支持该 API 的上游版本中停止 rollout profiling。
+
+比较工具的 `commands.json` 和 `summary.json` 中 `_experiment` 记录运行参数、顺序、
+两侧完整 resolved YAML、loss mode/系数、position weight、anchor 配置和逻辑 GPU/TP 资源。
+默认 DSpark 是完整方法比较，不能把提升单独归因于 trace；`--matched-full-vocab`
+仍不保证隔离全部因素。详见 GPU 实现说明的实验来源段落。

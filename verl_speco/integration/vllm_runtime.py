@@ -3289,6 +3289,23 @@ def patch_vllm_request_acceptance_stats() -> bool:
         )
         Scheduler.update_from_output = patched_update_from_output
 
+    original_finish_requests = getattr(Scheduler, "finish_requests", None)
+    if callable(original_finish_requests) and not getattr(
+        original_finish_requests, "_speco_request_acceptance_stats", False
+    ):
+
+        def patched_finish_requests(self, request_ids, *args, **kwargs):
+            # External/core aborts may never emit a scheduler terminal output.
+            # Release their accumulated evidence after the scheduler finishes
+            # them, even if no subsequent schedule() is called before sleep.
+            ids = [request_ids] if isinstance(request_ids, str) else list(request_ids)
+            result = original_finish_requests(self, ids, *args, **kwargs)
+            _pop_vllm_request_stats_for_ids(self, ids)
+            return result
+
+        setattr(patched_finish_requests, "_speco_request_acceptance_stats", True)
+        Scheduler.finish_requests = patched_finish_requests
+
     original_schedule = getattr(Scheduler, "schedule", None)
     if callable(original_schedule) and not getattr(
         original_schedule, "_speco_request_acceptance_stats", False
@@ -4293,11 +4310,17 @@ class _SpecoVLLMHttpServerMixin:
         self._speco_rollout_admission().close()
 
     async def speco_wait_rollout_idle(
-        self, abort_racing_requests=False, timeout_s=120.0
+        self, abort_racing_requests=False, timeout_s=None
     ):
         import asyncio
         import math
 
+        if timeout_s is None:
+            if not abort_racing_requests:
+                # Bubble's admitted requests are allowed to finish naturally.
+                await self._speco_rollout_admission().wait_idle()
+                return
+            timeout_s = 120.0
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("rollout drain timeout_s must be finite and positive")
         admission = self._speco_rollout_admission()

@@ -47,6 +47,7 @@ def config():
                         "speculative_algorithm": "DSPARK",
                         "training": {
                             "collect_hidden_states_from_old_logprob": True,
+                            "hidden_state_window_tokens_per_sample": 2,
                             "publish_async": False,
                             "drafter_opd": {
                                 "enable": True,
@@ -212,7 +213,7 @@ def trace(layout):
     }
 
 
-def tq_batch(monkeypatch, evidence, *, mode="sync", step=1, revision=0, policy_tag=0, opd=True, truncate=False):
+def tq_batch(monkeypatch, evidence, *, mode="sync", step=1, revision=0, policy_tag=0, opd=True, truncate=False, response_tokens=4, empty_width=False):
     # Deliberately long synthetic padding: it must not rely on the short-row rule.
     data = {
         "prompts": torch.tensor([[11, 12], [31, 32]]),
@@ -220,6 +221,20 @@ def tq_batch(monkeypatch, evidence, *, mode="sync", step=1, revision=0, policy_t
         "input_ids": torch.tensor([[11, 12, 21, 22, 23, 24], [31, 32, 41, 42, 43, 44]]),
         "response_mask": torch.tensor([[1, 0, 0, 1], [0, 0, 0, 0]]),
     }
+    if empty_width:
+        data["responses"] = torch.empty((2, 0), dtype=torch.long)
+        data["input_ids"] = data["prompts"].clone()
+        data["response_mask"] = torch.empty((2, 0), dtype=torch.long)
+    elif response_tokens < 4:
+        data["responses"] = torch.nested.nested_tensor([
+            data["responses"][0, :response_tokens], data["responses"][1],
+        ])
+        data["input_ids"] = torch.nested.nested_tensor([
+            data["input_ids"][0, :2 + response_tokens], data["input_ids"][1],
+        ])
+        data["response_mask"] = torch.nested.nested_tensor([
+            data["response_mask"][0, :response_tokens], data["response_mask"][1],
+        ])
     fields = [
         {TRACE_KEY: evidence, "_speco_vllm_request_id": "real"},
         {TRACE_KEY: evidence},
@@ -446,7 +461,8 @@ def test_separate_async_exports_head_from_same_snapshot_as_hidden_states(monkeyp
         def clear_cpu_model(self, slot):
             seen.append(("clear", slot))
 
-        def get_actor_lm_head_weight(self, rows):
+        def get_actor_lm_head_weight(self, rows, *, keep_model_on_device):
+            assert not keep_model_on_device
             assert self.policy == 0
             seen.append("export")
             return ["head"]
@@ -458,6 +474,7 @@ def test_separate_async_exports_head_from_same_snapshot_as_hidden_states(monkeyp
     trainer.config = config()
     trainer.config.trainer.v1.trainer_mode = "separate_async"
     trainer.local_trigger_step = 1
+    trainer.parameter_sync_step = 2
     trainer.actor_rollout_wg = Worker()
     trainer.global_steps = 2
     trainer._ray_get_if_needed = lambda value: value
@@ -556,6 +573,16 @@ def test_engine_abort_delivers_verified_prefix_and_resumes_at_prefill(
         num_spec_tokens = 3
         num_sampled_tokens_per_step = 1
 
+        def finish_requests(self, request_ids, status):
+            self.finished_req_ids = set(request_ids)
+            for rid in request_ids:
+                self.requests.pop(rid, None)
+
+        def schedule(self):
+            ids = getattr(self, "finished_req_ids", set())
+            self.finished_req_ids = set()
+            return SimpleNamespace(finished_req_ids=ids)
+
         def make_spec_decoding_stats(self, stats, drafts, accepted, invalid, rid):
             return stats
 
@@ -637,18 +664,31 @@ def test_engine_abort_delivers_verified_prefix_and_resumes_at_prefill(
                 ),
             )
             processor.process_outputs(outputs[0].outputs)
+        delivered_tokens = list(scheduler.requests["internal"]._output_token_ids)
         if abort:
             # Core aborts emit a terminal output with no scheduler trace header.
             processor.process_outputs(
                 [SimpleNamespace(request_id="internal", finish_reason="abort")]
             )
+            scheduler.finish_requests(iter(["internal"]), "aborted")
+            assert not runtime._speco_vllm_request_stats_store(scheduler)
+            # The next scheduler cache-release signal is idempotent, and the
+            # same request ID can start with fresh counters after resume.
+            scheduler.schedule()
+            assert not runtime._speco_vllm_request_stats_store(scheduler)
+            scheduler.make_spec_decoding_stats(None, 1, 0, {}, "internal")
+            assert runtime._speco_vllm_request_stats_store(scheduler)["internal"]["verify_rounds"] == 1
+            scheduler.finish_requests("internal", "aborted")
+            assert not runtime._speco_vllm_request_stats_store(scheduler)
+        else:
+            assert not runtime._speco_vllm_request_stats_store(scheduler)
         fields = runtime._vllm_staged_request_accept_stats_to_extra_fields(
             (), {"request_id": "external"}
         )
         output = SimpleNamespace(
             extra_fields=fields,
             stop_reason="aborted" if abort else "completed",
-            token_ids=scheduler.requests["internal"]._output_token_ids,
+            token_ids=delivered_tokens,
         )
         if capture:
             finish_serving_trace(
@@ -828,10 +868,149 @@ def test_padding_excluded_from_non_opd_training_too(monkeypatch):
 
 
 def test_tq_missing_trace_fails_before_collection(monkeypatch):
-    with pytest.raises(ValueError, match="trace missing for row 0"):
+    with pytest.raises(ValueError, match="step=1, batch_idx=0, request_id=real"):
         tq_batch(monkeypatch, None)
 
 
 def test_tq_metadata_length_mismatch_is_diagnostic(monkeypatch):
     with pytest.raises(ValueError, match="metadata row count"):
         tq_batch(monkeypatch, trace("dflash"), truncate=True)
+
+
+@pytest.mark.parametrize("tokens,empty_width", [(0, False), (0, True), (1, False), (2, False)])
+def test_ineligible_response_without_trace_is_skipped(monkeypatch, tokens, empty_width):
+    batch = tq_batch(monkeypatch, None, response_tokens=tokens, empty_width=empty_width)
+    trainer = _oldlogprob_collect_plan_trainer()
+    trainer._speco_drafter_training_config()["drafter_opd"] = {"enable": True}
+    assert trainer._speco_build_oldlogprob_collect_plan(batch) is None
+    assert trainer._speco_last_oldlogprob_short_response_skipped == 1
+    assert trainer._speco_last_oldlogprob_padding_skipped == 1
+
+
+@pytest.mark.parametrize("path,value,match", [
+    ("actor_rollout_ref.rollout.name", "sglang", "rollout.name=vllm"),
+    ("actor_rollout_ref.rollout.drafter.training.collect_hidden_states_from_old_logprob", False, "collect_hidden_states_from_old_logprob=true"),
+    ("actor_rollout_ref.rollout.drafter.training.collect_hidden_states_from_sgl", True, "collect_hidden_states_from_sgl=false"),
+    ("actor_rollout_ref.rollout.drafter.training.use_logits", True, "use_logits=false"),
+    ("actor_rollout_ref.rollout.drafter.training.specopd.enable", True, "only one"),
+    ("trainer.v1.separate_async.hybrid_rollout.enable_switch", True, "enable_switch=false"),
+    ("actor_rollout_ref.rollout.drafter.training.dspark_per_position_loss_weight", "invalid", "per_position_loss_weight"),
+    ("actor_rollout_ref.rollout.drafter.training.target_lm_head_row_restricted_sync", "yes", "boolean"),
+    ("actor_rollout_ref.rollout.drafter.training.drafter_opd.anchor_planner", "invalid", "anchor_planner"),
+    ("actor_rollout_ref.rollout.drafter.training.drafter_opd.loss", "invalid", "loss=ce"),
+    ("actor_rollout_ref.rollout.drafter.training.drafter_opd.random_anchor_ratio", 1.1, "random_anchor_ratio"),
+    ("actor_rollout_ref.rollout.drafter.training.drafter_opd.first_reject_weight", float("nan"), "first_reject_weight"),
+    ("actor_rollout_ref.rollout.drafter.training.drafter_opd.chunk_size", 0, "chunk_size"),
+    ("actor_rollout_ref.rollout.drafter.training.lk_temperature", 0, "lk_temperature"),
+])
+def test_opd_setup_rejects_unsupported_combinations(path, value, match):
+    cfg = config()
+    cfg.trainer.v1.trainer_mode = "separate_async"
+    OmegaConf.update(cfg, path, value, force_add=True)
+    with pytest.raises(ValueError, match=match):
+        SpecoV1Mixin._speco_validate_v1_training_config(cfg)
+
+
+@pytest.mark.parametrize("use_buffer", [False, True])
+def test_replay_status_queries_do_not_record_filter_visits(use_buffer):
+    from verl_speco.trainer.base_trainer import DrafterBaseTrainer
+    trainer = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
+    trainer.config = config().actor_rollout_ref
+    trainer.current_rl_step = 1
+    trainer.opd_drafter_revision = 0
+    trainer.backend = SimpleNamespace(model_type="dspark")
+    trainer.use_data_buffer = use_buffer
+    trainer.batch_size = 1
+    trainer.buffer_version = 1
+    items = [{"step": 1, TRACE_KEY: {**trace("dspark"), "target_revision_min": 0}}]
+    trainer.collected_data = items
+    trainer.data_buffer = SimpleNamespace(get_all_data=lambda: list(items), get_data_from_last_n_steps=lambda _: list(items))
+    assert trainer._filter_opd_training_data(items) == items
+    counts = trainer._opd_replay_filter_counts.copy()
+    first_status = trainer.get_training_data_status()
+    first_stats = trainer.get_training_data_stats()
+    for _ in range(2):
+        assert trainer.get_training_data_status() == first_status
+        assert trainer.get_training_data_stats() == first_stats
+        assert trainer._opd_replay_filter_counts == counts
+    del trainer._opd_replay_filter_counts
+    trainer.get_training_data_status()
+    trainer.get_training_data_stats()
+    assert "_opd_replay_filter_counts" not in trainer.__dict__
+
+
+def test_replay_initial_step_and_incomplete_legacy_versions():
+    from verl_speco.trainer.base_trainer import DrafterBaseTrainer
+    trainer = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
+    trainer.config = OmegaConf.to_container(config().actor_rollout_ref)
+    trainer.current_rl_step = 0
+    trainer.opd_drafter_revision = 0
+    valid = {TRACE_KEY: {**trace("dspark"), "target_revision_min": 0}}
+    legacy = [ {}, {TRACE_KEY: {"target_revision_min": 0}},
+               {TRACE_KEY: {"target_revision_min": 0, "turns": [{"drafter_revision_min": 0}]}}]
+    assert trainer._filter_opd_training_data([valid, *legacy]) == [valid]
+    assert trainer._opd_replay_filter_counts == {"replay_candidates": 4, "replay_eligible": 1, "replay_skipped_legacy": 3}
+    corrupt = {TRACE_KEY: {**valid[TRACE_KEY], "drafter_revision_max": -1}, "request_id": "broken"}
+    with pytest.raises(ValueError, match="step=0, request_id=broken"):
+        trainer._filter_opd_training_data([corrupt])
+
+
+@pytest.mark.parametrize("mode,local_step,step,expected", [
+    ("sync", 0, 2, False), ("colocate_async", 0, 2, False),
+    ("separate_async", 0, 2, False), ("separate_async", 1, 1, False),
+    ("separate_async", 1, 2, True),
+])
+@pytest.mark.parametrize("keep_on_device", [False, True])
+def test_collection_only_caches_head_at_separate_training_boundary(mode, local_step, step, expected, keep_on_device):
+    from contextlib import nullcontext
+    calls = []
+    trainer = SpecoV1Mixin()
+    trainer.config = config()
+    trainer.config.trainer.v1.trainer_mode = mode
+    trainer.config.actor_rollout_ref.rollout.drafter.training.training_interval_steps = 2
+    trainer.config.actor_rollout_ref.rollout.drafter.training.collect_interval_steps = 1
+    trainer.config.actor_rollout_ref.actor = {"strategy": "veomni", "veomni": {"param_offload": keep_on_device}}
+    trainer.device_name = "npu"
+    trainer.global_steps = step
+    trainer.local_trigger_step = local_step
+    trainer.parameter_sync_step = 2
+    trainer._speco_v1_old_policy = nullcontext
+    trainer._ray_get_if_needed = lambda x: x
+    trainer._first_non_null = SpecoRayPPOTrainer._first_non_null
+    trainer.actor_rollout_wg = SimpleNamespace(
+        compute_log_prob=lambda control: "logprob",
+        save_model_to_cpu=lambda slot: None,
+        get_actor_lm_head_weight=lambda rows, **kw: calls.append((rows, kw)) or ["head"],
+    )
+    assert trainer._speco_compute_collection_log_prob(None) == "logprob"
+    assert calls == ([(None, {"keep_model_on_device": keep_on_device})] if expected else [])
+    # A repeated collection within the same version does not export twice.
+    trainer._speco_compute_collection_log_prob(None)
+    assert len(calls) == int(expected)
+
+
+@pytest.mark.parametrize("profile", [False, True])
+def test_opd_colocate_sample_end_stops_rollout_profiling(profile):
+    events = []
+    trainer = SpecoV1Mixin()
+    trainer.config = config()
+    trainer.config.trainer.v1.trainer_mode = "colocate_async"
+    trainer.curr_step_profile = profile
+    trainer._speco_rollout_idle_worker_enabled = lambda: False
+    trainer._speco_colocate_probe_boundary_enabled = lambda: False
+    trainer._speco_rollout_admission_rpc = lambda method, *args: events.append(method)
+    trainer._stop_rollout_profiling = lambda: events.append("stop_profile")
+    trainer.checkpoint_manager = SimpleNamespace(abort_replicas=lambda: events.append("abort"), sleep_replicas=lambda: events.append("sleep"))
+    trainer.on_sample_end()
+    assert events == ["speco_close_rollout_admission", "abort", "speco_wait_rollout_idle", "sleep", *(["stop_profile"] if profile else [])]
+
+
+@pytest.mark.parametrize("mode", ["sync", "colocate_async", "separate_async"])
+def test_both_startup_validators_reject_simultaneous_opd(mode):
+    from verl_speco.specopd_config import validate_specopd_config
+    cfg = config()
+    cfg.trainer.v1.trainer_mode = mode
+    OmegaConf.update(cfg, "actor_rollout_ref.rollout.drafter.training.specopd.enable", True, force_add=True)
+    for validate in (SpecoV1Mixin._speco_validate_v1_training_config, validate_specopd_config):
+        with pytest.raises(ValueError, match="only one"):
+            validate(cfg)

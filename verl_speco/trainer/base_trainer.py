@@ -6916,31 +6916,64 @@ class DrafterBaseTrainer:
             if min_step <= int(item.get("step", current_step)) <= max_step
         ]
 
-    def _filter_opd_training_data(self, items):
-        """Recheck V1 replay against the current target and drafter versions."""
+    def _filter_opd_training_data(self, items, *, record_counts=True):
+        """Filter replay; count pool visits during batch preparation only.
+
+        Repeated optimizer attempts can inspect the same item again. These are
+        per-worker filter-visit counts, not unique or consumed sample counts.
+        Status/preflight callers must pass record_counts=False.
+        """
         revision = getattr(self, "opd_drafter_revision", None)
         if revision is None:
             return items
         from verl_speco.integration.verify_trace import TRACE_KEY, trace_staleness
 
-        target = int(self.current_rl_step) - 1
-        opd = self.config.rollout.drafter.training.drafter_opd
+        from verl_speco.trainer.speco_ray_trainer import _get_nested
+
+        target = max(0, int(self.current_rl_step) - 1)
+        opd = (
+            _get_nested(
+                self.config, ("rollout", "drafter", "training", "drafter_opd"), {}
+            )
+            or {}
+        )
         eligible = []
-        counts = self.__dict__.setdefault("_opd_replay_filter_counts", {})
+        counts = (
+            self.__dict__.setdefault("_opd_replay_filter_counts", {})
+            if record_counts
+            else {}
+        )
 
         def count(key):
-            counts[key] = counts.get(key, 0) + 1
+            if record_counts:
+                counts[key] = counts.get(key, 0) + 1
 
         for item in items:
             count("replay_candidates")
             trace = item.get(TRACE_KEY)
             # A buffer restored from older code may lack version evidence.
-            if not trace or "target_revision_min" not in trace:
+            turns = trace.get("turns", [trace]) if trace else []
+            if (
+                not trace
+                or "target_revision_min" not in trace
+                or not turns
+                or any(
+                    "drafter_revision_min" not in turn
+                    or "drafter_revision_max" not in turn
+                    for turn in turns
+                )
+            ):
                 count("replay_skipped_legacy")
                 continue
-            policy_lag, drafter_lag, _ = trace_staleness(
-                trace, target_version=target, drafter_revision=revision
-            )
+            try:
+                policy_lag, drafter_lag, _ = trace_staleness(
+                    trace, target_version=target, drafter_revision=revision
+                )
+            except ValueError as exc:
+                raise ValueError(
+                    f"Draft-OPD replay trace invalid at step={self.current_rl_step}, "
+                    f"request_id={item.get('request_id', item.get('_speco_vllm_request_id'))}: {exc}"
+                ) from exc
             if policy_lag <= opd.get(
                 "max_policy_staleness", 0
             ) and drafter_lag <= opd.get("max_drafter_staleness", 0):
@@ -7328,7 +7361,9 @@ class DrafterBaseTrainer:
                 current_step_data if selected_target_version is not None else []
             )
 
-        trainable_data = self._filter_opd_training_data(trainable_data)
+        trainable_data = self._filter_opd_training_data(
+            trainable_data, record_counts=False
+        )
         batch_size = max(int(self.batch_size), 1)
         trainable_samples = len(trainable_data)
         full_batches, remainder = divmod(trainable_samples, batch_size)
@@ -7399,7 +7434,9 @@ class DrafterBaseTrainer:
                 == int(self.current_rl_step)
             ]
 
-        eligible_items = self._filter_opd_training_data(eligible_items)
+        eligible_items = self._filter_opd_training_data(
+            eligible_items, record_counts=False
+        )
         step_counts: dict[int, int] = {}
         for item in eligible_items:
             source_step = int(item.get("step", self.current_rl_step))

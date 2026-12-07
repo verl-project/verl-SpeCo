@@ -265,3 +265,11 @@ def test_replay_filter_counters_survive_training_outcome():
         {"opd/replay_skipped_legacy": 3, "opd/replay_eligible": 7},
         {"opd/replay_skipped_legacy": 1, "opd/replay_eligible": 5},
     ]) == {"opd/replay_skipped_legacy": 2, "opd/replay_eligible": 6}
+
+
+def test_replay_counts_are_explicit_per_worker_means():
+    metrics = _forward_block_metrics([
+        {"opd/replay_candidates": 4, "opd/replay_eligible": 2, "opd/replay_skipped_legacy": 2},
+        {"opd/replay_candidates": 8, "opd/replay_eligible": 6, "opd/replay_skipped_legacy": 2},
+    ])
+    assert metrics == {"opd/replay_candidates": 6.0, "opd/replay_eligible": 4.0, "opd/replay_skipped_legacy": 2.0}

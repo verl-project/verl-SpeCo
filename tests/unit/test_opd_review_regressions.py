@@ -64,3 +64,29 @@ def test_dflash_async_cli_produces_paired_commands(tmp_path, mode):
     assert any(arg.endswith("drafter_opd.enable=false") for arg in baseline)
     assert any(arg.endswith("drafter_opd.enable=true") for arg in treatment)
     assert not list(tmp_path.iterdir())
+
+
+def test_natural_drain_has_no_default_deadline(monkeypatch):
+    async def scenario():
+        server = _SpecoVLLMHttpServerMixin()
+        gate = server._speco_rollout_admission()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        async def request():
+            async with gate.request():
+                entered.set()
+                await release.wait()
+        task = asyncio.create_task(request())
+        await entered.wait()
+        gate.close()
+        drain = asyncio.create_task(server.speco_wait_rollout_idle())
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert not drain.done()
+        release.set()
+        await task
+        await drain
+    async def forbidden_timeout(*args, **kwargs):
+        pytest.fail("natural non-OPD/Bubble drain must not use wait_for")
+    monkeypatch.setattr(asyncio, "wait_for", forbidden_timeout)
+    asyncio.run(scenario())

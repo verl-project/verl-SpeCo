@@ -1,6 +1,6 @@
 # Draft-OPD GPU L1 实现说明
 
-Last updated: 11/16/2026
+Last updated: 12/07/2026
 
 日期：2026-11-04。代码范围：仅 verl-SpeCo。支持 DFlash 和标准 anchor-as-first DSpark。
 
@@ -328,7 +328,8 @@ Standalone GPU recipes:
 Run on a Linux training host with the supported verl/V1, TransferQueue and patched
 vLLM dependencies, two visible GPUs, real model/drafter checkpoints and parquet
 data. The filename's historical `8b` label does not constrain the supplied model;
-its architecture and drafter checkpoint must match.
+both standalone OPD scripts now state that their default checkpoints are 4B.
+The architecture and drafter checkpoint must match.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 python tools/compare_v1_cotrain_draft_opd.py \
@@ -348,8 +349,9 @@ in separate processes and write separate checkpoint/rollout directories. DFlash
 uses 15 speculative verification tokens in both arms. Actor training remains the
 existing example's GRPO co-training; actor teacher OPD is a separate feature.
 
-By default baseline retains its original restricted-CE objective and random
-anchors; treatment uses full-vocabulary E2E-TV and mixed trace/random anchors.
+For DSpark, the default baseline retains its original restricted-CE objective
+and random anchors; treatment uses full-vocabulary E2E-TV and mixed trace/random
+anchors. DFlash retains its native full-vocabulary baseline.
 This compares the complete methods. Add `--matched-full-vocab` to also give the
 baseline full-vocabulary fixed-decay loss, reducing objective/layout differences.
 The inherited loss coefficients remain identical between arms. Neither comparison
@@ -357,13 +359,19 @@ isolates every factor; matched seeds do not guarantee identical sampled tokens.
 
 - `--dry-run`: print exact commands without launching or creating files.
 - `--compose-only`: resolve both Hydra configurations without Ray/worker startup.
+- `--arm-order treatment-first`: reverse execution order; alternate it across seeds
+  to assess timing/order effects. Each run still needs a fresh output directory.
 - `--override KEY=VALUE`: repeat for shared experiment settings; e.g.
   `--override trainer.total_epochs=100` for a long experiment. Avoid overriding
   method-specific flags or the step count used by the completeness checker.
 
 Use a fresh output directory for each run. It contains `commands.json`,
-`co_train.log`, `draft_opd.log` and `summary.json` (all finite scalar console
-metrics with means, min/max and observed counts). Missing training steps, absent
+`co_train.yaml`, `draft_opd.yaml`, separate `*.compose.log` diagnostics, training
+`co_train.log`, `draft_opd.log` and `summary.json` (finite scalar console metrics
+with means, min/max and observed counts). Both recipes are composed before any
+training starts. `commands.json` records the matched flag, actual execution order,
+recipe paths, resolved loss/position/anchor settings and logical GPU/TP resources.
+The same provenance is included under `_experiment` in `summary.json`. Missing training steps, absent
 optimizer updates/publication or zero OPD trace blocks fail the comparison.
 Per-metric counts expose metrics that are emitted only on training steps. Logs
 remain available if either launch fails. For steady-state measurements use more
@@ -383,7 +391,10 @@ snapshot's expectation. P1 now forwards the five supported `opd/*` scalars for
 both backends; disabling this forwarding reproduces the regression test failure.
 The full `tests/v1` collection with `SPECO_REQUIRE_V1=1` remains blocked by the
 missing `transfer_queue` dependency in two upstream/Bubble integration modules.
-No distributed GPU/NPU smoke test or baseline performance run was performed.
+This statement describes the historical P1 CPU validation only: that validation
+did not run distributed Draft-OPD or performance experiments. Subsequent PR #159
+contains submitter-reported GPU figures; those are not reproduced by these CPU
+checks or by the standard NPU example CI. See the provenance limits below.
 
 ## V1 async (P2)
 
@@ -433,4 +444,46 @@ For the second comparison, set `--mode separate_async` and use a fresh output
 directory. Add `--max-policy-staleness 1` or `--max-drafter-staleness 1` to test
 an explicit off-policy budget if the strict run drops most samples. Review
 `dspark/opd/trace_blocks`, the drafter optimizer step, and successful publication
-alongside the lag counts. Both modes require distributed GPU smoke validation.
+alongside the lag counts. Both Draft-OPD modes still require distributed GPU smoke validation of sample
+retention and revision boundaries; ordinary NPU example CI does not establish
+these properties.
+
+
+### Experiment provenance and interpretation (2026-12-07)
+
+The GPU numbers in [PR #159](https://github.com/verl-project/verl-SpeCo/pull/159)
+are submitter-reported recipe comparisons. The original exact commands, resolved
+configurations and multi-seed logs are not attached to those tables, so whether
+they used `--matched-full-vocab` cannot be established from the tables alone.
+Do not attribute the reported differences solely to trace anchors or treat the
+new scripts as reproducing those exact numbers. Default DSpark comparisons are
+**Draft-OPD + full-vocab E2E-TV + mixed anchors versus the native recipe**.
+Even matched full-vocab comparisons retain anchor/objective differences.
+
+The current comparison tool uses `examples/dspark_mrv2/run_qwen3-4b_drafter_dspark_`
+`{colocate,separate}_async_vllm.sh` for both DSpark arms. The separate MRV2
+recipe uses **2 trainer + 1 standalone** GPU. The newer standalone
+`examples/run_qwen3-4b-opd_v1_drafter_dspark_separate_async_vllm.sh` uses
+**2 trainer + 2 standalone** GPUs and is a different recipe. The tool uses the
+new 4B DFlash async scripts for DFlash arms. Always consult each run's resolved
+YAML and manifest, especially after shared `--override` arguments.
+
+For repeated timing measurements, run fresh output directories with several
+seeds and alternate `--arm-order baseline-first` / `--arm-order treatment-first`.
+For example, repeat the async command above with `--seed 41`, `--seed 42` and
+`--seed 43`, alternating order. Preserve all manifests and logs; compare warmup
+and steady-state steps separately. No new multi-seed performance result is
+claimed by this follow-up.
+
+### Current lifecycle and replay contracts
+
+Unsupported hybrid switching and simultaneous SpecOPD/Draft-OPD are rejected
+before workers start. Eligible non-padding samples must have valid traces;
+empty/short responses are skipped before trace/version validation. Replay
+status queries do not mutate counters. `opd/replay_*` are **per-worker mean
+filter visits during batch preparation**, not unique or consumed samples;
+repeated optimizer draws may revisit an item. Missing legacy revision fields
+are skipped and counted, while malformed present values fail with context.
+Natural non-abort drain retains unlimited waiting by default; abort drain has
+a 120-second total deadline. Core/external abort finalization releases scheduler
+request statistics even when no further scheduling step occurs.

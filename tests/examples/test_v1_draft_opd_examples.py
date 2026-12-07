@@ -271,3 +271,89 @@ def test_async_comparison_composes_native_v1_recipe(
     assert treatment.drafter_opd.max_policy_staleness == 1
     assert treatment[f"{backend}_loss_mode"] == "full_vocab"
     assert first.trainer.default_local_dir != second.trainer.default_local_dir
+
+
+@pytest.mark.parametrize("mode", ["colocate_async", "separate_async"])
+@pytest.mark.parametrize("backend", ["dspark", "dflash"])
+def test_new_async_opd_examples_compose_directly(mode, backend):
+    cfg = compose_source(ROOT / f"examples/run_qwen3-4b-opd_v1_drafter_{backend}_{mode}_vllm.sh")
+    assert cfg.trainer.v1.trainer_mode == mode
+    assert cfg.transfer_queue.enable and cfg.trainer.use_v1
+    training = cfg.actor_rollout_ref.rollout.drafter.training
+    assert training.drafter_opd.enable and training[f"{backend}_loss_mode"] == "full_vocab"
+    if mode == "separate_async":
+        assert cfg.trainer.n_gpus_per_node == 2
+        assert cfg.actor_rollout_ref.rollout.n_gpus_per_node == 2
+
+
+@pytest.mark.parametrize("backend", ["dspark", "dflash"])
+def test_historical_8b_recipes_document_their_4b_defaults(backend):
+    script = ROOT / f"examples/run_qwen3-8b-opd_v1_drafter_{backend}_vllm.sh"
+    text = script.read_text(encoding="utf-8")
+    assert "Historical 8b filename" in text
+    cfg = compose_source(script)
+    assert cfg.actor_rollout_ref.model.path.endswith("Qwen3-4B")
+    assert "4b" in cfg.trainer.experiment_name
+    assert "4b" in cfg.actor_rollout_ref.rollout.drafter.model_path.lower()
+
+
+@pytest.mark.parametrize("matched", [False, True])
+def test_comparison_records_resolved_method_and_resource_differences(tmp_path, matched):
+    args = argparse.Namespace(
+        mode="separate_async", backend="dspark", model="/models/target", drafter="/models/draft",
+        train_file="/data/train.parquet", val_file="/data/val.parquet", seed=7, temperature=1.0,
+        steps=5, max_policy_staleness=1, max_drafter_staleness=0, matched_full_vocab=matched,
+        output=tmp_path, bash="bash", override=["trainer.n_gpus_per_node=3"], compose_only=False,
+        arm_order="treatment-first",
+    )
+    commands = compare.commands(args)
+    assert list(commands) == ["draft_opd", "co_train"]
+    descriptions = {}
+    for arm, command in commands.items():
+        cfg = compose_source(Path(command[1]), command[2:])
+        descriptions[arm] = compare.configuration_summary(cfg, "dspark")
+    assert descriptions["co_train"]["loss_mode"] == ("full_vocab" if matched else "restricted_ce")
+    assert descriptions["draft_opd"]["loss_mode"] == "full_vocab"
+    assert descriptions["draft_opd"]["per_position_loss_weight"] == "fixed_exp_decay"
+    assert descriptions["co_train"]["anchors"]["planner"] == "random"
+    assert descriptions["draft_opd"]["anchors"]["planner"] == "mixed"
+    assert descriptions["co_train"]["resources"]["trainer_gpus_per_node"] == 3
+    assert descriptions["co_train"]["resources"]["rollout_gpus_per_node"] == 1
+    assert descriptions["co_train"]["resources"]["rollout_tp"] == 1
+
+
+@pytest.mark.parametrize("compose_only", [False, True])
+def test_comparison_writes_resolved_experiment_manifest(tmp_path, monkeypatch, compose_only):
+    import json
+    import yaml
+    from omegaconf import OmegaConf
+    args = ["compare", "--mode", "separate_async", "--model", "target", "--drafter", "draft",
+            "--train-file", "train", "--val-file", "val", "--output", str(tmp_path),
+            "--matched-full-vocab", "--arm-order", "treatment-first"]
+    if compose_only:
+        args.append("--compose-only")
+    monkeypatch.setattr(sys, "argv", args)
+    calls = []
+    def run(command, **kwargs):
+        if command[-3:] == ["--cfg", "job", "--resolve"]:
+            cfg = compose_source(Path(command[1]), command[2:-3])
+            yaml.safe_dump(OmegaConf.to_container(cfg, resolve=True), kwargs["stdout"])
+        else:
+            assert len(calls) >= 2  # Both recipes resolve before any training.
+            for step in (1, 2, 3, 4, 5):
+                kwargs["stdout"].write(f"step:{step} - drafter/train_optimizer_step_max:{step} - drafter/published:1 - dspark/opd/trace_blocks:4\n")
+        calls.append(command)
+    monkeypatch.setattr(compare.subprocess, "run", run)
+    compare.main()
+    manifest = json.loads((tmp_path / "commands.json").read_text())
+    assert manifest["matched_full_vocab"]
+    assert manifest["execution_order"] == ["draft_opd", "co_train"]
+    assert len(calls) == (2 if compose_only else 4)
+    if not compose_only:
+        summary = json.loads((tmp_path / "summary.json").read_text())
+        assert summary["_experiment"] == manifest
+        assert summary["draft_opd"]["dspark/opd/trace_blocks"]["mean"] == 4
+    for arm in manifest["execution_order"]:
+        assert manifest["configurations"][arm]["loss_mode"] == "full_vocab"
+        assert (tmp_path / manifest["configurations"][arm]["resolved_config"]).is_file()
+        assert "dspark_mrv2/" in manifest["configurations"][arm]["recipe"]

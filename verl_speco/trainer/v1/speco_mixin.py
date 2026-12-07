@@ -867,12 +867,23 @@ class SpecoV1Mixin(V1BubbleMixin):
         opd = training.get("drafter_opd", {}) or {}
         if not opd.get("enable", False):
             return
+        import math
+
         from verl_speco.trainer.scheduler import DrafterScheduleConfig
 
         def require(condition, setting):
             if not condition:
                 raise ValueError(f"V1 Draft-OPD requires {setting}")
 
+        require(
+            not (training.get("specopd") or {}).get("enable", False),
+            "specopd.enable=false (enable only one of SpecOPD and Draft-OPD)",
+        )
+        require(not training.get("use_logits", False), "use_logits=false")
+        require(
+            type(training.get("target_lm_head_row_restricted_sync", True)) is bool,
+            "target_lm_head_row_restricted_sync to be a boolean",
+        )
         require(drafter.get("enable", False), "drafter.enable=true")
         require(
             drafter.get("enable_drafter_training", False),
@@ -892,6 +903,38 @@ class SpecoV1Mixin(V1BubbleMixin):
             f"{algorithm.lower()}_loss_mode=full_vocab",
         )
         require(
+            training.get(
+                f"{algorithm.lower()}_per_position_loss_weight", "fixed_exp_decay"
+            )
+            in ("fixed_exp_decay", "vat"),
+            f"{algorithm.lower()}_per_position_loss_weight=fixed_exp_decay or vat",
+        )
+        require(
+            opd.get("anchor_planner", "mixed") in ("random", "trace", "mixed"),
+            "drafter_opd.anchor_planner=random, trace or mixed",
+        )
+        require(
+            opd.get("loss", "e2e_tv") in ("ce", "e2e_tv"),
+            "drafter_opd.loss=ce or e2e_tv",
+        )
+        for key, value, allow_zero in (
+            ("random_anchor_ratio", opd.get("random_anchor_ratio", 0.25), True),
+            ("first_reject_weight", opd.get("first_reject_weight", 2.0), False),
+            ("lk_temperature", training.get("lk_temperature", 1.0), False),
+        ):
+            require(
+                type(value) in {int, float}
+                and math.isfinite(value)
+                and (0 <= value <= 1 if allow_zero else value > 0),
+                f"{key} to be finite and "
+                + ("in [0, 1]" if allow_zero else "positive"),
+            )
+        require(
+            type(opd.get("chunk_size", 1024)) is int
+            and opd.get("chunk_size", 1024) > 0,
+            "drafter_opd.chunk_size to be a positive integer",
+        )
+        require(
             not (training.get("packing", {}) or {}).get("enable", False),
             "packing.enable=false",
         )
@@ -899,6 +942,14 @@ class SpecoV1Mixin(V1BubbleMixin):
         require(
             mode in {"sync", "colocate_async", "separate_async"},
             "trainer.v1.trainer_mode=sync, colocate_async or separate_async",
+        )
+        require(
+            mode != "separate_async"
+            or not (
+                (config.trainer.v1.get("separate_async") or {}).get("hybrid_rollout")
+                or {}
+            ).get("enable_switch", False),
+            "trainer.v1.separate_async.hybrid_rollout.enable_switch=false",
         )
         schedule = DrafterScheduleConfig.from_mapping(training)
         require(
@@ -1386,6 +1437,12 @@ class SpecoV1Mixin(V1BubbleMixin):
             else:
                 self._speco_rollout_admission_rpc("speco_wait_rollout_idle")
             self.checkpoint_manager.sleep_replicas()
+            # The V1-only upstream stops rollout profiling in on_sample_end.
+            # Older supported releases have no separate rollout stop hook.
+            if getattr(self, "curr_step_profile", False):
+                stop = getattr(self, "_stop_rollout_profiling", None)
+                if callable(stop):
+                    stop()
         except BaseException:
             self._speco_rollout_admission_rpc("speco_resume_rollout_admission")
             self._speco_colocate_admission_closed = False
@@ -1616,7 +1673,15 @@ class SpecoV1Mixin(V1BubbleMixin):
         if self._speco_v1_opd_config():
             from verl_speco.integration.verify_trace import trace_staleness
 
-            target = int(self.global_steps) - 1
+            from verl_speco.trainer.speco_ray_trainer import SpecoRayPPOTrainer
+
+            training = self.config.actor_rollout_ref.rollout.drafter.training
+            hidden_rows = (
+                SpecoRayPPOTrainer._speco_oldlogprob_window_train_rows(training) + 1
+            )
+            prompt_width = result.batch["prompts"].shape[1]
+            mask = result.batch["attention_mask"]
+            target = max(0, int(self.global_steps) - 1)
             revision = self.__dict__.get("_speco_v1_opd_drafter_revision", 0)
             for name in ("policy_lag", "drafter_lag", "mixed_revision_turns"):
                 result.non_tensor_batch[f"_speco_opd_{name}"] = np.zeros(
@@ -1625,17 +1690,27 @@ class SpecoV1Mixin(V1BubbleMixin):
             for index, trace in enumerate(result.non_tensor_batch[TRACE_KEY]):
                 if padding[index]:
                     continue
-                if trace is None:
-                    raise ValueError(
-                        f"Draft-OPD verification trace missing for row {index}"
-                    )
+                # Match collection eligibility before requiring version evidence.
+                # Empty aborts intentionally carry no trace turn.
+                if (
+                    int(mask[index, :prompt_width].sum().item()) <= 0
+                    or int(mask[index, prompt_width:].sum().item()) < hidden_rows
+                ):
+                    continue
+                request_id = result.non_tensor_batch["_speco_vllm_request_id"][index]
+                context = f"step={self.global_steps}, batch_idx={index}, request_id={request_id}"
                 tag = tags[index].get("min_global_steps") if index < len(tags) else None
-                policy, drafter, mixed = trace_staleness(
-                    trace,
-                    target_version=target,
-                    drafter_revision=revision,
-                    policy_tag=tag,
-                )
+                try:
+                    policy, drafter, mixed = trace_staleness(
+                        trace,
+                        target_version=target,
+                        drafter_revision=revision,
+                        policy_tag=tag,
+                    )
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Draft-OPD trace invalid at {context}: {exc}"
+                    ) from exc
                 result.non_tensor_batch[TRACE_KEY][index] = {
                     **trace,
                     "target_revision_min": target - policy,
@@ -2002,10 +2077,60 @@ class SpecoV1Mixin(V1BubbleMixin):
         with self._speco_v1_old_policy():
             output = worker.compute_log_prob(control)
             if self._speco_v1_opd_config():
+                from verl_speco.trainer.speco_ray_trainer import _get_nested
+                from verl_speco.integration.sglang_adapter import (
+                    speco_step_matches_interval,
+                )
+                from verl_speco.trainer.scheduler import DrafterScheduleConfig
+
+                training = self.config.actor_rollout_ref.rollout.drafter.training
+                schedule = DrafterScheduleConfig.from_mapping(training)
                 key = int(self.global_steps)
-                if self.__dict__.get("_speco_v1_opd_head_version") != key:
+                # Sync/colocate prepare the head before updating the actor.
+                # Separate-async needs a proximal head only at the final local
+                # update, on training opportunities. Other collections need no copy.
+                cache_head = (
+                    self.config.trainer.v1.get("trainer_mode", "sync")
+                    == "separate_async"
+                    and int(getattr(self, "local_trigger_step", 0))
+                    == max(int(getattr(self, "parameter_sync_step", 1)), 1) - 1
+                    and speco_step_matches_interval(
+                        key, schedule.training_interval_steps
+                    )
+                )
+                if (
+                    cache_head
+                    and self.__dict__.get("_speco_v1_opd_head_version") != key
+                ):
+                    keep_on_device = (
+                        str(
+                            _get_nested(
+                                self.config,
+                                ("actor_rollout_ref", "actor", "strategy"),
+                                "",
+                            )
+                        ).lower()
+                        == "veomni"
+                        and str(getattr(self, "device_name", "")).lower() == "npu"
+                        and bool(
+                            _get_nested(
+                                self.config,
+                                (
+                                    "actor_rollout_ref",
+                                    "actor",
+                                    "veomni",
+                                    "param_offload",
+                                ),
+                                False,
+                            )
+                        )
+                    )
                     payloads = (
-                        self._ray_get_if_needed(worker.get_actor_lm_head_weight(None))
+                        self._ray_get_if_needed(
+                            worker.get_actor_lm_head_weight(
+                                None, keep_model_on_device=keep_on_device
+                            )
+                        )
                         or []
                     )
                     payload = self._first_non_null(payloads)
@@ -2043,7 +2168,9 @@ class SpecoV1Mixin(V1BubbleMixin):
         from verl_speco.trainer.speco_ray_trainer import SpecoRayPPOTrainer
 
         start = SpecoRayPPOTrainer._speco_start_target_lm_head_weight_sync
-        if not self._speco_v1_opd_config():
+        if not self._speco_v1_opd_config() or (
+            training_plan is not None and not training_plan.launch
+        ):
             return start(self, training_plan)
         # Separate-async's final local update sees a newer actor. Export the
         # head from the same proximal snapshot that produced the features.

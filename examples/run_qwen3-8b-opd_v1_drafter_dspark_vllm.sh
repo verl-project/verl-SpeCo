@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Historical 8b filename: default target and drafter checkpoints are Qwen3-4B.
 # Standalone DSPARK OPD launch matching the PR experiment settings.
 # Set model/data paths below or export them before running; trailing arguments override defaults.
 export VLLM_USE_V1=1

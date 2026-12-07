@@ -133,7 +133,48 @@ def commands(args):
         if args.compose_only:
             overrides += ["--cfg", "job", "--resolve"]
         result[arm] = [args.bash, script.as_posix(), *overrides]
+    if getattr(args, "arm_order", "baseline-first") == "treatment-first":
+        result = dict(reversed(list(result.items())))
     return result
+
+
+def configuration_summary(config, backend):
+    """Record resolved settings, including shared overrides and recipe defaults."""
+    actor = config["actor_rollout_ref"]
+    rollout = actor["rollout"]
+    training = rollout["drafter"]["training"]
+    opd = training.get("drafter_opd") or {}
+    return {
+        "model": actor["model"]["path"],
+        "drafter": rollout["drafter"]["model_path"],
+        "loss_mode": training.get(f"{backend}_loss_mode"),
+        "per_position_loss_weight": training.get(f"{backend}_per_position_loss_weight"),
+        "loss_coefficients": {
+            key: value
+            for key, value in training.items()
+            if key.startswith(backend + "_") and key.endswith("_loss_alpha")
+        },
+        "drafter_opd": opd,
+        "anchors": {
+            "planner": opd.get("anchor_planner", "mixed")
+            if opd.get("enable")
+            else "random",
+            "random_ratio": opd.get("random_anchor_ratio", 0.25)
+            if opd.get("enable")
+            else 1.0,
+            "count": training.get(f"{backend}_num_anchors"),
+        },
+        "resources": {
+            "trainer_nnodes": config["trainer"].get("nnodes"),
+            "trainer_gpus_per_node": config["trainer"].get("n_gpus_per_node"),
+            "rollout_nnodes": rollout.get("nnodes"),
+            "rollout_gpus_per_node": rollout.get("n_gpus_per_node"),
+            "rollout_tp": rollout.get("tensor_model_parallel_size"),
+        },
+        "trainer_v1": config["trainer"].get("v1"),
+        "seed": config["data"].get("seed"),
+        "rollout_temperature": rollout.get("temperature"),
+    }
 
 
 def summarize(raw, steps):
@@ -204,6 +245,12 @@ def main():
         default=[],
         help="Shared Hydra override (repeatable)",
     )
+    parser.add_argument(
+        "--arm-order",
+        choices=["baseline-first", "treatment-first"],
+        default="baseline-first",
+        help="Alternate orders across independent seeds to check timing/order effects.",
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--compose-only", action="store_true")
     args = parser.parse_args()
@@ -222,44 +269,76 @@ def main():
     manifest = args.output / "commands.json"
     if manifest.exists():
         parser.error("Output directory already contains a run; choose a fresh --output")
-    manifest.write_text(
-        json.dumps(
-            {
-                "arguments": {
-                    k: str(v) if isinstance(v, Path) else v
-                    for k, v in vars(args).items()
-                },
-                "commands": cmds,
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    experiment = {
+        "arguments": {
+            k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()
+        },
+        "commands": cmds,
+        "matched_full_vocab": args.matched_full_vocab,
+        "execution_order": list(cmds),
+        "attribution": (
+            "Complete-method comparison: trace anchors/objective may differ. "
+            "Matched full-vocab reduces objective differences but does not isolate every factor. "
+            "Compare resolved configurations; use multiple seeds and alternating arm orders for timing."
+        ),
+        "configurations": {},
+    }
+    manifest.write_text(json.dumps(experiment, indent=2) + "\n", encoding="utf-8")
     env = {
         **os.environ,
         "PYTHONUNBUFFERED": "1",
         "VLLM_USE_V1": "1",
         "VLLM_USE_V2_MODEL_RUNNER": "1",
     }
-    results = {}
+    # Resolve both recipes before launching training. Keep YAML and composition
+    # diagnostics separate so summaries reflect actual Hydra values, not guessed
+    # defaults or just the trailing overrides.
+    import yaml  # type: ignore[import-untyped]
+
     for arm, command in cmds.items():
-        print(f"{arm}: {shlex.join(command)}", flush=True)
-        log = args.output / (arm + (".yaml" if args.compose_only else ".log"))
-        with log.open("w", encoding="utf-8") as stream:
+        compose_command = (
+            command if args.compose_only else [*command, "--cfg", "job", "--resolve"]
+        )
+        config_path = args.output / (arm + ".yaml")
+        with (
+            config_path.open("w", encoding="utf-8") as stream,
+            (args.output / (arm + ".compose.log")).open(
+                "w", encoding="utf-8"
+            ) as errors,
+        ):
             subprocess.run(
-                command,
+                compose_command,
                 cwd=ROOT,
                 env=env,
                 stdout=stream,
-                stderr=subprocess.STDOUT,
+                stderr=errors,
                 check=True,
             )
-        if not args.compose_only:
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        experiment["configurations"][arm] = {
+            "recipe": Path(command[1]).relative_to(ROOT).as_posix(),
+            "resolved_config": config_path.name,
+            **configuration_summary(config, args.backend),
+        }
+        manifest.write_text(json.dumps(experiment, indent=2) + "\n", encoding="utf-8")
+
+    results = {"_experiment": experiment}
+    if not args.compose_only:
+        for arm, command in cmds.items():
+            print(f"{arm}: {shlex.join(command)}", flush=True)
+            log = args.output / (arm + ".log")
+            with log.open("w", encoding="utf-8") as stream:
+                subprocess.run(
+                    command,
+                    cwd=ROOT,
+                    env=env,
+                    stdout=stream,
+                    stderr=subprocess.STDOUT,
+                    check=True,
+                )
             stats = summarize(log.read_text(encoding="utf-8"), args.steps)
             check_training(stats, opd=arm == "draft_opd", backend=args.backend)
             results[arm] = stats
-    if not args.compose_only:
         (args.output / "summary.json").write_text(
             json.dumps(results, indent=2) + "\n", encoding="utf-8"
         )
