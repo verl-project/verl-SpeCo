@@ -20,6 +20,17 @@ from verl_speco.models.dspark import DSparkConfig
 logger = logging.getLogger(__name__)
 
 
+DSV4_SCORING_FUNCS = frozenset({"softmax", "sigmoid", "sqrtsoftplus"})
+
+
+def resolve_scoring_func(value: object) -> str | None:
+    """Return a supported serving scoring function, or None when unset/invalid."""
+    if value is None:
+        return None
+    value = str(value)
+    return value if value in DSV4_SCORING_FUNCS else None
+
+
 def resolve_norm_topk_prob(value: object) -> bool:
     """Normalize ``norm_topk_prob`` to the boolean the fused router consumes.
 

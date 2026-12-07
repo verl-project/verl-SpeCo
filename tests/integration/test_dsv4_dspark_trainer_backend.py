@@ -717,6 +717,94 @@ def test_dsv4_standalone_export_normalizes_null_norm_topk_prob(tmp_path):
     )
     # Pinned vLLM-Ascend calls int(norm_topk_prob); never export null.
     assert runtime_config["norm_topk_prob"] is True
+    # Serving reads the standard field; it must be filled from training when
+    # the source config only carried the internal dsv4_score_func spelling.
+    assert runtime_config["scoring_func"] == "sqrtsoftplus"
+    assert runtime_config["dsv4_score_func"] == "sqrtsoftplus"
+    assert runtime_config["dsv4_dspark_config"]["dsv4_score_func"] == "sqrtsoftplus"
+
+
+def test_dsv4_standalone_export_fills_scoring_func_when_source_missing(tmp_path):
+    from verl_speco.trainer.draft_training_loop import (
+        _rewrite_standalone_block_runtime_config,
+    )
+
+    config = _tiny_dsv4_config(
+        dsv4_score_func="sigmoid", norm_topk_prob=False
+    )
+    raw_config = config.to_dict()
+    raw_config.pop("scoring_func", None)
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(raw_config), encoding="utf-8"
+    )
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type="dsv4_dspark"),
+        config=SimpleNamespace(
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(
+                    model_path=str(tmp_path / "missing_source"),
+                    training={},
+                )
+            )
+        ),
+    )
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    runtime_config = json.loads(
+        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
+    )
+    # The source runtime config is unavailable, so serving must inherit the
+    # scoring function actually used during training.
+    assert runtime_config["scoring_func"] == "sigmoid"
+    assert runtime_config["dsv4_score_func"] == "sigmoid"
+    assert runtime_config["dsv4_dspark_config"]["dsv4_score_func"] == "sigmoid"
+    assert runtime_config["norm_topk_prob"] is False
+
+
+def test_dsv4_standalone_export_keeps_source_scoring_func(tmp_path):
+    from verl_speco.trainer.draft_training_loop import (
+        _rewrite_standalone_block_runtime_config,
+    )
+
+    training_config = _tiny_dsv4_config(dsv4_score_func="sigmoid").to_dict()
+    training_config.pop("scoring_func", None)
+    source_config = dict(training_config)
+    source_config["scoring_func"] = "softmax"
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config), encoding="utf-8"
+    )
+    source_dir = tmp_path / "source_dsv4"
+    source_dir.mkdir()
+    (source_dir / "config.json").write_text(
+        json.dumps(source_config), encoding="utf-8"
+    )
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type="dsv4_dspark"),
+        config=SimpleNamespace(
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(
+                    model_path=str(source_dir),
+                    training={},
+                )
+            )
+        ),
+    )
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    runtime_config = json.loads(
+        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
+    )
+    # The serving field from the source config is authoritative; the internal
+    # training alias is aligned so the next load cannot conflict.
+    assert runtime_config["scoring_func"] == "softmax"
+    assert runtime_config["dsv4_score_func"] == "softmax"
+    assert runtime_config["dsv4_dspark_config"]["dsv4_score_func"] == "softmax"
 
 
 def test_dsv4_confidence_head_detected_in_mtp_namespaced_state():

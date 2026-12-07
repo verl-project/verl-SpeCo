@@ -3865,13 +3865,28 @@ def _rewrite_standalone_block_runtime_config(
         )
 
     if backend_type == "dsv4_dspark":
-        # Serving reads norm_topk_prob as a bool and pinned vLLM-Ascend calls
-        # int() on it. Normalize the runtime config on export so a source
-        # checkpoint carrying null (or omitting the field) cannot crash the
-        # fused router; this mirrors DSV4DSparkConfig's load-time normalization.
+        # Serving reads the standard ``scoring_func`` field and a boolean
+        # ``norm_topk_prob``; training saves the internal ``dsv4_score_func``
+        # spelling. Fill the serving fields from the actual training value when
+        # the source config lacks them, and keep the internal alias in sync so
+        # a reload cannot select a different scoring function. This mirrors
+        # DSV4DSparkConfig's load-time normalization.
         from verl_speco.models.dsv4_dspark.configuration_dsv4_dspark import (
             resolve_norm_topk_prob,
+            resolve_scoring_func,
         )
+
+        training_scoring_func = (
+            resolve_scoring_func(training_config.get("dsv4_score_func"))
+            or "sqrtsoftplus"
+        )
+        serving_scoring_func = (
+            resolve_scoring_func(runtime_config.get("scoring_func"))
+            or training_scoring_func
+        )
+        runtime_config["scoring_func"] = serving_scoring_func
+        runtime_config["dsv4_score_func"] = serving_scoring_func
+        variant_config["dsv4_score_func"] = serving_scoring_func
 
         runtime_config["norm_topk_prob"] = resolve_norm_topk_prob(
             runtime_config.get("norm_topk_prob")
