@@ -1149,6 +1149,13 @@ class DrafterBaseTrainer:
                 f"fsdp_shard_size={shard_size} must divide the drafter world "
                 f"size {world_size}"
             )
+        if mesh.mesh_dim_names == ("dp", "sp") and mesh.size(1) == shard_size:
+            # FSDP and metric reductions can share the original process groups.
+            # Building another mesh with the same ranks creates separate groups.
+            logger.info(
+                "[drafter-fsdp] reusing training mesh (shard size %s)", shard_size
+            )
+            return mesh
         ranks = mesh.mesh.reshape(-1)
         logger.info(
             "[drafter-fsdp] fsdp_shard_size=%s -> HSDP mesh dp=%s x sp=%s",
