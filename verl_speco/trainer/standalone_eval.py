@@ -37,6 +37,7 @@ from omegaconf import OmegaConf
 
 from verl_speco.config import config_int
 from verl_speco.trainer.checkpoint import (
+    DrafterCheckpointMetadataError,
     all_ranks_true,
     atomic_write_json,
     get_drafter_checkpoint_metadata,
@@ -290,36 +291,31 @@ def _file_sha256(path: Path) -> str:
 
 
 def _val_store_content_identity(
-    val_root: Path, val_store: Any | None = None
+    val_root: Path,
+    val_store: Any | None = None,
+    *,
+    store_type: str | None = None,
 ) -> dict[str, Any]:
+    """Build an O(1)-file structural identity from manifest and metadata.
+
+    Hashes ``manifest.jsonl`` and ``metadata.json`` (when present) rather than
+    issuing per-shard ``stat()`` calls, avoiding O(N) metadata storms on large
+    ``vllm_safetensors`` stores. This is a structural manifest/metadata
+    fingerprint rather than a full tensor-content hash.
+    """
     manifest_path = val_root / MANIFEST_NAME
     metadata_path = val_root / METADATA_NAME
     identity: dict[str, Any] = {"resolved_path": str(val_root)}
+    if store_type is not None:
+        identity["store_type"] = str(store_type)
     if manifest_path.is_file():
         identity["manifest_sha256"] = _file_sha256(manifest_path)
         identity["metadata_sha256"] = (
             _file_sha256(metadata_path) if metadata_path.is_file() else None
         )
-        shards: dict[str, dict[str, Any]] = {}
-        with manifest_path.open("r", encoding="utf-8") as handle:
-            for line in handle:
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                entry = json.loads(stripped)
-                shard_name = entry.get("path")
-                if not shard_name:
-                    continue
-                shard_path = val_root / str(shard_name)
-                if shard_path.is_file():
-                    shards[str(shard_name)] = {
-                        "size_bytes": int(shard_path.stat().st_size),
-                        "num_samples": entry.get("num_samples"),
-                    }
-                else:
-                    shards[str(shard_name)] = {"missing": True}
-        identity["shards"] = shards
         return identity
+    if metadata_path.is_file():
+        identity["metadata_sha256"] = _file_sha256(metadata_path)
     if val_store is not None and callable(getattr(val_store, "get_metadata", None)):
         meta = val_store.get_metadata()
         identity["store_metadata"] = {
@@ -336,10 +332,10 @@ def compute_eval_config_fingerprint(
     *,
     val_store: Any | None = None,
 ) -> str:
-    """Compute a deterministic fingerprint covering validation dataset and eval config."""
+    """Compute a deterministic fingerprint covering validation config and manifest."""
     summary = _eval_config_agreement_summary(eval_cfg, training_cfg)
     assert summary is not None
-    # Interval / save_best_checkpoint do not alter the score produced on a fixed val pass.
+    # Interval and save_best_checkpoint do not alter scores on a fixed val pass.
     comparable = {
         "max_batches": summary["max_batches"],
         "batch_size_per_gpu": summary["batch_size_per_gpu"],
@@ -354,7 +350,9 @@ def compute_eval_config_fingerprint(
         "min_supervised_tokens": summary["min_supervised_tokens"],
         "strict_token_alignment": summary["strict_token_alignment"],
         "val_store_content": _val_store_content_identity(
-            Path(summary["val_store_path"]), val_store=val_store
+            Path(summary["val_store_path"]),
+            val_store=val_store,
+            store_type=summary["val_store_type"],
         ),
     }
     encoded = json.dumps(comparable, sort_keys=True, separators=(",", ":")).encode(
@@ -497,11 +495,16 @@ class BestCheckpointTracker:
                 )
         return True
 
-    def load_resume_state(self, state: Mapping[str, Any] | None) -> bool:
+    def load_resume_state(
+        self,
+        state: Mapping[str, Any] | None,
+        *,
+        source: str = "resume sidecar",
+    ) -> bool:
         if state is None:
             return False
         validated = validate_eval_state(state)
-        if not self._is_compatible_state(validated, source="resume sidecar"):
+        if not self._is_compatible_state(validated, source=source):
             return False
         self.best_value = validated["best_value"]
         self.best_step = validated["best_step"]
@@ -678,6 +681,59 @@ def _store_has_at_least_samples(store: Any, min_samples: int) -> bool:
     return True
 
 
+def _verify_initial_store_shards(
+    store: Any,
+    val_root: Path,
+    *,
+    store_type: str,
+    min_samples: int,
+) -> None:
+    """Verify referenced validation shard files exist and are non-empty.
+
+    Checks every manifest shard for ``torch_shard`` stores and a bounded prefix
+    covering at least ``min_samples`` entries for ``vllm_safetensors`` /
+    ``safetensors`` stores to avoid O(N) startup ``stat()`` storms.
+    """
+    manifest_path = getattr(store, "manifest_path", None)
+    if manifest_path is None:
+        return
+    manifest_file = Path(manifest_path)
+    if not manifest_file.is_file():
+        return
+    check_all = store_type == "torch_shard"
+    needed = max(1, int(min_samples))
+    total_samples = 0
+    checked_shards = 0
+    with manifest_file.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            entry = json.loads(stripped)
+            shard_name = entry.get("path")
+            if not isinstance(shard_name, str) or not shard_name.strip():
+                raise ValueError(
+                    f"Validation manifest entry in {manifest_file} is missing 'path'"
+                )
+            shard_path = val_root / shard_name
+            if not shard_path.is_file():
+                raise FileNotFoundError(
+                    f"Validation feature store shard does not exist: {shard_path}"
+                )
+            if shard_path.stat().st_size <= 0:
+                raise ValueError(
+                    f"Validation feature store shard is empty (0 bytes): {shard_path}"
+                )
+            checked_shards += 1
+            total_samples += max(0, int(entry.get("num_samples", 1)))
+            if not check_all and total_samples >= needed:
+                break
+    if checked_shards == 0:
+        raise ValueError(
+            f"Validation feature store manifest {manifest_file} references no shards"
+        )
+
+
 def build_validation_store_and_loader(
     eval_cfg: StandaloneEvalConfig,
     training_cfg: Any,
@@ -700,6 +756,12 @@ def build_validation_store_and_loader(
                 f"Validation feature store at {str(val_path)!r} is empty or has "
                 f"fewer than world_size={min_needed} sample(s)"
             )
+        _verify_initial_store_shards(
+            store,
+            val_path,
+            store_type=str(vc.get("type", "torch_shard")),
+            min_samples=min_needed,
+        )
         batch_size = effective_eval_batch_size(eval_cfg, training_cfg)
         loader_cfg = DraftFeatureDataLoaderConfig(
             batch_size=batch_size,
@@ -823,7 +885,9 @@ def evaluate_standalone_drafter(
             fetch_error: BaseException | None = None
             no_usable = False
             exhausted = False
-            raw_item = None
+            prep_error: BaseException | None = None
+            batch_none = False
+            batch: dict[str, Any] | None = None
             try:
                 raw_item = next(iterator)
             except StopIteration:
@@ -831,45 +895,49 @@ def evaluate_standalone_drafter(
             except RuntimeError as exc:
                 if "produced no usable samples" in str(exc) and acc["batches"] == 0.0:
                     no_usable = True
-                else:
-                    fetch_error = exc
+                fetch_error = exc
             except Exception as exc:  # noqa: BLE001 - synchronize failure across ranks
                 fetch_error = exc
+            else:
+                try:
+                    batch = _prepare_eval_batch(trainer, raw_item, step)
+                    batch_none = batch is None
+                except Exception as exc:  # noqa: BLE001 - sync failure across ranks
+                    prep_error = exc
 
-            any_fetch_error, any_no_usable, any_exhausted = _sync_flags_max(
-                (fetch_error is not None, no_usable, exhausted),
+            (
+                any_fetch_error,
+                any_no_usable,
+                any_exhausted,
+                any_prep_error,
+                any_batch_none,
+            ) = _sync_flags_max(
+                (
+                    fetch_error is not None,
+                    no_usable,
+                    exhausted,
+                    prep_error is not None,
+                    batch_none,
+                ),
                 device,
                 distributed=distributed,
             )
+            if any_no_usable:
+                raise RuntimeError(
+                    "Standalone evaluation produced no usable samples after "
+                    f"filtering at step={step}; check val_feature_store and "
+                    "read-side filters"
+                ) from fetch_error
             if any_fetch_error:
                 raise RuntimeError(
                     f"Standalone evaluation batch fetch failed at step={step}"
                 ) from fetch_error
-            if any_no_usable:
-                if rank == 0:
-                    logger.warning(
-                        "[standalone eval] validation store produced no usable samples at step=%s; skipping",
-                        step,
-                    )
-                return {}
-            if any_exhausted:
-                break
-
-            prep_error: BaseException | None = None
-            batch: dict[str, Any] | None = None
-            try:
-                batch = _prepare_eval_batch(trainer, raw_item, step)
-            except Exception as exc:  # noqa: BLE001 - synchronize failure across ranks
-                prep_error = exc
-            any_prep_error, any_batch_none = _sync_flags_max(
-                (prep_error is not None, batch is None),
-                device,
-                distributed=distributed,
-            )
             if any_prep_error:
                 raise RuntimeError(
                     f"Standalone evaluation batch preparation failed at step={step}"
                 ) from prep_error
+            if any_exhausted:
+                break
             if any_batch_none:
                 continue
             assert batch is not None
@@ -945,13 +1013,12 @@ def evaluate_standalone_drafter(
         elapsed = float(t.item())
 
     if g["tokens"] <= 0.0 and g["nonfinite"] <= 0.0:
-        if rank == 0:
-            logger.warning(
-                "[standalone eval] step=%s produced 0 valid tokens across %d batches; skipping",
-                step,
-                int(g["batches"]),
-            )
-        return {}
+        raise RuntimeError(
+            "Standalone evaluation produced 0 usable validation tokens across "
+            f"{int(g['batches'])} batches at step={step}; check val_feature_store "
+            "contents and read-side filters (min_supervised_tokens, "
+            "strict_token_alignment, min_sample_step/max_sample_step)"
+        )
 
     has_nonfinite = g["nonfinite"] > 0.0
     metrics: dict[str, float] = {
@@ -996,20 +1063,27 @@ def format_standalone_eval_log(
         ("val/accuracy", "acc"),
         ("val/mean_accept_length", "mean_accept_len"),
         ("val/tokens", "tokens"),
+        ("val/valid", "valid"),
+        ("val/nonfinite_batches", "nonfinite"),
         ("val/elapsed_sec", "elapsed"),
     ):
         if key not in metrics:
             continue
         val = float(metrics[key])
-        if key == "val/tokens":
-            fields.append(f"{label}={int(val)}")
+        if key in {"val/tokens", "val/nonfinite_batches"}:
+            fields.append(
+                f"{label}={int(val)}" if math.isfinite(val) else f"{label}={val}"
+            )
+        elif key == "val/valid":
+            fields.append(f"{label}={1 if (math.isfinite(val) and val > 0.0) else 0}")
         elif key == "val/elapsed_sec":
             fields.append(f"{label}={val:.3f}s")
         else:
             fields.append(f"{label}={val:.4f}")
     if tracker.best_value is not None and tracker.best_step is not None:
         fields.append(
-            f"best_{tracker.metric_name}={tracker.best_value:.4f}@step_{tracker.best_step}"
+            f"best_{tracker.metric_name}="
+            f"{tracker.best_value:.4f}@step_{tracker.best_step}"
         )
     if is_best:
         fields.append("new_best=true")
@@ -1031,8 +1105,9 @@ def _atomic_replace_directory(staging_dir: Path, target_dir: Path) -> None:
 
     Uses a backup rename (``target -> .best.prev.<id>``, ``staging -> target``)
     with rollback on failure. Startup recovery (:func:`recover_best_checkpoint_directory`)
-    restores ``.best.prev.*`` and cleans stale ``.best.tmp.*`` if a crash occurs
-    mid-swap.
+    promotes the latest valid complete candidate across ``.best.tmp.*`` and
+    ``.best.prev.*`` when ``best/`` is missing or invalid, and cleans remaining
+    incomplete or stale leftovers.
     """
     if target_dir.is_symlink():
         raise ValueError(f"Best checkpoint target must not be a symlink: {target_dir}")
@@ -1054,14 +1129,173 @@ def _atomic_replace_directory(staging_dir: Path, target_dir: Path) -> None:
     shutil.rmtree(backup_dir, ignore_errors=True)
 
 
+_CHECKPOINT_OWNER_MARKER = ".standalone-checkpoint-owner"
+
+
+def _safe_is_pretrained_drafter_checkpoint(
+    path: str | os.PathLike[str] | None,
+) -> bool:
+    """Return ``False`` instead of raising when checkpoint metadata is corrupted."""
+    if not path:
+        return False
+    try:
+        return bool(is_pretrained_drafter_checkpoint(path))
+    except (DrafterCheckpointMetadataError, ValueError, OSError) as exc:
+        logger.warning(
+            "[standalone eval] treating checkpoint %s as invalid due to "
+            "metadata/IO error: %s",
+            path,
+            exc,
+        )
+        return False
+
+
+def _safe_checkpoint_step(path: Path) -> int:
+    try:
+        step = get_drafter_checkpoint_step(path)
+        return int(step) if step is not None else -1
+    except (DrafterCheckpointMetadataError, ValueError, OSError):
+        return -1
+
+
+def _safe_checkpoint_mtime(path: Path) -> float:
+    try:
+        return float(path.stat().st_mtime)
+    except OSError:
+        return -1.0
+
+
+def _safe_is_complete_best_checkpoint(
+    candidate: Path, *, require_metadata: bool = False
+) -> bool:
+    """Verify ``candidate`` is a complete, non-corrupt best checkpoint (incl. EP)."""
+    if candidate.is_symlink() or not candidate.is_dir():
+        return False
+    metadata_path = candidate / "metadata.json"
+    if require_metadata and not metadata_path.is_file():
+        return False
+    if not _safe_is_pretrained_drafter_checkpoint(candidate):
+        return False
+    if not metadata_path.is_file():
+        return True
+    try:
+        meta = get_drafter_checkpoint_metadata(candidate)
+    except (DrafterCheckpointMetadataError, ValueError, OSError) as exc:
+        logger.warning(
+            "[standalone eval] treating checkpoint %s as invalid: %s",
+            candidate,
+            exc,
+        )
+        return False
+    if not meta or meta.get("complete", True) is not True:
+        return False
+    ep_world_size: int | None = None
+    ep_rel = "ep_experts"
+    ep_experts = meta.get("ep_experts")
+    if ep_experts is not None:
+        if not isinstance(ep_experts, Mapping):
+            return False
+        raw_rel = ep_experts.get("path", "ep_experts")
+        if not isinstance(raw_rel, str) or not raw_rel.strip():
+            return False
+        ep_rel = raw_rel
+        raw_ws = ep_experts.get("world_size")
+        if isinstance(raw_ws, bool) or not isinstance(raw_ws, int) or raw_ws <= 0:
+            return False
+        ep_world_size = raw_ws
+    elif meta.get("ep_enabled") is True:
+        raw_ws = meta.get("ep_world_size")
+        if isinstance(raw_ws, bool) or not isinstance(raw_ws, int) or raw_ws <= 0:
+            return False
+        ep_world_size = raw_ws
+    elif (candidate / "ep_experts").is_dir():
+        # EP slices directory exists without EP metadata -> incomplete staging.
+        return False
+    if ep_world_size is not None:
+        try:
+            _verify_ep_slices_complete(candidate, ep_world_size, ep_rel=ep_rel)
+        except (RuntimeError, OSError) as exc:
+            logger.warning(
+                "[standalone eval] incomplete EP slices in %s: %s",
+                candidate,
+                exc,
+            )
+            return False
+    return True
+
+
+def _check_recovery_directory_ownership(
+    root: Path,
+    *,
+    directory_lease: Any | None = None,
+    require_lease: bool = False,
+) -> str | None:
+    """Return a skip reason if the caller does not own ``root`` for recovery."""
+    if directory_lease is not None:
+        try:
+            lease_dir = getattr(directory_lease, "directory", None)
+            if lease_dir is None or Path(lease_dir).resolve() != root.resolve():
+                logger.warning(
+                    "[standalone eval] skipping best-checkpoint recovery in %s: "
+                    "checkpoint directory lease targets a different directory (%s)",
+                    root,
+                    lease_dir,
+                )
+                return "lease_directory_mismatch"
+            directory_lease.verify()
+        except Exception as exc:  # noqa: BLE001 - fail safe without deleting files
+            logger.warning(
+                "[standalone eval] skipping best-checkpoint recovery in %s: "
+                "checkpoint directory lease verification failed (%s)",
+                root,
+                exc,
+            )
+            return "lease_verification_failed"
+        return None
+    owner_marker = root / _CHECKPOINT_OWNER_MARKER
+    if os.path.lexists(owner_marker):
+        logger.warning(
+            "[standalone eval] skipping best-checkpoint recovery in %s: "
+            "exclusive ownership marker %s is held by another run",
+            root,
+            owner_marker,
+        )
+        return "foreign_owner_marker"
+    if require_lease:
+        logger.warning(
+            "[standalone eval] skipping best-checkpoint recovery in %s: "
+            "exclusive checkpoint directory lease is required but not held",
+            root,
+        )
+        return "lease_required"
+    return None
+
+
+def _remove_leftover_path(path: Path) -> None:
+    if path.is_symlink():
+        return
+    if path.is_dir():
+        shutil.rmtree(path, ignore_errors=True)
+    elif path.exists():
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
 def recover_best_checkpoint_directory(
     checkpoint_dir: str | os.PathLike[str] | None,
+    *,
+    directory_lease: Any | None = None,
+    require_lease: bool = False,
 ) -> dict[str, Any]:
     """Recover crash leftovers from previous ``best/`` swaps and clean staging dirs."""
     report: dict[str, Any] = {
         "restored_from": None,
         "cleaned_tmp": [],
         "cleaned_prev": [],
+        "skipped": False,
+        "skip_reason": None,
     }
     if not checkpoint_dir:
         return report
@@ -1069,59 +1303,101 @@ def recover_best_checkpoint_directory(
     if not root.is_dir():
         return report
 
+    skip_reason = _check_recovery_directory_ownership(
+        root, directory_lease=directory_lease, require_lease=require_lease
+    )
+    if skip_reason is not None:
+        report["skipped"] = True
+        report["skip_reason"] = skip_reason
+        return report
+
     best_dir = root / BEST_CHECKPOINT_DIRNAME
     tmp_prefix = f".{BEST_CHECKPOINT_DIRNAME}.tmp."
     prev_prefix = f".{BEST_CHECKPOINT_DIRNAME}.prev."
 
-    for candidate in sorted(root.glob(f"{tmp_prefix}*")):
-        if candidate.is_symlink():
-            continue
-        shutil.rmtree(candidate, ignore_errors=True)
-        report["cleaned_tmp"].append(str(candidate))
-        logger.warning(
-            "[standalone eval] removed stale best staging directory: %s", candidate
-        )
-
+    tmp_entries = [p for p in sorted(root.glob(f"{tmp_prefix}*")) if not p.is_symlink()]
     prev_dirs = [
         p
         for p in sorted(root.glob(f"{prev_prefix}*"))
         if p.is_dir() and not p.is_symlink()
     ]
-    if not prev_dirs:
+    if not tmp_entries and not prev_dirs:
         return report
 
-    best_valid = best_dir.is_dir() and is_pretrained_drafter_checkpoint(best_dir)
+    valid_tmp: list[Path] = []
+    for candidate in tmp_entries:
+        if _safe_is_complete_best_checkpoint(candidate, require_metadata=True):
+            valid_tmp.append(candidate)
+        else:
+            _remove_leftover_path(candidate)
+            report["cleaned_tmp"].append(str(candidate))
+            logger.warning(
+                "[standalone eval] removed incomplete best staging directory: %s",
+                candidate,
+            )
+
+    if best_dir.is_symlink():
+        logger.warning(
+            "[standalone eval] refusing to replace symlinked best target: %s",
+            best_dir,
+        )
+        return report
+
+    best_valid = best_dir.is_dir() and _safe_is_complete_best_checkpoint(
+        best_dir, require_metadata=False
+    )
     if not best_valid:
-        valid_prev = [p for p in prev_dirs if is_pretrained_drafter_checkpoint(p)]
-        if valid_prev:
-            valid_prev.sort(
-                key=lambda p: (
-                    get_drafter_checkpoint_step(p)
-                    if get_drafter_checkpoint_step(p) is not None
-                    else -1,
-                    p.stat().st_mtime,
+        valid_prev = [
+            p
+            for p in prev_dirs
+            if _safe_is_complete_best_checkpoint(p, require_metadata=False)
+        ]
+        candidates: list[tuple[Path, str]] = [
+            *((p, "tmp") for p in valid_tmp),
+            *((p, "prev") for p in valid_prev),
+        ]
+        if candidates:
+            candidates.sort(
+                key=lambda item: (
+                    _safe_checkpoint_step(item[0]),
+                    1 if item[1] == "tmp" else 0,
+                    _safe_checkpoint_mtime(item[0]),
                 ),
                 reverse=True,
             )
-            chosen = valid_prev[0]
+            chosen, chosen_kind = candidates[0]
             if best_dir.exists() and not best_dir.is_symlink():
-                shutil.rmtree(best_dir, ignore_errors=True)
+                _remove_leftover_path(best_dir)
             os.replace(chosen, best_dir)
             _fsync_dir(root)
             report["restored_from"] = str(chosen)
             logger.warning(
-                "[standalone eval] restored best checkpoint from crash backup %s -> %s",
+                "[standalone eval] promoted best checkpoint from %s %s -> %s",
+                "complete staging" if chosen_kind == "tmp" else "crash backup",
                 chosen,
                 best_dir,
             )
-            prev_dirs = [p for p in prev_dirs if p != chosen]
+            if chosen_kind == "tmp":
+                valid_tmp = [p for p in valid_tmp if p != chosen]
+            else:
+                prev_dirs = [p for p in prev_dirs if p != chosen]
+
+    for leftover in valid_tmp:
+        if leftover.exists():
+            _remove_leftover_path(leftover)
+            report["cleaned_tmp"].append(str(leftover))
+            logger.warning(
+                "[standalone eval] cleaned stale best staging directory: %s",
+                leftover,
+            )
 
     for leftover in prev_dirs:
         if leftover.exists():
-            shutil.rmtree(leftover, ignore_errors=True)
+            _remove_leftover_path(leftover)
             report["cleaned_prev"].append(str(leftover))
             logger.warning(
-                "[standalone eval] cleaned stale best backup directory: %s", leftover
+                "[standalone eval] cleaned stale best backup directory: %s",
+                leftover,
             )
     return report
 
@@ -1133,11 +1409,11 @@ def load_best_checkpoint_eval_state(
     if not best_dir:
         return None
     path = Path(best_dir)
-    if not is_pretrained_drafter_checkpoint(path):
+    if not _safe_is_complete_best_checkpoint(path, require_metadata=True):
         return None
     try:
         meta = get_drafter_checkpoint_metadata(path)
-    except (OSError, ValueError) as exc:
+    except (DrafterCheckpointMetadataError, ValueError, OSError) as exc:
         logger.warning(
             "[standalone eval] unable to read best checkpoint metadata from %s: %s",
             path,
@@ -1171,11 +1447,141 @@ def load_best_checkpoint_eval_state(
         return None
 
 
-def _verify_ep_slices_complete(staging_dir: Path, expected_world_size: int) -> None:
-    ep_dir = staging_dir / "ep_experts"
+def restore_best_tracker_on_resume(
+    tracker: BestCheckpointTracker,
+    *,
+    sidecar_state: Mapping[str, Any] | None,
+    best_ckpt_dir: str | os.PathLike[str] | None,
+    save_best_checkpoint: bool,
+    rank: int = 0,
+) -> dict[str, Any]:
+    """Restore ``tracker`` on resume using an explicit artifact-first policy.
+
+    When ``save_best_checkpoint=True``, a valid matching ``best/metadata.json``
+    on disk is the authoritative baseline (even if the resume sidecar recorded
+    a better value not backed by ``best/``); if ``best/`` is missing or invalid,
+    the tracker is cleared so the next validation recreates ``best/``.
+
+    When ``save_best_checkpoint=False``, the resume sidecar state is restored
+    directly and logged with ``best_artifact_present=False``.
+    """
+    sidecar_probe = BestCheckpointTracker(
+        tracker.metric_name,
+        tracker.mode,
+        config_fingerprint=tracker.config_fingerprint,
+    )
+    sidecar_loaded = sidecar_probe.load_resume_state(
+        sidecar_state, source="resume sidecar"
+    )
+
+    if not save_best_checkpoint:
+        if sidecar_loaded:
+            tracker.best_value = sidecar_probe.best_value
+            tracker.best_step = sidecar_probe.best_step
+            logger.info(
+                "[standalone rank=%s] restored best eval state from resume sidecar "
+                "%s=%.4f@step_%s best_artifact_present=False "
+                "(save_best_checkpoint=False)",
+                rank,
+                tracker.metric_name,
+                tracker.best_value,
+                tracker.best_step,
+            )
+            return {"source": "sidecar", "best_artifact_present": False}
+        tracker.best_value = None
+        tracker.best_step = None
+        return {"source": None, "best_artifact_present": False}
+
+    disk_state = load_best_checkpoint_eval_state(best_ckpt_dir)
+    tracker.best_value = None
+    tracker.best_step = None
+    disk_loaded = tracker.load_resume_state(disk_state, source="best/metadata.json")
+    if disk_loaded:
+        assert tracker.best_value is not None and tracker.best_step is not None
+        if sidecar_loaded:
+            assert (
+                sidecar_probe.best_value is not None
+                and sidecar_probe.best_step is not None
+            )
+            sidecar_differs = (
+                sidecar_probe.best_step != tracker.best_step
+                or not math.isclose(
+                    sidecar_probe.best_value,
+                    tracker.best_value,
+                    rel_tol=1e-9,
+                    abs_tol=1e-12,
+                )
+            )
+            if sidecar_differs and tracker.is_better(sidecar_probe.best_value):
+                logger.warning(
+                    "[standalone rank=%s] resume sidecar claimed better "
+                    "%s=%.4f@step_%s not backed by disk best artifact %s "
+                    "(%.4f@step_%s); anchoring tracker to disk best "
+                    "(best_artifact_present=True)",
+                    rank,
+                    tracker.metric_name,
+                    sidecar_probe.best_value,
+                    sidecar_probe.best_step,
+                    best_ckpt_dir,
+                    tracker.best_value,
+                    tracker.best_step,
+                )
+            elif sidecar_differs:
+                logger.info(
+                    "[standalone rank=%s] anchored best eval state to disk "
+                    "artifact %s: %s=%.4f@step_%s (sidecar had %.4f@step_%s, "
+                    "best_artifact_present=True)",
+                    rank,
+                    best_ckpt_dir,
+                    tracker.metric_name,
+                    tracker.best_value,
+                    tracker.best_step,
+                    sidecar_probe.best_value,
+                    sidecar_probe.best_step,
+                )
+            else:
+                logger.info(
+                    "[standalone rank=%s] restored best eval state "
+                    "%s=%.4f@step_%s (best_artifact_present=True)",
+                    rank,
+                    tracker.metric_name,
+                    tracker.best_value,
+                    tracker.best_step,
+                )
+        else:
+            logger.info(
+                "[standalone rank=%s] anchored best eval state from %s: "
+                "%s=%.4f@step_%s (best_artifact_present=True)",
+                rank,
+                best_ckpt_dir,
+                tracker.metric_name,
+                tracker.best_value,
+                tracker.best_step,
+            )
+        return {"source": "disk_best", "best_artifact_present": True}
+
+    if sidecar_loaded:
+        logger.warning(
+            "[standalone rank=%s] resume sidecar recorded best %s=%.4f@step_%s "
+            "but no valid matching best checkpoint artifact exists at %s "
+            "(best_artifact_present=False); resetting best tracker so the next "
+            "validation recreates best/",
+            rank,
+            tracker.metric_name,
+            sidecar_probe.best_value,
+            sidecar_probe.best_step,
+            best_ckpt_dir,
+        )
+    return {"source": None, "best_artifact_present": False}
+
+
+def _verify_ep_slices_complete(
+    staging_dir: Path, expected_world_size: int, *, ep_rel: str = "ep_experts"
+) -> None:
+    ep_dir = staging_dir / ep_rel
     if not ep_dir.is_dir():
         raise RuntimeError(
-            f"EP best checkpoint staging directory is missing ep_experts/: {staging_dir}"
+            f"EP best checkpoint staging directory is missing {ep_rel}/: {staging_dir}"
         )
     missing = [
         rank
