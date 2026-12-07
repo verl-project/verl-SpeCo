@@ -1162,9 +1162,11 @@ def test_fp16_split_backward_merges_cancelling_dq_in_fp32(monkeypatch) -> None:
         torch.testing.assert_close(kd.grad, kd_ref.grad, rtol=1e-2, atol=32.0)
         torch.testing.assert_close(vd.grad, vd_ref.grad, rtol=0.0, atol=0.0)
 
-    # 2) Mocked NPU backend (faithfully emitting FP16 dq from npu_fusion_attention_grad):
-    #    verifies on-device dy_scale prevents FP16 overflow inside the context kernel.
+    # 2) Mocked NPU backend (faithfully emitting grads in q_in.dtype from
+    #    npu_fusion_attention_grad): verifies FP16 inputs are promoted to FP32
+    #    before invoking context kernels so cancelling dQ never overflows FP16.
     def fake_fa_fwd(q_in, k_in, v_in, head_num, layout, *, atten_mask, scale, **kw):
+        assert q_in.dtype == torch.float32
         out_ctx, m_ctx, s_ctx = npu_attn_mod._context_attention_forward(
             q_in, k_in, v_in, atten_mask, scale, "eager_ref"
         )
@@ -1187,7 +1189,7 @@ def test_fp16_split_backward_merges_cancelling_dq_in_fp32(monkeypatch) -> None:
         scale_value,
         **kw,
     ):
-        # Emit dq/dk/dv in q_in.dtype (FP16) just like real CANN npu_fusion_attention_grad.
+        assert q_in.dtype == torch.float32
         return npu_attn_mod._context_attention_backward(
             q_in,
             k_in,
@@ -1199,7 +1201,6 @@ def test_fp16_split_backward_merges_cancelling_dq_in_fp32(monkeypatch) -> None:
             softmax_sum[..., 0],
             scale_value,
             "eager_ref",
-            keep_dq_fp32=False,
         )
 
     fake_torch_npu = SimpleNamespace(
@@ -1230,10 +1231,292 @@ def test_fp16_split_backward_merges_cancelling_dq_in_fp32(monkeypatch) -> None:
         assert torch.isfinite(q.grad).all()
         assert torch.isfinite(kc.grad).all()
         assert torch.isfinite(kd.grad).all()
-        # Rescaled FP16 cancellation error <= ~1e-4 of the 92682 branch magnitudes.
-        assert q.grad.abs().max().item() < 32.0
+        torch.testing.assert_close(out, out_ref, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(q.grad, q_ref.grad, rtol=0.0, atol=0.0)
         torch.testing.assert_close(kc.grad, kc_ref.grad, rtol=1e-2, atol=32.0)
+        torch.testing.assert_close(vc.grad, vc_ref.grad, rtol=0.0, atol=0.0)
         torch.testing.assert_close(kd.grad, kd_ref.grad, rtol=1e-2, atol=32.0)
+        torch.testing.assert_close(vd.grad, vd_ref.grad, rtol=0.0, atol=0.0)
+
+
+def test_fp16_npu_split_backward_mixed_dy_range_and_large_v_cancellation(
+    monkeypatch,
+) -> None:
+    """Regression: FP16 promotion prevents both dy underflow and large-V dQ overflow."""
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    def fake_fa_fwd(q_in, k_in, v_in, head_num, layout, *, atten_mask, scale, **kw):
+        if torch.float16 in (q_in.dtype, k_in.dtype, v_in.dtype):
+            pytest.fail("FP16 tensors must be promoted to FP32 before context kernel")
+        out_ctx, m_ctx, s_ctx = npu_attn_mod._context_attention_forward(
+            q_in, k_in, v_in, atten_mask, scale, "eager_ref"
+        )
+        m8 = m_ctx.unsqueeze(-1).expand(-1, -1, -1, 8).contiguous()
+        s8 = s_ctx.unsqueeze(-1).expand(-1, -1, -1, 8).contiguous()
+        return out_ctx, m8, s8, None, 0, 0, 0
+
+    def fake_fa_bwd(
+        q_in,
+        k_in,
+        v_in,
+        dy_in,
+        head_num,
+        layout,
+        *,
+        atten_mask,
+        softmax_max,
+        softmax_sum,
+        attention_in,
+        scale_value,
+        **kw,
+    ):
+        if torch.float16 in (q_in.dtype, k_in.dtype, v_in.dtype, dy_in.dtype):
+            pytest.fail("FP16 tensors must be promoted to FP32 before backward kernel")
+        return npu_attn_mod._context_attention_backward(
+            q_in,
+            k_in,
+            v_in,
+            dy_in,
+            attention_in,
+            atten_mask,
+            softmax_max[..., 0],
+            softmax_sum[..., 0],
+            scale_value,
+            "eager_ref",
+        )
+
+    fake_torch_npu = SimpleNamespace(
+        npu_fusion_attention=fake_fa_fwd,
+        npu_fusion_attention_grad=fake_fa_bwd,
+    )
+    monkeypatch.setattr(npu_attn_mod, "_TORCH_NPU_MODULE", fake_torch_npu)
+
+    # Case 1a: mixed-scale dy ([32768.0, 2^-12]) must not underflow small context dV to 0.
+    scale_1a = 1.0 / math.sqrt(128)
+    spec_1a = build_dflash_split_attention_spec(
+        anchor_positions=torch.tensor([[1]], dtype=torch.long),
+        block_keep_mask=torch.tensor([[True]], dtype=torch.bool),
+        ctx_len=1,
+        block_size=1,
+        sliding_window=None,
+    )
+    dense_mask_1a = _create_dflash_dense_attention_mask(
+        torch.tensor([[1]], dtype=torch.long),
+        torch.tensor([[True]], dtype=torch.bool),
+        ctx_len=1,
+        block_size=1,
+        sliding_window=None,
+    )
+    grad_1a = torch.zeros((1, 1, 1, 128), dtype=torch.float16)
+    grad_1a[0, 0, 0, 0] = 32768.0
+    grad_1a[0, 0, 0, 1] = 2.0**-12
+
+    q1a_ref = torch.zeros((1, 1, 1, 128), dtype=torch.float16, requires_grad=True)
+    kc1a_ref = torch.zeros((1, 1, 1, 128), dtype=torch.float16, requires_grad=True)
+    vc1a_ref = torch.ones((1, 1, 1, 128), dtype=torch.float16, requires_grad=True)
+    kd1a_ref = torch.zeros((1, 1, 1, 128), dtype=torch.float16, requires_grad=True)
+    vd1a_ref = torch.ones((1, 1, 1, 128), dtype=torch.float16, requires_grad=True)
+    with sdpa_kernel(SDPBackend.MATH):
+        out1a_ref = F.scaled_dot_product_attention(
+            q1a_ref.transpose(1, 2),
+            torch.cat([kc1a_ref, kd1a_ref], dim=1).transpose(1, 2),
+            torch.cat([vc1a_ref, vd1a_ref], dim=1).transpose(1, 2),
+            attn_mask=dense_mask_1a,
+            scale=scale_1a,
+        ).transpose(1, 2)
+        out1a_ref.backward(grad_1a)
+
+    for ac_enabled, ac_dtype in ((False, torch.float16), (True, torch.float16)):
+        q1a = torch.zeros((1, 1, 1, 128), dtype=torch.float16, requires_grad=True)
+        kc1a = torch.zeros((1, 1, 1, 128), dtype=torch.float16, requires_grad=True)
+        vc1a = torch.ones((1, 1, 1, 128), dtype=torch.float16, requires_grad=True)
+        kd1a = torch.zeros((1, 1, 1, 128), dtype=torch.float16, requires_grad=True)
+        vd1a = torch.ones((1, 1, 1, 128), dtype=torch.float16, requires_grad=True)
+        with torch.amp.autocast(device_type="cpu", dtype=ac_dtype, enabled=ac_enabled):
+            out1a = dflash_split_attention(
+                q1a,
+                kc1a,
+                vc1a,
+                kd1a,
+                vd1a,
+                spec=spec_1a,
+                scale=scale_1a,
+                context_backend="npu",
+            )
+            out1a.backward(grad_1a)
+        torch.testing.assert_close(vc1a.grad, vc1a_ref.grad, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(vd1a.grad, vd1a_ref.grad, rtol=0.0, atol=0.0)
+        assert vc1a.grad[0, 0, 0, 1].item() == pytest.approx(2.0**-13, rel=0.0, abs=0.0)
+        assert vd1a.grad[0, 0, 0, 1].item() == pytest.approx(2.0**-13, rel=0.0, abs=0.0)
+
+    # Case 1b: dy=1, identical K (dim 0 = 8.0), V_ctx=+2048, V_draft=-2048:
+    # context dQ alone is ~+92682 (> FP16 max), cancelling with draft dQ to 0.
+    ctx_len = 18
+    block_size = 8
+    docs = torch.tensor([[0] * 9 + [1] * 9], dtype=torch.long)
+    anchors = torch.tensor([[8, 17]], dtype=torch.long)
+    keep = torch.tensor([[True, True]], dtype=torch.bool)
+    grad_1b = torch.ones((1, 16, 1, 128), dtype=torch.float16)
+    dense_mask_1b = _create_dflash_dense_attention_mask(
+        anchors, keep, ctx_len, block_size, sliding_window=None, document_ids=docs
+    )
+
+    q1b_ref = torch.full(
+        (1, 16, 1, 128), 0.125, dtype=torch.float16, requires_grad=True
+    )
+    kc1b_init = torch.zeros((1, ctx_len, 1, 128), dtype=torch.float16)
+    kc1b_init[..., 0] = 8.0
+    kc1b_ref = kc1b_init.clone().requires_grad_(True)
+    vc1b_ref = torch.full(
+        (1, ctx_len, 1, 128), 2048.0, dtype=torch.float16, requires_grad=True
+    )
+    kd1b_init = torch.zeros((1, 16, 1, 128), dtype=torch.float16)
+    kd1b_init[..., 0] = 8.0
+    kd1b_ref = kd1b_init.clone().requires_grad_(True)
+    vd1b_ref = torch.full(
+        (1, 16, 1, 128), -2048.0, dtype=torch.float16, requires_grad=True
+    )
+    with sdpa_kernel(SDPBackend.MATH):
+        out1b_ref = F.scaled_dot_product_attention(
+            q1b_ref.transpose(1, 2),
+            torch.cat([kc1b_ref, kd1b_ref], dim=1).transpose(1, 2),
+            torch.cat([vc1b_ref, vd1b_ref], dim=1).transpose(1, 2),
+            attn_mask=dense_mask_1b,
+            scale=scale_1a,
+        ).transpose(1, 2)
+        out1b_ref.backward(grad_1b)
+
+    for per_doc in (False, True):
+        spec_1b = build_dflash_split_attention_spec(
+            anchor_positions=anchors,
+            block_keep_mask=keep,
+            ctx_len=ctx_len,
+            block_size=block_size,
+            sliding_window=None,
+            document_ids=docs,
+            enable_per_doc_context=per_doc,
+        )
+        q1b = torch.full(
+            (1, 16, 1, 128), 0.125, dtype=torch.float16, requires_grad=True
+        )
+        kc1b = kc1b_init.clone().requires_grad_(True)
+        vc1b = torch.full(
+            (1, ctx_len, 1, 128), 2048.0, dtype=torch.float16, requires_grad=True
+        )
+        kd1b = kd1b_init.clone().requires_grad_(True)
+        vd1b = torch.full(
+            (1, 16, 1, 128), -2048.0, dtype=torch.float16, requires_grad=True
+        )
+        out1b = dflash_split_attention(
+            q1b,
+            kc1b,
+            vc1b,
+            kd1b,
+            vd1b,
+            spec=spec_1b,
+            scale=scale_1a,
+            context_backend="npu",
+        )
+        out1b.backward(grad_1b)
+        assert torch.isfinite(q1b.grad).all()
+        torch.testing.assert_close(out1b, out1b_ref, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(q1b.grad, q1b_ref.grad, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(kc1b.grad, kc1b_ref.grad, rtol=1e-2, atol=16.0)
+        torch.testing.assert_close(vc1b.grad, vc1b_ref.grad, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(kd1b.grad, kd1b_ref.grad, rtol=1e-2, atol=16.0)
+        torch.testing.assert_close(vd1b.grad, vd1b_ref.grad, rtol=0.0, atol=0.0)
+
+    # Case 1c: BF16 online-softmax merge must blend in FP32 so constant-V stays exact
+    # even when (1 - 2^-10) + 2^-10 rounds > 1.0 in BF16.
+    q_bf16 = torch.ones((1, 1, 1, 128), dtype=torch.bfloat16, requires_grad=True)
+    kc_bf16 = torch.full((1, 1, 1, 128), 1.25, dtype=torch.bfloat16, requires_grad=True)
+    kc_bf16_data = kc_bf16.detach().clone()
+    kc_bf16_data[..., 64:] = 0.0
+    kc_bf16 = kc_bf16_data.requires_grad_(True)
+    vc_bf16 = torch.full(
+        (1, 1, 1, 128), 1024.0, dtype=torch.bfloat16, requires_grad=True
+    )
+    kd_bf16 = torch.zeros((1, 1, 1, 128), dtype=torch.bfloat16, requires_grad=True)
+    vd_bf16 = torch.full(
+        (1, 1, 1, 128), 1024.0, dtype=torch.bfloat16, requires_grad=True
+    )
+    out_bf16 = dflash_split_attention(
+        q_bf16,
+        kc_bf16,
+        vc_bf16,
+        kd_bf16,
+        vd_bf16,
+        spec=spec_1a,
+        scale=scale_1a,
+        context_backend="npu",
+    )
+    assert torch.equal(out_bf16, torch.full_like(out_bf16, 1024.0))
+    out_bf16.sum().backward()
+    assert torch.equal(q_bf16.grad, torch.zeros_like(q_bf16.grad))
+    assert torch.equal(kc_bf16.grad, torch.zeros_like(kc_bf16.grad))
+    assert torch.equal(kd_bf16.grad, torch.zeros_like(kd_bf16.grad))
+
+
+def test_fp16_block_local_saved_prob_preserves_sub_fp16_probabilities() -> None:
+    """Regression: block-local forward must save FP32 probs so sub-FP16 weights are not zeroed."""
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    spec = build_dflash_split_attention_spec(
+        anchor_positions=torch.tensor([[0]], dtype=torch.long),
+        block_keep_mask=torch.tensor([[True]], dtype=torch.bool),
+        ctx_len=0,
+        block_size=2,
+        sliding_window=None,
+    )
+    scale = 1.0 / math.sqrt(128)
+    q_init = torch.ones((1, 2, 1, 128), dtype=torch.float16)
+    kd_init = torch.ones((1, 2, 1, 128), dtype=torch.float16)
+    kd_init[:, 1] = -0.5625
+    vd_init = torch.zeros((1, 2, 1, 128), dtype=torch.float16)
+    vd_init[:, 1] = 16.0
+    grad_out = torch.zeros((1, 2, 1, 128), dtype=torch.float16)
+    grad_out[:, 0] = 16384.0
+
+    # Verify direct _block_local_bmm_forward keeps p_blk_local in FP32 without underflow.
+    _, _, _, p_blk_local = npu_attn_mod._block_local_bmm_forward(
+        q_init,
+        kd_init,
+        vd_init,
+        num_blocks=1,
+        block_size=2,
+        block_keep_mask=spec.block_keep_mask,
+        eye_mask=spec.eye_mask,
+        scale=scale,
+    )
+    assert p_blk_local.dtype == torch.float32
+    assert p_blk_local[0, 0, 0, 1].item() > 0.0
+
+    q_ref = q_init.clone().requires_grad_(True)
+    kd_ref = kd_init.clone().requires_grad_(True)
+    vd_ref = vd_init.clone().requires_grad_(True)
+    with sdpa_kernel(SDPBackend.MATH):
+        out_ref = F.scaled_dot_product_attention(
+            q_ref.transpose(1, 2),
+            kd_ref.transpose(1, 2),
+            vd_ref.transpose(1, 2),
+            scale=scale,
+        ).transpose(1, 2)
+        out_ref.backward(grad_out)
+
+    q = q_init.clone().requires_grad_(True)
+    kd = kd_init.clone().requires_grad_(True)
+    vd = vd_init.clone().requires_grad_(True)
+    kc = torch.empty((1, 0, 1, 128), dtype=torch.float16)
+    vc = torch.empty((1, 0, 1, 128), dtype=torch.float16)
+    out = dflash_split_attention(q, kc, vc, kd, vd, spec=spec, scale=scale)
+    out.backward(grad_out)
+
+    torch.testing.assert_close(out, out_ref, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(q.grad, q_ref.grad, rtol=1e-2, atol=1e-4)
+    torch.testing.assert_close(kd.grad, kd_ref.grad, rtol=1e-2, atol=1e-4)
+    torch.testing.assert_close(vd.grad, vd_ref.grad, rtol=1e-2, atol=1e-4)
+    assert kd.grad[:, 1].abs().mean().item() > 0.05
+    assert vd.grad[:, 1].abs().mean().item() > 2e-4
 
 
 def test_fp16_block_local_forward_large_qk_before_scale_no_overflow() -> None:
@@ -1278,9 +1561,9 @@ def test_rotary_mul_npu_backward_shape_guards(monkeypatch) -> None:
     monkeypatch.setattr(npu_attn_mod, "_TORCH_NPU_MODULE", fake_torch_npu)
     monkeypatch.delenv("VERL_SPECO_DFLASH_NPU_ROPE", raising=False)
 
-    def _fake_npu(shape, dtype=torch.bfloat16, requires_grad=False):
+    def _fake_npu(shape, dtype=torch.bfloat16, requires_grad=False, device_type="npu"):
         return SimpleNamespace(
-            device=SimpleNamespace(type="npu"),
+            device=SimpleNamespace(type=device_type),
             ndim=len(shape),
             shape=shape,
             dtype=dtype,
@@ -1342,6 +1625,17 @@ def test_rotary_mul_npu_backward_shape_guards(monkeypatch) -> None:
         _fake_npu((1, 8, 32, 128)),
         _fake_npu((1, 8, 1, 128)),
         _fake_npu((1, 8, 32, 128)),
+    )
+    # Mismatched cos/sin dtype or device must fall back cleanly.
+    assert not npu_attn_mod._can_use_npu_rotary_mul(
+        _fake_npu((1, 8, 32, 128), dtype=torch.bfloat16),
+        _fake_npu((1, 8, 1, 128), dtype=torch.float32),
+        _fake_npu((1, 8, 1, 128), dtype=torch.float32),
+    )
+    assert not npu_attn_mod._can_use_npu_rotary_mul(
+        _fake_npu((1, 8, 32, 128)),
+        _fake_npu((1, 8, 1, 128), device_type="cpu"),
+        _fake_npu((1, 8, 1, 128), device_type="cpu"),
     )
 
 
@@ -1535,6 +1829,128 @@ def test_benchmark_parity_fails_and_exits_nonzero_on_negated_grads(monkeypatch) 
         bench.main()
     assert exc_info.value.code == 1
     assert call_modes == ["eager", "npu_split", "npu_split_per_doc"]
+
+
+def test_benchmark_single_mode_runs_parity_and_honors_tolerances(monkeypatch) -> None:
+    import sys
+
+    bench = _load_benchmark_module()
+    orig_run_one_step = bench._run_one_step
+    call_modes: list[str] = []
+
+    def fake_negated_step(model, batch, *, mode, **kwargs):
+        call_modes.append(mode)
+        out, f_ms, b_ms = orig_run_one_step(model, batch, mode=mode, **kwargs)
+        if mode != "eager":
+            for param in model.parameters():
+                if param.grad is not None:
+                    param.grad.neg_()
+        return out, f_ms, b_ms
+
+    monkeypatch.setattr(bench, "_run_one_step", fake_negated_step)
+    monkeypatch.setattr(bench, "_detect_device", lambda: (torch.device("cpu"), None))
+    common_args = [
+        "--num-layers",
+        "1",
+        "--num-context-layers",
+        "1",
+        "--hidden-size",
+        "16",
+        "--intermediate-size",
+        "32",
+        "--num-heads",
+        "4",
+        "--num-kv-heads",
+        "2",
+        "--head-dim",
+        "4",
+        "--ctx-lens",
+        "16",
+        "--num-anchors",
+        "2",
+        "--block-size",
+        "2",
+        "--num-docs",
+        "1",
+        "--warmup",
+        "1",
+        "--iters",
+        "1",
+    ]
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark_dflash_npu_backbone.py",
+            "--mode",
+            "npu_split_per_doc",
+            "--max-grad-rel",
+            "0.01",
+            *common_args,
+        ],
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        bench.main()
+    assert exc_info.value.code == 1
+    assert call_modes == ["eager", "npu_split_per_doc"]
+
+    # Contradictory or non-finite tolerance CLI combinations must fail closed.
+    for bad_flags in (
+        ["--mode", "npu_split_per_doc", "--skip-parity", "--max-grad-rel", "0.01"],
+        ["--mode", "eager", "--max-grad-rel", "0.01"],
+        ["--mode", "npu_split_per_doc", "--max-grad-rel", "nan"],
+    ):
+        monkeypatch.setattr(
+            sys, "argv", ["benchmark_dflash_npu_backbone.py", *bad_flags]
+        )
+        with pytest.raises(SystemExit) as bad_exc:
+            bench.main()
+        assert bad_exc.value.code == 2
+
+
+def test_benchmark_metrics_do_not_mutate_cpu_fp64_inputs() -> None:
+    bench = _load_benchmark_module()
+    a = torch.tensor([2.0, 4.0], dtype=torch.float64)
+    b = torch.tensor([1.0, 2.0], dtype=torch.float64)
+    a_orig = a.clone()
+    b_orig = b.clone()
+
+    for cs in (100, 1):
+        cos1, rel1 = bench._cosine_and_rel_err(a, b, chunk_size=cs)
+        assert cos1 == pytest.approx(1.0, abs=1e-12)
+        assert rel1 == pytest.approx(1.0, abs=1e-12)
+        assert torch.equal(a, a_orig)
+        assert torch.equal(b, b_orig)
+
+        cos2, rel2 = bench._cosine_and_rel_err(a, b, chunk_size=cs)
+        assert cos2 == pytest.approx(1.0, abs=1e-12)
+        assert rel2 == pytest.approx(1.0, abs=1e-12)
+
+        assert bench._max_abs_diff(a, b, chunk_size=cs) == pytest.approx(2.0, abs=1e-12)
+        assert torch.equal(a, a_orig)
+        assert torch.equal(b, b_orig)
+
+        # Self-aliased inputs must remain untouched as well.
+        cos_self, rel_self = bench._cosine_and_rel_err(a, a, chunk_size=cs)
+        assert cos_self == pytest.approx(1.0, abs=1e-12)
+        assert rel_self == pytest.approx(0.0, abs=1e-12)
+        assert bench._max_abs_diff(a, a, chunk_size=cs) == 0.0
+        assert torch.equal(a, a_orig)
+
+    with pytest.raises(ValueError, match="chunk_size"):
+        bench._max_abs_diff(a, b, chunk_size=0)
+    with pytest.raises(ValueError, match="chunk_size"):
+        bench._cosine_and_rel_err(a, b, chunk_size=-1)
+
+    nan_tol = bench._compare_parity(
+        torch.tensor([1.0, 2.0]),
+        torch.tensor([1.0, 2.0]),
+        {"w": torch.tensor([1.0, 2.0])},
+        {"w": torch.tensor([1.0, 2.0])},
+        min_grad_cos=float("nan"),
+    )
+    assert nan_tol["passed"] is False
+    assert nan_tol["tol_failures"]
 
 
 def test_benchmark_main_exits_nonzero_on_parity_failure(monkeypatch) -> None:

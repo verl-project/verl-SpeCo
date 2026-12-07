@@ -374,16 +374,45 @@ def _default_parity_tolerances(*, low_precision: bool) -> dict[str, float]:
     }
 
 
+def _max_abs_diff(
+    a: torch.Tensor, b: torch.Tensor, *, chunk_size: int = _PARITY_CHUNK_ELEMS
+) -> float:
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+    a_flat = a.detach().reshape(-1)
+    b_flat = b.detach().reshape(-1)
+    if a_flat.numel() != b_flat.numel():
+        raise ValueError(f"Tensor size mismatch: {a_flat.numel()} vs {b_flat.numel()}")
+    numel = a_flat.numel()
+    if numel == 0:
+        return 0.0
+    max_diff = 0.0
+    for start in range(0, numel, chunk_size):
+        end = min(start + chunk_size, numel)
+        ac = a_flat[start:end].to(device="cpu", dtype=torch.float64, copy=True)
+        bc = b_flat[start:end].to(device="cpu", dtype=torch.float64)
+        ac.sub_(bc)
+        chunk_max = float(ac.abs().max().item())
+        if math.isnan(chunk_max):
+            return float("nan")
+        if chunk_max > max_diff:
+            max_diff = chunk_max
+    return max_diff
+
+
 def _cosine_and_rel_err(
     a: torch.Tensor, b: torch.Tensor, *, chunk_size: int = _PARITY_CHUNK_ELEMS
 ) -> tuple[float, float]:
     """Compute scale-normalized cosine similarity and relative L2 error in CPU FP64.
 
-    Streams large parameters (e.g. ``[4096, 20480]``) in fixed-size chunks so
-    peak host memory stays ~16 MiB instead of multi-GiB while avoiding both
-    ``F.cosine_similarity``'s ``eps=1e-8`` bias and FP32 norm underflow (and
-    without invoking FP64 kernels on NPU).
+    Streams large parameters (e.g. ``[4096, 20480]``) in fixed-size chunks with
+    ``copy=True`` scratch buffers so peak host memory stays ~16 MiB, caller CPU
+    FP64 tensors (including self-aliased inputs) are never mutated in place, and
+    neither ``F.cosine_similarity``'s ``eps=1e-8`` bias nor FP32 norm underflow
+    can distort tiny gradients.
     """
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
     a_flat = a.detach().reshape(-1)
     b_flat = b.detach().reshape(-1)
     if a_flat.numel() != b_flat.numel():
@@ -393,8 +422,8 @@ def _cosine_and_rel_err(
         return 1.0, 0.0
 
     if numel <= chunk_size:
-        ac = a_flat.to(device="cpu", dtype=torch.float64)
-        bc = b_flat.to(device="cpu", dtype=torch.float64)
+        ac = a_flat.to(device="cpu", dtype=torch.float64, copy=True)
+        bc = b_flat.to(device="cpu", dtype=torch.float64, copy=True)
         if not bool(torch.isfinite(ac).all().item()) or not bool(
             torch.isfinite(bc).all().item()
         ):
@@ -430,8 +459,8 @@ def _cosine_and_rel_err(
         sum_diff2 = 0.0
         for start in range(0, numel, chunk_size):
             end = min(start + chunk_size, numel)
-            ac = a_flat[start:end].to(device="cpu", dtype=torch.float64)
-            bc = b_flat[start:end].to(device="cpu", dtype=torch.float64)
+            ac = a_flat[start:end].to(device="cpu", dtype=torch.float64, copy=True)
+            bc = b_flat[start:end].to(device="cpu", dtype=torch.float64, copy=True)
             ac.div_(max_abs)
             bc.div_(max_abs)
             sum_aa += float(torch.dot(ac, ac).item())
@@ -467,7 +496,7 @@ def _compare_parity(
     out_finite = bool(torch.isfinite(out).all().item())
     ref_out_finite = bool(torch.isfinite(ref_out).all().item())
     if out_finite and ref_out_finite:
-        out_max = float((out.float() - ref_out.float()).abs().max().item())
+        out_max = _max_abs_diff(out, ref_out)
         out_cos, out_rel = _cosine_and_rel_err(out, ref_out)
     else:
         out_max = float("nan")
@@ -525,13 +554,13 @@ def _compare_parity(
     finite = out_finite and ref_out_finite and grads_ok and bool(ref_grads)
 
     tol_failures: list[str] = []
-    if math.isnan(out_cos) or out_cos < min_out_cos:
+    if not (out_cos >= min_out_cos):
         tol_failures.append(f"out_cos={out_cos:.6f}<{min_out_cos}")
-    if math.isnan(out_rel) or out_rel > max_out_rel:
+    if not (out_rel <= max_out_rel):
         tol_failures.append(f"out_rel={out_rel:.3e}>{max_out_rel:.3e}")
-    if math.isnan(min_grad_cos_val) or min_grad_cos_val < min_grad_cos:
+    if not (min_grad_cos_val >= min_grad_cos):
         tol_failures.append(f"min_grad_cos={min_grad_cos_val:.6f}<{min_grad_cos}")
-    if math.isnan(max_grad_rel_val) or max_grad_rel_val > max_grad_rel:
+    if not (max_grad_rel_val <= max_grad_rel):
         tol_failures.append(f"grad_max_rel={max_grad_rel_val:.3e}>{max_grad_rel:.3e}")
 
     passed = finite and not tol_failures
@@ -564,10 +593,13 @@ def _verify_parity(
     device_mod,
     tolerances: dict[str, float] | None = None,
 ) -> bool:
+    low_prec_model = use_autocast or any(
+        p.dtype in {torch.float16, torch.bfloat16} for p in base_model.parameters()
+    )
     tol = (
         tolerances
         if tolerances is not None
-        else _default_parity_tolerances(low_precision=use_autocast)
+        else _default_parity_tolerances(low_precision=low_prec_model)
     )
     print(
         "\n[Parity Check] comparing outputs & gradients against eager dense SDPA "
@@ -586,10 +618,11 @@ def _verify_parity(
         device_mod=device_mod,
     )
     ref_grads = {
-        name: param.grad.detach().float().clone()
+        name: param.grad.detach().clone()
         for name, param in ref_model.named_parameters()
         if param.grad is not None
     }
+    del ref_model
 
     all_ok = True
     for mode in modes:
@@ -611,6 +644,7 @@ def _verify_parity(
             for name, param in test_model.named_parameters()
         }
         stats = _compare_parity(out, ref_out, test_grads, ref_grads, **tol)
+        del test_model, test_grads
         if not stats["passed"]:
             all_ok = False
         extra_notes: list[str] = []
@@ -693,6 +727,27 @@ def main() -> None:
     else:
         modes = [args.mode]
 
+    tol_flags = {
+        "--min-out-cos": args.min_out_cos,
+        "--max-out-rel": args.max_out_rel,
+        "--min-grad-cos": args.min_grad_cos,
+        "--max-grad-rel": args.max_grad_rel,
+    }
+    for flag_name, val in tol_flags.items():
+        if val is not None and not math.isfinite(val):
+            parser.error(f"{flag_name} must be finite, got {val!r}.")
+    has_explicit_tol = any(val is not None for val in tol_flags.values())
+    non_eager_modes = [m for m in modes if m != "eager"]
+    if args.skip_parity and has_explicit_tol:
+        parser.error(
+            "Cannot combine --skip-parity with explicit parity tolerance flags "
+            "(--min-out-cos/--max-out-rel/--min-grad-cos/--max-grad-rel)."
+        )
+    if not non_eager_modes and has_explicit_tol:
+        parser.error(
+            "Explicit parity tolerance flags require at least one non-eager mode."
+        )
+
     print(
         f"[Config] device={device} param_dtype={args.param_dtype} autocast={use_autocast} "
         f"layers={args.num_layers} H={args.hidden_size} inter={args.intermediate_size} "
@@ -724,7 +779,7 @@ def main() -> None:
     if args.param_dtype == "bf16":
         base_model = base_model.to(torch.bfloat16)
 
-    if not args.skip_parity and len(modes) > 1:
+    if not args.skip_parity and non_eager_modes:
         parity_batch = _make_packed_inputs(
             ctx_len=min(args.ctx_lens[0], 512),
             num_anchors=min(args.num_anchors, 64),
