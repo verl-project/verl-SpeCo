@@ -1831,6 +1831,32 @@ def test_v1_sync_accepts_exclusive_rollout_capture():
         SpecoV1Mixin._speco_validate_v1_training_config(config)
 
 
+@pytest.mark.parametrize(
+    "reference_enabled, overrides, message",
+    [
+        (True, {"specopd": {"enable": True}}, "SpecOPD"),
+        (
+            True,
+            {"dspark_hard_candidate_ratio": 0.4, "dspark_hard_sample_ratio": 0.1},
+            "hard sampling",
+        ),
+        (False, {"dspark_hard_sample_ratio": 0.1}, "hard sampling"),
+    ],
+)
+def test_v1_rollout_capture_rejects_unsupported_combinations(
+    reference_enabled, overrides, message
+):
+    config = _config()
+    config.actor_rollout_ref.rollout.drafter.training.update(
+        collect_hidden_states_from_vllm=True,
+        collect_hidden_states_from_old_logprob=False,
+        vllm_capture_reference=reference_enabled,
+        **overrides,
+    )
+    with pytest.raises(ValueError, match=message):
+        SpecoV1Mixin._speco_validate_v1_training_config(config)
+
+
 def test_v1_async_rollout_capture_remains_guarded():
     config = _config(mode="separate_async")
     config.actor_rollout_ref.rollout.drafter.training[

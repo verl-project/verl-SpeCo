@@ -823,14 +823,8 @@ def acknowledge(reference):
         "RELEASED",
     }:
         raise RuntimeError("ACK refused: window export failed; source retained")
-    # A skipped sample can still have a live writer. Retain the durable
-    # receipt and reservation for stopped-run recovery in that case.
-    if record["state"] == "SKIPPED" and any(directory.glob("*.pending")):
-        logger.warning(
-            "Deferring skipped rollout cleanup while writers remain pending: %s",
-            directory,
-        )
-        return
+    # The finalizer owns this receipt until the writer drains. Returning
+    # early here would lose the only live cleanup attempt for skipped samples.
     deadline = time.monotonic() + 120
     while any(directory.glob("*.pending")):
         if time.monotonic() >= deadline:

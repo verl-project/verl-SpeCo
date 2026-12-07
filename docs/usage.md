@@ -274,6 +274,11 @@ The [DSpark GPU example](../examples/run_qwen3-8b_drafter_dspark_vllm_rollout.sh
 uses verl V1 and vLLM ModelRunnerV2 with TP=2. V1 trainer modes include
 `sync`, `colocate_async` and `separate_async`. Asynchronous capture requires
 `parameter_sync_step=1`, and V1 Bubble Time requires the synchronous trainer.
+
+V1 vLLM rollout capture requires both DSpark hard sampling ratios to be zero.
+Use Actor hidden-state collection for hard sampling. V1 SpecOPD cannot be
+combined with vLLM rollout reference transport. These combinations are rejected
+at startup.
 The worker hooks support ModelRunnerV1 and ModelRunnerV2 where the installed
 vLLM exposes the expected sampler API. Capture requires replicated full-width
 hidden states, and only TP rank zero exports within each replica. Pipeline

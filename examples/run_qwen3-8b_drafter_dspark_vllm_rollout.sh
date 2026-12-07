@@ -93,7 +93,6 @@ PYTHONUNBUFFERED=1 python3 -m verl_speco.main --config-name=speco_v1_trainer \
     actor_rollout_ref.rollout.drafter.training.dspark_max_window=512 \
     actor_rollout_ref.rollout.drafter.training.dspark_loss_mode=restricted_ce \
     actor_rollout_ref.rollout.drafter.training.dspark_loss_decay_gamma=7 \
-    actor_rollout_ref.rollout.drafter.training.dspark_hard_sample_ratio=0.3 \
     actor_rollout_ref.rollout.drafter.training.dspark_num_target_layers=5 \
     actor_rollout_ref.rollout.drafter.training.dspark_num_hidden_layers=5 \
     actor_rollout_ref.rollout.drafter.training.dspark_markov_rank=256 \

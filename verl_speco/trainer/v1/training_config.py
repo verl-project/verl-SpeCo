@@ -75,10 +75,24 @@ def validate_v1_training_config(config) -> None:
         )
     rollout_capture = bool(training.get("collect_hidden_states_from_vllm", False))
     if rollout_reference_enabled(training):
+        from verl_speco.specopd_config import spec_opd_enabled
         from verl_speco.trainer.scheduler import DrafterScheduler
+
+        if spec_opd_enabled(training):
+            raise ValueError(
+                "V1 SpecOPD does not support vLLM rollout reference capture"
+            )
 
         DrafterScheduler.reference_collection_boundary(training)
     if rollout_capture:
+        if any(
+            float(training.get(key, 0) or 0) > 0
+            for key in ("dspark_hard_candidate_ratio", "dspark_hard_sample_ratio")
+        ):
+            raise ValueError(
+                "V1 vLLM rollout capture does not support DSpark hard sampling. "
+                "Set both hard sampling ratios to zero or use Actor hidden collection."
+            )
         if mode != "sync" and local_updates != 1:
             raise ValueError("Async rollout capture requires parameter_sync_step=1")
         if bool(training.get("collect_hidden_states_from_old_logprob", False)):

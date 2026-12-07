@@ -83,7 +83,9 @@ def test_training_can_ack_skipped_export_failure(window_reference):
     assert not directory.exists()
 
 
-def test_training_timeout_retains_pending_writer_files(window_reference, monkeypatch):
+def test_training_timeout_acks_after_pending_writer_drains(
+    window_reference, monkeypatch
+):
     handle, directory = window_reference
     pending = directory / "writer.pending"
     pending.touch()
@@ -92,9 +94,12 @@ def test_training_timeout_retains_pending_writer_files(window_reference, monkeyp
     assert reference.resolve_for_training(handle) is None
     reference.begin_collection([handle])
     reference.finish_collection([handle], collected=False)
-    reference.acknowledge(handle)
-    assert pending.exists()
-    pending.unlink()
+
+    def finish_writer(_delay):
+        assert pending.exists()
+        pending.unlink()
+
+    monkeypatch.setattr(reference.time, "sleep", finish_writer)
     reference.acknowledge(handle)
     assert not directory.exists()
 
