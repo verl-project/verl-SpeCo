@@ -72,9 +72,9 @@ from verl_speco.trainer.standalone_eval import (
     BestCheckpointTracker,
     build_validation_store_and_loader,
     compute_eval_config_fingerprint,
-    load_best_checkpoint_eval_state,
     parse_standalone_eval_config,
     recover_best_checkpoint_directory,
+    restore_best_tracker_on_resume,
     run_standalone_eval_step,
     sync_best_tracker_across_ranks,
     validate_eval_fingerprint_across_ranks,
@@ -1810,45 +1810,49 @@ async def _run_standalone_draft_training_async(
                 config_fingerprint=eval_config_fingerprint,
             )
             recover_error: BaseException | None = None
-            if rank == 0 and getattr(trainer, "checkpoint_dir", None):
+            if (
+                rank == 0
+                and eval_cfg.save_best_checkpoint
+                and getattr(trainer, "checkpoint_dir", None)
+            ):
                 try:
-                    recover_best_checkpoint_directory(trainer.checkpoint_dir)
-                except Exception as exc:  # noqa: BLE001 - synchronize failure across ranks
+                    recover_best_checkpoint_directory(
+                        trainer.checkpoint_dir,
+                        directory_lease=getattr(
+                            trainer,
+                            "_standalone_checkpoint_directory_lease",
+                            None,
+                        ),
+                        require_lease=bool(
+                            training_cfg.get("checkpoint_directory_exclusive", False)
+                        ),
+                    )
+                except Exception as exc:  # noqa: BLE001 - sync failure across ranks
                     recover_error = exc
             if not _all_ranks_true(recover_error is None, trainer.runtime_device):
                 raise RuntimeError(
                     "Best checkpoint startup recovery failed on rank 0"
                 ) from recover_error
-            if resume_enabled:
-                if resume_metadata is not None:
-                    best_tracker.load_resume_state(resume_metadata.get("eval_state"))
-                if rank == 0 and best_ckpt_dir is not None:
-                    disk_best_state = load_best_checkpoint_eval_state(best_ckpt_dir)
-                    if (
-                        disk_best_state is not None
-                        and best_tracker.reconcile_resume_state(
-                            disk_best_state, source="best/metadata.json"
-                        )
-                    ):
-                        logger.info(
-                            "[standalone rank=%s] reconciled best eval state from %s: %s=%.4f@step_%s",
-                            rank,
-                            best_ckpt_dir,
-                            best_tracker.metric_name,
-                            best_tracker.best_value,
-                            best_tracker.best_step,
-                        )
+            if resume_enabled and (
+                resume_metadata is not None
+                or initial_optimizer_step > 0
+                or bool(drafter_cfg.get("model_path"))
+            ):
+                if rank == 0:
+                    restore_best_tracker_on_resume(
+                        best_tracker,
+                        sidecar_state=(
+                            resume_metadata.get("eval_state")
+                            if resume_metadata is not None
+                            else None
+                        ),
+                        best_ckpt_dir=best_ckpt_dir,
+                        save_best_checkpoint=eval_cfg.save_best_checkpoint,
+                        rank=rank,
+                    )
                 sync_best_tracker_across_ranks(
                     best_tracker, rank=rank, world_size=world_size
                 )
-                if rank == 0 and best_tracker.best_value is not None:
-                    logger.info(
-                        "[standalone rank=%s] restored best eval state %s=%.4f@step_%s",
-                        rank,
-                        best_tracker.metric_name,
-                        best_tracker.best_value,
-                        best_tracker.best_step,
-                    )
 
         def _log_eval_metrics(eval_metrics: dict[str, float], eval_step: int) -> None:
             if training_events is not None and rank == 0:

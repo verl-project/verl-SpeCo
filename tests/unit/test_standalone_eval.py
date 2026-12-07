@@ -18,6 +18,7 @@ import json
 import math
 import os
 import random
+import shutil
 from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
@@ -32,6 +33,8 @@ torch = pytest.importorskip("torch")
 from verl_speco.trainer import draft_training_loop as loop
 from verl_speco.trainer.base_trainer import DrafterBaseTrainer
 from verl_speco.trainer.checkpoint import (
+    DrafterCheckpointMetadataError,
+    StandaloneCheckpointDirectoryLease,
     get_drafter_checkpoint_metadata,
     get_drafter_checkpoint_step,
     is_pretrained_drafter_checkpoint,
@@ -54,9 +57,12 @@ from verl_speco.trainer.standalone_eval import (
     build_validation_store_and_loader,
     compute_eval_config_fingerprint,
     evaluate_standalone_drafter,
+    format_standalone_eval_log,
     isolated_eval_context,
+    load_best_checkpoint_eval_state,
     parse_standalone_eval_config,
     recover_best_checkpoint_directory,
+    restore_best_tracker_on_resume,
     run_standalone_eval_step,
     save_best_standalone_checkpoint_across_ranks,
     sync_best_tracker_across_ranks,
@@ -416,12 +422,10 @@ def test_empty_val_store_and_nonfinite_loss_guards(tmp_path):
             store,
             DraftFeatureDataLoaderConfig(batch_size=2, shuffle=False, repeat=False),
         )
-        assert (
+        with pytest.raises(RuntimeError, match="no usable samples"):
             evaluate_standalone_drafter(
                 trainer, loader, step=2, device=torch.device("cpu")
             )
-            == {}
-        )
     finally:
         store.close()
 
@@ -506,6 +510,27 @@ def test_empty_val_store_and_nonfinite_loss_guards(tmp_path):
     assert acc_tracker.best_value is None
     assert not (ckpt_root / "best").exists()
     assert logged and "val/loss" not in logged[0] and logged[0]["val/valid"] == 0.0
+
+    nf_log = format_standalone_eval_log(
+        2, val_metrics, acc_tracker, is_best=False
+    )
+    assert "valid=0" in nf_log
+    assert "nonfinite=1" in nf_log
+    ok_log = format_standalone_eval_log(
+        4,
+        {
+            "val/loss": 0.25,
+            "val/tokens": 12.0,
+            "val/valid": 1.0,
+            "val/nonfinite_batches": 0.0,
+            "val/elapsed_sec": 0.5,
+        },
+        acc_tracker,
+        is_best=True,
+    )
+    assert "valid=1" in ok_log
+    assert "nonfinite=0" in ok_log
+    assert "new_best=true" in ok_log
 
     tracker = BestCheckpointTracker("val/loss", "min")
     assert tracker.update({"val/loss": 0.5}, step=2) is True
@@ -726,6 +751,7 @@ def _run_loop_with_fake_trainer(
     save_interval: int = 0,
     eval_on_final_step: bool = False,
     eval_max_batches: int = 0,
+    save_best_checkpoint: bool = True,
     train_repeat: bool = True,
     resume_path: Path | None = None,
     eval_losses: list[float] | None = None,
@@ -883,7 +909,7 @@ def _run_loop_with_fake_trainer(
                             "eval_interval_steps": eval_interval,
                             "eval_on_final_step": eval_on_final_step,
                             "eval_max_batches": eval_max_batches,
-                            "save_best_checkpoint": True,
+                            "save_best_checkpoint": save_best_checkpoint,
                             "best_metric_name": "val/loss",
                             "best_metric_mode": "min",
                             "batch_size_per_gpu": 2,
@@ -1650,3 +1676,662 @@ def test_distributed_eval_config_mismatch_and_multi_writer_fail_fast(tmp_path):
         assert cfg_err is not None and "must agree across all ranks" in cfg_err
         assert writer_err is not None and "exactly one checkpoint writer" in writer_err
     assert not (ckpt_dir / "best").exists()
+
+
+def _write_fake_best_dir(
+    path: Path,
+    *,
+    step: int,
+    weight_value: float,
+    metric_value: float = 0.5,
+    fingerprint: str = "fp-test",
+    ep_world_size: int | None = None,
+    ep_ranks_present: tuple[int, ...] | None = None,
+) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "config.json").write_text(
+        json.dumps({"model_type": "tiny"}), encoding="utf-8"
+    )
+    torch.save(
+        {"proj.weight": torch.full((8, 4), float(weight_value))},
+        path / "pytorch_model.bin",
+    )
+    meta: dict[str, object] = {
+        "step": int(step),
+        "format": "pretrained_drafter_checkpoint",
+        "complete": True,
+        "best_metric_name": "val/loss",
+        "best_metric_mode": "min",
+        "best_metric_value": float(metric_value),
+        "eval_config_fingerprint": fingerprint,
+    }
+    if ep_world_size is not None:
+        meta["ep_experts"] = {
+            "path": "ep_experts",
+            "world_size": int(ep_world_size),
+        }
+        ep_dir = path / "ep_experts"
+        ep_dir.mkdir(parents=True, exist_ok=True)
+        ranks = (
+            range(ep_world_size)
+            if ep_ranks_present is None
+            else ep_ranks_present
+        )
+        for r in ranks:
+            torch.save({"expert_rank": torch.tensor([r])}, ep_dir / f"rank_{r}.pt")
+    (path / "metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+    return path
+
+
+def test_recovery_promotes_complete_staging_checks_ep_corrupt_metadata_and_lease(
+    tmp_path,
+):
+    # Case 1: best/ missing, .best.prev.* is step 2, .best.tmp.* is valid complete
+    # step 4 -> recovery promotes step 4 to best/ and cleans step 2 prev.
+    ckpt_a = tmp_path / "case_complete_tmp"
+    prev_step2 = _write_fake_best_dir(
+        ckpt_a / ".best.prev.step2", step=2, weight_value=2.0, metric_value=0.5
+    )
+    tmp_step4 = _write_fake_best_dir(
+        ckpt_a / ".best.tmp.step4", step=4, weight_value=4.0, metric_value=0.2
+    )
+    rec_a = recover_best_checkpoint_directory(ckpt_a)
+    assert rec_a["skipped"] is False
+    assert rec_a["restored_from"] == str(tmp_step4)
+    assert rec_a["cleaned_prev"] == [str(prev_step2)]
+    assert rec_a["cleaned_tmp"] == []
+    best_a = ckpt_a / "best"
+    assert best_a.is_dir() and get_drafter_checkpoint_step(best_a) == 4
+    loaded_a = torch.load(
+        best_a / "pytorch_model.bin", map_location="cpu", weights_only=True
+    )
+    assert torch.all(loaded_a["proj.weight"] == 4.0)
+    assert not list(ckpt_a.glob(".best.tmp.*"))
+    assert not list(ckpt_a.glob(".best.prev.*"))
+
+    # Case 2: incomplete EP staging (.best.tmp.* missing rank_1.pt) must be deleted
+    # while valid step 2 .best.prev.* is restored.
+    ckpt_b = tmp_path / "case_incomplete_ep_tmp"
+    prev_b = _write_fake_best_dir(
+        ckpt_b / ".best.prev.step2",
+        step=2,
+        weight_value=2.0,
+        ep_world_size=2,
+        ep_ranks_present=(0, 1),
+    )
+    tmp_b = _write_fake_best_dir(
+        ckpt_b / ".best.tmp.step4_bad_ep",
+        step=4,
+        weight_value=4.0,
+        ep_world_size=2,
+        ep_ranks_present=(0,),
+    )
+    rec_b = recover_best_checkpoint_directory(ckpt_b)
+    assert rec_b["restored_from"] == str(prev_b)
+    assert rec_b["cleaned_tmp"] == [str(tmp_b)]
+    assert get_drafter_checkpoint_step(ckpt_b / "best") == 2
+
+    # Case 3: complete EP staging (.best.tmp.* has both rank_0.pt & rank_1.pt)
+    # is promoted over older step 2 .best.prev.*.
+    ckpt_c = tmp_path / "case_complete_ep_tmp"
+    _write_fake_best_dir(
+        ckpt_c / ".best.prev.step2",
+        step=2,
+        weight_value=2.0,
+        ep_world_size=2,
+        ep_ranks_present=(0, 1),
+    )
+    tmp_c = _write_fake_best_dir(
+        ckpt_c / ".best.tmp.step4_ok_ep",
+        step=4,
+        weight_value=4.0,
+        ep_world_size=2,
+        ep_ranks_present=(0, 1),
+    )
+    rec_c = recover_best_checkpoint_directory(ckpt_c)
+    assert rec_c["restored_from"] == str(tmp_c)
+    assert get_drafter_checkpoint_step(ckpt_c / "best") == 4
+    assert is_pretrained_drafter_checkpoint(ckpt_c / "best")
+
+    # Case 4: corrupted best/metadata.json does NOT crash load/recovery helpers,
+    # while is_pretrained_drafter_checkpoint preserves fail-closed semantics.
+    ckpt_d = tmp_path / "case_corrupt_best_meta"
+    corrupt_best = _write_fake_best_dir(
+        ckpt_d / "best", step=4, weight_value=4.0, metric_value=0.1
+    )
+    (corrupt_best / "metadata.json").write_text("{corrupt json", encoding="utf-8")
+    with pytest.raises(DrafterCheckpointMetadataError):
+        is_pretrained_drafter_checkpoint(corrupt_best)
+    assert load_best_checkpoint_eval_state(corrupt_best) is None
+
+    prev_d = _write_fake_best_dir(
+        ckpt_d / ".best.prev.step2", step=2, weight_value=2.0, metric_value=0.5
+    )
+    rec_d = recover_best_checkpoint_directory(ckpt_d)
+    assert rec_d["restored_from"] == str(prev_d)
+    assert get_drafter_checkpoint_step(ckpt_d / "best") == 2
+
+    # Corrupted best/metadata.json with no backup still returns cleanly.
+    (ckpt_d / "best" / "metadata.json").write_text("{corrupt json", encoding="utf-8")
+    rec_d2 = recover_best_checkpoint_directory(ckpt_d)
+    assert rec_d2["restored_from"] is None
+
+    # Case 5: directory lease / ownership checks skip destructive recovery when
+    # ownership is not held by the caller.
+    ckpt_e = tmp_path / "case_lease"
+    tmp_e = _write_fake_best_dir(
+        ckpt_e / ".best.tmp.step4", step=4, weight_value=4.0
+    )
+    prev_e = _write_fake_best_dir(
+        ckpt_e / ".best.prev.step2", step=2, weight_value=2.0
+    )
+    owner_lease = StandaloneCheckpointDirectoryLease(ckpt_e, "a" * 32)
+    owner_lease.acquire()
+
+    # Foreign run with no lease sees .standalone-checkpoint-owner and skips!
+    rec_foreign = recover_best_checkpoint_directory(ckpt_e)
+    assert rec_foreign["skipped"] is True
+    assert rec_foreign["skip_reason"] == "foreign_owner_marker"
+    assert tmp_e.is_dir() and prev_e.is_dir() and not (ckpt_e / "best").exists()
+
+    # Mismatched token lease skips!
+    wrong_token = StandaloneCheckpointDirectoryLease(ckpt_e, "b" * 32)
+    rec_wrong_tok = recover_best_checkpoint_directory(
+        ckpt_e, directory_lease=wrong_token
+    )
+    assert rec_wrong_tok["skipped"] is True
+    assert rec_wrong_tok["skip_reason"] == "lease_verification_failed"
+    assert tmp_e.is_dir() and prev_e.is_dir()
+
+    # Lease pointing at a different directory skips!
+    other_dir = tmp_path / "other_ckpt_dir"
+    other_lease = StandaloneCheckpointDirectoryLease(other_dir, "c" * 32)
+    other_lease.acquire()
+    rec_wrong_dir = recover_best_checkpoint_directory(
+        ckpt_e, directory_lease=other_lease
+    )
+    assert rec_wrong_dir["skipped"] is True
+    assert rec_wrong_dir["skip_reason"] == "lease_directory_mismatch"
+    assert tmp_e.is_dir() and prev_e.is_dir()
+    other_lease.release()
+
+    # Valid owner lease executes recovery cleanly!
+    rec_owned = recover_best_checkpoint_directory(
+        ckpt_e, directory_lease=owner_lease, require_lease=True
+    )
+    assert rec_owned["skipped"] is False
+    assert rec_owned["restored_from"] == str(tmp_e)
+    assert get_drafter_checkpoint_step(ckpt_e / "best") == 4
+    owner_lease.release()
+
+    # require_lease=True with no lease and no marker skips!
+    ckpt_f = tmp_path / "case_require_lease"
+    tmp_f = _write_fake_best_dir(
+        ckpt_f / ".best.tmp.step4", step=4, weight_value=4.0
+    )
+    rec_req = recover_best_checkpoint_directory(ckpt_f, require_lease=True)
+    assert rec_req["skipped"] is True
+    assert rec_req["skip_reason"] == "lease_required"
+    assert tmp_f.is_dir() and not (ckpt_f / "best").exists()
+
+
+def test_artifact_first_resume_policy_and_corrupt_best_metadata_loop(
+    tmp_path, monkeypatch, caplog
+):
+    train_dir = _write_feature_store(tmp_path / "train", 16)
+    val_dir = _write_feature_store(tmp_path / "val", 2, value_scale=0.5)
+    ckpt_dir = tmp_path / "ckpts"
+
+    # Initial run: step 2 best/ = 0.50, step 4 saves draft_step_4 with eval_state.
+    summary1, _, _, _ = _run_loop_with_fake_trainer(
+        monkeypatch,
+        train_dir=train_dir,
+        val_dir=val_dir,
+        ckpt_dir=ckpt_dir,
+        eval_interval=2,
+        save_interval=4,
+        max_steps=4,
+        eval_losses=[0.50, 0.60],
+    )
+    assert summary1["best_eval"]["best_step"] == 2
+    assert summary1["best_eval"]["best_value"] == pytest.approx(0.50)
+    assert get_drafter_checkpoint_step(ckpt_dir / "best") == 2
+
+    # Case (a): disk best/ is step 2 (0.50), sidecar claims better step 4 (0.10).
+    # Artifact-first policy anchors tracker to disk 0.50@2 so next eval 0.30@6
+    # DOES update best/ to step 6!
+    resume_json = ckpt_dir / "draft_step_4" / "standalone_resume.json"
+    payload = json.loads(resume_json.read_text(encoding="utf-8"))
+    payload["eval_state"]["best_step"] = 4
+    payload["eval_state"]["best_value"] = 0.10
+    resume_json.write_text(json.dumps(payload), encoding="utf-8")
+
+    with caplog.at_level("WARNING", logger="verl_speco.trainer.standalone_eval"):
+        summary_a, _, _, _ = _run_loop_with_fake_trainer(
+            monkeypatch,
+            train_dir=train_dir,
+            val_dir=val_dir,
+            ckpt_dir=ckpt_dir,
+            eval_interval=2,
+            save_interval=0,
+            max_steps=6,
+            resume_path=ckpt_dir / "draft_step_4",
+            initial_step=4,
+            eval_losses=[0.30],
+        )
+    assert any(
+        "best_artifact_present=True" in rec.message for rec in caplog.records
+    )
+    assert summary_a["best_eval"]["best_step"] == 6
+    assert summary_a["best_eval"]["best_value"] == pytest.approx(0.30)
+    assert get_drafter_checkpoint_step(ckpt_dir / "best") == 6
+
+    # Case (b): best/ is deleted while sidecar claims 0.10@4.
+    # Artifact-first resets tracker to empty so next eval 0.30@6 recreates best/!
+    shutil.rmtree(ckpt_dir / "best")
+    assert not (ckpt_dir / "best").exists()
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="verl_speco.trainer.standalone_eval"):
+        summary_b, _, _, _ = _run_loop_with_fake_trainer(
+            monkeypatch,
+            train_dir=train_dir,
+            val_dir=val_dir,
+            ckpt_dir=ckpt_dir,
+            eval_interval=2,
+            save_interval=0,
+            max_steps=6,
+            resume_path=ckpt_dir / "draft_step_4",
+            initial_step=4,
+            eval_losses=[0.30],
+        )
+    assert any(
+        "best_artifact_present=False" in rec.message for rec in caplog.records
+    )
+    assert summary_b["best_eval"]["best_step"] == 6
+    assert summary_b["best_eval"]["best_value"] == pytest.approx(0.30)
+    assert (ckpt_dir / "best").is_dir()
+    assert get_drafter_checkpoint_step(ckpt_dir / "best") == 6
+
+    # Case (c): best/metadata.json is corrupted JSON -> resume succeeds without
+    # crashing, resets tracker, and recreates valid best/ on next eval!
+    (ckpt_dir / "best" / "metadata.json").write_text("{broken", encoding="utf-8")
+    summary_c, _, _, _ = _run_loop_with_fake_trainer(
+        monkeypatch,
+        train_dir=train_dir,
+        val_dir=val_dir,
+        ckpt_dir=ckpt_dir,
+        eval_interval=2,
+        save_interval=0,
+        max_steps=6,
+        resume_path=ckpt_dir / "draft_step_4",
+        initial_step=4,
+        eval_losses=[0.30],
+    )
+    assert summary_c["best_eval"]["best_step"] == 6
+    assert summary_c["best_eval"]["best_value"] == pytest.approx(0.30)
+    assert is_pretrained_drafter_checkpoint(ckpt_dir / "best")
+
+    # Case (d): save_best_checkpoint=False restores sidecar (0.10@4) when best/ is
+    # missing and logs best_artifact_present=False (save_best_checkpoint=False).
+    shutil.rmtree(ckpt_dir / "best")
+    caplog.clear()
+    with caplog.at_level("INFO", logger="verl_speco.trainer.standalone_eval"):
+        summary_d, _, _, _ = _run_loop_with_fake_trainer(
+            monkeypatch,
+            train_dir=train_dir,
+            val_dir=val_dir,
+            ckpt_dir=ckpt_dir,
+            eval_interval=2,
+            save_interval=0,
+            max_steps=6,
+            save_best_checkpoint=False,
+            resume_path=ckpt_dir / "draft_step_4",
+            initial_step=4,
+            eval_losses=[0.30],
+        )
+    assert any(
+        "best_artifact_present=False (save_best_checkpoint=False)" in rec.message
+        for rec in caplog.records
+    )
+    assert summary_d["best_eval"]["best_step"] == 4
+    assert summary_d["best_eval"]["best_value"] == pytest.approx(0.10)
+    assert not (ckpt_dir / "best").exists()
+
+    # Direct unit test of restore_best_tracker_on_resume return contract.
+    tracker = BestCheckpointTracker(
+        "val/loss", "min", config_fingerprint="fp-direct"
+    )
+    res = restore_best_tracker_on_resume(
+        tracker,
+        sidecar_state={
+            "metric_name": "val/loss",
+            "mode": "min",
+            "best_value": 0.1,
+            "best_step": 4,
+            "config_fingerprint": "fp-direct",
+        },
+        best_ckpt_dir=tmp_path / "nonexistent_best",
+        save_best_checkpoint=True,
+    )
+    assert res == {"source": None, "best_artifact_present": False}
+    assert tracker.best_value is None and tracker.best_step is None
+
+
+def test_val_store_o1_fingerprint_and_startup_shard_and_filter_fail_fast(
+    tmp_path, monkeypatch
+):
+    # Item #4 + #5: vllm_safetensors store with 200 manifest entries where ONLY
+    # the first 2 .safetensors files exist on disk.
+    st_dir = tmp_path / "vllm_st_val"
+    st_dir.mkdir()
+    (st_dir / "metadata.json").write_text(
+        json.dumps({"format": "vllm_safetensors", "schema_version": 1}),
+        encoding="utf-8",
+    )
+    manifest_lines = [
+        json.dumps(
+            {
+                "path": f"hs_{idx:06d}.safetensors",
+                "num_samples": 1,
+                "num_tokens": 4,
+                "sample": {"schema_version": 1, "algorithm": "EAGLE3", "metadata": {}},
+            }
+        )
+        for idx in range(200)
+    ]
+    (st_dir / "manifest.jsonl").write_text(
+        "\n".join(manifest_lines) + "\n", encoding="utf-8"
+    )
+    for idx in range(2):
+        (st_dir / f"hs_{idx:06d}.safetensors").write_bytes(b"fake-safetensors")
+
+    st_cfg = parse_standalone_eval_config(
+        {
+            "eval_interval_steps": 2,
+            "val_feature_store": {"type": "vllm_safetensors", "path": str(st_dir)},
+        }
+    )
+    assert st_cfg is not None
+
+    # Fingerprint must NOT stat any .safetensors shard files (O(1) manifest/meta).
+    stat_targets: list[str] = []
+    orig_os_stat = os.stat
+
+    def _spy_os_stat(path, *args, **kwargs):
+        if isinstance(path, (str, os.PathLike)):
+            stat_targets.append(os.fspath(path))
+        return orig_os_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", _spy_os_stat)
+    try:
+        fp1 = compute_eval_config_fingerprint(st_cfg, {"batch_size_per_gpu": 2})
+    finally:
+        monkeypatch.setattr(os, "stat", orig_os_stat)
+    assert not any(target.endswith(".safetensors") for target in stat_targets)
+
+    # Bounded startup check succeeds for world_size=2 without touching shards 2..199.
+    store, _ = build_validation_store_and_loader(
+        st_cfg, {"batch_size_per_gpu": 2}, rank=0, world_size=2
+    )
+    store.close()
+
+    # Missing initial shard (shard 2 needed when world_size=3) fails fast at startup!
+    with pytest.raises(FileNotFoundError, match="hs_000002.safetensors"):
+        build_validation_store_and_loader(
+            st_cfg, {"batch_size_per_gpu": 2}, rank=0, world_size=3
+        )
+
+    # Zero-byte initial shard fails fast at startup!
+    (st_dir / "hs_000001.safetensors").write_bytes(b"")
+    with pytest.raises(ValueError, match="empty \\(0 bytes\\)"):
+        build_validation_store_and_loader(
+            st_cfg, {"batch_size_per_gpu": 2}, rank=0, world_size=2
+        )
+
+    # Appending to manifest.jsonl changes the O(1) structural fingerprint.
+    with (st_dir / "manifest.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps(
+                {
+                    "path": "hs_000200.safetensors",
+                    "num_samples": 1,
+                    "num_tokens": 4,
+                    "sample": {"schema_version": 1, "algorithm": "EAGLE3"},
+                }
+            )
+            + "\n"
+        )
+    fp2 = compute_eval_config_fingerprint(st_cfg, {"batch_size_per_gpu": 2})
+    assert fp2 != fp1
+
+    # torch_shard checks ALL referenced shards at startup (missing or 0-byte).
+    ts_dir = tmp_path / "torch_shard_2shards"
+    ts_writer = TorchShardFeatureStore(
+        ts_dir, max_samples_per_shard=2, read_only=False
+    )
+    sample = DraftFeatureSample(
+        input_ids=torch.tensor([1, 2, 3, 4], dtype=torch.long),
+        loss_mask=torch.tensor([0.0, 1.0, 1.0, 1.0], dtype=torch.float32),
+        hidden_states=torch.ones((4, 4)),
+        metadata={"global_step": 1},
+    )
+    ts_writer.write_many([sample, sample, sample, sample])
+    ts_writer.close()
+    ts_cfg = parse_standalone_eval_config(
+        {
+            "eval_interval_steps": 2,
+            "val_feature_store": {"type": "torch_shard", "path": str(ts_dir)},
+        }
+    )
+    assert ts_cfg is not None
+    # Truncate second shard to 0 bytes -> fail fast.
+    shard1 = ts_dir / "shard_000001.pt"
+    saved_bytes = shard1.read_bytes()
+    shard1.write_bytes(b"")
+    with pytest.raises(ValueError, match="empty \\(0 bytes\\)"):
+        build_validation_store_and_loader(
+            ts_cfg, {"batch_size_per_gpu": 2}, rank=0, world_size=1
+        )
+    # Delete second shard -> fail fast.
+    shard1.unlink()
+    with pytest.raises(FileNotFoundError, match="shard_000001.pt"):
+        build_validation_store_and_loader(
+            ts_cfg, {"batch_size_per_gpu": 2}, rank=0, world_size=1
+        )
+    shard1.write_bytes(saved_bytes)
+
+    # Empty-after-filter (min_supervised_tokens > sample's 3 supervised tokens)
+    # passes startup manifest/shard check and fails fast on first eval!
+    filt_cfg = parse_standalone_eval_config(
+        {
+            "eval_interval_steps": 2,
+            "val_feature_store": {
+                "type": "torch_shard",
+                "path": str(ts_dir),
+                "min_supervised_tokens": 10,
+            },
+        }
+    )
+    assert filt_cfg is not None
+    f_store, f_loader = build_validation_store_and_loader(
+        filt_cfg, {"batch_size_per_gpu": 2}, rank=0, world_size=1
+    )
+    try:
+        trainer = SimpleNamespace(
+            model=_TinyPretrainedModel(),
+            backend=_StochasticBackend(),
+            runtime_device=torch.device("cpu"),
+        )
+        with pytest.raises(RuntimeError, match="no usable samples"):
+            evaluate_standalone_drafter(
+                trainer, f_loader, step=2, device=torch.device("cpu")
+            )
+    finally:
+        f_store.close()
+
+    # Empty-after-filter via step window (returns StopIteration with 0 batches)
+    # also fails fast with RuntimeError!
+    win_cfg = parse_standalone_eval_config(
+        {
+            "eval_interval_steps": 2,
+            "val_feature_store": {
+                "type": "torch_shard",
+                "path": str(ts_dir),
+                "min_sample_step": 100,
+            },
+        }
+    )
+    assert win_cfg is not None
+    w_store, w_loader = build_validation_store_and_loader(
+        win_cfg, {"batch_size_per_gpu": 2}, rank=0, world_size=1
+    )
+    try:
+        trainer = SimpleNamespace(
+            model=_TinyPretrainedModel(),
+            backend=_StochasticBackend(),
+            runtime_device=torch.device("cpu"),
+        )
+        with pytest.raises(RuntimeError, match="0 usable validation tokens"):
+            evaluate_standalone_drafter(
+                trainer, w_loader, step=2, device=torch.device("cpu")
+            )
+    finally:
+        w_store.close()
+
+
+def _gloo_merged_collectives_and_empty_filter_worker(
+    rank, port, val_dir_str, results
+):
+    with gloo_process_group(rank, f"tcp://127.0.0.1:{port}", timeout=30):
+        import torch.distributed as dist
+
+        class _SimpleBackend:
+            def compute_loss(self, model, batch, pad_size):
+                del model, batch, pad_size
+                return {
+                    "total_local_vloss": torch.tensor(0.0),
+                    "total_local_ploss": torch.tensor(2.0),
+                    "local_num_tokens": torch.tensor(4.0),
+                    "v_weight": 0.0,
+                    "p_weight": 1.0,
+                }
+
+        trainer = SimpleNamespace(
+            model=_TinyPretrainedModel(),
+            backend=_SimpleBackend(),
+            prepare_training_batch_from_samples=lambda samples, step=None: {
+                "input_ids": torch.zeros(len(samples), 4, dtype=torch.long)
+            },
+        )
+
+        # 1) Exact collective count for 2 batches/rank: 1 (iter) + 2*2 (batches)
+        #    + 1 (exhaustion) + 2 (stats + elapsed) = 8 all_reduce calls
+        #    (proving fetch+prepare merged into 1 collective => 2/batch, not 3/batch).
+        orig_all_reduce = dist.all_reduce
+        call_count = {"n": 0}
+
+        def _counting_all_reduce(*args, **kwargs):
+            call_count["n"] += 1
+            return orig_all_reduce(*args, **kwargs)
+
+        dist.all_reduce = _counting_all_reduce
+        try:
+            two_batches = [[SimpleNamespace()], [SimpleNamespace()]]
+            metrics_eq = evaluate_standalone_drafter(
+                trainer,
+                two_batches,
+                step=2,
+                device=torch.device("cpu"),
+                rank=rank,
+                world_size=2,
+            )
+            eq_collectives = call_count["n"]
+
+            # 2) Asymmetric StopIteration: rank 0 has 1 batch, rank 1 has 2 batches.
+            #    Single merged pre-compute all_reduce exits both ranks in lockstep!
+            call_count["n"] = 0
+            asym_batches = (
+                [[SimpleNamespace()]]
+                if rank == 0
+                else [[SimpleNamespace()], [SimpleNamespace()]]
+            )
+            metrics_asym = evaluate_standalone_drafter(
+                trainer,
+                asym_batches,
+                step=4,
+                device=torch.device("cpu"),
+                rank=rank,
+                world_size=2,
+            )
+            asym_collectives = call_count["n"]
+        finally:
+            dist.all_reduce = orig_all_reduce
+
+        # 3) Distributed empty-after-filter fails fast on BOTH ranks cleanly.
+        filt_cfg = parse_standalone_eval_config(
+            {
+                "eval_interval_steps": 2,
+                "val_feature_store": {
+                    "type": "torch_shard",
+                    "path": val_dir_str,
+                    "min_supervised_tokens": 10,
+                },
+            }
+        )
+        assert filt_cfg is not None
+        store, loader = build_validation_store_and_loader(
+            filt_cfg, {"batch_size_per_gpu": 2}, rank=rank, world_size=2
+        )
+        filter_err = None
+        try:
+            evaluate_standalone_drafter(
+                trainer,
+                loader,
+                step=6,
+                device=torch.device("cpu"),
+                rank=rank,
+                world_size=2,
+            )
+        except RuntimeError as exc:
+            filter_err = str(exc)
+        finally:
+            store.close()
+
+        dist.barrier()
+        results.put(
+            (
+                rank,
+                metrics_eq,
+                eq_collectives,
+                metrics_asym,
+                asym_collectives,
+                filter_err,
+            )
+        )
+
+
+@pytest.mark.skipif(
+    not torch.distributed.is_gloo_available(), reason="Gloo is unavailable"
+)
+def test_distributed_eval_merged_collectives_asymmetric_exhaustion_and_empty_filter(
+    tmp_path,
+):
+    val_dir = _write_feature_store(tmp_path / "val_filter", 4)
+    rows = collect_gloo_workers(
+        _gloo_merged_collectives_and_empty_filter_worker,
+        lambda r, p, q: (r, p, str(val_dir), q),
+        timeout=45,
+    )
+    for (
+        _,
+        metrics_eq,
+        eq_collectives,
+        metrics_asym,
+        asym_collectives,
+        filter_err,
+    ) in rows:
+        assert metrics_eq["val/batches"] == pytest.approx(4.0)
+        assert eq_collectives == 8
+        assert metrics_asym["val/batches"] == pytest.approx(2.0)
+        assert asym_collectives == 6
+        assert filter_err is not None and "no usable samples" in filter_err
