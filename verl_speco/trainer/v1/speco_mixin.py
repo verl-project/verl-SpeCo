@@ -1077,7 +1077,16 @@ class SpecoV1Mixin(V1BubbleMixin):
                     if isinstance(old_path, dict):
                         del memory_sizes[old_version]
                     else:
-                        old_path.unlink(missing_ok=True)
+                        try:
+                            old_path.unlink(missing_ok=True)
+                        except OSError:
+                            logger.warning(
+                                "Could not remove target head snapshot version %s; "
+                                "keeping it charged to the budget for retry",
+                                old_version,
+                                exc_info=True,
+                            )
+                            continue
                     del self._speco_async_head_paths[old_version]
 
         for name in ("checkpoint_manager", "standalone_checkpoint_manager"):

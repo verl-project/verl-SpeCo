@@ -2126,6 +2126,21 @@ def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(
         trainer.checkpoint_manager.update_weights(history + 1)
         assert 0 in trainer._speco_async_head_paths
         trainer.global_steps = history * 2
+        if storage == "disk":
+            old_path = trainer._speco_async_head_paths[0]
+            unlink = Path.unlink
+
+            def refuse_old_head(path, *args, **kwargs):
+                if path == old_path:
+                    raise PermissionError("snapshot still in use")
+                return unlink(path, *args, **kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(Path, "unlink", refuse_old_head)
+                trainer.checkpoint_manager.update_weights(history + 2)
+                assert calls[-1] == ("publish", history + 2)
+                assert trainer._speco_async_head_paths[0] == old_path
+                assert old_path.is_file()
         trainer.checkpoint_manager.update_weights(history + 2)
         assert not (Path(trainer._speco_async_head_directory.name) / "0.pt").exists()
         assert 0 not in trainer._speco_async_head_paths

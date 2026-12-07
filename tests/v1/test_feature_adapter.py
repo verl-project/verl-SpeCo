@@ -175,10 +175,11 @@ def test_async_prefetched_versions_reject_missing_mixed_and_future_heads(tmp_pat
         validate_async_rollout_versions([{"target_version": 0}], {0: head}, 2)
 
 
-def test_versioned_head_reuses_readonly_wire_and_copies_mutable_storage():
+def test_versioned_head_owns_readonly_wire_storage():
     import torch
     from verl_speco.integration.tensor_wire import (
         copy_versioned_head,
+        decode_cpu_tensors,
         encode_cpu_tensors,
     )
 
@@ -192,5 +193,6 @@ def test_versioned_head_reuses_readonly_wire_and_copies_mutable_storage():
     entry["data"].setflags(write=False)
     copied = copy_versioned_head(payload)
     copied_entry = next(iter(copied["head_wire"].values()))["weight"]
-    assert copied_entry is not entry
-    assert copied_entry["data"] is entry["data"]
+    assert copied_entry["data"] is not entry["data"]
+    weight.add_(1)
+    assert decode_cpu_tensors(copied["head_wire"])["weight"].item() == 1
