@@ -1,6 +1,6 @@
 # verl-SpeCo Usage Guide
 
-Last updated: 11/28/2026
+Last updated: 12/07/2026
 
 Use the version and runtime guidance below to install SpeCo and run online co-training or standalone drafter training. For the project overview and architecture, see the [README](../README.md).
 
@@ -791,6 +791,64 @@ SPECO_VLLM_ENDPOINTS='[http://<host>:<port>/v1]' \
 Directly using `/tmp/leases.sqlite` or a group-readable shared job directory is
 rejected. Create a private subdirectory instead of changing permissions on a shared directory.
 Keep unresolved journals for fencing/reconciliation before reusing their paths.
+
+### Periodic Validation and Best-Checkpoint Saving
+
+Standalone drafter training supports opt-in periodic evaluation on a fixed offline
+feature store (`torch_shard`, `vllm_safetensors`, or `safetensors`) and best-checkpoint
+export under `<checkpoint_dir>/best`. All options live under
+`actor_rollout_ref.rollout.drafter.training`:
+
+```bash
+python -m verl_speco.draft_train_launcher \
+  actor_rollout_ref.rollout.drafter.checkpoint_path=/path/to/drafter-ckpts \
+  actor_rollout_ref.rollout.drafter.training.feature_store.path=/path/to/train-store \
+  actor_rollout_ref.rollout.drafter.training.eval_interval_steps=100 \
+  actor_rollout_ref.rollout.drafter.training.eval_on_final_step=true \
+  actor_rollout_ref.rollout.drafter.training.eval_max_batches=0 \
+  actor_rollout_ref.rollout.drafter.training.val_feature_store.type=torch_shard \
+  actor_rollout_ref.rollout.drafter.training.val_feature_store.path=/path/to/val-store \
+  actor_rollout_ref.rollout.drafter.training.save_best_checkpoint=true \
+  actor_rollout_ref.rollout.drafter.training.best_metric_name=val/loss \
+  actor_rollout_ref.rollout.drafter.training.best_metric_mode=min
+```
+
+Key behaviors and constraints:
+
+- **Master switch**: `eval_interval_steps=0` (default) disables all validation —
+  including `eval_on_final_step` — with zero extra dataset open or runtime overhead.
+  `eval_on_final_step` only takes effect when `eval_interval_steps > 0`.
+- **Fail-fast validation store checks**: `val_feature_store.path` must point to an
+  existing, non-empty offline store directory (at least `world_size` samples) distinct
+  from `feature_store.path`, and all ranks must agree on the validation settings and
+  store fingerprint at startup.
+- **`best/` is inference-only**: `<checkpoint_dir>/best` contains only exported drafter
+  weights, config, and `metadata.json` (no optimizer DCP or `trainer_state`). Always
+  resume training from a `draft_step_*` checkpoint; on resume, the best-metric tracker
+  restores from the resume sidecar and reconciles with `best/metadata.json` when the
+  validation dataset/config fingerprint matches.
+- **Directory replacement & crash recovery**: `best/` is updated via same-filesystem
+  directory rename with backup (`best -> .best.prev.<id>`, `staging -> best`), not a
+  cross-filesystem atomic swap. Any `.best.prev.*` or `.best.tmp.*` leftovers from a
+  mid-swap crash are automatically recovered/cleaned on startup, and `best/` is
+  protected from `checkpoint_retention_*` pruning.
+- **Expert parallelism (`DSV4_DSPARK` with `dsv4_dspark_enable_ep=true`)**: every EP
+  rank writes `ep_experts/rank_<r>.pt` into the shared staging directory and all ranks
+  synchronize success before `best/` is published; `best/metadata.json` records
+  `ep_experts` metadata so incomplete EP best checkpoints fail validation. All ranks
+  must share access to `checkpoint_dir`.
+- **Metric semantics & non-finite guards**: `val/loss` is token-weighted over the full
+  validation pass (`sum(weighted_loss) / sum(tokens)`), whereas training step losses
+  (for example `dspark/loss`) are per-step means (`sums / steps`). Any non-finite
+  validation batch sets `val/loss=NaN`, `val/valid=0`, and `val/nonfinite_batches > 0`,
+  suppressing best-checkpoint updates regardless of `best_metric_name`.
+- **I/O and streaming pipeline considerations**: when a step triggers both a new `best/`
+  export and a scheduled `draft_step_*` checkpoint, both perform a full model state-dict
+  export; stagger `eval_interval_steps` and `save_interval_steps` for large drafters if
+  peak memory or disk I/O is tight. In `ray_reference` or `tq` streaming runs,
+  validation pauses all training ranks synchronously across the validation pass — use
+  `eval_max_batches` to bound pause duration and size Producer/Consumer queue and
+  timeout budgets accordingly.
 
 ## Configuration
 

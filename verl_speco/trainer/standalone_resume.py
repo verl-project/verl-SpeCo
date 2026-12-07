@@ -600,6 +600,7 @@ def validate_eval_state(state: Any) -> dict[str, Any]:
     mode = state.get("mode")
     best_value = state.get("best_value")
     best_step = state.get("best_step")
+    config_fingerprint = state.get("config_fingerprint")
     if not isinstance(metric_name, str) or not metric_name.strip():
         raise ValueError(f"Invalid eval_state metric_name: {metric_name!r}")
     if mode not in {"min", "max"}:
@@ -612,12 +613,21 @@ def validate_eval_state(state: Any) -> dict[str, Any]:
         raise ValueError(f"Invalid eval_state best_value: {best_value!r}")
     if isinstance(best_step, bool) or not isinstance(best_step, int) or best_step < 0:
         raise ValueError(f"Invalid eval_state best_step: {best_step!r}")
-    return {
+    if config_fingerprint is not None and (
+        not isinstance(config_fingerprint, str) or not config_fingerprint.strip()
+    ):
+        raise ValueError(
+            f"Invalid eval_state config_fingerprint: {config_fingerprint!r}"
+        )
+    validated: dict[str, Any] = {
         "metric_name": metric_name.strip(),
         "mode": str(mode),
         "best_value": float(best_value),
         "best_step": int(best_step),
     }
+    if config_fingerprint is not None:
+        validated["config_fingerprint"] = config_fingerprint.strip()
+    return validated
 
 
 def save_standalone_resume(

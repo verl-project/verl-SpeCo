@@ -881,6 +881,18 @@ def get_drafter_optimizer_checkpoint_path(
     return optimizer_path
 
 
+def all_ranks_true(value: bool, device: Any) -> bool:
+    """Return True iff every rank in the default process group passes True."""
+    import torch
+    import torch.distributed as dist
+
+    if not dist.is_initialized() or dist.get_world_size() <= 1:
+        return bool(value)
+    ready = torch.tensor(1 if value else 0, dtype=torch.int32, device=device)
+    dist.all_reduce(ready, op=dist.ReduceOp.MIN)
+    return bool(ready.item())
+
+
 def is_pretrained_drafter_checkpoint(
     model_path: Optional[Union[str, os.PathLike]],
 ) -> bool:
@@ -903,6 +915,35 @@ def is_pretrained_drafter_checkpoint(
             return False
         if metadata.get("optimizer") is not None:
             get_drafter_optimizer_checkpoint_path(path)
+        ep_experts = metadata.get("ep_experts")
+        if ep_experts is not None:
+            if not isinstance(ep_experts, dict):
+                return False
+            ep_rel = ep_experts.get("path")
+            ep_world_size = ep_experts.get("world_size")
+            if (
+                not isinstance(ep_rel, str)
+                or not ep_rel.strip()
+                or os.path.isabs(ep_rel)
+                or PureWindowsPath(ep_rel).is_absolute()
+            ):
+                return False
+            normalized_ep = os.path.normpath(ep_rel)
+            if (
+                normalized_ep in {".", ".."}
+                or normalized_ep.startswith(f"..{os.sep}")
+                or isinstance(ep_world_size, bool)
+                or not isinstance(ep_world_size, int)
+                or ep_world_size <= 0
+            ):
+                return False
+            ep_dir = os.path.join(path, normalized_ep)
+            if not os.path.isdir(ep_dir):
+                return False
+            for ep_rank in range(ep_world_size):
+                slice_path = os.path.join(ep_dir, f"rank_{ep_rank}.pt")
+                if not os.path.isfile(slice_path) or os.path.getsize(slice_path) <= 0:
+                    return False
     return True
 
 

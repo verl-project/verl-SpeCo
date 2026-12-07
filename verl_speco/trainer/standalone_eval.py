@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import itertools
+import json
 import logging
 import math
 import os
@@ -24,9 +26,10 @@ import random
 import shutil
 import time
 import uuid
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -34,14 +37,22 @@ from omegaconf import OmegaConf
 
 from verl_speco.config import config_int
 from verl_speco.trainer.checkpoint import (
+    all_ranks_true,
     atomic_write_json,
+    get_drafter_checkpoint_metadata,
+    get_drafter_checkpoint_step,
+    is_pretrained_drafter_checkpoint,
     release_checkpoint_host_memory,
 )
 from verl_speco.trainer.draft_dataset import (
     DraftFeatureDataLoader,
     DraftFeatureDataLoaderConfig,
 )
-from verl_speco.trainer.feature_store import build_feature_store_from_config
+from verl_speco.trainer.feature_store import (
+    MANIFEST_NAME,
+    METADATA_NAME,
+    build_feature_store_from_config,
+)
 from verl_speco.trainer.standalone_resume import (
     parse_bool_setting,
     validate_eval_state,
@@ -61,7 +72,6 @@ _STAT_KEYS = (
     "eval_tokens",
     "top1",
     "top5",
-    "topk",
     "quality_tokens",
     "accept_sum",
     "scored_blocks",
@@ -119,8 +129,19 @@ def _plain_dict(value: Any) -> dict[str, Any]:
     )
 
 
+def effective_eval_batch_size(eval_cfg: StandaloneEvalConfig, training_cfg: Any) -> int:
+    """Resolve the per-rank validation batch size."""
+    if eval_cfg.batch_size_per_gpu is not None:
+        return int(eval_cfg.batch_size_per_gpu)
+    return int(training_cfg.get("batch_size_per_gpu", 4))
+
+
 def parse_standalone_eval_config(training_cfg: Any) -> StandaloneEvalConfig | None:
-    """Parse validation config; return ``None`` when ``eval_interval_steps == 0``."""
+    """Parse validation config; return ``None`` when ``eval_interval_steps == 0``.
+
+    ``eval_interval_steps == 0`` disables all validation, including
+    ``eval_on_final_step``, with zero extra runtime overhead.
+    """
     interval = _non_neg_int(
         training_cfg.get("eval_interval_steps", 0), "eval_interval_steps"
     )
@@ -153,11 +174,23 @@ def parse_standalone_eval_config(training_cfg: Any) -> StandaloneEvalConfig | No
             "eval_interval_steps > 0 requires "
             "actor_rollout_ref.rollout.drafter.training.val_feature_store.path"
         )
-    train_type = (
-        str(_plain_dict(training_cfg.get("feature_store")).get("type") or "torch_shard")
-        .strip()
-        .lower()
-    )
+    val_path_obj = Path(os.fspath(val_path))
+    if not val_path_obj.is_dir():
+        raise ValueError(
+            f"val_feature_store.path does not exist or is not a directory: {val_path!r}"
+        )
+    train_store_cfg = _plain_dict(training_cfg.get("feature_store"))
+    train_path = train_store_cfg.get("path")
+    if (
+        isinstance(train_path, (str, os.PathLike))
+        and str(train_path).strip()
+        and val_path_obj.resolve() == Path(os.fspath(train_path)).resolve()
+    ):
+        raise ValueError(
+            "val_feature_store.path must differ from training feature_store.path: "
+            f"{val_path_obj.resolve()}"
+        )
+    train_type = str(train_store_cfg.get("type") or "torch_shard").strip().lower()
     raw_type = val_store_cfg.get("type")
     store_type = (
         str(raw_type).strip().lower()
@@ -192,10 +225,169 @@ def parse_standalone_eval_config(training_cfg: Any) -> StandaloneEvalConfig | No
     )
 
 
+def _eval_config_agreement_summary(
+    eval_cfg: StandaloneEvalConfig | None, training_cfg: Any
+) -> dict[str, Any] | None:
+    if eval_cfg is None:
+        return None
+    vc = eval_cfg.val_feature_store
+    return {
+        "interval_steps": int(eval_cfg.interval_steps),
+        "eval_on_final_step": bool(eval_cfg.eval_on_final_step),
+        "max_batches": int(eval_cfg.max_batches),
+        "batch_size_per_gpu": effective_eval_batch_size(eval_cfg, training_cfg),
+        "save_best_checkpoint": bool(eval_cfg.save_best_checkpoint),
+        "best_metric_name": eval_cfg.best_metric_name,
+        "best_metric_mode": eval_cfg.best_metric_mode,
+        "seed": int(eval_cfg.seed),
+        "val_store_type": str(vc.get("type", "")),
+        "val_store_path": str(Path(str(vc["path"])).resolve()),
+        "strict_schema": bool(vc.get("strict_schema", True)),
+        "min_sample_step": (
+            None if vc.get("min_sample_step") is None else int(vc["min_sample_step"])
+        ),
+        "max_sample_step": (
+            None if vc.get("max_sample_step") is None else int(vc["max_sample_step"])
+        ),
+        "on_error": str(vc.get("on_error", "skip") or "skip"),
+        "max_consecutive_errors": config_int(vc, "max_consecutive_errors", 20),
+        "min_supervised_tokens": int(vc.get("min_supervised_tokens", 1) or 0),
+        "strict_token_alignment": str(
+            vc.get("strict_token_alignment", "warn") or "warn"
+        ),
+    }
+
+
+def validate_standalone_eval_config_across_ranks(
+    eval_cfg: StandaloneEvalConfig | None,
+    training_cfg: Any,
+    *,
+    rank: int,
+    device: torch.device,
+) -> None:
+    """Fail fast if ranks disagree on validation enablement or configuration."""
+    if not dist.is_initialized() or dist.get_world_size() <= 1:
+        return
+    local_summary = _eval_config_agreement_summary(eval_cfg, training_cfg)
+    leader_summary: list[Any] = [local_summary if rank == 0 else None]
+    dist.broadcast_object_list(leader_summary, src=0)
+    if not all_ranks_true(local_summary == leader_summary[0], device):
+        raise ValueError(
+            "Standalone evaluation settings must agree across all ranks "
+            "(interval, store path/type, save_best_checkpoint, metric, seed, filters)"
+        )
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _val_store_content_identity(
+    val_root: Path, val_store: Any | None = None
+) -> dict[str, Any]:
+    manifest_path = val_root / MANIFEST_NAME
+    metadata_path = val_root / METADATA_NAME
+    identity: dict[str, Any] = {"resolved_path": str(val_root)}
+    if manifest_path.is_file():
+        identity["manifest_sha256"] = _file_sha256(manifest_path)
+        identity["metadata_sha256"] = (
+            _file_sha256(metadata_path) if metadata_path.is_file() else None
+        )
+        shards: dict[str, dict[str, Any]] = {}
+        with manifest_path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                entry = json.loads(stripped)
+                shard_name = entry.get("path")
+                if not shard_name:
+                    continue
+                shard_path = val_root / str(shard_name)
+                if shard_path.is_file():
+                    shards[str(shard_name)] = {
+                        "size_bytes": int(shard_path.stat().st_size),
+                        "num_samples": entry.get("num_samples"),
+                    }
+                else:
+                    shards[str(shard_name)] = {"missing": True}
+        identity["shards"] = shards
+        return identity
+    if val_store is not None and callable(getattr(val_store, "get_metadata", None)):
+        meta = val_store.get_metadata()
+        identity["store_metadata"] = {
+            "format": meta.get("format"),
+            "num_samples": meta.get("num_samples"),
+            "num_shards": meta.get("num_shards"),
+        }
+    return identity
+
+
+def compute_eval_config_fingerprint(
+    eval_cfg: StandaloneEvalConfig,
+    training_cfg: Any,
+    *,
+    val_store: Any | None = None,
+) -> str:
+    """Compute a deterministic fingerprint covering validation dataset and eval config."""
+    summary = _eval_config_agreement_summary(eval_cfg, training_cfg)
+    assert summary is not None
+    # Interval / save_best_checkpoint do not alter the score produced on a fixed val pass.
+    comparable = {
+        "max_batches": summary["max_batches"],
+        "batch_size_per_gpu": summary["batch_size_per_gpu"],
+        "seed": summary["seed"],
+        "val_store_type": summary["val_store_type"],
+        "val_store_path": summary["val_store_path"],
+        "strict_schema": summary["strict_schema"],
+        "min_sample_step": summary["min_sample_step"],
+        "max_sample_step": summary["max_sample_step"],
+        "on_error": summary["on_error"],
+        "max_consecutive_errors": summary["max_consecutive_errors"],
+        "min_supervised_tokens": summary["min_supervised_tokens"],
+        "strict_token_alignment": summary["strict_token_alignment"],
+        "val_store_content": _val_store_content_identity(
+            Path(summary["val_store_path"]), val_store=val_store
+        ),
+    }
+    encoded = json.dumps(comparable, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def validate_eval_fingerprint_across_ranks(
+    fingerprint: str, *, rank: int, device: torch.device
+) -> None:
+    """Verify every rank sees the exact same validation dataset content and config."""
+    if not dist.is_initialized() or dist.get_world_size() <= 1:
+        return
+    leader: list[Any] = [fingerprint if rank == 0 else None]
+    dist.broadcast_object_list(leader, src=0)
+    if not all_ranks_true(fingerprint == leader[0], device):
+        raise ValueError(
+            "Validation feature store content or evaluation config fingerprint "
+            "differs across ranks"
+        )
+
+
 class BestCheckpointTracker:
     """Tracks the best finite validation metric across steps and resumes."""
 
-    def __init__(self, metric_name: str = "val/loss", mode: str = "min"):
+    def __init__(
+        self,
+        metric_name: str = "val/loss",
+        mode: str = "min",
+        *,
+        config_fingerprint: str | None = None,
+    ):
         if not isinstance(metric_name, str) or not metric_name.strip():
             raise ValueError(
                 f"best_metric_name must be a non-empty string, got {metric_name!r}"
@@ -203,8 +395,17 @@ class BestCheckpointTracker:
         normalized = str(mode).strip().lower()
         if normalized not in _ALLOWED_METRIC_MODES:
             raise ValueError(f"best_metric_mode must be 'min' or 'max', got {mode!r}")
+        if config_fingerprint is not None and (
+            not isinstance(config_fingerprint, str) or not config_fingerprint.strip()
+        ):
+            raise ValueError(
+                f"config_fingerprint must be a non-empty string or None, got {config_fingerprint!r}"
+            )
         self.metric_name = metric_name.strip()
         self.mode = normalized
+        self.config_fingerprint = (
+            config_fingerprint.strip() if config_fingerprint is not None else None
+        )
         self.best_value: float | None = None
         self.best_step: int | None = None
 
@@ -218,6 +419,22 @@ class BestCheckpointTracker:
         return value > self.best_value
 
     def update(self, metrics: Mapping[str, float], step: int) -> bool:
+        nonfinite_batches = metrics.get("val/nonfinite_batches", 0.0)
+        valid_flag = metrics.get("val/valid", 1.0)
+        if (
+            not math.isfinite(float(nonfinite_batches))
+            or float(nonfinite_batches) > 0.0
+            or not math.isfinite(float(valid_flag))
+            or float(valid_flag) <= 0.0
+        ):
+            logger.warning(
+                "[standalone eval] skipping best-checkpoint update at step=%s due to "
+                "non-finite validation batches (val/nonfinite_batches=%s, val/valid=%s)",
+                step,
+                nonfinite_batches,
+                valid_flag,
+            )
+            return False
         if self.metric_name not in metrics:
             logger.warning(
                 "[standalone eval] best_metric_name=%r missing from metrics %s",
@@ -235,31 +452,78 @@ class BestCheckpointTracker:
     def to_resume_state(self) -> dict[str, Any] | None:
         if self.best_value is None or self.best_step is None:
             return None
-        return {
+        state: dict[str, Any] = {
             "metric_name": self.metric_name,
             "mode": self.mode,
             "best_value": float(self.best_value),
             "best_step": int(self.best_step),
         }
+        if self.config_fingerprint is not None:
+            state["config_fingerprint"] = self.config_fingerprint
+        return state
 
-    def load_resume_state(self, state: Mapping[str, Any] | None) -> bool:
-        if state is None:
-            return False
-        validated = validate_eval_state(state)
+    def _is_compatible_state(
+        self, validated: Mapping[str, Any], *, source: str
+    ) -> bool:
         if (
             validated["metric_name"] != self.metric_name
             or validated["mode"] != self.mode
         ):
             logger.warning(
-                "[standalone eval] ignoring resumed best state (%s, %s); target is (%s, %s)",
+                "[standalone eval] ignoring %s best state (%s, %s); target is (%s, %s)",
+                source,
                 validated["metric_name"],
                 validated["mode"],
                 self.metric_name,
                 self.mode,
             )
             return False
+        saved_fp = validated.get("config_fingerprint")
+        if self.config_fingerprint is not None:
+            if saved_fp is not None and saved_fp != self.config_fingerprint:
+                logger.warning(
+                    "[standalone eval] ignoring %s best state: eval config/store "
+                    "fingerprint changed (%s != %s)",
+                    source,
+                    saved_fp[:12],
+                    self.config_fingerprint[:12],
+                )
+                return False
+            if saved_fp is None:
+                logger.warning(
+                    "[standalone eval] %s best state has no eval config fingerprint; "
+                    "reconciling by metric name/mode only",
+                    source,
+                )
+        return True
+
+    def load_resume_state(self, state: Mapping[str, Any] | None) -> bool:
+        if state is None:
+            return False
+        validated = validate_eval_state(state)
+        if not self._is_compatible_state(validated, source="resume sidecar"):
+            return False
         self.best_value = validated["best_value"]
         self.best_step = validated["best_step"]
+        return True
+
+    def reconcile_resume_state(
+        self,
+        state: Mapping[str, Any] | None,
+        *,
+        source: str = "best/metadata.json",
+    ) -> bool:
+        """Keep the better of the current tracker state and ``state`` when compatible."""
+        if state is None:
+            return False
+        validated = validate_eval_state(state)
+        if not self._is_compatible_state(validated, source=source):
+            return False
+        candidate_val = float(validated["best_value"])
+        if not self.is_better(candidate_val):
+            return False
+        self.best_value = candidate_val
+        self.best_step = int(validated["best_step"])
         return True
 
 
@@ -269,15 +533,18 @@ def _device_rng_module(device: torch.device) -> Any | None:
         return None
     mod = getattr(torch, device_type, None)
     avail = getattr(mod, "is_available", None)
-    if (
-        mod is not None
-        and callable(avail)
-        and avail()
-        and callable(getattr(mod, "get_rng_state", None))
-        and callable(getattr(mod, "set_rng_state", None))
-    ):
-        return mod
-    return None
+    if mod is None or not callable(avail) or not avail():
+        return None
+    count_fn = getattr(mod, "device_count", None)
+    if callable(count_fn) and int(count_fn()) <= 0:
+        return None
+    has_all = callable(getattr(mod, "get_rng_state_all", None)) and callable(
+        getattr(mod, "set_rng_state_all", None)
+    )
+    has_single = callable(getattr(mod, "get_rng_state", None)) and callable(
+        getattr(mod, "set_rng_state", None)
+    )
+    return mod if (has_all or has_single) else None
 
 
 def _call_device_rng(fn: Callable[..., Any], *args: Any, device: torch.device) -> Any:
@@ -287,6 +554,64 @@ def _call_device_rng(fn: Callable[..., Any], *args: Any, device: torch.device) -
         return fn(*args)
 
 
+def _capture_accelerator_rng_states(
+    device: torch.device,
+) -> list[tuple[Any, str, Any, torch.device]]:
+    """Save RNG state across all visible devices for active accelerator backends."""
+    device_type = getattr(device, "type", None) or torch.device(device).type
+    candidates: list[torch.device] = []
+    seen_types: set[str] = set()
+    if device_type != "cpu":
+        candidates.append(torch.device(device))
+        seen_types.add(device_type)
+    accelerator = getattr(torch, "accelerator", None)
+    if accelerator is not None:
+        try:
+            acc_dev = accelerator.current_accelerator()
+        except (RuntimeError, AssertionError, ValueError, AttributeError):
+            acc_dev = None
+        if (
+            acc_dev is not None
+            and acc_dev.type != "cpu"
+            and acc_dev.type not in seen_types
+        ):
+            candidates.append(torch.device(acc_dev.type))
+            seen_types.add(acc_dev.type)
+    if not candidates:
+        candidates.append(torch.device(device))
+
+    captured: list[tuple[Any, str, Any, torch.device]] = []
+    seen_mods: set[int] = set()
+    for candidate in candidates:
+        mod = _device_rng_module(candidate)
+        if mod is None or id(mod) in seen_mods:
+            continue
+        seen_mods.add(id(mod))
+        if callable(getattr(mod, "get_rng_state_all", None)) and callable(
+            getattr(mod, "set_rng_state_all", None)
+        ):
+            states = [
+                s.clone() if torch.is_tensor(s) else s for s in mod.get_rng_state_all()
+            ]
+            captured.append((mod, "all", states, candidate))
+        else:
+            state = _call_device_rng(mod.get_rng_state, device=candidate)
+            if torch.is_tensor(state):
+                state = state.clone()
+            captured.append((mod, "single", state, candidate))
+    return captured
+
+
+def _restore_accelerator_rng_states(
+    captured: list[tuple[Any, str, Any, torch.device]],
+) -> None:
+    for mod, mode, state, candidate in captured:
+        if mode == "all":
+            mod.set_rng_state_all(state)
+        else:
+            _call_device_rng(mod.set_rng_state, state, device=candidate)
+
+
 @contextlib.contextmanager
 def isolated_eval_context(
     model: Any, device: torch.device, *, eval_seed: int | None = None
@@ -294,17 +619,11 @@ def isolated_eval_context(
     """Run eval under ``no_grad`` while strictly isolating model mode and RNG state."""
     import numpy as np
 
-    py_state, np_state, cpu_state = (
-        random.getstate(),
-        np.random.get_state(),
-        torch.get_rng_state(),
-    )
+    py_state = random.getstate()
+    np_state = np.random.get_state()
+    cpu_state = torch.get_rng_state().clone()
+    dev_states = _capture_accelerator_rng_states(device)
     dev_mod = _device_rng_module(device)
-    dev_state = (
-        _call_device_rng(dev_mod.get_rng_state, device=device)
-        if dev_mod is not None
-        else None
-    )
     if model is None:
         saved_modes: list[tuple[Any, bool]] = []
     elif hasattr(model, "modules"):
@@ -326,11 +645,37 @@ def isolated_eval_context(
     finally:
         for module, was_training in saved_modes:
             module.train(was_training)
-        if dev_mod is not None and dev_state is not None:
-            _call_device_rng(dev_mod.set_rng_state, dev_state, device=device)
+        _restore_accelerator_rng_states(dev_states)
         torch.set_rng_state(cpu_state)
         np.random.set_state(np_state)
         random.setstate(py_state)
+
+
+def _store_has_at_least_samples(store: Any, min_samples: int) -> bool:
+    """Bounded streaming check that ``store`` has at least ``min_samples`` entries."""
+    needed = max(1, int(min_samples))
+    manifest_path = getattr(store, "manifest_path", None)
+    if manifest_path is not None:
+        manifest_file = Path(manifest_path)
+        if not manifest_file.is_file():
+            return False
+        total = 0
+        with manifest_file.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                entry = json.loads(stripped)
+                total += max(0, int(entry.get("num_samples", 1)))
+                if total >= needed:
+                    return True
+        return False
+    if hasattr(store, "iter_keys"):
+        count = sum(
+            1 for _ in itertools.islice(store.iter_keys(shuffle=False, seed=0), needed)
+        )
+        return count >= needed
+    return True
 
 
 def build_validation_store_and_loader(
@@ -341,33 +686,54 @@ def build_validation_store_and_loader(
     world_size: int,
 ) -> tuple[Any, DraftFeatureDataLoader]:
     """Open the fixed read-only validation store and build a deterministic loader."""
-    store = build_feature_store_from_config(eval_cfg.val_feature_store, read_only=True)
     vc = eval_cfg.val_feature_store
-    batch_size = (
-        eval_cfg.batch_size_per_gpu
-        if eval_cfg.batch_size_per_gpu is not None
-        else int(training_cfg.get("batch_size_per_gpu", 4))
-    )
-    loader_cfg = DraftFeatureDataLoaderConfig(
-        batch_size=batch_size,
-        rank=rank,
-        world_size=world_size,
-        shuffle=False,
-        seed=eval_cfg.seed,
-        repeat=False,
-        min_sample_step=(
-            None if vc.get("min_sample_step") is None else int(vc["min_sample_step"])
-        ),
-        max_sample_step=(
-            None if vc.get("max_sample_step") is None else int(vc["max_sample_step"])
-        ),
-        group_by_length=False,
-        on_error=str(vc.get("on_error", "skip") or "skip"),
-        max_consecutive_errors=config_int(vc, "max_consecutive_errors", 20),
-        min_supervised_tokens=int(vc.get("min_supervised_tokens", 1) or 0),
-        strict_token_alignment=str(vc.get("strict_token_alignment", "warn") or "warn"),
-    )
-    return store, DraftFeatureDataLoader(store, loader_cfg)
+    val_path = Path(str(vc["path"]))
+    if not val_path.is_dir():
+        raise FileNotFoundError(
+            f"Validation feature store directory does not exist: {val_path}"
+        )
+    store = build_feature_store_from_config(vc, read_only=True)
+    try:
+        min_needed = max(1, int(world_size))
+        if not _store_has_at_least_samples(store, min_needed):
+            raise ValueError(
+                f"Validation feature store at {str(val_path)!r} is empty or has "
+                f"fewer than world_size={min_needed} sample(s)"
+            )
+        batch_size = effective_eval_batch_size(eval_cfg, training_cfg)
+        loader_cfg = DraftFeatureDataLoaderConfig(
+            batch_size=batch_size,
+            rank=rank,
+            world_size=world_size,
+            shuffle=False,
+            seed=eval_cfg.seed,
+            repeat=False,
+            min_sample_step=(
+                None
+                if vc.get("min_sample_step") is None
+                else int(vc["min_sample_step"])
+            ),
+            max_sample_step=(
+                None
+                if vc.get("max_sample_step") is None
+                else int(vc["max_sample_step"])
+            ),
+            group_by_length=False,
+            on_error=str(vc.get("on_error", "skip") or "skip"),
+            max_consecutive_errors=config_int(vc, "max_consecutive_errors", 20),
+            min_supervised_tokens=int(vc.get("min_supervised_tokens", 1) or 0),
+            strict_token_alignment=str(
+                vc.get("strict_token_alignment", "warn") or "warn"
+            ),
+        )
+        loader = DraftFeatureDataLoader(store, loader_cfg)
+    except BaseException:
+        try:
+            store.close()
+        except Exception:
+            logger.exception("Failed to close validation store after setup error")
+        raise
+    return store, loader
 
 
 def _scalar_float(value: Any, default: float = 0.0) -> float:
@@ -378,12 +744,16 @@ def _scalar_float(value: Any, default: float = 0.0) -> float:
     return float(value)
 
 
-def _all_ranks_true_eval(value: bool, device: torch.device) -> bool:
-    if not dist.is_initialized() or dist.get_world_size() <= 1:
-        return bool(value)
-    flag = torch.tensor(1 if value else 0, dtype=torch.int32, device=device)
-    dist.all_reduce(flag, op=dist.ReduceOp.MIN)
-    return bool(flag.item())
+def _sync_flags_max(
+    flags: tuple[bool, ...], device: torch.device, *, distributed: bool
+) -> tuple[bool, ...]:
+    if not distributed:
+        return flags
+    tensor = torch.tensor(
+        [1 if flag else 0 for flag in flags], dtype=torch.int32, device=device
+    )
+    dist.all_reduce(tensor, op=dist.ReduceOp.MAX)
+    return tuple(bool(x) for x in tensor.cpu().tolist())
 
 
 def _prepare_eval_batch(
@@ -419,22 +789,9 @@ def evaluate_standalone_drafter(
     eval_seed: int | None = None,
 ) -> dict[str, float]:
     """Run one deterministic validation pass and all-reduce weighted metrics across ranks."""
+    del world_size
     started = time.perf_counter()
     distributed = dist.is_initialized() and dist.get_world_size() > 1
-    store = getattr(eval_loader, "store", None)
-    has_samples = (
-        len(list(store.iter_keys(shuffle=False, seed=0))) >= max(1, int(world_size))
-        if store is not None and hasattr(store, "iter_keys")
-        else True
-    )
-    if not _all_ranks_true_eval(has_samples, device):
-        if rank == 0:
-            logger.warning(
-                "[standalone eval] validation store has fewer samples than world_size=%s at step=%s; skipping",
-                world_size,
-                step,
-            )
-        return {}
 
     acc = {name: 0.0 for name in _STAT_KEYS}
     ulysses_ctx = getattr(trainer, "_ulysses_group_context", contextlib.nullcontext)
@@ -447,14 +804,81 @@ def evaluate_standalone_drafter(
         seed = int.from_bytes(digest, "big") % (2**63)
 
     with isolated_eval_context(getattr(trainer, "model", None), device, eval_seed=seed):
+        iter_error: BaseException | None = None
+        iterator = None
         try:
-            for raw_item in eval_loader:
-                if max_batches > 0 and int(acc["batches"]) >= max_batches:
-                    break
+            iterator = iter(eval_loader)
+        except Exception as exc:  # noqa: BLE001 - synchronize failure across ranks
+            iter_error = exc
+        if not all_ranks_true(iter_error is None, device):
+            raise RuntimeError(
+                f"Standalone evaluation loader initialization failed at step={step}"
+            ) from iter_error
+        assert iterator is not None
+
+        while True:
+            if max_batches > 0 and int(acc["batches"]) >= max_batches:
+                break
+
+            fetch_error: BaseException | None = None
+            no_usable = False
+            exhausted = False
+            raw_item = None
+            try:
+                raw_item = next(iterator)
+            except StopIteration:
+                exhausted = True
+            except RuntimeError as exc:
+                if "produced no usable samples" in str(exc) and acc["batches"] == 0.0:
+                    no_usable = True
+                else:
+                    fetch_error = exc
+            except Exception as exc:  # noqa: BLE001 - synchronize failure across ranks
+                fetch_error = exc
+
+            any_fetch_error, any_no_usable, any_exhausted = _sync_flags_max(
+                (fetch_error is not None, no_usable, exhausted),
+                device,
+                distributed=distributed,
+            )
+            if any_fetch_error:
+                raise RuntimeError(
+                    f"Standalone evaluation batch fetch failed at step={step}"
+                ) from fetch_error
+            if any_no_usable:
+                if rank == 0:
+                    logger.warning(
+                        "[standalone eval] validation store produced no usable samples at step=%s; skipping",
+                        step,
+                    )
+                return {}
+            if any_exhausted:
+                break
+
+            prep_error: BaseException | None = None
+            batch: dict[str, Any] | None = None
+            try:
                 batch = _prepare_eval_batch(trainer, raw_item, step)
-                if not _all_ranks_true_eval(batch is not None, device):
-                    continue
-                assert batch is not None
+            except Exception as exc:  # noqa: BLE001 - synchronize failure across ranks
+                prep_error = exc
+            any_prep_error, any_batch_none = _sync_flags_max(
+                (prep_error is not None, batch is None),
+                device,
+                distributed=distributed,
+            )
+            if any_prep_error:
+                raise RuntimeError(
+                    f"Standalone evaluation batch preparation failed at step={step}"
+                ) from prep_error
+            if any_batch_none:
+                continue
+            assert batch is not None
+
+            compute_error: BaseException | None = None
+            parsed: (
+                tuple[float, float, float, float, Mapping[str, Any] | None] | None
+            ) = None
+            try:
                 default_pad = getattr(trainer, "_current_pad_size", 0)
                 pad_size = int(batch.get("_speco_pad_size", default_pad) or 0)
                 loss_batch = {
@@ -469,7 +893,6 @@ def evaluate_standalone_drafter(
                     out = trainer.backend.compute_loss(
                         trainer.model, loss_batch, pad_size
                     )
-                acc["batches"] += 1.0
                 lv = _scalar_float(out.get("total_local_vloss"))
                 lp = _scalar_float(out.get("total_local_ploss"))
                 ln = _scalar_float(out.get("local_num_tokens"))
@@ -477,31 +900,36 @@ def evaluate_standalone_drafter(
                     _scalar_float(out.get("v_weight"), 1.0) * lv
                     + _scalar_float(out.get("p_weight"), 1.0) * lp
                 )
-                if not all(math.isfinite(x) for x in (weighted, lv, lp, ln)):
-                    acc["nonfinite"] += 1.0
-                    continue
-                if ln <= 0.0:
-                    continue
-                acc["loss"] += weighted
-                acc["vloss"] += lv
-                acc["ploss"] += lp
-                acc["tokens"] += ln
                 diag = out.get("diagnostics")
-                if isinstance(diag, Mapping):
-                    for dst, src in _DIAG_ACCUM:
-                        acc[dst] += _scalar_float(diag.get(src))
-                    acc["topk"] += _scalar_float(
-                        diag.get("topk_correct_count", diag.get("top5_correct_count"))
-                    )
-        except RuntimeError as exc:
-            if "produced no usable samples" in str(exc) and acc["batches"] == 0.0:
-                if rank == 0:
-                    logger.warning(
-                        "[standalone eval] validation store produced no usable samples at step=%s; skipping",
-                        step,
-                    )
-                return {}
-            raise
+                parsed = (
+                    weighted,
+                    lv,
+                    lp,
+                    ln,
+                    diag if isinstance(diag, Mapping) else None,
+                )
+            except Exception as exc:  # noqa: BLE001 - synchronize failure across ranks
+                compute_error = exc
+
+            if not all_ranks_true(compute_error is None, device):
+                raise RuntimeError(
+                    f"Standalone evaluation compute_loss failed at step={step}"
+                ) from compute_error
+            assert parsed is not None
+            weighted, lv, lp, ln, diag = parsed
+            acc["batches"] += 1.0
+            if not all(math.isfinite(x) for x in (weighted, lv, lp, ln)):
+                acc["nonfinite"] += 1.0
+                continue
+            if ln <= 0.0:
+                continue
+            acc["loss"] += weighted
+            acc["vloss"] += lv
+            acc["ploss"] += lp
+            acc["tokens"] += ln
+            if diag is not None:
+                for dst, src in _DIAG_ACCUM:
+                    acc[dst] += _scalar_float(diag.get(src))
 
     stats = torch.tensor(
         [acc[k] for k in _STAT_KEYS], dtype=torch.float32, device=device
@@ -525,14 +953,16 @@ def evaluate_standalone_drafter(
             )
         return {}
 
+    has_nonfinite = g["nonfinite"] > 0.0
     metrics: dict[str, float] = {
         "val/tokens": g["tokens"],
         "val/batches": g["batches"],
         "val/elapsed_sec": elapsed,
+        "val/nonfinite_batches": g["nonfinite"],
+        "val/valid": 0.0 if has_nonfinite else 1.0,
     }
-    if g["nonfinite"] > 0.0:
+    if has_nonfinite:
         metrics["val/loss"] = float("nan")
-        metrics["val/nonfinite_batches"] = g["nonfinite"]
     else:
         metrics["val/loss"] = g["loss"] / g["tokens"]
         metrics["val/vloss"] = g["vloss"] / g["tokens"]
@@ -540,7 +970,6 @@ def evaluate_standalone_drafter(
     if g["quality_tokens"] > 0.0:
         metrics["val/top1_acc"] = g["top1"] / g["quality_tokens"]
         metrics["val/top5_acc"] = g["top5"] / g["quality_tokens"]
-        metrics["val/topk_acc"] = g["topk"] / g["quality_tokens"]
     if g["eval_tokens"] > 0.0:
         metrics["val/accuracy"] = g["correct"] / g["eval_tokens"]
         metrics.setdefault("val/top1_acc", metrics["val/accuracy"])
@@ -563,7 +992,7 @@ def format_standalone_eval_log(
     for key, label in (
         ("val/loss", "val_loss"),
         ("val/top1_acc", "top1"),
-        ("val/topk_acc", "topk"),
+        ("val/top5_acc", "top5"),
         ("val/accuracy", "acc"),
         ("val/mean_accept_length", "mean_accept_len"),
         ("val/tokens", "tokens"),
@@ -598,7 +1027,13 @@ def _fsync_dir(path: Path) -> None:
 
 
 def _atomic_replace_directory(staging_dir: Path, target_dir: Path) -> None:
-    """Atomically publish ``staging_dir`` at ``target_dir``, preserving prior dir on failure."""
+    """Publish ``staging_dir`` at ``target_dir`` via same-FS rename with backup.
+
+    Uses a backup rename (``target -> .best.prev.<id>``, ``staging -> target``)
+    with rollback on failure. Startup recovery (:func:`recover_best_checkpoint_directory`)
+    restores ``.best.prev.*`` and cleans stale ``.best.tmp.*`` if a crash occurs
+    mid-swap.
+    """
     if target_dir.is_symlink():
         raise ValueError(f"Best checkpoint target must not be a symlink: {target_dir}")
     _fsync_dir(staging_dir)
@@ -613,9 +1048,146 @@ def _atomic_replace_directory(staging_dir: Path, target_dir: Path) -> None:
     except BaseException:
         if backup_dir.exists() and not target_dir.exists():
             os.replace(backup_dir, target_dir)
+            _fsync_dir(target_dir.parent)
         raise
     _fsync_dir(target_dir.parent)
     shutil.rmtree(backup_dir, ignore_errors=True)
+
+
+def recover_best_checkpoint_directory(
+    checkpoint_dir: str | os.PathLike[str] | None,
+) -> dict[str, Any]:
+    """Recover crash leftovers from previous ``best/`` swaps and clean staging dirs."""
+    report: dict[str, Any] = {
+        "restored_from": None,
+        "cleaned_tmp": [],
+        "cleaned_prev": [],
+    }
+    if not checkpoint_dir:
+        return report
+    root = Path(checkpoint_dir)
+    if not root.is_dir():
+        return report
+
+    best_dir = root / BEST_CHECKPOINT_DIRNAME
+    tmp_prefix = f".{BEST_CHECKPOINT_DIRNAME}.tmp."
+    prev_prefix = f".{BEST_CHECKPOINT_DIRNAME}.prev."
+
+    for candidate in sorted(root.glob(f"{tmp_prefix}*")):
+        if candidate.is_symlink():
+            continue
+        shutil.rmtree(candidate, ignore_errors=True)
+        report["cleaned_tmp"].append(str(candidate))
+        logger.warning(
+            "[standalone eval] removed stale best staging directory: %s", candidate
+        )
+
+    prev_dirs = [
+        p
+        for p in sorted(root.glob(f"{prev_prefix}*"))
+        if p.is_dir() and not p.is_symlink()
+    ]
+    if not prev_dirs:
+        return report
+
+    best_valid = best_dir.is_dir() and is_pretrained_drafter_checkpoint(best_dir)
+    if not best_valid:
+        valid_prev = [p for p in prev_dirs if is_pretrained_drafter_checkpoint(p)]
+        if valid_prev:
+            valid_prev.sort(
+                key=lambda p: (
+                    get_drafter_checkpoint_step(p)
+                    if get_drafter_checkpoint_step(p) is not None
+                    else -1,
+                    p.stat().st_mtime,
+                ),
+                reverse=True,
+            )
+            chosen = valid_prev[0]
+            if best_dir.exists() and not best_dir.is_symlink():
+                shutil.rmtree(best_dir, ignore_errors=True)
+            os.replace(chosen, best_dir)
+            _fsync_dir(root)
+            report["restored_from"] = str(chosen)
+            logger.warning(
+                "[standalone eval] restored best checkpoint from crash backup %s -> %s",
+                chosen,
+                best_dir,
+            )
+            prev_dirs = [p for p in prev_dirs if p != chosen]
+
+    for leftover in prev_dirs:
+        if leftover.exists():
+            shutil.rmtree(leftover, ignore_errors=True)
+            report["cleaned_prev"].append(str(leftover))
+            logger.warning(
+                "[standalone eval] cleaned stale best backup directory: %s", leftover
+            )
+    return report
+
+
+def load_best_checkpoint_eval_state(
+    best_dir: str | os.PathLike[str] | None,
+) -> dict[str, Any] | None:
+    """Read validated eval tracker state from ``<checkpoint_dir>/best/metadata.json``."""
+    if not best_dir:
+        return None
+    path = Path(best_dir)
+    if not is_pretrained_drafter_checkpoint(path):
+        return None
+    try:
+        meta = get_drafter_checkpoint_metadata(path)
+    except (OSError, ValueError) as exc:
+        logger.warning(
+            "[standalone eval] unable to read best checkpoint metadata from %s: %s",
+            path,
+            exc,
+        )
+        return None
+    if not meta:
+        return None
+    metric_name = meta.get("best_metric_name")
+    mode = meta.get("best_metric_mode")
+    best_value = meta.get("best_metric_value")
+    best_step = meta.get("step")
+    if metric_name is None or mode is None or best_value is None or best_step is None:
+        return None
+    raw_state: dict[str, Any] = {
+        "metric_name": metric_name,
+        "mode": mode,
+        "best_value": best_value,
+        "best_step": best_step,
+    }
+    if meta.get("eval_config_fingerprint") is not None:
+        raw_state["config_fingerprint"] = meta["eval_config_fingerprint"]
+    try:
+        return validate_eval_state(raw_state)
+    except ValueError as exc:
+        logger.warning(
+            "[standalone eval] ignoring invalid best checkpoint metadata at %s: %s",
+            path,
+            exc,
+        )
+        return None
+
+
+def _verify_ep_slices_complete(staging_dir: Path, expected_world_size: int) -> None:
+    ep_dir = staging_dir / "ep_experts"
+    if not ep_dir.is_dir():
+        raise RuntimeError(
+            f"EP best checkpoint staging directory is missing ep_experts/: {staging_dir}"
+        )
+    missing = [
+        rank
+        for rank in range(expected_world_size)
+        if not (ep_dir / f"rank_{rank}.pt").is_file()
+        or (ep_dir / f"rank_{rank}.pt").stat().st_size <= 0
+    ]
+    if missing:
+        raise RuntimeError(
+            f"EP best checkpoint is missing expert slice(s) for rank(s) {missing} "
+            f"under {ep_dir}; all EP ranks must share access to checkpoint_dir"
+        )
 
 
 def save_best_standalone_checkpoint_across_ranks(
@@ -628,22 +1200,73 @@ def save_best_standalone_checkpoint_across_ranks(
     rewrite_runtime_config: Callable[[Any, str], None] | None = None,
     wait_previous: Callable[[Any], None] | None = None,
 ) -> dict[str, Any]:
-    """Collectively export and atomically publish ``<checkpoint_dir>/best``."""
+    """Collectively export and publish ``<checkpoint_dir>/best`` across ranks.
+
+    Requires exactly one checkpoint writer across all participating ranks. When
+    DSV4 DSpark expert parallelism is active, every EP rank dumps its local
+    ``ep_experts/rank_<r>.pt`` into the shared staging directory and all ranks
+    synchronize success before the writer publishes ``best/``.
+    """
+    distributed = dist.is_initialized() and dist.get_world_size() > 1
+    rank = dist.get_rank() if distributed else 0
+    world_size = dist.get_world_size() if distributed else 1
+
     checkpoint_dir = getattr(trainer, "checkpoint_dir", None)
-    if not checkpoint_dir:
+    has_dir = bool(checkpoint_dir)
+    if distributed:
+        dir_count = torch.tensor([int(has_dir)], dtype=torch.int32, device=device)
+        dist.all_reduce(dir_count, op=dist.ReduceOp.SUM)
+        total_with_dir = int(dir_count.item())
+        if total_with_dir == 0:
+            return {"saved": False, "reason": "missing_checkpoint_dir"}
+        if total_with_dir != world_size:
+            raise RuntimeError(
+                "checkpoint_dir presence disagrees across ranks during best save"
+            )
+    elif not has_dir:
         return {"saved": False, "reason": "missing_checkpoint_dir"}
 
+    assert checkpoint_dir is not None
     best_dir = Path(checkpoint_dir) / BEST_CHECKPOINT_DIRNAME
+
+    # Validate writer uniqueness and EP agreement collectively before touching disk.
+    is_leader = bool(
+        callable(getattr(trainer, "_is_checkpoint_leader", None))
+        and trainer._is_checkpoint_leader()
+    )
+    ep_active = bool(
+        callable(getattr(trainer, "_is_ep_active", None)) and trainer._is_ep_active()
+    )
+    if distributed:
+        pre = torch.tensor(
+            [int(is_leader), rank + 1 if is_leader else 0, int(ep_active)],
+            dtype=torch.int32,
+            device=device,
+        )
+        dist.all_reduce(pre, op=dist.ReduceOp.SUM)
+        writers, writer_rank_plus_one, ep_count = (int(x) for x in pre.cpu().tolist())
+    else:
+        writers = int(is_leader)
+        writer_rank_plus_one = 1 if is_leader else 0
+        ep_count = int(ep_active)
+
+    if writers != 1:
+        raise RuntimeError(
+            "Best standalone checkpoint requires exactly one checkpoint writer across "
+            f"ranks, got {writers}"
+        )
+    if ep_count not in (0, world_size):
+        raise RuntimeError(
+            f"EP active state disagrees across ranks during best save ({ep_count}/{world_size})"
+        )
+    writer_rank = writer_rank_plus_one - 1
+
     wait_error: BaseException | None = None
     try:
         if wait_previous is not None:
             wait_previous(trainer)
         pending = getattr(trainer, "_pending_full_checkpoint_future", None)
-        if (
-            pending is not None
-            and callable(getattr(trainer, "_is_checkpoint_leader", None))
-            and trainer._is_checkpoint_leader()
-        ):
+        if pending is not None and is_leader:
             try:
                 timeout = getattr(trainer, "_standalone_checkpoint_timeout", None)
                 pending.result(timeout=timeout)
@@ -652,10 +1275,38 @@ def save_best_standalone_checkpoint_across_ranks(
                     trainer._pending_full_checkpoint_future = None
     except Exception as exc:  # noqa: BLE001 - synchronize failure across ranks
         wait_error = exc
-    if not _all_ranks_true_eval(wait_error is None, device):
+    if not all_ranks_true(wait_error is None, device):
         raise RuntimeError(
             f"Previous checkpoint finalization failed before best save at step={step}"
         ) from wait_error
+
+    # Create shared staging directory on the unique writer and broadcast its path.
+    staging_dir: Path | None = None
+    stage_error: BaseException | None = None
+    if is_leader:
+        try:
+            lease = getattr(trainer, "_standalone_checkpoint_directory_lease", None)
+            if lease is not None:
+                lease.verify()
+            Path(checkpoint_dir).mkdir(parents=True, exist_ok=True)
+            staging_name = f".{BEST_CHECKPOINT_DIRNAME}.tmp.{uuid.uuid4().hex}"
+            staging_dir = Path(checkpoint_dir) / staging_name
+            staging_dir.mkdir(parents=True, exist_ok=False)
+        except Exception as exc:  # noqa: BLE001 - synchronize failure across ranks
+            stage_error = exc
+    if not all_ranks_true(stage_error is None, device):
+        if is_leader and staging_dir is not None and staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        raise RuntimeError(
+            f"Best standalone checkpoint staging directory creation failed at step={step}"
+        ) from stage_error
+
+    if distributed:
+        shared_stage: list[Any] = [str(staging_dir) if is_leader else None]
+        dist.broadcast_object_list(shared_stage, src=writer_rank)
+        assert shared_stage[0] is not None
+        staging_dir = Path(str(shared_stage[0]))
+    assert staging_dir is not None
 
     from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
@@ -665,7 +1316,9 @@ def save_best_standalone_checkpoint_across_ranks(
     was_on_device = first_param is not None and first_param.device.type == device_type
     has_mesh = getattr(trainer, "training_device_mesh", None) is not None
     need_fsdp_reload = (
-        (isinstance(model, FSDP) or has_mesh) and not was_on_device and model is not None
+        (isinstance(model, FSDP) or has_mesh)
+        and not was_on_device
+        and model is not None
     )
     if need_fsdp_reload:
         from verl.utils.fsdp_utils import load_fsdp_model_to_gpu
@@ -673,13 +1326,37 @@ def save_best_standalone_checkpoint_across_ranks(
         load_fsdp_model_to_gpu(model)
 
     local_error: BaseException | None = None
-    staging_dir: Path | None = None
     state_dict: dict[str, torch.Tensor] = {}
     saved_by_leader = False
     try:
+        if ep_active:
+            ep_error: BaseException | None = None
+            try:
+                dump_or_fail = getattr(trainer, "_dump_ep_expert_slices_or_fail", None)
+                dump_local = getattr(trainer, "_dump_local_expert_slices", None)
+                if callable(dump_or_fail):
+                    dump_or_fail(str(staging_dir))
+                elif callable(dump_local):
+                    slice_path = dump_local(str(staging_dir))
+                    if not slice_path or not os.path.isfile(slice_path):
+                        raise RuntimeError(
+                            "EP expert slice dump produced no file; refusing to "
+                            "publish an incomplete best checkpoint"
+                        )
+                else:
+                    raise TypeError(
+                        "EP is active but trainer does not expose EP expert slice export"
+                    )
+            except Exception as exc:  # noqa: BLE001 - synchronize failure across ranks
+                ep_error = exc
+            if not all_ranks_true(ep_error is None, device):
+                raise RuntimeError(
+                    f"Best standalone checkpoint EP expert slice dump failed at step={step}"
+                ) from ep_error
+
         export_model, _ = trainer._get_pretrained_export_model()
         state_dict = trainer._get_pretrained_export_state_dict()
-        if bool(trainer._is_checkpoint_leader()):
+        if is_leader:
             if not state_dict:
                 raise RuntimeError(
                     "Best checkpoint export returned an empty state dict"
@@ -689,13 +1366,8 @@ def save_best_standalone_checkpoint_across_ranks(
                     "Drafter export model does not support save_pretrained: "
                     f"{type(export_model)}"
                 )
-            lease = getattr(trainer, "_standalone_checkpoint_directory_lease", None)
-            if lease is not None:
-                lease.verify()
-            Path(checkpoint_dir).mkdir(parents=True, exist_ok=True)
-            staging_name = f".{BEST_CHECKPOINT_DIRNAME}.tmp.{uuid.uuid4().hex}"
-            staging_dir = Path(checkpoint_dir) / staging_name
-            staging_dir.mkdir(parents=True, exist_ok=False)
+            if ep_active:
+                _verify_ep_slices_complete(staging_dir, world_size)
             save_kwargs = (
                 trainer._infer_pretrained_save_kwargs()
                 if callable(getattr(trainer, "_infer_pretrained_save_kwargs", None))
@@ -712,47 +1384,82 @@ def save_best_standalone_checkpoint_across_ranks(
             best_metric_value = (
                 float(tracker.best_value) if tracker.best_value is not None else None
             )
-            atomic_write_json(
-                staging_dir / "metadata.json",
-                {
-                    "step": int(step),
-                    "format": "pretrained_drafter_checkpoint",
-                    "serialization": "pytorch",
-                    "complete": True,
-                    "best_metric_name": tracker.metric_name,
-                    "best_metric_mode": tracker.mode,
-                    "best_metric_value": best_metric_value,
-                    "val_metrics": {
-                        str(k): float(v)
-                        for k, v in val_metrics.items()
-                        if math.isfinite(float(v))
-                    },
+            metadata_payload: dict[str, Any] = {
+                "step": int(step),
+                "format": "pretrained_drafter_checkpoint",
+                "serialization": "pytorch",
+                "complete": True,
+                "best_metric_name": tracker.metric_name,
+                "best_metric_mode": tracker.mode,
+                "best_metric_value": best_metric_value,
+                "val_metrics": {
+                    str(k): float(v)
+                    for k, v in val_metrics.items()
+                    if math.isfinite(float(v))
                 },
-            )
+            }
+            if tracker.config_fingerprint is not None:
+                metadata_payload["eval_config_fingerprint"] = tracker.config_fingerprint
+            if ep_active:
+                metadata_payload["ep_experts"] = {
+                    "path": "ep_experts",
+                    "world_size": int(world_size),
+                }
+            atomic_write_json(staging_dir / "metadata.json", metadata_payload)
+            if not is_pretrained_drafter_checkpoint(staging_dir):
+                raise RuntimeError(
+                    f"Staged best checkpoint failed completeness validation: {staging_dir}"
+                )
+            if ep_active and (staging_dir / "ep_experts").is_dir():
+                _fsync_dir(staging_dir / "ep_experts")
             _atomic_replace_directory(staging_dir, best_dir)
-            staging_dir = None
+            if not is_pretrained_drafter_checkpoint(best_dir):
+                raise RuntimeError(
+                    f"Published best checkpoint failed completeness validation: {best_dir}"
+                )
             saved_by_leader = True
     except Exception as exc:  # noqa: BLE001 - synchronize failure across ranks
         local_error = exc
     finally:
         state_dict.clear()
-        if staging_dir is not None and staging_dir.exists():
-            shutil.rmtree(staging_dir, ignore_errors=True)
         if need_fsdp_reload:
             from verl.utils.fsdp_utils import offload_fsdp_model_to_cpu
 
             offload_fsdp_model_to_cpu(model)
-        release_checkpoint_host_memory(
-            str(best_dir) if saved_by_leader else None,
-            drop_file_cache=saved_by_leader,
-        )
 
-    if not _all_ranks_true_eval(local_error is None, device):
+    if distributed:
+        post = torch.tensor(
+            [int(local_error is not None), int(saved_by_leader)],
+            dtype=torch.int32,
+            device=device,
+        )
+        dist.all_reduce(post, op=dist.ReduceOp.SUM)
+        failures, saved_writers = (int(x) for x in post.cpu().tolist())
+    else:
+        failures = int(local_error is not None)
+        saved_writers = int(saved_by_leader)
+
+    # Only clean up shared staging_dir on the writer AFTER all ranks finish using it.
+    if is_leader and staging_dir.exists():
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+    release_checkpoint_host_memory(
+        str(best_dir) if saved_by_leader else None,
+        drop_file_cache=saved_by_leader,
+    )
+
+    if failures > 0:
+        detail = f": {local_error}" if local_error is not None else ""
         raise RuntimeError(
-            f"Best standalone checkpoint save failed at step={step}"
+            f"Best standalone checkpoint save failed at step={step}{detail}"
         ) from local_error
+    if saved_writers != 1:
+        raise RuntimeError(
+            "Best standalone checkpoint expected exactly 1 writer to publish, "
+            f"got {saved_writers}"
+        )
     return {
-        "saved": True,
+        "saved": bool(saved_writers == 1),
         "path": str(best_dir),
         "step": int(step),
         "metric_name": tracker.metric_name,
@@ -768,7 +1475,12 @@ def sync_best_tracker_across_ranks(
         return
     synced: list[Any] = [tracker.to_resume_state() if rank == 0 else None]
     dist.broadcast_object_list(synced, src=0)
-    if synced[0] is not None:
+    if synced[0] is None:
+        if rank != 0:
+            tracker.best_value = None
+            tracker.best_step = None
+        return
+    if rank != 0:
         tracker.load_resume_state(synced[0])
 
 
@@ -787,7 +1499,7 @@ def run_standalone_eval_step(
     rewrite_runtime_config: Callable[[Any, str], None],
     wait_previous: Callable[[Any], None],
 ) -> tuple[dict[str, float] | None, dict[str, Any] | None]:
-    """Evaluate once, log finite metrics, and atomically save ``best/`` on improvement."""
+    """Evaluate once, log finite metrics, and publish ``best/`` on improvement."""
     val_metrics = evaluate_standalone_drafter(
         trainer,
         val_loader,
