@@ -104,6 +104,50 @@ def test_training_timeout_acks_after_pending_writer_drains(
     assert not directory.exists()
 
 
+def test_pending_skipped_ack_does_not_block_ready_reference(
+    window_reference, monkeypatch
+):
+    from collections import deque
+
+    handle, directory = window_reference
+    root = directory.parent
+    bytes_per_ticket = handle["budget"]["bytes"]
+    monkeypatch.setenv("SPECO_REFERENCE_SAMPLE_BYTES", str(bytes_per_ticket))
+    monkeypatch.setenv("SPECO_REFERENCE_MAX_BYTES", str(2 * bytes_per_ticket))
+    monkeypatch.setattr(capture, "plan_directory", lambda plan: root / plan["sample_id"])
+    ready_dir = root / ("b" * 32)
+    ready_dir.mkdir()
+    ready_plan = {**handle["plan"], "sample_id": ready_dir.name, "request_id": "ready"}
+    ready_plan.pop("reference_budget")
+    ready = reference.submit(ready_plan, [1], [2], "ready", 1)
+    assert ready is not None
+    assert reference._reserve({}) is None
+
+    marker = directory / "writer.pending"
+    marker.touch()
+    reference.begin_collection([handle, ready])
+    reference.finish_collection([handle, ready], collected=False)
+
+    def unexpected_wait(_delay):
+        pytest.fail("Skipped ACK must not wait for a live writer")
+
+    monkeypatch.setattr(reference.time, "sleep", unexpected_wait)
+    pending = deque()
+    reference.retry_skipped_acknowledgements(pending, [handle, ready])
+    assert list(pending) == [handle]
+    assert directory.exists()
+    assert not ready_dir.exists()
+
+    replacement = reference._reserve({})
+    assert replacement is not None
+    assert reference._reserve({}) is None
+    marker.unlink()
+    reference.retry_skipped_acknowledgements(pending)
+    assert not pending
+    assert not directory.exists()
+    assert reference._reserve({}) is not None
+
+
 def test_reference_missing_ready_fails_instead_of_silent_skip(window_reference):
     handle, directory = window_reference
     (directory / "window.ready").unlink()

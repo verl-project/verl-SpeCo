@@ -799,7 +799,17 @@ def acknowledge_batch(references):
         acknowledge(reference)
 
 
-def acknowledge(reference):
+def retry_skipped_acknowledgements(pending, references=()):
+    """Retry skipped references without waiting on live writers."""
+    pending.extend(references)
+    for _ in range(len(pending)):
+        if acknowledge(pending[0], defer_skipped=True) is False:
+            pending.append(pending.popleft())
+        else:
+            pending.popleft()
+
+
+def acknowledge(reference, *, defer_skipped=False):
     """Release source only after collection has succeeded (or explicitly skipped)."""
     from verl_speco.integration.vllm_rollout_capture import cleanup
 
@@ -823,10 +833,10 @@ def acknowledge(reference):
         "RELEASED",
     }:
         raise RuntimeError("ACK refused: window export failed; source retained")
-    # The finalizer owns this receipt until the writer drains. Returning
-    # early here would lose the only live cleanup attempt for skipped samples.
     deadline = time.monotonic() + 120
     while any(directory.glob("*.pending")):
+        if defer_skipped and record["state"] == "SKIPPED":
+            return False
         if time.monotonic() >= deadline:
             raise TimeoutError("ACK refused while export writers remain pending")
         time.sleep(0.005)

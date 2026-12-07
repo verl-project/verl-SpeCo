@@ -1383,6 +1383,17 @@ class SpecoV1Mixin(V1BubbleMixin):
         finalizer = self.__dict__.get("_speco_reference_finalizer")
         if finalizer is not None:
             finalizer.drain()
+            pending_acks = self.__dict__.get("_speco_pending_reference_acks")
+            if pending_acks:
+                from verl_speco.integration.rollout_reference import (
+                    retry_skipped_acknowledgements,
+                )
+
+                from functools import partial
+
+                # The finalizer owns the queue again after submission.
+                # Let disk cleanup overlap the next step.
+                finalizer.submit(partial(retry_skipped_acknowledgements, pending_acks))
         if self.__dict__.get("_speco_sync_reference_receipts"):
             raise RuntimeError(
                 "PPO step ended with unresolved reference commit receipts"
@@ -2300,10 +2311,13 @@ class SpecoV1Mixin(V1BubbleMixin):
                 metrics["timing_s/reference_finish_receipts"] = (
                     time.perf_counter() - finish_started
                 )
-            from verl_speco.integration.rollout_reference import acknowledge_batch
+            from verl_speco.integration.rollout_reference import (
+                retry_skipped_acknowledgements,
+            )
 
             receipts = self.__dict__.get("_speco_sync_reference_receipts", {})
             if receipts:
+                from collections import deque
                 from functools import partial
                 from verl_speco.trainer.standalone_batch_finalize import (
                     AsyncBatchFinalizer,
@@ -2315,7 +2329,16 @@ class SpecoV1Mixin(V1BubbleMixin):
                         capacity=4
                     )
                 submit_started = time.perf_counter()
-                finalizer.submit(partial(acknowledge_batch, tuple(receipts.values())))
+                pending_acks = self.__dict__.setdefault(
+                    "_speco_pending_reference_acks", deque()
+                )
+                finalizer.submit(
+                    partial(
+                        retry_skipped_acknowledgements,
+                        pending_acks,
+                        tuple(receipts.values()),
+                    )
+                )
                 receipts.clear()
                 metrics["timing_s/reference_ack_submit"] = (
                     time.perf_counter() - submit_started
@@ -3205,7 +3228,6 @@ class SpecoV1Mixin(V1BubbleMixin):
         pending = self.__dict__.get("_speco_late_references", {})
         if pending:
             from verl_speco.integration.rollout_reference import (
-                acknowledge_batch,
                 begin_collection,
                 finish_collection,
             )
@@ -3214,8 +3236,30 @@ class SpecoV1Mixin(V1BubbleMixin):
             if references:
                 begin_collection(references)
                 finish_collection(references, collected=False)
-                acknowledge_batch(references)
+                if first_cleanup_error is None:
+                    from collections import deque
+
+                    self.__dict__.setdefault(
+                        "_speco_pending_reference_acks", deque()
+                    ).extend(references)
             pending.clear()
+        pending_acks = self.__dict__.get("_speco_pending_reference_acks")
+        if pending_acks and first_cleanup_error is None:
+            from verl_speco.integration.rollout_reference import (
+                retry_skipped_acknowledgements,
+            )
+
+            try:
+                retry_skipped_acknowledgements(pending_acks)
+            except Exception as exc:
+                logger.exception("Final rollout reference ACK retry failed")
+                first_cleanup_error = exc
+            if pending_acks:
+                logger.warning(
+                    "%d rollout reference ACKs remain pending at shutdown; "
+                    "durable receipts are available for stopped-run recovery",
+                    len(pending_acks),
+                )
         if primary_error is None and first_cleanup_error is not None:
             raise first_cleanup_error
 
