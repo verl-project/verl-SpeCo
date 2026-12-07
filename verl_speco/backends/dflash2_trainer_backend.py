@@ -26,6 +26,7 @@ from verl_speco.backends.dflash_trainer_backend import (
 )
 from verl_speco.models.dflash import resolve_rope_theta
 from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
+from verl_speco.producer.target_config import extract_target_text_config
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 
 logger = logging.getLogger(__name__)
@@ -242,7 +243,7 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
 
     def _build_fallback_config(self, target_hf_config):
         training_cfg = self.config.rollout.drafter.training
-        target_text_config = getattr(target_hf_config, "text_config", target_hf_config)
+        target_text_config = extract_target_text_config(target_hf_config)
         hidden_size_cfg = self._training_value(
             training_cfg, "dflash2_hidden_size", "dflash_hidden_size", None
         )
@@ -276,10 +277,16 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
             target_layer_ids = build_target_layer_ids(
                 num_context_layers, target_num_hidden_layers
             )
+        target_head_dim = getattr(target_text_config, "head_dim", None)
+        target_intermediate_size = getattr(
+            target_text_config, "intermediate_size", None
+        )
         return DFlash2Config(
             hidden_size=hidden_size,
             intermediate_size=int(
-                getattr(target_text_config, "intermediate_size", hidden_size * 4)
+                target_intermediate_size
+                if target_intermediate_size is not None
+                else hidden_size * 4
             ),
             num_hidden_layers=int(
                 self._training_value(
@@ -297,6 +304,7 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
                     getattr(target_text_config, "num_attention_heads"),
                 )
             ),
+            head_dim=int(target_head_dim) if target_head_dim is not None else None,
             vocab_size=int(target_text_config.vocab_size),
             rms_norm_eps=float(getattr(target_text_config, "rms_norm_eps", 1e-6)),
             max_position_embeddings=int(
