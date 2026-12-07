@@ -88,6 +88,8 @@ upstream verl checkout and rollout runtime.
 
 For Ascend, use [`examples/run_qwen3-8b_drafter_dspark_vllm_npu.sh`](examples/run_qwen3-8b_drafter_dspark_vllm_npu.sh). See [hardware smoke tests](docs/usage.md#hardware-smoke-tests) for the CI cases.
 
+For two-node Uni-Agent training on Ascend, see the [V1 Actor hidden collection recipe](docs/uni_agent_v1.md).
+
 | Training method | Qwen3-8B vLLM examples | Availability |
 | --- | --- | --- |
 | Draft-OPD | [DFlash](examples/run_qwen3-8b-opd_drafter_dflash_vllm.sh) · [DSpark](examples/run_qwen3-8b-opd_drafter_dspark_vllm.sh) | v0.2.1 |

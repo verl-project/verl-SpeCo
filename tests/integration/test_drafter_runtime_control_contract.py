@@ -2011,6 +2011,53 @@ def test_oldlogprob_collection_omits_masked_response_token_from_payload() -> Non
     assert sample["input_ids"].tolist() == [[11, 12, 21, 22, 23]]
 
 
+def test_oldlogprob_prefix_collection_preserves_actor_tokens_and_tool_gaps() -> None:
+    trainer = _oldlogprob_collect_plan_trainer()
+    training = trainer._speco_drafter_training_config()
+    training.update(
+        {
+            "hidden_state_window_tokens_per_sample": 8,
+            "speco_rollout_prefix_windows": True,
+            "oldlogprob_prefix_context_rows": 4,
+            "dspark_block_size": 2,
+        }
+    )
+    trainer._speco_drafter_training_config = lambda: training
+    batch = SimpleNamespace(
+        batch={
+            "prompts": torch.tensor([[0, 11, 12]]),
+            "responses": torch.tensor([[21, 22, 23, 24, 25, 26, 27, 28, 0]]),
+            "input_ids": torch.tensor([[0, 11, 12, 21, 22, 23, 24, 25, 26, 27, 28, 0]]),
+            "attention_mask": torch.tensor([[0] + [1] * 10 + [0]]),
+            "response_mask": torch.tensor([[0, 1, 1, 1, 0, 1, 1, 0, 0]]),
+        }
+    )
+    plan = trainer._speco_build_oldlogprob_collect_plan(batch)
+    assert plan is not None
+    assert plan["hidden_position_mask"][0].tolist() == [True] * 8 + [False]
+    captured = {}
+
+    def dispatch(_plan, payload):
+        captured["sample"] = payload.buckets[0][0]
+        return SimpleNamespace(collected_samples=1)
+
+    trainer._speco_execute_collection = dispatch
+    output = {
+        _speco_ray_trainer.OLD_LOGPROB_HIDDEN_STATES_KEY: torch.zeros((1, 9, 2))
+    }
+    assert trainer._speco_collect_oldlogprob_features(batch, plan, output) == 1
+    sample = captured["sample"]
+    assert sample["input_ids"].tolist() == [[11, 12, 21, 22, 23, 24, 25, 26, 27, 28]]
+    assert sample["hidden_positions"].tolist() == [list(range(8))]
+    assert sample["hidden_states"].shape == (1, 8, 2)
+    assert sample["speco_window_loss_mask"].int().tolist() == [
+        [0, 0, 0, 1, 1, 1, 0, 1, 0, 0]
+    ]
+    batch.batch["input_ids"][0, 5] = 999
+    with pytest.raises(RuntimeError, match="differ from the unpadded Actor input"):
+        trainer._speco_collect_oldlogprob_features(batch, plan, output)
+
+
 @pytest.mark.parametrize("fields", [{}, {"_speco_verify_trace": [None]}])
 def test_drafter_opd_missing_trace_fails_before_worker_dispatch(fields):
     trainer = _oldlogprob_collect_plan_trainer()

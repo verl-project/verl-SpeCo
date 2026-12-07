@@ -315,6 +315,11 @@ class SpecoTaskRunner(_TaskRunnerBase):
                 type(trainer).__name__,
                 type(manager).__name__,
             )
+            # Uni-Agent reports rollout failures through its replay buffer.
+            check_rollout_errors = getattr(manager, "check_rollout_errors", None)
+            replay_buffer = getattr(trainer, "replay_buffer", None)
+            if callable(check_rollout_errors) and replay_buffer is not None:
+                replay_buffer.check_rollout_errors = check_rollout_errors
             # Keep drafter activation and the first real async decode outside
             # trainer.fit(), so step 1 measures training work rather than lazy
             # runtime initialization. The warmup batch remains normal step-1

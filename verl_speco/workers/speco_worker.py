@@ -1466,6 +1466,7 @@ class SpecoWorker(Worker):
                 "_verl_request_mean_accept_len",
                 TRACE_KEY,
                 "response_mask",
+                "speco_window_loss_mask",
                 "_speco_vllm_request_id",
                 "_verl_is_hard",
                 "_verl_hard_score",
@@ -3865,15 +3866,17 @@ class SpecoWorker(Worker):
             from verl_speco.integration.rollout_publish import _get_nested
             from verl_speco.trainer.gpu_transfer import gpu_transfer_enabled
 
-            numpy_transport = getattr(
-                self, "device_name", ""
-            ) == "cuda" and gpu_transfer_enabled(
-                _get_nested(
-                    getattr(self, "config", None),
-                    ("rollout", "drafter", "training"),
-                    None,
-                ),
-                "gpu_publish_numpy_transport",
+            training_cfg = _get_nested(
+                getattr(self, "config", None), ("rollout", "drafter", "training"), None
+            )
+            device = getattr(self, "device_name", "")
+            numpy_transport = (
+                device == "cuda"
+                and gpu_transfer_enabled(training_cfg, "gpu_publish_numpy_transport")
+            ) or (
+                device == "npu"
+                and training_cfg is not None
+                and bool(training_cfg.get("npu_publish_numpy_transport", False))
             )
             wire = None
             wire_bytes = None
@@ -3906,7 +3909,7 @@ class SpecoWorker(Worker):
                 else (
                     "unsupported_tensor_layout"
                     if numpy_transport
-                    else "disabled_or_non_cuda"
+                    else "disabled_or_unsupported_device"
                 ),
             )
         finally:

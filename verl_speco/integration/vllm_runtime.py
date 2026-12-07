@@ -5428,6 +5428,32 @@ def _ipc_safe_allocator(enabled: bool):
             set_expandable_segments(True)
 
 
+class _DraftShmAckSocket:
+    """Bound the synchronous reply wait of a draft-only SHM sender."""
+
+    def __init__(self, socket, receiver_future, channel: str, timeout_s: int):
+        self.socket = socket
+        self.receiver_future = receiver_future
+        self.channel = channel
+        self.deadline = time.monotonic() + timeout_s
+
+    def __getattr__(self, name):
+        return getattr(self.socket, name)
+
+    def recv(self, *args, **kwargs):
+        import zmq
+
+        while True:
+            if self.receiver_future is not None and self.receiver_future.done():
+                self.receiver_future.result()
+                self.receiver_future = None
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"SPECO draft SHM ACK timed out for {self.channel}")
+            if self.socket.poll(min(1000, max(1, int(remaining * 1000))), zmq.POLLIN):
+                return self.socket.recv(*args, **kwargs)
+
+
 async def speco_vllm_update_draft_weights(
     self, weights: Any, *args, global_steps: int | None = None, **kwargs
 ):
@@ -5439,6 +5465,11 @@ async def speco_vllm_update_draft_weights(
 
     drafter_cfg = _load_env_drafter_config()
     training_cfg = drafter_cfg.get("training") or {}
+    shm_ack_timeout = training_cfg.get("draft_update_shm_ack_timeout_s")
+    if shm_ack_timeout is not None:
+        shm_ack_timeout = _positive_int_or_none(shm_ack_timeout)
+        if shm_ack_timeout is None:
+            raise ValueError("draft_update_shm_ack_timeout_s must be positive")
     bucket_mb = _positive_int_or_none(
         training_cfg.get("draft_update_weights_bucket_megabytes")
     )
@@ -5501,8 +5532,23 @@ async def speco_vllm_update_draft_weights(
         # Only the CUDA-IPC transport shares device allocations; shm stages
         # through host memory and is unaffected by the allocator mode.
         with _ipc_safe_allocator(not use_shm):
-            sender = BucketedWeightSender(
-                zmq_handle=_draft_zmq_handle_from_base(self.zmq_handle),
+            channel = _draft_zmq_handle_from_base(self.zmq_handle)
+            sender_cls = BucketedWeightSender
+            if use_shm and shm_ack_timeout is not None:
+                timeout_s = shm_ack_timeout
+                to_future = getattr(future, "future", None)
+                receiver = to_future() if callable(to_future) else None
+
+                class BoundedDraftSender(BucketedWeightSender):
+                    def _init_socket(self):
+                        super()._init_socket()
+                        self.socket = _DraftShmAckSocket(
+                            self.socket, receiver, channel, timeout_s
+                        )
+
+                sender_cls = BoundedDraftSender
+            sender = sender_cls(
+                zmq_handle=channel,
                 bucket_size_mb=int(bucket_mb),
                 use_shm=use_shm,
             )

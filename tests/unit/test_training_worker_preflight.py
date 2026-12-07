@@ -790,6 +790,30 @@ def test_bubble_publish_uses_replica_local_group_leader(monkeypatch) -> None:
     assert result == {"weights_ref": {"weight": 4}}
 
 
+def test_npu_publish_can_use_the_existing_lossless_numpy_transport(monkeypatch) -> None:
+    import torch
+
+    from verl_speco.integration.rollout_publish import materialize_draft_weights_payload
+
+    worker = _worker(data_version=4)
+    worker.device_name = "npu"
+    worker.last_trained_step = 4
+    worker.config.rollout.drafter.training.npu_publish_numpy_transport = True
+    weights = torch.tensor([1.25, -2.5], dtype=torch.bfloat16)
+    worker.trainer.pop_model_state_dict_for_publish = lambda _step: (
+        True,
+        {"weight": weights},
+    )
+    monkeypatch.setattr("verl_speco.workers.speco_worker.ray.put", copy.deepcopy)
+
+    payload = worker.maybe_publish()
+    assert "_speco_cpu_tensor_wire_v1" in payload["weights_ref"]
+    materialized, used_ref = materialize_draft_weights_payload(payload)
+    assert used_ref
+    assert materialized["weight"].dtype == weights.dtype
+    torch.testing.assert_close(materialized["weight"], weights)
+
+
 def test_sync_publish_still_uses_global_leader(monkeypatch) -> None:
     worker = _worker(data_version=4)
     worker.last_trained_step = 4

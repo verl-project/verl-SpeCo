@@ -4329,6 +4329,18 @@ class DrafterBaseTrainer:
         if min(input_seq_length, hidden_seq_length) <= 0:
             return False
 
+        cpu_window_loss_mask = batch.get("speco_window_loss_mask")
+        if cpu_window_loss_mask is not None:
+            if (
+                not torch.is_tensor(cpu_window_loss_mask)
+                or cpu_window_loss_mask.shape != cpu_input_ids.shape
+                or cpu_window_loss_mask.dtype != torch.bool
+            ):
+                raise ValueError(
+                    "Actor window loss mask must be boolean and aligned to the input IDs"
+                )
+            cpu_window_loss_mask = cpu_window_loss_mask.to("cpu", dtype=torch.float32)
+
         model_config = getattr(self, "model_config", None)
         pad_id = int(
             getattr(model_config, "pad_token_id", self.pad_token_id)
@@ -4562,7 +4574,9 @@ class DrafterBaseTrainer:
                 continue
 
             full_loss_mask = torch.zeros(input_seq_length, dtype=torch.float32)
-            if cpu_prompts is not None and cpu_responses is not None:
+            if cpu_window_loss_mask is not None:
+                full_loss_mask = cpu_window_loss_mask[i]
+            elif cpu_prompts is not None and cpu_responses is not None:
                 prompt_len = min(cpu_prompts[i].numel(), input_seq_length)
                 response_len = min(
                     cpu_responses[i].numel(), max(0, input_seq_length - prompt_len)

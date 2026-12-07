@@ -87,6 +87,7 @@ from verl_speco.integration.oldlogprob_layer_ids import (
     resolve_drafter_hidden_states_layout,
     resolve_oldlogprob_aux_layer_ids,
 )
+from verl_speco.integration.oldlogprob_prefix import PrefixWindow, unpack_response_mask
 from verl_speco.integration.sglang_adapter import (
     DRAFTER_SAMPLE_KEY,
     normalize_drafter_samples,
@@ -5052,6 +5053,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         if train_rows <= 0:
             return None
         hidden_rows = train_rows + 1
+        prefix_window = PrefixWindow.from_config(training_cfg, train_rows)
+        if prefix_window is not None and "input_ids" not in batch_tensors:
+            raise ValueError("Actor prefix collection requires the original input IDs")
         collect_mask = torch.zeros(batch_size, dtype=torch.bool)
         hidden_positions = torch.zeros(batch_size, hidden_rows, dtype=torch.long)
         hidden_position_mask = torch.zeros(batch_size, hidden_rows, dtype=torch.bool)
@@ -5211,7 +5215,15 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             prompt_len = int(
                 attention_mask[batch_idx, :prompt_width].detach().sum().item()
             )
-            if training_cfg.get("drafter_opd", {}).get("enable", False):
+            prefix_offsets = None
+            if prefix_window is not None:
+                assistant = unpack_response_mask(
+                    attention_mask[batch_idx, prompt_width:],
+                    response_mask[batch_idx] if response_mask is not None else None,
+                )
+                response_len = assistant.numel()
+                prefix_offsets = prefix_window.supervised_offsets(assistant)
+            elif training_cfg.get("drafter_opd", {}).get("enable", False):
                 response_len = int(
                     attention_mask[batch_idx, prompt_width:].detach().sum().item()
                 )
@@ -5225,7 +5237,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             response_lens.append(response_len)
             if prompt_len <= 0:
                 continue
-            if response_len < hidden_rows:
+            if (
+                response_len < hidden_rows
+                if prefix_offsets is None
+                else prefix_offsets.numel() == 0
+            ):
                 short_response_skipped += 1
                 continue
             candidate_count += 1
@@ -5241,6 +5257,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     "prompt_len": prompt_len,
                     "response_len": response_len,
                     "sample_key": sample_key,
+                    "prefix_offsets": prefix_offsets,
                     "request_id": request_ids[batch_idx],
                     "mean_accept_len": request_accept_lens[batch_idx],
                     "completion_index": request_completion_indices[batch_idx],
@@ -5282,18 +5299,29 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             if selected_count >= total_capacity or not owner_has_capacity(owner):
                 return False
             batch_idx = int(candidate["batch_idx"])
-            max_start_offset = max(int(candidate["response_len"]) - hidden_rows, 0)
-            if window_mode == "random":
-                random_offset = self._speco_hash_int(
-                    f"{candidate['sample_key']}:window", max_start_offset
+            prompt_len = candidate["prompt_len"]
+            window_key = f"{candidate['sample_key']}:window"
+            if prefix_window is not None:
+                offsets = candidate["prefix_offsets"]
+                index = (
+                    self._speco_hash_int(window_key, offsets.numel() - 1)
+                    if window_mode == "random"
+                    else 0
                 )
+                start, end = prefix_window.bounds(prompt_len, int(offsets[index]))
             else:
-                random_offset = 0
-            start = max(int(candidate["prompt_len"]) - 1, 0) + random_offset
-            positions = torch.arange(start, start + hidden_rows, dtype=torch.long)
+                max_start_offset = candidate["response_len"] - hidden_rows
+                offset = (
+                    self._speco_hash_int(window_key, max_start_offset)
+                    if window_mode == "random"
+                    else 0
+                )
+                start = prompt_len - 1 + offset
+                end = start + hidden_rows
+            positions = torch.arange(start, end, dtype=torch.long)
             collect_mask[batch_idx] = True
-            hidden_positions[batch_idx, :] = positions
-            hidden_position_mask[batch_idx, :] = True
+            hidden_positions[batch_idx, : positions.numel()] = positions
+            hidden_position_mask[batch_idx, : positions.numel()] = True
             owner_rank[batch_idx] = owner
             owner_counts[owner] += 1
             owner_token_counts[owner] += hidden_rows
@@ -5454,6 +5482,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             "prompt_lens": prompt_lens,
             "response_lens": response_lens,
             "hidden_rows": hidden_rows,
+            "prefix_window": prefix_window,
             "owner_count": owner_count,
             "eligible_owner_ranks": eligible_owner_ranks,
             "selected_count": selected_count,
@@ -5581,6 +5610,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             sample_namespace = uuid.uuid4().hex
             collect_plan["sample_namespace"] = sample_namespace
         hard_sampling_enabled = bool(collect_plan.get("hard_enabled", False))
+        prefix_window = collect_plan.get("prefix_window")
         hidden_states = tu.get(output, OLD_LOGPROB_HIDDEN_STATES_KEY)
         hidden_refs = self._speco_flatten_non_tensor_rows(
             tu.get(output, OLD_LOGPROB_HIDDEN_REFS_KEY)
@@ -5717,6 +5747,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             prompt_len = int(prompt_lens[batch_idx])
             response_len = int(response_lens[batch_idx])
             valid_positions = hidden_positions[batch_idx].reshape(-1)
+            if prefix_window is not None:
+                valid_positions = valid_positions[
+                    collect_plan["hidden_position_mask"][batch_idx].reshape(-1).bool()
+                ]
             valid_rows = int(valid_positions.numel())
             if valid_rows <= 0:
                 skipped_empty_positions += 1
@@ -5766,26 +5800,41 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 payload_bytes += _speco_ref_meta_nbytes(ref_meta)
             owner = int(owner_rank[batch_idx].item())
             prompt_mask = attention_mask[batch_idx, : prompts.size(1)].bool()
+            response_attention = attention_mask[
+                batch_idx, prompts.size(1) : prompts.size(1) + responses.size(1)
+            ].bool()
+            assistant_mask = (
+                response_mask_tensor[batch_idx].bool()
+                if response_mask_tensor is not None
+                else response_attention
+            )
             opd_enabled = (
                 self._speco_drafter_training_config()
                 .get("drafter_opd", {})
                 .get("enable", False)
             )
-            if opd_enabled:
-                response_mask = attention_mask[
-                    batch_idx, prompts.size(1) : prompts.size(1) + responses.size(1)
-                ].bool()
-            elif response_mask_tensor is not None:
-                response_mask = response_mask_tensor[batch_idx].bool()
-            else:
-                response_mask = attention_mask[
-                    batch_idx, prompts.size(1) : prompts.size(1) + responses.size(1)
-                ].bool()
+            response_mask = (
+                response_attention
+                if prefix_window is not None or opd_enabled
+                else assistant_mask
+            )
             prompt_ids = prompts[batch_idx][prompt_mask].detach().cpu()
             response_ids = responses[batch_idx][response_mask].detach().cpu()
             prompt_ids = prompt_ids[:prompt_len]
             response_ids = response_ids[:response_len]
             sample_input_ids = torch.cat([prompt_ids, response_ids], dim=0)
+            if prefix_window is not None:
+                actor_ids = batch.batch["input_ids"][batch_idx][
+                    attention_mask[batch_idx].bool()
+                ]
+                if (
+                    prompt_ids.numel() != prompt_len
+                    or response_ids.numel() != response_len
+                    or not torch.equal(sample_input_ids, actor_ids.detach().cpu())
+                ):
+                    raise RuntimeError(
+                        "SPECO prefix window tokens differ from the unpadded Actor input"
+                    )
             sample = {
                 "input_ids": sample_input_ids.unsqueeze(0),
                 "prompts": prompt_ids.unsqueeze(0),
@@ -5802,6 +5851,18 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     f"{response_len}:{int(valid_positions[0].item())}"
                 ),
             }
+            if prefix_window is not None:
+                supervision = torch.cat(
+                    (
+                        torch.zeros_like(prompt_ids, dtype=torch.bool),
+                        unpack_response_mask(response_attention, assistant_mask)
+                        .detach()
+                        .cpu(),
+                    )
+                )
+                sample["speco_window_loss_mask"] = prefix_window.loss_mask(
+                    valid_positions, supervision
+                ).unsqueeze(0)
             if opd_enabled:
                 traces = batch.non_tensor_batch.get(TRACE_KEY)
                 if traces is None or traces[batch_idx] is None:
@@ -5817,7 +5878,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     )
                 sample[TRACE_KEY] = traces[batch_idx]
                 sample["response_mask"] = (
-                    response_mask_tensor[batch_idx][response_mask][:response_len]
+                    assistant_mask[response_mask][:response_len]
                     .detach()
                     .cpu()
                     .unsqueeze(0)

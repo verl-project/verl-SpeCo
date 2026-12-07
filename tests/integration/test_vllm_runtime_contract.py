@@ -3217,6 +3217,32 @@ def test_vllm_draft_update_pauses_flushes_and_resumes_after_commit(monkeypatch, 
         assert calls[-2][1] == (9,)
 
 
+def test_draft_shm_ack_surfaces_receiver_failure_and_times_out() -> None:
+    from concurrent.futures import Future
+
+    zmq = pytest.importorskip("zmq")
+    from verl_speco.integration.vllm_runtime import _DraftShmAckSocket
+
+    class Socket:
+        def poll(self, timeout, events):
+            assert 0 < timeout <= 1000 and events == zmq.POLLIN
+            return True
+
+        def recv(self):
+            return b"ack"
+
+    assert _DraftShmAckSocket(Socket(), None, "draft", 180).recv() == b"ack"
+    receiver = Future()
+    receiver.set_exception(RuntimeError("receiver failed"))
+    with pytest.raises(RuntimeError, match="receiver failed"):
+        _DraftShmAckSocket(Socket(), receiver, "draft", 180).recv()
+
+    waiting = _DraftShmAckSocket(Socket(), Future(), "draft", 180)
+    waiting.deadline = 0
+    with pytest.raises(TimeoutError, match="SHM ACK timed out for draft"):
+        waiting.recv()
+
+
 @pytest.mark.parametrize("registers_confidence_head", [True, False])
 def test_vllm_draft_ipc_streams_buckets_without_cloning(
     monkeypatch, caplog, registers_confidence_head
