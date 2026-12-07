@@ -621,7 +621,28 @@ def test_qwen4_dflash2_backend_e2e_no_final_norm_training_mixed_dtype_and_export
 
     # Export checkpoint -> standalone runtime config rewrite -> vLLM validation -> warm-start reload parity 0.0.
     export_dir = tmp_path / "exported_dflash2"
-    training_model.draft_model.save_pretrained(export_dir, safe_serialization=False)
+    explicit_state = training_model.draft_model.state_dict()
+    training_model.draft_model.save_pretrained(
+        export_dir, state_dict=explicit_state, safe_serialization=True
+    )
+    # Caller's state_dict must not be mutated, while disk weights carry bare vLLM/z-lab codebook keys.
+    assert "candidate_selector.predecessor_codebook.weight" in explicit_state
+    assert "candidate_selector.successor_codebook.weight" in explicit_state
+    exported_weights = safetensors_torch.load_file(
+        str(export_dir / "model.safetensors")
+    )
+    assert "candidate_selector.predecessor_codebook" in exported_weights
+    assert "candidate_selector.successor_codebook" in exported_weights
+    assert "candidate_selector.predecessor_codebook.weight" not in exported_weights
+    assert "candidate_selector.successor_codebook.weight" not in exported_weights
+    assert torch.equal(
+        exported_weights["candidate_selector.predecessor_codebook"],
+        training_model.draft_model.candidate_selector.predecessor_codebook.weight,
+    )
+    assert torch.equal(
+        exported_weights["candidate_selector.successor_codebook"],
+        training_model.draft_model.candidate_selector.successor_codebook.weight,
+    )
     trainer_stub = SimpleNamespace(
         backend=backend,
         config=cfg,
