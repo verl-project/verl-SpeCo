@@ -1,19 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Single-node V1 sync rollout, with one TP=1 replica per GPU.
+# V1 sync benchmark on four GPUs with rollout TP=2 and Bubble Time disabled.
 # Set MODEL_PATH, DRAFTER_PATH, TRAIN_FILE and TEST_FILE before launching.
 # Ray workers and the trainer must see the same export directory.
 export VLLM_USE_V1=1
 export VLLM_USE_V2_MODEL_RUNNER=1
 export SPECO_CAPTURE_PACK_CHUNKS=1
-export SPECO_CAPTURE_FORWARD_AUDIT=0
-export SPECO_CAPTURE_VERIFY_TRANSPORT=0
 export SPECO_REFERENCE_PREFETCH_CAPACITY=${SPECO_REFERENCE_PREFETCH_CAPACITY:-8}
-export SPECO_REFERENCE_PREFETCH_MAX_BYTES=${SPECO_REFERENCE_PREFETCH_MAX_BYTES:-268435456}
 export SPECO_REFERENCE_MAX_BYTES=${SPECO_REFERENCE_MAX_BYTES:-1073741824}
-# Disk budget for completed fallback chunks retained until consumer acknowledgement.
-export SPECO_REFERENCE_CHUNK_MAX_BYTES=${SPECO_REFERENCE_CHUNK_MAX_BYTES:-268435456}
 
 : "${MODEL_PATH:?Set MODEL_PATH to the Qwen3-8B target model}"
 : "${DRAFTER_PATH:?Set DRAFTER_PATH to its matching DSpark block-7 drafter}"
@@ -30,8 +25,8 @@ echo "Reference capture directory: $SPECO_CAPTURE_EXPORT_ROOT"
 project_name='verl_grpo_example_dspark_drafter'
 exp_name='qwen3_8b_dspark_drafter_vllm_rollout_reference'
 
-gen_tp=1
-train_sp=1
+gen_tp=2
+train_sp=2
 ray_num_cpus=${SPECO_RAY_NUM_CPUS:-64}
 ray_worker_soft_limit=${SPECO_RAY_WORKER_SOFT_LIMIT:-8}
 
@@ -89,6 +84,7 @@ PYTHONUNBUFFERED=1 python3 -m verl_speco.main --config-name=speco_v1_trainer \
     actor_rollout_ref.rollout.drafter.training.collect_hidden_states_from_vllm=True \
     actor_rollout_ref.rollout.drafter.training.vllm_capture_reference=True \
     actor_rollout_ref.rollout.drafter.training.vllm_capture_pending_policy=defer \
+    actor_rollout_ref.rollout.drafter.training.vllm_capture_gpu_window_max_bytes=134217728 \
     actor_rollout_ref.rollout.drafter.training.max_collect_samples_per_step_per_replica=32 \
     actor_rollout_ref.rollout.drafter.training.hidden_state_window_tokens_per_sample=512 \
     actor_rollout_ref.rollout.drafter.training.hidden_state_window_min_rows=512 \
@@ -129,7 +125,9 @@ PYTHONUNBUFFERED=1 python3 -m verl_speco.main --config-name=speco_v1_trainer \
     trainer.logger='["console"]' \
     "trainer.project_name=${project_name}" \
     "trainer.experiment_name=${exp_name}" \
-    trainer.n_gpus_per_node=2 \
+    trainer.v1.trainer_mode=sync \
+    actor_rollout_ref.rollout.drafter.training.scheduler.execution.strategy=sync \
+    trainer.n_gpus_per_node=4 \
     trainer.nnodes=1 \
     "trainer.default_local_dir=${CKPTS_DIR}" \
     trainer.total_training_steps=20 \

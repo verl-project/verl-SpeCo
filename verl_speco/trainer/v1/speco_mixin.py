@@ -310,10 +310,16 @@ class SpecoV1Mixin(V1BubbleMixin):
             # weight sync before drafter SHM reload starts.  The publish RPC is
             # still awaited here, so the next V1 step cannot consume a partial
             # drafter revision.
+            submit_started = time.perf_counter()
             metrics = self._speco_publish_drafter_weights(
                 True, training_plan, after_weight_update=True
             )
+            wait_started = time.perf_counter()
             waited = self._speco_wait_pending_drafter_publish()
+            metrics["timing_s/drafter_v1_publish_submit"] = wait_started - submit_started
+            metrics["timing_s/drafter_v1_publish_confirm"] = (
+                time.perf_counter() - wait_started
+            )
             if (
                 getattr(self, "_speco_colocate_admission_closed", False)
                 and policy is not None
@@ -1010,6 +1016,7 @@ class SpecoV1Mixin(V1BubbleMixin):
         if not self._speco_async_rollout_capture_enabled():
             return
         import tempfile
+        from concurrent.futures import ThreadPoolExecutor
         from pathlib import Path
 
         self._speco_async_head_directory = tempfile.TemporaryDirectory(
@@ -1024,7 +1031,15 @@ class SpecoV1Mixin(V1BubbleMixin):
             raise ValueError("SPECO_ASYNC_HEAD_STORAGE must be disk or memory")
         if memory_heads == "memory" and max_head_bytes == 0:
             raise ValueError("Memory head storage requires SPECO_ASYNC_HEAD_MAX_BYTES")
+        async_write_max_bytes = int(
+            os.getenv("SPECO_ASYNC_HEAD_WRITE_MAX_BYTES", str(2 << 30))
+        )
+        if async_write_max_bytes < 0:
+            raise ValueError("SPECO_ASYNC_HEAD_WRITE_MAX_BYTES must be nonnegative")
+        writer = None
+        pending_write = None
         memory_sizes = {}
+        failed_publication_version = None
         training = self.config.actor_rollout_ref.rollout.get("drafter", {}).get(
             "training", {}
         )
@@ -1045,11 +1060,12 @@ class SpecoV1Mixin(V1BubbleMixin):
                 pinned.add(collected_target[1])
             for old_version, old_path in list(self._speco_async_head_paths.items()):
                 if (
-                    old_version < cutoff
+                    (pending_write is None or old_version != pending_write[0])
+                    and old_version < cutoff
                     and old_version not in pinned
                     and old_version != publishing_version
                 ):
-                    if memory_heads == "memory":
+                    if isinstance(old_path, dict):
                         del memory_sizes[old_version]
                     else:
                         old_path.unlink(missing_ok=True)
@@ -1064,8 +1080,33 @@ class SpecoV1Mixin(V1BubbleMixin):
             def update(version, *args, _original=original, **kwargs):
                 from verl_speco.integration.tensor_wire import save_versioned_head
 
+                nonlocal failed_publication_version, pending_write, writer
                 version = int(version)
+                if failed_publication_version is not None:
+                    raise RuntimeError(
+                        f"Async target publication for version {failed_publication_version} "
+                        "may have partially succeeded. Restart from a consistent checkpoint "
+                        "before publishing more weights."
+                    )
+                if pending_write is not None:
+                    pending_version, pending_path, future = pending_write
+                    if future.done():
+                        pending_write = None
+                        try:
+                            future.result()
+                        except Exception:
+                            # The published version still owns its in-memory head.
+                            # Keep charging it until normal version pruning.
+                            logger.exception(
+                                "Background target head write failed for version %s; "
+                                "retaining its in-memory snapshot",
+                                pending_version,
+                            )
+                        else:
+                            self._speco_async_head_paths[pending_version] = pending_path
+                            del memory_sizes[pending_version]
                 fetch_seconds = save_seconds = 0.0
+                queued_write = False
                 # Reclaim snapshots whose retention period already expired
                 # before reserving disk for a new serving version.
                 prune_heads(self.__dict__.get("_speco_head_cutoff", 0), version)
@@ -1096,8 +1137,12 @@ class SpecoV1Mixin(V1BubbleMixin):
                                 sum(memory_sizes.values())
                                 if memory_heads == "memory"
                                 else sum(
-                                    head.stat().st_size
-                                    for head in self._speco_async_head_paths.values()
+                                    (
+                                        head.stat().st_size
+                                        if not isinstance(head, dict)
+                                        else memory_sizes[retained_version]
+                                    )
+                                    for retained_version, head in self._speco_async_head_paths.items()
                                 )
                             )
                         weight = payload.get("weight")
@@ -1120,7 +1165,9 @@ class SpecoV1Mixin(V1BubbleMixin):
                             and retained_bytes + install_bytes > max_head_bytes
                         ) or (
                             memory_heads == "disk"
-                            and required_bytes > disk_usage(path.parent).free
+                            and required_bytes
+                            + (memory_sizes[pending_write[0]] if pending_write else 0)
+                            > disk_usage(path.parent).free
                         ):
                             raise RuntimeError(
                                 "Insufficient async target-head snapshot budget before weight publication"
@@ -1131,24 +1178,82 @@ class SpecoV1Mixin(V1BubbleMixin):
 
                         self._speco_async_head_paths[version] = deepcopy(payload)
                         memory_sizes[version] = required_bytes
+                    elif not memory_sizes and required_bytes <= async_write_max_bytes:
+                        from copy import deepcopy
+
+                        snapshot = deepcopy(payload)
+                        if writer is None:
+                            writer = ThreadPoolExecutor(
+                                max_workers=1, thread_name_prefix="speco-head"
+                            )
+                        directory = self._speco_async_head_directory
+
+                        def persist(path, snapshot, directory):
+                            # Keep the temporary directory alive until the write ends.
+                            save_versioned_head(path, snapshot)
+
+                        future = writer.submit(persist, path, snapshot, directory)
+                        pending_write = (version, path, future)
+                        memory_sizes[version] = required_bytes
+                        self._speco_async_head_paths[version] = snapshot
+                        queued_write = True
                     else:
                         save_versioned_head(path, payload)
                         self._speco_async_head_paths[version] = path
                     save_seconds = time.perf_counter() - save_started
+                from inspect import isawaitable
+
                 update_started = time.perf_counter()
-                result = _original(version, *args, **kwargs)
-                update_seconds = time.perf_counter() - update_started
-                cutoff = max(
-                    version - history + 1, self.__dict__.get("_speco_head_cutoff", 0)
-                )
-                prune_heads(cutoff, version)
-                self._speco_head_cutoff = cutoff
-                print(
-                    f"[speco async target publish] version={version} "
-                    f"head_fetch_s={fetch_seconds:.6f} head_save_s={save_seconds:.6f} "
-                    f"upstream_update_weights_s={update_seconds:.6f}",
-                    flush=True,
-                )
+
+                def finish_publication():
+                    update_seconds = time.perf_counter() - update_started
+                    cutoff = max(
+                        version - history + 1, self.__dict__.get("_speco_head_cutoff", 0)
+                    )
+                    prune_heads(cutoff, version)
+                    self._speco_head_cutoff = cutoff
+                    paths = self._speco_async_head_paths
+                    try:
+                        retained_bytes = (
+                            sum(memory_sizes.values())
+                            if memory_heads == "memory"
+                            else sum(
+                                memory_sizes[v] if isinstance(path, dict) else path.stat().st_size
+                                for v, path in paths.items()
+                            )
+                        )
+                    except OSError:
+                        retained_bytes = -1
+                    print(
+                        f"[speco async target publish] version={version} "
+                        f"head_fetch_s={fetch_seconds:.6f} head_save_s={save_seconds:.6f} "
+                        f"upstream_update_weights_s={update_seconds:.6f} "
+                        f"head_storage={memory_heads} head_write_queued={int(queued_write)} "
+                        f"retained_heads={len(paths)} "
+                        f"retained_head_bytes={retained_bytes} "
+                        f"oldest_head_version={min(paths, default=-1)}",
+                        flush=True,
+                    )
+
+                try:
+                    result = _original(version, *args, **kwargs)
+                except BaseException:
+                    failed_publication_version = version
+                    raise
+                if isawaitable(result):
+                    async def await_publication():
+                        nonlocal failed_publication_version
+                        try:
+                            value = await result
+                        except BaseException:
+                            # Async failures can also leave replicas on mixed versions.
+                            failed_publication_version = version
+                            raise
+                        finish_publication()
+                        return value
+
+                    return await_publication()
+                finish_publication()
                 return result
 
             manager.update_weights = update
@@ -1632,19 +1737,15 @@ class SpecoV1Mixin(V1BubbleMixin):
             )
         ):
             fields.append("routed_experts")
+        # Fetch metadata with its token row in the same TQ response.
         data = tq.kv_batch_get(
-            keys=batch.keys, partition_id=batch.partition_id, select_fields=fields
+            keys=batch.keys,
+            partition_id=batch.partition_id,
+            select_fields=[*fields, "extra_fields"],
         )
         pad_token_id = getattr(getattr(self, "tokenizer", None), "pad_token_id", 0)
         result = DataProto(batch=to_legacy_padded_batch(data, pad_token_id or 0))
-        # V1 stores request metadata in TQ, not DataProto.non_tensor_batch.
-        # The shared hard-sample and freeze policies require those exact cells.
-        stats = tq.kv_batch_get(
-            keys=batch.keys,
-            partition_id=batch.partition_id,
-            select_fields=["extra_fields"],
-        )
-        cells = stats.get("extra_fields", [])
+        cells = data.get("extra_fields", [])
         if hasattr(cells, "tolist"):
             cells = cells.tolist()
         import numpy as np
@@ -1696,6 +1797,10 @@ class SpecoV1Mixin(V1BubbleMixin):
                     flush=True,
                 )
 
+            # Keep true lengths so a captured suffix cannot match synthetic padding.
+            result.non_tensor_batch["_speco_response_lengths"] = np.asarray(
+                [row.numel() for row in data["responses"].unbind()], dtype=np.int64
+            )
             cache = self.__dict__.setdefault("_speco_sync_reference_cache", {})
             if cache.get("step") != self.global_steps:
                 cache.clear()
@@ -2069,9 +2174,15 @@ class SpecoV1Mixin(V1BubbleMixin):
                     self.global_steps,
                     allow_mixed=route_versions,
                 )
-            validate_rollout_samples(
-                evidence, self.global_steps, allow_stale=async_capture
+            # Keep PPO rows and receipts intact. Unselected references follow
+            # the existing negative receipt path, including deferred collection.
+            rejected = validate_rollout_samples(
+                evidence,
+                self.global_steps,
+                allow_stale=async_capture,
+                reject_misaligned=True,
             )
+            metrics["drafter/rejected_response_mismatch"] = rejected
             metrics["timing_s/drafter_rollout_validate"] = (
                 time.perf_counter() - validation_started
             )
@@ -2109,6 +2220,7 @@ class SpecoV1Mixin(V1BubbleMixin):
             dispatch_rows = {}
             if parent_computed:
                 self._speco_reference_dispatch_rows = dispatch_rows
+                self._speco_reference_dispatch_timings = metrics
             try:
                 if capture_plan is None:
                     collected = self._speco_collect_generation_samples(evidence)
@@ -2118,6 +2230,7 @@ class SpecoV1Mixin(V1BubbleMixin):
                     )
             finally:
                 self.__dict__.pop("_speco_reference_dispatch_rows", None)
+                self.__dict__.pop("_speco_reference_dispatch_timings", None)
             if parent_computed:
                 finish_started = time.perf_counter()
                 metrics["timing_s/reference_collect_dispatch"] = (

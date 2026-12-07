@@ -20,6 +20,7 @@ request/turn fields and context-plus-assistant slicing are added in Phase 2.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any
 
@@ -69,7 +70,7 @@ def _rollout_hidden_isfinite(hidden):
     return hidden_states_are_finite(hidden)
 
 
-def validate_rollout_samples(batch, global_step, *, allow_stale=False):
+def validate_rollout_samples(batch, global_step, *, allow_stale=False, reject_misaligned=False):
     """Fail closed on stale or misrouted TQ side-channel samples."""
     import torch
 
@@ -77,6 +78,8 @@ def validate_rollout_samples(batch, global_step, *, allow_stale=False):
     if len(values) != len(batch):
         raise ValueError("V1 rollout samples must preserve every TQ request position")
     seen = set()
+    rejected = 0
+    lengths = batch.non_tensor_batch.get("_speco_response_lengths")
     for index, sample in enumerate(values):
         if sample is None:
             continue
@@ -97,10 +100,30 @@ def validate_rollout_samples(batch, global_step, *, allow_stale=False):
         seen.add(identity)
         response = batch.batch["responses"][index]
         captured = sample["responses"].reshape(-1)
-        if captured.numel() > response.numel() or not torch.equal(
-            captured.cpu(), response[: captured.numel()].cpu()
-        ):
-            raise ValueError("V1 rollout sample response does not match its TQ row")
+        if lengths is not None:
+            response = response[: int(lengths[index])]
+        actual = response[: captured.numel()].cpu()
+        expected = captured.cpu()
+        if not torch.equal(expected, actual):
+            common = actual.numel()
+            diff = (expected[:common] != actual).nonzero()
+            first = int(diff[0, 0]) if diff.numel() else common
+            requests = batch.non_tensor_batch.get("_speco_vllm_request_id")
+            request = requests[index] if requests is not None else None
+            detail = (
+                f"V1 rollout sample response does not match its TQ row "
+                f"step={global_step} source_step={source_step} "
+                f"target_version={sample.get('target_version')!r} "
+                f"row={index} request={request!r} sample={identity!r} "
+                f"captured_len={expected.numel()} tq_len={response.numel()} first_diff={first}"
+            )
+            if not reject_misaligned:
+                raise ValueError(detail)
+            if rejected < 3:
+                logging.getLogger(__name__).warning("%s; dropping draft sample", detail)
+            values[index] = None
+            rejected += 1
+            continue
         prompt = sample.get("prompts")
         if prompt is not None and "prompts" in batch.batch:
             source_prompt = batch.batch["prompts"][index]
@@ -126,6 +149,7 @@ def validate_rollout_samples(batch, global_step, *, allow_stale=False):
                 )
         if hidden.shape[1] != positions.numel() or not _rollout_hidden_isfinite(hidden):
             raise ValueError("V1 rollout hidden rows are invalid or nonfinite")
+    return rejected
 
 
 def validate_async_rollout_versions(

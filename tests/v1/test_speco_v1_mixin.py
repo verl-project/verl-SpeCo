@@ -1943,7 +1943,7 @@ def test_v1_sync_idle_worker_accepts_rollout_capture():
     SpecoV1Mixin._speco_validate_v1_training_config(config)
 
 
-@pytest.mark.parametrize("storage", ["disk", "memory"])
+@pytest.mark.parametrize("storage", ["disk", "memory", "background", "background_failure"])
 def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(monkeypatch, storage):
     from pathlib import Path
     import torch
@@ -1951,6 +1951,11 @@ def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(monke
 
     from verl_speco.integration.tensor_wire import load_versioned_head
 
+    background_failure = storage == "background_failure"
+    background = storage in {"background", "background_failure"}
+    if background:
+        storage = "disk"
+    monkeypatch.setenv("SPECO_ASYNC_HEAD_WRITE_MAX_BYTES", str((1 << 20) if background else 0))
     monkeypatch.setenv("SPECO_ASYNC_HEAD_STORAGE", storage)
     monkeypatch.setenv("SPECO_ASYNC_HEAD_MAX_BYTES", str((1 << 20) if storage == "memory" else 0))
     calls = []
@@ -1981,9 +1986,60 @@ def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(monke
     def publish(version):
         calls.append(("publish", version))
         weight.add_(1)
+        if version == 9:
+            async def fail_after_await():
+                raise RuntimeError("partial publication")
+
+            return fail_after_await()
 
     trainer.actor_rollout_wg = SimpleNamespace(get_actor_lm_head_weight=fetch)
     trainer.checkpoint_manager = SimpleNamespace(update_weights=publish)
+    if background:
+        from threading import Event
+        from verl_speco.integration import tensor_wire
+
+        release, finished, reaped = Event(), Event(), Event()
+        from concurrent.futures import ThreadPoolExecutor
+
+        class TrackingExecutor(ThreadPoolExecutor):
+            def submit(self, *args, **kwargs):
+                future = super().submit(*args, **kwargs)
+                future.add_done_callback(lambda _: reaped.set())
+                return future
+
+        monkeypatch.setattr("concurrent.futures.ThreadPoolExecutor", TrackingExecutor)
+        save = tensor_wire.save_versioned_head
+
+        def blocked_save(path, payload):
+            try:
+                assert release.wait(10)
+                if background_failure and path.stem == "0":
+                    raise OSError("background write failed")
+                save(path, payload)
+            finally:
+                finished.set()
+
+        monkeypatch.setattr(tensor_wire, "save_versioned_head", blocked_save)
+        trainer._speco_install_async_head_snapshots()
+        try:
+            trainer.checkpoint_manager.update_weights(0)
+            assert calls == ["snapshot", ("publish", 0)]
+            assert not finished.is_set()
+            head = load_versioned_head(trainer._speco_async_head_paths[0], 0)
+            assert head["weight"].item() == 1
+            release.set()
+            assert reaped.wait(10)
+            if background_failure:
+                trainer.checkpoint_manager.update_weights(1)
+                assert calls[-1] == ("publish", 1)
+                assert isinstance(trainer._speco_async_head_paths[0], dict)
+                assert Path(trainer._speco_async_head_paths[1]).is_file()
+                assert load_versioned_head(trainer._speco_async_head_paths[0], 0)["weight"].item() == 1
+        finally:
+            release.set()
+            assert finished.wait(10)
+            trainer._speco_async_head_directory.cleanup()
+        return
     trainer._speco_install_async_head_snapshots()
     try:
         def fail_save(payload, path):
@@ -2037,6 +2093,16 @@ def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(monke
         trainer.checkpoint_manager.update_weights(history + 2)
         assert not (Path(trainer._speco_async_head_directory.name) / "0.pt").exists()
         assert 0 not in trainer._speco_async_head_paths
+        import asyncio
+
+        with pytest.raises(RuntimeError, match="partial publication"):
+            asyncio.run(trainer.checkpoint_manager.update_weights(9))
+        assert 9 in trainer._speco_async_head_paths
+        before_retry = calls.copy()
+        for version in (9, 10):
+            with pytest.raises(RuntimeError, match="may have partially succeeded"):
+                trainer.checkpoint_manager.update_weights(version)
+        assert calls == before_retry
     finally:
         trainer._speco_async_head_directory.cleanup()
 

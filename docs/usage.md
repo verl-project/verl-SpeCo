@@ -305,6 +305,7 @@ Version and identity checks still apply.
 | `SPECO_REFERENCE_PREFETCH_CAPACITY` / `SPECO_REFERENCE_PREFETCH_MAX_BYTES` | 4 tasks / 256 MiB per prefetcher |
 | `training.vllm_capture_gpu_window_max_bytes` | 0. A positive budget enables experimental CUDA V2 DSpark GPU window staging |
 | `SPECO_ASYNC_HEAD_MAX_BYTES` | 0 disables the explicit snapshot byte cap. Disk snapshots still check available space before weight publication |
+| `SPECO_ASYNC_HEAD_WRITE_MAX_BYTES` | Size limit for one in-memory snapshot awaiting background disk persistence (default 2 GiB). Zero disables background writes. Busy or oversized writes fall back to synchronous storage. If a background write fails, its in-memory snapshot remains readable and subsequent snapshots use synchronous storage until the failed snapshot is pruned. |
 
 Async target-head snapshots use the system temporary directory (`TMPDIR` on
 Linux). Size it for the retained full heads and the next snapshot. Memory

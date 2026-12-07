@@ -6113,6 +6113,8 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
     def _speco_collect_generation_samples(
         self, gen_batch_output: Any, *, collection_plan=None
     ) -> int:
+        reference_timings = self.__dict__.get("_speco_reference_dispatch_timings")
+        prepare_started = time.perf_counter() if reference_timings is not None else None
         self._speco_last_raw_drafter_samples = 0
         direct_collected = int(getattr(self, "_speco_direct_collected_samples", 0) or 0)
         self._speco_last_collected_samples = direct_collected
@@ -6240,10 +6242,22 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                         int(sample["hidden_states"].shape[-2]),
                         bool(sample.get("_speco_reference_capacity_fallback")),
                     )
+        if prepare_started is not None:
+            execute_started = time.perf_counter()
+            reference_timings["timing_s/reference_dispatch_prepare"] = (
+                execute_started - prepare_started
+            )
         outcome = self._speco_execute_collection(
             collection_plan,
             payload,
         )
+        if prepare_started is not None:
+            reference_timings["timing_s/reference_dispatch_execute"] = (
+                time.perf_counter() - execute_started
+            )
+            reference_timings["timing_s/reference_dispatch_strategy_elapsed"] = (
+                outcome.elapsed_sec
+            )
         total_collected = direct_collected + outcome.collected_samples
         self._speco_last_collected_samples = total_collected
         self._speco_last_collected_step = (

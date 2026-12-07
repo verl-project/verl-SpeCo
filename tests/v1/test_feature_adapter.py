@@ -76,6 +76,41 @@ def test_rollout_sample_validation_rejects_wrong_tq_row():
         validate_rollout_samples(batch, 2)
 
 
+def test_async_response_rejection_preserves_ppo_and_valid_prefix(caplog):
+    import torch
+
+    from verl_speco.trainer.v1.feature_adapter import validate_rollout_samples
+
+    class Batch:
+        def __len__(self):
+            return 3
+
+    batch = Batch()
+    responses = torch.tensor([[4, 5, 0], [4, 6, 7], [4, 5, 7]])
+    batch.batch = {"responses": responses.clone()}
+    samples = [
+        {
+            "hidden_source": "vllm_rollout",
+            "global_step": 2,
+            "_speco_sample_id": str(i),
+            "responses": torch.tensor(tokens),
+            "hidden_states": torch.ones(1, 2, 3),
+            "hidden_positions": torch.tensor([[2, 3]]),
+        }
+        for i, tokens in enumerate(([4, 5, 0], [4, 5], [4, 5]))
+    ]
+    valid = samples[-1]
+    batch.non_tensor_batch = {
+        "drafter_sample": samples,
+        "_speco_response_lengths": [2, 3, 3],
+    }
+    assert validate_rollout_samples(batch, 2, reject_misaligned=True) == 2
+    assert samples == [None, None, valid]
+    assert torch.equal(batch.batch["responses"], responses)
+    assert "first_diff=2" in caplog.text
+    assert "first_diff=1" in caplog.text
+
+
 def test_rollout_validation_checks_prompt_and_position_range():
     import pytest
 
