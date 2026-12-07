@@ -1931,7 +1931,8 @@ class SpecoWorker(Worker):
                     }
                 )
 
-        if "target_head_ref" in payload:
+        shared_snapshot = "target_head_ref" in payload
+        if shared_snapshot:
             if not (
                 getattr(self.trainer, "_bubble_time_enabled", False)
                 or getattr(self.trainer, "dspark_history_window", 0)
@@ -1968,6 +1969,8 @@ class SpecoWorker(Worker):
         defer_device_apply = bool(payload.get("defer_device_apply", False))
         name = payload.get("name")
         head_kwargs: dict[str, Any] = {}
+        if getattr(self.trainer, "dspark_history_window", 0):
+            head_kwargs["shared_snapshot"] = shared_snapshot
         if getattr(self.trainer, "_bubble_time_enabled", False):
             protected_versions = payload.get("protected_target_versions")
             if protected_versions is not None:
@@ -1990,6 +1993,40 @@ class SpecoWorker(Worker):
             )
         return acknowledge(result)
 
+    def _dspark_protected_head_versions(self) -> set[int]:
+        trainer = self.trainer
+        protected = set(getattr(trainer, "_dspark_training_versions", ()))
+        if (
+            getattr(self, "_active_drafter_training_plan_id", None) is not None
+            or getattr(self, "_prepared_training_plan_id", None) is not None
+        ):
+            protected.update(trainer._target_lm_head_snapshots)
+        if trainer._parked_target_lm_head_source is not None:
+            protected.add(trainer._parked_target_lm_head_version)
+        protected.update(
+            int(item["target_version"])
+            for item in trainer.data_buffer.get_all_data()
+            if item.get("target_version") is not None
+            and (
+                item.get("_drafter_reserved_by") is not None
+                or item.get("_drafter_replay_pinned", False)
+            )
+        )
+        return protected
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def retire_dspark_history_versions(self, versions: tuple[int, ...]):
+        if not self.in_drafter_train_group or not getattr(
+            self.trainer, "dspark_history_window", 0
+        ):
+            return None
+        with self._reclaim_control_lock():
+            if self._dspark_protected_head_versions().intersection(versions):
+                return False
+            for version in versions:
+                self.discard_dspark_history_version(version)
+            return True
+
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def get_dspark_history_head_usage(self):
         trainer = self.trainer
@@ -1997,16 +2034,32 @@ class SpecoWorker(Worker):
             trainer, "dspark_history_window", 0
         ):
             return None
-        versions = {
-            version: snapshot["weight"].nbytes
+        versions = [
+            (
+                version,
+                snapshot["weight"].nbytes
+                + (
+                    snapshot["row_indices"].nbytes
+                    if snapshot["row_indices"] is not None
+                    else 0
+                ),
+                snapshot.get("shared", False),
+            )
             for version, snapshot in trainer._target_lm_head_snapshots.items()
-        }
+        ]
         parked = trainer._parked_target_lm_head_source
-        if parked is not None:
-            versions.setdefault(trainer._parked_target_lm_head_version, parked.nbytes)
+        parked_version = getattr(trainer, "_parked_target_lm_head_version", None)
+        if parked is not None and not any(
+            snapshot["weight"] is parked
+            for snapshot in trainer._target_lm_head_snapshots.values()
+        ):
+            versions.append(
+                (parked_version, parked.nbytes, trainer._parked_target_lm_head_shared)
+            )
         return {
             "node_id": ray.get_runtime_context().get_node_id(),
             "versions": versions,
+            "protected_versions": sorted(self._dspark_protected_head_versions()),
         }
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)

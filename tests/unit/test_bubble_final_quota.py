@@ -292,7 +292,7 @@ def test_final_actor_hook_trains_and_publishes_before_returning_to_save(monkeypa
         assert output.meta_info["metrics"]["bubble/final_quota_completed"] == 1
 
 
-@pytest.mark.parametrize("capacity_error", ["budget", "put", "spill", "ack", None])
+@pytest.mark.parametrize("capacity_error", ["budget", "put", "spill", "ack", "wrapped", "other", None])
 def test_dspark_history_capacity_skips_unpublished_samples(capacity_error):
     import logging
 
@@ -337,15 +337,15 @@ def test_dspark_history_capacity_skips_unpublished_samples(capacity_error):
     driver._require_speco_worker_group = lambda: SimpleNamespace(
         # Two ranks on one node share the same 100-byte version.
         get_dspark_history_head_usage=lambda: [
-            {"node_id": "worker", "versions": {1: 100}},
-            {"node_id": "worker", "versions": {1: 100}},
+            {"node_id": "worker", "versions": [(1, 100, True)]},
+            {"node_id": "worker", "versions": [(1, 100, True)]},
         ],
         discard_dspark_history_version=discard,
     )
 
     def start(*, history_capture):
         assert history_capture
-        if not driver._speco_can_publish_dspark_history_head(50):
+        if not driver._speco_can_publish_dspark_history_head(50, shared_snapshot=True):
             return {"drafter/history_head_capacity_skipped": 1}, None
         calls.append("put")
         if capacity_error == "put":
@@ -358,10 +358,23 @@ def test_dspark_history_capacity_skips_unpublished_samples(capacity_error):
         calls.append("ack")
         if capacity_error == "ack":
             raise ray.exceptions.ObjectStoreFullError("worker store filled after admission")
+        if capacity_error in {"wrapped", "other"}:
+            cause = (
+                ray.exceptions.ObjectStoreFullError("storage full")
+                if capacity_error == "wrapped"
+                else ValueError("bad head")
+            )
+            raise ray.exceptions.RayTaskError("worker", "worker traceback", cause)
         return {"drafter/target_lm_head_synced": 1}
 
     driver._speco_start_target_lm_head_weight_sync = start
     driver._speco_finish_target_lm_head_weight_sync = finish
+
+    if capacity_error == "other":
+        with pytest.raises(ray.exceptions.RayTaskError):
+            driver._speco_capture_dspark_history_head()
+        assert len(buffer.get_all_data()) == 2
+        return
 
     metrics = driver._speco_capture_dspark_history_head()
     assert buffer.get_all_data()[0]["_drafter_reserved_by"] == "active-plan"
@@ -377,3 +390,105 @@ def test_dspark_history_capacity_skips_unpublished_samples(capacity_error):
         assert buffer.add_batch({"target_version": 2, "_speco_global_sample_id": "new"})
     if capacity_error == "budget":
         assert calls == [("discard", 2)]
+
+@pytest.mark.parametrize(
+    "stored_shared, incoming_shared, can_admit",
+    [(True, True, True), (True, False, False), (False, True, False)],
+)
+def test_dspark_history_budget_counts_rank_local_copies(
+    stored_shared, incoming_shared, can_admit,
+):
+    driver = _methods(
+        "verl_speco/trainer/speco_ray_trainer.py", "SpecoRayPPOTrainer",
+        {"_speco_can_publish_dspark_history_head"},
+        ray=SimpleNamespace(
+            get_runtime_context=lambda: SimpleNamespace(get_node_id=lambda: "owner"),
+            nodes=lambda: [
+                {"NodeID": node, "Alive": True, "Resources": {"object_store_memory": 320}}
+                for node in ("owner", "workers")
+            ],
+        ),
+    )()
+    driver._ray_get_if_needed = lambda value: value
+    driver._require_speco_worker_group = lambda: SimpleNamespace(
+        get_dspark_history_head_usage=lambda: [
+            {"node_id": "workers", "versions": [(1, 80, stored_shared)]},
+            {"node_id": "workers", "versions": [(1, 80, stored_shared)]},
+        ],
+    )
+    assert driver._speco_can_publish_dspark_history_head(
+        60, shared_snapshot=incoming_shared,
+    ) is can_admit
+
+@pytest.mark.parametrize("hold", [None, "active_plan", "prepared_plan", "parked", "reservation"])
+def test_dspark_history_rotation_keeps_protected_head(hold):
+    from contextlib import nullcontext
+    from verl_speco.trainer.data_buffer import DataBuffer
+
+    ray_api = SimpleNamespace(
+        get_runtime_context=lambda: SimpleNamespace(get_node_id=lambda: "node"),
+        nodes=lambda: [
+            {"NodeID": "node", "Alive": True, "Resources": {"object_store_memory": 200}}
+        ],
+    )
+    driver = _methods(
+        "verl_speco/trainer/speco_ray_trainer.py",
+        "SpecoRayPPOTrainer", {"_speco_can_publish_dspark_history_head"}, ray=ray_api,
+    )()
+    worker_cls = _methods(
+        "verl_speco/workers/speco_worker.py", "SpecoWorker",
+        {
+            "_dspark_protected_head_versions", "retire_dspark_history_versions",
+            "discard_dspark_history_version", "get_dspark_history_head_usage",
+        }, ray=ray_api,
+    )
+    trainer_cls = _methods(
+        "verl_speco/trainer/base_trainer.py", "DrafterBaseTrainer",
+        {"_prune_dspark_history_heads"},
+    )
+    worker = worker_cls()
+    trainer = worker.trainer = trainer_cls()
+    worker.in_drafter_train_group = True
+    worker._reclaim_control_lock = nullcontext
+    worker._active_drafter_training_plan_id = "active-plan" if hold == "active_plan" else None
+    worker._prepared_training_plan_id = "prepared-plan" if hold == "prepared_plan" else None
+    trainer.data_buffer = DataBuffer()
+    trainer.dspark_history_window = 4
+    trainer._target_lm_head_weight_step = 1
+    trainer._mark_buffer_changed = lambda: None
+    weight = SimpleNamespace(nbytes=100)
+    trainer._target_lm_head_snapshots = {1: {
+        "weight": weight, "row_indices": None, "shared": True,
+    }}
+    trainer._parked_target_lm_head_source = weight if hold == "parked" else None
+    trainer._parked_target_lm_head_version = 1
+    trainer.data_buffer.update_rl_step(1)
+    old = {"target_version": 1}
+    if hold == "reservation":
+        old["_drafter_reserved_by"] = "active-plan"
+    trainer.data_buffer.add_batch(old)
+    trainer.data_buffer.update_rl_step(2)
+    trainer.data_buffer.add_batch({"target_version": 2})
+    driver.global_steps = 2
+    driver._ray_get_if_needed = lambda value: value
+    driver._require_speco_worker_group = lambda: SimpleNamespace(
+        get_dspark_history_head_usage=lambda: [worker.get_dspark_history_head_usage()],
+        retire_dspark_history_versions=lambda versions: [
+            worker.retire_dspark_history_versions(versions)
+        ],
+    )
+    assert driver._speco_can_publish_dspark_history_head(
+        101, shared_snapshot=True, rotate=True,
+    ) is False
+    assert 1 in trainer._target_lm_head_snapshots
+
+    admitted = driver._speco_can_publish_dspark_history_head(
+        100, shared_snapshot=True, rotate=True,
+    )
+    assert admitted is (hold is None)
+    assert (1 in trainer._target_lm_head_snapshots) is (hold is not None)
+    assert [row["target_version"] for row in trainer.data_buffer.get_all_data()] == (
+        [1, 2] if hold else [2]
+    )
+    if hold == "parked":
+        assert trainer._parked_target_lm_head_source is weight

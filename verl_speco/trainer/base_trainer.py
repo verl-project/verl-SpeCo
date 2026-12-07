@@ -3441,6 +3441,7 @@ class DrafterBaseTrainer:
         source_vocab_size: Optional[int] = None,
         defer_device_apply: bool = False,
         protected_target_versions: tuple[int, ...] | None = None,
+        shared_snapshot: bool = False,
     ) -> dict[str, Any]:
         """Update the frozen target lm_head used by last-hidden drafter training."""
         if weight is None or not torch.is_tensor(weight):
@@ -3477,6 +3478,7 @@ class DrafterBaseTrainer:
                 "row_indices": self._pending_target_lm_head_row_indices,
                 "source_vocab_size": self._pending_target_lm_head_source_vocab_size,
                 "chunked_apply": self._pending_target_lm_head_chunked_apply,
+                "shared": shared_snapshot,
             }
             if history:
                 self._prune_dspark_history_heads(keep_version=version)
@@ -3934,6 +3936,7 @@ class DrafterBaseTrainer:
         )
         self._parked_target_lm_head_source = source
         self._parked_target_lm_head_version = version
+        self._parked_target_lm_head_shared = snapshot.get("shared", False)
         return True
 
     @torch.no_grad()
@@ -7938,6 +7941,8 @@ class DrafterBaseTrainer:
         except Exception as exc:
             error = exc
         self._require_dspark_history_ready(error, "teacher preflight")
+        if not self._dspark_history_collective(int(bool(groups)), dist.ReduceOp.MIN):
+            return False
         ordered_groups = sorted(groups.items())
         micro_batches = self._dspark_history_collective(
             len(ordered_groups), dist.ReduceOp.MAX

@@ -237,3 +237,22 @@ def test_preflight_failure_keeps_reason_and_logs_worker_control_step(caplog):
     assert not outcome.trained and outcome.successful_steps == 0
     assert "stale_training_plan" in caplog.text
     assert "worker_global_step" in caplog.text
+
+
+def test_history_partial_success_preserves_terminal_failure_metric() -> None:
+    plan = _plan()
+    outcome = TrainingOutcome.from_execution(
+        ExecutionOutcome(
+            raw_results=[
+                _result(
+                    attempted_steps=2,
+                    dspark_history_replica_leader=True,
+                    stop_reason="dspark_history_teacher_version_error",
+                )
+            ],
+            elapsed_sec=1.0,
+        ),
+        runtime_state=_running_state(plan),
+        plan=plan,
+    )
+    assert outcome.metrics["drafter/dspark_history_teacher_version_error"] == 1

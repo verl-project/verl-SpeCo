@@ -129,7 +129,7 @@ def exercise_history(device, mesh=None, *, use_ddp=False):
 
         fully_shard(model, mesh=mesh)
     trainer.model = model
-    trainer.optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
+    trainer.optimizer = torch.optim.SGD(model.parameters(), lr=0.05, foreach=False)
     trainer.lr_scheduler = torch.optim.lr_scheduler.StepLR(trainer.optimizer, 10)
     trainer.runtime_device = device
     trainer._full_training_world_size = lambda: dist.get_world_size() if distributed else 1
@@ -238,6 +238,13 @@ def exercise_history(device, mesh=None, *, use_ddp=False):
 
     assert metric_counts.count(4) == 5 * len(local_versions)
     assert metric_counts.count(0) == 5 * (len(versions) - len(local_versions))
+
+    sample = trainer._sample_training_items
+    if rank == 0:
+        trainer._sample_training_items = lambda *_: []
+    assert not asyncio.run(trainer.training_step(5))
+    assert trainer.optimizer_steps_total == trainer.lr_scheduler.last_epoch == 5
+    trainer._sample_training_items = sample
 
     if rank == 0:
         trainer.invalid_coverage_version = 2

@@ -4440,7 +4440,15 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     head_metrics.update(
                         self._speco_finish_target_lm_head_weight_sync(pending_head)
                     )
-            except (ray.exceptions.ObjectStoreFullError, ray.exceptions.OutOfDiskError):
+            except ray.exceptions.RayError as exc:
+                capacity_errors = (
+                    ray.exceptions.ObjectStoreFullError,
+                    ray.exceptions.OutOfDiskError,
+                )
+                if not isinstance(exc, capacity_errors) and not isinstance(
+                    getattr(exc, "cause", None), capacity_errors
+                ):
+                    raise
                 logger.warning(
                     "Ray object store could not publish DSpark head", exc_info=True
                 )
@@ -6292,33 +6300,87 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         global_step_buckets = [source_step for _ in range(target_sync_bucket_count)]
         return payload_buckets, global_step_buckets, target_sync_bucket_count
 
-    def _speco_can_publish_dspark_history_head(self, new_bytes: int) -> bool:
-        """Budget immutable head copies per Ray node, including the publishing node."""
-        records = self._ray_get_if_needed(
-            self._require_speco_worker_group().get_dspark_history_head_usage()
-        )
+    def _speco_can_publish_dspark_history_head(
+        self, new_bytes: int, *, shared_snapshot: bool, rotate: bool = False
+    ) -> bool:
+        """Budget head snapshots per node and optionally retire idle versions."""
+        group = self._require_speco_worker_group()
+        records = self._ray_get_if_needed(group.get_dspark_history_head_usage())
         workers = [record for record in (records or []) if record is not None]
         if not workers:
             return False
         owner_node = ray.get_runtime_context().get_node_id()
-        by_node: dict[str, dict[int, int]] = {owner_node: {}}
+        shared_by_node: dict[str, dict[int, int]] = {owner_node: {}}
+        private_by_node: dict[str, dict[int, int]] = {}
+        ranks_by_node: dict[str, int] = {}
+        protected: set[int] = set()
         for record in workers:
-            local = by_node.setdefault(record["node_id"], {})
-            for version, size in record["versions"].items():
-                local[version] = max(local.get(version, 0), size)
-                owner = by_node[owner_node]
-                owner[version] = max(owner.get(version, 0), size)
+            node_id = record["node_id"]
+            local = shared_by_node.setdefault(node_id, {})
+            private = private_by_node.setdefault(node_id, {})
+            ranks_by_node[node_id] = ranks_by_node.get(node_id, 0) + 1
+            protected.update(record.get("protected_versions", ()))
+            for version, size, shared in record["versions"]:
+                if shared:
+                    local[version] = max(local.get(version, 0), size)
+                    owner = shared_by_node[owner_node]
+                    owner[version] = max(owner.get(version, 0), size)
+                else:
+                    private[version] = private.get(version, 0) + size
 
         capacities = {
             node["NodeID"]: int(node["Resources"].get("object_store_memory", 0))
             for node in ray.nodes()
             if node["Alive"]
         }
+
         # Reserve half of each store for other Ray objects (rollout, etc.).
         # This is a head budget, not an atomic reservation of live free space.
-        return all(
-            sum(versions.values()) + new_bytes <= capacities.get(node_id, 0) // 2
-            for node_id, versions in by_node.items()
+        def fits(excluded: set[int]) -> bool:
+            return all(
+                sum(size for v, size in shared.items() if v not in excluded)
+                + sum(
+                    size
+                    for v, size in private_by_node.get(node_id, {}).items()
+                    if v not in excluded
+                )
+                + new_bytes * (1 if shared_snapshot else ranks_by_node.get(node_id, 0))
+                <= capacities.get(node_id, 0) // 2
+                for node_id, shared in shared_by_node.items()
+            )
+
+        if fits(set()):
+            return True
+        if not rotate:
+            return False
+        candidates = {
+            version
+            for record in workers
+            for version, _, _ in record["versions"]
+            if version < int(self.global_steps) and version not in protected
+        }
+        # Do not discard useful samples if even all eligible versions cannot
+        # make the new one fit.
+        if not candidates or not fits(candidates):
+            return False
+        victims: set[int] = set()
+        for version in sorted(candidates):
+            victims.add(version)
+            if fits(victims):
+                break
+        results = self._ray_get_if_needed(
+            group.retire_dspark_history_versions(tuple(sorted(victims)))
+        )
+        if not results or not all(result is not False for result in results):
+            return False
+        logger.info(
+            "DSpark retired history head versions %s for capacity", sorted(victims)
+        )
+        # Worker acknowledgements establish that the samples and their local
+        # snapshot references are no longer eligible. The put can still race
+        # with unrelated Ray objects, so the capacity exception handler stays.
+        return self._speco_can_publish_dspark_history_head(
+            new_bytes, shared_snapshot=shared_snapshot
         )
 
     def _speco_start_target_lm_head_weight_sync(
@@ -6586,23 +6648,39 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
 
         if history_capture:
             weight = payload.get("weight")
-            if torch.is_tensor(
-                weight
-            ) and not self._speco_can_publish_dspark_history_head(weight.nbytes):
-                return {"drafter/history_head_capacity_skipped": 1}, None
-            if (
+            indices = payload.get("row_indices")
+            shared_snapshot = (
                 torch.is_tensor(weight)
                 and weight.device.type == "cpu"
                 and weight.dtype == torch.bfloat16
                 and weight.ndim == 2
                 and weight.is_contiguous()
-                and payload.get("row_indices") is None
-            ):
+                and indices is None
+            )
+            if torch.is_tensor(weight):
+                if torch.is_tensor(indices):
+                    index_bytes = indices.numel() * 8
+                else:
+                    index_bytes = (
+                        len(indices) * 8 if isinstance(indices, (list, tuple)) else 0
+                    )
+                if not self._speco_can_publish_dspark_history_head(
+                    weight.nbytes + index_bytes,
+                    shared_snapshot=shared_snapshot,
+                    rotate=True,
+                ):
+                    return {"drafter/history_head_capacity_skipped": 1}, None
+            if shared_snapshot:
                 from verl_speco.integration.rollout_publish import (
                     pack_target_head_reference,
                 )
 
                 payload = pack_target_head_reference(payload, int(self.global_steps))
+            else:
+                logger.warning(
+                    "DSpark history step=%s using rank-local target head transport",
+                    self.global_steps,
+                )
             payload = {**payload, "require_target_head_ack": True}
         metrics, pending = self._speco_dispatch_target_lm_head_payload(
             payload,
@@ -6612,6 +6690,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             source_vocab_size=source_vocab_size,
             target_worker_ids=target_worker_ids,
         )
+        if history_capture:
+            metrics["drafter/history_head_rank_local_transport"] = int(
+                not shared_snapshot
+            )
         if bubble_prefetch:
             metrics.update(
                 {

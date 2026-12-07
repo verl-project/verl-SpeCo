@@ -137,3 +137,49 @@ def test_sync_sgl_filters_old_head_versions_before_planning_and_sampling(latest_
         assert [item["target_version"] for item in t._last_prepared_training_items] == [2]
     else:
         assert t._prepare_training_batch() is None
+
+def test_history_batches_use_the_selected_snapshot_weights():
+    t = trainer(applied=None, queued=None)
+    t.batch_size = 1
+    t.current_rl_step = 2
+    t.training_steps = 0
+    t.rank = 0
+    t.use_data_buffer = False
+    t.collected_data = []
+    t.use_ulysses_sp = False
+    t.model = torch.nn.Linear(2, 2)
+    t._is_block_drafter_backend = lambda: True
+    t.backend.target_lm_head = NS(fc=torch.nn.Linear(2, 2, bias=False).requires_grad_(False))
+    t._target_lm_head_snapshots = {}
+    weights = {
+        1: torch.tensor([[1., 0.], [0., 2.]], dtype=torch.bfloat16),
+        2: torch.tensor([[0., 3.], [4., 0.]], dtype=torch.bfloat16),
+    }
+    for version, weight in weights.items():
+        t._target_lm_head_snapshots[version] = {
+            "weight": weight,
+            "row_indices": None,
+            "source_vocab_size": None,
+            "chunked_apply": False,
+        }
+    hidden = torch.tensor([[2., 5.]])
+    observed = []
+
+    class ReachedPreprocess(Exception):
+        pass
+
+    def preprocess(*args):
+        observed.append(t.backend.target_lm_head.fc(hidden).detach())
+        raise ReachedPreprocess
+
+    t.backend.preprocess_individual_items = preprocess
+    for version in (1, 2, 1):
+        assert t.select_target_lm_head_version(version)
+        assert t._apply_pending_target_lm_head_weight()
+        with pytest.raises(ReachedPreprocess):
+            t._prepare_training_batch(selected_items=[
+                {"step": version, "target_version": version, "hidden_states": hidden},
+            ])
+        torch.testing.assert_close(observed[-1], hidden @ weights[version].float().T)
+    assert not torch.equal(observed[0], observed[1])
+    torch.testing.assert_close(observed[0], observed[2])

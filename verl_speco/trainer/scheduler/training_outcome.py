@@ -388,7 +388,8 @@ class TrainingOutcome:
             for reason in ("teacher_version_error", "batch_failed", "oom"):
                 metrics[f"drafter/dspark_history_{reason}"] = int(
                     any(
-                        result.get("reason") == f"dspark_history_{reason}"
+                        (result.get("stop_reason") or result.get("reason"))
+                        == f"dspark_history_{reason}"
                         for result in normalized_results
                     )
                 )
