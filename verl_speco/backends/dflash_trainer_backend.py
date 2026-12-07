@@ -1003,7 +1003,7 @@ class DFlashTrainingModel(nn.Module):
                     )
                     terms = (
                         checkpoint(self._lk_chunk_terms, *args, use_reentrant=False)
-                        if torch.is_grad_enabled()
+                        if device.type != "cpu" and torch.is_grad_enabled()
                         else self._lk_chunk_terms(*args)
                     )
                     lk_sums = [acc + term for acc, term in zip(lk_sums, terms)]
