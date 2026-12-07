@@ -3864,6 +3864,23 @@ def _rewrite_standalone_block_runtime_config(
             training_config.get("projector_type", "domino") or "domino"
         )
 
+    if backend_type == "dsv4_dspark":
+        # Serving reads norm_topk_prob as a bool and pinned vLLM-Ascend calls
+        # int() on it. Normalize the runtime config on export so a source
+        # checkpoint carrying null (or omitting the field) cannot crash the
+        # fused router; this mirrors DSV4DSparkConfig's load-time normalization.
+        from verl_speco.models.dsv4_dspark.configuration_dsv4_dspark import (
+            resolve_norm_topk_prob,
+        )
+
+        runtime_config["norm_topk_prob"] = resolve_norm_topk_prob(
+            runtime_config.get("norm_topk_prob")
+        )
+        if "norm_topk_prob" in variant_config:
+            variant_config["norm_topk_prob"] = resolve_norm_topk_prob(
+                variant_config["norm_topk_prob"]
+            )
+
     if training_decoder_layer_ids is not None:
         # Training and runtime configs use zero-based decoder-layer indices.
         # vLLM's EAGLE auxiliary alias addresses layer outputs, so it is the

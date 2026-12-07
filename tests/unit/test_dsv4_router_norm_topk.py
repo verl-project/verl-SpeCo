@@ -19,6 +19,7 @@ distribution than it served.
 """
 
 import json
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -121,13 +122,63 @@ def test_checkpoint_loader_treats_null_internal_score_func_as_unset(tmp_path):
     assert Router(_BackboneConfig(config)).score_func == "softmax"
 
 
-def test_checkpoint_loader_prefers_explicit_internal_score_func(tmp_path):
-    values = _backbone_values(dsv4_score_func="sqrtsoftplus", norm_topk_prob=True)
+def test_checkpoint_loader_prefers_serving_scoring_func_on_conflict(
+    tmp_path, caplog
+):
+    """Legacy SpeCo exports carry the stale internal sqrtsoftplus default.
+
+    ``scoring_func`` is what vLLM serves, so it must win over a conflicting
+    ``dsv4_score_func``; otherwise the old export is rejected by the Router
+    guard when norm_topk_prob=false.
+    """
+    values = _backbone_values(dsv4_score_func="sqrtsoftplus", norm_topk_prob=False)
     values["scoring_func"] = "softmax"
     (tmp_path / "config.json").write_text(json.dumps(values), encoding="utf-8")
 
+    with caplog.at_level(logging.WARNING):
+        config = DSV4DSparkConfig.from_dsv4_dspark_pretrained(str(tmp_path))
+
+    assert config.dsv4_score_func == "softmax"
+    assert "conflicting scoring_func" in caplog.text
+    exported = config.to_dict()
+    assert exported["scoring_func"] == "softmax"
+    assert exported["dsv4_score_func"] == "softmax"
+    router = Router(_BackboneConfig(config))
+    assert router.score_func == "softmax"
+    assert router.renormalize is False
+
+
+def test_checkpoint_loader_uses_internal_score_func_when_standard_absent(tmp_path):
+    values = _backbone_values(dsv4_score_func="sigmoid", norm_topk_prob=True)
+    values.pop("scoring_func", None)
+    (tmp_path / "config.json").write_text(json.dumps(values), encoding="utf-8")
+
     config = DSV4DSparkConfig.from_dsv4_dspark_pretrained(str(tmp_path))
-    assert config.dsv4_score_func == "sqrtsoftplus"
+    assert config.dsv4_score_func == "sigmoid"
+
+
+def test_checkpoint_config_normalizes_null_norm_topk_prob_for_export(tmp_path):
+    values = _backbone_values(dsv4_score_func="sqrtsoftplus", norm_topk_prob=None)
+    (tmp_path / "config.json").write_text(json.dumps(values), encoding="utf-8")
+
+    config = DSV4DSparkConfig.from_dsv4_dspark_pretrained(str(tmp_path))
+    assert config.norm_topk_prob is True
+    # Serving consumes the exported config; it must never see null/None.
+    assert config.to_dict()["norm_topk_prob"] is True
+
+
+def test_checkpoint_config_rejects_non_boolean_norm_topk_prob():
+    with pytest.raises(TypeError, match="norm_topk_prob"):
+        DSV4DSparkConfig.from_dsv4_dspark_dict(
+            _backbone_values(norm_topk_prob="true")
+        )
+
+
+def test_diff_export_always_carries_norm_topk_prob():
+    default = DSV4DSparkConfig(**_backbone_values())
+    assert default.to_diff_dict()["norm_topk_prob"] is True
+    disabled = DSV4DSparkConfig(**_backbone_values(norm_topk_prob=False))
+    assert disabled.to_diff_dict()["norm_topk_prob"] is False
 
 
 def test_router_softmax_renormalizes_only_when_configured():

@@ -680,6 +680,45 @@ def test_dsv4_standalone_export_writes_dsv4_dspark_config(tmp_path):
     assert runtime_config["dsv4_dspark_config"]["target_layer_ids"] == [40, 41, 42]
 
 
+def test_dsv4_standalone_export_normalizes_null_norm_topk_prob(tmp_path):
+    from verl_speco.trainer.draft_training_loop import (
+        _rewrite_standalone_block_runtime_config,
+    )
+
+    config = _tiny_dsv4_config(num_context_layers=3, target_layer_ids=[40, 41, 42])
+    raw_config = config.to_dict()
+    raw_config["norm_topk_prob"] = None
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(raw_config), encoding="utf-8"
+    )
+    source_dir = tmp_path / "source_dsv4"
+    source_dir.mkdir()
+    (source_dir / "config.json").write_text(
+        json.dumps(raw_config), encoding="utf-8"
+    )
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type="dsv4_dspark"),
+        config=SimpleNamespace(
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(
+                    model_path=str(source_dir),
+                    training={"dsv4_dspark_target_layer_ids": [40, 41, 42]},
+                )
+            )
+        ),
+    )
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    runtime_config = json.loads(
+        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
+    )
+    # Pinned vLLM-Ascend calls int(norm_topk_prob); never export null.
+    assert runtime_config["norm_topk_prob"] is True
+
+
 def test_dsv4_confidence_head_detected_in_mtp_namespaced_state():
     backend = _backend({"mode": "offline"})
     config = _tiny_dsv4_config(enable_confidence_head=False)
