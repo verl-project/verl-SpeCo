@@ -168,8 +168,7 @@ def _has_excluded_aux_segment(prefix: str) -> bool:
     if not prefix:
         return False
     return any(
-        seg in _EXCLUDED_AUX_SEGMENTS
-        or seg.startswith(_EXCLUDED_AUX_SEGMENT_PREFIXES)
+        seg in _EXCLUDED_AUX_SEGMENTS or seg.startswith(_EXCLUDED_AUX_SEGMENT_PREFIXES)
         for seg in prefix.split(".")
         if seg
     )
@@ -201,9 +200,7 @@ def _candidate_keys(key: str) -> list[str]:
     return candidates
 
 
-def resolve_checkpoint_key(
-    key: str, available_keys: Iterable[str]
-) -> str | None:
+def resolve_checkpoint_key(key: str, available_keys: Iterable[str]) -> str | None:
     """Resolve ``key`` against ``available_keys`` with strict dot boundaries.
 
     Tries exact match and known language-backbone aliases first, then falls back
@@ -228,10 +225,7 @@ def resolve_checkpoint_key(
             k
             for k in keys
             if k.endswith(suffix)
-            and not (
-                exclude_aux
-                and _has_excluded_aux_segment(k[: -len(suffix)])
-            )
+            and not (exclude_aux and _has_excluded_aux_segment(k[: -len(suffix)]))
         ]
         if matches:
             return min(matches, key=len)
