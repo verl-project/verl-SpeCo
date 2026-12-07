@@ -61,9 +61,7 @@ class DFlashRotaryEmbedding(nn.Module):
             max(int(max_position_embeddings) + 20, 1),
             self._MAX_INITIAL_CACHE_LEN,
         )
-        self._set_cos_sin_cache(
-            initial_cache_len, self.inv_freq.device, torch.float32
-        )
+        self._set_cos_sin_cache(initial_cache_len, self.inv_freq.device, torch.float32)
 
     def _set_cos_sin_cache(
         self, seq_len: int, device: torch.device, dtype: torch.dtype
@@ -136,7 +134,9 @@ class DFlashAttention(nn.Module):
         self.num_heads = config.num_attention_heads
         head_dim = getattr(config, "head_dim", None)
         self.head_dim = (
-            int(head_dim) if head_dim is not None else self.hidden_size // self.num_heads
+            int(head_dim)
+            if head_dim is not None
+            else self.hidden_size // self.num_heads
         )
         self.num_kv_heads = config.num_key_value_heads
         self.num_kv_groups = self.num_heads // self.num_kv_heads

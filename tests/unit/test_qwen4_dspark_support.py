@@ -568,6 +568,23 @@ def test_qwen4_dspark_backend_e2e_no_final_norm_training_and_export(
     assert exported_cfg["dflash_config"]["target_layer_ids"] == [1, 9, 19, 29, 36]
     assert exported_cfg["dspark_config"]["target_layer_ids"] == [1, 9, 19, 29, 36]
     assert exported_cfg["enable_confidence_head"] is True
+    assert exported_cfg["markov_head_type"] == "vanilla"
+    assert exported_cfg["confidence_head_with_markov"] is True
+
+    # Default-valued cold-start DSparkConfig.to_diff_dict() must keep full keys
+    # so vLLM Qwen3DSparkModel never sees missing defaults after model_type rewrite.
+    default_diff = DSparkConfig().to_diff_dict()
+    for required_key in (
+        "architectures",
+        "block_size",
+        "markov_rank",
+        "markov_head_type",
+        "enable_confidence_head",
+        "confidence_head_with_markov",
+        "num_hidden_layers",
+        "rms_norm_eps",
+    ):
+        assert required_key in default_diff, f"to_diff_dict stripped {required_key!r}"
 
     # vLLM runtime validator accepts the exported Qwen4 DSpark checkpoint cleanly.
     _validate_vllm_dflash_drafter_config(
