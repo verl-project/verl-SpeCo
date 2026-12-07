@@ -36,21 +36,19 @@ def _trainer(training=None, actor_strategy="fsdp2") -> DrafterBaseTrainer:
 
 
 def _mesh(rank_rows) -> SimpleNamespace:
-    return SimpleNamespace(
-        mesh=torch.tensor(rank_rows, dtype=torch.int64),
-        size=lambda: torch.tensor(rank_rows).numel(),
-    )
+    mesh = torch.tensor(rank_rows, dtype=torch.int64)
+    return SimpleNamespace(mesh=mesh, size=lambda: mesh.numel())
 
 
-def _patch_dist(monkeypatch, *, world_size: int, rank: int = 0):
+def _patch_dist(
+    monkeypatch, *, world_size: int, rank: int = 0, initialized: bool = True
+) -> None:
     from verl_speco.trainer import base_trainer
 
     def _get_world_size(group=None):
-        return (
-            int(getattr(group, "size", world_size)) if group is not None else world_size
-        )
+        return int(group.size) if group is not None else world_size
 
-    monkeypatch.setattr(base_trainer.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(base_trainer.dist, "is_initialized", lambda: initialized)
     monkeypatch.setattr(base_trainer.dist, "get_world_size", _get_world_size)
     monkeypatch.setattr(base_trainer.dist, "get_rank", lambda: rank)
 
@@ -117,51 +115,35 @@ def _patch_fsdp2(monkeypatch):
     return calls
 
 
-def test_group_spans_world_detects_full_coverage(monkeypatch) -> None:
-    _patch_dist(monkeypatch, world_size=4)
+@pytest.mark.parametrize(
+    "mesh_rows, process_group_size, world_size, initialized, expected",
+    [
+        # Only a mesh that covers every default-group rank may broadcast.
+        ([[0, 1], [2, 3]], None, 4, True, True),
+        ([[0], [2]], None, 4, True, False),
+        ([[0]], None, 2, True, False),
+        ([[0]], None, 1, True, True),
+        # Without a mesh the process-group size is the only signal.
+        (None, 4, 4, True, True),
+        (None, 2, 4, True, False),
+        (None, None, 1, True, True),
+        # Uninitialized dist can never host a world collective.
+        ([[0]], None, 4, False, False),
+    ],
+)
+def test_group_spans_world(
+    monkeypatch, mesh_rows, process_group_size, world_size, initialized, expected
+) -> None:
+    _patch_dist(monkeypatch, world_size=world_size, initialized=initialized)
     trainer = _trainer()
-    trainer.training_process_group = None
+    trainer.training_device_mesh = _mesh(mesh_rows) if mesh_rows is not None else None
+    trainer.training_process_group = (
+        SimpleNamespace(size=process_group_size)
+        if process_group_size is not None
+        else None
+    )
 
-    trainer.training_device_mesh = _mesh([[0, 1], [2, 3]])
-    assert trainer._drafter_group_spans_default_world()
-
-    trainer.training_device_mesh = _mesh([[0], [2]])
-    assert not trainer._drafter_group_spans_default_world()
-
-
-def test_group_spans_world_handles_subset_and_single_replica(monkeypatch) -> None:
-    _patch_dist(monkeypatch, world_size=2)
-    trainer = _trainer()
-    trainer.training_process_group = None
-
-    trainer.training_device_mesh = _mesh([[0]])
-    assert not trainer._drafter_group_spans_default_world()
-
-    _patch_dist(monkeypatch, world_size=2)
-    trainer.training_device_mesh = None
-    trainer.training_process_group = SimpleNamespace(size=2)
-    assert trainer._drafter_group_spans_default_world()
-
-    trainer.training_process_group = SimpleNamespace(size=1)
-    assert not trainer._drafter_group_spans_default_world()
-
-
-def test_group_spans_world_requires_initialized_dist(monkeypatch) -> None:
-    from verl_speco.trainer import base_trainer
-
-    monkeypatch.setattr(base_trainer.dist, "is_initialized", lambda: False)
-    trainer = _trainer()
-    trainer.training_device_mesh = _mesh([[0, 1]])
-    trainer.training_process_group = None
-    assert not trainer._drafter_group_spans_default_world()
-
-
-def test_single_rank_world_counts_as_covered(monkeypatch) -> None:
-    _patch_dist(monkeypatch, world_size=1)
-    trainer = _trainer()
-    trainer.training_device_mesh = _mesh([[0]])
-    trainer.training_process_group = None
-    assert trainer._drafter_group_spans_default_world()
+    assert trainer._drafter_group_spans_default_world() is expected
 
 
 def test_fsdp2_load_distributes_locally_when_group_is_subset(monkeypatch) -> None:
@@ -215,7 +197,18 @@ def test_fsdp2_load_keeps_world_broadcast_when_group_covers_world(monkeypatch) -
     assert calls["local"] == []
 
 
-def test_init_on_meta_skip_loading_is_disabled_for_subset_group(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "mesh_rows, world_size, rank, expected_skip",
+    [
+        # A meta-loaded rank has nothing to distribute in the per-rank path.
+        ([[0], [2]], 4, 2, False),
+        # The world broadcast still fills meta ranks when the group covers it.
+        ([[0, 1]], 2, 1, True),
+    ],
+)
+def test_init_on_meta_skip_loading_follows_load_path(
+    monkeypatch, mesh_rows, world_size, rank, expected_skip
+) -> None:
     model = torch.nn.Linear(4, 4)
     seen = {}
 
@@ -226,42 +219,18 @@ def test_init_on_meta_skip_loading_is_disabled_for_subset_group(monkeypatch) -> 
     trainer = _build_trainer(
         _trainer(training={"strategy": "fsdp2", "init_on_meta": True}),
         model,
-        mesh_rows=[[0], [2]],
-        training_group_world_size=1,
-        dp_group_world_size=2,
+        mesh_rows=mesh_rows,
+        training_group_world_size=len(mesh_rows[0]),
+        dp_group_world_size=len(mesh_rows),
         build_model=build_model,
     )
-    _patch_dist(monkeypatch, world_size=4, rank=2)
+    _patch_dist(monkeypatch, world_size=world_size, rank=rank)
     _patch_fsdp2(monkeypatch)
     monkeypatch.setattr(model, "to", lambda device: model)
 
     trainer._build_draft_model()
 
-    assert seen["skip"] is False
-
-
-def test_init_on_meta_skip_loading_kept_when_group_covers_world(monkeypatch) -> None:
-    model = torch.nn.Linear(4, 4)
-    seen = {}
-
-    def build_model(*args, **kwargs):
-        seen["skip"] = getattr(trainer.backend, "_skip_weight_loading", False)
-        return model, SimpleNamespace(pad_token_id=0)
-
-    trainer = _build_trainer(
-        _trainer(training={"strategy": "fsdp2", "init_on_meta": True}),
-        model,
-        mesh_rows=[[0, 1]],
-        training_group_world_size=2,
-        dp_group_world_size=1,
-        build_model=build_model,
-    )
-    _patch_dist(monkeypatch, world_size=2, rank=1)
-    _patch_fsdp2(monkeypatch)
-
-    trainer._build_draft_model()
-
-    assert seen["skip"] is True
+    assert seen["skip"] is expected_skip
 
 
 def test_random_init_with_subset_group_fails_closed(monkeypatch) -> None:
@@ -275,4 +244,21 @@ def test_random_init_with_subset_group_fails_closed(monkeypatch) -> None:
     _patch_dist(monkeypatch, world_size=4)
 
     with pytest.raises(ValueError, match="random_init requires"):
+        trainer._build_draft_model()
+
+
+def test_expert_parallel_with_subset_group_fails_closed(monkeypatch) -> None:
+    # EP all-to-all runs on the default group, so a train-group subset hangs
+    # for the same reason the FSDP2 world broadcast did.
+    trainer = _build_trainer(
+        _trainer(training={"strategy": "fsdp2", "dsv4_dspark_enable_ep": True}),
+        torch.nn.Linear(4, 4),
+        mesh_rows=[[0], [2]],
+        training_group_world_size=1,
+        dp_group_world_size=2,
+    )
+    trainer.config.rollout.drafter.speculative_algorithm = "DSV4_DSPARK"
+    _patch_dist(monkeypatch, world_size=4)
+
+    with pytest.raises(ValueError, match="expert parallelism"):
         trainer._build_draft_model()

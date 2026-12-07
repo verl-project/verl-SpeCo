@@ -1879,6 +1879,14 @@ class DrafterBaseTrainer:
                 f"{self._drafter_strategy()!r}); DDP/FSDP1/VeOmni would "
                 "all-reduce or mismatch rank-local expert parameters."
             )
+        if ep_enabled and not self._drafter_group_spans_default_world():
+            raise ValueError(
+                "DSV4 DSpark expert parallelism runs its all-to-all on the "
+                "default process group: the drafter train group must span "
+                "every default-group rank. Rollout DP/PP keeps inference-only "
+                "ranks outside the train group, so disable expert parallelism "
+                "or run a single rollout replica."
+            )
         if ep_enabled:
             world_size = dist.get_world_size()
             from verl_speco.backends.dsv4_ep_utils import (
@@ -1974,11 +1982,12 @@ class DrafterBaseTrainer:
 
                 if requires_per_rank_state:
                     # The train group is a strict subset of WORLD, so the
-                    # world-group broadcast inside fsdp2_load_full_state_dict()
+                    # default-group broadcast inside fsdp2_load_full_state_dict()
                     # would deadlock and its to_empty() would drop this rank's
                     # weights. Move the already-sharded model and distribute
-                    # this rank's own full state without any cross-rank
-                    # collective.
+                    # each rank's own full state; torch then only communicates
+                    # over the drafter mesh groups, whose members all enter
+                    # this path.
                     raw_model.to(self.runtime_device)
                     from torch.distributed.checkpoint.state_dict import (
                         StateDictOptions,
