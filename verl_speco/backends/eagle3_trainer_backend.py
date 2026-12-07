@@ -706,12 +706,20 @@ class Eagle3TrainerBackend:
         )
         if config_path is None:
             raise ValueError("Cannot resolve target HF config for EAGLE3 drafter")
-        return AutoConfig.from_pretrained(
-            config_path,
-            trust_remote_code=bool(
-                getattr(self.target_model_config, "trust_remote_code", False)
-            ),
-        )
+        try:
+            return AutoConfig.from_pretrained(
+                config_path,
+                trust_remote_code=bool(
+                    getattr(self.target_model_config, "trust_remote_code", False)
+                ),
+            )
+        except (ValueError, KeyError):
+            from verl_speco.producer.target_config import load_local_target_config
+
+            local_config = load_local_target_config(config_path)
+            if local_config is not None:
+                return local_config
+            raise
 
     def build_model(self):
         """build eagle3 draft model"""
