@@ -118,6 +118,9 @@ class DSV4DSparkDraftModel(DSparkDraftModel):
             glob_mod.glob(os.path.join(model_path, "*.index.json"))
         )
         if len(index_json_path) == 0:
+            # Consolidated single-file checkpoints keep the parent loader's
+            # exact-key behavior; the top-level embed.weight alias fallback
+            # below is intentionally limited to indexed ModelSlim/W8A8 shards.
             super().load_embedding(model_path, embedding_key)
             return
 
