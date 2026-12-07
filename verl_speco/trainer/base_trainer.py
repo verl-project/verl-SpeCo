@@ -1117,6 +1117,26 @@ class DrafterBaseTrainer:
             return int(self.training_device_mesh.size())
         return int(self.training_group_world_size)
 
+    def _drafter_group_spans_default_world(self) -> bool:
+        """Whether the drafter train group contains every default-group rank.
+
+        ``fsdp2_load_full_state_dict`` broadcasts over the default (WORLD)
+        group from global rank 0 regardless of the device mesh. Rollout DP/PP
+        replicas keep inference-only ranks outside the drafter group and those
+        ranks never enter the trainer, so a world-group collective only has
+        every peer when the train group spans the whole default world.
+        """
+
+        if not dist.is_initialized():
+            return False
+        world_size = dist.get_world_size()
+        if self.training_device_mesh is not None:
+            ranks = self.training_device_mesh.mesh.reshape(-1).tolist()
+            return sorted(int(rank) for rank in ranks) == list(range(world_size))
+        if self.training_process_group is not None:
+            return dist.get_world_size(self.training_process_group) == world_size
+        return world_size == 1
+
     def _resolve_fsdp_shard_size(self) -> Optional[int]:
         """Resolve ``fsdp_shard_size``, preferring the drafter-specific setting.
 
@@ -1815,17 +1835,41 @@ class DrafterBaseTrainer:
                 "process group is uninitialized or has a single rank; training "
                 "on the full expert set without expert parallelism."
             )
+        use_fsdp2 = (
+            self._drafter_strategy() != "ddp"
+            and self.fsdp_device_mesh is not None
+            and dist.is_initialized()
+        )
+        # The FSDP2 full-state load below either broadcasts from global rank 0
+        # over the default group or distributes each rank's own state. Only the
+        # former needs every WORLD rank to enter the collective.
+        load_group_covers_world = (
+            use_fsdp2 and self._drafter_group_spans_default_world()
+        )
+        requires_per_rank_state = use_fsdp2 and not load_group_covers_world
+        if requires_per_rank_state and random_init and not ep_enabled:
+            raise ValueError(
+                "dsv4_dspark_random_init requires the drafter train group to "
+                "span the whole default process group: the per-rank FSDP2 load "
+                "cannot share rank-0 weights when rollout DP/PP leaves "
+                "inference-only ranks outside the train group."
+            )
         # Under EP every rank must load its OWN released expert slice (the
         # pre-configured model is already sliced), so init_on_meta must not make
-        # non-zero ranks skip loading. Short-circuit on the config flags first so
-        # runs that opt out never touch process-group queries.
+        # non-zero ranks skip loading. The same applies when the FSDP2 load is
+        # per-rank: a meta-loaded rank has no state to distribute either.
         use_skip_loading = (
             (random_init or init_on_meta)
             and dist.is_initialized()
             and dist.get_world_size() > 1
             and (
                 random_init
-                or (init_on_meta and dist.get_rank() != 0 and not ep_enabled)
+                or (
+                    init_on_meta
+                    and dist.get_rank() != 0
+                    and not ep_enabled
+                    and not requires_per_rank_state
+                )
             )
         )
         if ep_enabled and self._drafter_strategy() != "fsdp2":
@@ -1863,13 +1907,9 @@ class DrafterBaseTrainer:
         # FSDP2 loads the full state through fsdp2_load_full_state_dict(), which
         # places only rank 0 on the accelerator during the broadcast. Moving the
         # raw model first would materialize a full drafter replica on every rank
-        # and can exhaust NPU memory during checkpoint resume. The EP paths move
-        # the model to the device inside apply_ep_only/apply_ep_fsdp2 instead.
-        use_fsdp2 = (
-            self._drafter_strategy() != "ddp"
-            and self.fsdp_device_mesh is not None
-            and dist.is_initialized()
-        )
+        # and can exhaust NPU memory during checkpoint resume. The per-rank
+        # fallback for a non-covering train group moves the model itself, and
+        # the EP paths move it inside apply_ep_only/apply_ep_fsdp2.
         if not use_fsdp2:
             raw_model.to(self.runtime_device)
 
@@ -1932,10 +1972,34 @@ class DrafterBaseTrainer:
                 full_state = raw_model.state_dict()
                 apply_fsdp2(raw_model, fsdp_kwargs, fsdp_config)
 
-                # Load full state dict using the same mesh as used by drafter FSDP wrapping
-                fsdp2_load_full_state_dict(
-                    raw_model, full_state, self.fsdp_device_mesh, None
-                )
+                if requires_per_rank_state:
+                    # The train group is a strict subset of WORLD, so the
+                    # world-group broadcast inside fsdp2_load_full_state_dict()
+                    # would deadlock and its to_empty() would drop this rank's
+                    # weights. Move the already-sharded model and distribute
+                    # this rank's own full state without any cross-rank
+                    # collective.
+                    raw_model.to(self.runtime_device)
+                    from torch.distributed.checkpoint.state_dict import (
+                        StateDictOptions,
+                        set_model_state_dict,
+                    )
+
+                    set_model_state_dict(
+                        raw_model,
+                        full_state,
+                        options=StateDictOptions(
+                            full_state_dict=True,
+                            cpu_offload=False,
+                            broadcast_from_rank0=False,
+                        ),
+                    )
+                else:
+                    # Load full state dict using the same mesh as used by
+                    # drafter FSDP wrapping.
+                    fsdp2_load_full_state_dict(
+                        raw_model, full_state, self.fsdp_device_mesh, None
+                    )
                 del full_state
             self.model = raw_model
         elif (
