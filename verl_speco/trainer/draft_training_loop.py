@@ -49,6 +49,7 @@ from verl_speco.trainer.base_trainer import (
     DrafterBaseTrainer,
     resolve_drafter_strategy,
 )
+from verl_speco.trainer.checkpoint import all_ranks_true
 from verl_speco.trainer.draft_dataset import (
     DraftFeatureDataLoader,
     DraftFeatureDataLoaderConfig,
@@ -70,9 +71,14 @@ from verl_speco.trainer.standalone_eval import (
     BEST_CHECKPOINT_DIRNAME,
     BestCheckpointTracker,
     build_validation_store_and_loader,
+    compute_eval_config_fingerprint,
+    load_best_checkpoint_eval_state,
     parse_standalone_eval_config,
+    recover_best_checkpoint_directory,
     run_standalone_eval_step,
     sync_best_tracker_across_ranks,
+    validate_eval_fingerprint_across_ranks,
+    validate_standalone_eval_config_across_ranks,
 )
 from verl_speco.trainer.standalone_prefetch import (
     StandalonePrefetchIterator,
@@ -1235,12 +1241,22 @@ async def _run_standalone_draft_training_async(
         raise ValueError(
             "save_interval_epochs and save_interval_steps cannot both be enabled"
         )
-    eval_cfg = parse_standalone_eval_config(training_cfg)
-    best_tracker = (
-        BestCheckpointTracker(eval_cfg.best_metric_name, eval_cfg.best_metric_mode)
-        if eval_cfg is not None
-        else None
+    eval_cfg_error: BaseException | None = None
+    eval_cfg = None
+    try:
+        eval_cfg = parse_standalone_eval_config(training_cfg)
+    except Exception as exc:  # noqa: BLE001 - synchronize parse errors across ranks
+        eval_cfg_error = exc
+    if not _all_ranks_true(eval_cfg_error is None, trainer.runtime_device):
+        if isinstance(eval_cfg_error, ValueError):
+            raise eval_cfg_error
+        raise ValueError(
+            "Standalone evaluation config validation failed on at least one rank"
+        ) from eval_cfg_error
+    validate_standalone_eval_config_across_ranks(
+        eval_cfg, training_cfg, rank=rank, device=trainer.runtime_device
     )
+    best_tracker: BestCheckpointTracker | None = None
     last_eval_metrics: dict[str, float] | None = None
     last_best_save: dict[str, Any] | None = None
     last_evaluated_step = -1
@@ -1461,19 +1477,6 @@ async def _run_standalone_draft_training_async(
                 rank,
                 drafter_cfg.get("model_path"),
             )
-        if best_tracker is not None and resume_enabled and resume_metadata is not None:
-            best_tracker.load_resume_state(resume_metadata.get("eval_state"))
-            sync_best_tracker_across_ranks(
-                best_tracker, rank=rank, world_size=world_size
-            )
-            if rank == 0 and best_tracker.best_value is not None:
-                logger.info(
-                    "[standalone rank=%s] restored best eval state %s=%.4f@step_%s",
-                    rank,
-                    best_tracker.metric_name,
-                    best_tracker.best_value,
-                    best_tracker.best_step,
-                )
         if retention_inherit:
             trainer._standalone_retention_run_id = (
                 _retention_resume_identity_across_ranks(
@@ -1833,19 +1836,77 @@ async def _run_standalone_draft_training_async(
             current_stage = "open_val_feature_store"
             val_store_error: BaseException | None = None
             val_store = None
+            eval_config_fingerprint: str | None = None
             try:
                 val_store, val_loader = build_validation_store_and_loader(
                     eval_cfg, training_cfg, rank=rank, world_size=world_size
+                )
+                eval_config_fingerprint = compute_eval_config_fingerprint(
+                    eval_cfg, training_cfg, val_store=val_store
                 )
             except Exception as exc:  # noqa: BLE001 - synchronize failure across ranks
                 val_store_error = exc
             if not _all_ranks_true(val_store_error is None, trainer.runtime_device):
                 if val_store is not None:
-                    val_store.close()
+                    try:
+                        val_store.close()
+                    except Exception:  # noqa: BLE001 - do not mask startup failure
+                        logger.exception(
+                            "Failed to close validation store after startup failure"
+                        )
                 raise RuntimeError(
                     "Validation feature store construction failed on at least one rank"
                 ) from val_store_error
             trainer._standalone_val_store = val_store
+            assert eval_config_fingerprint is not None
+            validate_eval_fingerprint_across_ranks(
+                eval_config_fingerprint, rank=rank, device=trainer.runtime_device
+            )
+            best_tracker = BestCheckpointTracker(
+                eval_cfg.best_metric_name,
+                eval_cfg.best_metric_mode,
+                config_fingerprint=eval_config_fingerprint,
+            )
+            recover_error: BaseException | None = None
+            if rank == 0 and getattr(trainer, "checkpoint_dir", None):
+                try:
+                    recover_best_checkpoint_directory(trainer.checkpoint_dir)
+                except Exception as exc:  # noqa: BLE001 - synchronize failure across ranks
+                    recover_error = exc
+            if not _all_ranks_true(recover_error is None, trainer.runtime_device):
+                raise RuntimeError(
+                    "Best checkpoint startup recovery failed on rank 0"
+                ) from recover_error
+            if resume_enabled:
+                if resume_metadata is not None:
+                    best_tracker.load_resume_state(resume_metadata.get("eval_state"))
+                if rank == 0 and best_ckpt_dir is not None:
+                    disk_best_state = load_best_checkpoint_eval_state(best_ckpt_dir)
+                    if (
+                        disk_best_state is not None
+                        and best_tracker.reconcile_resume_state(
+                            disk_best_state, source="best/metadata.json"
+                        )
+                    ):
+                        logger.info(
+                            "[standalone rank=%s] reconciled best eval state from %s: %s=%.4f@step_%s",
+                            rank,
+                            best_ckpt_dir,
+                            best_tracker.metric_name,
+                            best_tracker.best_value,
+                            best_tracker.best_step,
+                        )
+                sync_best_tracker_across_ranks(
+                    best_tracker, rank=rank, world_size=world_size
+                )
+                if rank == 0 and best_tracker.best_value is not None:
+                    logger.info(
+                        "[standalone rank=%s] restored best eval state %s=%.4f@step_%s",
+                        rank,
+                        best_tracker.metric_name,
+                        best_tracker.best_value,
+                        best_tracker.best_step,
+                    )
 
         def _log_eval_metrics(eval_metrics: dict[str, float], eval_step: int) -> None:
             if training_events is not None and rank == 0:
@@ -2243,7 +2304,14 @@ async def _run_standalone_draft_training_async(
                     tracking_metrics,
                     step=optimizer_step,
                 )
-            if eval_cfg is not None and optimizer_step % eval_cfg.interval_steps == 0:
+            if eval_cfg is not None and (
+                optimizer_step % eval_cfg.interval_steps == 0
+                or (
+                    eval_cfg.eval_on_final_step
+                    and max_steps > 0
+                    and optimizer_step >= max_steps
+                )
+            ):
                 _run_periodic_eval(optimizer_step)
             if snapshot_interval and optimizer_step % snapshot_interval == 0:
                 current_stage = "save_trainable_snapshot"
@@ -2385,9 +2453,7 @@ async def _run_standalone_draft_training_async(
                 and epoch_checkpoint_due(1, epoch_progress)
                 else None,
                 eval_state=(
-                    best_tracker.to_resume_state()
-                    if best_tracker is not None
-                    else None
+                    best_tracker.to_resume_state() if best_tracker is not None else None
                 ),
             )
             if rank == 0:
@@ -2500,9 +2566,14 @@ async def _run_standalone_draft_training_async(
                 )
             else:
                 store.close()
+        val_store_close_error = None
         val_store_handle = getattr(trainer, "_standalone_val_store", None)
         if val_store_handle is not None:
-            val_store_handle.close()
+            try:
+                val_store_handle.close()
+            except Exception as error:  # noqa: BLE001 - still wait for checkpoint finalization
+                val_store_close_error = error
+                logger.exception("Failed to close validation feature store")
         finalization = getattr(trainer, "_standalone_finalization_event", None)
         checkpoint_wait_started = time.monotonic()
         checkpoint_wait_timeout = getattr(
@@ -2577,6 +2648,8 @@ async def _run_standalone_draft_training_async(
                 trainer, trainer.runtime_device, raise_on_error=False
             )
         )
+        if prefetch_cleanup_error is None and val_store_close_error is not None:
+            prefetch_cleanup_error = val_store_close_error
         all_ranks_clean = (
             original_error is None
             and prefetch_cleanup_error is None
@@ -4611,12 +4684,7 @@ def _max_across_ranks_int(value: int, device: torch.device) -> int:
     return int(maximum.item())
 
 
-def _all_ranks_true(value: bool, device: torch.device) -> bool:
-    if not dist.is_initialized() or dist.get_world_size() <= 1:
-        return bool(value)
-    ready = torch.tensor(1 if value else 0, dtype=torch.int32, device=device)
-    dist.all_reduce(ready, op=dist.ReduceOp.MIN)
-    return bool(ready.item())
+_all_ranks_true = all_ranks_true
 
 
 def _max_across_ranks_float(value: float, device: torch.device) -> float:
