@@ -24,6 +24,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from verl_speco.models.dsv4_dspark import DSV4DSparkConfig, _BackboneConfig
 from verl_speco.models.dsv4_dspark.backbone.moe import Router
@@ -205,7 +206,40 @@ def test_router_sqrtsoftplus_always_renormalizes():
     assert torch.allclose(weights.sum(-1), torch.ones(5), atol=1e-5)
 
 
-def test_router_rejects_unnormalized_non_softmax_scoring():
-    """Serving asserts "DeepseekV4 routing always renormalizes" for sqrtsoftplus."""
-    with pytest.raises(ValueError, match="norm_topk_prob=true"):
-        _router("sqrtsoftplus", norm_topk_prob=False)
+@pytest.mark.parametrize("score_func", ["softmax", "sigmoid", "sqrtsoftplus"])
+@pytest.mark.parametrize("norm_topk_prob", [True, False])
+def test_router_matches_serving_topk_weights(score_func, norm_topk_prob):
+    """Compare actual top-k weights, not just the renormalize flag.
+
+    Pinned vLLM-Ascend semantics:
+    - softmax and sigmoid honor ``norm_topk_prob``; sigmoid + false falls back
+      to the grouped router, which skips normalization;
+    - sqrtsoftplus is always renormalized by the fused hash op, regardless of
+      the flag.
+    """
+    torch.manual_seed(0)
+    inputs = torch.randn(5, 8)
+    router = _router(score_func, norm_topk_prob=norm_topk_prob)
+    weights, indices = router(inputs)
+
+    logits = F.linear(inputs.float(), router.weight.float())
+    if score_func == "softmax":
+        scores = logits.softmax(dim=-1)
+    elif score_func == "sigmoid":
+        scores = logits.sigmoid()
+    else:
+        scores = F.softplus(logits).clamp_min(1e-6).sqrt()
+    expected_indices = scores.topk(router.topk, dim=-1)[1]
+    expected = scores.gather(1, expected_indices)
+    should_renormalize = score_func == "sqrtsoftplus" or norm_topk_prob
+    if should_renormalize:
+        expected = expected / (expected.sum(dim=-1, keepdim=True) + 1e-8)
+    expected = expected * router.route_scale
+
+    assert torch.equal(indices, expected_indices)
+    torch.testing.assert_close(weights, expected, rtol=1e-6, atol=1e-6)
+
+    if should_renormalize:
+        assert torch.allclose(weights.sum(-1), torch.ones(5), atol=1e-5)
+    else:
+        assert not torch.allclose(weights.sum(-1), torch.ones(5), atol=1e-5)
