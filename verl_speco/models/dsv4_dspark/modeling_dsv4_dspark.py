@@ -114,7 +114,9 @@ class DSV4DSparkDraftModel(DSparkDraftModel):
         if not os.path.exists(model_path):
             model_path = snapshot_download(repo_id=model_path)
 
-        index_json_path = glob_mod.glob(os.path.join(model_path, "*.index.json"))
+        index_json_path = sorted(
+            glob_mod.glob(os.path.join(model_path, "*.index.json"))
+        )
         if len(index_json_path) == 0:
             super().load_embedding(model_path, embedding_key)
             return
@@ -141,11 +143,13 @@ class DSV4DSparkDraftModel(DSparkDraftModel):
                     if key.endswith("embed_tokens.weight")
                 }
             )
-            if len(candidates) != 1:
+            if not candidates:
                 # ModelSlim/W8A8 targets publish the top-level target embedding
                 # as ``embed.weight`` (no ``embed_tokens``). Accept only exact
                 # top-level aliases so ``mtp.*.embed.weight`` / markov / engram
-                # embeddings can never be selected by a suffix match.
+                # embeddings can never be selected by a suffix match. If any
+                # ``embed_tokens`` candidate exists we keep the old fail-closed
+                # behavior instead of silently preferring the top-level alias.
                 top_level = sorted(
                     {
                         key
@@ -154,25 +158,44 @@ class DSV4DSparkDraftModel(DSparkDraftModel):
                         if key in ("embed.weight", "model.embed.weight")
                     }
                 )
-                if len(top_level) == 1:
-                    candidates = top_level
-                else:
+                if len(top_level) != 1:
                     raise FileNotFoundError(
                         f"{embedding_key!r} not found in any index.json under "
                         f"{model_path} (embedding candidates: {candidates}; "
                         f"top-level candidates: {top_level})"
                     )
+                candidates = top_level
+            if len(candidates) != 1:
+                raise FileNotFoundError(
+                    f"{embedding_key!r} not found in any index.json under "
+                    f"{model_path} (embedding candidates: {candidates})"
+                )
             embedding_key = candidates[0]
 
-        ckpt_file = None
-        for weight_map in weight_maps:
+        # Several indexes can repeat the same key (e.g. a quantized and a
+        # dequantized index). Accept them only when they agree on the shard:
+        # taking the first match would silently load an arbitrary tensor when
+        # the indexes disagree.
+        shard_to_indexes: dict[str, list[str]] = {}
+        for ip, weight_map in zip(index_json_path, weight_maps):
             if embedding_key in weight_map:
-                ckpt_file = weight_map[embedding_key]
-                break
-        if ckpt_file is None:
+                shard_to_indexes.setdefault(weight_map[embedding_key], []).append(
+                    os.path.basename(ip)
+                )
+        if not shard_to_indexes:
             raise FileNotFoundError(
                 f"{embedding_key!r} not found in any index.json under {model_path}"
             )
+        if len(shard_to_indexes) > 1:
+            conflicts = "; ".join(
+                f"{shard} <- {', '.join(indexes)}"
+                for shard, indexes in sorted(shard_to_indexes.items())
+            )
+            raise FileNotFoundError(
+                f"{embedding_key!r} resolves to multiple distinct shards under "
+                f"{model_path}: {conflicts}"
+            )
+        ckpt_file = next(iter(shard_to_indexes))
 
         if ckpt_file.endswith(".safetensors"):
             with safe_open(os.path.join(model_path, ckpt_file), framework="pt") as f:
