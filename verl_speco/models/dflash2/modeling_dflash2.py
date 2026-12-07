@@ -13,7 +13,6 @@
 # limitations under the License.
 from __future__ import annotations
 
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -286,6 +285,48 @@ class DFlash2DraftModel(DFlashDraftModel):
                 self.block_size,
             )
         self.candidate_selector = CandidateSelector(config)
+
+    _EXPORT_CODEBOOK_WEIGHT_SUFFIXES = (
+        "candidate_selector.predecessor_codebook.weight",
+        "candidate_selector.successor_codebook.weight",
+    )
+
+    def save_pretrained(
+        self,
+        save_directory,
+        *args,
+        is_main_process: bool = True,
+        state_dict: dict[str, torch.Tensor] | None = None,
+        **kwargs,
+    ):
+        """Export DFlash2 weights with upstream/vLLM bare selector codebook names.
+
+        Upstream z-lab checkpoints and vLLM/SGLang's ``CandidateSelector`` store
+        the two selector codebooks as bare ``nn.Parameter`` tensors
+        (``candidate_selector.*_codebook``), whereas this training model wraps
+        them in ``nn.Embedding`` (``..._codebook.weight``). vLLM's
+        ``AutoWeightsLoader`` rejects ``..._codebook.weight`` on disk load,
+        while ``DFlash2TrainerBackend._CHECKPOINT_KEY_ALIASES`` transparently
+        maps the bare names back onto ``nn.Embedding`` on reload.
+        """
+        exported_state = state_dict
+        if is_main_process or state_dict is not None:
+            source_state = self.state_dict() if state_dict is None else state_dict
+            exported_state = {
+                (
+                    key[: -len(".weight")]
+                    if key.endswith(self._EXPORT_CODEBOOK_WEIGHT_SUFFIXES)
+                    else key
+                ): value
+                for key, value in source_state.items()
+            }
+        return super().save_pretrained(
+            save_directory,
+            *args,
+            is_main_process=is_main_process,
+            state_dict=exported_state,
+            **kwargs,
+        )
 
 
 __all__ = [
