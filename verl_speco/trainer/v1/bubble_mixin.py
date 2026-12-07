@@ -335,17 +335,26 @@ class V1BubbleMixin:
             callable(getattr(self, "_speco_target_embedding_sync_enabled", None))
             and self._speco_target_embedding_sync_enabled()
         ):
-            emb_metrics, pending_emb = self._speco_start_target_embedding_weight_sync(
-                None, async_prefetch=True
-            )
-            metrics.update(emb_metrics)
-            if pending_emb is not None:
-                self._pending_target_embedding_sync = pending_emb
-                # Fence only the actor-side export before separate_async's
-                # finally block restores live weights; worker dispatch stays async.
-                metrics.update(
-                    self._speco_poll_target_embedding_prefetch(block_fetch=True)
+            if getattr(self, "_speco_drafter_frozen", False):
+                from verl_speco.trainer.target_embedding_sync import (
+                    make_skipped_embedding_sync_metrics,
                 )
+
+                metrics.update(make_skipped_embedding_sync_metrics(frozen=True))
+            else:
+                emb_metrics, pending_emb = (
+                    self._speco_start_target_embedding_weight_sync(
+                        None, async_prefetch=True
+                    )
+                )
+                metrics.update(emb_metrics)
+                if pending_emb is not None:
+                    self._pending_target_embedding_sync = pending_emb
+                    # Fence only actor export before separate_async restores
+                    # live weights; worker dispatch stays async.
+                    metrics.update(
+                        self._speco_poll_target_embedding_prefetch(block_fetch=True)
+                    )
         self._speco_record_rollout_idle_metrics(metrics)
 
     def _speco_finish_target_lm_head_weight_sync(self, pending):
@@ -737,6 +746,10 @@ class V1BubbleMixin:
             # Native target synchronization already coordinates its own pool.
             # A plain actor update does not need a global Bubble probe drain.
             self._speco_wait_target_lm_head_prefetch()
+            if self.__dict__.get("_pending_target_embedding_sync") is not None:
+                wait_emb = getattr(self, "_speco_wait_target_embedding_prefetch", None)
+                if callable(wait_emb):
+                    metrics.update(wait_emb())
             result = parent()
             metrics.update(scheduler.training_work_metrics())
             self._pending_sync_metrics = {
@@ -747,6 +760,10 @@ class V1BubbleMixin:
         with self._speco_v1_quiescent_boundary(timings=metrics, publish_boundary=True):
             started = time.perf_counter()
             self._speco_wait_target_lm_head_prefetch()
+            if self.__dict__.get("_pending_target_embedding_sync") is not None:
+                wait_emb = getattr(self, "_speco_wait_target_embedding_prefetch", None)
+                if callable(wait_emb):
+                    metrics.update(wait_emb())
             metrics["timing_s/drafter_v1_target_head_prefetch_wait"] = (
                 time.perf_counter() - started
             )
@@ -927,6 +944,10 @@ class V1BubbleMixin:
         # Export was fenced inside the old-policy collection context.
         if self._pending_target_lm_head_sync is not None:
             metrics.update(self._speco_poll_target_lm_head_prefetch())
+        if self.__dict__.get("_pending_target_embedding_sync") is not None:
+            poll_emb = getattr(self, "_speco_poll_target_embedding_prefetch", None)
+            if callable(poll_emb):
+                metrics.update(poll_emb())
         actor_started = time.perf_counter()
         self._speco_v1_record_timing("drafter_v1_before_actor", actor_started - started)
         self._speco_v1_boundary_diagnostic("actor_begin", "v1_update_actor")

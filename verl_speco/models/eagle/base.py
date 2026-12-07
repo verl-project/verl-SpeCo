@@ -22,6 +22,10 @@ from safetensors import safe_open
 from transformers.cache_utils import Cache
 from transformers.modeling_utils import PreTrainedModel
 
+from verl_speco.utils.embedding_keys import (
+    CANONICAL_EMBEDDING_PARAM_NAMES as _EMBEDDING_KEY_CANDIDATES,
+)
+
 
 def load_checkpoint(model_path: str, key: str) -> torch.Tensor:
     if not os.path.exists(model_path):
@@ -62,11 +66,6 @@ def load_checkpoint(model_path: str, key: str) -> torch.Tensor:
     else:
         state_dict = torch.load(os.path.join(model_path, ckpt_file))
         return state_dict[key]
-
-
-from verl_speco.trainer.target_embedding_sync import (
-    CANONICAL_EMBEDDING_PARAM_NAMES as _EMBEDDING_KEY_CANDIDATES,
-)
 
 
 def resolve_embedding_key(

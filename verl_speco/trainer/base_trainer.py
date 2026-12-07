@@ -827,13 +827,16 @@ class DrafterBaseTrainer:
         )
         self._protected_target_lm_head_versions: set[int] = set()
         self._pending_target_embedding_weight: Any = None
+        self._pending_target_embedding_weight_step: int | None = None
         self._pending_target_embedding_row_indices: Any = None
         self._pending_target_embedding_source_vocab_size: int | None = None
-        self._pending_target_embedding_chunked_apply = False
         self._target_embedding_weight_step: int | None = None
+        self._selected_target_embedding_weight_step: int | None = None
+        self._selected_target_embedding_required_version: int | None = None
         self._applied_target_embedding_weight_step: int | None = None
         self._target_embedding_snapshots: dict[int, dict[str, Any]] = {}
         self._target_embedding_snapshot_limit = self._target_lm_head_snapshot_limit
+        self._target_embedding_snapshot_host_bytes = 0
         self._protected_target_embedding_versions: set[int] = set()
         self._dropped_target_embedding_snapshots = 0
         self._embed_sync_stale_versions = 0
@@ -2356,8 +2359,16 @@ class DrafterBaseTrainer:
         Checkpoint and Sync export retain their original state-dict paths.
         """
         from verl_speco.trainer.gpu_transfer import gpu_transfer_enabled
+        from verl_speco.utils.embedding_keys import is_embedding_param_name
 
         config = self.config.rollout.drafter.training
+        sync_embed_enabled = bool(
+            getattr(
+                getattr(self, "_target_embedding_sync_config", None),
+                "enabled",
+                False,
+            )
+        )
         batch_copy = gpu_transfer_enabled(config, "gpu_publish_cast_before_copy")
         copy_budget_mib = config.get("gpu_publish_fsdp1_copy_budget_mib", 256)
         if type(copy_budget_mib) is not int or copy_budget_mib < 0:
@@ -2401,6 +2412,7 @@ class DrafterBaseTrainer:
             nonlocal copied_bytes, skipped_bytes, pending_bytes
             nonlocal cast_seconds, copy_seconds
             name = name.replace("_fsdp_wrapped_module.", "")
+            keep_synced_embed = sync_embed_enabled and is_embedding_param_name(name)
             skip = (
                 not torch.is_floating_point(tensor)
                 or self._is_frozen_publish_param(name)
@@ -2410,6 +2422,7 @@ class DrafterBaseTrainer:
                 )
                 or (
                     patterns
+                    and not keep_synced_embed
                     and not any(fnmatch.fnmatch(name, pattern) for pattern in patterns)
                 )
             )
@@ -3626,6 +3639,16 @@ class DrafterBaseTrainer:
             "source_vocab_size": pending_source_vocab_size,
         }
 
+    def _clear_pending_target_embedding(self, *, clear_selection: bool = True) -> None:
+        self._pending_target_embedding_weight = None
+        self._pending_target_embedding_weight_step = None
+        self._pending_target_embedding_row_indices = None
+        self._pending_target_embedding_source_vocab_size = None
+        if clear_selection:
+            self._target_embedding_weight_step = None
+            self._selected_target_embedding_weight_step = None
+            self._selected_target_embedding_required_version = None
+
     def sync_target_embeddings_weight(
         self,
         weight: torch.Tensor,
@@ -3638,6 +3661,7 @@ class DrafterBaseTrainer:
         """Sync the Actor's input embedding weight into the frozen drafter."""
         from verl_speco.trainer.target_embedding_sync import (
             _normalize_row_indices,
+            compute_embedding_snapshot_host_bytes,
             ensure_frozen_draft_embeddings,
             validate_embedding_weight,
         )
@@ -3651,7 +3675,9 @@ class DrafterBaseTrainer:
         source = validate_embedding_weight(weight, label="source embedding")
         norm_rows = _normalize_row_indices(row_indices)
         prev_pending = getattr(self, "_pending_target_embedding_weight", None)
-        prev_step = getattr(self, "_target_embedding_weight_step", None)
+        prev_step = getattr(self, "_pending_target_embedding_weight_step", None)
+        if prev_step is None:
+            prev_step = getattr(self, "_target_embedding_weight_step", None)
         if prev_pending is not None and prev_step != global_step:
             self._dropped_target_embedding_snapshots = (
                 int(getattr(self, "_dropped_target_embedding_snapshots", 0)) + 1
@@ -3665,29 +3691,30 @@ class DrafterBaseTrainer:
             )
         cpu_weight = source.detach().to(device="cpu", copy=True).contiguous()
         self._pending_target_embedding_weight = cpu_weight
+        self._pending_target_embedding_weight_step = global_step
         self._pending_target_embedding_row_indices = norm_rows
         self._pending_target_embedding_source_vocab_size = (
             int(source_vocab_size) if source_vocab_size is not None else None
         )
-        self._pending_target_embedding_chunked_apply = bool(defer_device_apply)
         self._target_embedding_weight_step = global_step
+        self._selected_target_embedding_weight_step = global_step
+        self._selected_target_embedding_required_version = global_step
         self._applied_target_embedding_weight_step = None
 
+        snapshots = getattr(self, "_target_embedding_snapshots", None)
         if global_step is not None and getattr(self, "_bubble_time_enabled", False):
             version = int(global_step)
             if protected_target_versions is not None:
                 self._protected_target_embedding_versions = {
                     int(item) for item in protected_target_versions
                 }
-            snapshots = getattr(self, "_target_embedding_snapshots", None)
             if snapshots is None:
                 snapshots = {}
                 self._target_embedding_snapshots = snapshots
             snapshots[version] = {
                 "weight": cpu_weight,
                 "row_indices": norm_rows,
-                "source_vocab_size": self._pending_target_embedding_source_vocab_size,
-                "chunked_apply": self._pending_target_embedding_chunked_apply,
+                "source_vocab_size": (self._pending_target_embedding_source_vocab_size),
             }
             protected_versions = set(
                 getattr(self, "_protected_target_embedding_versions", ())
@@ -3700,6 +3727,13 @@ class DrafterBaseTrainer:
             if active_version is not None:
                 protected_versions.add(active_version)
             protected_versions.add(version)
+            sync_cfg = getattr(self, "_target_embedding_sync_config", None)
+            if int(getattr(sync_cfg, "interval", 1)) > 1:
+                for pver in tuple(protected_versions):
+                    if pver not in snapshots:
+                        older = [s for s in snapshots if s <= pver]
+                        if older:
+                            protected_versions.add(max(older))
             snapshot_limit = int(
                 getattr(
                     self,
@@ -3712,6 +3746,9 @@ class DrafterBaseTrainer:
                 oldest_version = candidates.pop(0)
                 snapshots.pop(oldest_version, None)
 
+        snapshot_host_bytes = compute_embedding_snapshot_host_bytes(snapshots)
+        self._target_embedding_snapshot_host_bytes = snapshot_host_bytes
+
         first_param = (
             next(self.model.parameters(), None) if self.model is not None else None
         )
@@ -3722,6 +3759,15 @@ class DrafterBaseTrainer:
             and first_param.device.type == "cpu"
         )
         if defer_device_apply or self.model is None or fsdp1_offloaded:
+            row_restricted = norm_rows is not None
+            publish_stale_rows = 0
+            if norm_rows is not None and source_vocab_size is not None:
+                unique_sel = (
+                    int(torch.unique(norm_rows).numel())
+                    if int(norm_rows.numel()) > 0
+                    else 0
+                )
+                publish_stale_rows = max(int(source_vocab_size) - unique_sel, 0)
             return {
                 "accepted": True,
                 "applied": False,
@@ -3732,6 +3778,9 @@ class DrafterBaseTrainer:
                 "selected_rows": (
                     int(norm_rows.numel()) if norm_rows is not None else 0
                 ),
+                "row_restricted": row_restricted,
+                "publish_stale_rows": publish_stale_rows,
+                "snapshot_host_bytes": snapshot_host_bytes,
                 "dropped_pending": int(
                     getattr(self, "_dropped_target_embedding_snapshots", 0)
                 ),
@@ -3740,6 +3789,7 @@ class DrafterBaseTrainer:
             record_for_training_rpc=False
         )
         assert applied is not None
+        applied["snapshot_host_bytes"] = snapshot_host_bytes
         return applied
 
     def _apply_pending_target_embedding_weight(
@@ -3750,12 +3800,20 @@ class DrafterBaseTrainer:
             return None
         from verl_speco.trainer.target_embedding_sync import (
             apply_target_embedding_weight,
+            compute_embedding_snapshot_host_bytes,
         )
 
         trains_emb = bool(
             getattr(getattr(self, "backend", None), "trains_draft_embeddings", False)
         )
-        step = getattr(self, "_target_embedding_weight_step", None)
+        step = getattr(self, "_pending_target_embedding_weight_step", None)
+        if step is None:
+            step = getattr(self, "_target_embedding_weight_step", None)
+        required_version = getattr(
+            self, "_selected_target_embedding_required_version", None
+        )
+        if required_version is None:
+            required_version = step
         result = apply_target_embedding_weight(
             self.model,
             pending,
@@ -3767,25 +3825,57 @@ class DrafterBaseTrainer:
             ),
         )
         self._applied_target_embedding_weight_step = step
-        self._pending_target_embedding_weight = None
-        self._pending_target_embedding_row_indices = None
-        self._pending_target_embedding_source_vocab_size = None
-        self._pending_target_embedding_chunked_apply = False
+        self._clear_pending_target_embedding(clear_selection=False)
+        snapshot_host_bytes = compute_embedding_snapshot_host_bytes(
+            getattr(self, "_target_embedding_snapshots", None)
+        )
+        self._target_embedding_snapshot_host_bytes = snapshot_host_bytes
+        result["snapshot_host_bytes"] = snapshot_host_bytes
         if record_for_training_rpc:
             metrics: dict[str, float | int] = {
                 "drafter/embed_applied": 1,
                 "drafter/embed_synced": 1,
                 "drafter/embed_sync_l2_diff": float(result["l2_diff"]),
                 "drafter/embed_sync_max_abs_diff": float(result["max_abs_diff"]),
+                "drafter/embed_sync_row_restricted": float(
+                    1.0 if result.get("row_restricted") else 0.0
+                ),
+                "drafter/embed_sync_publish_stale_rows": int(
+                    result.get("publish_stale_rows", 0)
+                ),
+                "drafter/embed_snapshot_host_bytes": int(snapshot_host_bytes),
             }
+            if required_version is not None:
+                metrics["drafter/embed_sync_required_version"] = int(required_version)
+            if step is not None:
+                metrics["drafter/embed_sync_applied_version"] = int(step)
             if result.get("padded_rows"):
                 metrics["drafter/embed_sync_padded_rows"] = int(result["padded_rows"])
             stale = int(getattr(self, "_embed_sync_stale_versions", 0))
             if stale > 0:
                 metrics["drafter/embed_sync_stale_versions"] = stale
             self._last_target_embedding_sync_metrics = metrics
-            self._last_target_embedding_sync_metrics_step = step
+            self._last_target_embedding_sync_metrics_step = (
+                required_version if required_version is not None else step
+            )
         return result
+
+    def pop_target_embedding_sync_metrics(
+        self, *, plan_step: int | None = None
+    ) -> dict[str, float | int]:
+        """Return and clear deferred target embedding sync metrics once per RPC."""
+        embed_sync_metrics = getattr(self, "_last_target_embedding_sync_metrics", None)
+        if not embed_sync_metrics:
+            return {}
+        reported = dict(embed_sync_metrics)
+        if (
+            plan_step is not None
+            and "drafter/embed_sync_required_version" not in reported
+        ):
+            reported["drafter/embed_sync_required_version"] = int(plan_step)
+        self._last_target_embedding_sync_metrics = {}
+        self._last_target_embedding_sync_metrics_step = None
+        return reported
 
     def select_target_embedding_version(self, global_step: int) -> bool:
         """Stage the cached actor embedding snapshot matching ``global_step``."""
@@ -3804,6 +3894,9 @@ class DrafterBaseTrainer:
                     selected_version = max(older)
                     snapshot = snapshots[selected_version]
         if snapshot is None:
+            # Clear all pending embedding fields on cache miss so a newer or
+            # stale pending snapshot can never be applied for this plan.
+            self._clear_pending_target_embedding(clear_selection=True)
             self._embed_sync_stale_versions = (
                 int(getattr(self, "_embed_sync_stale_versions", 0)) + 1
             )
@@ -3816,25 +3909,21 @@ class DrafterBaseTrainer:
                 self._embed_sync_stale_versions,
             )
             return False
+        self._selected_target_embedding_weight_step = selected_version
+        self._selected_target_embedding_required_version = version
+        self._target_embedding_weight_step = selected_version
         if (
             getattr(self, "_applied_target_embedding_weight_step", None)
             == selected_version
         ):
-            self._pending_target_embedding_weight = None
-            self._pending_target_embedding_row_indices = None
-            self._pending_target_embedding_source_vocab_size = None
-            self._pending_target_embedding_chunked_apply = False
-            self._target_embedding_weight_step = selected_version
+            self._clear_pending_target_embedding(clear_selection=False)
             return True
         self._pending_target_embedding_weight = snapshot["weight"]
+        self._pending_target_embedding_weight_step = selected_version
         self._pending_target_embedding_row_indices = snapshot.get("row_indices")
         self._pending_target_embedding_source_vocab_size = snapshot.get(
             "source_vocab_size"
         )
-        self._pending_target_embedding_chunked_apply = bool(
-            snapshot.get("chunked_apply", False)
-        )
-        self._target_embedding_weight_step = selected_version
         logger.info(
             "[BubbleTime] selected cached target embedding: rank=%s "
             "target_version=%s selected_version=%s cached_versions=%s",
@@ -3876,11 +3965,22 @@ class DrafterBaseTrainer:
         }
 
     def select_target_lm_head_version(self, global_step: int) -> bool:
-        """Stage the exact cached actor head (and synced embedding) required by buffered samples."""
+        """Stage cached actor head and synced embedding required by samples."""
 
         version = int(global_step)
+        embed_sync_enabled = bool(
+            getattr(
+                getattr(self, "_target_embedding_sync_config", None),
+                "enabled",
+                False,
+            )
+        )
         snapshot = self._target_lm_head_snapshots.get(version)
         if snapshot is None:
+            if embed_sync_enabled:
+                self._clear_pending_target_embedding(clear_selection=True)
+            return False
+        if embed_sync_enabled and not self.select_target_embedding_version(version):
             return False
         if (
             self._applied_target_lm_head_weight_step == version
@@ -3901,10 +4001,6 @@ class DrafterBaseTrainer:
                 version,
                 sorted(self._target_lm_head_snapshots),
             )
-            if getattr(
-                getattr(self, "_target_embedding_sync_config", None), "enabled", False
-            ):
-                self.select_target_embedding_version(version)
             return True
         self._pending_target_lm_head_weight = snapshot["weight"]
         self._pending_target_lm_head_row_indices = snapshot["row_indices"]
@@ -3912,15 +4008,12 @@ class DrafterBaseTrainer:
         self._pending_target_lm_head_chunked_apply = bool(snapshot["chunked_apply"])
         self._target_lm_head_weight_step = version
         logger.info(
-            "[BubbleTime] selected cached target lm_head: rank=%s target_version=%s cached_versions=%s",
+            "[BubbleTime] selected cached target lm_head: rank=%s "
+            "target_version=%s cached_versions=%s",
             self.rank,
             version,
             sorted(self._target_lm_head_snapshots),
         )
-        if getattr(
-            getattr(self, "_target_embedding_sync_config", None), "enabled", False
-        ):
-            self.select_target_embedding_version(version)
         return True
 
     def get_target_lm_head_row_indices(self) -> Optional[dict[str, Any]]:
@@ -7622,6 +7715,9 @@ class DrafterBaseTrainer:
             getattr(self, "_protected_target_lm_head_versions", set[int]()).discard(
                 target_version
             )
+            getattr(self, "_protected_target_embedding_versions", set[int]()).discard(
+                target_version
+            )
         self._active_training_replay_used_items = {}
         self._active_training_replay_cursor = 0
         if consumed:
@@ -8702,7 +8798,16 @@ class DrafterBaseTrainer:
             load_fsdp_model_to_gpu(self.model)
 
         try:
+            from verl_speco.utils.embedding_keys import is_embedding_param_name
+
             training_cfg = self.config.rollout.drafter.training
+            sync_embed_enabled = bool(
+                getattr(
+                    getattr(self, "_target_embedding_sync_config", None),
+                    "enabled",
+                    False,
+                )
+            )
 
             if (
                 not getattr(self, "_bubble_time_enabled", False)
@@ -8735,6 +8840,7 @@ class DrafterBaseTrainer:
                         training_cfg, "gpu_publish_cast_before_copy"
                     ),
                     diagnostics=publish_stats,
+                    include_synced_embeddings=sync_embed_enabled,
                 )
                 if snapshot is not None:
                     self._record_gpu_transfer("publish_snapshot", publish_stats)
@@ -8750,7 +8856,8 @@ class DrafterBaseTrainer:
                 trainable_state = {
                     k: v
                     for k, v in trainable_state.items()
-                    if any(fnmatch.fnmatch(k, pattern) for pattern in patterns)
+                    if (sync_embed_enabled and is_embedding_param_name(k))
+                    or any(fnmatch.fnmatch(k, pattern) for pattern in patterns)
                 }
                 if not trainable_state:
                     logger.debug(

@@ -403,14 +403,24 @@ actor_rollout_ref:
         # Optional online co-training sync of Actor input embeddings into the
         # frozen drafter embedding table (disabled by default for zero overhead).
         # Captures pre-update Actor embeddings at global_step (pi_old) and
-        # includes embed_tokens.weight in drafter hot publish payloads.
+        # includes embed_tokens.weight in drafter hot publish payloads (retained
+        # even when publish_param_name_patterns filters other parameters).
+        # Host RAM budget (Bubble mode): each drafter worker retains up to
+        # snapshot_limit (default 2, plus protected quota/active plan versions)
+        # CPU snapshots of size V * H * dtype_bytes (e.g. 152k * 4096 * 2B
+        # ~= 1.25 GiB per bf16 snapshot, ~= 2.5 GiB at limit=2; smaller when
+        # row_restricted=true). Monitor via drafter/embed_snapshot_host_bytes.
         sync_target_embeddings: false
         # Sync Actor embeddings every N global steps when enabled (>= 1).
         sync_target_embeddings_interval: 1
         # Restrict embedding transfer to unique input_ids observed in the
         # active training buffer (falls back to full vocab when unavailable).
-        # Default false so hot-published drafter embeddings remain consistent
-        # across the full vocabulary for unseen rollout tokens.
+        # Caveat: row_restricted=true only guarantees updated rows for active
+        # training-batch token IDs; unseen rollout tokens retain previous/seed
+        # rows even when the full embedding table is hot-published (tracked via
+        # drafter/embed_sync_row_restricted and
+        # drafter/embed_sync_publish_stale_rows). Keep false (default) for full
+        # online train/serve A/B parity.
         sync_target_embeddings_row_restricted: false
         logits_topk: 128
         logits_sparse_min_intersection: 1

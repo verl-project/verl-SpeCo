@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit, publish-contract, FSDP1, and 2-rank Gloo DTensor tests for target embedding sync."""
+"""Unit, publish, FSDP1, and 2-rank Gloo DTensor tests for target embedding sync."""
 
 from __future__ import annotations
 
@@ -55,7 +55,9 @@ class _DummyDrafterWrapper(torch.nn.Module):
         self.draft_model.embed_tokens = torch.nn.Embedding(vocab, hidden).to(dtype)
         self.draft_model.embed_tokens.weight.requires_grad_(False)
         if include_trainable_proj:
-            self.draft_model.proj = torch.nn.Linear(hidden, hidden, bias=False).to(dtype)
+            self.draft_model.proj = torch.nn.Linear(
+                hidden, hidden, bias=False
+            ).to(dtype)
 
 
 def _make_worker(
@@ -91,6 +93,7 @@ def _bind_driver_sync_methods(driver):
         "_speco_target_embedding_sync_config",
         "_speco_target_embedding_sync_enabled",
         "_speco_collect_target_embedding_row_indices",
+        "_speco_protected_target_embedding_versions",
         "_speco_dispatch_target_embedding_payload",
         "_speco_start_target_embedding_weight_sync",
         "_speco_poll_target_embedding_prefetch",
@@ -141,7 +144,7 @@ def test_config_parsing_planning_and_lora_fail_fast():
                 }
             )
 
-    # Pure planning helper covers disabled, not_launched, interval, and duplicate gating.
+    # Pure planning helper covers disabled, not_launched, interval, and dedup gating.
     assert sync_mod.plan_embedding_sync(default_cfg, global_step=1).metrics == {}
     not_launched = sync_mod.plan_embedding_sync(cfg, global_step=2, launch=False)
     assert not_launched.should_run is False
@@ -206,7 +209,11 @@ def test_specopd_rejects_sync_target_embeddings():
     }
     with pytest.raises(
         ValueError,
-        match="SpecOPD requires actor_rollout_ref.rollout.drafter.training.sync_target_embeddings to be disabled",
+        match=(
+            "SpecOPD requires "
+            "actor_rollout_ref.rollout.drafter.training.sync_target_embeddings "
+            "to be disabled"
+        ),
     ):
         validate_specopd_config(cfg)
 
@@ -321,7 +328,7 @@ def test_driver_sync_dedup_async_prefetch_and_row_restricted():
     assert actor.model.embed_tokens.weight.requires_grad is True
     assert torch.equal(actor.model.embed_tokens.weight.grad, grad_before)
 
-    # Duplicate call on same global_step (e.g. separate_async local_step > 0) is skipped.
+    # Duplicate call on same global_step (e.g. separate_async local_step > 0) skips.
     dup = driver._speco_sync_target_embeddings_weight()
     assert dup["drafter/embed_sync_skipped_duplicate"] == 1
     assert dup["drafter/embed_skipped"] == 1
@@ -361,6 +368,8 @@ def test_driver_sync_dedup_async_prefetch_and_row_restricted():
     driver.global_steps = 5
     sparse_metrics = driver._speco_sync_target_embeddings_weight()
     assert sparse_metrics["drafter/embed_applied"] == 1
+    assert sparse_metrics["drafter/embed_sync_row_restricted"] == 1.0
+    assert sparse_metrics["drafter/embed_sync_publish_stale_rows"] == 9
     torch.testing.assert_close(
         drafter.draft_model.embed_tokens.weight[[1, 5, 9]],
         torch.full((3, 6), 4.0, dtype=torch.bfloat16),
@@ -383,7 +392,7 @@ def test_vocab_padding_resize_t2d_and_fail_fast_guards():
         payload["weight"], tied_actor.model.embed_tokens.weight.detach(), rtol=0, atol=0
     )
 
-    # 1) Padded drafter vocab (source=10 < target=14): copy prefix & preserve padding rows.
+    # 1) Padded drafter vocab (source=10 < target=14): preserve padding rows.
     padded_drafter = _DummyDrafterWrapper(vocab=14, hidden=4, dtype=torch.float32)
     with torch.no_grad():
         padded_drafter.draft_model.embed_tokens.weight.fill_(-7.0)
@@ -405,7 +414,7 @@ def test_vocab_padding_resize_t2d_and_fail_fast_guards():
         atol=0,
     )
 
-    # 2) Actor vocab expanded (source=10 > target=6): unsharded nn.Embedding resizes in-place.
+    # 2) Actor vocab expanded (source=10 > target=6): unsharded resize in-place.
     smaller_drafter = _DummyDrafterWrapper(vocab=6, hidden=4, dtype=torch.float32)
     resize_res = sync_mod.apply_target_embedding_weight(
         smaller_drafter, payload["weight"]
@@ -421,18 +430,27 @@ def test_vocab_padding_resize_t2d_and_fail_fast_guards():
         atol=0,
     )
 
-    # 3) EAGLE3 restricted draft vocab (t2d mask maps source=10 -> target=6).
-    t2d_drafter = _DummyDrafterWrapper(vocab=6, hidden=4, dtype=torch.float32)
-    mask = torch.tensor(
-        [True, False, True, True, False, True, False, True, False, True]
-    )
-    t2d_drafter.draft_model.t2d = mask
-    t2d_res = sync_mod.apply_target_embedding_weight(t2d_drafter, payload["weight"])
-    assert t2d_res["applied"] is True
-    assert tuple(t2d_drafter.draft_model.embed_tokens.weight.shape) == (6, 4)
+    # 3) Reduced draft vocab uses d2t offsets (target_id = draft_id + d2t[draft_id])
+    #    preserving draft-id permutation order; t2d-only without d2t fails fast.
+    perm_target_ids = torch.tensor([5, 1, 3], dtype=torch.long)
+    d2t_offsets = perm_target_ids - torch.arange(3, dtype=torch.long)
+    mask = torch.zeros(10, dtype=torch.bool)
+    mask[perm_target_ids] = True
+
+    t2d_only_drafter = _DummyDrafterWrapper(vocab=3, hidden=4, dtype=torch.float32)
+    t2d_only_drafter.draft_model.t2d = mask
+    with pytest.raises(ValueError, match="without d2t"):
+        sync_mod.apply_target_embedding_weight(t2d_only_drafter, payload["weight"])
+
+    d2t_drafter = _DummyDrafterWrapper(vocab=3, hidden=4, dtype=torch.float32)
+    d2t_drafter.draft_model.d2t = d2t_offsets
+    d2t_drafter.draft_model.t2d = mask
+    d2t_res = sync_mod.apply_target_embedding_weight(d2t_drafter, payload["weight"])
+    assert d2t_res["applied"] is True
+    assert tuple(d2t_drafter.draft_model.embed_tokens.weight.shape) == (3, 4)
     torch.testing.assert_close(
-        t2d_drafter.draft_model.embed_tokens.weight,
-        payload["weight"][mask],
+        d2t_drafter.draft_model.embed_tokens.weight,
+        payload["weight"][perm_target_ids],
         rtol=0,
         atol=0,
     )
@@ -470,8 +488,14 @@ def test_vocab_padding_resize_t2d_and_fail_fast_guards():
         engine_fn=lambda **_kw: (
             iter(
                 [
-                    ("base_model.model.layers.0.q_proj.lora_A.weight", torch.ones(8, 4)),
-                    ("base_model.model.layers.0.q_proj.lora_B.weight", torch.ones(4, 8)),
+                    (
+                        "base_model.model.layers.0.q_proj.lora_A.weight",
+                        torch.ones(8, 4),
+                    ),
+                    (
+                        "base_model.model.layers.0.q_proj.lora_B.weight",
+                        torch.ones(4, 8),
+                    ),
                 ]
             ),
             None,
@@ -561,13 +585,16 @@ def test_worker_rpc_aggregation_partial_failure_deferred_and_versioned_snapshots
             enabled=True, interval=interval
         )
         stub._pending_target_embedding_weight = None
+        stub._pending_target_embedding_weight_step = None
         stub._pending_target_embedding_row_indices = None
         stub._pending_target_embedding_source_vocab_size = None
-        stub._pending_target_embedding_chunked_apply = False
         stub._target_embedding_weight_step = None
+        stub._selected_target_embedding_weight_step = None
+        stub._selected_target_embedding_required_version = None
         stub._applied_target_embedding_weight_step = None
         stub._target_embedding_snapshots = {}
         stub._target_embedding_snapshot_limit = 2
+        stub._target_embedding_snapshot_host_bytes = 0
         stub._protected_target_embedding_versions = set()
         stub._protected_target_lm_head_versions = set()
         stub._target_lm_head_snapshots = {}
@@ -660,7 +687,11 @@ def test_worker_rpc_aggregation_partial_failure_deferred_and_versioned_snapshots
     applied_v2 = t0._apply_pending_target_embedding_weight(record_for_training_rpc=True)
     assert applied_v2 is not None and applied_v2["applied"] is True
     assert t0._applied_target_embedding_weight_step == 2
-    assert t0._last_target_embedding_sync_metrics["drafter/embed_applied"] == 1
+    emb_metrics = t0._last_target_embedding_sync_metrics
+    assert emb_metrics["drafter/embed_applied"] == 1
+    assert emb_metrics["drafter/embed_sync_required_version"] == 2
+    assert emb_metrics["drafter/embed_sync_applied_version"] == 2
+    assert emb_metrics["drafter/embed_snapshot_host_bytes"] > 0
     assert t0._last_target_embedding_sync_metrics_step == 2
     torch.testing.assert_close(
         t0.model.draft_model.embed_tokens.weight,
@@ -688,7 +719,7 @@ def test_worker_rpc_aggregation_partial_failure_deferred_and_versioned_snapshots
     assert t0.select_target_embedding_version(99) is False
     assert t0._embed_sync_stale_versions == 1
 
-    # Non-deferred apply does NOT populate _last_target_embedding_sync_metrics (no double report).
+    # Non-deferred apply leaves _last_target_embedding_sync_metrics empty.
     t_sync = _make_trainer_stub(bubble=False)
     t_sync.model = _DummyDrafterWrapper(vocab=8, hidden=4, dtype=torch.bfloat16)
     res_sync = t_sync.sync_target_embeddings_weight(
@@ -965,7 +996,7 @@ def _distributed_fsdp1_worker(
             if use_orig_params:
                 assert emb_weight.requires_grad is False
 
-        # After root lazy-init, sync a second time (exercising scoped child summon when nested).
+        # After root lazy-init, sync again (scoped child summon when nested).
         src_vals_v2 = src_vals + 1.0
         res2 = sync_mod.apply_target_embedding_weight(
             fsdp_drafter, src_vals_v2, global_step=8, chunk_bytes=32
@@ -1005,7 +1036,7 @@ def test_two_rank_fsdp1_embedding_sync(
 
 
 def test_fsdp1_scoped_summon_and_non_leaf_view_contract(monkeypatch):
-    """Verify FSDP1 dispatch selects innermost embedding wrapper and handles non-leaf views on CPU."""
+    """Verify FSDP1 selects innermost wrapper and handles non-leaf views on CPU."""
     from contextlib import contextmanager
 
     summon_calls: list[tuple[object, bool, bool]] = []

@@ -1069,9 +1069,8 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         )
 
     def speco_get_drafter_target_embedding_row_indices(self):
-        return (
-            self._require_speco_worker_group().get_drafter_target_embedding_row_indices()
-        )
+        worker_group = self._require_speco_worker_group()
+        return worker_group.get_drafter_target_embedding_row_indices()
 
     def speco_get_drafter_target_lm_head_row_indices(self):
         return (
@@ -7695,12 +7694,49 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         chunks = []
         for rec in records:
             if isinstance(rec, dict) and torch.is_tensor(rec.get("row_indices")):
-                chunks.append(
-                    rec["row_indices"].detach().to(device="cpu", dtype=torch.long).reshape(-1)
-                )
+                raw_rows = rec["row_indices"].detach()
+                chunks.append(raw_rows.to(device="cpu", dtype=torch.long).reshape(-1))
         if not chunks:
             return None
         return torch.unique(torch.cat(chunks), sorted=True).contiguous()
+
+    def _speco_protected_target_embedding_versions(
+        self, required_target_version: int | None = None
+    ) -> tuple[int, ...]:
+        """Collect quota, active, and scheduled plan target versions to retain."""
+        versions: set[int] = set()
+        if required_target_version is not None:
+            versions.add(int(required_target_version))
+        scheduler_getter = getattr(self, "_speco_get_drafter_scheduler", None)
+        if callable(scheduler_getter):
+            scheduler = scheduler_getter()
+            protected_fn = getattr(scheduler, "protected_target_lm_head_versions", None)
+            if callable(protected_fn):
+                versions.update(int(v) for v in protected_fn())
+        runtime_getter = getattr(self, "_speco_get_drafter_runtime_state", None)
+        if callable(runtime_getter):
+            runtime_state = runtime_getter()
+            active_plan = getattr(runtime_state, "active_plan", None)
+            active_ver = getattr(active_plan, "required_target_version", None)
+            if active_ver is not None:
+                versions.add(int(active_ver))
+        cont_plan = getattr(self, "_speco_idle_continuation_plan", None)
+        cont_ver = getattr(cont_plan, "required_target_version", None)
+        if cont_ver is not None:
+            versions.add(int(cont_ver))
+        session = self.__dict__.get("_speco_bubble_lifecycle")
+        for pending_plan, _ in getattr(session, "pending", ()) or ():
+            pending_ver = getattr(pending_plan, "required_target_version", None)
+            if pending_ver is not None:
+                versions.add(int(pending_ver))
+        pending_head = self.__dict__.get("_pending_target_lm_head_sync")
+        if isinstance(pending_head, dict):
+            head_ver = pending_head.get(
+                "target_version", pending_head.get("global_step")
+            )
+            if head_ver is not None:
+                versions.add(int(head_ver))
+        return tuple(sorted(versions))
 
     def _speco_dispatch_target_embedding_payload(
         self,
@@ -7709,15 +7745,24 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         global_step: int | None,
         sync_started: float,
         target_worker_ids: tuple[str, ...] | None = None,
+        required_target_version: int | None = None,
     ) -> dict[str, Any]:
         dispatch_payload = dict(payload)
         if self._speco_rollout_idle_worker_enabled():
             dispatch_payload["defer_device_apply"] = True
-            scheduler_getter = getattr(self, "_speco_get_drafter_scheduler", None)
-            if callable(scheduler_getter):
-                dispatch_payload["protected_target_versions"] = (
-                    scheduler_getter().protected_target_lm_head_versions()
+            protected_fn = getattr(
+                self, "_speco_protected_target_embedding_versions", None
+            )
+            if callable(protected_fn):
+                dispatch_payload["protected_target_versions"] = protected_fn(
+                    required_target_version=required_target_version
                 )
+            else:
+                scheduler_getter = getattr(self, "_speco_get_drafter_scheduler", None)
+                if callable(scheduler_getter):
+                    dispatch_payload["protected_target_versions"] = (
+                        scheduler_getter().protected_target_lm_head_versions()
+                    )
         if target_worker_ids:
             dispatch_payload["target_worker_ids"] = tuple(
                 str(w) for w in target_worker_ids
@@ -7731,6 +7776,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             "sync_started": sync_started,
             "global_step": global_step,
             "target_worker_ids": target_worker_ids,
+            "required_target_version": required_target_version,
         }
 
     def _speco_start_target_embedding_weight_sync(
@@ -7758,6 +7804,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             launch=launch,
             last_synced_step=self.__dict__.get("_speco_last_embedding_sync_step"),
             pending_step=pending_step,
+            drafter_frozen=bool(getattr(self, "_speco_drafter_frozen", False)),
         )
         if not plan.should_run:
             return plan.metrics, None
@@ -7766,6 +7813,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         target_worker_ids = (
             tuple(str(w) for w in training_plan.target_worker_ids)
             if training_plan is not None and training_plan.target_worker_ids
+            else None
+        )
+        required_target_version = (
+            getattr(training_plan, "required_target_version", None)
+            if training_plan is not None
             else None
         )
         row_indices = (
@@ -7796,6 +7848,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             "sync_started": sync_started,
             "global_step": global_step,
             "target_worker_ids": target_worker_ids,
+            "required_target_version": required_target_version,
         }
         if async_prefetch:
             return {
@@ -7840,6 +7893,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 global_step=pending.get("global_step"),
                 sync_started=float(pending["sync_started"]),
                 target_worker_ids=pending.get("target_worker_ids"),
+                required_target_version=pending.get("required_target_version"),
             )
             self._pending_target_embedding_sync = dispatch_pending
             if not self._speco_ray_refs_ready(dispatch_pending.get("refs")):
@@ -7882,6 +7936,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 global_step=cur.get("global_step"),
                 sync_started=float(cur["sync_started"]),
                 target_worker_ids=cur.get("target_worker_ids"),
+                required_target_version=cur.get("required_target_version"),
             )
         results = self._ray_get_if_needed(cur.get("refs"))
         metrics = aggregate_embedding_sync_metrics(
@@ -9713,8 +9768,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 and callable(emb_enabled)
                 and emb_enabled()
             ):
-                emb_metrics, pending_emb = self._speco_start_target_embedding_weight_sync(
-                    None, async_prefetch=True
+                emb_metrics, pending_emb = (
+                    self._speco_start_target_embedding_weight_sync(
+                        None, async_prefetch=True
+                    )
                 )
                 metrics.update(emb_metrics)
                 if pending_emb is not None:
@@ -9760,8 +9817,8 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 # this state machine and only launches once the exact cached
                 # target version is ready on every drafter worker.
                 metrics.update(self._speco_poll_target_lm_head_prefetch())
-                emb_enabled = getattr(self, "_speco_target_embedding_sync_enabled", None)
-                if callable(emb_enabled) and emb_enabled():
+                emb_fn = getattr(self, "_speco_target_embedding_sync_enabled", None)
+                if callable(emb_fn) and emb_fn():
                     metrics.update(self._speco_poll_target_embedding_prefetch())
             if (
                 self._speco_rollout_idle_worker_enabled()
@@ -9790,8 +9847,8 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 # The last rollout has closed. Finish the immutable pending
                 # head now, not by waiting for a nonexistent next idle epoch.
                 metrics.update(self._speco_wait_target_lm_head_prefetch())
-                emb_enabled = getattr(self, "_speco_target_embedding_sync_enabled", None)
-                if callable(emb_enabled) and emb_enabled():
+                emb_fn = getattr(self, "_speco_target_embedding_sync_enabled", None)
+                if callable(emb_fn) and emb_fn():
                     metrics.update(self._speco_wait_target_embedding_prefetch())
                 if self._speco_get_drafter_scheduler()._training_quota_debt_steps > 0:
                     final_event = self._speco_on_before_actor_update(

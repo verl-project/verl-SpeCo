@@ -26,6 +26,8 @@ from torch.distributed.checkpoint.state_dict import (
 )
 from torch.distributed.tensor import DTensor
 
+from verl_speco.utils.embedding_keys import is_embedding_param_name
+
 logger = logging.getLogger(__name__)
 
 
@@ -38,6 +40,7 @@ def export_fsdp2_publish_state(
     dtype: torch.dtype | None,
     cast_before_copy: bool = False,
     diagnostics: dict | None = None,
+    include_synced_embeddings: bool = False,
 ) -> dict[str, torch.Tensor] | None:
     """Return leader-owned CPU snapshots, or None for unsupported layouts.
 
@@ -68,12 +71,14 @@ def export_fsdp2_publish_state(
     selected = {}
     skipped_bytes = 0
     for name, tensor in state.items():
+        keep_synced_embed = include_synced_embeddings and is_embedding_param_name(name)
         skip = (
             not torch.is_floating_point(tensor)
             or is_frozen(name)
             or ("lm_head.weight" in name and not trains_lm_head)
             or (
                 patterns
+                and not keep_synced_embed
                 and not any(fnmatch.fnmatch(name, pattern) for pattern in patterns)
             )
         )

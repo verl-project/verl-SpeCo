@@ -33,15 +33,12 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-logger = logging.getLogger(__name__)
-
-CANONICAL_EMBEDDING_PARAM_NAMES: tuple[str, ...] = (
-    "model.language_model.embed_tokens.weight",
-    "language_model.model.embed_tokens.weight",
-    "model.text_model.embed_tokens.weight",
-    "model.embed_tokens.weight",
-    "embed_tokens.weight",
+from verl_speco.utils.embedding_keys import (
+    CANONICAL_EMBEDDING_PARAM_NAMES,
+    is_embedding_param_name,
 )
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_EMBEDDING_APPLY_CHUNK_BYTES = 64 * 1024 * 1024
 _NON_OWNING_SKIP_REASONS = frozenset(
@@ -134,6 +131,23 @@ def parse_target_embedding_sync_config(
     )
 
 
+def _parse_lora_rank(raw: Any) -> int:
+    """Parse an integer or numeric-string LoRA rank, rejecting booleans."""
+    if isinstance(raw, bool) or raw is None:
+        return 0
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return 0
+        try:
+            return int(text)
+        except ValueError:
+            return 0
+    return 0
+
+
 def actor_uses_lora(config: Any) -> bool:
     """Return whether the actor configuration enables LoRA adapters."""
     for prefix in ((), ("actor_rollout_ref",)):
@@ -141,7 +155,7 @@ def actor_uses_lora(config: Any) -> bool:
         lora_path = _cfg_get_nested(
             config, (*prefix, "model", "lora_adapter_path"), None
         )
-        if (isinstance(lora_rank, int) and not isinstance(lora_rank, bool) and lora_rank > 0) or bool(lora_path):
+        if _parse_lora_rank(lora_rank) > 0 or bool(lora_path):
             return True
     return False
 
@@ -158,7 +172,9 @@ def validate_target_embedding_sync_actor_compatibility(
             config, ("actor_rollout_ref", "rollout", "drafter", "training"), None
         )
         if training_cfg is None:
-            training_cfg = _cfg_get_nested(config, ("rollout", "drafter", "training"), None)
+            training_cfg = _cfg_get_nested(
+                config, ("rollout", "drafter", "training"), None
+            )
         cfg = parse_target_embedding_sync_config(training_cfg)
     if not cfg.enabled:
         return
@@ -177,9 +193,32 @@ def ensure_frozen_draft_embeddings(trains_draft_embeddings: bool) -> None:
         )
 
 
+def compute_embedding_snapshot_host_bytes(
+    snapshots: Mapping[Any, Mapping[str, Any]] | None,
+) -> int:
+    """Return total CPU tensor bytes held across versioned embedding snapshots."""
+    if not snapshots:
+        return 0
+    total = 0
+    seen_storage: set[tuple[int, int]] = set()
+    for snap in snapshots.values():
+        if not isinstance(snap, Mapping):
+            continue
+        for key in ("weight", "row_indices"):
+            tensor = snap.get(key)
+            if torch.is_tensor(tensor):
+                nbytes = int(tensor.numel()) * int(tensor.element_size())
+                ident = (int(tensor.data_ptr()), nbytes)
+                if ident not in seen_storage:
+                    seen_storage.add(ident)
+                    total += nbytes
+    return total
+
+
 def make_skipped_embedding_sync_metrics(
     *,
     duplicate: bool = False,
+    frozen: bool = False,
     elapsed_sec: float = 0.0,
 ) -> dict[str, float | int]:
     """Uniform metric schema for skipped sync steps (avoids dashboard gaps)."""
@@ -192,6 +231,8 @@ def make_skipped_embedding_sync_metrics(
     }
     if duplicate:
         metrics["drafter/embed_sync_skipped_duplicate"] = 1
+    if frozen:
+        metrics["drafter/embed_sync_blocked_by_freeze"] = 1.0
     return metrics
 
 
@@ -202,10 +243,17 @@ def plan_embedding_sync(
     launch: bool = True,
     last_synced_step: int | None = None,
     pending_step: int | None = None,
+    drafter_frozen: bool = False,
 ) -> EmbeddingSyncPlan:
     """Pure decision helper for driver-side target embedding sync gating."""
     if not config.enabled:
         return EmbeddingSyncPlan(should_run=False, reason="disabled", metrics={})
+    if drafter_frozen:
+        return EmbeddingSyncPlan(
+            should_run=False,
+            reason="frozen",
+            metrics=make_skipped_embedding_sync_metrics(frozen=True),
+        )
     if not launch:
         return EmbeddingSyncPlan(
             should_run=False,
@@ -295,7 +343,8 @@ def _normalize_row_indices(row_indices: Any) -> torch.Tensor | None:
         idx = torch.tensor([int(v) for v in row_indices], dtype=torch.long).reshape(-1)
     else:
         raise ValueError(
-            f"row_indices must be a 1D tensor or sequence of ints, got {type(row_indices).__name__}"
+            "row_indices must be a 1D tensor or sequence of ints, "
+            f"got {type(row_indices).__name__}"
         )
     return idx.contiguous()
 
@@ -328,9 +377,7 @@ def extract_embedding_from_named_tensors(
         norm = _strip_wrapper_prefixes(name)
         if norm in CANONICAL_EMBEDDING_PARAM_NAMES:
             canonical_hits.setdefault(norm, (name, tensor))
-        elif (
-            norm == "embed_tokens.weight" or norm.endswith(".embed_tokens.weight")
-        ) and id(tensor) not in seen_ids:
+        elif is_embedding_param_name(norm) and id(tensor) not in seen_ids:
             seen_ids.add(id(tensor))
             suffix_hits.append((name, tensor))
     for canonical in CANONICAL_EMBEDDING_PARAM_NAMES:
@@ -385,66 +432,185 @@ def resolve_embedding_parameter(module: Any) -> tuple[str, torch.Tensor]:
     )
 
 
+def _is_ddp_wrapped(module: Any) -> bool:
+    ddp_cls = getattr(torch.nn.parallel, "DistributedDataParallel", None)
+    if ddp_cls is None or not isinstance(module, torch.nn.Module):
+        return False
+    if isinstance(module, ddp_cls):
+        return True
+    return any(isinstance(sub, ddp_cls) for sub in module.modules())
+
+
 def _locate_embedding_module(
     root: Any, target_weight: torch.Tensor
-) -> tuple[Any, str, torch.nn.Embedding] | None:
-    """Locate ``(parent_module, attr_name, nn.Embedding)`` owning ``target_weight``."""
+) -> tuple[str, torch.nn.Embedding] | None:
+    """Locate ``(mod_name, nn.Embedding)`` owning ``target_weight``."""
     if not isinstance(root, torch.nn.Module):
         return None
     for mod_name, mod in root.named_modules():
         if isinstance(mod, torch.nn.Embedding) and mod.weight is target_weight:
-            if not mod_name:
-                return None
-            parts = mod_name.split(".")
-            parent: Any = root
-            for part in parts[:-1]:
-                parent = getattr(parent, part)
-            return parent, parts[-1], mod
+            return mod_name or "embed_tokens", mod
     return None
 
 
 def _resize_embedding_module(
     root: Any, target_weight: torch.Tensor, new_num_embeddings: int
 ) -> tuple[torch.Tensor, bool]:
-    """Resize an unsharded frozen ``nn.Embedding`` to ``new_num_embeddings`` rows."""
+    """Resize an unsharded frozen ``nn.Embedding`` in-place to ``new_num_embeddings``.
+
+    Mutating ``emb.num_embeddings`` and ``emb.weight`` in-place preserves the
+    ``nn.Embedding`` instance identity (e.g. cached ``get_input_embeddings()``
+    references) and avoids disturbing DDP reducer buckets for frozen weights.
+    """
     located = _locate_embedding_module(root, target_weight)
     if located is None:
         return target_weight, False
-    parent, attr_name, old_emb = located
-    new_emb = torch.nn.Embedding(
-        int(new_num_embeddings),
-        int(old_emb.embedding_dim),
-        padding_idx=old_emb.padding_idx,
-        device=old_emb.weight.device,
-        dtype=old_emb.weight.dtype,
+    mod_name, emb = located
+    old_requires_grad = bool(emb.weight.requires_grad)
+    if old_requires_grad and _is_ddp_wrapped(root):
+        raise RuntimeError(
+            "Cannot resize a trainable (requires_grad=True) nn.Embedding wrapped "
+            "in DistributedDataParallel: DDP reducer buckets bind parameter "
+            "storage at construction"
+        )
+    old_num = int(emb.num_embeddings)
+    target_num = int(new_num_embeddings)
+    new_weight = torch.zeros(
+        (target_num, int(emb.embedding_dim)),
+        device=emb.weight.device,
+        dtype=emb.weight.dtype,
     )
     with torch.no_grad():
-        new_emb.weight.zero_()
-        keep = min(int(old_emb.num_embeddings), int(new_num_embeddings))
+        keep = min(old_num, target_num)
         if keep > 0:
-            new_emb.weight[:keep].copy_(old_emb.weight[:keep])
-    new_emb.weight.requires_grad_(False)
-    setattr(parent, attr_name, new_emb)
+            new_weight[:keep].copy_(emb.weight[:keep])
+    emb.num_embeddings = target_num
+    emb.weight = torch.nn.Parameter(new_weight, requires_grad=False)
     logger.info(
-        "[drafter target embedding sync] resized %s from vocab=%s to vocab=%s",
-        attr_name,
-        old_emb.num_embeddings,
-        new_num_embeddings,
+        "[drafter target embedding sync] resized %s in-place from vocab=%s to vocab=%s",
+        mod_name,
+        old_num,
+        target_num,
     )
-    return new_emb.weight, True
+    return emb.weight, True
 
 
-def _find_t2d_vocab_mask(module: Any) -> torch.Tensor | None:
+def _find_vocab_mapping_buffers(
+    module: Any,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Return ``(d2t, t2d)`` buffers from a drafter module or wrapper, if present."""
+    d2t_found: torch.Tensor | None = None
+    t2d_found: torch.Tensor | None = None
     for cand in (
         module,
         getattr(module, "module", None),
         getattr(module, "draft_model", None),
         getattr(getattr(module, "module", None), "draft_model", None),
     ):
-        t2d = getattr(cand, "t2d", None)
-        if torch.is_tensor(t2d) and t2d.dim() == 1 and t2d.dtype == torch.bool:
-            return t2d.detach().to(device="cpu")
-    return None
+        if cand is None:
+            continue
+        if d2t_found is None:
+            d2t = getattr(cand, "d2t", None)
+            if (
+                torch.is_tensor(d2t)
+                and d2t.dim() == 1
+                and not torch.is_floating_point(d2t)
+                and d2t.dtype != torch.bool
+            ):
+                d2t_found = d2t.detach().to(device="cpu", dtype=torch.long)
+        if t2d_found is None:
+            t2d = getattr(cand, "t2d", None)
+            if torch.is_tensor(t2d) and t2d.dim() == 1 and t2d.dtype == torch.bool:
+                t2d_found = t2d.detach().to(device="cpu")
+    return d2t_found, t2d_found
+
+
+def _resolve_d2t_target_ids(
+    d2t: torch.Tensor,
+    t2d: torch.Tensor | None,
+    *,
+    src_rows: int,
+    tgt_rows: int,
+) -> torch.Tensor:
+    """Resolve draft-id -> target-id indices under EAGLE-3 offset ``d2t`` contract.
+
+    In ``verl-SpeCo`` (EAGLE-3 / P-EAGLE), ``d2t`` stores offsets such that the
+    target vocabulary row for draft token ``i`` is ``i + d2t[i]``.
+    """
+    if int(d2t.numel()) != tgt_rows:
+        raise ValueError(
+            "Reduced draft vocabulary d2t length mismatch: "
+            f"len(d2t)={int(d2t.numel())}, target_rows={tgt_rows}"
+        )
+    target_ids = torch.arange(tgt_rows, dtype=torch.long) + d2t.to(dtype=torch.long)
+    if tgt_rows > 0:
+        min_id = int(target_ids.min().item())
+        max_id = int(target_ids.max().item())
+        if min_id < 0 or max_id >= src_rows:
+            raise ValueError(
+                "Reduced draft vocabulary d2t resolves out-of-range target ids "
+                f"for source_vocab={src_rows}: min={min_id}, max={max_id}"
+            )
+        if int(torch.unique(target_ids).numel()) != tgt_rows:
+            raise ValueError(
+                "Reduced draft vocabulary d2t resolves duplicate target token ids"
+            )
+    if t2d is not None:
+        if int(t2d.numel()) != src_rows or int(t2d.sum().item()) != tgt_rows:
+            raise ValueError(
+                "Reduced draft vocabulary t2d shape/count mismatch with "
+                f"source_vocab={src_rows}, target_rows={tgt_rows}"
+            )
+        if tgt_rows > 0 and not bool(t2d[target_ids].all().item()):
+            raise ValueError(
+                "Reduced draft vocabulary d2t offsets disagree with t2d mask"
+            )
+    return target_ids.contiguous()
+
+
+def worker_ids_cover_embedding_mesh(
+    drafter_model: Any,
+    worker_ids: Sequence[Any] | None,
+) -> bool:
+    """Return whether ``worker_ids`` covers every rank required by collective apply.
+
+    When the drafter embedding is a ``DTensor`` (FSDP2) or wrapped in FSDP1,
+    applying weights invokes distributed collectives (``all_reduce`` or
+    ``summon_full_params``) across the owning mesh/process group.  Calling that
+    apply on a strict subset of ranks would deadlock.
+    """
+    if drafter_model is None:
+        return False
+    participating = (
+        {str(wid) for wid in worker_ids} if worker_ids is not None else set()
+    )
+    if is_fsdp1_module(drafter_model):
+        pg = getattr(drafter_model, "process_group", None)
+        if pg is not None and dist.is_initialized():
+            try:
+                pg_ranks = {str(int(r)) for r in dist.get_process_group_ranks(pg)}
+                if pg_ranks:
+                    return pg_ranks.issubset(participating)
+            except Exception:  # noqa: BLE001
+                pg_size = int(dist.get_world_size(pg))
+                return len(participating) >= pg_size
+    try:
+        _, target_weight = resolve_embedding_parameter(drafter_model)
+    except ValueError:
+        return True
+    if not _is_dtensor(target_weight):
+        return True
+    mesh = getattr(target_weight, "device_mesh", None)
+    if mesh is None:
+        return False
+    mesh_tensor = getattr(mesh, "mesh", None)
+    if torch.is_tensor(mesh_tensor):
+        mesh_ranks = {str(int(r)) for r in mesh_tensor.reshape(-1).tolist()}
+        return bool(mesh_ranks) and mesh_ranks.issubset(participating)
+    size_fn = getattr(mesh, "size", None)
+    if callable(size_fn):
+        return len(participating) >= int(size_fn())
+    return False
 
 
 def _slice_rows_for_export(
@@ -718,7 +884,9 @@ def _all_reduce_diff_scalars(
 ) -> tuple[float, float]:
     if dist.is_initialized() and sharded_dims:
         mesh_dev = getattr(mesh, "device_type", None)
-        reduce_dev = torch.device(mesh_dev) if mesh_dev is not None else torch.device("cpu")
+        reduce_dev = (
+            torch.device(mesh_dev) if mesh_dev is not None else torch.device("cpu")
+        )
         reduce_dtype = torch.float32 if reduce_dev.type == "npu" else torch.float64
         sq_buf = sq_diff.to(device=reduce_dev, dtype=reduce_dtype)
         max_buf = max_abs.to(device=reduce_dev, dtype=reduce_dtype)
@@ -865,6 +1033,8 @@ def _apply_resolved_embedding(
     padded_rows = 0
     resized_from_rows: int | None = None
     selected_rows = 0
+    row_restricted = row_indices is not None
+    publish_stale_rows = 0
     effective_source = source_weight.detach()
 
     if row_indices is not None:
@@ -898,20 +1068,36 @@ def _apply_resolved_embedding(
                     )
         if source_vocab_size is not None and int(source_vocab_size) < tgt_rows:
             padded_rows = tgt_rows - int(source_vocab_size)
+        unique_updated = (
+            int(torch.unique(row_indices).numel()) if selected_rows > 0 else 0
+        )
+        active_vocab = (
+            min(int(source_vocab_size), tgt_rows)
+            if source_vocab_size is not None
+            else tgt_rows
+        )
+        publish_stale_rows = max(active_vocab - unique_updated, 0)
     else:
         if src_rows < tgt_rows:
             # Target drafter vocab is padded (e.g. TP alignment): copy the
             # first ``src_rows`` rows and preserve existing padding rows.
             padded_rows = tgt_rows - src_rows
         elif src_rows > tgt_rows:
-            t2d = _find_t2d_vocab_mask(drafter_model)
-            if (
-                t2d is not None
-                and int(t2d.numel()) == src_rows
-                and int(t2d.sum().item()) == tgt_rows
-            ):
-                effective_source = effective_source[t2d.to(device=effective_source.device)]
+            d2t, t2d = _find_vocab_mapping_buffers(drafter_model)
+            if d2t is not None:
+                target_ids = _resolve_d2t_target_ids(
+                    d2t, t2d, src_rows=src_rows, tgt_rows=tgt_rows
+                )
+                effective_source = effective_source.index_select(
+                    0, target_ids.to(device=effective_source.device)
+                )
                 src_rows = int(effective_source.shape[0])
+            elif t2d is not None:
+                raise ValueError(
+                    "Reduced draft vocabulary exposes t2d mask without d2t "
+                    "mapping buffer: t2d alone loses draft-id row ordering and "
+                    "requires d2t (target_id = draft_id + d2t[draft_id])"
+                )
             elif allow_resize and not _is_dtensor(target_weight):
                 new_weight, did_resize = _resize_embedding_module(
                     drafter_model, target_weight, src_rows
@@ -919,7 +1105,8 @@ def _apply_resolved_embedding(
                 if not did_resize:
                     raise ValueError(
                         "Target-to-drafter embedding shape mismatch: "
-                        f"source={tuple(source_weight.shape)}, target={tuple(target_weight.shape)}"
+                        f"source={tuple(source_weight.shape)}, "
+                        f"target={tuple(target_weight.shape)}"
                     )
                 resized_from_rows = tgt_rows
                 target_weight = new_weight
@@ -967,6 +1154,8 @@ def _apply_resolved_embedding(
         "selected_rows": selected_rows,
         "padded_rows": padded_rows,
         "resized_from_rows": resized_from_rows,
+        "row_restricted": row_restricted,
+        "publish_stale_rows": publish_stale_rows,
         "l2_diff": l2_diff,
         "max_abs_diff": max_abs_diff,
     }
@@ -992,20 +1181,15 @@ def aggregate_embedding_sync_metrics(
 ) -> dict[str, float | int]:
     """Aggregate worker acknowledgements with strict all-owning-replica accounting."""
     records = _flatten_records(results)
-    expected_set = (
-        {str(w) for w in expected_workers} if expected_workers else None
-    )
+    expected_set = {str(w) for w in expected_workers} if expected_workers else None
 
-    owning_records: list[dict[str, Any]] = []
-    acked_workers: set[str] = set()
-    applied_records: list[dict[str, Any]] = []
-    n_acked = 0
-    n_applied = 0
-    n_failed = 0
+    dedup_by_worker: dict[str, dict[str, Any]] = {}
+    anonymous_records: list[dict[str, Any]] = []
+    malformed_count = 0
 
     for rec in records:
         if not isinstance(rec, dict):
-            n_failed += 1
+            malformed_count += 1
             continue
         worker_id = rec.get("worker_id")
         worker_str = str(worker_id) if worker_id is not None else None
@@ -1016,26 +1200,52 @@ def aggregate_embedding_sync_metrics(
             and (expected_set is None or worker_str not in expected_set)
         ):
             continue
-        owning_records.append(rec)
+        if worker_str is None:
+            anonymous_records.append(rec)
+            continue
+        prev = dedup_by_worker.get(worker_str)
+        if prev is None:
+            dedup_by_worker[worker_str] = rec
+        elif not prev.get("accepted") and rec.get("accepted"):
+            dedup_by_worker[worker_str] = rec
+
+    owning_records = list(dedup_by_worker.values()) + anonymous_records
+    acked_workers: set[str] = set()
+    applied_workers: set[str] = set()
+    applied_records: list[dict[str, Any]] = []
+    n_acked = 0
+    n_applied = 0
+    failed_records = 0
+
+    for worker_str, rec in dedup_by_worker.items():
         if rec.get("accepted"):
             n_acked += 1
-            if worker_str is not None:
-                acked_workers.add(worker_str)
+            acked_workers.add(worker_str)
+            if rec.get("applied"):
+                n_applied += 1
+                applied_workers.add(worker_str)
+                applied_records.append(rec)
+        else:
+            failed_records += 1
+
+    for rec in anonymous_records:
+        if rec.get("accepted"):
+            n_acked += 1
             if rec.get("applied"):
                 n_applied += 1
                 applied_records.append(rec)
         else:
-            n_failed += 1
+            failed_records += 1
 
     if expected_set is not None:
         n_expected = len(expected_set)
+        n_acked = len(acked_workers & expected_set)
+        n_applied = len(applied_workers & expected_set)
         missing = expected_set - acked_workers
-        n_failed = max(n_failed, len(missing))
+        n_failed = max(malformed_count + failed_records, len(missing))
     else:
-        # Preserve exact count of owning replicas plus malformed entries.
-        n_expected = len(owning_records) + sum(
-            1 for r in records if not isinstance(r, dict)
-        )
+        n_expected = len(owning_records) + malformed_count
+        n_failed = malformed_count + failed_records
 
     all_staged = n_expected > 0 and n_failed == 0 and n_acked == n_expected
     all_applied = n_expected > 0 and n_failed == 0 and n_applied == n_expected
@@ -1049,6 +1259,18 @@ def aggregate_embedding_sync_metrics(
             n_failed,
         )
 
+    row_restricted_active = any(bool(r.get("row_restricted")) for r in owning_records)
+    stale_row_vals = [
+        int(r["publish_stale_rows"])
+        for r in owning_records
+        if r.get("publish_stale_rows") is not None
+    ]
+    host_bytes_vals = [
+        int(r["snapshot_host_bytes"])
+        for r in owning_records
+        if r.get("snapshot_host_bytes") is not None
+    ]
+
     metrics: dict[str, float | int] = {
         "drafter/embed_staged": int(all_staged),
         "drafter/embed_applied": int(all_applied),
@@ -1057,8 +1279,17 @@ def aggregate_embedding_sync_metrics(
         "drafter/embed_sync_n_acked": int(n_acked),
         "drafter/embed_sync_n_expected": int(n_expected),
         "drafter/embed_sync_n_failed": int(n_failed),
+        "drafter/embed_sync_row_restricted": float(
+            1.0 if row_restricted_active else 0.0
+        ),
         "timing_s/drafter_sync_target_embeddings": float(elapsed_sec),
     }
+    if stale_row_vals:
+        metrics["drafter/embed_sync_publish_stale_rows"] = max(stale_row_vals)
+    elif owning_records:
+        metrics["drafter/embed_sync_publish_stale_rows"] = 0
+    if host_bytes_vals:
+        metrics["drafter/embed_snapshot_host_bytes"] = max(host_bytes_vals)
     l2_vals = [
         float(r["l2_diff"]) for r in applied_records if r.get("l2_diff") is not None
     ]
@@ -1072,10 +1303,17 @@ def aggregate_embedding_sync_metrics(
         for r in applied_records
         if r.get("padded_rows") is not None
     ]
+    applied_steps = [
+        int(r["global_step"])
+        for r in applied_records
+        if r.get("global_step") is not None
+    ]
     if l2_vals:
         metrics["drafter/embed_sync_l2_diff"] = max(l2_vals)
     if max_vals:
         metrics["drafter/embed_sync_max_abs_diff"] = max(max_vals)
     if padded_vals:
         metrics["drafter/embed_sync_padded_rows"] = max(padded_vals)
+    if applied_steps:
+        metrics["drafter/embed_sync_applied_version"] = max(applied_steps)
     return metrics

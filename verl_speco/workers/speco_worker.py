@@ -2006,7 +2006,7 @@ class SpecoWorker(Worker):
             )
         return acknowledge(result)
 
-    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
     def sync_target_embeddings_weight(
         self, payload: Optional[dict], global_step: Optional[int] = None
     ):
@@ -2810,17 +2810,57 @@ class SpecoWorker(Worker):
             return result
         started = time.perf_counter()
         trainer._apply_pending_target_lm_head_weight()
-        if getattr(trainer, "_pending_target_embedding_weight", None) is not None:
-            trainer._apply_pending_target_embedding_weight(
-                record_for_training_rpc=True
+        embed_sync_enabled = bool(
+            getattr(
+                getattr(trainer, "_target_embedding_sync_config", None),
+                "enabled",
+                False,
             )
+        )
+        embed_apply_deferred = False
+        if getattr(trainer, "_pending_target_embedding_weight", None) is not None:
+            from verl_speco.trainer.target_embedding_sync import (
+                worker_ids_cover_embedding_mesh,
+            )
+
+            if worker_ids_cover_embedding_mesh(trainer.model, worker_ids):
+                trainer._apply_pending_target_embedding_weight(
+                    record_for_training_rpc=True
+                )
+            else:
+                embed_apply_deferred = True
+                logger.warning(
+                    "[BubbleTime] deferred hot embedding apply on subset "
+                    "workers: rank=%s worker_ids=%s target_version=%s",
+                    self.rank,
+                    tuple(str(w) for w in worker_ids),
+                    target_version,
+                )
         # A device-copy enqueue is not proof of an applied head. This fence is
         # scoped to the writer at the safe point, not the rollout idle window.
         if hasattr(trainer.device_module, "synchronize"):
             trainer.device_module.synchronize()
-        result["prepared"] = trainer._applied_target_lm_head_weight_step == int(
+        head_prepared = trainer._applied_target_lm_head_weight_step == int(
             target_version
         )
+        if embed_sync_enabled:
+            expected_embed_step = getattr(
+                trainer, "_selected_target_embedding_weight_step", None
+            )
+            embed_prepared = (
+                not embed_apply_deferred
+                and expected_embed_step is not None
+                and getattr(trainer, "_applied_target_embedding_weight_step", None)
+                == int(expected_embed_step)
+                and getattr(trainer, "_pending_target_embedding_weight", None) is None
+            )
+            result["embed_apply_deferred"] = embed_apply_deferred
+            result["embed_applied_version"] = getattr(
+                trainer, "_applied_target_embedding_weight_step", None
+            )
+            result["prepared"] = head_prepared and embed_prepared
+        else:
+            result["prepared"] = head_prepared
         result["elapsed_sec"] = time.perf_counter() - started
         logger.warning(
             "[BubbleTime] hot_target_head_prepared: rank=%s target_version=%s prepared=%s elapsed_s=%.4f",
@@ -3663,25 +3703,21 @@ class SpecoWorker(Worker):
                     }
                 )
                 result.update(getattr(self.trainer, "_gpu_transfer_metrics", {}))
-                embed_sync_metrics = getattr(
-                    self.trainer, "_last_target_embedding_sync_metrics", None
+                pop_emb_metrics = getattr(
+                    self.trainer, "pop_target_embedding_sync_metrics", None
                 )
-                if embed_sync_metrics:
-                    metrics_step = getattr(
-                        self.trainer, "_last_target_embedding_sync_metrics_step", None
-                    )
+                if callable(pop_emb_metrics):
                     plan_step = training_plan.get(
                         "required_target_version",
                         training_plan.get("source_global_step"),
                     )
-                    if (
-                        metrics_step is None
-                        or plan_step is None
-                        or int(metrics_step) == int(plan_step)
-                    ):
-                        result.update(embed_sync_metrics)
-                        self.trainer._last_target_embedding_sync_metrics = {}
-                        self.trainer._last_target_embedding_sync_metrics_step = None
+                    result.update(
+                        pop_emb_metrics(
+                            plan_step=(
+                                int(plan_step) if plan_step is not None else None
+                            )
+                        )
+                    )
                 if coordinated_idle:
                     received_perf = getattr(
                         self, "_drafter_reclaim_received_perf", None

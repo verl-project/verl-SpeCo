@@ -1527,6 +1527,7 @@ def export_actor_embedding_weight(
         )
 
     if not use_engine:
+        direct_fallback_cand: Any = None
         for cand in _actor_module_candidates(worker):
             if not isinstance(cand, torch.nn.Module):
                 continue
@@ -1542,18 +1543,38 @@ def export_actor_embedding_weight(
                     raise
                 continue
             is_dtensor = callable(getattr(param, "full_tensor", None))
-            if (
-                actor_backend == "fsdp2"
-                and not is_dtensor
-                and callable(get_per_tensor_param)
-            ):
-                break
+            if is_dtensor:
+                snap = extract_actor_embedding_snapshot(
+                    cand, rank=rank, row_indices=norm_rows
+                )
+                return _payload(snap, "direct_dtensor")
+            if actor_backend in {"fsdp", "fsdp2"}:
+                # Never short-circuit on an unwrapped local shard while an
+                # FSDP1 wrapper, DTensor module, or engine exporter may appear
+                # later (e.g. actor_module before actor_module_fsdp).
+                if direct_fallback_cand is None and not callable(get_per_tensor_param):
+                    direct_fallback_cand = cand
+                continue
             snap = extract_actor_embedding_snapshot(
                 cand, rank=rank, row_indices=norm_rows
             )
-            return _payload(
-                snap, "direct_dtensor" if is_dtensor else "direct_module"
+            return _payload(snap, "direct_module")
+        if direct_fallback_cand is not None:
+            if (
+                actor_backend in {"fsdp", "fsdp2"}
+                and torch.distributed.is_available()
+                and torch.distributed.is_initialized()
+                and torch.distributed.get_world_size() > 1
+            ):
+                raise RuntimeError(
+                    "Refusing to export unwrapped local shard for "
+                    f"actor_backend={actor_backend!r} without FSDP1 wrapper, "
+                    "DTensor, or actor.engine.get_per_tensor_param()"
+                )
+            snap = extract_actor_embedding_snapshot(
+                direct_fallback_cand, rank=rank, row_indices=norm_rows
             )
+            return _payload(snap, "direct_module")
 
     if callable(get_per_tensor_param):
         per_tensor_param, _ = get_per_tensor_param(
