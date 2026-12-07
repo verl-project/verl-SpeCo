@@ -118,6 +118,16 @@ class DSV4DSparkConfig(DSparkConfig):
                 noise_token_id = internal_config.get("dsv4_dspark_mask_token_id")
             if noise_token_id is not None:
                 internal_config["mask_token_id"] = int(noise_token_id)
+        # Serving reads the standard ``scoring_func`` field, while the DSV4
+        # backbone reads the internal ``dsv4_score_func`` spelling. Map the
+        # standard field before the Router validates ``norm_topk_prob``: a
+        # checkpoint that serves softmax with norm_topk_prob=false is valid,
+        # but leaving the internal default (sqrtsoftplus) would make the
+        # fail-closed check reject it. An explicit internal value wins.
+        if internal_config.get("dsv4_score_func") is None:
+            scoring_func = internal_config.get("scoring_func")
+            if scoring_func is not None:
+                internal_config["dsv4_score_func"] = str(scoring_func)
         # The released checkpoint is the target config plus a ``dspark_*``/``hc_*``
         # draft section. Consume those draft keys (target_layer_ids must be
         # explicit so a variant selection is not silently replaced by a default).

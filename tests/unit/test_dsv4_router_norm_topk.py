@@ -18,16 +18,17 @@ checkpoint shipping ``norm_topk_prob=false`` trained a different routing
 distribution than it served.
 """
 
+import json
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from verl_speco.models.dsv4_dspark import _BackboneConfig
+from verl_speco.models.dsv4_dspark import DSV4DSparkConfig, _BackboneConfig
 from verl_speco.models.dsv4_dspark.backbone.moe import Router
 
 
-def _backbone_config(**overrides):
+def _backbone_values(**overrides):
     values = dict(
         hidden_size=8,
         rms_norm_eps=1e-6,
@@ -55,7 +56,11 @@ def _backbone_config(**overrides):
         dsv4_hc_eps=1e-6,
     )
     values.update(overrides)
-    return SimpleNamespace(**values)
+    return values
+
+
+def _backbone_config(**overrides):
+    return SimpleNamespace(**_backbone_values(**overrides))
 
 
 def _router(score_func="softmax", norm_topk_prob=None):
@@ -83,6 +88,46 @@ def test_backbone_config_forwards_norm_topk_prob():
 
 def test_backbone_config_defaults_to_serving_true_when_absent():
     assert _BackboneConfig(_backbone_config()).norm_topk_prob is True
+
+
+def test_checkpoint_loader_maps_scoring_func_before_norm_topk_validation(tmp_path):
+    """A serving-valid softmax checkpoint must not trip the sqrtsoftplus guard.
+
+    vLLM serving reads the standard ``scoring_func`` field. The production
+    loader must map it onto ``dsv4_score_func`` before Router validates
+    ``norm_topk_prob``; otherwise this checkpoint is rejected as if it were
+    sqrtsoftplus.
+    """
+    values = _backbone_values(norm_topk_prob=False)
+    values.pop("dsv4_score_func")
+    values["scoring_func"] = "softmax"
+    (tmp_path / "config.json").write_text(json.dumps(values), encoding="utf-8")
+
+    config = DSV4DSparkConfig.from_dsv4_dspark_pretrained(str(tmp_path))
+    assert config.dsv4_score_func == "softmax"
+
+    router = Router(_BackboneConfig(config))
+    assert router.score_func == "softmax"
+    assert router.renormalize is False
+
+
+def test_checkpoint_loader_treats_null_internal_score_func_as_unset(tmp_path):
+    values = _backbone_values(dsv4_score_func=None, norm_topk_prob=False)
+    values["scoring_func"] = "softmax"
+    (tmp_path / "config.json").write_text(json.dumps(values), encoding="utf-8")
+
+    config = DSV4DSparkConfig.from_dsv4_dspark_pretrained(str(tmp_path))
+    assert config.dsv4_score_func == "softmax"
+    assert Router(_BackboneConfig(config)).score_func == "softmax"
+
+
+def test_checkpoint_loader_prefers_explicit_internal_score_func(tmp_path):
+    values = _backbone_values(dsv4_score_func="sqrtsoftplus", norm_topk_prob=True)
+    values["scoring_func"] = "softmax"
+    (tmp_path / "config.json").write_text(json.dumps(values), encoding="utf-8")
+
+    config = DSV4DSparkConfig.from_dsv4_dspark_pretrained(str(tmp_path))
+    assert config.dsv4_score_func == "sqrtsoftplus"
 
 
 def test_router_softmax_renormalizes_only_when_configured():
