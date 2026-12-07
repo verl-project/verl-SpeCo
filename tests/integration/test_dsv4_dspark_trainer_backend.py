@@ -743,12 +743,15 @@ def test_dsv4_load_embedding_accepts_alias_with_one_shard_across_indexes(
     model = DSV4DSparkDraftModel(_tiny_dsv4_config())
     embed = torch.arange(128 * 64, dtype=torch.float32).reshape(128, 64)
     safetensors_torch.save_file({key: embed}, str(tmp_path / "a.safetensors"))
-    for index_name in (
-        "model.safetensors.index.json",
-        "quant_model_weights.safetensors.index.json",
-    ):
+    # One index spells the same shard with a leading ``./``; normalization
+    # must merge it with the bare filename instead of reporting a conflict.
+    index_shards = {
+        "model.safetensors.index.json": "a.safetensors",
+        "quant_model_weights.safetensors.index.json": "./a.safetensors",
+    }
+    for index_name, shard in index_shards.items():
         (tmp_path / index_name).write_text(
-            json.dumps({"weight_map": {key: "a.safetensors"}}), encoding="utf-8"
+            json.dumps({"weight_map": {key: shard}}), encoding="utf-8"
         )
 
     model.load_embedding(str(tmp_path))

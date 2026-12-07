@@ -179,9 +179,11 @@ class DSV4DSparkDraftModel(DSparkDraftModel):
         shard_to_indexes: dict[str, list[str]] = {}
         for ip, weight_map in zip(index_json_path, weight_maps):
             if embedding_key in weight_map:
-                shard_to_indexes.setdefault(weight_map[embedding_key], []).append(
-                    os.path.basename(ip)
-                )
+                # Compare normalized shard paths: ``a.safetensors`` and
+                # ``./a.safetensors`` are the same file and must not be
+                # reported as a conflict.
+                shard = os.path.normpath(weight_map[embedding_key])
+                shard_to_indexes.setdefault(shard, []).append(os.path.basename(ip))
         if not shard_to_indexes:
             raise FileNotFoundError(
                 f"{embedding_key!r} not found in any index.json under {model_path}"
