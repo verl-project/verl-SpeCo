@@ -70,9 +70,8 @@ def _autocast_enabled(device_type: str) -> bool:
 def _project_lm_head(
     hidden: torch.Tensor, lm_head_weight: torch.Tensor
 ) -> torch.Tensor:
-    if (
-        hidden.dtype != lm_head_weight.dtype
-        and not _autocast_enabled(hidden.device.type)
+    if hidden.dtype != lm_head_weight.dtype and not _autocast_enabled(
+        hidden.device.type
     ):
         hidden = hidden.to(lm_head_weight.dtype)
     return F.linear(hidden, lm_head_weight)

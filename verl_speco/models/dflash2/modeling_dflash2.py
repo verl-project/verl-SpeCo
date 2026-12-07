@@ -31,9 +31,7 @@ def _autocast_enabled(device_type: str) -> bool:
         return bool(torch.is_autocast_enabled())
 
 
-def _match_linear_dtype(
-    hidden: torch.Tensor, linear: nn.Linear
-) -> torch.Tensor:
+def _match_linear_dtype(hidden: torch.Tensor, linear: nn.Linear) -> torch.Tensor:
     weight_dtype = linear.weight.dtype
     if hidden.dtype != weight_dtype and not _autocast_enabled(hidden.device.type):
         return hidden.to(weight_dtype)
