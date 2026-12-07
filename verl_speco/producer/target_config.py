@@ -260,8 +260,8 @@ def resolve_local_num_hidden_layers(
 
 
 __all__ = [
-    "LocalTargetConfig",
     "NO_FINAL_NORM_MODEL_TYPES",
+    "LocalTargetConfig",
     "extract_target_model_types",
     "extract_target_text_config",
     "load_local_target_config",
