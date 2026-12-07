@@ -93,20 +93,35 @@ class DFlash2Config(DFlashConfig):
             output["dflash_config"] = nested
         return output
 
-    @classmethod
-    def from_dflash2_pretrained(cls, model_path: str):
-        config_path = os.path.join(model_path, "config.json")
-        with open(config_path, "r", encoding="utf-8") as f:
-            config = json.load(f)
+    def to_diff_dict(self):
+        """Serialize the full config so cold-start checkpoints stay self-contained.
 
+        ``save_pretrained`` calls ``to_diff_dict``; stripping attributes that
+        happen to match ``DFlash2Config`` defaults (such as ``num_hidden_layers``,
+        ``rms_norm_eps``, ``block_size``, or ``dflash_config``) breaks
+        downstream ``Qwen3Config`` loading once standalone export rewrites
+        ``model_type`` to ``"qwen3"``.
+        """
+        return self.to_dict()
+
+    @classmethod
+    def from_dflash2_dict(cls, config: dict) -> "DFlash2Config":
+        config = dict(config)
         # Upstream checkpoints keep the DFlash2-specific knobs in a nested
         # ``dflash_config`` block; a top-level value (from a checkpoint this
         # overlay wrote itself) always wins.
         nested = config.get("dflash_config") or {}
         for key in _NESTED_DFLASH_KEYS:
-            if key not in config and key in nested:
+            if config.get(key) is None and nested.get(key) is not None:
                 config[key] = nested[key]
 
         config["model_type"] = cls.model_type
         config["architectures"] = ["DFlash2DraftModel"]
         return cls.from_dict(config)
+
+    @classmethod
+    def from_dflash2_pretrained(cls, model_path: str) -> "DFlash2Config":
+        config_path = os.path.join(model_path, "config.json")
+        with open(config_path, "r", encoding="utf-8") as f:
+            config = json.load(f)
+        return cls.from_dflash2_dict(config)

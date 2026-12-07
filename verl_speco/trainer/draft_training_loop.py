@@ -3859,6 +3859,20 @@ def _rewrite_standalone_block_runtime_config(
         # name for DeepSeek-V4, so export the identity of this draft backbone.
         runtime_config["model_type"] = "qwen3"
         runtime_config["architectures"] = ["Qwen3DSparkModel"]
+    elif (
+        source_runtime_config is None
+        and backend_type == "dflash2"
+        and runtime_config.get("model_type") == "dflash2"
+        and runtime_config.get("architectures")
+        in (["DFlash2DraftModel"], ["Qwen3DFlash2Model"])
+        and runtime_config.get("speculators_config") is None
+    ):
+        # save_pretrained records SpeCo's training model_type ("dflash2"), which
+        # HF AutoConfig / vLLM get_config() does not register. Export the
+        # servable Qwen3 backbone identity and registered DFlash2DraftModel
+        # architecture expected by vLLM and SGLang.
+        runtime_config["model_type"] = "qwen3"
+        runtime_config["architectures"] = ["DFlash2DraftModel"]
 
     runtime_config["speco_training_model_type"] = backend_type
     common_alias_keys = (

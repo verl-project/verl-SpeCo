@@ -58,6 +58,26 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 device_name = get_device_name()
 
 
+def _autocast_enabled(device_type: str) -> bool:
+    try:
+        return bool(torch.is_autocast_enabled(device_type))
+    except TypeError:
+        if device_type == "cpu":
+            return bool(torch.is_autocast_cpu_enabled())
+        return bool(torch.is_autocast_enabled())
+
+
+def _project_lm_head(
+    hidden: torch.Tensor, lm_head_weight: torch.Tensor
+) -> torch.Tensor:
+    if (
+        hidden.dtype != lm_head_weight.dtype
+        and not _autocast_enabled(hidden.device.type)
+    ):
+        hidden = hidden.to(lm_head_weight.dtype)
+    return F.linear(hidden, lm_head_weight)
+
+
 class _SyncedTargetHead(nn.Module):
     def __init__(self, hidden_size: int, vocab_size: int):
         super().__init__()
@@ -511,11 +531,12 @@ class DFlashTrainingModel(nn.Module):
         weights = weights.float()
         zero = weights.new_zeros(())
         draft_probs = torch.softmax(
-            F.linear(draft_hidden, lm_head_weight).float() / temperature, dim=-1
+            _project_lm_head(draft_hidden, lm_head_weight).float() / temperature, dim=-1
         )
         with torch.no_grad():
             target_probs = torch.softmax(
-                F.linear(target_hidden, lm_head_weight).float() / temperature, dim=-1
+                _project_lm_head(target_hidden, lm_head_weight).float() / temperature,
+                dim=-1,
             )
         if self.lk_loss_type == "adaptive_hybrid":
             acceptance, forward_kl, tv = adaptive_hybrid_loss_components(
@@ -877,7 +898,7 @@ class DFlashTrainingModel(nn.Module):
                 if aligned_target_hidden is not None
                 else None
             )
-            all_vat_logits = F.linear(vat_hidden, lm_head_weight)
+            all_vat_logits = _project_lm_head(vat_hidden, lm_head_weight)
             weight_mask, vat_loss, vat_metrics = self.vat_objective(
                 all_vat_logits,
                 vat_hidden,
@@ -909,16 +930,18 @@ class DFlashTrainingModel(nn.Module):
                     input_ids, active_targets, vocab_size
                 )
                 restricted_weight = lm_head_weight.index_select(0, restricted_vocab)
-                active_logits = F.linear(active_hidden, restricted_weight)
+                active_logits = _project_lm_head(active_hidden, restricted_weight)
                 ce_targets = torch.searchsorted(restricted_vocab, active_targets)
             else:
                 active_logits = (
                     vat_logits
                     if self.vat_objective is not None
-                    else F.linear(active_hidden, lm_head_weight)
+                    else _project_lm_head(active_hidden, lm_head_weight)
                 )
                 ce_targets = active_targets
-            active_loss = F.cross_entropy(active_logits, ce_targets, reduction="none")
+            active_loss = F.cross_entropy(
+                active_logits.float(), ce_targets, reduction="none"
+            )
             finite_loss = torch.isfinite(active_loss)
             sanitized_rows = (~finite_loss).sum().to(dtype=torch.float32)
             active_loss = torch.where(
@@ -1009,7 +1032,7 @@ class DFlashTrainingModel(nn.Module):
             opd_logits = (
                 active_logits
                 if active_targets.numel()
-                else F.linear(active_hidden, lm_head_weight)
+                else _project_lm_head(active_hidden, lm_head_weight)
             )
             opd_active_mask = active_mask
             opd_target_hidden = active_target_hidden
@@ -1017,7 +1040,9 @@ class DFlashTrainingModel(nn.Module):
                 # Zero loss weight does not remove a probability from later prefixes.
                 # Keep CE/VAT selection intact; score the full visible prefix for TV.
                 opd_active_mask = base_loss_mask.reshape(-1) > 0
-                opd_logits = F.linear(flat_hidden[opd_active_mask], lm_head_weight)
+                opd_logits = _project_lm_head(
+                    flat_hidden[opd_active_mask], lm_head_weight
+                )
                 opd_target_hidden = (
                     aligned_target_hidden.reshape(-1, aligned_target_hidden.size(-1))[
                         opd_active_mask

@@ -645,6 +645,8 @@ actor_rollout_ref:
         dflash2_num_anchors: 512
         dflash2_loss_decay_gamma: 7.0
         dflash2_hidden_size: null
+        dflash2_intermediate_size: null
+        dflash2_sliding_window: null
         dflash2_num_target_layers: 5
         dflash2_num_hidden_layers: 5
         dflash2_mask_token_id: null

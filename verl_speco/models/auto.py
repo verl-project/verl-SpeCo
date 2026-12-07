@@ -268,14 +268,7 @@ class AutoDraftModelConfig:
         elif architecture in _DFLASH2_ARCHITECTURE_ALIASES:
             from .dflash2 import DFlash2Config
 
-            config_class = DFlash2Config
-            # Upstream z-lab checkpoints nest the DFlash2 knobs under
-            # ``dflash_config``; lift them so they survive ``from_dict``.
-            nested = config.get("dflash_config") or {}
-            for key, value in nested.items():
-                config.setdefault(key, value)
-            config["model_type"] = DFlash2Config.model_type
-            config["architectures"] = ["DFlash2DraftModel"]
+            return DFlash2Config.from_dflash2_dict(config)
         elif architecture in _EAGLE3_ARCHITECTURE_ALIASES:
             config = _normalize_eagle3_config_dict(config)
 
