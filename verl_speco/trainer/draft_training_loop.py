@@ -1538,8 +1538,10 @@ def _rewrite_standalone_block_runtime_config(
         # save_pretrained records SpeCo's training class name. vLLM uses that
         # name for DeepSeek-V4, so export the identity of this draft backbone.
         if draft_attn == "mla":
-            # GLM-5 MLA drafts are dispatched by ``glm5_dspark`` on the serving
-            # side while keeping the DSpark architecture entry point.
+            # GLM-5 MLA drafts keep the plain ``DSparkDraftModel``
+            # architecture name plus the ``glm5_dspark`` draft model_type
+            # defined by the upstream speculators config; serving stacks
+            # dispatch the draft by architecture name independently of it.
             runtime_config["model_type"] = "glm5_dspark"
             runtime_config["architectures"] = ["DSparkDraftModel"]
         else:

@@ -115,8 +115,10 @@ class DSparkConfig(DFlashConfig):
         # Native vLLM MRV2 dispatches Qwen DSpark by this architecture name.
         # ``DSparkDraftModel`` is registered to the unrelated DeepSeek-V4
         # implementation in current vLLM and is not a safe generic fallback.
-        # The GLM-5 MLA draft is the one exception: it is registered under
-        # ``glm5_dspark`` on the serving side and keyed by ``DSparkDraftModel``.
+        # GLM-5 MLA drafts keep the plain ``DSparkDraftModel`` class name to
+        # match the upstream speculators export contract; serving stacks
+        # dispatch the draft by architecture name independently of the
+        # verifier's ``glm_moe_dsa`` model_type.
         default_architectures = (
             ["DSparkDraftModel"] if self.draft_attn == "mla" else ["Qwen3DSparkModel"]
         )
@@ -192,9 +194,9 @@ class DSparkConfig(DFlashConfig):
         # A source checkpoint may predate the confidence head. Training can add the
         # head later, so these live values must win over the preserved source JSON.
         config.update(confidence_config)
-        # The MLA draft is exported under the architecture name the GLM-5
-        # serving stack dispatches on, even when the source snapshot used the
-        # generic DFlash/DSpark spellings.
+        # Match the upstream speculators ``glm5_dspark`` export contract: the
+        # plain ``DSparkDraftModel`` class name, even when the source snapshot
+        # used the generic DFlash/DSpark spellings.
         if self.draft_attn == "mla":
             config["architectures"] = ["DSparkDraftModel"]
         return config
