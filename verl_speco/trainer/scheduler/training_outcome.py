@@ -380,6 +380,11 @@ class TrainingOutcome:
             if result.get("dspark_history_replica_leader")
         ]
         if history_replicas:
+            missing_head_key = "drafter/dspark_history_samples_without_head"
+            metrics[f"{missing_head_key}_rank_max"] = max(
+                _as_int(result.get(missing_head_key, 0))
+                for result in normalized_results
+            )
             for name in ("sample_draws", "unique_samples"):
                 key = f"drafter/train_{name}"
                 metrics[f"{key}_global"] = sum(

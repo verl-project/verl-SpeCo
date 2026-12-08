@@ -718,9 +718,7 @@ class DrafterBaseTrainer:
         self.use_data_buffer = bool(
             training_cfg.get("use_data_buffer", False) or self._bubble_time_enabled
         )
-        self.dspark_history_window = dspark_history_window(
-            config.rollout.drafter, sync=not self._bubble_time_enabled
-        )
+        self.dspark_history_window = dspark_history_window(config.rollout.drafter)
         self.current_rl_step = 0
         self.buffer_version = 0
 
@@ -1341,6 +1339,7 @@ class DrafterBaseTrainer:
         self._dspark_history_micro_batches = 0
         self._dspark_history_selected_samples = 0
         self._dspark_history_prepared_samples = 0
+        self._dspark_history_samples_without_head = 0
 
     def get_training_metrics(self) -> dict[str, float]:
         sums = dict(self._training_metric_sums)
@@ -1474,6 +1473,7 @@ class DrafterBaseTrainer:
             history_counts = {
                 "selected_samples": self._dspark_history_selected_samples,
                 "prepared_samples": self._dspark_history_prepared_samples,
+                "samples_without_head": self._dspark_history_samples_without_head,
                 "capacity_evictions": self.data_buffer.capacity_evictions,
                 "capacity_rejections": self.data_buffer.capacity_rejections,
             }
@@ -3534,6 +3534,9 @@ class DrafterBaseTrainer:
         }
         # A Sync training RPC holds references until it returns.
         versions.update(getattr(self, "_dspark_training_versions", ()))
+        applied = getattr(self, "_applied_target_lm_head_weight_step", None)
+        if applied is not None:
+            versions.add(applied)
         if keep_version is not None:
             versions.add(keep_version)
         for version in self._target_lm_head_snapshots.keys() - versions:
@@ -7917,27 +7920,27 @@ class DrafterBaseTrainer:
             min_sample_step=min_step,
             max_sample_step=step if max_sample_step is None else max_sample_step,
         )
-        if not self._dspark_history_collective(
-            int(bool(candidates)), dist.ReduceOp.MIN
-        ):
-            return False
-
         groups: dict[int, list[dict[str, Any]]] = {}
         error = None
         try:
-            selected = self._sample_training_items(
-                candidates,
-                self.batch_size,
-                random.Random((step << 16) + int(self.training_steps)),
+            eligible = [
+                item
+                for item in candidates
+                if item.get("target_version") in self._target_lm_head_snapshots
+            ]
+            self._dspark_history_samples_without_head += len(candidates) - len(eligible)
+            selected = (
+                self._sample_training_items(
+                    eligible,
+                    self.batch_size,
+                    random.Random((step << 16) + int(self.training_steps)),
+                )
+                if eligible
+                else []
             )
             self._dspark_history_selected_samples += len(selected)
             for item in selected:
-                version = item.get("target_version")
-                if version is None or version not in self._target_lm_head_snapshots:
-                    raise DSparkHistoryVersionError(
-                        f"DSpark history missing teacher head version {version}"
-                    )
-                groups.setdefault(version, []).append(item)
+                groups.setdefault(item["target_version"], []).append(item)
         except Exception as exc:
             error = exc
         self._require_dspark_history_ready(error, "teacher preflight")
@@ -8245,6 +8248,8 @@ class DrafterBaseTrainer:
             self._current_accumulation_valid_tokens = 0.0
             self._current_accumulation_vloss_sum = 0.0
             self._current_accumulation_ploss_sum = 0.0
+            if history and self._is_checkpoint_leader():
+                self._history_optimizer_metric_start = self._training_metric_sums.copy()
         sample_count = int(batch.get("_speco_sample_count", 0) or 0)
 
         # Forward pass.
@@ -8518,11 +8523,21 @@ class DrafterBaseTrainer:
         if not hasattr(self, "_training_unique_sample_ids"):
             self._training_unique_sample_ids = set()
         self._training_unique_sample_ids.update(successful_sample_ids)
-        acc_per_position = ",".join(
-            f"{idx}:{value:.4f}"
-            for idx, value in enumerate(step_accuracy.get("acc_per_position", []))
-        )
         if self._is_checkpoint_leader():
+            if history:
+                keys = list(self._training_metric_sums)
+                step_accuracy = self._summarize_step_metrics(
+                    keys,
+                    [
+                        self._training_metric_sums[key]
+                        - self._history_optimizer_metric_start.get(key, 0.0)
+                        for key in keys
+                    ],
+                )
+            acc_per_position = ",".join(
+                f"{idx}:{value:.4f}"
+                for idx, value in enumerate(step_accuracy.get("acc_per_position", []))
+            )
             logger.info(
                 "[drafter loss] rl_step=%s drafter_step=%s optimizer_step_total=%s "
                 "samples=%s loss_tokens=%s lr=%.3e loss=%.4f vloss=%.4f ploss=%.4f "

@@ -32,14 +32,19 @@ from typing import Any, Optional
 logger = logging.getLogger(__name__)
 
 
-def dspark_history_window(drafter, *, sync: bool) -> int:
+def dspark_history_window(drafter) -> int:
     def config_value(config, key, default):
         get = getattr(config, "get", None)
         return get(key, default) if callable(get) else getattr(config, key, default)
 
     training = config_value(drafter, "training", None)
+    scheduler = config_value(training, "scheduler", None)
+    execution = config_value(scheduler, "execution", None)
+    strategy = config_value(
+        execution, "strategy", config_value(training, "execution_strategy", "sync")
+    )
     if (
-        sync
+        strategy == "sync"
         and str(config_value(drafter, "speculative_algorithm", "")).upper() == "DSPARK"
         and config_value(training, "mode", "online") == "online"
         and config_value(training, "use_data_buffer", False)

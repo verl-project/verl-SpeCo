@@ -6833,6 +6833,9 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
 
         if not self._speco_is_dspark_algorithm():
             return 0
+
+        import torch
+
         target_model = self._speco_resolve_target_model()
         draft_model, _ = self._speco_resolve_draft_model()
         if target_model is None or draft_model is None:
@@ -6863,8 +6866,23 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
                 and target_weight.ndim == draft_weight.ndim == 2
                 and target_weight.shape[1] == draft_weight.shape[1]
             ):
-                # The checkpoint's head and d2t mapping define the same subset.
-                # A target TP shard is not indexed in this draft vocabulary.
+                # d2t stores offsets from draft IDs. Validate against the full
+                # target vocabulary, even when this worker holds a TP shard.
+                if not isinstance(
+                    draft_to_target, torch.Tensor
+                ) or draft_to_target.dtype not in (
+                    torch.int32,
+                    torch.int64,
+                ):
+                    raise RuntimeError(
+                        "Fixed DSpark checkpoint d2t must be an integer tensor"
+                    )
+                draft_ids = torch.arange(draft_vocab, device=draft_to_target.device)
+                target_ids = draft_ids + draft_to_target
+                if not bool(((target_ids >= 0) & (target_ids < target_vocab)).all()):
+                    raise RuntimeError(
+                        "Fixed DSpark checkpoint d2t maps a token outside the target vocabulary"
+                    )
                 logger.info(
                     "SPECO preserved the fixed DSpark checkpoint LM head "
                     "(draft vocabulary=%d, target vocabulary=%d)",
@@ -6877,8 +6895,6 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
                 f"shapes differ: target={tuple(target_weight.shape)} "
                 f"draft={tuple(draft_weight.shape)}"
             )
-
-        import torch
 
         with torch.no_grad():
             draft_weight.copy_(

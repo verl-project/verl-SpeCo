@@ -23,18 +23,36 @@ from verl_speco.trainer.data_buffer import DataBuffer, dspark_history_window  # 
 
 
 @pytest.mark.parametrize("make_config", [dict, SimpleNamespace])
-def test_history_window_accepts_mapping_and_attribute_configs(make_config):
+@pytest.mark.parametrize(
+    ("legacy_strategy", "scheduler_strategy", "expected"),
+    [
+        ("sync", None, 4),
+        ("standalone_async", None, 0),
+        ("sync", "standalone_async", 0),
+        ("sync", "rollout_idle_worker", 0),
+        ("standalone_async", "sync", 4),
+    ],
+)
+def test_history_window_accepts_mapping_and_attribute_configs(
+    make_config, legacy_strategy, scheduler_strategy, expected
+):
+    scheduler = (
+        make_config(execution=make_config(strategy=scheduler_strategy))
+        if scheduler_strategy is not None
+        else None
+    )
     drafter = make_config(
         speculative_algorithm="DSPARK",
         training=make_config(
             use_data_buffer=True,
             collect_hidden_states_from_old_logprob=True,
             sample_last_n_steps=4,
+            execution_strategy=legacy_strategy,
+            scheduler=scheduler,
         ),
     )
 
-    assert dspark_history_window(drafter, sync=True) == 4
-    assert dspark_history_window(drafter, sync=False) == 0
+    assert dspark_history_window(drafter) == expected
 
 
 def trainer_class(device_name):
@@ -53,6 +71,7 @@ def trainer_class(device_name):
         "_filter_training_data_by_step",
         "_prune_dspark_history_heads",
         "_require_dspark_history_ready",
+        "_summarize_step_metrics",
         "_train_dspark_history_step",
         "_training_step_on_batch",
         "training_step",
@@ -92,6 +111,10 @@ def test_parked_head_retains_its_exact_snapshot_through_pruning(monkeypatch):
     assert not trainer._park_target_lm_head()
     assert not head.weight.is_meta
     snapshot["row_indices"] = None
+    trainer.data_buffer = DataBuffer()
+    trainer._target_lm_head_weight_step = 1
+    trainer._prune_dspark_history_heads()
+    assert trainer._target_lm_head_snapshots[1] is snapshot
     assert trainer._park_target_lm_head()
     assert head.weight.is_meta
     assert trainer._parked_target_lm_head_source is source
@@ -135,7 +158,7 @@ def exercise_history(device, mesh=None, *, use_ddp=False):
     trainer._full_training_world_size = lambda: dist.get_world_size() if distributed else 1
     trainer._full_training_group = lambda: dist.group.WORLD
     trainer._ulysses_group_context = nullcontext
-    trainer._is_checkpoint_leader = lambda: False
+    trainer._is_checkpoint_leader = lambda: True
     trainer._is_ep_active = lambda: False
     trainer._clip_training_grad_norm = lambda: torch.tensor(1.0, device=device)
     trainer.record_training_timing = lambda *_: None
@@ -144,6 +167,9 @@ def exercise_history(device, mesh=None, *, use_ddp=False):
     trainer._dspark_history_micro_batches = 0
     trainer._dspark_history_selected_samples = 0
     trainer._dspark_history_prepared_samples = 0
+    trainer._dspark_history_samples_without_head = 0
+    trainer._training_metric_sums = {}
+    trainer._block_drafter_metric_prefix = lambda: "dspark"
     trainer.training_steps = 0
     trainer.optimizer_steps_total = 0
     trainer.data_buffer = DataBuffer(max_size=20)
@@ -181,7 +207,10 @@ def exercise_history(device, mesh=None, *, use_ddp=False):
                 if version == trainer.invalid_coverage_version
                 else torch.arange(4, device=device)
             ),
-            "diagnostics": {"eval_token_count": torch.tensor(4, device=device)},
+            "diagnostics": {
+                "eval_token_count": torch.tensor(4, device=device),
+                "correct_count": torch.tensor(version - 1, device=device),
+            },
         }
 
     def reduce_metrics(*values):
@@ -200,12 +229,27 @@ def exercise_history(device, mesh=None, *, use_ddp=False):
     trainer.fail_version = None
     trainer.invalid_coverage_version = None
     metric_counts = []
+    optimizer_accuracy = []
+    summarize = trainer._summarize_step_metrics
 
     def record_metrics(result):
-        metric_counts.append(result["diagnostics"]["eval_token_count"].item())
+        diagnostics = result["diagnostics"]
+        metric_counts.append(diagnostics["eval_token_count"].item())
+        for key in ("eval_token_count", "correct_count"):
+            metric_key = f"dspark/{key}"
+            trainer._training_metric_sums[metric_key] = (
+                trainer._training_metric_sums.get(metric_key, 0)
+                + diagnostics[key].item()
+            )
         return {}
 
+    def summarize_metrics(keys, values):
+        summary = summarize(keys, values)
+        optimizer_accuracy.append(summary["accuracy"])
+        return summary
+
     trainer._record_dflash_training_metrics = record_metrics
+    trainer._summarize_step_metrics = summarize_metrics
 
     versions = list(range(1, 6))
     local_versions = versions[:-1] if rank % 2 else versions
@@ -238,6 +282,8 @@ def exercise_history(device, mesh=None, *, use_ddp=False):
 
     assert metric_counts.count(4) == 5 * len(local_versions)
     assert metric_counts.count(0) == 5 * (len(versions) - len(local_versions))
+    expected_accuracy = sum(v - 1 for v in local_versions) / (4 * len(local_versions))
+    assert optimizer_accuracy == [expected_accuracy] * 5
 
     sample = trainer._sample_training_items
     if rank == 0:
@@ -264,16 +310,23 @@ def exercise_history(device, mesh=None, *, use_ddp=False):
 
     if rank == 0:
         trainer._target_lm_head_snapshots.pop(2)
-    assert not asyncio.run(trainer.training_step(5))
-    assert trainer.optimizer_steps_total == trainer.lr_scheduler.last_epoch == 5
+    assert asyncio.run(trainer.training_step(5))
+    assert trainer.optimizer_steps_total == trainer.lr_scheduler.last_epoch == 6
+    assert trainer._dspark_history_samples_without_head == (4 if rank == 0 else 0)
+    assert trainer._training_sample_draws == 6 * 4 * len(local_versions) - (
+        4 if rank == 0 else 0
+    )
+
     if rank == 0:
-        assert trainer.last_training_error["type"] == "DSparkHistoryVersionError"
-    assert trainer._training_sample_draws == 5 * 4 * len(local_versions)
+        trainer._target_lm_head_snapshots.clear()
+    assert not asyncio.run(trainer.training_step(5))
+    assert trainer.optimizer_steps_total == trainer.lr_scheduler.last_epoch == 6
+    assert trainer.last_training_error is None
 
     assert trainer.data_buffer.discard_before_step(2) == 4
     trainer._prune_dspark_history_heads()
     assert 1 not in trainer._target_lm_head_snapshots
-    print(f"PASS rank={rank} steps=5 versions={local_versions} samples={trainer._training_sample_draws}")
+    print(f"PASS rank={rank} steps=6 versions={local_versions} samples={trainer._training_sample_draws}")
 
 
 def test_history_objective_and_atomic_commit():

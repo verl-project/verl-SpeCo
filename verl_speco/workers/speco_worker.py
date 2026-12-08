@@ -1996,6 +1996,9 @@ class SpecoWorker(Worker):
     def _dspark_protected_head_versions(self) -> set[int]:
         trainer = self.trainer
         protected = set(getattr(trainer, "_dspark_training_versions", ()))
+        applied = getattr(trainer, "_applied_target_lm_head_weight_step", None)
+        if applied is not None:
+            protected.add(applied)
         if (
             getattr(self, "_active_drafter_training_plan_id", None) is not None
             or getattr(self, "_prepared_training_plan_id", None) is not None
@@ -2015,7 +2018,9 @@ class SpecoWorker(Worker):
         return protected
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def retire_dspark_history_versions(self, versions: tuple[int, ...]):
+    def retire_dspark_history_versions(
+        self, versions: tuple[int, ...], check_only: bool = False
+    ):
         if not self.in_drafter_train_group or not getattr(
             self.trainer, "dspark_history_window", 0
         ):
@@ -2023,9 +2028,17 @@ class SpecoWorker(Worker):
         with self._reclaim_control_lock():
             if self._dspark_protected_head_versions().intersection(versions):
                 return False
-            for version in versions:
-                self.discard_dspark_history_version(version)
-            return True
+            if check_only:
+                return True
+            snapshots = self.trainer._target_lm_head_snapshots
+            cached = set(versions).intersection(snapshots)
+            removed_samples = sum(
+                self.discard_dspark_history_version(version) for version in versions
+            )
+            return {
+                "retired_versions": tuple(sorted(cached.difference(snapshots))),
+                "removed_samples": removed_samples,
+            }
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def get_dspark_history_head_usage(self):
@@ -2060,6 +2073,16 @@ class SpecoWorker(Worker):
             "node_id": ray.get_runtime_context().get_node_id(),
             "versions": versions,
             "protected_versions": sorted(self._dspark_protected_head_versions()),
+            "parked_head": (
+                (parked_version, parked.nbytes)
+                if parked is not None and parked_version is not None
+                else None
+            ),
+            "parked_head_outside_buffer": parked is not None
+            and not any(
+                item.get("target_version") == parked_version
+                for item in trainer.data_buffer.get_all_data()
+            ),
         }
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
