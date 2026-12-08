@@ -70,9 +70,18 @@ def enabled(config: Any) -> bool:
 
 
 def validate_config(drafter: Any, rollout: Any, engine: Any) -> None:
+    training = (drafter.get("training") or {}) if drafter else {}
     if not enabled(drafter):
+        if training.get("vllm_capture_reference", False):
+            raise ValueError("Reference capture requires vLLM hidden collection")
         return
-    training = drafter.get("training") or {}
+    if training.get("vllm_capture_reference", False):
+        dtype = engine.get("dtype")
+        if dtype is None or str(dtype).lower() == "auto":
+            dtype = rollout.get("dtype", "auto")
+        dtype = str(dtype or "auto").lower().removeprefix("torch.")
+        if dtype not in {"auto", "bfloat16", "bf16", "float16", "fp16", "half"}:
+            raise ValueError("Rollout window capture requires BF16 or FP16 dtype")
     spec = engine.get("speculative_config") or {}
     if spec.get("method") == "extract_hidden_states":
         raise ValueError(

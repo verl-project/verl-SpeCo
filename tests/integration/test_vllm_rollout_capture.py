@@ -1364,3 +1364,13 @@ def test_frontend_keeps_successful_generation_after_export_failure(directory, mo
     assert result.token_ids == [4, 5]
     assert result.extra_fields == {"_speco_capture_skipped_export_error": 1}
     assert not list(directory.iterdir())
+
+
+@pytest.mark.parametrize("rollout_dtype, engine_dtype", [("float32", "auto"), ("bfloat16", "float32")])
+def test_reference_capture_rejects_unsupported_dtype(rollout_dtype, engine_dtype):
+    with pytest.raises(ValueError, match="requires BF16 or FP16"):
+        capture.validate_config(
+            {"training": {capture.CAPTURE_FLAG: True, "vllm_capture_reference": True}},
+            {"dtype": rollout_dtype},
+            {"dtype": engine_dtype},
+        )

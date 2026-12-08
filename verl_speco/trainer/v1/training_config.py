@@ -74,6 +74,8 @@ def validate_v1_training_config(config) -> None:
             "version"
         )
     rollout_capture = bool(training.get("collect_hidden_states_from_vllm", False))
+    if training.get("vllm_capture_reference", False) and not rollout_capture:
+        raise ValueError("Reference capture requires vLLM hidden collection")
     if rollout_reference_enabled(training):
         from verl_speco.specopd_config import spec_opd_enabled
         from verl_speco.trainer.scheduler import DrafterScheduler

@@ -1018,7 +1018,7 @@ class SpecoV1Mixin(V1BubbleMixin):
         if not self._speco_async_rollout_capture_enabled():
             return
         import tempfile
-        from concurrent.futures import ThreadPoolExecutor
+        from concurrent.futures import ThreadPoolExecutor, wait
         from pathlib import Path
 
         self._speco_async_head_directory = tempfile.TemporaryDirectory(
@@ -1053,6 +1053,35 @@ class SpecoV1Mixin(V1BubbleMixin):
         # A rollout can collect under the PPO step following its serving version.
         sample_max_age = max(1, int(training.get("sample_last_n_steps", 2)))
         history = sample_max_age + 1
+
+        closed = False
+        directory = self._speco_async_head_directory
+
+        def close_snapshots():
+            nonlocal closed, pending_write, writer
+            closed = True
+            if writer is not None:
+                if pending_write is not None:
+                    _, _, future = pending_write
+                    _, unfinished = wait([future], timeout=30)
+                    if unfinished:
+                        writer.shutdown(wait=False)
+                        raise TimeoutError(
+                            f"Async target head writer still active; preserved {directory.name}"
+                        )
+                    try:
+                        future.result()
+                    except Exception:
+                        logger.exception(
+                            "Background target head write failed during shutdown"
+                        )
+                    pending_write = None
+                writer.shutdown(wait=True)
+                writer = None
+            self._speco_async_head_paths.clear()
+            directory.cleanup()
+
+        self._speco_close_async_head_snapshots = close_snapshots
 
         def prune_heads(cutoff, publishing_version):
             pinned = {
@@ -1103,6 +1132,8 @@ class SpecoV1Mixin(V1BubbleMixin):
 
                 nonlocal failed_publication_version, pending_write, writer
                 nonlocal publishing_async_version
+                if closed:
+                    raise RuntimeError("Async target head snapshots are closed")
                 version = int(version)
                 if failed_publication_version is not None:
                     raise RuntimeError(
@@ -3317,6 +3348,9 @@ class SpecoV1Mixin(V1BubbleMixin):
                 attempt(self._speco_wait_pending_drafter_checkpoint)
             attempt(self._speco_v1_shutdown_dataloaders)
             attempt(self._speco_close_reference_workers)
+            close_heads = self.__dict__.get("_speco_close_async_head_snapshots")
+            if close_heads is not None:
+                attempt(close_heads)
             if completed and first_cleanup_error is not None:
                 raise first_cleanup_error
 

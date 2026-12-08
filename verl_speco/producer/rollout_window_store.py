@@ -95,7 +95,7 @@ def _reject_replay(
 
 
 def write_window(directory, payload, plan):
-    """Aggregate fragments in a file-backed window; flush once before publication."""
+    """Persist each fragment before its export marker can be removed."""
     directory = Path(directory)
     with _LOCK:
         window_lock = _WINDOW_LOCKS.setdefault(directory, threading.Lock())
@@ -326,11 +326,11 @@ def write_window(directory, payload, plan):
         coverage[target] = 1
         complete = bool(coverage[-1] and coverage[0] and np.all(coverage))
         write_elapsed = time.perf_counter() - write_started
-        flush_elapsed = 0.0
-        if complete:
-            started = time.perf_counter()
-            mapping.flush()
-            flush_elapsed = time.perf_counter() - started
+        started = time.perf_counter()
+        mapping.flush()
+        with path.open("r+b") as stream:
+            os.fsync(stream.fileno())
+        flush_elapsed = time.perf_counter() - started
         del coverage, token_values, values, mapping
         step_key = (plan.get("run_id"), plan.get("global_step"))
         with _LOCK:
@@ -412,6 +412,10 @@ def seal_short_window(directory, end):
     return True
 
 
+class WindowChecksumError(RuntimeError):
+    """The published window bytes do not match their recorded digest."""
+
+
 def load_window(reference, *, timeout=120):
     """Verify and decode the same immutable window bytes."""
     from safetensors.torch import load
@@ -431,7 +435,7 @@ def load_window(reference, *, timeout=120):
     path = directory / "window.safetensors"
     data = path.read_bytes()
     if metadata["digests"] != {"window.safetensors": hashlib.sha256(data).hexdigest()}:
-        raise RuntimeError("Window checksum mismatch")
+        raise WindowChecksumError("Window checksum mismatch")
     size = len(data)
     payload = load(data)
     del data

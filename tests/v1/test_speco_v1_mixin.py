@@ -1820,6 +1820,13 @@ def test_v1_emits_trainer_phase_spans_for_prepare_train_and_publish(monkeypatch)
     assert spans[0][2]["deferred"] is True
 
 
+def test_reference_requires_vllm_hidden_collection():
+    config = _config()
+    config.actor_rollout_ref.rollout.drafter.training["vllm_capture_reference"] = True
+    with pytest.raises(ValueError, match="requires vLLM hidden collection"):
+        SpecoV1Mixin._speco_validate_v1_training_config(config)
+
+
 def test_v1_sync_accepts_exclusive_rollout_capture():
     config = _config()
     training = config.actor_rollout_ref.rollout.drafter.training
@@ -2055,6 +2062,12 @@ def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(
                 finished.set()
 
         monkeypatch.setattr(tensor_wire, "save_versioned_head", blocked_save)
+        from concurrent.futures import wait
+
+        def check_without_waiting(futures, timeout):
+            return wait(futures, timeout=0)
+
+        monkeypatch.setattr("concurrent.futures.wait", check_without_waiting)
         trainer._speco_install_async_head_snapshots()
         try:
             trainer.checkpoint_manager.update_weights(0)
@@ -2062,6 +2075,11 @@ def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(
             assert not finished.is_set()
             head = load_versioned_head(trainer._speco_async_head_paths[0], 0)
             assert head["weight"].item() == 1
+            directory = Path(trainer._speco_async_head_directory.name)
+            if not background_failure:
+                with pytest.raises(TimeoutError, match="writer still active"):
+                    trainer._speco_close_async_head_snapshots()
+                assert directory.is_dir()
             release.set()
             assert reaped.wait(10)
             if background_failure:
@@ -2078,7 +2096,9 @@ def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(
         finally:
             release.set()
             assert finished.wait(10)
-            trainer._speco_async_head_directory.cleanup()
+            assert reaped.wait(10)
+            trainer._speco_close_async_head_snapshots()
+            assert not Path(trainer._speco_async_head_directory.name).exists()
         return
     trainer._speco_install_async_head_snapshots()
     try:
@@ -2197,10 +2217,10 @@ def test_reference_capture_uses_existing_v1_mode_contract(mode):
     SpecoV1Mixin._speco_validate_v1_training_config(config)
 
 
-def test_actor_collection_ignores_inactive_reference_options():
+def test_actor_collection_ignores_pending_policy_when_reference_is_disabled():
     config = _config()
     training = config.actor_rollout_ref.rollout.drafter.training
-    training["vllm_capture_reference"] = True
+    training["vllm_capture_reference"] = False
     training["vllm_capture_pending_policy"] = "defer"
     training["collect_hidden_states_from_vllm"] = False
     training["collect_hidden_states_from_old_logprob"] = True

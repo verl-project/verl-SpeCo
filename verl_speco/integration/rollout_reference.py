@@ -463,7 +463,12 @@ def resolve(reference, timeout=120):
     import torch
     from verl_speco.integration.vllm_rollout_capture import plan_directory
     from verl_speco.transport.drafter_sample_protocol import validate_rollout_reference
-    from verl_speco.producer.rollout_window_store import load_window
+    from safetensors import SafetensorError
+
+    from verl_speco.producer.rollout_window_store import (
+        WindowChecksumError,
+        load_window,
+    )
     from verl_speco.producer.feature_export import (
         rollout_feature_fields,
         hidden_states_are_finite,
@@ -538,7 +543,13 @@ def resolve(reference, timeout=120):
             if end < plan["end"] and (directory / "window.meta").exists():
                 from verl_speco.producer.rollout_window_store import seal_short_window
 
-                if not seal_short_window(directory, end):
+                try:
+                    sealed = seal_short_window(directory, end)
+                except (SafetensorError, json.JSONDecodeError) as exc:
+                    raise RolloutSampleExportError(
+                        "Could not decode short rollout window"
+                    ) from exc
+                if not sealed:
                     logger.warning(
                         "Skipping short rollout window with missing rows: %s",
                         plan["sample_id"],
@@ -575,6 +586,10 @@ def resolve(reference, timeout=120):
             try:
                 manifest = json.loads(manifest_path.read_text())
                 break
+            except json.JSONDecodeError as exc:
+                raise RolloutSampleExportError(
+                    "Could not decode rollout window manifest"
+                ) from exc
             except PermissionError:
                 if time.monotonic() >= deadline:
                     raise
@@ -583,7 +598,12 @@ def resolve(reference, timeout=120):
         raise RuntimeError("Invalid rollout window manifest schema")
     # Load and clone once. Recovery publishes only after all data and identity
     # checks pass, without loading the window again for recovery.
-    window, _ = load_window(directory)
+    try:
+        window, _ = load_window(directory)
+    except WindowChecksumError as exc:
+        raise RolloutSampleExportError(str(exc)) from exc
+    except (SafetensorError, json.JSONDecodeError) as exc:
+        raise RolloutSampleExportError("Could not decode rollout window") from exc
     metadata = window["metadata"]
     if "budget" in reference and metadata.get("budget") != reference["budget"]:
         raise RuntimeError("Window reference reservation mismatch")

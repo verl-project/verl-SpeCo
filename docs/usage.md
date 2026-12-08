@@ -292,6 +292,12 @@ With `training.vllm_capture_reference=true`, set
 producer and consumer. For multiple hosts use a shared filesystem. Startup
 creates a run-specific directory with `run.json`.
 
+`training.hidden_state_window_tokens_per_sample` sets the maximum response window
+size. `training.hidden_state_window_min_rows` sets the minimum number of captured
+rows required to keep a sample. The GPU example uses a 512-row window and a
+64-row minimum, so terminal short responses with enough rows can be retained.
+The default minimum is 512 rows.
+
 The worker exports accepted hidden rows into file-backed windows. TransferQueue
 carries the reference. The trainer can prefetch it during actor old-logprob
 compute and, with `training.vllm_capture_pending_policy=defer`, finish
@@ -444,7 +450,7 @@ Bubble Time runs drafter optimizer steps during idle rollout windows on the
 legacy trainer. Use the [4-GPU Qwen3-8B + DSpark example](../examples/bubble_time/run_qwen3-8b_drafter_dspark_vllm.sh)
 with `SPECO_TRAINING_MODE=bubble`. For the paired synchronous run, set
 `SPECO_TRAINING_MODE=sync` and use a separate `CKPTS_DIR`. Keep the model,
-data, and drafter optimizer quota matched. V1 does not support Bubble Time.
+data, and drafter optimizer quota matched. V1 Bubble Time requires the synchronous trainer.
 See the [Bubble Time guide](bubble_time_drafter_training.md#paired-gpu-example)
 for the launch commands and runtime requirements.
 

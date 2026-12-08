@@ -260,7 +260,8 @@ actor_rollout_ref:
         # Consumed by the standalone DFlash/DSpark producer only.
         # Cotrain collection keeps its existing behavior.
         preserve_prompt_hidden_states: false
-        # vLLM 0.22.0 V1, text-only TP1/PP1, sync scheduling and no prefix cache.
+        # vLLM ModelRunnerV1/V2 with a compatible sampler. The DSpark GPU example
+        # uses TP=2. Capture requires PP=1, sync scheduling and no prefix cache.
         collect_hidden_states_from_vllm: false
         # Opt-in fixed-window handles; ordinary actor/standalone paths ignore these.
         vllm_capture_reference: false
@@ -801,7 +802,7 @@ actor_rollout_ref:
             admission_timeout_seconds: 300
             # Experimental: enable only after validating an equal-topology
             # subgroup state handoff and its end-to-end cost on the target host.
-            # null enables migration for vLLM rollout collection only.
+            # null and false both disable writer migration.
             writer_migration_enable: false
             writer_migration_history_steps: 4
             writer_migration_min_idle_gain_sec: 1.0

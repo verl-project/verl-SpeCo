@@ -87,7 +87,7 @@ PYTHONUNBUFFERED=1 python3 -m verl_speco.main --config-name=speco_v1_trainer \
     actor_rollout_ref.rollout.drafter.training.vllm_capture_gpu_window_max_bytes=134217728 \
     actor_rollout_ref.rollout.drafter.training.max_collect_samples_per_step_per_replica=32 \
     actor_rollout_ref.rollout.drafter.training.hidden_state_window_tokens_per_sample=512 \
-    actor_rollout_ref.rollout.drafter.training.hidden_state_window_min_rows=512 \
+    actor_rollout_ref.rollout.drafter.training.hidden_state_window_min_rows=64 \
     actor_rollout_ref.rollout.drafter.training.dspark_block_size=7 \
     actor_rollout_ref.rollout.drafter.training.dspark_num_anchors=64 \
     actor_rollout_ref.rollout.drafter.training.dspark_max_window=512 \

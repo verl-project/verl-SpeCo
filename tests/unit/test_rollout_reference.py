@@ -183,13 +183,21 @@ def test_orphan_recovery_requires_stopped_run():
         reference.discard({})
 
 
-def test_corrupt_window_file_is_rejected_before_load(window_reference):
+@pytest.mark.parametrize("verify", [False, True])
+def test_corrupt_published_window_respects_strict_mode(
+    window_reference, monkeypatch, verify
+):
     handle, directory = window_reference
+    assert (directory / "window.ready").is_file()
     path = directory / "window.safetensors"
-    with path.open("ab") as stream:
-        stream.write(b"corruption")
-    with pytest.raises(RuntimeError, match="checksum"):
-        reference.resolve(handle)
+    with path.open("r+b") as stream:
+        stream.truncate(8)
+    monkeypatch.setenv("SPECO_CAPTURE_VERIFY_TRANSPORT", str(int(verify)))
+    if verify:
+        with pytest.raises(reference.RolloutSampleExportError, match="checksum"):
+            reference.resolve_for_training(handle)
+    else:
+        assert reference.resolve_for_training(handle) is None
     assert path.exists()
 
 
@@ -244,8 +252,8 @@ def test_short_window_returns_without_waiting_for_ready(tmp_path, monkeypatch):
     assert reference.resolve(handle, timeout=0) is None
 
 
-@pytest.mark.parametrize("rows", [1, 2])
-def test_early_eos_resolves_complete_prefix(tmp_path, monkeypatch, rows):
+@pytest.mark.parametrize("rows, mode", [(1, "local"), (2, "local"), (2, "process"), (2, "corrupt")])
+def test_early_eos_resolves_complete_prefix(tmp_path, monkeypatch, rows, mode):
     from verl_speco.producer.rollout_window_store import write_window
 
     directory = tmp_path / ("b" * 32)
@@ -264,20 +272,47 @@ def test_early_eos_resolves_complete_prefix(tmp_path, monkeypatch, rows):
         "target_version": 1,
     }
     hidden = torch.ones(2, 3, dtype=torch.bfloat16)
-    write_window(
-        directory,
-        {
-            "hidden_states": hidden[:rows],
-            "positions": torch.arange(rows),
-            "token_ids": torch.arange(1, rows + 1),
-            "layer_ids": [1],
-            "layout": "aux",
-            "last_hidden_norm": "post_norm",
-        },
-        plan,
-    )
+    payload = {
+        "hidden_states": hidden[:rows],
+        "positions": torch.arange(rows),
+        "token_ids": torch.arange(1, rows + 1),
+        "layer_ids": [1],
+        "layout": "aux",
+        "last_hidden_norm": "post_norm",
+    }
+    if mode == "process":
+        monkeypatch.setenv("SPECO_CAPTURE_EXPORT_ROOT", str(tmp_path))
+        import subprocess
+        import sys
+
+        bundle = tmp_path / "fragment.pt"
+        torch.save((payload, plan), bundle)
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, torch; "
+                "from verl_speco.producer.rollout_window_store import write_window; "
+                "payload, plan = torch.load(sys.argv[1], weights_only=True); "
+                "write_window(sys.argv[2], payload, plan)",
+                str(bundle),
+                str(directory),
+            ],
+            check=True,
+            timeout=60,
+        )
+    else:
+        write_window(directory, payload, plan)
     assert not (directory / "window.ready").exists()
     handle = reference.submit(plan, [1], [2, 3], "request", 1)
+    if mode == "corrupt":
+        (directory / "window.safetensors").write_bytes(b"partial")
+        assert reference.resolve_for_training(handle) is None
+        assert not (directory / "window.ready").exists()
+        monkeypatch.setenv("SPECO_CAPTURE_VERIFY_TRANSPORT", "1")
+        with pytest.raises(reference.RolloutSampleExportError, match="decode short"):
+            reference.resolve_for_training(handle)
+        return
     result = reference.resolve(handle, timeout=0)
     if rows == 1:
         assert result is None
@@ -491,7 +526,7 @@ def test_reference_budget_is_shared_by_worker_processes(tmp_path, monkeypatch):
     monkeypatch.setenv("SPECO_CAPTURE_EXPORT_ROOT", str(tmp_path))
     monkeypatch.setenv("SPECO_REFERENCE_MAX_BYTES", "8192")
     monkeypatch.setenv("SPECO_REFERENCE_SAMPLE_BYTES", "4096")
-    script = "from verl_speco.integration.rollout_reference import _reserve; print(int(_reserve({}) is not None))"
+    script = "from verl_speco.integration.rollout_reference import _reserve; print('SPECO_TEST_RESERVATION=' + str(int(_reserve({}) is not None)))"
 
     def reserve(_):
         result = subprocess.run(
@@ -502,7 +537,14 @@ def test_reference_budget_is_shared_by_worker_processes(tmp_path, monkeypatch):
             timeout=30,
         )
         assert result.returncode == 0, result.stderr
-        return int(result.stdout.strip())
+        prefix = "SPECO_TEST_RESERVATION="
+        records = [
+            line.removeprefix(prefix)
+            for line in result.stdout.splitlines()
+            if line.startswith(prefix)
+        ]
+        assert len(records) == 1, result.stdout
+        return int(records[0])
 
     with ThreadPoolExecutor(max_workers=6) as pool:
         admitted = list(pool.map(reserve, range(6)))
@@ -968,7 +1010,8 @@ def test_recovery_cli_uses_root_run_identity(
         timeout=60,
     )
     assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout)["recovered_references"] == 1
+    # The CLI emits its JSON report last. Device initialization may log first.
+    assert json.loads(result.stdout.strip().splitlines()[-1])["recovered_references"] == 1
     assert not directory.exists()
 
 
