@@ -3864,6 +3864,70 @@ def _rewrite_standalone_block_runtime_config(
             training_config.get("projector_type", "domino") or "domino"
         )
 
+    if backend_type == "dsv4_dspark":
+        # The saved weights were trained with the effective training model
+        # config, so its routing fields are authoritative for serving. The
+        # source runtime config is only a fallback for older configs; warn when
+        # both are valid but disagree. Keep the internal alias in sync so a
+        # reload cannot select a different scoring function.
+        from verl_speco.models.dsv4_dspark.configuration_dsv4_dspark import (
+            resolve_norm_topk_prob,
+            resolve_scoring_func,
+        )
+
+        training_scoring_func = resolve_scoring_func(
+            training_config.get("dsv4_score_func")
+        )
+        source_scoring_func = resolve_scoring_func(runtime_config.get("scoring_func"))
+        if training_scoring_func is None:
+            serving_scoring_func = source_scoring_func or "sqrtsoftplus"
+        else:
+            serving_scoring_func = training_scoring_func
+            if (
+                source_scoring_func is not None
+                and source_scoring_func != training_scoring_func
+            ):
+                logger.warning(
+                    "DSV4 export: source scoring_func=%r differs from training "
+                    "dsv4_score_func=%r; exporting the training value.",
+                    source_scoring_func,
+                    training_scoring_func,
+                )
+        runtime_config["scoring_func"] = serving_scoring_func
+        runtime_config["dsv4_score_func"] = serving_scoring_func
+        variant_config["dsv4_score_func"] = serving_scoring_func
+
+        training_norm_topk_prob = (
+            resolve_norm_topk_prob(training_config["norm_topk_prob"])
+            if "norm_topk_prob" in training_config
+            else None
+        )
+        source_norm_value = runtime_config.get("norm_topk_prob")
+        source_norm_topk_prob = (
+            resolve_norm_topk_prob(source_norm_value)
+            if source_norm_value is not None
+            else None
+        )
+        if training_norm_topk_prob is None:
+            norm_topk_prob = (
+                source_norm_topk_prob if source_norm_topk_prob is not None else True
+            )
+        else:
+            norm_topk_prob = training_norm_topk_prob
+            if (
+                source_norm_topk_prob is not None
+                and source_norm_topk_prob != training_norm_topk_prob
+            ):
+                logger.warning(
+                    "DSV4 export: source norm_topk_prob=%r differs from "
+                    "training norm_topk_prob=%r; exporting the training value.",
+                    source_norm_topk_prob,
+                    training_norm_topk_prob,
+                )
+        runtime_config["norm_topk_prob"] = norm_topk_prob
+        if "norm_topk_prob" in variant_config:
+            variant_config["norm_topk_prob"] = norm_topk_prob
+
     if training_decoder_layer_ids is not None:
         # Training and runtime configs use zero-based decoder-layer indices.
         # vLLM's EAGLE auxiliary alias addresses layer outputs, so it is the

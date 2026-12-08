@@ -244,11 +244,9 @@ def tq_batch(monkeypatch, evidence, *, mode="sync", step=1, revision=0, policy_t
         fields.pop()
 
     def get(**kwargs):
-        return (
-            {"extra_fields": fields}
-            if kwargs["select_fields"] == ["extra_fields"]
-            else data
-        )
+        # Fetch tokens and their metadata atomically, as required by V1.
+        assert {"prompts", "responses", "extra_fields"} <= set(kwargs["select_fields"])
+        return {**data, "extra_fields": fields}
 
     monkeypatch.setitem(
         sys.modules, "transfer_queue", SimpleNamespace(kv_batch_get=get)

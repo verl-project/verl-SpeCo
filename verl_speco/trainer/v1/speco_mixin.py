@@ -27,9 +27,13 @@ import time
 from typing import Any, cast
 
 from verl_speco.trainer.bubble_lifecycle import BUBBLE_RUNTIME_FIELDS
+from verl_speco.trainer.collection_config import resolve_oldlogprob_window_train_rows
 from verl_speco.trainer.v1.bubble_mixin import V1BubbleMixin
 from verl_speco.trainer.v1 import specopd_adapter
-from verl_speco.trainer.v1.training_config import validate_v1_training_config
+from verl_speco.trainer.v1.training_config import (
+    rollout_reference_enabled,
+    validate_v1_training_config,
+)
 from verl_speco.rl_insight_bridge import trace_state as _rl_insight_trace_state
 
 from verl_speco.integration.specopd_protocol import PROPOSAL_KEY
@@ -164,6 +168,11 @@ class SpecoV1Mixin(V1BubbleMixin):
     def _speco_init_state(self):
         from verl_speco.trainer.scheduler import DrafterRuntimeState, DrafterScheduler
 
+        print(
+            f"[speco trainer capture init] pid={os.getpid()} file={__file__} "
+            f"SPECO_CAPTURE_DIAGNOSTICS={os.getenv('SPECO_CAPTURE_DIAGNOSTICS')!r}",
+            flush=True,
+        )
         self.device_name = getattr(
             self, "device_name", self.config.trainer.get("device", "cuda")
         )
@@ -303,10 +312,18 @@ class SpecoV1Mixin(V1BubbleMixin):
             # weight sync before drafter SHM reload starts.  The publish RPC is
             # still awaited here, so the next V1 step cannot consume a partial
             # drafter revision.
+            submit_started = time.perf_counter()
             metrics = self._speco_publish_drafter_weights(
                 True, training_plan, after_weight_update=True
             )
+            wait_started = time.perf_counter()
             waited = self._speco_wait_pending_drafter_publish()
+            metrics["timing_s/drafter_v1_publish_submit"] = (
+                wait_started - submit_started
+            )
+            metrics["timing_s/drafter_v1_publish_confirm"] = (
+                time.perf_counter() - wait_started
+            )
             if self._speco_v1_opd_config() and metrics.get("drafter/published", False):
                 revision = self.__dict__.get("_speco_v1_opd_drafter_revision", 0)
                 self._speco_rollout_admission_rpc(
@@ -870,7 +887,6 @@ class SpecoV1Mixin(V1BubbleMixin):
         import math
 
         from verl_speco.trainer.scheduler import DrafterScheduleConfig
-        from verl_speco.trainer.speco_ray_trainer import SpecoRayPPOTrainer
 
         def require(condition, setting):
             if not condition:
@@ -882,7 +898,7 @@ class SpecoV1Mixin(V1BubbleMixin):
         )
         require(not training.get("use_logits", False), "use_logits=false")
         require(
-            SpecoRayPPOTrainer._speco_oldlogprob_window_train_rows(training) > 0,
+            resolve_oldlogprob_window_train_rows(training) > 0,
             "hidden_state_window_tokens_per_sample (or hidden_state_window_min_rows "
             "when unset) > 0",
         )
@@ -1158,8 +1174,324 @@ class SpecoV1Mixin(V1BubbleMixin):
             self.role_worker_mapping[role] = _remotify_like(worker_cls, wrapped)
             logger.info("SPECO V1 wrapped actor worker: %s", wrapped.__name__)
 
+    def _speco_async_rollout_capture_enabled(self):
+        training = self.config.actor_rollout_ref.rollout.get("drafter", {}).get(
+            "training", {}
+        )
+        return bool(training.get("collect_hidden_states_from_vllm", False)) and str(
+            self.config.trainer.v1.get("trainer_mode", "sync")
+        ) in {"colocate_async", "separate_async"}
+
+    def _speco_install_async_head_snapshots(self):
+        if not self._speco_async_rollout_capture_enabled():
+            return
+        import tempfile
+        from concurrent.futures import wait
+        from shutil import rmtree
+        from pathlib import Path
+
+        self._speco_async_head_paths = {}
+        # Bound disk usage by default and require an explicit budget for RAM.
+        memory_heads = os.getenv("SPECO_ASYNC_HEAD_STORAGE", "disk")
+        default_head_bytes = str(32 << 30) if memory_heads == "disk" else "0"
+        max_head_bytes = int(
+            os.getenv("SPECO_ASYNC_HEAD_MAX_BYTES", default_head_bytes)
+        )
+        if max_head_bytes < 0:
+            raise ValueError("SPECO_ASYNC_HEAD_MAX_BYTES must be nonnegative")
+        if memory_heads not in {"disk", "memory"}:
+            raise ValueError("SPECO_ASYNC_HEAD_STORAGE must be disk or memory")
+        if memory_heads == "memory" and max_head_bytes == 0:
+            raise ValueError("Memory head storage requires SPECO_ASYNC_HEAD_MAX_BYTES")
+        async_write_max_bytes = int(
+            os.getenv("SPECO_ASYNC_HEAD_WRITE_MAX_BYTES", str(2 << 30))
+        )
+        if async_write_max_bytes < 0:
+            raise ValueError("SPECO_ASYNC_HEAD_WRITE_MAX_BYTES must be nonnegative")
+        pending_write = None
+        memory_sizes = {}
+        failed_publication_version = None
+        publishing_async_version = None
+        training = self.config.actor_rollout_ref.rollout.get("drafter", {}).get(
+            "training", {}
+        )
+        # A rollout can collect under the PPO step following its serving version.
+        sample_max_age = max(1, int(training.get("sample_last_n_steps", 2)))
+        history = sample_max_age + 1
+
+        closed = False
+        # Explicit ownership prevents interpreter finalizers from removing files
+        # while a timed-out daemon writer can still be using them.
+        directory = Path(tempfile.mkdtemp(prefix="speco-versioned-head-"))
+        self._speco_async_head_directory = directory
+
+        def close_snapshots():
+            nonlocal closed, pending_write
+            closed = True
+            if pending_write is not None:
+                _, _, future = pending_write
+                _, unfinished = wait([future], timeout=30)
+                if unfinished:
+                    raise TimeoutError(
+                        f"Async target head writer still active; preserved {directory}"
+                    )
+                try:
+                    future.result()
+                except Exception:
+                    logger.exception(
+                        "Background target head write failed during shutdown"
+                    )
+                pending_write = None
+            if directory.exists():
+                rmtree(directory)
+            self._speco_async_head_paths.clear()
+
+        self._speco_close_async_head_snapshots = close_snapshots
+
+        def prune_heads(cutoff, publishing_version):
+            pinned = {
+                sample["target_version"]
+                for sample, _, _ in self.__dict__.get(
+                    "_speco_late_references", {}
+                ).values()
+                if int(self.global_steps) - sample["global_step"] < sample_max_age
+            }
+            collected_target = getattr(self, "_speco_rollout_collected_target", None)
+            if collected_target is not None and collected_target[0] == int(
+                self.global_steps
+            ):
+                pinned.add(collected_target[1])
+            for old_version, old_path in list(self._speco_async_head_paths.items()):
+                if (
+                    (pending_write is None or old_version != pending_write[0])
+                    and old_version < cutoff
+                    and old_version not in pinned
+                    and old_version != publishing_version
+                ):
+                    if isinstance(old_path, dict):
+                        del memory_sizes[old_version]
+                    else:
+                        try:
+                            old_path.unlink(missing_ok=True)
+                        except OSError:
+                            logger.warning(
+                                "Could not remove target head snapshot version %s; "
+                                "keeping it charged to the budget for retry",
+                                old_version,
+                                exc_info=True,
+                            )
+                            continue
+                    del self._speco_async_head_paths[old_version]
+
+        for name in ("checkpoint_manager", "standalone_checkpoint_manager"):
+            manager = getattr(self, name, None)
+            if manager is None:
+                continue
+            original = manager.update_weights
+
+            def update(version, *args, _original=original, **kwargs):
+                from verl_speco.integration.tensor_wire import (
+                    copy_versioned_head,
+                    save_versioned_head,
+                    submit_versioned_head,
+                )
+
+                nonlocal failed_publication_version, pending_write
+                nonlocal publishing_async_version
+                if closed:
+                    raise RuntimeError("Async target head snapshots are closed")
+                version = int(version)
+                if failed_publication_version is not None:
+                    raise RuntimeError(
+                        f"Async target publication for version {failed_publication_version} "
+                        "may have partially succeeded. Restart from a consistent checkpoint "
+                        "before publishing more weights."
+                    )
+                if publishing_async_version is not None:
+                    raise RuntimeError(
+                        f"Async target publication {publishing_async_version} is still in progress"
+                    )
+                if pending_write is not None:
+                    pending_version, pending_path, future = pending_write
+                    if future.done():
+                        pending_write = None
+                        try:
+                            future.result()
+                        except Exception:
+                            # The published version still owns its in-memory head.
+                            # Keep charging it until normal version pruning.
+                            logger.exception(
+                                "Background target head write failed for version %s; "
+                                "retaining its in-memory snapshot",
+                                pending_version,
+                            )
+                        else:
+                            self._speco_async_head_paths[pending_version] = pending_path
+                            del memory_sizes[pending_version]
+                fetch_seconds = save_seconds = 0.0
+                queued_write = False
+                # Reclaim snapshots whose retention period already expired
+                # before reserving disk for a new serving version.
+                prune_heads(self.__dict__.get("_speco_head_cutoff", 0), version)
+                if version not in self._speco_async_head_paths:
+                    fetch_started = time.perf_counter()
+                    payload = self._first_non_null(
+                        self._ray_get_if_needed(
+                            self.actor_rollout_wg.get_actor_lm_head_weight(
+                                None, keep_model_on_device=False
+                            )
+                        )
+                        or []
+                    )
+                    fetch_seconds = time.perf_counter() - fetch_started
+                    if not isinstance(payload, dict):
+                        raise RuntimeError(
+                            "Async rollout requires a metadata-bearing target head"
+                        )
+                    payload = dict(payload)
+                    payload["source_target_version"] = version
+                    path = directory / f"{version}.pt"
+                    if max_head_bytes or memory_heads == "disk":
+                        from shutil import disk_usage
+
+                        retained_bytes = 0
+                        if max_head_bytes:
+                            retained_bytes = (
+                                sum(memory_sizes.values())
+                                if memory_heads == "memory"
+                                else sum(
+                                    (
+                                        head.stat().st_size
+                                        if not isinstance(head, dict)
+                                        else memory_sizes[retained_version]
+                                    )
+                                    for retained_version, head in self._speco_async_head_paths.items()
+                                )
+                            )
+                        weight = payload.get("weight")
+                        if "head_wire" in payload:
+                            from verl_speco.integration.tensor_wire import (
+                                decode_cpu_tensors,
+                            )
+
+                            weight = decode_cpu_tensors(payload["head_wire"])["weight"]
+                        required_bytes = weight.numel() * weight.element_size() + 65536
+                        # Keep room for both the fetched payload and the
+                        # immutable copy while the snapshot is being installed.
+                        install_bytes = (
+                            2 * required_bytes
+                            if memory_heads == "memory"
+                            else required_bytes
+                        )
+                        if (
+                            max_head_bytes
+                            and retained_bytes + install_bytes > max_head_bytes
+                        ) or (
+                            memory_heads == "disk"
+                            and required_bytes
+                            + (memory_sizes[pending_write[0]] if pending_write else 0)
+                            > disk_usage(path.parent).free
+                        ):
+                            raise RuntimeError(
+                                "Insufficient async target-head snapshot budget before weight publication "
+                                f"(retained_bytes={retained_bytes}, required_bytes={install_bytes}, "
+                                f"configured_max_bytes={max_head_bytes})"
+                            )
+                    save_started = time.perf_counter()
+                    if memory_heads == "memory":
+                        self._speco_async_head_paths[version] = copy_versioned_head(
+                            payload
+                        )
+                        memory_sizes[version] = required_bytes
+                    elif not memory_sizes and required_bytes <= async_write_max_bytes:
+                        snapshot = copy_versioned_head(payload)
+                        future = submit_versioned_head(path, snapshot)
+                        pending_write = (version, path, future)
+                        memory_sizes[version] = required_bytes
+                        self._speco_async_head_paths[version] = snapshot
+                        queued_write = True
+                    else:
+                        save_versioned_head(path, payload)
+                        self._speco_async_head_paths[version] = path
+                    save_seconds = time.perf_counter() - save_started
+                from inspect import isawaitable
+
+                update_started = time.perf_counter()
+
+                def finish_publication():
+                    update_seconds = time.perf_counter() - update_started
+                    cutoff = max(
+                        version - history + 1,
+                        self.__dict__.get("_speco_head_cutoff", 0),
+                    )
+                    prune_heads(cutoff, version)
+                    self._speco_head_cutoff = cutoff
+                    paths = self._speco_async_head_paths
+                    try:
+                        retained_bytes = (
+                            sum(memory_sizes.values())
+                            if memory_heads == "memory"
+                            else sum(
+                                memory_sizes[v]
+                                if isinstance(path, dict)
+                                else path.stat().st_size
+                                for v, path in paths.items()
+                            )
+                        )
+                    except OSError:
+                        retained_bytes = -1
+                    print(
+                        f"[speco async target publish] version={version} "
+                        f"head_fetch_s={fetch_seconds:.6f} head_save_s={save_seconds:.6f} "
+                        f"upstream_update_weights_s={update_seconds:.6f} "
+                        f"head_storage={memory_heads} head_write_queued={int(queued_write)} "
+                        f"retained_heads={len(paths)} "
+                        f"retained_head_bytes={retained_bytes} "
+                        f"oldest_head_version={min(paths, default=-1)}",
+                        flush=True,
+                    )
+
+                try:
+                    result = _original(version, *args, **kwargs)
+                except BaseException:
+                    failed_publication_version = version
+                    raise
+                if isawaitable(result):
+                    publishing_async_version = version
+
+                    async def await_publication():
+                        nonlocal failed_publication_version, publishing_async_version
+                        try:
+                            value = await result
+                        except BaseException:
+                            # Async failures can also leave replicas on mixed versions.
+                            failed_publication_version = version
+                            raise
+                        finally:
+                            publishing_async_version = None
+                        finish_publication()
+                        return value
+
+                    return await_publication()
+                finish_publication()
+                return result
+
+            manager.update_weights = update
+
     def on_init_end(self):
-        result = super().on_init_end()
+        self._speco_install_async_head_snapshots()
+        try:
+            result = super().on_init_end()
+        except BaseException:
+            close_heads = self.__dict__.get("_speco_close_async_head_snapshots")
+            if close_heads is not None:
+                try:
+                    close_heads()
+                except Exception:
+                    logger.exception(
+                        "Async target head cleanup failed after init failure"
+                    )
+            raise
         online_drafter = bool(
             self.config.actor_rollout_ref.rollout.get("drafter", {}).get(
                 "enable_drafter_training", False
@@ -1201,6 +1533,30 @@ class SpecoV1Mixin(V1BubbleMixin):
             "submit_sec": time.perf_counter() - started,
         }
 
+    def _speco_sync_rollout_capture_gate(self):
+        config = self.__dict__.get("config", getattr(type(self), "config", None))
+        if config is None:
+            return
+        training = (
+            config.actor_rollout_ref.rollout.get("drafter", {}).get("training", {})
+            or {}
+        )
+        if not training.get("collect_hidden_states_from_vllm", False):
+            return
+        if not (training.get("drafter_convergence_freeze") or {}).get("enabled", False):
+            return
+        allowed = not bool(getattr(self, "_speco_drafter_frozen", False))
+        acks = self._speco_rollout_admission_rpc(
+            "speco_set_rollout_capture_allowed", allowed
+        )
+        if not acks or any(
+            not isinstance(ack, dict) or ack.get("capture_allowed") is not allowed
+            for ack in acks
+        ):
+            raise RuntimeError(
+                "Rollout capture freeze gate was not acknowledged by every server"
+            )
+
     def on_step_end(self):
         if specopd_adapter.enabled(self):
             result = super().on_step_end()
@@ -1211,6 +1567,38 @@ class SpecoV1Mixin(V1BubbleMixin):
                 **value.metrics,
             }
             return result
+        if self.__dict__.get("_speco_reference_deferred_batch") is not None:
+            # Critic warmup can bypass the actor update hook entirely.
+            metrics = {}
+            self._speco_finish_deferred_reference_collection(metrics)
+            self._pending_sync_metrics = {
+                **(getattr(self, "_pending_sync_metrics", None) or {}),
+                **metrics,
+            }
+        prefetcher = self.__dict__.pop("_speco_reference_prefetcher", None)
+        if prefetcher is not None:
+            prefetcher.close()
+        finalizer = self.__dict__.get("_speco_reference_finalizer")
+        if finalizer is not None:
+            finalizer.drain()
+            pending_acks = self.__dict__.get("_speco_pending_reference_acks")
+            if pending_acks:
+                from verl_speco.integration.rollout_reference import (
+                    retry_skipped_acknowledgements,
+                )
+
+                from functools import partial
+
+                # The finalizer owns the queue again after submission.
+                # Let disk cleanup overlap the next step.
+                finalizer.submit(partial(retry_skipped_acknowledgements, pending_acks))
+        if self.__dict__.get("_speco_sync_reference_receipts"):
+            raise RuntimeError(
+                "PPO step ended with unresolved reference commit receipts"
+            )
+        self.__dict__.pop("_speco_sync_reference_cache", None)
+        self.__dict__.pop("_speco_reference_committed_ids", None)
+        self._speco_sync_rollout_capture_gate()
         if self._speco_rollout_idle_worker_enabled():
             started = time.perf_counter()
             upstream_seconds = 0.0
@@ -1499,6 +1887,7 @@ class SpecoV1Mixin(V1BubbleMixin):
         mode.  The V1 agent-loop drain in ``fit`` makes any post-final queued
         work safe before teardown.
         """
+        self._speco_sync_rollout_capture_gate()
         mode = str(self.config.trainer.v1.get("trainer_mode", "sync")).lower()
         is_last_step = int(self.global_steps) >= int(self.total_training_steps)
         if mode == "colocate_async" and is_last_step:
@@ -1607,6 +1996,13 @@ class SpecoV1Mixin(V1BubbleMixin):
         worker_group.init_model()
         self.attach_speco_worker_group(worker_group)
 
+    def _speco_resolve_reference_for_training(self, reference):
+        from collections import deque
+        from verl_speco.integration.rollout_reference import resolve_for_training
+
+        reasons = self.__dict__.setdefault("_speco_reference_skip_reasons", deque())
+        return resolve_for_training(reference, on_skip=reasons.append)
+
     def _speco_v1_batch_data(self, batch):
         import transfer_queue as tq
         from verl.protocol import DataProto
@@ -1623,19 +2019,15 @@ class SpecoV1Mixin(V1BubbleMixin):
             )
         ):
             fields.append("routed_experts")
+        # Fetch metadata with its token row in the same TQ response.
         data = tq.kv_batch_get(
-            keys=batch.keys, partition_id=batch.partition_id, select_fields=fields
+            keys=batch.keys,
+            partition_id=batch.partition_id,
+            select_fields=[*fields, "extra_fields"],
         )
         pad_token_id = getattr(getattr(self, "tokenizer", None), "pad_token_id", 0)
         result = DataProto(batch=to_legacy_padded_batch(data, pad_token_id or 0))
-        # V1 stores request metadata in TQ, not DataProto.non_tensor_batch.
-        # The shared hard-sample and freeze policies require those exact cells.
-        stats = tq.kv_batch_get(
-            keys=batch.keys,
-            partition_id=batch.partition_id,
-            select_fields=["extra_fields"],
-        )
-        cells = stats.get("extra_fields", [])
+        cells = data.get("extra_fields", [])
         if hasattr(cells, "tolist"):
             cells = cells.tolist()
         import numpy as np
@@ -1657,7 +2049,110 @@ class SpecoV1Mixin(V1BubbleMixin):
             padding, dtype=bool
         )
         result.non_tensor_batch["_specopd_padding"] = np.asarray(padding, dtype=bool)
+        rollout_capture = bool(
+            (
+                self.config.actor_rollout_ref.rollout.get("drafter", {}).get(
+                    "training", {}
+                )
+                or {}
+            ).get("collect_hidden_states_from_vllm", False)
+        )
+        if rollout_capture:
+            if os.getenv("SPECO_CAPTURE_DIAGNOSTICS") == "1":
+                rows = []
+                for index, cell in enumerate(request_fields):
+                    fields = cell if isinstance(cell, dict) else {}
+                    sample = fields.get("drafter_sample")
+                    metadata = sample if isinstance(sample, dict) else {}
+                    plan = metadata.get("plan") or {}
+                    rows.append(
+                        {
+                            "row": index,
+                            "padding": padding[index],
+                            "request_id": fields.get("_speco_vllm_request_id"),
+                            "has_sample": sample is not None,
+                            "sample_request_id": metadata.get("request_id"),
+                            "sample_id": metadata.get("_speco_sample_id")
+                            or plan.get("sample_id"),
+                        }
+                    )
+                print(
+                    f"[speco TQ capture] step={self.global_steps} batch_rows={len(result)} "
+                    f"metadata_rows={len(request_fields)} rows={json.dumps(rows, default=str)}",
+                    flush=True,
+                )
+
+            # Keep true lengths so a captured suffix cannot match synthetic padding.
+            result.non_tensor_batch["_speco_response_lengths"] = np.asarray(
+                [row.numel() for row in data["responses"].unbind()], dtype=np.int64
+            )
+            cache = self.__dict__.setdefault("_speco_sync_reference_cache", {})
+            if cache.get("step") != self.global_steps:
+                cache.clear()
+                cache["step"] = self.global_steps
+            prefetcher = self.__dict__.get("_speco_reference_prefetcher")
+            prepared = {}
+            if prefetcher is not None:
+                references = [
+                    cell["drafter_sample"]
+                    for index, cell in enumerate(request_fields)
+                    if not padding[index]
+                    and isinstance(cell, dict)
+                    and isinstance(cell.get("drafter_sample"), dict)
+                    and cell["drafter_sample"].get("kind")
+                    == "speco_rollout_reference_v1"
+                ]
+                prepared = prefetcher.drain_ready(references)
+            converted = []
+            for index, cell in enumerate(request_fields):
+                reference = (
+                    cell.get("drafter_sample") if isinstance(cell, dict) else None
+                )
+                if (
+                    not padding[index]
+                    and isinstance(reference, dict)
+                    and reference.get("kind") == "speco_rollout_reference_v1"
+                ):
+                    identity = reference["plan"]["sample_id"]
+                    signature = (
+                        reference.get("request_id"),
+                        reference.get("target_version"),
+                        repr(sorted(reference["plan"].items())),
+                        tuple(reference.get("prompt", [])),
+                        tuple(reference.get("response", [])),
+                        json.dumps(reference.get("budget"), sort_keys=True),
+                    )
+                    signatures = cache.setdefault("reference_signatures", {})
+                    if identity in signatures and signatures[identity] != signature:
+                        raise RuntimeError(
+                            "Conflicting duplicate rollout reference identity"
+                        )
+                    signatures[identity] = signature
+                    if identity not in cache:
+                        if prefetcher is None:
+                            cache[identity] = (
+                                self._speco_resolve_reference_for_training(reference)
+                            )
+                        else:
+                            key = prefetcher.identity(reference)
+                            cache[identity] = (
+                                prepared[key]
+                                if key in prepared
+                                else prefetcher.take(reference)
+                            )
+                        self.__dict__.setdefault("_speco_sync_reference_receipts", {})[
+                            identity
+                        ] = reference
+                    cell = {**cell, "drafter_sample": cache[identity]}
+                converted.append(cell)
+            request_fields = converted
+        rollout_fields = (
+            ("drafter_sample", "_speco_capture_rows", "_speco_capture_skipped_capacity")
+            if rollout_capture
+            else ()
+        )
         for key in (
+            *rollout_fields,
             PROPOSAL_KEY,
             "_verl_request_mean_accept_len",
             TRACE_KEY,
@@ -1776,11 +2271,170 @@ class SpecoV1Mixin(V1BubbleMixin):
             # freeze windows use per-request, per-serving-revision projections.
             self._speco_populate_request_accept_len_records(evidence)
 
-    def _compute_old_log_prob(self, batch, metrics):
+    def _speco_route_late_references(self, evidence, receipts, plan, metrics):
+        """Keep bounded, validated CPU samples with their original receipts until consumed or expired."""
+        from types import SimpleNamespace
+        from verl_speco.trainer.v1.feature_adapter import (
+            validate_async_rollout_versions,
+        )
+
+        pending = self.__dict__.setdefault("_speco_late_references", {})
+        current = [
+            s for s in evidence.non_tensor_batch["drafter_sample"] if s is not None
+        ]
+        from collections import Counter
+
+        if (
+            any(s["_speco_sample_id"] in pending for s in current)
+            or pending.keys() & receipts.keys()
+        ):
+            raise RuntimeError("Duplicate rollout reference across PPO steps")
+        interval_skip = plan.reason == "interval_not_reached"
+        age_limit = self._speco_drafter_schedule_config().sample_last_n_steps
+        eligible = []
+        released = 0
+        for identity, (sample, reference, _) in list(pending.items()):
+            if self.global_steps - sample["global_step"] >= age_limit or not (
+                plan.collect or interval_skip
+            ):
+                if reference is not None:
+                    receipts[identity] = reference
+                del pending[identity]
+                released += 1
+            elif plan.collect:
+                eligible.append(sample)
+        metrics["drafter/late_reference_input_inline"] = sum(
+            s["_speco_sample_id"] not in receipts for s in current
+        )
+        if plan.collect:
+            eligible.extend(
+                s for s in current if self.global_steps - s["global_step"] < age_limit
+            )
+        counts = Counter(sample["target_version"] for sample in eligible)
+        if counts:
+            version = max(counts, key=lambda v: (counts[v], v))
+            eligible = [s for s in eligible if s["target_version"] == version]
+            validate_async_rollout_versions(
+                eligible, self._speco_async_head_paths, self.global_steps
+            )
+        selected = {sample["_speco_sample_id"] for sample in eligible}
+        carried = selected.intersection(pending)
+        for identity in carried:
+            reference = pending.pop(identity)[1]
+            if reference is not None:
+                receipts[identity] = reference
+
+        limit = int(os.getenv("SPECO_REFERENCE_PREFETCH_MAX_BYTES", str(256 << 20)))
+        retained = sum(entry[2] for entry in pending.values())
+        capacity_skips = 0
+        if interval_skip or plan.collect:
+            for sample in current:
+                identity = sample["_speco_sample_id"]
+                if (
+                    identity in selected
+                    or self.global_steps - sample["global_step"] >= age_limit
+                ):
+                    continue
+                storages = {
+                    value.untyped_storage().data_ptr(): value.untyped_storage().nbytes()
+                    for value in sample.values()
+                    if hasattr(value, "untyped_storage")
+                }
+                size = sum(storages.values())
+                if retained + size > limit or len(pending) >= 1024:
+                    capacity_skips += 1
+                    continue
+                pending[identity] = (sample, receipts.pop(identity, None), size)
+                retained += size
+        metrics["drafter/late_reference_released_unused"] = released
+        metrics["drafter/late_reference_capacity_skipped"] = capacity_skips
+        metrics["drafter/late_reference_selected"] = len(carried)
+        metrics["drafter/late_reference_retained"] = len(pending)
+        if interval_skip:
+            metrics["drafter/late_reference_pending"] = len(pending)
+            return evidence
+        return SimpleNamespace(non_tensor_batch={"drafter_sample": eligible})
+
+    def _compute_old_log_prob(self, batch, metrics, *, _reference_resume=False):
         if specopd_adapter.enabled(self):
             if specopd_adapter.driver(self).update_due:
                 return specopd_adapter.old_log_prob(self, batch, metrics)
             return super()._compute_old_log_prob(batch, metrics)
+        # Only the opt-in sync reference path changes ordering: give serving
+        # background preparation the parent old-logprob compute window. This
+        # does not update actor parameters or alter the actor collection branch.
+        reference_training = (
+            self.config.actor_rollout_ref.rollout.get("drafter", {}).get("training", {})
+            or {}
+        )
+        parent_computed = rollout_reference_enabled(reference_training)
+        parent_result = batch if _reference_resume else None
+        if parent_computed and not _reference_resume:
+            if self.__dict__.get("_speco_reference_deferred_batch") is not None:
+                raise RuntimeError(
+                    "Deferred reference collection must drain before the next PPO batch"
+                )
+            # Fetch only control handles on the trainer thread. Background jobs
+            # perform file/CPU work and never touch TQ or actor collectives.
+            import transfer_queue as tq
+            from verl_speco.integration.rollout_reference import (
+                ReferencePrefetcher,
+            )
+
+            prefetcher = self.__dict__.get("_speco_reference_prefetcher")
+            if prefetcher is None:
+                prefetcher = self._speco_reference_prefetcher = ReferencePrefetcher(
+                    resolver=self._speco_resolve_reference_for_training
+                )
+            controls = tq.kv_batch_get(
+                keys=batch.keys,
+                partition_id=batch.partition_id,
+                select_fields=["extra_fields"],
+            ).get("extra_fields", [])
+            prefetch_admitted = prefetch_deferred = 0
+            tags = getattr(batch, "tags", [])
+            for index, cell in enumerate(controls):
+                if index < len(tags) and tags[index].get("is_padding", False):
+                    continue
+                cell = getattr(cell, "data", cell)
+                reference = (
+                    cell.get("drafter_sample") if isinstance(cell, dict) else None
+                )
+                if (
+                    isinstance(reference, dict)
+                    and reference.get("kind") == "speco_rollout_reference_v1"
+                ):
+                    from verl_speco.transport.drafter_sample_protocol import (
+                        validate_rollout_reference,
+                    )
+
+                    validate_rollout_reference(reference)
+                    if prefetcher.submit(reference, defer=True):
+                        prefetch_admitted += 1
+                    else:
+                        prefetch_deferred += 1
+            metrics["drafter/rollout_prefetch_admitted"] = prefetch_admitted
+            metrics["drafter/rollout_prefetch_deferred"] = prefetch_deferred
+            started = time.perf_counter()
+            parent_result = super()._compute_old_log_prob(batch, metrics)
+            metrics["timing_s/drafter_rollout_parent_oldlogprob"] = (
+                time.perf_counter() - started
+            )
+            batch = parent_result
+            from verl_speco.trainer.scheduler import DrafterScheduler
+
+            if (
+                DrafterScheduler.reference_collection_boundary(reference_training)
+                == "before_actor_update"
+            ):
+                self._speco_reference_deferred_batch = (int(self.global_steps), batch)
+                metrics["drafter/reference_collection_deferred"] = 1
+                return parent_result
+        if (
+            parent_computed
+            and self.__dict__.get("_speco_reference_prefetcher") is not None
+        ):
+            metrics.update(self._speco_reference_prefetcher.boundary_metrics())
         evidence = None
         if self._speco_rollout_idle_worker_enabled():
             _, evidence = self._speco_v1_batch_data(batch)
@@ -1809,6 +2463,227 @@ class SpecoV1Mixin(V1BubbleMixin):
                 self._speco_observe_rollout_evidence(evidence, policy.drafter_version)
             self._speco_v1_evidence_step = self.global_steps
             metrics.update(self._speco_freeze_metrics())
+        if (
+            self.config.actor_rollout_ref.rollout.get("drafter", {}).get("training", {})
+            or {}
+        ).get("collect_hidden_states_from_vllm", False):
+            evidence_started = time.perf_counter()
+            if evidence is None:
+                _, evidence = self._speco_v1_batch_data(batch)
+                metrics["timing_s/drafter_rollout_tq_fetch_convert"] = (
+                    time.perf_counter() - evidence_started
+                )
+            from verl_speco.trainer.v1.feature_adapter import validate_rollout_samples
+
+            validation_started = time.perf_counter()
+            async_capture = self._speco_async_rollout_capture_enabled()
+            route_versions = (
+                parent_computed
+                and async_capture
+                and int(getattr(self, "parameter_sync_step", 1)) == 1
+                and not self._speco_rollout_idle_worker_enabled()
+            )
+            if async_capture:
+                from verl_speco.trainer.v1.feature_adapter import (
+                    validate_async_rollout_versions,
+                )
+
+                # Keep PPO row alignment and let the normal receipt path ACK expired references.
+                rows = evidence.non_tensor_batch.get("drafter_sample", [])
+                cutoff = self.__dict__.get("_speco_head_cutoff", 0)
+                expired = 0
+                for index, sample in enumerate(rows):
+                    version = (
+                        sample.get("target_version") if sample is not None else None
+                    )
+                    if (
+                        type(version) is int
+                        and 0 <= version < cutoff
+                        and version not in self._speco_async_head_paths
+                    ):
+                        rows[index] = None
+                        expired += 1
+                metrics["drafter/expired_head_samples"] = expired
+                validate_async_rollout_versions(
+                    rows,
+                    self._speco_async_head_paths,
+                    self.global_steps,
+                    allow_mixed=route_versions,
+                )
+            # Keep PPO rows and receipts intact. Unselected references follow
+            # the existing negative receipt path, including deferred collection.
+            rejected = validate_rollout_samples(
+                evidence,
+                self.global_steps,
+                allow_stale=async_capture,
+                reject_misaligned=True,
+            )
+            metrics["drafter/rejected_response_mismatch"] = rejected
+            metrics["timing_s/drafter_rollout_validate"] = (
+                time.perf_counter() - validation_started
+            )
+            collection_started = time.perf_counter()
+            if parent_computed:
+                self._speco_last_collection_outcome = None
+            receipts = self.__dict__.get("_speco_sync_reference_receipts", {})
+            capture_plan = None
+            collection_evidence = evidence
+            if route_versions:
+                receipts = self.__dict__.setdefault(
+                    "_speco_sync_reference_receipts", {}
+                )
+                capture_plan = self._speco_plan_drafter_collection(
+                    self._speco_rollout_collection_source()
+                )
+                collection_evidence = self._speco_route_late_references(
+                    evidence, receipts, capture_plan, metrics
+                )
+            transaction_references = list(receipts.values()) if parent_computed else []
+            if transaction_references:
+                from verl_speco.integration.rollout_reference import begin_collection
+
+                begin_collection(transaction_references)
+            collect_started = time.perf_counter()
+            if parent_computed:
+                metrics["timing_s/reference_begin_receipts"] = (
+                    collect_started - collection_started
+                )
+                pool = self.__dict__.get("_speco_reference_prefetcher")
+                if pool is not None:
+                    metrics["drafter/reference_sync_resolves"] = pool.sync_resolves
+                    metrics["timing_s/reference_sync_resolve"] = pool.sync_resolve_s
+                    metrics["timing_s/reference_future_wait"] = pool.future_wait_s
+            dispatch_rows = {}
+            if parent_computed:
+                self._speco_reference_dispatch_rows = dispatch_rows
+                self._speco_reference_dispatch_timings = metrics
+            try:
+                if capture_plan is None:
+                    collected = self._speco_collect_generation_samples(evidence)
+                else:
+                    collected = self._speco_collect_generation_samples(
+                        collection_evidence, collection_plan=capture_plan
+                    )
+            finally:
+                self.__dict__.pop("_speco_reference_dispatch_rows", None)
+                self.__dict__.pop("_speco_reference_dispatch_timings", None)
+            if parent_computed:
+                finish_started = time.perf_counter()
+                metrics["timing_s/reference_collect_dispatch"] = (
+                    finish_started - collect_started
+                )
+                outcome = self.__dict__.get("_speco_last_collection_outcome")
+                from verl_speco.integration.rollout_reference import (
+                    committed_reference_metrics,
+                )
+
+                accepted_ids, receipt_metrics = committed_reference_metrics(
+                    outcome, dispatch_rows, transaction_references
+                )
+                metrics.update(receipt_metrics)
+                if transaction_references:
+                    from verl_speco.integration.rollout_reference import (
+                        finish_collection,
+                    )
+
+                    if collected > 0 and outcome is None:
+                        raise RuntimeError(
+                            "Reference collection returned samples without a commit receipt"
+                        )
+                    for accepted in (True, False):
+                        group = [
+                            ref
+                            for ref in transaction_references
+                            if (ref["plan"]["sample_id"] in accepted_ids) == accepted
+                        ]
+                        finish_collection(group, collected=accepted)
+                    self.__dict__.setdefault(
+                        "_speco_reference_committed_ids", set()
+                    ).update(ref["plan"]["sample_id"] for ref in transaction_references)
+                metrics["timing_s/reference_finish_receipts"] = (
+                    time.perf_counter() - finish_started
+                )
+            from verl_speco.integration.rollout_reference import (
+                retry_skipped_acknowledgements,
+            )
+
+            receipts = self.__dict__.get("_speco_sync_reference_receipts", {})
+            if receipts:
+                from collections import deque
+                from functools import partial
+                from verl_speco.trainer.standalone_batch_finalize import (
+                    AsyncBatchFinalizer,
+                )
+
+                finalizer = self.__dict__.get("_speco_reference_finalizer")
+                if finalizer is None:
+                    finalizer = self._speco_reference_finalizer = AsyncBatchFinalizer(
+                        capacity=4
+                    )
+                submit_started = time.perf_counter()
+                pending_acks = self.__dict__.setdefault(
+                    "_speco_pending_reference_acks", deque()
+                )
+                finalizer.submit(
+                    partial(
+                        retry_skipped_acknowledgements,
+                        pending_acks,
+                        tuple(receipts.values()),
+                    )
+                )
+                receipts.clear()
+                metrics["timing_s/reference_ack_submit"] = (
+                    time.perf_counter() - submit_started
+                )
+            reasons = self.__dict__.get("_speco_reference_skip_reasons")
+            while reasons:
+                key = f"drafter/reference_skipped_{reasons.popleft()}"
+                metrics[key] = metrics.get(key, 0) + 1
+            metrics["timing_s/drafter_rollout_receive_store"] = (
+                time.perf_counter() - collection_started
+            )
+            self._speco_v1_state["features_collected"] = int(
+                self._speco_v1_state.get("features_collected", 0) + collected
+            )
+            metrics["drafter/raw_drafter_samples"] = (
+                self._speco_last_raw_drafter_samples
+            )
+            metrics["drafter/collected_samples"] = collected
+            if (
+                int(getattr(self, "parameter_sync_step", 1)) > 1
+                and not self._speco_rollout_idle_worker_enabled()
+                and not getattr(self, "_speco_drafter_frozen", False)
+                and (int(getattr(self, "local_trigger_step", 0)) == 0 or collected > 0)
+                and getattr(self, "_speco_rollout_prepared_head_step", None)
+                != int(self.global_steps)
+            ):
+                head_metrics, pending = self._speco_start_target_lm_head_weight_sync(
+                    None
+                )
+                if pending is not None:
+                    head_metrics.update(
+                        self._speco_finish_target_lm_head_weight_sync(pending)
+                    )
+                metrics.update(head_metrics)
+                if head_metrics.get("drafter/target_lm_head_synced"):
+                    self._speco_rollout_prepared_head_step = int(self.global_steps)
+            if (
+                collected > 0
+                and self._speco_rollout_idle_worker_enabled()
+                and not getattr(self, "_speco_drafter_frozen", False)
+            ):
+                # Fence this immutable source head while the actor still owns
+                # the policy which produced the just-returned rollout.
+                self._speco_v1_cache_old_policy_head()
+            # PPO old-logprob computation stays on the parent's original path.
+            if parent_computed:
+                return parent_result
+            oldlog_started = time.perf_counter()
+            result = super()._compute_old_log_prob(batch, metrics)
+            metrics["timing_s/drafter_rollout_parent_oldlogprob"] = (
+                time.perf_counter() - oldlog_started
+            )
+            return result
         if not self._speco_oldlogprob_collection_enabled():
             return super()._compute_old_log_prob(batch, metrics)
 
@@ -2434,6 +3309,27 @@ class SpecoV1Mixin(V1BubbleMixin):
             self._speco_ci_result.record_metrics({"training/global_step": global_steps})
         return result
 
+    def _speco_finish_deferred_reference_collection(self, metrics):
+        pending = self.__dict__.get("_speco_reference_deferred_batch")
+        if pending is None:
+            return
+        step, original_batch = pending
+        if step != int(self.global_steps):
+            raise RuntimeError(
+                "Deferred reference collection crossed a target update boundary"
+            )
+        started = time.perf_counter()
+        # Re-enter just the collection half, with the original native PPO batch;
+        # the parent's old-logprob forward is never executed a second time.
+        SpecoV1Mixin._compute_old_log_prob(
+            self, original_batch, metrics, _reference_resume=True
+        )
+        self._speco_reference_deferred_batch = None
+        metrics["timing_s/drafter_reference_collection_tail"] = (
+            time.perf_counter() - started
+        )
+        metrics["drafter/reference_collection_deferred"] = 0
+
     def _update_actor(self, batch, metrics):
         if specopd_adapter.enabled(self):
             value = specopd_adapter.driver(self)
@@ -2448,6 +3344,7 @@ class SpecoV1Mixin(V1BubbleMixin):
                 actor_started - drafter_started
             )
             return result
+        self._speco_finish_deferred_reference_collection(metrics)
         if not self._speco_online_enabled_from_config(self.config):
             return super()._update_actor(batch, metrics)
         if self._speco_rollout_idle_worker_enabled():
@@ -2746,17 +3643,74 @@ class SpecoV1Mixin(V1BubbleMixin):
         if not result_path:
             return self._speco_fit_impl(agent_loop_manager)
         self._speco_init_ci_result()
+        failed = False
         try:
             result = self._speco_fit_impl(agent_loop_manager)
             self._speco_ci_result.data["completed"] = True
             return result
         except BaseException as error:
+            failed = True
             self._speco_ci_result.data["errors"].append(
                 {"type": type(error).__name__, "message": str(error)}
             )
             raise
         finally:
-            self._speco_ci_result.write(result_path)
+            try:
+                self._speco_ci_result.write(result_path)
+            except Exception:
+                if not failed:
+                    raise
+                logger.exception("Could not write CI result after training failure")
+
+    def _speco_close_reference_workers(self, primary_error=None):
+        first_cleanup_error = None
+        for name in ("_speco_reference_prefetcher", "_speco_reference_finalizer"):
+            worker = self.__dict__.pop(name, None)
+            if worker is None:
+                continue
+            try:
+                worker.close()
+            except Exception as exc:
+                logger.exception("Reference cleanup failed in %s", name)
+                if first_cleanup_error is None:
+                    first_cleanup_error = exc
+        pending = self.__dict__.get("_speco_late_references", {})
+        if pending:
+            from verl_speco.integration.rollout_reference import (
+                begin_collection,
+                finish_collection,
+            )
+
+            references = [ref for _, ref, _ in pending.values() if ref is not None]
+            if references:
+                begin_collection(references)
+                finish_collection(references, collected=False)
+                if first_cleanup_error is None:
+                    from collections import deque
+
+                    self.__dict__.setdefault(
+                        "_speco_pending_reference_acks", deque()
+                    ).extend(references)
+            pending.clear()
+        pending_acks = self.__dict__.get("_speco_pending_reference_acks")
+        if pending_acks and first_cleanup_error is None:
+            from verl_speco.integration.rollout_reference import (
+                retry_skipped_acknowledgements,
+            )
+
+            try:
+                retry_skipped_acknowledgements(pending_acks)
+            except Exception as exc:
+                logger.exception("Final rollout reference ACK retry failed")
+                first_cleanup_error = exc
+            if pending_acks:
+                logger.warning(
+                    "%d rollout reference ACKs remain pending at shutdown; "
+                    "durable receipts are available for stopped-run recovery",
+                    len(pending_acks),
+                )
+        if primary_error is None and first_cleanup_error is not None:
+            raise first_cleanup_error
 
     def _speco_fit_impl(self, agent_loop_manager):
         completed = False
@@ -2768,32 +3722,55 @@ class SpecoV1Mixin(V1BubbleMixin):
             completed = True
             return result
         finally:
-            if self._speco_rollout_idle_worker_enabled():
-                self._speco_bubble_session().close("v1_fit_exit")
-            if self._speco_v1_async_rollout_enabled():
-                # ``fit`` may return or raise while async agent-loop actors
-                # still own vLLM requests or output handlers.  Drain them
-                # before any rollout/DataLoader teardown in either path.
+            first_cleanup_error = None
+
+            def attempt(action, *args):
+                nonlocal first_cleanup_error
+                try:
+                    return action(*args)
+                except Exception as exc:
+                    logger.exception("Training cleanup failed in %s", action.__name__)
+                    if first_cleanup_error is None:
+                        first_cleanup_error = exc
+                    return None
+
+            if attempt(self._speco_rollout_idle_worker_enabled):
+
+                def close_bubble():
+                    self._speco_bubble_session().close("v1_fit_exit")
+
+                attempt(close_bubble)
+            if attempt(self._speco_v1_async_rollout_enabled):
                 cancelled = False
                 if not completed:
-                    import ray
 
-                    refs = []
-                    for worker in (
-                        getattr(agent_loop_manager, "agent_loop_workers", ()) or ()
-                    ):
-                        cancel = getattr(worker, "speco_cancel_pending", None)
-                        if cancel is not None:
-                            refs.append(cancel.remote())
-                    if refs:
-                        ray.get(refs)
-                        cancelled = True
+                    def cancel_pending():
+                        import ray
+
+                        refs = []
+                        for worker in (
+                            getattr(agent_loop_manager, "agent_loop_workers", ()) or ()
+                        ):
+                            cancel = getattr(worker, "speco_cancel_pending", None)
+                            if cancel is not None:
+                                refs.append(cancel.remote())
+                        if refs:
+                            ray.get(refs)
+                        return bool(refs)
+
+                    cancelled = attempt(cancel_pending)
                 if not cancelled:
-                    self._speco_v1_drain_agent_loop(agent_loop_manager)
-            if self._speco_online_enabled_from_config(self.config):
-                self._speco_wait_pending_drafter_publish()
-                self._speco_wait_pending_drafter_checkpoint()
-            self._speco_v1_shutdown_dataloaders()
+                    attempt(self._speco_v1_drain_agent_loop, agent_loop_manager)
+            if attempt(self._speco_online_enabled_from_config, self.config):
+                attempt(self._speco_wait_pending_drafter_publish)
+                attempt(self._speco_wait_pending_drafter_checkpoint)
+            attempt(self._speco_v1_shutdown_dataloaders)
+            attempt(self._speco_close_reference_workers)
+            close_heads = self.__dict__.get("_speco_close_async_head_snapshots")
+            if close_heads is not None:
+                attempt(close_heads)
+            if completed and first_cleanup_error is not None:
+                raise first_cleanup_error
 
     def speco_v1_status(self) -> dict[str, Any]:
         """Return diagnostics used by smoke tests and startup logging."""

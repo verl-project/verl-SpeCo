@@ -357,3 +357,28 @@ def test_comparison_writes_resolved_experiment_manifest(tmp_path, monkeypatch, c
         assert manifest["configurations"][arm]["loss_mode"] == "full_vocab"
         assert (tmp_path / manifest["configurations"][arm]["resolved_config"]).is_file()
         assert "dspark_mrv2/" in manifest["configurations"][arm]["recipe"]
+
+
+@pytest.mark.parametrize("window,fallback", [(None, 2), (2, 0), (0, 64), (-1, 64), (None, 0), (None, -1)])
+def test_opd_window_validation_without_training_runtime(monkeypatch, window, fallback):
+    import builtins
+
+    original_import = builtins.__import__
+
+    def lightweight_import(name, *args, **kwargs):
+        if name.split(".")[0] in {"ray", "torch"} or name == "verl_speco.trainer.speco_ray_trainer":
+            raise AssertionError(f"Configuration validation imported runtime dependency: {name}")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", lightweight_import)
+    overrides = [
+        "actor_rollout_ref.rollout.drafter.training.hidden_state_window_tokens_per_sample="
+        + ("null" if window is None else str(window)),
+        f"actor_rollout_ref.rollout.drafter.training.hidden_state_window_min_rows={fallback}",
+    ]
+    script = ROOT / "examples/run_qwen3-8b-opd_v1_drafter_dflash_vllm.sh"
+    if (fallback if window is None else window) <= 0:
+        with pytest.raises(ValueError, match="hidden_state_window_tokens_per_sample"):
+            compose_source(script, overrides)
+    else:
+        compose_source(script, overrides)

@@ -299,7 +299,9 @@ def test_dflash2_saved_hidden_resume_validates_producer_recipe(dataset, tmp_path
 
     root, _ = dataset
     manifest = root / "manifest.jsonl"
-    entries = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines()]
+    entries = [
+        json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines()
+    ]
     for entry in entries:
         entry["feature_contract"].update(
             algorithm="DFLASH2", hidden_states_layout="dflash_aux", target_layer_ids=[0]
@@ -342,8 +344,15 @@ def test_saved_hidden_resume_preserves_deterministic_publication(dataset, tmp_pa
     producer.update(deterministic_publication=True, max_samples=2)
     checkpoint = tmp_path / "checkpoint"
     save_standalone_resume(
-        checkpoint, [0], optimizer_step=1, input_path=dataset[0],
-        producer_shuffle={"shuffle": False, "shuffle_seed": 42, "deterministic_publication": True},
+        checkpoint,
+        [0],
+        optimizer_step=1,
+        input_path=dataset[0],
+        producer_shuffle={
+            "shuffle": False,
+            "shuffle_seed": 42,
+            "deterministic_publication": True,
+        },
     )
     producer.resume_checkpoint_path = str(checkpoint)
     _, resumed = asyncio.run(collect(config))
@@ -356,7 +365,9 @@ def test_saved_hidden_resume_preserves_deterministic_publication(dataset, tmp_pa
 def test_saved_hidden_rejects_source_proportional_order(dataset):
     _, config, _ = pipeline(dataset)
     config.speco.standalone_tq_producer.source_proportional_field = "source"
-    with pytest.raises(ValueError, match="saved_hidden does not support source_proportional_field"):
+    with pytest.raises(
+        ValueError, match="saved_hidden does not support source_proportional_field"
+    ):
         asyncio.run(collect(config))
 
 
@@ -480,12 +491,18 @@ def test_saved_filter_preserves_original_occurrence_numbers(dataset, raw_capture
         for entry in entries:
             stored = entry["feature_contract"]
             entry["feature_contract"] = {
-                name: stored[name] for name in (
-                    "target_model_id", "target_model_revision", "tokenizer_fingerprint",
-                    "target_num_hidden_layers", "vllm_aux_hidden_state_layer_ids",
+                name: stored[name]
+                for name in (
+                    "target_model_id",
+                    "target_model_revision",
+                    "tokenizer_fingerprint",
+                    "target_num_hidden_layers",
+                    "vllm_aux_hidden_state_layer_ids",
                 )
             }
-            entry["feature_contract"].update(contract_type="raw_capture", include_final_hidden=True)
+            entry["feature_contract"].update(
+                contract_type="raw_capture", include_final_hidden=True
+            )
     entries[1]["request"]["loss_mask"] = [0.0, 0.0, 0.0, 1.0]
     manifest.write_text("".join(json.dumps(entry) + "\n" for entry in entries))
     _, producer, _ = pipeline(dataset)
@@ -513,7 +530,9 @@ def test_saved_checkpoint_relocation_and_weight_replacement(dataset, raw_capture
     entries = load_raw_hidden_manifest(root)
     if raw_capture:
         for entry in entries:
-            entry["feature_contract"].update(contract_type="raw_capture", include_final_hidden=True)
+            entry["feature_contract"].update(
+                contract_type="raw_capture", include_final_hidden=True
+            )
         manifest.write_text(
             "".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8"
         )
@@ -522,9 +541,13 @@ def test_saved_checkpoint_relocation_and_weight_replacement(dataset, raw_capture
 
     _, producer, consumer = pipeline((root, relocated))
     _, references = asyncio.run(collect(producer))
-    assert Path(references[0]["tag"]["feature_contract"]["target_model_id"]) == relocated
+    assert (
+        Path(references[0]["tag"]["feature_contract"]["target_model_id"]) == relocated
+    )
     assert Path(consumer.actor_rollout_ref.model.path) == relocated
-    assert load_raw_hidden_manifest(root)[0]["feature_contract"]["target_model_id"] == str(target)
+    assert load_raw_hidden_manifest(root)[0]["feature_contract"][
+        "target_model_id"
+    ] == str(target)
 
     for checkpoint in (target, relocated):
         (checkpoint / "model.safetensors").write_bytes(b"checkpoint-b")
@@ -725,3 +748,126 @@ def test_capture_without_final_layer_fails_when_training_needs_it(dataset):
     expected["hidden_states_layout"] = "dflash_aux_plus_last"
     with pytest.raises(ValueError, match="final hidden"):
         bind_raw_hidden_contract(captured, expected)
+
+
+def _saved_dataset_with_target_config(tmp_path, config_text):
+    """Build a saved-hidden dataset whose target uses ``config_text`` verbatim.
+
+    The contract depth and the target fingerprint are computed from the same
+    on-disk ``config.json`` so the only thing under test is the launcher's depth
+    validation, not a stale checkpoint fingerprint.
+    """
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "config.json").write_text(config_text, encoding="utf-8")
+    (target / "model.safetensors").write_bytes(b"checkpoint-a")
+    root = tmp_path / "hidden"
+    writer = RawHiddenDatasetWriter(root)
+    contract = {
+        "algorithm": "DSPARK",
+        "target_layer_ids": [0],
+        "vllm_aux_hidden_state_layer_ids": [1],
+        "hidden_states_layout": "dflash_aux_plus_last",
+        "dtype": "torch.bfloat16",
+        "target_model_id": str(target),
+        "target_model_revision": checkpoint_fingerprint(target),
+        "tokenizer_fingerprint": _saved_hidden_tokenizer_fingerprint(str(target)),
+        "use_logits": False,
+        "target_config_fingerprint": None,
+        "source": "standalone_tq_producer",
+        "require_full_alignment": True,
+        "target_num_hidden_layers": 3,
+    }
+    request = {
+        "input_ids": [10],
+        "loss_mask": [1.0],
+        "position_ids": [0],
+        "feature_positions": [0],
+        "draft_position_ids": [1],
+        "vllm_prompt_token_ids": [10],
+        "source_metadata": {},
+    }
+    writer.write_many(
+        [
+            RawHiddenSample(
+                {
+                    "token_ids": torch.tensor([10]),
+                    "hidden_states": torch.arange(8).reshape(1, 2, 4).float(),
+                },
+                "row-0",
+                0,
+                copy.deepcopy(request),
+                copy.deepcopy(contract),
+            )
+        ]
+    )
+    return root, target
+
+
+def _saved_hidden_args(root, target):
+    return [
+        f"data.train_files={root}",
+        f"actor_rollout_ref.model.path={target}",
+        "speco.draft_training.data_source=saved_hidden",
+        "actor_rollout_ref.rollout.drafter.speculative_algorithm=DSPARK",
+        "actor_rollout_ref.rollout.drafter.training.max_steps=2",
+        "actor_rollout_ref.rollout.drafter.training.batch_size_per_gpu=2",
+    ]
+
+
+_SAVED_HIDDEN_ENV = {
+    "SPECO_VLLM_ENDPOINTS": "bad endpoint",
+    "SPECO_VLLM_HIDDEN_STATES_STORE": "mooncake",
+    "SPECO_TQ_STORAGE_BACKEND": "MooncakeStore",
+}
+
+
+def test_saved_hidden_depth_check_accepts_valid_local_config(tmp_path):
+    root, target = _saved_dataset_with_target_config(
+        tmp_path, json.dumps({"num_hidden_layers": 3})
+    )
+    args = _saved_hidden_args(root, target)
+    config = resolve_pipeline_config(args, environ=_SAVED_HIDDEN_ENV)
+    commands = build_pipeline_commands(
+        config, args, ray_address="local:6379", env=_SAVED_HIDDEN_ENV
+    )
+    assert commands.data_source == "saved_hidden"
+
+
+@pytest.mark.parametrize(
+    "config_text",
+    [
+        "{not-json",  # malformed
+        "{}",  # valid JSON, no depth
+        json.dumps({"text_config": {"num_hidden_layers": 0}}),  # non-positive
+        "[1, 2, 3]",  # not an object
+    ],
+)
+def test_saved_hidden_depth_check_fails_closed_on_broken_local_config(
+    tmp_path, config_text
+):
+    """A local config that cannot yield a depth must abort launch, not skip.
+
+    Silently skipping the saved-hidden depth comparison would let training run
+    on hidden states that may not match the target model (RFC #169 §10).
+    """
+    root, target = _saved_dataset_with_target_config(tmp_path, config_text)
+    args = _saved_hidden_args(root, target)
+    config = resolve_pipeline_config(args, environ=_SAVED_HIDDEN_ENV)
+    with pytest.raises(ValueError, match="no usable positive num_hidden_layers"):
+        build_pipeline_commands(
+            config, args, ray_address="local:6379", env=_SAVED_HIDDEN_ENV
+        )
+
+
+def test_saved_hidden_depth_mismatch_still_raises(tmp_path):
+    """A readable but different depth is still a mismatch against the contract."""
+    root, target = _saved_dataset_with_target_config(
+        tmp_path, json.dumps({"num_hidden_layers": 9})
+    )
+    args = _saved_hidden_args(root, target)
+    config = resolve_pipeline_config(args, environ=_SAVED_HIDDEN_ENV)
+    with pytest.raises(ValueError, match="depth mismatch"):
+        build_pipeline_commands(
+            config, args, ray_address="local:6379", env=_SAVED_HIDDEN_ENV
+        )

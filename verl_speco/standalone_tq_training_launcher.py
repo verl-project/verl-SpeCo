@@ -53,6 +53,7 @@ from verl_speco.draft_train_launcher import (
 from verl_speco.integration.oldlogprob_layer_ids import (
     resolve_drafter_hidden_states_layout,
 )
+from verl_speco.producer.target_config import resolve_local_num_hidden_layers
 from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
 
 
@@ -619,22 +620,53 @@ def _verify_local_model_cache(source: str, cache: str) -> None:
             raise ValueError(f"Model file changed during cache verification: {name}")
 
 
-def _target_final_layer_id(model_path: str, target_layer_ids: Sequence[int]) -> int:
-    """Resolve the final transformer-layer output ID from a local HF config."""
+def _resolve_strict_local_depth(model_path: str) -> int | None:
+    """Resolve a local target depth, failing closed on a broken local config.
+
+    Returns the depth when the shared resolver succeeds, ``None`` when there is
+    no local ``config.json`` at all (e.g. a dry-run or registry model id), and
+    raises ``ValueError`` when a local ``config.json`` exists but exposes no
+    usable positive ``num_hidden_layers``.
+
+    The shared resolver (``verl_speco.producer.target_config``) stays lenient
+    for the TQ Producer's ``AutoConfig`` path, but the launcher must not guess:
+    neither the ``max(target_layer_ids) + 3`` heuristic (online) nor silently
+    skipping the saved-hidden depth check can reproduce the true depth, and
+    both would let training proceed on a depth that may disagree with the
+    Producer. Failing closed keeps the bug at launch time (RFC #169 §5.4, §10).
+    """
+
+    depth = resolve_local_num_hidden_layers(model_path)
+    if depth is not None:
+        return depth
 
     config_path = Path(model_path) / "config.json"
     if config_path.is_file():
-        try:
-            model_config = json.loads(config_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValueError(f"Cannot read target model config: {config_path}") from exc
-        for candidate in (
-            model_config.get("num_hidden_layers"),
-            (model_config.get("text_config") or {}).get("num_hidden_layers"),
-        ):
-            if candidate is not None and int(candidate) > 0:
-                return int(candidate)
-        raise ValueError(f"Target model config has no num_hidden_layers: {config_path}")
+        raise ValueError(
+            "Target model config %s exists but exposes no usable positive "
+            "num_hidden_layers (a positive integer under text_config or at the "
+            "top level is required)" % config_path
+        )
+    return None
+
+
+def _target_final_layer_id(model_path: str, target_layer_ids: Sequence[int]) -> int:
+    """Resolve the final transformer-layer output ID from a local HF config.
+
+    The local read follows the canonical rule shared with the TQ Producer
+    (``verl_speco.producer.target_config``); see issue #169. Non-local model ids
+    keep the ``max(target_layer_ids) + 3`` fallback used by dry runs and model
+    registry entries.
+
+    A local model directory whose ``config.json`` exists but exposes no usable
+    positive ``num_hidden_layers`` is a hard error (see
+    :func:`_resolve_strict_local_depth`); RFC #169 §5.4, §10.
+    """
+
+    depth = _resolve_strict_local_depth(model_path)
+    if depth is not None:
+        return depth
+
     # Keep dry-run and model-registry IDs usable. The configured Qwen3-4B/8B
     # vLLM outputs end at 33 and use transformer output 36 as the final state.
     return max(int(layer_id) for layer_id in target_layer_ids) + 3
@@ -1882,12 +1914,13 @@ def build_pipeline_commands(
             "use_logits": False,
         }
         bind_raw_hidden_contract(capture, expected)
-        if Path(config.model_path, "config.json").is_file():
-            depth = _target_final_layer_id(
-                config.model_path, config.vllm_aux_hidden_state_layer_ids
-            )
-            if capture.get("target_num_hidden_layers") != depth:
-                raise ValueError("Saved hidden target model depth mismatch")
+        # Fail closed on a broken local config here as well: silently skipping
+        # the depth check would let training proceed on hidden states that may
+        # not match the target model (RFC #169 §10). A missing local config is
+        # still skipped; saved-hidden normally pins a local snapshot anyway.
+        depth = _resolve_strict_local_depth(config.model_path)
+        if depth is not None and capture.get("target_num_hidden_layers") != depth:
+            raise ValueError("Saved hidden target model depth mismatch")
     consumer_internal.extend(
         [
             f"{_TQ_PREFIX}.expected_feature.algorithm={config.algorithm}",
