@@ -328,8 +328,9 @@ def write_window(directory, payload, plan):
         write_elapsed = time.perf_counter() - write_started
         started = time.perf_counter()
         mapping.flush()
-        with path.open("r+b") as stream:
-            os.fsync(stream.fileno())
+        if complete:
+            with path.open("r+b") as stream:
+                os.fsync(stream.fileno())
         flush_elapsed = time.perf_counter() - started
         del coverage, token_values, values, mapping
         step_key = (plan.get("run_id"), plan.get("global_step"))
@@ -403,6 +404,8 @@ def seal_short_window(directory, end):
             raise RuntimeError("Invalid window coverage shape")
         if not bool((coverage[:retained_rows] == 1).all()):
             return False
+    with path.open("r+b") as stream:
+        os.fsync(stream.fileno())
     metadata["clipped_end"] = end
     metadata["digests"] = {"window.safetensors": _sha(path)}
 

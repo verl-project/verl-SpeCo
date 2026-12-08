@@ -1374,3 +1374,9 @@ def test_reference_capture_rejects_unsupported_dtype(rollout_dtype, engine_dtype
             {"dtype": rollout_dtype},
             {"dtype": engine_dtype},
         )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, "auto"])
+def test_resolved_window_dtype_rejects_unsupported_values(dtype):
+    with pytest.raises(ValueError, match="requires BF16 or FP16"):
+        capture.validate_window_dtype(dtype)

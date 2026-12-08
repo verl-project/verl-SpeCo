@@ -54,10 +54,38 @@ def test_disabled_dispatch_diagnostics_keep_fast_path(monkeypatch, capsys):
         raise AssertionError("Disabled diagnostics must not enter timing span")
 
     monkeypatch.setattr(executor, "phase_span", unexpected_span)
-    identity = lambda x: x
+    def identity(value):
+        return value
+
     obj = executor.CallbackDrafterCollectionExecutor(*([identity] * 7))
     assert (
         obj._call("stage", identity, "payload", collection_id="collection-2-vllm")
         == "payload"
     )
     assert capsys.readouterr().out == ""
+
+
+def test_rollout_step_metrics_split_dispatch_without_verbose_diagnostics(monkeypatch):
+    monkeypatch.setenv("SPECO_CAPTURE_DIAGNOSTICS", "0")
+    metrics = {}
+
+    def identity(value):
+        return value
+
+    obj = executor.CallbackDrafterCollectionExecutor(
+        *([identity] * 7), rollout_timings=lambda: metrics
+    )
+
+    assert (
+        obj._call("stage", identity, "rollout", collection_id="collection-2-vllm")
+        == "rollout"
+    )
+    assert (
+        obj._call("stage", identity, "actor", collection_id="collection-2-oldlogprob")
+        == "actor"
+    )
+    assert set(metrics) == {
+        "timing_s/reference_dispatch_stage_submit_s",
+        "timing_s/reference_dispatch_stage_wait_s",
+    }
+    assert all(value >= 0 for value in metrics.values())

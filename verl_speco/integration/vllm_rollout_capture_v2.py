@@ -142,7 +142,7 @@ def capture_v2_rows(runner, state, result):
     )
 
 
-def install_v2_capture():
+def install_v2_capture(*, reference_enabled=False):
     try:
         from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     except ModuleNotFoundError as exc:
@@ -159,6 +159,18 @@ def install_v2_capture():
         raise RuntimeError(f"Incompatible V2 capture hooks: {missing}")
     add, remove = GPUModelRunner.add_requests, GPUModelRunner._remove_request
     tokens, sample = GPUModelRunner.sample_tokens, GPUModelRunner.sample
+
+    if reference_enabled:
+        from verl_speco.integration.vllm_rollout_capture import validate_window_dtype
+
+        original_init = GPUModelRunner.__init__
+
+        @functools.wraps(original_init)
+        def init(self, *args, **kwargs):
+            original_init(self, *args, **kwargs)
+            validate_window_dtype(self.model_config.dtype)
+
+        GPUModelRunner.__init__ = init
 
     @functools.wraps(add)
     def wrapped_add(self, scheduler_output, *args, **kwargs):

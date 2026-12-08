@@ -431,7 +431,9 @@ def _merge_evidence(result, reference):
 
 
 class RolloutSampleExportError(RuntimeError):
-    pass
+    def __init__(self, message, *, reason="export_error"):
+        super().__init__(message)
+        self.reason = reason
 
 
 class RolloutSampleTimeout(TimeoutError):
@@ -449,13 +451,21 @@ def _check_export_error(directory, plan):
     )
 
 
-def resolve_for_training(reference):
+def resolve_for_training(reference, *, on_skip=None):
     try:
         return resolve(reference)
     except (RolloutSampleExportError, OSError) as exc:
         if os.getenv("SPECO_CAPTURE_VERIFY_TRANSPORT") == "1":
             raise
-        logger.warning("Skipping rollout sample: %s", exc)
+        reason = getattr(exc, "reason", "io_error")
+        if on_skip is not None:
+            on_skip(reason)
+        logger.warning(
+            "[rollout reference] event=skip reason=%s sample=%s: %s",
+            reason,
+            reference.get("plan", {}).get("sample_id"),
+            exc,
+        )
         return None
 
 
@@ -547,7 +557,7 @@ def resolve(reference, timeout=120):
                     sealed = seal_short_window(directory, end)
                 except (SafetensorError, json.JSONDecodeError) as exc:
                     raise RolloutSampleExportError(
-                        "Could not decode short rollout window"
+                        "Could not decode short rollout window", reason="decode_error"
                     ) from exc
                 if not sealed:
                     logger.warning(
@@ -588,7 +598,7 @@ def resolve(reference, timeout=120):
                 break
             except json.JSONDecodeError as exc:
                 raise RolloutSampleExportError(
-                    "Could not decode rollout window manifest"
+                    "Could not decode rollout window manifest", reason="decode_error"
                 ) from exc
             except PermissionError:
                 if time.monotonic() >= deadline:
@@ -601,9 +611,11 @@ def resolve(reference, timeout=120):
     try:
         window, _ = load_window(directory)
     except WindowChecksumError as exc:
-        raise RolloutSampleExportError(str(exc)) from exc
+        raise RolloutSampleExportError(str(exc), reason="checksum_error") from exc
     except (SafetensorError, json.JSONDecodeError) as exc:
-        raise RolloutSampleExportError("Could not decode rollout window") from exc
+        raise RolloutSampleExportError(
+            "Could not decode rollout window", reason="decode_error"
+        ) from exc
     metadata = window["metadata"]
     if "budget" in reference and metadata.get("budget") != reference["budget"]:
         raise RuntimeError("Window reference reservation mismatch")

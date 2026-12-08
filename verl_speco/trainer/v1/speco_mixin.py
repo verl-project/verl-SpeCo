@@ -1018,12 +1018,10 @@ class SpecoV1Mixin(V1BubbleMixin):
         if not self._speco_async_rollout_capture_enabled():
             return
         import tempfile
-        from concurrent.futures import ThreadPoolExecutor, wait
+        from concurrent.futures import wait
+        from shutil import rmtree
         from pathlib import Path
 
-        self._speco_async_head_directory = tempfile.TemporaryDirectory(
-            prefix="speco-versioned-head-"
-        )
         self._speco_async_head_paths = {}
         # Bound disk usage by default and require an explicit budget for RAM.
         memory_heads = os.getenv("SPECO_ASYNC_HEAD_STORAGE", "disk")
@@ -1042,7 +1040,6 @@ class SpecoV1Mixin(V1BubbleMixin):
         )
         if async_write_max_bytes < 0:
             raise ValueError("SPECO_ASYNC_HEAD_WRITE_MAX_BYTES must be nonnegative")
-        writer = None
         pending_write = None
         memory_sizes = {}
         failed_publication_version = None
@@ -1055,31 +1052,31 @@ class SpecoV1Mixin(V1BubbleMixin):
         history = sample_max_age + 1
 
         closed = False
-        directory = self._speco_async_head_directory
+        # Explicit ownership prevents interpreter finalizers from removing files
+        # while a timed-out daemon writer can still be using them.
+        directory = Path(tempfile.mkdtemp(prefix="speco-versioned-head-"))
+        self._speco_async_head_directory = directory
 
         def close_snapshots():
-            nonlocal closed, pending_write, writer
+            nonlocal closed, pending_write
             closed = True
-            if writer is not None:
-                if pending_write is not None:
-                    _, _, future = pending_write
-                    _, unfinished = wait([future], timeout=30)
-                    if unfinished:
-                        writer.shutdown(wait=False)
-                        raise TimeoutError(
-                            f"Async target head writer still active; preserved {directory.name}"
-                        )
-                    try:
-                        future.result()
-                    except Exception:
-                        logger.exception(
-                            "Background target head write failed during shutdown"
-                        )
-                    pending_write = None
-                writer.shutdown(wait=True)
-                writer = None
+            if pending_write is not None:
+                _, _, future = pending_write
+                _, unfinished = wait([future], timeout=30)
+                if unfinished:
+                    raise TimeoutError(
+                        f"Async target head writer still active; preserved {directory}"
+                    )
+                try:
+                    future.result()
+                except Exception:
+                    logger.exception(
+                        "Background target head write failed during shutdown"
+                    )
+                pending_write = None
+            if directory.exists():
+                rmtree(directory)
             self._speco_async_head_paths.clear()
-            directory.cleanup()
 
         self._speco_close_async_head_snapshots = close_snapshots
 
@@ -1128,9 +1125,10 @@ class SpecoV1Mixin(V1BubbleMixin):
                 from verl_speco.integration.tensor_wire import (
                     copy_versioned_head,
                     save_versioned_head,
+                    submit_versioned_head,
                 )
 
-                nonlocal failed_publication_version, pending_write, writer
+                nonlocal failed_publication_version, pending_write
                 nonlocal publishing_async_version
                 if closed:
                     raise RuntimeError("Async target head snapshots are closed")
@@ -1184,7 +1182,7 @@ class SpecoV1Mixin(V1BubbleMixin):
                         )
                     payload = dict(payload)
                     payload["source_target_version"] = version
-                    path = Path(self._speco_async_head_directory.name) / f"{version}.pt"
+                    path = directory / f"{version}.pt"
                     if max_head_bytes or memory_heads == "disk":
                         from shutil import disk_usage
 
@@ -1239,17 +1237,7 @@ class SpecoV1Mixin(V1BubbleMixin):
                         memory_sizes[version] = required_bytes
                     elif not memory_sizes and required_bytes <= async_write_max_bytes:
                         snapshot = copy_versioned_head(payload)
-                        if writer is None:
-                            writer = ThreadPoolExecutor(
-                                max_workers=1, thread_name_prefix="speco-head"
-                            )
-                        directory = self._speco_async_head_directory
-
-                        def persist(path, snapshot, directory):
-                            # Keep the temporary directory alive until the write ends.
-                            save_versioned_head(path, snapshot)
-
-                        future = writer.submit(persist, path, snapshot, directory)
+                        future = submit_versioned_head(path, snapshot)
                         pending_write = (version, path, future)
                         memory_sizes[version] = required_bytes
                         self._speco_async_head_paths[version] = snapshot
@@ -1324,7 +1312,18 @@ class SpecoV1Mixin(V1BubbleMixin):
 
     def on_init_end(self):
         self._speco_install_async_head_snapshots()
-        result = super().on_init_end()
+        try:
+            result = super().on_init_end()
+        except BaseException:
+            close_heads = self.__dict__.get("_speco_close_async_head_snapshots")
+            if close_heads is not None:
+                try:
+                    close_heads()
+                except Exception:
+                    logger.exception(
+                        "Async target head cleanup failed after init failure"
+                    )
+            raise
         online_drafter = bool(
             self.config.actor_rollout_ref.rollout.get("drafter", {}).get(
                 "enable_drafter_training", False
@@ -1796,6 +1795,13 @@ class SpecoV1Mixin(V1BubbleMixin):
         worker_group.init_model()
         self.attach_speco_worker_group(worker_group)
 
+    def _speco_resolve_reference_for_training(self, reference):
+        from collections import deque
+        from verl_speco.integration.rollout_reference import resolve_for_training
+
+        reasons = self.__dict__.setdefault("_speco_reference_skip_reasons", deque())
+        return resolve_for_training(reference, on_skip=reasons.append)
+
     def _speco_v1_batch_data(self, batch):
         import transfer_queue as tq
         from verl.protocol import DataProto
@@ -1846,8 +1852,6 @@ class SpecoV1Mixin(V1BubbleMixin):
             ).get("collect_hidden_states_from_vllm", False)
         )
         if rollout_capture:
-            from verl_speco.integration.rollout_reference import resolve_for_training
-
             if os.getenv("SPECO_CAPTURE_DIAGNOSTICS") == "1":
                 rows = []
                 for index, cell in enumerate(request_fields):
@@ -1920,7 +1924,9 @@ class SpecoV1Mixin(V1BubbleMixin):
                     signatures[identity] = signature
                     if identity not in cache:
                         if prefetcher is None:
-                            cache[identity] = resolve_for_training(reference)
+                            cache[identity] = (
+                                self._speco_resolve_reference_for_training(reference)
+                            )
                         else:
                             key = prefetcher.identity(reference)
                             cache[identity] = (
@@ -2117,13 +2123,12 @@ class SpecoV1Mixin(V1BubbleMixin):
             import transfer_queue as tq
             from verl_speco.integration.rollout_reference import (
                 ReferencePrefetcher,
-                resolve_for_training,
             )
 
             prefetcher = self.__dict__.get("_speco_reference_prefetcher")
             if prefetcher is None:
                 prefetcher = self._speco_reference_prefetcher = ReferencePrefetcher(
-                    resolver=resolve_for_training
+                    resolver=self._speco_resolve_reference_for_training
                 )
             controls = tq.kv_batch_get(
                 keys=batch.keys,
@@ -2374,6 +2379,10 @@ class SpecoV1Mixin(V1BubbleMixin):
                 metrics["timing_s/reference_ack_submit"] = (
                     time.perf_counter() - submit_started
                 )
+            reasons = self.__dict__.get("_speco_reference_skip_reasons")
+            while reasons:
+                key = f"drafter/reference_skipped_{reasons.popleft()}"
+                metrics[key] = metrics.get(key, 0) + 1
             metrics["timing_s/drafter_rollout_receive_store"] = (
                 time.perf_counter() - collection_started
             )

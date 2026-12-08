@@ -5819,7 +5819,11 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
             if str(capture_config.get("speculative_algorithm", "")).upper() == "DSPARK":
                 patch_vllm_dspark_registry_aliases()
                 patch_vllm_dspark_runtime()
-            install_runner_capture()
+            install_runner_capture(
+                reference_enabled=bool(
+                    (capture_config.get("training") or {}).get("vllm_capture_reference")
+                )
+            )
         # Spawned model workers need their own capture hooks. Installing on the
         # frontend/EngineCore class alone does not survive every vLLM launcher.
         if spec_opd_enabled(_load_env_drafter_config().get("training", {})):

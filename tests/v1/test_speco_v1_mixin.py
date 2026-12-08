@@ -2041,15 +2041,14 @@ def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(
         from verl_speco.integration import tensor_wire
 
         release, finished, reaped = Event(), Event(), Event()
-        from concurrent.futures import ThreadPoolExecutor
+        submit_head = tensor_wire.submit_versioned_head
 
-        class TrackingExecutor(ThreadPoolExecutor):
-            def submit(self, *args, **kwargs):
-                future = super().submit(*args, **kwargs)
-                future.add_done_callback(lambda _: reaped.set())
-                return future
+        def track_submit(*args, **kwargs):
+            future = submit_head(*args, **kwargs)
+            future.add_done_callback(lambda _: reaped.set())
+            return future
 
-        monkeypatch.setattr("concurrent.futures.ThreadPoolExecutor", TrackingExecutor)
+        monkeypatch.setattr(tensor_wire, "submit_versioned_head", track_submit)
         save = tensor_wire.save_versioned_head
 
         def blocked_save(path, payload):
@@ -2075,7 +2074,7 @@ def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(
             assert not finished.is_set()
             head = load_versioned_head(trainer._speco_async_head_paths[0], 0)
             assert head["weight"].item() == 1
-            directory = Path(trainer._speco_async_head_directory.name)
+            directory = Path(trainer._speco_async_head_directory)
             if not background_failure:
                 with pytest.raises(TimeoutError, match="writer still active"):
                     trainer._speco_close_async_head_snapshots()
@@ -2098,7 +2097,7 @@ def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(
             assert finished.wait(10)
             assert reaped.wait(10)
             trainer._speco_close_async_head_snapshots()
-            assert not Path(trainer._speco_async_head_directory.name).exists()
+            assert not Path(trainer._speco_async_head_directory).exists()
         return
     trainer._speco_install_async_head_snapshots()
     try:
@@ -2114,7 +2113,7 @@ def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(
                     trainer.checkpoint_manager.update_weights(0)
             assert calls == ["snapshot"]
             assert not trainer._speco_async_head_paths
-            assert not list(Path(trainer._speco_async_head_directory.name).iterdir())
+            assert not list(Path(trainer._speco_async_head_directory).iterdir())
         if storage == "disk":
             import shutil
 
@@ -2125,6 +2124,7 @@ def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(
             assert not trainer._speco_async_head_paths
             assert all(call == "snapshot" for call in calls)
         if storage == "disk":
+            trainer._speco_close_async_head_snapshots()
             with monkeypatch.context() as patch:
                 patch.setenv("SPECO_ASYNC_HEAD_MAX_BYTES", "1")
                 trainer.checkpoint_manager.update_weights = publish
@@ -2132,6 +2132,7 @@ def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(
                 with pytest.raises(RuntimeError, match="configured_max_bytes=1"):
                     trainer.checkpoint_manager.update_weights(0)
                 assert ("publish", 0) not in calls
+                trainer._speco_close_async_head_snapshots()
             trainer.checkpoint_manager.update_weights = publish
             trainer._speco_install_async_head_snapshots()
         calls.clear()
@@ -2166,7 +2167,7 @@ def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(
         late_head = load_versioned_head(trainer._speco_async_head_paths[0], 0)
         assert late_head["weight"].item() == 1
         if storage == "memory":
-            assert not list(Path(trainer._speco_async_head_directory.name).iterdir())
+            assert not list(Path(trainer._speco_async_head_directory).iterdir())
         trainer.global_steps = history + 1
         trainer._speco_rollout_collected_target = (trainer.global_steps, 0)
         trainer.checkpoint_manager.update_weights(history + 1)
@@ -2188,7 +2189,7 @@ def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(
                 assert trainer._speco_async_head_paths[0] == old_path
                 assert old_path.is_file()
         trainer.checkpoint_manager.update_weights(history + 2)
-        assert not (Path(trainer._speco_async_head_directory.name) / "0.pt").exists()
+        assert not (Path(trainer._speco_async_head_directory) / "0.pt").exists()
         assert 0 not in trainer._speco_async_head_paths
         import asyncio
 
@@ -2204,7 +2205,7 @@ def test_async_rollout_head_snapshot_precedes_publication_and_is_immutable(
                 trainer.checkpoint_manager.update_weights(version)
         assert calls == before_retry
     finally:
-        trainer._speco_async_head_directory.cleanup()
+        trainer._speco_close_async_head_snapshots()
 
 
 @pytest.mark.parametrize("mode", ["sync", "colocate_async", "separate_async"])

@@ -69,6 +69,15 @@ def enabled(config: Any) -> bool:
     return bool((config.get("training") or {}).get(CAPTURE_FLAG, False))
 
 
+def validate_window_dtype(dtype: Any, *, allow_auto: bool = False) -> None:
+    normalized = str(dtype).lower().removeprefix("torch.")
+    supported = {"bfloat16", "bf16", "float16", "fp16", "half"}
+    if normalized not in supported and not (allow_auto and normalized == "auto"):
+        raise ValueError(
+            f"Rollout window capture requires BF16 or FP16 dtype, got {dtype}"
+        )
+
+
 def validate_config(drafter: Any, rollout: Any, engine: Any) -> None:
     training = (drafter.get("training") or {}) if drafter else {}
     if not enabled(drafter):
@@ -79,9 +88,7 @@ def validate_config(drafter: Any, rollout: Any, engine: Any) -> None:
         dtype = engine.get("dtype")
         if dtype is None or str(dtype).lower() == "auto":
             dtype = rollout.get("dtype", "auto")
-        dtype = str(dtype or "auto").lower().removeprefix("torch.")
-        if dtype not in {"auto", "bfloat16", "bf16", "float16", "fp16", "half"}:
-            raise ValueError("Rollout window capture requires BF16 or FP16 dtype")
+        validate_window_dtype(dtype or "auto", allow_auto=True)
     spec = engine.get("speculative_config") or {}
     if spec.get("method") == "extract_hidden_states":
         raise ValueError(
@@ -1133,7 +1140,7 @@ def _submit_capture_group(
                 queue.release(size, task_done=slots)
 
 
-def install_runner_capture() -> None:
+def install_runner_capture(*, reference_enabled: bool = False) -> None:
     """Install before model loading in each vLLM worker process."""
     from importlib.metadata import version
     from packaging.version import Version
@@ -1153,7 +1160,7 @@ def install_runner_capture() -> None:
 
     from verl_speco.integration.vllm_rollout_capture_v2 import install_v2_capture
 
-    install_v2_capture()
+    install_v2_capture(reference_enabled=reference_enabled)
     if getattr(GPUModelRunner, "_speco_capture_installed", False):
         return
     missing = [
@@ -1176,6 +1183,8 @@ def install_runner_capture() -> None:
             "runner_init class=%s version=%s", type(self).__qualname__, installed
         )
         config = self.vllm_config
+        if reference_enabled:
+            validate_window_dtype(config.model_config.dtype)
         if (
             getattr(config.speculative_config, "method", None)
             == "extract_hidden_states"

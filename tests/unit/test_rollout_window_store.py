@@ -311,13 +311,23 @@ def test_reference_rejects_another_run_before_loading_files(tmp_path, monkeypatc
         reference.resolve(handle)
 
 
-def test_sparse_window_flushes_once_and_rejects_conflicting_fragment(
+def test_sparse_window_flushes_fragments_and_fsyncs_only_at_publication(
     tmp_path, monkeypatch
 ):
     import numpy as np
 
     monkeypatch.setattr(capture, "capture_root", lambda: tmp_path)
     monkeypatch.setenv("SPECO_CAPTURE_VERIFY_TRANSPORT", "1")
+    import os
+
+    syncs = []
+    original_fsync = os.fsync
+
+    def fsync(fd):
+        syncs.append(fd)
+        return original_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
     flushes = []
     original = np.memmap.flush
 
@@ -336,7 +346,8 @@ def test_sparse_window_flushes_once_and_rejects_conflicting_fragment(
         "last_hidden_norm": "post_norm",
     }
     write_window(tmp_path, payload, plan)
-    assert not flushes
+    assert len(flushes) == 1
+    assert not syncs
     with pytest.raises(RuntimeError, match="Conflicting"):
         write_window(tmp_path, {**payload, "positions": torch.tensor([1, 1])}, plan)
     write_window(
@@ -351,7 +362,8 @@ def test_sparse_window_flushes_once_and_rejects_conflicting_fragment(
     )
     result, _ = load_window(tmp_path)
     assert result["token_ids"].tolist() == [10, 11, 12]
-    assert len(flushes) == 1
+    assert len(flushes) == 2
+    assert len(syncs) == 1
 
 @pytest.mark.parametrize("sparse", [False, True])
 def test_overlapping_prefix_keeps_exact_conflict_position(tmp_path, monkeypatch, sparse):

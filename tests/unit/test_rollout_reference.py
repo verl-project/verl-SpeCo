@@ -185,7 +185,7 @@ def test_orphan_recovery_requires_stopped_run():
 
 @pytest.mark.parametrize("verify", [False, True])
 def test_corrupt_published_window_respects_strict_mode(
-    window_reference, monkeypatch, verify
+    window_reference, monkeypatch, verify, caplog
 ):
     handle, directory = window_reference
     assert (directory / "window.ready").is_file()
@@ -197,7 +197,10 @@ def test_corrupt_published_window_respects_strict_mode(
         with pytest.raises(reference.RolloutSampleExportError, match="checksum"):
             reference.resolve_for_training(handle)
     else:
-        assert reference.resolve_for_training(handle) is None
+        reasons = []
+        assert reference.resolve_for_training(handle, on_skip=reasons.append) is None
+        assert reasons == ["checksum_error"]
+        assert "reason=checksum_error" in caplog.text
     assert path.exists()
 
 

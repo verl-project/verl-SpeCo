@@ -164,6 +164,25 @@ def copy_versioned_head(payload):
     return deepcopy(payload)
 
 
+def submit_versioned_head(path, payload):
+    """Write one snapshot without registering a Python exit-time thread join."""
+    from concurrent.futures import Future
+    from threading import Thread
+
+    future = Future()
+
+    def persist():
+        try:
+            save_versioned_head(path, payload)
+        except BaseException as exc:
+            future.set_exception(exc)
+        else:
+            future.set_result(None)
+
+    Thread(target=persist, name="speco-head", daemon=True).start()
+    return future
+
+
 def save_versioned_head(path, payload):
     """Keep the Ray wire representation off the pickle path for local snapshots."""
     path = Path(path)

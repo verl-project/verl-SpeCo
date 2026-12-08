@@ -933,6 +933,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 finalize_submit=self.speco_finalize_rollout_features,
                 resolve=self._ray_get_if_needed,
                 phase_timing=self._speco_rollout_idle_worker_enabled(),
+                rollout_timings=lambda: self.__dict__.get(
+                    "_speco_reference_dispatch_timings"
+                ),
             )
         )
         self._speco_bind_publish_executor()

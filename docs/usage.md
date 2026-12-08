@@ -298,6 +298,20 @@ rows required to keep a sample. The GPU example uses a 512-row window and a
 64-row minimum, so terminal short responses with enough rows can be retained.
 The default minimum is 512 rows.
 
+To check shared-filesystem visibility before co-training across hosts, set
+`SPECO_CAPTURE_EXPORT_ROOT` on each host to the same dedicated shared directory.
+From the repository root, run the writer on host A and pass the printed sample
+ID to the reader on host B.
+
+```bash
+python -m tests.special_sanity.probe_rollout_shared_window write
+python -m tests.special_sanity.probe_rollout_shared_window read SAMPLE_ID
+```
+
+The reader checks the 100-row short window and verifies that ACK releases its
+reservation. This probe exercises storage visibility and recovery on the
+selected hosts. It does not measure co-train throughput.
+
 The worker exports accepted hidden rows into file-backed windows. TransferQueue
 carries the reference. The trainer can prefetch it during actor old-logprob
 compute and, with `training.vllm_capture_pending_policy=defer`, finish
