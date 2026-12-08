@@ -194,7 +194,8 @@ DFLASH2_SELECTOR_LOSS_WEIGHT=${DFLASH2_SELECTOR_LOSS_WEIGHT:-1.0}
 PACKING_ENABLE=${PACKING_ENABLE:-true}
 PACKING_MAX_LEN=${PACKING_MAX_LEN:-0}
 
-SPECULATIVE_CONFIG=$(printf '{"method":"extract_hidden_states","num_speculative_tokens":1,"draft_model_config":{"hf_config":{"eagle_aux_hidden_state_layer_ids":%s}}}' "${VLLM_HIDDEN_STATE_LAYER_IDS}")
+VLLM_AUX_HIDDEN_STATE=${VLLM_AUX_HIDDEN_STATE:-block_input}
+SPECULATIVE_CONFIG=$(printf '{"method":"extract_hidden_states","num_speculative_tokens":1,"draft_model_config":{"hf_config":{"aux_hidden_state":"%s","eagle_aux_hidden_state_layer_ids":%s}}}' "${VLLM_AUX_HIDDEN_STATE}" "${VLLM_HIDDEN_STATE_LAYER_IDS}")
 
 VLLM_PIDS=()
 cleanup_vllm() {

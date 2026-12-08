@@ -658,6 +658,8 @@ def test_qwen4_dflash2_backend_e2e_no_final_norm_training_mixed_dtype_and_export
     assert exported_cfg["rms_norm_eps"] == pytest.approx(1e-6)
     assert exported_cfg["target_layer_ids"] == [1, 9, 19, 29, 36]
     assert exported_cfg["eagle_aux_hidden_state_layer_ids"] == [2, 10, 20, 30, 37]
+    assert exported_cfg["aux_hidden_state"] == "block_input"
+    assert exported_cfg["dflash_config"]["aux_hidden_state"] == "block_input"
     assert exported_cfg["dflash_config"]["block_size"] == 4
     assert exported_cfg["dflash_config"]["conv_kernel_size"] == 2
     assert exported_cfg["dflash_config"]["conv_group_size"] == 16
@@ -717,3 +719,48 @@ def test_qwen4_dflash2_backend_e2e_no_final_norm_training_mixed_dtype_and_export
         )
         assert torch.equal(path_a, path_b)
         assert torch.equal(cands_a, cands_b)
+
+
+def test_qwen4_dflash2_warm_start_null_num_target_layers():
+    """Pretrained DFlash2 configs with ``num_target_layers: null`` must resolve to target depth."""
+    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainerBackend
+    from verl_speco.models.dflash2 import DFlash2Config
+
+    cfg = SimpleNamespace(
+        rollout=SimpleNamespace(
+            drafter=SimpleNamespace(training={"dflash2_num_target_layers": 5})
+        )
+    )
+    backend = DFlash2TrainerBackend(cfg, SimpleNamespace(path="/unused"))
+    draft_cfg = DFlash2Config.from_dflash2_dict(
+        {
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "vocab_size": 64,
+            "num_target_layers": None,
+            "target_hidden_size": 32,
+            "target_num_hidden_layers": 40,
+            "aux_hidden_state": "block_input",
+            "dflash_config": {
+                "block_size": 8,
+                "mask_token_id": 63,
+                "target_layer_ids": [19, 23, 27, 31, 35],
+            },
+        }
+    )
+    target_hf_config = SimpleNamespace(
+        text_config=SimpleNamespace(hidden_size=32, num_hidden_layers=40)
+    )
+    backend._normalize_dflash_config(
+        draft_cfg,
+        target_hf_config=target_hf_config,
+        normalized_state=None,
+        spec_model_path="<null-num-target-layers-dflash2>",
+    )
+    assert draft_cfg.num_target_layers == 40
+    assert draft_cfg.num_context_layers == 5
+    assert draft_cfg.target_layer_ids == [19, 23, 27, 31, 35]
