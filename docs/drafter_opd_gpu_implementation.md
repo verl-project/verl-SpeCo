@@ -1,6 +1,6 @@
 # Draft-OPD GPU L1 实现说明
 
-Last updated: 12/07/2026
+Last updated: 12/08/2026
 
 日期：2026-11-04。代码范围：仅 verl-SpeCo。支持 DFlash 和标准 anchor-as-first DSpark。
 
@@ -459,6 +459,8 @@ Do not attribute the reported differences solely to trace anchors or treat the
 new scripts as reproducing those exact numbers. Default DSpark comparisons are
 **Draft-OPD + full-vocab E2E-TV + mixed anchors versus the native recipe**.
 Even matched full-vocab comparisons retain anchor/objective differences.
+These tables are historical descriptions only, not acceptance evidence for this
+PR or a reproducible baseline for future comparisons.
 
 The current comparison tool uses `examples/dspark_mrv2/run_qwen3-4b_drafter_dspark_`
 `{colocate,separate}_async_vllm.sh` for both DSpark arms. The separate MRV2
@@ -486,4 +488,14 @@ repeated optimizer draws may revisit an item. Missing legacy revision fields
 are skipped and counted, while malformed present values fail with context.
 Natural non-abort drain retains unlimited waiting by default; abort drain has
 a 120-second total deadline. Core/external abort finalization releases scheduler
-request statistics even when no further scheduling step occurs.
+request statistics even when no further scheduling step occurs. `finish_requests(None)`
+keeps upstream's finish-all semantics. External finishes transfer summaries to
+request trace headers; internal finishes retain counters until terminal outputs
+carry them, including error outputs without a worker row.
+
+Separate-async proximal-head caching is gated by the final local update and the
+training interval, not by the eventual `training_plan.launch`. Collection has not
+yet reached drafter-buffer preflight at export time. A later no-launch plan can
+leave one unused head copy; this prefetch avoids an additional full-model CPU
+snapshot swap when training does launch. Sync/colocate and collections outside
+that interval do not make this speculative copy.

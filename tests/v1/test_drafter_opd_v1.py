@@ -676,6 +676,10 @@ def test_engine_abort_delivers_verified_prefix_and_resumes_at_prefill(
             # same request ID can start with fresh counters after resume.
             scheduler.schedule()
             assert not runtime._speco_vllm_request_stats_store(scheduler)
+            # Reusing an ID starts a real new request before recording counters.
+            scheduler.requests["internal"] = SimpleNamespace(
+                prompt_token_ids=prompt, _output_token_ids=[], is_finished=lambda: False
+            )
             scheduler.make_spec_decoding_stats(None, 1, 0, {}, "internal")
             assert runtime._speco_vllm_request_stats_store(scheduler)["internal"]["verify_rounds"] == 1
             scheduler.finish_requests("internal", "aborted")
@@ -1014,3 +1018,33 @@ def test_both_startup_validators_reject_simultaneous_opd(mode):
     for validate in (SpecoV1Mixin._speco_validate_v1_training_config, validate_specopd_config):
         with pytest.raises(ValueError, match="only one"):
             validate(cfg)
+
+
+def test_separate_head_prefetch_can_precede_no_launch_plan():
+    # Collection runs before feature ingestion and scheduler preflight. An
+    # interval match may prefetch once even when preflight later finds no batch.
+    events = []
+    trainer = SpecoV1Mixin()
+    trainer.config = config()
+    trainer.config.trainer.v1.trainer_mode = "separate_async"
+    trainer.config.actor_rollout_ref.rollout.drafter.training.training_interval_steps = 2
+    trainer.global_steps = 2
+    trainer.local_trigger_step = 1
+    trainer.parameter_sync_step = 2
+    trainer._ray_get_if_needed = lambda value: value
+    trainer._first_non_null = SpecoRayPPOTrainer._first_non_null
+    trainer._speco_drafter_training_config = lambda: trainer.config.actor_rollout_ref.rollout.drafter.training
+    trainer.actor_rollout_wg = SimpleNamespace(
+        compute_log_prob=lambda control: events.append("logprob") or "logprob",
+        save_model_to_cpu=lambda slot: events.append(("save", slot)),
+        restore_model_from_cpu=lambda slot: events.append(("restore", slot)),
+        clear_cpu_model=lambda slot: events.append(("clear", slot)),
+        get_actor_lm_head_weight=lambda rows, **kwargs: events.append("head") or ["head-payload"],
+    )
+    assert trainer._speco_compute_collection_log_prob(None) == "logprob"
+    assert events == [("save", 1), ("restore", 0), "logprob", "head", ("restore", 1), ("clear", 1)]
+    assert trainer._speco_v1_opd_head_version == 2
+    before = list(events)
+    plan = SimpleNamespace(launch=False, reason="no_trainable_batch")
+    assert trainer._speco_start_target_lm_head_weight_sync(plan) == ({"drafter/target_lm_head_synced": 0}, None)
+    assert events == before  # No second export, swap, or worker sync on no-launch.

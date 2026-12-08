@@ -2088,7 +2088,9 @@ class SpecoV1Mixin(V1BubbleMixin):
                 key = int(self.global_steps)
                 # Sync/colocate prepare the head before updating the actor.
                 # Separate-async needs a proximal head only at the final local
-                # update, on training opportunities. Other collections need no copy.
+                # update, when the training interval matches. The collection
+                # has not reached the drafter buffer/preflight yet, so an eventual
+                # no-launch plan can still leave one unused proximal-head copy.
                 cache_head = (
                     self.config.trainer.v1.get("trainer_mode", "sync")
                     == "separate_async"

@@ -3163,9 +3163,17 @@ def patch_vllm_request_acceptance_stats() -> bool:
                 snapshots = snapshot_verify_step(
                     self, scheduler_output, model_runner_output
                 )
-            engine_core_outputs = original_update_from_output(
-                self, scheduler_output, model_runner_output
-            )
+            # Scheduler error handling can finish requests before constructing
+            # their terminal outputs. Keep their counters until those outputs
+            # carry the summary, including the last verification step.
+            update_depth = getattr(self, "_speco_request_stats_update_depth", 0)
+            self._speco_request_stats_update_depth = update_depth + 1
+            try:
+                engine_core_outputs = original_update_from_output(
+                    self, scheduler_output, model_runner_output
+                )
+            finally:
+                self._speco_request_stats_update_depth = update_depth
             if capture:
                 from verl_speco.integration.verify_trace import (
                     TRACE_DELTA_KEY,
@@ -3295,12 +3303,50 @@ def patch_vllm_request_acceptance_stats() -> bool:
     ):
 
         def patched_finish_requests(self, request_ids, *args, **kwargs):
-            # External/core aborts may never emit a scheduler terminal output.
-            # Release their accumulated evidence after the scheduler finishes
-            # them, even if no subsequent schedule() is called before sleep.
-            ids = [request_ids] if isinstance(request_ids, str) else list(request_ids)
+            # None means finish all (EngineCore pause/sleep with mode=abort).
+            # Preserve it for upstream; materialize only explicit ID iterables.
+            ids = (
+                None
+                if request_ids is None
+                else [request_ids]
+                if isinstance(request_ids, str)
+                else list(request_ids)
+            )
+            updating = bool(getattr(self, "_speco_request_stats_update_depth", 0))
+            requests = getattr(self, "requests", {})
+            # Older schedulers return None. Retain request objects so we can
+            # identify actual completions and preserve their core-output headers.
+            before = (
+                {
+                    rid: requests[rid]
+                    for rid in (requests if ids is None else ids)
+                    if rid in requests
+                }
+                if not updating
+                else {}
+            )
             result = original_finish_requests(self, ids, *args, **kwargs)
-            _pop_vllm_request_stats_for_ids(self, ids)
+            if updating:
+                # patched_update_from_output attaches and consumes the summary.
+                return result
+            if result is not None:
+                completed = {request.request_id: request for request in result}
+            else:
+                remaining = getattr(self, "requests", {})
+                completed = {
+                    rid: request
+                    for rid, request in before.items()
+                    if rid not in remaining
+                    or (
+                        callable(getattr(request, "is_finished", None))
+                        and request.is_finished()
+                    )
+                }
+            summaries, _ = _pop_vllm_request_stats_for_ids(self, completed)
+            for rid, summary in summaries.items():
+                # External finishes can still produce core terminal outputs.
+                # Move evidence to their headers before releasing the store.
+                _attach_vllm_request_stats_to_trace_headers(completed[rid], summary)
             return result
 
         setattr(patched_finish_requests, "_speco_request_acceptance_stats", True)

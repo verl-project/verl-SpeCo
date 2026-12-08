@@ -1,6 +1,6 @@
 # Draft-OPD 适配 verl V1 Trainer 设计文档
 
-Last updated: 2026-12-07
+Last updated: 2026-12-08
 
 状态：草案 v0.1。范围：把已在 legacy trainer（`SpecoRayPPOTrainer`）上交付的 Draft-OPD L1（真实验证轨迹 + CE/E2E-TV，可叠加 VAT）接入 `--config-name=speco_v1_trainer` 的 V1 trainer（上游 `release/v0.9.0` 的 `verl.trainer.ppo.v1`）。
 前置文档：`docs/draft_opd_vat_spark_design.md`（算法设计）、`docs/drafter_opd_gpu_implementation.md`（legacy L1 实现）、`docs/bubble_time_v1.md`（V1 生命周期）。
@@ -245,13 +245,17 @@ objective 参数也在 worker 创建前拒绝。
 - batch 转换先跳过 padding、空 prompt、长度不足 `train_rows + 1` 的 response，
   再校验 trace 与版本。空 abort 不贡献 trace turn；可收集行缺 trace 仍报错，附带
   step、batch index 和 request ID。
-- separate_async 只在最后一个 local update 的训练机会缓存 proximal head。
-  sync/colocate 使用 actor update 前已有的 head 导出；无训练机会的 collection 不导出。
+- separate_async 只在最后一个 local update、匹配 training interval 时预取 proximal head。
+  此时特征尚未入库，实际 training plan 尚未生成；即使稍后数据不足、plan 不 launch，
+  仍可能有一次未使用的完整 head 导出。保留预取以避免 proximal 整模型额外 CPU 换入换出。
+  sync/colocate 使用 actor update 前已有的 head 导出；不匹配 interval 的 collection 不导出。
   缓存与正常导出均使用全词表和 VeOmni/NPU 的 `keep_model_on_device` 语义。
 - abort drain 默认有 120 秒总时限（含 abort RPC）；非 abort 的自然 drain 默认不设时限。
   可显式提供正数 timeout；超时报 active request 数及两种 revision。
-- 外部/core abort 的 scheduler `finish_requests` 钩子清理 request store，不依赖再次
-  schedule；后续 finished-ID 清理幂等。streaming delta 不清理活跃请求。
+- scheduler `finish_requests(None)` 保留上游的“结束全部请求”语义。外部/core finish
+  将 summary 转移到已完成请求的 trace header 后清理 store，不依赖再次 schedule；
+  scheduler update 内部 finish 则等待 terminal output 附带完整 counters/trace 后再清理。
+  后续 finished-ID 清理幂等，streaming delta 不清理活跃请求。
 - `get_training_data_status/stats` 不记录 replay filter 次数。`opd/replay_*` 表示
   每次训练 batch 准备中候选池的过滤访问次数，同一 item 可被多次访问；不是消费量或
   唯一样本数。多 worker 汇总保持 **per-worker mean**，避免 TP/SP 复制样本被求和放大。
