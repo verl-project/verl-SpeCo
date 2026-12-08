@@ -53,7 +53,7 @@ from verl_speco.draft_train_launcher import (
 from verl_speco.integration.oldlogprob_layer_ids import (
     resolve_drafter_hidden_states_layout,
 )
-from verl_speco.producer.target_config import resolve_local_num_hidden_layers
+from verl_speco.producer.target_config import resolve_strict_local_num_hidden_layers
 from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
 
 
@@ -626,40 +626,21 @@ def _verify_local_model_cache(source: str, cache: str) -> None:
 
 
 def _resolve_strict_local_depth(model_path: str) -> int | None:
-    """Resolve a local target depth, failing closed on a broken local config.
+    """Resolve a local target depth, failing closed on broken local snapshots.
 
-    Returns the depth when the shared resolver succeeds, ``None`` when there is
-    no local ``config.json`` at all (e.g. a dry-run or registry model id), and
-    raises ``ValueError`` when a local ``config.json`` exists but exposes no
-    usable positive ``num_hidden_layers``.
+    Returns the depth when the central strict resolver succeeds and ``None``
+    for non-local identifiers (dry-run, registry id). Existing local
+    directories without a ``config.json``, local configs without a usable
+    depth, and missing absolute local paths all raise ``ValueError``.
 
-    The shared resolver (``verl_speco.producer.target_config``) stays lenient
-    for the TQ Producer's ``AutoConfig`` path, but the launcher must not guess:
-    neither the ``max(target_layer_ids) + 3`` heuristic (online) nor silently
-    skipping the saved-hidden depth check can reproduce the true depth, and
-    both would let training proceed on a depth that may disagree with the
-    Producer. Failing closed keeps the bug at launch time (RFC #169 §5.4, §10).
+    The launcher must not guess: neither the ``max(target_layer_ids) + 3``
+    heuristic (online) nor silently skipping the saved-hidden depth check can
+    reproduce the true depth, and both would let training proceed on a depth
+    that may disagree with the Producer. Failing closed keeps the bug at launch
+    time (RFC #169 §5.4, §10).
     """
 
-    depth = resolve_local_num_hidden_layers(model_path)
-    if depth is not None:
-        return depth
-
-    model_dir = Path(model_path)
-    config_path = model_dir / "config.json"
-    if config_path.is_file():
-        raise ValueError(
-            "Target model config %s exists but exposes no usable positive "
-            "num_hidden_layers (a positive integer under text_config or at the "
-            "top level is required)" % config_path
-        )
-    if model_dir.is_dir():
-        raise ValueError(
-            "Target model directory %s has no config.json; refusing the "
-            "max(target_layer_ids) + 3 fallback for an existing local directory"
-            % model_dir
-        )
-    return None
+    return resolve_strict_local_num_hidden_layers(model_path)
 
 
 def _target_final_layer_id(model_path: str, target_layer_ids: Sequence[int]) -> int:

@@ -34,6 +34,7 @@ import pytest
 from verl_speco.producer.target_config import (
     resolve_local_num_hidden_layers,
     resolve_num_hidden_layers_from_config,
+    resolve_strict_local_num_hidden_layers,
 )
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -199,6 +200,19 @@ def test_missing_local_config_returns_none(tmp_path: Path) -> None:
 
     assert resolve_local_num_hidden_layers(empty) is None
     assert resolve_local_num_hidden_layers(tmp_path / "does-not-exist") is None
+
+
+def test_strict_resolver_handles_local_and_non_local_paths(tmp_path: Path) -> None:
+    model_dir = _write_config(tmp_path / "valid", {"num_hidden_layers": 36})
+    assert resolve_strict_local_num_hidden_layers(model_dir) == 36
+    assert resolve_strict_local_num_hidden_layers("Qwen/Qwen3-4B") is None
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(ValueError, match="has no config.json"):
+        resolve_strict_local_num_hidden_layers(empty)
+    with pytest.raises(ValueError, match="does not exist"):
+        resolve_strict_local_num_hidden_layers(tmp_path / "missing-absolute")
 
 
 @pytest.mark.parametrize("model_path", [None, "", "   "])

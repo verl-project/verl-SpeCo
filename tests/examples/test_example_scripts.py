@@ -111,6 +111,15 @@ def test_example_keeps_speco_entrypoint_and_required_drafter_switches(
     assert "actor_rollout_ref.rollout.drafter.training.publish_async=" in source
 
 
+def test_lilicorr_example_uses_standalone_launcher() -> None:
+    source = (
+        ROOT / "examples" / "run_qwen3-8b_drafter_lilicorr_vllm_npu.sh"
+    ).read_text(encoding="utf-8")
+    assert "verl_speco.standalone_tq_training_launcher" in source
+    assert "verl_speco.main" not in source
+    assert "speculative_algorithm=LILICORR" in source
+
+
 @pytest.mark.parametrize("backend", ["dflash", "dspark"])
 @pytest.mark.parametrize("method", ["opd", "vat"])
 def test_standalone_objective_examples_launch_experiment_settings(

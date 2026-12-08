@@ -54,8 +54,8 @@ from verl_speco.producer.input_reader import (
 )
 from verl_speco.producer.metrics import ProducerDiagnostics, producer_window_metrics
 from verl_speco.producer.target_config import (
-    resolve_local_num_hidden_layers,
     resolve_num_hidden_layers_from_config,
+    resolve_strict_local_num_hidden_layers,
 )
 from verl_speco.producer.vllm_feature_client import (
     RawVllmFeature,
@@ -1064,7 +1064,11 @@ async def run_producer(
         )
         if on_references is None:
             if transport is None:
-                from verl_speco.integration import transferqueue_bridge as transport
+                from verl_speco.integration import (
+                    transferqueue_bridge as transport_module,
+                )
+
+                transport = transport_module
 
             if not transport.configure_transfer_queue(tq_cfg):
                 raise RuntimeError("Standalone Producer requires TransferQueue==0.1.10")
@@ -2592,24 +2596,10 @@ def _load_target_depth(model_path: str, trust_remote_code: bool) -> int:
     # DeepSeek-V4.1 ships a custom ``deepseek_v41`` config that public
     # Transformers does not know yet. The depth rule lives in one shared
     # resolver (issue #169) so the launcher and hidden-feature capture agree;
-    # AutoConfig remains the fallback for hub ids / remote-code checkpoints,
-    # not for an existing local directory with an unusable config.
-    depth = resolve_local_num_hidden_layers(model_path)
+    # AutoConfig remains the fallback only for hub ids / non-local checkpoints.
+    depth = resolve_strict_local_num_hidden_layers(model_path)
     if depth is not None:
         return depth
-
-    config_path = os.path.join(os.fspath(model_path), "config.json")
-    if os.path.isdir(model_path):
-        if os.path.isfile(config_path):
-            raise ValueError(
-                f"Target model config {config_path} exists but exposes no usable "
-                "positive num_hidden_layers (a positive integer under text_config "
-                "or at the top level is required)"
-            )
-        raise ValueError(
-            f"Target model directory {model_path} has no config.json; refusing "
-            "the AutoConfig fallback for an existing local directory"
-        )
 
     from transformers import AutoConfig
 
