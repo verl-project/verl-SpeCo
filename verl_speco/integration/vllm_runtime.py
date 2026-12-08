@@ -3303,6 +3303,11 @@ def patch_vllm_request_acceptance_stats() -> bool:
     ):
 
         def patched_finish_requests(self, request_ids, *args, **kwargs):
+            store = getattr(self, "_speco_vllm_request_accept_stats", None)
+            if not isinstance(store, dict) or not store:
+                # No evidence to move: preserve upstream inputs/return value and
+                # avoid scanning requests at every pause/sleep boundary.
+                return original_finish_requests(self, request_ids, *args, **kwargs)
             # None means finish all (EngineCore pause/sleep with mode=abort).
             # Preserve it for upstream; materialize only explicit ID iterables.
             ids = (
@@ -3342,6 +3347,9 @@ def patch_vllm_request_acceptance_stats() -> bool:
                         and request.is_finished()
                     )
                 }
+            # This finalizes actual requests, not arbitrary store entries.
+            # A previously removed ID can still await a terminal output or the
+            # scheduler's finished-ID release signal; do not discard its stats.
             summaries, _ = _pop_vllm_request_stats_for_ids(self, completed)
             for rid, summary in summaries.items():
                 # External finishes can still produce core terminal outputs.

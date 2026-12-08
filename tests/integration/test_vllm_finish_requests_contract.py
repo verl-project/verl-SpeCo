@@ -51,6 +51,8 @@ def scheduler_type(monkeypatch, request):
             return stats
 
         def update_from_output(self, scheduled, output):
+            if hasattr(self, "pending_outputs"):
+                return self.pending_outputs
             req = self.requests["active"]
             tokens = output.sampled_token_ids[0] if output.sampled_token_ids else []
             if tokens:
@@ -240,4 +242,114 @@ def test_update_failure_does_not_leave_finalization_deferred(
     add_request(scheduler, "active")
     scheduler.make_spec_decoding_stats(None, 3, 1, 0, "active")
     scheduler.finish_requests(None, Status.FINISHED_ABORTED)
+    assert not runtime._speco_vllm_request_stats_store(scheduler)
+
+
+@pytest.mark.parametrize("ids_kind", ["all", "string", "iterator"])
+@pytest.mark.parametrize("empty_store", [False, True], ids=["no-store", "empty-store"])
+def test_empty_stats_finish_bypasses_snapshot_and_pop(
+    scheduler_type, monkeypatch, ids_kind, empty_store
+):
+    class Requests(dict):
+        iterations = 0
+
+        def __iter__(self):
+            self.iterations += 1
+            return super().__iter__()
+
+        def __getitem__(self, key):
+            raise AssertionError("empty stats must not snapshot request objects")
+
+    scheduler = scheduler_type()
+    req = add_request(scheduler, "active")
+    scheduler.requests = Requests(scheduler.requests)
+    if empty_store:
+        scheduler._speco_vllm_request_accept_stats = {}
+
+    def no_pop(*args, **kwargs):
+        raise AssertionError("empty stats must not run summary cleanup")
+
+    monkeypatch.setattr(runtime, "_pop_vllm_request_stats_for_ids", no_pop)
+    ids = (
+        None
+        if ids_kind == "all"
+        else "active"
+        if ids_kind == "string"
+        else iter(["active"])
+    )
+    result = scheduler.finish_requests(ids, finished_status=Status.FINISHED_ABORTED)
+    assert result is None or result == [req]
+    assert not scheduler.requests
+    assert scheduler.requests.iterations == int(ids_kind == "all")
+    if ids_kind == "all":
+        assert scheduler.finish_inputs == [None]
+
+
+@pytest.mark.parametrize("ids_kind", ["all", "string", "iterator"])
+@pytest.mark.parametrize("capture", [False, True])
+def test_removed_request_stats_survive_repeated_finish_until_terminal_output(
+    scheduler_type, monkeypatch, ids_kind, capture
+):
+    configure_capture(monkeypatch, capture)
+    scheduler = scheduler_type()
+    req = add_request(scheduler, "active")
+    scheduled = SimpleNamespace(
+        num_scheduled_tokens={"active": 1},
+        num_invalid_spec_tokens={},
+        scheduled_spec_decode_tokens={"active": [0, 0, 0]},
+    )
+    scheduler.update_from_output(
+        scheduled,
+        SimpleNamespace(
+            req_id_to_index={"active": 0},
+            sampled_token_ids=[[3, 4]],
+            status=None,
+        ),
+    )
+    # Removal alone is not evidence that the pending terminal output was sent.
+    scheduler.requests.pop("active")
+    scheduler.finished_req_ids.add("active")
+    before = dict(runtime._speco_vllm_request_stats_store(scheduler)["active"])
+    ids = (
+        None
+        if ids_kind == "all"
+        else "active"
+        if ids_kind == "string"
+        else iter(["active"])
+    )
+    scheduler.finish_requests(ids, Status.FINISHED_ABORTED)
+    assert runtime._speco_vllm_request_stats_store(scheduler)["active"] == before
+    terminal = SimpleNamespace(
+        request_id="active",
+        new_token_ids=[],
+        finish_reason=Status.FINISHED_ERROR,
+        trace_headers=req.trace_headers,
+    )
+    scheduler.pending_outputs = {0: SimpleNamespace(outputs=[terminal])}
+    scheduler.update_from_output(
+        SimpleNamespace(num_scheduled_tokens={}),
+        SimpleNamespace(req_id_to_index={}, sampled_token_ids=[]),
+    )
+    assert summary(terminal)["verify_rounds"] == 1
+    assert summary(terminal)["accepted_tokens"] == 1
+    if capture:
+        assert summary(terminal)[TRACE_KEY]["response_length"] == 2
+    assert not runtime._speco_vllm_request_stats_store(scheduler)
+    scheduler.schedule()
+    assert not runtime._speco_vllm_request_stats_store(scheduler)
+
+
+def test_removed_request_stats_can_be_released_by_scheduler_signal(
+    scheduler_type, monkeypatch
+):
+    configure_capture(monkeypatch, False)
+    scheduler = scheduler_type()
+    req = add_request(scheduler, "active")
+    scheduler.make_spec_decoding_stats(None, 3, 1, 0, req.request_id)
+    scheduler.requests.pop("active")
+    scheduler.finished_req_ids.add("active")
+    scheduler.finish_requests("active", Status.FINISHED_ABORTED)
+    assert "active" in runtime._speco_vllm_request_stats_store(scheduler)
+    output = scheduler.schedule()
+    assert output._speco_vllm_request_accept_stats["active"]["accepted_tokens"] == 1
     assert not runtime._speco_vllm_request_stats_store(scheduler)

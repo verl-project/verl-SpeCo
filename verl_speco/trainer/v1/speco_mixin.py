@@ -870,6 +870,7 @@ class SpecoV1Mixin(V1BubbleMixin):
         import math
 
         from verl_speco.trainer.scheduler import DrafterScheduleConfig
+        from verl_speco.trainer.speco_ray_trainer import SpecoRayPPOTrainer
 
         def require(condition, setting):
             if not condition:
@@ -880,6 +881,11 @@ class SpecoV1Mixin(V1BubbleMixin):
             "specopd.enable=false (enable only one of SpecOPD and Draft-OPD)",
         )
         require(not training.get("use_logits", False), "use_logits=false")
+        require(
+            SpecoRayPPOTrainer._speco_oldlogprob_window_train_rows(training) > 0,
+            "hidden_state_window_tokens_per_sample (or hidden_state_window_min_rows "
+            "when unset) > 0",
+        )
         require(
             type(training.get("target_lm_head_row_restricted_sync", True)) is bool,
             "target_lm_head_row_restricted_sync to be a boolean",

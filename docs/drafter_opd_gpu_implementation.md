@@ -480,7 +480,10 @@ claimed by this follow-up.
 ### Current lifecycle and replay contracts
 
 Unsupported hybrid switching and simultaneous SpecOPD/Draft-OPD are rejected
-before workers start. Eligible non-padding samples must have valid traces;
+before workers start. Draft-OPD also requires a positive resolved old-logprob
+window size: `hidden_state_window_tokens_per_sample`, or `hidden_state_window_min_rows`
+when the former is unset. Zero/negative values are rejected during setup.
+Eligible non-padding samples must have valid traces;
 empty/short responses are skipped before trace/version validation. Replay
 status queries do not mutate counters. `opd/replay_*` are **per-worker mean
 filter visits during batch preparation**, not unique or consumed samples;
@@ -491,7 +494,15 @@ a 120-second total deadline. Core/external abort finalization releases scheduler
 request statistics even when no further scheduling step occurs. `finish_requests(None)`
 keeps upstream's finish-all semantics. External finishes transfer summaries to
 request trace headers; internal finishes retain counters until terminal outputs
-carry them, including error outputs without a worker row.
+carry them, including error outputs without a worker row. With an empty stats
+store, finish calls bypass the summary bookkeeping entirely. Non-OPD acceptance
+statistics still use the hook when present.
+
+`finish_requests(ids)` and `finish_requests(None)` finalize actual requests;
+neither is an arbitrary stats-store purge. Statistics for an already removed ID
+are retained for its pending terminal output or the scheduler's finished-ID
+release signal. Removal from `scheduler.requests` alone does not prove that the
+terminal summary was delivered, so repeated finish calls must not discard it.
 
 Separate-async proximal-head caching is gated by the final local update and the
 training interval, not by the eventual `training_plan.launch`. Collection has not

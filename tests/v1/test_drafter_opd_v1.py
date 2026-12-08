@@ -1048,3 +1048,21 @@ def test_separate_head_prefetch_can_precede_no_launch_plan():
     plan = SimpleNamespace(launch=False, reason="no_trainable_batch")
     assert trainer._speco_start_target_lm_head_weight_sync(plan) == ({"drafter/target_lm_head_synced": 0}, None)
     assert events == before  # No second export, swap, or worker sync on no-launch.
+
+
+@pytest.mark.parametrize("window,fallback", [(0, 64), (-1, 64), (None, 0), (None, -1)])
+def test_opd_setup_rejects_nonpositive_effective_window(window, fallback):
+    cfg = config()
+    training = cfg.actor_rollout_ref.rollout.drafter.training
+    training.hidden_state_window_tokens_per_sample = window
+    training.hidden_state_window_min_rows = fallback
+    with pytest.raises(ValueError, match="hidden_state_window_tokens_per_sample"):
+        SpecoV1Mixin._speco_validate_v1_training_config(cfg)
+
+
+def test_opd_setup_accepts_positive_fallback_window():
+    cfg = config()
+    training = cfg.actor_rollout_ref.rollout.drafter.training
+    training.hidden_state_window_tokens_per_sample = None
+    training.hidden_state_window_min_rows = 2
+    SpecoV1Mixin._speco_validate_v1_training_config(cfg)
