@@ -53,7 +53,10 @@ from verl_speco.draft_train_launcher import (
 from verl_speco.integration.oldlogprob_layer_ids import (
     resolve_drafter_hidden_states_layout,
 )
-from verl_speco.producer.target_config import resolve_local_num_hidden_layers
+from verl_speco.producer.target_config import (
+    resolve_local_num_hidden_layers,
+    target_uses_final_norm,
+)
 from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
 
 
@@ -1626,12 +1629,15 @@ def build_pipeline_commands(
             capture_layer_ids = _vllm_capture_layer_ids(
                 config.vllm_aux_hidden_state_layer_ids, final_layer_id
             )
+        draft_hf_config: dict[str, Any] = {
+            "eagle_aux_hidden_state_layer_ids": capture_layer_ids
+        }
+        if not target_uses_final_norm(config.model_path):
+            draft_hf_config["aux_hidden_state"] = "block_input"
         speculative_config = {
             "method": "extract_hidden_states",
             "num_speculative_tokens": 1,
-            "draft_model_config": {
-                "hf_config": {"eagle_aux_hidden_state_layer_ids": capture_layer_ids}
-            },
+            "draft_model_config": {"hf_config": draft_hf_config},
         }
         kv_transfer_config = _vllm_kv_transfer_config(backend_env)
         vllm = None

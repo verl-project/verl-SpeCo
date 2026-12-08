@@ -43,10 +43,10 @@ cd "${repo_root}"
 # Set `REUSE_EXTERNAL_VLLM=true` and `SPECO_VLLM_ENDPOINTS=...` to reuse an
 # already-running target hidden-state service.
 #
-# Upstream vLLM serving boundary (see vllm-project/vllm#56088 and #56295):
+# Upstream vLLM serving boundary:
 #   Serving the exported `Qwen3DSparkModel` drafter against a Qwen4Exp/Qwen4Moe
 #   target requires a vLLM build with V2 Model Runner (`VLLM_USE_V2_MODEL_RUNNER=1`),
-#   Qwen4 auxiliary hidden-state capture (`EagleModelMixin`/`SupportsEagle3`),
+#   Qwen4 `block_input` auxiliary hidden-state capture (`EagleModelMixin`/`SupportsEagle3`),
 #   `dspark`/`dflash` in the Qwen4 speculative-method allowlist, and adaptive
 #   verification disabled until GDN backends support device-side query trimming.
 
@@ -194,7 +194,8 @@ DSPARK_DEBUG_LOG=${DSPARK_DEBUG_LOG:-false}
 DSPARK_DEBUG_LOG_FIRST_N=${DSPARK_DEBUG_LOG_FIRST_N:-2}
 DSPARK_DEBUG_LOG_INTERVAL=${DSPARK_DEBUG_LOG_INTERVAL:-100}
 
-SPECULATIVE_CONFIG=$(printf '{"method":"extract_hidden_states","num_speculative_tokens":1,"draft_model_config":{"hf_config":{"eagle_aux_hidden_state_layer_ids":%s}}}' "${VLLM_HIDDEN_STATE_LAYER_IDS}")
+VLLM_AUX_HIDDEN_STATE=${VLLM_AUX_HIDDEN_STATE:-block_input}
+SPECULATIVE_CONFIG=$(printf '{"method":"extract_hidden_states","num_speculative_tokens":1,"draft_model_config":{"hf_config":{"aux_hidden_state":"%s","eagle_aux_hidden_state_layer_ids":%s}}}' "${VLLM_AUX_HIDDEN_STATE}" "${VLLM_HIDDEN_STATE_LAYER_IDS}")
 
 VLLM_PIDS=()
 cleanup_vllm() {

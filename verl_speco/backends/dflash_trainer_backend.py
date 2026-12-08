@@ -1533,8 +1533,11 @@ class DFlashTrainerBackend:
         ids_num_context_layers = (
             len(target_layer_ids) if target_layer_ids is not None else None
         )
+        raw_num_target_layers = getattr(drafter_config, "num_target_layers", None)
         configured_num_target_layers = int(
-            getattr(drafter_config, "num_target_layers", target_num_hidden_layers)
+            raw_num_target_layers
+            if raw_num_target_layers is not None
+            else target_num_hidden_layers
         )
         configured_num_context_layers = getattr(
             drafter_config, "num_context_layers", None
