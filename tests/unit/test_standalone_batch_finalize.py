@@ -638,6 +638,9 @@ def _gloo_real_reference_parts_worker(rank, port, results, mode, strategy):
                               sliding_window=3, use_sliding_window=True, layer_types=["sliding_attention"])
         adaptive = mode in {"adaptive", "adaptive_failure", "adaptive_changed", "confidence",
                             "dpace_aux", "dpace_aux_changed", "dpace_aux_failure", "restricted_aux", "sampled_parts_aux", "dpace_zero_aux"}
+        # The restricted/sampled auxiliary modes also train with D-PACE even
+        # though their names do not start with "dpace".
+        dpace_mode = mode.startswith("dpace") or mode in {"restricted_aux", "sampled_parts_aux"}
         if confidence:
             predict = DSparkDraftModel.predict_confidence
             def with_invalid_rows(self, draft_hidden, *, prev_token_ids):
@@ -646,7 +649,7 @@ def _gloo_real_reference_parts_worker(rank, port, results, mode, strategy):
             DSparkDraftModel.predict_confidence = with_invalid_rows
         raw = DSparkTrainingModel(draft_model=DSparkDraftModel(config), block_size=2,
                                   num_anchors=3, l1_loss_alpha=0.2 if mode.startswith("dpace_aux") or mode in {"restricted_aux", "sampled_parts_aux", "dpace_zero_aux"} else 0.0,
-                                  per_position_loss_weight="dpace" if mode.startswith("dpace") or mode in {"restricted_aux", "sampled_parts_aux"} else "fixed_exp_decay",
+                                  per_position_loss_weight="dpace" if dpace_mode else "fixed_exp_decay",
                                   dpace_alpha=0.0 if mode.startswith("dpace_zero") else 0.5,
                                   loss_mode="restricted_ce" if mode.startswith("restricted") else "sampled_ce" if mode.startswith("sampled_parts") else "full_vocab",
                                   sampled_ce_negatives=9,
@@ -718,7 +721,7 @@ def _gloo_real_reference_parts_worker(rank, port, results, mode, strategy):
             trainer._stage_standalone_cpu_batch = lambda batch: batch
         parts = ([make_batch(0, 6, [3], [True]), make_batch(6, 12, [9], [True])] if rank == 0 else
                  [make_batch(3, 9, [6], [True]), make_batch(3, 9, [6], [False])])
-        if mode.startswith("dpace"):
+        if dpace_mode:
             # Each part contains one anchor, but the full-batch D-PACE scale is
             # 1/A_b for the original sequence.
             for part in parts:
