@@ -51,6 +51,9 @@ def test_drafter_diagnostic_env_only_forwards_explicit_switches(monkeypatch) -> 
     monkeypatch.delenv("VERL_DRAFTER_KEEP_HOT_TRIM_CACHE", raising=False)
     monkeypatch.delenv("VERL_SPECO_PHASE_TIMING", raising=False)
     monkeypatch.delenv("VERL_SPECO_DIAGNOSTIC_PAUSE_EMPTY_IDLE_POLL", raising=False)
+    monkeypatch.delenv("SPECO_CAPTURE_EXPORT_ROOT", raising=False)
+    monkeypatch.delenv("SPECO_CAPTURE_RUN_ID", raising=False)
+    monkeypatch.delenv("SPECO_CAPTURE_GPU_FILTER", raising=False)
     assert drafter_diagnostic_env() == {}
     monkeypatch.setenv("VERL_DRAFTER_MEMORY_DIAGNOSTICS", "true")
     monkeypatch.setenv("VERL_DRAFTER_KEEP_HOT_TRIM_CACHE", "false")
@@ -64,6 +67,25 @@ def test_drafter_diagnostic_env_only_forwards_explicit_switches(monkeypatch) -> 
         drafter_diagnostic_env()["VERL_SPECO_DIAGNOSTIC_PAUSE_EMPTY_IDLE_POLL"]
         == "true"
     )
+    monkeypatch.setenv("SPECO_CAPTURE_EXPORT_ROOT", "/nas/shared/speco/run1")
+    assert (
+        drafter_diagnostic_env()["SPECO_CAPTURE_EXPORT_ROOT"]
+        == "/nas/shared/speco/run1"
+    )
+
+
+def test_drafter_runtime_forwards_async_head_settings(monkeypatch):
+    from verl_speco.main import drafter_diagnostic_env
+
+    settings = {
+        "SPECO_ASYNC_HEAD_STORAGE": "memory",
+        "SPECO_ASYNC_HEAD_MAX_BYTES": "4294967296",
+        "SPECO_ASYNC_HEAD_WRITE_MAX_BYTES": "0",
+    }
+    for name, value in settings.items():
+        monkeypatch.setenv(name, value)
+    forwarded = drafter_diagnostic_env()
+    assert {name: forwarded[name] for name in settings} == settings
 
 
 def test_should_bypass_true_when_drafter_disabled() -> None:
