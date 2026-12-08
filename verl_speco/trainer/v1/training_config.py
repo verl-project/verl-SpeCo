@@ -15,6 +15,14 @@
 """Configuration checks shared by the driver and V1 trainers."""
 
 
+def rollout_reference_enabled(training) -> bool:
+    """Reference transport applies only to vLLM rollout collection."""
+    return bool(
+        training.get("collect_hidden_states_from_vllm", False)
+        and training.get("vllm_capture_reference", False)
+    )
+
+
 def validate_v1_training_config(config) -> None:
     drafter = config.actor_rollout_ref.rollout.get("drafter", {}) or {}
     training = drafter.get("training", {}) or {}
@@ -65,15 +73,43 @@ def validate_v1_training_config(config) -> None:
             "actor updates would mix policy/head snapshots under one quota "
             "version"
         )
+    rollout_capture = bool(training.get("collect_hidden_states_from_vllm", False))
+    if training.get("vllm_capture_reference", False) and not rollout_capture:
+        raise ValueError("Reference capture requires vLLM hidden collection")
+    if rollout_reference_enabled(training):
+        from verl_speco.specopd_config import spec_opd_enabled
+        from verl_speco.trainer.scheduler import DrafterScheduler
+
+        if spec_opd_enabled(training):
+            raise ValueError(
+                "V1 SpecOPD does not support vLLM rollout reference capture"
+            )
+
+        DrafterScheduler.reference_collection_boundary(training)
+    if rollout_capture:
+        if any(
+            float(training.get(key, 0) or 0) > 0
+            for key in ("dspark_hard_candidate_ratio", "dspark_hard_sample_ratio")
+        ):
+            raise ValueError(
+                "V1 vLLM rollout capture does not support DSpark hard sampling. "
+                "Set both hard sampling ratios to zero or use Actor hidden collection."
+            )
+        if mode != "sync" and local_updates != 1:
+            raise ValueError("Async rollout capture requires parameter_sync_step=1")
+        if bool(training.get("collect_hidden_states_from_old_logprob", False)):
+            raise ValueError("V1 rollout and actor hidden collection must be exclusive")
     if bool(training.get("collect_hidden_states_from_sgl", False)):
         raise ValueError(
             "verl V1 online SPECO training currently requires "
             "collect_hidden_states_from_sgl=false; use old-logprob collection"
         )
-    if not bool(training.get("collect_hidden_states_from_old_logprob", False)):
+    if not rollout_capture and not bool(
+        training.get("collect_hidden_states_from_old_logprob", False)
+    ):
         raise ValueError(
             "verl V1 online SPECO training requires "
-            "training.collect_hidden_states_from_old_logprob=true; use --config-name=speco_v1_trainer or set the option explicitly"
+            "training.collect_hidden_states_from_old_logprob=true"
         )
     rollout_correction = config.algorithm.get("rollout_correction", None)
     if rollout_correction and bool(rollout_correction.get("bypass_mode", False)):
