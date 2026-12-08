@@ -857,6 +857,11 @@ def evaluate_standalone_drafter(
     kept_before = (
         int(filter_stats.get("kept", 0)) if isinstance(filter_stats, Mapping) else None
     )
+    read_errors_before = (
+        int(filter_stats.get("read_errors", 0))
+        if isinstance(filter_stats, Mapping)
+        else None
+    )
 
     acc = {name: 0.0 for name in _STAT_KEYS}
     ulysses_ctx = getattr(trainer, "_ulysses_group_context", contextlib.nullcontext)
@@ -1021,9 +1026,15 @@ def evaluate_standalone_drafter(
             if isinstance(filter_stats, Mapping) and kept_before is not None
             else None
         )
+        read_errors_delta = (
+            int(filter_stats.get("read_errors", 0)) - read_errors_before
+            if isinstance(filter_stats, Mapping) and read_errors_before is not None
+            else 0
+        )
         local_empty_step_window = (
             uses_step_window
             and g["batches"] <= 0.0
+            and read_errors_delta == 0
             and (kept_delta is None or kept_delta > 0)
         )
         if all_ranks_true(local_empty_step_window, device):
@@ -1037,6 +1048,12 @@ def evaluate_standalone_drafter(
                     eff_max_step,
                 )
             return {}
+        if read_errors_delta > 0:
+            raise RuntimeError(
+                "Standalone evaluation encountered shard read errors "
+                f"(read_errors_delta={read_errors_delta}) and produced 0 usable "
+                f"validation tokens at step={step}; refusing to skip validation"
+            )
         raise RuntimeError(
             "Standalone evaluation produced 0 usable validation tokens across "
             f"{int(g['batches'])} batches at step={step}; check val_feature_store "
@@ -1226,10 +1243,7 @@ def _safe_is_complete_best_checkpoint(candidate: Path) -> bool:
     ):
         return False
     metric_mode = meta.get("best_metric_mode")
-    if metric_mode is not None and (
-        not isinstance(metric_mode, str)
-        or metric_mode.strip().lower() not in _ALLOWED_METRIC_MODES
-    ):
+    if not isinstance(metric_mode, str) or metric_mode not in _ALLOWED_METRIC_MODES:
         return False
     ep_world_size: int | None = None
     ep_rel = "ep_experts"
@@ -1497,6 +1511,7 @@ def restore_best_tracker_on_resume(
     best_ckpt_dir: str | os.PathLike[str] | None,
     save_best_checkpoint: bool,
     rank: int = 0,
+    max_step: int | None = None,
 ) -> dict[str, Any]:
     """Restore ``tracker`` on resume using an explicit artifact-first policy.
 
@@ -1507,6 +1522,9 @@ def restore_best_tracker_on_resume(
 
     When ``save_best_checkpoint=False``, the resume sidecar state is restored
     directly and logged with ``best_artifact_present=False``.
+
+    If ``max_step`` is provided and the candidate ``best_step > max_step``, the
+    stale/future baseline is discarded and the tracker is reset.
     """
     sidecar_probe = BestCheckpointTracker(
         tracker.metric_name,
@@ -1516,6 +1534,22 @@ def restore_best_tracker_on_resume(
     sidecar_loaded = sidecar_probe.load_resume_state(
         sidecar_state, source="resume sidecar"
     )
+    if (
+        sidecar_loaded
+        and max_step is not None
+        and sidecar_probe.best_step is not None
+        and sidecar_probe.best_step > max_step
+    ):
+        logger.warning(
+            "[standalone rank=%s] ignoring resume sidecar best_step=%s > "
+            "current_step=%s",
+            rank,
+            sidecar_probe.best_step,
+            max_step,
+        )
+        sidecar_probe.best_value = None
+        sidecar_probe.best_step = None
+        sidecar_loaded = False
 
     if not save_best_checkpoint:
         if sidecar_loaded:
@@ -1539,6 +1573,23 @@ def restore_best_tracker_on_resume(
     tracker.best_value = None
     tracker.best_step = None
     disk_loaded = tracker.load_resume_state(disk_state, source="best/metadata.json")
+    if (
+        disk_loaded
+        and max_step is not None
+        and tracker.best_step is not None
+        and tracker.best_step > max_step
+    ):
+        logger.warning(
+            "[standalone rank=%s] ignoring disk best artifact %s with "
+            "best_step=%s > current_step=%s; resetting tracker",
+            rank,
+            best_ckpt_dir,
+            tracker.best_step,
+            max_step,
+        )
+        tracker.best_value = None
+        tracker.best_step = None
+        return {"source": None, "best_artifact_present": False}
     if disk_loaded:
         assert tracker.best_value is not None and tracker.best_step is not None
         if sidecar_loaded:
@@ -1960,8 +2011,24 @@ def restore_best_tracker_on_resume_across_ranks(
     rank: int,
     world_size: int,
     device: torch.device,
+    should_restore: bool = True,
+    max_step: int | None = None,
 ) -> dict[str, Any] | None:
-    """Restore ``tracker`` on rank 0 with collective error sync before broadcast."""
+    """Restore ``tracker`` on rank 0 with collective entry/error sync before broadcast."""
+    distributed = dist.is_initialized() and world_size > 1
+    any_restore, any_skip = _sync_flags_max(
+        (bool(should_restore), not bool(should_restore)),
+        device,
+        distributed=distributed,
+    )
+    if any_restore and any_skip:
+        raise RuntimeError(
+            "Ranks disagreed on whether to restore best checkpoint tracker on resume "
+            f"(rank={rank}, should_restore={bool(should_restore)})"
+        )
+    if not any_restore:
+        return {"source": None, "best_artifact_present": False, "skipped": True}
+
     restore_error: BaseException | None = None
     result: dict[str, Any] | None = None
     if rank == 0:
@@ -1972,6 +2039,7 @@ def restore_best_tracker_on_resume_across_ranks(
                 best_ckpt_dir=best_ckpt_dir,
                 save_best_checkpoint=save_best_checkpoint,
                 rank=rank,
+                max_step=max_step,
             )
         except Exception as exc:  # noqa: BLE001 - synchronize failure across ranks
             restore_error = exc

@@ -2670,8 +2670,50 @@ def _gloo_restore_best_tracker_error_sync_worker(rank, port, best_dir_str, resul
                 type(exc.__cause__).__name__ if exc.__cause__ is not None else None
             )
 
+        # 3) Asymmetric should_restore (e.g., rank 1 missing sidecar at step 0)
+        #    fails fast cleanly across all ranks without hanging on broadcast.
+        asym_err = None
+        try:
+            restore_best_tracker_on_resume_across_ranks(
+                BestCheckpointTracker("val/loss", "min", config_fingerprint="fp-sync"),
+                sidecar_state=None,
+                best_ckpt_dir=best_dir_str,
+                save_best_checkpoint=True,
+                rank=rank,
+                world_size=2,
+                device=torch.device("cpu"),
+                should_restore=(rank == 0),
+            )
+        except RuntimeError as exc:
+            asym_err = str(exc)
+
+        # 4) Symmetric should_restore=False cleanly skips without restoring.
+        skip_tracker = BestCheckpointTracker(
+            "val/loss", "min", config_fingerprint="fp-sync"
+        )
+        skip_res = restore_best_tracker_on_resume_across_ranks(
+            skip_tracker,
+            sidecar_state=None,
+            best_ckpt_dir=best_dir_str,
+            save_best_checkpoint=True,
+            rank=rank,
+            world_size=2,
+            device=torch.device("cpu"),
+            should_restore=False,
+        )
+
         torch.distributed.barrier()
-        results.put((rank, ok_state, err_msg, cause_type))
+        results.put(
+            (
+                rank,
+                ok_state,
+                err_msg,
+                cause_type,
+                asym_err,
+                skip_res,
+                skip_tracker.best_step,
+            )
+        )
 
 
 @pytest.mark.skipif(
@@ -2690,12 +2732,27 @@ def test_distributed_restore_best_tracker_rank0_error_does_not_hang(tmp_path):
         lambda r, p, q: (r, p, str(best_dir), q),
         timeout=45,
     )
-    for rank, ok_state, err_msg, cause_type in rows:
+    for (
+        rank,
+        ok_state,
+        err_msg,
+        cause_type,
+        asym_err,
+        skip_res,
+        skip_best_step,
+    ) in rows:
         assert ok_state[0] == 4
         assert ok_state[1] == pytest.approx(0.25)
-        assert err_msg is not None and "resume restoration failed on rank 0" in err_msg
+        assert err_msg is not None and "rank 0" in err_msg
         if rank == 0:
             assert cause_type == "ValueError"
+        assert asym_err is not None and "Ranks disagreed" in asym_err
+        assert skip_res == {
+            "source": None,
+            "best_artifact_present": False,
+            "skipped": True,
+        }
+        assert skip_best_step is None
 
 
 def test_vllm_safetensors_bounded_prefix_startup_and_non_rank0_tail_eval_error(
@@ -2883,3 +2940,115 @@ def test_step_window_empty_early_eval_skips_cleanly_while_unfiltered_empty_fails
             step=2,
             device=torch.device("cpu"),
         )
+
+
+def test_r4_step_window_corrupt_shard_fails_fast_and_canonical_mode_and_max_step(
+    tmp_path,
+):
+    # 1) Step-window + 1 readable shard outside window + 1 corrupt shard + on_error=skip:
+    #    must NOT silently skip — shard read error delta triggers fail-fast RuntimeError.
+    val_dir = tmp_path / "val_corrupt_win"
+    writer = TorchShardFeatureStore(
+        val_dir,
+        max_samples_per_shard=2,
+        read_only=False,
+        metadata={"target_model_name_or_path": "unit-target"},
+    )
+    samples = [
+        DraftFeatureSample(
+            input_ids=torch.tensor([1, 2, 3, 4], dtype=torch.long),
+            loss_mask=torch.tensor([0.0, 1.0, 1.0, 1.0], dtype=torch.float32),
+            hidden_states=torch.full((4, 4), 0.5),
+            metadata={"global_step": step_idx},
+        )
+        for step_idx in (1, 2, 3, 4)
+    ]
+    writer.write_many(samples)
+    writer.close()
+    shard1 = val_dir / "shard_000001.pt"
+    assert shard1.exists()
+    # Corrupt second shard with non-empty garbage bytes so startup stat passes.
+    shard1.write_bytes(b"corrupt-non-empty-payload-bytes")
+
+    corrupt_cfg = parse_standalone_eval_config(
+        {
+            "eval_interval_steps": 2,
+            "val_feature_store": {
+                "type": "torch_shard",
+                "path": str(val_dir),
+                "min_sample_step": 100,
+                "on_error": "skip",
+            },
+        }
+    )
+    assert corrupt_cfg is not None
+    c_store, c_loader = build_validation_store_and_loader(
+        corrupt_cfg, {"batch_size_per_gpu": 2}, rank=0, world_size=1
+    )
+    try:
+        trainer = SimpleNamespace(
+            model=_TinyPretrainedModel(),
+            backend=_StochasticBackend(),
+            runtime_device=torch.device("cpu"),
+        )
+        with pytest.raises(RuntimeError, match="shard read errors"):
+            evaluate_standalone_drafter(
+                trainer,
+                c_loader,
+                step=2,
+                device=torch.device("cpu"),
+            )
+    finally:
+        c_store.close()
+
+    # 2) _safe_is_complete_best_checkpoint requires canonical best_metric_mode ("min"/"max").
+    bad_upper = _write_fake_best_dir(
+        tmp_path / ".best.tmp.upper", step=3, weight_value=1.0, metric_value=0.3
+    )
+    meta_upper = json.loads((bad_upper / "metadata.json").read_text(encoding="utf-8"))
+    meta_upper["best_metric_mode"] = "MIN"
+    (bad_upper / "metadata.json").write_text(
+        json.dumps(meta_upper), encoding="utf-8"
+    )
+    assert not _safe_is_complete_best_checkpoint(bad_upper)
+
+    bad_missing = _write_fake_best_dir(
+        tmp_path / ".best.tmp.nomode", step=3, weight_value=1.0, metric_value=0.3
+    )
+    meta_missing = json.loads(
+        (bad_missing / "metadata.json").read_text(encoding="utf-8")
+    )
+    meta_missing.pop("best_metric_mode", None)
+    (bad_missing / "metadata.json").write_text(
+        json.dumps(meta_missing), encoding="utf-8"
+    )
+    assert not _safe_is_complete_best_checkpoint(bad_missing)
+
+    # 3) restore_best_tracker_on_resume rejects future best_step > max_step.
+    future_best = _write_fake_best_dir(
+        tmp_path / "best_future",
+        step=12,
+        weight_value=1.0,
+        metric_value=0.1,
+        fingerprint="fp-max",
+    )
+    tr = BestCheckpointTracker("val/loss", "min", config_fingerprint="fp-max")
+    res_future = restore_best_tracker_on_resume(
+        tr,
+        sidecar_state=None,
+        best_ckpt_dir=future_best,
+        save_best_checkpoint=True,
+        max_step=4,
+    )
+    assert res_future == {"source": None, "best_artifact_present": False}
+    assert tr.best_step is None and tr.best_value is None
+
+    res_ok = restore_best_tracker_on_resume(
+        tr,
+        sidecar_state=None,
+        best_ckpt_dir=future_best,
+        save_best_checkpoint=True,
+        max_step=12,
+    )
+    assert res_ok == {"source": "disk_best", "best_artifact_present": True}
+    assert tr.best_step == 12 and tr.best_value == pytest.approx(0.1)
