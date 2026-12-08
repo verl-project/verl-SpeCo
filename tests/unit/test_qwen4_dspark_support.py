@@ -565,6 +565,9 @@ def test_qwen4_dspark_backend_e2e_no_final_norm_training_and_export(
     assert exported_cfg["head_dim"] == head_dim
     assert exported_cfg["target_layer_ids"] == [1, 9, 19, 29, 36]
     assert exported_cfg["eagle_aux_hidden_state_layer_ids"] == [2, 10, 20, 30, 37]
+    assert exported_cfg["aux_hidden_state"] == "block_input"
+    assert exported_cfg["dflash_config"]["aux_hidden_state"] == "block_input"
+    assert exported_cfg["dspark_config"]["aux_hidden_state"] == "block_input"
     assert exported_cfg["dflash_config"]["target_layer_ids"] == [1, 9, 19, 29, 36]
     assert exported_cfg["dspark_config"]["target_layer_ids"] == [1, 9, 19, 29, 36]
     assert exported_cfg["enable_confidence_head"] is True
@@ -626,3 +629,101 @@ def test_qwen4_dspark_backend_e2e_no_final_norm_training_and_export(
             context_position_ids=ctx_pos,
         )
     assert (out_a - out_b).abs().max().item() == 0.0
+
+
+def test_qwen4_dspark_null_num_target_layers_falls_back_to_target_depth():
+    """Pretrained configs with ``num_target_layers: null`` must resolve to target depth."""
+    from verl_speco.backends.dspark_trainer_backend import DSparkTrainerBackend
+    from verl_speco.models.dspark import DSparkConfig
+
+    cfg = SimpleNamespace(
+        rollout=SimpleNamespace(
+            drafter=SimpleNamespace(training={"dspark_num_target_layers": 5})
+        )
+    )
+    backend = DSparkTrainerBackend(cfg, SimpleNamespace(path="/unused"))
+    draft_cfg = DSparkConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        vocab_size=64,
+        num_target_layers=None,
+        num_context_layers=5,
+        target_hidden_size=32,
+        target_num_hidden_layers=40,
+        target_layer_ids=[1, 9, 19, 29, 36],
+        mask_token_id=63,
+    )
+    target_hf_config = SimpleNamespace(
+        text_config=SimpleNamespace(hidden_size=32, num_hidden_layers=40)
+    )
+    backend._normalize_dflash_config(
+        draft_cfg,
+        target_hf_config=target_hf_config,
+        normalized_state=None,
+        spec_model_path="<null-num-target-layers>",
+    )
+    assert draft_cfg.num_target_layers == 40
+    assert draft_cfg.num_context_layers == 5
+    assert draft_cfg.target_layer_ids == [1, 9, 19, 29, 36]
+
+
+def test_qwen4_standalone_launcher_sets_block_input_aux_hidden_state(tmp_path):
+    """Standalone launcher passes ``aux_hidden_state='block_input'`` only for no-final-norm targets."""
+    from verl_speco.standalone_tq_training_launcher import (
+        PipelineConfig,
+        build_pipeline_commands,
+    )
+
+    qwen4_dir = tmp_path / "qwen4"
+    qwen4_dir.mkdir()
+    (qwen4_dir / "config.json").write_text(
+        json.dumps(
+            {"model_type": "qwen4_moe", "text_config": {"num_hidden_layers": 40}}
+        ),
+        encoding="utf-8",
+    )
+    qwen3_dir = tmp_path / "qwen3"
+    qwen3_dir.mkdir()
+    (qwen3_dir / "config.json").write_text(
+        json.dumps({"model_type": "qwen3", "num_hidden_layers": 36}),
+        encoding="utf-8",
+    )
+    prompts = tmp_path / "train.jsonl"
+    prompts.write_text('{"prompt": "hi"}\n', encoding="utf-8")
+
+    def _spec_cfg(model_dir, target_ids, aux_ids):
+        pipe_cfg = PipelineConfig(
+            input_path=str(prompts),
+            model_path=str(model_dir),
+            tokenizer_path=str(model_dir),
+            algorithm="DSPARK",
+            target_layer_ids=target_ids,
+            vllm_aux_hidden_state_layer_ids=aux_ids,
+            vllm_endpoints=("http://127.0.0.1:8000/v1",),
+            run_id="qwen4-test-run",
+        )
+        cmds = build_pipeline_commands(
+            pipe_cfg,
+            [],
+            ray_address="127.0.0.1:6379",
+            env={},
+        )
+        vllm_cmd = cmds.vllm
+        assert vllm_cmd is not None
+        idx = vllm_cmd.index("--speculative-config")
+        return json.loads(vllm_cmd[idx + 1])
+
+    q4_spec = _spec_cfg(qwen4_dir, (1, 9, 19, 29, 36), (2, 10, 20, 30, 37))
+    assert (
+        q4_spec["draft_model_config"]["hf_config"]["aux_hidden_state"] == "block_input"
+    )
+    assert q4_spec["draft_model_config"]["hf_config"][
+        "eagle_aux_hidden_state_layer_ids"
+    ] == [2, 10, 20, 30, 37, 40]
+
+    q3_spec = _spec_cfg(qwen3_dir, (0, 8, 16, 24, 32), (1, 9, 17, 25, 33))
+    assert "aux_hidden_state" not in q3_spec["draft_model_config"]["hf_config"]

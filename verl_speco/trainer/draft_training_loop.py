@@ -43,6 +43,7 @@ from verl.utils.device import get_device_name, get_torch_device
 
 from verl_speco.backends.factory import build_trainer_backend
 from verl_speco.config import config_int, prefetch_depth, validate_timeout
+from verl_speco.producer.target_config import target_uses_final_norm
 from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
 from verl_speco.standalone_ray_runtime import put_queue
 from verl_speco.trainer.base_trainer import (
@@ -3454,6 +3455,19 @@ def _load_source_drafter_config(trainer: DrafterBaseTrainer) -> dict[str, Any] |
     return loaded if isinstance(loaded, dict) else None
 
 
+def _trainer_target_model_path(trainer: DrafterBaseTrainer) -> str | None:
+    cfg = getattr(trainer, "config", None)
+    model_cfg = cfg.get("model") if hasattr(cfg, "get") else getattr(cfg, "model", None)
+    if model_cfg is None:
+        return None
+    path = (
+        model_cfg.get("path")
+        if hasattr(model_cfg, "get")
+        else getattr(model_cfg, "path", None)
+    )
+    return os.fspath(path) if path else None
+
+
 def _fill_if_missing(
     dst: dict[str, Any], src: dict[str, Any], keys: tuple[str, ...]
 ) -> None:
@@ -3847,7 +3861,12 @@ def _rewrite_standalone_block_runtime_config(
         runtime_config["architectures"] = ["Qwen3DSparkModel"]
 
     runtime_config["speco_training_model_type"] = backend_type
-    common_alias_keys = ("target_layer_ids", "mask_token_id", "num_context_layers")
+    common_alias_keys = (
+        "target_layer_ids",
+        "mask_token_id",
+        "num_context_layers",
+        "aux_hidden_state",
+    )
     _fill_if_missing(runtime_config, training_config, common_alias_keys)
 
     dflash_config = _ensure_dict_child(runtime_config, "dflash_config")
@@ -3927,6 +3946,22 @@ def _rewrite_standalone_block_runtime_config(
         runtime_config["norm_topk_prob"] = norm_topk_prob
         if "norm_topk_prob" in variant_config:
             variant_config["norm_topk_prob"] = norm_topk_prob
+
+    aux_hidden_state = (
+        runtime_config.get("aux_hidden_state")
+        or dflash_config.get("aux_hidden_state")
+        or (variant_config.get("aux_hidden_state") if variant_child_key else None)
+        or training_config.get("aux_hidden_state")
+    )
+    if aux_hidden_state is None:
+        target_model_path = _trainer_target_model_path(trainer)
+        if target_model_path and not target_uses_final_norm(target_model_path):
+            aux_hidden_state = "block_input"
+    if aux_hidden_state is not None:
+        runtime_config["aux_hidden_state"] = aux_hidden_state
+        dflash_config["aux_hidden_state"] = aux_hidden_state
+        if variant_child_key:
+            variant_config["aux_hidden_state"] = aux_hidden_state
 
     if training_decoder_layer_ids is not None:
         # Training and runtime configs use zero-based decoder-layer indices.
