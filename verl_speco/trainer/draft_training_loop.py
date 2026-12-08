@@ -1832,22 +1832,27 @@ async def _run_standalone_draft_training_async(
                 raise RuntimeError(
                     "Best checkpoint startup recovery failed on rank 0"
                 ) from recover_error
-            if resume_enabled and (
-                resume_metadata is not None or initial_optimizer_step > 0
-            ):
-                restore_best_tracker_on_resume_across_ranks(
-                    best_tracker,
-                    sidecar_state=(
-                        resume_metadata.get("eval_state")
-                        if resume_metadata is not None
-                        else None
-                    ),
-                    best_ckpt_dir=best_ckpt_dir,
-                    save_best_checkpoint=eval_cfg.save_best_checkpoint,
-                    rank=rank,
-                    world_size=world_size,
-                    device=trainer.runtime_device,
-                )
+            should_restore_best = bool(
+                resume_enabled
+                and (resume_metadata is not None or initial_optimizer_step > 0)
+            )
+            restore_best_tracker_on_resume_across_ranks(
+                best_tracker,
+                sidecar_state=(
+                    resume_metadata.get("eval_state")
+                    if resume_metadata is not None
+                    else None
+                ),
+                best_ckpt_dir=best_ckpt_dir,
+                save_best_checkpoint=eval_cfg.save_best_checkpoint,
+                rank=rank,
+                world_size=world_size,
+                device=trainer.runtime_device,
+                should_restore=should_restore_best,
+                max_step=(
+                    initial_optimizer_step if initial_optimizer_step > 0 else None
+                ),
+            )
 
         def _log_eval_metrics(eval_metrics: dict[str, float], eval_step: int) -> None:
             if training_events is not None and rank == 0:
