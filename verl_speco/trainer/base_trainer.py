@@ -834,6 +834,7 @@ class DrafterBaseTrainer:
         self._selected_target_embedding_weight_step: int | None = None
         self._selected_target_embedding_required_version: int | None = None
         self._applied_target_embedding_weight_step: int | None = None
+        self._has_ever_applied_target_embedding: bool = False
         self._target_embedding_snapshots: dict[int, dict[str, Any]] = {}
         self._target_embedding_snapshot_limit = self._target_lm_head_snapshot_limit
         self._target_embedding_snapshot_host_bytes = 0
@@ -3831,8 +3832,11 @@ class DrafterBaseTrainer:
         if pending is None or self.model is None:
             return None
         from verl_speco.trainer.target_embedding_sync import (
+            _is_dtensor,
             apply_target_embedding_weight,
             compute_embedding_snapshot_host_bytes,
+            is_fsdp1_module,
+            resolve_embedding_parameter,
         )
 
         trains_emb = bool(
@@ -3849,6 +3853,28 @@ class DrafterBaseTrainer:
         effective_workers = self._resolve_embedding_participating_worker_ids(
             participating_worker_ids
         )
+        guard_skipped = False
+        if effective_workers is None:
+            is_distributed_emb = is_fsdp1_module(self.model)
+            if not is_distributed_emb:
+                try:
+                    _, emb_w = resolve_embedding_parameter(self.model)
+                    is_distributed_emb = _is_dtensor(emb_w)
+                except ValueError:
+                    is_distributed_emb = False
+            if is_distributed_emb or (
+                dist.is_available()
+                and dist.is_initialized()
+                and dist.get_world_size() > 1
+            ):
+                guard_skipped = True
+                logger.warning(
+                    "[drafter target embedding sync] participating_worker_ids "
+                    "unavailable during apply; skipping embedding mesh coverage "
+                    "guard (rank=%s step=%s)",
+                    getattr(self, "rank", -1),
+                    step,
+                )
         result = apply_target_embedding_weight(
             self.model,
             pending,
@@ -3861,6 +3887,7 @@ class DrafterBaseTrainer:
             participating_worker_ids=effective_workers,
         )
         self._applied_target_embedding_weight_step = step
+        self._has_ever_applied_target_embedding = True
         self._target_embedding_seed_fallback_version = None
         self._clear_pending_target_embedding(clear_selection=False)
         snapshot_host_bytes = compute_embedding_snapshot_host_bytes(
@@ -3868,6 +3895,8 @@ class DrafterBaseTrainer:
         )
         self._target_embedding_snapshot_host_bytes = snapshot_host_bytes
         result["snapshot_host_bytes"] = snapshot_host_bytes
+        if guard_skipped:
+            result["guard_skipped"] = True
         if record_for_training_rpc:
             metrics: dict[str, float | int] = {
                 "drafter/embed_applied": 1,
@@ -3882,6 +3911,8 @@ class DrafterBaseTrainer:
                 ),
                 "drafter/embed_snapshot_host_bytes": int(snapshot_host_bytes),
             }
+            if guard_skipped:
+                metrics["drafter/embed_sync_guard_skipped"] = 1
             if required_version is not None:
                 metrics["drafter/embed_sync_required_version"] = int(required_version)
             if step is not None:
@@ -3947,19 +3978,32 @@ class DrafterBaseTrainer:
                 self._clear_pending_target_embedding(clear_selection=True)
                 self._selected_target_embedding_required_version = version
                 self._target_embedding_seed_fallback_version = version
-                seed_metrics = dict(
+                fallback_metrics = dict(
                     getattr(self, "_last_target_embedding_sync_metrics", None) or {}
                 )
-                seed_metrics["drafter/embed_sync_seed_fallback"] = 1
-                seed_metrics["drafter/embed_sync_required_version"] = version
-                self._last_target_embedding_sync_metrics = seed_metrics
-                logger.info(
-                    "[BubbleTime] target embedding seed fallback before first sync: "
-                    "rank=%s required_version=%s interval=%s",
-                    getattr(self, "rank", -1),
-                    version,
-                    interval,
+                has_ever_applied = bool(
+                    getattr(self, "_has_ever_applied_target_embedding", False)
                 )
+                if has_ever_applied:
+                    fallback_metrics["drafter/embed_sync_last_applied_fallback"] = 1
+                    logger.info(
+                        "[BubbleTime] target embedding last-applied fallback "
+                        "(marker reset): rank=%s required_version=%s interval=%s",
+                        getattr(self, "rank", -1),
+                        version,
+                        interval,
+                    )
+                else:
+                    fallback_metrics["drafter/embed_sync_seed_fallback"] = 1
+                    logger.info(
+                        "[BubbleTime] target embedding seed fallback before first sync: "
+                        "rank=%s required_version=%s interval=%s",
+                        getattr(self, "rank", -1),
+                        version,
+                        interval,
+                    )
+                fallback_metrics["drafter/embed_sync_required_version"] = version
+                self._last_target_embedding_sync_metrics = fallback_metrics
                 return True
             # Clear all pending embedding fields on cache miss so a newer or
             # stale pending snapshot can never be applied for this plan.

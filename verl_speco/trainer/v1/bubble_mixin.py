@@ -746,7 +746,9 @@ class V1BubbleMixin:
             # Native target synchronization already coordinates its own pool.
             # A plain actor update does not need a global Bubble probe drain.
             self._speco_wait_target_lm_head_prefetch()
-            if self.__dict__.get("_pending_target_embedding_sync") is not None:
+            if self.__dict__.get(
+                "_pending_target_embedding_sync"
+            ) is not None or self.__dict__.get("_deferred_embedding_reaps"):
                 wait_emb = getattr(self, "_speco_wait_target_embedding_prefetch", None)
                 if callable(wait_emb):
                     metrics.update(wait_emb())
@@ -760,7 +762,9 @@ class V1BubbleMixin:
         with self._speco_v1_quiescent_boundary(timings=metrics, publish_boundary=True):
             started = time.perf_counter()
             self._speco_wait_target_lm_head_prefetch()
-            if self.__dict__.get("_pending_target_embedding_sync") is not None:
+            if self.__dict__.get(
+                "_pending_target_embedding_sync"
+            ) is not None or self.__dict__.get("_deferred_embedding_reaps"):
                 wait_emb = getattr(self, "_speco_wait_target_embedding_prefetch", None)
                 if callable(wait_emb):
                     metrics.update(wait_emb())
@@ -944,7 +948,9 @@ class V1BubbleMixin:
         # Export was fenced inside the old-policy collection context.
         if self._pending_target_lm_head_sync is not None:
             metrics.update(self._speco_poll_target_lm_head_prefetch())
-        if self.__dict__.get("_pending_target_embedding_sync") is not None:
+        if self.__dict__.get(
+            "_pending_target_embedding_sync"
+        ) is not None or self.__dict__.get("_deferred_embedding_reaps"):
             poll_emb = getattr(self, "_speco_poll_target_embedding_prefetch", None)
             if callable(poll_emb):
                 metrics.update(poll_emb())

@@ -95,6 +95,7 @@ def _bind_driver_sync_methods(driver):
         "_speco_collect_target_embedding_row_indices",
         "_speco_protected_target_embedding_versions",
         "_speco_dispatch_target_embedding_payload",
+        "_speco_reap_deferred_embedding_syncs",
         "_speco_start_target_embedding_weight_sync",
         "_speco_poll_target_embedding_prefetch",
         "_speco_finish_target_embedding_weight_sync",

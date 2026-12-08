@@ -236,6 +236,36 @@ def make_skipped_embedding_sync_metrics(
     return metrics
 
 
+def namespace_reaped_embedding_metrics(
+    reaped: Mapping[str, Any],
+    *,
+    reap_elapsed_sec: float | None = None,
+) -> dict[str, Any]:
+    """Prefix reaped metrics from an earlier step so current-step keys are never clobbered."""
+    if not reaped:
+        return {}
+    key_map = (
+        ("drafter/embed_staged", "drafter/embed_sync_reaped_staged"),
+        ("drafter/embed_applied", "drafter/embed_sync_reaped_applied"),
+        ("drafter/embed_skipped", "drafter/embed_sync_reaped_skipped"),
+        ("drafter/embed_sync_l2_diff", "drafter/embed_sync_reaped_l2_diff"),
+        ("drafter/embed_sync_max_abs_diff", "drafter/embed_sync_reaped_max_abs_diff"),
+        ("drafter/embed_sync_n_acked", "drafter/embed_sync_reaped_n_acked"),
+        ("drafter/embed_sync_n_failed", "drafter/embed_sync_reaped_n_failed"),
+    )
+    out: dict[str, Any] = {"drafter/embed_sync_reaped_prev_step": 1}
+    for src, dst in key_map:
+        if src in reaped:
+            out[dst] = reaped[src]
+    if "drafter/embed_sync_first_sync_failures" in reaped:
+        out["drafter/embed_sync_first_sync_failures"] = reaped[
+            "drafter/embed_sync_first_sync_failures"
+        ]
+    if reap_elapsed_sec is not None:
+        out["timing_s/drafter_embed_sync_reap_prev"] = float(reap_elapsed_sec)
+    return out
+
+
 def plan_embedding_sync(
     config: TargetEmbeddingSyncConfig,
     *,
@@ -243,6 +273,8 @@ def plan_embedding_sync(
     launch: bool = True,
     last_synced_step: int | None = None,
     pending_step: int | None = None,
+    last_attempted_step: int | None = None,
+    has_in_flight_sync: bool = False,
     drafter_frozen: bool = False,
 ) -> EmbeddingSyncPlan:
     """Pure decision helper for driver-side target embedding sync gating."""
@@ -269,7 +301,17 @@ def plan_embedding_sync(
             reason="duplicate_step",
             metrics=make_skipped_embedding_sync_metrics(duplicate=True),
         )
-    if last_synced_step is None and (global_step is None or global_step > 0):
+    if (
+        last_synced_step is None
+        and not has_in_flight_sync
+        and (global_step is None or global_step > 0)
+    ):
+        if global_step is not None and last_attempted_step == global_step:
+            return EmbeddingSyncPlan(
+                should_run=False,
+                reason="first_sync_already_attempted",
+                metrics=make_skipped_embedding_sync_metrics(duplicate=True),
+            )
         return EmbeddingSyncPlan(should_run=True, reason="first_sync", metrics={})
     if not interval_due:
         return EmbeddingSyncPlan(
@@ -990,7 +1032,13 @@ def apply_target_embedding_weight(
     chunk_bytes: int = DEFAULT_EMBEDDING_APPLY_CHUNK_BYTES,
     participating_worker_ids: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
-    """Copy actor input embeddings into a drafter model while keeping them frozen."""
+    """Copy actor input embeddings into a drafter model while keeping them frozen.
+
+    When ``participating_worker_ids`` is supplied (e.g. during training-model
+    activation), this helper fails fast if the participating group is a strict
+    subset of the embedding collective mesh; activation-stage embedding sync
+    only supports plans whose training group covers the full embedding mesh.
+    """
     ensure_frozen_draft_embeddings(trains_draft_embeddings)
     if participating_worker_ids is not None and not worker_ids_cover_embedding_mesh(
         drafter_model, participating_worker_ids
