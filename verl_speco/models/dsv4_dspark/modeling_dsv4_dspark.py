@@ -22,6 +22,7 @@ from torch import nn
 from verl_speco.models.dspark import DSparkDraftModel
 
 from .backbone.block import MhcDecoderBlock
+from .backbone.block_v41 import MhcDelayedDecoderBlock, run_delayed_backbone
 from .backbone.hyper import HyperHead
 from .backbone.rotary import precompute_freqs_cis
 from .configuration_dsv4_dspark import DSV4DSparkConfig, resolve_norm_topk_prob
@@ -29,7 +30,7 @@ from .configuration_dsv4_dspark import DSV4DSparkConfig, resolve_norm_topk_prob
 
 class DSV4DSparkDraftModel(DSparkDraftModel):
     config_class = DSV4DSparkConfig
-    _no_split_modules = ["MhcDecoderBlock"]
+    _no_split_modules = ["MhcDecoderBlock", "MhcDelayedDecoderBlock"]
     # Registered in __init__ as a non-persistent buffer; annotated so mypy can
     # type _rebuild_freqs' device read.
     freqs_cis: torch.Tensor
@@ -37,26 +38,29 @@ class DSV4DSparkDraftModel(DSparkDraftModel):
     def __init__(self, config: DSV4DSparkConfig) -> None:
         bb = _BackboneConfig(config)
         # The parent builds a DFlash decoder stack sized by ``num_hidden_layers``;
-        # the DSV4 backbone replaces it entirely. Zero the depth only for the
-        # parent call so we never materialize the unused DFlash layers, then
-        # restore it (the backbone modules read ``num_hidden_layers`` too).
+        # the DSV4 backbone replaces it entirely, so pass a private depth of 0
+        # instead of zeroing the shared config object (the backbone modules read
+        # ``num_hidden_layers`` too, and the model depth is restored below).
         draft_depth = int(config.num_hidden_layers)
-        try:
-            config.num_hidden_layers = 0
-            super().__init__(config)
-        finally:
-            config.num_hidden_layers = draft_depth
-        # Restore the parent's depth attribute: the zero-depth ``super().__init__``
-        # above left ``self.num_layers`` at 0, but the model depth is ``draft_depth``
-        # (self-describing attribute, not to be confused with ``config``).
+        super().__init__(config, _stack_depth=0)
         self.num_layers = draft_depth
         self.backbone_cfg = bb
         self.grad_checkpoint = bool(int(os.environ.get("DSPARK_RECOMPUTE", "0")))
+        # Architecture variant: DeepSeek-V4 (non-delayed mHC + learned hc_head)
+        # vs DeepSeek-V4.1 (delayed mHC + fixed last-FFN pre-mix collapse).
+        self.is_v41 = bool(getattr(config, "is_v41", False))
 
-        self.layers = nn.ModuleList(
-            MhcDecoderBlock(bb) for _ in range(bb.n_draft_layers)
-        )
-        self.hc_head = HyperHead(bb)
+        if self.is_v41:
+            self.layers = nn.ModuleList(
+                MhcDelayedDecoderBlock(bb) for _ in range(bb.n_draft_layers)
+            )
+            # DeepSeek-V4.1 ships no learned hc_head; the streams are collapsed
+            # by the last FFN's pre-mix (a non-parameter operation).
+        else:
+            self.layers = nn.ModuleList(
+                MhcDecoderBlock(bb) for _ in range(bb.n_draft_layers)
+            )
+            self.hc_head = HyperHead(bb)
 
         self._rope_dim = bb.rope_head_dim
         self.register_buffer(
@@ -345,12 +349,32 @@ class DSV4DSparkDraftModel(DSparkDraftModel):
         hc = self.backbone_cfg.hc_mult
         streams = draft_hidden.unsqueeze(2).repeat(1, 1, hc, 1)
 
-        from torch.utils.checkpoint import checkpoint
-
         if self.training:
             for layer in self.layers:
-                if hasattr(layer.ffn.router, "update_load_balance_bias"):
-                    layer.ffn.router.update_load_balance_bias()
+                router = getattr(layer.ffn, "router", None)
+                if router is not None and hasattr(router, "update_load_balance_bias"):
+                    router.update_load_balance_bias()
+
+        if self.is_v41:
+            hidden = self._run_backbone_v41(
+                streams, context_feature, block_freqs, context_freqs, attn_bias
+            )
+        else:
+            hidden = self._run_backbone_v4(
+                streams, context_feature, block_freqs, context_freqs, attn_bias
+            )
+        return self.norm(hidden).contiguous()
+
+    def _run_backbone_v4(
+        self,
+        streams: torch.Tensor,
+        context_feature: torch.Tensor,
+        block_freqs: torch.Tensor,
+        context_freqs: torch.Tensor,
+        attn_bias: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """DeepSeek-V4 flow: each block collapses with its own pre-mix."""
+        from torch.utils.checkpoint import checkpoint
 
         for layer in self.layers:
             if self.grad_checkpoint and self.training:
@@ -371,9 +395,31 @@ class DSV4DSparkDraftModel(DSparkDraftModel):
                     context_freqs,
                     attn_bias,
                 )
+        return self.hc_head(streams)
 
-        hidden = self.norm(self.hc_head(streams))
-        return hidden.contiguous()
+    def _run_backbone_v41(
+        self,
+        streams: torch.Tensor,
+        context_feature: torch.Tensor,
+        block_freqs: torch.Tensor,
+        context_freqs: torch.Tensor,
+        attn_bias: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """DeepSeek-V4.1 flow: delayed mHC + last-FFN pre-mix head collapse.
+
+        Thin wrapper over the pure-torch :func:`run_delayed_backbone` so the
+        model-level state threading is exercised by the CPU reference tests
+        directly (no transcription drift).
+        """
+        return run_delayed_backbone(
+            self.layers,
+            streams,
+            context_feature,
+            block_freqs,
+            context_freqs,
+            attn_bias,
+            checkpointing=self.grad_checkpoint and self.training,
+        )
 
 
 class _BackboneConfig:

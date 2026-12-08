@@ -15,10 +15,13 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field
 
 import torch
+
+logger = logging.getLogger(__name__)
 
 _HC_SITE = {"hc_attn": "attn_hc", "hc_ffn": "ffn_hc"}
 
@@ -32,7 +35,11 @@ _MISSING_KEY_ALLOWLIST = frozenset({"lm_head.weight"})
 _OPTIONAL_MISSING_PREFIXES = ("confidence_head.",)
 
 # Keys whose absence means the checkpoint is not a usable DSV4 DSpark drafter.
-_ESSENTIAL_LOADED_KEYS = ("fc.weight",)
+# ``embed_tokens.weight`` is essential because the released-load path never
+# calls ``load_embedding`` — the noise/anchor pathway reads ``embed_tokens``
+# (``_create_noise_embed``), so a package without ``embed.weight`` must fail
+# loudly instead of silently training (and exporting) a random embedding.
+_ESSENTIAL_LOADED_KEYS = ("fc.weight", "embed_tokens.weight")
 
 
 @dataclass
@@ -47,7 +54,11 @@ class ReleasedDraftLoadResult:
         return bool(self.loaded)
 
 
-def map_released_key(key: str, n_draft_layers: int = 3) -> str | None:
+def map_released_key(
+    key: str, n_draft_layers: int = 3, variant: str = "v4"
+) -> str | None:
+    variant = str(variant or "v4").lower()
+    is_v41 = variant == "v41"
     if key.endswith(".scale"):
         return None
     if key.endswith("_offset"):
@@ -71,32 +82,56 @@ def map_released_key(key: str, n_draft_layers: int = 3) -> str | None:
     if stage >= n_draft_layers:
         # A stage beyond the configured draft depth cannot exist in the model.
         return None
-    if rest in (
-        "embed.weight",
-        "head.weight",
-        "norm.weight",
-        "main_proj.weight",
-        "main_norm.weight",
-    ):
-        if rest == "main_proj.weight":
-            return "fc.weight"
-        if rest == "main_norm.weight":
-            return "hidden_norm.weight"
-        if rest == "norm.weight":
-            return "norm.weight"
+    # The draft model keeps single-instance ``fc``/``hidden_norm``/``norm``/
+    # ``markov_head``/``confidence_head`` modules. vLLM's own drafter loader
+    # (``DSparkDeepseekV4ForCausalLM._remap_dspark_name``) maps these keys to
+    # model-level params from ANY ``mtp.{i}`` stage (its comment documents the
+    # expected release layout: main at stage 0, head-stack at the last stage),
+    # so mirror that permissiveness here; ``load_released_draft`` resolves any
+    # multi-stage duplicates deterministically (canonical stage first) instead
+    # of failing the whole load on a layout vLLM itself accepts.
+    if rest in ("main_proj.weight", "main_norm.weight"):
+        return "fc.weight" if rest == "main_proj.weight" else "hidden_norm.weight"
+    if rest == "norm.weight":
+        return "norm.weight"
+    if rest in ("embed.weight", "head.weight"):
         return None
     if rest.startswith("markov_head."):
+        if is_v41:
+            # DeepSeek-V4.1 releases the low-rank Markov matrices under
+            # ``markov_head.embed`` / ``markov_head.head``; the training model
+            # (and vLLM) use ``markov_w1`` / ``markov_w2``.
+            leaf = rest[len("markov_head.") :]
+            if leaf == "embed.weight":
+                return "markov_head.markov_w1.weight"
+            if leaf == "head.weight":
+                return "markov_head.markov_w2.weight"
         return rest
     if rest in ("confidence_head.proj.weight", "confidence_head.proj.bias"):
         return rest
+    if is_v41 and rest == "confidence_head.weight":
+        # Some DeepSeek-V4.1 packagings ship the confidence head without the
+        # ``.proj`` infix; vLLM remaps ``confidence_head.weight`` ->
+        # ``confidence_head.proj.weight``, so mirror that here.
+        return "confidence_head.proj.weight"
     hh = re.match(r"^hc_head_(fn|base|scale)$", rest)
     if hh:
+        # DeepSeek-V4-only; DeepSeek-V4.1 ships no learned hc_head. Some V4.1
+        # packagings retain stale hc_head tensors — drop them (mirroring the
+        # exporter) instead of failing the load with "no matching parameter".
+        if is_v41:
+            return None
         return f"hc_head.hc_{hh.group(1)}"
     hc = re.match(r"^hc_(attn|ffn)_(fn|base|scale)$", rest)
     if hc:
         return f"layers.{stage}.{_HC_SITE['hc_' + hc.group(1)]}.{hc.group(2)}"
     if rest.startswith("ffn.gate."):
-        return f"layers.{stage}.ffn.router.{rest[len('ffn.gate.') :]}"
+        leaf = rest[len("ffn.gate.") :]
+        if is_v41 and leaf == "bias_vl":
+            # Vision-router bias shipped alongside the DeepSeek-V4.1 target MoE;
+            # the text draft router has no such parameter.
+            return None
+        return f"layers.{stage}.ffn.router.{leaf}"
 
     expert_m = re.match(r"^ffn\.experts\.(\d+)\.(w[123])\.weight$", rest)
     if expert_m:
@@ -243,6 +278,7 @@ def load_released_draft(
     target_dtype=None,
     ep_rank: int | None = None,
     experts_per_rank: int | None = None,
+    variant: str | None = None,
 ):
     """Load released DSV4 DSpark weights (mtp.* namespace) into our model.
 
@@ -263,6 +299,10 @@ def load_released_draft(
             local slot. If omitted, the ambient ``moe_ep._EP`` context is used;
             the model's local expert count is always validated against it so a
             stale context fails closed instead of mis-routing.
+        variant: DSV4 DSpark architecture spelling (``v4``/``v41``/``deepseek_v41``
+            ...). When omitted it is auto-detected from the package's
+            ``config.json`` ``model_type`` (DeepSeek-V4.1 → ``v41``), so the
+            released-key remapping cannot silently run under the V4 convention.
     """
     import json
     import os
@@ -290,13 +330,31 @@ def load_released_draft(
     model_config = getattr(model, "config", None)
     total_experts = getattr(model_config, "dsv4_n_routed_experts", None)
 
-    # Load quantization config if available
+    # Load quantization config if available; the same file also carries the
+    # released ``model_type`` used to auto-detect the architecture variant.
     quant_cfg: dict = {}
     config_path = os.path.join(checkpoint_path, "config.json")
     if os.path.exists(config_path):
         with open(config_path) as f:
             cfg = json.load(f)
         quant_cfg = cfg.get("quantization_config") or {}
+        if variant is None:
+            # Flatten exactly like the config path
+            # (``DSV4DSparkConfig.from_dsv4_dspark_dict``): DeepSeek-V4.1
+            # packages may nest ``model_type`` (and the draft fields) under
+            # ``text_config``; detecting on the raw top level would silently
+            # fall back to the v4 key mapping (markov_w1/w2 vs
+            # markov_head.embed/head, stale hc_head_*) and break the load.
+            from verl_speco.standalone_layer_ids import (
+                drafter_variant_from_config,
+                flatten_released_config,
+            )
+
+            variant = drafter_variant_from_config(flatten_released_config(cfg))
+    if variant is None:
+        # No config.json (or no recognizable model_type): keep the historical
+        # V4 default so existing plain-DSV4 packages keep loading unchanged.
+        variant = "v4"
 
     block_size = tuple(quant_cfg.get("weight_block_size", [128, 128]))
 
@@ -364,7 +422,7 @@ def load_released_draft(
                     continue
                 # No blanket ``_scale``/``.scale`` skip here: ``map_released_key``
                 # drops quantization scales while keeping the mHC scale params.
-                mapped = map_released_key(key, n_draft_layers)
+                mapped = map_released_key(key, n_draft_layers, variant)
                 if mapped is None:
                     continue
 
@@ -432,6 +490,54 @@ def load_released_draft(
         all_results = {}
         for future in as_completed(future_to_shard):
             all_results.update(future.result())
+
+    # Model-level params (fc/hidden_norm/norm/markov_head/confidence_head)
+    # receive keys from any ``mtp.{i}`` stage. If a package carries several
+    # copies, shard iteration order would make the survivor nondeterministic;
+    # resolve deterministically instead: prefer the canonical exporting stage
+    # (main at 0, head-stack at the last stage), else the lowest stage, and log
+    # whatever was dropped.
+    def _stage_of(key: str) -> int:
+        m = re.match(r"^mtp\.(\d+)\.", key)
+        return int(m.group(1)) if m else -1
+
+    def _canonical_stage(mapped: str) -> int:
+        if mapped in ("fc.weight", "hidden_norm.weight"):
+            return 0
+        if mapped == "norm.weight" or mapped.startswith(
+            ("markov_head.", "confidence_head.", "hc_head.")
+        ):
+            return n_draft_layers - 1
+        return -1
+
+    by_target: dict[str, list[str]] = {}
+    for key, (mapped, _tensor) in all_results.items():
+        if "_idx_" in mapped and ".experts." in mapped:
+            continue  # per-expert targets are unique by construction
+        by_target.setdefault(mapped, []).append(key)
+
+    for mapped, keys in by_target.items():
+        if len(keys) == 1:
+            continue
+        canonical = _canonical_stage(mapped)
+        ranked = sorted(
+            keys,
+            key=lambda k: (
+                0 if _stage_of(k) == canonical else 1,
+                _stage_of(k),
+                k,
+            ),
+        )
+        for dropped in ranked[1:]:
+            del all_results[dropped]
+        logger.warning(
+            "DSV4 DSpark: released package carries %d copies of %s; kept %r "
+            "(dropped %s).",
+            len(keys),
+            mapped,
+            ranked[0],
+            ranked[1:],
+        )
 
     # When expert parallelism is active the model holds only its local expert
     # slice, so released experts are routed to their owner rank instead of being
@@ -530,9 +636,6 @@ def load_released_draft(
                 confidence_proj.bias.zero_()
 
     if verbose:
-        import logging
-
-        logger = logging.getLogger(__name__)
         logger.info(
             "DSV4 DSpark: loaded %d tensors, %d skipped, %d optional missing, "
             "target_dtype=%s",

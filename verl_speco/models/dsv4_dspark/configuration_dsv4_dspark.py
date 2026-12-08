@@ -5,10 +5,25 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""DSV4-Flash DSpark configuration.
+"""DSV4 DSpark configuration.
 
-Extends :class:`DSparkConfig` with the DeepSeek-V4-Flash backbone
+Extends :class:`DSparkConfig` with the DeepSeek-V4 / DeepSeek-V4.1 backbone
 hyperparameters (latent attention, MoE and mHC), mirroring the released config.
+
+Two architecture *variants* share this config and the surrounding trainer
+plumbing:
+
+* ``v4``  — DeepSeek-V4-Flash (``model_type="deepseek_v4"``): non-delayed mHC
+  with a learned ``hc_head`` collapse.
+* ``v41`` — DeepSeek-V4.1-Flash (``model_type="deepseek_v41"``): delayed mHC
+  (the reference folds each sublayer's post into the next sublayer's pre and
+  collapses the final streams with the last FFN's pre-mix; there is no learned
+  ``hc_head``).
+
+The variant is selected by ``dsv4_dspark_variant`` (``auto`` | ``v4`` | ``v41``)
+and auto-detected from the checkpoint ``model_type`` when the released config is
+loaded. ``auto`` defaults to ``v4`` so existing DeepSeek-V4-Flash behaviour is
+unchanged.
 """
 
 from __future__ import annotations
@@ -16,6 +31,58 @@ from __future__ import annotations
 import logging
 
 from verl_speco.models.dspark import DSparkConfig
+from verl_speco.standalone_layer_ids import (
+    canonical_dsv4_variant,
+    drafter_variant_from_config,
+    flatten_released_config,
+)
+
+
+def _apply_backbone_defaults(internal_config: dict, is_v41: bool) -> None:
+    """Populate the ``dsv4_*`` backbone fields from a released config.
+
+    Applied to BOTH variants (v4 previously relied on the constructor defaults
+    coinciding with the released values; a package carrying different
+    ``dspark_*`` draft-section values only surfaced as a weight-load shape
+    mismatch). Only fills keys that are not already set, so an explicit
+    training override (or a future checkpoint that records ``dsv4_*`` directly)
+    still wins.
+    """
+    rope_scaling = internal_config.get("rope_scaling") or {}
+    mapping = {
+        "dsv4_num_heads": internal_config.get("num_attention_heads"),
+        "dsv4_head_dim": internal_config.get("head_dim"),
+        "dsv4_rope_head_dim": internal_config.get("qk_rope_head_dim"),
+        "dsv4_q_lora_rank": internal_config.get("q_lora_rank"),
+        "dsv4_o_lora_rank": internal_config.get("o_lora_rank"),
+        "dsv4_o_groups": internal_config.get("o_groups"),
+        "dsv4_rope_theta": internal_config.get("rope_theta"),
+        # The DeepSeek-V4.1 draft layers are pure sliding-window
+        # (``compress_ratio == 0``): vLLM's ``build_deepseek_v4_rope`` uses PLAIN
+        # RoPE for them (``factor = 1.0``), not the target's YaRN(factor=16).
+        # ``dsv4_rope_factor=1.0`` makes the YaRN ramp an exact identity, so
+        # ``dsv4_original_seq_len`` no longer affects the frequencies; it only
+        # sizes the precomputed RoPE table, so keep it bounded to the checkpoint's
+        # ``original_max_position_embeddings`` (not ``max_position_embeddings``,
+        # which would materialise a ~256 MiB table). ``_rope_at`` grows it on
+        # demand for longer sequences. DeepSeek-V4 keeps the YaRN default.
+        "dsv4_rope_factor": 1.0 if is_v41 else None,
+        "dsv4_original_seq_len": rope_scaling.get("original_max_position_embeddings"),
+        "dsv4_beta_fast": rope_scaling.get("beta_fast"),
+        "dsv4_beta_slow": rope_scaling.get("beta_slow"),
+        # The draft MoE is narrower than the target MoE: DeepSeek-V4.1 releases
+        # 128 draft experts / top-3, while the target uses 384 / top-6.
+        "dsv4_n_routed_experts": internal_config.get("dspark_n_routed_experts"),
+        "dsv4_n_activated_experts": internal_config.get("dspark_num_experts_per_tok"),
+        "dsv4_moe_inter_dim": internal_config.get("moe_intermediate_size"),
+        "dsv4_score_func": internal_config.get("scoring_func"),
+        "dsv4_route_scale": internal_config.get("routed_scaling_factor"),
+        "dsv4_swiglu_limit": internal_config.get("swiglu_limit"),
+    }
+    for key, value in mapping.items():
+        if value is not None and internal_config.get(key) is None:
+            internal_config[key] = value
+
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +131,6 @@ class DSV4DSparkConfig(DSparkConfig):
         dsv4_q_lora_rank: int = 1024,
         dsv4_o_lora_rank: int = 1024,
         dsv4_o_groups: int = 8,
-        dsv4_window_size: int = 128,
         dsv4_rope_theta: float = 10000.0,
         dsv4_rope_factor: float = 16.0,
         dsv4_original_seq_len: int = 65536,
@@ -81,11 +147,12 @@ class DSV4DSparkConfig(DSparkConfig):
         dsv4_hc_sinkhorn_iters: int = 20,
         dsv4_hc_eps: float = 1e-6,
         norm_topk_prob: bool | None = None,
+        dsv4_dspark_variant: str = "auto",
         **kwargs,
     ):
         architectures = kwargs.pop("architectures", None) or ["DSV4DSparkDraftModel"]
-        self.max_position_embeddings = kwargs.get("max_position_embeddings", 32768)
-        self.rope_theta = kwargs.get("rope_theta", 10000.0)
+        # ``max_position_embeddings``/``rope_theta`` are owned by DFlashConfig
+        # (which always normalizes/resolves them); no pre-set here.
         super().__init__(*args, architectures=architectures, **kwargs)
         self.norm_topk_prob = resolve_norm_topk_prob(norm_topk_prob)
         self.dsv4_num_heads = int(dsv4_num_heads)
@@ -94,7 +161,6 @@ class DSV4DSparkConfig(DSparkConfig):
         self.dsv4_q_lora_rank = int(dsv4_q_lora_rank)
         self.dsv4_o_lora_rank = int(dsv4_o_lora_rank)
         self.dsv4_o_groups = int(dsv4_o_groups)
-        self.dsv4_window_size = int(dsv4_window_size)
         self.dsv4_rope_theta = float(dsv4_rope_theta)
         self.dsv4_rope_factor = float(dsv4_rope_factor)
         self.dsv4_original_seq_len = int(dsv4_original_seq_len)
@@ -110,6 +176,15 @@ class DSV4DSparkConfig(DSparkConfig):
         self.dsv4_hc_mult = int(dsv4_hc_mult)
         self.dsv4_hc_sinkhorn_iters = int(dsv4_hc_sinkhorn_iters)
         self.dsv4_hc_eps = float(dsv4_hc_eps)
+        # Canonicalise known spellings (v4.1 / deepseek_v41* -> v41) so ``is_v41``
+        # and the aux layer-ID convention always agree; ``auto``/unknown kept.
+        variant = str(dsv4_dspark_variant or "auto").strip().lower()
+        self.dsv4_dspark_variant = canonical_dsv4_variant(variant) or variant
+
+    @property
+    def is_v41(self) -> bool:
+        """Whether this config uses the DeepSeek-V4.1 delayed-mHC backbone."""
+        return self.dsv4_dspark_variant == "v41"
 
     def to_dict(self) -> dict:
         config = super().to_dict()
@@ -120,7 +195,6 @@ class DSV4DSparkConfig(DSparkConfig):
             "dsv4_q_lora_rank",
             "dsv4_o_lora_rank",
             "dsv4_o_groups",
-            "dsv4_window_size",
             "dsv4_rope_theta",
             "dsv4_rope_factor",
             "dsv4_original_seq_len",
@@ -137,6 +211,7 @@ class DSV4DSparkConfig(DSparkConfig):
             "dsv4_hc_sinkhorn_iters",
             "dsv4_hc_eps",
             "norm_topk_prob",
+            "dsv4_dspark_variant",
         ):
             config[key] = getattr(self, key)
         return config
@@ -154,7 +229,13 @@ class DSV4DSparkConfig(DSparkConfig):
         from copy import deepcopy
 
         source_config = deepcopy(config)
-        internal_config = deepcopy(config)
+        internal_config = flatten_released_config(config)
+
+        # Resolve the architecture variant (canonical): explicit override wins,
+        # otherwise auto-detect from the released ``model_type`` (DeepSeek-V4 vs
+        # -V4.1). Shared with the launcher and the checkpoint exporter.
+        variant = drafter_variant_from_config(internal_config) or "v4"
+        internal_config["dsv4_dspark_variant"] = variant
         internal_config["model_type"] = cls.model_type
         if (
             "norm_topk_prob" in internal_config
@@ -165,9 +246,37 @@ class DSV4DSparkConfig(DSparkConfig):
                 "default (true) for training and SpeCo exports. Pinned vLLM-Ascend "
                 "requires an explicit boolean when serving a raw checkpoint."
             )
+        # This config describes the DRAFT model: never carry the target's
+        # serving architectures (e.g. ["DeepseekV41ForCausalLM"]) into it, or
+        # save_pretrained / Auto* dispatch would route drafter checkpoints to
+        # the target class. __init__ falls back to ["DSV4DSparkDraftModel"].
+        internal_config.pop("architectures", None)
+        # The per-layer attention types belong to the TARGET (40+ layers of
+        # mixed sliding/full attention); the draft is uniformly sliding (v41)
+        # or dense (v4). Keeping the inherited list would break the
+        # ``len(layer_types) == num_hidden_layers`` contract as soon as the
+        # trainer rewrites the draft depth, so drop it and let the single
+        # global window apply to every draft layer.
+        internal_config.pop("layer_types", None)
+        # Backbone defaults from the released config, symmetric for both
+        # variants (v4 included: a package whose draft-section values differ
+        # from the constructor defaults must be honored, not surface later as
+        # a weight-load shape mismatch).
+        _apply_backbone_defaults(internal_config, is_v41=(variant == "v41"))
+        # The draft RoPE is fully driven by the ``dsv4_rope_*`` keys (theta /
+        # factor / original seq len / betas, extracted above). The target's raw
+        # ``rope_scaling`` / ``rope_parameters`` must NOT reach
+        # ``PretrainedConfig.__init__``: transformers 5.x validates yarn
+        # scaling there and reads ``self.max_position_embeddings`` before the
+        # DFlashConfig body has assigned it, so every released DeepSeek-V4.1
+        # config (which ships yarn rope_scaling) crashes the load.
+        internal_config.pop("rope_scaling", None)
+        internal_config.pop("rope_parameters", None)
+
         # The released checkpoint records the noise token as
         # ``dspark_noise_token_id``; map it onto ``mask_token_id`` so the draft
-        # model uses the correct noise embedding (128799 for DeepSeek-V4-Flash).
+        # model uses the correct noise embedding (128799 for DeepSeek-V4 /
+        # -V4.1).
         if internal_config.get("mask_token_id") is None:
             noise_token_id = internal_config.get("dspark_noise_token_id")
             if noise_token_id is None:
@@ -223,11 +332,18 @@ class DSV4DSparkConfig(DSparkConfig):
                 float(internal_config.get("confidence_head_alpha", 0.0)) > 0.0
             )
         # The released config is the *target* config, which may declare sliding
-        # window attention (``sliding_window``/``layer_types``). The DSV4 draft
-        # backbone is dense sink attention and only supports a single dense mask,
-        # so force sliding-window off instead of inheriting a mask-list layout
-        # that ``_mask_to_bias`` would reject at forward time.
-        internal_config["use_sliding_window"] = False
+        # window attention (``sliding_window``/``layer_types``). DeepSeek-V4's
+        # draft backbone is dense sink attention and only supports a single
+        # dense mask, so force sliding-window off there instead of inheriting a
+        # mask-list layout that ``_mask_to_bias`` would reject at forward time.
+        # DeepSeek-V4.1's draft layers ARE pure sliding-window (window 128), so
+        # keep a single global window enabled to match serving.
+        if variant == "v41":
+            internal_config["use_sliding_window"] = True
+            if internal_config.get("sliding_window") is None:
+                internal_config["sliding_window"] = 128
+        else:
+            internal_config["use_sliding_window"] = False
         loaded = cls.from_dict(internal_config)
         loaded._source_checkpoint_config = source_config
         return loaded

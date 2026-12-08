@@ -299,11 +299,16 @@ class DFlashDraftModel(PreTrainedModel):
     _tied_weights_keys: list[str] = []
     all_tied_weights_keys: list[str] = []
 
-    def __init__(self, config: PretrainedConfig):
+    def __init__(self, config: PretrainedConfig, _stack_depth: int | None = None):
+        """``_stack_depth`` optionally overrides the decoder-stack depth without
+        mutating the (shared) config object: DSV4 passes 0 because its sparse
+        backbone replaces the DFlash stack entirely."""
         super().__init__(config)
         self.config = config
         self.hidden_size = config.hidden_size
-        self.num_layers = config.num_hidden_layers
+        self.num_layers = (
+            config.num_hidden_layers if _stack_depth is None else int(_stack_depth)
+        )
         target_num_hidden = int(
             getattr(
                 config,

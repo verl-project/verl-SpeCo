@@ -547,6 +547,12 @@ actor_rollout_ref:
         # DSV4-Flash DSpark (DeepSeek-V4-Flash sparse backbone: latent attention +
         # sink + MoE + mHC). Standalone/offline (independent) training only.
         # Unset keys fall back to the matching dspark_* value where applicable.
+        # Architecture variant: auto | v4 | v41. ``auto`` (default) keeps the
+        # DeepSeek-V4-Flash behaviour and infers ``v41`` from a DeepSeek-V4.1
+        # checkpoint config (its ``mtp.*`` drafter uses delayed mHC, no learned
+        # hc_head, 128 draft experts / top-3, and no +1 aux layer-ID offset).
+        # Set explicitly for the random-init path (no checkpoint config.json).
+        dsv4_dspark_variant: auto
         dsv4_dspark_block_size: 6
         # Sampled draft anchors per step. 512 is memory-heavy under EP+DDP (the
         # reference reports OOM); lower it (e.g. 256 or 4) if you hit OOM.
@@ -582,22 +588,25 @@ actor_rollout_ref:
         dsv4_dspark_debug_log_first_n: 2
         dsv4_dspark_debug_log_interval: 100
         # DSV4 backbone hyperparameters (mirror the released config).
+        # Variant-dependent dims default to null and are filled from the
+        # checkpoint (config.json) or, for random init, from the architecture
+        # variant default in the backend: V4 = 1024/1024/256/6/2048,
+        # V4.1 = 1280/1024/128/3/2304. Set explicitly to override.
         dsv4_dspark_backbone_num_heads: 64
         dsv4_dspark_backbone_head_dim: 512
         dsv4_dspark_backbone_rope_head_dim: 64
-        dsv4_dspark_backbone_q_lora_rank: 1024
-        dsv4_dspark_backbone_o_lora_rank: 1024
+        dsv4_dspark_backbone_q_lora_rank: null
+        dsv4_dspark_backbone_o_lora_rank: null
         dsv4_dspark_backbone_o_groups: 8
-        dsv4_dspark_backbone_window_size: 128
         dsv4_dspark_backbone_rope_theta: 10000.0
         dsv4_dspark_backbone_rope_factor: 16.0
         dsv4_dspark_backbone_original_seq_len: 65536
         dsv4_dspark_backbone_beta_fast: 32.0
         dsv4_dspark_backbone_beta_slow: 1.0
-        dsv4_dspark_backbone_n_routed_experts: 256
+        dsv4_dspark_backbone_n_routed_experts: null
         dsv4_dspark_backbone_n_shared_experts: 1
-        dsv4_dspark_backbone_n_activated_experts: 6
-        dsv4_dspark_backbone_moe_inter_dim: 2048
+        dsv4_dspark_backbone_n_activated_experts: null
+        dsv4_dspark_backbone_moe_inter_dim: null
         dsv4_dspark_backbone_score_func: sqrtsoftplus
         dsv4_dspark_backbone_route_scale: 1.5
         dsv4_dspark_backbone_swiglu_limit: 10.0

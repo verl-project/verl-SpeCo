@@ -107,6 +107,7 @@ available on `main` after v0.2.1.
 
 - [GLM-5.3 on Ascend](examples/glm53-train/README.md) covers response generation, hidden-state serving, and DSpark training.
 - [DeepSeek-V4-Flash on Ascend](examples/run_dsv4-flash_drafter_dspark_separate_training.sh) provides an offline DSpark training example.
+- [DeepSeek-V4.1-Flash on Ascend](examples/run_dsv41-flash_drafter_dspark_separate_training.sh) trains the `v41` variant (delayed mHC, 128-expert draft MoE, verbatim aux layer IDs).
 
 Advanced usage:
 

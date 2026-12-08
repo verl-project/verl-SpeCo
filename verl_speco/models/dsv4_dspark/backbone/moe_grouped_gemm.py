@@ -15,16 +15,30 @@ grouped matmul never sees a degenerate/empty group. Consumed by
 
 from __future__ import annotations
 
+import logging
 import os
 
 import torch
 
 from .moe import GroupedExperts, swiglu_grouped
 
+logger = logging.getLogger(__name__)
+
+# Rate limit for the non-finite-gradient warning below (mirrors the
+# moe_ep all-to-all backward): sanitization always stays so one bad grouped
+# matmul cannot kill a long run, but the finite probe (which would sync the
+# device every backward) only runs under DSPARK_DEBUG_GRAD=1.
+_NONFINITE_GRAD_LOG_LIMIT = 3
+_nonfinite_grad_events = 0
+
 _MOE_BUCKET = int(os.environ.get("DSPARK_MOE_BUCKET", "512"))
 _MOE_PROF = os.environ.get("DSPARK_PROFILE_MOE") == "1"
 _MOE_PROF_MS = float(os.environ.get("DSPARK_PROFILE_MOE_MS", "2000"))
 _MOE_EMPTY_MIN = 16
+# The non-finite-gradient probe below calls ``.all() -> bool`` on every MoE
+# layer's backward, which forces a device sync per step; gate it behind a
+# debug env so long training runs keep the (cheap, unsynced) nan_to_num only.
+_GRAD_DEBUG = os.environ.get("DSPARK_DEBUG_GRAD") == "1"
 
 
 def _bucket_count(n: int) -> int:
@@ -103,6 +117,17 @@ class _NpuGroupedMatmul(torch.autograd.Function):
         )[0]
         dx = dx[:n] if nb > n else dx
         dw = dw.reshape(weight.shape)
+        if _GRAD_DEBUG:
+            if not (torch.isfinite(dx).all() and torch.isfinite(dw).all()):
+                global _nonfinite_grad_events
+                _nonfinite_grad_events += 1
+                if _nonfinite_grad_events <= _NONFINITE_GRAD_LOG_LIMIT:
+                    logger.warning(
+                        "NPU grouped matmul backward produced non-finite gradients "
+                        "(event #%d); sanitizing with nan_to_num — investigate the "
+                        "drafter MoE for divergence",
+                        _nonfinite_grad_events,
+                    )
         dx = torch.nan_to_num(dx, nan=0.0, posinf=0.0, neginf=0.0)
         dw = torch.nan_to_num(dw, nan=0.0, posinf=0.0, neginf=0.0)
         return dx, dw, None

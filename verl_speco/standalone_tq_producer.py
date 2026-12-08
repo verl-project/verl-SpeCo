@@ -508,6 +508,7 @@ def validate_producer_config(config: Any, *, allow_native: bool = False) -> str:
         algorithm,
         producer_cfg.get("target_layer_ids"),
         producer_cfg.get("vllm_aux_hidden_state_layer_ids"),
+        variant=training_cfg.get("dsv4_dspark_variant"),
     )
     if bool(training_cfg.get("use_logits", False)):
         raise ValueError("Standalone Producer does not support use_logits=true")
@@ -1146,6 +1147,7 @@ async def run_producer(
             algorithm,
             producer_cfg.get("target_layer_ids"),
             producer_cfg.get("vllm_aux_hidden_state_layer_ids"),
+            variant=drafter_cfg.get("dsv4_dspark_variant"),
         )
         feature_contract = FeatureContract(
             algorithm=algorithm,

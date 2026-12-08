@@ -1,0 +1,368 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""DFlash-family attention mask tests (pure torch, no modeling chain).
+
+Split out of ``test_draft_swa.py`` so the SWA contract — including the merge
+gate against the vLLM DSpark serving kernel — runs in every environment where
+``torch`` imports (pure CPU CI, sandboxes without a usable ``torch_npu``),
+instead of being skipped or erroring with the trainer backends.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from verl_speco.backends.dflash_attention_masks import (
+    _create_dflash_dense_attention_mask,
+    _create_dflash_mask_mod,
+    _document_boundary_validity,
+    _resolve_sliding_windows,
+    _sliding_window_config,
+    build_dflash_attention_masks,
+)
+
+
+def _mask_inputs():
+    anchor_positions = torch.tensor([[5, 8]])
+    block_keep_mask = torch.tensor([[True, True]])
+    return anchor_positions, block_keep_mask
+
+
+def test_dense_mask_caps_context_to_sliding_window() -> None:
+    anchor_positions, block_keep_mask = _mask_inputs()
+    windowed = _create_dflash_dense_attention_mask(
+        anchor_positions, block_keep_mask, ctx_len=8, block_size=2, sliding_window=3
+    )
+    full = _create_dflash_dense_attention_mask(
+        anchor_positions, block_keep_mask, ctx_len=8, block_size=2, sliding_window=None
+    )
+
+    # Block 0 anchor is 5: with window 3 only context keys 2..4 stay visible.
+    assert bool(full[0, 0, 0, 0]) is True
+    assert bool(windowed[0, 0, 0, 0]) is False
+    assert bool(windowed[0, 0, 0, 2])
+    assert bool(windowed[0, 0, 0, 4])
+    assert not bool(windowed[0, 0, 0, 5])
+    # Draft keys stay block-local.
+    assert bool(windowed[0, 0, 0, 8])
+    assert not bool(windowed[0, 0, 0, 10])
+
+
+def test_dense_mask_window_is_anchor_relative() -> None:
+    """Pin the training-side SWA semantics (verified against the vLLM kernel).
+
+    The window is relative to the block ANCHOR, not the per-query draft
+    position: every query of a block sees exactly ``[anchor - window, anchor)``
+    of context. A strict per-query SWA would instead use
+    ``[anchor + j - window, anchor + j)`` — identical except for the
+    ``block_size - 1`` tokens just below the anchor.
+
+    This anchor-relative contract is NOT an approximation: the vLLM DSpark
+    serving kernel (``ComputeDSparkNoncausalSWAIndicesKernel`` in
+    ``vllm/v1/attention/backends/mla/sparse_swa.py``) computes the visible
+    range as ``start_pos = max(prefix_len - window_size, 0)`` and
+    ``end_pos = seq_len`` with the comment "Block-anchored window (shared by
+    every token in the block) + full block", i.e. exactly this semantics.
+    :func:`test_dense_mask_matches_serving_swa_reference` cross-checks both
+    mask builders against a transcription of that kernel. If the serving-side
+    contract ever changes, update that test and
+    ``_create_dflash_mask_mod``/``_create_dflash_dense_attention_mask``
+    together.
+    """
+
+    anchor_positions = torch.tensor([[10]])
+    block_keep_mask = torch.tensor([[True]])
+    mask = _create_dflash_dense_attention_mask(
+        anchor_positions,
+        block_keep_mask,
+        ctx_len=16,
+        block_size=3,
+        sliding_window=4,
+    )
+
+    # Context keys: exactly [anchor - window, anchor) for every query row.
+    for kv in range(16):
+        expected = 6 <= kv < 10
+        assert bool(mask[0, 0, 0, kv]) is expected, kv
+        assert bool(mask[0, 0, 2, kv]) is expected, kv
+    # The window does NOT shift with the query inside the block: the last draft
+    # query (j = block_size - 1) still sees key 6, which a per-query window
+    # would exclude.
+    assert bool(mask[0, 0, 2, 6]) is True
+    # Draft keys stay block-local for every query row (single block here:
+    # draft kv 16..18 all belong to query row 2's own block).
+    assert bool(mask[0, 0, 2, 16]) is True
+    assert bool(mask[0, 0, 2, 17]) is True
+    assert bool(mask[0, 0, 2, 18]) is True
+
+
+def _serving_swa_reference(
+    anchor_positions: torch.Tensor,
+    block_size: int,
+    ctx_len: int,
+    window: int | None,
+) -> torch.Tensor:
+    """Transcription of the vLLM DSpark serving SWA index math.
+
+    This is a hand transcription of ``ComputeDSparkNoncausalSWAIndicesKernel``
+    (``vllm/v1/attention/backends/mla/sparse_swa.py``) — the kernel itself is
+    not executed here (Triton/CUDA). Its docstring and index math: for a
+    request whose context ends at ``prefix_len`` (the anchor) and whose draft
+    block holds ``query_len`` tokens, every query row of the block attends to
+
+        start_pos = max(prefix_len - window_size, 0) .. end_pos = seq_len
+
+    i.e. a block-anchored window shared by every token in the block plus the
+    FULL (non-causal) query block ("+ all query tokens (including future
+    ones)"). The returned boolean tensor has shape
+    ``[bsz, 1, block_size, ctx_len + block_size]`` using the training layout
+    (context keys ``0..ctx_len-1`` then block-local draft keys).
+    """
+    bsz, num_blocks = anchor_positions.shape
+    visible = torch.zeros(
+        bsz, num_blocks, block_size, ctx_len + num_blocks * block_size, dtype=torch.bool
+    )
+    for b in range(bsz):
+        for blk in range(num_blocks):
+            prefix_len = int(anchor_positions[b, blk])
+            start = max(prefix_len - window, 0) if window is not None else 0
+            for j in range(block_size):
+                # Serving keys [start, prefix_len) map to training context slots.
+                visible[b, blk, j, start:prefix_len] = True
+                # Serving keys [prefix_len, prefix_len + block_size) are the
+                # block's own query tokens: in the training layout they are
+                # this block's draft KV slots.
+                draft_slots = slice(
+                    ctx_len + blk * block_size, ctx_len + (blk + 1) * block_size
+                )
+                visible[b, blk, j, draft_slots] = True
+    # The dense mask flattens the query rows across blocks: [bsz, 1, draft_len, total].
+    return visible.reshape(
+        bsz, 1, num_blocks * block_size, ctx_len + num_blocks * block_size
+    )
+
+
+@pytest.mark.parametrize("window", [None, 1, 3, 4, 7, 16])
+@pytest.mark.parametrize("block_size", [2, 4])
+def test_dense_mask_matches_serving_swa_reference(window, block_size) -> None:
+    """Merge gate: training SWA mask == vLLM DSpark serving kernel semantics."""
+    ctx_len = 12
+    n_blocks = 3
+    # Anchors strictly inside the context so every block is fully supervised;
+    # include an anchor below the window to exercise the clamp to 0.
+    anchor_positions = torch.tensor([[1, 5, 10]])
+    block_keep_mask = torch.ones(1, n_blocks, dtype=torch.bool)
+
+    dense = _create_dflash_dense_attention_mask(
+        anchor_positions,
+        block_keep_mask,
+        ctx_len=ctx_len,
+        block_size=block_size,
+        sliding_window=window,
+    )
+    expected = _serving_swa_reference(anchor_positions, block_size, ctx_len, window)
+    torch.testing.assert_close(dense.bool(), expected)
+
+    mask_mod = _create_dflash_mask_mod(
+        anchor_positions,
+        block_keep_mask,
+        ctx_len=ctx_len,
+        block_size=block_size,
+        sliding_window=window,
+    )
+    for kv in range(ctx_len + n_blocks * block_size):
+        for blk in range(n_blocks):
+            for j in range(block_size):
+                assert bool(mask_mod(0, 0, blk * block_size + j, kv)) is bool(
+                    expected[0, 0, blk * block_size + j, kv]
+                ), (window, block_size, blk, j, kv)
+
+
+def test_dense_mask_isolates_packed_documents() -> None:
+    # Two length-4 documents packed into one row; anchor 4 starts document 1.
+    document_ids = torch.tensor([[0, 0, 0, 0, 1, 1, 1, 1]])
+    anchor_positions = torch.tensor([[0, 4]])
+    block_keep_mask = torch.tensor([[True, True]])
+    kwargs = {
+        "anchor_positions": anchor_positions,
+        "block_keep_mask": block_keep_mask,
+        "ctx_len": 8,
+        "block_size": 2,
+    }
+
+    isolated = _create_dflash_dense_attention_mask(**kwargs, document_ids=document_ids)
+    unisolated = _create_dflash_dense_attention_mask(**kwargs, document_ids=None)
+
+    # Query block 1 (doc 1) may see doc-0 key 0 only without isolation.
+    assert bool(unisolated[0, 0, 2, 0]) is True
+    assert bool(isolated[0, 0, 2, 0]) is False
+
+
+def test_dense_mask_excludes_negative_document_ids() -> None:
+    # A -1 marks an excluded position even when it precedes the anchor.
+    document_ids = torch.tensor([[0, 0, -1, 0, 1, 1, 1, 1]])
+    anchor_positions = torch.tensor([[3, 5]])
+    block_keep_mask = torch.tensor([[True, True]])
+    mask = _create_dflash_dense_attention_mask(
+        anchor_positions,
+        block_keep_mask,
+        ctx_len=8,
+        block_size=2,
+        document_ids=document_ids,
+    )
+
+    # Query block 0 (anchor 3) sees doc-0 keys 0 and 1 but not the -1 hole at 2.
+    assert bool(mask[0, 0, 0, 0]) is True
+    assert bool(mask[0, 0, 0, 1]) is True
+    assert bool(mask[0, 0, 0, 2]) is False
+
+
+def test_flex_mask_mod_isolates_documents_at_draft_keys() -> None:
+    # Regression: the document lookup must not index past ctx_len for draft keys.
+    document_ids = torch.tensor([[0, 0, 0, 0, 1, 1, 1, 1]])
+    anchor_positions = torch.tensor([[0, 6]])
+    block_keep_mask = torch.tensor([[True, True]])
+    mask_mod = _create_dflash_mask_mod(
+        anchor_positions,
+        block_keep_mask,
+        ctx_len=8,
+        block_size=2,
+        document_ids=document_ids,
+    )
+
+    # Query block 1 (anchor 6) cannot see doc-0 context but sees doc-1 context.
+    assert bool(mask_mod(0, 0, 2, 0)) is False
+    assert bool(mask_mod(0, 0, 2, 5)) is True
+    # Draft keys (kv_idx >= ctx_len) must not raise and stay block-local.
+    assert bool(mask_mod(0, 0, 2, 10)) is True
+    assert bool(mask_mod(0, 0, 2, 8)) is False
+
+
+def test_document_boundary_validity_rejects_cross_document_blocks() -> None:
+    # doc 0 = positions 0..3, position 4 is padding, doc 1 = positions 5..7.
+    document_ids = torch.tensor([[0, 0, 0, 0, -1, 1, 1, 1]])
+    seq_len, block_size = 8, 2
+    indices = torch.arange(seq_len - block_size + 1).unsqueeze(0).expand(1, -1)
+    valid = torch.ones_like(indices, dtype=torch.bool)
+
+    # DFlash same-position labels end at anchor + block_size - 1.
+    kept = _document_boundary_validity(
+        valid,
+        indices=indices,
+        document_ids=document_ids,
+        block_size=block_size,
+        seq_len=seq_len,
+    )
+
+    assert bool(kept[0, 0]) is True  # labels 0..1 stay in doc 0
+    assert bool(kept[0, 2]) is True  # labels 2..3 stay in doc 0
+    assert bool(kept[0, 3]) is False  # labels 3..4 reach the -1 padding
+    assert bool(kept[0, 4]) is False  # anchor is padding
+    assert bool(kept[0, 5]) is True  # labels 5..6 stay in doc 1
+    assert bool(kept[0, 6]) is True  # labels 6..7 stay in doc 1
+
+    # DSpark/DOMINO next-token shifted labels end at anchor + block_size.
+    shifted = _document_boundary_validity(
+        valid,
+        indices=indices,
+        document_ids=document_ids,
+        block_size=block_size,
+        seq_len=seq_len,
+        label_shift=1,
+    )
+
+    assert bool(shifted[0, 0]) is True  # labels 1..2 stay in doc 0
+    assert bool(shifted[0, 2]) is False  # labels 3..4 reach the -1 padding
+    assert bool(shifted[0, 3]) is False  # labels 4..5 cross into doc 1
+    assert bool(shifted[0, 4]) is False  # anchor is padding
+    assert bool(shifted[0, 5]) is True  # labels 6..7 stay in doc 1
+
+
+def test_flex_mask_mod_honors_sliding_window() -> None:
+    anchor_positions, block_keep_mask = _mask_inputs()
+    windowed = _create_dflash_mask_mod(
+        anchor_positions, block_keep_mask, ctx_len=8, block_size=2, sliding_window=3
+    )
+    full = _create_dflash_mask_mod(
+        anchor_positions, block_keep_mask, ctx_len=8, block_size=2, sliding_window=None
+    )
+
+    assert bool(full(0, 0, 0, 0)) is True
+    assert bool(windowed(0, 0, 0, 0)) is False
+    assert bool(windowed(0, 0, 0, 2)) is True
+    assert bool(windowed(0, 0, 0, 8)) is True
+
+
+def test_resolve_sliding_windows_uses_layer_types() -> None:
+    from types import SimpleNamespace
+
+    all_sliding = SimpleNamespace(
+        num_hidden_layers=3,
+        use_sliding_window=True,
+        sliding_window=2048,
+        layer_types=None,
+    )
+    assert _resolve_sliding_windows(all_sliding) == [2048, 2048, 2048]
+
+    mixed = SimpleNamespace(
+        num_hidden_layers=5,
+        use_sliding_window=True,
+        sliding_window=2048,
+        layer_types=[
+            "sliding_attention",
+            "sliding_attention",
+            "full_attention",
+            "sliding_attention",
+            "full_attention",
+        ],
+    )
+    assert _resolve_sliding_windows(mixed) == [2048, 2048, None, 2048, None]
+
+    disabled = SimpleNamespace(
+        num_hidden_layers=2,
+        use_sliding_window=False,
+        sliding_window=2048,
+        layer_types=None,
+    )
+    assert _resolve_sliding_windows(disabled) == [None, None]
+
+
+def test_build_masks_returns_per_layer_lists_for_mixed_windows() -> None:
+    anchor_positions, block_keep_mask = _mask_inputs()
+    kwargs = {
+        "anchor_positions": anchor_positions,
+        "block_keep_mask": block_keep_mask,
+        "ctx_len": 8,
+        "block_size": 2,
+        "device": torch.device("cpu"),
+    }
+
+    _, dense = build_dflash_attention_masks(windows=[3, 3, 3], **kwargs)
+    assert not isinstance(dense, list)
+
+    _, dense_layers = build_dflash_attention_masks(windows=[3, None, 3], **kwargs)
+    assert isinstance(dense_layers, list) and len(dense_layers) == 3
+    # The full-attention layer sees the anchor's whole prefix, the windowed one does not.
+    assert bool(dense_layers[1][0, 0, 0, 0]) is True
+    assert bool(dense_layers[0][0, 0, 0, 0]) is False
+
+
+def test_sliding_window_config_defaults_to_all_sliding() -> None:
+    assert _sliding_window_config(None, 5) == {}
+    kwargs = _sliding_window_config(2048, 5)
+    assert kwargs["sliding_window"] == 2048
+    assert kwargs["use_sliding_window"] is True
+    assert kwargs["layer_types"] == ["sliding_attention"] * 5
