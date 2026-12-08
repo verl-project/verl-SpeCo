@@ -6363,13 +6363,18 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
 
         if fits(set()):
             return True
-        if not rotate or not shared_snapshot:
+        if not rotate:
             return False
+        # Retirement removes the version on every worker. For a rank-local
+        # incoming head, preserve versions with any shared copy on any node.
+        shared_versions = shared_by_node[owner_node]
         candidates = {
             version
             for record in workers
             for version, _, _ in record["versions"]
-            if version < int(self.global_steps) and version not in protected
+            if version < int(self.global_steps)
+            and version not in protected
+            and (shared_snapshot or version not in shared_versions)
         }
         # Do not discard useful samples if even all eligible versions cannot
         # make the new one fit.
@@ -6406,7 +6411,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         versions = tuple(sorted(victims))
         ready = (
             self._ray_get_if_needed(
-                group.retire_dspark_history_versions(versions, check_only=True)
+                group.retire_dspark_history_versions(
+                    versions, check_only=True, rank_local_only=not shared_snapshot
+                )
             )
             or []
         )
@@ -6418,7 +6425,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             return False
         try:
             results = (
-                self._ray_get_if_needed(group.retire_dspark_history_versions(versions))
+                self._ray_get_if_needed(
+                    group.retire_dspark_history_versions(
+                        versions, rank_local_only=not shared_snapshot
+                    )
+                )
                 or []
             )
         except ray.exceptions.RayError:
@@ -6500,7 +6511,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         if not self._speco_can_publish_dspark_history_head(
             size,
             shared_snapshot=shared_snapshot,
-            rotate=shared_snapshot,
+            rotate=True,
             metrics=metrics,
         ):
             if not shared_snapshot:

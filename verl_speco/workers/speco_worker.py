@@ -2019,7 +2019,10 @@ class SpecoWorker(Worker):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def retire_dspark_history_versions(
-        self, versions: tuple[int, ...], check_only: bool = False
+        self,
+        versions: tuple[int, ...],
+        check_only: bool = False,
+        rank_local_only: bool = False,
     ):
         if not self.in_drafter_train_group or not getattr(
             self.trainer, "dspark_history_window", 0
@@ -2028,9 +2031,13 @@ class SpecoWorker(Worker):
         with self._reclaim_control_lock():
             if self._dspark_protected_head_versions().intersection(versions):
                 return False
+            snapshots = self.trainer._target_lm_head_snapshots
+            if rank_local_only and any(
+                snapshots.get(version, {}).get("shared", False) for version in versions
+            ):
+                return False
             if check_only:
                 return True
-            snapshots = self.trainer._target_lm_head_snapshots
             cached = set(versions).intersection(snapshots)
             removed_samples = sum(
                 self.discard_dspark_history_version(version) for version in versions

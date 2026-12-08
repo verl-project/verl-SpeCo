@@ -439,7 +439,10 @@ def test_dspark_history_budget_counts_rank_local_copies(
 @pytest.mark.parametrize(
     "hold", [None, "active_plan", "prepared_plan", "applied", "parked", "stale_parked", "reservation"]
 )
-def test_dspark_history_rotation_keeps_protected_head(hold, caplog):
+@pytest.mark.parametrize(
+    "stored_shared,incoming_shared", [(True, True), (False, False), (True, False)]
+)
+def test_dspark_history_rotation_keeps_protected_head(hold, caplog, stored_shared, incoming_shared):
     from contextlib import nullcontext
     from verl_speco.trainer.data_buffer import DataBuffer
 
@@ -477,13 +480,13 @@ def test_dspark_history_rotation_keeps_protected_head(hold, caplog):
     trainer._mark_buffer_changed = lambda: None
     weight = SimpleNamespace(nbytes=100)
     trainer._target_lm_head_snapshots = {1: {
-        "weight": weight, "row_indices": None, "shared": True,
+        "weight": weight, "row_indices": None, "shared": stored_shared,
     }}
     trainer._parked_target_lm_head_source = (
         weight if hold in {"parked", "stale_parked"} else None
     )
     trainer._parked_target_lm_head_version = 1
-    trainer._parked_target_lm_head_shared = True
+    trainer._parked_target_lm_head_shared = stored_shared
     trainer.data_buffer.update_rl_step(1)
     old = {"target_version": 1}
     if hold == "reservation":
@@ -494,30 +497,35 @@ def test_dspark_history_rotation_keeps_protected_head(hold, caplog):
         trainer.data_buffer.add_batch(old)
     trainer.data_buffer.update_rl_step(2)
     trainer.data_buffer.add_batch({"target_version": 2})
+    if hold is None and stored_shared and not incoming_shared:
+        assert worker.retire_dspark_history_versions(
+            (1,), check_only=True, rank_local_only=True
+        ) is False
+        assert worker.retire_dspark_history_versions((1,), rank_local_only=True) is False
     driver.global_steps = 2
     driver._ray_get_if_needed = lambda value: value
     driver._require_speco_worker_group = lambda: SimpleNamespace(
         get_dspark_history_head_usage=lambda: [worker.get_dspark_history_head_usage()],
-        retire_dspark_history_versions=lambda versions, check_only=False: [
-            worker.retire_dspark_history_versions(versions, check_only=check_only)
+        retire_dspark_history_versions=lambda versions, **kwargs: [
+            worker.retire_dspark_history_versions(versions, **kwargs)
         ],
     )
     assert driver._speco_can_publish_dspark_history_head(
-        101, shared_snapshot=True, rotate=True,
+        101, shared_snapshot=incoming_shared, rotate=True,
     ) is False
     assert (1 in trainer._target_lm_head_snapshots) == (hold != "stale_parked")
 
     metrics = {}
     admitted = driver._speco_can_publish_dspark_history_head(
-        100, shared_snapshot=True, rotate=True, metrics=metrics,
+        100, shared_snapshot=incoming_shared, rotate=True, metrics=metrics,
     )
-    assert admitted is (hold is None)
-    retained = hold not in {None, "stale_parked"}
+    assert admitted is (hold is None and stored_shared == incoming_shared)
+    retained = not admitted and hold != "stale_parked"
     assert (1 in trainer._target_lm_head_snapshots) is retained
     assert [row["target_version"] for row in trainer.data_buffer.get_all_data()] == (
         [1, 2] if retained else [2]
     )
-    if not hold:
+    if admitted:
         assert metrics["drafter/history_head_rotated_versions"] == 1
         assert metrics["drafter/history_head_rotated_rank_samples"] == 1
     if hold in {"parked", "stale_parked"}:
@@ -552,8 +560,9 @@ def test_dspark_rotation_preflights_and_rechecks_partial_retirement(outcome):
         calls.append("usage")
         return [{"node_id": "node", "versions": local} for local in versions]
 
-    def retire(victims, check_only=False):
+    def retire(victims, check_only=False, rank_local_only=False):
         assert victims == (1,)
+        assert rank_local_only is False
         if check_only:
             calls.append("preflight")
             return [True, outcome != "preflight_rejected"]
@@ -630,7 +639,7 @@ def test_dspark_history_transport_checks_budget_before_dispatch(monkeypatch, tra
     prepared = driver._speco_prepare_dspark_history_head(payload, metrics)
     if transport == "rank_local":
         assert prepared is None
-        assert calls == [(16, False, False)]
+        assert calls == [(16, False, True)]
         assert metrics["drafter/history_head_rank_local_capacity_skipped"] == 1
         assert metrics["drafter/history_head_driver_tensor_bytes"] == 16
     else:
