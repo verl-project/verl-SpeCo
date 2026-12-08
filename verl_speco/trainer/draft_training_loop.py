@@ -74,9 +74,8 @@ from verl_speco.trainer.standalone_eval import (
     compute_eval_config_fingerprint,
     parse_standalone_eval_config,
     recover_best_checkpoint_directory,
-    restore_best_tracker_on_resume,
+    restore_best_tracker_on_resume_across_ranks,
     run_standalone_eval_step,
-    sync_best_tracker_across_ranks,
     validate_eval_fingerprint_across_ranks,
     validate_standalone_eval_config_across_ranks,
 )
@@ -1834,24 +1833,20 @@ async def _run_standalone_draft_training_async(
                     "Best checkpoint startup recovery failed on rank 0"
                 ) from recover_error
             if resume_enabled and (
-                resume_metadata is not None
-                or initial_optimizer_step > 0
-                or bool(drafter_cfg.get("model_path"))
+                resume_metadata is not None or initial_optimizer_step > 0
             ):
-                if rank == 0:
-                    restore_best_tracker_on_resume(
-                        best_tracker,
-                        sidecar_state=(
-                            resume_metadata.get("eval_state")
-                            if resume_metadata is not None
-                            else None
-                        ),
-                        best_ckpt_dir=best_ckpt_dir,
-                        save_best_checkpoint=eval_cfg.save_best_checkpoint,
-                        rank=rank,
-                    )
-                sync_best_tracker_across_ranks(
-                    best_tracker, rank=rank, world_size=world_size
+                restore_best_tracker_on_resume_across_ranks(
+                    best_tracker,
+                    sidecar_state=(
+                        resume_metadata.get("eval_state")
+                        if resume_metadata is not None
+                        else None
+                    ),
+                    best_ckpt_dir=best_ckpt_dir,
+                    save_best_checkpoint=eval_cfg.save_best_checkpoint,
+                    rank=rank,
+                    world_size=world_size,
+                    device=trainer.runtime_device,
                 )
 
         def _log_eval_metrics(eval_metrics: dict[str, float], eval_step: int) -> None:

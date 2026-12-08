@@ -821,25 +821,42 @@ Key behaviors and constraints:
 - **Fail-fast validation store checks & fingerprint granularity**:
   `val_feature_store.path` must point to an existing, non-empty offline store directory
   (at least `world_size` samples) distinct from `feature_store.path`. Startup validates
-  the manifest and referenced shard files before read-side filtering (all referenced
-  shards for `torch_shard`; the bounded initial `world_size` shard entries for
-  `vllm_safetensors`/`safetensors` to avoid O(N) `stat()` overhead), and all ranks must
-  agree on the validation settings and store fingerprint. The eval fingerprint hashes
-  `manifest.jsonl`, `metadata.json`, store type/path, and evaluation config — it is a
-  structural manifest/metadata fingerprint rather than a full tensor-content hash, so
-  in-place tensor edits without manifest updates are not detected. If an evaluation pass
-  produces zero usable samples/tokens after filtering (`min_supervised_tokens`,
-  `strict_token_alignment`, `min_sample_step`/`max_sample_step`), validation fails fast
-  with a `RuntimeError` across all ranks instead of silently skipping `best/` updates.
+  the manifest and referenced shard files before read-side filtering:
+  - `torch_shard` checks every referenced shard in `manifest.jsonl` (`O(shards)` `stat()`
+    calls per rank — negligible with the default `max_samples_per_shard=1024`, but avoid
+    tiny values such as `max_samples_per_shard=1` on large validation sets to prevent
+    startup `stat()` overhead).
+  - `vllm_safetensors`/`safetensors` checks only a bounded initial prefix covering at
+    least `world_size` samples to avoid `O(N)` `stat()` storms; missing or corrupted
+    shards later in the manifest (including tail shards in non-rank-0 slices) are not
+    caught at startup and instead surface during the evaluation pass according to
+    `on_error` and `max_consecutive_errors`.
+  All ranks must agree on the validation settings and store fingerprint. The eval
+  fingerprint hashes `manifest.jsonl`, `metadata.json`, store type/path, and evaluation
+  config — it is a structural manifest/metadata fingerprint rather than a full
+  tensor-content hash, so in-place tensor edits without manifest updates are not
+  detected. If an evaluation pass produces zero usable samples/tokens on an unfiltered
+  store, due to shard read errors, or due to non-step-window read-side filters
+  (`min_supervised_tokens`, `strict_token_alignment`), validation fails fast with a
+  `RuntimeError` across all ranks instead of silently skipping `best/` updates. By
+  contrast, when step-window filtering (`min_sample_step` or `max_sample_step`) is
+  configured and the store has readable usable samples that temporarily fall outside the
+  step window on an early eval step, validation logs a warning and skips that evaluation
+  and `best/` update cleanly without aborting training.
 - **`best/` is inference-only (artifact-first resume)**: `<checkpoint_dir>/best`
   contains only exported drafter weights, config, and `metadata.json` (no optimizer
   DCP, `trainer_state`, or `standalone_integrity.json`). Always resume training from a
-  `draft_step_*` checkpoint. When `save_best_checkpoint=true`, resume follows an
-  artifact-first policy: a valid matching `best/metadata.json` on disk is the
+  `draft_step_*` checkpoint. Best-tracker restoration runs only on genuine resume
+  (`resume_trainer_state_from_checkpoint=true` with a loaded `standalone_resume.json`
+  sidecar or restored `optimizer_steps_total > 0`), so a fresh run initialized from a
+  pretrained `model_path` establishes its own best baseline rather than inheriting an old
+  run's `best/` if `checkpoint_dir` is reused (using a dedicated `checkpoint_dir` per
+  experiment is still recommended). On resume with `save_best_checkpoint=true`, an
+  artifact-first policy applies: a valid matching `best/metadata.json` on disk is the
   authoritative baseline (even if the resume sidecar recorded a better metric not backed
   by `best/`), and if `best/` is missing or corrupted on disk the tracker resets so the
   next evaluation recreates `best/`. When `save_best_checkpoint=false`, resume restores
-  the tracker from the resume sidecar.
+  the tracker from the resume sidecar and leaves any existing `best/` on disk untouched.
 - **Directory replacement, crash recovery & exclusive ownership**: `best/` is updated
   via same-filesystem directory rename with backup (`best -> .best.prev.<id>`,
   `staging -> best`), not a cross-filesystem atomic swap. Do not concurrently share the
@@ -850,8 +867,12 @@ Key behaviors and constraints:
   checkpoint directory lease ownership (skipping destructive cleanup if another run's
   `.standalone-checkpoint-owner` marker is present or the current run's exclusive lease
   cannot be verified), deletes incomplete/corrupt `.best.tmp.*` staging directories,
-  promotes the latest valid complete candidate across `.best.tmp.*` and `.best.prev.*`
-  when `best/` is missing or invalid, and cleans remaining stale leftovers. `best/` is
+  follows a conservative published-`best/`-first policy (because `best/` does not carry
+  `standalone_integrity.json` per-file checksums): valid complete `.best.tmp.*` and
+  `.best.prev.*` candidates (requiring `best_metric_name`, `best_metric_value`, `step`,
+  and in-root EP slices) are promoted **only** when `best/` is missing or invalid, while
+  any remaining `.best.tmp.*`/`.best.prev.*` leftovers — including complete `.best.tmp.*`
+  staging directories when `best/` is already valid — are cleaned as stale. `best/` is
   protected from `checkpoint_retention_*` pruning.
 - **Expert parallelism (`DSV4_DSPARK` with `dsv4_dspark_enable_ep=true`)**: every EP
   rank writes `ep_experts/rank_<r>.pt` into the shared staging directory and all ranks
