@@ -50,9 +50,11 @@ from verl_speco.trainer.draft_dataset import (
 from verl_speco.trainer.feature_store import (
     DraftFeatureSample,
     TorchShardFeatureStore,
+    VllmSafetensorsFeatureStore,
 )
 from verl_speco.trainer.standalone_eval import (
     BestCheckpointTracker,
+    _safe_is_complete_best_checkpoint,
     _store_has_at_least_samples,
     build_validation_store_and_loader,
     compute_eval_config_fingerprint,
@@ -63,6 +65,7 @@ from verl_speco.trainer.standalone_eval import (
     parse_standalone_eval_config,
     recover_best_checkpoint_directory,
     restore_best_tracker_on_resume,
+    restore_best_tracker_on_resume_across_ranks,
     run_standalone_eval_step,
     save_best_standalone_checkpoint_across_ranks,
     sync_best_tracker_across_ranks,
@@ -761,6 +764,7 @@ def _run_loop_with_fake_trainer(
     fail_val_close: bool = False,
     finalization_event: object = None,
     seal_checkpoints: bool = False,
+    val_store_extra: dict[str, object] | None = None,
 ):
     model = _TinyPretrainedModel()
     torch.manual_seed(seed)
@@ -925,6 +929,7 @@ def _run_loop_with_fake_trainer(
                                     "val_feature_store": {
                                         "type": "torch_shard",
                                         "path": str(val_dir),
+                                        **(val_store_extra or {}),
                                     }
                                 }
                                 if val_dir is not None
@@ -1481,7 +1486,25 @@ def _gloo_single_rank_fault_worker(rank, port, phase, results):
             backend=_FaultBackend(),
             prepare_training_batch_from_samples=_prep,
         )
-        raw_items = [[SimpleNamespace()], [SimpleNamespace()]]
+
+        class _Rank0FetchFaultIterable:
+            def __iter__(self):
+                if phase == "fetch" and rank == 0:
+                    raise_once = True
+
+                    def _gen():
+                        if raise_once:
+                            raise OSError("rank0 fetch boom")
+                        yield [SimpleNamespace()]
+
+                    return _gen()
+                return iter([[SimpleNamespace()], [SimpleNamespace()]])
+
+        raw_items = (
+            _Rank0FetchFaultIterable()
+            if phase == "fetch"
+            else [[SimpleNamespace()], [SimpleNamespace()]]
+        )
         err_msg = None
         cause_msg = None
         try:
@@ -1506,19 +1529,23 @@ def _gloo_single_rank_fault_worker(rank, port, phase, results):
 @pytest.mark.skipif(
     not torch.distributed.is_gloo_available(), reason="Gloo is unavailable"
 )
-@pytest.mark.parametrize("phase", ["compute_loss", "prepare"])
+@pytest.mark.parametrize("phase", ["compute_loss", "prepare", "fetch"])
 def test_distributed_eval_single_rank_exception_does_not_hang(phase):
     rows = collect_gloo_workers(
         _gloo_single_rank_fault_worker,
         lambda r, p, q: (r, p, phase, q),
         timeout=45,
     )
+    failing_rank = 0 if phase == "fetch" else 1
     for rank, err_msg, cause_msg, model_training, frozen_training in rows:
         assert err_msg is not None
         assert model_training is True
         assert frozen_training is False
-        if rank == 1:
-            assert cause_msg is not None and f"rank1 {phase} boom" in cause_msg
+        if rank == failing_rank:
+            assert (
+                cause_msg is not None
+                and f"rank{failing_rank} {phase} boom" in cause_msg
+            )
 
 
 def _gloo_ep_best_checkpoint_worker(rank, port, ckpt_dir_str, inject_failure, results):
@@ -2169,8 +2196,8 @@ def test_val_store_o1_fingerprint_and_startup_shard_and_filter_fail_fast(
     finally:
         f_store.close()
 
-    # Empty-after-filter via step window (returns StopIteration with 0 batches)
-    # also fails fast with RuntimeError!
+    # Empty-after-filter via step window (min_sample_step=100 on samples with
+    # global_step=1) skips cleanly with a warning instead of aborting training.
     win_cfg = parse_standalone_eval_config(
         {
             "eval_interval_steps": 2,
@@ -2191,12 +2218,42 @@ def test_val_store_o1_fingerprint_and_startup_shard_and_filter_fail_fast(
             backend=_StochasticBackend(),
             runtime_device=torch.device("cpu"),
         )
-        with pytest.raises(RuntimeError, match="0 usable validation tokens"):
-            evaluate_standalone_drafter(
-                trainer, w_loader, step=2, device=torch.device("cpu")
-            )
+        empty_window_metrics = evaluate_standalone_drafter(
+            trainer, w_loader, step=2, device=torch.device("cpu")
+        )
+        assert empty_window_metrics == {}
     finally:
         w_store.close()
+
+    # Step window combined with a non-step-window filter that drops ALL samples
+    # before the window (kept_delta == 0) still fails fast with RuntimeError.
+    bad_win_cfg = parse_standalone_eval_config(
+        {
+            "eval_interval_steps": 2,
+            "val_feature_store": {
+                "type": "torch_shard",
+                "path": str(ts_dir),
+                "min_sample_step": 100,
+                "min_supervised_tokens": 10,
+            },
+        }
+    )
+    assert bad_win_cfg is not None
+    bw_store, bw_loader = build_validation_store_and_loader(
+        bad_win_cfg, {"batch_size_per_gpu": 2}, rank=0, world_size=1
+    )
+    try:
+        trainer = SimpleNamespace(
+            model=_TinyPretrainedModel(),
+            backend=_StochasticBackend(),
+            runtime_device=torch.device("cpu"),
+        )
+        with pytest.raises(RuntimeError, match="0 usable validation tokens"):
+            evaluate_standalone_drafter(
+                trainer, bw_loader, step=2, device=torch.device("cpu")
+            )
+    finally:
+        bw_store.close()
 
 
 def _gloo_merged_collectives_and_empty_filter_worker(
@@ -2335,3 +2392,494 @@ def test_distributed_eval_merged_collectives_asymmetric_exhaustion_and_empty_fil
         assert metrics_asym["val/batches"] == pytest.approx(2.0)
         assert asym_collectives == 6
         assert filter_err is not None and "no usable samples" in filter_err
+
+
+def _write_ordinary_step_checkpoint(path: Path, *, step: int, weight_value: float) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "config.json").write_text(
+        json.dumps({"model_type": "tiny"}), encoding="utf-8"
+    )
+    torch.save(
+        {"proj.weight": torch.full((8, 4), float(weight_value))},
+        path / "pytorch_model.bin",
+    )
+    (path / "metadata.json").write_text(
+        json.dumps(
+            {
+                "step": int(step),
+                "format": "pretrained_drafter_checkpoint",
+                "complete": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_recovery_published_best_first_rejects_ordinary_ckpt_and_ep_symlinks(tmp_path):
+    # (a) Valid published best/ + newer complete .best.tmp.* keeps published best/
+    # and deletes the complete staging dir as stale (conservative policy).
+    ckpt_a = tmp_path / "case_published_best_first"
+    _write_fake_best_dir(
+        ckpt_a / "best", step=2, weight_value=2.0, metric_value=0.50
+    )
+    newer_tmp = _write_fake_best_dir(
+        ckpt_a / ".best.tmp.step6", step=6, weight_value=6.0, metric_value=0.10
+    )
+    rec_a = recover_best_checkpoint_directory(ckpt_a)
+    assert rec_a["skipped"] is False
+    assert rec_a["restored_from"] is None
+    assert rec_a["cleaned_tmp"] == [str(newer_tmp)]
+    assert get_drafter_checkpoint_step(ckpt_a / "best") == 2
+    loaded_a = torch.load(
+        ckpt_a / "best" / "pytorch_model.bin", map_location="cpu", weights_only=True
+    )
+    assert torch.all(loaded_a["proj.weight"] == 2.0)
+    assert not list(ckpt_a.glob(".best.tmp.*"))
+
+    # (d) Ordinary draft_step_* checkpoints lacking best_metric_* metadata placed in
+    # .best.prev.* / .best.tmp.* are rejected by recovery in favor of genuine best/.
+    ckpt_d1 = tmp_path / "case_ordinary_rejected_with_real_prev"
+    real_prev = _write_fake_best_dir(
+        ckpt_d1 / ".best.prev.real2", step=2, weight_value=2.0, metric_value=0.50
+    )
+    ord_tmp = _write_ordinary_step_checkpoint(
+        ckpt_d1 / ".best.tmp.ordinary8", step=8, weight_value=8.0
+    )
+    ord_prev = _write_ordinary_step_checkpoint(
+        ckpt_d1 / ".best.prev.ordinary6", step=6, weight_value=6.0
+    )
+    assert not _safe_is_complete_best_checkpoint(ord_tmp)
+    assert not _safe_is_complete_best_checkpoint(ord_prev)
+    assert _safe_is_complete_best_checkpoint(real_prev)
+    rec_d1 = recover_best_checkpoint_directory(ckpt_d1)
+    assert rec_d1["restored_from"] == str(real_prev)
+    assert rec_d1["cleaned_tmp"] == [str(ord_tmp)]
+    assert rec_d1["cleaned_prev"] == [str(ord_prev)]
+    assert get_drafter_checkpoint_step(ckpt_d1 / "best") == 2
+
+    ckpt_d2 = tmp_path / "case_ordinary_only"
+    ord_tmp2 = _write_ordinary_step_checkpoint(
+        ckpt_d2 / ".best.tmp.ordinary8", step=8, weight_value=8.0
+    )
+    ord_prev2 = _write_ordinary_step_checkpoint(
+        ckpt_d2 / ".best.prev.ordinary6", step=6, weight_value=6.0
+    )
+    rec_d2 = recover_best_checkpoint_directory(ckpt_d2)
+    assert rec_d2["restored_from"] is None
+    assert not (ckpt_d2 / "best").exists()
+    assert rec_d2["cleaned_tmp"] == [str(ord_tmp2)]
+    assert rec_d2["cleaned_prev"] == [str(ord_prev2)]
+
+    # EP symlink escape boundary checks inside _verify_ep_slices_complete():
+    # 1) symlinked ep_experts/ dir escaping candidate root -> rejected.
+    outside_ep_dir = tmp_path / "outside_ep_dir"
+    outside_ep_dir.mkdir()
+    for r in (0, 1):
+        torch.save({"expert_rank": torch.tensor([r])}, outside_ep_dir / f"rank_{r}.pt")
+    ckpt_sym_dir = tmp_path / "case_ep_symlink_dir"
+    sym_dir_cand = _write_fake_best_dir(
+        ckpt_sym_dir / ".best.tmp.symdir",
+        step=4,
+        weight_value=4.0,
+        ep_world_size=2,
+        ep_ranks_present=(0, 1),
+    )
+    shutil.rmtree(sym_dir_cand / "ep_experts")
+    os.symlink(outside_ep_dir, sym_dir_cand / "ep_experts")
+    assert not _safe_is_complete_best_checkpoint(sym_dir_cand)
+    rec_sym_dir = recover_best_checkpoint_directory(ckpt_sym_dir)
+    assert rec_sym_dir["restored_from"] is None
+    assert not (ckpt_sym_dir / "best").exists()
+    assert rec_sym_dir["cleaned_tmp"] == [str(sym_dir_cand)]
+
+    # 2) symlinked ep_experts/rank_1.pt file escaping candidate root -> rejected.
+    outside_slice = tmp_path / "outside_rank_1.pt"
+    torch.save({"expert_rank": torch.tensor([1])}, outside_slice)
+    ckpt_sym_file = tmp_path / "case_ep_symlink_file"
+    sym_file_cand = _write_fake_best_dir(
+        ckpt_sym_file / ".best.tmp.symfile",
+        step=4,
+        weight_value=4.0,
+        ep_world_size=2,
+        ep_ranks_present=(0, 1),
+    )
+    (sym_file_cand / "ep_experts" / "rank_1.pt").unlink()
+    os.symlink(outside_slice, sym_file_cand / "ep_experts" / "rank_1.pt")
+    assert not _safe_is_complete_best_checkpoint(sym_file_cand)
+    rec_sym_file = recover_best_checkpoint_directory(ckpt_sym_file)
+    assert rec_sym_file["restored_from"] is None
+    assert not (ckpt_sym_file / "best").exists()
+    assert rec_sym_file["cleaned_tmp"] == [str(sym_file_cand)]
+
+
+def test_fresh_run_with_model_path_ignores_old_best_and_save_best_false_preserves_disk_best(
+    tmp_path, monkeypatch, caplog
+):
+    train_dir = _write_feature_store(tmp_path / "train", 16)
+    val_dir = _write_feature_store(tmp_path / "val", 2, value_scale=0.5)
+    ckpt_dir = tmp_path / "ckpts"
+
+    # Initial run establishes best/ at step 2 (val/loss=0.10) and saves draft_step_4.
+    summary1, _, _, _ = _run_loop_with_fake_trainer(
+        monkeypatch,
+        train_dir=train_dir,
+        val_dir=val_dir,
+        ckpt_dir=ckpt_dir,
+        eval_interval=2,
+        save_interval=4,
+        max_steps=4,
+        eval_losses=[0.10, 0.25],
+    )
+    assert summary1["best_eval"]["best_step"] == 2
+    assert summary1["best_eval"]["best_value"] == pytest.approx(0.10)
+    assert get_drafter_checkpoint_step(ckpt_dir / "best") == 2
+
+    # (b) Fresh run starting from a pretrained model_path (no standalone_resume.json,
+    # initial_step=0) reusing checkpoint_dir MUST NOT inherit old best (0.10@step_2).
+    pretrained_init = tmp_path / "pretrained_drafter_init"
+    pretrained_init.mkdir()
+    init_model = _TinyPretrainedModel()
+    init_model.save_pretrained(
+        str(pretrained_init), state_dict=init_model.state_dict()
+    )
+    assert not (pretrained_init / "standalone_resume.json").exists()
+
+    summary_fresh, _, _, _ = _run_loop_with_fake_trainer(
+        monkeypatch,
+        train_dir=train_dir,
+        val_dir=val_dir,
+        ckpt_dir=ckpt_dir,
+        eval_interval=2,
+        save_interval=0,
+        max_steps=2,
+        resume_path=pretrained_init,
+        initial_step=0,
+        eval_losses=[0.80],
+    )
+    assert summary_fresh["best_eval"]["best_step"] == 2
+    assert summary_fresh["best_eval"]["best_value"] == pytest.approx(0.80)
+    best_meta_fresh = get_drafter_checkpoint_metadata(ckpt_dir / "best")
+    assert best_meta_fresh["best_metric_value"] == pytest.approx(0.80)
+
+    # (h) save_best_checkpoint=False + existing best/ on disk: restores sidecar
+    # state (0.40@step_4) and leaves existing disk best/ completely untouched both
+    # when new eval is worse (0.50) and when new eval improves (0.05).
+    resume_json = ckpt_dir / "draft_step_4" / "standalone_resume.json"
+    sidecar_payload = json.loads(resume_json.read_text(encoding="utf-8"))
+    sidecar_payload["eval_state"]["best_step"] = 4
+    sidecar_payload["eval_state"]["best_value"] = 0.40
+    resume_json.write_text(json.dumps(sidecar_payload), encoding="utf-8")
+
+    best_dir = ckpt_dir / "best"
+    disk_meta_before = (best_dir / "metadata.json").read_text(encoding="utf-8")
+    disk_weights_before = (best_dir / "pytorch_model.bin").read_bytes()
+
+    caplog.clear()
+    with caplog.at_level("INFO", logger="verl_speco.trainer.standalone_eval"):
+        summary_worse, _, _, _ = _run_loop_with_fake_trainer(
+            monkeypatch,
+            train_dir=train_dir,
+            val_dir=val_dir,
+            ckpt_dir=ckpt_dir,
+            eval_interval=2,
+            save_interval=0,
+            max_steps=6,
+            save_best_checkpoint=False,
+            resume_path=ckpt_dir / "draft_step_4",
+            initial_step=4,
+            eval_losses=[0.50],
+        )
+    assert any(
+        "best_artifact_present=False (save_best_checkpoint=False)" in rec.message
+        for rec in caplog.records
+    )
+    assert summary_worse["best_eval"]["best_step"] == 4
+    assert summary_worse["best_eval"]["best_value"] == pytest.approx(0.40)
+    assert (best_dir / "metadata.json").read_text(encoding="utf-8") == disk_meta_before
+    assert (best_dir / "pytorch_model.bin").read_bytes() == disk_weights_before
+
+    summary_better, _, _, _ = _run_loop_with_fake_trainer(
+        monkeypatch,
+        train_dir=train_dir,
+        val_dir=val_dir,
+        ckpt_dir=ckpt_dir,
+        eval_interval=2,
+        save_interval=0,
+        max_steps=6,
+        save_best_checkpoint=False,
+        resume_path=ckpt_dir / "draft_step_4",
+        initial_step=4,
+        eval_losses=[0.05],
+    )
+    assert summary_better["best_eval"]["best_step"] == 6
+    assert summary_better["best_eval"]["best_value"] == pytest.approx(0.05)
+    assert best_dir.is_dir()
+    assert (best_dir / "metadata.json").read_text(encoding="utf-8") == disk_meta_before
+    assert (best_dir / "pytorch_model.bin").read_bytes() == disk_weights_before
+
+
+def _gloo_restore_best_tracker_error_sync_worker(rank, port, best_dir_str, results):
+    with gloo_process_group(rank, f"tcp://127.0.0.1:{port}", timeout=30):
+        # 1) Success path: rank 0 restores disk best/ and syncs to rank 1.
+        ok_tracker = BestCheckpointTracker(
+            "val/loss", "min", config_fingerprint="fp-sync"
+        )
+        restore_best_tracker_on_resume_across_ranks(
+            ok_tracker,
+            sidecar_state=None,
+            best_ckpt_dir=best_dir_str,
+            save_best_checkpoint=True,
+            rank=rank,
+            world_size=2,
+            device=torch.device("cpu"),
+        )
+        ok_state = (ok_tracker.best_step, ok_tracker.best_value)
+
+        # 2) Failure path: rank 0 raises inside restore_best_tracker_on_resume
+        #    (malformed sidecar_state -> ValueError) -> rank 1 exits cleanly via
+        #    all_ranks_true without hanging on broadcast_object_list.
+        fail_tracker = BestCheckpointTracker(
+            "val/loss", "min", config_fingerprint="fp-sync"
+        )
+        bad_sidecar = (
+            {
+                "metric_name": "val/loss",
+                "mode": "min",
+                "best_value": "not-a-float",
+                "best_step": 4,
+            }
+            if rank == 0
+            else None
+        )
+        err_msg = None
+        cause_type = None
+        try:
+            restore_best_tracker_on_resume_across_ranks(
+                fail_tracker,
+                sidecar_state=bad_sidecar,
+                best_ckpt_dir=best_dir_str,
+                save_best_checkpoint=True,
+                rank=rank,
+                world_size=2,
+                device=torch.device("cpu"),
+            )
+        except RuntimeError as exc:
+            err_msg = str(exc)
+            cause_type = (
+                type(exc.__cause__).__name__ if exc.__cause__ is not None else None
+            )
+
+        torch.distributed.barrier()
+        results.put((rank, ok_state, err_msg, cause_type))
+
+
+@pytest.mark.skipif(
+    not torch.distributed.is_gloo_available(), reason="Gloo is unavailable"
+)
+def test_distributed_restore_best_tracker_rank0_error_does_not_hang(tmp_path):
+    best_dir = _write_fake_best_dir(
+        tmp_path / "best",
+        step=4,
+        weight_value=1.0,
+        metric_value=0.25,
+        fingerprint="fp-sync",
+    )
+    rows = collect_gloo_workers(
+        _gloo_restore_best_tracker_error_sync_worker,
+        lambda r, p, q: (r, p, str(best_dir), q),
+        timeout=45,
+    )
+    for rank, ok_state, err_msg, cause_type in rows:
+        assert ok_state[0] == 4
+        assert ok_state[1] == pytest.approx(0.25)
+        assert err_msg is not None and "resume restoration failed on rank 0" in err_msg
+        if rank == 0:
+            assert cause_type == "ValueError"
+
+
+def test_vllm_safetensors_bounded_prefix_startup_and_non_rank0_tail_eval_error(
+    tmp_path, monkeypatch
+):
+    pytest.importorskip("safetensors")
+    st_dir = tmp_path / "vllm_st_tail"
+    writer = VllmSafetensorsFeatureStore(st_dir, read_only=False)
+    samples = [
+        DraftFeatureSample(
+            input_ids=torch.tensor([1, 2, 3, 4], dtype=torch.long),
+            loss_mask=torch.tensor([0.0, 1.0, 1.0, 1.0], dtype=torch.float32),
+            hidden_states=torch.full((4, 4), float(idx + 1)),
+            metadata={"global_step": idx + 1},
+        )
+        for idx in range(6)
+    ]
+    writer.write_many(samples)
+    writer.close()
+
+    # Delete tail shards 4 & 5 inside rank 1's contiguous slice (keys[3:6]) while
+    # keeping the world_size=2 startup prefix (shards 0 & 1) intact.
+    (st_dir / "hs_000004.safetensors").unlink()
+    (st_dir / "hs_000005.safetensors").unlink()
+
+    st_cfg = parse_standalone_eval_config(
+        {
+            "eval_interval_steps": 2,
+            "val_feature_store": {
+                "type": "vllm_safetensors",
+                "path": str(st_dir),
+                "on_error": "raise",
+            },
+        }
+    )
+    assert st_cfg is not None
+
+    # Bounded startup check only stats the initial world_size=2 prefix on both
+    # rank 0 and rank 1 (tail shards 2..5 are not stat'd at startup).
+    statted_shards: list[str] = []
+    orig_os_stat = os.stat
+
+    def _spy_stat(path, *args, **kwargs):
+        if isinstance(path, (str, os.PathLike)):
+            p_str = os.fspath(path)
+            if p_str.endswith(".safetensors"):
+                statted_shards.append(Path(p_str).name)
+        return orig_os_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", _spy_stat)
+    try:
+        store0, _ = build_validation_store_and_loader(
+            st_cfg, {"batch_size_per_gpu": 2}, rank=0, world_size=2
+        )
+        store1, loader1 = build_validation_store_and_loader(
+            st_cfg, {"batch_size_per_gpu": 2}, rank=1, world_size=2
+        )
+    finally:
+        monkeypatch.setattr(os, "stat", orig_os_stat)
+    store0.close()
+    assert set(statted_shards) == {"hs_000000.safetensors", "hs_000001.safetensors"}
+
+    # Missing tail shard in rank 1's slice surfaces cleanly at eval time!
+    try:
+        trainer = SimpleNamespace(
+            model=_TinyPretrainedModel(),
+            backend=_StochasticBackend(),
+            prepare_training_batch_from_samples=lambda batch_samples, step=None: {
+                "input_ids": torch.stack([s.input_ids for s in batch_samples]),
+                "loss_mask": torch.stack([s.loss_mask for s in batch_samples]),
+                "hidden_states": torch.stack([s.hidden_states for s in batch_samples]),
+            },
+        )
+        with pytest.raises(RuntimeError, match="batch fetch failed"):
+            evaluate_standalone_drafter(
+                trainer,
+                loader1,
+                step=2,
+                device=torch.device("cpu"),
+                rank=1,
+                world_size=2,
+            )
+    finally:
+        store1.close()
+
+
+def test_step_window_empty_early_eval_skips_cleanly_while_unfiltered_empty_fails(
+    tmp_path, monkeypatch, caplog
+):
+    train_dir = _write_feature_store(tmp_path / "train", 16)
+    val_dir = tmp_path / "val_window"
+    val_writer = TorchShardFeatureStore(val_dir, read_only=False)
+    val_writer.write_many(
+        [
+            DraftFeatureSample(
+                input_ids=torch.tensor([1, 2, 3, 4], dtype=torch.long),
+                loss_mask=torch.tensor([0.0, 1.0, 1.0, 1.0], dtype=torch.float32),
+                hidden_states=torch.ones((4, 4)),
+                metadata={"global_step": 1},
+            )
+            for _ in range(4)
+        ]
+    )
+    val_writer.close()
+    ckpt_dir = tmp_path / "ckpts_step_window"
+
+    # 1) run_standalone_eval_step skips cleanly on empty step window without
+    #    mutating tracker, logging metrics, or writing best/.
+    win_cfg = parse_standalone_eval_config(
+        {
+            "eval_interval_steps": 2,
+            "val_feature_store": {
+                "type": "torch_shard",
+                "path": str(val_dir),
+                "min_sample_step": 100,
+            },
+        }
+    )
+    assert win_cfg is not None
+    w_store, w_loader = build_validation_store_and_loader(
+        win_cfg, {"batch_size_per_gpu": 2}, rank=0, world_size=1
+    )
+    try:
+        tracker = BestCheckpointTracker("val/loss", "min")
+        assert tracker.update({"val/loss": 0.50}, step=1)
+        logged: list[tuple[dict[str, float], int]] = []
+        before_saved = {"called": False}
+        trainer = SimpleNamespace(
+            checkpoint_dir=str(ckpt_dir),
+            model=_TinyPretrainedModel(),
+            backend=_StochasticBackend(),
+        )
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="verl_speco.trainer.standalone_eval"):
+            val_metrics, best_save = run_standalone_eval_step(
+                trainer,
+                w_loader,
+                win_cfg,
+                tracker,
+                step=2,
+                device=torch.device("cpu"),
+                rank=0,
+                world_size=1,
+                log_metrics_fn=lambda m, s: logged.append((m, s)),
+                before_best_save=lambda: before_saved.__setitem__("called", True),
+                rewrite_runtime_config=lambda _t, _d: None,
+                wait_previous=lambda _t: None,
+            )
+        assert val_metrics is None and best_save is None
+        assert tracker.best_step == 1 and tracker.best_value == pytest.approx(0.50)
+        assert logged == []
+        assert before_saved["called"] is False
+        assert not (ckpt_dir / "best").exists()
+        assert any("step-window filter" in rec.message for rec in caplog.records)
+    finally:
+        w_store.close()
+
+    # 2) Full training loop with min_sample_step=100 finishes cleanly without
+    #    aborting training or creating best/.
+    summary, _, _, _ = _run_loop_with_fake_trainer(
+        monkeypatch,
+        train_dir=train_dir,
+        val_dir=val_dir,
+        ckpt_dir=ckpt_dir,
+        eval_interval=2,
+        save_interval=0,
+        max_steps=4,
+        val_store_extra={"min_sample_step": 100},
+    )
+    assert summary["optimizer_steps_total"] == 4
+    assert summary["successful_steps"] == 4
+    assert summary["last_eval"] is None
+    assert summary["best_eval"] is None
+    assert not (ckpt_dir / "best").exists()
+
+    # 3) Unfiltered empty eval iterable (no step window) still fails fast!
+    trainer = SimpleNamespace(
+        model=_TinyPretrainedModel(),
+        backend=_StochasticBackend(),
+    )
+    with pytest.raises(RuntimeError, match="0 usable validation tokens"):
+        evaluate_standalone_drafter(
+            trainer,
+            [],
+            step=2,
+            device=torch.device("cpu"),
+        )

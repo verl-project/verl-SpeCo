@@ -510,25 +510,6 @@ class BestCheckpointTracker:
         self.best_step = validated["best_step"]
         return True
 
-    def reconcile_resume_state(
-        self,
-        state: Mapping[str, Any] | None,
-        *,
-        source: str = "best/metadata.json",
-    ) -> bool:
-        """Keep the better of the current tracker state and ``state`` when compatible."""
-        if state is None:
-            return False
-        validated = validate_eval_state(state)
-        if not self._is_compatible_state(validated, source=source):
-            return False
-        candidate_val = float(validated["best_value"])
-        if not self.is_better(candidate_val):
-            return False
-        self.best_value = candidate_val
-        self.best_step = int(validated["best_step"])
-        return True
-
 
 def _device_rng_module(device: torch.device) -> Any | None:
     device_type = getattr(device, "type", None) or torch.device(device).type
@@ -839,6 +820,18 @@ def _prepare_eval_batch(
             trainer._current_pad_size = prev_pad
 
 
+def _step_window_bounds(eval_loader: Any) -> tuple[int | None, int | None]:
+    cfg = getattr(eval_loader, "config", None)
+    if cfg is None:
+        return None, None
+    min_step = getattr(cfg, "min_sample_step", None)
+    max_step = getattr(cfg, "max_sample_step", None)
+    return (
+        None if min_step is None else int(min_step),
+        None if max_step is None else int(max_step),
+    )
+
+
 def evaluate_standalone_drafter(
     trainer: Any,
     eval_loader: Iterable[Any],
@@ -849,11 +842,21 @@ def evaluate_standalone_drafter(
     world_size: int = 1,
     max_batches: int = 0,
     eval_seed: int | None = None,
+    min_sample_step: int | None = None,
+    max_sample_step: int | None = None,
 ) -> dict[str, float]:
     """Run one deterministic validation pass and all-reduce weighted metrics across ranks."""
     del world_size
     started = time.perf_counter()
     distributed = dist.is_initialized() and dist.get_world_size() > 1
+    loader_min_step, loader_max_step = _step_window_bounds(eval_loader)
+    eff_min_step = loader_min_step if min_sample_step is None else int(min_sample_step)
+    eff_max_step = loader_max_step if max_sample_step is None else int(max_sample_step)
+    uses_step_window = eff_min_step is not None or eff_max_step is not None
+    filter_stats = getattr(eval_loader, "filter_stats", None)
+    kept_before = (
+        int(filter_stats.get("kept", 0)) if isinstance(filter_stats, Mapping) else None
+    )
 
     acc = {name: 0.0 for name in _STAT_KEYS}
     ulysses_ctx = getattr(trainer, "_ulysses_group_context", contextlib.nullcontext)
@@ -1013,6 +1016,27 @@ def evaluate_standalone_drafter(
         elapsed = float(t.item())
 
     if g["tokens"] <= 0.0 and g["nonfinite"] <= 0.0:
+        kept_delta = (
+            int(filter_stats.get("kept", 0)) - kept_before
+            if isinstance(filter_stats, Mapping) and kept_before is not None
+            else None
+        )
+        local_empty_step_window = (
+            uses_step_window
+            and g["batches"] <= 0.0
+            and (kept_delta is None or kept_delta > 0)
+        )
+        if all_ranks_true(local_empty_step_window, device):
+            if rank == 0:
+                logger.warning(
+                    "[standalone eval] step=%s: step-window filter "
+                    "(min_sample_step=%s, max_sample_step=%s) matched 0 usable "
+                    "validation batches; skipping evaluation and best-checkpoint update",
+                    step,
+                    eff_min_step,
+                    eff_max_step,
+                )
+            return {}
         raise RuntimeError(
             "Standalone evaluation produced 0 usable validation tokens across "
             f"{int(g['batches'])} batches at step={step}; check val_feature_store "
@@ -1105,9 +1129,11 @@ def _atomic_replace_directory(staging_dir: Path, target_dir: Path) -> None:
 
     Uses a backup rename (``target -> .best.prev.<id>``, ``staging -> target``)
     with rollback on failure. Startup recovery (:func:`recover_best_checkpoint_directory`)
-    promotes the latest valid complete candidate across ``.best.tmp.*`` and
-    ``.best.prev.*`` when ``best/`` is missing or invalid, and cleans remaining
-    incomplete or stale leftovers.
+    follows a conservative published-``best/``-first policy: it promotes the
+    latest valid complete candidate across ``.best.tmp.*`` and ``.best.prev.*``
+    only when ``best/`` is missing or invalid, and cleans remaining incomplete
+    or stale leftovers (including complete staging directories when ``best/`` is
+    already valid).
     """
     if target_dir.is_symlink():
         raise ValueError(f"Best checkpoint target must not be a symlink: {target_dir}")
@@ -1165,19 +1191,15 @@ def _safe_checkpoint_mtime(path: Path) -> float:
         return -1.0
 
 
-def _safe_is_complete_best_checkpoint(
-    candidate: Path, *, require_metadata: bool = False
-) -> bool:
+def _safe_is_complete_best_checkpoint(candidate: Path) -> bool:
     """Verify ``candidate`` is a complete, non-corrupt best checkpoint (incl. EP)."""
     if candidate.is_symlink() or not candidate.is_dir():
         return False
     metadata_path = candidate / "metadata.json"
-    if require_metadata and not metadata_path.is_file():
+    if metadata_path.is_symlink() or not metadata_path.is_file():
         return False
     if not _safe_is_pretrained_drafter_checkpoint(candidate):
         return False
-    if not metadata_path.is_file():
-        return True
     try:
         meta = get_drafter_checkpoint_metadata(candidate)
     except (DrafterCheckpointMetadataError, ValueError, OSError) as exc:
@@ -1188,6 +1210,26 @@ def _safe_is_complete_best_checkpoint(
         )
         return False
     if not meta or meta.get("complete", True) is not True:
+        return False
+    metric_name = meta.get("best_metric_name")
+    best_value = meta.get("best_metric_value")
+    step = meta.get("step")
+    if (
+        not isinstance(metric_name, str)
+        or not metric_name.strip()
+        or isinstance(best_value, bool)
+        or not isinstance(best_value, (int, float))
+        or not math.isfinite(float(best_value))
+        or isinstance(step, bool)
+        or not isinstance(step, int)
+        or step < 0
+    ):
+        return False
+    metric_mode = meta.get("best_metric_mode")
+    if metric_mode is not None and (
+        not isinstance(metric_mode, str)
+        or metric_mode.strip().lower() not in _ALLOWED_METRIC_MODES
+    ):
         return False
     ep_world_size: int | None = None
     ep_rel = "ep_experts"
@@ -1289,7 +1331,14 @@ def recover_best_checkpoint_directory(
     directory_lease: Any | None = None,
     require_lease: bool = False,
 ) -> dict[str, Any]:
-    """Recover crash leftovers from previous ``best/`` swaps and clean staging dirs."""
+    """Recover crash leftovers from previous ``best/`` swaps and clean staging dirs.
+
+    Follows a conservative published-``best/``-first policy: complete
+    ``.best.tmp.*`` / ``.best.prev.*`` candidates are promoted only when
+    ``best/`` is missing or invalid; when ``best/`` is already valid, complete
+    ``.best.tmp.*`` leftovers are deleted as stale because ``best/`` does not
+    carry per-file integrity checksums.
+    """
     report: dict[str, Any] = {
         "restored_from": None,
         "cleaned_tmp": [],
@@ -1326,7 +1375,7 @@ def recover_best_checkpoint_directory(
 
     valid_tmp: list[Path] = []
     for candidate in tmp_entries:
-        if _safe_is_complete_best_checkpoint(candidate, require_metadata=True):
+        if _safe_is_complete_best_checkpoint(candidate):
             valid_tmp.append(candidate)
         else:
             _remove_leftover_path(candidate)
@@ -1343,15 +1392,9 @@ def recover_best_checkpoint_directory(
         )
         return report
 
-    best_valid = best_dir.is_dir() and _safe_is_complete_best_checkpoint(
-        best_dir, require_metadata=False
-    )
+    best_valid = best_dir.is_dir() and _safe_is_complete_best_checkpoint(best_dir)
     if not best_valid:
-        valid_prev = [
-            p
-            for p in prev_dirs
-            if _safe_is_complete_best_checkpoint(p, require_metadata=False)
-        ]
+        valid_prev = [p for p in prev_dirs if _safe_is_complete_best_checkpoint(p)]
         candidates: list[tuple[Path, str]] = [
             *((p, "tmp") for p in valid_tmp),
             *((p, "prev") for p in valid_prev),
@@ -1409,7 +1452,7 @@ def load_best_checkpoint_eval_state(
     if not best_dir:
         return None
     path = Path(best_dir)
-    if not _safe_is_complete_best_checkpoint(path, require_metadata=True):
+    if not _safe_is_complete_best_checkpoint(path):
         return None
     try:
         meta = get_drafter_checkpoint_metadata(path)
@@ -1578,17 +1621,35 @@ def restore_best_tracker_on_resume(
 def _verify_ep_slices_complete(
     staging_dir: Path, expected_world_size: int, *, ep_rel: str = "ep_experts"
 ) -> None:
+    root_resolved = staging_dir.resolve()
     ep_dir = staging_dir / ep_rel
     if not ep_dir.is_dir():
         raise RuntimeError(
             f"EP best checkpoint staging directory is missing {ep_rel}/: {staging_dir}"
         )
-    missing = [
-        rank
-        for rank in range(expected_world_size)
-        if not (ep_dir / f"rank_{rank}.pt").is_file()
-        or (ep_dir / f"rank_{rank}.pt").stat().st_size <= 0
-    ]
+    ep_dir_resolved = ep_dir.resolve()
+    try:
+        ep_dir_resolved.relative_to(root_resolved)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"EP best checkpoint directory escapes candidate root: {ep_dir}"
+        ) from exc
+    if ep_dir_resolved == root_resolved:
+        raise RuntimeError(
+            f"EP best checkpoint directory must be a subdirectory of {staging_dir}: {ep_dir}"
+        )
+    missing: list[int] = []
+    for rank in range(expected_world_size):
+        slice_path = ep_dir / f"rank_{rank}.pt"
+        if os.path.lexists(slice_path):
+            try:
+                slice_path.resolve().relative_to(ep_dir_resolved)
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"EP best checkpoint slice escapes candidate directory: {slice_path}"
+                ) from exc
+        if not slice_path.is_file() or slice_path.stat().st_size <= 0:
+            missing.append(rank)
     if missing:
         raise RuntimeError(
             f"EP best checkpoint is missing expert slice(s) for rank(s) {missing} "
@@ -1890,6 +1951,38 @@ def sync_best_tracker_across_ranks(
         tracker.load_resume_state(synced[0])
 
 
+def restore_best_tracker_on_resume_across_ranks(
+    tracker: BestCheckpointTracker,
+    *,
+    sidecar_state: Mapping[str, Any] | None,
+    best_ckpt_dir: str | os.PathLike[str] | None,
+    save_best_checkpoint: bool,
+    rank: int,
+    world_size: int,
+    device: torch.device,
+) -> dict[str, Any] | None:
+    """Restore ``tracker`` on rank 0 with collective error sync before broadcast."""
+    restore_error: BaseException | None = None
+    result: dict[str, Any] | None = None
+    if rank == 0:
+        try:
+            result = restore_best_tracker_on_resume(
+                tracker,
+                sidecar_state=sidecar_state,
+                best_ckpt_dir=best_ckpt_dir,
+                save_best_checkpoint=save_best_checkpoint,
+                rank=rank,
+            )
+        except Exception as exc:  # noqa: BLE001 - synchronize failure across ranks
+            restore_error = exc
+    if not all_ranks_true(restore_error is None, device):
+        raise RuntimeError(
+            "Best checkpoint tracker resume restoration failed on rank 0"
+        ) from restore_error
+    sync_best_tracker_across_ranks(tracker, rank=rank, world_size=world_size)
+    return result
+
+
 def run_standalone_eval_step(
     trainer: Any,
     val_loader: Iterable[Any],
@@ -1906,6 +1999,9 @@ def run_standalone_eval_step(
     wait_previous: Callable[[Any], None],
 ) -> tuple[dict[str, float] | None, dict[str, Any] | None]:
     """Evaluate once, log finite metrics, and publish ``best/`` on improvement."""
+    vc = eval_cfg.val_feature_store
+    raw_min_step = vc.get("min_sample_step")
+    raw_max_step = vc.get("max_sample_step")
     val_metrics = evaluate_standalone_drafter(
         trainer,
         val_loader,
@@ -1915,6 +2011,8 @@ def run_standalone_eval_step(
         world_size=world_size,
         max_batches=eval_cfg.max_batches,
         eval_seed=eval_cfg.seed,
+        min_sample_step=None if raw_min_step is None else int(raw_min_step),
+        max_sample_step=None if raw_max_step is None else int(raw_max_step),
     )
     if not val_metrics:
         return None, None
