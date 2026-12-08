@@ -625,6 +625,143 @@ def test_dsv4_load_embedding_handles_multiple_index_and_nested_key(tmp_path):
     )
 
 
+def test_dsv4_load_embedding_falls_back_to_top_level_embed_weight(tmp_path):
+    """ModelSlim/W8A8 targets expose ``embed.weight`` instead of ``embed_tokens``."""
+
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    model = DSV4DSparkDraftModel(_tiny_dsv4_config())
+    embed = torch.arange(128 * 64, dtype=torch.float32).reshape(128, 64)
+    # A decoy with the same suffix must never be picked by the fallback.
+    decoy = torch.full_like(embed, -1)
+    safetensors_torch.save_file(
+        {"embed.weight": embed, "mtp.0.embed.weight": decoy},
+        str(tmp_path / "a.safetensors"),
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "embed.weight": "a.safetensors",
+                    "mtp.0.embed.weight": "a.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    model.load_embedding(str(tmp_path))
+
+    torch.testing.assert_close(
+        model.embed_tokens.weight, embed.to(model.embed_tokens.weight.dtype)
+    )
+
+
+def test_dsv4_load_embedding_rejects_ambiguous_top_level_aliases(tmp_path):
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    model = DSV4DSparkDraftModel(_tiny_dsv4_config())
+    embed = torch.zeros(128, 64)
+    safetensors_torch.save_file(
+        {"embed.weight": embed, "model.embed.weight": embed.clone()},
+        str(tmp_path / "a.safetensors"),
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "embed.weight": "a.safetensors",
+                    "model.embed.weight": "a.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(FileNotFoundError, match="top-level candidates"):
+        model.load_embedding(str(tmp_path))
+
+
+def test_dsv4_load_embedding_rejects_multiple_embed_tokens_before_fallback(tmp_path):
+    """An ambiguous ``embed_tokens`` set must not silently use ``embed.weight``."""
+
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    model = DSV4DSparkDraftModel(_tiny_dsv4_config())
+    embed = torch.zeros(128, 64)
+    safetensors_torch.save_file(
+        {
+            "alpha.embed_tokens.weight": embed,
+            "beta.embed_tokens.weight": embed.clone(),
+            "embed.weight": embed.clone(),
+        },
+        str(tmp_path / "a.safetensors"),
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "alpha.embed_tokens.weight": "a.safetensors",
+                    "beta.embed_tokens.weight": "a.safetensors",
+                    "embed.weight": "a.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(FileNotFoundError, match="embedding candidates"):
+        model.load_embedding(str(tmp_path))
+
+
+@pytest.mark.parametrize("key", ["embed.weight", "model.embed_tokens.weight"])
+def test_dsv4_load_embedding_rejects_alias_with_distinct_shards(tmp_path, key):
+    """The same alias in two indexes must not silently pick the first shard."""
+
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    model = DSV4DSparkDraftModel(_tiny_dsv4_config())
+    safetensors_torch.save_file(
+        {key: torch.zeros(128, 64)}, str(tmp_path / "a.safetensors")
+    )
+    safetensors_torch.save_file(
+        {key: torch.ones(128, 64)}, str(tmp_path / "b.safetensors")
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "a.safetensors"}}), encoding="utf-8"
+    )
+    (tmp_path / "quant_model_weights.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "b.safetensors"}}), encoding="utf-8"
+    )
+
+    with pytest.raises(FileNotFoundError, match="multiple distinct shards"):
+        model.load_embedding(str(tmp_path))
+
+
+@pytest.mark.parametrize("key", ["embed.weight", "model.embed_tokens.weight"])
+def test_dsv4_load_embedding_accepts_alias_with_one_shard_across_indexes(
+    tmp_path, key
+):
+    """Repeating an alias is fine when every index points at the same shard."""
+
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    model = DSV4DSparkDraftModel(_tiny_dsv4_config())
+    embed = torch.arange(128 * 64, dtype=torch.float32).reshape(128, 64)
+    safetensors_torch.save_file({key: embed}, str(tmp_path / "a.safetensors"))
+    # One index spells the same shard with a leading ``./``; normalization
+    # must merge it with the bare filename instead of reporting a conflict.
+    index_shards = {
+        "model.safetensors.index.json": "a.safetensors",
+        "quant_model_weights.safetensors.index.json": "./a.safetensors",
+    }
+    for index_name, shard in index_shards.items():
+        (tmp_path / index_name).write_text(
+            json.dumps({"weight_map": {key: shard}}), encoding="utf-8"
+        )
+
+    model.load_embedding(str(tmp_path))
+
+    torch.testing.assert_close(
+        model.embed_tokens.weight, embed.to(model.embed_tokens.weight.dtype)
+    )
+
+
 def test_dsv4_training_cfg_view_maps_dspark_keys():
     view = dsv4_backend._DSV4TrainingCfgView(
         {
