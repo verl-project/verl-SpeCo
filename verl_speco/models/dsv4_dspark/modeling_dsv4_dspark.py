@@ -24,7 +24,7 @@ from verl_speco.models.dspark import DSparkDraftModel
 from .backbone.block import MhcDecoderBlock
 from .backbone.hyper import HyperHead
 from .backbone.rotary import precompute_freqs_cis
-from .configuration_dsv4_dspark import DSV4DSparkConfig
+from .configuration_dsv4_dspark import DSV4DSparkConfig, resolve_norm_topk_prob
 
 
 class DSV4DSparkDraftModel(DSparkDraftModel):
@@ -362,3 +362,12 @@ class _BackboneConfig:
         self.hc_mult = int(config.dsv4_hc_mult)
         self.hc_sinkhorn_iters = int(config.dsv4_hc_sinkhorn_iters)
         self.hc_eps = float(config.dsv4_hc_eps)
+        # Serving contract: renormalize = config.norm_topk_prob (default True)
+        # reaches the fused top-k for every scoring func. Forward it explicitly
+        # — the backbone reads plain attributes, and a missed forward here
+        # silently reverts Router's renormalization to the default. Normalize
+        # null here too so plain-attribute configs cannot leak it to the
+        # pinned vLLM-Ascend router, which evaluates int(None).
+        self.norm_topk_prob = resolve_norm_topk_prob(
+            getattr(config, "norm_topk_prob", None)
+        )
