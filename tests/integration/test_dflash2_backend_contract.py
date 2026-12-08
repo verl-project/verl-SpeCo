@@ -283,6 +283,65 @@ def test_dflash2_training_model_adds_selector_loss() -> None:
     )
 
 
+@pytest.mark.parametrize("max_window, expected_rows", [(0, 600), (512, 512)])
+@pytest.mark.parametrize("algorithm", ["DFLASH", "DFLASH2"])
+def test_dflash_family_preprocessing_respects_full_sequence_window(
+    algorithm, max_window, expected_rows,
+):
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+
+    backend = _dflash2_backend(dflash_max_window=max_window)
+    if algorithm == "DFLASH":
+        from verl_speco.backends.dflash_trainer_backend import DFlashTrainerBackend
+
+        backend.config.rollout.drafter.speculative_algorithm = algorithm
+        backend = DFlashTrainerBackend(backend.config, None)
+    item = {
+        "input_ids": torch.arange(600).remainder(32),
+        "hidden_states": torch.randn(600, 16),
+        "loss_mask": torch.cat((torch.zeros(200), torch.ones(400))),
+        "hidden_states_layout": "dflash_aux",
+    }
+    config = SimpleNamespace(
+        hidden_size=8, target_hidden_size=8, num_context_layers=2, pad_token_id=0,
+    )
+    batch = backend.preprocess_individual_items([item], torch.device("cpu"), config)
+    assert batch["ids"][0].size(0) == expected_rows
+    assert batch["h_states"][0].size(0) == expected_rows
+    assert batch["masks"][0].size(0) == expected_rows
+    if max_window == 0:
+        torch.testing.assert_close(batch["ids"][0], item["input_ids"])
+        torch.testing.assert_close(batch["masks"][0], item["loss_mask"])
+
+
+def test_dflash2_padding_keeps_selector_in_backward_graph() -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainingModel
+    from verl_speco.models.dflash2 import DFlash2DraftModel
+
+    config = _tiny_dflash2_config()
+    model = DFlash2TrainingModel(
+        draft_model=DFlash2DraftModel(config),
+        block_size=config.block_size,
+        num_anchors=config.num_anchors,
+    )
+    ids = torch.zeros((1, 8), dtype=torch.long)
+    features = [
+        torch.randn(1, 8, config.target_hidden_size)
+        for _ in config.target_layer_ids
+    ]
+    loss, _, _, _, counts, diagnostics = model(
+        ids, features, torch.zeros_like(ids), torch.randn(config.vocab_size, config.hidden_size),
+    )
+    assert counts.sum() == diagnostics["selector_weight_count"] == 0
+    loss.backward()
+    for param in model.draft_model.candidate_selector.parameters():
+        assert param.grad is not None
+        assert not param.grad.any()
+
+
 def test_selector_loss_does_not_backprop_into_the_backbone() -> None:
     """The selector must train as a re-ranking head, not reshape the drafter.
 
