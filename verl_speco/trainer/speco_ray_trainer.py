@@ -4466,9 +4466,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     )
                 )
                 logger.warning(
-                    "Skipping DSpark history version %s: object store capacity, discarded samples=%s",
+                    "Skipping DSpark history version %s: object store capacity, "
+                    "discarded current samples=%s, rotated rank samples=%s",
                     version,
                     removed,
+                    head_metrics.get("drafter/history_head_rotated_rank_samples", 0),
                 )
                 return {**head_metrics, "drafter/target_lm_head_synced": 0}
             if not head_metrics.get("drafter/target_lm_head_synced"):
@@ -6444,11 +6446,21 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             len(retired),
             len(workers),
         )
-        # Worker state may change after preflight. Use actual usage even when
-        # only some workers accepted retirement.
-        return self._speco_can_publish_dspark_history_head(
+        # Retirement reclaims storage before dispatch and cannot be rolled back.
+        # Recheck once without retiring any more history, even after a partial ACK.
+        fits_after_rotation = self._speco_can_publish_dspark_history_head(
             new_bytes, shared_snapshot=shared_snapshot
         )
+        if not fits_after_rotation:
+            if metrics is not None:
+                metrics["drafter/history_head_rotation_readmission_failed"] = 1
+            logger.warning(
+                "DSpark history rotation could not admit the new head: "
+                "retired_versions=%s discarded_rank_samples=%s",
+                sorted(retired_versions),
+                removed_samples,
+            )
+        return fits_after_rotation
 
     def _speco_prepare_dspark_history_head(
         self, payload: dict[str, Any], metrics: dict[str, Any]

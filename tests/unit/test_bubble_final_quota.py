@@ -293,7 +293,7 @@ def test_final_actor_hook_trains_and_publishes_before_returning_to_save(monkeypa
 
 
 @pytest.mark.parametrize("capacity_error", ["budget", "put", "spill", "ack", "wrapped", "other", None])
-def test_dspark_history_capacity_skips_unpublished_samples(capacity_error):
+def test_dspark_history_capacity_skips_unpublished_samples(capacity_error, caplog):
     import logging
 
     import ray
@@ -325,7 +325,10 @@ def test_dspark_history_capacity_skips_unpublished_samples(capacity_error):
 
     buffer = DataBuffer()
     buffer.update_rl_step(1)
-    buffer.add_batch({"target_version": 1, "_drafter_reserved_by": "active-plan"})
+    older_sample = {"target_version": 1}
+    if capacity_error != "wrapped":
+        older_sample["_drafter_reserved_by"] = "active-plan"
+    buffer.add_batch(older_sample)
     buffer.update_rl_step(2)
     buffer.add_batch({"target_version": 2, "_speco_global_sample_id": "new"})
     calls = []
@@ -348,7 +351,11 @@ def test_dspark_history_capacity_skips_unpublished_samples(capacity_error):
         if not driver._speco_can_publish_dspark_history_head(50, shared_snapshot=True):
             return {"drafter/history_head_capacity_skipped": 1}, None
         if capacity_error == "wrapped":
+            # Simulate one worker retiring its old samples before the new ACK fails.
+            assert buffer.discard_target_version(1) == 1
             capture_metrics["drafter/history_head_rotated_versions"] = 1
+            capture_metrics["drafter/history_head_rotated_rank_samples"] = 1
+            capture_metrics["drafter/history_head_rotation_partial"] = 1
         calls.append("put")
         if capacity_error == "put":
             raise ray.exceptions.ObjectStoreFullError("store filled after admission")
@@ -379,7 +386,8 @@ def test_dspark_history_capacity_skips_unpublished_samples(capacity_error):
         return
 
     metrics = driver._speco_capture_dspark_history_head()
-    assert buffer.get_all_data()[0]["_drafter_reserved_by"] == "active-plan"
+    if capacity_error != "wrapped":
+        assert buffer.get_all_data()[0]["_drafter_reserved_by"] == "active-plan"
     if capacity_error is None:
         assert metrics == {"drafter/target_lm_head_synced": 1}
         assert calls == ["put", "ack"]
@@ -389,8 +397,12 @@ def test_dspark_history_capacity_skips_unpublished_samples(capacity_error):
         assert metrics["drafter/target_lm_head_synced"] == 0
         if capacity_error == "wrapped":
             assert metrics["drafter/history_head_rotated_versions"] == 1
+            assert metrics["drafter/history_head_rotation_partial"] == 1
+            assert metrics["drafter/history_head_rotated_rank_samples"] == 1
+            assert "rotated rank samples=1" in caplog.text
         assert calls[-1] == ("discard", 2)
-        assert [sample["target_version"] for sample in buffer.get_all_data()] == [1]
+        expected_versions = [] if capacity_error == "wrapped" else [1]
+        assert [sample["target_version"] for sample in buffer.get_all_data()] == expected_versions
         assert buffer.add_batch({"target_version": 2, "_speco_global_sample_id": "new"})
     if capacity_error == "budget":
         assert calls == [("discard", 2)]
@@ -575,6 +587,9 @@ def test_dspark_rotation_preflights_and_rechecks_partial_retirement(outcome):
         assert calls == ["usage", "preflight", "retire", "usage"]
         assert metrics["drafter/history_head_rotation_partial"] == 1
         assert metrics["drafter/history_head_rotated_rank_samples"] == 3
+        assert metrics.get("drafter/history_head_rotation_readmission_failed", 0) == (
+            outcome == "partial_full"
+        )
 
 
 @pytest.mark.parametrize("transport", ["ref", "wire", "bf16", "rank_local"])

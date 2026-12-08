@@ -7476,6 +7476,8 @@ class DrafterBaseTrainer:
                 trainable_data = self._filter_samples_for_head(
                     trainable_data, selected_target_version
                 )
+            elif getattr(self, "dspark_history_window", 0):
+                trainable_data = self._filter_dspark_history_samples(trainable_data)
         elif self.use_data_buffer and buffer_data:
             requested_target_version = (
                 None if target_version is None else int(target_version)
@@ -7910,6 +7912,15 @@ class DrafterBaseTrainer:
                 raise error
             raise RuntimeError(f"DSpark history {phase} failed on another rank")
 
+    def _filter_dspark_history_samples(
+        self, samples: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        return [
+            item
+            for item in samples
+            if item.get("target_version") in self._target_lm_head_snapshots
+        ]
+
     async def _train_dspark_history_step(
         self, step: int, min_sample_step: int | None, max_sample_step: int | None
     ) -> bool:
@@ -7923,11 +7934,7 @@ class DrafterBaseTrainer:
         groups: dict[int, list[dict[str, Any]]] = {}
         error = None
         try:
-            eligible = [
-                item
-                for item in candidates
-                if item.get("target_version") in self._target_lm_head_snapshots
-            ]
+            eligible = self._filter_dspark_history_samples(candidates)
             self._dspark_history_samples_without_head += len(candidates) - len(eligible)
             selected = (
                 self._sample_training_items(

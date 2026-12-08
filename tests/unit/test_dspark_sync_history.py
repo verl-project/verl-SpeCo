@@ -68,7 +68,9 @@ def trainer_class(device_name):
         "_park_target_lm_head",
         "_restore_parked_target_lm_head",
         "_dspark_history_collective",
+        "_filter_dspark_history_samples",
         "_filter_training_data_by_step",
+        "get_training_data_status",
         "_prune_dspark_history_heads",
         "_require_dspark_history_ready",
         "_summarize_step_metrics",
@@ -94,6 +96,34 @@ def trainer_class(device_name):
     exec(compile(tree, str(path), "exec", flags=__future__.annotations.compiler_flag), namespace)
     return namespace["DrafterBaseTrainer"]
 
+
+
+@pytest.mark.parametrize("versions", [(), (1,)])
+def test_history_status_only_counts_samples_with_their_head(versions):
+    trainer = trainer_class("cpu")()
+    trainer.config = SimpleNamespace(
+        rollout=SimpleNamespace(drafter=SimpleNamespace(training={}))
+    )
+    trainer.backend = SimpleNamespace(model_type="dspark")
+    trainer.current_rl_step = 2
+    trainer.dspark_history_window = 2
+    trainer.use_data_buffer = True
+    trainer.data_buffer = DataBuffer()
+    trainer.collected_data = []
+    trainer.buffer_version = 1
+    trainer.batch_size = 1
+    trainer._sync_sgl_uses_single_head = lambda: False
+    trainer._target_lm_head_snapshots = dict.fromkeys(versions)
+    for step in (1, 2):
+        trainer.data_buffer.update_rl_step(step)
+        trainer.data_buffer.add_batch({"target_version": step, "loss_tokens": step})
+
+    status = trainer.get_training_data_status(sample_last_n_steps=2)
+
+    assert status["buffer_samples"] == 2
+    assert status["trainable_samples"] == status["trainable_batches"] == len(versions)
+    assert status["trainable_valid_tokens"] == sum(versions)
+    assert status["newest_sample_step"] == (1 if versions else None)
 
 
 def test_parked_head_retains_its_exact_snapshot_through_pruning(monkeypatch):
