@@ -560,6 +560,8 @@ class SpecoWorker(Worker):
         self._training_group_initialized = False
         self._last_trained_execution_strategy: Optional[str] = None
         self._last_trained_target_worker_ids: tuple[str, ...] = ()
+        self._embed_sync_preflight_rejections: int = 0
+        self._logged_subset_embed_deferral: bool = False
 
         self.rollout_tp = int(self.config.rollout.tensor_model_parallel_size)
         self.rollout_dp = int(self.config.rollout.data_parallel_size)
@@ -2111,7 +2113,18 @@ class SpecoWorker(Worker):
 
             safe_runtime_snapshot(self, "drafter_worker", "before_prefit_activation")
             activation_ts = time.time()
-            result["activated"] = bool(await self.trainer.activate_training_model())
+            group_ranks = tuple(
+                str(r) for r in getattr(self, "training_group_ranks", ()) or ()
+            )
+            prev_active_ids = getattr(
+                self.trainer, "_activation_participating_worker_ids", None
+            )
+            if group_ranks:
+                self.trainer._activation_participating_worker_ids = group_ranks
+            try:
+                result["activated"] = bool(await self.trainer.activate_training_model())
+            finally:
+                self.trainer._activation_participating_worker_ids = prev_active_ids
             if not result["activated"]:
                 result["errors"] = [
                     getattr(
@@ -2130,7 +2143,12 @@ class SpecoWorker(Worker):
                 # Measure restoring an existing CPU model separately from the
                 # one-time checkpoint build. This never advances the optimizer.
                 restore_ts = time.perf_counter()
-                restored = bool(await self.trainer.activate_training_model())
+                if group_ranks:
+                    self.trainer._activation_participating_worker_ids = group_ranks
+                try:
+                    restored = bool(await self.trainer.activate_training_model())
+                finally:
+                    self.trainer._activation_participating_worker_ids = prev_active_ids
                 result["restore_elapsed_sec"] = time.perf_counter() - restore_ts
                 if restored:
                     snapshot_started = time.perf_counter()
@@ -2183,12 +2201,24 @@ class SpecoWorker(Worker):
 
         start_ts = time.time()
         activation_error: BaseException | None = None
+        prewarm_group = (
+            tuple(sorted(target_worker_ids))
+            if target_worker_ids
+            else tuple(str(r) for r in getattr(self, "training_group_ranks", ()) or ())
+        )
+        prev_active_ids = getattr(
+            self.trainer, "_activation_participating_worker_ids", None
+        )
         with _preserve_process_rng_state(self.device_name):
+            if prewarm_group:
+                self.trainer._activation_participating_worker_ids = prewarm_group
             try:
                 result["activated"] = bool(await self.trainer.activate_training_model())
             except Exception as error:  # noqa: BLE001
                 activation_error = error
                 result["activated"] = False
+            finally:
+                self.trainer._activation_participating_worker_ids = prev_active_ids
         result["elapsed_sec"] = time.time() - start_ts
         result["reason"] = "prewarmed" if result["activated"] else "activation_failed"
 
@@ -2456,23 +2486,51 @@ class SpecoWorker(Worker):
                 int(required_target_version)
             )
         ):
+            missing = (
+                getattr(self.trainer, "_last_target_version_miss_reason", None)
+                or "head"
+            )
+            cached_heads = sorted(
+                getattr(self.trainer, "_target_lm_head_snapshots", {})
+            )
+            cached_embeds = sorted(
+                getattr(self.trainer, "_target_embedding_snapshots", {})
+            )
+            applied_embed = getattr(
+                self.trainer, "_applied_target_embedding_weight_step", None
+            )
+            stale_embeds = int(getattr(self.trainer, "_embed_sync_stale_versions", 0))
             logger.warning(
                 "[BubbleTime] preflight rejected: rank=%s reason=target_version_unavailable "
-                "required=%s cached=%s",
+                "missing=%s required=%s cached_heads=%s cached_embeddings=%s "
+                "applied_embedding=%s stale_embeddings=%s",
                 self.rank,
+                missing,
                 required_target_version,
-                sorted(getattr(self.trainer, "_target_lm_head_snapshots", {})),
+                cached_heads,
+                cached_embeds,
+                applied_embed,
+                stale_embeds,
             )
-            result.update(
-                {
-                    "reason": "target_version_unavailable",
-                    "required_target_version": required_target_version,
-                }
-            )
+            update_fields: dict[str, Any] = {
+                "reason": "target_version_unavailable",
+                "missing": missing,
+                "required_target_version": required_target_version,
+            }
+            if missing == "embedding":
+                self._embed_sync_preflight_rejections = (
+                    int(getattr(self, "_embed_sync_preflight_rejections", 0)) + 1
+                )
+                update_fields["drafter/embed_sync_preflight_rejections"] = (
+                    self._embed_sync_preflight_rejections
+                )
+            result.update(update_fields)
             print(
                 "[BubbleTime] target_lm_head_cache_miss: "
                 f"plan_id={training_plan.get('plan_id', '')} worker_id={self.rank} "
                 f"rank={self.rank} required_target_version={required_target_version} "
+                f"missing={missing} cached_heads={cached_heads} "
+                f"cached_embeddings={cached_embeds} applied_embedding={applied_embed} "
                 "reason=target_version_unavailable",
                 flush=True,
             )
@@ -2584,12 +2642,22 @@ class SpecoWorker(Worker):
             getattr(self.trainer, "_training_device_resident", False)
         )
         activation_error: BaseException | None = None
+        plan_workers = tuple(
+            str(w) for w in (training_plan.get("target_worker_ids") or ())
+        ) or tuple(str(r) for r in (getattr(self, "training_group_ranks", ()) or ()))
+        prev_active_ids = getattr(
+            self.trainer, "_activation_participating_worker_ids", None
+        )
         with _preserve_process_rng_state(self.device_name):
+            if plan_workers:
+                self.trainer._activation_participating_worker_ids = plan_workers
             try:
                 activated = bool(await self.trainer.activate_training_model())
             except Exception as error:  # noqa: BLE001
                 activation_error = error
                 activated = False
+            finally:
+                self.trainer._activation_participating_worker_ids = prev_active_ids
         result["activated"] = activated
         result["activation_elapsed_sec"] = time.time() - activation_started_ts
         stages = getattr(self.trainer, "_last_activation_stage_timings", {})
@@ -2825,17 +2893,28 @@ class SpecoWorker(Worker):
 
             if worker_ids_cover_embedding_mesh(trainer.model, worker_ids):
                 trainer._apply_pending_target_embedding_weight(
-                    record_for_training_rpc=True
+                    record_for_training_rpc=True,
+                    participating_worker_ids=worker_ids,
                 )
             else:
                 embed_apply_deferred = True
-                logger.warning(
-                    "[BubbleTime] deferred hot embedding apply on subset "
-                    "workers: rank=%s worker_ids=%s target_version=%s",
-                    self.rank,
-                    tuple(str(w) for w in worker_ids),
-                    target_version,
-                )
+                if not getattr(self, "_logged_subset_embed_deferral", False):
+                    self._logged_subset_embed_deferral = True
+                    logger.warning(
+                        "[BubbleTime] deferred hot embedding apply on subset "
+                        "workers: rank=%s worker_ids=%s target_version=%s",
+                        self.rank,
+                        tuple(str(w) for w in worker_ids),
+                        target_version,
+                    )
+                else:
+                    logger.debug(
+                        "[BubbleTime] deferred hot embedding apply on subset "
+                        "workers: rank=%s worker_ids=%s target_version=%s",
+                        self.rank,
+                        tuple(str(w) for w in worker_ids),
+                        target_version,
+                    )
         # A device-copy enqueue is not proof of an applied head. This fence is
         # scoped to the writer at the safe point, not the rollout idle window.
         if hasattr(trainer.device_module, "synchronize"):
@@ -2847,18 +2926,37 @@ class SpecoWorker(Worker):
             expected_embed_step = getattr(
                 trainer, "_selected_target_embedding_weight_step", None
             )
-            embed_prepared = (
-                not embed_apply_deferred
-                and expected_embed_step is not None
-                and getattr(trainer, "_applied_target_embedding_weight_step", None)
-                == int(expected_embed_step)
-                and getattr(trainer, "_pending_target_embedding_weight", None) is None
+            seed_fallback_ok = getattr(
+                trainer, "_target_embedding_seed_fallback_version", None
+            ) == int(target_version)
+            embed_prepared = not embed_apply_deferred and (
+                (
+                    expected_embed_step is not None
+                    and getattr(trainer, "_applied_target_embedding_weight_step", None)
+                    == int(expected_embed_step)
+                    and getattr(trainer, "_pending_target_embedding_weight", None)
+                    is None
+                )
+                or (
+                    seed_fallback_ok
+                    and getattr(trainer, "_pending_target_embedding_weight", None)
+                    is None
+                )
             )
             result["embed_apply_deferred"] = embed_apply_deferred
+            result["embed_prepared"] = embed_prepared
             result["embed_applied_version"] = getattr(
                 trainer, "_applied_target_embedding_weight_step", None
             )
-            result["prepared"] = head_prepared and embed_prepared
+            # When embedding apply is structurally deferred for a strict-subset
+            # writer group, the hot head itself is prepared and embedding apply
+            # will run on full-mesh activate_training_model(); report
+            # prepared=head_prepared so safe points do not repeatedly retry.
+            result["prepared"] = (
+                head_prepared
+                if embed_apply_deferred
+                else (head_prepared and embed_prepared)
+            )
         else:
             result["prepared"] = head_prepared
         result["elapsed_sec"] = time.perf_counter() - started

@@ -7394,6 +7394,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             and acknowledgements[worker].get("target_version") == target
             for worker in group
         )
+        embed_deferred = any(
+            worker in acknowledgements
+            and acknowledgements[worker].get("embed_apply_deferred", False)
+            for worker in group
+        )
         if prepared:
             scheduler.record_hot_target_head_prepared(
                 group,
@@ -7405,17 +7410,21 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             )
         elapsed = time.perf_counter() - started
         logger.warning(
-            "[BubbleTime] hot_writer_head_safe_point: step=%s writer=%s target_version=%s prepared=%s elapsed_s=%.4f",
+            "[BubbleTime] hot_writer_head_safe_point: step=%s writer=%s target_version=%s prepared=%s embed_apply_deferred=%s elapsed_s=%.4f",
             self.global_steps,
             group,
             target,
             prepared,
+            embed_deferred,
             elapsed,
         )
-        return {
+        safe_point_metrics: dict[str, Any] = {
             "bubble/hot_writer_head_prepared": int(prepared),
             "timing_s/drafter_target_head_prepare_safe_point": elapsed,
         }
+        if embed_deferred:
+            safe_point_metrics["bubble/hot_writer_embed_deferred"] = 1
+        return safe_point_metrics
 
     def _speco_dispatch_target_lm_head_payload(
         self,
@@ -7736,6 +7745,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             )
             if head_ver is not None:
                 versions.add(int(head_ver))
+        applied_ver = self.__dict__.get("_applied_target_embedding_weight_step")
+        if applied_ver is not None:
+            versions.add(int(applied_ver))
         return tuple(sorted(versions))
 
     def _speco_dispatch_target_embedding_payload(
@@ -7746,6 +7758,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         sync_started: float,
         target_worker_ids: tuple[str, ...] | None = None,
         required_target_version: int | None = None,
+        row_indices_elapsed: float | None = None,
     ) -> dict[str, Any]:
         dispatch_payload = dict(payload)
         if self._speco_rollout_idle_worker_enabled():
@@ -7774,6 +7787,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             "stage": "dispatch",
             "refs": refs,
             "sync_started": sync_started,
+            "row_indices_elapsed": row_indices_elapsed,
             "global_step": global_step,
             "target_worker_ids": target_worker_ids,
             "required_target_version": required_target_version,
@@ -7798,6 +7812,30 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             if isinstance(existing_pending, dict)
             else None
         )
+        reaped_metrics: dict[str, Any] = {}
+        if isinstance(existing_pending, dict) and (
+            global_step is None or pending_step != global_step
+        ):
+            # Reap an earlier step's unfinished async sync before planning or
+            # overwriting _pending_target_embedding_sync so ACK metrics and
+            # worker exceptions are never silently dropped.
+            self._pending_target_embedding_sync = None
+            reaped_metrics = self._speco_finish_target_embedding_weight_sync(
+                existing_pending
+            )
+            logger.info(
+                "[drafter target embedding sync] reaped pending sync from previous "
+                "step: prev_step=%s prev_stage=%s current_step=%s staged=%s "
+                "applied=%s failed=%s",
+                pending_step,
+                existing_pending.get("stage"),
+                global_step,
+                reaped_metrics.get("drafter/embed_staged"),
+                reaped_metrics.get("drafter/embed_applied"),
+                reaped_metrics.get("drafter/embed_sync_n_failed"),
+            )
+            pending_step = None
+
         plan = plan_embedding_sync(
             sync_cfg,
             global_step=global_step,
@@ -7807,6 +7845,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             drafter_frozen=bool(getattr(self, "_speco_drafter_frozen", False)),
         )
         if not plan.should_run:
+            if reaped_metrics:
+                merged = dict(plan.metrics)
+                merged.update(reaped_metrics)
+                merged["drafter/embed_sync_reaped_prev_step"] = 1
+                return merged, None
             return plan.metrics, None
 
         sync_started = time.perf_counter()
@@ -7820,11 +7863,13 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             if training_plan is not None
             else None
         )
-        row_indices = (
-            self._speco_collect_target_embedding_row_indices()
-            if sync_cfg.row_restricted
-            else None
-        )
+        row_indices_elapsed: float | None = None
+        if sync_cfg.row_restricted:
+            row_indices_started = time.perf_counter()
+            row_indices = self._speco_collect_target_embedding_row_indices()
+            row_indices_elapsed = time.perf_counter() - row_indices_started
+        else:
+            row_indices = None
         actor_wg = getattr(self, "actor_rollout_wg", None)
         use_async_getter = bool(
             async_prefetch
@@ -7846,12 +7891,13 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             "stage": "fetch",
             "fetch_refs": fetch_refs,
             "sync_started": sync_started,
+            "row_indices_elapsed": row_indices_elapsed,
             "global_step": global_step,
             "target_worker_ids": target_worker_ids,
             "required_target_version": required_target_version,
         }
         if async_prefetch:
-            return {
+            start_metrics: dict[str, Any] = {
                 "drafter/embed_staged": 0,
                 "drafter/embed_applied": 0,
                 "drafter/embed_skipped": 0,
@@ -7859,8 +7905,18 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 "timing_s/drafter_sync_target_embeddings": (
                     time.perf_counter() - sync_started
                 ),
-            }, pending
+            }
+            if row_indices_elapsed is not None:
+                start_metrics["timing_s/drafter_sync_target_embeddings_row_indices"] = (
+                    float(row_indices_elapsed)
+                )
+            if reaped_metrics:
+                start_metrics.update(reaped_metrics)
+                start_metrics["drafter/embed_sync_reaped_prev_step"] = 1
+            return start_metrics, pending
         metrics = self._speco_finish_target_embedding_weight_sync(pending)
+        if reaped_metrics:
+            metrics["drafter/embed_sync_reaped_prev_step"] = 1
         return metrics, None
 
     def _speco_poll_target_embedding_prefetch(
@@ -7880,20 +7936,27 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             refs
         ):
             return {}
+        row_indices_elapsed = pending.get("row_indices_elapsed")
         if stage == "fetch":
             payloads = self._ray_get_if_needed(refs) or []
             payload = self._first_non_null(payloads)
             if payload is None:
                 self._pending_target_embedding_sync = None
-                return make_skipped_embedding_sync_metrics(
+                skipped = make_skipped_embedding_sync_metrics(
                     elapsed_sec=time.perf_counter() - float(pending["sync_started"])
                 )
+                if row_indices_elapsed is not None:
+                    skipped["timing_s/drafter_sync_target_embeddings_row_indices"] = (
+                        float(row_indices_elapsed)
+                    )
+                return skipped
             dispatch_pending = self._speco_dispatch_target_embedding_payload(
                 payload,
                 global_step=pending.get("global_step"),
                 sync_started=float(pending["sync_started"]),
                 target_worker_ids=pending.get("target_worker_ids"),
                 required_target_version=pending.get("required_target_version"),
+                row_indices_elapsed=row_indices_elapsed,
             )
             self._pending_target_embedding_sync = dispatch_pending
             if not self._speco_ray_refs_ready(dispatch_pending.get("refs")):
@@ -7908,6 +7971,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             elapsed_sec=time.perf_counter() - float(pending["sync_started"]),
             expected_workers=pending.get("target_worker_ids"),
         )
+        if row_indices_elapsed is not None:
+            metrics["timing_s/drafter_sync_target_embeddings_row_indices"] = float(
+                row_indices_elapsed
+            )
         if (
             metrics.get("drafter/embed_sync_n_failed", 0) == 0
             and metrics.get("drafter/embed_staged", 0) == 1
@@ -7924,19 +7991,26 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         )
 
         cur = pending
+        row_indices_elapsed = cur.get("row_indices_elapsed")
         if cur.get("stage") == "fetch":
             payloads = self._ray_get_if_needed(cur.get("fetch_refs")) or []
             payload = self._first_non_null(payloads)
             if payload is None:
-                return make_skipped_embedding_sync_metrics(
+                skipped = make_skipped_embedding_sync_metrics(
                     elapsed_sec=time.perf_counter() - float(cur["sync_started"])
                 )
+                if row_indices_elapsed is not None:
+                    skipped["timing_s/drafter_sync_target_embeddings_row_indices"] = (
+                        float(row_indices_elapsed)
+                    )
+                return skipped
             cur = self._speco_dispatch_target_embedding_payload(
                 payload,
                 global_step=cur.get("global_step"),
                 sync_started=float(cur["sync_started"]),
                 target_worker_ids=cur.get("target_worker_ids"),
                 required_target_version=cur.get("required_target_version"),
+                row_indices_elapsed=row_indices_elapsed,
             )
         results = self._ray_get_if_needed(cur.get("refs"))
         metrics = aggregate_embedding_sync_metrics(
@@ -7944,6 +8018,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             elapsed_sec=time.perf_counter() - float(cur["sync_started"]),
             expected_workers=cur.get("target_worker_ids"),
         )
+        if row_indices_elapsed is not None:
+            metrics["timing_s/drafter_sync_target_embeddings_row_indices"] = float(
+                row_indices_elapsed
+            )
         if (
             metrics.get("drafter/embed_sync_n_failed", 0) == 0
             and metrics.get("drafter/embed_staged", 0) == 1

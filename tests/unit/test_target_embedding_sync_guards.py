@@ -117,7 +117,9 @@ def _make_trainer_stub(*, bubble: bool = True, interval: int = 1, enabled: bool 
     stub._dropped_target_embedding_snapshots = 0
     stub._embed_sync_stale_versions = 0
     stub._last_target_embedding_sync_metrics = {}
-    stub._last_target_embedding_sync_metrics_step = None
+    stub._target_embedding_seed_fallback_version = None
+    stub._last_target_version_miss_reason = None
+    stub._activation_participating_worker_ids = None
     stub.training_device_mesh = None
     stub._is_ddp_wrapped = lambda: False
     head_mod = SimpleNamespace(
@@ -955,14 +957,15 @@ def test_prepare_hot_drafter_target_head_alignment_and_subset_dtensor_deferral(
     worker_sub = SimpleNamespace(rank=0, enable_drafter=True, trainer=trainer_sub)
     res_sub = SpecoWorker.prepare_hot_drafter_target_head(worker_sub, ("0",), 2)
     assert res_sub["embed_apply_deferred"] is True
-    assert res_sub["prepared"] is False
+    assert res_sub["embed_prepared"] is False
+    assert res_sub["prepared"] is True
     assert trainer_sub._pending_target_embedding_weight is not None
     assert trainer_sub._applied_target_embedding_weight_step is None
 
     # Full-mesh activate_training_model later applies the deferred pending weight.
     applied_steps: list[int | None] = []
     trainer_sub._apply_pending_target_embedding_weight = (
-        lambda *, record_for_training_rpc=True: (
+        lambda *, record_for_training_rpc=True, participating_worker_ids=None: (
             applied_steps.append(trainer_sub._pending_target_embedding_weight_step),
             setattr(trainer_sub, "_pending_target_embedding_weight", None),
             setattr(trainer_sub, "_applied_target_embedding_weight_step", 2),
@@ -971,3 +974,592 @@ def test_prepare_hot_drafter_target_head_alignment_and_subset_dtensor_deferral(
     assert asyncio.run(trainer_sub.activate_training_model()) is True
     assert applied_steps == [2]
     assert trainer_sub._applied_target_embedding_weight_step == 2
+
+
+def test_r3_interval_gt_1_startup_first_sync_and_seed_fallback():
+    from verl_speco.workers.speco_worker import SpecoWorker
+
+    cfg = sync_mod.TargetEmbeddingSyncConfig(enabled=True, interval=5)
+
+    # 1) plan_embedding_sync runs immediately on first eligible step (interval=5).
+    p1 = sync_mod.plan_embedding_sync(cfg, global_step=1, last_synced_step=None)
+    assert p1.should_run is True
+    assert p1.reason == "first_sync"
+
+    # Step 0 still stays gated even before first_sync.
+    p0 = sync_mod.plan_embedding_sync(cfg, global_step=0, last_synced_step=None)
+    assert p0.should_run is False
+    assert p0.reason == "interval_gated"
+
+    # Duplicate while first_sync is pending is still suppressed.
+    p1_dup = sync_mod.plan_embedding_sync(
+        cfg, global_step=1, last_synced_step=None, pending_step=1
+    )
+    assert p1_dup.should_run is False
+    assert p1_dup.reason == "duplicate_step"
+
+    # After first_sync completes at step 1, intermediate steps follow interval=5.
+    p2 = sync_mod.plan_embedding_sync(cfg, global_step=2, last_synced_step=1)
+    assert p2.should_run is False
+    assert p2.reason == "interval_gated"
+    p5 = sync_mod.plan_embedding_sync(cfg, global_step=5, last_synced_step=1)
+    assert p5.should_run is True
+    assert p5.reason == "ready"
+
+    # 2) Seed fallback when interval=5 and no embedding snapshot has landed yet.
+    trainer = _make_trainer_stub(bubble=True, interval=5, enabled=True)
+    with torch.no_grad():
+        trainer.model.draft_model.embed_tokens.weight.fill_(1.25)
+    trainer._target_lm_head_snapshots[1] = {
+        "weight": torch.full((8, 4), 1.0),
+        "row_indices": None,
+        "source_vocab_size": 8,
+        "chunked_apply": False,
+    }
+    assert trainer.select_target_lm_head_version(1) is True
+    assert trainer._pending_target_embedding_weight is None
+    assert trainer._applied_target_embedding_weight_step is None
+    seed_metrics = trainer.pop_target_embedding_sync_metrics(plan_step=1)
+    assert seed_metrics["drafter/embed_sync_seed_fallback"] == 1
+    assert seed_metrics["drafter/embed_sync_required_version"] == 1
+    torch.testing.assert_close(
+        trainer.model.draft_model.embed_tokens.weight,
+        torch.full((8, 4), 1.25),
+        rtol=0,
+        atol=0,
+    )
+
+    # Worker preflight does NOT reject version=1 with target_version_unavailable.
+    trainer.get_training_data_status = lambda **_kw: {
+        "data_version": 1,
+        "trainable_batches": 1,
+    }
+    trainer.reserve_training_data = lambda **_kw: {"reserved_samples": 4}
+    trainer._apply_pending_target_lm_head_weight = lambda: (
+        setattr(trainer, "_applied_target_lm_head_weight_step", 1) or True
+    )
+    worker = SimpleNamespace(
+        rank=0,
+        worker_incarnation="inc-0",
+        enable_drafter=True,
+        in_drafter_train_group=True,
+        last_global_step=1,
+        device_name="cpu",
+        training_group_ranks=[0],
+        _reclaim_control_lock=lambda: _null_ctx(),
+        _bubble_cost_clock=SimpleNamespace(now=lambda: 0.0),
+        trainer=trainer,
+    )
+    plan = {
+        "plan_id": "plan-interval5-v1",
+        "launch": True,
+        "execution_strategy": "rollout_idle_worker",
+        "target_worker_ids": ("0",),
+        "source_global_step": 1,
+        "data_version": 1,
+        "required_target_version": 1,
+        "max_batches": 1,
+        "min_batches": 1,
+        "worker_snapshots": {
+            "0": {
+                "worker_incarnation": "inc-0",
+                "buffer_version": 1,
+                "data_version": 1,
+            }
+        },
+    }
+    preflight = asyncio.run(SpecoWorker.preflight_drafter_training(worker, plan))
+    assert preflight["ready"] is True
+    assert preflight["reason"] == "ready"
+
+
+@contextmanager
+def _null_ctx():
+    yield
+
+
+def test_r3_cross_step_pending_dispatch_reap_and_error_surfacing():
+    # Sub-case A: Previous step's unfinished stage="dispatch" is reaped before
+    # starting the next step, preserving ACK metrics and advancing last_synced_step.
+    prev_dispatch_ref = object()
+    next_fetch_ref = object()
+    reaped_refs: list[object] = []
+
+    def fake_ray_get(ref):
+        reaped_refs.append(ref)
+        if ref is prev_dispatch_ref:
+            return [
+                {
+                    "worker_id": "0",
+                    "accepted": True,
+                    "applied": False,
+                    "pending": True,
+                    "global_step": 1,
+                }
+            ]
+        return ref
+
+    driver = _bind_driver_embedding_methods(
+        SimpleNamespace(
+            global_steps=2,
+            _speco_drafter_frozen=False,
+            _target_embedding_sync_config=sync_mod.TargetEmbeddingSyncConfig(
+                enabled=True, interval=1, row_restricted=True
+            ),
+            _pending_target_embedding_sync={
+                "stage": "dispatch",
+                "refs": prev_dispatch_ref,
+                "sync_started": 0.0,
+                "global_step": 1,
+                "target_worker_ids": ("0",),
+                "required_target_version": 1,
+            },
+            _speco_last_embedding_sync_step=None,
+            actor_rollout_wg=SimpleNamespace(
+                get_actor_embedding_weight_async=lambda *_args: next_fetch_ref
+            ),
+            _speco_actor_rollout_method=lambda _name: (lambda *_args: next_fetch_ref),
+            speco_get_drafter_target_embedding_row_indices=lambda: [
+                {"row_indices": torch.tensor([0, 2], dtype=torch.long)}
+            ],
+            _ray_get_if_needed=fake_ray_get,
+            _speco_ray_refs_ready=lambda _refs: False,
+            _first_non_null=lambda vals: vals[0] if vals else None,
+            _speco_rollout_idle_worker_enabled=lambda: True,
+        )
+    )
+    metrics, next_pending = driver._speco_start_target_embedding_weight_sync(
+        None, async_prefetch=True
+    )
+    assert reaped_refs[0] is prev_dispatch_ref
+    assert driver._speco_last_embedding_sync_step == 1
+    assert metrics["drafter/embed_staged"] == 1
+    assert metrics["drafter/embed_sync_n_acked"] == 1
+    assert metrics["drafter/embed_sync_reaped_prev_step"] == 1
+    assert metrics["timing_s/drafter_sync_target_embeddings_row_indices"] >= 0.0
+    assert next_pending is not None
+    assert next_pending["global_step"] == 2
+    assert next_pending["fetch_refs"] is next_fetch_ref
+    assert next_pending["row_indices_elapsed"] >= 0.0
+
+    # Under interval=5, reaping step 1 advances last_synced_step=1 so step 2
+    # becomes interval_gated instead of re-running first_sync.
+    driver_int5 = _bind_driver_embedding_methods(
+        SimpleNamespace(
+            global_steps=2,
+            _speco_drafter_frozen=False,
+            _target_embedding_sync_config=sync_mod.TargetEmbeddingSyncConfig(
+                enabled=True, interval=5
+            ),
+            _pending_target_embedding_sync={
+                "stage": "dispatch",
+                "refs": prev_dispatch_ref,
+                "sync_started": 0.0,
+                "global_step": 1,
+                "target_worker_ids": ("0",),
+                "required_target_version": 1,
+            },
+            _speco_last_embedding_sync_step=None,
+            _ray_get_if_needed=fake_ray_get,
+            _speco_rollout_idle_worker_enabled=lambda: True,
+        )
+    )
+    int5_metrics, int5_pending = driver_int5._speco_start_target_embedding_weight_sync(
+        None, async_prefetch=True
+    )
+    assert int5_pending is None
+    assert driver_int5._speco_last_embedding_sync_step == 1
+    assert int5_metrics["drafter/embed_staged"] == 1
+    assert int5_metrics["drafter/embed_sync_reaped_prev_step"] == 1
+
+    # Sub-case B: Worker exception on previous pending dispatch surfaces instead
+    # of being silently lost on overwrite.
+    failing_ref = object()
+
+    def failing_ray_get(ref):
+        if ref is failing_ref:
+            raise RuntimeError("worker embedding apply boom")
+        return ref
+
+    driver_err = _bind_driver_embedding_methods(
+        SimpleNamespace(
+            global_steps=3,
+            _speco_drafter_frozen=False,
+            _target_embedding_sync_config=sync_mod.TargetEmbeddingSyncConfig(
+                enabled=True, interval=1
+            ),
+            _pending_target_embedding_sync={
+                "stage": "dispatch",
+                "refs": failing_ref,
+                "sync_started": 0.0,
+                "global_step": 2,
+                "target_worker_ids": ("0",),
+                "required_target_version": 2,
+            },
+            _speco_last_embedding_sync_step=1,
+            _ray_get_if_needed=failing_ray_get,
+            _speco_rollout_idle_worker_enabled=lambda: True,
+        )
+    )
+    with pytest.raises(RuntimeError, match="worker embedding apply boom"):
+        driver_err._speco_start_target_embedding_weight_sync(None, async_prefetch=True)
+    assert driver_err._pending_target_embedding_sync is None
+
+
+def test_r3_applied_version_with_evicted_snapshot_and_driver_protection():
+    trainer = _make_trainer_stub(bubble=True, interval=1, enabled=True)
+    trainer._target_embedding_snapshot_limit = 2
+    for ver in (2, 3, 4):
+        trainer._target_lm_head_snapshots[ver] = {
+            "weight": torch.full((8, 4), float(ver)),
+            "row_indices": None,
+            "source_vocab_size": 8,
+            "chunked_apply": False,
+        }
+
+    # Sync and apply version 2 into the drafter model.
+    trainer.sync_target_embeddings_weight(
+        torch.full((8, 4), 2.0), global_step=2, defer_device_apply=True
+    )
+    assert trainer.select_target_lm_head_version(2) is True
+    applied = trainer._apply_pending_target_embedding_weight(
+        record_for_training_rpc=True
+    )
+    assert applied is not None and applied["applied"] is True
+    assert trainer._applied_target_embedding_weight_step == 2
+
+    # Subsequent deferred syncs (v3, v4) evict v2 from _target_embedding_snapshots,
+    # while model still holds v2 (neither v3 nor v4 has been applied).
+    trainer.sync_target_embeddings_weight(
+        torch.full((8, 4), 3.0), global_step=3, defer_device_apply=True
+    )
+    trainer.sync_target_embeddings_weight(
+        torch.full((8, 4), 4.0), global_step=4, defer_device_apply=True
+    )
+    assert 2 not in trainer._target_embedding_snapshots
+    assert trainer._applied_target_embedding_weight_step == 2
+    assert trainer._pending_target_embedding_weight_step == 4
+
+    # Re-selecting already-applied version 2 succeeds without a snapshot and
+    # clears pending v4 so v4 is never mistakenly applied.
+    assert trainer.select_target_embedding_version(2) is True
+    assert trainer._pending_target_embedding_weight is None
+    assert trainer.select_target_lm_head_version(2) is True
+    assert trainer._apply_pending_target_embedding_weight() is None
+    torch.testing.assert_close(
+        trainer.model.draft_model.embed_tokens.weight,
+        torch.full((8, 4), 2.0),
+        rtol=0,
+        atol=0,
+    )
+
+    # Driver _speco_protected_target_embedding_versions includes applied version.
+    driver = _bind_driver_embedding_methods(
+        SimpleNamespace(
+            _applied_target_embedding_weight_step=2,
+            _speco_get_drafter_scheduler=lambda: SimpleNamespace(
+                protected_target_lm_head_versions=lambda: (4,)
+            ),
+        )
+    )
+    assert driver._speco_protected_target_embedding_versions() == (2, 4)
+
+
+def test_r3_subset_deferral_single_warning_and_safe_point_no_retry_spam(
+    monkeypatch, caplog
+):
+    import logging
+
+    from verl_speco.trainer.scheduler import DrafterScheduler
+    from verl_speco.trainer.speco_ray_trainer import SpecoRayPPOTrainer
+    from verl_speco.workers.speco_worker import SpecoWorker
+
+    class _FakeMesh:
+        def __init__(self, ranks: list[int]):
+            self.mesh = torch.tensor(ranks, dtype=torch.long)
+            self.device_type = "cpu"
+
+    dtensor_param = torch.nn.Parameter(torch.zeros((8, 4)), requires_grad=False)
+    dtensor_param.device_mesh = _FakeMesh([0, 1])
+    dtensor_param.placements = (Shard(0),)
+    dtensor_param.to_local = lambda: dtensor_param.data
+    dtensor_model = torch.nn.Module()
+    dtensor_model.embed_tokens = torch.nn.Module()
+    dtensor_model.embed_tokens.weight = dtensor_param
+
+    trainer = _make_trainer_stub(bubble=True, interval=1, enabled=True)
+    trainer.model = dtensor_model
+    for ver in (2, 3):
+        trainer._target_lm_head_snapshots[ver] = {
+            "weight": torch.full((8, 4), float(ver)),
+            "row_indices": None,
+            "source_vocab_size": 8,
+            "chunked_apply": False,
+        }
+        trainer.sync_target_embeddings_weight(
+            torch.full((8, 4), float(ver)), global_step=ver, defer_device_apply=True
+        )
+    trainer._apply_pending_target_lm_head_weight = lambda: (
+        setattr(
+            trainer,
+            "_applied_target_lm_head_weight_step",
+            trainer._target_lm_head_weight_step,
+        )
+        or True
+    )
+    monkeypatch.setattr(
+        dist,
+        "all_reduce",
+        lambda *_a, **_kw: pytest.fail("Subset deferral must not call all_reduce"),
+    )
+    worker = SimpleNamespace(
+        rank=0,
+        enable_drafter=True,
+        trainer=trainer,
+        _logged_subset_embed_deferral=False,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="verl_speco.workers.speco_worker"):
+        r1 = SpecoWorker.prepare_hot_drafter_target_head(worker, ("0",), 2)
+        r2 = SpecoWorker.prepare_hot_drafter_target_head(worker, ("0",), 3)
+    assert r1["prepared"] is True
+    assert r1["embed_apply_deferred"] is True
+    assert r1["embed_prepared"] is False
+    assert r2["prepared"] is True
+    assert r2["embed_apply_deferred"] is True
+    defer_warnings = [
+        rec
+        for rec in caplog.records
+        if rec.levelno == logging.WARNING
+        and "deferred hot embedding apply on subset workers" in rec.getMessage()
+    ]
+    assert len(defer_warnings) == 1
+
+    # Driver safe-point records hot head for version 2 and skips repeated retries.
+    scheduler = DrafterScheduler()
+    group = ("0",)
+    scheduler._idle_worker_writer_group = group
+    scheduler._idle_worker_hot_prewarmed_groups.add(group)
+    scheduler._training_quota_data_version = 2
+    scheduler._training_quota_debt_steps = 4
+    prep_calls: list[tuple[tuple[str, ...], int]] = []
+
+    def fake_prepare(workers, target):
+        prep_calls.append((workers, target))
+        return [SpecoWorker.prepare_hot_drafter_target_head(worker, workers, target)]
+
+    driver = SimpleNamespace(
+        global_steps=2,
+        _pending_target_lm_head_sync=None,
+        _pending_drafter_publish_refs=None,
+        _speco_rollout_idle_worker_enabled=lambda: True,
+        _speco_drafter_schedule_config=lambda: SimpleNamespace(
+            idle_worker_keep_hot_between_plans=True
+        ),
+        _speco_get_drafter_scheduler=lambda: scheduler,
+        _speco_get_drafter_runtime_state=lambda: SimpleNamespace(active_plan=None),
+        _speco_target_lm_head_ready_for_workers=lambda _t, _w: True,
+        _require_speco_worker_group=lambda: SimpleNamespace(
+            prepare_hot_drafter_target_head=fake_prepare
+        ),
+        _ray_get_if_needed=lambda refs: refs,
+    )
+    safe_point = SpecoRayPPOTrainer._speco_prepare_hot_writer_head_at_safe_point.__get__(
+        driver
+    )
+    first_res = safe_point()
+    assert first_res["bubble/hot_writer_head_prepared"] == 1
+    assert first_res["bubble/hot_writer_embed_deferred"] == 1
+    assert scheduler._idle_worker_last_target_version[group] == 2
+    assert safe_point() == {}
+    assert prep_calls == [(group, 2)]
+
+
+def test_r3_preflight_distinguishes_embedding_vs_head_miss_and_metrics(caplog):
+    import logging
+
+    from verl_speco.trainer.scheduler.drafter_runtime_state import DrafterRuntimeState
+    from verl_speco.trainer.scheduler.execution_strategy import ExecutionOutcome
+    from verl_speco.trainer.scheduler.schedule_types import (
+        DrafterExecutionStrategy,
+        TrainingPlan,
+    )
+    from verl_speco.trainer.scheduler.training_outcome import TrainingOutcome
+    from verl_speco.workers.speco_worker import SpecoWorker
+
+    trainer = _make_trainer_stub(bubble=True, interval=1, enabled=True)
+    trainer._target_lm_head_snapshots[1] = {
+        "weight": torch.full((8, 4), 1.0),
+        "row_indices": None,
+        "source_vocab_size": 8,
+        "chunked_apply": False,
+    }
+    trainer.sync_target_embeddings_weight(
+        torch.full((8, 4), 2.0), global_step=2, defer_device_apply=True
+    )
+    worker = SimpleNamespace(
+        rank=0,
+        worker_incarnation="inc-0",
+        enable_drafter=True,
+        in_drafter_train_group=True,
+        last_global_step=2,
+        trainer=trainer,
+    )
+    plan_embed_miss = {
+        "plan_id": "plan-embed-miss",
+        "launch": True,
+        "execution_strategy": "rollout_idle_worker",
+        "target_worker_ids": ("0",),
+        "source_global_step": 2,
+        "required_target_version": 1,
+        "worker_snapshots": {
+            "0": {"worker_incarnation": "inc-0", "buffer_version": 1}
+        },
+    }
+    with caplog.at_level(logging.WARNING, logger="verl_speco.workers.speco_worker"):
+        r1 = asyncio.run(SpecoWorker.preflight_drafter_training(worker, plan_embed_miss))
+        r2 = asyncio.run(SpecoWorker.preflight_drafter_training(worker, plan_embed_miss))
+    assert r1["ready"] is False
+    assert r1["reason"] == "target_version_unavailable"
+    assert r1["missing"] == "embedding"
+    assert r1["drafter/embed_sync_preflight_rejections"] == 1
+    assert r2["drafter/embed_sync_preflight_rejections"] == 2
+    assert "missing=embedding" in caplog.text
+    assert "cached_embeddings=[2]" in caplog.text
+    assert "applied_embedding=None" in caplog.text
+
+    # Head miss reports missing="head" and does NOT increment embedding rejections.
+    plan_head_miss = dict(plan_embed_miss, plan_id="plan-head-miss", required_target_version=9)
+    r_head = asyncio.run(SpecoWorker.preflight_drafter_training(worker, plan_head_miss))
+    assert r_head["reason"] == "target_version_unavailable"
+    assert r_head["missing"] == "head"
+    assert "drafter/embed_sync_preflight_rejections" not in r_head
+
+    # TrainingOutcome forwards drafter/embed_sync_preflight_rejections into metrics.
+    t_plan = TrainingPlan(
+        launch=True,
+        reason="training_ready",
+        execution_strategy=DrafterExecutionStrategy.ROLLOUT_IDLE_WORKER,
+        interval_matched=True,
+        max_batches=1,
+        publish_after_success=False,
+        source_global_step=2,
+        required_target_version=1,
+        target_worker_ids=("0",),
+        worker_snapshots={"0": {"worker_incarnation": "inc-0", "buffer_version": 1}},
+    )
+    state = DrafterRuntimeState()
+    state.submit(t_plan, started_at=0.0)
+    outcome = TrainingOutcome.from_execution(
+        ExecutionOutcome(
+            raw_results=[r2],
+            elapsed_sec=0.01,
+            launched=False,
+            reason="worker_preflight_failed",
+        ),
+        runtime_state=state,
+        plan=t_plan,
+    )
+    assert outcome.metrics["drafter/embed_sync_preflight_rejections"] == 2
+
+
+def test_r3_aggregate_metrics_priority_mesh_fallback_and_tied_resize_guard():
+    # 1) aggregate_embedding_sync_metrics dedup: applied > staged > failed.
+    failed = {"worker_id": "0", "accepted": False, "applied": False}
+    staged = {"worker_id": "0", "accepted": True, "applied": False, "pending": True}
+    applied = {
+        "worker_id": "0",
+        "accepted": True,
+        "applied": True,
+        "global_step": 5,
+        "l2_diff": 0.5,
+        "max_abs_diff": 0.25,
+    }
+    for ordered in ([staged, applied], [applied, staged], [failed, staged, applied]):
+        agg = sync_mod.aggregate_embedding_sync_metrics(
+            ordered, expected_workers=("0",)
+        )
+        assert agg["drafter/embed_staged"] == 1
+        assert agg["drafter/embed_applied"] == 1
+        assert agg["drafter/embed_synced"] == 1
+        assert agg["drafter/embed_sync_l2_diff"] == pytest.approx(0.5)
+
+    # 2) worker_ids_cover_embedding_mesh conservative fallback when mesh.mesh is not a tensor.
+    class _OpaqueMesh:
+        mesh = [0]  # non-tensor: exact rank membership cannot be verified
+        device_type = "cpu"
+
+        def size(self, dim: int | None = None) -> int:
+            return 1
+
+    opaque_param = torch.nn.Parameter(torch.zeros((8, 4)), requires_grad=False)
+    opaque_param.device_mesh = _OpaqueMesh()
+    opaque_param.placements = (Shard(0),)
+    opaque_param.to_local = lambda: opaque_param.data
+    opaque_model = torch.nn.Module()
+    opaque_model.embed_tokens = torch.nn.Module()
+    opaque_model.embed_tokens.weight = opaque_param
+    assert sync_mod.worker_ids_cover_embedding_mesh(opaque_model, ("0",)) is False
+
+    # 3) _resize_embedding_module fails fast on tied embeddings without breaking tie.
+    tied_model = torch.nn.Module()
+    tied_model.embed_tokens = torch.nn.Embedding(6, 4)
+    tied_model.embed_tokens.weight.requires_grad_(False)
+    tied_model.lm_head = torch.nn.Linear(4, 6, bias=False)
+    tied_model.lm_head.weight = tied_model.embed_tokens.weight
+    orig_param = tied_model.embed_tokens.weight
+    with pytest.raises(RuntimeError, match="tied embedding"):
+        sync_mod.apply_target_embedding_weight(tied_model, torch.ones((10, 4)))
+    assert tied_model.embed_tokens.weight is orig_param
+    assert tied_model.lm_head.weight is orig_param
+    assert tied_model.embed_tokens.num_embeddings == 6
+
+
+def test_r3_activation_fails_fast_when_group_is_strict_subset_of_dtensor_mesh(
+    monkeypatch,
+):
+    class _FakeMesh:
+        def __init__(self, ranks: list[int]):
+            self.mesh = torch.tensor(ranks, dtype=torch.long)
+            self.device_type = "cpu"
+
+        def size(self, dim: int | None = None) -> int:
+            return int(self.mesh.numel())
+
+    dtensor_param = torch.nn.Parameter(torch.zeros((8, 4)), requires_grad=False)
+    dtensor_param.device_mesh = _FakeMesh([0, 1])
+    dtensor_param.placements = (Shard(0),)
+    dtensor_param.to_local = lambda: dtensor_param.data
+    dtensor_model = torch.nn.Module()
+    dtensor_model.embed_tokens = torch.nn.Module()
+    dtensor_model.embed_tokens.weight = dtensor_param
+
+    monkeypatch.setattr(
+        dist,
+        "all_reduce",
+        lambda *_a, **_kw: pytest.fail(
+            "Strict subset activation must fail fast before dist.all_reduce"
+        ),
+    )
+
+    # 1) Direct apply_target_embedding_weight with strict subset participating_worker_ids.
+    with pytest.raises(RuntimeError, match="strict subset"):
+        sync_mod.apply_target_embedding_weight(
+            dtensor_model,
+            torch.ones((8, 4)),
+            participating_worker_ids=("0",),
+        )
+
+    # 2) DrafterBaseTrainer.activate_training_model with training_device_mesh=[0]
+    #    against a 2-rank flattened DTensor embedding mesh=[0, 1].
+    trainer = _make_trainer_stub(bubble=True, interval=1, enabled=True)
+    trainer.model = dtensor_model
+    trainer.training_device_mesh = _FakeMesh([0])
+    trainer._apply_pending_target_lm_head_weight = lambda: False
+    trainer.sync_target_embeddings_weight(
+        torch.ones((8, 4)), global_step=2, defer_device_apply=True
+    )
+    assert asyncio.run(trainer.activate_training_model()) is False
+    assert trainer.last_activation_error is not None
+    assert trainer.last_activation_error["type"] == "RuntimeError"
+    assert "strict subset" in trainer.last_activation_error["message"]

@@ -260,12 +260,7 @@ def plan_embedding_sync(
             reason="not_launched",
             metrics=make_skipped_embedding_sync_metrics(),
         )
-    if not config.should_sync(global_step):
-        return EmbeddingSyncPlan(
-            should_run=False,
-            reason="interval_gated",
-            metrics=make_skipped_embedding_sync_metrics(),
-        )
+    interval_due = config.should_sync(global_step)
     if global_step is not None and (
         last_synced_step == global_step or pending_step == global_step
     ):
@@ -273,6 +268,14 @@ def plan_embedding_sync(
             should_run=False,
             reason="duplicate_step",
             metrics=make_skipped_embedding_sync_metrics(duplicate=True),
+        )
+    if last_synced_step is None and (global_step is None or global_step > 0):
+        return EmbeddingSyncPlan(should_run=True, reason="first_sync", metrics={})
+    if not interval_due:
+        return EmbeddingSyncPlan(
+            should_run=False,
+            reason="interval_gated",
+            metrics=make_skipped_embedding_sync_metrics(),
         )
     return EmbeddingSyncPlan(should_run=True, reason="ready", metrics={})
 
@@ -466,6 +469,19 @@ def _resize_embedding_module(
     if located is None:
         return target_weight, False
     mod_name, emb = located
+    if isinstance(root, torch.nn.Module):
+        tied_sharers = [
+            f"{sub_name or '<root>'}.{param_name}"
+            for sub_name, sub_mod in root.named_modules()
+            if sub_mod is not emb
+            for param_name, param in sub_mod.named_parameters(recurse=False)
+            if param is emb.weight
+        ]
+        if tied_sharers:
+            raise RuntimeError(
+                f"Cannot resize tied embedding weight on {mod_name!r} in-place: "
+                f"parameter is shared with {tied_sharers}"
+            )
     old_requires_grad = bool(emb.weight.requires_grad)
     if old_requires_grad and _is_ddp_wrapped(root):
         raise RuntimeError(
@@ -591,9 +607,9 @@ def worker_ids_cover_embedding_mesh(
                 pg_ranks = {str(int(r)) for r in dist.get_process_group_ranks(pg)}
                 if pg_ranks:
                     return pg_ranks.issubset(participating)
+                return False
             except Exception:  # noqa: BLE001
-                pg_size = int(dist.get_world_size(pg))
-                return len(participating) >= pg_size
+                return False
     try:
         _, target_weight = resolve_embedding_parameter(drafter_model)
     except ValueError:
@@ -607,9 +623,6 @@ def worker_ids_cover_embedding_mesh(
     if torch.is_tensor(mesh_tensor):
         mesh_ranks = {str(int(r)) for r in mesh_tensor.reshape(-1).tolist()}
         return bool(mesh_ranks) and mesh_ranks.issubset(participating)
-    size_fn = getattr(mesh, "size", None)
-    if callable(size_fn):
-        return len(participating) >= int(size_fn())
     return False
 
 
@@ -975,9 +988,18 @@ def apply_target_embedding_weight(
     row_indices: Any = None,
     source_vocab_size: int | None = None,
     chunk_bytes: int = DEFAULT_EMBEDDING_APPLY_CHUNK_BYTES,
+    participating_worker_ids: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
     """Copy actor input embeddings into a drafter model while keeping them frozen."""
     ensure_frozen_draft_embeddings(trains_draft_embeddings)
+    if participating_worker_ids is not None and not worker_ids_cover_embedding_mesh(
+        drafter_model, participating_worker_ids
+    ):
+        raise RuntimeError(
+            "Refusing to apply target embedding on a strict subset of the "
+            "embedding collective mesh: "
+            f"participating_worker_ids={tuple(str(w) for w in participating_worker_ids)}"
+        )
     source = validate_embedding_weight(source_weight, label="source embedding")
     norm_rows = _normalize_row_indices(row_indices)
     if is_fsdp1_module(drafter_model):
@@ -1206,8 +1228,11 @@ def aggregate_embedding_sync_metrics(
         prev = dedup_by_worker.get(worker_str)
         if prev is None:
             dedup_by_worker[worker_str] = rec
-        elif not prev.get("accepted") and rec.get("accepted"):
-            dedup_by_worker[worker_str] = rec
+        else:
+            prev_rank = (bool(prev.get("accepted")), bool(prev.get("applied")))
+            rec_rank = (bool(rec.get("accepted")), bool(rec.get("applied")))
+            if rec_rank > prev_rank:
+                dedup_by_worker[worker_str] = rec
 
     owning_records = list(dedup_by_worker.values()) + anonymous_records
     acked_workers: set[str] = set()

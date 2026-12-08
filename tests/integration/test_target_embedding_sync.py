@@ -144,12 +144,21 @@ def test_config_parsing_planning_and_lora_fail_fast():
                 }
             )
 
-    # Pure planning helper covers disabled, not_launched, interval, and dedup gating.
+    # Pure planning helper covers disabled, not_launched, first_sync, interval, and dedup gating.
     assert sync_mod.plan_embedding_sync(default_cfg, global_step=1).metrics == {}
+    first = sync_mod.plan_embedding_sync(cfg, global_step=1, last_synced_step=None)
+    assert first.should_run is True
+    assert first.reason == "first_sync"
     not_launched = sync_mod.plan_embedding_sync(cfg, global_step=2, launch=False)
     assert not_launched.should_run is False
     assert not_launched.metrics["drafter/embed_skipped"] == 1
     assert not_launched.metrics["timing_s/drafter_sync_target_embeddings"] == 0.0
+
+    interval_skip = sync_mod.plan_embedding_sync(
+        cfg, global_step=3, last_synced_step=2
+    )
+    assert interval_skip.should_run is False
+    assert interval_skip.reason == "interval_gated"
 
     dup = sync_mod.plan_embedding_sync(cfg, global_step=2, last_synced_step=2)
     assert dup.should_run is False
@@ -297,13 +306,6 @@ def test_driver_sync_dedup_async_prefetch_and_row_restricted():
         )
     )
 
-    # Step 1 skipped by interval=2 with uniform timing metric.
-    step1 = driver._speco_sync_target_embeddings_weight()
-    assert step1["drafter/embed_skipped"] == 1
-    assert step1["drafter/embed_synced"] == 0
-    assert step1["timing_s/drafter_sync_target_embeddings"] == 0.0
-    assert rpc_calls == []
-
     # Step 2 syncs full table (bf16 cast, untied embed_tokens != lm_head).
     driver.global_steps = 2
     metrics = driver._speco_sync_target_embeddings_weight()
@@ -314,6 +316,7 @@ def test_driver_sync_dedup_async_prefetch_and_row_restricted():
     assert metrics["drafter/embed_sync_n_acked"] == 1
     assert metrics["drafter/embed_sync_n_expected"] == 1
     assert metrics["drafter/embed_sync_n_failed"] == 0
+    assert "timing_s/drafter_sync_target_embeddings_row_indices" not in metrics
     expected_l2 = (12 * 6) ** 0.5
     assert metrics["drafter/embed_sync_l2_diff"] == pytest.approx(expected_l2, rel=1e-4)
     assert metrics["drafter/embed_sync_max_abs_diff"] == pytest.approx(1.0, rel=1e-4)
@@ -332,6 +335,14 @@ def test_driver_sync_dedup_async_prefetch_and_row_restricted():
     dup = driver._speco_sync_target_embeddings_weight()
     assert dup["drafter/embed_sync_skipped_duplicate"] == 1
     assert dup["drafter/embed_skipped"] == 1
+    assert rpc_calls == ["get", "apply"]
+
+    # Step 3 skipped by interval=2 (after step 2 synced) with uniform timing metric.
+    driver.global_steps = 3
+    step3 = driver._speco_sync_target_embeddings_weight()
+    assert step3["drafter/embed_skipped"] == 1
+    assert step3["drafter/embed_synced"] == 0
+    assert step3["timing_s/drafter_sync_target_embeddings"] == 0.0
     assert rpc_calls == ["get", "apply"]
 
     # Async prefetch path on step 4 uses get_actor_embedding_weight_async and polls.
@@ -370,6 +381,7 @@ def test_driver_sync_dedup_async_prefetch_and_row_restricted():
     assert sparse_metrics["drafter/embed_applied"] == 1
     assert sparse_metrics["drafter/embed_sync_row_restricted"] == 1.0
     assert sparse_metrics["drafter/embed_sync_publish_stale_rows"] == 9
+    assert sparse_metrics["timing_s/drafter_sync_target_embeddings_row_indices"] >= 0.0
     torch.testing.assert_close(
         drafter.draft_model.embed_tokens.weight[[1, 5, 9]],
         torch.full((3, 6), 4.0, dtype=torch.bfloat16),
@@ -604,7 +616,9 @@ def test_worker_rpc_aggregation_partial_failure_deferred_and_versioned_snapshots
         stub._dropped_target_embedding_snapshots = 0
         stub._embed_sync_stale_versions = 0
         stub._last_target_embedding_sync_metrics = {}
-        stub._last_target_embedding_sync_metrics_step = None
+        stub._target_embedding_seed_fallback_version = None
+        stub._last_target_version_miss_reason = None
+        stub._activation_participating_worker_ids = None
         return stub
 
     # 1) Worker RPC ONE_TO_ALL aggregation (owning + non-owning + partial failure).
@@ -692,7 +706,6 @@ def test_worker_rpc_aggregation_partial_failure_deferred_and_versioned_snapshots
     assert emb_metrics["drafter/embed_sync_required_version"] == 2
     assert emb_metrics["drafter/embed_sync_applied_version"] == 2
     assert emb_metrics["drafter/embed_snapshot_host_bytes"] > 0
-    assert t0._last_target_embedding_sync_metrics_step == 2
     torch.testing.assert_close(
         t0.model.draft_model.embed_tokens.weight,
         torch.full((8, 4), 2.0, dtype=torch.bfloat16),
@@ -742,7 +755,10 @@ def test_worker_rpc_aggregation_partial_failure_deferred_and_versioned_snapshots
     assert "embeddings_apply" in t_act._last_activation_stage_timings
     assert t_act._applied_target_embedding_weight_step == 6
     assert t_act._last_target_embedding_sync_metrics["drafter/embed_applied"] == 1
-    assert t_act._last_target_embedding_sync_metrics_step == 6
+    assert (
+        t_act._last_target_embedding_sync_metrics["drafter/embed_sync_required_version"]
+        == 6
+    )
 
 
 def _distributed_dtensor_and_publish_worker(rank: int, rendezvous: str):
