@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -764,15 +765,66 @@ def test_dsv4_standalone_export_fills_scoring_func_when_source_missing(tmp_path)
     assert runtime_config["norm_topk_prob"] is False
 
 
-def test_dsv4_standalone_export_keeps_source_scoring_func(tmp_path):
+def test_dsv4_standalone_export_uses_training_routing_settings(tmp_path, caplog):
     from verl_speco.trainer.draft_training_loop import (
         _rewrite_standalone_block_runtime_config,
     )
 
-    training_config = _tiny_dsv4_config(dsv4_score_func="sigmoid").to_dict()
+    training_config = _tiny_dsv4_config(
+        dsv4_score_func="sigmoid", norm_topk_prob=False
+    ).to_dict()
     training_config.pop("scoring_func", None)
     source_config = dict(training_config)
     source_config["scoring_func"] = "softmax"
+    source_config["norm_topk_prob"] = True
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config), encoding="utf-8"
+    )
+    source_dir = tmp_path / "source_dsv4"
+    source_dir.mkdir()
+    (source_dir / "config.json").write_text(
+        json.dumps(source_config), encoding="utf-8"
+    )
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type="dsv4_dspark"),
+        config=SimpleNamespace(
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(
+                    model_path=str(source_dir),
+                    training={},
+                )
+            )
+        ),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    runtime_config = json.loads(
+        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
+    )
+    # The saved weights were trained with the training config; source routing
+    # fields must not override it. The internal alias is aligned as well.
+    assert runtime_config["scoring_func"] == "sigmoid"
+    assert runtime_config["dsv4_score_func"] == "sigmoid"
+    assert runtime_config["dsv4_dspark_config"]["dsv4_score_func"] == "sigmoid"
+    assert runtime_config["norm_topk_prob"] is False
+    assert "source scoring_func" in caplog.text
+    assert "source norm_topk_prob" in caplog.text
+
+
+def test_dsv4_standalone_export_uses_training_norm_when_source_omits_it(tmp_path):
+    from verl_speco.trainer.draft_training_loop import (
+        _rewrite_standalone_block_runtime_config,
+    )
+
+    training_config = _tiny_dsv4_config(
+        dsv4_score_func="sigmoid", norm_topk_prob=False
+    ).to_dict()
+    training_config.pop("scoring_func", None)
+    source_config = {"scoring_func": "sigmoid"}
     checkpoint_dir = tmp_path / "draft_step_5"
     checkpoint_dir.mkdir()
     (checkpoint_dir / "config.json").write_text(
@@ -800,11 +852,10 @@ def test_dsv4_standalone_export_keeps_source_scoring_func(tmp_path):
     runtime_config = json.loads(
         (checkpoint_dir / "config.json").read_text(encoding="utf-8")
     )
-    # The serving field from the source config is authoritative; the internal
-    # training alias is aligned so the next load cannot conflict.
-    assert runtime_config["scoring_func"] == "softmax"
-    assert runtime_config["dsv4_score_func"] == "softmax"
-    assert runtime_config["dsv4_dspark_config"]["dsv4_score_func"] == "softmax"
+    # The source omits norm_topk_prob; the exported value must still match the
+    # training Router instead of defaulting to true.
+    assert runtime_config["norm_topk_prob"] is False
+    assert runtime_config["scoring_func"] == "sigmoid"
 
 
 def test_dsv4_confidence_head_detected_in_mtp_namespaced_state():
