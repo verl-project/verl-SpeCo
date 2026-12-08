@@ -78,7 +78,7 @@ class DFlashRotaryEmbedding(nn.Module):
                 raise ValueError(
                     f"Unsupported rope_type={rope_type!r} for the DFlash draft rotary"
                 )
-            rope_kwargs = dict(rope_parameters)
+            rope_kwargs = dict(rope_parameters or {})
             rope_kwargs.setdefault("rope_theta", base)
             rope_kwargs["rope_type"] = rope_type
             rope_config = SimpleNamespace(

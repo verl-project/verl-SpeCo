@@ -141,33 +141,45 @@ class DSparkConfig(DFlashConfig):
 
     def _validate_mla_topology(self) -> None:
         """Validate the DeepSeek-style MLA fields and normalize derived values."""
-        required = {
-            "kv_lora_rank": self.kv_lora_rank,
-            "qk_nope_head_dim": self.qk_nope_head_dim,
-            "qk_rope_head_dim": self.qk_rope_head_dim,
-            "v_head_dim": self.v_head_dim,
-        }
-        missing = [name for name, value in required.items() if value is None]
-        if missing:
+        kv_lora_rank = self.kv_lora_rank
+        qk_nope_head_dim = self.qk_nope_head_dim
+        qk_rope_head_dim = self.qk_rope_head_dim
+        v_head_dim = self.v_head_dim
+        if (
+            kv_lora_rank is None
+            or qk_nope_head_dim is None
+            or qk_rope_head_dim is None
+            or v_head_dim is None
+        ):
+            missing = [
+                name
+                for name, value in (
+                    ("kv_lora_rank", kv_lora_rank),
+                    ("qk_nope_head_dim", qk_nope_head_dim),
+                    ("qk_rope_head_dim", qk_rope_head_dim),
+                    ("v_head_dim", v_head_dim),
+                )
+                if value is None
+            ]
             raise ValueError(
                 "draft_attn='mla' requires "
                 + ", ".join(f"{name}" for name in missing)
                 + " in the config"
             )
-        if self.kv_lora_rank < 1:
-            raise ValueError(f"kv_lora_rank must be positive, got {self.kv_lora_rank}")
-        if self.qk_nope_head_dim < 1 or self.qk_rope_head_dim < 1:
+        if kv_lora_rank < 1:
+            raise ValueError(f"kv_lora_rank must be positive, got {kv_lora_rank}")
+        if qk_nope_head_dim < 1 or qk_rope_head_dim < 1:
             raise ValueError(
                 "qk_nope_head_dim and qk_rope_head_dim must be positive, got "
-                f"{self.qk_nope_head_dim} and {self.qk_rope_head_dim}"
+                f"{qk_nope_head_dim} and {qk_rope_head_dim}"
             )
-        if self.qk_rope_head_dim % 2 != 0:
+        if qk_rope_head_dim % 2 != 0:
             raise ValueError(
                 "qk_rope_head_dim must be even for interleaved rotary, got "
-                f"{self.qk_rope_head_dim}"
+                f"{qk_rope_head_dim}"
             )
-        if self.v_head_dim < 1:
-            raise ValueError(f"v_head_dim must be positive, got {self.v_head_dim}")
+        if v_head_dim < 1:
+            raise ValueError(f"v_head_dim must be positive, got {v_head_dim}")
         if self.use_sliding_window or (
             self.layer_types is not None and "sliding_attention" in self.layer_types
         ):
@@ -178,7 +190,7 @@ class DSparkConfig(DFlashConfig):
         # covers the rope channels, so ``head_dim`` follows the upstream
         # ``qk_rope_head_dim`` convention.
         self.num_key_value_heads = self.num_attention_heads
-        self.head_dim = self.qk_rope_head_dim
+        self.head_dim = qk_rope_head_dim
 
     def to_dict(self) -> dict:
         """Preserve source fields while exporting the active confidence topology."""

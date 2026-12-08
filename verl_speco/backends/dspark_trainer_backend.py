@@ -1870,14 +1870,22 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             and qk_nope_head_dim is not None
         ):
             qk_rope_head_dim = int(qk_head_dim) - int(qk_nope_head_dim)
-        required = {
-            "kv_lora_rank": kv_lora_rank,
-            "qk_nope_head_dim": qk_nope_head_dim,
-            "qk_rope_head_dim": qk_rope_head_dim,
-            "v_head_dim": v_head_dim,
-        }
-        missing = [name for name, value in required.items() if value is None]
-        if missing:
+        if (
+            kv_lora_rank is None
+            or qk_nope_head_dim is None
+            or qk_rope_head_dim is None
+            or v_head_dim is None
+        ):
+            missing = [
+                name
+                for name, value in (
+                    ("kv_lora_rank", kv_lora_rank),
+                    ("qk_nope_head_dim", qk_nope_head_dim),
+                    ("qk_rope_head_dim", qk_rope_head_dim),
+                    ("v_head_dim", v_head_dim),
+                )
+                if value is None
+            ]
             raise ValueError(
                 "dspark_draft_attn='mla' requires the target config to define "
                 + ", ".join(missing)
@@ -1899,7 +1907,11 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
         if rope_theta is None:
             rope_theta = getattr(target_text_config, "rope_theta", None)
         return {
-            "q_lora_rank": (int(q_lora_rank) if q_lora_rank not in (None, 0) else None),
+            "q_lora_rank": (
+                int(q_lora_rank)
+                if q_lora_rank is not None and q_lora_rank != 0
+                else None
+            ),
             "kv_lora_rank": int(kv_lora_rank),
             "qk_nope_head_dim": int(qk_nope_head_dim),
             "qk_rope_head_dim": int(qk_rope_head_dim),
