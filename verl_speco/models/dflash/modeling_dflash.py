@@ -99,14 +99,33 @@ def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
 
 
 def build_target_layer_ids(num_target_layers: int, num_hidden_layers: int) -> list[int]:
-    """Select uniformly spaced target layers following the TorchSpec DFlash convention."""
+    """Select uniformly spaced target layers following the TorchSpec DFlash convention.
+
+    The TorchSpec window (``1 .. num_hidden_layers - 3``) only exists for deep
+    targets. A shallow (mostly tiny-test) target would otherwise produce a
+    negative or repeated id there, so keep the historical spacing when it is a
+    valid decoder-indexed plan and spread over every layer only when it is not.
+    """
+    if num_target_layers < 1:
+        raise ValueError("num_target_layers must be >= 1")
+    if num_hidden_layers < 1:
+        raise ValueError("num_hidden_layers must be >= 1")
     if num_target_layers == 1:
         return [num_hidden_layers // 2]
     start = 1
     end = num_hidden_layers - 3
     span = end - start
-    return [
+    layer_ids = [
         int(round(start + (i * span) / (num_target_layers - 1)))
+        for i in range(num_target_layers)
+    ]
+    if all(0 <= layer_id < num_hidden_layers for layer_id in layer_ids) and len(
+        set(layer_ids)
+    ) == len(layer_ids):
+        return layer_ids
+    span = num_hidden_layers - 1
+    return [
+        int(round((i * span) / (num_target_layers - 1)))
         for i in range(num_target_layers)
     ]
 

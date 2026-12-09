@@ -742,7 +742,11 @@ def resolve_pipeline_config(
     vllm_aux_layer_ids, target_layer_ids = _resolve_layer_ids(
         layer_args,
         algorithm,
-        num_hidden_layers=_resolve_strict_local_depth(model_path),
+        # Bound layer ids only when a local config yields a depth. A local
+        # config that exists but is unusable stays a ``build_pipeline_commands``
+        # error (``_resolve_strict_local_depth``), so the saved-hidden depth
+        # check keeps failing closed at the documented place.
+        num_hidden_layers=resolve_local_num_hidden_layers(model_path),
     )
     endpoints = () if data_source == "saved_hidden" else _parse_vllm_endpoints(env)
     return PipelineConfig(
