@@ -789,7 +789,7 @@ def test_dflash2_tv_saved_hidden_binds_plus_last_and_rejects_aux_only(
     _write_capture(plus_last_root, include_final=True)
     dflash2_overrides = (
         "actor_rollout_ref.rollout.drafter.speculative_algorithm=DFLASH2",
-        "actor_rollout_ref.rollout.drafter.training.dflash_block_size=2",
+        "actor_rollout_ref.rollout.drafter.training.dflash2_block_size=2",
         "actor_rollout_ref.rollout.drafter.training.max_steps=1",
         tv_override,
     )
