@@ -94,21 +94,79 @@ _PRODUCER_VLLM_AUX_LAYER_IDS_KEY = (
     "speco.standalone_tq_producer.vllm_aux_hidden_state_layer_ids"
 )
 _PRODUCER_HIDDEN_DTYPE_KEY = "speco.standalone_tq_producer.hidden_dtype"
-_DSPARK_L1_LOSS_ALPHA_KEY = (
-    "actor_rollout_ref.rollout.drafter.training.dspark_l1_loss_alpha"
+_TRAINING_PREFIX = "actor_rollout_ref.rollout.drafter.training"
+_DSPARK_L1_LOSS_ALPHA_KEY = f"{_TRAINING_PREFIX}.dspark_l1_loss_alpha"
+_DSPARK_CONFIDENCE_LOSS_ALPHA_KEY = f"{_TRAINING_PREFIX}.dspark_confidence_loss_alpha"
+_DFLASH_LK_LOSS_ALPHA_KEY = f"{_TRAINING_PREFIX}.dflash_lk_loss_alpha"
+_DFLASH_TV_LOSS_ALPHA_KEY = f"{_TRAINING_PREFIX}.dflash_tv_loss_alpha"
+_DFLASH2_LK_LOSS_ALPHA_KEY = f"{_TRAINING_PREFIX}.dflash2_lk_loss_alpha"
+_DFLASH2_TV_LOSS_ALPHA_KEY = f"{_TRAINING_PREFIX}.dflash2_tv_loss_alpha"
+_DFLASH2_SELECTOR_LOSS_WEIGHT_KEY = f"{_TRAINING_PREFIX}.dflash2_selector_loss_weight"
+_DFLASH2_SELECTOR_LOSS_TYPE_KEY = f"{_TRAINING_PREFIX}.dflash2_selector_loss_type"
+_DSPARK_LK_LOSS_ALPHA_KEY = f"{_TRAINING_PREFIX}.dspark_lk_loss_alpha"
+_DSPARK_CE_TARGET_SOURCE_KEY = f"{_TRAINING_PREFIX}.ce_target_source"
+_DRAFTER_OPD_ENABLE_KEY = f"{_TRAINING_PREFIX}.drafter_opd.enable"
+_LAYOUT_FLOAT_SETTINGS: tuple[tuple[str, str, str], ...] = (
+    ("dspark_l1_loss_alpha", _DSPARK_L1_LOSS_ALPHA_KEY, "0.9"),
+    ("dspark_confidence_loss_alpha", _DSPARK_CONFIDENCE_LOSS_ALPHA_KEY, "0.0"),
+    ("dspark_lk_loss_alpha", _DSPARK_LK_LOSS_ALPHA_KEY, "0.0"),
+    ("dflash_lk_loss_alpha", _DFLASH_LK_LOSS_ALPHA_KEY, "0.0"),
+    ("dflash_tv_loss_alpha", _DFLASH_TV_LOSS_ALPHA_KEY, "0.0"),
+    ("dflash2_lk_loss_alpha", _DFLASH2_LK_LOSS_ALPHA_KEY, "0.0"),
+    ("dflash2_tv_loss_alpha", _DFLASH2_TV_LOSS_ALPHA_KEY, "0.0"),
+    ("dflash2_selector_loss_weight", _DFLASH2_SELECTOR_LOSS_WEIGHT_KEY, "1.0"),
 )
-_DSPARK_CONFIDENCE_LOSS_ALPHA_KEY = (
-    "actor_rollout_ref.rollout.drafter.training.dspark_confidence_loss_alpha"
+_LAYOUT_STR_SETTINGS: tuple[tuple[str, str, str], ...] = (
+    ("ce_target_source", _DSPARK_CE_TARGET_SOURCE_KEY, "labels"),
+    ("dflash2_selector_loss_type", _DFLASH2_SELECTOR_LOSS_TYPE_KEY, "ce"),
+    (
+        "dspark_per_position_loss_weight",
+        f"{_TRAINING_PREFIX}.dspark_per_position_loss_weight",
+        "fixed_exp_decay",
+    ),
+    (
+        "dflash_per_position_loss_weight",
+        f"{_TRAINING_PREFIX}.dflash_per_position_loss_weight",
+        "fixed_exp_decay",
+    ),
+    (
+        "dflash2_per_position_loss_weight",
+        f"{_TRAINING_PREFIX}.dflash2_per_position_loss_weight",
+        "fixed_exp_decay",
+    ),
 )
-_DFLASH_LK_LOSS_ALPHA_KEY = (
-    "actor_rollout_ref.rollout.drafter.training.dflash_lk_loss_alpha"
-)
-_DSPARK_LK_LOSS_ALPHA_KEY = (
-    "actor_rollout_ref.rollout.drafter.training.dspark_lk_loss_alpha"
-)
-_DSPARK_CE_TARGET_SOURCE_KEY = (
-    "actor_rollout_ref.rollout.drafter.training.ce_target_source"
-)
+
+
+def _resolve_layout_training_settings(
+    training_args: Sequence[str],
+) -> tuple[dict[str, Any], list[str]]:
+    """Resolve layout-selecting training knobs once for both Producer and Consumer."""
+    effective: dict[str, Any] = {}
+    overrides: list[str] = []
+    for name, full_key, default in _LAYOUT_FLOAT_SETTINGS:
+        raw = _strip_quotes(
+            _find_override(training_args, full_key, normalize_key=True) or default
+        )
+        if raw.lower() in {"", "null", "none"}:
+            raw = default
+        effective[name] = float(raw)
+        overrides.append(f"{full_key}={raw}")
+    for name, full_key, default in _LAYOUT_STR_SETTINGS:
+        raw = _strip_quotes(
+            _find_override(training_args, full_key, normalize_key=True) or default
+        )
+        if raw.lower() in {"", "null", "none"}:
+            raw = default
+        effective[name] = raw
+        overrides.append(f"{full_key}={raw}")
+    opd_raw = _strip_quotes(
+        _find_override(training_args, _DRAFTER_OPD_ENABLE_KEY, normalize_key=True)
+        or "false"
+    )
+    opd_enabled = opd_raw.lower() in {"1", "true", "yes", "on"}
+    effective["drafter_opd"] = {"enable": opd_enabled}
+    overrides.append(f"{_DRAFTER_OPD_ENABLE_KEY}={'true' if opd_enabled else 'false'}")
+    return effective, overrides
 _ALGORITHM_TARGET_LAYER_IDS_KEYS = {
     "EAGLE3": "actor_rollout_ref.rollout.drafter.training.eagle3_target_layer_ids",
     "DFLASH": "actor_rollout_ref.rollout.drafter.training.dflash_target_layer_ids",
@@ -1576,6 +1634,12 @@ def build_pipeline_commands(
     cache_path = _strip_quotes(cache_override) if cache_override else ""
     if cache_path.lower() in {"null", "none"}:
         cache_path = ""
+    layout_training_cfg, layout_producer_overrides = _resolve_layout_training_settings(
+        training_args
+    )
+    hidden_layout = resolve_drafter_hidden_states_layout(
+        config.algorithm, layout_training_cfg
+    )
     vllm = None
     if config.data_source == "online":
         parsed_endpoint = urlparse(config.vllm_endpoints[0])
@@ -1585,7 +1649,7 @@ def build_pipeline_commands(
         # extract_hidden_states uses the model's layer-output convention. Qwen3-4B/8B
         # have 36 transformer layers; the default DSpark auxiliary selection ends at
         # 33 and requests the final layer output as 36.
-        if config.algorithm == "DFLASH2":
+        if config.algorithm == "DFLASH2" and hidden_layout == "dflash_aux":
             capture_layer_ids = list(config.vllm_aux_hidden_state_layer_ids)
         else:
             final_layer_id = _target_final_layer_id(
@@ -1811,49 +1875,8 @@ def build_pipeline_commands(
         _find_override(training_args, _PRODUCER_HIDDEN_DTYPE_KEY) or "bfloat16"
     )
     # The Producer's collected layout and the Consumer's expected layout must
-    # agree, so resolve the loss settings that select it (dflash_aux vs
-    # dflash_aux_plus_last) once here and forward the same values to both.
-    dspark_l1_loss_alpha = _strip_quotes(
-        _find_override(training_args, _DSPARK_L1_LOSS_ALPHA_KEY, normalize_key=True)
-        or "0.9"
-    )
-    dspark_confidence_loss_alpha = _strip_quotes(
-        _find_override(
-            training_args, _DSPARK_CONFIDENCE_LOSS_ALPHA_KEY, normalize_key=True
-        )
-        or "0.0"
-    )
-    dspark_lk_loss_alpha = _strip_quotes(
-        _find_override(training_args, _DSPARK_LK_LOSS_ALPHA_KEY, normalize_key=True)
-        or "0.0"
-    )
-    dflash_lk_loss_alpha = _strip_quotes(
-        _find_override(training_args, _DFLASH_LK_LOSS_ALPHA_KEY, normalize_key=True)
-        or "0.0"
-    )
-    ce_target_source = _strip_quotes(
-        _find_override(training_args, _DSPARK_CE_TARGET_SOURCE_KEY, normalize_key=True)
-        or "labels"
-    )
-    producer_overrides.extend(
-        [
-            f"{_DSPARK_L1_LOSS_ALPHA_KEY}={dspark_l1_loss_alpha}",
-            f"{_DSPARK_CONFIDENCE_LOSS_ALPHA_KEY}={dspark_confidence_loss_alpha}",
-            f"{_DSPARK_LK_LOSS_ALPHA_KEY}={dspark_lk_loss_alpha}",
-            f"{_DFLASH_LK_LOSS_ALPHA_KEY}={dflash_lk_loss_alpha}",
-            f"{_DSPARK_CE_TARGET_SOURCE_KEY}={ce_target_source}",
-        ]
-    )
-    hidden_layout = resolve_drafter_hidden_states_layout(
-        config.algorithm,
-        {
-            "dspark_l1_loss_alpha": float(dspark_l1_loss_alpha),
-            "dspark_lk_loss_alpha": float(dspark_lk_loss_alpha),
-            "dflash_lk_loss_alpha": float(dflash_lk_loss_alpha),
-            "dspark_confidence_loss_alpha": float(dspark_confidence_loss_alpha),
-            "ce_target_source": ce_target_source,
-        },
-    )
+    # agree, so forward the exact layout-selecting settings resolved above.
+    producer_overrides.extend(layout_producer_overrides)
     if capture is not None:
         hidden_dtype = {"bf16": "bfloat16", "fp16": "float16", "fp32": "float32"}.get(
             hidden_dtype.removeprefix("torch."), hidden_dtype.removeprefix("torch.")

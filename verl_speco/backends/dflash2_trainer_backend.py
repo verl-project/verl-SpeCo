@@ -137,11 +137,13 @@ class DFlash2TrainingModel(DFlashTrainingModel):
             selector_hidden, unary.float(), candidates, predecessor_ids
         )
 
-        # Coverage tracking uses the ground-truth token's presence in top-k.
-        target_hits = candidates == active_targets.unsqueeze(-1)
-        learnable = target_hits.any(dim=-1)
-        # argmax over an all-False row yields 0; the row is masked out in CE mode.
-        row_targets = torch.argmax(target_hits.int(), dim=-1)
+        # Coverage and accuracy diagnostics always track the ground-truth token
+        # inside top-k even in TV mode; compute under no_grad to avoid autograd work.
+        with torch.no_grad():
+            target_hits = candidates == active_targets.unsqueeze(-1)
+            learnable = target_hits.any(dim=-1)
+            # argmax over an all-False row yields 0; masked out in CE mode below.
+            row_targets = torch.argmax(target_hits.int(), dim=-1)
         if self.selector_loss_type == "tv":
             if active_target_hidden is None or lm_head_weight is None:
                 raise ValueError(
@@ -436,25 +438,7 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
             target_model_path, target_hf_config
         )
         training_cfg = self.config.rollout.drafter.training
-        verifier_norm = None
-        tq_expected = training_cfg.get("transfer_queue", {}).get("expected_feature", {})
-        if (
-            training_cfg.get("mode") == "offline"
-            and training_cfg.get("feature_store", {}).get("type")
-            in {"tq", "ray_reference"}
-            and not training_cfg.get("use_logits", False)
-            and tq_expected.get("payload_kind") == "vllm_reference"
-            and tq_expected.get("hidden_states_layout") == "dflash_aux_plus_last"
-        ):
-            from verl_speco.trainer.target_feature_replay import load_vllm_final_norm
-
-            verifier_norm = load_vllm_final_norm(
-                target_model_path,
-                dtype=torch.bfloat16,
-                trust_remote_code=bool(
-                    self.config.model.get("trust_remote_code", False)
-                ),
-            )
+        verifier_norm = self._resolve_verifier_norm(training_cfg, target_model_path)
         clip = training_cfg.get("hidden_state_clip_value", 1.0e4)
         selector_tv_temp_cfg = training_cfg.get("dflash2_selector_tv_temperature", None)
         training_model = DFlash2TrainingModel(
@@ -491,96 +475,24 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
                     0,
                 )
             ),
-            ce_loss_alpha=float(
-                self._training_value(
-                    training_cfg,
-                    "dflash2_ce_loss_alpha",
-                    "dflash_ce_loss_alpha",
-                    1.0,
-                )
-            ),
-            lk_loss_alpha=float(
-                self._training_value(
-                    training_cfg,
-                    "dflash2_lk_loss_alpha",
-                    "dflash_lk_loss_alpha",
-                    0.0,
-                )
-            ),
+            ce_loss_alpha=float(training_cfg.get("dflash2_ce_loss_alpha", 1.0)),
+            lk_loss_alpha=float(training_cfg.get("dflash2_lk_loss_alpha", 0.0)),
             lk_temperature=float(training_cfg.get("lk_temperature", 1.0)),
-            lk_loss_type=str(
-                self._training_value(
-                    training_cfg,
-                    "dflash2_lk_loss_type",
-                    "dflash_lk_loss_type",
-                    "alpha",
-                )
-            ),
-            lk_hybrid_eta=float(
-                self._training_value(
-                    training_cfg,
-                    "dflash2_lk_hybrid_eta",
-                    "dflash_lk_hybrid_eta",
-                    3.0,
-                )
-            ),
+            lk_loss_type=str(training_cfg.get("dflash2_lk_loss_type") or "alpha"),
+            lk_hybrid_eta=float(training_cfg.get("dflash2_lk_hybrid_eta", 3.0)),
             lk_chunk_size=int(training_cfg.get("lk_chunk_size", 1024)),
-            tv_loss_alpha=float(
-                self._training_value(
-                    training_cfg,
-                    "dflash2_tv_loss_alpha",
-                    "dflash_tv_loss_alpha",
-                    0.0,
-                )
-            ),
-            tv_loss_type=str(
-                self._training_value(
-                    training_cfg,
-                    "dflash2_tv_loss_type",
-                    "dflash_tv_loss_type",
-                    "e2e_tv",
-                )
-            ),
-            tv_temperature=float(
-                self._training_value(
-                    training_cfg,
-                    "dflash2_tv_temperature",
-                    "dflash_tv_temperature",
-                    1.0,
-                )
-            ),
-            tv_chunk_size=int(
-                self._training_value(
-                    training_cfg,
-                    "dflash2_tv_chunk_size",
-                    "dflash_tv_chunk_size",
-                    1024,
-                )
-            ),
+            tv_loss_alpha=float(training_cfg.get("dflash2_tv_loss_alpha", 0.0)),
+            tv_loss_type=str(training_cfg.get("dflash2_tv_loss_type") or "e2e_tv"),
+            tv_temperature=float(training_cfg.get("dflash2_tv_temperature", 1.0)),
+            tv_chunk_size=int(training_cfg.get("dflash2_tv_chunk_size", 1024)),
             distribution_loss_impl=str(
-                self._training_value(
-                    training_cfg,
-                    "dflash2_distribution_loss_impl",
-                    "dflash_distribution_loss_impl",
-                    "auto",
-                )
+                training_cfg.get("dflash2_distribution_loss_impl") or "auto"
             ),
             per_position_loss_weight=str(
-                self._training_value(
-                    training_cfg,
-                    "dflash2_per_position_loss_weight",
-                    "dflash_per_position_loss_weight",
-                    "fixed_exp_decay",
-                )
+                training_cfg.get("dflash2_per_position_loss_weight")
+                or "fixed_exp_decay"
             ),
-            dpace_alpha=float(
-                self._training_value(
-                    training_cfg,
-                    "dflash2_dpace_alpha",
-                    "dflash_dpace_alpha",
-                    0.5,
-                )
-            ),
+            dpace_alpha=float(training_cfg.get("dflash2_dpace_alpha", 0.5)),
             vat_config=training_cfg.get("vat", {}),
             drafter_opd_config=training_cfg.get("drafter_opd", {}),
             selector_loss_weight=float(
@@ -590,7 +502,7 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
                 )
             ),
             selector_loss_type=str(
-                training_cfg.get("dflash2_selector_loss_type", "ce")
+                training_cfg.get("dflash2_selector_loss_type") or "ce"
             ),
             selector_tv_temperature=(
                 float(selector_tv_temp_cfg)

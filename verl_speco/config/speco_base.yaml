@@ -648,11 +648,15 @@ actor_rollout_ref:
         dflash2_selector_rank: 256
         dflash2_selector_top_k: 16
         dflash2_selector_loss_weight: 1.0
-        # ce: hard-label top-k CE (default); tv: exact top-k TV against target probs.
+        # ce: hard-label top-k CE (default); tv: exact top-k TV against target probs
+        # (reuses dflash2_tv_chunk_size for chunked target projection).
         dflash2_selector_loss_type: ce
         # null inherits dflash2_tv_temperature.
         dflash2_selector_tv_temperature: null
-        # Backbone loss weights and Bebop TV / e2e TV knobs (requires dflash_aux_plus_last when tv/lk > 0).
+        # DFlash2 backbone loss weights (explicit 0.0 disables each term; does not
+        # inherit dflash_* keys). Requires dflash_aux_plus_last when tv/lk > 0.
+        # Note: e2e_tv optimizes Bebop Eq. 13 equal-weight survival length and
+        # ignores positive position-weight magnitudes (only zero-weight masking applies).
         dflash2_ce_loss_alpha: 1.0
         dflash2_tv_loss_alpha: 0.0
         dflash2_tv_loss_type: e2e_tv

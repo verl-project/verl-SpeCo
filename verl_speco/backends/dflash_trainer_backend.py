@@ -763,6 +763,7 @@ class DFlashTrainingModel(nn.Module):
         preselected_anchor_keep_mask: torch.Tensor | None = None,
         preselected_ce_scale: torch.Tensor | None = None,
         preselected_selector_scale: torch.Tensor | None = None,
+        preselected_tv_scale: torch.Tensor | None = None,
     ):
         bsz, seq_len = input_ids.shape
         device = input_ids.device
@@ -1186,6 +1187,10 @@ class DFlashTrainingModel(nn.Module):
                 tv_e2e_block_count = valid_blocks.float().sum().detach()
 
                 if self.tv_loss_type == "e2e_tv":
+                    # Bebop Eq. 13 optimizes equal-weight expected survival
+                    # length across valid block slots (the survival product
+                    # already upweights earlier slots; positive decay/front
+                    # weight magnitudes are not multiplied in here).
                     if score_full_visible_prefix:
                         loss_pos_mask = valid_prefix_bool & (weight_mask[..., 1:] > 0)
                         loss_pos_float = loss_pos_mask.float()
@@ -1202,12 +1207,20 @@ class DFlashTrainingModel(nn.Module):
                         )
                         local_tv_den = valid_blocks.float().sum()
                         local_tv_sum = (per_block_e2e * valid_blocks.float()).sum()
-                    tv_loss = local_tv_sum / local_tv_den.clamp_min(1.0)
+                    tv_loss = (
+                        local_tv_sum * preselected_tv_scale
+                        if preselected_tv_scale is not None
+                        else local_tv_sum / local_tv_den.clamp_min(1.0)
+                    )
                 else:
                     tv_weights = active_loss_weights[tv_idx].float() * tv_finite.float()
                     local_tv_den = tv_weights.sum()
                     local_tv_sum = (tv_values_safe * tv_weights).sum()
-                    tv_loss = local_tv_sum / local_tv_den.clamp_min(1e-6)
+                    tv_loss = (
+                        local_tv_sum * preselected_tv_scale
+                        if preselected_tv_scale is not None
+                        else local_tv_sum / local_tv_den.clamp_min(1e-6)
+                    )
 
         loss = flat_hidden[:0].sum()
         if self.ce_loss_alpha > 0:
@@ -1431,7 +1444,7 @@ class DFlashTrainingModel(nn.Module):
                 "lk_forward_kl_sum": lk_forward_kl_sum,
                 "lk_tv_sum": lk_tv_sum,
                 "tv_loss_sum": local_tv_sum.detach(),
-                "tv_weighted_token_count": local_tv_den.detach(),
+                "tv_loss_weight_sum": local_tv_den.detach(),
                 "tv_overlap_sum": tv_overlap_sum,
                 "tv_token_count": tv_token_count,
                 "tv_e2e_accept_len_sum": tv_e2e_accept_len_sum,
@@ -1911,25 +1924,7 @@ class DFlashTrainerBackend:
             target_model_path, target_hf_config
         )
         training_cfg = self.config.rollout.drafter.training
-        verifier_norm = None
-        tq_expected = training_cfg.get("transfer_queue", {}).get("expected_feature", {})
-        if (
-            training_cfg.get("mode") == "offline"
-            and training_cfg.get("feature_store", {}).get("type")
-            in {"tq", "ray_reference"}
-            and not training_cfg.get("use_logits", False)
-            and tq_expected.get("payload_kind") == "vllm_reference"
-            and tq_expected.get("hidden_states_layout") == "dflash_aux_plus_last"
-        ):
-            from verl_speco.trainer.target_feature_replay import load_vllm_final_norm
-
-            verifier_norm = load_vllm_final_norm(
-                target_model_path,
-                dtype=torch.bfloat16,
-                trust_remote_code=bool(
-                    self.config.model.get("trust_remote_code", False)
-                ),
-            )
+        verifier_norm = self._resolve_verifier_norm(training_cfg, target_model_path)
         clip = training_cfg.get("hidden_state_clip_value", 1.0e4)
         return DFlashTrainingModel(
             draft_model=draft_model,
@@ -1953,23 +1948,45 @@ class DFlashTrainerBackend:
             ce_loss_alpha=float(training_cfg.get("dflash_ce_loss_alpha", 1.0)),
             lk_loss_alpha=float(training_cfg.get("dflash_lk_loss_alpha", 0.0)),
             tv_loss_alpha=float(training_cfg.get("dflash_tv_loss_alpha", 0.0)),
-            tv_loss_type=str(training_cfg.get("dflash_tv_loss_type", "e2e_tv")),
+            tv_loss_type=str(training_cfg.get("dflash_tv_loss_type") or "e2e_tv"),
             tv_temperature=float(training_cfg.get("dflash_tv_temperature", 1.0)),
             tv_chunk_size=int(training_cfg.get("dflash_tv_chunk_size", 1024)),
             distribution_loss_impl=str(
-                training_cfg.get("dflash_distribution_loss_impl", "auto")
+                training_cfg.get("dflash_distribution_loss_impl") or "auto"
             ),
             per_position_loss_weight=str(
-                training_cfg.get("dflash_per_position_loss_weight", "fixed_exp_decay")
+                training_cfg.get("dflash_per_position_loss_weight") or "fixed_exp_decay"
             ),
             vat_config=training_cfg.get("vat", {}),
             drafter_opd_config=training_cfg.get("drafter_opd", {}),
             dpace_alpha=float(training_cfg.get("dflash_dpace_alpha", 0.5)),
             lk_temperature=float(training_cfg.get("lk_temperature", 1.0)),
-            lk_loss_type=str(training_cfg.get("dflash_lk_loss_type", "alpha")),
+            lk_loss_type=str(training_cfg.get("dflash_lk_loss_type") or "alpha"),
             lk_hybrid_eta=float(training_cfg.get("dflash_lk_hybrid_eta", 3.0)),
             lk_chunk_size=int(training_cfg.get("lk_chunk_size", 1024)),
         ), drafter_config
+
+    def _resolve_verifier_norm(self, training_cfg, target_model_path: str):
+        """Load target final RMSNorm when consuming raw vLLM reference hidden states."""
+        tq_expected = training_cfg.get("transfer_queue", {}).get("expected_feature", {})
+        if (
+            training_cfg.get("mode") == "offline"
+            and training_cfg.get("feature_store", {}).get("type")
+            in {"tq", "ray_reference"}
+            and not training_cfg.get("use_logits", False)
+            and tq_expected.get("payload_kind") == "vllm_reference"
+            and tq_expected.get("hidden_states_layout") == "dflash_aux_plus_last"
+        ):
+            from verl_speco.trainer.target_feature_replay import load_vllm_final_norm
+
+            return load_vllm_final_norm(
+                target_model_path,
+                dtype=torch.bfloat16,
+                trust_remote_code=bool(
+                    self.config.model.get("trust_remote_code", False)
+                ),
+            )
+        return None
 
     def _build_target_lm_head(self, target_model_path: str, target_hf_config=None):
         target_device = (
@@ -2128,7 +2145,7 @@ class DFlashTrainerBackend:
             res["h_states"].append(full_h[start:hidden_end, :expected_hidden_dim])
             res["masks"].append(item_loss_mask[start:end])
             if target_last_h is not None:
-                res["target_last_h_states"].append(target_last_h[start:hidden_end])
+                res["target_last_h_states"].append(target_last_h[start:end])
             else:
                 res["target_last_h_states"].append(None)
         return res
@@ -2183,6 +2200,7 @@ class DFlashTrainerBackend:
                 "preselected_anchor_keep_mask",
                 "preselected_ce_scale",
                 "preselected_selector_scale",
+                "preselected_tv_scale",
             )
             if name in batch
         }

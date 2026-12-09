@@ -100,7 +100,114 @@ def test_dflash2_e2e_tv_loss_matches_bebop_eq13_and_backprops() -> None:
         selector_loss_weight=0.0,
     )
 
-    torch.manual_seed(7)
+    captured_draft_hidden: list[torch.Tensor] = []
+    hook = model.draft_model.register_forward_hook(
+        lambda _mod, _inp, out: captured_draft_hidden.append(out.detach())
+    )
+    anchors = torch.tensor([[1, 5], [2, 6]], dtype=torch.long)
+    keep_mask = torch.ones((bsz, 2), dtype=torch.bool)
+    try:
+        loss, _, _, _, _, diagnostics = model(
+            input_ids=input_ids,
+            hidden_states_list=hidden_states_list,
+            loss_mask=loss_mask,
+            lm_head_weight=lm_head_weight,
+            target_last_hidden_states=target_last_hidden,
+            preselected_anchor_positions=anchors,
+            preselected_anchor_keep_mask=keep_mask,
+        )
+    finally:
+        hook.remove()
+
+    assert torch.isfinite(loss)
+    assert float(diagnostics["tv_token_count"]) > 0
+    assert float(diagnostics["tv_e2e_block_count"]) == 4.0
+
+    # Independent brute-force Bebop Eq. 13 oracle (no reliance on diagnostics).
+    draft_h = captured_draft_hidden[0].reshape(
+        bsz, 2, config.block_size, config.hidden_size
+    )
+    block_losses: list[float] = []
+    for b in range(bsz):
+        for blk in range(2):
+            anchor = int(anchors[b, blk].item())
+            survival = 1.0
+            expected_len = 0.0
+            for pos in range(1, config.block_size):
+                label_pos = anchor + pos
+                q_logits = (
+                    torch.nn.functional.linear(draft_h[b, blk, pos], lm_head_weight)
+                    .float()
+                    / temperature
+                )
+                p_logits = (
+                    torch.nn.functional.linear(
+                        target_last_hidden[b, label_pos - 1], lm_head_weight
+                    ).float()
+                    / temperature
+                )
+                q = torch.softmax(q_logits, dim=-1)
+                p = torch.softmax(p_logits, dim=-1)
+                tv = 0.5 * torch.abs(p - q).sum().item()
+                survival *= max(0.0, min(1.0, 1.0 - tv))
+                expected_len += survival
+            block_losses.append(1.0 - expected_len / float(config.block_size - 1))
+    brute_force_loss = sum(block_losses) / len(block_losses)
+    assert float(loss) == pytest.approx(brute_force_loss, rel=1e-5, abs=1e-6)
+
+    loss.backward()
+    assert model.draft_model.fc.weight.grad is not None
+    assert torch.isfinite(model.draft_model.fc.weight.grad).all()
+    assert model.draft_model.fc.weight.grad.abs().sum().item() > 0
+
+
+@pytest.mark.parametrize("tv_loss_type", ["tv", "e2e_tv"])
+def test_dflash_non2_tv_and_e2e_tv_loss_backprops(tv_loss_type: str) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+
+    from verl_speco.backends.dflash_trainer_backend import DFlashTrainingModel
+    from verl_speco.models.dflash import DFlashConfig, DFlashDraftModel
+
+    torch.manual_seed(31)
+    cfg = DFlashConfig(
+        hidden_size=8,
+        intermediate_size=16,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        num_hidden_layers=1,
+        vocab_size=24,
+        num_target_layers=4,
+        num_context_layers=2,
+        target_hidden_size=8,
+        target_num_hidden_layers=4,
+        target_layer_ids=[1, 3],
+        mask_token_id=23,
+        block_size=4,
+        num_anchors=4,
+        rms_norm_eps=1e-6,
+        max_position_embeddings=64,
+    )
+    bsz, seq_len = 2, 12
+    input_ids = torch.randint(0, cfg.vocab_size, (bsz, seq_len))
+    hidden_states_list = [
+        torch.randn(bsz, seq_len, cfg.target_hidden_size) for _ in cfg.target_layer_ids
+    ]
+    target_last_hidden = torch.randn(bsz, seq_len, cfg.hidden_size)
+    loss_mask = torch.ones(bsz, seq_len, dtype=torch.float32)
+    lm_head_weight = torch.randn(cfg.vocab_size, cfg.hidden_size)
+
+    model = DFlashTrainingModel(
+        draft_model=DFlashDraftModel(cfg),
+        block_size=cfg.block_size,
+        num_anchors=cfg.num_anchors,
+        ce_loss_alpha=0.0,
+        tv_loss_alpha=1.0,
+        tv_loss_type=tv_loss_type,
+        tv_temperature=1.0,
+        tv_chunk_size=3,
+        distribution_loss_impl="eager",
+    )
     loss, _, _, _, _, diagnostics = model(
         input_ids=input_ids,
         hidden_states_list=hidden_states_list,
@@ -108,20 +215,11 @@ def test_dflash2_e2e_tv_loss_matches_bebop_eq13_and_backprops() -> None:
         lm_head_weight=lm_head_weight,
         target_last_hidden_states=target_last_hidden,
     )
-
-    assert torch.isfinite(loss)
-    assert float(diagnostics["tv_token_count"]) > 0
-    assert float(diagnostics["tv_e2e_block_count"]) > 0
-    expected_accept_len = float(diagnostics["tv_e2e_accept_len_sum"]) / float(
-        diagnostics["tv_e2e_block_count"]
-    )
-    # With full valid blocks of size 4 (3 drafted tokens), e2e_tv = 1 - E[L] / 3.
-    assert float(loss) == pytest.approx(1.0 - expected_accept_len / 3.0, rel=1e-5)
-
+    assert torch.isfinite(loss) and float(loss) > 0.0
+    assert float(diagnostics["tv_loss_weight_sum"]) > 0.0
     loss.backward()
     assert model.draft_model.fc.weight.grad is not None
-    assert torch.isfinite(model.draft_model.fc.weight.grad).all()
-    assert model.draft_model.fc.weight.grad.abs().sum().item() > 0
+    assert model.draft_model.fc.weight.grad.abs().sum().item() > 0.0
 
 
 def test_dflash2_per_step_tv_and_hybrid_ce_tv_combine_cleanly() -> None:
@@ -291,6 +389,15 @@ def test_resolve_drafter_hidden_states_layout_for_dflash2_tv() -> None:
     assert (
         resolve_drafter_hidden_states_layout("DFLASH2", {"dflash2_tv_loss_alpha": 1.0})
         == "dflash_aux_plus_last"
+    )
+    # DFLASH2 reads dflash2_* exclusively and does not inherit legacy dflash_* keys.
+    assert (
+        resolve_drafter_hidden_states_layout("DFLASH2", {"dflash_tv_loss_alpha": 1.0})
+        == "dflash_aux"
+    )
+    assert (
+        resolve_drafter_hidden_states_layout("DFLASH2", {"dflash_lk_loss_alpha": 1.0})
+        == "dflash_aux"
     )
     assert (
         resolve_drafter_hidden_states_layout(
@@ -480,6 +587,136 @@ def test_enrich_dflash2_shard_last_hidden_roundtrip_and_sanity_gate(
     assert recovered["newly_enriched"] == 4
     assert recovered["total_samples"] == 4
 
+    # Same-directory input/output must fail closed.
+    with pytest.raises(ValueError, match="distinct directories"):
+        enrich.enrich_store(
+            input_store_path=in_dir,
+            output_store_path=in_dir,
+            backbone=backbone,
+            lm_head=lm_head,
+            hidden_size=hidden_size,
+            resume=True,
+        )
+
+    # Resume validation: replacing either already-committed shard A1 or pending
+    # shard A2 in-place (same filename and sample count), or changing the target
+    # checkpoint fingerprint, must fail before writing or growing manifest.jsonl.
+    partial_in = tmp_path / "partial_in"
+    partial_out = tmp_path / "partial_out"
+    partial_src = TorchShardFeatureStore(
+        partial_in,
+        max_samples_per_shard=2,
+        metadata={"algorithm": "DFLASH2", "hidden_states_layout": "dflash_aux"},
+    )
+    for idx in range(4):
+        seq_len = 6 + idx
+        ids = torch.arange(seq_len, dtype=torch.long) % vocab_size
+        mask = torch.zeros(seq_len, dtype=torch.float32)
+        mask[2:] = 1.0
+        aux = torch.randn(seq_len, n_ctx * hidden_size, dtype=torch.bfloat16)
+        # Exercise the +1 shifted contiguous position_ids convention too.
+        pos_ids = torch.arange(1, seq_len + 1, dtype=torch.long)
+        partial_src.write_many(
+            [
+                DraftFeatureSample(
+                    input_ids=ids,
+                    loss_mask=mask,
+                    hidden_states=aux,
+                    position_ids=pos_ids,
+                    algorithm="DFLASH2",
+                    metadata={
+                        "sample_id": f"p-{idx}",
+                        "hidden_states_layout": "dflash_aux",
+                    },
+                )
+            ]
+        )
+    partial_src.flush()
+
+    enrich.enrich_store(
+        input_store_path=partial_in,
+        output_store_path=partial_out,
+        backbone=backbone,
+        lm_head=lm_head,
+        hidden_size=hidden_size,
+        target_fingerprint="target-fp-v1",
+        batch_size=2,
+        limit=2,
+        sanity_check_samples=2,
+        min_sanity_top5=0.9,
+    )
+    manifest_before = (partial_out / "manifest.jsonl").read_text(encoding="utf-8")
+
+    # Mismatched target checkpoint fingerprint fails before appending.
+    with pytest.raises(ValueError, match="target checkpoint fingerprint"):
+        enrich.enrich_store(
+            input_store_path=partial_in,
+            output_store_path=partial_out,
+            backbone=backbone,
+            lm_head=lm_head,
+            hidden_size=hidden_size,
+            target_fingerprint="target-fp-v2",
+            batch_size=2,
+            resume=True,
+            sanity_check_samples=2,
+            min_sanity_top5=0.9,
+        )
+    assert (partial_out / "manifest.jsonl").read_text(encoding="utf-8") == manifest_before
+
+    # Replace ONLY the pending (unprocessed) second shard A2 -> B2 in-place
+    # with the same filename and same sample count.
+    src_manifest_entries = [
+        json.loads(line)
+        for line in (partial_in / "manifest.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    second_shard_path = partial_in / src_manifest_entries[1]["path"]
+    second_payload = torch.load(
+        second_shard_path, map_location="cpu", weights_only=False
+    )
+    second_payload["samples"][0]["input_ids"] = (
+        second_payload["samples"][0]["input_ids"] + 1
+    ) % vocab_size
+    torch.save(second_payload, second_shard_path)
+
+    with pytest.raises(ValueError, match="shard content changed"):
+        enrich.enrich_store(
+            input_store_path=partial_in,
+            output_store_path=partial_out,
+            backbone=backbone,
+            lm_head=lm_head,
+            hidden_size=hidden_size,
+            target_fingerprint="target-fp-v1",
+            batch_size=2,
+            resume=True,
+            sanity_check_samples=2,
+            min_sanity_top5=0.9,
+        )
+    assert (partial_out / "manifest.jsonl").read_text(encoding="utf-8") == manifest_before
+
+    # Packed / non-contiguous or cropped position_ids must be rejected.
+    packed_sample = DraftFeatureSample(
+        input_ids=torch.arange(6, dtype=torch.long),
+        loss_mask=torch.ones(6, dtype=torch.float32),
+        hidden_states=torch.zeros(6, n_ctx * hidden_size, dtype=torch.bfloat16),
+        position_ids=torch.tensor([0, 1, 2, 0, 1, 2], dtype=torch.long),
+        algorithm="DFLASH2",
+    )
+    with pytest.raises(ValueError, match="Packed or non-contiguous"):
+        enrich._validate_sample_for_prefill(packed_sample)
+
+    cropped_sample = DraftFeatureSample(
+        input_ids=torch.arange(6, dtype=torch.long),
+        loss_mask=torch.ones(6, dtype=torch.float32),
+        hidden_states=torch.zeros(6, n_ctx * hidden_size, dtype=torch.bfloat16),
+        position_ids=torch.arange(5, 11, dtype=torch.long),
+        algorithm="DFLASH2",
+    )
+    with pytest.raises(ValueError, match="starting at position 0 or 1"):
+        enrich._validate_sample_for_prefill(cropped_sample)
+
 
 def test_dflash2_e2e_tv_zero_front_position_weight_preserves_gradients() -> None:
     torch = pytest.importorskip("torch")
@@ -529,7 +766,7 @@ def test_dflash2_e2e_tv_zero_front_position_weight_preserves_gradients() -> None
     assert float(loss) > 0.0
     assert float(diagnostics["tv_loss_sum"]) > 0.0
     assert float(diagnostics["tv_e2e_block_count"]) > 0.0
-    assert float(diagnostics["tv_weighted_token_count"]) > 0.0
+    assert float(diagnostics["tv_loss_weight_sum"]) > 0.0
 
     loss.backward()
     assert model.draft_model.fc.weight.grad is not None
@@ -587,4 +824,57 @@ def test_standalone_console_logging_includes_dflash2_tv_metrics(caplog) -> None:
     assert "ce_loss=1.9876" in joined
     assert "selector_loss=0.8765" in joined
     assert "selector_acc=0.6543" in joined
+
+
+def test_standalone_tracking_selects_dflash_and_dflash2_tv_metrics() -> None:
+    from verl_speco.trainer.standalone_tracking import (
+        _select_standalone_tracking_metrics,
+    )
+
+    for prefix in ("dflash", "dflash2"):
+        raw = {
+            f"{prefix}/loss": 0.41,
+            f"{prefix}/ce_loss": 1.85,
+            f"{prefix}/tv_loss": 0.41,
+            f"{prefix}/tv_overlap": 0.72,
+            f"{prefix}/tv_e2e_accept_len": 3.45,
+            f"{prefix}/top1_acc": 0.55,
+            f"{prefix}/mean_acceptance_length": 4.10,
+            "train/lr": 1e-5,
+        }
+        if prefix == "dflash2":
+            raw["dflash2/selector_loss"] = 0.77
+            raw["dflash2/selector_accuracy"] = 0.66
+        selected = _select_standalone_tracking_metrics(raw)
+        for key in (
+            f"{prefix}/ce_loss",
+            f"{prefix}/tv_loss",
+            f"{prefix}/tv_overlap",
+            f"{prefix}/tv_e2e_accept_len",
+        ):
+            assert selected[key] == pytest.approx(raw[key])
+        if prefix == "dflash2":
+            assert selected["dflash2/selector_loss"] == pytest.approx(0.77)
+            assert selected["dflash2/selector_accuracy"] == pytest.approx(0.66)
+
+
+def test_dflash2_tv_null_string_knobs_use_defaults() -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+
+    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainingModel
+    from verl_speco.models.dflash2 import DFlash2DraftModel
+
+    config = _tiny_dflash2_config()
+    model = DFlash2TrainingModel(
+        draft_model=DFlash2DraftModel(config),
+        block_size=config.block_size,
+        num_anchors=config.num_anchors,
+        tv_loss_type=None,  # type: ignore[arg-type]
+        distribution_loss_impl=None,  # type: ignore[arg-type]
+        selector_loss_type=None,  # type: ignore[arg-type]
+    )
+    assert model.tv_loss_type == "e2e_tv"
+    assert model.distribution_loss_impl == "auto"
+    assert model.selector_loss_type == "ce"
 

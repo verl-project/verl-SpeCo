@@ -25,6 +25,7 @@ batched offline prefill.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import time
@@ -33,6 +34,7 @@ from typing import Any
 
 import torch
 
+from verl_speco.checkpoint_tensor import checkpoint_fingerprint, resolve_checkpoint_path
 from verl_speco.models.target.target_head import TargetHead
 from verl_speco.trainer.feature_store import (
     MANIFEST_NAME,
@@ -343,6 +345,94 @@ def _count_committed_samples(store_dir: Path) -> int:
     return total
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(4 * 1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _source_shard_inventory(store_dir: Path) -> list[dict[str, Any]]:
+    manifest_path = store_dir / MANIFEST_NAME
+    entries: list[dict[str, Any]] = []
+    for line in manifest_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        item = json.loads(line)
+        rel_path = str(item["path"])
+        shard_path = store_dir / rel_path
+        if not shard_path.is_file():
+            raise FileNotFoundError(f"Missing source shard file: {shard_path}")
+        entries.append(
+            {
+                "path": rel_path,
+                "num_samples": int(item.get("num_samples", 0)),
+                "sha256": _sha256_file(shard_path),
+            }
+        )
+    return entries
+
+
+def _shards_covering_samples(
+    inventory: list[dict[str, Any]], sample_count: int
+) -> list[dict[str, Any]]:
+    if sample_count <= 0:
+        return []
+    covered: list[dict[str, Any]] = []
+    seen = 0
+    for entry in inventory:
+        covered.append(entry)
+        seen += int(entry["num_samples"])
+        if seen >= sample_count:
+            break
+    return covered
+
+
+def _module_weights_fingerprint(module: torch.nn.Module) -> str:
+    digest = hashlib.sha256()
+    for name, param in sorted(module.state_dict().items()):
+        tensor = param.detach().to(device="cpu").contiguous()
+        digest.update(name.encode("utf-8"))
+        digest.update(str(tuple(tensor.shape)).encode("utf-8"))
+        digest.update(str(tensor.dtype).encode("utf-8"))
+        digest.update(tensor.reshape(-1).view(torch.uint8).numpy().tobytes())
+    return f"in-memory-sha256-{digest.hexdigest()}"
+
+
+def _validate_sample_for_prefill(sample: DraftFeatureSample) -> None:
+    """Reject packed multi-document or cropped-prefix samples that bias replay."""
+    pos = sample.position_ids
+    if pos is not None:
+        flat_pos = pos.reshape(-1)
+        if flat_pos.numel() > 0:
+            start_pos = int(flat_pos[0].item())
+            if start_pos not in {0, 1}:
+                raise ValueError(
+                    "Enrichment requires uncropped sequences starting at position 0 or "
+                    f"1; got position_ids[0]={start_pos}"
+                )
+            if flat_pos.numel() > 1:
+                step_ones = (flat_pos[1:] - flat_pos[:-1]) == 1
+                if not bool(step_ones.all().item()):
+                    raise ValueError(
+                        "Packed or non-contiguous position_ids are not supported by "
+                        "offline prefill enrichment"
+                    )
+    meta = sample.metadata or {}
+    if meta.get("packed") is True or int(meta.get("num_documents", 1) or 1) > 1:
+        raise ValueError(
+            "Packed multi-document samples are not supported by offline prefill "
+            "enrichment"
+        )
+    doc_ids = meta.get("document_ids")
+    if isinstance(doc_ids, (list, tuple)) and len(set(doc_ids)) > 1:
+        raise ValueError(
+            "Multi-document samples are not supported by offline prefill enrichment"
+        )
+
+
 def enrich_store(
     *,
     input_store_path: Path,
@@ -350,6 +440,7 @@ def enrich_store(
     backbone: torch.nn.Module,
     lm_head: torch.nn.Module,
     hidden_size: int,
+    target_fingerprint: str | None = None,
     batch_size: int = 4,
     max_samples_per_shard: int | None = None,
     limit: int | None = None,
@@ -363,6 +454,10 @@ def enrich_store(
     if not (input_store_path / MANIFEST_NAME).is_file():
         raise FileNotFoundError(
             f"Input feature store missing {MANIFEST_NAME}: {input_store_path}"
+        )
+    if input_store_path.resolve() == output_store_path.resolve():
+        raise ValueError(
+            "input_store_path and output_store_path must be distinct directories"
         )
 
     if output_store_path.exists():
@@ -392,24 +487,61 @@ def enrich_store(
             f"exceeding input count {len(src_keys)}"
         )
 
-    src_meta_path = input_store_path / METADATA_NAME
-    out_meta: dict[str, Any] = {}
-    if src_meta_path.is_file():
-        out_meta.update(json.loads(src_meta_path.read_text(encoding="utf-8")))
-    out_meta["hidden_states_layout"] = "dflash_aux_plus_last"
-    out_meta["last_hidden_state_norm"] = "target_final_norm"
-    out_meta["enriched_from_store"] = str(input_store_path.resolve())
+    resolved_target_fp = (
+        target_fingerprint
+        if target_fingerprint is not None
+        else _module_weights_fingerprint(lm_head)
+    )
+    current_source_shards = _source_shard_inventory(input_store_path)
+    required_shards = _shards_covering_samples(current_source_shards, len(src_keys))
+
+    out_meta_path = output_store_path / METADATA_NAME
+    out_meta: dict[str, Any]
+    if already_done > 0:
+        # Validate immutable source shard digests (both already-committed and
+        # pending shards) and target checkpoint identity before opening a
+        # writable TorchShardFeatureStore, which rewrites metadata.json.
+        if not out_meta_path.is_file():
+            raise ValueError(
+                f"Cannot resume without {METADATA_NAME} in {output_store_path}"
+            )
+        existing_meta = json.loads(out_meta_path.read_text(encoding="utf-8"))
+        saved_fp = existing_meta.get("target_checkpoint_fingerprint")
+        if not saved_fp or saved_fp != resolved_target_fp:
+            raise ValueError(
+                "Cannot resume: target checkpoint fingerprint mismatch "
+                f"(saved={saved_fp!r}, current={resolved_target_fp!r})"
+            )
+        saved_shards = existing_meta.get("source_shards")
+        n_req = len(required_shards)
+        if not isinstance(saved_shards, list) or len(saved_shards) < n_req:
+            raise ValueError(
+                "Cannot resume: output metadata missing or incompatible source_shards"
+            )
+        for saved, current in zip(saved_shards[:n_req], required_shards):
+            if (
+                saved.get("num_samples") != current["num_samples"]
+                or saved.get("sha256") != current["sha256"]
+            ):
+                raise ValueError(
+                    "Cannot resume: input store shard content changed "
+                    f"(path={current['path']!r})"
+                )
+        out_meta = existing_meta
+    else:
+        src_meta_path = input_store_path / METADATA_NAME
+        out_meta = {}
+        if src_meta_path.is_file():
+            out_meta.update(json.loads(src_meta_path.read_text(encoding="utf-8")))
+        out_meta["hidden_states_layout"] = "dflash_aux_plus_last"
+        out_meta["last_hidden_state_norm"] = "target_final_norm"
+        out_meta["enriched_from_store"] = str(input_store_path.resolve())
+        out_meta["target_checkpoint_fingerprint"] = resolved_target_fp
+        out_meta["source_shards"] = current_source_shards
 
     if max_samples_per_shard is None:
         # Preserve input shard sizing when possible.
-        manifest_lines = [
-            line
-            for line in (input_store_path / MANIFEST_NAME)
-            .read_text(encoding="utf-8")
-            .splitlines()
-            if line.strip()
-        ]
-        first_entry = json.loads(manifest_lines[0]) if manifest_lines else {}
+        first_entry = current_source_shards[0] if current_source_shards else {}
         max_samples_per_shard = max(1, int(first_entry.get("num_samples", 8)))
 
     dst_store: TorchShardFeatureStore | None = None
@@ -446,6 +578,7 @@ def enrich_store(
                 raise TypeError(
                     f"Expected DraftFeatureSample, got {type(raw_sample).__name__}"
                 )
+            _validate_sample_for_prefill(raw_sample)
             batch_samples.append(raw_sample)
         last_hidden_list = _extract_last_hidden_batch(
             backbone,
@@ -607,6 +740,7 @@ def main() -> int:
         device,
         args.device_map,
     )
+    target_fp = checkpoint_fingerprint(resolve_checkpoint_path(args.target_model))
     backbone, lm_head, hidden_size = load_target_backbone_and_head(
         args.target_model,
         dtype=dtype,
@@ -622,6 +756,7 @@ def main() -> int:
         backbone=backbone,
         lm_head=lm_head,
         hidden_size=hidden_size,
+        target_fingerprint=target_fp,
         batch_size=args.batch_size,
         max_samples_per_shard=args.max_samples_per_shard,
         limit=args.limit,

@@ -448,7 +448,23 @@ Consumer prefetch and document-aware packing. On file-backed Ray references,
 `REFERENCE_OWNED_WINDOWS=true` enables per-anchor window reads with separate
 normalization for CE and selector loss.
 For a fresh hidden capture against the DFlash2 service above, set
-`INCLUDE_FINAL_HIDDEN=false` in `tools/run_standalone_data_generation.sh`.
+`INCLUDE_FINAL_HIDDEN=false` in `tools/run_standalone_data_generation.sh`
+(or `INCLUDE_FINAL_HIDDEN=true` when training with DFlash2 TV / `e2e_tv` or
+selector TV, which require `dflash_aux_plus_last`).
+
+To reuse an existing `dflash_aux` `torch_shard` store for DFlash2 TV / `e2e_tv`
+training without re-running rollout, append post-final-RMSNorm target hidden
+states offline first:
+
+```bash
+python3 tools/enrich_dflash2_shard_last_hidden.py \
+  --input-store /path/to/dflash_aux_store \
+  --output-store /path/to/dflash_aux_plus_last_store \
+  --target-model /path/to/target-model
+```
+
+Then pass `dflash2_ce_loss_alpha=0.0 dflash2_tv_loss_alpha=1.0 dflash2_tv_loss_type=e2e_tv`
+to `verl_speco.draft_train_launcher` (or the standalone TQ launcher).
 
 Standalone input also accepts JSON arrays of records in `.json` files
 (case-insensitive), including ShareGPT rows

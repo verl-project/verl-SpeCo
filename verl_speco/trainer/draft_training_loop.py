@@ -4998,7 +4998,7 @@ async def _reference_training_parts_across_ranks(
             trainer.optimizer.zero_grad(set_to_none=True)
         raise RuntimeError("Reference loss statistics prepass differs across ranks")
     lk_weight = confidence_scale = l1_scale = lk_scale = ce_scale = None
-    selector_scale = None
+    selector_scale = tv_scale = None
     fingerprints = None
     vocabulary_fingerprint = None
     if work_counts is not None and _loss_statistics is None:
@@ -5008,7 +5008,7 @@ async def _reference_training_parts_across_ranks(
     if (adaptive or confidence or dpace or dflash2) and _loss_statistics is None:
         statistics = {
             "values": torch.zeros(
-                3 if dflash2 else 7, dtype=torch.float32, device=device
+                4 if dflash2 else 7, dtype=torch.float32, device=device
             ),
             "fingerprints": [],
         }
@@ -5026,10 +5026,11 @@ async def _reference_training_parts_across_ranks(
         values, fingerprints = statistics["values"], statistics["fingerprints"]
         if dflash2:
             # Match the unsplit rank-local objective before the trainer reduces
-            # token-weighted sums across ranks. Selector coverage provides its
-            # own denominator independently of the main CE.
+            # token-weighted sums across ranks. Selector coverage and TV blocks
+            # or weighted tokens each carry their own denominator.
             ce_scale = values[0] / values[1].clamp_min(1e-6)
             selector_scale = values[0] / values[2].clamp_min(1e-6)
+            tv_scale = values[0] / values[3].clamp_min(1e-6)
         if adaptive:
             lk_weight = torch.exp(
                 -part_model.lk_hybrid_eta * (values[0] / values[1].clamp_min(1.0))
@@ -5080,6 +5081,11 @@ async def _reference_training_parts_across_ranks(
                     + (
                         selector_scale.numel() * selector_scale.element_size()
                         if selector_scale is not None
+                        else 0
+                    )
+                    + (
+                        tv_scale.numel() * tv_scale.element_size()
+                        if tv_scale is not None
                         else 0
                     )
                     > max_device_bytes
@@ -5155,7 +5161,12 @@ async def _reference_training_parts_across_ranks(
                     if (
                         getattr(part_model, "l1_loss_alpha", 0) > 0
                         or getattr(part_model, "lk_loss_alpha", 0) > 0
+                        or getattr(part_model, "tv_loss_alpha", 0) > 0
                         or getattr(part_model, "confidence_head_alpha", 0) > 0
+                        or (
+                            getattr(part_model, "selector_loss_weight", 0) > 0
+                            and getattr(part_model, "selector_loss_type", "ce") == "tv"
+                        )
                     ) and (
                         target is None
                         or staged.get("last_hidden_state_norm") != "raw_target_residual"
@@ -5285,13 +5296,12 @@ async def _reference_training_parts_across_ranks(
                         )
                     diagnostic = result["diagnostics"]
                     if dflash2:
+                        zero = diagnostic["ce_weighted_token_count"].new_zeros(())
                         values = [
                             result["local_num_tokens"].detach().float(),
                             diagnostic["ce_weighted_token_count"].float(),
-                            diagnostic.get(
-                                "selector_weight_count",
-                                diagnostic["ce_weighted_token_count"].new_zeros(()),
-                            ).float(),
+                            diagnostic.get("selector_weight_count", zero).float(),
+                            diagnostic.get("tv_loss_weight_sum", zero).float(),
                         ]
                     else:
                         values = [
@@ -5341,6 +5351,8 @@ async def _reference_training_parts_across_ranks(
                 staged["preselected_ce_scale"] = ce_scale
             if selector_scale is not None:
                 staged["preselected_selector_scale"] = selector_scale
+            if tv_scale is not None:
+                staged["preselected_tv_scale"] = tv_scale
             staged["_speco_allow_zero_accumulation"] = True
             error, ok = None, False
             try:

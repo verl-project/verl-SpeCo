@@ -149,12 +149,8 @@ def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> s
     ):
         return "dflash_aux_plus_last"
     if algorithm == "DFLASH2":
-        dflash2_tv_alpha = _get_nested(training_cfg, ("dflash2_tv_loss_alpha",), None)
-        if dflash2_tv_alpha is None:
-            dflash2_tv_alpha = _get_nested(training_cfg, ("dflash_tv_loss_alpha",), 0.0)
-        dflash2_lk_alpha = _get_nested(training_cfg, ("dflash2_lk_loss_alpha",), None)
-        if dflash2_lk_alpha is None:
-            dflash2_lk_alpha = _get_nested(training_cfg, ("dflash_lk_loss_alpha",), 0.0)
+        dflash2_tv_alpha = _get_nested(training_cfg, ("dflash2_tv_loss_alpha",), 0.0)
+        dflash2_lk_alpha = _get_nested(training_cfg, ("dflash2_lk_loss_alpha",), 0.0)
         if (
             float(dflash2_tv_alpha or 0.0) > 0
             or float(dflash2_lk_alpha or 0.0) > 0

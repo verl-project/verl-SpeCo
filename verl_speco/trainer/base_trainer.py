@@ -1416,7 +1416,7 @@ class DrafterBaseTrainer:
                     sums.get(f"{prefix}/lk_{metric_name}_sum", 0.0)
                     / lk_diagnostic_tokens
                 )
-        tv_weight = sums.get(f"{prefix}/tv_weighted_token_count", 0.0)
+        tv_weight = sums.get(f"{prefix}/tv_loss_weight_sum", 0.0)
         if tv_weight > 0:
             metrics[f"{prefix}/tv_loss"] = (
                 sums.get(f"{prefix}/tv_loss_sum", 0.0) / tv_weight
@@ -1428,6 +1428,9 @@ class DrafterBaseTrainer:
             )
         tv_e2e_blocks = sums.get(f"{prefix}/tv_e2e_block_count", 0.0)
         if tv_e2e_blocks > 0:
+            # Expected accepted drafted tokens (0..K-1); add 1.0 to align with
+            # mean_acceptance_length / served tok/verify. Also reported as a
+            # diagnostic when tv_loss_type='tv'.
             metrics[f"{prefix}/tv_e2e_accept_len"] = (
                 sums.get(f"{prefix}/tv_e2e_accept_len_sum", 0.0) / tv_e2e_blocks
             )
@@ -1450,7 +1453,7 @@ class DrafterBaseTrainer:
             f"{prefix}/l1_weighted_token_count",
             f"{prefix}/lk_weighted_token_count",
             f"{prefix}/lk_diagnostic_token_count",
-            f"{prefix}/tv_weighted_token_count",
+            f"{prefix}/tv_loss_weight_sum",
             f"{prefix}/tv_token_count",
             f"{prefix}/tv_e2e_block_count",
             f"{prefix}/confidence_weighted_token_count",
@@ -1571,7 +1574,7 @@ class DrafterBaseTrainer:
             "lk_forward_kl_sum": f"{prefix}/lk_forward_kl_sum",
             "lk_tv_sum": f"{prefix}/lk_tv_sum",
             "tv_loss_sum": f"{prefix}/tv_loss_sum",
-            "tv_weighted_token_count": f"{prefix}/tv_weighted_token_count",
+            "tv_loss_weight_sum": f"{prefix}/tv_loss_weight_sum",
             "tv_overlap_sum": f"{prefix}/tv_overlap_sum",
             "tv_token_count": f"{prefix}/tv_token_count",
             "tv_e2e_accept_len_sum": f"{prefix}/tv_e2e_accept_len_sum",
