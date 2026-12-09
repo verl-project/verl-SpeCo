@@ -527,6 +527,35 @@ class DFlashTrainingModel(nn.Module):
         lk_loss = negative_log_acceptance_loss(draft_probs, target_probs)
         return zero, zero, zero, (lk_loss * weights).sum(), zero
 
+    @staticmethod
+    def _dpace_document_anchor_counts(
+        anchor_positions: torch.Tensor,
+        valid_blocks: torch.Tensor,
+        document_ids: torch.Tensor | None,
+        *,
+        dtype: torch.dtype = torch.float32,
+    ) -> torch.Tensor | None:
+        """Count D-PACE anchor blocks per packed document.
+
+        A packed row can contain several documents. Normalizing the physical
+        row instead would make the objective depend on the packing layout, so
+        each block is scaled by the number of valid anchors in its own
+        document. Return ``None`` when the batch has no document ids, which
+        keeps the per-row fallback for unpacked batches.
+
+        ``valid_blocks`` is the per-block mask of positions that survived the
+        loss-mask and finite-CE checks, matching ``base_loss_mask`` after
+        ``finite_loss`` is applied in :meth:`_dpace_weight_mask`.
+        """
+        if document_ids is None:
+            return None
+        positions = anchor_positions.clamp(min=0, max=max(document_ids.size(1) - 1, 0))
+        block_documents = torch.gather(document_ids, 1, positions)
+        same_document = block_documents.unsqueeze(2).eq(block_documents.unsqueeze(1))
+        counts = (same_document & valid_blocks.unsqueeze(1)).sum(dim=-1)
+        counts = counts.to(dtype=dtype)
+        return torch.where(valid_blocks, counts, torch.zeros_like(counts))
+
     def _dpace_weight_mask(
         self,
         *,
@@ -934,12 +963,24 @@ class DFlashTrainingModel(nn.Module):
                     or not bool((dpace_anchor_count >= 0).all())
                 ):
                     raise ValueError("Invalid D-PACE sequence anchor count")
+                weight_anchor_count = dpace_anchor_count
+                if weight_anchor_count is None and document_ids is not None:
+                    block_loss_valid = torch.zeros_like(base_loss_mask)
+                    block_loss_valid.view(-1)[active_mask] = finite_loss.to(
+                        block_loss_valid.dtype
+                    )
+                    weight_anchor_count = self._dpace_document_anchor_counts(
+                        anchor_positions,
+                        block_loss_valid.gt(0).any(dim=-1),
+                        document_ids,
+                        dtype=base_loss_mask.dtype,
+                    )
                 weight_mask = self._dpace_weight_mask(
                     per_token_ce=active_loss,
                     finite_loss=finite_loss,
                     active_mask=active_mask,
                     base_loss_mask=base_loss_mask,
-                    sequence_anchor_count=dpace_anchor_count,
+                    sequence_anchor_count=weight_anchor_count,
                 )
                 flat_weights = weight_mask.view(-1)
                 active_weights = flat_weights[active_mask]

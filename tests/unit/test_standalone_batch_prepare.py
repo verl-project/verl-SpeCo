@@ -764,6 +764,13 @@ def test_owned_anchor_sampling_matches_packed_rows(tmp_path, max_packed_len, pac
     assert torch.equal(torch.random.get_rng_state(), expected_rng)
     assert counts == full["_speco_token_counts"] and len(plans) == int(keep.sum())
     assert torch.equal(vocabulary["ids"], torch.unique(full["input_ids"], sorted=True))
+    from collections import Counter
+
+    per_sample = Counter(plan["sample_index"] for plan in plans)
+    for plan in plans:
+        # Packed rows must keep the original sample's anchor count; using the
+        # physical row count would change the D-PACE normalization.
+        assert plan["dpace_anchor_count"] == per_sample[plan["sample_index"]]
     for plan in plans:
         part = prepare_owned_anchor_window(tags[plan["sample_index"]], contract, start=plan["start"], end=plan["end"],
                                            anchor=plan["anchor"], block_size=2, windows=[3],
@@ -874,6 +881,63 @@ def test_sampled_owned_windows_match_padded_batch_gradients(tmp_path):
     loader.clear_completed_batch(assigned.global_keys)
     assert all(not Path(tag["hidden_states_path"]).exists() for tag in tags)
     store.close()
+
+
+def test_dpace_packing_does_not_change_per_sample_gradient(tmp_path):
+    """Packing the same samples into one row must not change the update."""
+    from copy import deepcopy
+    from verl_speco.backends.dspark_trainer_backend import DSparkTrainingModel
+    from verl_speco.models.dspark import DSparkDraftModel
+
+    contract = _contract("DSPARK")
+    tags = [_sample(tmp_path, contract, length=6, index=index)[0] for index in range(2)]
+    unpacked = prepare_standalone_cpu_batch(tags, contract, pin_memory=False)
+    packed = prepare_standalone_cpu_batch(
+        tags, contract, pin_memory=False, packing=True, block_size=2
+    )
+    assert unpacked["input_ids"].shape == (2, 6)
+    assert packed["input_ids"].shape == (1, 12)
+    assert packed["document_ids"].tolist() == [[0] * 6 + [1] * 6]
+
+    # Sample 0 gets one anchor, sample 1 gets three, in both layouts.
+    unpacked["preselected_anchor_positions"] = torch.tensor(
+        [[1, 0, 0, 0], [1, 3, 4, 0]]
+    )
+    unpacked["preselected_anchor_keep_mask"] = torch.tensor(
+        [[True, False, False, False], [True, True, True, False]]
+    )
+    packed["preselected_anchor_positions"] = torch.tensor([[1, 7, 9, 10]])
+    packed["preselected_anchor_keep_mask"] = torch.tensor([[True, True, True, True]])
+
+    torch.manual_seed(17)
+    model = DSparkTrainingModel(
+        draft_model=DSparkDraftModel(tiny_window_config()),
+        block_size=2,
+        num_anchors=4,
+        per_position_loss_weight="dpace",
+        dpace_alpha=0.5,
+        loss_decay_gamma=0,
+        l1_loss_alpha=0.0,
+        lk_loss_alpha=0.0,
+        verifier_norm=torch.nn.LayerNorm(2),
+    ).eval()
+    local = deepcopy(model)
+    backend = dspark_reference_backend(torch.randn(32, 2))
+
+    expected = backend.compute_loss(model, unpacked, 0)
+    actual = backend.compute_loss(local, packed, 0)
+    torch.testing.assert_close(
+        expected["total_local_ploss"], actual["total_local_ploss"], rtol=2e-6, atol=2e-6
+    )
+    torch.testing.assert_close(
+        expected["local_num_tokens"], actual["local_num_tokens"]
+    )
+    expected["total_local_ploss"].backward()
+    actual["total_local_ploss"].backward()
+    for a, b in zip(model.parameters(), local.parameters(), strict=True):
+        assert (a.grad is None) == (b.grad is None)
+        if a.grad is not None:
+            torch.testing.assert_close(a.grad, b.grad, rtol=1e-5, atol=1e-7)
 
 
 @pytest.mark.parametrize("ce_target_source", ["labels", "target_argmax"])

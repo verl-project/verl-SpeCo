@@ -356,7 +356,7 @@ def prepare_owned_anchor_window(
         or max_output_bytes < 0
         or (
             dpace_anchor_count is not None
-            and (type(dpace_anchor_count) is not int or dpace_anchor_count < 1)
+            and (type(dpace_anchor_count) is not int or dpace_anchor_count < 0)
         )
     ):
         raise ValueError(
@@ -516,6 +516,26 @@ def scan_owned_anchor_inputs(
     }
 
 
+def _owned_anchor_block_is_supervised(
+    mask_row: torch.Tensor,
+    anchor: int,
+    *,
+    block_size: int,
+    label_shift: int,
+) -> bool:
+    """Mirror the model's block mask when counting D-PACE anchors.
+
+    DFlash supervises block positions 1..block_size-1 after the anchor, while
+    DSpark/DOMINO shift labels by one and require the first next-token position
+    (their prefix cumprod masks the remaining positions when it is invalid).
+    """
+    if label_shift:
+        index = anchor + 1
+        return index < mask_row.numel() and bool(mask_row[index] > 0)
+    end = min(anchor + block_size, mask_row.numel())
+    return anchor + 1 < end and bool((mask_row[anchor + 1 : end] > 0).any())
+
+
 @torch.no_grad()
 def sample_owned_anchor_windows(
     tags,
@@ -627,7 +647,10 @@ def sample_owned_anchor_windows(
     )
     positions = anchors.detach().cpu().tolist()
     active = keep.detach().cpu().tolist()
-    row_anchor_counts = [sum(row) for row in active]
+    mask_rows = masks.detach().to(device="cpu", dtype=torch.float32)
+    label_shift = int(algorithm == "DSPARK")
+    sample_anchor_counts = [0] * len(tags)
+    planned = []
     result = []
     by_row = [[] for _ in range(shape[0])]
     for index, (length, (row, offset, _, _)) in enumerate(
@@ -650,6 +673,13 @@ def sample_owned_anchor_windows(
             if len(matches) != 1:
                 raise ValueError("Sampled anchor does not identify one source document")
             offset, sample_index = matches[0]
+            if _owned_anchor_block_is_supervised(
+                mask_rows[row],
+                anchor,
+                block_size=model.block_size,
+                label_shift=label_shift,
+            ):
+                sample_anchor_counts[sample_index] += 1
             item = scans[sample_index]
             source_start, source_end = item["feature_window"]
             plan = plan_owned_anchor_windows(
@@ -657,22 +687,23 @@ def sample_owned_anchor_windows(
                 [anchor - offset],
                 [True],
                 block_size=model.block_size,
-                label_shift=int(algorithm == "DSPARK"),
+                label_shift=label_shift,
                 windows=windows,
                 world_size=1,
             )[0][0]
-            result.append(
-                {
-                    "sample_index": sample_index,
-                    "batch_row": row,
-                    "anchor_slot": slot,
-                    "anchor": source_start + plan["anchor"],
-                    "start": source_start + plan["start"],
-                    "end": source_start + plan["end"],
-                    "source_window": (source_start, source_end),
-                    "dpace_anchor_count": row_anchor_counts[row],
-                }
-            )
+            entry = {
+                "sample_index": sample_index,
+                "batch_row": row,
+                "anchor_slot": slot,
+                "anchor": source_start + plan["anchor"],
+                "start": source_start + plan["start"],
+                "end": source_start + plan["end"],
+                "source_window": (source_start, source_end),
+            }
+            result.append(entry)
+            planned.append((entry, sample_index))
+    for plan, sample_index in planned:
+        plan["dpace_anchor_count"] = sample_anchor_counts[sample_index]
     return anchors, keep, result
 
 
