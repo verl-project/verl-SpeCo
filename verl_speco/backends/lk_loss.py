@@ -105,13 +105,15 @@ def negative_log_acceptance_loss(
 ) -> torch.Tensor:
     acceptance = torch.minimum(draft_probs.float(), target_probs.float()).sum(dim=-1)
     # Select before taking the log: log(0) would produce -inf on the forward
-    # pass and can leak NaNs through the backward graph. Zero-acceptance rows
-    # contribute a finite zero loss instead of a saturated ~87 constant.
-    positive = acceptance > 0
+    # pass and can leak NaNs through the backward graph. Only exact
+    # zero-acceptance rows are mapped to a finite zero loss; non-finite rows
+    # (e.g. NaN from an upstream numeric bug) are left non-finite so the
+    # caller can still detect them instead of masking them as zero overlap.
+    zero = acceptance == 0
     log_acceptance = torch.log(
-        torch.where(positive, acceptance, torch.ones_like(acceptance))
+        torch.where(zero, torch.ones_like(acceptance), acceptance)
     )
-    return -torch.where(positive, log_acceptance, torch.zeros_like(log_acceptance))
+    return -torch.where(zero, torch.zeros_like(log_acceptance), log_acceptance)
 
 
 def negative_log_overlap_loss(

@@ -61,6 +61,16 @@ def test_negative_log_acceptance_loss_selects_before_log_on_zero_overlap():
     assert torch.isfinite(draft_probs.grad).all()
 
 
+def test_negative_log_acceptance_loss_keeps_nan_rows_visible():
+    """A NaN row must stay non-finite rather than masquerading as zero overlap."""
+    draft_probs = torch.tensor([[float("nan"), 0.0]])
+    target_probs = torch.tensor([[0.5, 0.5]])
+
+    loss = negative_log_acceptance_loss(draft_probs, target_probs)
+
+    assert torch.isnan(loss).all()
+
+
 def test_negative_log_overlap_loss_matches_log_space_overlap():
     draft_probs = torch.tensor([[0.6, 0.1, 0.3]], dtype=torch.float32)
     target_probs = torch.tensor([[0.45, 0.4, 0.15]], dtype=torch.float32)
