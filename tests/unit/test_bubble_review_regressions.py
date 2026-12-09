@@ -2239,6 +2239,7 @@ def _collection_alignment_driver(
     import hashlib
     import math
     import torch
+    from verl_speco.integration.oldlogprob_prefix import PrefixWindow
     from verl_speco.trainer.hard_sample_selection import partition_hard_candidates
     from verl_speco.trainer.scheduler import DrafterCollectionSource
 
@@ -2249,6 +2250,7 @@ def _collection_alignment_driver(
         torch=torch,
         math=math,
         hashlib=hashlib,
+        PrefixWindow=PrefixWindow,
         partition_hard_candidates=partition_hard_candidates,
         DrafterCollectionSource=DrafterCollectionSource,
         _get_nested=lambda cfg, path, default: cfg.get(path[0], default),

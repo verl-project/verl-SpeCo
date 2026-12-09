@@ -1,5 +1,7 @@
 # Uni-Agent V1 co-training on Ascend
 
+Last updated: 12/09/2026
+
 The two-node DSpark runs use the Uni-Agent task runner and the SpeCo V1
 synchronous trainer. Use two nodes with 16 Ascend dies per node, Actor TP4,
 PP1 and CP2, and vLLM-Ascend TP4. Supply the Uni-Agent runtime, datasets,
@@ -39,7 +41,7 @@ one shifted-label row. Non-padding tool and user tokens retain their
 positions in the input. The loss uses only the assistant supervision mask.
 
 The reference runs also used capture-version teacher heads, the Ascend Actor
-cache trim option, and runtime-specific veRL, TransferQueue, and vLLM-Ascend
+cache trim option, and runtime-specific verl, TransferQueue, and vLLM-Ascend
 patches. Those dependencies must be available in the deployment. Validate
 that the first scheduled update consumes Actor hidden samples, that all
 rollout workers acknowledge the draft publication, and that the next rollout
