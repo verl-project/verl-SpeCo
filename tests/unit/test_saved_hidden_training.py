@@ -787,22 +787,23 @@ def test_dflash2_tv_saved_hidden_binds_plus_last_and_rejects_aux_only(
 
     plus_last_root = tmp_path / "capture_plus_last"
     _write_capture(plus_last_root, include_final=True)
-    _, producer, consumer = pipeline(
-        (plus_last_root, target),
-        extra=(
-            "actor_rollout_ref.rollout.drafter.speculative_algorithm=DFLASH2",
-            tv_override,
-        ),
+    dflash2_overrides = (
+        "actor_rollout_ref.rollout.drafter.speculative_algorithm=DFLASH2",
+        "actor_rollout_ref.rollout.drafter.training.dflash_block_size=2",
+        "actor_rollout_ref.rollout.drafter.training.max_steps=1",
+        tv_override,
     )
+    _, producer, consumer = pipeline((plus_last_root, target), extra=dflash2_overrides)
     expected_feat = (
         consumer.actor_rollout_ref.rollout.drafter.training.transfer_queue.expected_feature
     )
     assert expected_feat.hidden_states_layout == "dflash_aux_plus_last"
 
-    _, references = asyncio.run(collect(producer))
+    stats, references = asyncio.run(collect(producer))
+    assert stats.published_count == 2
     assert len(references) == 2
     assert all(
-        ref["tag"]["hidden_states_layout"] == "dflash_aux_plus_last"
+        ref["tag"]["feature_contract"]["hidden_states_layout"] == "dflash_aux_plus_last"
         for ref in references
     )
     feature_contract = FeatureContract(
@@ -828,10 +829,4 @@ def test_dflash2_tv_saved_hidden_binds_plus_last_and_rejects_aux_only(
     aux_only_root = tmp_path / "capture_aux_only"
     _write_capture(aux_only_root, include_final=False)
     with pytest.raises(ValueError, match="final hidden"):
-        pipeline(
-            (aux_only_root, target),
-            extra=(
-                "actor_rollout_ref.rollout.drafter.speculative_algorithm=DFLASH2",
-                tv_override,
-            ),
-        )
+        pipeline((aux_only_root, target), extra=dflash2_overrides)

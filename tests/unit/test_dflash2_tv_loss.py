@@ -271,9 +271,9 @@ def test_dflash2_per_step_tv_and_hybrid_ce_tv_combine_cleanly() -> None:
     assert float(hybrid) == pytest.approx(
         0.2 * float(ce_only) + 0.8 * float(tv_only), rel=1e-5
     )
-    assert float(diag["tv_weighted_token_count"]) > 0
+    assert float(diag["tv_loss_weight_sum"]) > 0
     assert float(diag["tv_loss_sum"]) / float(
-        diag["tv_weighted_token_count"]
+        diag["tv_loss_weight_sum"]
     ) == pytest.approx(float(tv_only), rel=1e-5)
 
 
@@ -716,6 +716,126 @@ def test_enrich_dflash2_shard_last_hidden_roundtrip_and_sanity_gate(
     )
     with pytest.raises(ValueError, match="starting at position 0 or 1"):
         enrich._validate_sample_for_prefill(cropped_sample)
+
+    # Cropped rollout windows (feature_start > 0) without position_ids must fail.
+    cropped_meta_sample = DraftFeatureSample(
+        input_ids=torch.arange(4, dtype=torch.long),
+        loss_mask=torch.ones(4, dtype=torch.float32),
+        hidden_states=torch.zeros(4, n_ctx * hidden_size, dtype=torch.bfloat16),
+        position_ids=None,
+        algorithm="DFLASH2",
+        metadata={"feature_start": 6},
+    )
+    with pytest.raises(ValueError, match="Cropped-prefix"):
+        enrich._validate_sample_for_prefill(cropped_meta_sample)
+
+    # Default Python API fingerprint must cover backbone weights, not only lm_head.
+    import copy
+
+    backbone_fp_out = tmp_path / "backbone_fp_out"
+    enrich.enrich_store(
+        input_store_path=in_dir,
+        output_store_path=backbone_fp_out,
+        backbone=backbone,
+        lm_head=lm_head,
+        hidden_size=hidden_size,
+        batch_size=1,
+        max_samples_per_shard=1,
+        limit=1,
+        sanity_check_samples=1,
+        min_sanity_top5=0.9,
+    )
+    backbone_manifest_before = (backbone_fp_out / "manifest.jsonl").read_text(
+        encoding="utf-8"
+    )
+    shifted_backbone = copy.deepcopy(backbone)
+    with torch.no_grad():
+        shifted_backbone.embed_tokens.weight.mul_(2.0)
+    with pytest.raises(ValueError, match="target checkpoint fingerprint"):
+        enrich.enrich_store(
+            input_store_path=in_dir,
+            output_store_path=backbone_fp_out,
+            backbone=shifted_backbone,
+            lm_head=lm_head,
+            hidden_size=hidden_size,
+            batch_size=1,
+            max_samples_per_shard=1,
+            resume=True,
+            sanity_check_samples=1,
+            min_sanity_top5=0.9,
+        )
+    assert (backbone_fp_out / "manifest.jsonl").read_text(
+        encoding="utf-8"
+    ) == backbone_manifest_before
+
+
+def test_enrich_cli_resolves_hub_snapshot_once_and_respects_offline_flag(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import sys
+
+    pytest.importorskip("torch")
+    huggingface_hub = pytest.importorskip("huggingface_hub")
+    enrich = _load_enrich_module()
+
+    snapshot_dir = tmp_path / "cached_snapshot"
+    snapshot_dir.mkdir()
+    download_calls: list[tuple[str, bool]] = []
+
+    def _fake_snapshot_download(*, repo_id: str, local_files_only: bool) -> str:
+        download_calls.append((repo_id, local_files_only))
+        return str(snapshot_dir)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", _fake_snapshot_download)
+
+    # Local directories bypass Hub resolution completely.
+    assert (
+        enrich._resolve_target_model_dir(str(snapshot_dir), local_files_only=True)
+        == snapshot_dir
+    )
+    assert download_calls == []
+
+    fp_paths: list[Path] = []
+    load_calls: list[tuple[str, bool]] = []
+    enrich_calls: list[str] = []
+
+    def _fake_fp(path: Path) -> str:
+        fp_paths.append(path)
+        return "target-checkpoint-v1-sha256-fake"
+
+    def _fake_load(target_model_path: str, **kwargs):
+        load_calls.append((target_model_path, bool(kwargs["local_files_only"])))
+        return object(), object(), 8
+
+    def _fake_enrich_store(**kwargs):
+        enrich_calls.append(str(kwargs["target_fingerprint"]))
+        return {}
+
+    monkeypatch.setattr(enrich, "checkpoint_fingerprint", _fake_fp)
+    monkeypatch.setattr(enrich, "load_target_backbone_and_head", _fake_load)
+    monkeypatch.setattr(enrich, "enrich_store", _fake_enrich_store)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "enrich_dflash2_shard_last_hidden.py",
+            "--input-store",
+            str(tmp_path / "in"),
+            "--output-store",
+            str(tmp_path / "out"),
+            "--target-model",
+            "org/fake-target",
+            "--dtype",
+            "float32",
+            "--device",
+            "cpu",
+        ],
+    )
+    assert enrich.main() == 0
+    assert download_calls == [("org/fake-target", True)]
+    assert fp_paths == [snapshot_dir]
+    assert load_calls == [(str(snapshot_dir), True)]
+    assert enrich_calls == ["target-checkpoint-v1-sha256-fake"]
 
 
 def test_dflash2_e2e_tv_zero_front_position_weight_preserves_gradients() -> None:

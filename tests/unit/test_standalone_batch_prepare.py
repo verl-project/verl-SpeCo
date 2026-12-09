@@ -2414,7 +2414,7 @@ def test_dflash2_split_reference_windows_preserve_tv_loss_grads_and_step(
         draft_model=DFlash2DraftModel(config),
         verifier_norm=torch.nn.Identity(),
         block_size=4,
-        num_anchors=2,
+        num_anchors=1,
         loss_decay_gamma=2.0,
         ce_loss_alpha=ce_alpha,
         tv_loss_alpha=tv_alpha,
@@ -2433,6 +2433,9 @@ def test_dflash2_split_reference_windows_preserve_tv_loss_grads_and_step(
                 training={
                     "mode": "offline",
                     "feature_store": {"type": "ray_reference"},
+                    "transfer_queue": {
+                        "expected_feature": {"payload_kind": "vllm_reference"}
+                    },
                 }
             )
         )
@@ -2442,14 +2445,31 @@ def test_dflash2_split_reference_windows_preserve_tv_loss_grads_and_step(
     def make_trainer(current):
         trainer = make_cpu_trainer(current, lr=0.01, distributed=False)
         trainer.backend, trainer.config, trainer.rank = backend, backend.config, 0
-        return trainer
+        captured: dict[str, object] = {}
+
+        def _capture_pre_step():
+            denom = max(float(trainer._current_accumulation_valid_tokens), 1.0)
+            captured["loss"] = (
+                float(trainer._current_accumulation_vloss_sum)
+                + float(trainer._current_accumulation_ploss_sum)
+            ) / denom
+            captured["grads"] = {
+                name: param.grad.detach().clone()
+                for name, param in current.named_parameters()
+                if param.grad is not None
+            }
+            return torch.tensor(0.0)
+
+        trainer._clip_training_grad_norm = _capture_pre_step
+        return trainer, captured
 
     full = prepare_standalone_cpu_batch(
         tags, contract, pin_memory=False, streaming=True, packing=False, block_size=4
     )
-    # Fix deterministic anchors so full batch and split parts score identical blocks.
-    fixed_anchors = torch.tensor([[1, 5], [1, 3]], dtype=torch.long)
-    fixed_keep = torch.tensor([[True, True], [True, False]], dtype=torch.bool)
+    # Fix one deterministic anchor per row (matching DFlash2 part contract) with
+    # unequal valid tail lengths across rows (row 0: 3 drafted, row 1: 2 drafted).
+    fixed_anchors = torch.tensor([[1], [5]], dtype=torch.long)
+    fixed_keep = torch.tensor([[True], [True]], dtype=torch.bool)
     full["preselected_anchor_positions"] = fixed_anchors
     full["preselected_anchor_keep_mask"] = fixed_keep
 
@@ -2471,8 +2491,8 @@ def test_dflash2_split_reference_windows_preserve_tv_loss_grads_and_step(
         part_empty["preselected_anchor_keep_mask"]
     )
 
-    baseline = make_trainer(model)
-    split_trainer = make_trainer(split_model)
+    baseline, base_captured = make_trainer(model)
+    split_trainer, split_captured = make_trainer(split_model)
     assert asyncio.run(
         _reference_training_step_across_ranks(baseline, full, 0, device=device)
     )
@@ -2482,6 +2502,21 @@ def test_dflash2_split_reference_windows_preserve_tv_loss_grads_and_step(
         )
     )
     assert baseline.optimizer_steps_total == split_trainer.optimizer_steps_total == 1
+    assert split_captured["loss"] == pytest.approx(
+        base_captured["loss"], rel=1e-4, abs=1e-5
+    )
+    base_grads = base_captured["grads"]
+    split_grads = split_captured["grads"]
+    assert isinstance(base_grads, dict) and isinstance(split_grads, dict)
+    assert base_grads and split_grads.keys() == base_grads.keys()
+    for name, expected_grad in base_grads.items():
+        torch.testing.assert_close(
+            split_grads[name],
+            expected_grad,
+            rtol=1e-2,
+            atol=2e-3,
+            msg=f"grad:{name}",
+        )
     for name, expected in model.named_parameters():
         torch.testing.assert_close(
             split_model.get_parameter(name),

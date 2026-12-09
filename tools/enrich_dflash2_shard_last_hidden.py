@@ -34,7 +34,7 @@ from typing import Any
 
 import torch
 
-from verl_speco.checkpoint_tensor import checkpoint_fingerprint, resolve_checkpoint_path
+from verl_speco.checkpoint_tensor import checkpoint_fingerprint
 from verl_speco.models.target.target_head import TargetHead
 from verl_speco.trainer.feature_store import (
     MANIFEST_NAME,
@@ -390,14 +390,30 @@ def _shards_covering_samples(
     return covered
 
 
-def _module_weights_fingerprint(module: torch.nn.Module) -> str:
+def _resolve_target_model_dir(target_model: str, *, local_files_only: bool) -> Path:
+    """Resolve a local checkpoint dir or HF Hub ID to one concrete snapshot path."""
+    path = Path(target_model)
+    if path.is_dir():
+        return path
+    from huggingface_hub import snapshot_download
+
+    snapshot_dir = snapshot_download(
+        repo_id=target_model,
+        local_files_only=local_files_only,
+    )
+    return Path(snapshot_dir)
+
+
+def _module_weights_fingerprint(*modules: torch.nn.Module) -> str:
     digest = hashlib.sha256()
-    for name, param in sorted(module.state_dict().items()):
-        tensor = param.detach().to(device="cpu").contiguous()
-        digest.update(name.encode("utf-8"))
-        digest.update(str(tuple(tensor.shape)).encode("utf-8"))
-        digest.update(str(tensor.dtype).encode("utf-8"))
-        digest.update(tensor.reshape(-1).view(torch.uint8).numpy().tobytes())
+    for idx, module in enumerate(modules):
+        digest.update(f"module:{idx}\0".encode("utf-8"))
+        for name, param in sorted(module.state_dict().items()):
+            tensor = param.detach().to(device="cpu").contiguous()
+            digest.update(name.encode("utf-8") + b"\0")
+            digest.update(str(tuple(tensor.shape)).encode("utf-8") + b"\0")
+            digest.update(str(tensor.dtype).encode("utf-8") + b"\0")
+            digest.update(tensor.reshape(-1).view(torch.uint8).numpy().tobytes())
     return f"in-memory-sha256-{digest.hexdigest()}"
 
 
@@ -421,6 +437,13 @@ def _validate_sample_for_prefill(sample: DraftFeatureSample) -> None:
                         "offline prefill enrichment"
                     )
     meta = sample.metadata or {}
+    for start_key in ("feature_start", "_verl_feature_start", "hidden_position_start"):
+        raw_start = meta.get(start_key)
+        if raw_start is not None and int(raw_start) > 0:
+            raise ValueError(
+                "Cropped-prefix samples are not supported by offline prefill "
+                f"enrichment ({start_key}={int(raw_start)})"
+            )
     if meta.get("packed") is True or int(meta.get("num_documents", 1) or 1) > 1:
         raise ValueError(
             "Packed multi-document samples are not supported by offline prefill "
@@ -490,7 +513,7 @@ def enrich_store(
     resolved_target_fp = (
         target_fingerprint
         if target_fingerprint is not None
-        else _module_weights_fingerprint(lm_head)
+        else _module_weights_fingerprint(backbone, lm_head)
     )
     current_source_shards = _source_shard_inventory(input_store_path)
     required_shards = _shards_covering_samples(current_source_shards, len(src_keys))
@@ -740,14 +763,18 @@ def main() -> int:
         device,
         args.device_map,
     )
-    target_fp = checkpoint_fingerprint(resolve_checkpoint_path(args.target_model))
-    backbone, lm_head, hidden_size = load_target_backbone_and_head(
+    resolved_model_dir = _resolve_target_model_dir(
         args.target_model,
+        local_files_only=not args.allow_remote_hub,
+    )
+    target_fp = checkpoint_fingerprint(resolved_model_dir)
+    backbone, lm_head, hidden_size = load_target_backbone_and_head(
+        str(resolved_model_dir),
         dtype=dtype,
         device=device,
         device_map=args.device_map,
         trust_remote_code=args.trust_remote_code,
-        local_files_only=not args.allow_remote_hub,
+        local_files_only=True,
         attn_implementation=args.attn_implementation,
     )
     enrich_store(
