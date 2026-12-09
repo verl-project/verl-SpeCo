@@ -844,25 +844,49 @@ Key behaviors and constraints:
   and the store has readable usable samples that temporarily fall outside the step window
   on an early eval step, validation logs a warning and skips that evaluation and `best/`
   update cleanly without aborting training (if any shard read error occurs on an empty
-  step-window pass, validation still fails fast with `RuntimeError`; use `on_error=raise`
-  for immediate failure on partial shard errors when other batches remain usable).
-- **`best/` is inference-only (artifact-first resume)**: `<checkpoint_dir>/best`
-  contains only exported drafter weights, config, and `metadata.json` (no optimizer
-  DCP, `trainer_state`, or `standalone_integrity.json`). Always resume training from a
-  `draft_step_*` checkpoint. Best-tracker restoration runs only on genuine resume
-  (`resume_trainer_state_from_checkpoint=true` with a loaded `standalone_resume.json`
-  sidecar or restored `optimizer_steps_total > 0`), with the resume entry decision
-  synchronized across all ranks so asymmetric sidecar state fails fast without hanging;
-  a fresh run initialized from a pretrained `model_path` establishes its own best
-  baseline rather than inheriting an old run's `best/` if `checkpoint_dir` is reused
-  (using a dedicated `checkpoint_dir` per experiment is still recommended). On resume
-  with `save_best_checkpoint=true`, an artifact-first policy applies: a valid matching
-  `best/metadata.json` on disk (with canonical `best_metric_mode` and `step <=
-  initial_optimizer_step`) is the authoritative baseline (even if the resume sidecar
-  recorded a better metric not backed by `best/`), and if `best/` is missing or
-  corrupted on disk the tracker resets so the next evaluation recreates `best/`. When
-  `save_best_checkpoint=false`, resume restores the tracker from the resume sidecar and
-  leaves any existing `best/` on disk untouched.
+  step-window pass, validation still fails fast with `RuntimeError`; when `on_error=skip`
+  skips partial tail/shard read errors while other batches remain usable, validation logs
+  an explicit warning with the skipped error count — use `on_error=raise` for immediate
+  failure on strict validation sets).
+- **`best/` is inference-only (artifact-first & rollback-safe resume)**:
+  `<checkpoint_dir>/best` contains only exported drafter weights, config, and
+  `metadata.json` (no optimizer DCP, `trainer_state`, or `standalone_integrity.json`).
+  Always resume training from a `draft_step_*` checkpoint. Best-tracker restoration runs
+  only on genuine resume (`resume_trainer_state_from_checkpoint=true` with a loaded
+  `standalone_resume.json` sidecar or restored `optimizer_steps_total > 0`), with the
+  resume entry decision synchronized across all ranks so asymmetric sidecar state fails
+  fast without hanging; a fresh run initialized from a pretrained `model_path` establishes
+  its own best baseline rather than inheriting an old run's `best/` if `checkpoint_dir` is
+  reused (using a dedicated `checkpoint_dir` per experiment is still recommended). Sidecar
+  and disk-artifact bounds are handled separately on resume:
+  - **Sidecar consistency**: `standalone_resume.json` `eval_state.best_step` is validated
+    against the resumed `initial_optimizer_step` (including step `0`); any sidecar entry
+    with `best_step > initial_optimizer_step` is ignored as internally inconsistent with
+    that checkpoint.
+  - **Disk `best/` on rollback (`save_best_checkpoint=true`)**: an artifact-first policy
+    applies — a structurally complete, metric- and fingerprint-compatible
+    `best/metadata.json` on disk is the authoritative baseline (even if the resume sidecar
+    recorded a better metric not backed by `best/`), and is **preserved by default even
+    when `best/metadata.json` records a historical `step > initial_optimizer_step`** (for
+    example, rolling back to `draft_step_5` while `<checkpoint_dir>/best` holds an earlier
+    run's superior step-8 checkpoint) so a worse post-rollback evaluation cannot overwrite
+    the historical `best/`. To start a fresh `best/` baseline on a rolled-back branch, use
+    a new `checkpoint_dir` (recommended) or remove `<checkpoint_dir>/best` before resuming
+    (programmatic callers can also pass `max_disk_best_step` to
+    `restore_best_tracker_on_resume()`). If `best/` is missing or invalid on disk, the
+    tracker resets so the next evaluation recreates `best/`.
+  - **Canonical `best/metadata.json` schema**: `best/` validation requires canonical
+    lowercase `best_metric_mode` (`"min"` or `"max"`) alongside `best_metric_name`,
+    `best_metric_value`, and `step`. Every `best/` exported by standalone validation
+    writes these canonical fields; any legacy or hand-crafted `best/` missing
+    `best_metric_mode` (or using non-canonical casing) is treated as invalid during
+    recovery and resume so the tracker resets and the next validation exports a conformant
+    `best/` (or backfill `"best_metric_mode": "min"|"max"` in `best/metadata.json` before
+    resuming).
+  - When `save_best_checkpoint=false`, resume restores the tracker from the validated
+    resume sidecar (`best_step <= initial_optimizer_step`) and leaves any existing `best/`
+    on disk untouched. Startup logs and `summary["best_eval_restore"]` record the restore
+    status (`disk_best`, `sidecar`, `skipped`, or `fresh`).
 - **Directory replacement, crash recovery & exclusive ownership**: `best/` is updated
   via same-filesystem directory rename with backup (`best -> .best.prev.<id>`,
   `staging -> best`), not a cross-filesystem atomic swap. Do not concurrently share the

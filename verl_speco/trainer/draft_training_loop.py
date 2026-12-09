@@ -1218,6 +1218,7 @@ async def _run_standalone_draft_training_async(
         eval_cfg, training_cfg, rank=rank, device=trainer.runtime_device
     )
     best_tracker: BestCheckpointTracker | None = None
+    best_eval_restore: dict[str, Any] | None = None
     last_eval_metrics: dict[str, float] | None = None
     last_best_save: dict[str, Any] | None = None
     last_evaluated_step = -1
@@ -1836,7 +1837,7 @@ async def _run_standalone_draft_training_async(
                 resume_enabled
                 and (resume_metadata is not None or initial_optimizer_step > 0)
             )
-            restore_best_tracker_on_resume_across_ranks(
+            restore_info = restore_best_tracker_on_resume_across_ranks(
                 best_tracker,
                 sidecar_state=(
                     resume_metadata.get("eval_state")
@@ -1849,10 +1850,27 @@ async def _run_standalone_draft_training_async(
                 world_size=world_size,
                 device=trainer.runtime_device,
                 should_restore=should_restore_best,
-                max_step=(
-                    initial_optimizer_step if initial_optimizer_step > 0 else None
-                ),
+                sidecar_max_step=initial_optimizer_step,
             )
+            restore_status = (
+                "skipped"
+                if restore_info.get("skipped")
+                else (restore_info.get("source") or "fresh")
+            )
+            best_eval_restore = {
+                **restore_info,
+                "status": restore_status,
+            }
+            if rank == 0:
+                logger.info(
+                    "[standalone rank=%s] best eval resume status=%s "
+                    "best_artifact_present=%s best_step=%s best_value=%s",
+                    rank,
+                    restore_status,
+                    bool(best_eval_restore.get("best_artifact_present", False)),
+                    best_tracker.best_step,
+                    best_tracker.best_value,
+                )
 
         def _log_eval_metrics(eval_metrics: dict[str, float], eval_step: int) -> None:
             if training_events is not None and rank == 0:
@@ -2609,6 +2627,7 @@ async def _run_standalone_draft_training_async(
         summary["last_eval"] = last_eval_metrics
         summary["best_eval"] = best_tracker.to_resume_state()
         summary["last_best_save"] = last_best_save
+        summary["best_eval_restore"] = best_eval_restore
     return summary
 
 

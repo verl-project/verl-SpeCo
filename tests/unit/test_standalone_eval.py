@@ -56,6 +56,7 @@ from verl_speco.trainer.standalone_eval import (
     BestCheckpointTracker,
     _safe_is_complete_best_checkpoint,
     _store_has_at_least_samples,
+    all_ranks_agree,
     build_validation_store_and_loader,
     compute_eval_config_fingerprint,
     evaluate_standalone_drafter,
@@ -2625,7 +2626,7 @@ def _gloo_restore_best_tracker_error_sync_worker(rank, port, best_dir_str, resul
         ok_tracker = BestCheckpointTracker(
             "val/loss", "min", config_fingerprint="fp-sync"
         )
-        restore_best_tracker_on_resume_across_ranks(
+        ok_res = restore_best_tracker_on_resume_across_ranks(
             ok_tracker,
             sidecar_state=None,
             best_ckpt_dir=best_dir_str,
@@ -2635,6 +2636,13 @@ def _gloo_restore_best_tracker_error_sync_worker(rank, port, best_dir_str, resul
             device=torch.device("cpu"),
         )
         ok_state = (ok_tracker.best_step, ok_tracker.best_value)
+
+        # 1b) all_ranks_agree helper covers all True, all False, and mixed disagreement.
+        agree_results = (
+            all_ranks_agree(True, torch.device("cpu")),
+            all_ranks_agree(False, torch.device("cpu")),
+            all_ranks_agree(rank == 0, torch.device("cpu")),
+        )
 
         # 2) Failure path: rank 0 raises inside restore_best_tracker_on_resume
         #    (malformed sidecar_state -> ValueError) -> rank 1 exits cleanly via
@@ -2707,6 +2715,8 @@ def _gloo_restore_best_tracker_error_sync_worker(rank, port, best_dir_str, resul
             (
                 rank,
                 ok_state,
+                ok_res,
+                agree_results,
                 err_msg,
                 cause_type,
                 asym_err,
@@ -2720,6 +2730,8 @@ def _gloo_restore_best_tracker_error_sync_worker(rank, port, best_dir_str, resul
     not torch.distributed.is_gloo_available(), reason="Gloo is unavailable"
 )
 def test_distributed_restore_best_tracker_rank0_error_does_not_hang(tmp_path):
+    assert all_ranks_agree(True, torch.device("cpu")) is True
+    assert all_ranks_agree(False, torch.device("cpu")) is True
     best_dir = _write_fake_best_dir(
         tmp_path / "best",
         step=4,
@@ -2735,6 +2747,8 @@ def test_distributed_restore_best_tracker_rank0_error_does_not_hang(tmp_path):
     for (
         rank,
         ok_state,
+        ok_res,
+        agree_results,
         err_msg,
         cause_type,
         asym_err,
@@ -2743,6 +2757,12 @@ def test_distributed_restore_best_tracker_rank0_error_does_not_hang(tmp_path):
     ) in rows:
         assert ok_state[0] == 4
         assert ok_state[1] == pytest.approx(0.25)
+        assert ok_res == {
+            "source": "disk_best",
+            "best_artifact_present": True,
+            "skipped": False,
+        }
+        assert agree_results == (True, True, False)
         assert err_msg is not None and "rank 0" in err_msg
         if rank == 0:
             assert cause_type == "ValueError"
@@ -3024,7 +3044,11 @@ def test_r4_step_window_corrupt_shard_fails_fast_and_canonical_mode_and_max_step
     )
     assert not _safe_is_complete_best_checkpoint(bad_missing)
 
-    # 3) restore_best_tracker_on_resume rejects future best_step > max_step.
+    # 3) restore_best_tracker_on_resume separates sidecar consistency from
+    #    rollback disk best/ preservation:
+    #    - Sidecar best_step > sidecar_max_step (including at step 0) is rejected.
+    #    - Structurally complete historical disk best/ (step 12 > resumed step 4)
+    #      is preserved by default unless max_disk_best_step is explicitly capped.
     future_best = _write_fake_best_dir(
         tmp_path / "best_future",
         step=12,
@@ -3032,15 +3056,66 @@ def test_r4_step_window_corrupt_shard_fails_fast_and_canonical_mode_and_max_step
         metric_value=0.1,
         fingerprint="fp-max",
     )
+    bad_sidecar = {
+        "metric_name": "val/loss",
+        "mode": "min",
+        "best_value": 0.2,
+        "best_step": 8,
+        "config_fingerprint": "fp-max",
+    }
+    tr_sidecar = BestCheckpointTracker("val/loss", "min", config_fingerprint="fp-max")
+    res_bad_sc = restore_best_tracker_on_resume(
+        tr_sidecar,
+        sidecar_state=bad_sidecar,
+        best_ckpt_dir=None,
+        save_best_checkpoint=False,
+        sidecar_max_step=4,
+    )
+    assert res_bad_sc == {"source": None, "best_artifact_present": False}
+    assert tr_sidecar.best_step is None and tr_sidecar.best_value is None
+
+    # Step-0 sidecar validation: best_step > 0 rejected, best_step == 0 accepted.
+    res_step0_bad = restore_best_tracker_on_resume(
+        tr_sidecar,
+        sidecar_state=bad_sidecar,
+        best_ckpt_dir=None,
+        save_best_checkpoint=False,
+        sidecar_max_step=0,
+    )
+    assert res_step0_bad == {"source": None, "best_artifact_present": False}
+    assert tr_sidecar.best_step is None
+    res_step0_ok = restore_best_tracker_on_resume(
+        tr_sidecar,
+        sidecar_state={**bad_sidecar, "best_step": 0},
+        best_ckpt_dir=None,
+        save_best_checkpoint=False,
+        sidecar_max_step=0,
+    )
+    assert res_step0_ok == {"source": "sidecar", "best_artifact_present": False}
+    assert tr_sidecar.best_step == 0 and tr_sidecar.best_value == pytest.approx(0.2)
+
+    # Default rollback resume preserves complete historical disk best/ (step 12 > 4).
     tr = BestCheckpointTracker("val/loss", "min", config_fingerprint="fp-max")
-    res_future = restore_best_tracker_on_resume(
+    res_preserved = restore_best_tracker_on_resume(
+        tr,
+        sidecar_state=bad_sidecar,
+        best_ckpt_dir=future_best,
+        save_best_checkpoint=True,
+        sidecar_max_step=4,
+    )
+    assert res_preserved == {"source": "disk_best", "best_artifact_present": True}
+    assert tr.best_step == 12 and tr.best_value == pytest.approx(0.1)
+
+    # Explicit max_disk_best_step=4 caps/resets historical disk best/ if requested.
+    res_capped = restore_best_tracker_on_resume(
         tr,
         sidecar_state=None,
         best_ckpt_dir=future_best,
         save_best_checkpoint=True,
-        max_step=4,
+        sidecar_max_step=4,
+        max_disk_best_step=4,
     )
-    assert res_future == {"source": None, "best_artifact_present": False}
+    assert res_capped == {"source": None, "best_artifact_present": False}
     assert tr.best_step is None and tr.best_value is None
 
     res_ok = restore_best_tracker_on_resume(
@@ -3048,7 +3123,186 @@ def test_r4_step_window_corrupt_shard_fails_fast_and_canonical_mode_and_max_step
         sidecar_state=None,
         best_ckpt_dir=future_best,
         save_best_checkpoint=True,
-        max_step=12,
+        sidecar_max_step=12,
+        max_disk_best_step=12,
     )
     assert res_ok == {"source": "disk_best", "best_artifact_present": True}
     assert tr.best_step == 12 and tr.best_value == pytest.approx(0.1)
+
+
+def test_r5_rollback_preserves_disk_best_partial_read_warning_and_restore_summary(
+    tmp_path, monkeypatch, caplog
+):
+    train_dir = _write_feature_store(tmp_path / "train", 16)
+    val_dir = _write_feature_store(tmp_path / "val", 2, value_scale=0.5)
+    ckpt_dir = tmp_path / "ckpts_rollback"
+
+    # 1) Initial run reaches step 8: saves draft_step_4 (val/loss=0.30) and updates
+    #    best/ at step 8 (val/loss=0.10). Fresh run records restore status="skipped".
+    summary1, _, _, _ = _run_loop_with_fake_trainer(
+        monkeypatch,
+        train_dir=train_dir,
+        val_dir=val_dir,
+        ckpt_dir=ckpt_dir,
+        eval_interval=4,
+        save_interval=4,
+        max_steps=8,
+        eval_losses=[0.30, 0.10],
+    )
+    assert summary1["best_eval_restore"] == {
+        "source": None,
+        "best_artifact_present": False,
+        "skipped": True,
+        "status": "skipped",
+    }
+    assert summary1["best_eval"]["best_step"] == 8
+    assert summary1["best_eval"]["best_value"] == pytest.approx(0.10)
+    assert get_drafter_checkpoint_step(ckpt_dir / "best") == 8
+    best_weights_step8 = (ckpt_dir / "best" / "pytorch_model.bin").read_bytes()
+
+    # 2) Rollback resume from draft_step_4 (step 4 < disk best step 8) with a worse
+    #    eval (0.45@step_6): preserves historical best/ (0.10@step_8) and records
+    #    restore status="disk_best" in summary and logs.
+    caplog.clear()
+    with caplog.at_level("INFO", logger="verl_speco.trainer"):
+        summary_rb, _, _, _ = _run_loop_with_fake_trainer(
+            monkeypatch,
+            train_dir=train_dir,
+            val_dir=val_dir,
+            ckpt_dir=ckpt_dir,
+            eval_interval=2,
+            save_interval=0,
+            max_steps=6,
+            resume_path=ckpt_dir / "draft_step_4",
+            initial_step=4,
+            eval_losses=[0.45],
+        )
+    assert summary_rb["best_eval_restore"] == {
+        "source": "disk_best",
+        "best_artifact_present": True,
+        "skipped": False,
+        "status": "disk_best",
+    }
+    assert summary_rb["best_eval"]["best_step"] == 8
+    assert summary_rb["best_eval"]["best_value"] == pytest.approx(0.10)
+    assert get_drafter_checkpoint_step(ckpt_dir / "best") == 8
+    assert (ckpt_dir / "best" / "pytorch_model.bin").read_bytes() == best_weights_step8
+    assert any(
+        "preserving historical disk best artifact" in rec.message
+        for rec in caplog.records
+    )
+    assert any(
+        "best eval resume status=disk_best" in rec.message for rec in caplog.records
+    )
+
+    # 3) Resume with save_best_checkpoint=False records status="sidecar"; resume with
+    #    save_best_checkpoint=True after removing best/ records status="fresh".
+    summary_sc, _, _, _ = _run_loop_with_fake_trainer(
+        monkeypatch,
+        train_dir=train_dir,
+        val_dir=val_dir,
+        ckpt_dir=ckpt_dir,
+        eval_interval=2,
+        save_interval=0,
+        max_steps=6,
+        save_best_checkpoint=False,
+        resume_path=ckpt_dir / "draft_step_4",
+        initial_step=4,
+        eval_losses=[0.50],
+    )
+    assert summary_sc["best_eval_restore"] == {
+        "source": "sidecar",
+        "best_artifact_present": False,
+        "skipped": False,
+        "status": "sidecar",
+    }
+    assert summary_sc["best_eval"]["best_step"] == 4
+    assert summary_sc["best_eval"]["best_value"] == pytest.approx(0.30)
+
+    shutil.rmtree(ckpt_dir / "best")
+    summary_fresh, _, _, _ = _run_loop_with_fake_trainer(
+        monkeypatch,
+        train_dir=train_dir,
+        val_dir=val_dir,
+        ckpt_dir=ckpt_dir,
+        eval_interval=2,
+        save_interval=0,
+        max_steps=6,
+        save_best_checkpoint=True,
+        resume_path=ckpt_dir / "draft_step_4",
+        initial_step=4,
+        eval_losses=[0.50],
+    )
+    assert summary_fresh["best_eval_restore"] == {
+        "source": None,
+        "best_artifact_present": False,
+        "skipped": False,
+        "status": "fresh",
+    }
+    assert summary_fresh["best_eval"]["best_step"] == 6
+    assert summary_fresh["best_eval"]["best_value"] == pytest.approx(0.50)
+
+    # 4) Partial tail shard read errors under on_error=skip emit an explicit warning
+    #    even when earlier shards produce usable validation batches.
+    partial_val = tmp_path / "val_partial_corrupt"
+    p_writer = TorchShardFeatureStore(
+        partial_val,
+        max_samples_per_shard=2,
+        read_only=False,
+        metadata={"target_model_name_or_path": "unit-target"},
+    )
+    p_writer.write_many(
+        [
+            DraftFeatureSample(
+                input_ids=torch.tensor([1, 2, 3, 4], dtype=torch.long),
+                loss_mask=torch.tensor([0.0, 1.0, 1.0, 1.0], dtype=torch.float32),
+                hidden_states=torch.full((4, 4), 0.5),
+            )
+            for _ in range(4)
+        ]
+    )
+    p_writer.close()
+    (partial_val / "shard_000001.pt").write_bytes(b"corrupt-tail-shard-payload")
+
+    p_cfg = parse_standalone_eval_config(
+        {
+            "eval_interval_steps": 2,
+            "val_feature_store": {
+                "type": "torch_shard",
+                "path": str(partial_val),
+                "on_error": "skip",
+            },
+        }
+    )
+    assert p_cfg is not None
+    p_store, p_loader = build_validation_store_and_loader(
+        p_cfg, {"batch_size_per_gpu": 2}, rank=0, world_size=1
+    )
+    try:
+        trainer = SimpleNamespace(
+            model=_TinyPretrainedModel(),
+            backend=_StochasticBackend(eval_losses=[0.25]),
+            runtime_device=torch.device("cpu"),
+            prepare_training_batch_from_samples=lambda batch_samples, step=None: {
+                "input_ids": torch.stack([s.input_ids for s in batch_samples]),
+                "loss_mask": torch.stack([s.loss_mask for s in batch_samples]),
+                "hidden_states": torch.stack([s.hidden_states for s in batch_samples]),
+            },
+        )
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="verl_speco.trainer.standalone_eval"):
+            metrics = evaluate_standalone_drafter(
+                trainer,
+                p_loader,
+                step=2,
+                device=torch.device("cpu"),
+            )
+        assert metrics["val/batches"] == pytest.approx(1.0)
+        assert metrics["val/loss"] == pytest.approx(0.25)
+        assert any(
+            "skipped 2 shard read error(s)" in rec.message
+            and "on_error=raise" in rec.message
+            for rec in caplog.records
+        )
+    finally:
+        p_store.close()
