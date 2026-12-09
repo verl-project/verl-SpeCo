@@ -62,6 +62,12 @@ on:
           - examples/run_qwen3.6-35b-a3b_drafter_dspark_separate_training.sh
           - examples/run_qwen3-8b_v1_hard_freeze_longrun_drafter_dspark_vllm_npu.sh
           - examples/run_qwen3-8b_v1_hard_freeze_smoke_drafter_dspark_vllm_npu.sh
+          - examples/run_qwen3-4b-opd_v1_drafter_dflash_colocate_async_vllm.sh
+          - examples/run_qwen3-4b-opd_v1_drafter_dflash_separate_async_vllm.sh
+          - examples/run_qwen3-4b-opd_v1_drafter_dspark_colocate_async_vllm.sh
+          - examples/run_qwen3-4b-opd_v1_drafter_dspark_separate_async_vllm.sh
+          - examples/run_qwen3-8b-opd_v1_drafter_dflash_vllm.sh
+          - examples/run_qwen3-8b-opd_v1_drafter_dspark_vllm.sh
       npu_image:
         description: NPU runtime image; use a compatible image for SGLang, VeOmni or native MRV2
         required: true

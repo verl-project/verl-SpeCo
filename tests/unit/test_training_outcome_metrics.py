@@ -258,3 +258,39 @@ def test_history_partial_success_preserves_terminal_failure_metric() -> None:
     )
     assert outcome.metrics["drafter/dspark_history_teacher_version_error"] == 1
     assert outcome.metrics["drafter/dspark_history_samples_without_head_rank_max"] == 4
+
+
+def test_from_execution_forwards_draft_opd_metrics_for_both_backends() -> None:
+    plan = _plan()
+    expected = {
+        f"{backend}/opd/{name}": float(index + 1)
+        for backend in ("dflash", "dspark")
+        for index, name in enumerate(
+            ("loss", "trace_blocks", "random_blocks", "visible_tokens", "batch_count")
+        )
+    }
+    outcome = TrainingOutcome.from_execution(
+        ExecutionOutcome(raw_results=[_result(**expected)], elapsed_sec=1.0),
+        runtime_state=_running_state(plan),
+        plan=plan,
+    )
+    for key, value in expected.items():
+        assert outcome.metrics[key] == value
+    assert "dspark/opd/not_a_metric" not in _forward_block_metrics(
+        [{"dspark/opd/not_a_metric": 1, "dspark/other/trace_blocks": 2}]
+    )
+
+
+def test_replay_filter_counters_survive_training_outcome():
+    assert _forward_block_metrics([
+        {"opd/replay_skipped_legacy": 3, "opd/replay_eligible": 7},
+        {"opd/replay_skipped_legacy": 1, "opd/replay_eligible": 5},
+    ]) == {"opd/replay_skipped_legacy": 2, "opd/replay_eligible": 6}
+
+
+def test_replay_counts_are_explicit_per_worker_means():
+    metrics = _forward_block_metrics([
+        {"opd/replay_candidates": 4, "opd/replay_eligible": 2, "opd/replay_skipped_legacy": 2},
+        {"opd/replay_candidates": 8, "opd/replay_eligible": 6, "opd/replay_skipped_legacy": 2},
+    ])
+    assert metrics == {"opd/replay_candidates": 6.0, "opd/replay_eligible": 4.0, "opd/replay_skipped_legacy": 2.0}

@@ -69,6 +69,7 @@ def trainer_class(device_name):
         "_restore_parked_target_lm_head",
         "_dspark_history_collective",
         "_filter_dspark_history_samples",
+        "_filter_opd_training_data",
         "_filter_training_data_by_step",
         "get_training_data_status",
         "_prune_dspark_history_heads",
@@ -99,7 +100,8 @@ def trainer_class(device_name):
 
 
 @pytest.mark.parametrize("versions", [(), (1,)])
-def test_history_status_only_counts_samples_with_their_head(versions):
+@pytest.mark.parametrize("draft_opd", [False, True])
+def test_history_status_only_counts_samples_with_their_head(versions, draft_opd):
     trainer = trainer_class("cpu")()
     trainer.config = SimpleNamespace(
         rollout=SimpleNamespace(drafter=SimpleNamespace(training={}))
@@ -118,12 +120,23 @@ def test_history_status_only_counts_samples_with_their_head(versions):
         trainer.data_buffer.update_rl_step(step)
         trainer.data_buffer.add_batch({"target_version": step, "loss_tokens": step})
 
+    if draft_opd:
+        # These legacy samples lack the verify trace required by Draft-OPD.
+        trainer.opd_drafter_revision = 0
+    expected = () if draft_opd else versions
     status = trainer.get_training_data_status(sample_last_n_steps=2)
 
     assert status["buffer_samples"] == 2
-    assert status["trainable_samples"] == status["trainable_batches"] == len(versions)
-    assert status["trainable_valid_tokens"] == sum(versions)
-    assert status["newest_sample_step"] == (1 if versions else None)
+    assert status["trainable_samples"] == status["trainable_batches"] == len(expected)
+    assert status["trainable_valid_tokens"] == sum(expected)
+    assert status["newest_sample_step"] == (1 if expected else None)
+    if draft_opd:
+        trainer._dspark_history_samples_without_head = 0
+        trainer._dspark_history_selected_samples = 0
+        trainer.training_steps = 0
+        assert not asyncio.run(trainer._train_dspark_history_step(2, None, None))
+        assert trainer._dspark_history_selected_samples == 0
+        assert trainer._opd_replay_filter_counts.get("replay_skipped_legacy", 0) == len(versions)
 
 
 def test_parked_head_retains_its_exact_snapshot_through_pruning(monkeypatch):

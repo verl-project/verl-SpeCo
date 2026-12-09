@@ -105,6 +105,7 @@ from verl_speco.integration.vllm_runtime import (
 )
 from verl_speco.rl_insight_bridge import trace_state as _rl_insight_trace_state
 from verl_speco.trainer.bubble_profiler import inject_bubble_metrics
+from verl_speco.trainer.collection_config import resolve_oldlogprob_window_train_rows
 from verl_speco.trainer.data_buffer import dspark_history_window
 from verl_speco.trainer.hard_sample_selection import partition_hard_candidates
 from verl_speco.trainer.standalone_resume import parse_bool_setting
@@ -4894,10 +4895,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
 
     @staticmethod
     def _speco_oldlogprob_window_train_rows(training_cfg) -> int:
-        window_rows = training_cfg.get("hidden_state_window_tokens_per_sample")
-        if window_rows is None:
-            window_rows = training_cfg.get("hidden_state_window_min_rows", 64)
-        return int(window_rows or 0)
+        return resolve_oldlogprob_window_train_rows(training_cfg)
 
     @staticmethod
     def _speco_oldlogprob_window_mode(training_cfg) -> str:
@@ -5255,6 +5253,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
     def _speco_build_oldlogprob_collect_plan(
         self, batch: DataProto
     ) -> dict[str, Any] | None:
+        self._speco_last_oldlogprob_padding_skipped = 0
+        self._speco_last_opd_stale_samples_skipped = {
+            "stale_samples_skipped_policy": 0,
+            "stale_samples_skipped_drafter": 0,
+        }
         if not self._speco_oldlogprob_collection_enabled():
             return None
         collection_plan = self._speco_plan_drafter_collection(
@@ -5434,6 +5437,21 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
 
         candidate_count = 0
         short_response_skipped = 0
+        padding_skipped = 0
+        non_tensor = getattr(batch, "non_tensor_batch", {}) or {}
+        padding_rows = non_tensor.get("_speco_v1_is_padding", [False] * batch_size)
+        opd = training_cfg.get("drafter_opd") or {}
+        lag_filters = [
+            (
+                axis,
+                non_tensor[f"_speco_opd_{axis}_lag"],
+                opd.get(f"max_{axis}_staleness", 0),
+            )
+            for axis in ("policy", "drafter")
+            if f"_speco_opd_{axis}_lag" in non_tensor
+        ]
+        if len(padding_rows) != batch_size:
+            raise ValueError("_speco_v1_is_padding must have one flag per batch row")
         selected_count = 0
         candidates: list[dict[str, Any]] = []
         for batch_idx in range(batch_size):
@@ -5452,10 +5470,22 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 )
             prompt_lens.append(prompt_len)
             response_lens.append(response_len)
+            if bool(padding_rows[batch_idx]):
+                padding_skipped += 1
+                continue
             if prompt_len <= 0:
                 continue
             if response_len < hidden_rows:
                 short_response_skipped += 1
+                continue
+            stale = False
+            for axis, lag, limit in lag_filters:
+                if lag[batch_idx] > limit:
+                    self._speco_last_opd_stale_samples_skipped[
+                        f"stale_samples_skipped_{axis}"
+                    ] += 1
+                    stale = True
+            if stale:
                 continue
             candidate_count += 1
             sample_key = f"{step_key}:{batch_idx}:{prompt_len}:{response_len}"
@@ -5671,6 +5701,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         self._speco_last_raw_drafter_samples = candidate_count
         self._speco_last_oldlogprob_candidate_samples = candidate_count
         self._speco_last_oldlogprob_short_response_skipped = short_response_skipped
+        self._speco_last_oldlogprob_padding_skipped = padding_skipped
         self._speco_last_oldlogprob_planned_samples = selected_count
         if selected_count <= 0:
             return None
@@ -7025,11 +7056,23 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             if reference_transport
             else {}
         )
-        payload_refs = get_actor_lm_head_weight(
-            row_indices,
-            keep_model_on_device=keep_actor_model_on_device,
-            **reference_kwargs,
+        cached_head = (
+            self.__dict__.get("_speco_v1_opd_head_payload")
+            if self.__dict__.get("_speco_v1_opd_head_version") == int(self.global_steps)
+            else None
         )
+        if cached_head is not None:
+            if row_indices is not None or async_head_only:
+                raise ValueError(
+                    "Draft-OPD cached proximal head requires full synchronous export"
+                )
+            payload_refs = [cached_head]
+        else:
+            payload_refs = get_actor_lm_head_weight(
+                row_indices,
+                keep_model_on_device=keep_actor_model_on_device,
+                **reference_kwargs,
+            )
         fetch_submit_elapsed = time.perf_counter() - fetch_started
         bubble_prefetch = (
             training_plan is None

@@ -3200,11 +3200,21 @@ def patch_vllm_request_acceptance_stats() -> bool:
                 snapshots = snapshot_verify_step(
                     self, scheduler_output, model_runner_output
                 )
-            engine_core_outputs = original_update_from_output(
-                self, scheduler_output, model_runner_output
-            )
+            # Scheduler error handling can finish requests before constructing
+            # their terminal outputs. Keep their counters until those outputs
+            # carry the summary, including the last verification step.
+            update_depth = getattr(self, "_speco_request_stats_update_depth", 0)
+            self._speco_request_stats_update_depth = update_depth + 1
+            try:
+                engine_core_outputs = original_update_from_output(
+                    self, scheduler_output, model_runner_output
+                )
+            finally:
+                self._speco_request_stats_update_depth = update_depth
             if capture:
                 from verl_speco.integration.verify_trace import (
+                    TRACE_DELTA_KEY,
+                    TRACE_KEY,
                     finish_verify_step,
                 )
 
@@ -3235,16 +3245,69 @@ def patch_vllm_request_acceptance_stats() -> bool:
                         is_finished = bool(
                             getattr(engine_core_output, "finished", False)
                         )
-                        if (
-                            not is_finished
-                            and getattr(engine_core_output, "finish_reason", None)
-                            is None
-                        ):
-                            continue
                         request_id = getattr(engine_core_output, "request_id", None)
-                        if request_id is not None:
+                        if request_id is None:
+                            continue
+                        if (
+                            is_finished
+                            or getattr(engine_core_output, "finish_reason", None)
+                            is not None
+                        ):
                             finished_outputs.append(
                                 (str(request_id), engine_core_output)
+                            )
+                        elif capture and engine_core_output.new_token_ids:
+                            trace = traces.get(request_id)
+                            if trace is not None:
+                                # A core-generated abort can bypass the scheduler's
+                                # terminal output. Mirror each emitted step once so
+                                # RequestState can finalize the delivered prefix.
+                                request = self.requests.get(request_id)
+                                initialized = bool(
+                                    getattr(
+                                        request,
+                                        "_speco_trace_header_initialized",
+                                        False,
+                                    )
+                                )
+                                delta = {
+                                    "response_length": trace["response_length"],
+                                    "steps": trace["steps"][-1:],
+                                }
+                                if not initialized:
+                                    delta.update(
+                                        {
+                                            key: trace[key]
+                                            for key in (
+                                                "layout",
+                                                "num_spec_tokens",
+                                                "prompt_length",
+                                            )
+                                        }
+                                    )
+                                _attach_vllm_request_stats_to_trace_headers(
+                                    engine_core_output, {TRACE_DELTA_KEY: delta}
+                                )
+                                if request is not None:
+                                    request._speco_trace_header_initialized = True
+                        elif not capture and engine_core_output.new_token_ids:
+                            # Native abort outputs bypass Scheduler.update_from_output.
+                            # Retain cumulative counters in the frontend for the
+                            # delivered prefix even when Draft-OPD capture is off.
+                            item = _speco_vllm_request_stats_store(self).get(
+                                str(request_id), {}
+                            )
+                            _attach_vllm_request_stats_to_trace_headers(
+                                engine_core_output,
+                                {
+                                    key: item.get(key, 0)
+                                    for key in (
+                                        "verify_rounds",
+                                        "draft_tokens",
+                                        "accepted_tokens",
+                                        "invalid_spec_tokens",
+                                    )
+                                },
                             )
                 if finished_outputs:
                     summaries, _ = _pop_vllm_request_stats_for_ids(
@@ -3270,6 +3333,69 @@ def patch_vllm_request_acceptance_stats() -> bool:
             original_update_from_output,
         )
         Scheduler.update_from_output = patched_update_from_output
+
+    original_finish_requests = getattr(Scheduler, "finish_requests", None)
+    if callable(original_finish_requests) and not getattr(
+        original_finish_requests, "_speco_request_acceptance_stats", False
+    ):
+
+        def patched_finish_requests(self, request_ids, *args, **kwargs):
+            store = getattr(self, "_speco_vllm_request_accept_stats", None)
+            if not isinstance(store, dict) or not store:
+                # No evidence to move: preserve upstream inputs/return value and
+                # avoid scanning requests at every pause/sleep boundary.
+                return original_finish_requests(self, request_ids, *args, **kwargs)
+            # None means finish all (EngineCore pause/sleep with mode=abort).
+            # Preserve it for upstream; materialize only explicit ID iterables.
+            ids = (
+                None
+                if request_ids is None
+                else [request_ids]
+                if isinstance(request_ids, str)
+                else list(request_ids)
+            )
+            updating = bool(getattr(self, "_speco_request_stats_update_depth", 0))
+            requests = getattr(self, "requests", {})
+            # Older schedulers return None. Retain request objects so we can
+            # identify actual completions and preserve their core-output headers.
+            before = (
+                {
+                    rid: requests[rid]
+                    for rid in (requests if ids is None else ids)
+                    if rid in requests
+                }
+                if not updating
+                else {}
+            )
+            result = original_finish_requests(self, ids, *args, **kwargs)
+            if updating:
+                # patched_update_from_output attaches and consumes the summary.
+                return result
+            if result is not None:
+                completed = {request.request_id: request for request in result}
+            else:
+                remaining = getattr(self, "requests", {})
+                completed = {
+                    rid: request
+                    for rid, request in before.items()
+                    if rid not in remaining
+                    or (
+                        callable(getattr(request, "is_finished", None))
+                        and request.is_finished()
+                    )
+                }
+            # This finalizes actual requests, not arbitrary store entries.
+            # A previously removed ID can still await a terminal output or the
+            # scheduler's finished-ID release signal; do not discard its stats.
+            summaries, _ = _pop_vllm_request_stats_for_ids(self, completed)
+            for rid, summary in summaries.items():
+                # External finishes can still produce core terminal outputs.
+                # Move evidence to their headers before releasing the store.
+                _attach_vllm_request_stats_to_trace_headers(completed[rid], summary)
+            return result
+
+        setattr(patched_finish_requests, "_speco_request_acceptance_stats", True)
+        Scheduler.finish_requests = patched_finish_requests
 
     original_schedule = getattr(Scheduler, "schedule", None)
     if callable(original_schedule) and not getattr(
@@ -3304,6 +3430,8 @@ def patch_vllm_request_acceptance_stats() -> bool:
     ):
 
         def patched_process_outputs(self, engine_core_outputs, *args, **kwargs):
+            from verl_speco.integration.verify_trace import TRACE_DELTA_KEY, TRACE_KEY
+
             try:
                 for engine_core_output in engine_core_outputs:
                     request_id = getattr(engine_core_output, "request_id", None)
@@ -3321,11 +3449,19 @@ def patch_vllm_request_acceptance_stats() -> bool:
                     summary = _decode_vllm_request_stats_trace_header(
                         trace_headers.get(SPECO_VLLM_REQUEST_STATS_TRACE_HEADER)
                     )
+                    if summary and TRACE_DELTA_KEY in summary:
+                        delta = summary[TRACE_DELTA_KEY]
+                        prefix = getattr(req_state, TRACE_KEY, None)
+                        if prefix is None:
+                            setattr(req_state, TRACE_KEY, delta)
+                        else:
+                            prefix["steps"].extend(delta["steps"])
+                            prefix["response_length"] = delta["response_length"]
                     wire = trace_headers.get(SPECOPD_TRACE_KEY)
                     if wire is not None:
                         summary = dict(summary or {})
                         summary[PROPOSAL_KEY] = wire
-                    if summary:
+                    if summary and (TRACE_DELTA_KEY not in summary or wire is not None):
                         setattr(
                             req_state, "_speco_vllm_request_accept_summary", summary
                         )
@@ -3351,10 +3487,25 @@ def patch_vllm_request_acceptance_stats() -> bool:
     ):
 
         def patched_make_request_output(self, *args, **kwargs):
+            from verl_speco.integration.verify_trace import TRACE_KEY
+
             request_output = original_make_request_output(self, *args, **kwargs)
             if request_output is None:
                 return request_output
             summary = getattr(self, "_speco_vllm_request_accept_summary", None)
+            if summary is None and getattr(request_output, "finished", False):
+                prefix = getattr(self, TRACE_KEY, None)
+                if prefix is not None:
+                    summary = {
+                        TRACE_KEY: prefix,
+                        "verify_rounds": sum(
+                            step["drafts"] > 0 for step in prefix["steps"]
+                        ),
+                        "draft_tokens": sum(step["drafts"] for step in prefix["steps"]),
+                        "accepted_tokens": sum(
+                            step["accepted"] for step in prefix["steps"]
+                        ),
+                    }
             if not isinstance(summary, dict) or not summary:
                 return request_output
             request_id = getattr(request_output, "request_id", None) or getattr(
@@ -3369,6 +3520,8 @@ def patch_vllm_request_acceptance_stats() -> bool:
                 _set_vllm_request_stats_on_output(
                     request_output, summaries, completion_order
                 )
+                if not getattr(request_output, "finished", True):
+                    return request_output
                 _stage_vllm_request_stats_for_rollout_output(
                     request_id, summaries, completion_order
                 )
@@ -4248,8 +4401,46 @@ class _SpecoVLLMHttpServerMixin:
     async def speco_close_rollout_admission(self):
         self._speco_rollout_admission().close()
 
-    async def speco_wait_rollout_idle(self):
-        await self._speco_rollout_admission().wait_idle()
+    async def speco_wait_rollout_idle(
+        self, abort_racing_requests=False, timeout_s=None
+    ):
+        import asyncio
+        import math
+
+        if timeout_s is None:
+            if not abort_racing_requests:
+                # Bubble's admitted requests are allowed to finish naturally.
+                await self._speco_rollout_admission().wait_idle()
+                return
+            timeout_s = 120.0
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError("rollout drain timeout_s must be finite and positive")
+        admission = self._speco_rollout_admission()
+
+        async def drain():
+            if not abort_racing_requests:
+                await admission.wait_idle()
+                return
+            while True:
+                try:
+                    await asyncio.wait_for(admission.wait_idle(), timeout=0.05)
+                    return
+                except asyncio.TimeoutError:
+                    result = await self.abort_all_requests(reset_prefix_cache=False)
+                    if result and result.get("error"):
+                        raise RuntimeError(
+                            f"Unable to drain Draft-OPD rollout: {result['error']}"
+                        )
+
+        try:
+            await asyncio.wait_for(drain(), timeout=timeout_s)
+        except asyncio.TimeoutError as exc:
+            raise RuntimeError(
+                f"Rollout drain timed out after {timeout_s}s; "
+                f"active_requests={admission.active_requests}; "
+                f"target_revision={getattr(self, 'global_steps', None)}; "
+                f"drafter_revision={getattr(self, '_speco_serving_drafter_revision', None)}"
+            ) from exc
 
     async def speco_resume_rollout_admission(self):
         self._speco_rollout_admission().resume()
@@ -4505,7 +4696,6 @@ async def _speco_generate_with_request_stats_unblocked(
                 collection_step=collection_step,
             )
 
-    revision_before = int(getattr(self, "_speco_serving_drafter_revision", 0))
     if not bool(getattr(self, "_speco_vllm_generate_entered", False)):
         logger.warning(
             "[speco acceptance bridge] generate wrapper entered class=%s mro=%s",
@@ -4579,6 +4769,8 @@ async def _speco_generate_with_request_stats_unblocked(
                         elapsed_s=time.perf_counter() - snapshot_started,
                     )
         request_started = time.perf_counter()
+        revision_before = int(getattr(self, "_speco_serving_drafter_revision", 0))
+        target_before = getattr(self, "global_steps", None)
         if use_idle_lease and _rollout_idle_worker_config(_load_env_drafter_config()):
             output = await _speco_generate_with_idle_lease(
                 self, generate, args, kwargs, diagnostics=diagnostics
@@ -4664,15 +4856,16 @@ async def _speco_generate_with_request_stats_unblocked(
                 .get("drafter_opd", {})
                 .get("capture_verify_trace", False)
             ):
-                from verl_speco.integration.verify_trace import token_digest
+                from verl_speco.integration.verify_trace import finish_serving_trace
 
-                trace = extra_fields[TRACE_KEY]
                 prompt_ids = kwargs["prompt_ids"] if "prompt_ids" in kwargs else args[0]
-                if trace["response_length"] != len(output.token_ids):
-                    raise ValueError(
-                        "Draft-OPD trace and returned response length differ"
-                    )
-                trace["prefix_digest"] = token_digest([*prompt_ids, *output.token_ids])
+                finish_serving_trace(
+                    output,
+                    prompt_ids,
+                    revision_before,
+                    revision_after,
+                    target_version=target_before,
+                )
             elapsed_key = f"{SPECO_VLLM_REQUEST_STATS_EXTRA_PREFIX}_elapsed_sec"
             if (
                 extra_fields.get("_verl_request_mean_accept_len") is not None

@@ -914,6 +914,7 @@ def _status_trainer(
             "get_training_data_status",
             "_filter_training_data_by_step",
             "_sync_sgl_uses_single_head",
+            "_filter_opd_training_data",
         },
         torch=SimpleNamespace(is_tensor=lambda value: False),
     )
@@ -977,6 +978,7 @@ def test_sync_batch_sampling_honors_the_same_status_bounds(use_buffer):
             "_prepare_training_batch",
             "_filter_training_data_by_step",
             "_sync_sgl_uses_single_head",
+            "_filter_opd_training_data",
         },
         random=random,
     )
@@ -1458,7 +1460,7 @@ def _head_lifecycle_worker():
             "sync_target_lm_head_weight",
             "select_target_lm_head_version",
             "get_training_data_status",
-            "_filter_training_data_by_step",
+            "_filter_training_data_by_step", "_filter_opd_training_data",
             "reserve_training_data",
             "finalize_training_data_reservation",
             "release_training_data_reservation",

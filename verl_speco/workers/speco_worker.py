@@ -1782,7 +1782,9 @@ class SpecoWorker(Worker):
         }
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def set_global_step(self, global_step: int):
+    def set_global_step(
+        self, global_step: int, opd_drafter_revision: int | None = None
+    ):
         if (
             not self.enable_drafter
             or not self.in_drafter_train_group
@@ -1791,6 +1793,8 @@ class SpecoWorker(Worker):
             return
         if global_step is None:
             return
+        if opd_drafter_revision is not None:
+            self.trainer.opd_drafter_revision = opd_drafter_revision
         if self.last_global_step == global_step:
             return
         self.last_global_step = global_step
