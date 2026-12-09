@@ -43,12 +43,22 @@ def dspark_history_window(drafter) -> int:
     strategy = config_value(
         execution, "strategy", config_value(training, "execution_strategy", "sync")
     )
+    # Accept enum values (DrafterExecutionStrategy.SYNC) and explicit None the
+    # same way as the plain "sync" string so driver and worker configs agree.
+    strategy = getattr(strategy, "value", strategy)
+    if strategy is None:
+        strategy = "sync"
     if (
         strategy == "sync"
         and str(config_value(drafter, "speculative_algorithm", "")).upper() == "DSPARK"
         and config_value(training, "mode", "online") == "online"
         and config_value(training, "use_data_buffer", False)
         and config_value(training, "collect_hidden_states_from_old_logprob", False)
+        # vLLM rollout capture pins replay samples to the current head's
+        # source_target_version, which cannot express the multi-version replay
+        # window. The V1 validator rejects the combination; V0 keeps it
+        # mutually exclusive here instead of silently mixing capture sources.
+        and not config_value(training, "collect_hidden_states_from_vllm", False)
         and not config_value(training, "use_logits", False)
     ):
         return max(0, int(config_value(training, "sample_last_n_steps", 2)))

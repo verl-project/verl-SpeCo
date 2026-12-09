@@ -7232,6 +7232,15 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
                     raise RuntimeError(
                         "Fixed DSpark checkpoint d2t maps a token outside the target vocabulary"
                     )
+                # Duplicate target ids would leave the preserved checkpoint head
+                # with a mapping that does not describe a subset of the target
+                # vocabulary. Offsets themselves may repeat, so validate the
+                # resolved target ids on CPU to stay device-agnostic.
+                if int(torch.unique(target_ids.cpu()).numel()) != int(draft_vocab):
+                    raise RuntimeError(
+                        "Fixed DSpark checkpoint d2t maps multiple draft tokens "
+                        "to the same target token"
+                    )
                 logger.info(
                     "SPECO preserved the fixed DSpark checkpoint LM head "
                     "(draft vocabulary=%d, target vocabulary=%d)",

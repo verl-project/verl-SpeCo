@@ -6,6 +6,7 @@
 import __future__
 import ast
 import asyncio
+import enum
 import logging
 import os
 import random
@@ -55,6 +56,44 @@ def test_history_window_accepts_mapping_and_attribute_configs(
     assert dspark_history_window(drafter) == expected
 
 
+def test_history_window_is_exclusive_with_vllm_rollout_capture():
+    training = {
+        "use_data_buffer": True,
+        "collect_hidden_states_from_old_logprob": True,
+        "collect_hidden_states_from_vllm": True,
+        "sample_last_n_steps": 4,
+        "execution_strategy": "sync",
+    }
+    drafter = {"speculative_algorithm": "DSPARK", "training": training}
+
+    assert dspark_history_window(drafter) == 0
+    training["collect_hidden_states_from_vllm"] = False
+    assert dspark_history_window(drafter) == 4
+
+
+def test_history_window_accepts_enum_and_explicit_none_strategy():
+    class Strategy(enum.Enum):
+        SYNC = "sync"
+        ASYNC = "standalone_async"
+
+    def make(strategy):
+        return SimpleNamespace(
+            speculative_algorithm="DSPARK",
+            training=SimpleNamespace(
+                use_data_buffer=True,
+                collect_hidden_states_from_old_logprob=True,
+                sample_last_n_steps=3,
+                scheduler=SimpleNamespace(
+                    execution=SimpleNamespace(strategy=strategy)
+                ),
+            ),
+        )
+
+    assert dspark_history_window(make(Strategy.SYNC)) == 3
+    assert dspark_history_window(make(Strategy.ASYNC)) == 0
+    assert dspark_history_window(make(None)) == 3
+
+
 def trainer_class(device_name):
     path = Path(__file__).resolve().parents[2] / "verl_speco/trainer/base_trainer.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -72,6 +111,7 @@ def trainer_class(device_name):
         "_filter_opd_training_data",
         "_filter_training_data_by_step",
         "get_training_data_status",
+        "get_training_data_stats",
         "_prune_dspark_history_heads",
         "_require_dspark_history_ready",
         "_summarize_step_metrics",
@@ -428,3 +468,51 @@ def test_reusing_applied_head_restores_parked_weights_without_pending_copy():
     torch.testing.assert_close(head.weight, torch.tensor([[1., 2.], [3., 4.]]))
     assert trainer._parked_target_lm_head_source is None
     assert trainer._applied_target_lm_head_weight_step == 7
+
+
+@pytest.mark.parametrize("versions", [(), (1,)])
+def test_history_stats_only_counts_samples_with_their_head(versions):
+    trainer = trainer_class("cpu")()
+    trainer.config = SimpleNamespace(
+        rollout=SimpleNamespace(drafter=SimpleNamespace(training={}))
+    )
+    trainer.current_rl_step = 2
+    trainer.dspark_history_window = 2
+    trainer.use_data_buffer = True
+    trainer.data_buffer = DataBuffer()
+    trainer.collected_data = []
+    trainer.batch_size = 1
+    trainer._target_lm_head_snapshots = dict.fromkeys(versions)
+    for step in (1, 2):
+        trainer.data_buffer.update_rl_step(step)
+        trainer.data_buffer.add_batch({"target_version": step, "loss_tokens": step})
+
+    stats = trainer.get_training_data_stats()
+
+    assert stats["buffer_total"] == 2
+    assert stats["eligible_samples"] == len(versions)
+    assert stats["eligible_step_counts"] == ({1: 1} if 1 in versions else {})
+
+
+def test_prune_drops_applied_sparse_snapshot_that_cannot_park():
+    trainer = trainer_class("cpu")()
+    trainer.dspark_history_window = 1
+    trainer.backend = SimpleNamespace()
+    trainer.data_buffer = DataBuffer()
+    trainer._applied_target_lm_head_weight_step = 1
+    trainer._target_lm_head_snapshots = {
+        1: {
+            "weight": torch.zeros(2, 2, dtype=torch.bfloat16),
+            "row_indices": torch.tensor([0]),
+        },
+    }
+    trainer._target_lm_head_weight_step = 1
+    trainer._pending_target_lm_head_weight = object()
+    trainer._pending_target_lm_head_row_indices = None
+    trainer._pending_target_lm_head_source_vocab_size = None
+    trainer._pending_target_lm_head_chunked_apply = False
+
+    trainer._prune_dspark_history_heads()
+
+    assert 1 not in trainer._target_lm_head_snapshots
+    assert trainer._pending_target_lm_head_weight is None

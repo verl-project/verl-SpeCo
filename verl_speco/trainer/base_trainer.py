@@ -3633,7 +3633,16 @@ class DrafterBaseTrainer:
         versions.update(getattr(self, "_dspark_training_versions", ()))
         applied = getattr(self, "_applied_target_lm_head_weight_step", None)
         if applied is not None:
-            versions.add(applied)
+            applied_snapshot = self._target_lm_head_snapshots.get(applied)
+            # Retain the applied version only when its snapshot can serve a
+            # later _park_target_lm_head() restore. A sparse snapshot cannot
+            # park, so keeping it just pins extra host memory for nothing.
+            # Snapshots without mapping access (test placeholders) stay kept.
+            if (
+                not isinstance(applied_snapshot, dict)
+                or applied_snapshot.get("row_indices", None) is None
+            ):
+                versions.add(applied)
         if keep_version is not None:
             versions.add(keep_version)
         for version in self._target_lm_head_snapshots.keys() - versions:
@@ -7837,6 +7846,11 @@ class DrafterBaseTrainer:
                 == int(self.current_rl_step)
             ]
 
+        # Mirror get_training_data_status(): when the DSpark history window is
+        # active, samples whose teacher-head snapshot is gone are not trainable,
+        # and reporting them here would disagree with scheduler decisions.
+        if getattr(self, "dspark_history_window", 0):
+            eligible_items = self._filter_dspark_history_samples(eligible_items)
         eligible_items = self._filter_opd_training_data(
             eligible_items, record_counts=False
         )

@@ -647,3 +647,82 @@ def test_dspark_history_transport_checks_budget_before_dispatch(monkeypatch, tra
         assert prepared["require_target_head_ack"] is True
         assert calls == [(8, True, True)]
         assert metrics["drafter/history_head_rank_local_transport"] == 0
+
+
+def test_dspark_history_grad_tracked_head_falls_back_to_rank_local():
+    import torch
+
+    driver = _methods(
+        "verl_speco/trainer/speco_ray_trainer.py", "SpecoRayPPOTrainer",
+        {"_speco_prepare_dspark_history_head"}, torch=torch,
+    )()
+    driver.global_steps = 2
+    calls = []
+    driver._speco_can_publish_dspark_history_head = (
+        lambda size, *, shared_snapshot, rotate, metrics: (
+            calls.append((size, shared_snapshot)) or True
+        )
+    )
+    weight = torch.zeros((2, 2), dtype=torch.bfloat16, requires_grad=True)
+
+    metrics = {}
+    prepared = driver._speco_prepare_dspark_history_head({"weight": weight}, metrics)
+
+    assert prepared["weight"] is weight
+    assert prepared["require_target_head_ack"] is True
+    assert metrics["drafter/history_head_rank_local_transport"] == 1
+    assert calls == [(8, False)]
+
+
+def test_dspark_history_reference_without_payload_bytes_skips_capacity(caplog):
+    driver = _methods(
+        "verl_speco/trainer/speco_ray_trainer.py", "SpecoRayPPOTrainer",
+        {"_speco_prepare_dspark_history_head"},
+    )()
+    driver.global_steps = 2
+    called = []
+    driver._speco_can_publish_dspark_history_head = (
+        lambda *args, **kwargs: called.append(1) or True
+    )
+    ref = object()
+
+    metrics = {}
+    prepared = driver._speco_prepare_dspark_history_head(
+        {"target_head_ref": ref}, metrics
+    )
+
+    assert called == []
+    assert prepared["target_head_ref"] is ref
+    assert prepared["require_target_head_ack"] is True
+    assert "head_payload_bytes" in caplog.text
+
+
+def test_dspark_history_wire_transport_counts_driver_tensor_bytes(monkeypatch):
+    import torch
+
+    from verl_speco.integration import rollout_publish
+    from verl_speco.integration.tensor_wire import encode_cpu_tensors
+
+    driver = _methods(
+        "verl_speco/trainer/speco_ray_trainer.py", "SpecoRayPPOTrainer",
+        {"_speco_prepare_dspark_history_head"}, torch=torch,
+    )()
+    driver.global_steps = 2
+    driver._speco_can_publish_dspark_history_head = (
+        lambda size, *, shared_snapshot, rotate, metrics: True
+    )
+    monkeypatch.setattr(
+        rollout_publish,
+        "pack_target_head_reference",
+        lambda payload, version: payload,
+    )
+    weight = torch.zeros((2, 2), dtype=torch.bfloat16)
+
+    metrics = {}
+    prepared = driver._speco_prepare_dspark_history_head(
+        {"head_wire": encode_cpu_tensors({"weight": weight})}, metrics
+    )
+
+    assert prepared is not None
+    assert "head_wire" not in prepared
+    assert metrics["drafter/history_head_driver_tensor_bytes"] == weight.nbytes

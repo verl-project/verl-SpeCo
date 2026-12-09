@@ -6729,7 +6729,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         # Retirement reclaims storage before dispatch and cannot be rolled back.
         # Recheck once without retiring any more history, even after a partial ACK.
         fits_after_rotation = self._speco_can_publish_dspark_history_head(
-            new_bytes, shared_snapshot=shared_snapshot
+            new_bytes, shared_snapshot=shared_snapshot, metrics=metrics
         )
         if not fits_after_rotation:
             if metrics is not None:
@@ -6755,6 +6755,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         packable = (
             not referenced
             and isinstance(weight, torch.Tensor)
+            # pack_target_head_reference() calls .numpy(); a graph-tracked
+            # tensor would raise outside the capacity error handling.
+            and not weight.requires_grad
             and weight.device.type == "cpu"
             and weight.dtype == torch.bfloat16
             and weight.ndim == 2
@@ -6765,7 +6768,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             size = int(payload.get("head_payload_bytes", 0))
         elif isinstance(weight, torch.Tensor):
             size = weight.nbytes
-            if "head_wire" not in payload and weight.device.type == "cpu":
+            if weight.device.type == "cpu":
+                # Cover both direct CPU tensors and tensors decoded from
+                # head_wire: both are materialized in the driver process.
                 metrics["drafter/history_head_driver_tensor_bytes"] = size
             if isinstance(indices, torch.Tensor):
                 size += indices.numel() * 8
@@ -6774,7 +6779,17 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         else:
             raise ValueError("Missing DSpark historical teacher head weight")
         if size <= 0:
-            raise ValueError("Missing byte size for DSpark historical teacher head")
+            if not referenced:
+                raise ValueError("Missing byte size for DSpark historical teacher head")
+            # pack_target_head_reference() always sets head_payload_bytes, so a
+            # reference without it comes from another producer. Skip the
+            # capacity check instead of aborting the whole PPO step.
+            logger.warning(
+                "DSpark history reference payload carries no head_payload_bytes; "
+                "skipping object-store capacity check at step=%s",
+                self.global_steps,
+            )
+            return {**payload, "require_target_head_ack": True}
         shared_snapshot = referenced or packable
         metrics["drafter/history_head_rank_local_transport"] = int(not shared_snapshot)
         if not self._speco_can_publish_dspark_history_head(

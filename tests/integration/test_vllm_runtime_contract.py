@@ -3540,10 +3540,17 @@ def test_vllm_dspark_target_sync_updates_only_outer_lm_head() -> None:
 
 
 @pytest.mark.parametrize(
-    ("offsets", "valid"),
-    [([2, -1], True), ([-1, 2], False), ([2, 3], False)],
+    ("offsets", "valid", "error"),
+    [
+        ([2, -1], True, None),
+        ([-1, 2], False, "outside the target vocabulary"),
+        ([2, 3], False, "outside the target vocabulary"),
+        ([1, 0], False, "multiple draft tokens"),
+    ],
 )
-def test_vllm_fixed_dspark_head_checks_target_vocabulary(monkeypatch, offsets, valid):
+def test_vllm_fixed_dspark_head_checks_target_vocabulary(
+    monkeypatch, offsets, valid, error
+):
     torch = pytest.importorskip("torch")
     monkeypatch.setattr(
         vllm_runtime, "_load_env_drafter_config", lambda: {"enable_drafter_training": False}
@@ -3565,7 +3572,7 @@ def test_vllm_fixed_dspark_head_checks_target_vocabulary(monkeypatch, offsets, v
     if valid:
         assert extension._speco_sync_dspark_lm_head_from_target() == 0
     else:
-        with pytest.raises(RuntimeError, match="outside the target vocabulary"):
+        with pytest.raises(RuntimeError, match=error):
             extension._speco_sync_dspark_lm_head_from_target()
     torch.testing.assert_close(weight, torch.ones_like(weight))
 
