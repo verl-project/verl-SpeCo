@@ -417,6 +417,26 @@ def _module_weights_fingerprint(*modules: torch.nn.Module) -> str:
     return f"in-memory-sha256-{digest.hexdigest()}"
 
 
+def _has_multiple_documents(doc_ids: Any) -> bool:
+    if doc_ids is None:
+        return False
+    if isinstance(doc_ids, torch.Tensor):
+        flat = doc_ids.reshape(-1)
+        return flat.numel() > 1 and int(torch.unique(flat).numel()) > 1
+    raw = doc_ids.tolist() if callable(getattr(doc_ids, "tolist", None)) else doc_ids
+    if isinstance(raw, (list, tuple)):
+        flat_values: list[Any] = []
+        stack: list[Any] = [raw]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, (list, tuple)):
+                stack.extend(cur)
+            else:
+                flat_values.append(cur)
+        return len(set(flat_values)) > 1
+    return False
+
+
 def _validate_sample_for_prefill(sample: DraftFeatureSample) -> None:
     """Reject packed multi-document or cropped-prefix samples that bias replay."""
     pos = sample.position_ids
@@ -449,11 +469,11 @@ def _validate_sample_for_prefill(sample: DraftFeatureSample) -> None:
             "Packed multi-document samples are not supported by offline prefill "
             "enrichment"
         )
-    doc_ids = meta.get("document_ids")
-    if isinstance(doc_ids, (list, tuple)) and len(set(doc_ids)) > 1:
-        raise ValueError(
-            "Multi-document samples are not supported by offline prefill enrichment"
-        )
+    for doc_ids in (getattr(sample, "document_ids", None), meta.get("document_ids")):
+        if _has_multiple_documents(doc_ids):
+            raise ValueError(
+                "Multi-document samples are not supported by offline prefill enrichment"
+            )
 
 
 def enrich_store(

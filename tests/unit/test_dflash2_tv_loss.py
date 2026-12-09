@@ -729,6 +729,56 @@ def test_enrich_dflash2_shard_last_hidden_roundtrip_and_sanity_gate(
     with pytest.raises(ValueError, match="Cropped-prefix"):
         enrich._validate_sample_for_prefill(cropped_meta_sample)
 
+    # Tensor document_ids with multiple documents must fail before writing even
+    # when position_ids are contiguous and no other packed metadata is present.
+    single_doc_tensor_sample = DraftFeatureSample(
+        input_ids=torch.arange(4, dtype=torch.long),
+        loss_mask=torch.ones(4, dtype=torch.float32),
+        hidden_states=torch.zeros(4, n_ctx * hidden_size, dtype=torch.bfloat16),
+        position_ids=torch.arange(4, dtype=torch.long),
+        algorithm="DFLASH2",
+        metadata={"document_ids": torch.tensor([0, 0, 0, 0], dtype=torch.long)},
+    )
+    enrich._validate_sample_for_prefill(single_doc_tensor_sample)
+
+    multi_doc_in = tmp_path / "multi_doc_in"
+    multi_doc_out = tmp_path / "multi_doc_out"
+    multi_doc_src = TorchShardFeatureStore(
+        multi_doc_in,
+        max_samples_per_shard=1,
+        metadata={"algorithm": "DFLASH2", "hidden_states_layout": "dflash_aux"},
+    )
+    multi_doc_src.write_many(
+        [
+            DraftFeatureSample(
+                input_ids=torch.arange(4, dtype=torch.long),
+                loss_mask=torch.ones(4, dtype=torch.float32),
+                hidden_states=torch.zeros(4, n_ctx * hidden_size, dtype=torch.bfloat16),
+                position_ids=torch.arange(4, dtype=torch.long),
+                algorithm="DFLASH2",
+                metadata={
+                    "sample_id": "multi-doc-tensor",
+                    "document_ids": torch.tensor([0, 0, 1, 1], dtype=torch.long),
+                },
+            )
+        ]
+    )
+    multi_doc_src.flush()
+    with pytest.raises(ValueError, match="Multi-document"):
+        enrich.enrich_store(
+            input_store_path=multi_doc_in,
+            output_store_path=multi_doc_out,
+            backbone=backbone,
+            lm_head=lm_head,
+            hidden_size=hidden_size,
+            batch_size=1,
+            max_samples_per_shard=1,
+            sanity_check_samples=1,
+            min_sanity_top5=0.9,
+        )
+    assert not (multi_doc_out / "manifest.jsonl").exists()
+    assert not list(multi_doc_out.glob("*.pt"))
+
     # Default Python API fingerprint must cover backbone weights, not only lm_head.
     import copy
 
