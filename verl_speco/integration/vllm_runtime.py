@@ -1316,6 +1316,35 @@ def _validate_final_vllm_lilicorr_config(
         _get_nested(drafter_cfg, ("model", "path"), None),
         drafter_cfg.get("spec_model_path"),
     )
+    final_model_path = speculative_config.get("model")
+    if final_model_path is None or spec_model_path is None:
+        raise ValueError(
+            "vLLM LILICORR requires a canonical drafter model path in the "
+            "final speculative_config"
+        )
+    try:
+        same_model = os.path.normcase(
+            os.path.abspath(os.fspath(final_model_path))
+        ) == os.path.normcase(os.path.abspath(os.fspath(spec_model_path)))
+    except TypeError:
+        same_model = final_model_path == spec_model_path
+    if not same_model:
+        raise ValueError(
+            "vLLM LILICORR does not allow "
+            "speculative_config_overrides/engine_kwargs to replace model; use "
+            f"drafter.model_path={spec_model_path!r} instead of "
+            f"{final_model_path!r}."
+        )
+
+    final_spec_method = str(speculative_config.get("method", "") or "").strip().lower()
+    expected_method = _speculative_method_from_drafter(drafter_cfg)
+    if final_spec_method != expected_method:
+        raise ValueError(
+            "vLLM LILICORR final speculative method must remain "
+            f"{expected_method!r}; got {speculative_config.get('method')!r}. "
+            "Remove the method override."
+        )
+
     checkpoint_config = _load_vllm_dflash_drafter_config(spec_model_path)
     if checkpoint_config is None:
         raise ValueError(

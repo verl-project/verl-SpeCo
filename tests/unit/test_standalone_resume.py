@@ -884,6 +884,35 @@ def test_resume_recipe_binds_training_semantics_but_allows_operational_changes()
                                    7, {"world_size": 2, "recipe": recipe})
 
 
+def test_resume_recipe_tracks_lilicorr_training_semantics():
+    from copy import deepcopy
+
+    from verl_speco.trainer.draft_training_loop import (
+        _standalone_recipe,
+        _validate_resume_training_plan,
+    )
+
+    config = {
+        "lilicorr_w_ce": 0.25,
+        "lilicorr_w_pen": 0.25,
+        "lilicorr_block_size": 16,
+    }
+    recipe = _standalone_recipe(config, "/logical-target")
+    assert recipe["settings"]["lilicorr_w_ce"] == 0.25
+    assert recipe["settings"]["lilicorr_w_pen"] == 0.25
+    metadata = {"optimizer_step": 3, "training_plan": {"recipe": recipe}}
+
+    for key in ("lilicorr_w_ce", "lilicorr_w_pen"):
+        changed = deepcopy(config)
+        changed[key] = 0.5
+        with pytest.raises(ValueError, match="training plan changed"):
+            _validate_resume_training_plan(
+                metadata,
+                3,
+                {"recipe": _standalone_recipe(changed, "/logical-target")},
+            )
+
+
 def test_resume_recipe_resolves_omegaconf_values():
     from omegaconf import OmegaConf
     from verl_speco.trainer.draft_training_loop import _standalone_recipe

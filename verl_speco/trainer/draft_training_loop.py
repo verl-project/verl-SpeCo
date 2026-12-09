@@ -447,6 +447,7 @@ def _standalone_recipe(
         "eagle3_",
         "domino_",
         "peagle_",
+        "lilicorr_",
     )
     selected = {
         str(key): training_cfg.get(key)

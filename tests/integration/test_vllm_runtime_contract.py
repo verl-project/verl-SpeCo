@@ -164,6 +164,14 @@ def test_vllm_lilicorr_final_config_is_eager_greedy_and_block_aligned(
             {"force_eager": False},
             "enforce_eager",
         ),
+        (
+            {"speculative_config_overrides": {"model": "other-checkpoint"}},
+            "replace model",
+        ),
+        (
+            {"speculative_config_overrides": {"method": "dspark"}},
+            "final speculative method",
+        ),
     ],
 )
 def test_vllm_lilicorr_rejects_invalid_drafter_overrides(
@@ -189,6 +197,14 @@ def test_vllm_lilicorr_rejects_invalid_drafter_overrides(
         (
             {"vllm": {"speculative_config": {"draft_sample_method": "probabilistic"}}},
             "draft_sample_method",
+        ),
+        (
+            {"vllm": {"speculative_config": {"model": "other-checkpoint"}}},
+            "replace model",
+        ),
+        (
+            {"vllm": {"speculative_config": {"method": "dspark"}}},
+            "final speculative method",
         ),
     ],
 )
