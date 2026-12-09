@@ -2374,6 +2374,23 @@ def _oldlogprob_aux_layer_ids_from_batch(micro_batch: Any) -> list[int]:
 
 def _make_capture_hook(context: dict[str, Any], key: str):
     def hook(_module, _inputs, module_output):
+        if context.get("cp_size", 1) > 1:
+            hidden = _extract_hidden_tensor(module_output)
+            if hidden is not None:
+                context["cp_capture_device"] = hidden.device
+            elif _inputs and hasattr(_inputs[0], "device"):
+                context["cp_capture_device"] = _inputs[0].device
+            if (
+                hidden is None
+                or hidden.dim() != 2
+                or hidden.size(0) != context.get("cp_local_hidden_rows")
+            ):
+                shape = tuple(hidden.shape) if hidden is not None else None
+                context["cp_capture_error"] = (
+                    f"SPECO CP hidden shape {shape} does not match packed shard rows "
+                    f"{context.get('cp_local_hidden_rows')}"
+                )
+                return
         selected = _select_rows_from_local_hidden(context, module_output)
         if selected is not None:
             context["captures"][key] = selected
@@ -2479,6 +2496,10 @@ def _consume_oldlogprob_hidden_capture(
         required_keys = list(context["aux_keys"])
         if context.get("final_key") is not None:
             required_keys.append(context["final_key"])
+        if context.get("cp_size", 1) > 1:
+            from .oldlogprob_cp import check_cp_capture_errors
+
+            check_cp_capture_errors(context, required_keys)
         missing = [key for key in required_keys if key not in captures]
         if missing:
             # For Megatron PP>1, cross-stage communication may have failed

@@ -819,6 +819,61 @@ def test_packed_cp_hidden_windows_preserve_requested_positions(
         assert tuple(requested_rows) == expected
 
 
+def _cp_capture_failure_worker(rank, rendezvous):
+    from datetime import timedelta
+
+    import torch
+    import torch.distributed as dist
+
+    from verl_speco.integration.oldlogprob_runtime import (
+        _consume_oldlogprob_hidden_capture,
+        _make_capture_hook,
+    )
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=4,
+                            timeout=timedelta(seconds=20))
+    groups = [dist.new_group(ranks=ranks) for ranks in ([0, 1], [2, 3], [0, 2], [1, 3])]
+    context = {
+        "cp_size": 2, "cp_rank": rank // 2, "sp_rank": rank % 2,
+        "sp_group": groups[rank // 2], "cp_group": groups[2 + rank % 2],
+        "cp_local_hidden_rows": 4, "sparse_sp_merge": True,
+        "local_positions": [], "local_batch_indices": [], "local_row_indices": [],
+        "captures": {}, "aux_keys": ["aux"], "final_key": None, "handles": [],
+    }
+    output = torch.zeros((3 if rank == 2 else 4, 8))
+    _make_capture_hook(context, "aux")(None, (output,), output)
+    # Model collectives still run after the hook on every rank.
+    dist.all_reduce(torch.ones(1))
+    engine = SimpleNamespace(_speco_oldlogprob_hidden_context=context)
+    with pytest.raises(RuntimeError, match="SPECO CP hidden capture failed"):
+        _consume_oldlogprob_hidden_capture(engine)
+    assert not hasattr(engine, "_speco_oldlogprob_hidden_context")
+    dist.destroy_process_group()
+
+
+def test_cp_capture_shape_error_propagates_across_tp_and_cp(tmp_path):
+    import time
+
+    torch = pytest.importorskip("torch")
+    if not torch.distributed.is_gloo_available():
+        pytest.skip("Requires Gloo")
+    rendezvous = (tmp_path / "cp-rendezvous").resolve().as_uri()
+    processes = torch.multiprocessing.spawn(
+        _cp_capture_failure_worker, args=(rendezvous,), nprocs=4, join=False
+    )
+    try:
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            if processes.join(timeout=1):
+                return
+        pytest.fail("CP capture failure did not propagate within 45 seconds")
+    finally:
+        for process in processes.processes:
+            if process.is_alive():
+                process.terminate()
+            process.join(timeout=5)
+
+
 @pytest.mark.parametrize("vision_field", ["vision_model", "visual"])
 @pytest.mark.parametrize("with_final_norm", [False, True])
 def test_megatron_capture_selects_language_decoder(vision_field, with_final_norm):

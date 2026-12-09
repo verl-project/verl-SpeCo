@@ -100,6 +100,10 @@ def install_packed_mapping(model, context, micro_batch, mpu):
     ]
 
     def capture_layout(_module, _args, kwargs):
+        for value in (*_args, *kwargs.values()):
+            if hasattr(value, "device"):
+                context["cp_capture_device"] = value.device
+                break
         packed = kwargs.get("packed_seq_params")
         if (
             packed is None
@@ -139,6 +143,30 @@ def install_packed_mapping(model, context, micro_batch, mpu):
     context["handles"].append(
         model.register_forward_pre_hook(capture_layout, with_kwargs=True)
     )
+
+
+def check_cp_capture_errors(context, required_keys):
+    """Agree on capture failures across TP and CP before gathering rows."""
+    import torch
+    import torch.distributed as dist
+
+    missing = [key for key in required_keys if key not in context["captures"]]
+    error = context.get("cp_capture_error")
+    device = context.get("cp_capture_device")
+    if device is None:
+        device = next(
+            (value["rows"].device for value in context["captures"].values()), None
+        )
+    if device is None:
+        raise RuntimeError("SPECO CP capture could not determine its device")
+    failed = torch.tensor([bool(error or missing)], dtype=torch.int32, device=device)
+    dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=context["sp_group"])
+    dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=context["cp_group"])
+    if failed.item():
+        detail = error or (
+            f"missing captures: {missing}" if missing else "another rank failed"
+        )
+        raise RuntimeError(f"SPECO CP hidden capture failed: {detail}")
 
 
 def merge_cp_rows(context, gathered, device, gather_to_source):
