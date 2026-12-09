@@ -813,6 +813,7 @@ class DrafterBaseTrainer:
         self._pending_target_lm_head_source_vocab_size: int | None = None
         self._pending_target_lm_head_chunked_apply = False
         self._target_lm_head_weight_step: int | None = None
+        self.opd_drafter_revision: int | None = None
         # Version currently materialized in the backend target head. Keep this
         # separate from ``_target_lm_head_weight_step``: the latter is also set
         # when a deferred CPU snapshot is merely staged.
@@ -1337,6 +1338,7 @@ class DrafterBaseTrainer:
         return training_cfg.get(f"dflash_{suffix}", default)
 
     def reset_training_metrics(self) -> None:
+        self._opd_replay_filter_counts: dict[str, int] = {}
         self._training_metric_sums = {}
         self._training_metric_steps = 0
         self._training_sample_draws = 0
@@ -1345,7 +1347,10 @@ class DrafterBaseTrainer:
     def get_training_metrics(self) -> dict[str, float]:
         sums = dict(self._training_metric_sums)
         steps = max(int(self._training_metric_steps), 1)
-        metrics: dict[str, float] = {}
+        metrics: dict[str, float] = {
+            f"opd/{key}": float(value)
+            for key, value in getattr(self, "_opd_replay_filter_counts", {}).items()
+        }
         for key, value in sums.items():
             if key.startswith("timing_s/drafter_"):
                 metrics[key] = value
@@ -5903,6 +5908,7 @@ class DrafterBaseTrainer:
                 available_data = self.data_buffer.get_data_from_last_n_steps(
                     buffer_steps
                 )
+            available_data = self._filter_opd_training_data(available_data)
             # Filter out items that are already in the active accumulation set, if any.
             if len(available_data) < effective_batch_size:
                 if len(available_data) >= min_items_for_batch:
@@ -5928,6 +5934,7 @@ class DrafterBaseTrainer:
                 min_sample_step=min_sample_step,
                 max_sample_step=max_sample_step,
             )
+            current_step_data = self._filter_opd_training_data(current_step_data)
             if len(current_step_data) < effective_batch_size:
                 if len(current_step_data) >= min_items_for_batch:
                     items = current_step_data
@@ -7046,6 +7053,73 @@ class DrafterBaseTrainer:
             if min_step <= int(item.get("step", current_step)) <= max_step
         ]
 
+    def _filter_opd_training_data(self, items, *, record_counts=True):
+        """Filter replay; count pool visits during batch preparation only.
+
+        Repeated optimizer attempts can inspect the same item again. These are
+        per-worker filter-visit counts, not unique or consumed sample counts.
+        Status/preflight callers must pass record_counts=False.
+        """
+        revision = getattr(self, "opd_drafter_revision", None)
+        if revision is None:
+            return items
+        from verl_speco.integration.verify_trace import TRACE_KEY, trace_staleness
+
+        from verl_speco.trainer.speco_ray_trainer import _get_nested
+
+        target = max(0, int(self.current_rl_step) - 1)
+        opd = (
+            _get_nested(
+                self.config, ("rollout", "drafter", "training", "drafter_opd"), {}
+            )
+            or {}
+        )
+        eligible = []
+        counts = (
+            self.__dict__.setdefault("_opd_replay_filter_counts", {})
+            if record_counts
+            else {}
+        )
+
+        def count(key):
+            if record_counts:
+                counts[key] = counts.get(key, 0) + 1
+
+        for item in items:
+            count("replay_candidates")
+            trace = item.get(TRACE_KEY)
+            # A buffer restored from older code may lack version evidence.
+            turns = trace.get("turns", [trace]) if trace else []
+            if (
+                not trace
+                or "target_revision_min" not in trace
+                or not turns
+                or any(
+                    "drafter_revision_min" not in turn
+                    or "drafter_revision_max" not in turn
+                    for turn in turns
+                )
+            ):
+                count("replay_skipped_legacy")
+                continue
+            try:
+                policy_lag, drafter_lag, _ = trace_staleness(
+                    trace, target_version=target, drafter_revision=revision
+                )
+            except ValueError as exc:
+                raise ValueError(
+                    f"Draft-OPD replay trace invalid at step={self.current_rl_step}, "
+                    f"request_id={item.get('request_id', item.get('_speco_vllm_request_id'))}: {exc}"
+                ) from exc
+            if policy_lag <= opd.get(
+                "max_policy_staleness", 0
+            ) and drafter_lag <= opd.get("max_drafter_staleness", 0):
+                eligible.append(item)
+                count("replay_eligible")
+            else:
+                count("replay_skipped_stale")
+        return eligible
+
     def prepare_training_batch(
         self,
         *,
@@ -7444,6 +7518,9 @@ class DrafterBaseTrainer:
             if not trainable_data:
                 selected_target_version = None
 
+        trainable_data = self._filter_opd_training_data(
+            trainable_data, record_counts=False
+        )
         batch_size = max(int(self.batch_size), 1)
         trainable_samples = len(trainable_data)
         full_batches, remainder = divmod(trainable_samples, batch_size)
@@ -7514,6 +7591,9 @@ class DrafterBaseTrainer:
                 == int(self.current_rl_step)
             ]
 
+        eligible_items = self._filter_opd_training_data(
+            eligible_items, record_counts=False
+        )
         step_counts: dict[int, int] = {}
         for item in eligible_items:
             source_step = int(item.get("step", self.current_rl_step))

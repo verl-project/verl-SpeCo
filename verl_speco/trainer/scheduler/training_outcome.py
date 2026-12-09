@@ -72,10 +72,27 @@ _BLOCK_METRIC_PASSTHROUGH_SUFFIXES = frozenset(
 )
 
 
+_OPD_METRIC_PASSTHROUGH_SUFFIXES = frozenset(
+    f"opd/{name}"
+    for name in (
+        "loss",
+        "trace_blocks",
+        "random_blocks",
+        "visible_tokens",
+        "batch_count",
+    )
+)
+
+
 def _forward_block_metrics(
     results: list[dict[str, object]],
 ) -> dict[str, float]:
     """Mean of whitelisted ``<prefix>/<suffix>`` scalars across worker results.
+
+    ``opd/replay_*`` remain per-worker mean filter-visit counts. They are
+    not unique dataset counts: replicated TP/SP ranks and repeated optimizer
+    draws can observe the same sample, so summing ranks would overcount.
+    Status/preflight queries do not record visits.
 
     Keys are kept verbatim (including their block prefix) so DSpark's
     ``dspark/confidence_*`` and DFlash's ``dflash/...`` metrics retain their
@@ -88,7 +105,17 @@ def _forward_block_metrics(
         for key, raw_value in result.items():
             if not isinstance(key, str) or "/" not in key:
                 continue
-            if key.rsplit("/", 1)[-1] not in _BLOCK_METRIC_PASSTHROUGH_SUFFIXES:
+            if (
+                key.rsplit("/", 1)[-1] not in _BLOCK_METRIC_PASSTHROUGH_SUFFIXES
+                and key.partition("/")[2] not in _OPD_METRIC_PASSTHROUGH_SUFFIXES
+                and key
+                not in {
+                    "opd/replay_candidates",
+                    "opd/replay_eligible",
+                    "opd/replay_skipped_legacy",
+                    "opd/replay_skipped_stale",
+                }
+            ):
                 continue
             value = _metric_float(raw_value)
             if value is not None:
