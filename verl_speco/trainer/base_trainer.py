@@ -23,6 +23,7 @@ import fnmatch
 import shutil
 from uuid import uuid4
 from collections import deque
+from collections.abc import Mapping
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional, Any, Callable, TYPE_CHECKING, cast
@@ -833,6 +834,10 @@ class DrafterBaseTrainer:
         self._target_embedding_weight_step: int | None = None
         self._selected_target_embedding_weight_step: int | None = None
         self._selected_target_embedding_required_version: int | None = None
+        # Process-lifetime / model-instance embedding apply markers. Reset on
+        # fresh model rebuild in ``_build_draft_model()`` and synchronized with
+        # restored checkpoint state when resuming from a saved drafter
+        # checkpoint.
         self._applied_target_embedding_weight_step: int | None = None
         self._has_ever_applied_target_embedding: bool = False
         self._target_embedding_snapshots: dict[int, dict[str, Any]] = {}
@@ -1837,9 +1842,12 @@ class DrafterBaseTrainer:
     def _build_draft_model(self):
         """build draft model"""
         logger.debug(f"[Rank {self.rollout_dp_rank}] Building drafter model...")
-        # A rebuilt backend owns a new target-head module even if the selected
-        # logical version did not change, so it must be materialized once.
+        # A rebuilt backend owns a new target-head module and fresh draft
+        # embeddings even if the selected logical version did not change, so
+        # reset process-lifetime apply markers before optional checkpoint
+        # state restoration below.
         self._applied_target_lm_head_weight_step = None
+        self._reset_target_embedding_apply_markers()
         # A. 实例化模型（委托给backend）
         pending_target_weight = self._pending_target_lm_head_weight
         if (
@@ -2153,6 +2161,19 @@ class DrafterBaseTrainer:
                     )
         self.optimizer_steps_total = resume_optimizer_steps
         self.training_steps = resume_training_steps
+        if resume_enabled:
+            ckpt_embed_state = (
+                restored_trainer_state
+                if isinstance(restored_trainer_state, Mapping)
+                and (
+                    "applied_target_embedding_weight_step" in restored_trainer_state
+                    or "has_ever_applied_target_embedding" in restored_trainer_state
+                )
+                else resume_state
+            )
+            self._reset_target_embedding_apply_markers(
+                checkpoint_trainer_state=ckpt_embed_state
+            )
         buffer_state_file = (
             resume_metadata.get("buffer_state_file") if resume_enabled else None
         )
@@ -2967,6 +2988,18 @@ class DrafterBaseTrainer:
                 else None
             ),
         }
+        applied_embed_step = getattr(
+            self, "_applied_target_embedding_weight_step", None
+        )
+        if (
+            bool(getattr(self, "_has_ever_applied_target_embedding", False))
+            or applied_embed_step is not None
+        ):
+            trainer_state["has_ever_applied_target_embedding"] = True
+            if applied_embed_step is not None:
+                trainer_state["applied_target_embedding_weight_step"] = int(
+                    applied_embed_step
+                )
 
         def _write_full_checkpoint():
             write_started = time.perf_counter()
@@ -3808,6 +3841,34 @@ class DrafterBaseTrainer:
         applied["snapshot_host_bytes"] = snapshot_host_bytes
         return applied
 
+    def _reset_target_embedding_apply_markers(
+        self,
+        *,
+        checkpoint_trainer_state: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Reset or synchronize process-lifetime target embedding apply markers.
+
+        ``_has_ever_applied_target_embedding`` tracks whether the current
+        ``self.model`` instance has received a target embedding sync in this
+        process (or via a restored checkpoint that persisted its sync marker).
+        Fresh model rebuilds and checkpoints without recorded sync metadata
+        reset both markers so pre-sync fallbacks report ``seed_fallback``
+        rather than ``last_applied_fallback``.
+        """
+        self._applied_target_embedding_weight_step = None
+        self._has_ever_applied_target_embedding = False
+        if not isinstance(checkpoint_trainer_state, Mapping):
+            return
+        raw_step = checkpoint_trainer_state.get("applied_target_embedding_weight_step")
+        if raw_step is not None and not isinstance(raw_step, bool):
+            self._applied_target_embedding_weight_step = int(raw_step)
+            self._has_ever_applied_target_embedding = True
+            return
+        if "has_ever_applied_target_embedding" in checkpoint_trainer_state:
+            self._has_ever_applied_target_embedding = bool(
+                checkpoint_trainer_state["has_ever_applied_target_embedding"]
+            )
+
     def _resolve_embedding_participating_worker_ids(
         self, explicit_worker_ids: Any = None
     ) -> tuple[str, ...] | None:
@@ -3816,10 +3877,30 @@ class DrafterBaseTrainer:
         active_ids = getattr(self, "_activation_participating_worker_ids", None)
         if active_ids is not None:
             return tuple(str(w) for w in active_ids)
-        mesh = getattr(self, "training_device_mesh", None)
-        mesh_tensor = getattr(mesh, "mesh", None) if mesh is not None else None
-        if torch.is_tensor(mesh_tensor):
-            return tuple(str(int(r)) for r in mesh_tensor.reshape(-1).tolist())
+        for mesh_attr in ("training_device_mesh", "fsdp_device_mesh"):
+            mesh = getattr(self, mesh_attr, None)
+            mesh_tensor = getattr(mesh, "mesh", None) if mesh is not None else None
+            if torch.is_tensor(mesh_tensor):
+                return tuple(str(int(r)) for r in mesh_tensor.reshape(-1).tolist())
+        training_pg = getattr(self, "training_process_group", None)
+        if training_pg is not None and dist.is_available() and dist.is_initialized():
+            try:
+                pg_ranks = dist.get_process_group_ranks(training_pg)
+                if pg_ranks:
+                    return tuple(str(int(r)) for r in pg_ranks)
+            except Exception:  # noqa: BLE001
+                pass
+        if dist.is_available() and dist.is_initialized():
+            world_size = int(dist.get_world_size())
+            if world_size == 1:
+                return (str(int(dist.get_rank())),)
+            if (
+                not getattr(self, "_bubble_time_enabled", False)
+                and world_size > 1
+                and int(getattr(self, "world_size", world_size) or world_size)
+                == world_size
+            ):
+                return tuple(str(r) for r in range(world_size))
         return None
 
     def _apply_pending_target_embedding_weight(
@@ -3832,11 +3913,8 @@ class DrafterBaseTrainer:
         if pending is None or self.model is None:
             return None
         from verl_speco.trainer.target_embedding_sync import (
-            _is_dtensor,
             apply_target_embedding_weight,
             compute_embedding_snapshot_host_bytes,
-            is_fsdp1_module,
-            resolve_embedding_parameter,
         )
 
         trains_emb = bool(
@@ -3853,28 +3931,6 @@ class DrafterBaseTrainer:
         effective_workers = self._resolve_embedding_participating_worker_ids(
             participating_worker_ids
         )
-        guard_skipped = False
-        if effective_workers is None:
-            is_distributed_emb = is_fsdp1_module(self.model)
-            if not is_distributed_emb:
-                try:
-                    _, emb_w = resolve_embedding_parameter(self.model)
-                    is_distributed_emb = _is_dtensor(emb_w)
-                except ValueError:
-                    is_distributed_emb = False
-            if is_distributed_emb or (
-                dist.is_available()
-                and dist.is_initialized()
-                and dist.get_world_size() > 1
-            ):
-                guard_skipped = True
-                logger.warning(
-                    "[drafter target embedding sync] participating_worker_ids "
-                    "unavailable during apply; skipping embedding mesh coverage "
-                    "guard (rank=%s step=%s)",
-                    getattr(self, "rank", -1),
-                    step,
-                )
         result = apply_target_embedding_weight(
             self.model,
             pending,
@@ -3885,6 +3941,7 @@ class DrafterBaseTrainer:
                 self, "_pending_target_embedding_source_vocab_size", None
             ),
             participating_worker_ids=effective_workers,
+            require_participating_workers=True,
         )
         self._applied_target_embedding_weight_step = step
         self._has_ever_applied_target_embedding = True
@@ -3895,8 +3952,6 @@ class DrafterBaseTrainer:
         )
         self._target_embedding_snapshot_host_bytes = snapshot_host_bytes
         result["snapshot_host_bytes"] = snapshot_host_bytes
-        if guard_skipped:
-            result["guard_skipped"] = True
         if record_for_training_rpc:
             metrics: dict[str, float | int] = {
                 "drafter/embed_applied": 1,
@@ -3911,8 +3966,6 @@ class DrafterBaseTrainer:
                 ),
                 "drafter/embed_snapshot_host_bytes": int(snapshot_host_bytes),
             }
-            if guard_skipped:
-                metrics["drafter/embed_sync_guard_skipped"] = 1
             if required_version is not None:
                 metrics["drafter/embed_sync_required_version"] = int(required_version)
             if step is not None:

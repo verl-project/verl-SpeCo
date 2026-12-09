@@ -219,6 +219,7 @@ def make_skipped_embedding_sync_metrics(
     *,
     duplicate: bool = False,
     frozen: bool = False,
+    first_sync_already_attempted: bool = False,
     elapsed_sec: float = 0.0,
 ) -> dict[str, float | int]:
     """Uniform metric schema for skipped sync steps (avoids dashboard gaps)."""
@@ -231,6 +232,8 @@ def make_skipped_embedding_sync_metrics(
     }
     if duplicate:
         metrics["drafter/embed_sync_skipped_duplicate"] = 1
+    if first_sync_already_attempted:
+        metrics["drafter/embed_sync_first_sync_already_attempted"] = 1.0
     if frozen:
         metrics["drafter/embed_sync_blocked_by_freeze"] = 1.0
     return metrics
@@ -252,6 +255,26 @@ def namespace_reaped_embedding_metrics(
         ("drafter/embed_sync_max_abs_diff", "drafter/embed_sync_reaped_max_abs_diff"),
         ("drafter/embed_sync_n_acked", "drafter/embed_sync_reaped_n_acked"),
         ("drafter/embed_sync_n_failed", "drafter/embed_sync_reaped_n_failed"),
+        (
+            "drafter/embed_sync_row_restricted",
+            "drafter/embed_sync_reaped_row_restricted",
+        ),
+        (
+            "drafter/embed_sync_publish_stale_rows",
+            "drafter/embed_sync_reaped_publish_stale_rows",
+        ),
+        (
+            "drafter/embed_snapshot_host_bytes",
+            "drafter/embed_sync_reaped_snapshot_host_bytes",
+        ),
+        (
+            "drafter/embed_sync_applied_version",
+            "drafter/embed_sync_reaped_applied_version",
+        ),
+        (
+            "drafter/embed_sync_required_version",
+            "drafter/embed_sync_reaped_required_version",
+        ),
     )
     out: dict[str, Any] = {"drafter/embed_sync_reaped_prev_step": 1}
     for src, dst in key_map:
@@ -264,6 +287,56 @@ def namespace_reaped_embedding_metrics(
     if reap_elapsed_sec is not None:
         out["timing_s/drafter_embed_sync_reap_prev"] = float(reap_elapsed_sec)
     return out
+
+
+def combine_reaped_embedding_metrics(
+    reaped_list: Sequence[Mapping[str, Any]],
+    *,
+    reap_elapsed_sec: float | None = None,
+) -> dict[str, Any]:
+    """Aggregate one or more reaped step metric dicts under namespaced keys."""
+    if not reaped_list:
+        return {}
+    combined: dict[str, Any] = {}
+    max_int_keys = (
+        "drafter/embed_staged",
+        "drafter/embed_applied",
+        "drafter/embed_skipped",
+        "drafter/embed_sync_publish_stale_rows",
+        "drafter/embed_snapshot_host_bytes",
+        "drafter/embed_sync_applied_version",
+        "drafter/embed_sync_required_version",
+    )
+    max_float_keys = (
+        "drafter/embed_sync_l2_diff",
+        "drafter/embed_sync_max_abs_diff",
+        "drafter/embed_sync_row_restricted",
+    )
+    sum_int_keys = (
+        "drafter/embed_sync_n_acked",
+        "drafter/embed_sync_n_failed",
+    )
+    for item in reaped_list:
+        for key in max_int_keys:
+            if key in item:
+                prev = combined.get(key)
+                val = int(item[key])
+                combined[key] = val if prev is None else max(int(prev), val)
+        for key in max_float_keys:
+            if key in item:
+                prev = combined.get(key)
+                val = float(item[key])
+                combined[key] = val if prev is None else max(float(prev), val)
+        for key in sum_int_keys:
+            if key in item:
+                combined[key] = int(combined.get(key, 0)) + int(item[key])
+        if "drafter/embed_sync_first_sync_failures" in item:
+            combined["drafter/embed_sync_first_sync_failures"] = item[
+                "drafter/embed_sync_first_sync_failures"
+            ]
+    return namespace_reaped_embedding_metrics(
+        combined, reap_elapsed_sec=reap_elapsed_sec
+    )
 
 
 def plan_embedding_sync(
@@ -310,7 +383,10 @@ def plan_embedding_sync(
             return EmbeddingSyncPlan(
                 should_run=False,
                 reason="first_sync_already_attempted",
-                metrics=make_skipped_embedding_sync_metrics(duplicate=True),
+                metrics=make_skipped_embedding_sync_metrics(
+                    duplicate=True,
+                    first_sync_already_attempted=True,
+                ),
             )
         return EmbeddingSyncPlan(should_run=True, reason="first_sync", metrics={})
     if not interval_due:
@@ -626,6 +702,19 @@ def _resolve_d2t_target_ids(
     return target_ids.contiguous()
 
 
+def is_distributed_embedding_model(drafter_model: Any) -> bool:
+    """Return whether applying target embeddings invokes distributed collectives."""
+    if drafter_model is None:
+        return False
+    if is_fsdp1_module(drafter_model):
+        return True
+    try:
+        _, target_weight = resolve_embedding_parameter(drafter_model)
+    except ValueError:
+        return False
+    return _is_dtensor(target_weight)
+
+
 def worker_ids_cover_embedding_mesh(
     drafter_model: Any,
     worker_ids: Sequence[Any] | None,
@@ -652,6 +741,7 @@ def worker_ids_cover_embedding_mesh(
                 return False
             except Exception:  # noqa: BLE001
                 return False
+        return False
     try:
         _, target_weight = resolve_embedding_parameter(drafter_model)
     except ValueError:
@@ -1031,6 +1121,7 @@ def apply_target_embedding_weight(
     source_vocab_size: int | None = None,
     chunk_bytes: int = DEFAULT_EMBEDDING_APPLY_CHUNK_BYTES,
     participating_worker_ids: Sequence[Any] | None = None,
+    require_participating_workers: bool = False,
 ) -> dict[str, Any]:
     """Copy actor input embeddings into a drafter model while keeping them frozen.
 
@@ -1038,15 +1129,26 @@ def apply_target_embedding_weight(
     activation), this helper fails fast if the participating group is a strict
     subset of the embedding collective mesh; activation-stage embedding sync
     only supports plans whose training group covers the full embedding mesh.
+    When ``require_participating_workers=True`` and ``drafter_model`` uses
+    FSDP1 or DTensor embeddings, missing ``participating_worker_ids`` also
+    fails fast instead of silently bypassing the collective coverage guard.
     """
     ensure_frozen_draft_embeddings(trains_draft_embeddings)
-    if participating_worker_ids is not None and not worker_ids_cover_embedding_mesh(
-        drafter_model, participating_worker_ids
+    if participating_worker_ids is not None:
+        if not worker_ids_cover_embedding_mesh(drafter_model, participating_worker_ids):
+            worker_tuple = tuple(str(w) for w in participating_worker_ids)
+            raise RuntimeError(
+                "Refusing to apply target embedding on a strict subset of the "
+                "embedding collective mesh: "
+                f"participating_worker_ids={worker_tuple}"
+            )
+    elif require_participating_workers and is_distributed_embedding_model(
+        drafter_model
     ):
         raise RuntimeError(
-            "Refusing to apply target embedding on a strict subset of the "
-            "embedding collective mesh: "
-            f"participating_worker_ids={tuple(str(w) for w in participating_worker_ids)}"
+            "Refusing to apply target embedding on a distributed (FSDP1/DTensor) "
+            "drafter without known participating_worker_ids: cannot verify "
+            "embedding collective mesh coverage safely"
         )
     source = validate_embedding_weight(source_weight, label="source embedding")
     norm_rows = _normalize_row_indices(row_indices)
@@ -1381,6 +1483,11 @@ def aggregate_embedding_sync_metrics(
         for r in applied_records
         if r.get("global_step") is not None
     ]
+    required_versions = [
+        int(r["required_version"])
+        for r in owning_records
+        if r.get("required_version") is not None
+    ]
     if l2_vals:
         metrics["drafter/embed_sync_l2_diff"] = max(l2_vals)
     if max_vals:
@@ -1389,4 +1496,6 @@ def aggregate_embedding_sync_metrics(
         metrics["drafter/embed_sync_padded_rows"] = max(padded_vals)
     if applied_steps:
         metrics["drafter/embed_sync_applied_version"] = max(applied_steps)
+    if required_versions:
+        metrics["drafter/embed_sync_required_version"] = max(required_versions)
     return metrics

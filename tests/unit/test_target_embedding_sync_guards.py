@@ -1787,7 +1787,8 @@ def test_r4_first_sync_empty_payload_suppresses_same_step_retry(caplog):
     assert poll1["drafter/embed_sync_first_sync_failures"] == 1
     assert "first_sync export returned empty payload" in caplog.text
 
-    # Second local step at the same global_step=1 must NOT re-export from actor.
+    # Second local step at the same global_step=1 must NOT re-export from actor
+    # and must distinguish first_sync_already_attempted from normal duplicate skips.
     metrics2, pending2 = driver._speco_start_target_embedding_weight_sync(
         None, async_prefetch=True
     )
@@ -1795,6 +1796,7 @@ def test_r4_first_sync_empty_payload_suppresses_same_step_retry(caplog):
     assert pending2 is None
     assert metrics2["drafter/embed_skipped"] == 1
     assert metrics2["drafter/embed_sync_skipped_duplicate"] == 1
+    assert metrics2["drafter/embed_sync_first_sync_already_attempted"] == 1.0
 
     # Advancing to global_step=2 permits a fresh first_sync attempt.
     driver.global_steps = 2
@@ -1805,11 +1807,9 @@ def test_r4_first_sync_empty_payload_suppresses_same_step_retry(caplog):
     assert pending3 is not None and pending3["plan_reason"] == "first_sync"
 
 
-def test_r4_activation_mesh_flattened_hsdp_guard_skipped_and_fsdp1(
-    monkeypatch, caplog
+def test_r4_activation_mesh_flattened_hsdp_and_fsdp1_derivation_or_fail_fast(
+    monkeypatch,
 ):
-    import logging
-
     class _FakeMesh:
         def __init__(self, ranks):
             self.mesh = torch.tensor(ranks, dtype=torch.long)
@@ -1835,10 +1835,10 @@ def test_r4_activation_mesh_flattened_hsdp_guard_skipped_and_fsdp1(
         assert resolved is not None
         assert sync_mod.worker_ids_cover_embedding_mesh(dtensor_model, resolved) is True
 
-    # 2) Guard skipped observability when participating_worker_ids is unavailable on
-    #    a distributed DTensor model (no training_device_mesh & no activation IDs).
+    # 2) Distributed DTensor model with NO derivable participating_worker_ids
+    #    must fail fast rather than silently bypassing the collective coverage guard.
     trainer_no_ids = _make_trainer_stub(bubble=True, interval=1, enabled=True)
-    dt_mesh = _FakeMesh([0])
+    dt_mesh = _FakeMesh([0, 1])
     dt_param = torch.nn.Parameter(torch.zeros((8, 4)), requires_grad=False)
     dt_param.device_mesh = dt_mesh
     dt_param.placements = (Shard(0),)
@@ -1852,19 +1852,25 @@ def test_r4_activation_mesh_flattened_hsdp_guard_skipped_and_fsdp1(
     monkeypatch.setattr(
         sync_mod,
         "_copy_into_dtensor_embedding",
-        lambda *_a, **_kw: (0.0, 0.0),
+        lambda *_a, **_kw: pytest.fail(
+            "DTensor apply without known participating_worker_ids must fail fast"
+        ),
     )
     trainer_no_ids.sync_target_embeddings_weight(
         torch.ones((8, 4)), global_step=2, defer_device_apply=True
     )
-    with caplog.at_level(logging.WARNING, logger="verl_speco.trainer.base_trainer"):
-        applied = trainer_no_ids._apply_pending_target_embedding_weight(
+    with pytest.raises(RuntimeError, match="without known participating_worker_ids"):
+        trainer_no_ids._apply_pending_target_embedding_weight(
             record_for_training_rpc=True
         )
-    assert applied is not None and applied["guard_skipped"] is True
-    popped = trainer_no_ids.pop_target_embedding_sync_metrics()
-    assert popped["drafter/embed_sync_guard_skipped"] == 1
-    assert "skipping embedding mesh coverage guard" in caplog.text
+    trainer_no_ids._apply_pending_target_lm_head_weight = lambda: False
+    assert asyncio.run(trainer_no_ids.activate_training_model()) is False
+    assert trainer_no_ids.last_activation_error is not None
+    assert trainer_no_ids.last_activation_error["type"] == "RuntimeError"
+    assert (
+        "without known participating_worker_ids"
+        in trainer_no_ids.last_activation_error["message"]
+    )
 
     # 3) Healthy FSDP1 path: dist.get_process_group_ranks returns [0, 1] -> True
     #    when covered and False on strict subset (no false deferral/fail).
@@ -1909,3 +1915,531 @@ def test_r4_last_applied_fallback_distinct_from_initial_seed(caplog):
     assert reapplied_metrics["drafter/embed_sync_last_applied_fallback"] == 1
     assert "drafter/embed_sync_seed_fallback" not in reapplied_metrics
     assert "last-applied fallback (marker reset)" in caplog.text
+
+
+def test_r5_deferred_reap_queue_cap_drop_and_age_metric(caplog):
+    import logging
+    import time
+
+    now_mono = time.monotonic()
+    ref1, ref2, ref3, ref4 = object(), object(), object(), object()
+    driver = _bind_driver_embedding_methods(
+        SimpleNamespace(
+            global_steps=4,
+            _target_embedding_sync_max_snapshots=2,
+            _speco_drafter_frozen=False,
+            _target_embedding_sync_config=sync_mod.TargetEmbeddingSyncConfig(
+                enabled=True, interval=1
+            ),
+            _deferred_embedding_reaps=[
+                {
+                    "stage": "dispatch",
+                    "refs": ref1,
+                    "sync_started": 0.0,
+                    "enqueued_at": now_mono - 30.0,
+                    "global_step": 1,
+                    "target_worker_ids": ("0",),
+                },
+                {
+                    "stage": "dispatch",
+                    "refs": ref2,
+                    "sync_started": 0.0,
+                    "enqueued_at": now_mono - 12.0,
+                    "global_step": 2,
+                    "target_worker_ids": ("0",),
+                },
+            ],
+            _pending_target_embedding_sync={
+                "stage": "dispatch",
+                "refs": ref3,
+                "sync_started": 0.0,
+                "enqueued_at": now_mono - 3.0,
+                "global_step": 3,
+                "target_worker_ids": ("0",),
+            },
+            _speco_last_embedding_sync_step=None,
+            actor_rollout_wg=SimpleNamespace(
+                get_actor_embedding_weight_async=lambda *_a: ref4
+            ),
+            _speco_actor_rollout_method=lambda _name: (lambda *_a: ref4),
+            _ray_get_if_needed=lambda ref: ref,
+            _speco_ray_refs_ready=lambda _ref: False,
+            _first_non_null=lambda vals: vals[0] if vals else None,
+            _speco_rollout_idle_worker_enabled=lambda: True,
+        )
+    )
+    with caplog.at_level(logging.WARNING, logger="verl_speco.trainer.speco_ray_trainer"):
+        start_metrics, next_pending = driver._speco_start_target_embedding_weight_sync(
+            None, async_prefetch=True
+        )
+    assert next_pending is not None and next_pending["global_step"] == 4
+    assert "enqueued_at" in next_pending
+    assert [entry["global_step"] for entry in driver._deferred_embedding_reaps] == [2, 3]
+    assert start_metrics["drafter/embed_sync_pending_deferred"] == 2
+    assert start_metrics["drafter/embed_sync_pending_dropped"] == 1
+    assert start_metrics["drafter/embed_sync_reap_queue_age_s"] >= 11.5
+    assert "deferred reap queue exceeded cap=2" in caplog.text
+
+    # Default cap=4 when _target_embedding_sync_max_snapshots is unset.
+    driver_default = _bind_driver_embedding_methods(
+        SimpleNamespace(
+            _deferred_embedding_reaps=[
+                {
+                    "stage": "dispatch",
+                    "refs": object(),
+                    "sync_started": 0.0,
+                    "enqueued_at": now_mono - float(20 - step),
+                    "global_step": step,
+                    "target_worker_ids": ("0",),
+                }
+                for step in range(1, 6)
+            ],
+            _ray_get_if_needed=lambda ref: ref,
+            _speco_ray_refs_ready=lambda _ref: False,
+        )
+    )
+    reap_out = driver_default._speco_reap_deferred_embedding_syncs(blocking=False)
+    assert [e["global_step"] for e in driver_default._deferred_embedding_reaps] == [
+        2,
+        3,
+        4,
+        5,
+    ]
+    assert reap_out["drafter/embed_sync_pending_dropped"] == 1
+    assert reap_out["drafter/embed_sync_reap_queue_age_s"] >= 17.5
+
+
+def test_r5_deferred_reap_exception_preserves_prior_metrics_and_marks_failed(caplog):
+    import logging
+
+    ref_ok, ref_boom, ref_later = object(), object(), object()
+
+    def fake_ray_get(ref):
+        if ref is ref_ok:
+            return [
+                {
+                    "worker_id": "0",
+                    "accepted": True,
+                    "applied": True,
+                    "pending": False,
+                    "global_step": 1,
+                    "l2_diff": 0.6,
+                    "max_abs_diff": 0.2,
+                    "row_restricted": True,
+                    "publish_stale_rows": 5,
+                    "snapshot_host_bytes": 4096,
+                }
+            ]
+        if ref is ref_boom:
+            raise RuntimeError("reap boom on step 2")
+        return ref
+
+    driver = _bind_driver_embedding_methods(
+        SimpleNamespace(
+            _deferred_embedding_reaps=[
+                {
+                    "stage": "dispatch",
+                    "refs": ref_ok,
+                    "sync_started": 0.0,
+                    "global_step": 1,
+                    "target_worker_ids": ("0",),
+                    "required_target_version": 1,
+                },
+                {
+                    "stage": "dispatch",
+                    "refs": ref_boom,
+                    "sync_started": 0.0,
+                    "global_step": 2,
+                    "target_worker_ids": ("0",),
+                    "required_target_version": 2,
+                },
+                {
+                    "stage": "dispatch",
+                    "refs": ref_later,
+                    "sync_started": 0.0,
+                    "global_step": 3,
+                    "target_worker_ids": ("0",),
+                    "required_target_version": 3,
+                },
+            ],
+            _ray_get_if_needed=fake_ray_get,
+            _speco_ray_refs_ready=lambda ref: ref in (ref_ok, ref_boom),
+        )
+    )
+    with (
+        caplog.at_level(logging.WARNING, logger="verl_speco.trainer.speco_ray_trainer"),
+        pytest.raises(RuntimeError, match="reap boom on step 2"),
+    ):
+        driver._speco_reap_deferred_embedding_syncs(blocking=False)
+
+    # Failing entry 2 was dropped while untouched entry 3 remained queued.
+    assert [e["global_step"] for e in driver._deferred_embedding_reaps] == [3]
+    partial = driver._last_deferred_reap_partial_metrics
+    assert partial["drafter/embed_sync_reap_failed"] == 1.0
+    assert partial["drafter/embed_sync_reaped_prev_step"] == 1
+    assert partial["drafter/embed_sync_reaped_applied"] == 1
+    assert partial["drafter/embed_sync_reaped_n_acked"] == 1
+    assert partial["drafter/embed_sync_reaped_l2_diff"] == pytest.approx(0.6)
+    assert partial["drafter/embed_sync_reaped_row_restricted"] == 1.0
+    assert partial["drafter/embed_sync_reaped_publish_stale_rows"] == 5
+    assert partial["drafter/embed_sync_reaped_snapshot_host_bytes"] == 4096
+    assert partial["drafter/embed_sync_reaped_applied_version"] == 1
+    assert partial["drafter/embed_sync_reaped_required_version"] == 1
+    assert "deferred reap failed and dropped entry" in caplog.text
+
+
+def test_r5_reaped_metrics_full_namespaced_coverage():
+    ref_a, ref_b = object(), object()
+
+    def fake_ray_get(ref):
+        if ref is ref_a:
+            return [
+                {
+                    "worker_id": "0",
+                    "accepted": True,
+                    "applied": True,
+                    "pending": False,
+                    "global_step": 2,
+                    "l2_diff": 0.25,
+                    "max_abs_diff": 0.1,
+                    "row_restricted": False,
+                    "publish_stale_rows": 0,
+                    "snapshot_host_bytes": 1024,
+                }
+            ]
+        if ref is ref_b:
+            return [
+                {
+                    "worker_id": "0",
+                    "accepted": True,
+                    "applied": True,
+                    "pending": False,
+                    "global_step": 4,
+                    "l2_diff": 0.85,
+                    "max_abs_diff": 0.4,
+                    "row_restricted": True,
+                    "publish_stale_rows": 11,
+                    "snapshot_host_bytes": 8192,
+                }
+            ]
+        return ref
+
+    driver = _bind_driver_embedding_methods(
+        SimpleNamespace(
+            _deferred_embedding_reaps=[
+                {
+                    "stage": "dispatch",
+                    "refs": ref_a,
+                    "sync_started": 0.0,
+                    "global_step": 2,
+                    "target_worker_ids": ("0",),
+                    "required_target_version": 2,
+                },
+                {
+                    "stage": "dispatch",
+                    "refs": ref_b,
+                    "sync_started": 0.0,
+                    "global_step": 4,
+                    "target_worker_ids": ("0",),
+                    "required_target_version": 5,
+                },
+            ],
+            _ray_get_if_needed=fake_ray_get,
+            _speco_ray_refs_ready=lambda _ref: True,
+        )
+    )
+    reaped = driver._speco_reap_deferred_embedding_syncs(blocking=False)
+    assert reaped["drafter/embed_sync_reaped_prev_step"] == 1
+    assert reaped["drafter/embed_sync_reaped_applied"] == 1
+    assert reaped["drafter/embed_sync_reaped_n_acked"] == 2
+    assert reaped["drafter/embed_sync_reaped_l2_diff"] == pytest.approx(0.85)
+    assert reaped["drafter/embed_sync_reaped_row_restricted"] == 1.0
+    assert reaped["drafter/embed_sync_reaped_publish_stale_rows"] == 11
+    assert reaped["drafter/embed_sync_reaped_snapshot_host_bytes"] == 8192
+    assert reaped["drafter/embed_sync_reaped_applied_version"] == 4
+    assert reaped["drafter/embed_sync_reaped_required_version"] == 5
+
+
+def test_r5_ddp_plain_multiprocess_does_not_set_guard_skipped(monkeypatch, caplog):
+    import logging
+
+    trainer = _make_trainer_stub(bubble=True, interval=1, enabled=True)
+    trainer.training_device_mesh = None
+    trainer.training_process_group = None
+    trainer._activation_participating_worker_ids = None
+    # Simulate multi-process DDP / plain unsharded embedding with dist world_size > 1.
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda *_a, **_kw: 4)
+
+    trainer.sync_target_embeddings_weight(
+        torch.full((8, 4), 2.5), global_step=3, defer_device_apply=True
+    )
+    with caplog.at_level(logging.WARNING, logger="verl_speco.trainer.base_trainer"):
+        applied = trainer._apply_pending_target_embedding_weight(
+            record_for_training_rpc=True
+        )
+    assert applied is not None and applied["applied"] is True
+    assert "guard_skipped" not in applied
+    popped = trainer.pop_target_embedding_sync_metrics()
+    assert "drafter/embed_sync_guard_skipped" not in popped
+    assert caplog.text == ""
+    torch.testing.assert_close(
+        trainer.model.draft_model.embed_tokens.weight,
+        torch.full((8, 4), 2.5),
+        rtol=0,
+        atol=0,
+    )
+
+
+def test_r5_model_rebuild_and_checkpoint_restore_sync_has_ever_applied(tmp_path: Path):
+    import json
+
+    from omegaconf import OmegaConf
+
+    def _make_rebuildable_trainer(model_path: str, *, resume_enabled: bool):
+        trainer = _make_trainer_stub(bubble=True, interval=5, enabled=True)
+        trainer.rollout_dp_rank = 0
+        trainer.runtime_device = torch.device("cpu")
+        trainer.fsdp_device_mesh = None
+        trainer.training_process_group = None
+        trainer.training_group_world_size = 1
+        trainer.use_native_dp_sp = False
+        trainer.use_data_buffer = False
+        trainer.pad_token_id = 0
+        trainer.config = OmegaConf.create(
+            {
+                "rollout": {
+                    "drafter": {
+                        "speculative_algorithm": "dflash",
+                        "model_path": model_path,
+                        "training": {
+                            "resume_trainer_state_from_checkpoint": resume_enabled,
+                        },
+                    }
+                }
+            }
+        )
+        trainer._is_ep_active = lambda: False
+        trainer._is_ep_enabled = lambda: False
+        trainer._drafter_strategy = lambda: "fsdp2"
+        trainer._apply_pending_target_lm_head_weight = lambda: False
+        trainer.backend = SimpleNamespace(
+            model_type="dflash",
+            trains_draft_lm_head=False,
+            trains_draft_embeddings=False,
+            build_model=lambda: (
+                _DummyDrafter(vocab=8, hidden=4, dtype=torch.float32),
+                SimpleNamespace(pad_token_id=0),
+            ),
+            setup_optimizer=lambda model, _cfg: torch.optim.SGD(
+                [p for p in model.parameters() if p.requires_grad], lr=1e-3
+            ),
+            setup_scheduler=lambda _opt, _cfg: None,
+        )
+        return trainer
+
+    # 1) Fresh model rebuild resets stale _has_ever_applied_target_embedding -> seed_fallback.
+    fresh_trainer = _make_rebuildable_trainer(str(tmp_path / "fresh"), resume_enabled=False)
+    fresh_trainer._has_ever_applied_target_embedding = True
+    fresh_trainer._applied_target_embedding_weight_step = 3
+    fresh_trainer._build_draft_model()
+    assert fresh_trainer._has_ever_applied_target_embedding is False
+    assert fresh_trainer._applied_target_embedding_weight_step is None
+    assert fresh_trainer.select_target_embedding_version(2) is True
+    seed_metrics = fresh_trainer.pop_target_embedding_sync_metrics()
+    assert seed_metrics["drafter/embed_sync_seed_fallback"] == 1
+    assert "drafter/embed_sync_last_applied_fallback" not in seed_metrics
+
+    # 2) Checkpoint restore with recorded has_ever_applied_target_embedding=True
+    #    restores last_applied_fallback semantics (not initial seed_fallback).
+    ckpt_applied = tmp_path / "draft_step_5"
+    ckpt_applied.mkdir()
+    (ckpt_applied / "metadata.json").write_text(
+        json.dumps(
+            {
+                "step": 5,
+                "complete": True,
+                "trainer_state": {
+                    "version": 2,
+                    "optimizer_steps_total": 3,
+                    "training_steps": 3,
+                    "has_ever_applied_target_embedding": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    resumed_trainer = _make_rebuildable_trainer(str(ckpt_applied), resume_enabled=True)
+    resumed_trainer._build_draft_model()
+    assert resumed_trainer._has_ever_applied_target_embedding is True
+    assert resumed_trainer._applied_target_embedding_weight_step is None
+    assert resumed_trainer.select_target_embedding_version(6) is True
+    fallback_metrics = resumed_trainer.pop_target_embedding_sync_metrics()
+    assert fallback_metrics["drafter/embed_sync_last_applied_fallback"] == 1
+    assert "drafter/embed_sync_seed_fallback" not in fallback_metrics
+
+    # 3) Checkpoint restore with explicit applied_target_embedding_weight_step restores both.
+    ckpt_with_step = tmp_path / "draft_step_10"
+    ckpt_with_step.mkdir()
+    (ckpt_with_step / "metadata.json").write_text(
+        json.dumps(
+            {
+                "step": 10,
+                "complete": True,
+                "trainer_state": {
+                    "version": 2,
+                    "optimizer_steps_total": 6,
+                    "training_steps": 6,
+                    "has_ever_applied_target_embedding": True,
+                    "applied_target_embedding_weight_step": 10,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    step_trainer = _make_rebuildable_trainer(str(ckpt_with_step), resume_enabled=True)
+    step_trainer._build_draft_model()
+    assert step_trainer._has_ever_applied_target_embedding is True
+    assert step_trainer._applied_target_embedding_weight_step == 10
+
+    # 4) Legacy checkpoint without embedding sync metadata resets to False -> seed_fallback.
+    ckpt_legacy = tmp_path / "draft_step_2"
+    ckpt_legacy.mkdir()
+    (ckpt_legacy / "metadata.json").write_text(
+        json.dumps(
+            {
+                "step": 2,
+                "complete": True,
+                "trainer_state": {
+                    "version": 2,
+                    "optimizer_steps_total": 1,
+                    "training_steps": 1,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    legacy_trainer = _make_rebuildable_trainer(str(ckpt_legacy), resume_enabled=True)
+    legacy_trainer._has_ever_applied_target_embedding = True
+    legacy_trainer._build_draft_model()
+    assert legacy_trainer._has_ever_applied_target_embedding is False
+    assert legacy_trainer._applied_target_embedding_weight_step is None
+    assert legacy_trainer.select_target_embedding_version(3) is True
+    legacy_metrics = legacy_trainer.pop_target_embedding_sync_metrics()
+    assert legacy_metrics["drafter/embed_sync_seed_fallback"] == 1
+    assert "drafter/embed_sync_last_applied_fallback" not in legacy_metrics
+
+
+def test_r5_fsdp1_derives_training_process_group_or_fails_fast_and_first_sync_metric(
+    monkeypatch,
+):
+    # 1) FSDP1 activation with missing _activation_participating_worker_ids:
+    #    derives ranks from training_process_group when available, fails fast on
+    #    strict subset or when group cannot be determined.
+    class _FakeFSDP1(torch.nn.Module):
+        def __init__(self, inner: torch.nn.Module, pg: object):
+            super().__init__()
+            self._fsdp_wrapped_module = inner
+            self._is_root = True
+            self.process_group = pg
+
+    full_pg = object()
+    subset_pg = object()
+    summoned: list[bool] = []
+
+    @contextmanager
+    def fake_summon(_mod, **_kwargs):
+        summoned.append(True)
+        yield
+
+    monkeypatch.setattr(sync_mod, "is_fsdp1_module", lambda m: isinstance(m, _FakeFSDP1))
+    monkeypatch.setattr(FSDP, "summon_full_params", staticmethod(fake_summon))
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda *_a, **_kw: 2)
+    monkeypatch.setattr(
+        dist,
+        "get_process_group_ranks",
+        lambda pg: [0, 1] if pg is full_pg else ([0] if pg is subset_pg else []),
+    )
+
+    inner_ok = _DummyDrafter(vocab=8, hidden=4, dtype=torch.float32)
+    with torch.no_grad():
+        inner_ok.draft_model.embed_tokens.weight.zero_()
+    fsdp1_ok = _FakeFSDP1(inner_ok, full_pg)
+
+    trainer_ok = _make_trainer_stub(bubble=True, interval=1, enabled=True)
+    trainer_ok.model = fsdp1_ok
+    trainer_ok.training_device_mesh = None
+    trainer_ok._activation_participating_worker_ids = None
+    trainer_ok.training_process_group = full_pg
+    trainer_ok.sync_target_embeddings_weight(
+        torch.full((8, 4), 1.5), global_step=2, defer_device_apply=True
+    )
+    applied = trainer_ok._apply_pending_target_embedding_weight(
+        record_for_training_rpc=True
+    )
+    assert applied is not None and applied["applied"] is True
+    assert len(summoned) == 1
+    torch.testing.assert_close(
+        inner_ok.draft_model.embed_tokens.weight,
+        torch.full((8, 4), 1.5),
+        rtol=0,
+        atol=0,
+    )
+
+    # Strict subset derived from training_process_group fails fast before summon_full_params.
+    trainer_sub = _make_trainer_stub(bubble=True, interval=1, enabled=True)
+    trainer_sub.model = _FakeFSDP1(_DummyDrafter(vocab=8, hidden=4), full_pg)
+    trainer_sub.training_device_mesh = None
+    trainer_sub._activation_participating_worker_ids = None
+    trainer_sub.training_process_group = subset_pg
+    trainer_sub.sync_target_embeddings_weight(
+        torch.ones((8, 4)), global_step=2, defer_device_apply=True
+    )
+    with pytest.raises(RuntimeError, match="strict subset"):
+        trainer_sub._apply_pending_target_embedding_weight(record_for_training_rpc=True)
+    assert len(summoned) == 1
+
+    # Missing training_process_group, mesh, and activation IDs fails fast before summon_full_params.
+    trainer_none = _make_trainer_stub(bubble=True, interval=1, enabled=True)
+    trainer_none.model = _FakeFSDP1(_DummyDrafter(vocab=8, hidden=4), full_pg)
+    trainer_none.training_device_mesh = None
+    trainer_none._activation_participating_worker_ids = None
+    trainer_none.training_process_group = None
+    trainer_none.sync_target_embeddings_weight(
+        torch.ones((8, 4)), global_step=2, defer_device_apply=True
+    )
+    with pytest.raises(RuntimeError, match="without known participating_worker_ids"):
+        trainer_none._apply_pending_target_embedding_weight(
+            record_for_training_rpc=True
+        )
+    assert len(summoned) == 1
+
+    # 2) Distinct metric for first_sync_already_attempted vs normal duplicate_step.
+    cfg = sync_mod.TargetEmbeddingSyncConfig(enabled=True, interval=5)
+    plan_first_attempted = sync_mod.plan_embedding_sync(
+        cfg,
+        global_step=1,
+        last_synced_step=None,
+        last_attempted_step=1,
+    )
+    assert plan_first_attempted.should_run is False
+    assert plan_first_attempted.reason == "first_sync_already_attempted"
+    assert (
+        plan_first_attempted.metrics["drafter/embed_sync_first_sync_already_attempted"]
+        == 1.0
+    )
+    assert plan_first_attempted.metrics["drafter/embed_skipped"] == 1
+
+    plan_normal_dup = sync_mod.plan_embedding_sync(
+        cfg,
+        global_step=1,
+        last_synced_step=1,
+    )
+    assert plan_normal_dup.should_run is False
+    assert plan_normal_dup.reason == "duplicate_step"
+    assert plan_normal_dup.metrics["drafter/embed_sync_skipped_duplicate"] == 1
+    assert (
+        "drafter/embed_sync_first_sync_already_attempted"
+        not in plan_normal_dup.metrics
+    )
