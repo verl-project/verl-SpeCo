@@ -47,11 +47,10 @@ from verl_speco.integration.drafter_config_env import (
     set_drafter_config_env,
 )
 
-# The DFlash2 checkpoint contract and IPC allocator helpers live with the vLLM
-# runtime; they are engine-agnostic, but that module runs import-time patches
-# (transformers constants, NPU import compat), so this module imports them
-# LAZILY at the DFlash2 call sites instead of at module scope: a pure-SGLang
-# process must not pay vllm_runtime's import-time side effects.
+# IPC allocator helpers still live with the vLLM runtime; that module runs
+# import-time patches (transformers constants, NPU import compat), so this
+# module imports them LAZILY at call sites instead of at module scope: a
+# pure-SGLang process must not pay vllm_runtime's import-time side effects.
 from verl_speco.integration.sglang_adapter import (
     DFLASH_RETURN_AUX_HIDDEN_PARAM,
     DRAFTER_RAW_TOP_LOGPROBS_PARAM,

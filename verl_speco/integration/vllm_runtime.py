@@ -45,23 +45,6 @@ from functools import lru_cache
 from types import SimpleNamespace
 from typing import Any, Iterable, cast
 
-from verl_speco.integration.verl_npu_vllm_compat import (
-    install_verl_npu_vllm_import_compat,
-)
-from verl_speco.integration.rollout_idle_events import (
-    SPECO_ROLLOUT_IDLE_EVENT_BUS_ENV,
-    acquire_rollout_resource_lease,
-    emit_rollout_idle_event,
-    release_rollout_resource_lease,
-)
-from verl_speco.integration.drafter_config_env import (
-    SPECO_DRAFTER_CONFIG_ENV,
-    clear_drafter_config_env,
-    get_drafter_config_env,
-    set_drafter_config_env,
-)
-from verl_speco.trainer.checkpoint import trim_process_host_memory
-
 from verl_speco.integration.dflash2_contract import (
     DFLASH2_RUNTIME_KEYS as _DFLASH2_RUNTIME_KEYS,
     DFLASH2_SERVABLE_ARCHITECTURES as _DFLASH2_SERVABLE_ARCHITECTURES,
@@ -70,7 +53,23 @@ from verl_speco.integration.dflash2_contract import (
     resolve_dflash2_block_size as _resolve_dflash2_block_size,
     validate_dflash2_drafter_config as _validate_shared_dflash2_drafter_config,
 )
+from verl_speco.integration.drafter_config_env import (
+    SPECO_DRAFTER_CONFIG_ENV,
+    clear_drafter_config_env,
+    get_drafter_config_env,
+    set_drafter_config_env,
+)
+from verl_speco.integration.rollout_idle_events import (
+    SPECO_ROLLOUT_IDLE_EVENT_BUS_ENV,
+    acquire_rollout_resource_lease,
+    emit_rollout_idle_event,
+    release_rollout_resource_lease,
+)
+from verl_speco.integration.verl_npu_vllm_compat import (
+    install_verl_npu_vllm_import_compat,
+)
 from verl_speco.integration.verify_trace import TRACE_KEY
+from verl_speco.trainer.checkpoint import trim_process_host_memory
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))

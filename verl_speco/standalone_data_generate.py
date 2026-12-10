@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
 import logging
@@ -579,6 +580,18 @@ def _validate_sglang_rollout_config(sglang):
     trace_ready_timeout = float(sglang.get("trace_ready_timeout", 2.0))
     if trace_ready_timeout < 0:
         raise ValueError("sglang.trace_ready_timeout must be non-negative")
+    raw_probe_prompt_ids = sglang.get("probe_prompt_ids")
+    probe_prompt_ids: list[int] | None = None
+    if raw_probe_prompt_ids is not None:
+        if (
+            not isinstance(raw_probe_prompt_ids, (list, tuple))
+            or not raw_probe_prompt_ids
+            or any(type(tok) is not int or tok < 0 for tok in raw_probe_prompt_ids)
+        ):
+            raise ValueError(
+                "sglang.probe_prompt_ids must be a non-empty list of non-negative integers"
+            )
+        probe_prompt_ids = list(raw_probe_prompt_ids)
     target_path = sglang.get("target_model_path")
     draft_path = sglang.get("draft_model_path")
     if not target_path or not draft_path:
@@ -627,6 +640,7 @@ def _validate_sglang_rollout_config(sglang):
         "max_samples_per_shard": max_samples_per_shard,
         "trace_ready_timeout": trace_ready_timeout,
         "probe_capture_on_start": bool(sglang.get("probe_capture_on_start", True)),
+        "probe_prompt_ids": probe_prompt_ids,
         "target_path": target_path,
         "capture_mode": capture_mode,
         "trace_id_delivery": trace_id_delivery,
@@ -746,6 +760,7 @@ async def _sglang_rollout_hidden_components(
         trace_dir=trace_dir,
         keep_failed_traces=keep_failed_traces,
         probe_capture_on_start=probe_capture_on_start,
+        probe_prompt_ids=validated["probe_prompt_ids"],
         trace_ready_timeout=trace_ready_timeout,
         probe_sampling=sampling,
     )
@@ -889,6 +904,7 @@ def _compute_generation_fingerprint(config) -> str:
             "trace_id_delivery",
             "trace_ready_timeout",
             "probe_capture_on_start",
+            "probe_prompt_ids",
         }
         identity = {
             "task": task,
@@ -934,8 +950,11 @@ def _compute_generation_fingerprint(config) -> str:
             identity["response_format_version"] = 1
         if task == "hidden":
             identity["hidden_format"] = "standalone_raw_hidden_capture_v1"
+    input_digest = hashlib.sha256()
     with Path(config["input_path"]).open("rb") as source:
-        identity["input_sha256"] = hashlib.file_digest(source, "sha256").hexdigest()
+        for chunk in iter(lambda: source.read(1 << 20), b""):
+            input_digest.update(chunk)
+    identity["input_sha256"] = input_digest.hexdigest()
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
@@ -954,11 +973,28 @@ def _check_resume_identity(config, output: Path) -> tuple[str, bool]:
         return fingerprint, True
     if output.exists() and (output.is_file() or any(output.iterdir())):
         raise FileExistsError(f"Refusing to append to unmanaged output: {output}")
+    if config["task"] == "sglang_rollout_hidden":
+        committed_sidecar = Path(str(output) + ".committed.jsonl")
+        if committed_sidecar.exists():
+            raise FileExistsError(
+                "Refusing to start a new generation with leftover committed sidecar: "
+                f"{committed_sidecar}"
+            )
     return fingerprint, False
 
 
 _ACTIVE_OUTPUT_LOCKS_GUARD = threading.Lock()
 _ACTIVE_OUTPUT_LOCKS: set[Path] = set()
+_FLOCK_UNSUPPORTED_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "ENOLCK", None),
+        getattr(errno, "ENOSYS", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOTSUP", None),
+    )
+    if code is not None
+)
 
 
 @contextmanager
@@ -974,6 +1010,7 @@ def _acquire_output_lock(output: Path):
         _ACTIVE_OUTPUT_LOCKS.add(resolved)
 
     lock_file = None
+    flock_acquired = False
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         lock_file = lock_path.open("a+", encoding="utf-8")
@@ -981,22 +1018,39 @@ def _acquire_output_lock(output: Path):
             import fcntl
 
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            flock_acquired = True
         except BlockingIOError as exc:
             raise RuntimeError(
                 f"Another standalone generation writer already holds {lock_path}; "
                 "refusing concurrent writes to the same output path"
             ) from exc
         except ImportError:
-            pass
+            logger.warning(
+                "Cross-process flock unavailable for %s (fcntl not available); "
+                "falling back to in-process output lock only; "
+                "ensure a single writer process",
+                lock_path,
+            )
+        except OSError as exc:
+            if exc.errno not in _FLOCK_UNSUPPORTED_ERRNOS:
+                raise
+            logger.warning(
+                "Cross-process flock unsupported for %s (%s); "
+                "falling back to in-process output lock only; "
+                "ensure a single writer process",
+                lock_path,
+                exc,
+            )
         yield lock_path
     finally:
         if lock_file is not None:
-            try:
-                import fcntl
+            if flock_acquired:
+                try:
+                    import fcntl
 
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-            except (ImportError, OSError):
-                pass
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                except (ImportError, OSError):
+                    pass
             lock_file.close()
         with _ACTIVE_OUTPUT_LOCKS_GUARD:
             _ACTIVE_OUTPUT_LOCKS.discard(resolved)
@@ -1026,11 +1080,7 @@ def _resume_state(config, output):
             load_torch_shard_committed_ids,
         )
 
-        return (
-            load_torch_shard_committed_ids(output)
-            if output.exists() and any(output.iterdir())
-            else set()
-        )
+        return load_torch_shard_committed_ids(output)
     from verl_speco.producer.hidden_states_store import repair_jsonl_tail
 
     repair_jsonl_tail(output / "manifest.jsonl" if task == "hidden" else output)

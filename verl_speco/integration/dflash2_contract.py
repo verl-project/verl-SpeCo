@@ -112,6 +112,7 @@ def validate_dflash2_drafter_config(
     *,
     config: Mapping[str, Any] | None = None,
     engine: str = "vLLM",
+    model_path_arg: str = "actor_rollout_ref.rollout.drafter.model_path",
 ) -> None:
     """Validate that a drafter checkpoint satisfies the DFlash2 runtime schema."""
     if config is None:
@@ -128,7 +129,7 @@ def validate_dflash2_drafter_config(
         architectures
     ):
         raise ValueError(
-            f"{engine} DFLASH2 requires actor_rollout_ref.rollout.drafter.model_path to point "
+            f"{engine} DFLASH2 requires {model_path_arg} to point "
             "to a DFlash2 drafter checkpoint with architectures in "
             f"{sorted(DFLASH2_SERVABLE_ARCHITECTURES)}; got architectures={architectures!r} "
             f"from {config_path}. Use speculative_algorithm=DFLASH for a plain DFlash drafter."

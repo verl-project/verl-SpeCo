@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
+import logging
 import threading
 import time
 from pathlib import Path
@@ -1704,6 +1706,16 @@ def test_shared_dflash2_contract_validation(tmp_path: Path) -> None:
             tmp_path, config=str_arch_cfg, engine="SGLang"
         )
 
+    # Standalone contract errors must reference sglang.draft_model_path, not online rollout config.
+    bad_draft_dir = tmp_path / "bad_draft"
+    bad_draft_dir.mkdir()
+    (bad_draft_dir / "config.json").write_text(
+        json.dumps(str_arch_cfg), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="sglang\\.draft_model_path") as exc_info:
+        sglang_client.load_dflash2_contract(target_dir, bad_draft_dir)
+    assert "actor_rollout_ref.rollout.drafter.model_path" not in str(exc_info.value)
+
 
 def test_responses_allow_length_truncation_opt_in_and_http_body_stripping(
     monkeypatch: pytest.MonkeyPatch,
@@ -1773,3 +1785,332 @@ def test_responses_allow_length_truncation_opt_in_and_http_body_stripping(
     assert len(sent_payloads) == 1
     assert "allow_length_truncation" not in sent_payloads[0]
     assert sent_payloads[0]["max_tokens"] == 16
+
+
+def test_output_lock_flock_oserror_falls_back_to_in_process_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import fcntl
+
+    def _fail_flock(_fd: int, _op: int) -> None:
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(fcntl, "flock", _fail_flock)
+
+    cfg = OmegaConf.to_container(
+        OmegaConf.load(
+            Path(__file__).parents[2]
+            / "verl_speco/config/standalone_data_generation.yaml"
+        )
+    )["standalone_data_generation"]
+    input_path = tmp_path / "prompts.jsonl"
+    input_path.write_text(
+        json.dumps({"prompt_id": "p-0", "prompt": "hello"}) + "\n", encoding="utf-8"
+    )
+    output_path = tmp_path / "responses.jsonl"
+    cfg.update(
+        task="responses",
+        input_path=str(input_path),
+        output_path=str(output_path),
+        resume=True,
+        on_error="raise",
+        max_samples=1,
+    )
+    cfg["vllm"]["model"] = "test-model"
+    cfg["vllm"]["endpoints"] = ["http://vllm-a:8000/v1"]
+
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"finish_reason": "stop", "message": {"content": "world"}}]
+            },
+        )
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: original(**kwargs, transport=httpx.MockTransport(handler)),
+    )
+
+    with caplog.at_level(logging.WARNING, logger=generation.__name__):
+        stats = asyncio.run(generation.generate(cfg))
+    assert stats == {"written": 1, "failed": 0, "filtered": 0, "resumed": 0}
+    assert any("falling back to in-process output lock" in r.message for r in caplog.records)
+
+    # Even without flock, the in-process guard still blocks concurrent writers.
+    with generation._acquire_output_lock(output_path):
+        with pytest.raises(RuntimeError, match="already active"):
+            with generation._acquire_output_lock(output_path):
+                pass
+
+    # Unexpected OSError (e.g. EIO) must still propagate instead of silently writing.
+    def _fail_flock_eio(_fd: int, _op: int) -> None:
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(fcntl, "flock", _fail_flock_eio)
+    with pytest.raises(OSError) as exc_info:
+        with generation._acquire_output_lock(output_path):
+            pass
+    assert exc_info.value.errno == errno.EIO
+
+
+def test_verify_boundary_absent_and_overhang_only_segments(tmp_path: Path) -> None:
+    contract = sglang_client.SGLangDFlash2Contract(
+        target_layer_ids=(0, 8),
+        block_size=4,
+        target_hidden_size=2,
+        target_model_path=str(tmp_path / "target"),
+        draft_model_path=str(tmp_path / "draft"),
+    )
+    trace_dir = tmp_path / "traces"
+    trace_dir.mkdir()
+
+    # Case 1: max_new_tokens ends on the bonus token right at a verify boundary
+    # (no second verify segment written; offset == len(served) - 1, spec_verify_ct == 1).
+    cid_absent = "speco-feature-" + "a" * 32
+    prompt_ids = [10, 11]
+    output_ids = [20, 21, 22, 23]
+    _write_trace_segment(trace_dir / cid_absent, 0, "prefill", prompt_ids)
+    _write_trace_segment(trace_dir / cid_absent, 2, "verify", [20, 21, 22])
+    resp_absent = sglang_client.SGLangRolloutResponse(
+        capture_id=cid_absent,
+        endpoint_url="http://sglang-a:19811",
+        prompt_ids=prompt_ids,
+        output_ids=output_ids,
+        meta_info={"spec_verify_ct": 1, "spec_num_correct_drafts": 2},
+        timings={},
+    )
+    timings_absent: dict[str, float | int] = {}
+    sample_absent = sglang_client.read_and_validate_trace(
+        trace_dir=trace_dir,
+        response=resp_absent,
+        contract=contract,
+        expected_rs_filter="split_rows",
+        min_supervised_tokens=1,
+        validate_outputs=True,
+        keep_failed_traces=False,
+        sample_id="s-boundary-absent",
+        sequence_no=0,
+        source_metadata={},
+        sampling_params={"max_new_tokens": 4},
+        request_concurrency=1,
+        timings=timings_absent,
+        trace_ready_timeout=0.5,
+    )
+    assert sample_absent.input_ids.tolist() == [10, 11, 20, 21, 22]
+    assert sample_absent.hidden_states.shape == (5, 4)
+    assert timings_absent["trace_wait"] == 0.0
+
+    # Case 2: trailing overhang-only verify segment starting at offset == len(served)
+    # (keep == 0, spec_verify_ct == 2) clips cleanly without error or timeout.
+    cid_overhang = "speco-feature-" + "b" * 32
+    _write_trace_segment(trace_dir / cid_overhang, 0, "prefill", prompt_ids)
+    _write_trace_segment(trace_dir / cid_overhang, 2, "verify", [20, 21, 22, 23])
+    _write_trace_segment(trace_dir / cid_overhang, 6, "verify", [99, 100])
+    resp_overhang = sglang_client.SGLangRolloutResponse(
+        capture_id=cid_overhang,
+        endpoint_url="http://sglang-a:19811",
+        prompt_ids=prompt_ids,
+        output_ids=output_ids,
+        meta_info={"spec_verify_ct": 2, "spec_num_correct_drafts": 3},
+        timings={},
+    )
+    timings_overhang: dict[str, float | int] = {}
+    sample_overhang = sglang_client.read_and_validate_trace(
+        trace_dir=trace_dir,
+        response=resp_overhang,
+        contract=contract,
+        expected_rs_filter="split_rows",
+        min_supervised_tokens=1,
+        validate_outputs=True,
+        keep_failed_traces=False,
+        sample_id="s-boundary-overhang",
+        sequence_no=1,
+        source_metadata={},
+        sampling_params={"max_new_tokens": 4},
+        request_concurrency=1,
+        timings=timings_overhang,
+        trace_ready_timeout=0.5,
+    )
+    assert sample_overhang.input_ids.tolist() == [10, 11, 20, 21, 22, 23]
+    assert sample_overhang.hidden_states.shape == (6, 4)
+    assert timings_overhang["trace_wait"] == 0.0
+
+    # Case 3: under the capture hook protocol, every verify round flushes one segment.
+    # Even when served tokens are already covered, a missing second verify segment
+    # (spec_verify_ct == 2 with only 1 verify file on disk) must time out as incomplete.
+    cid_missing_verify = "speco-feature-" + "c" * 32
+    _write_trace_segment(trace_dir / cid_missing_verify, 0, "prefill", prompt_ids)
+    _write_trace_segment(
+        trace_dir / cid_missing_verify, 2, "verify", [20, 21, 22, 23]
+    )
+    resp_missing_verify = sglang_client.SGLangRolloutResponse(
+        capture_id=cid_missing_verify,
+        endpoint_url="http://sglang-a:19811",
+        prompt_ids=prompt_ids,
+        output_ids=output_ids,
+        meta_info={"spec_verify_ct": 2, "spec_num_correct_drafts": 3},
+        timings={},
+    )
+    with pytest.raises(ValueError, match="Incomplete DFlash2 verify segments"):
+        sglang_client.read_and_validate_trace(
+            trace_dir=trace_dir,
+            response=resp_missing_verify,
+            contract=contract,
+            expected_rs_filter="split_rows",
+            min_supervised_tokens=1,
+            validate_outputs=True,
+            keep_failed_traces=False,
+            sample_id="s-boundary-missing-verify",
+            sequence_no=2,
+            source_metadata={},
+            sampling_params={"max_new_tokens": 4},
+            request_concurrency=1,
+            timings={},
+            trace_ready_timeout=0.05,
+            trace_poll_interval=0.01,
+        )
+
+
+def test_custom_probe_prompt_ids_and_resume_invariance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _make_sglang_config(tmp_path, num_rows=2)
+    state_path = Path(str(cfg["output_path"]) + ".generation.json")
+
+    # Invalid probe_prompt_ids fails preflight without leaving .generation.json.
+    for bad_probe in ([], [-1], ["1"], [True]):
+        bad_cfg = json.loads(json.dumps(cfg))
+        bad_cfg["sglang"]["probe_prompt_ids"] = bad_probe
+        with pytest.raises(ValueError, match="sglang.probe_prompt_ids"):
+            asyncio.run(generation.generate(bad_cfg))
+        assert not state_path.exists()
+
+    trace_dir = Path(cfg["sglang"]["trace_dir"])
+    info = _server_info_payload(cfg)
+    seen_probe_inputs: list[list[int]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/server_info":
+            return httpx.Response(200, json=info)
+        payload = json.loads(request.content)
+        cid = _extract_capture_id(payload, "custom_params")
+        prompt_ids = list(payload["input_ids"])
+        if payload.get("rid", "").startswith("startup-probe-"):
+            seen_probe_inputs.append(prompt_ids)
+        max_new = int(payload["sampling_params"]["max_new_tokens"])
+        output_ids = [100 + i for i in range(max_new)]
+        _write_trace_segment(trace_dir / cid, 0, "prefill", prompt_ids)
+        _write_trace_segment(
+            trace_dir / cid, len(prompt_ids), "verify", output_ids[: min(4, max_new)]
+        )
+        return httpx.Response(
+            200, json={"output_ids": output_ids, "meta_info": {"spec_verify_ct": 1}}
+        )
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: original(**kwargs, transport=httpx.MockTransport(handler)),
+    )
+
+    endpoint_count = len(cfg["sglang"]["endpoints"])
+    assert endpoint_count == 2
+    cfg["max_samples"] = 1
+    cfg["sglang"]["probe_prompt_ids"] = [42, 43]
+    assert asyncio.run(generation.generate(cfg))["written"] == 1
+    assert seen_probe_inputs == [[42, 43]] * endpoint_count
+
+    # Changing probe_prompt_ids on resume must not invalidate the fingerprint.
+    cfg["sglang"]["probe_prompt_ids"] = [99]
+    cfg["max_samples"] = 1
+    assert asyncio.run(generation.generate(cfg)) == {
+        "written": 1,
+        "failed": 0,
+        "filtered": 0,
+        "resumed": 1,
+    }
+    assert seen_probe_inputs == (
+        [[42, 43]] * endpoint_count + [[99]] * endpoint_count
+    )
+
+
+def test_resume_aborts_when_manifest_missing_committed_sidecar_shard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _make_sglang_config(tmp_path, num_rows=2)
+    cfg["sglang"]["max_samples_per_shard"] = 1
+    cfg["sglang"]["probe_capture_on_start"] = False
+    trace_dir = Path(cfg["sglang"]["trace_dir"])
+    info = _server_info_payload(cfg)
+    run_phase = {"output_tokens": [10, 11, 12, 13, 14]}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/server_info":
+            return httpx.Response(200, json=info)
+        payload = json.loads(request.content)
+        cid = _extract_capture_id(payload, "custom_params")
+        prompt_ids = list(payload["input_ids"])
+        output_ids = list(run_phase["output_tokens"])
+        _write_trace_segment(trace_dir / cid, 0, "prefill", prompt_ids)
+        _write_trace_segment(
+            trace_dir / cid, len(prompt_ids), "verify", output_ids[:4]
+        )
+        return httpx.Response(
+            200, json={"output_ids": output_ids, "meta_info": {"spec_verify_ct": 1}}
+        )
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: original(**kwargs, transport=httpx.MockTransport(handler)),
+    )
+
+    cfg["max_samples"] = 1
+    assert asyncio.run(generation.generate(cfg))["written"] == 1
+    output_dir = Path(cfg["output_path"])
+    shard0 = output_dir / "shard_000000.pt"
+    manifest = output_dir / "manifest.jsonl"
+    assert shard0.is_file()
+    assert manifest.is_file()
+    before_bytes = shard0.read_bytes()
+
+    # Removing manifest.jsonl while .committed.jsonl still records shard_000000.pt
+    # must abort resume instead of restarting at shard 0 and overwriting shard_000000.pt.
+    manifest.unlink()
+    run_phase["output_tokens"] = [30, 31, 32, 33, 34]
+    with pytest.raises(RuntimeError, match="missing from.*manifest\\.jsonl"):
+        asyncio.run(generation.generate(cfg))
+    assert shard0.read_bytes() == before_bytes
+
+    # Partial manifest truncation (missing a later shard recorded in sidecar) must also abort.
+    manifest.write_text(
+        json.dumps({"path": "shard_000000.pt", "num_samples": 1}) + "\n",
+        encoding="utf-8",
+    )
+    sidecar = Path(str(output_dir) + ".committed.jsonl")
+    with sidecar.open("a", encoding="utf-8") as stream:
+        stream.write(
+            json.dumps({"path": "shard_000001.pt", "sample_ids": ["p-1"]}) + "\n"
+        )
+    with pytest.raises(RuntimeError, match="shard_000001\\.pt"):
+        sglang_client.load_torch_shard_committed_ids(output_dir)
+
+    # Starting a fresh run after deleting output_dir and .generation.json while
+    # leaving a stale .committed.jsonl behind must fail closed without creating state.
+    import shutil
+
+    state_path = Path(str(output_dir) + ".generation.json")
+    shutil.rmtree(output_dir)
+    state_path.unlink()
+    assert sidecar.is_file()
+    with pytest.raises(FileExistsError, match="leftover committed sidecar"):
+        asyncio.run(generation.generate(cfg))
+    assert not state_path.exists()
+    assert not output_dir.exists()

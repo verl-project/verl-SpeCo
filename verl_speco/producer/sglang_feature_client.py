@@ -113,7 +113,12 @@ def load_dflash2_contract(
         raise FileNotFoundError(
             f"Missing draft config.json for SGLang DFlash2 capture: {draft_config_path}"
         )
-    validate_dflash2_drafter_config(draft_dir, config=draft_raw, engine="SGLang")
+    validate_dflash2_drafter_config(
+        draft_dir,
+        config=draft_raw,
+        engine="SGLang",
+        model_path_arg="sglang.draft_model_path",
+    )
 
     layers = dflash2_config_value(draft_raw, "target_layer_ids")
     if (
@@ -374,13 +379,19 @@ def _load_segments_once(
                 raise ValueError(f"Invalid verify span [{offset}, {end}) at {path}")
             visible_verify_ct += 1
 
-        # Final verify block may overhang served tokens; clip overhang cleanly.
+        # Final verify block may overhang served tokens (including an
+        # overhang-only trailing block where offset >= len(served)); clip cleanly.
         keep = min(end, len(served)) - offset
-        if keep <= 0 or ids[:keep].tolist() != served[offset : offset + keep]:
+        if keep > 0:
+            if ids[:keep].tolist() != served[offset : offset + keep]:
+                raise ValueError(
+                    f"Captured token_ids disagree with served sequence at {path}"
+                )
+            tensors.append(hidden[:keep])
+        elif offset < len(served):
             raise ValueError(
                 f"Captured token_ids disagree with served sequence at {path}"
             )
-        tensors.append(hidden[:keep])
         offset = end
 
     if len(observed_filters) != 1:
@@ -470,6 +481,7 @@ class SGLangFeatureClientPool:
         trace_dir: Path | None = None,
         keep_failed_traces: bool = True,
         probe_capture_on_start: bool = True,
+        probe_prompt_ids: list[int] | None = None,
         trace_ready_timeout: float = 2.0,
         probe_sampling: Mapping[str, Any] | None = None,
     ):
@@ -497,6 +509,15 @@ class SGLangFeatureClientPool:
             raise ValueError("sglang.min_verify_rounds must be non-negative")
         if float(trace_ready_timeout) < 0:
             raise ValueError("sglang.trace_ready_timeout must be non-negative")
+        if probe_prompt_ids is not None:
+            if (
+                not isinstance(probe_prompt_ids, (list, tuple))
+                or not probe_prompt_ids
+                or any(not _is_nonneg_int(tok) for tok in probe_prompt_ids)
+            ):
+                raise ValueError(
+                    "sglang.probe_prompt_ids must be a non-empty list of non-negative integers"
+                )
 
         self.endpoints = [str(url).rstrip("/") for url in endpoints]
         self.contract = contract
@@ -513,6 +534,11 @@ class SGLangFeatureClientPool:
         self.trace_dir = Path(trace_dir) if trace_dir is not None else None
         self.keep_failed_traces = bool(keep_failed_traces)
         self.probe_capture_on_start = bool(probe_capture_on_start)
+        self.probe_prompt_ids = (
+            [int(tok) for tok in probe_prompt_ids]
+            if probe_prompt_ids is not None
+            else [1]
+        )
         self.trace_ready_timeout = float(trace_ready_timeout)
         self.probe_sampling = dict(probe_sampling or {})
 
@@ -561,7 +587,7 @@ class SGLangFeatureClientPool:
                 "sglang.trace_dir is required when probe_capture_on_start=true"
             )
         probe_id = f"speco-feature-{uuid4().hex}"
-        probe_prompt = [1]
+        probe_prompt = list(self.probe_prompt_ids)
         sampling = {
             key: value
             for key, value in self.probe_sampling.items()
@@ -670,6 +696,12 @@ class SGLangFeatureClientPool:
                     )
                 )
             )
+            if self.probe_count > 0:
+                logger.info(
+                    "SGLang startup capture probe passed on %d endpoint(s) (probes=%d)",
+                    len(self.endpoints),
+                    self.probe_count,
+                )
         except Exception:
             await self.close()
             raise
@@ -997,18 +1029,6 @@ def load_torch_shard_committed_ids(output: Path) -> set[str]:
     repair_jsonl_tail(manifest_path)
     repair_jsonl_tail(sidecar_path)
 
-    if not manifest_path.exists():
-        return set()
-
-    committed_shards: list[str] = []
-    with manifest_path.open(encoding="utf-8") as stream:
-        for line in stream:
-            if line.strip():
-                committed_shards.append(str(json.loads(line)["path"]))
-    if not committed_shards:
-        return set()
-
-    shard_set = set(committed_shards)
     sidecar_by_shard: dict[str, list[str]] = {}
     if sidecar_path.exists():
         with sidecar_path.open(encoding="utf-8") as stream:
@@ -1018,8 +1038,28 @@ def load_torch_shard_committed_ids(output: Path) -> set[str]:
                 row = json.loads(line)
                 shard_name = str(row.get("path") or "")
                 ids = row.get("sample_ids")
-                if shard_name in shard_set and isinstance(ids, list):
+                if shard_name and isinstance(ids, list):
                     sidecar_by_shard[shard_name] = [str(item) for item in ids]
+
+    committed_shards: list[str] = []
+    if manifest_path.exists():
+        with manifest_path.open(encoding="utf-8") as stream:
+            for line in stream:
+                if line.strip():
+                    committed_shards.append(str(json.loads(line)["path"]))
+
+    shard_set = set(committed_shards)
+    missing_in_manifest = [
+        shard_name for shard_name in sidecar_by_shard if shard_name not in shard_set
+    ]
+    if missing_in_manifest:
+        raise RuntimeError(
+            f"Resume aborted: {sidecar_path} records committed shard(s) "
+            f"{missing_in_manifest} missing from {manifest_path}; "
+            "refusing to overwrite existing shards"
+        )
+    if not committed_shards:
+        return set()
 
     completed: set[str] = set()
     for shard_name in committed_shards:

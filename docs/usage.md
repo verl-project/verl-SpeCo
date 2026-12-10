@@ -596,6 +596,78 @@ normalized feature store. The Ray standalone launcher can consume this directory
 Use a new output directory instead of appending to older normalized datasets.
 The old `vllm_hidden_states_generate` entry remains available for token-replay inputs.
 
+A bounded worker pool overlaps requests and file handling. Hidden extraction releases
+HTTP request slots before file handling and uses twice as many workers as request
+slots. The file backend moves the connector's original safetensors into the dataset;
+large file work uses a dedicated executor capped by `hidden.file_concurrency`
+(wrapper: `HIDDEN_FILE_CONCURRENCY=4`), independently of HTTP concurrency. Metadata
+and error-log writes use a separate single-thread executor so large cross-filesystem
+copies cannot starve commits or block the event loop. Cleanup/commit timing separates
+thread queue wait from actual I/O; file concurrency can change when resuming.
+same-filesystem moves avoid hidden-tensor loading and rewriting. Cross-filesystem
+copies stage to a temporary output file before an atomic rename. Tokens, shapes and
+capture layer counts are always checked; `hidden.validate_outputs=true` (wrapper:
+`VALIDATE_HIDDEN_OUTPUTS=true`) additionally scans the full hidden tensor for NaN/Inf.
+The Mooncake backend fetches and saves its payload in these same concurrent workers.
+A single lightweight writer commits manifest records after files are in place.
+It reuses one manifest handle, flushes each committed record, and closes the handle
+on exit.
+Timing logs report the first completed record, every `log_interval` records
+(wrapper: `LOG_INTERVAL=20`, use `1` for each record), and the final tail.
+Every `log_interval_seconds` seconds (wrapper: `LOG_INTERVAL_SECONDS=10`), a
+heartbeat also reports active workers, live HTTP requests, queues and any completed
+timing window, so a stalled first sample is visible.
+They include per-stage average/maximum milliseconds, HTTP occupancy, queue lengths,
+logical input tokens/s, payload MiB/s, and cross-filesystem copy counts. The logical
+input rate includes cached prompt tokens and is not vLLM's scheduled-token rate.
+`request` includes slot waits and retries; `http` is its HTTP portion. `file_total`
+contains lock/header/validation/move times; `file_copy` is part of `file_move`.
+`input_wait` and `result_wait` include queue backpressure plus residence. Overlapping
+stage durations must not be added to estimate wall time. Timing configuration does
+not change the dataset fingerprint or the on-disk format.
+`resume=true` skips committed output records and verifies the input/config fingerprint
+in `<output>.generation.json`; `max_samples` caps newly processed records. Use a
+separate output for a new config. `generate()` returns
+`{"written", "failed", "filtered", "resumed"}`. `on_error=skip` records
+request/validation failures and filtered samples in a sibling `<output>.errors.jsonl`
+(each record carries a `kind` field of `"failed"` or `"filtered"`) and retries those
+records on the next run; disk write failures always abort. All standalone tasks
+enforce single-writer exclusivity via a sibling `<output>.lock` file (left in place
+on disk); if the filesystem reports that `flock` is unsupported (`ENOLCK`, `ENOSYS`,
+`EOPNOTSUPP`/`ENOTSUP`) or on platforms without `fcntl`, a warning is logged and the
+process falls back to an in-process lock (callers must then ensure a single writer
+process per output path), while unexpected I/O errors still abort. Duplicate sample
+IDs are rejected.
+
+The editable wrapper `bash tools/run_standalone_data_generation.sh` defaults to the
+Qwen3-8B standalone DSpark recipe: `MODEL_PATH=/path/to/Qwen3-8B`,
+`SPECO_VLLM_ENDPOINTS`, `VLLM_MAX_INFLIGHT_REQUESTS=16`,
+`VLLM_PER_ENDPOINT_CONCURRENCY=4`, `VLLM_REQUEST_TIMEOUT=120`,
+`PRODUCER_MAX_SEQUENCE_LENGTH=8192`, and
+`PRODUCER_GENERATION_MAX_TOKENS=512`. `VLLM_MODEL` defaults to `MODEL_PATH`,
+matching services launched without `--served-model-name`.
+Auxiliary vLLM output IDs are `[1,9,17,25,33]` (canonical decoder IDs
+`[0,8,16,24,32]`); the existing 8B service additionally captures final layer `36`.
+Match these capture IDs and `INCLUDE_FINAL_HIDDEN` to the service's output layer
+plan. Optional server-rendered response boundaries use the same local-tokenizer
+fallback. The dataset records capture metadata; training binds algorithm, conversion
+dtype and loss-driven layout later, and applies the existing Producer feature-window
+and minimum-supervision rules. Capturing a final layer permits both final-hidden
+supervision and auxiliary-only training without regenerating the data.
+
+Response regeneration accepts inline `<think>reasoning</think>answer`, the
+missing-opening-tag form `reasoning</think>answer`, and separate string
+`reasoning_content` / `reasoning` fields. It writes one complete
+`<think>\nreasoning\n</think>\n\nanswer` into the assistant `value`; ordinary
+answers remain unchanged. Duplicate reasoning is merged, conflicting fields are
+rejected, and truncated results (`finish_reason=length`), unfinished think blocks,
+reasoning without a final answer, tool calls, refusals and unsupported content
+structures follow `on_error` instead of being committed as successful samples.
+Official Qwen3-8B and GLM-5.3 templates both parse this complete think format;
+local/custom templates must retain equivalent behavior. Existing response outputs
+from before this normalization cannot be resumed into the new format: use a new
+output path. Hidden extraction and training checkpoints are unaffected.
+
 #### Standalone SGLang DFlash2 rollout-and-capture (Experimental)
 
 `standalone_data_generation.task=sglang_rollout_hidden` collects aligned DFlash2
@@ -658,12 +730,26 @@ python -m verl_speco.standalone_data_generate \
 ```
 
 Key configuration and operational notes:
+- **Checkpoint contract**: `sglang.draft_model_path/config.json` is validated by
+  the shared DFlash2 contract (`verl_speco.integration.dflash2_contract`): it must
+  declare `architectures` containing `DFlash2DraftModel`, `target_layer_ids`,
+  `block_size`, and the DFlash2 runtime keys (`conv_kernel_size`,
+  `conv_group_size`, `selector_rank`, `selector_top_k`) either at the top level or
+  under `dflash_config`. Top-level keys take precedence over `dflash_config`,
+  matching `DFlash2Config.from_dflash2_pretrained` and the online vLLM/SGLang
+  rollout validators. If both top-level and `dflash_config` declare
+  `target_layer_ids` (or `block_size`), keep their values and ordering identical
+  because external SGLang reads `dflash_config` first; use a new output directory
+  when changing checkpoints or captured layers.
 - **Capability handshake**: On startup, the client validates `/server_info` on
   every endpoint (rejecting `dflash2_feature_capture: false`) and, when
-  `sglang.probe_capture_on_start=true` (default), sends a minimal targeted
-  prefill+verify probe per endpoint to verify that the capture hook,
-  `trace_id_delivery`, `expected_rs_filter`, and shared `trace_dir` mount all
-  work before initializing output state or processing the dataset.
+  `sglang.probe_capture_on_start=true` (default), sends one real `/generate`
+  prefill+verify probe per endpoint (visible in server metrics) to verify that the
+  capture hook, `trace_id_delivery`, `expected_rs_filter`, and shared `trace_dir`
+  mount all work before initializing output state or processing the dataset. The
+  probe defaults to `input_ids=[1]`; set `sglang.probe_prompt_ids=[...]` if token
+  `1` is special or rejected by a model, or set `sglang.probe_capture_on_start=false`
+  to bypass the probe.
 - **ID delivery modes**: Use `sglang.trace_id_delivery=custom_params` (default)
   for capture patches reading `sampling_params.custom_params.speco_dflash2_trace_id`,
   or `rid` for legacy hooks matching the request `rid`.
@@ -671,95 +757,50 @@ Key configuration and operational notes:
   local checkpoint paths against `/server_info`. Set `verify_server_paths=false`
   when the generator and SGLang server run in different containers or mount
   namespaces. Changing `trace_dir`, `trace_id_delivery`, `trace_ready_timeout`,
-  or `probe_capture_on_start` does not invalidate resume fingerprints.
-- **Input schema**: Inputs are parsed by `verl_speco.producer.input_reader`, so
-  every row must carry a valid `prompt` string or `conversations` chat list
-  (optionally with `tools`, which are rendered identically to `task=hidden`).
-  Pre-tokenized `prompt_ids` are passed through directly when present alongside
-  `prompt`/`conversations`; rows containing only `prompt_ids` without a prompt
-  field are rejected by the input reader.
+  `probe_capture_on_start`, or `probe_prompt_ids` does not invalidate resume
+  fingerprints.
+- **Input schema and tokenizer preflight**: Inputs are parsed by
+  `verl_speco.producer.input_reader`, so every row must carry a valid `prompt`
+  string or `conversations` chat list (optionally with `tools`, which are rendered
+  identically to `task=hidden`). Pre-tokenized `prompt_ids` are passed through
+  directly when present alongside `prompt`/`conversations`; rows containing only
+  `prompt_ids` without a prompt field are rejected by the input reader. When
+  `sglang.tokenizer_path` is omitted, startup scans the selected uncommitted input
+  records (skipping committed IDs and respecting `max_samples`) until it encounters
+  a row lacking `prompt_ids` so pure-`prompt_ids` slices never load `AutoTokenizer`
+  (note: all-pretokenized datasets incur one extra lightweight JSONL scan at startup).
+- **Sidecar files and resume**: In addition to `<output>.generation.json`,
+  `<output>.errors.jsonl`, and `<output>.lock`, `sglang_rollout_hidden` maintains
+  a sibling `<output>.committed.jsonl` sidecar mapping flushed shards to committed
+  sample IDs for fast resume. If `.committed.jsonl` is absent on resume, the
+  loader falls back to scanning committed `.pt` shards with
+  `torch.load(..., weights_only=True)` (this recovery path requires a PyTorch
+  version supporting `weights_only=True`).
 - **Filtering, trace retention, and shard sizing**:
   - `sglang.max_sequence_length` defaults to `4096`. Samples exceeding the limit
     or finishing before `min_verify_rounds` / `min_supervised_tokens` raise
-    `SampleFilteredError` without triggering HTTP retries; use `on_error=skip`
-    on uncurated datasets (or `ignore_eos=true` / `min_verify_rounds=0`) so
-    short completions do not abort the run.
+    `SampleFilteredError` without triggering HTTP retries. Under the default
+    `on_error=raise`, this aborts the run before incrementing `filtered`; under
+    `on_error=skip`, the sample is skipped, counted under `filtered`, and
+    recorded with `"kind": "filtered"` in `.errors.jsonl`. Use `on_error=skip`
+    on uncurated datasets so short or over-limit samples do not abort the run;
+    set `ignore_eos=true` when fixed-length rollouts are desired to prevent
+    early-EOS short completions.
   - `sglang.trace_ready_timeout` (default `2.0`s) tolerates brief shared-filesystem
     (NFS/Lustre) visibility lag while assuming synchronous atomic `.tmp` -> `.pt`
-    writes on the server. Failed retry attempts clean up their prior `capture_id`
-    directory; set `keep_failed_traces=false` (or periodically prune stale
-    `speco-feature-*` folders, including any late-written directories from
-    timed-out requests) on long-running jobs.
+    writes on the server. If fewer verify segments are visible than the server
+    reports in `spec_verify_ct`, the client waits until `trace_ready_timeout` and
+    then fails the sample, even if all returned tokens are already covered. Failed
+    retry attempts clean up their prior `capture_id` directory; set
+    `keep_failed_traces=false` (or periodically prune stale `speco-feature-*`
+    folders, including any late-written directories from timed-out requests) on
+    long-running jobs.
   - `sglang.max_samples_per_shard` defaults to `8` to balance append-safe
     resume granularity against shard memory footprint (at 4096 tokens on
     Qwen3-8B with 5 BF16 aux layers, 8 samples is ~1.28 GiB/shard, and the
     trainer caches `FEATURE_STORE_SHARD_CACHE_MAX=2` shards per rank).
   - Floating-point hidden dtypes `bfloat16` (recommended), `float16`, and
     `float32` are accepted as long as all segments of a sample share one dtype.
-
-A bounded worker pool overlaps requests and file handling. Hidden extraction releases
-HTTP request slots before file handling and uses twice as many workers as request
-slots. The file backend moves the connector's original safetensors into the dataset;
-large file work uses a dedicated executor capped by `hidden.file_concurrency`
-(wrapper: `HIDDEN_FILE_CONCURRENCY=4`), independently of HTTP concurrency. Metadata
-and error-log writes use a separate single-thread executor so large cross-filesystem
-copies cannot starve commits or block the event loop. Cleanup/commit timing separates
-thread queue wait from actual I/O; file concurrency can change when resuming.
-same-filesystem moves avoid hidden-tensor loading and rewriting. Cross-filesystem
-copies stage to a temporary output file before an atomic rename. Tokens, shapes and
-capture layer counts are always checked; `hidden.validate_outputs=true` (wrapper:
-`VALIDATE_HIDDEN_OUTPUTS=true`) additionally scans the full hidden tensor for NaN/Inf.
-The Mooncake backend fetches and saves its payload in these same concurrent workers.
-A single lightweight writer commits manifest records after files are in place.
-It reuses one manifest handle, flushes each committed record, and closes the handle
-on exit.
-Timing logs report the first completed record, every `log_interval` records
-(wrapper: `LOG_INTERVAL=20`, use `1` for each record), and the final tail.
-Every `log_interval_seconds` seconds (wrapper: `LOG_INTERVAL_SECONDS=10`), a
-heartbeat also reports active workers, live HTTP requests, queues and any completed
-timing window, so a stalled first sample is visible.
-They include per-stage average/maximum milliseconds, HTTP occupancy, queue lengths,
-logical input tokens/s, payload MiB/s, and cross-filesystem copy counts. The logical
-input rate includes cached prompt tokens and is not vLLM's scheduled-token rate.
-`request` includes slot waits and retries; `http` is its HTTP portion. `file_total`
-contains lock/header/validation/move times; `file_copy` is part of `file_move`.
-`input_wait` and `result_wait` include queue backpressure plus residence. Overlapping
-stage durations must not be added to estimate wall time. Timing configuration does
-not change the dataset fingerprint or the on-disk format.
-`resume=true` skips committed output records and verifies the input/config fingerprint;
-`max_samples` caps newly processed records. Use a separate output for a new config.
-`on_error=skip` records request/validation failures in a sibling `.errors.jsonl` and
-retries those records on the next run; disk write failures always abort. Keep a single
-writer process per output path. Duplicate sample IDs are rejected.
-
-The editable wrapper `bash tools/run_standalone_data_generation.sh` defaults to the
-Qwen3-8B standalone DSpark recipe: `MODEL_PATH=/path/to/Qwen3-8B`,
-`SPECO_VLLM_ENDPOINTS`, `VLLM_MAX_INFLIGHT_REQUESTS=16`,
-`VLLM_PER_ENDPOINT_CONCURRENCY=4`, `VLLM_REQUEST_TIMEOUT=120`,
-`PRODUCER_MAX_SEQUENCE_LENGTH=8192`, and
-`PRODUCER_GENERATION_MAX_TOKENS=512`. `VLLM_MODEL` defaults to `MODEL_PATH`,
-matching services launched without `--served-model-name`.
-Auxiliary vLLM output IDs are `[1,9,17,25,33]` (canonical decoder IDs
-`[0,8,16,24,32]`); the existing 8B service additionally captures final layer `36`.
-Match these capture IDs and `INCLUDE_FINAL_HIDDEN` to the service's output layer
-plan. Optional server-rendered response boundaries use the same local-tokenizer
-fallback. The dataset records capture metadata; training binds algorithm, conversion
-dtype and loss-driven layout later, and applies the existing Producer feature-window
-and minimum-supervision rules. Capturing a final layer permits both final-hidden
-supervision and auxiliary-only training without regenerating the data.
-
-Response regeneration accepts inline `<think>reasoning</think>answer`, the
-missing-opening-tag form `reasoning</think>answer`, and separate string
-`reasoning_content` / `reasoning` fields. It writes one complete
-`<think>\nreasoning\n</think>\n\nanswer` into the assistant `value`; ordinary
-answers remain unchanged. Duplicate reasoning is merged, conflicting fields are
-rejected, and truncated results (`finish_reason=length`), unfinished think blocks,
-reasoning without a final answer, tool calls, refusals and unsupported content
-structures follow `on_error` instead of being committed as successful samples.
-Official Qwen3-8B and GLM-5.3 templates both parse this complete think format;
-local/custom templates must retain equivalent behavior. Existing response outputs
-from before this normalization cannot be resumed into the new format: use a new
-output path. Hidden extraction and training checkpoints are unaffected.
 
 
 ### Standalone training from saved raw hidden

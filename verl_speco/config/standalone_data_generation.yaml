@@ -55,6 +55,7 @@ standalone_data_generation:
     trace_id_delivery: custom_params # custom_params (capture patch) | rid (legacy prepare script)
     trace_ready_timeout: 2.0 # bounded wait (seconds) for shared-filesystem trace visibility
     probe_capture_on_start: true # run a minimal prefill+verify probe per endpoint at startup
+    probe_prompt_ids: null # optional token IDs for startup probe; defaults to [1]
     keep_failed_traces: true # retain failed traces for diagnosis; set false or GC periodically on long runs
     target_model_path: null
     draft_model_path: null
