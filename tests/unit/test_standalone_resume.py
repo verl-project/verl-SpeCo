@@ -884,6 +884,238 @@ def test_resume_recipe_binds_training_semantics_but_allows_operational_changes()
                                    7, {"world_size": 2, "recipe": recipe})
 
 
+def test_resume_recipe_tracks_ddp_comm_dtype_but_allows_bucket_tuning(tmp_path: Path):
+    from copy import deepcopy
+    from verl_speco.trainer.draft_training_loop import (
+        _load_file_store_resume,
+        _standalone_recipe,
+        _validate_resume_training_plan,
+    )
+
+    base = {"strategy": "ddp", "lr": 1e-4}
+    recipe = _standalone_recipe(base, "/logical-target", world_size=2)
+    metadata = {"optimizer_step": 3, "training_plan": {"world_size": 2, "recipe": recipe}}
+
+    # Operational bucket knobs and explicit default fp32 keep backward compatibility.
+    tuned = deepcopy(base)
+    tuned["ddp_gradient_as_bucket_view"] = True
+    tuned["ddp_bucket_cap_mb"] = 128
+    tuned["ddp_comm_dtype"] = "fp32"
+    assert _standalone_recipe(tuned, "/logical-target", world_size=2) == recipe
+
+    # Switching communication dtype to bf16 on multi-rank DDP alters recipe.
+    bf16 = deepcopy(tuned)
+    bf16["ddp_comm_dtype"] = "bfloat16"
+    bf16_recipe = _standalone_recipe(bf16, "/logical-target", world_size=2)
+    assert bf16_recipe["settings"]["ddp_comm_dtype"] == "bf16"
+    assert bf16_recipe == _standalone_recipe(
+        {**base, "ddp_comm_dtype": "bf16"}, "/logical-target", world_size=2
+    )
+    with pytest.raises(ValueError, match="training plan changed"):
+        _validate_resume_training_plan(
+            metadata, 3, {"world_size": 2, "recipe": bf16_recipe}
+        )
+
+    # Inherited strategy=None resolved as multi-rank DDP also tracks bf16.
+    inherited_bf16 = _standalone_recipe(
+        {"strategy": None, "lr": 1e-4, "ddp_comm_dtype": "bf16"},
+        "/logical-target",
+        drafter_strategy="ddp",
+        world_size=2,
+    )
+    assert inherited_bf16["settings"]["ddp_comm_dtype"] == "bf16"
+
+    # Non-DDP (FSDP2) and single-rank DDP do not register DDP comm hooks, so
+    # toggling ddp_comm_dtype must not alter their recipe or block resume.
+    fsdp_fp32 = _standalone_recipe(
+        {"strategy": "fsdp2", "lr": 1e-4, "ddp_comm_dtype": "fp32"},
+        "/logical-target",
+        drafter_strategy="fsdp2",
+        world_size=2,
+    )
+    fsdp_bf16 = _standalone_recipe(
+        {"strategy": "fsdp2", "lr": 1e-4, "ddp_comm_dtype": "bf16"},
+        "/logical-target",
+        drafter_strategy="fsdp2",
+        world_size=2,
+    )
+    assert fsdp_fp32 == fsdp_bf16
+    assert "ddp_comm_dtype" not in fsdp_bf16["settings"]
+    _validate_resume_training_plan(
+        {"optimizer_step": 3, "training_plan": {"world_size": 2, "recipe": fsdp_fp32}},
+        3,
+        {"world_size": 2, "recipe": fsdp_bf16},
+    )
+
+    single_ddp_fp32 = _standalone_recipe(
+        {"strategy": "ddp", "lr": 1e-4, "ddp_comm_dtype": "fp32"},
+        "/logical-target",
+        drafter_strategy="ddp",
+        world_size=1,
+    )
+    single_ddp_bf16 = _standalone_recipe(
+        {"strategy": "ddp", "lr": 1e-4, "ddp_comm_dtype": "bf16"},
+        "/logical-target",
+        drafter_strategy="ddp",
+        world_size=1,
+    )
+    assert single_ddp_fp32 == single_ddp_bf16
+    assert "ddp_comm_dtype" not in single_ddp_bf16["settings"]
+    _validate_resume_training_plan(
+        {"optimizer_step": 3, "training_plan": {"world_size": 1, "recipe": single_ddp_fp32}},
+        3,
+        {"world_size": 1, "recipe": single_ddp_bf16},
+    )
+
+    # Legacy checkpoints without a recipe field or without training_plan at all
+    # still resume under default fp32, but cannot switch to multi-rank DDP bf16.
+    for legacy_meta in (
+        {"optimizer_step": 3, "training_plan": {"world_size": 2}},
+        {"optimizer_step": 3},
+    ):
+        _validate_resume_training_plan(
+            legacy_meta, 3, {"world_size": 2, "recipe": recipe}
+        )
+        with pytest.raises(ValueError, match="ddp_comm_dtype"):
+            _validate_resume_training_plan(
+                legacy_meta, 3, {"world_size": 2, "recipe": bf16_recipe}
+            )
+
+    # Checkpoints from an earlier commit (e.g. 6582d55) that wrote inactive
+    # ddp_comm_dtype="bf16" into single-rank DDP or multi-rank FSDP2 recipes
+    # must resume cleanly under the same config on both streaming and file-store
+    # entries, including recipe SHA-256 verification.
+    from verl_speco.trainer.draft_training_loop import _recipe_sha256
+
+    def _legacy_bf16_saved_plan(base_recipe: dict, *, world_size: int) -> dict:
+        settings_with_bf16 = {**base_recipe["settings"], "ddp_comm_dtype": "bf16"}
+        return {
+            "world_size": world_size,
+            "recipe": {
+                "version": 1,
+                "sha256": _recipe_sha256(settings_with_bf16),
+                "settings": settings_with_bf16,
+            },
+        }
+
+    data_file = tmp_path / "shards.jsonl"
+    data_file.write_text('{"input_ids": [1, 2]}\n', encoding="utf-8")
+
+    for label, current_recipe, ws in (
+        ("single_ddp", single_ddp_bf16, 1),
+        ("fsdp2_2rank", fsdp_bf16, 2),
+    ):
+        legacy_saved_plan = _legacy_bf16_saved_plan(current_recipe, world_size=ws)
+        current_plan = {"world_size": ws, "recipe": current_recipe}
+        _validate_resume_training_plan(
+            {"optimizer_step": 3, "training_plan": legacy_saved_plan},
+            3,
+            current_plan,
+        )
+        # Tampered SHA-256 must not be masked by normalization.
+        tampered = deepcopy(legacy_saved_plan)
+        tampered["recipe"]["sha256"] = "0" * 64
+        with pytest.raises(ValueError, match="training plan changed"):
+            _validate_resume_training_plan(
+                {"optimizer_step": 3, "training_plan": tampered}, 3, current_plan
+            )
+
+        compat_ckpt = tmp_path / f"ckpt_compat_{label}"
+        save_standalone_resume(
+            compat_ckpt,
+            [],
+            optimizer_step=3,
+            input_path=data_file,
+            training_plan=legacy_saved_plan,
+            data_progress={"epoch": 0, "batch_index": 3},
+        )
+        _, loaded_compat = _load_file_store_resume(
+            compat_ckpt,
+            input_path=data_file,
+            current_fingerprint=None,
+            initial_optimizer_step=3,
+            training_plan=current_plan,
+        )
+        assert loaded_compat is not None
+
+    # File-store resume path validates effective ddp_comm_dtype in both directions.
+    fp32_plan = {"world_size": 2, "recipe": recipe}
+    bf16_plan = {"world_size": 2, "recipe": bf16_recipe}
+
+    fp32_ckpt = tmp_path / "ckpt_fp32"
+    save_standalone_resume(
+        fp32_ckpt,
+        [],
+        optimizer_step=3,
+        input_path=data_file,
+        training_plan=fp32_plan,
+        data_progress={"epoch": 0, "batch_index": 3},
+    )
+    _, loaded_fp32 = _load_file_store_resume(
+        fp32_ckpt,
+        input_path=data_file,
+        current_fingerprint=None,
+        initial_optimizer_step=3,
+        training_plan=fp32_plan,
+    )
+    assert loaded_fp32 is not None
+    with pytest.raises(ValueError, match="ddp_comm_dtype"):
+        _load_file_store_resume(
+            fp32_ckpt,
+            input_path=data_file,
+            current_fingerprint=None,
+            initial_optimizer_step=3,
+            training_plan=bf16_plan,
+        )
+
+    bf16_ckpt = tmp_path / "ckpt_bf16"
+    save_standalone_resume(
+        bf16_ckpt,
+        [],
+        optimizer_step=3,
+        input_path=data_file,
+        training_plan=bf16_plan,
+        data_progress={"epoch": 0, "batch_index": 3},
+    )
+    _, loaded_bf16 = _load_file_store_resume(
+        bf16_ckpt,
+        input_path=data_file,
+        current_fingerprint=None,
+        initial_optimizer_step=3,
+        training_plan=bf16_plan,
+    )
+    assert loaded_bf16 is not None
+    with pytest.raises(ValueError, match="ddp_comm_dtype"):
+        _load_file_store_resume(
+            bf16_ckpt,
+            input_path=data_file,
+            current_fingerprint=None,
+            initial_optimizer_step=3,
+            training_plan=fp32_plan,
+        )
+
+    # Sidecar-less legacy file-store checkpoint with restored optimizer state:
+    # allow fp32 resume, reject bf16 compression switch.
+    no_sidecar_ckpt = tmp_path / "ckpt_no_sidecar"
+    no_sidecar_ckpt.mkdir()
+    _, loaded_none = _load_file_store_resume(
+        no_sidecar_ckpt,
+        input_path=data_file,
+        current_fingerprint=None,
+        initial_optimizer_step=3,
+        training_plan=fp32_plan,
+    )
+    assert loaded_none is None
+    with pytest.raises(ValueError, match="ddp_comm_dtype"):
+        _load_file_store_resume(
+            no_sidecar_ckpt,
+            input_path=data_file,
+            current_fingerprint=None,
+            initial_optimizer_step=3,
+            training_plan=bf16_plan,
+        )
+
+
 def test_resume_recipe_resolves_omegaconf_values():
     from omegaconf import OmegaConf
     from verl_speco.trainer.draft_training_loop import _standalone_recipe

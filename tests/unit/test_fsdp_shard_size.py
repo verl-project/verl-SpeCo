@@ -196,6 +196,140 @@ def test_ddp_build_moves_model_before_wrapping_with_non_null_mesh(monkeypatch) -
     assert trainer.model is model
 
 
+def test_ddp_config_helpers_and_validation() -> None:
+    from verl_speco.trainer.base_trainer import normalize_ddp_comm_dtype
+
+    default_trainer = _trainer(training={"strategy": "ddp"})
+    assert default_trainer._drafter_ddp_gradient_as_bucket_view() is True
+    assert default_trainer._drafter_ddp_bucket_cap_mb() is None
+    assert default_trainer._drafter_ddp_comm_dtype() == "fp32"
+
+    custom = _trainer(
+        training={
+            "strategy": "ddp",
+            "ddp_gradient_as_bucket_view": False,
+            "ddp_bucket_cap_mb": 128,
+            "ddp_comm_dtype": "BFloat16",
+        }
+    )
+    assert custom._drafter_ddp_gradient_as_bucket_view() is False
+    assert custom._drafter_ddp_bucket_cap_mb() == pytest.approx(128.0)
+    assert custom._drafter_ddp_comm_dtype() == "bf16"
+
+    assert normalize_ddp_comm_dtype(None) == "fp32"
+    assert normalize_ddp_comm_dtype("float32") == "fp32"
+    assert normalize_ddp_comm_dtype(" bf16 ") == "bf16"
+
+    for bad_view in ("false", 1, 0):
+        with pytest.raises(ValueError, match="ddp_gradient_as_bucket_view"):
+            _trainer(
+                training={"ddp_gradient_as_bucket_view": bad_view}
+            )._drafter_ddp_gradient_as_bucket_view()
+
+    for bad_cap in (0, -16, True, "128", float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="ddp_bucket_cap_mb"):
+            _trainer(
+                training={"ddp_bucket_cap_mb": bad_cap}
+            )._drafter_ddp_bucket_cap_mb()
+
+    for bad_dtype in ("fp16", "int8", 16):
+        with pytest.raises(ValueError, match="ddp_comm_dtype"):
+            normalize_ddp_comm_dtype(bad_dtype)
+
+
+def test_ddp_build_passes_bucket_options_and_bf16_comm_hook(
+    monkeypatch, caplog
+) -> None:
+    import logging
+
+    import verl_speco.trainer.base_trainer as base_trainer
+
+    def _run_build(
+        training_cfg: dict, *, world_size: int = 2, param_dtype=torch.float32
+    ):
+        trainer = _trainer(training=training_cfg)
+        trainer.config.rollout.drafter = OmegaConf.create({"training": training_cfg})
+        trainer.rollout_dp_rank = 0
+        trainer._pending_target_lm_head_weight = None
+        trainer.fsdp_device_mesh = object()
+        trainer.runtime_device = torch.device("cpu")
+        trainer.pad_token_id = 0
+        model = torch.nn.Linear(2, 2).to(dtype=param_dtype)
+        captured: dict = {"wrap_kwargs": None, "hooks": []}
+
+        class _FakeDDP(torch.nn.Module):
+            def __init__(self, inner):
+                super().__init__()
+                self.module = inner
+
+            def register_comm_hook(self, state, hook):
+                captured["hooks"].append((state, hook))
+
+        def wrap_ddp(raw_model, **kwargs):
+            assert raw_model is model
+            captured["wrap_kwargs"] = kwargs
+            return _FakeDDP(raw_model)
+
+        group = object()
+        trainer.backend = SimpleNamespace(
+            model_type="dspark",
+            build_model=lambda: (model, SimpleNamespace(pad_token_id=0)),
+            setup_optimizer=lambda *args: object(),
+            setup_scheduler=lambda *args: None,
+        )
+        monkeypatch.setattr(base_trainer.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(
+            base_trainer.torch.nn.parallel, "DistributedDataParallel", wrap_ddp
+        )
+        monkeypatch.setattr(trainer, "_full_training_group", lambda: group)
+        monkeypatch.setattr(trainer, "_full_training_world_size", lambda: world_size)
+        monkeypatch.setattr(
+            trainer,
+            "_prepare_training_config",
+            lambda config: OmegaConf.create(
+                {"resume_trainer_state_from_checkpoint": False}
+            ),
+        )
+        monkeypatch.setattr(
+            trainer, "_apply_pending_target_lm_head_weight", lambda: None
+        )
+
+        trainer._build_draft_model()
+        return captured, group
+
+    # Default DDP settings: gradient_as_bucket_view=True, omit bucket_cap_mb, no hook.
+    default_cap, _ = _run_build({"strategy": "ddp"})
+    assert default_cap["wrap_kwargs"]["gradient_as_bucket_view"] is True
+    assert "bucket_cap_mb" not in default_cap["wrap_kwargs"]
+    assert default_cap["hooks"] == []
+
+    # Custom bucket cap + bf16_compress_hook bound to _full_training_group().
+    bf16_cap, group = _run_build(
+        {
+            "strategy": "ddp",
+            "ddp_gradient_as_bucket_view": False,
+            "ddp_bucket_cap_mb": 128,
+            "ddp_comm_dtype": "bf16",
+        }
+    )
+    assert bf16_cap["wrap_kwargs"]["gradient_as_bucket_view"] is False
+    assert bf16_cap["wrap_kwargs"]["bucket_cap_mb"] == pytest.approx(128.0)
+    assert bf16_cap["hooks"] == [(group, base_trainer.ddp_bf16_allreduce_comm_hook)]
+
+    # Non-FP32 params emit a warning when bf16_compress_hook is requested.
+    with caplog.at_level(logging.WARNING, logger=base_trainer.logger.name):
+        non_fp32_cap, group = _run_build(
+            {"strategy": "ddp", "ddp_comm_dtype": "bf16"},
+            param_dtype=torch.bfloat16,
+        )
+    assert non_fp32_cap["hooks"] == [(group, base_trainer.ddp_bf16_allreduce_comm_hook)]
+    assert any("non-fp32 trainable param" in rec.message for rec in caplog.records)
+
+    # Invalid DDP config fails fast even when world_size == 1.
+    with pytest.raises(ValueError, match="ddp_comm_dtype"):
+        _run_build({"strategy": "ddp", "ddp_comm_dtype": "fp8"}, world_size=1)
+
+
 def test_full_state_dict_uses_fsdp_when_distributed(monkeypatch) -> None:
     import verl_speco.trainer.base_trainer as base_trainer
 
