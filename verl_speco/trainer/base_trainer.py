@@ -839,7 +839,9 @@ class DrafterBaseTrainer:
         # restored checkpoint state when resuming from a saved drafter
         # checkpoint.
         self._applied_target_embedding_weight_step: int | None = None
+        self._applied_target_embedding_row_indices: torch.Tensor | None = None
         self._has_ever_applied_target_embedding: bool = False
+        self._target_embedding_checkpoint_resume_step: int | None = None
         self._target_embedding_snapshots: dict[int, dict[str, Any]] = {}
         self._target_embedding_snapshot_limit = self._target_lm_head_snapshot_limit
         self._target_embedding_snapshot_host_bytes = 0
@@ -880,10 +882,7 @@ class DrafterBaseTrainer:
         self._last_optimizer_valid_tokens = 0
         self._frozen_param_names = (
             set()
-            if (
-                self._target_embedding_sync_config.enabled
-                or getattr(self.backend, "trains_draft_embeddings", False)
-            )
+            if getattr(self.backend, "trains_draft_embeddings", False)
             else {"model.embed_tokens.weight"}
         )
 
@@ -1845,9 +1844,14 @@ class DrafterBaseTrainer:
         # A rebuilt backend owns a new target-head module and fresh draft
         # embeddings even if the selected logical version did not change, so
         # reset process-lifetime apply markers before optional checkpoint
-        # state restoration below.
+        # state restoration below.  Only discard pending staged embeddings when
+        # rebuilding an already-constructed model (self.model is not None);
+        # during initial lazy construction (self.model is None), a prior
+        # sync/preflight RPC legitimately staged weights awaiting first
+        # activation.
+        is_rebuild = self.model is not None
         self._applied_target_lm_head_weight_step = None
-        self._reset_target_embedding_apply_markers(clear_pending=True)
+        self._reset_target_embedding_apply_markers(clear_pending=is_rebuild)
         # A. 实例化模型（委托给backend）
         pending_target_weight = self._pending_target_lm_head_weight
         if (
@@ -2171,9 +2175,38 @@ class DrafterBaseTrainer:
                 )
                 else resume_state
             )
-            self._reset_target_embedding_apply_markers(
-                checkpoint_trainer_state=ckpt_embed_state
+            embed_preserved = bool(
+                getattr(
+                    self.backend, "_embedding_loaded_from_checkpoint_preserved", False
+                )
             )
+            if embed_preserved:
+                raw_resume_step = resume_metadata.get("step")
+                resume_ckpt_step = (
+                    int(raw_resume_step)
+                    if raw_resume_step is not None
+                    and not isinstance(raw_resume_step, bool)
+                    else None
+                )
+                self._reset_target_embedding_apply_markers(
+                    checkpoint_trainer_state=ckpt_embed_state,
+                    checkpoint_step=resume_ckpt_step,
+                )
+            else:
+                if isinstance(ckpt_embed_state, Mapping) and (
+                    ckpt_embed_state.get("applied_target_embedding_weight_step")
+                    is not None
+                    or ckpt_embed_state.get("has_ever_applied_target_embedding")
+                ):
+                    logger.warning(
+                        "[drafter resume] checkpoint=%s recorded synced embedding "
+                        "metadata (%s), but the backend re-seeded embed_tokens from "
+                        "the base target checkpoint; keeping apply markers reset "
+                        "until a matching actor embedding snapshot is applied.",
+                        spec_model_path,
+                        ckpt_embed_state.get("applied_target_embedding_weight_step"),
+                    )
+                self._reset_target_embedding_apply_markers()
         buffer_state_file = (
             resume_metadata.get("buffer_state_file") if resume_enabled else None
         )
@@ -2270,15 +2303,14 @@ class DrafterBaseTrainer:
         if "vat_objective.accept_head." in name:
             return True
         if name == "embed_tokens.weight" or name.endswith(".embed_tokens.weight"):
-            # Most backends seed the draft embedding from the target and freeze it,
-            # so the engine already holds the same rows. Backends that fine-tune it
-            # (P-EAGLE) or synchronize it online from the Actor
-            # (sync_target_embeddings=True) must publish it or the serving engine
-            # stays stuck on the initial seed rows.
-            if getattr(
-                getattr(self, "_target_embedding_sync_config", None), "enabled", False
-            ):
-                return False
+            # Only backends that actively fine-tune draft embeddings (P-EAGLE)
+            # own embed_tokens for rollout hot-publish. When
+            # sync_target_embeddings=True with frozen draft embeddings, the
+            # rollout engine receives the latest post-update step N+1 embedding
+            # directly via Actor weight sync before drafter hot-publish runs;
+            # hot-publishing the drafter's pre-update step N copy would roll
+            # back shared target embeddings (and tied lm_head) or lag unshared
+            # copies behind step N+1. Offline checkpoints still persist it.
             return not getattr(self.backend, "trains_draft_embeddings", False)
         if any(frozen_name in name for frozen_name in self._frozen_param_names):
             return True
@@ -2383,16 +2415,8 @@ class DrafterBaseTrainer:
         Checkpoint and Sync export retain their original state-dict paths.
         """
         from verl_speco.trainer.gpu_transfer import gpu_transfer_enabled
-        from verl_speco.utils.embedding_keys import is_embedding_param_name
 
         config = self.config.rollout.drafter.training
-        sync_embed_enabled = bool(
-            getattr(
-                getattr(self, "_target_embedding_sync_config", None),
-                "enabled",
-                False,
-            )
-        )
         batch_copy = gpu_transfer_enabled(config, "gpu_publish_cast_before_copy")
         copy_budget_mib = config.get("gpu_publish_fsdp1_copy_budget_mib", 256)
         if type(copy_budget_mib) is not int or copy_budget_mib < 0:
@@ -2436,7 +2460,6 @@ class DrafterBaseTrainer:
             nonlocal copied_bytes, skipped_bytes, pending_bytes
             nonlocal cast_seconds, copy_seconds
             name = name.replace("_fsdp_wrapped_module.", "")
-            keep_synced_embed = sync_embed_enabled and is_embedding_param_name(name)
             skip = (
                 not torch.is_floating_point(tensor)
                 or self._is_frozen_publish_param(name)
@@ -2446,7 +2469,6 @@ class DrafterBaseTrainer:
                 )
                 or (
                     patterns
-                    and not keep_synced_embed
                     and not any(fnmatch.fnmatch(name, pattern) for pattern in patterns)
                 )
             )
@@ -3689,6 +3711,68 @@ class DrafterBaseTrainer:
             self._selected_target_embedding_weight_step = None
             self._selected_target_embedding_required_version = None
 
+    @staticmethod
+    def _merge_same_step_embedding_payload(
+        existing_weight: torch.Tensor,
+        existing_rows: torch.Tensor | None,
+        incoming_weight: torch.Tensor,
+        incoming_rows: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Merge two embedding payloads for the same logical step without dropping rows."""
+        if (
+            existing_weight.dim() != 2
+            or incoming_weight.dim() != 2
+            or existing_weight.shape[1] != incoming_weight.shape[1]
+            or existing_weight.dtype != incoming_weight.dtype
+        ):
+            return incoming_weight, incoming_rows
+        if incoming_rows is None:
+            return incoming_weight, None
+        if existing_rows is None:
+            # Existing payload covers the full vocabulary; patch only the incoming rows.
+            if (
+                int(incoming_rows.numel()) == 0
+                or int(incoming_rows.max().item()) < existing_weight.shape[0]
+            ):
+                merged_full = existing_weight.clone()
+                if int(incoming_rows.numel()) > 0:
+                    merged_full.index_copy_(0, incoming_rows, incoming_weight)
+                return merged_full, None
+            return incoming_weight, incoming_rows
+        # Both payloads are sparse row-restricted slices for the same step:
+        # preserve earlier rows and let incoming rows override any overlap.
+        union_rows = torch.unique(
+            torch.cat([existing_rows, incoming_rows]), sorted=True
+        ).contiguous()
+        merged_sparse = torch.empty(
+            (int(union_rows.numel()), existing_weight.shape[1]),
+            dtype=existing_weight.dtype,
+            device="cpu",
+        )
+        if int(existing_rows.numel()) > 0:
+            existing_pos = torch.searchsorted(union_rows, existing_rows)
+            merged_sparse.index_copy_(0, existing_pos, existing_weight)
+        if int(incoming_rows.numel()) > 0:
+            incoming_pos = torch.searchsorted(union_rows, incoming_rows)
+            merged_sparse.index_copy_(0, incoming_pos, incoming_weight)
+        return merged_sparse.contiguous(), union_rows
+
+    @staticmethod
+    def _embedding_rows_covered(
+        applied_rows: torch.Tensor | None,
+        required_rows: torch.Tensor | None,
+    ) -> bool:
+        """Return True iff ``applied_rows`` covers ``required_rows`` (``None`` = full vocab)."""
+        if applied_rows is None:
+            return True
+        if required_rows is None:
+            return False
+        if int(required_rows.numel()) == 0:
+            return True
+        req = required_rows.detach().to(device="cpu", dtype=torch.long).reshape(-1)
+        app = applied_rows.detach().to(device="cpu", dtype=torch.long).reshape(-1)
+        return bool(torch.isin(req, app).all().item())
+
     def sync_target_embeddings_weight(
         self,
         weight: torch.Tensor,
@@ -3697,6 +3781,7 @@ class DrafterBaseTrainer:
         row_indices: Any = None,
         source_vocab_size: Optional[int] = None,
         protected_target_versions: Any = None,
+        source_target_version: Optional[int] = None,
     ) -> dict[str, Any]:
         """Sync the Actor's input embedding weight into the frozen drafter."""
         from verl_speco.trainer.target_embedding_sync import (
@@ -3714,8 +3799,30 @@ class DrafterBaseTrainer:
             return {"accepted": False, "applied": False, "reason": "missing_weight"}
         source = validate_embedding_weight(weight, label="source embedding")
         norm_rows = _normalize_row_indices(row_indices)
+        src_target_ver = (
+            int(source_target_version)
+            if source_target_version is not None
+            and not isinstance(source_target_version, bool)
+            else None
+        )
+        versioned_rollout = bool(getattr(self, "_rollout_versioned_heads", False))
+        snapshots = getattr(self, "_target_embedding_snapshots", None)
+        if (
+            versioned_rollout
+            and global_step is not None
+            and isinstance(snapshots, dict)
+        ):
+            existing_snap = snapshots.get(int(global_step))
+            if (
+                existing_snap is not None
+                and existing_snap.get("source_target_version") != src_target_ver
+            ):
+                raise RuntimeError(
+                    "Conflicting target source version for cached rollout embedding"
+                )
         prev_pending = getattr(self, "_pending_target_embedding_weight", None)
         prev_step = getattr(self, "_pending_target_embedding_weight_step", None)
+        prev_rows = getattr(self, "_pending_target_embedding_row_indices", None)
         if prev_step is None:
             prev_step = getattr(self, "_target_embedding_weight_step", None)
         if prev_pending is not None and prev_step != global_step:
@@ -3730,6 +3837,18 @@ class DrafterBaseTrainer:
                 self._dropped_target_embedding_snapshots,
             )
         cpu_weight = source.detach().to(device="cpu", copy=True).contiguous()
+        if (
+            isinstance(prev_pending, torch.Tensor)
+            and global_step is not None
+            and prev_step == global_step
+            and norm_rows is not None
+        ):
+            prev_rows_tensor = (
+                prev_rows if isinstance(prev_rows, torch.Tensor) else None
+            )
+            cpu_weight, norm_rows = self._merge_same_step_embedding_payload(
+                prev_pending, prev_rows_tensor, cpu_weight, norm_rows
+            )
         self._pending_target_embedding_weight = cpu_weight
         self._pending_target_embedding_weight_step = global_step
         self._pending_target_embedding_row_indices = norm_rows
@@ -3749,9 +3868,11 @@ class DrafterBaseTrainer:
             == global_step
         ):
             self._applied_target_embedding_weight_step = None
+            self._applied_target_embedding_row_indices = None
 
-        snapshots = getattr(self, "_target_embedding_snapshots", None)
-        if global_step is not None and getattr(self, "_bubble_time_enabled", False):
+        if global_step is not None and (
+            getattr(self, "_bubble_time_enabled", False) or versioned_rollout
+        ):
             version = int(global_step)
             if protected_target_versions is not None:
                 self._protected_target_embedding_versions = {
@@ -3760,9 +3881,23 @@ class DrafterBaseTrainer:
             if snapshots is None:
                 snapshots = {}
                 self._target_embedding_snapshots = snapshots
+            snap_weight = cpu_weight
+            snap_rows = norm_rows
+            existing_snap = snapshots.get(version)
+            if (
+                existing_snap is not None
+                and snap_rows is not None
+                and isinstance(existing_snap.get("weight"), torch.Tensor)
+            ):
+                ex_rows = existing_snap.get("row_indices")
+                ex_rows_tensor = ex_rows if isinstance(ex_rows, torch.Tensor) else None
+                snap_weight, snap_rows = self._merge_same_step_embedding_payload(
+                    existing_snap["weight"], ex_rows_tensor, snap_weight, snap_rows
+                )
             snapshots[version] = {
-                "weight": cpu_weight,
-                "row_indices": norm_rows,
+                "source_target_version": src_target_ver,
+                "weight": snap_weight,
+                "row_indices": snap_rows,
                 "source_vocab_size": (self._pending_target_embedding_source_vocab_size),
             }
             protected_versions = set(
@@ -3772,6 +3907,19 @@ class DrafterBaseTrainer:
                 getattr(self, "_protected_target_lm_head_versions", ())
             )
             protected_versions.update(getattr(self, "_training_replay_sessions", {}))
+            if versioned_rollout:
+                retained_items = list(getattr(self, "collected_data", ()))
+                if getattr(self, "use_data_buffer", False):
+                    data_buffer = getattr(self, "data_buffer", None)
+                    if data_buffer is not None and hasattr(
+                        data_buffer, "get_available_data"
+                    ):
+                        retained_items.extend(data_buffer.get_available_data())
+                for item in retained_items:
+                    if isinstance(item, Mapping):
+                        tv = item.get("target_version")
+                        if tv is not None and not isinstance(tv, bool):
+                            protected_versions.add(int(tv))
             active_version = getattr(self, "_active_training_target_version", None)
             if active_version is not None:
                 protected_versions.add(active_version)
@@ -3801,13 +3949,55 @@ class DrafterBaseTrainer:
         first_param = (
             next(self.model.parameters(), None) if self.model is not None else None
         )
+        first_param_is_cpu = False
+        first_param_is_dtensor = False
+        first_param_mesh_dev: str | None = None
+        if first_param is not None:
+            first_param_is_dtensor = callable(getattr(first_param, "to_local", None))
+            if first_param_is_dtensor:
+                local_first = first_param.to_local()
+                first_param_is_cpu = bool(
+                    first_param.device.type == "cpu"
+                    or (
+                        isinstance(local_first, torch.Tensor)
+                        and local_first.device.type == "cpu"
+                    )
+                )
+                first_mesh = getattr(first_param, "device_mesh", None)
+                mesh_dev = getattr(first_mesh, "device_type", None)
+                first_param_mesh_dev = str(mesh_dev) if mesh_dev is not None else None
+            else:
+                first_param_is_cpu = first_param.device.type == "cpu"
         fsdp1_offloaded = bool(
             self.model is not None
             and isinstance(self.model, FSDP)
-            and first_param is not None
-            and first_param.device.type == "cpu"
+            and first_param_is_cpu
         )
-        if defer_device_apply or self.model is None or fsdp1_offloaded:
+        fsdp2_offloaded = bool(
+            self.model is not None
+            and first_param_is_cpu
+            and (
+                (
+                    first_param_is_dtensor
+                    and (
+                        first_param_mesh_dev not in (None, "cpu")
+                        or getattr(self, "_training_device_resident", True) is False
+                    )
+                )
+                or (
+                    not first_param_is_dtensor
+                    and getattr(self, "_training_device_resident", True) is False
+                    and (
+                        getattr(self, "training_device_mesh", None) is not None
+                        or getattr(self, "fsdp_device_mesh", None) is not None
+                    )
+                    and dist.is_available()
+                    and dist.is_initialized()
+                )
+            )
+        )
+        distributed_offloaded = fsdp1_offloaded or fsdp2_offloaded
+        if defer_device_apply or self.model is None or distributed_offloaded:
             row_restricted = norm_rows is not None
             publish_stale_rows = 0
             if norm_rows is not None and source_vocab_size is not None:
@@ -3821,7 +4011,7 @@ class DrafterBaseTrainer:
                 "accepted": True,
                 "applied": False,
                 "pending": True,
-                "deferred": bool(defer_device_apply or fsdp1_offloaded),
+                "deferred": bool(defer_device_apply or distributed_offloaded),
                 "global_step": global_step,
                 "shape": tuple(int(d) for d in source.shape),
                 "selected_rows": (
@@ -3845,6 +4035,7 @@ class DrafterBaseTrainer:
         self,
         *,
         checkpoint_trainer_state: Mapping[str, Any] | None = None,
+        checkpoint_step: int | None = None,
         clear_pending: bool = False,
     ) -> None:
         """Reset or synchronize process-lifetime target embedding apply markers.
@@ -3859,11 +4050,15 @@ class DrafterBaseTrainer:
         also discarded so stale weights cannot be applied to the rebuilt model.
         """
         self._applied_target_embedding_weight_step = None
+        self._applied_target_embedding_row_indices = None
         self._has_ever_applied_target_embedding = False
+        self._target_embedding_checkpoint_resume_step = None
         if clear_pending:
             self._clear_pending_target_embedding(clear_selection=True)
         if not isinstance(checkpoint_trainer_state, Mapping):
             return
+        if checkpoint_step is not None and not isinstance(checkpoint_step, bool):
+            self._target_embedding_checkpoint_resume_step = int(checkpoint_step)
         raw_step = checkpoint_trainer_state.get("applied_target_embedding_weight_step")
         if raw_step is not None and not isinstance(raw_step, bool):
             self._applied_target_embedding_weight_step = int(raw_step)
@@ -3960,18 +4155,39 @@ class DrafterBaseTrainer:
                 step,
                 bool(getattr(self, "_bubble_time_enabled", False)),
             )
+        pending_rows = getattr(self, "_pending_target_embedding_row_indices", None)
         result = apply_target_embedding_weight(
             self.model,
             pending,
             trains_draft_embeddings=trains_emb,
             global_step=step,
-            row_indices=getattr(self, "_pending_target_embedding_row_indices", None),
+            row_indices=pending_rows,
             source_vocab_size=getattr(
                 self, "_pending_target_embedding_source_vocab_size", None
             ),
             participating_worker_ids=effective_workers,
             require_participating_workers=True,
         )
+        prev_applied_step = getattr(self, "_applied_target_embedding_weight_step", None)
+        prev_applied_rows = getattr(self, "_applied_target_embedding_row_indices", None)
+        if not isinstance(pending_rows, torch.Tensor):
+            self._applied_target_embedding_row_indices = None
+        else:
+            applied_rows_cpu = torch.unique(
+                pending_rows.detach().to(device="cpu", dtype=torch.long).reshape(-1),
+                sorted=True,
+            ).contiguous()
+            if step is not None and prev_applied_step == step:
+                if prev_applied_rows is None:
+                    self._applied_target_embedding_row_indices = None
+                elif isinstance(prev_applied_rows, torch.Tensor):
+                    self._applied_target_embedding_row_indices = torch.unique(
+                        torch.cat([prev_applied_rows, applied_rows_cpu]), sorted=True
+                    ).contiguous()
+                else:
+                    self._applied_target_embedding_row_indices = applied_rows_cpu
+            else:
+                self._applied_target_embedding_row_indices = applied_rows_cpu
         self._applied_target_embedding_weight_step = step
         self._has_ever_applied_target_embedding = True
         self._target_embedding_seed_fallback_version = None
@@ -4023,48 +4239,125 @@ class DrafterBaseTrainer:
         self._last_target_embedding_sync_metrics = {}
         return reported
 
-    def select_target_embedding_version(self, global_step: int) -> bool:
+    def _preserve_pending_snapshot_if_different(self, selected_version: int) -> None:
+        """Stash any pending payload for another version before clearing pending."""
+        pending_weight = getattr(self, "_pending_target_embedding_weight", None)
+        pending_step = getattr(self, "_pending_target_embedding_weight_step", None)
+        if (
+            isinstance(pending_weight, torch.Tensor)
+            and pending_step is not None
+            and not isinstance(pending_step, bool)
+            and int(pending_step) != int(selected_version)
+        ):
+            snapshots = getattr(self, "_target_embedding_snapshots", None)
+            if snapshots is None:
+                snapshots = {}
+                self._target_embedding_snapshots = snapshots
+            pver = int(pending_step)
+            if pver not in snapshots:
+                snapshots[pver] = {
+                    "source_target_version": None,
+                    "weight": pending_weight,
+                    "row_indices": getattr(
+                        self, "_pending_target_embedding_row_indices", None
+                    ),
+                    "source_vocab_size": getattr(
+                        self, "_pending_target_embedding_source_vocab_size", None
+                    ),
+                }
+        self._clear_pending_target_embedding(clear_selection=False)
+
+    def select_target_embedding_version(
+        self, global_step: int, *, required_row_indices: Any = None
+    ) -> bool:
         """Stage the cached actor embedding snapshot matching ``global_step``."""
+        from verl_speco.trainer.target_embedding_sync import _normalize_row_indices
+
         version = int(global_step)
+        req_rows = (
+            _normalize_row_indices(required_row_indices)
+            if required_row_indices is not None
+            else None
+        )
+        snapshots = getattr(self, "_target_embedding_snapshots", None) or {}
+        sync_cfg = getattr(self, "_target_embedding_sync_config", None)
+        interval = max(int(getattr(sync_cfg, "interval", 1)), 1)
         applied_step = getattr(self, "_applied_target_embedding_weight_step", None)
-        if applied_step is not None and int(applied_step) == version:
+        applied_rows_raw = getattr(self, "_applied_target_embedding_row_indices", None)
+        applied_rows = (
+            applied_rows_raw if isinstance(applied_rows_raw, torch.Tensor) else None
+        )
+        exact_snapshot = snapshots.get(version)
+        exact_needed_rows = (
+            req_rows
+            if req_rows is not None
+            else (
+                exact_snapshot.get("row_indices")
+                if isinstance(exact_snapshot, Mapping)
+                else None
+            )
+        )
+        if (
+            applied_step is not None
+            and int(applied_step) == version
+            and self._embedding_rows_covered(applied_rows, exact_needed_rows)
+        ):
             self._selected_target_embedding_weight_step = version
             self._selected_target_embedding_required_version = version
             self._target_embedding_weight_step = version
             self._target_embedding_seed_fallback_version = None
-            self._clear_pending_target_embedding(clear_selection=False)
+            self._preserve_pending_snapshot_if_different(version)
             return True
 
-        snapshots = getattr(self, "_target_embedding_snapshots", None) or {}
-        sync_cfg = getattr(self, "_target_embedding_sync_config", None)
-        interval = int(getattr(sync_cfg, "interval", 1))
         selected_version = version
-        snapshot = snapshots.get(version)
+        snapshot = exact_snapshot
+        latest_due = (version // interval) * interval if interval > 1 else version
         if snapshot is None and interval > 1 and version % interval != 0:
             # When interval > 1, intermediate steps intentionally skip sync;
-            # reuse the most recent synced snapshot <= version.
-            older = [v for v in snapshots if v <= version]
-            if older:
-                selected_version = max(older)
+            # reuse the most recent synced snapshot at or after the latest due
+            # sync slot so a missed/evicted due slot always fails closed.
+            eligible_older = [v for v in snapshots if latest_due <= v <= version]
+            if eligible_older:
+                selected_version = max(eligible_older)
                 snapshot = snapshots[selected_version]
-            elif applied_step is not None and int(applied_step) <= version:
+            elif (
+                applied_step is not None
+                and latest_due <= int(applied_step) <= version
+                and self._embedding_rows_covered(applied_rows, req_rows)
+            ):
                 selected_version = int(applied_step)
                 self._selected_target_embedding_weight_step = selected_version
                 self._selected_target_embedding_required_version = version
                 self._target_embedding_weight_step = selected_version
                 self._target_embedding_seed_fallback_version = None
-                self._clear_pending_target_embedding(clear_selection=False)
+                self._preserve_pending_snapshot_if_different(selected_version)
                 return True
         if snapshot is None:
-            if interval > 1 and not snapshots and applied_step is None:
+            has_ever_applied = bool(
+                getattr(self, "_has_ever_applied_target_embedding", False)
+            )
+            resume_step = getattr(
+                self, "_target_embedding_checkpoint_resume_step", None
+            )
+            allow_pre_due_fallback = (
+                interval > 1
+                and version % interval != 0
+                and not snapshots
+                and applied_step is None
+                and (
+                    latest_due == 0
+                    or (
+                        has_ever_applied
+                        and (resume_step is None or int(resume_step) >= latest_due)
+                    )
+                )
+            )
+            if allow_pre_due_fallback:
                 self._clear_pending_target_embedding(clear_selection=True)
                 self._selected_target_embedding_required_version = version
                 self._target_embedding_seed_fallback_version = version
                 fallback_metrics = dict(
                     getattr(self, "_last_target_embedding_sync_metrics", None) or {}
-                )
-                has_ever_applied = bool(
-                    getattr(self, "_has_ever_applied_target_embedding", False)
                 )
                 if has_ever_applied:
                     fallback_metrics["drafter/embed_sync_last_applied_fallback"] = 1
@@ -4104,16 +4397,33 @@ class DrafterBaseTrainer:
                 self._embed_sync_stale_versions,
             )
             return False
+        snap_rows_raw = snapshot.get("row_indices")
+        snap_rows = snap_rows_raw if isinstance(snap_rows_raw, torch.Tensor) else None
+        if req_rows is not None and not self._embedding_rows_covered(
+            snap_rows, req_rows
+        ):
+            # Requested rows are not covered by the cached sparse snapshot.
+            self._clear_pending_target_embedding(clear_selection=True)
+            self._target_embedding_seed_fallback_version = None
+            self._embed_sync_stale_versions = (
+                int(getattr(self, "_embed_sync_stale_versions", 0)) + 1
+            )
+            return False
         self._target_embedding_seed_fallback_version = None
         self._selected_target_embedding_weight_step = selected_version
         self._selected_target_embedding_required_version = version
         self._target_embedding_weight_step = selected_version
-        if applied_step is not None and int(applied_step) == selected_version:
-            self._clear_pending_target_embedding(clear_selection=False)
+        needed_for_selected = req_rows if req_rows is not None else snap_rows
+        if (
+            applied_step is not None
+            and int(applied_step) == selected_version
+            and self._embedding_rows_covered(applied_rows, needed_for_selected)
+        ):
+            self._preserve_pending_snapshot_if_different(selected_version)
             return True
         self._pending_target_embedding_weight = snapshot["weight"]
         self._pending_target_embedding_weight_step = selected_version
-        self._pending_target_embedding_row_indices = snapshot.get("row_indices")
+        self._pending_target_embedding_row_indices = snap_rows
         self._pending_target_embedding_source_vocab_size = snapshot.get(
             "source_vocab_size"
         )
@@ -8994,16 +9304,7 @@ class DrafterBaseTrainer:
             load_fsdp_model_to_gpu(self.model)
 
         try:
-            from verl_speco.utils.embedding_keys import is_embedding_param_name
-
             training_cfg = self.config.rollout.drafter.training
-            sync_embed_enabled = bool(
-                getattr(
-                    getattr(self, "_target_embedding_sync_config", None),
-                    "enabled",
-                    False,
-                )
-            )
 
             if (
                 not getattr(self, "_bubble_time_enabled", False)
@@ -9036,7 +9337,6 @@ class DrafterBaseTrainer:
                         training_cfg, "gpu_publish_cast_before_copy"
                     ),
                     diagnostics=publish_stats,
-                    include_synced_embeddings=sync_embed_enabled,
                 )
                 if snapshot is not None:
                     self._record_gpu_transfer("publish_snapshot", publish_stats)
@@ -9052,8 +9352,7 @@ class DrafterBaseTrainer:
                 trainable_state = {
                     k: v
                     for k, v in trainable_state.items()
-                    if (sync_embed_enabled and is_embedding_param_name(k))
-                    or any(fnmatch.fnmatch(k, pattern) for pattern in patterns)
+                    if any(fnmatch.fnmatch(k, pattern) for pattern in patterns)
                 }
                 if not trainable_state:
                     logger.debug(
@@ -9712,6 +10011,14 @@ class DrafterBaseTrainer:
             if buffer is not None and name not in module._non_persistent_buffers_set
         }
         snapshots = self._target_lm_head_snapshots
+        embed_snapshots = getattr(self, "_target_embedding_snapshots", None) or {}
+        pending_embed_weight = getattr(self, "_pending_target_embedding_weight", None)
+        pending_embed_rows = getattr(
+            self, "_pending_target_embedding_row_indices", None
+        )
+        applied_embed_rows = getattr(
+            self, "_applied_target_embedding_row_indices", None
+        )
         replay = {
             "buffer": self.data_buffer,
             "collected": self.collected_data,
@@ -9723,6 +10030,10 @@ class DrafterBaseTrainer:
             + self._writer_tensor_bytes(buffers, export=export)
             + optimizer_bytes
             + self._writer_tensor_bytes(snapshots, export=export)
+            + self._writer_tensor_bytes(embed_snapshots, export=export)
+            + self._writer_tensor_bytes(pending_embed_weight, export=export)
+            + self._writer_tensor_bytes(pending_embed_rows, export=export)
+            + self._writer_tensor_bytes(applied_embed_rows, export=export)
             + self._writer_tensor_bytes(self.data_buffer.get_all_data(), export=export)
         )
         if not export:
@@ -9748,6 +10059,52 @@ class DrafterBaseTrainer:
             "last_checkpoint_step": getattr(self, "_last_ckpt_step", -1),
             "replay": deepcopy(replay),
             "heads": deepcopy(snapshots),
+            "embeddings": {
+                "snapshots": deepcopy(embed_snapshots),
+                "protected_versions": set(
+                    getattr(self, "_protected_target_embedding_versions", ())
+                ),
+                "applied_step": getattr(
+                    self, "_applied_target_embedding_weight_step", None
+                ),
+                "has_ever_applied": bool(
+                    getattr(self, "_has_ever_applied_target_embedding", False)
+                ),
+                "applied_row_indices": (
+                    applied_embed_rows.detach().cpu().clone()
+                    if isinstance(applied_embed_rows, torch.Tensor)
+                    else None
+                ),
+                "weight_step": getattr(self, "_target_embedding_weight_step", None),
+                "selected_step": getattr(
+                    self, "_selected_target_embedding_weight_step", None
+                ),
+                "selected_required_version": getattr(
+                    self, "_selected_target_embedding_required_version", None
+                ),
+                "seed_fallback_version": getattr(
+                    self, "_target_embedding_seed_fallback_version", None
+                ),
+                "checkpoint_resume_step": getattr(
+                    self, "_target_embedding_checkpoint_resume_step", None
+                ),
+                "pending_weight": (
+                    pending_embed_weight.detach().cpu().clone()
+                    if isinstance(pending_embed_weight, torch.Tensor)
+                    else None
+                ),
+                "pending_step": getattr(
+                    self, "_pending_target_embedding_weight_step", None
+                ),
+                "pending_row_indices": (
+                    pending_embed_rows.detach().cpu().clone()
+                    if isinstance(pending_embed_rows, torch.Tensor)
+                    else None
+                ),
+                "pending_source_vocab_size": getattr(
+                    self, "_pending_target_embedding_source_vocab_size", None
+                ),
+            },
             "buffer_version": self.buffer_version,
             "bytes": size,
         }
@@ -9815,5 +10172,62 @@ class DrafterBaseTrainer:
         self._training_replay_sessions = replay["sessions"]
         self._target_lm_head_snapshots = deepcopy(state["heads"])
         self._applied_target_lm_head_weight_step = None
+        emb_state = state.get("embeddings")
+        if isinstance(emb_state, Mapping):
+            self._target_embedding_snapshots = deepcopy(
+                emb_state.get("snapshots") or {}
+            )
+            self._protected_target_embedding_versions = set(
+                emb_state.get("protected_versions") or ()
+            )
+            self._applied_target_embedding_weight_step = emb_state.get("applied_step")
+            self._has_ever_applied_target_embedding = bool(
+                emb_state.get("has_ever_applied", False)
+            )
+            raw_applied_rows = emb_state.get("applied_row_indices")
+            self._applied_target_embedding_row_indices = (
+                raw_applied_rows.detach().cpu().clone()
+                if isinstance(raw_applied_rows, torch.Tensor)
+                else None
+            )
+            self._target_embedding_weight_step = emb_state.get("weight_step")
+            self._selected_target_embedding_weight_step = emb_state.get("selected_step")
+            self._selected_target_embedding_required_version = emb_state.get(
+                "selected_required_version"
+            )
+            self._target_embedding_seed_fallback_version = emb_state.get(
+                "seed_fallback_version"
+            )
+            self._target_embedding_checkpoint_resume_step = emb_state.get(
+                "checkpoint_resume_step"
+            )
+            raw_pending_w = emb_state.get("pending_weight")
+            self._pending_target_embedding_weight = (
+                raw_pending_w.detach().cpu().clone()
+                if isinstance(raw_pending_w, torch.Tensor)
+                else None
+            )
+            self._pending_target_embedding_weight_step = emb_state.get("pending_step")
+            raw_pending_rows = emb_state.get("pending_row_indices")
+            self._pending_target_embedding_row_indices = (
+                raw_pending_rows.detach().cpu().clone()
+                if isinstance(raw_pending_rows, torch.Tensor)
+                else None
+            )
+            self._pending_target_embedding_source_vocab_size = emb_state.get(
+                "pending_source_vocab_size"
+            )
+            from verl_speco.trainer.target_embedding_sync import (
+                compute_embedding_snapshot_host_bytes,
+            )
+
+            self._target_embedding_snapshot_host_bytes = (
+                compute_embedding_snapshot_host_bytes(self._target_embedding_snapshots)
+            )
+        else:
+            self._target_embedding_snapshots = {}
+            self._protected_target_embedding_versions = set()
+            self._reset_target_embedding_apply_markers(clear_pending=True)
+            self._target_embedding_snapshot_host_bytes = 0
         self.buffer_version = int(state["buffer_version"])
         self._mark_buffer_changed()

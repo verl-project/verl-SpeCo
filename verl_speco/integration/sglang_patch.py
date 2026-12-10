@@ -722,11 +722,72 @@ def _make_verl_eagle_update_weights_patch(original_update_weights):
             draft_runner = _get_sglang_draft_runner(self)
             if draft_runner is None:
                 return False, "SGLang EAGLE draft model runner is missing."
-            success, message = _runner_update_weights_from_tensor(
-                draft_runner, named_tensors, routed_load_format
-            )
-            if not success:
-                return success, message
+            draft_named_tensors = named_tensors
+            if disable_target_model:
+                target_runner = _get_sglang_target_runner(self)
+                target_model = getattr(target_runner, "model", None)
+                draft_model = getattr(draft_runner, "model", None)
+                if target_model is not None and draft_model is not None:
+                    target_ids: set[int] = set()
+                    target_ptrs: set[int] = set()
+                    for acc_name in ("named_parameters", "named_buffers"):
+                        acc = getattr(target_model, acc_name, None)
+                        if not callable(acc):
+                            continue
+                        for _, t in acc():
+                            if t is None:
+                                continue
+                            target_ids.add(id(t))
+                            try:
+                                if int(t.numel()) > 0:
+                                    target_ptrs.add(int(t.data_ptr()))
+                            except Exception:  # noqa: BLE001
+                                pass
+                    shared_names: set[str] = set()
+                    if target_ids or target_ptrs:
+                        d_acc = getattr(draft_model, "named_parameters", None)
+                        if callable(d_acc):
+                            for dname, dparam in d_acc():
+                                if dparam is None:
+                                    continue
+                                aliased = id(dparam) in target_ids
+                                if not aliased:
+                                    try:
+                                        aliased = (
+                                            int(dparam.numel()) > 0
+                                            and int(dparam.data_ptr()) in target_ptrs
+                                        )
+                                    except Exception:  # noqa: BLE001
+                                        aliased = False
+                                if aliased:
+                                    raw_name = str(dname)
+                                    shared_names.add(raw_name)
+                                    stripped = raw_name
+                                    for pfx in ("model.", "draft_model."):
+                                        if stripped.startswith(pfx):
+                                            stripped = stripped[len(pfx) :]
+                                    shared_names.add(stripped)
+                                    shared_names.add(f"model.{stripped}")
+                                    shared_names.add(f"draft_model.{stripped}")
+                    if shared_names:
+                        filtered_tensors = [
+                            (k, v)
+                            for k, v in named_tensors
+                            if str(k) not in shared_names
+                        ]
+                        if len(filtered_tensors) != len(named_tensors):
+                            logger.warning(
+                                "[speco sglang draft update] skipped %d parameter(s) "
+                                "aliasing target model storage to prevent rollback",
+                                len(named_tensors) - len(filtered_tensors),
+                            )
+                            draft_named_tensors = filtered_tensors
+            if draft_named_tensors:
+                success, message = _runner_update_weights_from_tensor(
+                    draft_runner, draft_named_tensors, routed_load_format
+                )
+                if not success:
+                    return success, message
 
         if not disable_target_model:
             target_runner = _get_sglang_target_runner(self)

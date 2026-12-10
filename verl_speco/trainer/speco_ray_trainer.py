@@ -887,6 +887,8 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             )
         self._speco_ready_target_lm_head_versions: set[int] = set()
         self._speco_ready_target_lm_head_workers: dict[int, tuple[str, ...]] = {}
+        self._speco_ready_target_embedding_versions: set[int] = set()
+        self._speco_ready_target_embedding_workers: dict[int, tuple[str, ...]] = {}
         self._speco_last_known_trainable_batches: int | None = None
         self._speco_last_raw_drafter_samples = 0
         self._speco_last_collected_samples = 0
@@ -4014,10 +4016,22 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             scheduler._training_quota_debt_steps <= 0 or required_version is None
         ):
             return {}
+        emb_sync_enabled_fn = getattr(
+            self, "_speco_target_embedding_sync_enabled", None
+        )
+        emb_ready_fn = getattr(self, "_speco_target_embedding_ready_for_workers", None)
         if required_version is not None and (
-            not config.use_logits
-            and not self._speco_target_lm_head_ready_for_workers(
-                required_version, source
+            (
+                not config.use_logits
+                and not self._speco_target_lm_head_ready_for_workers(
+                    required_version, source
+                )
+            )
+            or (
+                callable(emb_sync_enabled_fn)
+                and emb_sync_enabled_fn()
+                and callable(emb_ready_fn)
+                and not emb_ready_fn(required_version, source)
             )
         ):
             return {}
@@ -4252,12 +4266,43 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         scheduler._idle_optimizer_initialized_groups.add(tuple(target))
         scheduler._idle_worker_hot_prewarmed_groups.discard(tuple(target))
         scheduler._writer_boundary_migration_allowed = False
-        # Training data and its exact CPU target-head snapshots were copied.
+        # Training data and its exact CPU target-head / target-embedding snapshots were copied.
         for target_version in states[0]["heads"]:
             existing = self._speco_ready_target_lm_head_workers.get(target_version, ())
             self._speco_ready_target_lm_head_workers[target_version] = tuple(
                 set(existing) | set(target)
             )
+        emb_state = states[0].get("embeddings")
+        if isinstance(emb_state, dict):
+            ready_emb_versions = self.__dict__.get(
+                "_speco_ready_target_embedding_versions"
+            )
+            if not isinstance(ready_emb_versions, set):
+                ready_emb_versions = set()
+                self._speco_ready_target_embedding_versions = ready_emb_versions
+            ready_emb_workers = self.__dict__.get(
+                "_speco_ready_target_embedding_workers"
+            )
+            if not isinstance(ready_emb_workers, dict):
+                ready_emb_workers = {}
+                self._speco_ready_target_embedding_workers = ready_emb_workers
+            migrated_emb_versions = {
+                int(ver) for ver in (emb_state.get("snapshots") or {})
+            }
+            applied_emb_step = emb_state.get("applied_step")
+            if applied_emb_step is not None and not isinstance(applied_emb_step, bool):
+                migrated_emb_versions.add(int(applied_emb_step))
+            for target_version in migrated_emb_versions:
+                ready_emb_versions.add(target_version)
+                existing_emb = ready_emb_workers.get(target_version)
+                if existing_emb is not None:
+                    ready_emb_workers[target_version] = tuple(
+                        sorted(set(existing_emb) | {str(w) for w in target})
+                    )
+                else:
+                    ready_emb_workers[target_version] = tuple(
+                        sorted({str(w) for w in target})
+                    )
         elapsed = time.perf_counter() - started
         self._speco_writer_migration_sec = elapsed
         logger.warning(
@@ -7773,6 +7818,77 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 versions.add(int(head_ver))
         return tuple(sorted(versions))
 
+    def _speco_record_target_embedding_sync_success(
+        self,
+        global_step: Any,
+        *,
+        target_worker_ids: tuple[str, ...] | None = None,
+    ) -> None:
+        if global_step is None or isinstance(global_step, bool):
+            return
+        step = int(global_step)
+        prev = self.__dict__.get("_speco_last_embedding_sync_step")
+        if prev is None or step > int(prev):
+            self._speco_last_embedding_sync_step = step
+        ready_versions = self.__dict__.get("_speco_ready_target_embedding_versions")
+        if not isinstance(ready_versions, set):
+            ready_versions = set()
+            self._speco_ready_target_embedding_versions = ready_versions
+        ready_workers = self.__dict__.get("_speco_ready_target_embedding_workers")
+        if not isinstance(ready_workers, dict):
+            ready_workers = {}
+            self._speco_ready_target_embedding_workers = ready_workers
+        ready_versions.add(step)
+        if target_worker_ids is not None:
+            existing = ready_workers.get(step)
+            if existing is not None:
+                ready_workers[step] = tuple(
+                    sorted(set(existing) | {str(w) for w in target_worker_ids})
+                )
+            else:
+                ready_workers[step] = tuple(sorted({str(w) for w in target_worker_ids}))
+        else:
+            ready_workers.pop(step, None)
+
+    def _speco_target_embedding_ready_for_workers(
+        self,
+        target_version: object,
+        worker_ids: tuple[str, ...],
+    ) -> bool:
+        if not self._speco_target_embedding_sync_enabled():
+            return True
+        try:
+            version = int(cast(Any, target_version))
+        except (TypeError, ValueError):
+            return False
+        ready_versions = self.__dict__.get("_speco_ready_target_embedding_versions")
+        if not isinstance(ready_versions, set):
+            ready_versions = set()
+        ready_workers_map = self.__dict__.get("_speco_ready_target_embedding_workers")
+        if not isinstance(ready_workers_map, dict):
+            ready_workers_map = {}
+
+        def _workers_cover(ver: int) -> bool:
+            if ver not in ready_versions:
+                return False
+            rw = ready_workers_map.get(ver)
+            if rw is None:
+                return True
+            return {str(w) for w in worker_ids}.issubset(set(rw))
+
+        if _workers_cover(version):
+            return True
+        sync_cfg = self._speco_target_embedding_sync_config()
+        interval = max(int(getattr(sync_cfg, "interval", 1)), 1)
+        if interval > 1 and version % interval != 0:
+            latest_due = (version // interval) * interval
+            eligible = [v for v in ready_versions if latest_due <= v <= version]
+            if eligible:
+                return _workers_cover(max(eligible))
+            if latest_due == 0 and not ready_versions:
+                return True
+        return False
+
     def _speco_dispatch_target_embedding_payload(
         self,
         payload: dict[str, Any],
@@ -7782,10 +7898,16 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         enqueued_at: float | None = None,
         target_worker_ids: tuple[str, ...] | None = None,
         required_target_version: int | None = None,
+        source_target_version: int | None = None,
         row_indices_elapsed: float | None = None,
         plan_reason: str | None = None,
     ) -> dict[str, Any]:
         dispatch_payload = dict(payload)
+        if (
+            source_target_version is not None
+            and "source_target_version" not in dispatch_payload
+        ):
+            dispatch_payload["source_target_version"] = int(source_target_version)
         if self._speco_rollout_idle_worker_enabled():
             dispatch_payload["defer_device_apply"] = True
             protected_fn = getattr(
@@ -7819,6 +7941,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             "global_step": global_step,
             "target_worker_ids": target_worker_ids,
             "required_target_version": required_target_version,
+            "source_target_version": dispatch_payload.get("source_target_version"),
             "plan_reason": plan_reason,
         }
 
@@ -7893,6 +8016,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                         enqueued_at=entry.get("enqueued_at"),
                         target_worker_ids=entry.get("target_worker_ids"),
                         required_target_version=entry.get("required_target_version"),
+                        source_target_version=entry.get("source_target_version"),
                         row_indices_elapsed=entry.get("row_indices_elapsed"),
                         plan_reason=entry.get("plan_reason"),
                     )
@@ -7960,6 +8084,15 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             dropped_entries = remaining[:overflow]
             remaining = remaining[overflow:]
             dropped_count = len(dropped_entries)
+            ready_versions = self.__dict__.get("_speco_ready_target_embedding_versions")
+            ready_workers = self.__dict__.get("_speco_ready_target_embedding_workers")
+            for dropped_item in dropped_entries:
+                d_step = dropped_item.get("global_step")
+                if d_step is not None and not isinstance(d_step, bool):
+                    if isinstance(ready_versions, set):
+                        ready_versions.discard(int(d_step))
+                    if isinstance(ready_workers, dict):
+                        ready_workers.pop(int(d_step), None)
             logger.warning(
                 "[drafter target embedding sync] deferred reap queue exceeded cap=%s; "
                 "dropping %s oldest pending sync(s) (dropped_steps=%s remaining=%s)",
@@ -7989,6 +8122,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         training_plan: TrainingPlan | None = None,
         *,
         async_prefetch: bool = False,
+        force_full_vocab: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         from verl_speco.trainer.target_embedding_sync import plan_embedding_sync
 
@@ -8060,7 +8194,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             else None
         )
         row_indices_elapsed: float | None = None
-        if sync_cfg.row_restricted:
+        if sync_cfg.row_restricted and not force_full_vocab:
             row_indices_started = time.perf_counter()
             row_indices = self._speco_collect_target_embedding_row_indices()
             row_indices_elapsed = time.perf_counter() - row_indices_started
@@ -8176,6 +8310,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 enqueued_at=pending.get("enqueued_at"),
                 target_worker_ids=pending.get("target_worker_ids"),
                 required_target_version=pending.get("required_target_version"),
+                source_target_version=pending.get("source_target_version"),
                 row_indices_elapsed=row_indices_elapsed,
                 plan_reason=pending.get("plan_reason"),
             )
@@ -8208,7 +8343,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             metrics.get("drafter/embed_sync_n_failed", 0) == 0
             and metrics.get("drafter/embed_staged", 0) == 1
         ):
-            self._speco_last_embedding_sync_step = pending.get("global_step")
+            SpecoRayPPOTrainer._speco_record_target_embedding_sync_success(
+                self,
+                pending.get("global_step"),
+                target_worker_ids=pending.get("target_worker_ids"),
+            )
         if reaped_ns:
             metrics.update(reaped_ns)
         return metrics
@@ -8255,6 +8394,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 enqueued_at=cur.get("enqueued_at"),
                 target_worker_ids=cur.get("target_worker_ids"),
                 required_target_version=cur.get("required_target_version"),
+                source_target_version=cur.get("source_target_version"),
                 row_indices_elapsed=row_indices_elapsed,
                 plan_reason=cur.get("plan_reason"),
             )
@@ -8280,7 +8420,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             metrics.get("drafter/embed_sync_n_failed", 0) == 0
             and metrics.get("drafter/embed_staged", 0) == 1
         ):
-            self._speco_last_embedding_sync_step = cur.get("global_step")
+            SpecoRayPPOTrainer._speco_record_target_embedding_sync_success(
+                self,
+                cur.get("global_step"),
+                target_worker_ids=cur.get("target_worker_ids"),
+            )
         return metrics
 
     def _speco_wait_target_embedding_prefetch(self) -> dict[str, Any]:
@@ -8295,10 +8439,15 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         return metrics
 
     def _speco_sync_target_embeddings_weight(
-        self, training_plan: TrainingPlan | None = None
+        self,
+        training_plan: TrainingPlan | None = None,
+        *,
+        force_full_vocab: bool = False,
     ) -> dict[str, Any]:
         metrics, pending = self._speco_start_target_embedding_weight_sync(
-            training_plan, async_prefetch=False
+            training_plan,
+            async_prefetch=False,
+            force_full_vocab=force_full_vocab,
         )
         if pending is not None:
             metrics.update(self._speco_finish_target_embedding_weight_sync(pending))
@@ -10651,6 +10800,14 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             ):
                 checkpoint_manager.update_weights = original_checkpoint_update_weights
             drain_deferred_drafter_publishes(safe_point="fit_teardown")
+            emb_enabled_fn = getattr(self, "_speco_target_embedding_sync_enabled", None)
+            wait_emb_fn = getattr(self, "_speco_wait_target_embedding_prefetch", None)
+            if callable(wait_emb_fn) and (
+                (callable(emb_enabled_fn) and emb_enabled_fn())
+                or self.__dict__.get("_pending_target_embedding_sync") is not None
+                or self.__dict__.get("_deferred_embedding_reaps")
+            ):
+                wait_emb_fn()
             self._speco_wait_pending_drafter_publish()
 
     @staticmethod
@@ -10855,6 +11012,14 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         # online weight loading and its temporary buffers have completed before
         # validation admits requests into the rollout engine.
         if not self._speco_rollout_idle_worker_enabled():
+            emb_enabled_fn = getattr(self, "_speco_target_embedding_sync_enabled", None)
+            wait_emb_fn = getattr(self, "_speco_wait_target_embedding_prefetch", None)
+            if callable(wait_emb_fn) and (
+                (callable(emb_enabled_fn) and emb_enabled_fn())
+                or self.__dict__.get("_pending_target_embedding_sync") is not None
+                or self.__dict__.get("_deferred_embedding_reaps")
+            ):
+                wait_emb_fn()
             self._speco_wait_pending_drafter_publish()
             return super()._validate(*args, **kwargs)
         previous_validation = bool(
@@ -10877,6 +11042,19 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                         )
                         self._speco_record_rollout_idle_metrics(metrics)
                         self._speco_wait_target_lm_head_prefetch()
+                        emb_enabled_fn = getattr(
+                            self, "_speco_target_embedding_sync_enabled", None
+                        )
+                        wait_emb_fn = getattr(
+                            self, "_speco_wait_target_embedding_prefetch", None
+                        )
+                        if callable(wait_emb_fn) and (
+                            (callable(emb_enabled_fn) and emb_enabled_fn())
+                            or self.__dict__.get("_pending_target_embedding_sync")
+                            is not None
+                            or self.__dict__.get("_deferred_embedding_reaps")
+                        ):
+                            wait_emb_fn()
                         self._speco_wait_pending_drafter_publish()
                 with boundary_stage(timings, "upstream_validation"):
                     return super()._validate(*args, **kwargs)

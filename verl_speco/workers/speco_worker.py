@@ -2044,6 +2044,12 @@ class SpecoWorker(Worker):
             )
         weight = payload.get("weight")
         defer_device_apply = bool(payload.get("defer_device_apply", False))
+        raw_src_ver = payload.get("source_target_version")
+        source_target_version = (
+            int(raw_src_ver)
+            if raw_src_ver is not None and not isinstance(raw_src_ver, bool)
+            else None
+        )
         result = self.trainer.sync_target_embeddings_weight(
             weight,
             global_step=global_step,
@@ -2051,6 +2057,7 @@ class SpecoWorker(Worker):
             row_indices=payload.get("row_indices"),
             source_vocab_size=payload.get("source_vocab_size"),
             protected_target_versions=payload.get("protected_target_versions"),
+            source_target_version=source_target_version,
         )
         if self.is_drafter_group_leader:
             logger.debug(

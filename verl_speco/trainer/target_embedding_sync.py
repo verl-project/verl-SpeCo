@@ -18,9 +18,11 @@ Version contract:
     ``global_step`` (``pi_old``), keyed by ``target_version = global_step`` so
     that drafter input embeddings stay aligned with the cached
     ``target_lm_head`` version.  When enabled, ``embed_tokens.weight`` stays
-    frozen (``requires_grad=False``) during drafter optimization and is
-    included in drafter hot-publish payloads so online rollout engines receive
-    the synchronized rows.
+    frozen (``requires_grad=False``) during drafter optimization, is persisted
+    in offline drafter checkpoints, and remains owned on the online rollout side
+    by the Actor weight-sync path (excluded from drafter hot-publish payloads so
+    stale ``pi_old`` drafter snapshots can never roll back rollout target
+    embeddings).
 """
 
 from __future__ import annotations
@@ -1051,22 +1053,34 @@ def _all_reduce_diff_scalars(
     *,
     mesh: Any,
     sharded_dims: list[int],
+    local_device: torch.device | None = None,
 ) -> tuple[float, float]:
     if dist.is_initialized() and sharded_dims:
         mesh_dev = getattr(mesh, "device_type", None)
-        reduce_dev = (
-            torch.device(mesh_dev) if mesh_dev is not None else torch.device("cpu")
-        )
-        reduce_dtype = torch.float32 if reduce_dev.type == "npu" else torch.float64
-        sq_buf = sq_diff.to(device=reduce_dev, dtype=reduce_dtype)
-        max_buf = max_abs.to(device=reduce_dev, dtype=reduce_dtype)
         for dim_idx in sharded_dims:
             if int(mesh.size(dim_idx)) > 1:
                 group = mesh.get_group(dim_idx)
+                try:
+                    backend = str(dist.get_backend(group)).lower()
+                except Exception:  # noqa: BLE001
+                    backend = ""
+                if backend == "gloo":
+                    reduce_dev = torch.device("cpu")
+                elif local_device is not None and local_device.type != "cpu":
+                    reduce_dev = local_device
+                elif mesh_dev is not None:
+                    reduce_dev = torch.device(mesh_dev)
+                else:
+                    reduce_dev = torch.device("cpu")
+                reduce_dtype = (
+                    torch.float32 if reduce_dev.type == "npu" else torch.float64
+                )
+                sq_buf = sq_diff.to(device=reduce_dev, dtype=reduce_dtype)
+                max_buf = max_abs.to(device=reduce_dev, dtype=reduce_dtype)
                 dist.all_reduce(sq_buf, op=dist.ReduceOp.SUM, group=group)
                 dist.all_reduce(max_buf, op=dist.ReduceOp.MAX, group=group)
-        sq_diff = sq_buf.detach().cpu().to(torch.float64)
-        max_abs = max_buf.detach().cpu().to(torch.float64)
+                sq_diff = sq_buf.detach().cpu().to(torch.float64)
+                max_abs = max_buf.detach().cpu().to(torch.float64)
     return float(sq_diff.sqrt().item()), float(max_abs.item())
 
 
@@ -1132,7 +1146,11 @@ def _copy_into_dtensor_embedding(
     if target_weight.is_leaf:
         target_weight.requires_grad_(False)
     return _all_reduce_diff_scalars(
-        sq_diff, max_abs, mesh=mesh, sharded_dims=sharded_dims
+        sq_diff,
+        max_abs,
+        mesh=mesh,
+        sharded_dims=sharded_dims,
+        local_device=local_target.device,
     )
 
 

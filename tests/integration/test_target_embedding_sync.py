@@ -558,30 +558,44 @@ def test_publish_includes_synced_embedding_and_updates_serving_engine():
     assert "draft_model.embed_tokens.weight" not in disabled_payload
     assert "draft_model.proj.weight" in disabled_payload
 
-    # Enabled: sync updates frozen drafter embedding, and hot publish ships it.
+    # Enabled: sync updates frozen drafter embedding for training & offline
+    # checkpointing, while hot-publish EXCLUDES Actor-owned embed_tokens to
+    # prevent rolling back post-update rollout target embeddings.
     trainer._target_embedding_sync_config = sync_mod.TargetEmbeddingSyncConfig(
         enabled=True
     )
     synced_src = torch.arange(40, dtype=torch.float32).reshape(10, 4) / 8.0
     sync_mod.apply_target_embedding_weight(drafter, synced_src, global_step=3)
     assert drafter.draft_model.embed_tokens.weight.requires_grad is False
-    assert trainer._is_frozen_publish_param("draft_model.embed_tokens.weight") is False
-    assert trainer._is_frozen_publish_param("model.embed_tokens.weight") is False
+    assert trainer._is_frozen_publish_param("draft_model.embed_tokens.weight") is True
+    assert trainer._is_frozen_publish_param("model.embed_tokens.weight") is True
 
     publish_payload = trainer._get_trainable_state_dict()
-    assert "draft_model.embed_tokens.weight" in publish_payload
+    assert "draft_model.embed_tokens.weight" not in publish_payload
+    assert "draft_model.proj.weight" in publish_payload
 
-    # Simulate sidecar rollout engine seeded with old embedding receiving hot update.
-    serving_sidecar = _DummyDrafterWrapper(vocab=10, hidden=4, dtype=torch.bfloat16)
-    with torch.no_grad():
-        serving_sidecar.draft_model.embed_tokens.weight.zero_()
-    serving_sidecar.load_state_dict(publish_payload, strict=False)
+    # Offline full checkpoint state dict still persists the synced embedding.
+    full_state = trainer._get_full_model_state_dict()
+    assert "draft_model.embed_tokens.weight" in full_state
     torch.testing.assert_close(
-        serving_sidecar.draft_model.embed_tokens.weight,
+        full_state["draft_model.embed_tokens.weight"],
         drafter.draft_model.embed_tokens.weight,
         rtol=0,
         atol=0,
     )
+
+    # Trainable-embedding drafter (P-EAGLE) owns and hot-publishes embed_tokens.
+    trainer.backend = SimpleNamespace(
+        model_type="peagle",
+        trains_draft_lm_head=False,
+        trains_draft_embeddings=True,
+    )
+    trainer._frozen_param_names = set()
+    trainer._target_embedding_sync_config = sync_mod.TargetEmbeddingSyncConfig(
+        enabled=False
+    )
+    assert trainer._is_frozen_publish_param("draft_model.embed_tokens.weight") is False
+    assert "draft_model.embed_tokens.weight" in trainer._get_trainable_state_dict()
 
 
 def test_worker_rpc_aggregation_partial_failure_deferred_and_versioned_snapshots():
@@ -831,7 +845,9 @@ def _distributed_dtensor_and_publish_worker(rank: int, rendezvous: str):
             gathered = drafter.draft_model.embed_tokens.weight.full_tensor()
             torch.testing.assert_close(gathered, actor_full, rtol=0, atol=0)
 
-            # Verify export_fsdp2_publish_state ships embed_tokens when enabled.
+            # Verify export_fsdp2_publish_state excludes frozen Actor-owned
+            # embed_tokens even when sync_target_embeddings=True, while P-EAGLE
+            # (trains_draft_embeddings=True) includes it.
             if placement == Shard(0):
                 trainer_stub = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
                 trainer_stub._frozen_param_names = {"model.embed_tokens.weight"}
@@ -858,13 +874,26 @@ def _distributed_dtensor_and_publish_worker(rank: int, rendezvous: str):
                     patterns=None,
                     dtype=None,
                 )
+                trainer_stub.backend = SimpleNamespace(
+                    model_type="peagle", trains_draft_embeddings=True
+                )
+                trainer_stub._frozen_param_names = set()
+                pub_peagle = export_fsdp2_publish_state(
+                    drafter,
+                    is_frozen=trainer_stub._is_frozen_publish_param,
+                    trains_lm_head=False,
+                    patterns=None,
+                    dtype=None,
+                )
                 if rank == 0:
                     assert pub_disabled is not None
                     assert "draft_model.embed_tokens.weight" not in pub_disabled
                     assert pub_enabled is not None
-                    assert "draft_model.embed_tokens.weight" in pub_enabled
+                    assert "draft_model.embed_tokens.weight" not in pub_enabled
+                    assert pub_peagle is not None
+                    assert "draft_model.embed_tokens.weight" in pub_peagle
                     torch.testing.assert_close(
-                        pub_enabled["draft_model.embed_tokens.weight"],
+                        pub_peagle["draft_model.embed_tokens.weight"],
                         actor_full,
                         rtol=0,
                         atol=0,

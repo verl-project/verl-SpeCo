@@ -3370,6 +3370,18 @@ class SpecoV1Mixin(V1BubbleMixin):
             self._speco_v1_actor_update_seconds = 0.0
         if local_trigger_step < parameter_sync_step - 1:
             metrics["drafter/training_deferred_to_global_step_end"] = 1
+            if local_trigger_step == 0:
+                emb_enabled = getattr(
+                    self, "_speco_target_embedding_sync_enabled", None
+                )
+                if callable(emb_enabled) and emb_enabled():
+                    # Capture pre-update pi_old actor embeddings before the
+                    # first local actor update mutates actor weights; later
+                    # local updates in the same global_step see duplicate_step
+                    # and will not re-export mutated weights.
+                    metrics.update(
+                        self._speco_sync_target_embeddings_weight(force_full_vocab=True)
+                    )
             actor_started = time.perf_counter()
             result = super()._update_actor(batch, metrics)
             self._speco_v1_actor_update_seconds = self.__dict__.get(
@@ -3762,6 +3774,18 @@ class SpecoV1Mixin(V1BubbleMixin):
                 if not cancelled:
                     attempt(self._speco_v1_drain_agent_loop, agent_loop_manager)
             if attempt(self._speco_online_enabled_from_config, self.config):
+                emb_enabled_fn = getattr(
+                    self, "_speco_target_embedding_sync_enabled", None
+                )
+                wait_emb_fn = getattr(
+                    self, "_speco_wait_target_embedding_prefetch", None
+                )
+                if callable(wait_emb_fn) and (
+                    (callable(emb_enabled_fn) and attempt(emb_enabled_fn))
+                    or self.__dict__.get("_pending_target_embedding_sync") is not None
+                    or self.__dict__.get("_deferred_embedding_reaps")
+                ):
+                    attempt(wait_emb_fn)
                 attempt(self._speco_wait_pending_drafter_publish)
                 attempt(self._speco_wait_pending_drafter_checkpoint)
             attempt(self._speco_v1_shutdown_dataloaders)

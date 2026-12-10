@@ -27,3 +27,30 @@ CANONICAL_EMBEDDING_PARAM_NAMES: tuple[str, ...] = (
 def is_embedding_param_name(name: str) -> bool:
     """Return whether ``name`` refers to an input ``embed_tokens.weight`` tensor."""
     return name == "embed_tokens.weight" or name.endswith(".embed_tokens.weight")
+
+
+def should_preserve_checkpoint_embedding(
+    spec_model_path: str | None,
+    *,
+    loaded_from_checkpoint: bool,
+    trains_draft_embeddings: bool = False,
+    used_released_weights: bool = False,
+) -> bool:
+    """Return whether a checkpoint's loaded ``embed_tokens`` should be kept.
+
+    External initial checkpoints without SpeCo trainer metadata still seed frozen
+    draft embeddings from ``target_model_path``.  SpeCo-managed checkpoints
+    (which persist synced embeddings alongside ``metadata.json``), released
+    weights with embedded tables, and backends that fine-tune draft embeddings
+    (P-EAGLE) must keep the loaded checkpoint tensor instead of overwriting it
+    back to the step-0 target checkpoint.
+    """
+    if not loaded_from_checkpoint:
+        return False
+    if trains_draft_embeddings or used_released_weights:
+        return True
+    if not spec_model_path:
+        return False
+    from verl_speco.trainer.checkpoint import get_drafter_checkpoint_metadata
+
+    return bool(get_drafter_checkpoint_metadata(spec_model_path))

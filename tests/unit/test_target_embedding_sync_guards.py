@@ -555,40 +555,48 @@ def _distributed_publish_patterns_worker(rank: int, rendezvous: str):
         trainer._target_embedding_sync_config = sync_mod.TargetEmbeddingSyncConfig(
             enabled=True
         )
-        pub_enabled = export_fsdp2_publish_state(
+        pub_frozen_sync = export_fsdp2_publish_state(
             model,
             is_frozen=trainer._is_frozen_publish_param,
             trains_lm_head=False,
             patterns=["*fc*", "*head*"],
             dtype=None,
-            include_synced_embeddings=True,
+        )
+        trainer.backend = SimpleNamespace(
+            model_type="peagle",
+            trains_draft_lm_head=False,
+            trains_draft_embeddings=True,
         )
         trainer._target_embedding_sync_config = sync_mod.TargetEmbeddingSyncConfig(
             enabled=False
         )
-        pub_disabled = export_fsdp2_publish_state(
+        pub_trainable_embed = export_fsdp2_publish_state(
             model,
             is_frozen=trainer._is_frozen_publish_param,
             trains_lm_head=False,
-            patterns=["*fc*", "*head*"],
+            patterns=["*embed_tokens*", "*fc*", "*head*"],
             dtype=None,
-            include_synced_embeddings=False,
         )
         if rank == 0:
-            assert pub_enabled is not None
-            assert set(pub_enabled) == {
+            # Frozen-embedding drafters NEVER hot-publish Actor-owned embed_tokens,
+            # even when sync_target_embeddings=True (prevents rollout rollback).
+            assert pub_frozen_sync is not None
+            assert set(pub_frozen_sync) == {"fc.weight", "head.weight"}
+            # Trainable-embedding drafters (P-EAGLE) own and publish embed_tokens.
+            assert pub_trainable_embed is not None
+            assert set(pub_trainable_embed) == {
                 "embed_tokens.weight",
                 "fc.weight",
                 "head.weight",
             }
-            assert pub_disabled is not None
-            assert set(pub_disabled) == {"fc.weight", "head.weight"}
     finally:
         dist.destroy_process_group()
 
 
 def test_publish_param_name_patterns_preserves_synced_embedding(tmp_path: Path):
-    # 1) Unsharded _get_trainable_state_dict and get_model_state_dict pattern filter.
+    # 1) Unsharded _get_trainable_state_dict and get_model_state_dict:
+    #    frozen-embedding drafter excludes embed_tokens from hot publish even when
+    #    sync_target_embeddings=True, while offline full state dict keeps it.
     trainer = _make_trainer_stub(bubble=False, enabled=True)
     trainer.config = SimpleNamespace(
         rollout=SimpleNamespace(
@@ -601,13 +609,27 @@ def test_publish_param_name_patterns_preserves_synced_embedding(tmp_path: Path):
         )
     )
     trainable = trainer._get_trainable_state_dict()
-    assert "draft_model.embed_tokens.weight" in trainable
+    assert "draft_model.embed_tokens.weight" not in trainable
     filtered = trainer.get_model_state_dict()
     assert filtered is not None
-    assert "draft_model.embed_tokens.weight" in filtered
+    assert "draft_model.embed_tokens.weight" not in filtered
     assert "draft_model.fc.weight" in filtered
     assert "draft_model.head.weight" in filtered
     assert "draft_model.mlp.weight" not in filtered
+    full_ckpt_state = trainer._get_full_model_state_dict()
+    assert "draft_model.embed_tokens.weight" in full_ckpt_state
+
+    # Trainable-embedding drafter (P-EAGLE) keeps embed_tokens in hot publish.
+    trainer.backend = SimpleNamespace(
+        model_type="peagle",
+        trains_draft_lm_head=False,
+        trains_draft_embeddings=True,
+    )
+    trainer._frozen_param_names = set()
+    trainer._target_embedding_sync_config = sync_mod.TargetEmbeddingSyncConfig(
+        enabled=False
+    )
+    assert "draft_model.embed_tokens.weight" in trainer._get_trainable_state_dict()
 
     # 2) FSDP2 selective export_fsdp2_publish_state across 2 Gloo ranks.
     rendezvous = (tmp_path / "gloo_pub_patterns").as_uri()
@@ -2199,7 +2221,12 @@ def test_r5_model_rebuild_and_checkpoint_restore_sync_has_ever_applied(tmp_path:
 
     from omegaconf import OmegaConf
 
-    def _make_rebuildable_trainer(model_path: str, *, resume_enabled: bool):
+    def _make_rebuildable_trainer(
+        model_path: str,
+        *,
+        resume_enabled: bool,
+        embed_preserved: bool = True,
+    ):
         trainer = _make_trainer_stub(bubble=True, interval=5, enabled=True)
         trainer.rollout_dp_rank = 0
         trainer.runtime_device = torch.device("cpu")
@@ -2230,6 +2257,7 @@ def test_r5_model_rebuild_and_checkpoint_restore_sync_has_ever_applied(tmp_path:
             model_type="dflash",
             trains_draft_lm_head=False,
             trains_draft_embeddings=False,
+            _embedding_loaded_from_checkpoint_preserved=embed_preserved,
             build_model=lambda: (
                 _DummyDrafter(vocab=8, hidden=4, dtype=torch.float32),
                 SimpleNamespace(pad_token_id=0),
@@ -2331,6 +2359,17 @@ def test_r5_model_rebuild_and_checkpoint_restore_sync_has_ever_applied(tmp_path:
     legacy_metrics = legacy_trainer.pop_target_embedding_sync_metrics()
     assert legacy_metrics["drafter/embed_sync_seed_fallback"] == 1
     assert "drafter/embed_sync_last_applied_fallback" not in legacy_metrics
+
+    # 5) Fail-closed gate: checkpoint metadata records applied_step=10, but
+    #    backend re-seeded embed_tokens from target (_embedding_loaded_from_checkpoint_preserved=False)
+    #    -> markers MUST stay reset and version 10 MUST NOT false-green.
+    reseeded_trainer = _make_rebuildable_trainer(
+        str(ckpt_with_step), resume_enabled=True, embed_preserved=False
+    )
+    reseeded_trainer._build_draft_model()
+    assert reseeded_trainer._has_ever_applied_target_embedding is False
+    assert reseeded_trainer._applied_target_embedding_weight_step is None
+    assert reseeded_trainer.select_target_embedding_version(10) is False
 
 
 def test_r5_fsdp1_derives_training_process_group_or_fails_fast_and_first_sync_metric(
@@ -2620,6 +2659,10 @@ def test_r6_stage_pending_then_model_rebuild_clears_pending_before_activate(
     trainer.use_native_dp_sp = False
     trainer.use_data_buffer = False
     trainer.pad_token_id = 0
+    trainer.is_offload_param = False
+    trainer.is_offload_optimizer = False
+    trainer._training_active = False
+    trainer._training_device_resident = False
     trainer.config = OmegaConf.create(
         {
             "rollout": {
@@ -2735,3 +2778,879 @@ def test_r6_bubble_missing_participating_ids_metric_and_fsdp1_pg_none(
         sync_mod.worker_ids_cover_embedding_mesh(fake_fsdp1_pg_none, ("0", "1"))
         is False
     )
+
+
+def test_r7_cold_start_model_none_preserves_pending_through_activate(tmp_path: Path):
+    """P2-1: initial lazy init (model=None) preserves pending embedding into first step."""
+    from omegaconf import OmegaConf
+
+    trainer = _make_trainer_stub(bubble=False, interval=4, enabled=True)
+    trainer.model = None
+    trainer.rollout_dp_rank = 0
+    trainer.runtime_device = torch.device("cpu")
+    trainer.fsdp_device_mesh = None
+    trainer.training_process_group = None
+    trainer.training_group_world_size = 1
+    trainer.use_native_dp_sp = False
+    trainer.use_data_buffer = False
+    trainer.pad_token_id = 0
+    trainer.is_offload_param = False
+    trainer.is_offload_optimizer = False
+    trainer._training_active = False
+    trainer._training_device_resident = False
+    trainer.config = OmegaConf.create(
+        {
+            "rollout": {
+                "drafter": {
+                    "speculative_algorithm": "dflash",
+                    "model_path": str(tmp_path / "cold_start"),
+                    "training": {"resume_trainer_state_from_checkpoint": False},
+                }
+            }
+        }
+    )
+    trainer._is_ep_active = lambda: False
+    trainer._is_ep_enabled = lambda: False
+    trainer._drafter_strategy = lambda: "fsdp2"
+    trainer._apply_pending_target_lm_head_weight = lambda: False
+
+    def _build_fresh_model():
+        m = _DummyDrafter(vocab=8, hidden=4, dtype=torch.float32)
+        with torch.no_grad():
+            m.draft_model.embed_tokens.weight.fill_(0.25)
+        return m, SimpleNamespace(pad_token_id=0)
+
+    trainer.backend = SimpleNamespace(
+        model_type="dflash",
+        trains_draft_lm_head=False,
+        trains_draft_embeddings=False,
+        build_model=_build_fresh_model,
+        setup_optimizer=lambda model, _cfg: torch.optim.SGD(
+            [p for p in model.parameters() if p.requires_grad], lr=1e-3
+        ),
+        setup_scheduler=lambda _opt, _cfg: None,
+    )
+
+    # First sync while self.model is still None stages pending embedding.
+    step1_embed = torch.full((8, 4), 7.5, dtype=torch.float32)
+    ack = trainer.sync_target_embeddings_weight(
+        step1_embed, global_step=1, defer_device_apply=True
+    )
+    assert ack["accepted"] is True
+    assert ack["pending"] is True
+    assert trainer._pending_target_embedding_weight is not None
+
+    # Real activate_training_model() calls _build_draft_model() (is_rebuild=False)
+    # and MUST keep and apply step1_embed instead of falling back to initial 0.25.
+    assert asyncio.run(trainer.activate_training_model()) is True
+    assert trainer.model is not None
+    assert trainer._applied_target_embedding_weight_step == 1
+    assert trainer._pending_target_embedding_weight is None
+    torch.testing.assert_close(
+        trainer.model.draft_model.embed_tokens.weight,
+        step1_embed,
+        rtol=0,
+        atol=0,
+    )
+
+
+def test_r7_vllm_and_sglang_rollout_shared_embedding_firewall_and_unshared_sync(
+    monkeypatch,
+):
+    """P1: rollout draft updates NEVER overwrite shared target embeddings or tied lm_head."""
+    import sys
+    import types
+
+    from verl_speco.integration import native_draft_update, vllm_runtime
+
+    # 1) Build target model with tied embed_tokens <-> lm_head at step N+1 (11.0).
+    class _TargetModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.embed_tokens = torch.nn.Embedding(6, 4)
+            with torch.no_grad():
+                self.model.embed_tokens.weight.fill_(11.0)
+            self.lm_head = torch.nn.Linear(4, 6, bias=False)
+            self.lm_head.weight = self.model.embed_tokens.weight
+
+    class _SharedDraftInner(torch.nn.Module):
+        def __init__(self, shared_embed_param: torch.nn.Parameter):
+            super().__init__()
+            self.embed_tokens = torch.nn.Module()
+            self.embed_tokens.weight = shared_embed_param
+            self.fc = torch.nn.Linear(4, 4, bias=False)
+            with torch.no_grad():
+                self.fc.weight.fill_(1.0)
+            self.loaded_keys: list[str] = []
+
+        def load_weights(self, weights):
+            loaded = set()
+            params = dict(self.named_parameters())
+            with torch.no_grad():
+                for name, tensor in weights:
+                    if name in params:
+                        params[name].copy_(tensor)
+                        loaded.add(name)
+                        self.loaded_keys.append(name)
+            return loaded
+
+    class _SharedDraftModel(torch.nn.Module):
+        def __init__(self, shared_embed_param: torch.nn.Parameter):
+            super().__init__()
+            self.model = _SharedDraftInner(shared_embed_param)
+
+        @property
+        def loaded_keys(self) -> list[str]:
+            return self.model.loaded_keys
+
+    target = _TargetModel()
+    orig_target_ptr = target.model.embed_tokens.weight.data_ptr()
+    shared_draft = _SharedDraftModel(target.model.embed_tokens.weight)
+
+    ext = vllm_runtime.SpecoVLLMColocateWorkerExtension.__new__(
+        vllm_runtime.SpecoVLLMColocateWorkerExtension
+    )
+    ext._speco_resolve_target_model = lambda: target
+    ext._speco_resolve_draft_model = lambda: (shared_draft, SimpleNamespace())
+
+    # 1a) EAGLE3 _speco_update_draft_weights skips shared embed_tokens (step N=10.0)
+    #     while updating trainable fc (step N=3.0).
+    step_n_embed = torch.full((6, 4), 10.0)
+    step_n_fc = torch.full((4, 4), 3.0)
+    updated = ext._speco_update_draft_weights(
+        [
+            ("model.embed_tokens.weight", step_n_embed),
+            ("model.fc.weight", step_n_fc),
+        ]
+    )
+    assert updated == 1
+    assert target.model.embed_tokens.weight.data_ptr() == orig_target_ptr
+    torch.testing.assert_close(
+        target.model.embed_tokens.weight, torch.full((6, 4), 11.0), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        target.lm_head.weight, torch.full((6, 4), 11.0), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        shared_draft.model.fc.weight, step_n_fc, rtol=0, atol=0
+    )
+
+    # 1b) update_draft_weights_from_ipc (DFlash/DSpark bucket path): shared
+    #     embed_tokens skipped BEFORE requested_names so validation passes and
+    #     even an embed-only bucket does not trigger zero-tensors error.
+    ext.device = torch.device("cpu")
+    ext.model_runner = SimpleNamespace(
+        model=target,
+        drafter=SimpleNamespace(model=shared_draft),
+    )
+    ext._speco_draft_method = lambda: "dspark"
+    ext._get_speco_draft_zmq_handle = lambda: "inproc://fake"
+    ext._speco_rebuild_draft_metadata_buffers = lambda _m: None
+    ext._speco_diag_draft_state = lambda *_a, **_kw: None
+    monkeypatch.setattr(
+        vllm_runtime,
+        "patch_verl_bucketed_weight_transfer_rebuild_ipc",
+        lambda: None,
+    )
+    monkeypatch.setattr(
+        vllm_runtime,
+        "patch_verl_bucketed_weight_transfer_shm_reuse",
+        lambda: None,
+    )
+    monkeypatch.setattr(
+        vllm_runtime,
+        "_load_env_drafter_config",
+        lambda: {"speculative_algorithm": "dspark"},
+    )
+    fake_vllm_platforms = types.ModuleType("vllm.platforms")
+    fake_vllm_platforms.current_platform = SimpleNamespace(
+        empty_cache=lambda: None,
+        synchronize=lambda: None,
+    )
+    monkeypatch.setitem(sys.modules, "vllm.platforms", fake_vllm_platforms)
+
+    queued_buckets: list[list[tuple[str, torch.Tensor]]] = []
+
+    class _FakeReceiver:
+        def __init__(self, **_kw):
+            pass
+
+        def receive_weights(self, *, on_bucket_received):
+            for idx, b in enumerate(queued_buckets):
+                on_bucket_received(b, idx == len(queued_buckets) - 1)
+
+    fake_bwt = types.ModuleType(
+        "verl.workers.rollout.vllm_rollout.bucketed_weight_transfer"
+    )
+    fake_bwt.BucketedWeightReceiver = _FakeReceiver
+    monkeypatch.setitem(
+        sys.modules,
+        "verl.workers.rollout.vllm_rollout.bucketed_weight_transfer",
+        fake_bwt,
+    )
+
+    step_n_fc_2 = torch.full((4, 4), 4.0)
+    queued_buckets[:] = [
+        [
+            ("model.embed_tokens.weight", step_n_embed),
+            ("model.fc.weight", step_n_fc_2),
+        ]
+    ]
+    ext.update_draft_weights_from_ipc(use_shm=False)
+    torch.testing.assert_close(
+        target.model.embed_tokens.weight, torch.full((6, 4), 11.0), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        shared_draft.model.fc.weight, step_n_fc_2, rtol=0, atol=0
+    )
+    assert "embed_tokens.weight" not in shared_draft.loaded_keys
+    assert "model.embed_tokens.weight" not in shared_draft.loaded_keys
+
+    # Shared-only bucket must NOT raise "received zero tensors".
+    queued_buckets[:] = [[("model.embed_tokens.weight", step_n_embed)]]
+    ext.update_draft_weights_from_ipc(use_shm=False)
+    torch.testing.assert_close(
+        target.model.embed_tokens.weight, torch.full((6, 4), 11.0), rtol=0, atol=0
+    )
+
+    # 1c) Unshared draft embed_tokens refreshes in-place after target update (preserving data_ptr),
+    #     while PEagle leaves its trainable embedding untouched.
+    unshared_draft = torch.nn.Module()
+    unshared_draft.model = torch.nn.Module()
+    unshared_draft.model.embed_tokens = torch.nn.Embedding(6, 4)
+    with torch.no_grad():
+        unshared_draft.model.embed_tokens.weight.fill_(9.0)
+    unshared_ptr = unshared_draft.model.embed_tokens.weight.data_ptr()
+    ext._speco_resolve_draft_model = lambda: (unshared_draft, SimpleNamespace())
+    assert ext._speco_sync_target_embed_from_target() == 1
+    assert unshared_draft.model.embed_tokens.weight.data_ptr() == unshared_ptr
+    torch.testing.assert_close(
+        unshared_draft.model.embed_tokens.weight,
+        torch.full((6, 4), 11.0),
+        rtol=0,
+        atol=0,
+    )
+
+    with torch.no_grad():
+        unshared_draft.model.embed_tokens.weight.fill_(5.0)
+    monkeypatch.setattr(
+        vllm_runtime,
+        "_load_env_drafter_config",
+        lambda: {"speculative_algorithm": "peagle"},
+    )
+    assert ext._speco_sync_target_embed_from_target() == 0
+    torch.testing.assert_close(
+        unshared_draft.model.embed_tokens.weight,
+        torch.full((6, 4), 5.0),
+        rtol=0,
+        atol=0,
+    )
+
+    # 2) NativeVLLMDraftWeightSyncClient strips Actor-owned embed_tokens for non-PEagle
+    #    (dict, list, and streaming generator), preserves it for PEagle.
+    sent_payloads: list[dict] = []
+
+    async def _noop_async(*_a, **_kw):
+        return None
+
+    async def _capture_update_weights(w, **_kw):
+        sent_payloads.append(dict(w) if isinstance(w, dict) else dict(list(w)))
+
+    client = native_draft_update.NativeVLLMDraftWeightSyncClient.__new__(
+        native_draft_update.NativeVLLMDraftWeightSyncClient
+    )
+    client.decision = None
+    client.rollout = SimpleNamespace(
+        replica_rank=-1,
+        rollout_rank=-1,
+        start_draft_weight_update=_noop_async,
+        update_weights=_capture_update_weights,
+        finish_weight_update=_noop_async,
+    )
+    monkeypatch.setattr(
+        vllm_runtime,
+        "_load_env_drafter_config",
+        lambda: {"speculative_algorithm": "dspark", "training": {}},
+    )
+    monkeypatch.setattr(
+        vllm_runtime, "_maybe_call_vllm_server_method", _noop_async
+    )
+    asyncio.run(
+        client.update(
+            {
+                "model.embed_tokens.weight": torch.ones((6, 4)),
+                "model.fc.weight": torch.ones((4, 4)),
+            }
+        )
+    )
+    assert len(sent_payloads) == 1
+    assert set(sent_payloads[0].keys()) == {"model.fc.weight"}
+
+    # Streaming generator payload is also filtered.
+    sent_payloads.clear()
+    asyncio.run(
+        client.update(
+            iter(
+                [
+                    ("model.embed_tokens.weight", torch.ones((6, 4))),
+                    ("model.fc.weight", torch.ones((4, 4))),
+                ]
+            )
+        )
+    )
+    assert len(sent_payloads) == 1
+    assert set(sent_payloads[0].keys()) == {"model.fc.weight"}
+
+    sent_payloads.clear()
+    monkeypatch.setattr(
+        vllm_runtime,
+        "_load_env_drafter_config",
+        lambda: {"speculative_algorithm": "peagle", "training": {}},
+    )
+    asyncio.run(
+        client.update(
+            {
+                "model.embed_tokens.weight": torch.ones((6, 4)),
+                "model.fc.weight": torch.ones((4, 4)),
+            }
+        )
+    )
+    assert len(sent_payloads) == 1
+    assert set(sent_payloads[0].keys()) == {
+        "model.embed_tokens.weight",
+        "model.fc.weight",
+    }
+
+    # 3) SGLang draft_only patch filters aliased target parameters before runner load.
+    received_sglang: list[list[tuple[str, torch.Tensor]]] = []
+    fake_sglang_payload = [
+        ("model.embed_tokens.weight", torch.full((6, 4), 10.0)),
+        ("model.fc.weight", torch.full((4, 4), 6.0)),
+    ]
+
+    fake_sglang = types.ModuleType("sglang")
+    fake_srt = types.ModuleType("sglang.srt")
+    fake_serializer = types.ModuleType("sglang.srt.utils")
+    fake_serializer.MultiprocessingSerializer = SimpleNamespace(
+        deserialize=lambda x: x
+    )
+    fake_patch_torch = types.ModuleType("sglang.srt.utils.patch_torch")
+    fake_patch_torch.monkey_patch_torch_reductions = lambda: None
+    fake_entrypoints = types.ModuleType("sglang.srt.entrypoints")
+    fake_engine = types.ModuleType("sglang.srt.entrypoints.engine")
+    fake_engine.run_scheduler_process = lambda *_a, **_kw: None
+    fake_sglang.srt = fake_srt
+    fake_srt.entrypoints = fake_entrypoints
+    fake_srt.utils = fake_serializer
+    fake_entrypoints.engine = fake_engine
+    monkeypatch.setitem(sys.modules, "sglang", fake_sglang)
+    monkeypatch.setitem(sys.modules, "sglang.srt", fake_srt)
+    monkeypatch.setitem(sys.modules, "sglang.srt.entrypoints", fake_entrypoints)
+    monkeypatch.setitem(sys.modules, "sglang.srt.entrypoints.engine", fake_engine)
+    monkeypatch.setitem(sys.modules, "sglang.srt.utils", fake_serializer)
+    monkeypatch.setitem(sys.modules, "sglang.srt.utils.patch_torch", fake_patch_torch)
+    from verl_speco.integration import sglang_patch
+    monkeypatch.setattr(
+        sglang_patch,
+        "_get_sglang_draft_runner",
+        lambda _self: SimpleNamespace(model=shared_draft),
+    )
+    monkeypatch.setattr(
+        sglang_patch,
+        "_get_sglang_target_runner",
+        lambda _self: SimpleNamespace(model=target),
+    )
+    monkeypatch.setattr(
+        sglang_patch,
+        "_runner_update_weights_from_tensor",
+        lambda _runner, tensors, _fmt: (
+            received_sglang.append(list(tensors)) or (True, "ok")
+        ),
+    )
+    patched_fn = sglang_patch._make_verl_eagle_update_weights_patch(
+        lambda *_a, **_kw: (True, "orig")
+    )
+    worker_stub = SimpleNamespace(tp_rank=0)
+    ok, _msg = patched_fn(
+        worker_stub,
+        SimpleNamespace(
+            serialized_named_tensors=[fake_sglang_payload],
+            disable_target_model=True,
+            disable_draft_model=False,
+            load_format=None,
+        ),
+    )
+    assert ok is True
+    assert len(received_sglang) == 1
+    assert [k for k, _ in received_sglang[0]] == ["model.fc.weight"]
+    torch.testing.assert_close(
+        target.model.embed_tokens.weight, torch.full((6, 4), 11.0), rtol=0, atol=0
+    )
+
+
+def test_r7_real_backend_checkpoint_embedding_preservation_and_reseeding(
+    tmp_path: Path,
+):
+    """P2-2: real checkpoint loading preserves synced embeddings on SpeCo checkpoints."""
+    import json
+
+    from verl_speco.backends.dflash_trainer_backend import DFlashTrainerBackend
+    from verl_speco.utils.embedding_keys import should_preserve_checkpoint_embedding
+
+    # 1) Policy helper contract.
+    speco_ckpt = tmp_path / "speco_ckpt"
+    speco_ckpt.mkdir()
+    (speco_ckpt / "metadata.json").write_text(
+        json.dumps({"step": 4, "complete": True}), encoding="utf-8"
+    )
+    ext_ckpt = tmp_path / "external_hf_ckpt"
+    ext_ckpt.mkdir()
+
+    assert (
+        should_preserve_checkpoint_embedding(
+            str(speco_ckpt), loaded_from_checkpoint=True
+        )
+        is True
+    )
+    assert (
+        should_preserve_checkpoint_embedding(
+            str(speco_ckpt), loaded_from_checkpoint=False
+        )
+        is False
+    )
+    assert (
+        should_preserve_checkpoint_embedding(
+            str(ext_ckpt), loaded_from_checkpoint=True
+        )
+        is False
+    )
+    assert (
+        should_preserve_checkpoint_embedding(
+            str(ext_ckpt), loaded_from_checkpoint=True, trains_draft_embeddings=True
+        )
+        is True
+    )
+    assert (
+        should_preserve_checkpoint_embedding(
+            str(ext_ckpt), loaded_from_checkpoint=True, used_released_weights=True
+        )
+        is True
+    )
+
+    # 2) Real DFlashTrainerBackend._load_draft_checkpoint returns True iff
+    #    embed_tokens.weight was actually loaded from checkpoint weights.
+    class _ToyDFlashModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = torch.nn.Embedding(8, 4)
+            self.fc = torch.nn.Linear(4, 4, bias=False)
+            self.hidden_norm = torch.nn.LayerNorm(4, bias=False)
+            self.norm = torch.nn.LayerNorm(4, bias=False)
+            self.load_embedding_calls: list[str] = []
+
+        def load_embedding(self, path: str, **_kw):
+            self.load_embedding_calls.append(path)
+            with torch.no_grad():
+                self.embed_tokens.weight.fill_(1.0)
+
+    synced_embed = torch.full((8, 4), 6.25)
+    backbone_weights = {
+        "fc.weight": torch.full((4, 4), 2.0),
+        "hidden_norm.weight": torch.ones(4),
+        "norm.weight": torch.ones(4),
+    }
+    # 2a) Checkpoint WITH embed_tokens.weight + metadata.json -> returns True,
+    #     preserves 6.25, does NOT call load_embedding().
+    torch.save(
+        {
+            "embed_tokens.weight": synced_embed,
+            **backbone_weights,
+        },
+        speco_ckpt / "pytorch_model.bin",
+    )
+    dflash_backend = DFlashTrainerBackend.__new__(DFlashTrainerBackend)
+    model_with = _ToyDFlashModel()
+    with torch.no_grad():
+        model_with.embed_tokens.weight.zero_()
+    loaded_embed = dflash_backend._load_draft_checkpoint(model_with, str(speco_ckpt))
+    assert loaded_embed is True
+    torch.testing.assert_close(
+        model_with.embed_tokens.weight, synced_embed, rtol=0, atol=0
+    )
+    assert (
+        should_preserve_checkpoint_embedding(
+            str(speco_ckpt), loaded_from_checkpoint=loaded_embed
+        )
+        is True
+    )
+
+    # 2b) Checkpoint WITHOUT embed_tokens.weight -> returns False, caller must re-seed.
+    speco_no_embed = tmp_path / "speco_ckpt_no_embed"
+    speco_no_embed.mkdir()
+    (speco_no_embed / "metadata.json").write_text(
+        json.dumps({"step": 4, "complete": True}), encoding="utf-8"
+    )
+    torch.save(
+        backbone_weights,
+        speco_no_embed / "pytorch_model.bin",
+    )
+    model_without = _ToyDFlashModel()
+    loaded_embed_missing = dflash_backend._load_draft_checkpoint(
+        model_without, str(speco_no_embed)
+    )
+    assert loaded_embed_missing is False
+    assert (
+        should_preserve_checkpoint_embedding(
+            str(speco_no_embed), loaded_from_checkpoint=loaded_embed_missing
+        )
+        is False
+    )
+
+
+def test_r7_versioned_rollout_157_writer_migration_and_v1_separate_async(
+    monkeypatch,
+):
+    """Verify #157 versioned rollout, Bubble writer migration, V1 separate_async, and drains."""
+    from verl_speco.trainer.speco_ray_trainer import SpecoRayPPOTrainer
+    from verl_speco.trainer.v1.speco_mixin import SpecoV1Mixin
+    from verl_speco.workers.speco_worker import SpecoWorker
+
+    # 1) #157: _rollout_versioned_heads=True with _bubble_time_enabled=False retains
+    #    multi-version snapshots, protects live sample owners, and rejects source conflicts.
+    trainer = _make_trainer_stub(bubble=False, interval=1, enabled=True)
+    trainer._rollout_versioned_heads = True
+    trainer._target_embedding_snapshot_limit = 1
+    trainer.collected_data = [{"target_version": 1}]
+    trainer.use_data_buffer = False
+
+    w1 = torch.full((8, 4), 1.5)
+    w2 = torch.full((8, 4), 2.5)
+    trainer.sync_target_embeddings_weight(
+        w1, global_step=1, defer_device_apply=True, source_target_version=10
+    )
+    trainer.sync_target_embeddings_weight(
+        w2, global_step=2, defer_device_apply=True, source_target_version=20
+    )
+    assert set(trainer._target_embedding_snapshots) == {1, 2}
+    assert trainer._target_embedding_snapshots[1]["source_target_version"] == 10
+    with pytest.raises(RuntimeError, match="Conflicting target source version"):
+        trainer.sync_target_embeddings_weight(
+            w1, global_step=1, defer_device_apply=True, source_target_version=99
+        )
+
+    # SpecoWorker forwards source_target_version.
+    captured_src_ver: list[int | None] = []
+    worker = SpecoWorker.__new__(SpecoWorker)
+    worker.enable_drafter = True
+    worker.in_drafter_train_group = True
+    worker.is_drafter_group_leader = False
+    worker._rank = 0
+    worker.replica_rank = 0
+    worker.trainer = SimpleNamespace(
+        sync_target_embeddings_weight=lambda _w, **kw: (
+            captured_src_ver.append(kw.get("source_target_version"))
+            or {"accepted": True, "applied": False}
+        )
+    )
+    worker.sync_target_embeddings_weight(
+        {"weight": w1, "source_target_version": 42}, global_step=3
+    )
+    assert captured_src_ver == [42]
+
+    # 2) Bubble Idle Writer migration: local_writer_state <-> load_writer_state
+    #    preserves snapshots, markers, applied_row_indices, and pending payload.
+    from verl_speco.trainer.data_buffer import DataBuffer
+
+    src_writer = _make_trainer_stub(bubble=True, interval=1, enabled=True)
+    dst_writer = _make_trainer_stub(bubble=True, interval=1, enabled=True)
+    for w in (src_writer, dst_writer):
+        w.optimizer = torch.optim.SGD(
+            [p for p in w.model.parameters() if p.requires_grad], lr=1e-3
+        )
+        w.lr_scheduler = None
+        w._training_active = False
+        w._training_device_resident = False
+        w._active_training_reservation_id = None
+        w.optimizer_steps_total = 4
+        w.training_steps = 4
+        w._last_ckpt_step = 2
+        w.data_buffer = DataBuffer(max_size=16)
+        w.collected_data = []
+        w._training_replay_sessions = {}
+        w.buffer_version = 7
+        w._mark_buffer_changed = lambda: None
+    src_writer.sync_target_embeddings_weight(w1, global_step=1, defer_device_apply=False)
+    src_writer.sync_target_embeddings_weight(
+        torch.full((2, 4), 3.5),
+        global_step=2,
+        defer_device_apply=True,
+        row_indices=[1, 4],
+        source_vocab_size=8,
+    )
+    meta_only = src_writer.local_writer_state(export=False)
+    exported = src_writer.local_writer_state(export=True)
+    assert meta_only is not None and exported is not None
+    assert exported["bytes"] == meta_only["bytes"]
+    assert "embeddings" in exported
+    assert set(exported["embeddings"]["snapshots"]) == {1, 2}
+
+    dst_writer.load_writer_state(exported)
+    assert set(dst_writer._target_embedding_snapshots) == {1, 2}
+    assert dst_writer._applied_target_embedding_weight_step == 1
+    assert dst_writer._has_ever_applied_target_embedding is True
+    assert dst_writer._pending_target_embedding_weight_step == 2
+    assert dst_writer.select_target_embedding_version(1) is True
+    assert dst_writer.select_target_embedding_version(2) is True
+    torch.testing.assert_close(
+        dst_writer.model.draft_model.embed_tokens.weight, w1, rtol=0, atol=0
+    )
+
+    # 3) Per-worker embedding readiness blocks premature idle writer migration &
+    #    monotonic _speco_last_embedding_sync_step never regresses on out-of-order reap.
+    ray_trainer = SpecoRayPPOTrainer.__new__(SpecoRayPPOTrainer)
+    ray_trainer._target_embedding_sync_config = sync_mod.TargetEmbeddingSyncConfig(
+        enabled=True, interval=1
+    )
+    ray_trainer._speco_ready_target_embedding_versions = set()
+    ray_trainer._speco_ready_target_embedding_workers = {}
+    assert ray_trainer._speco_target_embedding_ready_for_workers(5, ("0", "1")) is False
+    ray_trainer._speco_record_target_embedding_sync_success(5, target_worker_ids=("0",))
+    assert ray_trainer._speco_last_embedding_sync_step == 5
+    assert ray_trainer._speco_target_embedding_ready_for_workers(5, ("0", "1")) is False
+    ray_trainer._speco_record_target_embedding_sync_success(5, target_worker_ids=("1",))
+    assert ray_trainer._speco_target_embedding_ready_for_workers(5, ("0", "1")) is True
+    # Out-of-order completion of step 3 MUST NOT regress _speco_last_embedding_sync_step.
+    ray_trainer._speco_record_target_embedding_sync_success(3, target_worker_ids=("0", "1"))
+    assert ray_trainer._speco_last_embedding_sync_step == 5
+
+    # 4) V1 separate_async (parameter_sync_step=2) captures pre-update actor embedding
+    #    at local_trigger_step=0 BEFORE super()._update_actor mutates actor weights.
+    events: list[str] = []
+
+    class _BaseActor:
+        def _update_actor(self, batch, metrics):
+            events.append(f"actor_update:{self.local_trigger_step}")
+            return {"ok": True}
+
+    class _DummyV1Trainer(SpecoV1Mixin, _BaseActor):
+        pass
+
+    v1 = _DummyV1Trainer.__new__(_DummyV1Trainer)
+    v1.config = SimpleNamespace()
+    v1.parameter_sync_step = 2
+    v1.local_trigger_step = 0
+    v1.global_steps = 9
+    v1._speco_online_enabled_from_config = lambda _cfg: True
+    v1._speco_rollout_idle_worker_enabled = lambda: False
+    v1._speco_v1_collect_acceptance_feedback = lambda _batch: None
+    v1._speco_target_embedding_sync_enabled = lambda: True
+    v1._speco_sync_target_embeddings_weight = lambda **kw: (
+        events.append(f"embed_sync:full={kw.get('force_full_vocab')}")
+        or {"drafter/embed_synced": 1}
+    )
+    m0: dict = {}
+    v1._update_actor(SimpleNamespace(), m0)
+    assert events == ["embed_sync:full=True", "actor_update:0"]
+    assert m0["drafter/embed_synced"] == 1
+
+    # 5) V0 _validate() drains pending target embedding prefetch (both non-bubble and bubble).
+    drain_calls: list[str] = []
+    base_cls = SpecoRayPPOTrainer.__mro__[1]
+    monkeypatch.setattr(
+        base_cls,
+        "_validate",
+        lambda _self, *_a, **_kw: drain_calls.append("super_validate") or {"val": 1.0},
+    )
+    val_trainer = SpecoRayPPOTrainer.__new__(SpecoRayPPOTrainer)
+    val_trainer._speco_rollout_idle_worker_enabled = lambda: False
+    val_trainer._speco_target_embedding_sync_enabled = lambda: True
+    val_trainer._speco_wait_target_embedding_prefetch = lambda: (
+        drain_calls.append("wait_embed") or {}
+    )
+    val_trainer._speco_wait_pending_drafter_publish = lambda: (
+        drain_calls.append("wait_publish") or {}
+    )
+    assert val_trainer._validate() == {"val": 1.0}
+    assert drain_calls == ["wait_embed", "wait_publish", "super_validate"]
+
+
+def test_r7_row_restricted_safety_interval_fail_closed_offload_and_pp_drain(
+    monkeypatch,
+):
+    """Verify row_restricted union/non-shortcut, interval fail-closed, FSDP offload, PP drain."""
+    from verl_speco.integration import rollout_publish
+
+    # 1) Same-step sparse pending merge preserves earlier rows & newer wins on overlap.
+    trainer = _make_trainer_stub(bubble=True, interval=1, enabled=True)
+    trainer.sync_target_embeddings_weight(
+        torch.tensor([[1.0, 1.0, 1.0, 1.0], [2.0, 2.0, 2.0, 2.0]]),
+        global_step=3,
+        defer_device_apply=True,
+        row_indices=[1, 3],
+        source_vocab_size=8,
+    )
+    trainer.sync_target_embeddings_weight(
+        torch.tensor([[9.0, 9.0, 9.0, 9.0], [5.0, 5.0, 5.0, 5.0]]),
+        global_step=3,
+        defer_device_apply=True,
+        row_indices=[3, 5],
+        source_vocab_size=8,
+    )
+    assert trainer._pending_target_embedding_row_indices.tolist() == [1, 3, 5]
+    torch.testing.assert_close(
+        trainer._pending_target_embedding_weight[0], torch.full((4,), 1.0)
+    )
+    torch.testing.assert_close(
+        trainer._pending_target_embedding_weight[1], torch.full((4,), 9.0)
+    )
+    torch.testing.assert_close(
+        trainer._pending_target_embedding_weight[2], torch.full((4,), 5.0)
+    )
+    trainer._apply_pending_target_embedding_weight(record_for_training_rpc=False)
+    assert trainer._applied_target_embedding_row_indices.tolist() == [1, 3, 5]
+
+    # Row-restricted applied state MUST NOT short-circuit when uncovered rows or full vocab needed.
+    assert (
+        trainer.select_target_embedding_version(3, required_row_indices=[1, 3]) is True
+    )
+    assert (
+        trainer.select_target_embedding_version(3, required_row_indices=[1, 6]) is False
+    )
+
+    # 2) Cache-hit on v1 MUST stash v2 pending into snapshots instead of losing v2,
+    #    while clearing pending so v1 training cannot accidentally apply v2.
+    t_cache = _make_trainer_stub(bubble=False, interval=1, enabled=True)
+    w_v1 = torch.full((8, 4), 1.0)
+    w_v2 = torch.full((8, 4), 2.0)
+    t_cache.sync_target_embeddings_weight(w_v1, global_step=1, defer_device_apply=False)
+    t_cache.sync_target_embeddings_weight(w_v2, global_step=2, defer_device_apply=True)
+    assert t_cache.select_target_embedding_version(1) is True
+    assert t_cache._pending_target_embedding_weight is None
+    assert 2 in t_cache._target_embedding_snapshots
+    assert t_cache.select_target_embedding_version(2) is True
+    assert t_cache._pending_target_embedding_weight_step == 2
+    t_cache._apply_pending_target_embedding_weight(record_for_training_rpc=False)
+    torch.testing.assert_close(
+        t_cache.model.draft_model.embed_tokens.weight, w_v2, rtol=0, atol=0
+    )
+
+    # 3) interval > 1 failed due slot MUST fail closed (never seed_fallback or stale older).
+    t_int = _make_trainer_stub(bubble=True, interval=4, enabled=True)
+    assert t_int.select_target_embedding_version(4) is False  # due slot 4 missed
+    assert t_int.select_target_embedding_version(5) is False  # latest_due=4 missed
+    t_int.sync_target_embeddings_weight(w_v1, global_step=1, defer_device_apply=True)
+    assert t_int.select_target_embedding_version(2) is True  # latest_due=0, v1 valid
+    assert t_int.select_target_embedding_version(5) is False  # v1 < latest_due=4!
+
+    # 4) FSDP2 DTensor CPU-offload defers eager apply even when defer_device_apply=False.
+    dt_off = torch.nn.Parameter(torch.zeros((8, 4)), requires_grad=False)
+    dt_off.device_mesh = SimpleNamespace(device_type="cuda")
+    dt_off.to_local = lambda: dt_off.data  # CPU tensor while mesh is cuda!
+    dt_mod = torch.nn.Module()
+    dt_mod.embed_tokens = torch.nn.Module()
+    dt_mod.embed_tokens.weight = dt_off
+    t_off = _make_trainer_stub(bubble=False, interval=1, enabled=True)
+    t_off.model = dt_mod
+    ack_off = t_off.sync_target_embeddings_weight(
+        w_v1, global_step=1, defer_device_apply=False
+    )
+    assert ack_off["accepted"] is True
+    assert ack_off["applied"] is False
+    assert ack_off["pending"] is True
+    assert ack_off["deferred"] is True
+
+    # 5) export_actor_embedding_weight: rank != 0 drains Megatron PP generator
+    #    without raising ValueError when embed_tokens is absent on that stage.
+    drained = {"count": 0}
+
+    def _pp_stage1_gen():
+        for name in ("layers.20.self_attn.q_proj.weight", "lm_head.weight"):
+            drained["count"] += 1
+            yield name, torch.ones((4, 4))
+
+    worker_pp1 = SimpleNamespace(
+        _is_actor=True,
+        rank=1,
+        config=SimpleNamespace(actor_rollout_ref=SimpleNamespace(actor=SimpleNamespace(strategy="megatron"))),
+        actor=SimpleNamespace(
+            engine=SimpleNamespace(
+                get_per_tensor_param=lambda **_kw: (_pp_stage1_gen(), None)
+            )
+        ),
+    )
+    assert rollout_publish.export_actor_embedding_weight(worker_pp1) is None
+    assert drained["count"] == 2
+
+    # 6) export_actor_embedding_weight: FSDP1 CPU-offload loads to GPU and offloads in finally.
+    offload_events: list[str] = []
+
+    class _FakeOffloadedFSDP(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = torch.nn.Embedding(6, 4)
+
+    fsdp_mod = _FakeOffloadedFSDP()
+    monkeypatch.setattr(
+        sync_mod, "is_fsdp1_module", lambda m: isinstance(m, _FakeOffloadedFSDP)
+    )
+    monkeypatch.setattr(
+        sync_mod,
+        "extract_actor_embedding_snapshot",
+        lambda m, **_kw: {
+            "name": "embed_tokens.weight",
+            "weight": m.embed_tokens.weight.detach().clone(),
+            "row_indices": None,
+            "source_vocab_size": 6,
+            "selected_rows": 0,
+        },
+    )
+    import verl.utils.fsdp_utils as _verl_fsdp_utils
+
+    monkeypatch.setattr(
+        _verl_fsdp_utils,
+        "load_fsdp_model_to_gpu",
+        lambda _m: offload_events.append("load_gpu"),
+    )
+    monkeypatch.setattr(
+        _verl_fsdp_utils,
+        "offload_fsdp_model_to_cpu",
+        lambda _m: offload_events.append("offload_cpu"),
+    )
+    worker_fsdp1 = SimpleNamespace(
+        _is_actor=True,
+        _is_offload_param=True,
+        rank=0,
+        config=SimpleNamespace(actor_rollout_ref=SimpleNamespace(actor=SimpleNamespace(strategy="fsdp"))),
+        actor=SimpleNamespace(actor_module_fsdp=fsdp_mod, engine=None),
+    )
+    payload_fsdp1 = rollout_publish.export_actor_embedding_weight(worker_fsdp1)
+    assert payload_fsdp1 is not None
+    assert payload_fsdp1["export_strategy"] == "direct_fsdp1"
+    assert offload_events == ["load_gpu", "offload_cpu"]
+
+    # 7) _all_reduce_diff_scalars uses CPU tensor when backend is gloo even if mesh says cuda.
+    seen_devs: list[str] = []
+    fake_group = object()
+    fake_mesh = SimpleNamespace(
+        device_type="cuda",
+        size=lambda _d: 2,
+        get_group=lambda _d: fake_group,
+    )
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_backend", lambda _g: "gloo")
+    monkeypatch.setattr(
+        dist,
+        "all_reduce",
+        lambda tensor, **_kw: seen_devs.append(tensor.device.type),
+    )
+    l2, max_abs = sync_mod._all_reduce_diff_scalars(
+        torch.tensor(4.0, dtype=torch.float64),
+        torch.tensor(2.0, dtype=torch.float64),
+        mesh=fake_mesh,
+        sharded_dims=[0],
+        local_device=torch.device("cpu"),
+    )
+    assert seen_devs == ["cpu", "cpu"]
+    assert l2 == pytest.approx(2.0)
+    assert max_abs == pytest.approx(2.0)

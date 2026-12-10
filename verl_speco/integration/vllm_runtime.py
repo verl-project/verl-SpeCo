@@ -6588,6 +6588,41 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
             f"rollout worker before resuming generation. changed={details!r}"
         )
 
+    def _speco_target_model_param_storage(self) -> tuple[set[int], set[int]]:
+        """Collect target-model parameter/buffer object IDs and non-empty data_ptrs."""
+        target_model = self._speco_resolve_target_model()
+        if target_model is None:
+            return set(), set()
+        target_ids: set[int] = set()
+        target_ptrs: set[int] = set()
+        for accessor_name in ("named_parameters", "named_buffers"):
+            accessor = getattr(target_model, accessor_name, None)
+            if not callable(accessor):
+                continue
+            for _, tensor in accessor():
+                if tensor is None:
+                    continue
+                target_ids.add(id(tensor))
+                try:
+                    if int(tensor.numel()) > 0:
+                        target_ptrs.add(int(tensor.data_ptr()))
+                except Exception:  # noqa: BLE001
+                    pass
+        return target_ids, target_ptrs
+
+    @staticmethod
+    def _speco_param_aliases_target(
+        param: Any, target_ids: set[int], target_ptrs: set[int]
+    ) -> bool:
+        if param is None or (not target_ids and not target_ptrs):
+            return False
+        if id(param) in target_ids:
+            return True
+        try:
+            return int(param.numel()) > 0 and int(param.data_ptr()) in target_ptrs
+        except Exception:  # noqa: BLE001
+            return False
+
     def _speco_update_draft_weights(self, weights: list[tuple[str, Any]]) -> int:
         draft_model, proposer = self._speco_resolve_draft_model()
         if draft_model is None:
@@ -6600,7 +6635,9 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
             )
 
         named_params = dict(named_parameters())
+        target_ids, target_ptrs = self._speco_target_model_param_storage()
         updated = 0
+        skipped_shared: list[str] = []
         missing = []
         incompatible = []
         for name, tensor in weights:
@@ -6624,6 +6661,9 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
                 if param is None:
                     missing.append(name)
                     continue
+            if self._speco_param_aliases_target(param, target_ids, target_ptrs):
+                skipped_shared.append(str(matched_name or name))
+                continue
             if (
                 shard_id is None
                 and not callable(getattr(param, "weight_loader", None))
@@ -6641,6 +6681,14 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
                 )
                 continue
             updated += 1
+
+        if skipped_shared:
+            logger.warning(
+                "[speco draft update] skipped %d parameter(s) shared with the "
+                "rollout target model to prevent rolling back target weights: %s",
+                len(skipped_shared),
+                sorted(set(skipped_shared))[:5],
+            )
 
         if missing or incompatible:
             details = []
@@ -6812,16 +6860,28 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
         # which does register the confidence head (vllm-ascend is adding it)
         # keeps receiving its updates without another change here.
         target_param_names: set[str] = set()
+        draft_param_map: dict[str, Any] = {}
         if inner_model is not None:
-            target_param_names = {name for name, _ in inner_model.named_parameters()}
+            draft_param_map = dict(inner_model.named_parameters())
+            target_param_names = set(draft_param_map)
             target_param_names.update(name for name, _ in inner_model.named_buffers())
+        elif callable(getattr(draft_model, "named_parameters", None)):
+            draft_param_map = dict(draft_model.named_parameters())
+        target_ids, target_ptrs = self._speco_target_model_param_storage()
+        shared_target_param_names: set[str] = {
+            pname
+            for pname, pval in draft_param_map.items()
+            if self._speco_param_aliases_target(pval, target_ids, target_ptrs)
+        }
 
         requested_names: list[str] = []
         loaded_names: set[str] = set()
         first_keys: list[str] = []
         bucket_count = 0
         loaded_params = 0
+        skipped_shared_count = 0
         warned_skipped = False
+        warned_shared_skipped = False
         callback_s = 0.0
         load_submit_s = 0.0
         received_bytes = 0
@@ -6831,7 +6891,9 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
             nonlocal \
                 bucket_count, \
                 loaded_params, \
+                skipped_shared_count, \
                 warned_skipped, \
+                warned_shared_skipped, \
                 callback_s, \
                 load_submit_s, \
                 received_bytes
@@ -6843,6 +6905,33 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
             translated_bucket = [
                 (translate_name(str(name)), tensor) for name, tensor in bucket_weights
             ]
+            if shared_target_param_names:
+                filtered_bucket: list[tuple[str, Any]] = []
+                skipped_shared_names: list[str] = []
+                for name, tensor in translated_bucket:
+                    matched_shared = any(
+                        cand in shared_target_param_names
+                        for cand in _draft_param_name_candidates(name)
+                    ) or any(
+                        cand in shared_target_param_names
+                        for cand, _ in _draft_fused_param_candidates(name)
+                    )
+                    if matched_shared:
+                        skipped_shared_names.append(name)
+                    else:
+                        filtered_bucket.append((name, tensor))
+                if skipped_shared_names:
+                    skipped_shared_count += len(skipped_shared_names)
+                    translated_bucket = filtered_bucket
+                    if not warned_shared_skipped:
+                        warned_shared_skipped = True
+                        logger.warning(
+                            "[speco draft ipc] skipped %d draft parameter(s) "
+                            "aliasing rollout target model storage so target "
+                            "weights are never rolled back: %s",
+                            len(skipped_shared_names),
+                            sorted(set(skipped_shared_names))[:5],
+                        )
             if is_dspark and target_param_names:
                 skipped = {
                     name
@@ -6927,13 +7016,13 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
         receive_s = time.perf_counter() - receive_started
         metadata_started = time.perf_counter()
 
-        if not requested_names:
+        if not requested_names and skipped_shared_count == 0:
             raise RuntimeError(
                 "SPECO draft IPC update received zero tensors; refusing to "
                 "report or serve an uncommitted drafter revision"
             )
 
-        if not is_eagle3:
+        if not is_eagle3 and requested_names:
             logger.warning(
                 "[speco draft ipc] streamed %d translated weights in %d buckets "
                 "into %s (method=%s), first 5 keys: %s",
@@ -7177,6 +7266,74 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
                 return weight
         return None
 
+    @staticmethod
+    def _speco_resolve_embed_weight(model: Any):
+        candidates: list[Any] = [model]
+        get_language_model = getattr(model, "get_language_model", None)
+        if callable(get_language_model):
+            try:
+                lm = get_language_model()
+                if lm is not None:
+                    candidates.append(lm)
+            except Exception:  # noqa: BLE001
+                pass
+        for root in candidates:
+            for owner in (
+                root,
+                getattr(root, "model", None),
+                getattr(root, "draft_model", None),
+            ):
+                if owner is None:
+                    continue
+                for attr in ("embed_tokens", "embedding"):
+                    mod = getattr(owner, attr, None)
+                    weight = getattr(mod, "weight", None)
+                    if weight is not None:
+                        return weight
+        return None
+
+    def _speco_sync_target_embed_from_target(self) -> int:
+        """Refresh an unshared, Actor-owned draft embed_tokens after target sync."""
+        drafter_cfg = _load_env_drafter_config() or {}
+        algo = str(drafter_cfg.get("speculative_algorithm", "")).strip().lower()
+        if algo == "peagle":
+            return 0
+        target_model = self._speco_resolve_target_model()
+        draft_model, _ = self._speco_resolve_draft_model()
+        if target_model is None or draft_model is None:
+            return 0
+        if getattr(draft_model, "trains_draft_embeddings", False):
+            return 0
+        target_weight = self._speco_resolve_embed_weight(target_model)
+        draft_weight = self._speco_resolve_embed_weight(draft_model)
+        if target_weight is None or draft_weight is None:
+            return 0
+        if target_weight is draft_weight:
+            return 0
+        try:
+            if (
+                int(target_weight.numel()) > 0
+                and int(draft_weight.numel()) > 0
+                and int(target_weight.data_ptr()) == int(draft_weight.data_ptr())
+            ):
+                return 0
+        except Exception:  # noqa: BLE001
+            pass
+        if tuple(target_weight.shape) != tuple(draft_weight.shape):
+            return 0
+
+        import torch
+
+        with torch.no_grad():
+            draft_weight.copy_(
+                target_weight.to(
+                    device=draft_weight.device,
+                    dtype=draft_weight.dtype,
+                ),
+                non_blocking=False,
+            )
+        return 1
+
     def _speco_sync_dspark_lm_head_from_target(self) -> int:
         """Update only the Actor-owned LM head and preserve trained draft weights."""
 
@@ -7246,10 +7403,14 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
             # Actor-owned, so update only that tensor after the target update.
             self._speco_diag_draft_state("after_target_sync")
             synced_lm_head = self._speco_sync_dspark_lm_head_from_target()
-            if synced_lm_head > 0:
+            synced_embed = self._speco_sync_target_embed_from_target()
+            if synced_lm_head > 0 or synced_embed > 0:
                 logger.info(
-                    "SPECO synchronized the Actor LM head into the DSpark rollout "
-                    "drafter without replacing online weights (revision=%d)",
+                    "SPECO synchronized Actor-owned tensors into the rollout "
+                    "drafter without replacing online weights "
+                    "(lm_head=%d embed=%d revision=%d)",
+                    synced_lm_head,
+                    synced_embed,
                     int(getattr(self, "_speco_draft_runtime_revision", 0) or 0),
                 )
             self._speco_diag_draft_state("after_dspark_lm_head_sync")

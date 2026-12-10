@@ -1532,9 +1532,49 @@ def export_actor_embedding_weight(
             if not isinstance(cand, torch.nn.Module):
                 continue
             if is_fsdp1_module(cand):
-                snap = extract_actor_embedding_snapshot(
-                    cand, rank=rank, row_indices=norm_rows
+                first_param = next(cand.parameters(), None)
+                explicit_offload = bool(
+                    getattr(worker, "_is_offload_param", False)
+                    or getattr(engine, "_is_offload_param", False)
                 )
+                has_accel = False
+                try:
+                    from verl.utils.device import get_device_name
+
+                    has_accel = str(get_device_name()).lower() != "cpu"
+                except Exception:  # noqa: BLE001
+                    has_accel = False
+                restore_fsdp1_cpu = bool(
+                    first_param is not None
+                    and first_param.device.type == "cpu"
+                    and (explicit_offload or has_accel)
+                )
+                offload_fsdp1 = None
+                if restore_fsdp1_cpu:
+                    try:
+                        from verl.utils.fsdp_utils import (
+                            load_fsdp_model_to_gpu,
+                            offload_fsdp_model_to_cpu,
+                        )
+                    except ImportError:
+                        load_fsdp_model_to_gpu = None
+                        offload_fsdp_model_to_cpu = None
+                    if callable(load_fsdp_model_to_gpu) and callable(
+                        offload_fsdp_model_to_cpu
+                    ):
+                        load_fsdp_model_to_gpu(cand)
+                        offload_fsdp1 = offload_fsdp_model_to_cpu
+                    elif callable(get_per_tensor_param):
+                        # Fall back to actor.engine.get_per_tensor_param() when
+                        # FSDP1 GPU load helpers are unavailable.
+                        continue
+                try:
+                    snap = extract_actor_embedding_snapshot(
+                        cand, rank=rank, row_indices=norm_rows
+                    )
+                finally:
+                    if restore_fsdp1_cpu and offload_fsdp1 is not None:
+                        offload_fsdp1(cand)
                 return _payload(snap, "direct_fsdp1")
             try:
                 _, param = resolve_embedding_parameter(cand)
@@ -1581,9 +1621,14 @@ def export_actor_embedding_weight(
             layered_summon=getattr(worker, "layered_summon", False),
             base_sync_done=True,
         )
-        name, selected = extract_embedding_from_named_tensors(per_tensor_param)
         if rank not in (None, 0):
+            # Drain collective parameter generator on non-zero ranks (e.g.
+            # Megatron PP stages that do not own embed_tokens.weight) so every
+            # rank executes matching collectives without failing lookup.
+            for _ in per_tensor_param:
+                pass
             return None
+        name, selected = extract_embedding_from_named_tensors(per_tensor_param)
         sliced, exported_rows, source_vocab = _slice_rows_for_export(
             selected, norm_rows
         )
