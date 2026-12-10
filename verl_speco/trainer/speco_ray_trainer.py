@@ -201,14 +201,11 @@ _DRAFTER_TARGET_SYNC_MESH = "drafter_target_sync"
 # tensor cache; it prevents stale readiness markers from authorizing a version
 # that the worker has already evicted.
 _SPECO_TARGET_LM_HEAD_READY_VERSION_LIMIT = 2
-_SPECO_DEFERRED_EMBEDDING_REAP_DEFAULT_CAP = 4
+_SPECO_DEFERRED_EMBEDDING_REAP_CAP = 4
 
 
-def _deferred_embedding_reap_cap(trainer: Any) -> int:
-    raw = getattr(trainer, "_target_embedding_sync_max_snapshots", None)
-    if raw is None:
-        raw = _SPECO_DEFERRED_EMBEDDING_REAP_DEFAULT_CAP
-    return max(2, int(raw or _SPECO_DEFERRED_EMBEDDING_REAP_DEFAULT_CAP))
+def _deferred_embedding_reap_cap() -> int:
+    return max(2, int(_SPECO_DEFERRED_EMBEDDING_REAP_CAP))
 
 
 def _deferred_embedding_reap_queue_age_s(entries: list[dict[str, Any]]) -> float:
@@ -870,6 +867,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         self._pending_target_embedding_sync: dict[str, Any] | None = None
         self._deferred_embedding_reaps: list[dict[str, Any]] = []
         self._last_deferred_reap_partial_metrics: dict[str, Any] = {}
+        self._pending_deferred_reap_metrics: dict[str, Any] = {}
         self._speco_last_embedding_sync_step: int | None = None
         self._speco_last_embedding_sync_attempt_step: int | None = None
         self._speco_first_sync_failures: int = 0
@@ -7824,6 +7822,14 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             "plan_reason": plan_reason,
         }
 
+    def _speco_pop_pending_deferred_reap_metrics(self) -> dict[str, Any]:
+        pending_metrics = self.__dict__.get("_pending_deferred_reap_metrics")
+        if not isinstance(pending_metrics, dict) or not pending_metrics:
+            return {}
+        out = dict(pending_metrics)
+        self._pending_deferred_reap_metrics = {}
+        return out
+
     def _speco_reap_deferred_embedding_syncs(
         self, *, blocking: bool = False
     ) -> dict[str, Any]:
@@ -7833,9 +7839,12 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             make_skipped_embedding_sync_metrics,
         )
 
+        carried_metrics = SpecoRayPPOTrainer._speco_pop_pending_deferred_reap_metrics(
+            self
+        )
         queue = self.__dict__.get("_deferred_embedding_reaps")
         if not queue:
-            return {}
+            return carried_metrics
         ready_fn = getattr(
             self, "_speco_ray_refs_ready", SpecoRayPPOTrainer._speco_ray_refs_ready
         )
@@ -7905,7 +7914,22 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     else {}
                 )
                 partial_metrics["drafter/embed_sync_reap_failed"] = 1.0
-                self._last_deferred_reap_partial_metrics = partial_metrics
+                if carried_metrics:
+                    merged_partial = dict(carried_metrics)
+                    merged_partial.update(partial_metrics)
+                    partial_metrics = merged_partial
+                self._last_deferred_reap_partial_metrics = dict(partial_metrics)
+                self._pending_deferred_reap_metrics = {
+                    **(self.__dict__.get("_pending_deferred_reap_metrics") or {}),
+                    **partial_metrics,
+                }
+                pending_sync = self.__dict__.get("_pending_sync_metrics")
+                if isinstance(pending_sync, dict):
+                    pending_sync.update(partial_metrics)
+                try:
+                    setattr(exc, "reaped_embedding_metrics", dict(partial_metrics))
+                except (AttributeError, TypeError):
+                    pass
                 logger.warning(
                     "[drafter target embedding sync] deferred reap failed and dropped "
                     "entry: prev_step=%s prev_stage=%s reaped_before_error=%s "
@@ -7930,7 +7954,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 reaped.get("drafter/embed_sync_n_failed"),
             )
         dropped_count = 0
-        max_queue = _deferred_embedding_reap_cap(self)
+        max_queue = _deferred_embedding_reap_cap()
         if len(remaining) > max_queue:
             overflow = len(remaining) - max_queue
             dropped_entries = remaining[:overflow]
@@ -7945,13 +7969,13 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 len(remaining),
             )
         self._deferred_embedding_reaps = remaining
-        out = (
-            combine_reaped_embedding_metrics(
-                reaped_list, reap_elapsed_sec=total_reap_elapsed
+        out = dict(carried_metrics)
+        if reaped_list:
+            out.update(
+                combine_reaped_embedding_metrics(
+                    reaped_list, reap_elapsed_sec=total_reap_elapsed
+                )
             )
-            if reaped_list
-            else {}
-        )
         if dropped_count > 0:
             out["drafter/embed_sync_pending_dropped"] = dropped_count
         if remaining:

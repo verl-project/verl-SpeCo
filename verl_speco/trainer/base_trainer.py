@@ -1847,7 +1847,7 @@ class DrafterBaseTrainer:
         # reset process-lifetime apply markers before optional checkpoint
         # state restoration below.
         self._applied_target_lm_head_weight_step = None
-        self._reset_target_embedding_apply_markers()
+        self._reset_target_embedding_apply_markers(clear_pending=True)
         # A. 实例化模型（委托给backend）
         pending_target_weight = self._pending_target_lm_head_weight
         if (
@@ -3845,6 +3845,7 @@ class DrafterBaseTrainer:
         self,
         *,
         checkpoint_trainer_state: Mapping[str, Any] | None = None,
+        clear_pending: bool = False,
     ) -> None:
         """Reset or synchronize process-lifetime target embedding apply markers.
 
@@ -3853,10 +3854,14 @@ class DrafterBaseTrainer:
         process (or via a restored checkpoint that persisted its sync marker).
         Fresh model rebuilds and checkpoints without recorded sync metadata
         reset both markers so pre-sync fallbacks report ``seed_fallback``
-        rather than ``last_applied_fallback``.
+        rather than ``last_applied_fallback``.  When ``clear_pending=True``
+        (model rebuild), any previously staged pending embedding payload is
+        also discarded so stale weights cannot be applied to the rebuilt model.
         """
         self._applied_target_embedding_weight_step = None
         self._has_ever_applied_target_embedding = False
+        if clear_pending:
+            self._clear_pending_target_embedding(clear_selection=True)
         if not isinstance(checkpoint_trainer_state, Mapping):
             return
         raw_step = checkpoint_trainer_state.get("applied_target_embedding_weight_step")
@@ -3872,6 +3877,15 @@ class DrafterBaseTrainer:
     def _resolve_embedding_participating_worker_ids(
         self, explicit_worker_ids: Any = None
     ) -> tuple[str, ...] | None:
+        """Resolve participating worker IDs for collective embedding apply.
+
+        In Bubble mode, world-wide fallback is intentionally omitted because
+        replica-local plans may span a strict subset of global ranks; callers
+        must supply ``_activation_participating_worker_ids`` or a valid
+        ``training_device_mesh`` / ``fsdp_device_mesh`` / ``training_process_group``
+        or collective apply will fail fast (recording
+        ``drafter/embed_sync_participating_ids_missing``).
+        """
         if explicit_worker_ids is not None:
             return tuple(str(w) for w in explicit_worker_ids)
         active_ids = getattr(self, "_activation_participating_worker_ids", None)
@@ -3915,6 +3929,7 @@ class DrafterBaseTrainer:
         from verl_speco.trainer.target_embedding_sync import (
             apply_target_embedding_weight,
             compute_embedding_snapshot_host_bytes,
+            is_distributed_embedding_model,
         )
 
         trains_emb = bool(
@@ -3931,6 +3946,20 @@ class DrafterBaseTrainer:
         effective_workers = self._resolve_embedding_participating_worker_ids(
             participating_worker_ids
         )
+        if effective_workers is None and is_distributed_embedding_model(self.model):
+            missing_metrics = dict(
+                getattr(self, "_last_target_embedding_sync_metrics", None) or {}
+            )
+            missing_metrics["drafter/embed_sync_participating_ids_missing"] = 1.0
+            self._last_target_embedding_sync_metrics = missing_metrics
+            logger.warning(
+                "[drafter target embedding sync] participating_worker_ids unavailable "
+                "for distributed embedding model (rank=%s step=%s bubble=%s); refusing "
+                "collective apply",
+                getattr(self, "rank", -1),
+                step,
+                bool(getattr(self, "_bubble_time_enabled", False)),
+            )
         result = apply_target_embedding_weight(
             self.model,
             pending,

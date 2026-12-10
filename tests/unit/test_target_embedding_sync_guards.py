@@ -1917,16 +1917,18 @@ def test_r4_last_applied_fallback_distinct_from_initial_seed(caplog):
     assert "last-applied fallback (marker reset)" in caplog.text
 
 
-def test_r5_deferred_reap_queue_cap_drop_and_age_metric(caplog):
+def test_r5_deferred_reap_queue_cap_drop_and_age_metric(monkeypatch, caplog):
     import logging
     import time
 
+    from verl_speco.trainer import speco_ray_trainer as srt_mod
+
     now_mono = time.monotonic()
     ref1, ref2, ref3, ref4 = object(), object(), object(), object()
+    monkeypatch.setattr(srt_mod, "_SPECO_DEFERRED_EMBEDDING_REAP_CAP", 2)
     driver = _bind_driver_embedding_methods(
         SimpleNamespace(
             global_steps=4,
-            _target_embedding_sync_max_snapshots=2,
             _speco_drafter_frozen=False,
             _target_embedding_sync_config=sync_mod.TargetEmbeddingSyncConfig(
                 enabled=True, interval=1
@@ -1980,7 +1982,8 @@ def test_r5_deferred_reap_queue_cap_drop_and_age_metric(caplog):
     assert start_metrics["drafter/embed_sync_reap_queue_age_s"] >= 11.5
     assert "deferred reap queue exceeded cap=2" in caplog.text
 
-    # Default cap=4 when _target_embedding_sync_max_snapshots is unset.
+    # Default cap=4 on constant _SPECO_DEFERRED_EMBEDDING_REAP_CAP.
+    monkeypatch.setattr(srt_mod, "_SPECO_DEFERRED_EMBEDDING_REAP_CAP", 4)
     driver_default = _bind_driver_embedding_methods(
         SimpleNamespace(
             _deferred_embedding_reaps=[
@@ -2442,4 +2445,293 @@ def test_r5_fsdp1_derives_training_process_group_or_fails_fast_and_first_sync_me
     assert (
         "drafter/embed_sync_first_sync_already_attempted"
         not in plan_normal_dup.metrics
+    )
+
+
+def test_r6_real_trainer_reap_cap_padded_rows_and_multi_step_counts():
+    import time
+
+    from verl_speco.trainer.speco_ray_trainer import SpecoRayPPOTrainer
+
+    # 1) Real SpecoRayPPOTrainer instance (no stub-injected cap attribute) enforces
+    #    the constant cap=4 and drops the oldest entry.
+    real_trainer = SpecoRayPPOTrainer.__new__(SpecoRayPPOTrainer)
+    now_mono = time.monotonic()
+    real_trainer._deferred_embedding_reaps = [
+        {
+            "stage": "dispatch",
+            "refs": object(),
+            "sync_started": 0.0,
+            "enqueued_at": now_mono - float(10 - step),
+            "global_step": step,
+            "target_worker_ids": ("0",),
+        }
+        for step in range(1, 6)
+    ]
+    real_trainer._pending_deferred_reap_metrics = {}
+    real_trainer._ray_get_if_needed = lambda ref: ref
+    real_trainer._speco_ray_refs_ready = lambda _ref: False
+    cap_out = real_trainer._speco_reap_deferred_embedding_syncs(blocking=False)
+    assert [e["global_step"] for e in real_trainer._deferred_embedding_reaps] == [
+        2,
+        3,
+        4,
+        5,
+    ]
+    assert cap_out["drafter/embed_sync_pending_dropped"] == 1
+    assert cap_out["drafter/embed_sync_reap_queue_age_s"] >= 7.5
+
+    # 2) Multi-step reap surfaces reaped_padded_rows, reaped_steps, and
+    #    reaped_n_expected alongside reaped_n_acked / reaped_n_failed.
+    ref_a, ref_b = object(), object()
+
+    def fake_ray_get(ref):
+        if ref is ref_a:
+            return [
+                {
+                    "worker_id": "0",
+                    "accepted": True,
+                    "applied": True,
+                    "pending": False,
+                    "global_step": 2,
+                    "l2_diff": 0.2,
+                    "max_abs_diff": 0.1,
+                    "padded_rows": 32,
+                }
+            ]
+        if ref is ref_b:
+            return [
+                {
+                    "worker_id": "0",
+                    "accepted": True,
+                    "applied": True,
+                    "pending": False,
+                    "global_step": 4,
+                    "l2_diff": 0.5,
+                    "max_abs_diff": 0.25,
+                    "padded_rows": 64,
+                }
+            ]
+        return ref
+
+    real_trainer._deferred_embedding_reaps = [
+        {
+            "stage": "dispatch",
+            "refs": ref_a,
+            "sync_started": 0.0,
+            "global_step": 2,
+            "target_worker_ids": ("0",),
+        },
+        {
+            "stage": "dispatch",
+            "refs": ref_b,
+            "sync_started": 0.0,
+            "global_step": 4,
+            "target_worker_ids": ("0",),
+        },
+    ]
+    real_trainer._ray_get_if_needed = fake_ray_get
+    real_trainer._speco_ray_refs_ready = lambda _ref: True
+    multi_out = real_trainer._speco_reap_deferred_embedding_syncs(blocking=False)
+    assert multi_out["drafter/embed_sync_reaped_steps"] == 2
+    assert multi_out["drafter/embed_sync_reaped_n_acked"] == 2
+    assert multi_out["drafter/embed_sync_reaped_n_expected"] == 2
+    assert multi_out["drafter/embed_sync_reaped_n_failed"] == 0
+    assert multi_out["drafter/embed_sync_reaped_padded_rows"] == 64
+
+
+def test_r6_reap_exception_partial_metrics_enter_formal_channels():
+    ref_ok, ref_boom = object(), object()
+
+    def fake_ray_get(ref):
+        if ref is ref_ok:
+            return [
+                {
+                    "worker_id": "0",
+                    "accepted": True,
+                    "applied": True,
+                    "pending": False,
+                    "global_step": 1,
+                    "l2_diff": 0.4,
+                    "max_abs_diff": 0.2,
+                    "padded_rows": 16,
+                }
+            ]
+        if ref is ref_boom:
+            raise RuntimeError("reap formal channel boom")
+        return ref
+
+    driver = _bind_driver_embedding_methods(
+        SimpleNamespace(
+            _pending_target_embedding_sync=None,
+            _pending_sync_metrics={},
+            _deferred_embedding_reaps=[
+                {
+                    "stage": "dispatch",
+                    "refs": ref_ok,
+                    "sync_started": 0.0,
+                    "global_step": 1,
+                    "target_worker_ids": ("0",),
+                },
+                {
+                    "stage": "dispatch",
+                    "refs": ref_boom,
+                    "sync_started": 0.0,
+                    "global_step": 2,
+                    "target_worker_ids": ("0",),
+                },
+            ],
+            _ray_get_if_needed=fake_ray_get,
+            _speco_ray_refs_ready=lambda _ref: True,
+        )
+    )
+    with pytest.raises(RuntimeError, match="reap formal channel boom") as exc_info:
+        driver._speco_reap_deferred_embedding_syncs(blocking=False)
+
+    # 1) Attached on the raised exception for immediate caller logging.
+    exc_metrics = getattr(exc_info.value, "reaped_embedding_metrics", {})
+    assert exc_metrics["drafter/embed_sync_reap_failed"] == 1.0
+    assert exc_metrics["drafter/embed_sync_reaped_applied"] == 1
+    assert exc_metrics["drafter/embed_sync_reaped_padded_rows"] == 16
+
+    # 2) Forwarded into v1 _pending_sync_metrics side-channel.
+    assert driver._pending_sync_metrics["drafter/embed_sync_reap_failed"] == 1.0
+    assert driver._pending_sync_metrics["drafter/embed_sync_reaped_applied"] == 1
+
+    # 3) Flushed once into formal poll/start metrics on recovery (no double report).
+    flushed = driver._speco_poll_target_embedding_prefetch()
+    assert flushed["drafter/embed_sync_reap_failed"] == 1.0
+    assert flushed["drafter/embed_sync_reaped_applied"] == 1
+    assert flushed["drafter/embed_sync_reaped_steps"] == 1
+    assert driver._speco_poll_target_embedding_prefetch() == {}
+
+
+def test_r6_stage_pending_then_model_rebuild_clears_pending_before_activate(
+    tmp_path: Path,
+):
+    from omegaconf import OmegaConf
+
+    trainer = _make_trainer_stub(bubble=True, interval=1, enabled=True)
+    trainer.rollout_dp_rank = 0
+    trainer.runtime_device = torch.device("cpu")
+    trainer.fsdp_device_mesh = None
+    trainer.training_process_group = None
+    trainer.training_group_world_size = 1
+    trainer.use_native_dp_sp = False
+    trainer.use_data_buffer = False
+    trainer.pad_token_id = 0
+    trainer.config = OmegaConf.create(
+        {
+            "rollout": {
+                "drafter": {
+                    "speculative_algorithm": "dflash",
+                    "model_path": str(tmp_path / "fresh_rebuild"),
+                    "training": {"resume_trainer_state_from_checkpoint": False},
+                }
+            }
+        }
+    )
+    trainer._is_ep_active = lambda: False
+    trainer._is_ep_enabled = lambda: False
+    trainer._drafter_strategy = lambda: "fsdp2"
+    trainer._apply_pending_target_lm_head_weight = lambda: False
+
+    def _build_fresh_model():
+        m = _DummyDrafter(vocab=8, hidden=4, dtype=torch.float32)
+        with torch.no_grad():
+            m.draft_model.embed_tokens.weight.fill_(0.25)
+        return m, SimpleNamespace(pad_token_id=0)
+
+    trainer.backend = SimpleNamespace(
+        model_type="dflash",
+        trains_draft_lm_head=False,
+        trains_draft_embeddings=False,
+        build_model=_build_fresh_model,
+        setup_optimizer=lambda model, _cfg: torch.optim.SGD(
+            [p for p in model.parameters() if p.requires_grad], lr=1e-3
+        ),
+        setup_scheduler=lambda _opt, _cfg: None,
+    )
+
+    # Stage a pending payload before model rebuild.
+    trainer.sync_target_embeddings_weight(
+        torch.full((8, 4), 9.0), global_step=7, defer_device_apply=True
+    )
+    assert trainer._pending_target_embedding_weight is not None
+
+    # Rebuild model must clear stale pending payload so activation does NOT apply 9.0.
+    trainer._build_draft_model()
+    assert trainer._pending_target_embedding_weight is None
+    assert trainer._pending_target_embedding_weight_step is None
+    assert asyncio.run(trainer.activate_training_model()) is True
+    torch.testing.assert_close(
+        trainer.model.draft_model.embed_tokens.weight,
+        torch.full((8, 4), 0.25),
+        rtol=0,
+        atol=0,
+    )
+
+
+def test_r6_bubble_missing_participating_ids_metric_and_fsdp1_pg_none(
+    monkeypatch, caplog
+):
+    import logging
+
+    # 1) Bubble mode with distributed DTensor model and no mesh/PG/activation IDs:
+    #    records drafter/embed_sync_participating_ids_missing=1.0 and fails fast.
+    class _FakeMesh:
+        def __init__(self, ranks):
+            self.mesh = torch.tensor(ranks, dtype=torch.long)
+            self.device_type = "cpu"
+
+    dt_param = torch.nn.Parameter(torch.zeros((8, 4)), requires_grad=False)
+    dt_param.device_mesh = _FakeMesh([0, 1])
+    dt_param.placements = (Shard(0),)
+    dt_param.to_local = lambda: dt_param.data
+    dt_model = torch.nn.Module()
+    dt_model.embed_tokens = torch.nn.Module()
+    dt_model.embed_tokens.weight = dt_param
+
+    trainer = _make_trainer_stub(bubble=True, interval=1, enabled=True)
+    trainer.model = dt_model
+    trainer.training_device_mesh = None
+    trainer.fsdp_device_mesh = None
+    trainer.training_process_group = None
+    trainer._activation_participating_worker_ids = None
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda *_a, **_kw: 2)
+    trainer.sync_target_embeddings_weight(
+        torch.ones((8, 4)), global_step=3, defer_device_apply=True
+    )
+    with (
+        caplog.at_level(logging.WARNING, logger="verl_speco.trainer.base_trainer"),
+        pytest.raises(RuntimeError, match="without known participating_worker_ids"),
+    ):
+        trainer._apply_pending_target_embedding_weight(record_for_training_rpc=True)
+    missing_metrics = trainer.pop_target_embedding_sync_metrics()
+    assert missing_metrics["drafter/embed_sync_participating_ids_missing"] == 1.0
+    assert "participating_worker_ids unavailable" in caplog.text
+
+    # 2) FSDP1 with process_group=None falls back to default group when dist is initialized.
+    fake_world_pg = object()
+    fake_fsdp1_pg_none = SimpleNamespace(process_group=None)
+    monkeypatch.setattr(
+        sync_mod, "is_fsdp1_module", lambda m: m is fake_fsdp1_pg_none
+    )
+    monkeypatch.setattr(dist, "group", SimpleNamespace(WORLD=fake_world_pg))
+    monkeypatch.setattr(
+        dist,
+        "get_process_group_ranks",
+        lambda pg: [0, 1] if pg is fake_world_pg else [],
+    )
+    assert (
+        sync_mod.worker_ids_cover_embedding_mesh(fake_fsdp1_pg_none, ("0", "1")) is True
+    )
+    assert (
+        sync_mod.worker_ids_cover_embedding_mesh(fake_fsdp1_pg_none, ("0",)) is False
+    )
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    assert (
+        sync_mod.worker_ids_cover_embedding_mesh(fake_fsdp1_pg_none, ("0", "1"))
+        is False
     )

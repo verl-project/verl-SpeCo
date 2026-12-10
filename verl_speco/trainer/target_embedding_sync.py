@@ -243,6 +243,7 @@ def namespace_reaped_embedding_metrics(
     reaped: Mapping[str, Any],
     *,
     reap_elapsed_sec: float | None = None,
+    reaped_steps: int | None = None,
 ) -> dict[str, Any]:
     """Prefix reaped metrics from an earlier step so current-step keys are never clobbered."""
     if not reaped:
@@ -254,6 +255,7 @@ def namespace_reaped_embedding_metrics(
         ("drafter/embed_sync_l2_diff", "drafter/embed_sync_reaped_l2_diff"),
         ("drafter/embed_sync_max_abs_diff", "drafter/embed_sync_reaped_max_abs_diff"),
         ("drafter/embed_sync_n_acked", "drafter/embed_sync_reaped_n_acked"),
+        ("drafter/embed_sync_n_expected", "drafter/embed_sync_reaped_n_expected"),
         ("drafter/embed_sync_n_failed", "drafter/embed_sync_reaped_n_failed"),
         (
             "drafter/embed_sync_row_restricted",
@@ -262,6 +264,10 @@ def namespace_reaped_embedding_metrics(
         (
             "drafter/embed_sync_publish_stale_rows",
             "drafter/embed_sync_reaped_publish_stale_rows",
+        ),
+        (
+            "drafter/embed_sync_padded_rows",
+            "drafter/embed_sync_reaped_padded_rows",
         ),
         (
             "drafter/embed_snapshot_host_bytes",
@@ -277,6 +283,8 @@ def namespace_reaped_embedding_metrics(
         ),
     )
     out: dict[str, Any] = {"drafter/embed_sync_reaped_prev_step": 1}
+    if reaped_steps is not None:
+        out["drafter/embed_sync_reaped_steps"] = int(reaped_steps)
     for src, dst in key_map:
         if src in reaped:
             out[dst] = reaped[src]
@@ -303,6 +311,7 @@ def combine_reaped_embedding_metrics(
         "drafter/embed_applied",
         "drafter/embed_skipped",
         "drafter/embed_sync_publish_stale_rows",
+        "drafter/embed_sync_padded_rows",
         "drafter/embed_snapshot_host_bytes",
         "drafter/embed_sync_applied_version",
         "drafter/embed_sync_required_version",
@@ -314,6 +323,7 @@ def combine_reaped_embedding_metrics(
     )
     sum_int_keys = (
         "drafter/embed_sync_n_acked",
+        "drafter/embed_sync_n_expected",
         "drafter/embed_sync_n_failed",
     )
     for item in reaped_list:
@@ -335,7 +345,9 @@ def combine_reaped_embedding_metrics(
                 "drafter/embed_sync_first_sync_failures"
             ]
     return namespace_reaped_embedding_metrics(
-        combined, reap_elapsed_sec=reap_elapsed_sec
+        combined,
+        reap_elapsed_sec=reap_elapsed_sec,
+        reaped_steps=len(reaped_list),
     )
 
 
@@ -732,16 +744,21 @@ def worker_ids_cover_embedding_mesh(
         {str(wid) for wid in worker_ids} if worker_ids is not None else set()
     )
     if is_fsdp1_module(drafter_model):
+        if not dist.is_initialized():
+            return False
         pg = getattr(drafter_model, "process_group", None)
-        if pg is not None and dist.is_initialized():
-            try:
-                pg_ranks = {str(int(r)) for r in dist.get_process_group_ranks(pg)}
-                if pg_ranks:
-                    return pg_ranks.issubset(participating)
-                return False
-            except Exception:  # noqa: BLE001
-                return False
-        return False
+        if pg is None:
+            pg = getattr(dist.group, "WORLD", None)
+        try:
+            raw_ranks = (
+                dist.get_process_group_ranks(pg)
+                if pg is not None
+                else range(int(dist.get_world_size()))
+            )
+            pg_ranks = {str(int(r)) for r in raw_ranks}
+            return bool(pg_ranks) and pg_ranks.issubset(participating)
+        except Exception:  # noqa: BLE001
+            return False
     try:
         _, target_weight = resolve_embedding_parameter(drafter_model)
     except ValueError:
