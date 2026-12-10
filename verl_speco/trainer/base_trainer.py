@@ -840,6 +840,7 @@ class DrafterBaseTrainer:
         # checkpoint.
         self._applied_target_embedding_weight_step: int | None = None
         self._applied_target_embedding_row_indices: torch.Tensor | None = None
+        self._applied_target_embedding_rows_step: int | None = None
         self._has_ever_applied_target_embedding: bool = False
         self._target_embedding_checkpoint_resume_step: int | None = None
         self._target_embedding_snapshots: dict[int, dict[str, Any]] = {}
@@ -4582,38 +4583,63 @@ class DrafterBaseTrainer:
                 self._last_target_version_miss_reason = "embedding"
                 return False
             if bool(getattr(self, "_rollout_versioned_heads", False)):
-                head_src_ver = snapshot.get("source_target_version")
-                emb_snapshots = getattr(self, "_target_embedding_snapshots", None) or {}
-                selected_emb_step = getattr(
-                    self, "_selected_target_embedding_weight_step", None
+                seed_fallback_ver = getattr(
+                    self, "_target_embedding_seed_fallback_version", None
                 )
-                emb_snap = (
-                    emb_snapshots.get(int(selected_emb_step))
-                    if selected_emb_step is not None
-                    else None
-                )
-                emb_src_mismatch = (emb_snap is None and head_src_ver is not None) or (
-                    emb_snap is not None
-                    and emb_snap.get("source_target_version") != head_src_ver
-                )
-                if emb_src_mismatch:
-                    self._clear_pending_target_embedding(clear_selection=True)
-                    self._target_embedding_seed_fallback_version = None
-                    self._embed_sync_stale_versions = (
-                        int(getattr(self, "_embed_sync_stale_versions", 0)) + 1
+                if seed_fallback_ver != version:
+                    head_src_ver = snapshot.get("source_target_version")
+                    emb_snapshots = (
+                        getattr(self, "_target_embedding_snapshots", None) or {}
                     )
-                    self._last_target_version_miss_reason = "embedding"
-                    logger.warning(
-                        "[BubbleTime] target embedding source_target_version mismatch: "
-                        "rank=%s version=%s head_source=%s embed_source=%s",
-                        getattr(self, "rank", -1),
-                        version,
-                        head_src_ver,
+                    selected_emb_step = getattr(
+                        self, "_selected_target_embedding_weight_step", None
+                    )
+                    emb_snap = (
+                        emb_snapshots.get(int(selected_emb_step))
+                        if selected_emb_step is not None
+                        else None
+                    )
+                    emb_src_ver = (
                         emb_snap.get("source_target_version")
                         if isinstance(emb_snap, Mapping)
-                        else None,
+                        else None
                     )
-                    return False
+                    emb_src_mismatch = False
+                    if selected_emb_step is None:
+                        emb_src_mismatch = head_src_ver is not None
+                    elif int(selected_emb_step) == version:
+                        if emb_snap is not None:
+                            emb_src_mismatch = emb_src_ver != head_src_ver
+                        elif (
+                            getattr(self, "_applied_target_embedding_weight_step", None)
+                            != version
+                        ):
+                            emb_src_mismatch = head_src_ver is not None
+                    elif (
+                        emb_snap is not None
+                        and emb_src_ver is not None
+                        and head_src_ver is not None
+                    ):
+                        # Interval > 1 legitimately reuses an older embedding
+                        # snapshot; forbid only future embedding weights.
+                        emb_src_mismatch = int(emb_src_ver) > int(head_src_ver)
+                    if emb_src_mismatch:
+                        self._clear_pending_target_embedding(clear_selection=True)
+                        self._target_embedding_seed_fallback_version = None
+                        self._embed_sync_stale_versions = (
+                            int(getattr(self, "_embed_sync_stale_versions", 0)) + 1
+                        )
+                        self._last_target_version_miss_reason = "embedding"
+                        logger.warning(
+                            "[BubbleTime] target embedding source_target_version mismatch: "
+                            "rank=%s version=%s selected_emb_step=%s head_source=%s embed_source=%s",
+                            getattr(self, "rank", -1),
+                            version,
+                            selected_emb_step,
+                            head_src_ver,
+                            emb_src_ver,
+                        )
+                        return False
         if (
             self._applied_target_lm_head_weight_step == version
             and self._target_lm_head_module() is not None
@@ -10201,6 +10227,9 @@ class DrafterBaseTrainer:
                     if isinstance(applied_embed_rows, torch.Tensor)
                     else None
                 ),
+                "applied_rows_step": getattr(
+                    self, "_applied_target_embedding_rows_step", None
+                ),
                 "weight_step": getattr(self, "_target_embedding_weight_step", None),
                 "selected_step": getattr(
                     self, "_selected_target_embedding_weight_step", None
@@ -10315,6 +10344,9 @@ class DrafterBaseTrainer:
                 raw_applied_rows.detach().cpu().clone()
                 if isinstance(raw_applied_rows, torch.Tensor)
                 else None
+            )
+            self._applied_target_embedding_rows_step = emb_state.get(
+                "applied_rows_step", self._applied_target_embedding_weight_step
             )
             self._target_embedding_weight_step = emb_state.get("weight_step")
             self._selected_target_embedding_weight_step = emb_state.get("selected_step")

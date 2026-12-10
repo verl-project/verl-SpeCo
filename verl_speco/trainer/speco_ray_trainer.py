@@ -871,6 +871,8 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         self._speco_last_embedding_sync_step: int | None = None
         self._speco_last_embedding_sync_attempt_step: int | None = None
         self._speco_first_sync_failures: int = 0
+        self._speco_step_to_source_target_version: dict[int, int] = {}
+        self._speco_rollout_cycle_embed: tuple[int, Any] | None = None
         from verl_speco.trainer.target_embedding_sync import (
             parse_target_embedding_sync_config,
             validate_target_embedding_sync_actor_compatibility,
@@ -6523,6 +6525,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     int(self.global_steps),
                     int(version),
                 )
+                step_to_src = self.__dict__.get("_speco_step_to_source_target_version")
+                if not isinstance(step_to_src, dict):
+                    step_to_src = {}
+                    self._speco_step_to_source_target_version = step_to_src
+                step_to_src[int(self.global_steps)] = int(version)
 
         committed_ids = cast(set[str], getattr(self, "_speco_direct_sample_ids", set()))
         committed_ids = committed_ids | self.__dict__.get(
@@ -7943,6 +7950,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         if global_step is None or isinstance(global_step, bool):
             return
         step = int(global_step)
+        self._speco_first_sync_failures = 0
         prev = self.__dict__.get("_speco_last_embedding_sync_step")
         if prev is None or step > int(prev):
             self._speco_last_embedding_sync_step = step
@@ -8332,10 +8340,13 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
 
         async_emb_paths = self.__dict__.get("_speco_async_embedding_paths")
         drafter_frozen = bool(getattr(self, "_speco_drafter_frozen", False))
+        source_now = self.__dict__.get("_speco_rollout_collected_target")
 
         # Mirror _speco_start_target_lm_head_weight_sync (6716-6733): a replay
         # plan for an older target version MUST NEVER fetch live mutated actor
-        # weights. Reuse ready workers or load an immutable async snapshot.
+        # weights. Reuse ready workers or load an immutable async snapshot via
+        # the recorded PPO-step -> serving-version mapping (never indexing
+        # _speco_async_embedding_paths directly by PPO step).
         if (
             training_plan is not None
             and training_plan.launch
@@ -8360,19 +8371,42 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                         "drafter/embed_snapshot_reused": 1,
                     }
                 ), None
-            if async_emb_paths is not None and req_ver in async_emb_paths:
+            step_to_src = self.__dict__.get("_speco_step_to_source_target_version")
+            serving_ver: int | None = (
+                step_to_src.get(req_ver) if isinstance(step_to_src, dict) else None
+            )
+            if (
+                serving_ver is None
+                and isinstance(source_now, (tuple, list))
+                and len(source_now) >= 2
+                and not isinstance(source_now[0], bool)
+                and int(source_now[0]) == req_ver
+                and source_now[1] is not None
+                and not isinstance(source_now[1], bool)
+            ):
+                serving_ver = int(source_now[1])
+            if (
+                async_emb_paths is not None
+                and serving_ver is not None
+                and int(serving_ver) in async_emb_paths
+            ):
                 from verl_speco.integration.tensor_wire import load_versioned_head
 
+                serving_ver_int = int(serving_ver)
                 sync_started = time.perf_counter()
-                payload = dict(load_versioned_head(async_emb_paths[req_ver], req_ver))
-                snap_src_ver = payload.get("source_target_version", req_ver)
+                payload = dict(
+                    load_versioned_head(
+                        async_emb_paths[serving_ver_int], serving_ver_int
+                    )
+                )
+                payload["source_target_version"] = serving_ver_int
                 dispatched = self._speco_dispatch_target_embedding_payload(
                     payload,
                     global_step=req_ver,
                     sync_started=sync_started,
                     target_worker_ids=target_worker_ids,
                     required_target_version=req_ver,
-                    source_target_version=snap_src_ver,
+                    source_target_version=serving_ver_int,
                     plan_reason="replay_snapshot",
                 )
                 if async_prefetch:
@@ -8408,6 +8442,33 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 ), None
             return _with_reaped(make_skipped_embedding_sync_metrics()), None
 
+        source_target_version: int | None = None
+        if (
+            isinstance(source_now, (tuple, list))
+            and len(source_now) >= 2
+            and global_step is not None
+            and not isinstance(global_step, bool)
+            and not isinstance(source_now[0], bool)
+            and int(source_now[0]) == int(global_step)
+            and source_now[1] is not None
+            and not isinstance(source_now[1], bool)
+        ):
+            source_target_version = int(source_now[1])
+            step_to_src = self.__dict__.get("_speco_step_to_source_target_version")
+            if not isinstance(step_to_src, dict):
+                step_to_src = {}
+                self._speco_step_to_source_target_version = step_to_src
+            step_to_src[int(global_step)] = source_target_version
+
+        cycle_embed = self.__dict__.get("_speco_rollout_cycle_embed")
+        has_ready_cycle_embed = bool(
+            cycle_embed is not None
+            and global_step is not None
+            and not isinstance(global_step, bool)
+            and cycle_embed[0] == int(global_step)
+            and source_target_version is not None
+        )
+
         workers_already_covered = True
         if global_step is not None and not isinstance(global_step, bool):
             last_synced = self.__dict__.get("_speco_last_embedding_sync_step")
@@ -8431,8 +8492,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             launch=launch,
             last_synced_step=self.__dict__.get("_speco_last_embedding_sync_step"),
             pending_step=pending_step,
-            last_attempted_step=self.__dict__.get(
-                "_speco_last_embedding_sync_attempt_step"
+            last_attempted_step=(
+                None
+                if has_ready_cycle_embed
+                else self.__dict__.get("_speco_last_embedding_sync_attempt_step")
             ),
             has_in_flight_sync=bool(remaining_deferred),
             drafter_frozen=drafter_frozen,
@@ -8446,19 +8509,6 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             if remaining_deferred:
                 merged["drafter/embed_sync_pending_deferred"] = remaining_deferred
             return merged, None
-
-        source = self.__dict__.get("_speco_rollout_collected_target")
-        source_target_version: int | None = None
-        if (
-            isinstance(source, (tuple, list))
-            and len(source) >= 2
-            and global_step is not None
-            and not isinstance(global_step, bool)
-            and int(source[0]) == int(global_step)
-            and source[1] is not None
-            and not isinstance(source[1], bool)
-        ):
-            source_target_version = int(source[1])
 
         # Mirror _speco_start_target_lm_head_weight_sync (6734-6754): in V1
         # async capture mode, always load the immutable serving snapshot from
@@ -8506,10 +8556,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
 
         # Mirror _speco_rollout_cycle_head for sync mode with parameter_sync_step > 1:
         # reuse the pre-update cycle snapshot once rollout samples arrive with source[1].
-        cycle_embed = self.__dict__.get("_speco_rollout_cycle_embed")
         if (
             cycle_embed is not None
             and global_step is not None
+            and not isinstance(global_step, bool)
             and cycle_embed[0] == int(global_step)
         ):
             if source_target_version is None:
@@ -8541,7 +8591,6 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 metrics.update(reaped_ns)
             return metrics, None
 
-        self._speco_last_embedding_sync_attempt_step = global_step
         sync_started = time.perf_counter()
         row_indices_elapsed: float | None = None
         if sync_cfg.row_restricted and not force_full_vocab:
@@ -8582,13 +8631,21 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             payloads = self._ray_get_if_needed(fetch_refs) or []
             payload = self._first_non_null(payloads)
             if payload is not None:
+                # Cache-only pre-capture before rollout samples arrive: do NOT
+                # mark _speco_last_embedding_sync_attempt_step so step-1
+                # dispatch is never blocked as first_sync_already_attempted.
                 self._speco_rollout_cycle_embed = (int(global_step), payload)
                 return _with_reaped({"drafter/embed_snapshot_cached": 1}), None
-            return _with_reaped(
-                make_skipped_embedding_sync_metrics(
-                    elapsed_sec=time.perf_counter() - sync_started
-                )
-            ), None
+            self._speco_last_embedding_sync_attempt_step = global_step
+            skipped = make_skipped_embedding_sync_metrics(
+                elapsed_sec=time.perf_counter() - sync_started
+            )
+            if plan.reason == "first_sync":
+                failures = int(self.__dict__.get("_speco_first_sync_failures", 0)) + 1
+                self._speco_first_sync_failures = failures
+                skipped["drafter/embed_sync_first_sync_failures"] = failures
+            return _with_reaped(skipped), None
+        self._speco_last_embedding_sync_attempt_step = global_step
         pending = {
             "stage": "fetch",
             "fetch_refs": fetch_refs,
@@ -8713,6 +8770,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 pending.get("global_step"),
                 target_worker_ids=pending.get("target_worker_ids"),
             )
+        elif pending.get("plan_reason") == "first_sync":
+            failures = int(self.__dict__.get("_speco_first_sync_failures", 0)) + 1
+            self._speco_first_sync_failures = failures
+            metrics["drafter/embed_sync_first_sync_failures"] = failures
         if reaped_ns:
             metrics.update(reaped_ns)
         return metrics
@@ -8790,6 +8851,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 cur.get("global_step"),
                 target_worker_ids=cur.get("target_worker_ids"),
             )
+        elif cur.get("plan_reason") == "first_sync":
+            failures = int(self.__dict__.get("_speco_first_sync_failures", 0)) + 1
+            self._speco_first_sync_failures = failures
+            metrics["drafter/embed_sync_first_sync_failures"] = failures
         return metrics
 
     def _speco_wait_target_embedding_prefetch(self) -> dict[str, Any]:
@@ -10695,14 +10760,27 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     training_plan = bootstrap_plan
                     metrics.update(bootstrap_event.metrics or {})
                     self._speco_log_drafter_training_plan(training_plan, metrics)
-            if final_quota_step and not training_plan.launch:
-                # The last rollout has closed. Finish the immutable pending
-                # head now, not by waiting for a nonexistent next idle epoch.
+            if final_quota_step:
+                # The last rollout has closed. Finish any immutable pending
+                # head/embedding prefetch now (even if training_plan.launch is
+                # already True) so _speco_gate_bubble_quota_topup never defers
+                # the final quota or strands _speco_finalize_quota_publication.
                 metrics.update(self._speco_wait_target_lm_head_prefetch())
                 emb_fn = getattr(self, "_speco_target_embedding_sync_enabled", None)
-                if callable(emb_fn) and emb_fn():
-                    metrics.update(self._speco_wait_target_embedding_prefetch())
-                if self._speco_get_drafter_scheduler()._training_quota_debt_steps > 0:
+                wait_emb_fn = getattr(
+                    self, "_speco_wait_target_embedding_prefetch", None
+                )
+                if callable(wait_emb_fn) and (
+                    (callable(emb_fn) and emb_fn())
+                    or self.__dict__.get("_pending_target_embedding_sync") is not None
+                    or bool(self.__dict__.get("_deferred_embedding_reaps"))
+                ):
+                    metrics.update(wait_emb_fn())
+                if (
+                    not training_plan.launch
+                    and self._speco_get_drafter_scheduler()._training_quota_debt_steps
+                    > 0
+                ):
                     final_event = self._speco_on_before_actor_update(
                         allow_quota_topup=True, force_quota_completion=True
                     )

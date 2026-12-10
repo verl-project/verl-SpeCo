@@ -475,9 +475,9 @@ def _sglang_speculative_algorithm(worker) -> str:
         getattr(worker, "server_args", None),
         getattr(getattr(worker, "target_worker", None), "server_args", None),
     ):
-        algo = getattr(obj, "speculative_algorithm", None)
-        if algo:
-            return str(algo).strip().lower()
+        raw_algo = getattr(obj, "speculative_algorithm", None)
+        if raw_algo:
+            return str(raw_algo).strip().lower()
     return ""
 
 
