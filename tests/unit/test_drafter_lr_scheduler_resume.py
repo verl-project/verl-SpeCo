@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Drafter LR-scheduler resume must keep the current run's hyperparameters."""
+"""Standalone drafter LR-scheduler resume keeps the current run's settings."""
 
 from __future__ import annotations
 
@@ -49,9 +49,17 @@ def _cosine_ratio(step, decay, warmup, min_ratio):
 
 
 def _build_trainer(
-    monkeypatch, current_cfg, resume_steps, scheduler_state, *, load_optimizer=None
+    monkeypatch,
+    current_cfg,
+    resume_steps,
+    scheduler_state,
+    *,
+    standalone=True,
+    load_optimizer=None,
 ):
     trainer = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
+    if standalone:
+        trainer._standalone_training_plan = {"world_size": 1}
     trainer.rollout_dp_rank = 0
     trainer.pad_token_id = 0
     trainer.runtime_device = torch.device("cpu")
@@ -157,6 +165,46 @@ def _assert_schedule(trainer, expected_ratios):
         )
         trainer.optimizer.step()
         scheduler.step()
+
+
+def test_non_standalone_resume_still_restores_checkpoint_schedule(monkeypatch):
+    current = {
+        "lr_scheduler_type": "linear",
+        "lr_decay_steps": 100,
+        "lr_warmup_steps": 0,
+        "min_lr_ratio": 0.0,
+    }
+    checkpoint = {
+        "last_epoch": 20,
+        "decay_steps": 50,
+        "warmup_steps": 5,
+        "min_lr_ratio": 0.5,
+        "base_lrs": [0.2],
+        "_last_lr": [0.14],
+    }
+    trainer = _build_trainer(monkeypatch, current, 20, checkpoint, standalone=False)
+    assert trainer.lr_scheduler.decay_steps == 50
+    assert trainer.lr_scheduler.warmup_steps == 5
+    assert trainer.lr_scheduler.min_lr_ratio == 0.5
+    assert trainer.lr_scheduler.base_lrs == [0.2]
+    assert trainer.optimizer.param_groups[0]["lr"] == pytest.approx(0.14)
+
+
+def test_non_standalone_resume_without_scheduler_state_keeps_optimizer_lr(monkeypatch):
+    current = {
+        "lr_scheduler_type": "linear",
+        "lr_decay_steps": 100,
+        "lr_warmup_steps": 0,
+        "min_lr_ratio": 0.0,
+    }
+
+    def restore(trainer):
+        trainer.optimizer.param_groups[0]["lr"] = 0.08
+
+    trainer = _build_trainer(
+        monkeypatch, current, 20, None, standalone=False, load_optimizer=restore
+    )
+    assert trainer.optimizer.param_groups[0]["lr"] == pytest.approx(0.08)
 
 
 @pytest.mark.parametrize("scheduler_state", [{"last_epoch": 20}, None])
