@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Standalone drafter LR-scheduler resume keeps the current run's settings."""
+"""Drafter LR-scheduler resume keeps the current run's settings."""
 
 from __future__ import annotations
 
@@ -167,7 +167,7 @@ def _assert_schedule(trainer, expected_ratios):
         scheduler.step()
 
 
-def test_non_standalone_resume_still_restores_checkpoint_schedule(monkeypatch):
+def test_non_standalone_resume_uses_current_schedule(monkeypatch):
     current = {
         "lr_scheduler_type": "linear",
         "lr_decay_steps": 100,
@@ -183,14 +183,11 @@ def test_non_standalone_resume_still_restores_checkpoint_schedule(monkeypatch):
         "_last_lr": [0.14],
     }
     trainer = _build_trainer(monkeypatch, current, 20, checkpoint, standalone=False)
-    assert trainer.lr_scheduler.decay_steps == 50
-    assert trainer.lr_scheduler.warmup_steps == 5
-    assert trainer.lr_scheduler.min_lr_ratio == 0.5
-    assert trainer.lr_scheduler.base_lrs == [0.2]
-    assert trainer.optimizer.param_groups[0]["lr"] == pytest.approx(0.14)
+    _assert_current_hyperparameters(trainer, current)
+    _assert_schedule(trainer, {20: 0.8, 21: 0.79})
 
 
-def test_non_standalone_resume_without_scheduler_state_keeps_optimizer_lr(monkeypatch):
+def test_non_standalone_resume_without_scheduler_state_rebuilds_lr(monkeypatch):
     current = {
         "lr_scheduler_type": "linear",
         "lr_decay_steps": 100,
@@ -204,12 +201,13 @@ def test_non_standalone_resume_without_scheduler_state_keeps_optimizer_lr(monkey
     trainer = _build_trainer(
         monkeypatch, current, 20, None, standalone=False, load_optimizer=restore
     )
-    assert trainer.optimizer.param_groups[0]["lr"] == pytest.approx(0.08)
+    assert trainer.optimizer.param_groups[0]["lr"] == pytest.approx(0.8)
 
 
 @pytest.mark.parametrize("scheduler_state", [{"last_epoch": 20}, None])
+@pytest.mark.parametrize("standalone", [False, True])
 def test_dcp_optimizer_lr_does_not_override_current_base_lr(
-    monkeypatch, tmp_path, scheduler_state
+    monkeypatch, tmp_path, scheduler_state, standalone
 ):
     import torch.distributed.checkpoint as dcp
 
@@ -239,7 +237,12 @@ def test_dcp_optimizer_lr_does_not_override_current_base_lr(
         "min_lr_ratio": 0.0,
     }
     trainer = _build_trainer(
-        monkeypatch, current, 20, scheduler_state, load_optimizer=restore
+        monkeypatch,
+        current,
+        20,
+        scheduler_state,
+        standalone=standalone,
+        load_optimizer=restore,
     )
     _assert_current_hyperparameters(trainer, current)
     assert trainer.lr_scheduler.get_last_lr() == pytest.approx([0.8])
