@@ -4616,7 +4616,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     )
                 )
                 logger.warning(
-                    "Skipping DSpark history version %s: object store capacity, "
+                    "Skipping DSpark history version %s: head admission failed, "
                     "discarded current samples=%s, rotated rank samples=%s",
                     version,
                     removed,
@@ -6765,7 +6765,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             and indices is None
         )
         if referenced:
-            size = int(payload.get("head_payload_bytes", 0))
+            size = int(payload.get("head_payload_bytes") or 0)
         elif isinstance(weight, torch.Tensor):
             size = weight.nbytes
             if weight.device.type == "cpu":
@@ -6781,15 +6781,13 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         if size <= 0:
             if not referenced:
                 raise ValueError("Missing byte size for DSpark historical teacher head")
-            # pack_target_head_reference() always sets head_payload_bytes, so a
-            # reference without it comes from another producer. Skip the
-            # capacity check instead of aborting the whole PPO step.
+            metrics["drafter/history_head_reference_size_unavailable"] = 1
             logger.warning(
-                "DSpark history reference payload carries no head_payload_bytes; "
-                "skipping object-store capacity check at step=%s",
+                "Skipping DSpark history reference without positive "
+                "head_payload_bytes at step=%s",
                 self.global_steps,
             )
-            return {**payload, "require_target_head_ack": True}
+            return None
         shared_snapshot = referenced or packable
         metrics["drafter/history_head_rank_local_transport"] = int(not shared_snapshot)
         if not self._speco_can_publish_dspark_history_head(

@@ -674,7 +674,8 @@ def test_dspark_history_grad_tracked_head_falls_back_to_rank_local():
     assert calls == [(8, False)]
 
 
-def test_dspark_history_reference_without_payload_bytes_skips_capacity(caplog):
+@pytest.mark.parametrize("metadata", [{}, {"head_payload_bytes": None}, {"head_payload_bytes": 0}])
+def test_dspark_history_reference_without_payload_bytes_is_not_admitted(caplog, metadata):
     driver = _methods(
         "verl_speco/trainer/speco_ray_trainer.py", "SpecoRayPPOTrainer",
         {"_speco_prepare_dspark_history_head"},
@@ -688,12 +689,12 @@ def test_dspark_history_reference_without_payload_bytes_skips_capacity(caplog):
 
     metrics = {}
     prepared = driver._speco_prepare_dspark_history_head(
-        {"target_head_ref": ref}, metrics
+        {"target_head_ref": ref, **metadata}, metrics
     )
 
     assert called == []
-    assert prepared["target_head_ref"] is ref
-    assert prepared["require_target_head_ack"] is True
+    assert prepared is None
+    assert metrics["drafter/history_head_reference_size_unavailable"] == 1
     assert "head_payload_bytes" in caplog.text
 
 

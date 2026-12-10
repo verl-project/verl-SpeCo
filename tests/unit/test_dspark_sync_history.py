@@ -71,7 +71,7 @@ def test_history_window_is_exclusive_with_vllm_rollout_capture():
     assert dspark_history_window(drafter) == 4
 
 
-def test_history_window_accepts_enum_and_explicit_none_strategy():
+def test_history_window_accepts_sync_enum_without_treating_none_as_sync():
     class Strategy(enum.Enum):
         SYNC = "sync"
         ASYNC = "standalone_async"
@@ -91,7 +91,7 @@ def test_history_window_accepts_enum_and_explicit_none_strategy():
 
     assert dspark_history_window(make(Strategy.SYNC)) == 3
     assert dspark_history_window(make(Strategy.ASYNC)) == 0
-    assert dspark_history_window(make(None)) == 3
+    assert dspark_history_window(make(None)) == 0
 
 
 def trainer_class(device_name):

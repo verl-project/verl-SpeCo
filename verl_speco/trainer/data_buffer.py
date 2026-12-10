@@ -43,11 +43,7 @@ def dspark_history_window(drafter) -> int:
     strategy = config_value(
         execution, "strategy", config_value(training, "execution_strategy", "sync")
     )
-    # Accept enum values (DrafterExecutionStrategy.SYNC) and explicit None the
-    # same way as the plain "sync" string so driver and worker configs agree.
     strategy = getattr(strategy, "value", strategy)
-    if strategy is None:
-        strategy = "sync"
     if (
         strategy == "sync"
         and str(config_value(drafter, "speculative_algorithm", "")).upper() == "DSPARK"
