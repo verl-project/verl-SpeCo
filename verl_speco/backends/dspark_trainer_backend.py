@@ -44,8 +44,11 @@ from verl_speco.models.dflash import resolve_rope_theta
 from verl_speco.models.dspark import DSparkConfig, DSparkDraftModel
 from verl_speco.ops.dspark_fused_loss import (
     fused_label_cross_entropy,
+    fused_label_cross_entropy_with_metrics,
     fused_loss_capability,
     fused_total_variation,
+    fused_total_variation_and_label_ce_with_metrics,
+    fused_total_variation_and_teacher_ce_with_metrics,
 )
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 
@@ -114,6 +117,9 @@ class DSparkTrainingModel(DFlashTrainingModel):
         debug_log_interval: int = 100,
         verifier_norm: Optional[torch.nn.Module] = None,
         target_hidden_clip_value: Optional[float] = None,
+        fused_joint_ce_tv: bool = False,
+        fast_logits_metrics: bool = False,
+        inplace_logits_grad: bool = False,
         response_window_sampling: bool = False,
     ):
         super().__init__(
@@ -143,6 +149,10 @@ class DSparkTrainingModel(DFlashTrainingModel):
             else None
         )
         self.target_hidden_clip_value = target_hidden_clip_value
+        self.fused_joint_ce_tv = bool(fused_joint_ce_tv)
+        self.fast_logits_metrics = bool(fast_logits_metrics)
+        self.inplace_logits_grad = bool(inplace_logits_grad)
+        self._logged_inplace_logits_grad_skip = False
         self.l1_loss_alpha = float(l1_loss_alpha)
         self.lk_loss_alpha = float(lk_loss_alpha)
         self.confidence_head_alpha = float(confidence_head_alpha)
@@ -563,6 +573,45 @@ class DSparkTrainingModel(DFlashTrainingModel):
             target_last_hidden_states, label_indices, block_keep_mask
         )
 
+    def _compute_confidence_loss_terms(
+        self,
+        *,
+        hidden_chunk: torch.Tensor,
+        prev_chunk: torch.Tensor,
+        weights_chunk: torch.Tensor,
+        acceptance_target: torch.Tensor,
+        expected_shape: tuple[int, ...],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        confidence_logits = self.draft_model.predict_confidence(
+            hidden_chunk, prev_token_ids=prev_chunk
+        )
+        if confidence_logits is None:
+            raise ValueError(
+                "DSpark confidence loss requires draft_model.confidence_head"
+            )
+        if confidence_logits.shape != expected_shape:
+            raise ValueError(
+                "DSpark confidence logits must match the active-token shape: "
+                f"expected={expected_shape} got={tuple(confidence_logits.shape)}"
+            )
+        bce = F.binary_cross_entropy_with_logits(
+            confidence_logits.float(), acceptance_target, reduction="none"
+        )
+        finite_confidence = torch.isfinite(bce)
+        confidence_weights = weights_chunk * finite_confidence.to(
+            dtype=weights_chunk.dtype
+        )
+        conf_sum = (
+            torch.where(finite_confidence, bce, torch.zeros_like(bce))
+            * confidence_weights
+        ).sum()
+        conf_den = confidence_weights.sum()
+        accept_sum = (acceptance_target * confidence_weights).sum()
+        pred_sum = (
+            confidence_logits.detach().float().sigmoid() * confidence_weights
+        ).sum()
+        return conf_sum, conf_den, accept_sum, pred_sum
+
     def _compute_distribution_losses_for_active(
         self,
         *,
@@ -705,7 +754,13 @@ class DSparkTrainingModel(DFlashTrainingModel):
                         "DSpark fused distribution loss requires draft logits"
                     )
                 if l1_enabled:
-                    tv = fused_total_variation(draft_logits, target_logits)
+                    can_inplace_tv = (
+                        self.inplace_logits_grad
+                        and active_draft_logits is None
+                        and self.lk_loss_alpha <= 0
+                    )
+                    tv_kwargs = {"inplace": True} if can_inplace_tv else {}
+                    tv = fused_total_variation(draft_logits, target_logits, **tv_kwargs)
                 else:
                     # Confidence-only: the varying part is discarded, so skip
                     # building an autograd graph for the fused TV.
@@ -1164,6 +1219,12 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 if clip is not None:
                     aligned_target_hidden = aligned_target_hidden.clamp(-clip, clip)
             eval_mask = eval_mask & ~bad_target_rows
+        elif (
+            self.ce_target_source == _CE_TARGET_SOURCE_TARGET_ARGMAX
+            and aligned_target_hidden is not None
+        ):
+            # A nonfinite teacher row cannot supply a CE label or an acceptance reference.
+            eval_mask = eval_mask & torch.isfinite(aligned_target_hidden).all(dim=-1)
 
         if self.opd_objective is not None:
             eval_mask = self.opd_objective.mask(eval_mask, visible).bool()
@@ -1230,6 +1291,8 @@ class DSparkTrainingModel(DFlashTrainingModel):
         active_logits = None
         active_log_probs = None
         restricted_vocab = None
+        fused_draft_argmax: torch.Tensor | None = None
+        fused_top5_hit: torch.Tensor | None = None
         use_fused_loss = self._use_fused_distribution_loss(device)
         vat_loss = flat_hidden[:0].sum()
         vat_metrics = {}
@@ -1309,6 +1372,27 @@ class DSparkTrainingModel(DFlashTrainingModel):
         else:
             ce_targets = active_targets
             active_target_logits = None
+            needs_target_distribution = (
+                self.l1_loss_alpha > 0
+                or self.lk_loss_alpha > 0
+                or self.confidence_loss_enabled
+            ) and not (
+                self.opd_objective is not None
+                and self.opd_objective.loss_type == "e2e_tv"
+            )
+            use_joint_fused_ce_tv = (
+                self.fused_joint_ce_tv
+                and use_fused_loss
+                and self.loss_mode == "full_vocab"
+                and self.l1_chunk_size == 0
+                and self.lk_loss_alpha == 0
+                and needs_target_distribution
+                and active_target_hidden is not None
+            )
+            joint_tv: torch.Tensor | None = None
+            joint_target_lse: torch.Tensor | None = None
+            joint_finite_target_hidden: torch.Tensor | None = None
+
             if self.ce_target_source == _CE_TARGET_SOURCE_TARGET_ARGMAX:
                 if self.loss_mode != "full_vocab":
                     raise ValueError(
@@ -1324,17 +1408,18 @@ class DSparkTrainingModel(DFlashTrainingModel):
                     raise ValueError(
                         "DSpark target_argmax CE requires target_last_hidden_states"
                     )
-                with torch.no_grad():
-                    active_target_logits = F.linear(
-                        active_target_hidden, lm_head_weight
-                    )
-                    ce_targets = active_target_logits.argmax(dim=-1)
-                    # Align the accuracy/acceptance diagnostics with the training
-                    # objective: measure draft argmax against the TARGET model's
-                    # argmax (the real speculative acceptance reference) rather
-                    # than the dataset label. This makes `sim_acc_len` the same
-                    # quantity that serving measures.
-                    active_targets = ce_targets
+                if not use_joint_fused_ce_tv:
+                    with torch.no_grad():
+                        active_target_logits = F.linear(
+                            active_target_hidden, lm_head_weight
+                        )
+                        ce_targets = active_target_logits.argmax(dim=-1)
+                        # Align the accuracy/acceptance diagnostics with the training
+                        # objective: measure draft argmax against the TARGET model's
+                        # argmax (the real speculative acceptance reference) rather
+                        # than the dataset label. This makes `sim_acc_len` the same
+                        # quantity that serving measures.
+                        active_targets = ce_targets
             if self.loss_mode in {"restricted_ce", "sampled_ce"}:
                 restricted_vocab = (
                     self._build_restricted_vocab(
@@ -1363,13 +1448,33 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 if markov_bias is not None:
                     active_logits = active_logits + markov_bias
                 active_ce_targets = torch.searchsorted(restricted_vocab, ce_targets)
-                active_loss = (
-                    fused_label_cross_entropy(active_logits, active_ce_targets)
-                    if use_fused_loss
-                    else F.cross_entropy(
+                if use_fused_loss:
+                    can_inplace_restricted_ce = (
+                        self.inplace_logits_grad
+                        and self.vat_objective is None
+                        and self.opd_objective is None
+                    )
+                    inplace_kwargs = (
+                        {"inplace": True} if can_inplace_restricted_ce else {}
+                    )
+                    if self.fast_logits_metrics:
+                        active_loss, ce_metrics = (
+                            fused_label_cross_entropy_with_metrics(
+                                active_logits,
+                                active_ce_targets,
+                                **inplace_kwargs,
+                            )
+                        )
+                        fused_draft_argmax = ce_metrics["draft_argmax"]
+                        fused_top5_hit = ce_metrics["top5_hit"]
+                    else:
+                        active_loss = fused_label_cross_entropy(
+                            active_logits, active_ce_targets, **inplace_kwargs
+                        )
+                else:
+                    active_loss = F.cross_entropy(
                         active_logits, active_ce_targets, reduction="none"
                     )
-                )
             else:
                 if self.vat_objective is not None:
                     active_logits = vat_logits
@@ -1382,8 +1487,94 @@ class DSparkTrainingModel(DFlashTrainingModel):
                     )
                     if markov_bias is not None:
                         active_logits = active_logits + markov_bias
-                if use_fused_loss:
-                    active_loss = fused_label_cross_entropy(active_logits, ce_targets)
+                if use_joint_fused_ce_tv:
+                    assert active_target_hidden is not None
+                    joint_finite_target_hidden = torch.isfinite(
+                        active_target_hidden
+                    ).all(dim=-1)
+                    with torch.no_grad():
+                        safe_target_hidden = torch.nan_to_num(
+                            active_target_hidden, nan=0.0, posinf=0.0, neginf=0.0
+                        )
+                        active_target_logits = F.linear(
+                            safe_target_hidden, lm_head_weight
+                        )
+                    need_fused_metrics = self.fast_logits_metrics or (
+                        self.confidence_loss_enabled
+                        and self.confidence_target_mode == "greedy"
+                    )
+                    can_inplace_joint = (
+                        self.inplace_logits_grad
+                        and self.vat_objective is None
+                        and self.opd_objective is None
+                    )
+                    inplace_kwargs = {"inplace": True} if can_inplace_joint else {}
+                    if self.ce_target_source == _CE_TARGET_SOURCE_TARGET_ARGMAX:
+                        joint_tv, active_loss, joint_metrics = (
+                            fused_total_variation_and_teacher_ce_with_metrics(
+                                active_logits,
+                                active_target_logits,
+                                average_ties=False,
+                                return_metrics=need_fused_metrics,
+                                **inplace_kwargs,
+                            )
+                        )
+                        ce_targets = joint_metrics["target_argmax"]
+                        active_targets = ce_targets
+                    else:
+                        joint_tv, active_loss, joint_metrics = (
+                            fused_total_variation_and_label_ce_with_metrics(
+                                active_logits,
+                                active_target_logits,
+                                ce_targets,
+                                average_ties=False,
+                                return_metrics=need_fused_metrics,
+                                **inplace_kwargs,
+                            )
+                        )
+                    joint_target_lse = joint_metrics.get("lse_t")
+                    if need_fused_metrics:
+                        fused_draft_argmax = joint_metrics["draft_argmax"]
+                        if self.fast_logits_metrics:
+                            fused_top5_hit = joint_metrics["top5_hit"]
+                elif use_fused_loss:
+                    can_inplace_ce = (
+                        self.inplace_logits_grad
+                        and self.l1_loss_alpha <= 0
+                        and self.lk_loss_alpha <= 0
+                        and self.vat_objective is None
+                        and self.opd_objective is None
+                    )
+                    if (
+                        self.inplace_logits_grad
+                        and not can_inplace_ce
+                        and not self._logged_inplace_logits_grad_skip
+                    ):
+                        logger.warning(
+                            "[dspark-trainer] skipping in-place logits gradient "
+                            "overwrite because active_logits is shared across multiple "
+                            "autograd losses (enable dspark_fused_joint_ce_tv=True "
+                            "with dspark_l1_chunk_size=0 and dspark_lk_loss_alpha=0 "
+                            "for single-consumer joint CE+TV)"
+                        )
+                        self._logged_inplace_logits_grad_skip = True
+                    inplace_kwargs = {"inplace": True} if can_inplace_ce else {}
+                    if self.fast_logits_metrics:
+                        active_loss, ce_metrics = (
+                            fused_label_cross_entropy_with_metrics(
+                                active_logits,
+                                ce_targets,
+                                **inplace_kwargs,
+                            )
+                        )
+                        fused_draft_argmax = ce_metrics["draft_argmax"]
+                        fused_top5_hit = ce_metrics["top5_hit"]
+                    else:
+                        active_loss = fused_label_cross_entropy(
+                            active_logits,
+                            ce_targets,
+                            **inplace_kwargs,
+                        )
                 else:
                     active_log_probs = F.log_softmax(active_logits.float(), dim=-1)
                     active_loss = F.nll_loss(
@@ -1415,14 +1606,6 @@ class DSparkTrainingModel(DFlashTrainingModel):
             valid_token_count = local_ce_den.clamp(min=1e-6)
             local_ploss_sum = (active_loss * active_loss_weights).sum()
             ce_loss = local_ploss_sum / valid_token_count
-            needs_target_distribution = (
-                self.l1_loss_alpha > 0
-                or self.lk_loss_alpha > 0
-                or self.confidence_loss_enabled
-            ) and not (
-                self.opd_objective is not None
-                and self.opd_objective.loss_type == "e2e_tv"
-            )
             if needs_target_distribution:
                 if active_target_hidden is None:
                     raise ValueError(
@@ -1430,78 +1613,133 @@ class DSparkTrainingModel(DFlashTrainingModel):
                         "Enable old-logprob dflash_aux_plus_last collection or disable "
                         "dspark_l1_loss_alpha, dspark_lk_loss_alpha and dspark_confidence_loss_alpha."
                     )
-                finite_target_hidden = torch.isfinite(active_target_hidden).all(dim=-1)
-                distribution_mask = finite_loss & finite_target_hidden
-                if distribution_mask.any():
-                    all_rows = bool(distribution_mask.all())
-                    reusable_draft_logits = None
-                    reusable_draft_log_probs = None
-                    # Full-vocab CE already normalizes the complete LM head and Markov
-                    # bias. Restricted/sampled CE must rebuild full-vocab probabilities
-                    # for the L1 and confidence targets inside the loss helper.
-                    if restricted_vocab is None:
-                        if use_fused_loss:
-                            reusable_draft_logits = (
-                                active_logits
-                                if all_rows
-                                else active_logits[distribution_mask]
+                if use_joint_fused_ce_tv:
+                    assert joint_tv is not None
+                    assert joint_finite_target_hidden is not None
+                    distribution_mask = finite_loss & joint_finite_target_hidden
+                    dist_weights = (
+                        distribution_loss_weights.float()
+                        * distribution_mask.to(dtype=torch.float32)
+                    )
+                    if self.l1_loss_alpha > 0:
+                        l1_dist = 2.0 * joint_tv
+                        local_l1_sum = (
+                            torch.where(
+                                distribution_mask,
+                                l1_dist,
+                                torch.zeros_like(l1_dist),
+                            )
+                            * dist_weights
+                        ).sum()
+                        local_l1_den = dist_weights.sum()
+                    if self.confidence_loss_enabled:
+                        if self.confidence_target_mode == "greedy":
+                            assert fused_draft_argmax is not None
+                            assert active_target_logits is not None
+                            assert joint_target_lse is not None
+                            target_at_draft = (
+                                active_target_logits.gather(
+                                    -1, fused_draft_argmax.unsqueeze(-1)
+                                )
+                                .squeeze(-1)
+                                .float()
+                            )
+                            acceptance_target = (
+                                torch.exp(target_at_draft - joint_target_lse)
+                                .clamp(0.0, 1.0)
+                                .detach()
                             )
                         else:
-                            if active_log_probs is None:
-                                raise ValueError(
-                                    "DSpark distribution losses require active_log_probs"
-                                )
-                            reusable_draft_log_probs = (
-                                active_log_probs
-                                if all_rows
-                                else active_log_probs[distribution_mask]
+                            acceptance_target = (1.0 - joint_tv.detach()).clamp(
+                                0.0, 1.0
                             )
-                    (
-                        local_l1_sum,
-                        local_l1_den,
-                        local_conf_sum,
-                        local_conf_den,
-                        confidence_accept_sum,
-                        confidence_pred_sum,
-                        local_lk_sum,
-                        local_lk_den,
-                        lk_diagnostics,
-                    ) = self._compute_distribution_losses_for_active(
-                        active_hidden=(
-                            active_hidden
-                            if all_rows
-                            else active_hidden[distribution_mask]
-                        ),
-                        active_prev_tokens=(
-                            active_prev_tokens
-                            if all_rows
-                            else active_prev_tokens[distribution_mask]
-                        ),
-                        active_target_hidden=(
-                            active_target_hidden
-                            if all_rows
-                            else active_target_hidden[distribution_mask]
-                        ),
-                        active_weights=(
-                            distribution_loss_weights
-                            if all_rows
-                            else distribution_loss_weights[distribution_mask]
-                        ),
-                        lm_head_weight=lm_head_weight,
-                        use_fused=use_fused_loss,
-                        active_draft_logits=reusable_draft_logits,
-                        active_draft_log_probs=reusable_draft_log_probs,
-                        active_target_logits=(
-                            active_target_logits
-                            if all_rows
-                            else (
-                                active_target_logits[distribution_mask]
-                                if active_target_logits is not None
-                                else None
-                            )
-                        ),
-                        preselected_lk_weight=preselected_lk_weight,
+                        (
+                            local_conf_sum,
+                            local_conf_den,
+                            confidence_accept_sum,
+                            confidence_pred_sum,
+                        ) = self._compute_confidence_loss_terms(
+                            hidden_chunk=active_hidden,
+                            prev_chunk=active_prev_tokens,
+                            weights_chunk=dist_weights,
+                            acceptance_target=acceptance_target,
+                            expected_shape=tuple(joint_tv.shape),
+                        )
+                else:
+                    finite_target_hidden = torch.isfinite(active_target_hidden).all(
+                        dim=-1
                     )
+                    distribution_mask = finite_loss & finite_target_hidden
+                    if distribution_mask.any():
+                        all_rows = bool(distribution_mask.all())
+                        reusable_draft_logits = None
+                        reusable_draft_log_probs = None
+                        # Full-vocab CE already normalizes the complete LM head and Markov
+                        # bias. Restricted/sampled CE must rebuild full-vocab probabilities
+                        # for the L1 and confidence targets inside the loss helper.
+                        if restricted_vocab is None:
+                            if use_fused_loss:
+                                reusable_draft_logits = (
+                                    active_logits
+                                    if all_rows
+                                    else active_logits[distribution_mask]
+                                )
+                            else:
+                                if active_log_probs is None:
+                                    raise ValueError(
+                                        "DSpark distribution losses require active_log_probs"
+                                    )
+                                reusable_draft_log_probs = (
+                                    active_log_probs
+                                    if all_rows
+                                    else active_log_probs[distribution_mask]
+                                )
+                        (
+                            local_l1_sum,
+                            local_l1_den,
+                            local_conf_sum,
+                            local_conf_den,
+                            confidence_accept_sum,
+                            confidence_pred_sum,
+                            local_lk_sum,
+                            local_lk_den,
+                            lk_diagnostics,
+                        ) = self._compute_distribution_losses_for_active(
+                            active_hidden=(
+                                active_hidden
+                                if all_rows
+                                else active_hidden[distribution_mask]
+                            ),
+                            active_prev_tokens=(
+                                active_prev_tokens
+                                if all_rows
+                                else active_prev_tokens[distribution_mask]
+                            ),
+                            active_target_hidden=(
+                                active_target_hidden
+                                if all_rows
+                                else active_target_hidden[distribution_mask]
+                            ),
+                            active_weights=(
+                                distribution_loss_weights
+                                if all_rows
+                                else distribution_loss_weights[distribution_mask]
+                            ),
+                            lm_head_weight=lm_head_weight,
+                            use_fused=use_fused_loss,
+                            active_draft_logits=reusable_draft_logits,
+                            active_draft_log_probs=reusable_draft_log_probs,
+                            active_target_logits=(
+                                active_target_logits
+                                if all_rows
+                                else (
+                                    active_target_logits[distribution_mask]
+                                    if active_target_logits is not None
+                                    else None
+                                )
+                            ),
+                            preselected_lk_weight=preselected_lk_weight,
+                        )
                 if preselected_ce_scale is None:
                     l1_loss = (
                         local_l1_sum / local_l1_den.clamp(min=1e-6)
@@ -1601,26 +1839,36 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 device=device,
             )
             if active_logits is not None and active_targets.numel() > 0:
-                if restricted_vocab is not None:
-                    pred_local = active_logits.argmax(dim=-1)
-                    pred_tokens = restricted_vocab[pred_local]
-                    topk = min(5, int(restricted_vocab.numel()))
-                    top_tokens = restricted_vocab[
-                        active_logits.topk(topk, dim=-1).indices
-                    ]
-                else:
-                    pred_tokens = active_logits.argmax(dim=-1)
-                    topk = min(5, active_logits.shape[-1])
-                    top_tokens = active_logits.topk(topk, dim=-1).indices
-                active_correct = pred_tokens.eq(active_targets)
+                metric_targets = (
+                    active_ce_targets
+                    if restricted_vocab is not None
+                    else active_targets
+                )
+                pred_local = (
+                    fused_draft_argmax
+                    if fused_draft_argmax is not None
+                    else active_logits.argmax(dim=-1)
+                )
+                active_correct = pred_local.eq(metric_targets)
                 correct[active_mask] = active_correct
                 top1_correct = active_correct.float().sum()
-                top5_correct = (
-                    top_tokens.eq(active_targets.unsqueeze(-1))
-                    .any(dim=-1)
-                    .float()
-                    .sum()
-                )
+                if fused_top5_hit is None and self.fast_logits_metrics:
+                    # Match the fused rank rule: among equal logits, smaller vocabulary IDs rank first.
+                    labels = metric_targets.unsqueeze(-1)
+                    target_logit = active_logits.gather(-1, labels.clamp_min(0))
+                    columns = torch.arange(active_logits.size(-1), device=device)
+                    higher = (active_logits > target_logit) | (
+                        (active_logits == target_logit) & (columns < labels)
+                    )
+                    rank = higher.sum(dim=-1, dtype=torch.int32)
+                    fused_top5_hit = (metric_targets >= 0) & (rank < 5)
+                if fused_top5_hit is None:
+                    topk = min(5, active_logits.size(-1))
+                    top_ids = active_logits.topk(topk, dim=-1).indices
+                    fused_top5_hit = top_ids.eq(metric_targets.unsqueeze(-1)).any(
+                        dim=-1
+                    )
+                top5_correct = fused_top5_hit.float().sum()
                 quality_token_count = active_targets.new_tensor(
                     float(active_targets.numel()), dtype=torch.float32
                 )
@@ -2153,6 +2401,13 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
         clip = training_cfg.get("hidden_state_clip_value", 1.0e4)
         return DSparkTrainingModel(
             draft_model=draft_model,
+            fused_joint_ce_tv=bool(training_cfg.get("dspark_fused_joint_ce_tv", False)),
+            fast_logits_metrics=bool(
+                training_cfg.get("dspark_fast_logits_metrics", False)
+            ),
+            inplace_logits_grad=bool(
+                training_cfg.get("dspark_inplace_logits_grad", False)
+            ),
             verifier_norm=verifier_norm,
             target_hidden_clip_value=float(clip)
             if clip is not None and float(clip) > 0

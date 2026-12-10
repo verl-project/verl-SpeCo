@@ -19,8 +19,11 @@ torch = pytest.importorskip("torch")
 
 from verl_speco.ops.dspark_fused_loss import (
     fused_label_cross_entropy,
+    fused_label_cross_entropy_with_metrics,
     fused_loss_capability,
     fused_total_variation,
+    fused_total_variation_and_label_ce_with_metrics,
+    fused_total_variation_and_teacher_ce_with_metrics,
 )
 
 
@@ -113,3 +116,170 @@ def test_joint_teacher_ce_matches_weighted_eager_specopd(use_l1) -> None:
     torch.testing.assert_close(out[0], out[1], atol=3e-5, rtol=3e-5)
     assert out[1][2][1, 1:].abs().sum() == 0
     assert p.grad is None
+
+
+def test_fused_label_ce_with_metrics_matches_eager_including_ties() -> None:
+    device = _accelerator_device()
+    capability = fused_loss_capability(device)
+    if not capability.available:
+        pytest.skip(capability.reason)
+    torch.manual_seed(31)
+    vocab = 5000  # Spans multiple NPU tiles (MAX_FUSED_SIZE_NPU=4096).
+    logits = torch.randn(4, vocab, device=device, requires_grad=True)
+    with torch.no_grad():
+        logits[3].zero_()  # All-tie row: only indices 0..4 are top-5.
+    labels = torch.tensor([0, 4100, vocab - 1, 10], device=device, dtype=torch.long)
+
+    fused_logits = logits.detach().clone().requires_grad_(True)
+    eager = torch.nn.functional.cross_entropy(logits.float(), labels, reduction="none")
+    fused, metrics = fused_label_cross_entropy_with_metrics(
+        fused_logits, labels, validate_labels=False
+    )
+    grad = torch.tensor([0.5, 1.0, 0.25, 0.0], device=device)
+    eager.backward(grad)
+    fused.backward(grad)
+
+    torch.testing.assert_close(fused, eager, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(fused_logits.grad, logits.grad, atol=2e-5, rtol=2e-5)
+    assert torch.equal(metrics["draft_argmax"], logits.detach().argmax(dim=-1))
+    top5_ref = logits.detach().topk(5, dim=-1).indices.eq(labels.unsqueeze(-1)).any(dim=-1)
+    assert torch.equal(metrics["top5_hit"][:3], top5_ref[:3])
+    assert metrics["top5_hit"][3].item() is False
+
+
+@pytest.mark.parametrize("ce_source", ["labels", "teacher"])
+@pytest.mark.parametrize("return_metrics", [True, False])
+def test_joint_fused_ce_tv_with_metrics_matches_eager(
+    ce_source: str, return_metrics: bool
+) -> None:
+    device = _accelerator_device()
+    capability = fused_loss_capability(device)
+    if not capability.available:
+        pytest.skip(capability.reason)
+    torch.manual_seed(42)
+    vocab = 5000  # Spans multiple NPU tiles (MAX_FUSED_SIZE_NPU=4096).
+    eager_draft = torch.randn(3, vocab, device=device, requires_grad=True)
+    fused_draft = eager_draft.detach().clone().requires_grad_(True)
+    target = torch.randn(3, vocab, device=device)
+    labels = torch.tensor([5, 4200, vocab - 1], device=device, dtype=torch.long)
+
+    ce_labels = labels if ce_source == "labels" else target.argmax(dim=-1)
+    eager_ce = torch.nn.functional.cross_entropy(
+        eager_draft.float(), ce_labels, reduction="none"
+    )
+    eager_dp = torch.softmax(eager_draft.float(), dim=-1)
+    eager_tp = torch.softmax(target.float(), dim=-1)
+    eager_tv = 0.5 * (eager_dp - eager_tp).abs().sum(dim=-1)
+    eager_total = (0.1 * eager_ce + 0.9 * 2.0 * eager_tv).mean()
+    eager_total.backward()
+
+    if ce_source == "labels":
+        tv, ce, metrics = fused_total_variation_and_label_ce_with_metrics(
+            fused_draft,
+            target,
+            labels,
+            average_ties=False,
+            validate_labels=False,
+            return_metrics=return_metrics,
+        )
+    else:
+        tv, ce, metrics = fused_total_variation_and_teacher_ce_with_metrics(
+            fused_draft,
+            target,
+            average_ties=False,
+            return_metrics=return_metrics,
+        )
+        assert torch.equal(metrics["target_argmax"], ce_labels)
+    fused_total = (0.1 * ce + 0.9 * 2.0 * tv).mean()
+    fused_total.backward()
+
+    torch.testing.assert_close(ce, eager_ce, atol=3e-5, rtol=3e-5)
+    torch.testing.assert_close(tv, eager_tv, atol=3e-5, rtol=3e-5)
+    torch.testing.assert_close(
+        fused_draft.grad, eager_draft.grad, atol=3e-5, rtol=3e-5
+    )
+    if return_metrics:
+        assert torch.equal(metrics["draft_argmax"], eager_draft.detach().argmax(dim=-1))
+        top5_ref = (
+            eager_draft.detach()
+            .topk(5, dim=-1)
+            .indices.eq(ce_labels.unsqueeze(-1))
+            .any(dim=-1)
+        )
+        assert torch.equal(metrics["top5_hit"], top5_ref)
+        greedy_ref = eager_tp.gather(
+            -1, metrics["draft_argmax"].unsqueeze(-1)
+        ).squeeze(-1)
+        greedy_opt = torch.exp(
+            target.gather(-1, metrics["draft_argmax"].unsqueeze(-1))
+            .squeeze(-1)
+            .float()
+            - metrics["lse_t"]
+        )
+        torch.testing.assert_close(greedy_opt, greedy_ref, atol=3e-5, rtol=3e-5)
+    else:
+        assert "draft_argmax" not in metrics
+        assert "top5_hit" not in metrics
+        if ce_source == "labels":
+            assert metrics == {}
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("mode", ["ce", "ce_metrics", "tv", "joint_label", "joint_teacher"])
+def test_inplace_fused_losses_overwrite_logits_and_match_out_of_place(
+    dtype: torch.dtype, mode: str
+) -> None:
+    device = _accelerator_device()
+    capability = fused_loss_capability(device)
+    if not capability.available:
+        pytest.skip(capability.reason)
+    torch.manual_seed(53)
+    vocab = 5000  # Spans multiple NPU tiles (MAX_FUSED_SIZE_NPU=4096).
+    hidden = torch.randn(4, 16, device=device, dtype=dtype, requires_grad=True)
+    weight = torch.randn(vocab, 16, device=device, dtype=dtype)
+    target = torch.randn(4, vocab, device=device, dtype=dtype)
+    labels = torch.tensor([0, 4100, vocab - 1, 7], device=device, dtype=torch.long)
+    row_weights = torch.tensor([0.5, 1.0, 0.25, 0.0], device=device, dtype=torch.float32)
+
+    def _run(inplace: bool):
+        h = hidden.detach().clone().requires_grad_(True)
+        logits = torch.nn.functional.linear(h, weight)
+        orig_ptr = logits.data_ptr()
+        captured_grad: dict[str, torch.Tensor] = {}
+        logits.register_hook(lambda g: captured_grad.setdefault("grad", g))
+        if mode == "ce":
+            loss = (
+                fused_label_cross_entropy(logits, labels, inplace=inplace) * row_weights
+            ).sum()
+        elif mode == "ce_metrics":
+            ce, _ = fused_label_cross_entropy_with_metrics(
+                logits, labels, inplace=inplace
+            )
+            loss = (ce * row_weights).sum()
+        elif mode == "tv":
+            loss = (
+                fused_total_variation(logits, target, inplace=inplace) * row_weights
+            ).sum()
+        elif mode == "joint_label":
+            tv, ce, _ = fused_total_variation_and_label_ce_with_metrics(
+                logits, target, labels, return_metrics=True, inplace=inplace
+            )
+            loss = ((0.1 * ce + 0.9 * 2.0 * tv) * row_weights).sum()
+        else:
+            tv, ce, _ = fused_total_variation_and_teacher_ce_with_metrics(
+                logits, target, return_metrics=True, inplace=inplace
+            )
+            loss = ((0.1 * ce + 0.9 * 2.0 * tv) * row_weights).sum()
+        loss.backward()
+        return loss.detach(), h.grad.detach(), captured_grad["grad"].detach(), orig_ptr
+
+    ref_loss, ref_h_grad, ref_logits_grad, ref_ptr = _run(inplace=False)
+    inp_loss, inp_h_grad, inp_logits_grad, inp_ptr = _run(inplace=True)
+
+    assert ref_logits_grad.data_ptr() != ref_ptr
+    assert inp_logits_grad.data_ptr() == inp_ptr
+    atol = 1e-5 if dtype == torch.float32 else 2e-2
+    rtol = 1e-5 if dtype == torch.float32 else 2e-2
+    torch.testing.assert_close(inp_loss, ref_loss, atol=atol, rtol=rtol)
+    torch.testing.assert_close(inp_logits_grad, ref_logits_grad, atol=atol, rtol=rtol)
+    torch.testing.assert_close(inp_h_grad, ref_h_grad, atol=atol, rtol=rtol)

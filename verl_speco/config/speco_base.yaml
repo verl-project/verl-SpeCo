@@ -496,6 +496,16 @@ actor_rollout_ref:
         dspark_response_window_sampling: false
         # Reserve these rows from the old-logprob window budget for real context.
         oldlogprob_prefix_context_rows: 0
+        # Fuse CE + TV into one Triton forward/backward pass and compute greedy confidence
+        # targets from target log-sum-exp without materializing fp32 full-vocab target_probs.
+        dspark_fused_joint_ce_tv: false
+        # Compute draft argmax and exact top-5 hits inside the fused loss kernel
+        # to avoid redundant full-vocab argmax/topk scans.
+        dspark_fast_logits_metrics: false
+        # Overwrite forward logits in-place during fused loss backward when logits
+        # have a single autograd consumer (joint fused CE+TV, pure fused CE, or
+        # restricted/sampled fused CE). Safely skipped on shared CE+TV paths.
+        dspark_inplace_logits_grad: false
         dspark_loss_decay_gamma: 7.0
         # Hard pool: lowest request acceptance lengths among eligible scored rows.
         dspark_hard_candidate_ratio: 0.0
@@ -558,6 +568,10 @@ actor_rollout_ref:
         # Sampled draft anchors per step. 512 is memory-heavy under EP+DDP (the
         # reference reports OOM); lower it (e.g. 256 or 4) if you hit OOM.
         dsv4_dspark_num_anchors: 512
+        # null inherits dspark_fused_joint_ce_tv / dspark_fast_logits_metrics / dspark_inplace_logits_grad.
+        dsv4_dspark_fused_joint_ce_tv: null
+        dsv4_dspark_fast_logits_metrics: null
+        dsv4_dspark_inplace_logits_grad: null
         dsv4_dspark_loss_decay_gamma: 7.0
         dsv4_dspark_hidden_size: null
         dsv4_dspark_weight_dtype: bfloat16  # target dtype for dequantized weights: bfloat16|float16|float32 (int8 is rejected: post-dequant int8 cannot train)

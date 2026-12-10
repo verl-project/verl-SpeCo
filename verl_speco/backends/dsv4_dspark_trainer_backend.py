@@ -707,6 +707,21 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             distribution_loss_impl=str(
                 training_cfg.get("dsv4_dspark_distribution_loss_impl", "auto")
             ),
+            fused_joint_ce_tv=bool(
+                training_cfg.get("dspark_fused_joint_ce_tv", False)
+                if training_cfg.get("dsv4_dspark_fused_joint_ce_tv") is None
+                else training_cfg.get("dsv4_dspark_fused_joint_ce_tv")
+            ),
+            fast_logits_metrics=bool(
+                training_cfg.get("dspark_fast_logits_metrics", False)
+                if training_cfg.get("dsv4_dspark_fast_logits_metrics") is None
+                else training_cfg.get("dsv4_dspark_fast_logits_metrics")
+            ),
+            inplace_logits_grad=bool(
+                training_cfg.get("dspark_inplace_logits_grad", False)
+                if training_cfg.get("dsv4_dspark_inplace_logits_grad") is None
+                else training_cfg.get("dsv4_dspark_inplace_logits_grad")
+            ),
             # Without an explicit ``ce_target_source`` the training model defaults
             # to dataset labels, silently ignoring a configured target_argmax CE
             # even though the target head and aux-plus-last layout are set up.

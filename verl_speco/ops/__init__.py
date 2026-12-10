@@ -16,13 +16,21 @@
 from verl_speco.ops.dspark_fused_loss import (
     FusedLossCapability,
     fused_label_cross_entropy,
+    fused_label_cross_entropy_with_metrics,
     fused_loss_capability,
     fused_total_variation,
+    fused_total_variation_and_label_ce_with_metrics,
+    fused_total_variation_and_teacher_ce,
+    fused_total_variation_and_teacher_ce_with_metrics,
 )
 
 __all__ = [
     "FusedLossCapability",
     "fused_label_cross_entropy",
+    "fused_label_cross_entropy_with_metrics",
     "fused_loss_capability",
     "fused_total_variation",
+    "fused_total_variation_and_label_ce_with_metrics",
+    "fused_total_variation_and_teacher_ce",
+    "fused_total_variation_and_teacher_ce_with_metrics",
 ]
