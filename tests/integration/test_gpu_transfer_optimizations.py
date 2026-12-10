@@ -38,6 +38,31 @@ def _bits(tensor):
     return tensor.detach().contiguous().reshape(-1).view(torch.uint8)
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_versioned_head_preserves_wire_bytes_and_isolation(tmp_path, legacy):
+    from verl_speco.integration.tensor_wire import load_versioned_head, save_versioned_head
+
+    weight = torch.tensor([0, -32768, 32705, 1], dtype=torch.int16).view(torch.bfloat16)
+    expected = _bits(weight).clone()
+    payload = {"source_target_version": 7, "weight": None,
+               "head_wire": encode_cpu_tensors({"weight": weight}), "name": "lm_head"}
+    path = tmp_path / "7.pt"
+    if legacy:
+        torch.save(payload, path)
+    else:
+        save_versioned_head(path, payload)
+    weight.zero_()
+    restored = load_versioned_head(path, 7)
+    assert restored["name"] == "lm_head" and restored["weight"] is None
+    tensor = decode_cpu_tensors(restored["head_wire"])["weight"]
+    assert torch.equal(_bits(tensor), expected)
+    tensor.zero_()
+    fresh = load_versioned_head(path, 7)
+    assert torch.equal(_bits(decode_cpu_tensors(fresh["head_wire"])["weight"]), expected)
+    with pytest.raises(RuntimeError, match="version mismatch"):
+        load_versioned_head(path, 8)
+
+
 @pytest.mark.parametrize(
     "dtype", [torch.float32, torch.float16, torch.bfloat16, torch.int64, torch.bool]
 )

@@ -772,15 +772,21 @@ class DrafterBaseTrainer:
             self.config.rollout.drafter.training.get("data_buffer_max_size", 10000)
         )
         # Only store hidden states in buffer if we're collecting them during generation
-        collect_hidden_states_from_sgl = bool(
-            self.config.rollout.drafter.training.get(
-                "collect_hidden_states_from_sgl", False
+        collect_hidden_states_from_rollout = bool(
+            (
+                self.config.rollout.drafter.training.get(
+                    "collect_hidden_states_from_vllm", False
+                )
+                or self.config.rollout.drafter.training.get(
+                    "collect_hidden_states_from_sgl", False
+                )
             )
         )
 
         # DataBuffer define
         self.data_buffer = DataBuffer(
-            max_size=buffer_max_size, store_hidden_states=collect_hidden_states_from_sgl
+            max_size=buffer_max_size,
+            store_hidden_states=collect_hidden_states_from_rollout,
         )
 
         self.criterion = SmoothL1Loss(reduction="none")
@@ -807,12 +813,18 @@ class DrafterBaseTrainer:
         self._pending_target_lm_head_source_vocab_size: int | None = None
         self._pending_target_lm_head_chunked_apply = False
         self._target_lm_head_weight_step: int | None = None
+        self.opd_drafter_revision: int | None = None
         # Version currently materialized in the backend target head. Keep this
         # separate from ``_target_lm_head_weight_step``: the latter is also set
         # when a deferred CPU snapshot is merely staged.
         self._applied_target_lm_head_weight_step: int | None = None
         self._target_lm_head_snapshots: dict[int, dict[str, Any]] = {}
         self._target_lm_head_snapshot_limit = 2
+        self._rollout_versioned_heads = bool(
+            self.config.rollout.drafter.training.get(
+                "collect_hidden_states_from_vllm", False
+            )
+        )
         self._protected_target_lm_head_versions: set[int] = set()
         self._active_training_reservation_id: str | None = None
         self._active_training_target_version: int | None = None
@@ -1333,6 +1345,7 @@ class DrafterBaseTrainer:
         return training_cfg.get(f"dflash_{suffix}", default)
 
     def reset_training_metrics(self) -> None:
+        self._opd_replay_filter_counts: dict[str, int] = {}
         self._training_metric_sums = {}
         self._training_metric_steps = 0
         self._training_sample_draws = 0
@@ -1341,7 +1354,10 @@ class DrafterBaseTrainer:
     def get_training_metrics(self) -> dict[str, float]:
         sums = dict(self._training_metric_sums)
         steps = max(int(self._training_metric_steps), 1)
-        metrics: dict[str, float] = {}
+        metrics: dict[str, float] = {
+            f"opd/{key}": float(value)
+            for key, value in getattr(self, "_opd_replay_filter_counts", {}).items()
+        }
         for key, value in sums.items():
             if key.startswith("timing_s/drafter_"):
                 metrics[key] = value
@@ -3398,13 +3414,55 @@ class DrafterBaseTrainer:
         source_vocab_size: Optional[int] = None,
         defer_device_apply: bool = False,
         protected_target_versions: tuple[int, ...] | None = None,
+        source_target_version: int | None = None,
     ) -> dict[str, Any]:
         """Update the frozen target lm_head used by last-hidden drafter training."""
         if weight is None or not torch.is_tensor(weight):
             return {"accepted": False, "applied": False, "reason": "missing_weight"}
 
+        versioned_rollout = getattr(self, "_rollout_versioned_heads", False)
+        if versioned_rollout and global_step is not None:
+            existing = self._target_lm_head_snapshots.get(int(global_step))
+            if (
+                existing is not None
+                and existing.get("source_target_version") != source_target_version
+            ):
+                raise RuntimeError(
+                    "Conflicting target source version for cached rollout head"
+                )
+            if existing is not None:
+                incoming_rows = None
+                if row_indices is not None:
+                    incoming_rows = (
+                        torch.as_tensor(row_indices).detach().cpu().long().reshape(-1)
+                    )
+                previous_rows = existing["row_indices"]
+                same_rows = (previous_rows is None and incoming_rows is None) or (
+                    previous_rows is not None
+                    and incoming_rows is not None
+                    and torch.equal(previous_rows, incoming_rows)
+                )
+                if (
+                    not torch.equal(existing["weight"], weight.detach().cpu())
+                    or not same_rows
+                    or existing["source_vocab_size"]
+                    != (
+                        int(source_vocab_size)
+                        if source_vocab_size is not None
+                        else None
+                    )
+                ):
+                    raise RuntimeError(
+                        "Conflicting target LM heads for the same rollout version"
+                    )
         weight_shape = tuple(weight.shape)
         self._pending_target_lm_head_weight = weight.detach().cpu().contiguous()
+        if versioned_rollout:
+            # CPU exports may alias reusable transport buffers. Own the bytes
+            # before the actor can mutate or recycle the exported payload.
+            self._pending_target_lm_head_weight = (
+                self._pending_target_lm_head_weight.clone()
+            )
         if row_indices is not None and torch.is_tensor(row_indices):
             self._pending_target_lm_head_row_indices = (
                 row_indices.detach().cpu().long().reshape(-1).contiguous()
@@ -3417,6 +3475,10 @@ class DrafterBaseTrainer:
             )
         else:
             self._pending_target_lm_head_row_indices = None
+        if versioned_rollout and self._pending_target_lm_head_row_indices is not None:
+            self._pending_target_lm_head_row_indices = (
+                self._pending_target_lm_head_row_indices.clone()
+            )
         self._pending_target_lm_head_source_vocab_size = (
             int(source_vocab_size) if source_vocab_size is not None else None
         )
@@ -3425,13 +3487,16 @@ class DrafterBaseTrainer:
         # A newly received payload may replace an earlier snapshot with the
         # same logical step. Force one apply before that version can train.
         self._applied_target_lm_head_weight_step = None
-        if global_step is not None and getattr(self, "_bubble_time_enabled", False):
+        if global_step is not None and (
+            getattr(self, "_bubble_time_enabled", False) or versioned_rollout
+        ):
             version = int(global_step)
             if protected_target_versions is not None:
                 self._protected_target_lm_head_versions = {
                     int(item) for item in protected_target_versions
                 }
             self._target_lm_head_snapshots[version] = {
+                "source_target_version": source_target_version,
                 "weight": self._pending_target_lm_head_weight,
                 "row_indices": self._pending_target_lm_head_row_indices,
                 "source_vocab_size": self._pending_target_lm_head_source_vocab_size,
@@ -3441,6 +3506,17 @@ class DrafterBaseTrainer:
                 getattr(self, "_protected_target_lm_head_versions", ())
             )
             protected_versions.update(getattr(self, "_training_replay_sessions", {}))
+            if versioned_rollout:
+                # The snapshot count is a soft cache limit: live sample owners
+                # take precedence. Recompute owners instead of pinning forever.
+                retained_items = list(getattr(self, "collected_data", ()))
+                if getattr(self, "use_data_buffer", False):
+                    retained_items.extend(self.data_buffer.get_available_data())
+                protected_versions.update(
+                    int(item["target_version"])
+                    for item in retained_items
+                    if item.get("target_version") is not None
+                )
             active_version = getattr(self, "_active_training_target_version", None)
             if active_version is not None:
                 protected_versions.add(active_version)
@@ -3461,8 +3537,31 @@ class DrafterBaseTrainer:
             else None
         )
         pending_source_vocab_size = self._pending_target_lm_head_source_vocab_size
+        prepare_on_host = False
+        if (
+            defer_device_apply
+            and versioned_rollout
+            and getattr(self, "_bubble_time_enabled", False)
+            and global_step is not None
+            and getattr(self, "_active_training_target_version", None) is None
+            and self._pending_target_lm_head_row_indices is None
+            and (
+                not protected_target_versions
+                or int(global_step) in protected_target_versions
+            )
+        ):
+            head = self._target_lm_head_module()
+            prepare_on_host = (
+                head is not None
+                and head.weight.device.type == "cpu"
+                and tuple(head.weight.shape) == weight_shape
+            )
+        # Prepare the dense CPU head during prefetch. Activation still moves
+        # the head to the device after the training lease is acquired.
         applied = (
-            False if defer_device_apply else self._apply_pending_target_lm_head_weight()
+            self._apply_pending_target_lm_head_weight()
+            if not defer_device_apply or prepare_on_host
+            else False
         )
         return {
             "accepted": True,
@@ -4322,24 +4421,24 @@ class DrafterBaseTrainer:
             if cpu_target_logz.dim() == 1:
                 cpu_target_logz = cpu_target_logz.unsqueeze(0)
 
+        window_loss_mask = batch.get("speco_window_loss_mask")
+        if window_loss_mask is not None:
+            if (
+                not torch.is_tensor(window_loss_mask)
+                or window_loss_mask.dtype != torch.bool
+                or window_loss_mask.shape != cpu_input_ids.shape
+            ):
+                raise ValueError(
+                    "DSpark window loss mask must be boolean and aligned to input IDs"
+                )
+            window_loss_mask = window_loss_mask.detach().cpu()
+
         batch_size = cpu_input_ids.size(0)
 
         input_seq_length = cpu_input_ids.size(1)
         hidden_seq_length = cpu_h_states.size(1)
         if min(input_seq_length, hidden_seq_length) <= 0:
             return False
-
-        cpu_window_loss_mask = batch.get("speco_window_loss_mask")
-        if cpu_window_loss_mask is not None:
-            if (
-                not torch.is_tensor(cpu_window_loss_mask)
-                or cpu_window_loss_mask.shape != cpu_input_ids.shape
-                or cpu_window_loss_mask.dtype != torch.bool
-            ):
-                raise ValueError(
-                    "Actor window loss mask must be boolean and aligned to the input IDs"
-                )
-            cpu_window_loss_mask = cpu_window_loss_mask.to("cpu", dtype=torch.float32)
 
         model_config = getattr(self, "model_config", None)
         pad_id = int(
@@ -4390,17 +4489,22 @@ class DrafterBaseTrainer:
                 batch.get("hidden_position_start"), i
             )
             uses_hidden_positions = hidden_positions_item is not None
-            require_sglang_positions = bool(
-                self.config.rollout.drafter.training.get(
-                    "collect_hidden_states_from_sgl", False
+            require_rollout_positions = bool(
+                (
+                    self.config.rollout.drafter.training.get(
+                        "collect_hidden_states_from_vllm", False
+                    )
+                    or self.config.rollout.drafter.training.get(
+                        "collect_hidden_states_from_sgl", False
+                    )
                 )
             )
-            if require_sglang_positions and (
+            if require_rollout_positions and (
                 hidden_positions_item is None
                 or int(hidden_positions_item.numel()) != hidden_seq_length
             ):
                 logger.warning(
-                    "[Rank %s] Drop drafter sample: missing or mismatched SGLang hidden positions "
+                    "[Rank %s] Drop drafter sample: missing or mismatched rollout hidden positions "
                     "sample=%s hidden_rows=%s positions=%s",
                     self.rank,
                     i,
@@ -4574,9 +4678,7 @@ class DrafterBaseTrainer:
                 continue
 
             full_loss_mask = torch.zeros(input_seq_length, dtype=torch.float32)
-            if cpu_window_loss_mask is not None:
-                full_loss_mask = cpu_window_loss_mask[i]
-            elif cpu_prompts is not None and cpu_responses is not None:
+            if cpu_prompts is not None and cpu_responses is not None:
                 prompt_len = min(cpu_prompts[i].numel(), input_seq_length)
                 response_len = min(
                     cpu_responses[i].numel(), max(0, input_seq_length - prompt_len)
@@ -4594,6 +4696,8 @@ class DrafterBaseTrainer:
                 ).float()
             else:
                 full_loss_mask[:] = 1.0
+            if window_loss_mask is not None:
+                full_loss_mask.copy_(window_loss_mask[i])
 
             target_logprobs_item = None
             target_start = None
@@ -5031,6 +5135,25 @@ class DrafterBaseTrainer:
             # 同步 DataBuffer
             data_item["step"] = int(self.current_rl_step)
             data_item["target_version"] = int(self.current_rl_step)
+            if batch.get("hidden_source") == "vllm_rollout":
+                # Keep source provenance distinct from the existing scheduler
+                # target-head key. Never infer one version from the other.
+                data_item["hidden_source"] = "vllm_rollout"
+                data_item["source_target_version"] = _batch_item_int(
+                    batch.get("target_version"), i
+                )
+                data_item["source_global_step"] = _batch_item_int(
+                    batch.get("global_step"), i
+                )
+                data_item["_speco_sample_id"] = _batch_item_value(
+                    batch.get("_speco_sample_id"), i
+                )
+                data_item["source_drafter_revision_min"] = _batch_item_int(
+                    batch.get("_speco_drafter_revision_min"), i
+                )
+                data_item["source_drafter_revision_max"] = _batch_item_int(
+                    batch.get("_speco_drafter_revision_max"), i
+                )
             if self.use_data_buffer:
                 added = self.data_buffer.add_batch(data_item)
 
@@ -5273,6 +5396,25 @@ class DrafterBaseTrainer:
         *,
         sample_index: int | None = None,
     ) -> list[dict[str, Any]]:
+        if getattr(self, "_rollout_versioned_heads", False):
+            head = (
+                self._target_lm_head_snapshots.get(self._target_lm_head_weight_step, {})
+                if self._target_lm_head_weight_step is not None
+                else {}
+            )
+            source = head.get("source_target_version")
+            if available_data and source is None:
+                raise RuntimeError(
+                    "Rollout training requires a cached LM head with an explicit source target version; "
+                    "refusing to substitute the current head"
+                )
+            if source is not None:
+                available_data = [
+                    item
+                    for item in available_data
+                    if item.get("hidden_source") == "vllm_rollout"
+                    and item.get("source_target_version") == source
+                ]
         if len(available_data) <= batch_size:
             return list(available_data)
 
@@ -5787,6 +5929,7 @@ class DrafterBaseTrainer:
                 available_data = self.data_buffer.get_data_from_last_n_steps(
                     buffer_steps
                 )
+            available_data = self._filter_opd_training_data(available_data)
             # Filter out items that are already in the active accumulation set, if any.
             if len(available_data) < effective_batch_size:
                 if len(available_data) >= min_items_for_batch:
@@ -5812,6 +5955,7 @@ class DrafterBaseTrainer:
                 min_sample_step=min_sample_step,
                 max_sample_step=max_sample_step,
             )
+            current_step_data = self._filter_opd_training_data(current_step_data)
             if len(current_step_data) < effective_batch_size:
                 if len(current_step_data) >= min_items_for_batch:
                     items = current_step_data
@@ -6930,6 +7074,73 @@ class DrafterBaseTrainer:
             if min_step <= int(item.get("step", current_step)) <= max_step
         ]
 
+    def _filter_opd_training_data(self, items, *, record_counts=True):
+        """Filter replay; count pool visits during batch preparation only.
+
+        Repeated optimizer attempts can inspect the same item again. These are
+        per-worker filter-visit counts, not unique or consumed sample counts.
+        Status/preflight callers must pass record_counts=False.
+        """
+        revision = getattr(self, "opd_drafter_revision", None)
+        if revision is None:
+            return items
+        from verl_speco.integration.verify_trace import TRACE_KEY, trace_staleness
+
+        from verl_speco.trainer.speco_ray_trainer import _get_nested
+
+        target = max(0, int(self.current_rl_step) - 1)
+        opd = (
+            _get_nested(
+                self.config, ("rollout", "drafter", "training", "drafter_opd"), {}
+            )
+            or {}
+        )
+        eligible = []
+        counts = (
+            self.__dict__.setdefault("_opd_replay_filter_counts", {})
+            if record_counts
+            else {}
+        )
+
+        def count(key):
+            if record_counts:
+                counts[key] = counts.get(key, 0) + 1
+
+        for item in items:
+            count("replay_candidates")
+            trace = item.get(TRACE_KEY)
+            # A buffer restored from older code may lack version evidence.
+            turns = trace.get("turns", [trace]) if trace else []
+            if (
+                not trace
+                or "target_revision_min" not in trace
+                or not turns
+                or any(
+                    "drafter_revision_min" not in turn
+                    or "drafter_revision_max" not in turn
+                    for turn in turns
+                )
+            ):
+                count("replay_skipped_legacy")
+                continue
+            try:
+                policy_lag, drafter_lag, _ = trace_staleness(
+                    trace, target_version=target, drafter_revision=revision
+                )
+            except ValueError as exc:
+                raise ValueError(
+                    f"Draft-OPD replay trace invalid at step={self.current_rl_step}, "
+                    f"request_id={item.get('request_id', item.get('_speco_vllm_request_id'))}: {exc}"
+                ) from exc
+            if policy_lag <= opd.get(
+                "max_policy_staleness", 0
+            ) and drafter_lag <= opd.get("max_drafter_staleness", 0):
+                eligible.append(item)
+                count("replay_eligible")
+            else:
+                count("replay_skipped_stale")
+        return eligible
+
     def prepare_training_batch(
         self,
         *,
@@ -6995,13 +7206,16 @@ class DrafterBaseTrainer:
             )
             if (
                 getattr(self, "_bubble_time_enabled", False)
-                and str(getattr(rollout_cfg, "name", "")).lower() == "sglang"
+                and (
+                    str(getattr(rollout_cfg, "name", "")).lower() == "sglang"
+                    or training_cfg.get("collect_hidden_states_from_vllm", False)
+                )
                 and not training_cfg.get(
                     "collect_hidden_states_from_old_logprob", False
                 )
                 and getattr(self, "_active_training_reservation_id", None) is None
             ):
-                # SGLang can commit more same-version samples while another
+                # Rollout engines can commit more same-version samples while another
                 # replica is still generating. Expand only at a plan boundary;
                 # never change an in-flight reservation or restart its sampler.
                 known_items = {id(item) for item in session["items"]}
@@ -7308,6 +7522,26 @@ class DrafterBaseTrainer:
                 current_step_data if selected_target_version is not None else []
             )
 
+        if getattr(self, "_rollout_versioned_heads", False):
+            selected_head = (
+                self._target_lm_head_snapshots.get(selected_target_version, {})
+                if selected_target_version is not None
+                else {}
+            )
+            source_version = selected_head.get("source_target_version")
+            trainable_data = [
+                item
+                for item in trainable_data
+                if source_version is not None
+                and item.get("hidden_source") == "vllm_rollout"
+                and item.get("source_target_version") == source_version
+            ]
+            if not trainable_data:
+                selected_target_version = None
+
+        trainable_data = self._filter_opd_training_data(
+            trainable_data, record_counts=False
+        )
         batch_size = max(int(self.batch_size), 1)
         trainable_samples = len(trainable_data)
         full_batches, remainder = divmod(trainable_samples, batch_size)
@@ -7378,6 +7612,9 @@ class DrafterBaseTrainer:
                 == int(self.current_rl_step)
             ]
 
+        eligible_items = self._filter_opd_training_data(
+            eligible_items, record_counts=False
+        )
         step_counts: dict[int, int] = {}
         for item in eligible_items:
             source_step = int(item.get("step", self.current_rl_step))
@@ -7778,7 +8015,9 @@ class DrafterBaseTrainer:
             training_cfg.get("collect_hidden_states_from_old_logprob", False)
         )
         if not (
-            collect_hidden_states_from_sgl or collect_hidden_states_from_old_logprob
+            collect_hidden_states_from_sgl
+            or collect_hidden_states_from_old_logprob
+            or training_cfg.get("collect_hidden_states_from_vllm", False)
         ):
             logger.debug(
                 f"[DrafterTrainer rank {self.rank}] Skipping training step {step} "
@@ -8794,7 +9033,38 @@ class DrafterBaseTrainer:
             ) from failures[0][1]
         return not failures
 
-    def local_writer_state(self, *, export: bool = False):
+    @staticmethod
+    def _writer_tensor_bytes(value, *, export=False):
+        if torch.is_tensor(value):
+            if export and value.device.type != "cpu":
+                raise RuntimeError("Writer migration requires CPU training state")
+            return value.numel() * value.element_size()
+        if isinstance(value, dict):
+            return sum(
+                DrafterBaseTrainer._writer_tensor_bytes(v, export=export)
+                for v in value.values()
+            )
+        if isinstance(value, (list, tuple, deque)):
+            return sum(
+                DrafterBaseTrainer._writer_tensor_bytes(v, export=export) for v in value
+            )
+        return 0
+
+    def prepare_writer_optimizer_size(self, version):
+        if (
+            self.optimizer is None
+            or self._training_active
+            or self._active_training_reservation_id
+        ):
+            return
+        self._writer_optimizer_size = (
+            (version, self.optimizer_steps_total, id(self.optimizer)),
+            self._writer_tensor_bytes(self.optimizer.state_dict()),
+        )
+
+    def local_writer_state(
+        self, *, export: bool = False, version=None, include_size=True
+    ):
         """Portable CPU shards for an equal-topology quota-boundary handoff."""
         if (
             self.model is None
@@ -8811,12 +9081,18 @@ class DrafterBaseTrainer:
             for p in parameters.values()
         ):
             return None
+        if not export and not include_size:
+            return {"device_resident": self._training_device_resident}
         parameter_names = {id(p): name for name, p in parameters.items()}
         groups = [
             [parameter_names[id(p)] for p in group["params"]]
             for group in self.optimizer.param_groups
         ]
-        optimizer = self.optimizer.state_dict()
+        cache_key = (version, self.optimizer_steps_total, id(self.optimizer))
+        cached_key, optimizer_bytes = getattr(self, "_writer_optimizer_size", (None, 0))
+        if export or cached_key != cache_key:
+            optimizer = self.optimizer.state_dict()
+            optimizer_bytes = self._writer_tensor_bytes(optimizer, export=export)
         buffers = {
             f"{prefix}.{name}".lstrip("."): buffer
             for prefix, module in self.model.named_modules()
@@ -8830,23 +9106,12 @@ class DrafterBaseTrainer:
             "sessions": getattr(self, "_training_replay_sessions", {}),
         }
 
-        def tensor_bytes(value):
-            if torch.is_tensor(value):
-                if export and value.device.type != "cpu":
-                    raise RuntimeError("Writer migration requires CPU training state")
-                return value.numel() * value.element_size()
-            if isinstance(value, dict):
-                return sum(tensor_bytes(v) for v in value.values())
-            if isinstance(value, (list, tuple, deque)):
-                return sum(tensor_bytes(v) for v in value)
-            return 0
-
         size = (
-            tensor_bytes(parameters)
-            + tensor_bytes(buffers)
-            + tensor_bytes(optimizer)
-            + tensor_bytes(snapshots)
-            + tensor_bytes(self.data_buffer.get_all_data())
+            self._writer_tensor_bytes(parameters, export=export)
+            + self._writer_tensor_bytes(buffers, export=export)
+            + optimizer_bytes
+            + self._writer_tensor_bytes(snapshots, export=export)
+            + self._writer_tensor_bytes(self.data_buffer.get_all_data(), export=export)
         )
         if not export:
             return {
@@ -8923,6 +9188,7 @@ class DrafterBaseTrainer:
             buffers = dict(self.model.named_buffers())
             for name, source in state["buffers"].items():
                 buffers[name].copy_(source)
+        self._writer_optimizer_size = None, 0
         self.optimizer.load_state_dict(deepcopy(state["optimizer"]))
         if self.lr_scheduler is not None and state["lr_scheduler"] is not None:
             self.lr_scheduler.load_state_dict(state["lr_scheduler"])

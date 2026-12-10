@@ -17,7 +17,7 @@ collect_hidden_states_from_old_logprob: true
 use_data_buffer: true
 sample_last_n_steps: 2
 hidden_state_window_tokens_per_sample: 2144
-speco_rollout_prefix_windows: true
+dspark_response_window_sampling: true
 oldlogprob_prefix_context_rows: 2048
 dspark_block_size: 16
 max_collect_samples_per_step_per_replica: 20

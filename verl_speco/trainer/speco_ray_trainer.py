@@ -61,6 +61,12 @@ from verl_speco.integration.rollout_idle_events import (
     reserve_rollout_training_resources,
     request_rollout_training_reclaim,
 )
+from verl_speco.integration.oldlogprob_prefix_alignment import (
+    DSPARK_RESPONSE_WINDOW_CONTEXT_TOKENS,
+    PrefixWindow,
+    resolve_dspark_block_size,
+    unpack_response_mask,
+)
 from verl_speco.integration.oldlogprob_runtime import (
     OLD_LOGPROB_AUX_LAYER_ID_SPACE_KEY,
     OLD_LOGPROB_SOURCE_BATCH_INDICES_KEY,
@@ -87,7 +93,6 @@ from verl_speco.integration.oldlogprob_layer_ids import (
     resolve_drafter_hidden_states_layout,
     resolve_oldlogprob_aux_layer_ids,
 )
-from verl_speco.integration.oldlogprob_prefix import PrefixWindow, unpack_response_mask
 from verl_speco.integration.sglang_adapter import (
     DRAFTER_SAMPLE_KEY,
     normalize_drafter_samples,
@@ -106,6 +111,7 @@ from verl_speco.integration.vllm_runtime import (
 )
 from verl_speco.rl_insight_bridge import trace_state as _rl_insight_trace_state
 from verl_speco.trainer.bubble_profiler import inject_bubble_metrics
+from verl_speco.trainer.collection_config import resolve_oldlogprob_window_train_rows
 from verl_speco.trainer.hard_sample_selection import partition_hard_candidates
 from verl_speco.trainer.standalone_resume import parse_bool_setting
 from verl_speco.trainer.scheduler import (
@@ -761,7 +767,7 @@ def _speco_set_generation_meta_flag(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
     key: str,
-    value: bool,
+    value: bool | int,
 ):
     """Set one request-scoped generation flag and return a restore callback."""
 
@@ -775,7 +781,7 @@ def _speco_set_generation_meta_flag(
         if not isinstance(meta_info, dict):
             continue
         previous = meta_info.get(key, missing)
-        meta_info[key] = bool(value)
+        meta_info[key] = int(value) if key == "_speco_collection_step" else bool(value)
 
         def restore(meta_info=meta_info, previous=previous) -> None:
             if previous is missing:
@@ -934,6 +940,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 finalize_submit=self.speco_finalize_rollout_features,
                 resolve=self._ray_get_if_needed,
                 phase_timing=self._speco_rollout_idle_worker_enabled(),
+                rollout_timings=lambda: self.__dict__.get(
+                    "_speco_reference_dispatch_timings"
+                ),
             )
         )
         self._speco_bind_publish_executor()
@@ -1013,6 +1022,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         return self._require_speco_worker_group().set_global_step(global_step)
 
     def speco_stage_rollout_features(self, requests: list[list[dict]]):
+        if os.getenv("SPECO_CAPTURE_STAGE_NUMPY") == "1":
+            from verl_speco.integration.tensor_wire import encode_rollout_requests
+
+            requests = encode_rollout_requests(requests)
         return self._require_speco_worker_group().stage_rollout_features(requests)
 
     def speco_commit_rollout_features(self, requests: list[list[dict]]):
@@ -1581,6 +1594,14 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             raise RuntimeError(f"Drafter checkpoint wait failed: {incomplete}")
         return len(pending_refs)
 
+    def _speco_rollout_collection_source(self):
+        training = self._speco_drafter_training_config()
+        return (
+            DrafterCollectionSource.VLLM
+            if training.get("collect_hidden_states_from_vllm", False)
+            else DrafterCollectionSource.SGLANG
+        )
+
     def _speco_plan_drafter_collection(
         self,
         source: DrafterCollectionSource,
@@ -1591,7 +1612,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         training_cfg = self._speco_drafter_training_config()
         source_enabled = bool(
             training_cfg.get(
-                "collect_hidden_states_from_sgl"
+                "collect_hidden_states_from_vllm"
+                if source is DrafterCollectionSource.VLLM
+                else "collect_hidden_states_from_sgl"
                 if source is DrafterCollectionSource.SGLANG
                 else "collect_hidden_states_from_old_logprob",
                 False,
@@ -1637,12 +1660,18 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         target_batches = config.idle_worker_collection_target_batches
         known_batches = getattr(self, "_speco_last_known_trainable_batches", None)
         if (
-            source is DrafterCollectionSource.SGLANG
+            source in {DrafterCollectionSource.SGLANG, DrafterCollectionSource.VLLM}
             and self._speco_rollout_idle_worker_enabled()
             and plan.collect
             and target_batches is not None
             and known_batches is not None
             and known_batches >= max(int(target_batches), 1)
+            # A retained replay buffer cannot seed a new rollout quota.
+            and (
+                not config.training_quota_enable
+                or not config.rollout_versioned_heads
+                or self._speco_get_drafter_scheduler().has_pending_training_quota()
+            )
         ):
             plan = replace(plan, collect=False, reason="buffer_target_reached")
             print(
@@ -2802,7 +2831,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             self._speco_bubble_lock = lock
         return lock
 
-    def _speco_drain_rollout_idle_events(self) -> dict[str, Any]:
+    def _speco_drain_rollout_idle_events(self, *, allow_launch=False) -> dict[str, Any]:
         name = self._speco_rollout_idle_event_bus_name()
         metrics: dict[str, Any] = {}
         events = drain_rollout_idle_events(name)
@@ -2824,15 +2853,27 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             )
             target.append(event)
 
-        # Commit samples first even when SAMPLE_READY and WORKER_IDLE arrive in
-        # one drain.  The scheduler can then only observe the newly versioned
-        # buffer after the collection transaction has completed.
         if getattr(self, "_speco_drafter_frozen", False):
             metrics["bubble/frozen_samples_discarded"] = len(sample_events)
             sample_events = []
-        sample_metrics = self._speco_commit_runtime_drafter_samples(sample_events)
-        for key, value in sample_metrics.items():
-            metrics[key] = metrics.get(key, 0) + value
+        before_collection = False
+        if sample_events and allow_launch:
+            config = self._speco_drafter_schedule_config()
+            scheduler = self._speco_get_drafter_scheduler()
+            first_rollout_collection = (
+                config.rollout_versioned_heads and scheduler.idle_writer_group() is None
+            )
+            before_collection = first_rollout_collection or (
+                config.rollout_versioned_heads
+                and config.training_quota_enable
+                and config.idle_worker_writer_migration_enable
+                and scheduler._writer_boundary_migration_allowed
+                and not scheduler.has_pending_training_quota()
+                and scheduler._training_quota_collection_step is None
+                and not getattr(self, "_speco_checkpoint_in_progress", False)
+            )
+        if not before_collection:
+            metrics.update(self._speco_commit_runtime_drafter_samples(sample_events))
 
         for event in lifecycle_events:
             scheduler = self._speco_get_drafter_scheduler()
@@ -2877,6 +2918,13 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     int(getattr(self, "_speco_runtime_idle_events_this_generation", 0))
                     + 1
                 )
+        if before_collection:
+            if (
+                not first_rollout_collection
+                and not scheduler.rollout_generation_tail_complete()
+            ):
+                metrics.update(self._speco_migrate_idle_writer_if_useful(config))
+            metrics.update(self._speco_commit_runtime_drafter_samples(sample_events))
         if sample_events:
             self._speco_runtime_sample_events_this_generation = int(
                 getattr(self, "_speco_runtime_sample_events_this_generation", 0)
@@ -2951,18 +2999,30 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             return metrics
         with self._speco_bubble_training_lock():
             collection_plan = self._speco_plan_drafter_collection(
-                DrafterCollectionSource.SGLANG
+                self._speco_rollout_collection_source()
             )
             if not collection_plan.collect:
                 metrics["bubble/direct_sample_not_planned"] = len(samples)
                 return metrics
+            owner_ranks = tuple(
+                self._speco_bubble_collection_owner_ranks(rollout_bootstrap=True) or ()
+            )
+            route_key = (current_step, owner_ranks)
+            previous_key, offset = self.__dict__.get(
+                "_speco_direct_owner_cursor", (None, 0)
+            )
+            if previous_key != route_key:
+                offset = 0
             routed_owners = (
-                [owner_ranks[index % len(owner_ranks)] for index in range(len(samples))]
-                if (owner_ranks := self._speco_bubble_collection_owner_ranks())
+                [
+                    owner_ranks[(offset + i) % len(owner_ranks)]
+                    for i in range(len(samples))
+                ]
+                if owner_ranks
                 else None
             )
             payload = self._speco_get_drafter_scheduler().prepare_collection_payload(
-                source=DrafterCollectionSource.SGLANG,
+                source=self._speco_rollout_collection_source(),
                 samples=samples,
                 owners=routed_owners,
                 owner_count=self._speco_sglang_collection_owner_count(
@@ -2984,6 +3044,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     "bubble/direct_sample_rejected", 0
                 ) + len(samples)
                 return metrics
+            if owner_ranks:
+                self._speco_direct_owner_cursor = (
+                    route_key,
+                    (offset + outcome.collected_samples) % len(owner_ranks),
+                )
             self._speco_direct_sample_ids.update(sample_ids)
             self._speco_direct_collected_samples += outcome.collected_samples
             self._speco_last_collected_samples = self._speco_direct_collected_samples
@@ -3418,7 +3483,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 "bubble/training_blocked_by_validation": 1,
             }
         with self._speco_bubble_training_lock():
-            metrics = self._speco_drain_rollout_idle_events()
+            metrics = self._speco_drain_rollout_idle_events(allow_launch=allow_launch)
             metrics.update(self._speco_release_completed_rollout_training_lease())
             retry_admission = False
             if (
@@ -3882,11 +3947,21 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             not source
             or scheduler._idle_worker_writer_state_version is None
             or not scheduler._writer_boundary_migration_allowed
-            or scheduler._training_quota_debt_steps <= 0
         ):
             return {}
         required_version = scheduler._training_quota_data_version
-        if required_version is None or (
+        between_rollout_quotas = (
+            config.rollout_versioned_heads
+            and config.training_quota_enable
+            and required_version is None
+            and scheduler._training_quota_debt_steps == 0
+            and scheduler._training_quota_collection_step is None
+        )
+        if not between_rollout_quotas and (
+            scheduler._training_quota_debt_steps <= 0 or required_version is None
+        ):
+            return {}
+        if required_version is not None and (
             not config.use_logits
             and not self._speco_target_lm_head_ready_for_workers(
                 required_version, source
@@ -3904,10 +3979,33 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         )
         if getattr(self, "_speco_writer_migration_failed_attempt", None) == attempt:
             return {**metrics, "bubble/writer_migration_retry_suppressed": 1}
+        groups = scheduler._metadata_idle_training_groups
+        version = scheduler._idle_worker_writer_state_version
+
+        def target_resources(target_group):
+            try:
+                scheduler._idle_worker_writer_state_version = None
+                scheduler._metadata_idle_training_groups = (target_group,)
+                return scheduler.select_idle_training_resources(config, probe_only=True)
+            finally:
+                scheduler._idle_worker_writer_state_version = version
+                scheduler._metadata_idle_training_groups = groups
+
+        if config.rollout_versioned_heads and not target_resources(target).available:
+            if between_rollout_quotas:
+                prep_key = (tuple(source), scheduler._latest_published_drafter_version)
+                if self.__dict__.get("_speco_writer_size_prefetch_key") != prep_key:
+                    group = self._require_speco_worker_group()
+                    group.prepare_drafter_writer_size(list(source), prep_key[1])
+                    self._speco_writer_size_prefetch_key = prep_key
+            return {**metrics, "bubble/writer_migration_target_not_idle": 1}
         group = self._require_speco_worker_group()
         participants = tuple(dict.fromkeys(source + target))
         metadata = self._ray_get_if_needed(
-            group.export_drafter_writer_state(list(participants))
+            group.export_drafter_writer_state(
+                list(participants),
+                size_workers=list(source) if config.rollout_versioned_heads else None,
+            )
         )
         metadata = [item for item in metadata if isinstance(item, dict)]
         if (
@@ -3957,23 +4055,16 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         needed = total_switch_cost + scheduler._effective_idle_batch_estimate_sec(
             config, target
         ) * scheduler._idle_gradient_accumulation_steps(config, target)
-        # Pick only the approved target and charge the transfer before launch.
-        version = scheduler._idle_worker_writer_state_version
-        groups = scheduler._metadata_idle_training_groups
-        try:
-            scheduler._idle_worker_writer_state_version = None
-            scheduler._metadata_idle_training_groups = (target,)
-            resources = scheduler.select_idle_training_resources(config)
-        finally:
-            scheduler._idle_worker_writer_state_version = version
-            scheduler._metadata_idle_training_groups = groups
+        resources = target_resources(target)
         if not resources.available or resources.minimum_idle_window_sec <= needed:
             return {**metrics, "bubble/writer_migration_window_too_small": 1}
         if resident_source:
             # Never offload a hot source while its colocated rollout is busy.
             try:
                 scheduler._metadata_idle_training_groups = (source,)
-                source_resources = scheduler.select_idle_training_resources(config)
+                source_resources = scheduler.select_idle_training_resources(
+                    config, probe_only=True
+                )
             finally:
                 scheduler._metadata_idle_training_groups = groups
             if (
@@ -4246,17 +4337,81 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         idle_continuation_plan: TrainingPlan | None = None,
         force_quota_completion: bool = False,
     ):
+        scheduler = self._speco_get_drafter_scheduler()
+        schedule_config = self._speco_drafter_schedule_config()
+        head_metrics: dict[str, Any] = {}
+        source = getattr(self, "_speco_rollout_collected_target", None)
+        if (
+            source is not None
+            and source[0] == int(self.global_steps)
+            and not self._speco_rollout_idle_worker_enabled()
+        ):
+            training = self._speco_drafter_training_config()
+            mode = str(
+                _get_nested(self.config, ("trainer", "v1", "trainer_mode"), "sync")
+            )
+            local_updates = int(
+                _get_nested(
+                    self.config, ("trainer", "v1", mode, "parameter_sync_step"), 1
+                )
+            )
+            if (
+                local_updates > 1
+                and training.get("collect_hidden_states_from_vllm", False)
+                and not getattr(self, "_speco_drafter_frozen", False)
+                and getattr(self, "_speco_rollout_prepared_head_step", None)
+                != int(self.global_steps)
+            ):
+                raise RuntimeError(
+                    "Rollout source head must be bound before the final local actor update"
+                )
+            if (
+                training.get("collect_hidden_states_from_vllm", False)
+                and mode in {"sync", "colocate_async", "separate_async"}
+                # Async capture retains an immutable serving-version snapshot.
+                # Only dispatch it to training workers on a training opportunity.
+                and (
+                    mode == "sync"
+                    or (
+                        training.get("mode", "online") != "collect_only"
+                        and scheduler.training_opportunity(
+                            self.global_steps, schedule_config
+                        ).due
+                    )
+                )
+                and (
+                    local_updates == 1
+                    or int(getattr(self, "local_trigger_step", 0)) == 0
+                )
+                and not getattr(self, "_speco_drafter_frozen", False)
+                and getattr(self, "_speco_rollout_prepared_head_step", None)
+                != int(self.global_steps)
+            ):
+                head_metrics, pending = self._speco_start_target_lm_head_weight_sync(
+                    None
+                )
+                if pending is not None:
+                    head_metrics.update(
+                        self._speco_finish_target_lm_head_weight_sync(pending)
+                    )
+                if not head_metrics.get("drafter/target_lm_head_synced"):
+                    raise RuntimeError(
+                        "Rollout target head must be ready before scheduler admission"
+                    )
+                self._speco_rollout_prepared_head_step = int(self.global_steps)
         started = time.perf_counter()
-        event = self._speco_get_drafter_scheduler().on_before_actor_update(
+        event = scheduler.on_before_actor_update(
             BeforeActorUpdateContext(
                 schedule_context=self._speco_drafter_schedule_context(),
-                config=self._speco_drafter_schedule_config(),
+                config=schedule_config,
                 allow_quota_topup=allow_quota_topup,
                 drafter_frozen=bool(getattr(self, "_speco_drafter_frozen", False)),
                 idle_continuation_plan=idle_continuation_plan,
                 force_quota_completion=force_quota_completion,
             )
         )
+        if head_metrics:
+            event = replace(event, metrics={**(event.metrics or {}), **head_metrics})
         if self._speco_rollout_idle_worker_enabled():
             event = replace(
                 event,
@@ -4481,6 +4636,15 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             self._speco_last_collection_outcome = exc.outcome
             self._speco_idle_completion_error = exc
             raise
+        # The last inspection may describe the previous target version or
+        # writer group. Recheck the buffer before using it to stop collection
+        # for the quota that this commit can open.
+        if (
+            outcome.collected
+            and plan.source is DrafterCollectionSource.VLLM
+            and self._speco_rollout_idle_worker_enabled()
+        ):
+            self._speco_last_known_trainable_batches = None
         scheduler.record_collection_outcome(
             plan,
             outcome,
@@ -4666,10 +4830,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
 
     @staticmethod
     def _speco_oldlogprob_window_train_rows(training_cfg) -> int:
-        window_rows = training_cfg.get("hidden_state_window_tokens_per_sample")
-        if window_rows is None:
-            window_rows = training_cfg.get("hidden_state_window_min_rows", 64)
-        return int(window_rows or 0)
+        return resolve_oldlogprob_window_train_rows(training_cfg)
 
     @staticmethod
     def _speco_oldlogprob_window_mode(training_cfg) -> str:
@@ -5027,6 +5188,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
     def _speco_build_oldlogprob_collect_plan(
         self, batch: DataProto
     ) -> dict[str, Any] | None:
+        self._speco_last_oldlogprob_padding_skipped = 0
+        self._speco_last_opd_stale_samples_skipped = {
+            "stale_samples_skipped_policy": 0,
+            "stale_samples_skipped_drafter": 0,
+        }
         if not self._speco_oldlogprob_collection_enabled():
             return None
         collection_plan = self._speco_plan_drafter_collection(
@@ -5053,9 +5219,6 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         if train_rows <= 0:
             return None
         hidden_rows = train_rows + 1
-        prefix_window = PrefixWindow.from_config(training_cfg, train_rows)
-        if prefix_window is not None and "input_ids" not in batch_tensors:
-            raise ValueError("Actor prefix collection requires the original input IDs")
         collect_mask = torch.zeros(batch_size, dtype=torch.bool)
         hidden_positions = torch.zeros(batch_size, hidden_rows, dtype=torch.long)
         hidden_position_mask = torch.zeros(batch_size, hidden_rows, dtype=torch.bool)
@@ -5187,6 +5350,34 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             .strip()
             .upper()
         )
+        prefix_window = None
+        prefix_rows = int(training_cfg.get("oldlogprob_prefix_context_rows", 0))
+        if prefix_rows:
+            checkpoint_config = None
+            if "dspark_block_size" not in training_cfg:
+                draft_path = _get_nested(
+                    self._speco_drafter_config(), ("model_path",), None
+                )
+                checkpoint_config = self._speco_load_model_config(draft_path)
+            block_size = resolve_dspark_block_size(
+                training_cfg, (checkpoint_config or {}).get("block_size", 7)
+            )
+            response_rows = train_rows - prefix_rows
+            if (
+                algorithm != "DSPARK"
+                or not training_cfg.get("dspark_response_window_sampling", False)
+                or training_cfg.get("drafter_opd", {}).get("enable", False)
+                or training_cfg.get("use_logits", False)
+                or not 0 < prefix_rows <= DSPARK_RESPONSE_WINDOW_CONTEXT_TOKENS
+                or not 0 < block_size <= response_rows
+            ):
+                raise ValueError(
+                    "Old-logprob prefix capture requires DSpark response-window sampling, "
+                    f"1–{DSPARK_RESPONSE_WINDOW_CONTEXT_TOKENS} context rows, and "
+                    "hidden_state_window_tokens_per_sample large enough to fit the "
+                    "prefix and one full DSpark response block"
+                )
+            prefix_window = PrefixWindow(prefix_rows, response_rows)
         if algorithm == "DSPARK" or hard_enabled:
             collection_limit = int(
                 training_cfg.get("dspark_collect_samples_per_step", 80)
@@ -5209,6 +5400,21 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
 
         candidate_count = 0
         short_response_skipped = 0
+        padding_skipped = 0
+        non_tensor = getattr(batch, "non_tensor_batch", {}) or {}
+        padding_rows = non_tensor.get("_speco_v1_is_padding", [False] * batch_size)
+        opd = training_cfg.get("drafter_opd") or {}
+        lag_filters = [
+            (
+                axis,
+                non_tensor[f"_speco_opd_{axis}_lag"],
+                opd.get(f"max_{axis}_staleness", 0),
+            )
+            for axis in ("policy", "drafter")
+            if f"_speco_opd_{axis}_lag" in non_tensor
+        ]
+        if len(padding_rows) != batch_size:
+            raise ValueError("_speco_v1_is_padding must have one flag per batch row")
         selected_count = 0
         candidates: list[dict[str, Any]] = []
         for batch_idx in range(batch_size):
@@ -5218,11 +5424,15 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             prefix_offsets = None
             if prefix_window is not None:
                 assistant = unpack_response_mask(
-                    attention_mask[batch_idx, prompt_width:],
-                    response_mask[batch_idx] if response_mask is not None else None,
+                    attention_mask[
+                        batch_idx,
+                        prompt_width : prompt_width
+                        + batch_tensors["responses"].size(1),
+                    ],
+                    None if response_mask is None else response_mask[batch_idx],
                 )
                 response_len = assistant.numel()
-                prefix_offsets = prefix_window.supervised_offsets(assistant)
+                prefix_offsets = prefix_window.offsets(assistant, block_size)
             elif training_cfg.get("drafter_opd", {}).get("enable", False):
                 response_len = int(
                     attention_mask[batch_idx, prompt_width:].detach().sum().item()
@@ -5235,14 +5445,26 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 )
             prompt_lens.append(prompt_len)
             response_lens.append(response_len)
+            if bool(padding_rows[batch_idx]):
+                padding_skipped += 1
+                continue
             if prompt_len <= 0:
                 continue
             if (
-                response_len < hidden_rows
-                if prefix_offsets is None
-                else prefix_offsets.numel() == 0
+                prefix_offsets.numel() == 0
+                if prefix_offsets is not None
+                else response_len < hidden_rows
             ):
                 short_response_skipped += 1
+                continue
+            stale = False
+            for axis, lag, limit in lag_filters:
+                if lag[batch_idx] > limit:
+                    self._speco_last_opd_stale_samples_skipped[
+                        f"stale_samples_skipped_{axis}"
+                    ] += 1
+                    stale = True
+            if stale:
                 continue
             candidate_count += 1
             sample_key = f"{step_key}:{batch_idx}:{prompt_len}:{response_len}"
@@ -5299,24 +5521,25 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             if selected_count >= total_capacity or not owner_has_capacity(owner):
                 return False
             batch_idx = int(candidate["batch_idx"])
-            prompt_len = candidate["prompt_len"]
-            window_key = f"{candidate['sample_key']}:window"
+            offsets = candidate["prefix_offsets"]
+            max_start_offset = (
+                offsets.numel() - 1
+                if offsets is not None
+                else max(int(candidate["response_len"]) - hidden_rows, 0)
+            )
+            offset = (
+                self._speco_hash_int(
+                    f"{candidate['sample_key']}:window", max_start_offset
+                )
+                if window_mode == "random"
+                else 0
+            )
             if prefix_window is not None:
-                offsets = candidate["prefix_offsets"]
-                index = (
-                    self._speco_hash_int(window_key, offsets.numel() - 1)
-                    if window_mode == "random"
-                    else 0
+                start, end = prefix_window.bounds(
+                    int(candidate["prompt_len"]) + int(offsets[offset])
                 )
-                start, end = prefix_window.bounds(prompt_len, int(offsets[index]))
             else:
-                max_start_offset = candidate["response_len"] - hidden_rows
-                offset = (
-                    self._speco_hash_int(window_key, max_start_offset)
-                    if window_mode == "random"
-                    else 0
-                )
-                start = prompt_len - 1 + offset
+                start = int(candidate["prompt_len"]) - 1 + offset
                 end = start + hidden_rows
             positions = torch.arange(start, end, dtype=torch.long)
             collect_mask[batch_idx] = True
@@ -5470,6 +5693,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         self._speco_last_raw_drafter_samples = candidate_count
         self._speco_last_oldlogprob_candidate_samples = candidate_count
         self._speco_last_oldlogprob_short_response_skipped = short_response_skipped
+        self._speco_last_oldlogprob_padding_skipped = padding_skipped
         self._speco_last_oldlogprob_planned_samples = selected_count
         if selected_count <= 0:
             return None
@@ -5610,7 +5834,6 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             sample_namespace = uuid.uuid4().hex
             collect_plan["sample_namespace"] = sample_namespace
         hard_sampling_enabled = bool(collect_plan.get("hard_enabled", False))
-        prefix_window = collect_plan.get("prefix_window")
         hidden_states = tu.get(output, OLD_LOGPROB_HIDDEN_STATES_KEY)
         hidden_refs = self._speco_flatten_non_tensor_rows(
             tu.get(output, OLD_LOGPROB_HIDDEN_REFS_KEY)
@@ -5665,6 +5888,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         owner_rank = collect_plan["owner_rank"]
         prompt_lens = collect_plan["prompt_lens"]
         response_lens = collect_plan["response_lens"]
+        prefix_window = collect_plan.get("prefix_window")
         samples: list[dict[str, Any]] = []
         owners: list[int] = []
         request_mean_accept_len = collect_plan.get("request_mean_accept_len")
@@ -5749,7 +5973,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             valid_positions = hidden_positions[batch_idx].reshape(-1)
             if prefix_window is not None:
                 valid_positions = valid_positions[
-                    collect_plan["hidden_position_mask"][batch_idx].reshape(-1).bool()
+                    collect_plan["hidden_position_mask"][batch_idx].reshape(-1)
                 ]
             valid_rows = int(valid_positions.numel())
             if valid_rows <= 0:
@@ -5800,41 +6024,57 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 payload_bytes += _speco_ref_meta_nbytes(ref_meta)
             owner = int(owner_rank[batch_idx].item())
             prompt_mask = attention_mask[batch_idx, : prompts.size(1)].bool()
-            response_attention = attention_mask[
-                batch_idx, prompts.size(1) : prompts.size(1) + responses.size(1)
-            ].bool()
-            assistant_mask = (
-                response_mask_tensor[batch_idx].bool()
-                if response_mask_tensor is not None
-                else response_attention
-            )
             opd_enabled = (
                 self._speco_drafter_training_config()
                 .get("drafter_opd", {})
                 .get("enable", False)
             )
-            response_mask = (
-                response_attention
-                if prefix_window is not None or opd_enabled
-                else assistant_mask
-            )
+            if opd_enabled:
+                response_mask = attention_mask[
+                    batch_idx, prompts.size(1) : prompts.size(1) + responses.size(1)
+                ].bool()
+            elif response_mask_tensor is not None:
+                response_mask = response_mask_tensor[batch_idx].bool()
+            else:
+                response_mask = attention_mask[
+                    batch_idx, prompts.size(1) : prompts.size(1) + responses.size(1)
+                ].bool()
             prompt_ids = prompts[batch_idx][prompt_mask].detach().cpu()
-            response_ids = responses[batch_idx][response_mask].detach().cpu()
-            prompt_ids = prompt_ids[:prompt_len]
-            response_ids = response_ids[:response_len]
-            sample_input_ids = torch.cat([prompt_ids, response_ids], dim=0)
+            sample_loss_mask = None
             if prefix_window is not None:
+                response_attention = attention_mask[
+                    batch_idx, prompts.size(1) : prompts.size(1) + responses.size(1)
+                ].bool()
+                response_ids = responses[batch_idx][response_attention].detach().cpu()
                 actor_ids = batch.batch["input_ids"][batch_idx][
                     attention_mask[batch_idx].bool()
                 ]
+                sample_input_ids = torch.cat([prompt_ids, response_ids])
                 if (
                     prompt_ids.numel() != prompt_len
                     or response_ids.numel() != response_len
                     or not torch.equal(sample_input_ids, actor_ids.detach().cpu())
                 ):
                     raise RuntimeError(
-                        "SPECO prefix window tokens differ from the unpadded Actor input"
+                        "DSpark prefix sample tokens differ from the unpadded actor input"
                     )
+                assistant = (
+                    unpack_response_mask(response_attention, response_mask)
+                    .detach()
+                    .cpu()
+                )
+                sample_loss_mask = prefix_window.loss_mask(
+                    torch.cat(
+                        (torch.zeros_like(prompt_ids, dtype=torch.bool), assistant)
+                    ),
+                    valid_positions.detach().cpu(),
+                )
+            else:
+                prompt_ids = prompt_ids[:prompt_len]
+                response_ids = (
+                    responses[batch_idx][response_mask].detach().cpu()[:response_len]
+                )
+                sample_input_ids = torch.cat([prompt_ids, response_ids], dim=0)
             sample = {
                 "input_ids": sample_input_ids.unsqueeze(0),
                 "prompts": prompt_ids.unsqueeze(0),
@@ -5851,18 +6091,8 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     f"{response_len}:{int(valid_positions[0].item())}"
                 ),
             }
-            if prefix_window is not None:
-                supervision = torch.cat(
-                    (
-                        torch.zeros_like(prompt_ids, dtype=torch.bool),
-                        unpack_response_mask(response_attention, assistant_mask)
-                        .detach()
-                        .cpu(),
-                    )
-                )
-                sample["speco_window_loss_mask"] = prefix_window.loss_mask(
-                    valid_positions, supervision
-                ).unsqueeze(0)
+            if sample_loss_mask is not None:
+                sample["speco_window_loss_mask"] = sample_loss_mask.unsqueeze(0)
             if opd_enabled:
                 traces = batch.non_tensor_batch.get(TRACE_KEY)
                 if traces is None or traces[batch_idx] is None:
@@ -5878,7 +6108,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     )
                 sample[TRACE_KEY] = traces[batch_idx]
                 sample["response_mask"] = (
-                    assistant_mask[response_mask][:response_len]
+                    response_mask_tensor[batch_idx][response_mask][:response_len]
                     .detach()
                     .cpu()
                     .unsqueeze(0)
@@ -6016,16 +6246,21 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 owner_count = max(owner_count, int(routed_owner_count))
         return max(int(owner_count), 1)
 
-    def _speco_collect_generation_samples(self, gen_batch_output: Any) -> int:
+    def _speco_collect_generation_samples(
+        self, gen_batch_output: Any, *, collection_plan=None
+    ) -> int:
+        reference_timings = self.__dict__.get("_speco_reference_dispatch_timings")
+        prepare_started = time.perf_counter() if reference_timings is not None else None
         self._speco_last_raw_drafter_samples = 0
         direct_collected = int(getattr(self, "_speco_direct_collected_samples", 0) or 0)
         self._speco_last_collected_samples = direct_collected
         self._speco_last_collected_step = (
             int(self.global_steps) if direct_collected > 0 else None
         )
-        collection_plan = self._speco_plan_drafter_collection(
-            DrafterCollectionSource.SGLANG
-        )
+        if collection_plan is None:
+            collection_plan = self._speco_plan_drafter_collection(
+                self._speco_rollout_collection_source()
+            )
         self._speco_log_drafter_collection_plan(collection_plan)
         self._speco_last_collect_interval_matched = int(
             collection_plan.collect_interval_matched
@@ -6034,7 +6269,48 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             return 0
         all_samples = pop_drafter_samples(gen_batch_output)
         self._speco_last_raw_drafter_samples = len(all_samples)
+        if (
+            self._speco_drafter_training_config().get(
+                "collect_hidden_states_from_vllm", False
+            )
+            or os.getenv("SPECO_CAPTURE_DIAGNOSTICS") == "1"
+        ):
+            from verl_speco.integration.vllm_rollout_capture import capture_trace
+
+            capture_trace(
+                "vLLM capture trainer_receive step=%s raw=%s direct=%s collect=%s reason=%s",
+                self.global_steps,
+                len(all_samples),
+                direct_collected,
+                collection_plan.collect,
+                collection_plan.reason,
+            )
+        if all_samples and collection_plan.collect:
+            if self._speco_rollout_collection_source() is DrafterCollectionSource.VLLM:
+                versions = {sample.get("target_version") for sample in all_samples}
+                version = next(iter(versions), None)
+                if version is None or len(versions) != 1:
+                    raise RuntimeError(
+                        "Rollout collection requires one explicit target serving version"
+                    )
+                previous_source = getattr(self, "_speco_rollout_collected_target", None)
+                if (
+                    previous_source is not None
+                    and previous_source[0] == int(self.global_steps)
+                    and previous_source[1] != int(version)
+                ):
+                    raise RuntimeError(
+                        "Rollout target serving version changed within one training step"
+                    )
+                self._speco_rollout_collected_target = (
+                    int(self.global_steps),
+                    int(version),
+                )
+
         committed_ids = cast(set[str], getattr(self, "_speco_direct_sample_ids", set()))
+        committed_ids = committed_ids | self.__dict__.get(
+            "_speco_reference_committed_ids", set()
+        )
         samples = [
             sample
             for sample in all_samples
@@ -6054,12 +6330,17 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             return 0
 
         dispatch_bucket_count = self._speco_dispatch_bucket_count()
-        bubble_owner_ranks = self._speco_bubble_collection_owner_ranks()
+        owner_ranks = self._speco_bubble_collection_owner_ranks(rollout_bootstrap=True)
+        if not owner_ranks and self.__dict__.get("_speco_async_head_paths") is not None:
+            # Rollout replicas and drafter data owners are separate. A full-group
+            # update needs data on every owner even when only one replica exported.
+            mapping = self._speco_owner_route_mapping()
+            if mapping:
+                owner_ranks = tuple(sorted({int(rank) for rank in mapping}))
         routed_owners = None
-        if bubble_owner_ranks:
+        if owner_ranks:
             routed_owners = [
-                bubble_owner_ranks[index % len(bubble_owner_ranks)]
-                for index in range(len(samples))
+                owner_ranks[index % len(owner_ranks)] for index in range(len(samples))
             ]
             for index, sample in enumerate(samples):
                 sample.setdefault("source_replica_rank", sample.get("replica_rank"))
@@ -6072,7 +6353,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     ),
                 )
         payload = self._speco_get_drafter_scheduler().prepare_collection_payload(
-            source=DrafterCollectionSource.SGLANG,
+            source=self._speco_rollout_collection_source(),
             samples=samples,
             owners=routed_owners,
             owner_count=self._speco_sglang_collection_owner_count(
@@ -6084,10 +6365,35 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             collection_id=collection_plan.collection_id,
         )
 
+        receipt_rows = self.__dict__.get("_speco_reference_dispatch_rows")
+        if receipt_rows is not None:
+            for bucket in payload.buckets:
+                for sample in bucket:
+                    sample_id = sample.get("_speco_sample_id")
+                    if not sample_id or sample_id in receipt_rows:
+                        raise RuntimeError(
+                            "Missing or duplicate rollout dispatch identity"
+                        )
+                    receipt_rows[sample_id] = (
+                        int(sample["hidden_states"].shape[-2]),
+                        bool(sample.get("_speco_reference_capacity_fallback")),
+                    )
+        if reference_timings is not None and prepare_started is not None:
+            execute_started = time.perf_counter()
+            reference_timings["timing_s/reference_dispatch_prepare"] = (
+                execute_started - prepare_started
+            )
         outcome = self._speco_execute_collection(
             collection_plan,
             payload,
         )
+        if reference_timings is not None and prepare_started is not None:
+            reference_timings["timing_s/reference_dispatch_execute"] = (
+                time.perf_counter() - execute_started
+            )
+            reference_timings["timing_s/reference_dispatch_strategy_elapsed"] = (
+                outcome.elapsed_sec
+            )
         total_collected = direct_collected + outcome.collected_samples
         self._speco_last_collected_samples = total_collected
         self._speco_last_collected_step = (
@@ -6152,7 +6458,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         return max(dispatch_bucket_count - 1, 1)
 
     def _speco_bubble_collection_owner_ranks(
-        self, *, bootstrap: bool = False
+        self, *, bootstrap: bool = False, rollout_bootstrap: bool = False
     ) -> tuple[int, ...] | None:
         """Route every Bubble sample to the logical single-writer group.
 
@@ -6171,6 +6477,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         writer_group = (
             scheduler.prepare_collection_writer_group() if bootstrap else None
         )
+        if rollout_bootstrap:
+            config = self._speco_drafter_schedule_config()
+            if config.rollout_versioned_heads:
+                writer_group = scheduler.prepare_collection_writer_group(config)
         writer_group = writer_group or scheduler.target_lm_head_sync_worker_ids(
             full_collective_fallback=bool(
                 self._speco_drafter_schedule_config().idle_worker_full_collective_fallback
@@ -6302,6 +6612,67 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         training_plan: TrainingPlan | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         sync_started = time.perf_counter()
+        required_version = getattr(training_plan, "required_target_version", None)
+        if (
+            training_plan is not None
+            and training_plan.launch
+            and required_version is not None
+            and int(required_version) < int(self.global_steps)
+            and not self._speco_rollout_idle_worker_enabled()
+            and self._speco_drafter_training_config().get(
+                "collect_hidden_states_from_vllm", False
+            )
+        ):
+            # A replay plan owns its original head, not the current actor's.
+            # Each worker must select and validate that cached version during
+            # preflight; an absent snapshot rejects the plan without fallback.
+            return {
+                "drafter/target_lm_head_synced": 1,
+                "drafter/target_lm_head_snapshot_reused": 1,
+            }, None
+        async_paths = self.__dict__.get("_speco_async_head_paths")
+        source = self.__dict__.get("_speco_rollout_collected_target")
+        if (
+            async_paths is not None
+            and source is not None
+            and source[0] == int(self.global_steps)
+        ):
+            from verl_speco.integration.tensor_wire import load_versioned_head
+
+            if source[1] not in async_paths:
+                raise RuntimeError("Missing immutable serving target head")
+            load_started = time.perf_counter()
+            payload = load_versioned_head(async_paths[source[1]], source[1])
+            load_seconds = time.perf_counter() - load_started
+            return self._speco_dispatch_target_lm_head_payload(
+                payload,
+                sync_started=sync_started,
+                fetch_elapsed=load_seconds,
+                selected_rows=0,
+                source_vocab_size=0,
+            )
+        cycle_head = getattr(self, "_speco_rollout_cycle_head", None)
+        if cycle_head is not None and cycle_head[0] == int(self.global_steps):
+            source = getattr(self, "_speco_rollout_collected_target", None)
+            if source is None or source[0] != int(self.global_steps):
+                return {"drafter/target_lm_head_snapshot_cached": 1}, None
+            if getattr(self, "_speco_rollout_prepared_head_step", None) != int(
+                self.global_steps
+            ):
+                return self._speco_dispatch_target_lm_head_payload(
+                    cycle_head[1], sync_started=sync_started, **cycle_head[2]
+                )
+        if (
+            getattr(self, "_speco_rollout_prepared_head_step", None)
+            == int(self.global_steps)
+            and getattr(self, "_speco_rollout_collected_target", (None,))[0]
+            == int(self.global_steps)
+            and not self._speco_rollout_idle_worker_enabled()
+        ):
+            return {
+                "drafter/target_lm_head_synced": 1,
+                "drafter/target_lm_head_snapshot_reused": 1,
+            }, None
         training_cfg = self._speco_drafter_training_config()
         if bool(training_cfg.get("use_logits", False)):
             return {"drafter/target_lm_head_synced": 0}, None
@@ -6488,11 +6859,23 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             if reference_transport
             else {}
         )
-        payload_refs = get_actor_lm_head_weight(
-            row_indices,
-            keep_model_on_device=keep_actor_model_on_device,
-            **reference_kwargs,
+        cached_head = (
+            self.__dict__.get("_speco_v1_opd_head_payload")
+            if self.__dict__.get("_speco_v1_opd_head_version") == int(self.global_steps)
+            else None
         )
+        if cached_head is not None:
+            if row_indices is not None or async_head_only:
+                raise ValueError(
+                    "Draft-OPD cached proximal head requires full synchronous export"
+                )
+            payload_refs = [cached_head]
+        else:
+            payload_refs = get_actor_lm_head_weight(
+                row_indices,
+                keep_model_on_device=keep_actor_model_on_device,
+                **reference_kwargs,
+            )
         fetch_submit_elapsed = time.perf_counter() - fetch_started
         bubble_prefetch = (
             training_plan is None
@@ -6501,7 +6884,14 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         )
         if bubble_prefetch:
             target_version = int(self.global_steps)
+            source = getattr(self, "_speco_rollout_collected_target", None)
+            source_version = (
+                source[1]
+                if source is not None and source[0] == target_version
+                else None
+            )
             pending = {
+                "source_target_version": source_version,
                 "stage": "fetch",
                 "fetch_refs": payload_refs,
                 "sync_started": sync_started,
@@ -6557,6 +6947,29 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     }
                 )
             return metrics, None
+
+        if (
+            training_cfg.get("collect_hidden_states_from_vllm", False)
+            and not self._speco_rollout_idle_worker_enabled()
+            and int(getattr(self, "parameter_sync_step", 1)) > 1
+        ):
+            if int(getattr(self, "local_trigger_step", 0)) != 0:
+                raise RuntimeError(
+                    "Rollout source head was not cached before the first local actor update"
+                )
+            self._speco_rollout_cycle_head = (
+                int(self.global_steps),
+                payload,
+                dict(
+                    fetch_elapsed=fetch_elapsed,
+                    selected_rows=selected_rows,
+                    source_vocab_size=source_vocab_size,
+                    target_worker_ids=target_worker_ids,
+                ),
+            )
+            source = getattr(self, "_speco_rollout_collected_target", None)
+            if source is None or source[0] != int(self.global_steps):
+                return {"drafter/target_lm_head_snapshot_cached": 1}, None
 
         metrics, pending = self._speco_dispatch_target_lm_head_payload(
             payload,
@@ -6732,6 +7145,15 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     flush=True,
                 )
                 return {"bubble/target_lm_head_prefetch_failed": 1, **phase_metrics}
+            if pending.get("source_target_version") is not None:
+                if not isinstance(payload, dict):
+                    raise RuntimeError(
+                        "Versioned rollout head export requires metadata payload"
+                    )
+                payload = {
+                    **payload,
+                    "source_target_version": pending["source_target_version"],
+                }
             metrics, dispatch_pending = self._speco_dispatch_target_lm_head_payload(
                 payload,
                 sync_started=float(pending["sync_started"]),
@@ -7007,6 +7429,34 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         defer_device_apply = isinstance(payload, dict)
         if defer_device_apply:
             payload = dict(payload)
+            source = getattr(self, "_speco_rollout_collected_target", None)
+            if (
+                source is not None
+                and "source_target_version" not in payload
+                and not self._speco_rollout_idle_worker_enabled()
+            ):
+                mode = str(
+                    _get_nested(self.config, ("trainer", "v1", "trainer_mode"), "sync")
+                )
+                local_updates = int(
+                    _get_nested(
+                        self.config, ("trainer", "v1", mode, "parameter_sync_step"), 1
+                    )
+                )
+                if (
+                    self._speco_drafter_training_config().get(
+                        "collect_hidden_states_from_vllm", False
+                    )
+                    and mode == "sync"
+                    and (
+                        local_updates == 1
+                        or int(getattr(self, "local_trigger_step", 0)) == 0
+                        or getattr(self, "_speco_rollout_cycle_head", (None,))[0]
+                        == int(self.global_steps)
+                    )
+                    and source[0] == int(self.global_steps)
+                ):
+                    payload["source_target_version"] = source[1]
             payload["defer_device_apply"] = True
             if self._speco_rollout_idle_worker_enabled():
                 payload["require_target_head_ack"] = True
@@ -7103,6 +7553,15 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     "timing_s/drafter_target_lm_head_fetch_critical_path": (
                         fetch_finished - fetch_wait_started
                     ),
+                }
+            if pending.get("source_target_version") is not None:
+                if not isinstance(payload, dict):
+                    raise RuntimeError(
+                        "Versioned rollout head export requires metadata payload"
+                    )
+                payload = {
+                    **payload,
+                    "source_target_version": pending["source_target_version"],
                 }
             metrics, dispatch_pending = self._speco_dispatch_target_lm_head_payload(
                 payload,
@@ -8304,6 +8763,12 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             )
 
         def generate_sequences_with_speco(manager_self, *args, **kwargs):
+            if os.getenv("SPECO_CAPTURE_DIAGNOSTICS") == "1":
+                print(
+                    f"[vLLM capture trainer_hook_enter] step={self.global_steps} "
+                    f"pid={os.getpid()} file={__file__}",
+                    flush=True,
+                )
             diagnostic_started = time.perf_counter() if phase_diagnostics else None
             generation_metrics = self._speco_publish_boundary()
             input_is_validation = bool(
@@ -8377,6 +8842,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                         config,
                     )
                 )
+            )
+            restore_collection_step = _speco_set_generation_meta_flag(
+                args, kwargs, "_speco_collection_step", int(self.global_steps)
             )
             restore_collection_flag = _speco_set_generation_meta_flag(
                 args,
@@ -8457,6 +8925,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                             time.perf_counter() - event_drain_started
                         )
                 restore_collection_flag()
+                restore_collection_step()
             is_validation_generation = (
                 input_is_validation
                 or _speco_is_validation_generation(args, kwargs, gen_batch_output)
@@ -8477,6 +8946,15 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 runtime_idle_events,
                 runtime_sample_events,
             )
+            if os.getenv("SPECO_CAPTURE_DIAGNOSTICS") == "1":
+                print(
+                    "[vLLM capture trainer_generation_return] "
+                    f"step={self.global_steps} validation={is_validation_generation} "
+                    f"frozen={getattr(self, '_speco_drafter_frozen', False)} "
+                    f"skip_quota={skip_collection_for_quota} "
+                    f"fields={tuple((getattr(gen_batch_output, 'non_tensor_batch', None) or {}).keys())}",
+                    flush=True,
+                )
             if not is_validation_generation:
 
                 def handle_post_rollout_completion(completed_plan, outcome):
@@ -9419,6 +9897,17 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             generate_sequences_with_speco,
             rollout_generation_target,
         )
+        if os.getenv("SPECO_CAPTURE_DIAGNOSTICS") == "1":
+            bound = rollout_generation_target.generate_sequences
+            function = getattr(bound, "__func__", bound)
+            print(
+                "[vLLM capture trainer_binding] "
+                f"pid={os.getpid()} file={__file__} "
+                f"target={type(rollout_generation_target).__module__}.{type(rollout_generation_target).__qualname__} "
+                f"method={getattr(function, '__qualname__', None)} "
+                f"installed={function is generate_sequences_with_speco}",
+                flush=True,
+            )
         if self._speco_oldlogprob_collection_requested():
             self._compute_old_log_prob = MethodType(
                 compute_old_log_prob_with_speco, self
