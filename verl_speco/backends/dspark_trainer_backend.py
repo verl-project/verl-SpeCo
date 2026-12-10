@@ -43,6 +43,7 @@ from verl_speco.integration.oldlogprob_prefix_alignment import (
 from verl_speco.models.dflash import resolve_rope_theta
 from verl_speco.models.dspark import DSparkConfig, DSparkDraftModel
 from verl_speco.ops.dspark_fused_loss import (
+    _validate_label_tensor,
     fused_label_cross_entropy,
     fused_label_cross_entropy_with_metrics,
     fused_loss_capability,
@@ -582,6 +583,10 @@ class DSparkTrainingModel(DFlashTrainingModel):
         acceptance_target: torch.Tensor,
         expected_shape: tuple[int, ...],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        # Zero weights alone cannot prevent NaN * 0 in linear or BCE backward.
+        valid = (weights_chunk > 0) & torch.isfinite(acceptance_target)
+        hidden_chunk = torch.where(valid.unsqueeze(-1), hidden_chunk, 0.0)
+        acceptance_target = torch.where(valid, acceptance_target, 0.0)
         confidence_logits = self.draft_model.predict_confidence(
             hidden_chunk, prev_token_ids=prev_chunk
         )
@@ -594,23 +599,85 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 "DSpark confidence logits must match the active-token shape: "
                 f"expected={expected_shape} got={tuple(confidence_logits.shape)}"
             )
+        valid = valid & torch.isfinite(confidence_logits)
+        logits = torch.where(valid, confidence_logits.float(), 0.0)
+        confidence_weights = torch.where(valid, weights_chunk, 0.0)
         bce = F.binary_cross_entropy_with_logits(
-            confidence_logits.float(), acceptance_target, reduction="none"
+            logits, acceptance_target, reduction="none"
         )
-        finite_confidence = torch.isfinite(bce)
-        confidence_weights = weights_chunk * finite_confidence.to(
-            dtype=weights_chunk.dtype
-        )
-        conf_sum = (
-            torch.where(finite_confidence, bce, torch.zeros_like(bce))
-            * confidence_weights
-        ).sum()
+        conf_sum = (bce * confidence_weights).sum()
         conf_den = confidence_weights.sum()
         accept_sum = (acceptance_target * confidence_weights).sum()
-        pred_sum = (
-            confidence_logits.detach().float().sigmoid() * confidence_weights
-        ).sum()
+        pred_sum = (logits.detach().sigmoid() * confidence_weights).sum()
         return conf_sum, conf_den, accept_sum, pred_sum
+
+    def _joint_loss_chunks(
+        self,
+        logits: torch.Tensor,
+        teacher_hidden: torch.Tensor,
+        labels: torch.Tensor,
+        lm_head_weight: torch.Tensor,
+        *,
+        validate_labels: bool,
+    ) -> tuple[torch.Tensor | None, torch.Tensor, dict[str, torch.Tensor]]:
+        """Chunk teacher projection and CE/TV together, keeping reductions batch-wide."""
+        size = self.l1_chunk_size if self.l1_chunk_size > 0 else logits.size(0)
+        teacher_ce = self.ce_target_source == _CE_TARGET_SOURCE_TARGET_ARGMAX
+        greedy = (
+            self.confidence_loss_enabled and self.confidence_target_mode == "greedy"
+        )
+        options = {"return_metrics": self.fast_logits_metrics or greedy}
+        if greedy and not self.fast_logits_metrics:
+            options["return_top5"] = False
+        if greedy and self.l1_loss_alpha <= 0:
+            options["compute_tv"] = False
+        if (
+            self.inplace_logits_grad
+            and self.vat_objective is None
+            and self.opd_objective is None
+        ):
+            options["inplace"] = True
+        if not teacher_ce:
+            if validate_labels and size < logits.size(0):
+                _validate_label_tensor(logits, labels)
+                validate_labels = False
+            if not validate_labels:
+                options["validate_labels"] = False
+
+        chunks = logits.split(size) if size < logits.size(0) else (logits,)
+        parts = []
+        for index, draft in enumerate(chunks):
+            start = index * size
+            with torch.no_grad():
+                target = F.linear(teacher_hidden[start : start + size], lm_head_weight)
+            if teacher_ce:
+                tv, ce, metrics = fused_total_variation_and_teacher_ce_with_metrics(
+                    draft, target, **options
+                )
+            else:
+                tv, ce, metrics = fused_total_variation_and_label_ce_with_metrics(
+                    draft, target, labels[start : start + size], **options
+                )
+            if greedy:
+                at_draft = target.gather(-1, metrics["draft_argmax"][:, None]).squeeze(
+                    -1
+                )
+                metrics["acceptance"] = (
+                    (at_draft.float() - metrics["lse_t"]).exp().clamp_(0, 1)
+                )
+            metrics.pop("lse_t", None)
+            if len(chunks) == 1:
+                return tv, ce, metrics
+            parts.append((tv, ce, metrics))
+        tvs, ces, chunk_metrics = zip(*parts, strict=True)
+        return (
+            torch.cat(tvs) if tvs[0] is not None else None,
+            torch.cat(ces),
+            {
+                key: torch.cat([part[key] for part in chunk_metrics])
+                for key in chunk_metrics[0]
+            },
+        )
 
     def _compute_distribution_losses_for_active(
         self,
@@ -848,44 +915,17 @@ class DSparkTrainingModel(DFlashTrainingModel):
                     )
                 else:
                     acceptance_target = probabilistic_target.detach()
-                confidence_logits = self.draft_model.predict_confidence(
-                    hidden_chunk, prev_token_ids=prev_chunk
+                c_sum, c_den, accepted, predicted = self._compute_confidence_loss_terms(
+                    hidden_chunk=hidden_chunk,
+                    prev_chunk=prev_chunk,
+                    weights_chunk=weights_chunk,
+                    acceptance_target=acceptance_target,
+                    expected_shape=tuple(l1_dist.shape),
                 )
-                if confidence_logits is None:
-                    raise ValueError(
-                        "DSpark confidence loss requires draft_model.confidence_head"
-                    )
-                if confidence_logits.shape != l1_dist.shape:
-                    raise ValueError(
-                        "DSpark confidence logits must match the active-token shape: "
-                        f"expected={tuple(l1_dist.shape)} got={tuple(confidence_logits.shape)}"
-                    )
-                bce = F.binary_cross_entropy_with_logits(
-                    confidence_logits.float(), acceptance_target, reduction="none"
-                )
-                finite_confidence = torch.isfinite(bce)
-                confidence_weights = weights_chunk * finite_confidence.to(
-                    dtype=weights_chunk.dtype
-                )
-                conf_sum = (
-                    conf_sum
-                    + (
-                        torch.where(finite_confidence, bce, torch.zeros_like(bce))
-                        * confidence_weights
-                    ).sum()
-                )
-                conf_den = conf_den + confidence_weights.sum()
-                # Weight the acceptance and prediction diagnostics by the same
-                # finite-token mask as the loss so ``accept_sum / conf_den`` and
-                # ``pred_sum / conf_den`` stay valid weighted means.
-                accept_sum = accept_sum + (acceptance_target * confidence_weights).sum()
-                pred_sum = (
-                    pred_sum
-                    + (
-                        confidence_logits.detach().float().sigmoid()
-                        * confidence_weights
-                    ).sum()
-                )
+                conf_sum = conf_sum + c_sum
+                conf_den = conf_den + c_den
+                accept_sum = accept_sum + accepted
+                pred_sum = pred_sum + predicted
         kl_weight = diagnostic_count.new_zeros(())
         if self.lk_loss_alpha > 0 and self.lk_loss_type == "adaptive_hybrid":
             mean_acceptance = acceptance_sum / diagnostic_count.clamp_min(1.0)
@@ -1047,6 +1087,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
         specopd_batch: Optional[dict] = None,
         *,
         preselected_selector_scale: Optional[torch.Tensor] = None,
+        validated_label_vocab_size: int | None = None,
     ):
         if preselected_selector_scale is not None:
             raise ValueError("Selector loss scaling is only supported by DFlash2")
@@ -1384,13 +1425,11 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 self.fused_joint_ce_tv
                 and use_fused_loss
                 and self.loss_mode == "full_vocab"
-                and self.l1_chunk_size == 0
                 and self.lk_loss_alpha == 0
                 and needs_target_distribution
                 and active_target_hidden is not None
             )
             joint_tv: torch.Tensor | None = None
-            joint_target_lse: torch.Tensor | None = None
             joint_finite_target_hidden: torch.Tensor | None = None
 
             if self.ce_target_source == _CE_TARGET_SOURCE_TARGET_ARGMAX:
@@ -1399,7 +1438,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
                         "DSpark target_argmax CE currently requires "
                         "dspark_loss_mode='full_vocab'"
                     )
-                if self.l1_chunk_size > 0:
+                if self.l1_chunk_size > 0 and not use_joint_fused_ce_tv:
                     raise ValueError(
                         "DSpark target_argmax CE currently requires "
                         "dspark_l1_chunk_size=0"
@@ -1487,56 +1526,42 @@ class DSparkTrainingModel(DFlashTrainingModel):
                     )
                     if markov_bias is not None:
                         active_logits = active_logits + markov_bias
+                validate_labels = (
+                    self.ce_target_source == _CE_TARGET_SOURCE_LABELS
+                    and (
+                        validated_label_vocab_size != lm_head_weight.size(0)
+                        or next_token_ids is not None
+                        or uses_aligned_next_tokens
+                    )
+                )
                 if use_joint_fused_ce_tv:
                     assert active_target_hidden is not None
-                    joint_finite_target_hidden = torch.isfinite(
-                        active_target_hidden
-                    ).all(dim=-1)
-                    with torch.no_grad():
-                        safe_target_hidden = torch.nan_to_num(
-                            active_target_hidden, nan=0.0, posinf=0.0, neginf=0.0
+                    # Raw and teacher-argmax rows were already filtered before compaction.
+                    safe_target_hidden = active_target_hidden
+                    if (
+                        not target_hidden_is_raw
+                        and self.ce_target_source == _CE_TARGET_SOURCE_LABELS
+                    ):
+                        joint_finite_target_hidden = torch.isfinite(
+                            active_target_hidden
+                        ).all(dim=-1)
+                        safe_target_hidden = torch.where(
+                            joint_finite_target_hidden[:, None],
+                            active_target_hidden,
+                            0.0,
                         )
-                        active_target_logits = F.linear(
-                            safe_target_hidden, lm_head_weight
-                        )
-                    need_fused_metrics = self.fast_logits_metrics or (
-                        self.confidence_loss_enabled
-                        and self.confidence_target_mode == "greedy"
+                    joint_tv, active_loss, joint_metrics = self._joint_loss_chunks(
+                        active_logits,
+                        safe_target_hidden,
+                        ce_targets,
+                        lm_head_weight,
+                        validate_labels=validate_labels,
                     )
-                    can_inplace_joint = (
-                        self.inplace_logits_grad
-                        and self.vat_objective is None
-                        and self.opd_objective is None
-                    )
-                    inplace_kwargs = {"inplace": True} if can_inplace_joint else {}
                     if self.ce_target_source == _CE_TARGET_SOURCE_TARGET_ARGMAX:
-                        joint_tv, active_loss, joint_metrics = (
-                            fused_total_variation_and_teacher_ce_with_metrics(
-                                active_logits,
-                                active_target_logits,
-                                average_ties=False,
-                                return_metrics=need_fused_metrics,
-                                **inplace_kwargs,
-                            )
-                        )
-                        ce_targets = joint_metrics["target_argmax"]
-                        active_targets = ce_targets
-                    else:
-                        joint_tv, active_loss, joint_metrics = (
-                            fused_total_variation_and_label_ce_with_metrics(
-                                active_logits,
-                                active_target_logits,
-                                ce_targets,
-                                average_ties=False,
-                                return_metrics=need_fused_metrics,
-                                **inplace_kwargs,
-                            )
-                        )
-                    joint_target_lse = joint_metrics.get("lse_t")
-                    if need_fused_metrics:
-                        fused_draft_argmax = joint_metrics["draft_argmax"]
-                        if self.fast_logits_metrics:
-                            fused_top5_hit = joint_metrics["top5_hit"]
+                        active_targets = joint_metrics["target_argmax"]
+                    fused_draft_argmax = joint_metrics.get("draft_argmax")
+                    if self.fast_logits_metrics:
+                        fused_top5_hit = joint_metrics["top5_hit"]
                 elif use_fused_loss:
                     can_inplace_ce = (
                         self.inplace_logits_grad
@@ -1554,11 +1579,13 @@ class DSparkTrainingModel(DFlashTrainingModel):
                             "[dspark-trainer] skipping in-place logits gradient "
                             "overwrite because active_logits is shared across multiple "
                             "autograd losses (enable dspark_fused_joint_ce_tv=True "
-                            "with dspark_l1_chunk_size=0 and dspark_lk_loss_alpha=0 "
+                            "with dspark_lk_loss_alpha=0 "
                             "for single-consumer joint CE+TV)"
                         )
                         self._logged_inplace_logits_grad_skip = True
                     inplace_kwargs = {"inplace": True} if can_inplace_ce else {}
+                    if not validate_labels:
+                        inplace_kwargs["validate_labels"] = False
                     if self.fast_logits_metrics:
                         active_loss, ce_metrics = (
                             fused_label_cross_entropy_with_metrics(
@@ -1614,14 +1641,13 @@ class DSparkTrainingModel(DFlashTrainingModel):
                         "dspark_l1_loss_alpha, dspark_lk_loss_alpha and dspark_confidence_loss_alpha."
                     )
                 if use_joint_fused_ce_tv:
-                    assert joint_tv is not None
-                    assert joint_finite_target_hidden is not None
-                    distribution_mask = finite_loss & joint_finite_target_hidden
-                    dist_weights = (
-                        distribution_loss_weights.float()
-                        * distribution_mask.to(dtype=torch.float32)
-                    )
+                    distribution_mask = finite_loss
+                    dist_weights = distribution_loss_weights.float()
+                    if joint_finite_target_hidden is not None:
+                        distribution_mask = finite_loss & joint_finite_target_hidden
+                        dist_weights = dist_weights * joint_finite_target_hidden
                     if self.l1_loss_alpha > 0:
+                        assert joint_tv is not None
                         l1_dist = 2.0 * joint_tv
                         local_l1_sum = (
                             torch.where(
@@ -1634,22 +1660,9 @@ class DSparkTrainingModel(DFlashTrainingModel):
                         local_l1_den = dist_weights.sum()
                     if self.confidence_loss_enabled:
                         if self.confidence_target_mode == "greedy":
-                            assert fused_draft_argmax is not None
-                            assert active_target_logits is not None
-                            assert joint_target_lse is not None
-                            target_at_draft = (
-                                active_target_logits.gather(
-                                    -1, fused_draft_argmax.unsqueeze(-1)
-                                )
-                                .squeeze(-1)
-                                .float()
-                            )
-                            acceptance_target = (
-                                torch.exp(target_at_draft - joint_target_lse)
-                                .clamp(0.0, 1.0)
-                                .detach()
-                            )
+                            acceptance_target = joint_metrics["acceptance"].detach()
                         else:
+                            assert joint_tv is not None
                             acceptance_target = (1.0 - joint_tv.detach()).clamp(
                                 0.0, 1.0
                             )
@@ -1663,7 +1676,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
                             prev_chunk=active_prev_tokens,
                             weights_chunk=dist_weights,
                             acceptance_target=acceptance_target,
-                            expected_shape=tuple(joint_tv.shape),
+                            expected_shape=tuple(active_loss.shape),
                         )
                 else:
                     finite_target_hidden = torch.isfinite(active_target_hidden).all(
@@ -1852,16 +1865,6 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 active_correct = pred_local.eq(metric_targets)
                 correct[active_mask] = active_correct
                 top1_correct = active_correct.float().sum()
-                if fused_top5_hit is None and self.fast_logits_metrics:
-                    # Match the fused rank rule: among equal logits, smaller vocabulary IDs rank first.
-                    labels = metric_targets.unsqueeze(-1)
-                    target_logit = active_logits.gather(-1, labels.clamp_min(0))
-                    columns = torch.arange(active_logits.size(-1), device=device)
-                    higher = (active_logits > target_logit) | (
-                        (active_logits == target_logit) & (columns < labels)
-                    )
-                    rank = higher.sum(dim=-1, dtype=torch.int32)
-                    fused_top5_hit = (metric_targets >= 0) & (rank < 5)
                 if fused_top5_hit is None:
                     topk = min(5, active_logits.size(-1))
                     top_ids = active_logits.topk(topk, dim=-1).indices
@@ -2717,6 +2720,13 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
                 "target_hidden_is_raw": True,
                 "hidden_source": batch["hidden_source"],
             }
+        if (
+            batch.get("hidden_source") == "standalone_vllm_reference"
+            and "validated_label_vocab_size" in batch
+        ):
+            target_norm_kwargs["validated_label_vocab_size"] = batch[
+                "validated_label_vocab_size"
+            ]
         anchor_kwargs = {}
         if (
             "preselected_anchor_positions" in batch

@@ -40,6 +40,7 @@ def prepare_standalone_cpu_batch(
     hidden_states_store: HiddenStatesStore | None = None,
     read_timeout: float = 30.0,
     streaming: bool = False,
+    label_vocab_size: int | None = None,
     max_output_bytes: int = 0,
 ) -> dict[str, Any]:
     """Prepare one assigned batch without trainer state, GPU work or deletion.
@@ -134,6 +135,13 @@ def prepare_standalone_cpu_batch(
         )
     if pin_memory:
         batch = {key: value.pin_memory() for key, value in batch.items()}
+    if label_vocab_size is not None and algorithm in {"DSPARK", "DSV4_DSPARK"}:
+        # If padding or unused rows are out of range, keep the active-label check.
+        labels = batch.get("label_ids", batch["input_ids"])
+        if labels.dtype == torch.long and bool(
+            ((labels >= 0) & (labels < label_vocab_size)).all()
+        ):
+            batch["validated_label_vocab_size"] = label_vocab_size
     batch["_speco_token_counts"] = {
         "source_tokens": sum(len(tag["request"]["input_ids"]) for tag in tags),
         "window_tokens": window_tokens,

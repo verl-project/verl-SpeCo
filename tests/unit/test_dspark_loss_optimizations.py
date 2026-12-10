@@ -172,6 +172,7 @@ def _eager_joint_label_ce_tv(
     average_ties: bool = False,
     validate_labels: bool = True,
     return_metrics: bool = True,
+    return_top5: bool = True,
 ):
     del average_ties, validate_labels
     ce = F.cross_entropy(draft_logits.float(), labels, reduction="none")
@@ -186,6 +187,8 @@ def _eager_joint_label_ce_tv(
         "draft_argmax": draft_logits.argmax(dim=-1),
         "top5_hit": _exact_top5_hit(draft_logits, labels),
     }
+    if not return_top5:
+        del metrics["top5_hit"]
     return tv, ce, metrics
 
 
@@ -223,8 +226,9 @@ def _eager_ce_with_metrics(
 
 @pytest.mark.parametrize("ce_target_source", ["labels", "target_argmax"])
 @pytest.mark.parametrize("confidence_target_mode", ["probabilistic", "greedy"])
+@pytest.mark.parametrize("chunk_size", [0, 3, 512])
 def test_dspark_fused_joint_ce_tv_and_fast_metrics_match_baseline(
-    monkeypatch, ce_target_source, confidence_target_mode
+    monkeypatch, ce_target_source, confidence_target_mode, chunk_size
 ):
     torch.manual_seed(17)
     model = _dspark_model(
@@ -292,6 +296,7 @@ def test_dspark_fused_joint_ce_tv_and_fast_metrics_match_baseline(
     monkeypatch.setattr(dspark_backend, "fused_label_cross_entropy", forbid_separate)
 
     model.fused_joint_ce_tv = True
+    model.l1_chunk_size = chunk_size
     model.fast_logits_metrics = True
     model.zero_grad(set_to_none=True)
     torch.manual_seed(101)
@@ -309,10 +314,10 @@ def test_dspark_fused_joint_ce_tv_and_fast_metrics_match_baseline(
         if p.grad is not None
     }
 
-    if ce_target_source == "labels":
-        assert calls["joint_label"] == 1 and calls["joint_teacher"] == 0
-    else:
-        assert calls["joint_teacher"] == 1 and calls["joint_label"] == 0
+    rows = int(base_out[5]["active_target_count"].item())
+    expected_calls = (rows + chunk_size - 1) // chunk_size if chunk_size else 1
+    assert calls["joint_label"] == (expected_calls if ce_target_source == "labels" else 0)
+    assert calls["joint_teacher"] == (expected_calls if ce_target_source == "target_argmax" else 0)
 
     for actual, expected in zip(opt_out[:5], base_out[:5]):
         torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
@@ -374,6 +379,9 @@ def test_dspark_fast_logits_metrics_matches_baseline_in_eager_and_fused_ce(
     torch.manual_seed(55)
     fused_fast_out = model(ids, [h1, h2], mask, lm_head)
     assert fused_calls == [True]
+    for vocab in (32, 33):
+        model(ids, [h1, h2], mask, lm_head, validated_label_vocab_size=vocab)
+    assert fused_calls[1:] == [loss_mode != "full_vocab", True]
     torch.testing.assert_close(fused_fast_out[0], base_out[0], atol=1e-5, rtol=1e-5)
     for key in ("top1_correct_count", "top5_correct_count", "accepted_length_sum"):
         torch.testing.assert_close(fused_fast_out[5][key], base_out[5][key])
@@ -408,7 +416,7 @@ def test_fused_joint_label_ce_tv_wrapper_handles_return_metrics_false(monkeypatc
 
         @staticmethod
         def apply(
-            logits, targets, lbls, op, average_ties, return_metrics=False, store_target_label=False
+            logits, targets, lbls, op, average_ties, return_metrics, store_target_label, inplace, return_top5, compute_tv
         ):
             _StubFusedLoss.calls.append((return_metrics, store_target_label))
             tv = torch.full((logits.size(0),), 0.25, dtype=torch.float32)
@@ -563,7 +571,9 @@ def test_dspark_eager_fast_logits_metrics_preserves_argmax_tie_breaking(
     count = base_out[5]["quality_token_count"].item()
     assert count > 0
     assert base_out[5]["top1_correct_count"].item() == (count if target_id == 0 else 0)
-    assert base_out[5]["top5_correct_count"].item() == (count if target_id < 5 else 0)
+    # Eager topk can choose any five tied indices, depending on the backend.
+    expected_ids = torch.zeros(int(count), vocab).topk(5, dim=-1).indices
+    assert base_out[5]["top5_correct_count"].item() == expected_ids.eq(target_id).sum().item()
     for key in ("top1_correct_count", "top5_correct_count", "accepted_length_sum"):
         torch.testing.assert_close(fast_out[5][key], base_out[5][key])
     torch.testing.assert_close(fast_out[1], base_out[1])
@@ -574,14 +584,14 @@ def test_fused_loss_wrappers_forward_inplace_flag(monkeypatch):
     target = torch.randn(3, 16)
     labels = torch.tensor([1, 5, 10], dtype=torch.long)
 
-    recorded: list[tuple[int, int, bool]] = []
+    recorded: list[tuple[int, bool]] = []
 
     class _StubFusedLoss:
         @staticmethod
         def apply(*args):
             op = args[3]
             inplace_arg = args[7] if len(args) > 7 else False
-            recorded.append((len(args), op, bool(inplace_arg)))
+            recorded.append((op, bool(inplace_arg)))
             rows = args[0].size(0)
             loss = torch.zeros(rows, dtype=torch.float32)
             joint = op in (2, 3)
@@ -622,14 +632,14 @@ def test_fused_loss_wrappers_forward_inplace_flag(monkeypatch):
     )
 
     assert recorded == [
-        (7, 0, False),
-        (8, 0, True),
-        (8, 0, True),
-        (8, 1, True),
-        (8, 2, True),
-        (8, 2, True),
-        (8, 3, True),
-        (8, 3, True),
+        (0, False),
+        (0, True),
+        (0, True),
+        (1, True),
+        (2, True),
+        (2, True),
+        (3, True),
+        (3, True),
     ]
 
 
@@ -670,8 +680,10 @@ def test_dspark_inplace_logits_grad_joint_ce_tv_matches_baseline(
         average_ties=False,
         validate_labels=True,
         return_metrics=True,
+        return_top5=True,
         inplace=False,
     ):
+        assert return_top5 == fast_metrics
         del average_ties, validate_labels
         tv, ce = _CpuInplaceJointCeTvLoss.apply(
             draft_logits, target_logits, labels, inplace, records
@@ -690,8 +702,10 @@ def test_dspark_inplace_logits_grad_joint_ce_tv_matches_baseline(
         *,
         average_ties=False,
         return_metrics=True,
+        return_top5=True,
         inplace=False,
     ):
+        assert return_top5 == fast_metrics
         del average_ties
         teacher = target_logits.detach().argmax(dim=-1)
         tv, ce = _CpuInplaceJointCeTvLoss.apply(
@@ -786,10 +800,6 @@ def test_dspark_inplace_logits_grad_pure_ce_and_restricted_ce(monkeypatch, loss_
         (
             "separate_ce_tv",
             {"fused_joint_ce_tv": False, "l1_loss_alpha": 0.9, "l1_chunk_size": 0},
-        ),
-        (
-            "chunked_tv",
-            {"fused_joint_ce_tv": True, "l1_loss_alpha": 0.9, "l1_chunk_size": 2},
         ),
         (
             "lk_loss",
@@ -905,3 +915,97 @@ def test_fused_backward_kernel_source_uses_single_pointer_when_inplace():
     assert "dspark_inplace_logits_grad: false" in (
         ROOT / "verl_speco" / "config" / "speco_base.yaml"
     ).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("mode", ["greedy", "probabilistic"])
+def test_joint_confidence_excludes_nonfinite_draft_before_projection(monkeypatch, mode):
+    torch.manual_seed(5)
+    model = _dspark_model(
+        enable_confidence_head=True, confidence_head_alpha=0.5, confidence_target_mode=mode,
+    )
+    ids = torch.arange(8).view(1, 8)
+    hidden, teacher, head = torch.randn(1, 8, 8), torch.randn(1, 8, 8), torch.randn(32, 8)
+    forward = model._forward_anchor_blocks
+
+    def inject_nan(*args, **kwargs):
+        result = forward(*args, **kwargs).clone()
+        result.view(-1, 8)[0, 0] = float("nan")
+        return result
+
+    monkeypatch.setattr(model, "_forward_anchor_blocks", inject_nan)
+    monkeypatch.setattr(dspark_backend, "fused_total_variation_and_label_ce_with_metrics",
+                        _eager_joint_label_ce_tv)
+
+    def run(joint):
+        model.zero_grad(set_to_none=True)
+        model.fused_joint_ce_tv = joint
+        monkeypatch.setattr(model, "_use_fused_distribution_loss", lambda device: joint)
+        torch.manual_seed(51)
+        out = model(ids, [hidden, hidden], torch.ones_like(ids), head, target_last_hidden_states=teacher)
+        out[0].backward()
+        assert out[5]["sanitized_rows"].item() == 1
+        return [out[0], out[5]["confidence_accept_rate_sum"], out[5]["confidence_pred_mean_sum"],
+                *(p.grad.clone() for p in model.draft_model.confidence_head.parameters())]
+
+    torch.testing.assert_close(run(True), run(False))
+
+
+def test_zero_weight_nan_acceptance_has_finite_gradient():
+    model = _dspark_model(enable_confidence_head=True, confidence_head_alpha=0.5)
+    hidden = torch.randn(2, 8, requires_grad=True)
+    loss, den, accept, pred = model._compute_confidence_loss_terms(
+        hidden_chunk=hidden, prev_chunk=torch.tensor([1, 2]), weights_chunk=torch.tensor([0., 1.]),
+        acceptance_target=torch.tensor([float("nan"), 0.3]), expected_shape=(2,),
+    )
+    loss.backward()
+    assert den.item() == 1
+    assert accept.item() == pytest.approx(0.3)
+    assert torch.isfinite(pred) and torch.isfinite(hidden.grad).all()
+    assert torch.count_nonzero(hidden.grad[0]) == 0
+    assert all(torch.isfinite(p.grad).all() for p in model.draft_model.confidence_head.parameters())
+
+
+@pytest.mark.parametrize("top5", [False, True])
+@pytest.mark.parametrize("mode", ["greedy", "probabilistic"])
+def test_confidence_only_omits_unused_joint_work(monkeypatch, top5, mode):
+    torch.manual_seed(445)
+    model = _dspark_model(
+        l1_loss_alpha=0, enable_confidence_head=True, confidence_head_alpha=0.5,
+        confidence_target_mode=mode, fused_joint_ce_tv=True, fast_logits_metrics=top5,
+    )
+    ids = torch.arange(8).view(1, 8)
+    hidden, teacher, head = torch.randn(1, 8, 8), torch.randn(1, 8, 8), torch.randn(32, 8)
+    flags = []
+
+    def joint(draft, target, labels, *, compute_tv=True, return_top5=True, **kwargs):
+        flags.append((compute_tv, kwargs["return_metrics"], return_top5, kwargs.get("validate_labels", True)))
+        tv, ce, metrics = _eager_joint_label_ce_tv(draft, target, labels, return_top5=return_top5, **kwargs)
+        return tv if compute_tv else None, ce, metrics
+
+    monkeypatch.setattr(dspark_backend, "fused_total_variation_and_label_ce_with_metrics", joint)
+
+    def run(fused):
+        model.zero_grad(set_to_none=True)
+        monkeypatch.setattr(model, "_use_fused_distribution_loss", lambda device: fused)
+        torch.manual_seed(79)
+        out = model(ids, [hidden, hidden], torch.ones_like(ids), head,
+                    target_last_hidden_states=teacher, validated_label_vocab_size=32)
+        out[0].backward()
+        return [out[0], out[5]["confidence_accept_rate_sum"],
+                *(p.grad.clone() for p in model.parameters() if p.grad is not None)]
+
+    torch.testing.assert_close(run(True), run(False), rtol=1e-5, atol=1e-5)
+    assert flags == [(mode != "greedy", top5 or mode == "greedy", top5 or mode != "greedy", False)]
+
+
+@pytest.mark.parametrize("chunk", [0, 2])
+def test_next_token_labels_cannot_use_input_validation(monkeypatch, chunk):
+    model = _dspark_model(fused_joint_ce_tv=True, l1_chunk_size=chunk, block_size=1)
+    ids = torch.arange(8).view(1, 8)
+    hidden = torch.randn(1, 8, 8)
+    monkeypatch.setattr(model, "_use_fused_distribution_loss", lambda device: True)
+    monkeypatch.setattr(dspark_fused_loss, "_validate_logits", lambda *args: None)
+    with pytest.raises(ValueError, match="outside the vocabulary"):
+        model(ids, [hidden, hidden], torch.ones_like(ids), torch.randn(32, 8),
+              target_last_hidden_states=hidden, validated_label_vocab_size=32,
+              next_token_ids=torch.full_like(ids, 32), next_token_loss_mask=torch.ones_like(ids))

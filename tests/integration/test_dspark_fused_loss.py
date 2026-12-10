@@ -283,3 +283,106 @@ def test_inplace_fused_losses_overwrite_logits_and_match_out_of_place(
     torch.testing.assert_close(inp_loss, ref_loss, atol=atol, rtol=rtol)
     torch.testing.assert_close(inp_logits_grad, ref_logits_grad, atol=atol, rtol=rtol)
     torch.testing.assert_close(inp_h_grad, ref_h_grad, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("component", ["ce", "tv", "both"])
+def test_noncontiguous_joint_retained_graph_and_unused_output(component):
+    device = _accelerator_device()
+    if not fused_loss_capability(device).available:
+        pytest.skip("Triton unavailable")
+    torch.manual_seed(19)
+    x = torch.randn(5003, 3, device=device).T.requires_grad_()
+    target = torch.randn_like(x)
+    labels = torch.tensor([0, 1, 5002], device=device)
+    tv, ce, _ = fused_total_variation_and_label_ce_with_metrics(x, target, labels)
+    ref_tv = 0.5 * (x.softmax(-1) - target.softmax(-1)).abs().sum(-1)
+    ref_ce = torch.nn.functional.cross_entropy(x, labels, reduction="none")
+
+    def objective(t, c):
+        return {"ce": c, "tv": t, "both": 0.2 * c + 0.8 * t}[component].sum()
+
+    ref, = torch.autograd.grad(objective(ref_tv, ref_ce), x)
+    loss = objective(tv, ce)
+    for retain in (True, False):
+        grad, = torch.autograd.grad(loss, x, retain_graph=retain)
+        torch.testing.assert_close(grad, ref, atol=3e-5, rtol=3e-5)
+
+
+@pytest.mark.parametrize("teacher_ce,top5", [(False, False), (True, True)])
+def test_greedy_ce_skips_tv_and_optional_top5(teacher_ce, top5):
+    device = _accelerator_device()
+    if not fused_loss_capability(device).available:
+        pytest.skip("Triton unavailable")
+    torch.manual_seed(89)
+    x = torch.randn(4, 5003, device=device, requires_grad=True)
+    target = torch.randn_like(x)
+    labels = target.argmax(-1)
+    options = dict(compute_tv=False, return_top5=top5)
+    if teacher_ce:
+        tv, ce, metrics = fused_total_variation_and_teacher_ce_with_metrics(x, target, **options)
+    else:
+        tv, ce, metrics = fused_total_variation_and_label_ce_with_metrics(x, target, labels, **options)
+    assert tv is None
+    assert ("top5_hit" in metrics) == top5
+    assert torch.equal(metrics["draft_argmax"], x.argmax(-1))
+    torch.testing.assert_close(metrics["lse_t"], target.logsumexp(-1), atol=3e-5, rtol=3e-5)
+    ref = torch.nn.functional.cross_entropy(x, labels, reduction="none")
+    torch.testing.assert_close(ce, ref, atol=3e-5, rtol=3e-5)
+    torch.testing.assert_close(torch.autograd.grad(ce.sum(), x), torch.autograd.grad(ref.sum(), x),
+                               atol=3e-5, rtol=3e-5)
+
+
+@pytest.mark.parametrize("teacher_ce", [False, True])
+def test_chunked_joint_inplace_matches_unchunked_and_handles_tail(teacher_ce):
+    device = _accelerator_device()
+    if not fused_loss_capability(device).available:
+        pytest.skip("Triton unavailable")
+    backend = pytest.importorskip("verl_speco.backends.dspark_trainer_backend")
+    from types import SimpleNamespace
+
+    torch.manual_seed(62)
+    head = torch.randn(5003, 16, device=device)
+    teacher = torch.randn(7, 16, device=device)
+    x = torch.randn(7, 16, device=device, requires_grad=True)
+    targets = torch.randint(0, head.size(0), (7,), device=device)
+    weights = torch.linspace(0, 1, 7, device=device)
+
+    def run(chunk, inplace):
+        model = SimpleNamespace(
+            ce_target_source="target_argmax" if teacher_ce else "labels",
+            confidence_loss_enabled=True, confidence_target_mode="greedy",
+            l1_loss_alpha=0.9, fast_logits_metrics=True, inplace_logits_grad=inplace,
+            vat_objective=None, opd_objective=None, l1_chunk_size=chunk,
+        )
+        tv, ce, metrics = backend.DSparkTrainingModel._joint_loss_chunks(
+            model, x @ head.T, teacher, targets, head, validate_labels=True,
+        )
+        loss = ((0.1 * ce + 1.8 * tv) * weights).sum()
+        grad, = torch.autograd.grad(loss, x)
+        return loss, grad, metrics
+
+    torch.testing.assert_close(run(3, True), run(0, False), atol=1e-4, rtol=1e-4)
+
+
+def test_explicit_inplace_rejects_repeated_backward():
+    device = _accelerator_device()
+    if not fused_loss_capability(device).available:
+        pytest.skip("Triton unavailable")
+    logits = torch.randn(3, 257, device=device, requires_grad=True)
+    labels = torch.arange(3, device=device)
+    loss = fused_label_cross_entropy(logits, labels, inplace=True).sum()
+    torch.autograd.grad(loss, logits, retain_graph=True)
+    with pytest.raises(RuntimeError, match="single backward"):
+        torch.autograd.grad(loss, logits)
+
+
+def test_bfloat16_fused_top5_ties_across_tiles():
+    device = _accelerator_device()
+    if not fused_loss_capability(device).available:
+        pytest.skip("Triton unavailable")
+    logits = torch.zeros(2, 5000, device=device, dtype=torch.bfloat16)
+    logits[:, :4] = 3
+    logits[:, 10] = logits[:, 4200] = 2
+    labels = torch.tensor([10, 4200], device=device)
+    _, metrics = fused_label_cross_entropy_with_metrics(logits, labels)
+    assert metrics["top5_hit"].tolist() == [True, False]

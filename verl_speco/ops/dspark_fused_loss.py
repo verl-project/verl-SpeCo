@@ -18,6 +18,9 @@ The online-softmax and TV forward/backward are adapted from
 ``vllm-project/speculators`` (Apache-2.0),
 ``src/speculators/losses/fused.py``.  SpeCo's CE variant consumes the observed
 token label directly instead of taking ``argmax`` over target logits.
+
+Only set ``inplace=True`` for single-consumer logits and one backward pass.
+The backward kernel then overwrites logits with their gradient.
 """
 
 # Triton kernels conventionally use uppercase constexpr names.
@@ -41,7 +44,7 @@ except ImportError:  # CPU-only development and eager fallback.
 FusedLossBackend = Literal["cuda", "ascend"]
 MAX_FUSED_SIZE = 131072
 MAX_FUSED_SIZE_NPU = 4096
-_N_STATS = 5
+_N_STATS = 3  # draft LSE, target LSE, label or TV derivative statistic
 _CAPABILITY_CACHE: dict[tuple[str, int | None, int], FusedLossCapability] = {}
 
 
@@ -186,7 +189,9 @@ if triton is not None:
         OP: tl.constexpr,
         IS_JOINT: tl.constexpr,
         AVERAGE_TIES: tl.constexpr,
-        RETURN_METRICS: tl.constexpr,
+        RETURN_ARGMAX: tl.constexpr,
+        RETURN_TOP5: tl.constexpr,
+        COMPUTE_TV: tl.constexpr,
         STORE_TARGET_LABEL: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
     ):
@@ -200,26 +205,25 @@ if triton is not None:
                 logits_ptr,
                 n_cols,
                 BLOCK_SIZE,
-                RETURN_METRICS,
-                RETURN_METRICS,
+                RETURN_ARGMAX,
+                RETURN_TOP5,
                 target_logit,
                 label_i64.to(tl.int32),
             )
             lse_d = m_d + tl.log(z_d)
-            tl.store(stats_ptr + pid, m_d)
-            tl.store(stats_ptr + stats_row + pid, z_d)
+            tl.store(stats_ptr + pid, lse_d)
             tl.store(loss_ptr + pid, lse_d - target_logit)
-            tl.store(stats_ptr + 4 * stats_row + pid, label_i64.to(tl.float32))
-            if RETURN_METRICS:
+            tl.store(stats_ptr + 2 * stats_row + pid, label_i64.to(tl.float32))
+            if RETURN_ARGMAX:
                 tl.store(draft_argmax_ptr + pid, draft_argmax.to(tl.int64))
+            if RETURN_TOP5:
                 tl.store(top5_hit_ptr + pid, (rank_count < 5).to(tl.int32))
         else:
             m_d, z_d, draft_argmax, _ = _online_stats(
-                logits_ptr, n_cols, BLOCK_SIZE, RETURN_METRICS, False, 0.0, 0
+                logits_ptr, n_cols, BLOCK_SIZE, RETURN_ARGMAX, False, 0.0, 0
             )
             lse_d = m_d + tl.log(z_d)
-            tl.store(stats_ptr + pid, m_d)
-            tl.store(stats_ptr + stats_row + pid, z_d)
+            tl.store(stats_ptr + pid, lse_d)
             targets_ptr += pid * n_cols
             m_t, z_t, teacher_label, _ = _online_stats(
                 targets_ptr, n_cols, BLOCK_SIZE, OP == _OP_TV_CE, False, 0.0, 0
@@ -231,7 +235,7 @@ if triton is not None:
                 label_i64 = label_i32.to(tl.int64)
                 target_logit = tl.load(logits_ptr + label_i64).cast(tl.float32)
                 tl.store(ce_loss_ptr + pid, lse_d - target_logit)
-                tl.store(stats_ptr + 5 * stats_row + pid, label_i64.to(tl.float32))
+                tl.store(stats_ptr + 3 * stats_row + pid, label_i64.to(tl.float32))
                 if STORE_TARGET_LABEL:
                     tl.store(target_label_ptr + pid, label_i64)
             if OP == _OP_TV_LABEL_CE:
@@ -240,10 +244,13 @@ if triton is not None:
                 label_i32 = label_i64.to(tl.int32)
                 target_logit = tl.load(logits_ptr + label_i64).cast(tl.float32)
                 tl.store(ce_loss_ptr + pid, lse_d - target_logit)
-                tl.store(stats_ptr + 5 * stats_row + pid, label_i64.to(tl.float32))
+                tl.store(stats_ptr + 3 * stats_row + pid, label_i64.to(tl.float32))
             lse_t = m_t + tl.log(z_t)
-            tl.store(stats_ptr + 2 * stats_row + pid, m_t)
-            tl.store(stats_ptr + 3 * stats_row + pid, z_t)
+            tl.store(stats_ptr + stats_row + pid, lse_t)
+            if RETURN_ARGMAX:
+                tl.store(draft_argmax_ptr + pid, draft_argmax.to(tl.int64))
+            if not COMPUTE_TV and not RETURN_TOP5:
+                return
             overlap = 0.0
             draft_small = 0.0
             rank_count = 0
@@ -252,29 +259,29 @@ if triton is not None:
                 mask = offsets < n_cols
                 x = tl.load(logits_ptr + offsets, mask=mask, other=0.0).cast(tl.float32)
                 # Reduce rank_count before loading y/dp/tp to keep Ascend UB peak minimal.
-                if IS_JOINT and RETURN_METRICS:
+                if RETURN_TOP5:
                     higher = mask & (
                         (x > target_logit)
                         | ((x == target_logit) & (offsets < label_i32))
                     )
                     rank_count += tl.sum(higher.to(tl.int32))
-                y = tl.load(targets_ptr + offsets, mask=mask, other=0.0).cast(
-                    tl.float32
-                )
-                dp = tl.exp(x - lse_d)
-                tp = tl.exp(y - lse_t)
-                overlap += tl.sum(tl.where(mask, tl.minimum(dp, tp), 0.0))
-                if AVERAGE_TIES:
-                    selected = tl.where(dp < tp, 1.0, tl.where(dp == tp, 0.5, 0.0))
-                    draft_small += tl.sum(tl.where(mask, selected * dp, 0.0))
-                else:
-                    draft_small += tl.sum(tl.where(mask & (dp <= tp), dp, 0.0))
-            tl.store(loss_ptr + pid, 1.0 - overlap)
-            tl.store(stats_ptr + 4 * stats_row + pid, draft_small)
-            if RETURN_METRICS:
-                tl.store(draft_argmax_ptr + pid, draft_argmax.to(tl.int64))
-                if IS_JOINT:
-                    tl.store(top5_hit_ptr + pid, (rank_count < 5).to(tl.int32))
+                if COMPUTE_TV:
+                    y = tl.load(targets_ptr + offsets, mask=mask, other=0.0).cast(
+                        tl.float32
+                    )
+                    dp = tl.exp(x - lse_d)
+                    tp = tl.exp(y - lse_t)
+                    overlap += tl.sum(tl.where(mask, tl.minimum(dp, tp), 0.0))
+                    if AVERAGE_TIES:
+                        selected = tl.where(dp < tp, 1.0, tl.where(dp == tp, 0.5, 0.0))
+                        draft_small += tl.sum(tl.where(mask, selected * dp, 0.0))
+                    else:
+                        draft_small += tl.sum(tl.where(mask & (dp <= tp), dp, 0.0))
+            if COMPUTE_TV:
+                tl.store(loss_ptr + pid, 1.0 - overlap)
+                tl.store(stats_ptr + 2 * stats_row + pid, draft_small)
+            if RETURN_TOP5:
+                tl.store(top5_hit_ptr + pid, (rank_count < 5).to(tl.int32))
 
     @triton.jit
     def _loss_backward_kernel(
@@ -304,57 +311,49 @@ if triton is not None:
         ce_go = 0.0
         if IS_JOINT and HAS_CE_GRAD:
             ce_go = tl.load(ce_grad_out_ptr + pid).cast(tl.float32)
+        # A tile only needs its row's saved statistics. No cross-tile reduction.
+        offsets = tl.program_id(1) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_cols
         if go == 0.0 and ce_go == 0.0:
-            for i in range(0, n_cols, BLOCK_SIZE):
-                offsets = i + tl.arange(0, BLOCK_SIZE)
-                mask = offsets < n_cols
-                if INPLACE:
-                    tl.store(logits_ptr + offsets, 0.0, mask=mask)
-                else:
-                    tl.store(grad_in_ptr + offsets, 0.0, mask=mask)
+            if INPLACE:
+                tl.store(logits_ptr + offsets, 0.0, mask=mask)
+            else:
+                tl.store(grad_in_ptr + offsets, 0.0, mask=mask)
             return
-        m_d = tl.load(stats_ptr + pid)
-        z_d = tl.load(stats_ptr + stats_row + pid)
-        lse_d = m_d + tl.log(z_d)
-        extra = tl.load(stats_ptr + 4 * stats_row + pid)
-        if OP != _OP_LABEL_CE and HAS_TV_GRAD:
+        lse_d = tl.load(stats_ptr + pid)
+        if OP == _OP_LABEL_CE or HAS_TV_GRAD:
+            extra = tl.load(stats_ptr + 2 * stats_row + pid)
+        if HAS_TV_GRAD:
             targets_ptr += pid * n_cols
-            m_t = tl.load(stats_ptr + 2 * stats_row + pid)
-            z_t = tl.load(stats_ptr + 3 * stats_row + pid)
-            lse_t = m_t + tl.log(z_t)
+            lse_t = tl.load(stats_ptr + stats_row + pid)
         target_idx = 0
         if OP == _OP_LABEL_CE:
             target_idx = extra.to(tl.int32)
         if IS_JOINT:
-            target_idx = tl.load(stats_ptr + 5 * stats_row + pid).to(tl.int32)
+            target_idx = tl.load(stats_ptr + 3 * stats_row + pid).to(tl.int32)
 
-        for i in range(0, n_cols, BLOCK_SIZE):
-            offsets = i + tl.arange(0, BLOCK_SIZE)
-            mask = offsets < n_cols
-            x = tl.load(logits_ptr + offsets, mask=mask, other=0.0).cast(tl.float32)
-            dp = tl.exp(x - lse_d)
-            if OP == _OP_LABEL_CE:
-                result = go * (dp - (offsets == target_idx).to(tl.float32))
-            else:
-                result = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
-                if HAS_TV_GRAD:
-                    y = tl.load(targets_ptr + offsets, mask=mask, other=0.0).cast(
-                        tl.float32
-                    )
-                    tp = tl.exp(y - lse_t)
-                    if AVERAGE_TIES:
-                        selected = tl.where(dp < tp, 1.0, tl.where(dp == tp, 0.5, 0.0))
-                    else:
-                        selected = (dp <= tp).to(tl.float32)
-                    result = go * (-dp * (selected - extra))
-                if IS_JOINT and HAS_CE_GRAD:
-                    result = result + ce_go * (
-                        dp - (offsets == target_idx).to(tl.float32)
-                    )
-            if INPLACE:
-                tl.store(logits_ptr + offsets, result, mask=mask)
-            else:
-                tl.store(grad_in_ptr + offsets, result, mask=mask)
+        x = tl.load(logits_ptr + offsets, mask=mask, other=0.0).cast(tl.float32)
+        dp = tl.exp(x - lse_d)
+        if OP == _OP_LABEL_CE:
+            result = go * (dp - (offsets == target_idx).to(tl.float32))
+        else:
+            result = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+            if HAS_TV_GRAD:
+                y = tl.load(targets_ptr + offsets, mask=mask, other=0.0).cast(
+                    tl.float32
+                )
+                tp = tl.exp(y - lse_t)
+                if AVERAGE_TIES:
+                    selected = tl.where(dp < tp, 1.0, tl.where(dp == tp, 0.5, 0.0))
+                else:
+                    selected = (dp <= tp).to(tl.float32)
+                result = go * (-dp * (selected - extra))
+            if IS_JOINT and HAS_CE_GRAD:
+                result = result + ce_go * (dp - (offsets == target_idx).to(tl.float32))
+        if INPLACE:
+            tl.store(logits_ptr + offsets, result, mask=mask)
+        else:
+            tl.store(grad_in_ptr + offsets, result, mask=mask)
 
     class _FusedLoss(torch.autograd.Function):
         @staticmethod
@@ -368,15 +367,19 @@ if triton is not None:
             return_metrics=False,
             store_target_label=False,
             inplace_grad=False,
+            return_top5=True,
+            compute_tv=True,
         ):
             rows, vocab = logits.shape
-            logits_is_private = not logits.is_contiguous()
+            ctx.set_materialize_grads(False)
             logits_flat = logits.contiguous()
             targets_flat = targets.contiguous() if targets is not None else None
             labels_flat = labels.contiguous() if labels is not None else None
             joint = op in (_OP_TV_CE.value, _OP_TV_LABEL_CE.value)
-            loss = torch.empty(rows, device=logits.device, dtype=torch.float32)
-            ce_loss = torch.empty_like(loss) if joint else None
+            loss = (
+                logits.new_empty((rows,), dtype=torch.float32) if compute_tv else None
+            )
+            ce_loss = logits.new_empty((rows,), dtype=torch.float32) if joint else None
             stats = torch.empty(
                 _N_STATS + int(joint), rows, device=logits.device, dtype=torch.float32
             )
@@ -387,7 +390,7 @@ if triton is not None:
             )
             top5_hit = (
                 torch.empty(rows, device=logits.device, dtype=torch.int32)
-                if (return_metrics and (op == _OP_LABEL_CE.value or joint))
+                if return_metrics and return_top5
                 else None
             )
             target_label = (
@@ -412,21 +415,26 @@ if triton is not None:
                     OP=op,
                     IS_JOINT=joint,
                     AVERAGE_TIES=average_ties,
-                    RETURN_METRICS=return_metrics,
+                    RETURN_ARGMAX=return_metrics,
+                    RETURN_TOP5=top5_hit is not None,
+                    COMPUTE_TV=compute_tv,
                     STORE_TARGET_LABEL=(target_label is not None),
                     BLOCK_SIZE=block_size,
                     num_warps=num_warps,
                 )
-            ctx.save_for_backward(logits_flat, targets_flat, stats)
+            ctx.save_for_backward(
+                logits_flat, targets_flat if compute_tv else None, stats
+            )
             ctx.op = op
             ctx.joint = joint
             ctx.average_ties = average_ties
-            ctx.inplace_grad = bool(inplace_grad) or logits_is_private
+            ctx.inplace_grad = bool(inplace_grad)
+            ctx.overwritten = False
             ctx.settings = (block_size, num_warps)
             if not return_metrics and target_label is None:
                 return (loss, ce_loss) if joint else loss
             lse_t = (
-                (stats[2] + torch.log(stats[3]))
+                stats[1]
                 if op != _OP_LABEL_CE.value
                 else torch.empty(0, device=logits.device, dtype=torch.float32)
             )
@@ -451,7 +459,12 @@ if triton is not None:
 
         @staticmethod
         def backward(ctx, grad_output, *rest):
+            if ctx.overwritten:
+                raise RuntimeError(
+                    "In-place logits gradients require a single backward pass"
+                )
             logits, targets, stats = ctx.saved_tensors
+            ctx.overwritten = ctx.inplace_grad
             rows, vocab = logits.shape
             block_size, num_warps = ctx.settings
             ce_grad_output = rest[0] if ctx.joint and len(rest) > 0 else None
@@ -470,12 +483,12 @@ if triton is not None:
                         grad_logits.zero_()
                 else:
                     grad_logits = torch.zeros_like(logits)
-                return grad_logits, None, None, None, None, None, None, None
+                return (grad_logits,) + (None,) * (len(ctx.needs_input_grad) - 1)
             if ctx.inplace_grad:
                 grad_logits = logits.detach()
             else:
                 grad_logits = torch.empty_like(logits)
-            _loss_backward_kernel[(rows,)](
+            _loss_backward_kernel[(rows, triton.cdiv(vocab, block_size))](
                 logits,
                 targets,
                 None if ctx.inplace_grad else grad_logits,
@@ -493,7 +506,7 @@ if triton is not None:
                 BLOCK_SIZE=block_size,
                 num_warps=num_warps,
             )
-            return grad_logits, None, None, None, None, None, None, None
+            return (grad_logits,) + (None,) * (len(ctx.needs_input_grad) - 1)
 
 
 def _validate_label_tensor(
@@ -516,18 +529,9 @@ def _apply_fused_loss(
     return_metrics: bool,
     store_target_label: bool,
     inplace: bool,
+    return_top5: bool = True,
+    compute_tv: bool = True,
 ):
-    if inplace:
-        return _FusedLoss.apply(
-            logits,
-            targets,
-            labels,
-            op,
-            average_ties,
-            return_metrics,
-            store_target_label,
-            True,
-        )
     return _FusedLoss.apply(
         logits,
         targets,
@@ -536,6 +540,9 @@ def _apply_fused_loss(
         average_ties,
         return_metrics,
         store_target_label,
+        inplace,
+        return_top5,
+        compute_tv,
     )
 
 
@@ -631,8 +638,10 @@ def fused_total_variation_and_teacher_ce_with_metrics(
     average_ties: bool = False,
     return_metrics: bool = True,
     inplace: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
-    """Joint TV + teacher-top-1 CE with optional draft argmax, top-5 hit, and target LSE."""
+    return_top5: bool = True,
+    compute_tv: bool = True,
+) -> tuple[torch.Tensor | None, torch.Tensor, dict[str, torch.Tensor]]:
+    """Teacher-top-1 CE with optional metrics and TV (None when disabled)."""
     _validate_logits(draft_logits, "draft_logits")
     _validate_logits(target_logits, "target_logits")
     if (
@@ -649,6 +658,8 @@ def fused_total_variation_and_teacher_ce_with_metrics(
         return_metrics,
         True,
         inplace,
+        return_top5,
+        compute_tv,
     )
     metrics: dict[str, torch.Tensor] = {
         "target_argmax": target_label,
@@ -656,7 +667,8 @@ def fused_total_variation_and_teacher_ce_with_metrics(
     }
     if return_metrics:
         metrics["draft_argmax"] = draft_argmax
-        metrics["top5_hit"] = top5_hit.bool()
+        if return_top5:
+            metrics["top5_hit"] = top5_hit.bool()
     return tv, ce, metrics
 
 
@@ -669,8 +681,10 @@ def fused_total_variation_and_label_ce_with_metrics(
     validate_labels: bool = True,
     return_metrics: bool = True,
     inplace: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
-    """Joint TV + observed-label CE with one logits gradient and optional metrics."""
+    return_top5: bool = True,
+    compute_tv: bool = True,
+) -> tuple[torch.Tensor | None, torch.Tensor, dict[str, torch.Tensor]]:
+    """Observed-label CE with optional metrics and TV (None when disabled)."""
     _validate_logits(draft_logits, "draft_logits")
     _validate_logits(target_logits, "target_logits")
     if (
@@ -689,6 +703,8 @@ def fused_total_variation_and_label_ce_with_metrics(
             False,
             False,
             inplace,
+            return_top5,
+            compute_tv,
         )
         return tv, ce, {}
     tv, ce, draft_argmax, top5_hit, _, lse_t = _apply_fused_loss(
@@ -700,13 +716,10 @@ def fused_total_variation_and_label_ce_with_metrics(
         True,
         False,
         inplace,
+        return_top5,
+        compute_tv,
     )
-    return (
-        tv,
-        ce,
-        {
-            "lse_t": lse_t,
-            "draft_argmax": draft_argmax,
-            "top5_hit": top5_hit.bool(),
-        },
-    )
+    metrics = {"lse_t": lse_t, "draft_argmax": draft_argmax}
+    if return_top5:
+        metrics["top5_hit"] = top5_hit.bool()
+    return tv, ce, metrics

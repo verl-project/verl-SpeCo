@@ -500,7 +500,8 @@ actor_rollout_ref:
         # targets from target log-sum-exp without materializing fp32 full-vocab target_probs.
         dspark_fused_joint_ce_tv: false
         # Compute draft argmax and exact top-5 hits inside the fused loss kernel
-        # to avoid redundant full-vocab argmax/topk scans.
+        # to avoid redundant full-vocab argmax/topk scans. Fused ties favor smaller
+        # token IDs. Eager fallback retains torch.topk ordering for tied logits.
         dspark_fast_logits_metrics: false
         # Overwrite forward logits in-place during fused loss backward when logits
         # have a single autograd consumer (joint fused CE+TV, pure fused CE, or

@@ -792,6 +792,9 @@ def test_reference_part_loss_accepts_unchunked_target_argmax():
     model.l1_chunk_size = 1
     with pytest.raises(ValueError, match="full-vocabulary fixed-weight CE"):
         _validate_reference_part_loss_recipe(trainer)
+    model.fused_joint_ce_tv = True
+    model.l1_loss_alpha = 0.9
+    assert _validate_reference_part_loss_recipe(trainer) is model
 
 
 def test_reference_part_loss_requires_deterministic_adaptive_lk():

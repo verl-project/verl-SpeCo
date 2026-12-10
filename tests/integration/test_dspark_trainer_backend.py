@@ -2064,7 +2064,7 @@ def test_dspark_lk_confidence_and_dpace_train_together(
         monkeypatch.setattr(
             dspark_backend,
             "fused_label_cross_entropy",
-            lambda logits, labels: torch.nn.functional.cross_entropy(
+            lambda logits, labels, *, validate_labels: torch.nn.functional.cross_entropy(
                 logits.float(), labels, reduction="none"
             ),
         )

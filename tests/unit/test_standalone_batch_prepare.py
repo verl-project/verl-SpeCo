@@ -2336,3 +2336,16 @@ def test_node_owner_drops_duplicate_and_removed_peers(monkeypatch):
             prepare=lambda entries: pytest.fail("Failed rendezvous must not prepare data"),
             max_bytes=4096, timeout=30, peer_processes={1: (1,), 2: (2,)})
     assert notified == [2, 99, 2, 1]
+
+
+@pytest.mark.parametrize("packing", [False, True])
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("vocab,verified", [(4, False), (5, True)])
+def test_cpu_label_bounds_checked_after_batch_assembly(tmp_path, packing, streaming, vocab, verified):
+    contract = _contract()
+    tag, _ = _sample(tmp_path, contract, length=5)
+    batch = prepare_standalone_cpu_batch(
+        [tag], contract, packing=packing, block_size=4, pin_memory=False,
+        streaming=streaming, label_vocab_size=vocab,
+    )
+    assert batch.get("validated_label_vocab_size") == (vocab if verified else None)

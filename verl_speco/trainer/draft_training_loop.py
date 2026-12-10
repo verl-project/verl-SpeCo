@@ -1541,6 +1541,13 @@ async def _run_standalone_draft_training_async(
                     streaming=streaming_prepare,
                     max_output_bytes=tq_cfg.get("consumer_prefetch_batch_bytes", 0),
                 )
+                if algorithm in {
+                    "dspark",
+                    "dsv4_dspark",
+                } and trainer.runtime_device.type in {"cuda", "npu"}:
+                    prepare_batch.keywords["label_vocab_size"] = (
+                        backend.target_lm_head.fc.weight.size(0)
+                    )
             if depth and scheduled_commands is None:
                 raise ValueError(
                     "consumer_prefetch_batches requires the scheduled Ray Consumer"
@@ -4361,6 +4368,11 @@ def _validate_reference_part_loss_recipe(trainer):
         or (
             getattr(model, "ce_target_source", None) == "target_argmax"
             and getattr(model, "l1_chunk_size", None) != 0
+            and not (
+                getattr(model, "fused_joint_ce_tv", False)
+                and model.lk_loss_alpha == 0
+                and (model.l1_loss_alpha > 0 or model.confidence_head_alpha > 0)
+            )
         )
     ):
         raise ValueError(
