@@ -472,6 +472,47 @@ def test_domino_setup_optimizer_without_resume_starts_curriculum_at_zero() -> No
     assert model._current_lambda_base() == pytest.approx(1.0)
 
 
+def test_domino_prefix_gru_disables_cudnn_flat_weight_rebinding(monkeypatch) -> None:
+    """FSDP2 lends parameter views; cuDNN packing must not rebind them.
+
+    ``nn.GRU.forward`` calls ``flatten_parameters()`` on every step. On CUDA that
+    repacks ``_flat_weights`` into a private buffer, so the GRU would keep
+    reading the pre-optimizer-step storage. The Domino GRU must override the
+    method as a no-op.
+    """
+    pytest.importorskip("torch")
+    import torch
+    import torch.nn as nn
+
+    from verl_speco.models.domino.modeling_domino import _PrefixGRU
+
+    assert _PrefixGRU.flatten_parameters is not nn.GRU.flatten_parameters
+
+    gru = _PrefixGRU(input_size=4, hidden_size=5, num_layers=1, batch_first=True)
+    flat_ids = [id(weight) for weight in gru._flat_weights]
+
+    def _fail(*_args, **_kwargs):
+        raise AssertionError("cuDNN weight packing must stay disabled")
+
+    monkeypatch.setattr(torch, "_cudnn_rnn_flatten_weight", _fail)
+    monkeypatch.setattr(torch, "_use_cudnn_rnn_flatten_weight", lambda: True)
+
+    gru.flatten_parameters()
+
+    assert [id(weight) for weight in gru._flat_weights] == flat_ids
+
+
+def test_domino_prefix_gru_is_used_by_the_draft_model() -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.domino import DominoDraftModel
+    from verl_speco.models.domino.modeling_domino import _PrefixGRU
+
+    model = DominoDraftModel(_tiny_domino_config())
+
+    assert isinstance(model.prefix_gru, _PrefixGRU)
+
+
 def test_domino_forward_accepts_trailing_label_sequence() -> None:
     """Domino overrides ``DFlashTrainingModel.forward``; it must accept the
     trailing label sequence (``label_ids``/``label_mask``) and keep the final
