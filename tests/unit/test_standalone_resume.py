@@ -910,7 +910,8 @@ def test_resume_lr_schedule_changes_require_opt_in_and_preserve_other_checks(tmp
     with pytest.raises(ValueError, match="training plan changed"):
         _load_resume_across_ranks(checkpoint, source, 1, current_plan, 1)
     consumed, metadata = _load_resume_across_ranks(
-        checkpoint, source, 1, current_plan, 1, allow_lr_schedule_change=True
+        checkpoint, source, 1, current_plan, 1,
+        allow_lr_schedule_change=True, configured_step=10,
     )
     assert consumed == {0}
     assert metadata["training_plan"] == saved_plan
@@ -924,6 +925,66 @@ def test_resume_lr_schedule_changes_require_opt_in_and_preserve_other_checks(tmp
             _load_resume_across_ranks(
                 checkpoint, source, 1, changed_plan, 1, allow_lr_schedule_change=True
             )
+
+
+@pytest.mark.parametrize("recorded_step", [True, False])
+@pytest.mark.parametrize("max_steps", [8, "8"])
+def test_resume_lr_schedule_requires_an_unambiguous_training_limit(
+    tmp_path, recorded_step, max_steps
+):
+    from verl_speco.standalone_tq_training_launcher import _producer_max_samples
+    from verl_speco.trainer.draft_training_loop import (
+        _load_resume_across_ranks,
+        _standalone_recipe,
+    )
+
+    base = {"lr": 0.01, "lr_scheduler_type": "cosine", "step": 10}
+    if not recorded_step:
+        base.update(lr_scheduler_type="linear", lr_decay_steps=10)
+    source = tmp_path / "input.jsonl"
+    source.write_text("{}\n", encoding="utf-8")
+    checkpoint = tmp_path / "checkpoint"
+    saved_plan = {"recipe": _standalone_recipe(base, None)}
+    save_standalone_resume(
+        checkpoint, [0], optimizer_step=6, input_path=source, training_plan=saved_plan
+    )
+    current = {**base, "step": 4, "lr": 0.02}
+    current_plan = {"recipe": _standalone_recipe(current, None)}
+    for invalid_max_steps in (None, True, 8.0):
+        with pytest.raises(ValueError, match="explicit integer training.max_steps"):
+            _load_resume_across_ranks(
+                checkpoint, source, 6, current_plan, 1,
+                allow_lr_schedule_change=True, configured_step=current["step"],
+                configured_max_steps=invalid_max_steps,
+            )
+
+    current["max_steps"] = max_steps
+    assert _standalone_recipe(current, None) == current_plan["recipe"]
+    consumed, metadata = _load_resume_across_ranks(
+        checkpoint, source, 6, current_plan, 1,
+        allow_lr_schedule_change=True, configured_step=current["step"],
+        configured_max_steps=current["max_steps"],
+    )
+    remaining_steps = int(current["max_steps"]) - metadata["optimizer_step"]
+    assert consumed == {0} and remaining_steps == 2
+    assert _producer_max_samples(
+        [
+            "actor_rollout_ref.rollout.drafter.training.step=4",
+            f"actor_rollout_ref.rollout.drafter.training.max_steps={max_steps!r}",
+            "actor_rollout_ref.rollout.drafter.training.batch_size_per_gpu=1",
+        ],
+        resumed_optimizer_step=metadata["optimizer_step"],
+    ) == remaining_steps
+
+
+@pytest.mark.parametrize("value", [2, -1, 0.25, "true", None])
+def test_resume_lr_schedule_rejects_non_boolean_opt_in(value):
+    from verl_speco.trainer.draft_training_loop import _load_resume_across_ranks
+
+    with pytest.raises(ValueError, match="resume_allow_lr_schedule_change must be a boolean"):
+        _load_resume_across_ranks(
+            None, None, 0, {}, 1, allow_lr_schedule_change=value
+        )
 
 
 def test_resume_recipe_resolves_omegaconf_values():

@@ -739,6 +739,9 @@ Ray reference and TQ training compare the saved recipe by default. To resume
 from the same optimizer step and data cursor with a new base LR or schedule,
 set `actor_rollout_ref.rollout.drafter.training.resume_allow_lr_schedule_change=true`.
 This opt-in covers LR, warmup, decay, scheduler type and cosine cycles.
+Set `actor_rollout_ref.rollout.drafter.training.max_steps` explicitly if
+`training.step` changes or the checkpoint recipe did not record it.
+Without `max_steps`, `training.step` also sets the training limit.
 The other training settings and input checks still apply. Checkpoints written
 after resuming record the new schedule.
 

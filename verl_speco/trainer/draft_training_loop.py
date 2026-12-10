@@ -626,12 +626,25 @@ def _standalone_plan_without_lr_schedule(plan: dict[str, Any]) -> dict[str, Any]
     }
 
 
+def _standalone_resume_step_limit(value: Any) -> int | None:
+    if type(value) is int:
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            return None
+    return None
+
+
 def _validate_resume_training_plan(
     metadata,
     optimizer_step: int,
     training_plan: dict[str, Any],
     *,
     allow_lr_schedule_change: bool = False,
+    configured_step: int | None = None,
+    configured_max_steps: int | None = None,
 ) -> None:
     if metadata is None:
         return
@@ -674,6 +687,18 @@ def _validate_resume_training_plan(
             and _standalone_plan_without_lr_schedule(saved_plan)
             == _standalone_plan_without_lr_schedule(training_plan)
         ):
+            # Without max_steps, step is also the standalone training limit.
+            saved_step = saved_plan["recipe"]["settings"].get("step")
+            if type(configured_max_steps) is not int and (
+                type(saved_step) is not int
+                or type(configured_step) is not int
+                or saved_step != configured_step
+            ):
+                raise ValueError(
+                    "Standalone resume training plan changed: set an explicit "
+                    "integer training.max_steps to change the LR schedule when "
+                    "training.step differs from the checkpoint or was not recorded"
+                )
             logger.info("Resuming standalone training with an updated LR schedule")
             return
         raise ValueError(
@@ -689,23 +714,29 @@ def _load_resume_across_ranks(
     world_size,
     *,
     allow_lr_schedule_change=False,
+    configured_step=None,
+    configured_max_steps=None,
 ):
     """Make local resume failures and differing progress visible on every rank."""
     consumed, metadata = set(), None
     try:
+        if type(allow_lr_schedule_change) is not bool:
+            raise ValueError("resume_allow_lr_schedule_change must be a boolean")
+        if allow_lr_schedule_change:
+            configured_step = _standalone_resume_step_limit(configured_step)
+            configured_max_steps = _standalone_resume_step_limit(configured_max_steps)
         consumed, metadata = load_standalone_resume(model_path, input_path=input_path)
         if optimizer_step > 0 and metadata is None:
             raise ValueError(
                 "Standalone TQ checkpoint restored optimizer state but has no standalone_resume.json"
             )
-        allow_lr_schedule_change = parse_bool_setting(
-            allow_lr_schedule_change, default=False
-        )
         _validate_resume_training_plan(
             metadata,
             optimizer_step,
             training_plan,
             allow_lr_schedule_change=allow_lr_schedule_change,
+            configured_step=configured_step,
+            configured_max_steps=configured_max_steps,
         )
         digest = hashlib.sha256()
         for sequence_no in sorted(consumed):
@@ -717,6 +748,8 @@ def _load_resume_across_ranks(
             "plan": training_plan,
             "allow_lr_schedule_change": allow_lr_schedule_change,
         }
+        if allow_lr_schedule_change:
+            local["lr_schedule_step_limits"] = (configured_step, configured_max_steps)
     except Exception as exc:  # noqa: BLE001 - all ranks must enter the collective
         local = {"error": f"{type(exc).__name__}: {exc}"}
     _require_matching_rank_records(
@@ -1364,6 +1397,8 @@ async def _run_standalone_draft_training_async(
                     allow_lr_schedule_change=training_cfg.get(
                         "resume_allow_lr_schedule_change", False
                     ),
+                    configured_step=training_cfg.get("step"),
+                    configured_max_steps=training_cfg.get("max_steps"),
                 )
         else:
             resume_input_fingerprint = _resolve_input_fingerprint(
