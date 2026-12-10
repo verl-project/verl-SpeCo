@@ -260,6 +260,16 @@ actor_rollout_ref:
         # Consumed by the standalone DFlash/DSpark producer only.
         # Cotrain collection keeps its existing behavior.
         preserve_prompt_hidden_states: false
+        # vLLM ModelRunnerV1/V2 with a compatible sampler. The DSpark GPU example
+        # uses TP=2. Capture requires PP=1, sync scheduling and no prefix cache.
+        collect_hidden_states_from_vllm: false
+        # Opt-in fixed-window handles; ordinary actor/standalone paths ignore these.
+        vllm_capture_reference: false
+        # Experimental CUDA V2 DSpark GPU window staging. Zero keeps batch D2H.
+        vllm_capture_gpu_window_max_bytes: 0
+        # defer overlaps preparation through ref/advantage work, then drains
+        # before the same batch can update actor parameters.
+        vllm_capture_pending_policy: wait
         collect_hidden_states_from_sgl: false
         collect_hidden_states_from_old_logprob: false
         # SGLang does not apply the target final norm to captured aux states.
@@ -273,6 +283,10 @@ actor_rollout_ref:
         request_accept_len_variance_interval_steps: 0
         collection_sample_rate: 1.0
         max_collect_samples_per_step_per_replica: 16
+        # Bound cumulative sample and token attempts including replacements.
+        vllm_capture_attempt_multiplier: 2
+        # Per replica and collection step. Zero uses the sample/token limits.
+        vllm_capture_max_active_per_replica: 0
         max_collect_tokens_per_step_per_replica: 16384
         hidden_state_window_mode: front
         hidden_state_window_tokens_per_sample: 512
@@ -409,6 +423,9 @@ actor_rollout_ref:
         drafter_opd:
           enable: false
           capture_verify_trace: false
+          # V1 only. Maximum age of the oldest token-producing rollout version.
+          max_policy_staleness: 0
+          max_drafter_staleness: 0
           anchor_planner: mixed
           random_anchor_ratio: 0.25
           loss: e2e_tv
@@ -819,6 +836,7 @@ actor_rollout_ref:
             admission_timeout_seconds: 300
             # Experimental: enable only after validating an equal-topology
             # subgroup state handoff and its end-to-end cost on the target host.
+            # null and false both disable writer migration.
             writer_migration_enable: false
             writer_migration_history_steps: 4
             writer_migration_min_idle_gain_sec: 1.0
