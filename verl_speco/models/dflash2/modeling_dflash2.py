@@ -13,7 +13,6 @@
 # limitations under the License.
 from __future__ import annotations
 
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -21,6 +20,22 @@ import torch.nn.functional as F
 from verl_speco.models.dflash import DFlashDraftModel
 
 from .configuration_dflash2 import DFlash2Config
+
+
+def _autocast_enabled(device_type: str) -> bool:
+    try:
+        return bool(torch.is_autocast_enabled(device_type))
+    except TypeError:
+        if device_type == "cpu":
+            return bool(torch.is_autocast_cpu_enabled())
+        return bool(torch.is_autocast_enabled())
+
+
+def _match_linear_dtype(hidden: torch.Tensor, linear: nn.Linear) -> torch.Tensor:
+    weight_dtype = linear.weight.dtype
+    if hidden.dtype != weight_dtype and not _autocast_enabled(hidden.device.type):
+        return hidden.to(weight_dtype)
+    return hidden
 
 
 def grouped_dynamic_convolve(
@@ -48,7 +63,7 @@ def grouped_dynamic_convolve(
     """
     batch, length, hidden_size = hidden.shape
     groups = hidden_size // group_size
-    blocks = hidden.view(batch, length, groups, group_size)
+    blocks = hidden.reshape(batch, length, groups, group_size)
     dynamic = dynamic.reshape(batch, length, base.shape[0], groups, 1)
     output = torch.zeros_like(blocks)
     for offset in range(base.shape[0]):
@@ -59,7 +74,7 @@ def grouped_dynamic_convolve(
         kernel = base[offset].view(1, 1, groups, group_size).to(hidden.dtype)
         output = output + kernel * values
         output = torch.addcmul(output, dynamic[:, :, offset].to(hidden.dtype), values)
-    return output.view_as(hidden)
+    return output.reshape_as(hidden)
 
 
 class GroupedDynamicCausalConv(nn.Module):
@@ -118,7 +133,8 @@ class GroupedDynamicCausalConv(nn.Module):
     def prepare(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         block_hidden, shape = self._to_block_local(hidden)
         groups = self.hidden_size // self.group_size
-        dynamic = self.kernel_projection(block_hidden).view(
+        proj_input = _match_linear_dtype(block_hidden, self.kernel_projection)
+        dynamic = self.kernel_projection(proj_input).view(
             *block_hidden.shape[:-1], 2, self.kernel_size, groups
         )
         convolved = grouped_dynamic_convolve(
@@ -175,10 +191,18 @@ class CandidateSelector(nn.Module):
         Returns:
             torch.Tensor: ``[n, k]`` pair scores.
         """
-        projected = self.hidden_projection(hidden)
-        gated = self.predecessor_codebook(predecessor_ids) * projected
+        projected = self.hidden_projection(
+            _match_linear_dtype(hidden, self.hidden_projection)
+        )
+        predecessor = self.predecessor_codebook(predecessor_ids)
+        gated = predecessor * projected.to(predecessor.dtype)
         successor = self.successor_codebook(candidates)
-        return unary + torch.einsum("nr,nkr->nk", gated, successor)
+        score_dtype = torch.promote_types(
+            unary.dtype, torch.promote_types(gated.dtype, successor.dtype)
+        )
+        return unary.to(score_dtype) + torch.einsum(
+            "nr,nkr->nk", gated.to(score_dtype), successor.to(score_dtype)
+        )
 
     @torch.no_grad()
     def select(
@@ -204,13 +228,21 @@ class CandidateSelector(nn.Module):
         """
         top_k = min(self.top_k, logits.shape[-1])
         unary, candidates = torch.topk(logits, top_k, dim=-1, sorted=False)
-        projected = self.hidden_projection(hidden)
+        projected = self.hidden_projection(
+            _match_linear_dtype(hidden, self.hidden_projection)
+        )
         predecessor = anchor_ids
         path = []
         for position in range(hidden.shape[1]):
-            gated = self.predecessor_codebook(predecessor) * projected[:, position]
-            scores = unary[:, position] + torch.einsum(
-                "br,bkr->bk", gated, self.successor_codebook(candidates[:, position])
+            pred_emb = self.predecessor_codebook(predecessor)
+            gated = pred_emb * projected[:, position].to(pred_emb.dtype)
+            successor = self.successor_codebook(candidates[:, position])
+            pos_unary = unary[:, position]
+            score_dtype = torch.promote_types(
+                pos_unary.dtype, torch.promote_types(gated.dtype, successor.dtype)
+            )
+            scores = pos_unary.to(score_dtype) + torch.einsum(
+                "br,bkr->bk", gated.to(score_dtype), successor.to(score_dtype)
             )
             if temperature > 0:
                 probs = torch.softmax(scores.float() / temperature, dim=-1)
@@ -251,6 +283,48 @@ class DFlash2DraftModel(DFlashDraftModel):
                 self.block_size,
             )
         self.candidate_selector = CandidateSelector(config)
+
+    _EXPORT_CODEBOOK_WEIGHT_SUFFIXES = (
+        "candidate_selector.predecessor_codebook.weight",
+        "candidate_selector.successor_codebook.weight",
+    )
+
+    def save_pretrained(
+        self,
+        save_directory,
+        *args,
+        is_main_process: bool = True,
+        state_dict: dict[str, torch.Tensor] | None = None,
+        **kwargs,
+    ):
+        """Export DFlash2 weights with upstream/vLLM bare selector codebook names.
+
+        Upstream z-lab checkpoints and vLLM/SGLang's ``CandidateSelector`` store
+        the two selector codebooks as bare ``nn.Parameter`` tensors
+        (``candidate_selector.*_codebook``), whereas this training model wraps
+        them in ``nn.Embedding`` (``..._codebook.weight``). vLLM's
+        ``AutoWeightsLoader`` rejects ``..._codebook.weight`` on disk load,
+        while ``DFlash2TrainerBackend._CHECKPOINT_KEY_ALIASES`` transparently
+        maps the bare names back onto ``nn.Embedding`` on reload.
+        """
+        exported_state = state_dict
+        if is_main_process or state_dict is not None:
+            source_state = self.state_dict() if state_dict is None else state_dict
+            exported_state = {
+                (
+                    key[: -len(".weight")]
+                    if key.endswith(self._EXPORT_CODEBOOK_WEIGHT_SUFFIXES)
+                    else key
+                ): value
+                for key, value in source_state.items()
+            }
+        return super().save_pretrained(
+            save_directory,
+            *args,
+            is_main_process=is_main_process,
+            state_dict=exported_state,
+            **kwargs,
+        )
 
 
 __all__ = [

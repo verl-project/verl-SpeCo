@@ -40,6 +40,13 @@ from verl_speco.producer.hidden_states_store import (
     HiddenStatesStore,
     build_hidden_states_store,
 )
+from verl_speco.producer.target_config import (
+    extract_target_text_config,
+    load_local_target_config,
+    resolve_local_num_hidden_layers,
+    resolve_num_hidden_layers_from_config,
+    target_uses_final_norm,
+)
 from verl_speco.trainer.feature_store import DraftFeatureSample, DraftReplaySample
 
 logger = logging.getLogger(__name__)
@@ -184,6 +191,28 @@ def _find_layers_and_final_norm(model: nn.Module) -> tuple[list[nn.Module], nn.M
     )
 
 
+def _load_target_config(model_path: str, *, trust_remote_code: bool = False) -> Any:
+    """Load target config via Transformers, falling back to local JSON on unknown types."""
+    from transformers import AutoConfig
+
+    try:
+        return AutoConfig.from_pretrained(
+            model_path, trust_remote_code=trust_remote_code
+        )
+    except (ValueError, KeyError):
+        local_config = load_local_target_config(model_path)
+        if local_config is not None:
+            return local_config
+        raise
+
+
+def _identity_final_norm(target_num_hidden_layers: int | None) -> nn.Module:
+    norm = nn.Identity().eval().requires_grad_(False)
+    if target_num_hidden_layers is not None:
+        norm._speco_target_num_hidden_layers = int(target_num_hidden_layers)
+    return norm
+
+
 def load_vllm_final_norm(
     model_path: str,
     *,
@@ -197,20 +226,50 @@ def load_vllm_final_norm(
     Constructing the architecture on meta discovers the norm without allocating
     target weights; only that module's checkpoint tensors are read into CPU RAM.
     The checkpoint must be the same frozen target served by the vLLM endpoint.
+
+    Targets in :data:`NO_FINAL_NORM_MODEL_TYPES` (such as Qwen4, which ends in
+    ``hyper_connection_mixer`` without a trailing RMSNorm) return a frozen
+    ``nn.Identity`` module without reading ``model.norm.weight``.
     """
-    from transformers import AutoConfig, AutoModelForCausalLM
+    from transformers import AutoModelForCausalLM
 
     from verl_speco.checkpoint_tensor import _load_checkpoint_tensor
 
+    probe = target_config if target_config is not None else model_path
+    if not target_uses_final_norm(probe):
+        depth = (
+            resolve_num_hidden_layers_from_config(target_config)
+            if target_config is not None
+            else resolve_local_num_hidden_layers(model_path)
+        )
+        if depth is None and target_config is None:
+            loaded = _load_target_config(
+                model_path, trust_remote_code=trust_remote_code
+            )
+            depth = resolve_num_hidden_layers_from_config(loaded)
+        logger.info(
+            "Target %s has no final norm; using Identity for vLLM final hidden states",
+            model_path,
+        )
+        return _identity_final_norm(depth)
+
     if target_config is None:
-        target_config = AutoConfig.from_pretrained(
+        target_config = _load_target_config(
             model_path, trust_remote_code=trust_remote_code
         )
+        if not target_uses_final_norm(target_config):
+            logger.info(
+                "Target %s has no final norm; using Identity for vLLM final hidden states",
+                model_path,
+            )
+            return _identity_final_norm(
+                resolve_num_hidden_layers_from_config(target_config)
+            )
     # Multimodal / MoE targets (for example Qwen3.6) nest the text backbone under
     # ``text_config``, while the top-level config only describes the wrapper and
     # has no ``vocab_size``/``hidden_size``. Flat text configs have no nested
     # ``text_config``, so they keep the previous behaviour.
-    text_config = getattr(target_config, "text_config", target_config)
+    text_config = extract_target_text_config(target_config)
     with torch.device("meta"):
         model = AutoModelForCausalLM.from_config(
             text_config,
@@ -695,7 +754,13 @@ class TargetFeatureReplayer:
             _config_value(self.replay_cfg, "strict_target_model_path", False)
         )
         self.algorithm = str(self.drafter_cfg.speculative_algorithm).upper()
-        if self.algorithm not in {"EAGLE3", "DFLASH", "DSPARK", "DSV4_DSPARK"}:
+        if self.algorithm not in {
+            "EAGLE3",
+            "DFLASH",
+            "DFLASH2",
+            "DSPARK",
+            "DSV4_DSPARK",
+        }:
             raise ValueError(
                 f"Token replay does not support drafter algorithm {self.algorithm!r}"
             )
@@ -730,18 +795,16 @@ class TargetFeatureReplayer:
             _config_value(self.replay_cfg, "require_arange_positions", True)
         )
 
-        from transformers import AutoConfig
-
-        self.target_config = AutoConfig.from_pretrained(
+        self.target_config = _load_target_config(
             self.model_path,
             trust_remote_code=self.trust_remote_code,
         )
-        self.target_num_hidden_layers = int(
-            getattr(
-                getattr(self.target_config, "text_config", self.target_config),
-                "num_hidden_layers",
+        depth = resolve_num_hidden_layers_from_config(self.target_config)
+        if depth is None:
+            raise ValueError(
+                f"Target model config exposes no positive num_hidden_layers: {self.model_path}"
             )
-        )
+        self.target_num_hidden_layers = int(depth)
         model_configs = [
             value
             for value in (

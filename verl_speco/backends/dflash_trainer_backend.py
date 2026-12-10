@@ -45,6 +45,10 @@ from verl_speco.models.dflash import (
 )
 from verl_speco.models.dflash.flex_attention import compile_friendly_create_block_mask
 from verl_speco.models.target.target_head import TargetHead
+from verl_speco.producer.target_config import (
+    extract_target_text_config,
+    load_local_target_config,
+)
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 
 
@@ -52,6 +56,25 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
 device_name = get_device_name()
+
+
+def _autocast_enabled(device_type: str) -> bool:
+    try:
+        return bool(torch.is_autocast_enabled(device_type))
+    except TypeError:
+        if device_type == "cpu":
+            return bool(torch.is_autocast_cpu_enabled())
+        return bool(torch.is_autocast_enabled())
+
+
+def _project_lm_head(
+    hidden: torch.Tensor, lm_head_weight: torch.Tensor
+) -> torch.Tensor:
+    if hidden.dtype != lm_head_weight.dtype and not _autocast_enabled(
+        hidden.device.type
+    ):
+        hidden = hidden.to(lm_head_weight.dtype)
+    return F.linear(hidden, lm_head_weight)
 
 
 class _SyncedTargetHead(nn.Module):
@@ -507,11 +530,12 @@ class DFlashTrainingModel(nn.Module):
         weights = weights.float()
         zero = weights.new_zeros(())
         draft_probs = torch.softmax(
-            F.linear(draft_hidden, lm_head_weight).float() / temperature, dim=-1
+            _project_lm_head(draft_hidden, lm_head_weight).float() / temperature, dim=-1
         )
         with torch.no_grad():
             target_probs = torch.softmax(
-                F.linear(target_hidden, lm_head_weight).float() / temperature, dim=-1
+                _project_lm_head(target_hidden, lm_head_weight).float() / temperature,
+                dim=-1,
             )
         if self.lk_loss_type == "adaptive_hybrid":
             acceptance, forward_kl, tv = adaptive_hybrid_loss_components(
@@ -873,7 +897,7 @@ class DFlashTrainingModel(nn.Module):
                 if aligned_target_hidden is not None
                 else None
             )
-            all_vat_logits = F.linear(vat_hidden, lm_head_weight)
+            all_vat_logits = _project_lm_head(vat_hidden, lm_head_weight)
             weight_mask, vat_loss, vat_metrics = self.vat_objective(
                 all_vat_logits,
                 vat_hidden,
@@ -905,16 +929,18 @@ class DFlashTrainingModel(nn.Module):
                     input_ids, active_targets, vocab_size
                 )
                 restricted_weight = lm_head_weight.index_select(0, restricted_vocab)
-                active_logits = F.linear(active_hidden, restricted_weight)
+                active_logits = _project_lm_head(active_hidden, restricted_weight)
                 ce_targets = torch.searchsorted(restricted_vocab, active_targets)
             else:
                 active_logits = (
                     vat_logits
                     if self.vat_objective is not None
-                    else F.linear(active_hidden, lm_head_weight)
+                    else _project_lm_head(active_hidden, lm_head_weight)
                 )
                 ce_targets = active_targets
-            active_loss = F.cross_entropy(active_logits, ce_targets, reduction="none")
+            active_loss = F.cross_entropy(
+                active_logits.float(), ce_targets, reduction="none"
+            )
             finite_loss = torch.isfinite(active_loss)
             sanitized_rows = (~finite_loss).sum().to(dtype=torch.float32)
             active_loss = torch.where(
@@ -977,7 +1003,7 @@ class DFlashTrainingModel(nn.Module):
                     )
                     terms = (
                         checkpoint(self._lk_chunk_terms, *args, use_reentrant=False)
-                        if torch.is_grad_enabled()
+                        if device.type != "cpu" and torch.is_grad_enabled()
                         else self._lk_chunk_terms(*args)
                     )
                     lk_sums = [acc + term for acc, term in zip(lk_sums, terms)]
@@ -1005,7 +1031,7 @@ class DFlashTrainingModel(nn.Module):
             opd_logits = (
                 active_logits
                 if active_targets.numel()
-                else F.linear(active_hidden, lm_head_weight)
+                else _project_lm_head(active_hidden, lm_head_weight)
             )
             opd_active_mask = active_mask
             opd_target_hidden = active_target_hidden
@@ -1013,7 +1039,9 @@ class DFlashTrainingModel(nn.Module):
                 # Zero loss weight does not remove a probability from later prefixes.
                 # Keep CE/VAT selection intact; score the full visible prefix for TV.
                 opd_active_mask = base_loss_mask.reshape(-1) > 0
-                opd_logits = F.linear(flat_hidden[opd_active_mask], lm_head_weight)
+                opd_logits = _project_lm_head(
+                    flat_hidden[opd_active_mask], lm_head_weight
+                )
                 opd_target_hidden = (
                     aligned_target_hidden.reshape(-1, aligned_target_hidden.size(-1))[
                         opd_active_mask
@@ -1300,9 +1328,10 @@ class DFlashTrainerBackend:
         target_hf_config = getattr(self.target_model_config, "hf_config", None)
         if target_hf_config is not None:
             return target_hf_config
-        if hasattr(self.target_model_config, "hidden_size") and hasattr(
-            self.target_model_config, "vocab_size"
-        ):
+        if (
+            hasattr(self.target_model_config, "hidden_size")
+            and hasattr(self.target_model_config, "vocab_size")
+        ) or getattr(self.target_model_config, "text_config", None) is not None:
             return self.target_model_config
         config_path = (
             getattr(self.target_model_config, "local_hf_config_path", None)
@@ -1311,16 +1340,22 @@ class DFlashTrainerBackend:
         )
         if config_path is None:
             raise ValueError("Cannot resolve target HF config for DFlash drafter")
-        return AutoConfig.from_pretrained(
-            config_path,
-            trust_remote_code=bool(
-                getattr(self.target_model_config, "trust_remote_code", False)
-            ),
-        )
+        try:
+            return AutoConfig.from_pretrained(
+                config_path,
+                trust_remote_code=bool(
+                    getattr(self.target_model_config, "trust_remote_code", False)
+                ),
+            )
+        except (ValueError, KeyError):
+            local_config = load_local_target_config(config_path)
+            if local_config is not None:
+                return local_config
+            raise
 
     def _build_fallback_config(self, target_hf_config):
         training_cfg = self.config.rollout.drafter.training
-        target_text_config = getattr(target_hf_config, "text_config", target_hf_config)
+        target_text_config = extract_target_text_config(target_hf_config)
         hidden_size_cfg = training_cfg.get("dflash_hidden_size", None)
         hidden_size = int(
             hidden_size_cfg
@@ -1338,6 +1373,9 @@ class DFlashTrainerBackend:
             else target_text_config.vocab_size - 1
         )
         target_head_dim = getattr(target_text_config, "head_dim", None)
+        target_intermediate_size = getattr(
+            target_text_config, "intermediate_size", None
+        )
         target_layer_ids = training_cfg.get("dflash_target_layer_ids", None)
         if target_layer_ids is None:
             target_layer_ids = build_target_layer_ids(
@@ -1347,7 +1385,9 @@ class DFlashTrainerBackend:
         return DFlashConfig(
             hidden_size=hidden_size,
             intermediate_size=int(
-                getattr(target_text_config, "intermediate_size", hidden_size * 4)
+                target_intermediate_size
+                if target_intermediate_size is not None
+                else hidden_size * 4
             ),
             num_hidden_layers=num_hidden_layers,
             num_attention_heads=int(getattr(target_text_config, "num_attention_heads")),
@@ -1485,7 +1525,7 @@ class DFlashTrainerBackend:
         normalized_state: dict[str, torch.Tensor] | None,
         spec_model_path: str,
     ) -> DFlashConfig:
-        target_text_config = getattr(target_hf_config, "text_config", target_hf_config)
+        target_text_config = extract_target_text_config(target_hf_config)
         target_hidden_size = int(
             getattr(target_text_config, "hidden_size", None)
             or getattr(drafter_config, "target_hidden_size")
@@ -1517,8 +1557,11 @@ class DFlashTrainerBackend:
         ids_num_context_layers = (
             len(target_layer_ids) if target_layer_ids is not None else None
         )
+        raw_num_target_layers = getattr(drafter_config, "num_target_layers", None)
         configured_num_target_layers = int(
-            getattr(drafter_config, "num_target_layers", target_num_hidden_layers)
+            raw_num_target_layers
+            if raw_num_target_layers is not None
+            else target_num_hidden_layers
         )
         configured_num_context_layers = getattr(
             drafter_config, "num_context_layers", None
@@ -1645,7 +1688,9 @@ class DFlashTrainerBackend:
     def build_model(self):
         target_model_path = self.config.model.path
         spec_model_path = self.config.rollout.drafter.model_path
-        config_path = os.path.join(spec_model_path, "config.json")
+        config_path = (
+            os.path.join(spec_model_path, "config.json") if spec_model_path else ""
+        )
         target_hf_config = self._get_target_hf_config()
         normalized_state = None
 
@@ -1705,6 +1750,7 @@ class DFlashTrainerBackend:
                 trust_remote_code=bool(
                     self.config.model.get("trust_remote_code", False)
                 ),
+                target_config=target_hf_config,
             )
         clip = training_cfg.get("hidden_state_clip_value", 1.0e4)
         return DFlashTrainingModel(
@@ -1749,9 +1795,7 @@ class DFlashTrainerBackend:
         synced_shape = getattr(self, "_initial_target_lm_head_shape", None)
         if synced_shape is not None and len(synced_shape) == 2:
             vocab_size, hidden_size = int(synced_shape[0]), int(synced_shape[1])
-            target_text_config = getattr(
-                target_hf_config, "text_config", target_hf_config
-            )
+            target_text_config = extract_target_text_config(target_hf_config)
             expected_hidden = getattr(target_text_config, "hidden_size", hidden_size)
             if int(expected_hidden) != hidden_size:
                 raise ValueError(

@@ -47,6 +47,7 @@ from verl_speco.ops.dspark_fused_loss import (
     fused_loss_capability,
     fused_total_variation,
 )
+from verl_speco.producer.target_config import extract_target_text_config
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 
 
@@ -1975,7 +1976,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
 
     def _build_fallback_config(self, target_hf_config):
         training_cfg = self.config.rollout.drafter.training
-        target_text_config = getattr(target_hf_config, "text_config", target_hf_config)
+        target_text_config = extract_target_text_config(target_hf_config)
         hidden_size_cfg = self._training_value(
             training_cfg, "dspark_hidden_size", "dflash_hidden_size", None
         )
@@ -2020,10 +2021,17 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
         intermediate_size_cfg = self._training_value(
             training_cfg, "dspark_intermediate_size", "dflash_intermediate_size", None
         )
+        target_intermediate_size = getattr(
+            target_text_config, "intermediate_size", None
+        )
         intermediate_size = int(
             intermediate_size_cfg
             if intermediate_size_cfg is not None
-            else getattr(target_text_config, "intermediate_size", hidden_size * 4)
+            else (
+                target_intermediate_size
+                if target_intermediate_size is not None
+                else hidden_size * 4
+            )
         )
         num_hidden_layers = int(
             self._training_value(
@@ -2082,7 +2090,9 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
     def build_model(self):
         target_model_path = self.config.model.path
         spec_model_path = self.config.rollout.drafter.model_path
-        config_path = os.path.join(spec_model_path, "config.json")
+        config_path = (
+            os.path.join(spec_model_path, "config.json") if spec_model_path else ""
+        )
         target_hf_config = self._get_target_hf_config()
         normalized_state = None
 
@@ -2149,6 +2159,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
                 trust_remote_code=bool(
                     self.config.model.get("trust_remote_code", False)
                 ),
+                target_config=target_hf_config,
             )
         clip = training_cfg.get("hidden_state_clip_value", 1.0e4)
         return DSparkTrainingModel(
