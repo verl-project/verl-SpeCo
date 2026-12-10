@@ -4380,6 +4380,7 @@ def _validate_reference_part_loss_recipe(trainer):
     if model.lk_loss_alpha > 0 and getattr(model, "lk_loss_type", None) not in {
         "alpha",
         "adaptive_hybrid",
+        "neg_log_overlap",
     }:
         raise ValueError("Reference parts do not support this LK loss type")
     adaptive = (
