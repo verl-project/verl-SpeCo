@@ -1168,6 +1168,7 @@ class SpecoV1Mixin(V1BubbleMixin):
             bases = []
             if not issubclass(raw, VerlNPUVLLMImportCompatMixin):
                 bases.append(VerlNPUVLLMImportCompatMixin)
+            # Its init_model also installs Actor hidden capture and phase hooks.
             if bool(
                 (drafter_config or rollout.get("drafter", {})).get("enable", False)
             ) and not issubclass(raw, DraftWeightPublishMixin):

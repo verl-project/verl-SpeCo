@@ -2375,6 +2375,8 @@ def _oldlogprob_aux_layer_ids_from_batch(micro_batch: Any) -> list[int]:
 def _make_capture_hook(context: dict[str, Any], key: str):
     def hook(_module, _inputs, module_output):
         if context.get("cp_size", 1) > 1:
+            if context.get("cp_capture_error"):
+                return
             hidden = _extract_hidden_tensor(module_output)
             if hidden is not None:
                 context["cp_capture_device"] = hidden.device
@@ -2947,12 +2949,24 @@ def _build_megatron_selection_context(
     hidden_position_mask = micro_batch[OLD_LOGPROB_HIDDEN_POSITION_MASK_KEY].bool()
     offsets = input_ids.offsets().to(device=hidden_positions.device, dtype=torch.long)
     total_tokens = int(input_ids.values().numel())
+    mpu = _megatron_mpu()
+    use_packed_cp_layout = (
+        mpu is not None
+        and mpu.is_initialized()
+        and mpu.get_context_parallel_world_size() > 1
+    )
     # Use actual micro-batch size from offsets, not from hidden_positions.
     # When use_remove_padding=True, the dispatch may not split
     # hidden_positions/collect_mask (regular tensors in a packed batch),
     # so hidden_positions.shape[0] may be the full batch size.
     actual_batch_size = int(offsets.size(0) - 1)
     full_batch_size = hidden_positions.size(0)
+    if use_packed_cp_layout and (
+        collect_mask.size(0) != actual_batch_size
+        or full_batch_size != actual_batch_size
+        or hidden_position_mask.shape != hidden_positions.shape
+    ):
+        raise RuntimeError("SPECO CP hidden plan does not match the micro-batch rows")
     if full_batch_size > actual_batch_size:
         collect_mask = collect_mask[:actual_batch_size]
         hidden_positions = hidden_positions[:actual_batch_size]
@@ -2961,7 +2975,6 @@ def _build_megatron_selection_context(
     hidden_rows = hidden_positions.size(1)
 
     # Resolve Megatron SP information.
-    mpu = _megatron_mpu()
     sp_group = None
     sp_size = 1
     sp_rank = 0
@@ -3038,11 +3051,11 @@ def _build_megatron_selection_context(
     local_3d_seq_positions = []
     selected_owner_rows: dict[int, list[int]] = {}
     # CP-local positions are set by the model pre-hook from PackedSeqParams.
-    use_packed_cp_layout = (
-        mpu is not None
-        and mpu.is_initialized()
-        and mpu.get_context_parallel_world_size() > 1
-    )
+    cp_requests = []
+    if use_packed_cp_layout:
+        coordinates = (hidden_position_mask & collect_mask[:, None]).nonzero()
+        positions = hidden_positions[coordinates[:, 0], coordinates[:, 1]]
+        cp_requests = torch.cat((coordinates, positions[:, None]), dim=1).tolist()
     for batch_idx in range(0 if use_packed_cp_layout else batch_size):
         if not bool(collect_mask[batch_idx].item()):
             continue
@@ -3093,6 +3106,7 @@ def _build_megatron_selection_context(
         "pp_rank": pp_rank,
         "pp_size": pp_size,
         "is_last_stage": is_last_stage,
+        "cp_requests": cp_requests,
         "total_tokens": total_tokens,
         "pad_size": pad_size,
         "timing_us": {
@@ -3688,6 +3702,35 @@ def _megatron_save_stage_captures(engine: Any, micro_batch: Any) -> None:
     engine._speco_pp_stage_captures.append(saved)
 
 
+def _align_megatron_microbatch_plans(data, micro_batches, indices):
+    """Use the engine's row indices when a packed split leaves a plan unsliced."""
+    keys = (
+        OLD_LOGPROB_COLLECT_MASK_KEY,
+        OLD_LOGPROB_HIDDEN_POSITIONS_KEY,
+        OLD_LOGPROB_HIDDEN_POSITION_MASK_KEY,
+    )
+    if not _tensor_key_present(data, keys[0]):
+        return
+
+    import torch
+
+    start = 0
+    for micro_idx, micro_batch in enumerate(micro_batches):
+        rows = micro_batch["input_ids"].offsets().numel() - 1
+        for key in keys:
+            if micro_batch[key].size(0) == rows:
+                continue
+            source = data[key]
+            if indices is None:
+                micro_batch[key] = source[start : start + rows]
+            else:
+                index = torch.as_tensor(
+                    indices[micro_idx], dtype=torch.long, device=source.device
+                )
+                micro_batch[key] = source.index_select(0, index)
+        start += rows
+
+
 def install_oldlogprob_hidden_runtime_patch_megatron() -> bool:
     """Patch upstream Megatron LM-head engine methods in the current process.
 
@@ -3729,6 +3772,18 @@ def install_oldlogprob_hidden_runtime_patch_megatron() -> bool:
         return False
 
     _install_oldlogprob_training_worker_postprocess_patch()
+
+    prepare = getattr(module, "prepare_micro_batches", None)
+    if callable(prepare) and not getattr(prepare, "_speco_align_plans", False):
+
+        @wraps(prepare)
+        def prepare_with_aligned_plans(data, *args, **kwargs):
+            micro_batches, indices = prepare(data, *args, **kwargs)
+            _align_megatron_microbatch_plans(data, micro_batches, indices)
+            return micro_batches, indices
+
+        prepare_with_aligned_plans._speco_align_plans = True
+        module.prepare_micro_batches = prepare_with_aligned_plans
 
     # --- Patch forward_step: install hooks before the model forward ---------
     if not getattr(

@@ -22,6 +22,7 @@ import uuid
 
 SPECO_DRAFTER_CONFIG_ENV = "VERL_SPECO_DRAFTER_CONFIG"
 LEGACY_SPECO_SGLANG_DRAFTER_CONFIG_ENV = "VERL_SPECO_SGLANG_DRAFTER_CONFIG"
+SPECO_VLLM_SPEC_DECODE_SIDECAR_KEY = "_speco_acceptance_stats_dir"
 
 
 def get_drafter_config_env(default: str = "") -> str:
@@ -56,13 +57,15 @@ def serialize_worker_drafter_config(payload: dict, run_dir=None) -> str:
     User configuration remains authoritative for all other fields.
     """
     payload = dict(payload)
+    if SPECO_VLLM_SPEC_DECODE_SIDECAR_KEY in payload:
+        return json.dumps(payload, sort_keys=True)
     try:
         runtime_payload = json.loads(get_drafter_config_env())
     except (TypeError, ValueError):
         runtime_payload = {}
     if not isinstance(runtime_payload, dict):
         runtime_payload = {}
-    sidecar_dir = runtime_payload.get("_speco_acceptance_stats_dir")
+    sidecar_dir = runtime_payload.get(SPECO_VLLM_SPEC_DECODE_SIDECAR_KEY)
     if sidecar_dir and run_dir:
         # A driver can launch another run without exiting. Reuse a locator
         # only within its run directory, never counters from another launch.
@@ -84,8 +87,8 @@ def serialize_worker_drafter_config(payload: dict, run_dir=None) -> str:
             )
         )
         runtime_payload = {**runtime_payload, **payload}
-        runtime_payload["_speco_acceptance_stats_dir"] = sidecar_dir
+        runtime_payload[SPECO_VLLM_SPEC_DECODE_SIDECAR_KEY] = sidecar_dir
         set_drafter_config_env(json.dumps(runtime_payload, sort_keys=True))
     if sidecar_dir:
-        payload["_speco_acceptance_stats_dir"] = sidecar_dir
+        payload[SPECO_VLLM_SPEC_DECODE_SIDECAR_KEY] = sidecar_dir
     return json.dumps(payload, sort_keys=True)

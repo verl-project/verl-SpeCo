@@ -3242,28 +3242,39 @@ def test_vllm_draft_update_pauses_flushes_and_resumes_after_commit(monkeypatch, 
         assert calls[-2][1] == (9,)
 
 
-def test_draft_shm_ack_surfaces_receiver_failure_and_times_out() -> None:
+def test_draft_shm_ack_surfaces_receiver_failure_and_times_out(monkeypatch) -> None:
     from concurrent.futures import Future
 
     zmq = pytest.importorskip("zmq")
     from verl_speco.integration.vllm_runtime import _DraftShmAckSocket
 
     class Socket:
+        attempts = 0
+
         def poll(self, timeout, events):
             assert 0 < timeout <= 1000 and events == zmq.POLLIN
             return True
 
-        def recv(self):
+        def recv(self, flags):
+            assert flags & zmq.NOBLOCK
+            self.attempts += 1
+            if self.attempts == 1:
+                raise zmq.Again()
             return b"ack"
 
-    assert _DraftShmAckSocket(Socket(), None, "draft", 180).recv() == b"ack"
+    current_time = [0]
+    monkeypatch.setattr(vllm_runtime.time, "monotonic", lambda: current_time[0])
+    socket = _DraftShmAckSocket(Socket(), None, "draft", 180)
+    current_time[0] = 500
+    assert socket.recv() == b"ack"
     receiver = Future()
     receiver.set_exception(RuntimeError("receiver failed"))
     with pytest.raises(RuntimeError, match="receiver failed"):
         _DraftShmAckSocket(Socket(), receiver, "draft", 180).recv()
 
     waiting = _DraftShmAckSocket(Socket(), Future(), "draft", 180)
-    waiting.deadline = 0
+    timestamps = iter((500, 680))
+    monkeypatch.setattr(vllm_runtime.time, "monotonic", lambda: next(timestamps))
     with pytest.raises(TimeoutError, match="SHM ACK timed out for draft"):
         waiting.recv()
 

@@ -64,8 +64,6 @@ def packed_row_map(
 
 
 def install_packed_mapping(model, context, micro_batch, mpu):
-    from . import oldlogprob_runtime as runtime
-
     cp_size = mpu.get_context_parallel_world_size()
     if cp_size <= 1:
         return
@@ -78,19 +76,8 @@ def install_packed_mapping(model, context, micro_batch, mpu):
     context.update(
         cp_size=cp_size, cp_rank=cp_rank, cp_group=mpu.get_context_parallel_group()
     )
-    collect = micro_batch[runtime.OLD_LOGPROB_COLLECT_MASK_KEY].cpu().tolist()
-    positions = micro_batch[runtime.OLD_LOGPROB_HIDDEN_POSITIONS_KEY].cpu().tolist()
-    mask = micro_batch[runtime.OLD_LOGPROB_HIDDEN_POSITION_MASK_KEY].cpu().tolist()
     lengths = micro_batch["input_ids"].offsets().diff().cpu().tolist()
-    if not (len(collect) == len(positions) == len(mask) == len(lengths)):
-        raise RuntimeError("SPECO CP hidden plan does not match the micro-batch rows")
-    requests = [
-        (batch, row, position)
-        for batch, take in enumerate(collect)
-        if take
-        for row, position in enumerate(positions[batch])
-        if mask[batch][row]
-    ]
+    requests = context.pop("cp_requests")
     if any(not 0 <= position < lengths[batch] for batch, _, position in requests):
         raise RuntimeError(
             "SPECO CP hidden plan contains a position outside its sequence"
@@ -99,11 +86,7 @@ def install_packed_mapping(model, context, micro_batch, mpu):
         batch * context["hidden_rows"] + row for batch, row, _ in requests
     ]
 
-    def capture_layout(_module, _args, kwargs):
-        for value in (*_args, *kwargs.values()):
-            if hasattr(value, "device"):
-                context["cp_capture_device"] = value.device
-                break
+    def assign_packed_rows(kwargs):
         packed = kwargs.get("packed_seq_params")
         if (
             packed is None
@@ -140,6 +123,12 @@ def install_packed_mapping(model, context, micro_batch, mpu):
             max_local_position=max(local, default=-1),
         )
 
+    def capture_layout(_module, _args, kwargs):
+        try:
+            assign_packed_rows(kwargs)
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            context["cp_capture_error"] = str(exc)
+
     context["handles"].append(
         model.register_forward_pre_hook(capture_layout, with_kwargs=True)
     )
@@ -152,13 +141,16 @@ def check_cp_capture_errors(context, required_keys):
 
     missing = [key for key in required_keys if key not in context["captures"]]
     error = context.get("cp_capture_error")
-    device = context.get("cp_capture_device")
+    is_gloo = dist.get_backend(context["sp_group"]) == "gloo"
+    device = torch.device("cpu") if is_gloo else context.get("cp_capture_device")
     if device is None:
         device = next(
             (value["rows"].device for value in context["captures"].values()), None
         )
-    if device is None:
-        raise RuntimeError("SPECO CP capture could not determine its device")
+    if device is None or (not is_gloo and device.type == "cpu"):
+        from verl.utils.device import get_device_id, get_device_name
+
+        device = torch.device(get_device_name(), get_device_id())
     failed = torch.tensor([bool(error or missing)], dtype=torch.int32, device=device)
     dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=context["sp_group"])
     dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=context["cp_group"])
@@ -176,6 +168,7 @@ def merge_cp_rows(context, gathered, device, gather_to_source):
 
     failed = torch.zeros(1, dtype=torch.int32, device=device)
     result = None
+    merge_error = None
     if context["sp_rank"] == 0:
         rows, batches, positions = gathered
         cp_group = context["cp_group"]
@@ -184,29 +177,35 @@ def merge_cp_rows(context, gathered, device, gather_to_source):
             "sp_size": context["cp_size"],
             "sp_rank": context["cp_rank"],
         }
-        merged = gather_to_source(
-            cp, {"rows": rows, "batch_indices": batches, "row_indices": positions}
-        )
-        if merged is not None:
-            rows, batches, positions = merged
-            keys = batches * context["hidden_rows"] + positions
-            sorted_keys, order = keys.sort()
-            expected = torch.tensor(
-                context["cp_expected_rows"], dtype=torch.long, device=device
+        try:
+            merged = gather_to_source(
+                cp, {"rows": rows, "batch_indices": batches, "row_indices": positions}
             )
-            if torch.equal(sorted_keys, expected):
-                result = {
-                    "rows": rows.index_select(0, order),
-                    "batch_indices": batches[order],
-                    "row_indices": positions[order],
-                }
-            else:
-                failed.fill_(1)
-        dist.broadcast(failed, src=dist.get_global_rank(cp_group, 0), group=cp_group)
+            if context["cp_rank"] == 0:
+                rows, batches, positions = merged
+                keys = batches * context["hidden_rows"] + positions
+                sorted_keys, order = keys.sort()
+                expected = torch.tensor(
+                    sorted(context["cp_expected_rows"]), dtype=torch.long, device=device
+                )
+                if torch.equal(sorted_keys, expected):
+                    result = {
+                        "rows": rows.index_select(0, order),
+                        "batch_indices": batches[order],
+                        "row_indices": positions[order],
+                    }
+                else:
+                    failed.fill_(1)
+        except Exception as exc:  # noqa: BLE001
+            # This coordinates local Python errors once the gather has returned.
+            # An interrupted backend collective remains subject to its timeout.
+            failed.fill_(1)
+            merge_error = exc
+        dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=cp_group)
     tp_group = context["sp_group"]
     dist.broadcast(failed, src=dist.get_global_rank(tp_group, 0), group=tp_group)
     if int(failed.item()):
         raise RuntimeError(
-            "SPECO CP hidden window rows are missing, duplicated or misaligned"
-        )
+            "SPECO CP hidden window merge failed: rows missing, duplicated or misaligned"
+        ) from merge_error
     return result

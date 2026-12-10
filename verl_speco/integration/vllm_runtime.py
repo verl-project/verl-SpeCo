@@ -56,6 +56,7 @@ from verl_speco.integration.rollout_idle_events import (
 )
 from verl_speco.integration.drafter_config_env import (
     SPECO_DRAFTER_CONFIG_ENV,
+    SPECO_VLLM_SPEC_DECODE_SIDECAR_KEY,
     clear_drafter_config_env,
     get_drafter_config_env,
     set_drafter_config_env,
@@ -80,7 +81,6 @@ SPECO_VLLM_SPEC_DECODE_LOG_INTERVAL_ENV = (
 )
 SPECO_VLLM_SPEC_DECODE_PROBE_ENV = "VERL_SPECO_VLLM_SPEC_DECODE_PROBE"
 SPECO_VLLM_SPEC_DECODE_EXTRA_PREFIX = "_speco_vllm_spec_decode"
-SPECO_VLLM_SPEC_DECODE_SIDECAR_KEY = "_speco_acceptance_stats_dir"
 SPECO_VLLM_DRAFT_DIAG_ENV = "VERL_SPECO_VLLM_DRAFT_DIAG"
 SPECO_VLLM_NPU_STAGING_ENV = "VERL_SPECO_VLLM_NPU_STAGING"
 SPECO_VLLM_NPU_STAGING_COPY_CHUNK_BYTES = 64 << 20
@@ -5769,23 +5769,27 @@ class _DraftShmAckSocket:
         self.socket = socket
         self.receiver_future = receiver_future
         self.channel = channel
-        self.deadline = time.monotonic() + timeout_s
+        self.timeout_s = timeout_s
 
     def __getattr__(self, name):
         return getattr(self.socket, name)
 
-    def recv(self, *args, **kwargs):
+    def recv(self, flags=0, *args, **kwargs):
         import zmq
 
+        deadline = time.monotonic() + self.timeout_s
         while True:
             if self.receiver_future is not None and self.receiver_future.done():
                 self.receiver_future.result()
                 self.receiver_future = None
-            remaining = self.deadline - time.monotonic()
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(f"SPECO draft SHM ACK timed out for {self.channel}")
             if self.socket.poll(min(1000, max(1, int(remaining * 1000))), zmq.POLLIN):
-                return self.socket.recv(*args, **kwargs)
+                try:
+                    return self.socket.recv(flags | zmq.NOBLOCK, *args, **kwargs)
+                except zmq.Again:
+                    continue
 
 
 async def speco_vllm_update_draft_weights(

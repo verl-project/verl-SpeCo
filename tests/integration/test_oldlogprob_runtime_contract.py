@@ -819,6 +819,68 @@ def test_packed_cp_hidden_windows_preserve_requested_positions(
         assert tuple(requested_rows) == expected
 
 
+@pytest.mark.parametrize("indices", [None, [[2, 3], [0, 1]]])
+def test_cp_packed_microbatches_use_their_own_hidden_plan(monkeypatch, indices):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("verl")
+    from verl.utils import tensordict_utils as tu
+
+    from verl_speco.integration import oldlogprob_cp, oldlogprob_runtime as runtime
+
+    monkeypatch.setattr(tu, "get_non_tensor_data", lambda data, key, default: default)
+    monkeypatch.setattr(runtime, "_oldlogprob_hidden_object_ref_enabled", lambda _: True)
+    mpu = SimpleNamespace(
+        is_initialized=lambda: True,
+        get_tensor_model_parallel_world_size=lambda: 2,
+        get_tensor_model_parallel_group=lambda: None,
+        get_tensor_model_parallel_rank=lambda: 0,
+        get_pipeline_model_parallel_world_size=lambda: 1,
+        get_pipeline_model_parallel_rank=lambda: 0,
+        is_pipeline_last_stage=lambda **_: True,
+        get_context_parallel_world_size=lambda: 2,
+        get_context_parallel_rank=lambda: 0,
+        get_context_parallel_group=lambda: None,
+    )
+    monkeypatch.setattr(runtime, "_megatron_mpu", lambda: mpu)
+    plans = {
+        runtime.OLD_LOGPROB_COLLECT_MASK_KEY: torch.tensor([True, False, True, True]),
+        runtime.OLD_LOGPROB_HIDDEN_POSITIONS_KEY: torch.tensor([[0, 4], [0, 10], [1, 4], [2, 10]]),
+        runtime.OLD_LOGPROB_HIDDEN_POSITION_MASK_KEY: torch.tensor([[True, True], [True, True], [True, True], [False, True]]),
+    }
+    micro_batches = [
+        {
+            "input_ids": torch.nested.nested_tensor(
+                [torch.arange(5), torch.arange(11)], layout=torch.jagged
+            ),
+            **plans,
+        }
+        for _ in range(2)
+    ]
+    runtime._align_megatron_microbatch_plans(plans, micro_batches, indices)
+
+    class Model(torch.nn.Module):
+        def forward(self, *, packed_seq_params):
+            return packed_seq_params
+
+    expected = [([(0, 0, 0), (0, 1, 4)], [0]), ([(0, 0, 1), (0, 1, 4), (1, 1, 10)], [1])]
+    if indices is not None:
+        expected.reverse()
+    for micro_batch, (requests, local_positions) in zip(micro_batches, expected, strict=True):
+        model = Model()
+        context = runtime._build_megatron_selection_context(
+            SimpleNamespace(), model, micro_batch
+        )
+        assert [tuple(request) for request in context["cp_requests"]] == requests
+        context["handles"] = []
+        oldlogprob_cp.install_packed_mapping(model, context, micro_batch, mpu)
+        model(packed_seq_params=SimpleNamespace(
+            qkv_format="thd", cu_seqlens_q_padded=torch.tensor([0, 8, 24])
+        ))
+        assert context["cp_local_hidden_rows"] == 6
+        assert context["local_positions"] == local_positions
+        assert context["cp_expected_rows"] == [batch * 2 + row for batch, row, _ in requests]
+
+
 def _cp_capture_failure_worker(rank, rendezvous):
     from datetime import timedelta
 
@@ -827,8 +889,10 @@ def _cp_capture_failure_worker(rank, rendezvous):
 
     from verl_speco.integration.oldlogprob_runtime import (
         _consume_oldlogprob_hidden_capture,
+        _gather_sparse_sp_selected_to_source,
         _make_capture_hook,
     )
+    from verl_speco.integration.oldlogprob_cp import merge_cp_rows
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=4,
                             timeout=timedelta(seconds=20))
@@ -848,6 +912,28 @@ def _cp_capture_failure_worker(rank, rendezvous):
     with pytest.raises(RuntimeError, match="SPECO CP hidden capture failed"):
         _consume_oldlogprob_hidden_capture(engine)
     assert not hasattr(engine, "_speco_oldlogprob_hidden_context")
+
+    context.update(hidden_rows=4, cp_expected_rows=[3, 0])
+    row_id = 3 if rank == 0 else 0
+    gathered = (torch.tensor([[float(row_id)]]), torch.tensor([0]), torch.tensor([row_id]))
+    if context["sp_rank"] != 0:
+        gathered = None
+    result = merge_cp_rows(context, gathered, torch.device("cpu"), _gather_sparse_sp_selected_to_source)
+    if rank == 0:
+        assert result["rows"].tolist() == [[0.0], [3.0]]
+        assert result["batch_indices"].tolist() == [0, 0]
+        assert result["row_indices"].tolist() == [0, 3]
+    else:
+        assert result is None
+
+    def gather_then_fail_on_source(*args):
+        merged = _gather_sparse_sp_selected_to_source(*args)
+        if rank == 0:
+            raise ValueError("source failed after gathering")
+        return merged
+
+    with pytest.raises(RuntimeError, match="SPECO CP hidden window merge failed"):
+        merge_cp_rows(context, gathered, torch.device("cpu"), gather_then_fail_on_source)
     dist.destroy_process_group()
 
 

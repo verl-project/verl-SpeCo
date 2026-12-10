@@ -1504,6 +1504,22 @@ def test_from_dspark_dict_loads_yarn_checkpoint_with_context_length() -> None:
     assert config.rope_theta == 10000000.0
 
 
+def test_dflash_yarn_config_preserves_context_length() -> None:
+    config = DFlashConfig(
+        max_position_embeddings=262144,
+        rope_parameters={
+            "rope_type": "yarn",
+            "rope_theta": 10000000.0,
+            "factor": 32.0,
+            "original_max_position_embeddings": 8192,
+            "beta_fast": 32.0,
+            "beta_slow": 1.0,
+        },
+    )
+    assert config.max_position_embeddings == 262144
+    assert config.rope_theta == 10000000.0
+
+
 def test_from_dspark_dict_normalizes_transformer_layer_config() -> None:
     config = DSparkConfig.from_dspark_dict(
         {

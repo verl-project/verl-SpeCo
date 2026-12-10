@@ -9,6 +9,10 @@ target model, and vLLM-compatible draft checkpoint through your launcher.
 
 ## Actor hidden collection
 
+CP2 capture is experimental and requires static THD inputs with
+`use_remove_padding=true`, PP1, and TP greater than 1 with sequence
+parallelism. The V1 trainer sends the sparse hidden rows using Ray ObjectRefs.
+
 Set these keys under `actor_rollout_ref.rollout.drafter.training` in the
 composed config.
 
@@ -36,9 +40,16 @@ Choose one collection and training cadence.
 | Collect every step and train every two steps | 1 | 2 |
 | Collect every two steps and train every four steps | 2 | 4 |
 
-The capture reserves up to 2,048 context rows and 96 response rows, plus
-one shifted-label row. Non-padding tool and user tokens retain their
-positions in the input. The loss uses only the assistant supervision mask.
+The 2,144-token budget reserves up to 2,048 context rows and 96 response
+rows. Capture can use 2,145 rows including the shifted-label row. Non-padding
+tool and user tokens retain their positions in the input. The loss uses only
+the assistant supervision mask. Set `packing.enable=false` for DSpark
+response-window sampling. Use `dspark_block_size: 16` only with a draft
+checkpoint that uses that block size.
+
+`npu_publish_numpy_transport` controls the Ascend transport independently of
+the CUDA `gpu_transfer_optimizations` switch. `draft_update_shm_ack_timeout_s`
+sets the timeout for each shared-memory acknowledgement wait.
 
 The reference runs also used capture-version teacher heads, the Ascend Actor
 cache trim option, and runtime-specific verl, TransferQueue, and vLLM-Ascend
