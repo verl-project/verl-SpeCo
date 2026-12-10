@@ -26,15 +26,20 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import logging
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import torch
 
-from verl_speco.checkpoint_tensor import checkpoint_fingerprint
+from verl_speco.checkpoint_tensor import (
+    CHECKPOINT_FINGERPRINT_PREFIX,
+    checkpoint_fingerprint,
+)
 from verl_speco.models.target.target_head import TargetHead
 from verl_speco.trainer.feature_store import (
     MANIFEST_NAME,
@@ -185,10 +190,23 @@ def load_target_backbone_and_head(
     return backbone, lm_head, hidden_size
 
 
+def _backbone_accepts_position_ids(backbone: torch.nn.Module) -> bool:
+    try:
+        sig = inspect.signature(backbone.forward)
+    except (TypeError, ValueError):
+        return False
+    if "position_ids" in sig.parameters:
+        return True
+    return any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+    )
+
+
 def _extract_last_hidden_batch(
     backbone: torch.nn.Module,
     id_list: list[torch.Tensor],
     *,
+    position_ids_list: Sequence[torch.Tensor | None] | None = None,
     pad_token_id: int = 0,
 ) -> list[torch.Tensor]:
     """Run one batched right-padded prefill pass returning unpadded [T_i, H]."""
@@ -213,13 +231,35 @@ def _extract_last_hidden_batch(
         padded_ids[row, :seq_len] = ids.to(device=input_device, dtype=torch.long)
         attention_mask[row, :seq_len] = 1
 
-    with torch.inference_mode():
-        outputs = backbone(
-            input_ids=padded_ids,
-            attention_mask=attention_mask,
-            use_cache=False,
-            return_dict=True,
+    forward_kwargs: dict[str, Any] = {
+        "input_ids": padded_ids,
+        "attention_mask": attention_mask,
+        "use_cache": False,
+        "return_dict": True,
+    }
+    if (
+        position_ids_list is not None
+        and any(pos is not None for pos in position_ids_list)
+        and _backbone_accepts_position_ids(backbone)
+    ):
+        padded_pos = torch.zeros(
+            (batch_size, max_len), dtype=torch.long, device=input_device
         )
+        for row, pos in enumerate(position_ids_list):
+            seq_len = lengths[row]
+            if pos is not None:
+                flat_pos = pos.reshape(-1)[:seq_len].to(
+                    device=input_device, dtype=torch.long
+                )
+                padded_pos[row, : flat_pos.numel()] = flat_pos
+            else:
+                padded_pos[row, :seq_len] = torch.arange(
+                    seq_len, dtype=torch.long, device=input_device
+                )
+        forward_kwargs["position_ids"] = padded_pos
+
+    with torch.inference_mode():
+        outputs = backbone(**forward_kwargs)
         hidden = (
             outputs.last_hidden_state
             if hasattr(outputs, "last_hidden_state")
@@ -353,7 +393,7 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _source_shard_inventory(store_dir: Path) -> list[dict[str, Any]]:
+def _source_manifest_entries(store_dir: Path) -> list[dict[str, Any]]:
     manifest_path = store_dir / MANIFEST_NAME
     entries: list[dict[str, Any]] = []
     for line in manifest_path.read_text(encoding="utf-8").splitlines():
@@ -369,10 +409,26 @@ def _source_shard_inventory(store_dir: Path) -> list[dict[str, Any]]:
             {
                 "path": rel_path,
                 "num_samples": int(item.get("num_samples", 0)),
-                "sha256": _sha256_file(shard_path),
             }
         )
     return entries
+
+
+def _hash_source_shards(
+    store_dir: Path, entries: Sequence[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "path": entry["path"],
+            "num_samples": int(entry["num_samples"]),
+            "sha256": _sha256_file(store_dir / str(entry["path"])),
+        }
+        for entry in entries
+    ]
+
+
+def _source_shard_inventory(store_dir: Path) -> list[dict[str, Any]]:
+    return _hash_source_shards(store_dir, _source_manifest_entries(store_dir))
 
 
 def _shards_covering_samples(
@@ -435,6 +491,54 @@ def _has_multiple_documents(doc_ids: Any) -> bool:
                 flat_values.append(cur)
         return len(set(flat_values)) > 1
     return False
+
+
+_COMPARABLE_TARGET_FP_PREFIXES = (
+    CHECKPOINT_FINGERPRINT_PREFIX,
+    "in-memory-sha256-",
+)
+
+
+def _extract_comparable_target_fingerprint(meta: Any) -> str | None:
+    if not isinstance(meta, dict):
+        return None
+    for key in (
+        "target_checkpoint_fingerprint",
+        "target_model_revision",
+        "target_revision",
+    ):
+        value = meta.get(key)
+        if isinstance(value, str) and value.startswith(_COMPARABLE_TARGET_FP_PREFIXES):
+            return value
+    return None
+
+
+def _target_fingerprint_scheme(value: str) -> str | None:
+    for prefix in _COMPARABLE_TARGET_FP_PREFIXES:
+        if value.startswith(prefix):
+            return prefix
+    return None
+
+
+def _validate_comparable_target_fingerprint(
+    source_fp: str | None,
+    current_fp: str,
+    *,
+    label: str,
+) -> None:
+    if source_fp is None:
+        return
+    if _target_fingerprint_scheme(source_fp) != _target_fingerprint_scheme(current_fp):
+        raise ValueError(
+            f"{label} target checkpoint fingerprint scheme mismatch "
+            f"(source={source_fp!r}, current={current_fp!r}); "
+            "pass matching target_fingerprint explicitly"
+        )
+    if source_fp != current_fp:
+        raise ValueError(
+            f"{label} target checkpoint fingerprint mismatch "
+            f"(source={source_fp!r}, current={current_fp!r})"
+        )
 
 
 def _validate_sample_for_prefill(sample: DraftFeatureSample) -> None:
@@ -535,33 +639,58 @@ def enrich_store(
         if target_fingerprint is not None
         else _module_weights_fingerprint(backbone, lm_head)
     )
-    current_source_shards = _source_shard_inventory(input_store_path)
-    required_shards = _shards_covering_samples(current_source_shards, len(src_keys))
+    manifest_entries = _source_manifest_entries(input_store_path)
+    required_entries = _shards_covering_samples(manifest_entries, len(src_keys))
 
     out_meta_path = output_store_path / METADATA_NAME
     out_meta: dict[str, Any]
     if already_done > 0:
-        # Validate immutable source shard digests (both already-committed and
-        # pending shards) and target checkpoint identity before opening a
-        # writable TorchShardFeatureStore, which rewrites metadata.json.
+        # Validate immutable source shard digests (only shards required for this
+        # run, covering both already-committed and pending samples) and target
+        # checkpoint identity before opening a writable TorchShardFeatureStore,
+        # which rewrites metadata.json.
         if not out_meta_path.is_file():
             raise ValueError(
                 f"Cannot resume without {METADATA_NAME} in {output_store_path}"
             )
         existing_meta = json.loads(out_meta_path.read_text(encoding="utf-8"))
         saved_fp = existing_meta.get("target_checkpoint_fingerprint")
-        if not saved_fp or saved_fp != resolved_target_fp:
+        if not saved_fp:
+            raise ValueError(
+                "Cannot resume: output metadata missing target_checkpoint_fingerprint"
+            )
+        _validate_comparable_target_fingerprint(
+            saved_fp if _target_fingerprint_scheme(saved_fp) is not None else None,
+            resolved_target_fp,
+            label="Cannot resume:",
+        )
+        if saved_fp != resolved_target_fp:
             raise ValueError(
                 "Cannot resume: target checkpoint fingerprint mismatch "
                 f"(saved={saved_fp!r}, current={resolved_target_fp!r})"
             )
         saved_shards = existing_meta.get("source_shards")
-        n_req = len(required_shards)
-        if not isinstance(saved_shards, list) or len(saved_shards) < n_req:
+        if not isinstance(saved_shards, list):
             raise ValueError(
                 "Cannot resume: output metadata missing or incompatible source_shards"
             )
-        for saved, current in zip(saved_shards[:n_req], required_shards):
+        if limit is None:
+            if len(manifest_entries) != len(saved_shards):
+                raise ValueError(
+                    "Cannot resume: input store manifest shard count changed "
+                    f"(saved={len(saved_shards)}, current={len(manifest_entries)})"
+                )
+            check_entries = manifest_entries
+        else:
+            n_req = len(required_entries)
+            if len(saved_shards) < n_req:
+                raise ValueError(
+                    "Cannot resume: output metadata missing or incompatible "
+                    "source_shards"
+                )
+            check_entries = required_entries
+        checked_shards = _hash_source_shards(input_store_path, check_entries)
+        for saved, current in zip(saved_shards[: len(checked_shards)], checked_shards):
             if (
                 saved.get("num_samples") != current["num_samples"]
                 or saved.get("sha256") != current["sha256"]
@@ -573,9 +702,15 @@ def enrich_store(
         out_meta = existing_meta
     else:
         src_meta_path = input_store_path / METADATA_NAME
-        out_meta = {}
+        src_meta: dict[str, Any] = {}
         if src_meta_path.is_file():
-            out_meta.update(json.loads(src_meta_path.read_text(encoding="utf-8")))
+            src_meta = json.loads(src_meta_path.read_text(encoding="utf-8"))
+        src_fp = _extract_comparable_target_fingerprint(src_meta)
+        _validate_comparable_target_fingerprint(
+            src_fp, resolved_target_fp, label="Source store"
+        )
+        current_source_shards = _hash_source_shards(input_store_path, manifest_entries)
+        out_meta = dict(src_meta)
         out_meta["hidden_states_layout"] = "dflash_aux_plus_last"
         out_meta["last_hidden_state_norm"] = "target_final_norm"
         out_meta["enriched_from_store"] = str(input_store_path.resolve())
@@ -584,7 +719,7 @@ def enrich_store(
 
     if max_samples_per_shard is None:
         # Preserve input shard sizing when possible.
-        first_entry = current_source_shards[0] if current_source_shards else {}
+        first_entry = manifest_entries[0] if manifest_entries else {}
         max_samples_per_shard = max(1, int(first_entry.get("num_samples", 8)))
 
     dst_store: TorchShardFeatureStore | None = None
@@ -622,10 +757,15 @@ def enrich_store(
                     f"Expected DraftFeatureSample, got {type(raw_sample).__name__}"
                 )
             _validate_sample_for_prefill(raw_sample)
+            sample_fp = _extract_comparable_target_fingerprint(raw_sample.metadata)
+            _validate_comparable_target_fingerprint(
+                sample_fp, resolved_target_fp, label="Sample"
+            )
             batch_samples.append(raw_sample)
         last_hidden_list = _extract_last_hidden_batch(
             backbone,
             [sample.input_ids for sample in batch_samples],
+            position_ids_list=[sample.position_ids for sample in batch_samples],
             pad_token_id=pad_token_id,
         )
 

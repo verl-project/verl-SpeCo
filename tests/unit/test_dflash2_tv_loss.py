@@ -1029,10 +1029,19 @@ def test_standalone_tracking_selects_dflash_and_dflash2_tv_metrics() -> None:
 
 
 def test_dflash2_tv_null_string_knobs_use_defaults() -> None:
-    pytest.importorskip("torch")
+    torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")
 
-    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainingModel
+    from types import SimpleNamespace
+
+    from verl_speco.backends.dflash2_trainer_backend import (
+        DFlash2TrainerBackend,
+        DFlash2TrainingModel,
+    )
+    from verl_speco.backends.dflash_trainer_backend import DFlashTrainerBackend
+    from verl_speco.integration.oldlogprob_layer_ids import (
+        resolve_drafter_hidden_states_layout,
+    )
     from verl_speco.models.dflash2 import DFlash2DraftModel
 
     config = _tiny_dflash2_config()
@@ -1048,3 +1057,447 @@ def test_dflash2_tv_null_string_knobs_use_defaults() -> None:
     assert model.distribution_loss_impl == "auto"
     assert model.selector_loss_type == "ce"
 
+    # Numeric None/null config knobs must fall back cleanly instead of float(None).
+    null_cfg = {
+        "dflash2_ce_loss_alpha": None,
+        "dflash2_tv_loss_alpha": None,
+        "dflash2_tv_temperature": None,
+        "dflash2_tv_chunk_size": None,
+        "dflash2_front_position_weight": None,
+        "dflash2_front_position_count": None,
+        "dflash2_selector_loss_weight": None,
+        "dflash2_selector_loss_type": "tv",
+    }
+    assert (
+        DFlashTrainerBackend._cfg_float(null_cfg, "dflash2_ce_loss_alpha", 1.0) == 1.0
+    )
+    assert (
+        DFlashTrainerBackend._cfg_float(null_cfg, "dflash2_tv_loss_alpha", 0.0) == 0.0
+    )
+    assert (
+        DFlashTrainerBackend._cfg_int(null_cfg, "dflash2_tv_chunk_size", 1024) == 1024
+    )
+    assert (
+        DFlashTrainerBackend._cfg_float(null_cfg, "dflash2_front_position_weight", 1.0)
+        == 1.0
+    )
+    assert (
+        DFlashTrainerBackend._cfg_int(null_cfg, "dflash2_front_position_count", 0) == 0
+    )
+    assert (
+        resolve_drafter_hidden_states_layout("DFLASH2", null_cfg)
+        == "dflash_aux_plus_last"
+    )
+
+    # _build_fallback_config and _resolved_block_size must also survive numeric None.
+    fallback_backend = DFlash2TrainerBackend.__new__(DFlash2TrainerBackend)
+    fallback_backend.config = SimpleNamespace(
+        rollout=SimpleNamespace(
+            drafter=SimpleNamespace(
+                training={
+                    **null_cfg,
+                    "dflash2_block_size": None,
+                    "dflash2_num_anchors": None,
+                    "dflash2_loss_decay_gamma": None,
+                    "dflash2_conv_kernel_size": None,
+                    "dflash2_conv_group_size": None,
+                    "dflash2_selector_rank": None,
+                    "dflash2_selector_top_k": None,
+                }
+            )
+        )
+    )
+    fake_target_cfg = SimpleNamespace(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=8,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        vocab_size=64,
+        rms_norm_eps=1e-6,
+        max_position_embeddings=128,
+        rope_theta=10000.0,
+    )
+    fb_cfg = fallback_backend._build_fallback_config(fake_target_cfg)
+    assert fb_cfg.block_size == 8
+    assert fb_cfg.selector_loss_weight == 1.0
+    assert fallback_backend._resolved_block_size(fb_cfg) == 8
+
+    # compute_loss with only preselected_tv_scale (without preselected_ce_scale)
+    # must treat pure-TV loss as already window-scaled and fail closed on hybrid
+    # objectives when any active term is missing its preselected scale.
+    torch.manual_seed(31)
+    tv_model = DFlash2TrainingModel(
+        draft_model=DFlash2DraftModel(config),
+        block_size=config.block_size,
+        num_anchors=2,
+        ce_loss_alpha=0.0,
+        tv_loss_alpha=1.0,
+        tv_loss_type="e2e_tv",
+        distribution_loss_impl="eager",
+        selector_loss_weight=0.0,
+    )
+    backend = DFlash2TrainerBackend.__new__(DFlash2TrainerBackend)
+    backend.config = SimpleNamespace(
+        rollout=SimpleNamespace(drafter=SimpleNamespace(training={}))
+    )
+    backend.target_lm_head = SimpleNamespace(
+        fc=torch.nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+    )
+    bsz, seq_len = 1, 10
+    batch = {
+        "input_ids": torch.randint(0, config.vocab_size, (bsz, seq_len)),
+        "hidden_states": torch.randn(
+            bsz, seq_len, config.num_context_layers * config.target_hidden_size
+        ),
+        "loss_mask": torch.ones(bsz, seq_len, dtype=torch.float32),
+        "target_last_hidden_states": torch.randn(bsz, seq_len, config.hidden_size),
+        "preselected_anchor_positions": torch.tensor([[1, 5]], dtype=torch.long),
+        "preselected_anchor_keep_mask": torch.tensor([[True, True]], dtype=torch.bool),
+    }
+    unscaled = backend.compute_loss(tv_model, batch, 0)
+    scale = unscaled["local_num_tokens"] / unscaled["diagnostics"][
+        "tv_loss_weight_sum"
+    ].clamp_min(1.0)
+    scaled = backend.compute_loss(
+        tv_model, {**batch, "preselected_tv_scale": scale}, 0
+    )
+    assert float(scaled["total_local_ploss"].detach()) == pytest.approx(
+        float(unscaled["total_local_ploss"].detach()), rel=1e-5, abs=1e-6
+    )
+
+    hybrid_model = DFlash2TrainingModel(
+        draft_model=DFlash2DraftModel(config),
+        block_size=config.block_size,
+        num_anchors=2,
+        ce_loss_alpha=0.5,
+        tv_loss_alpha=1.0,
+        tv_loss_type="e2e_tv",
+        distribution_loss_impl="eager",
+        selector_loss_weight=0.0,
+    )
+    hybrid_unscaled = backend.compute_loss(hybrid_model, batch, 0)
+    with pytest.raises(ValueError, match="preselected_ce_scale"):
+        backend.compute_loss(
+            hybrid_model, {**batch, "preselected_tv_scale": scale}, 0
+        )
+    ce_scale = hybrid_unscaled["local_num_tokens"] / hybrid_unscaled["diagnostics"][
+        "ce_weighted_token_count"
+    ].clamp_min(1e-6)
+    tv_scale = hybrid_unscaled["local_num_tokens"] / hybrid_unscaled["diagnostics"][
+        "tv_loss_weight_sum"
+    ].clamp_min(1.0)
+    hybrid_scaled = backend.compute_loss(
+        hybrid_model,
+        {
+            **batch,
+            "preselected_ce_scale": ce_scale,
+            "preselected_tv_scale": tv_scale,
+        },
+        0,
+    )
+    assert float(hybrid_scaled["total_local_ploss"].detach()) == pytest.approx(
+        float(hybrid_unscaled["total_local_ploss"].detach()), rel=1e-5, abs=1e-6
+    )
+
+
+def test_enrich_prefill_forwards_position_ids_when_supported() -> None:
+    torch = pytest.importorskip("torch")
+    enrich = _load_enrich_module()
+
+    seen_pos: list[torch.Tensor] = []
+
+    class _PosAwareBackbone(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed_tokens = torch.nn.Embedding(16, 4)
+
+        def forward(
+            self,
+            input_ids,
+            attention_mask=None,
+            position_ids=None,
+            use_cache=False,
+            return_dict=True,
+        ):
+            assert position_ids is not None
+            seen_pos.append(position_ids.detach().clone())
+            out = self.embed_tokens(input_ids) + position_ids.unsqueeze(-1).float()
+            return type("Out", (), {"last_hidden_state": out})()
+
+    backbone = _PosAwareBackbone().eval()
+    ids = [torch.tensor([1, 2, 3, 4], dtype=torch.long)]
+    pos = [torch.tensor([1, 2, 3, 4], dtype=torch.long)]
+    res = enrich._extract_last_hidden_batch(
+        backbone, ids, position_ids_list=pos, pad_token_id=0
+    )
+    assert len(res) == 1 and res[0].shape == (4, 4)
+    assert len(seen_pos) == 1
+    assert seen_pos[0].tolist() == [[1, 2, 3, 4]]
+
+
+def test_enrich_fresh_fingerprint_check_and_resume_manifest_shrink(
+    tmp_path: Path,
+) -> None:
+    torch = pytest.importorskip("torch")
+    from verl_speco.trainer.feature_store import (
+        DraftFeatureSample,
+        TorchShardFeatureStore,
+    )
+
+    enrich = _load_enrich_module()
+    vocab_size, hidden_size, n_ctx = 16, 16, 2
+
+    class _SimpleBackbone(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed_tokens = torch.nn.Embedding(vocab_size, hidden_size)
+            with torch.no_grad():
+                self.embed_tokens.weight.copy_(torch.eye(vocab_size, hidden_size))
+
+        def forward(
+            self, input_ids, attention_mask=None, use_cache=False, return_dict=True
+        ):
+            next_tok = (input_ids + 1) % vocab_size
+            out = self.embed_tokens(next_tok)
+            return type("Out", (), {"last_hidden_state": out})()
+
+    backbone = _SimpleBackbone().eval()
+    lm_head = torch.nn.Linear(hidden_size, vocab_size, bias=False)
+    with torch.no_grad():
+        lm_head.weight.copy_(backbone.embed_tokens.weight)
+
+    def _make_sample(idx: int, extra_meta: dict | None = None) -> DraftFeatureSample:
+        ids = torch.arange(6, dtype=torch.long) % vocab_size
+        meta = {"sample_id": f"s-{idx}", "hidden_states_layout": "dflash_aux"}
+        if extra_meta:
+            meta.update(extra_meta)
+        return DraftFeatureSample(
+            input_ids=ids,
+            loss_mask=torch.ones(6, dtype=torch.float32),
+            hidden_states=torch.zeros(6, n_ctx * hidden_size, dtype=torch.bfloat16),
+            position_ids=torch.arange(6, dtype=torch.long),
+            algorithm="DFLASH2",
+            metadata=meta,
+        )
+
+    # 1) Fresh enrich rejects mismatched comparable fingerprint in source metadata.json.
+    bad_meta_in = tmp_path / "bad_meta_in"
+    bad_meta_out = tmp_path / "bad_meta_out"
+    src1 = TorchShardFeatureStore(
+        bad_meta_in,
+        max_samples_per_shard=1,
+        metadata={
+            "algorithm": "DFLASH2",
+            "hidden_states_layout": "dflash_aux",
+            "target_checkpoint_fingerprint": "target-checkpoint-v1-sha256-wrong",
+        },
+    )
+    src1.write_many([_make_sample(0)])
+    src1.flush()
+    with pytest.raises(ValueError, match="Source store target checkpoint fingerprint"):
+        enrich.enrich_store(
+            input_store_path=bad_meta_in,
+            output_store_path=bad_meta_out,
+            backbone=backbone,
+            lm_head=lm_head,
+            hidden_size=hidden_size,
+            target_fingerprint="target-checkpoint-v1-sha256-right",
+            batch_size=1,
+            max_samples_per_shard=1,
+            sanity_check_samples=1,
+            min_sanity_top5=0.5,
+        )
+    assert not (bad_meta_out / "manifest.jsonl").exists()
+    assert not list(bad_meta_out.glob("*.pt"))
+
+    # 1b) Omitting target_fingerprint when source carries a disk checkpoint
+    # fingerprint fails with a clear scheme-mismatch error rather than falsely
+    # claiming the weights differ.
+    with pytest.raises(ValueError, match="scheme mismatch"):
+        enrich.enrich_store(
+            input_store_path=bad_meta_in,
+            output_store_path=bad_meta_out,
+            backbone=backbone,
+            lm_head=lm_head,
+            hidden_size=hidden_size,
+            batch_size=1,
+            max_samples_per_shard=1,
+            sanity_check_samples=1,
+            min_sanity_top5=0.5,
+        )
+    assert not (bad_meta_out / "manifest.jsonl").exists()
+    assert not list(bad_meta_out.glob("*.pt"))
+
+    # 2) Fresh enrich rejects mismatched comparable fingerprint on sample metadata.
+    bad_sample_in = tmp_path / "bad_sample_in"
+    bad_sample_out = tmp_path / "bad_sample_out"
+    src2 = TorchShardFeatureStore(
+        bad_sample_in,
+        max_samples_per_shard=1,
+        metadata={
+            "algorithm": "DFLASH2",
+            "hidden_states_layout": "dflash_aux",
+            "target_revision": "Qwen/Qwen3-8B",
+        },
+    )
+    src2.write_many(
+        [_make_sample(0, {"target_model_revision": "target-checkpoint-v1-sha256-bad"})]
+    )
+    src2.flush()
+    with pytest.raises(ValueError, match="Sample target checkpoint fingerprint"):
+        enrich.enrich_store(
+            input_store_path=bad_sample_in,
+            output_store_path=bad_sample_out,
+            backbone=backbone,
+            lm_head=lm_head,
+            hidden_size=hidden_size,
+            target_fingerprint="target-checkpoint-v1-sha256-right",
+            batch_size=1,
+            max_samples_per_shard=1,
+            sanity_check_samples=1,
+            min_sanity_top5=0.5,
+        )
+    assert not (bad_sample_out / "manifest.jsonl").exists()
+    assert not list(bad_sample_out.glob("*.pt"))
+
+    # 3) Legacy non-hash target_revision passes, and unlimited --resume rejects
+    # both a shrunk and a grown source manifest.jsonl (fixed input snapshot).
+    shrink_in = tmp_path / "shrink_in"
+    shrink_out = tmp_path / "shrink_out"
+    src3 = TorchShardFeatureStore(
+        shrink_in,
+        max_samples_per_shard=1,
+        metadata={
+            "algorithm": "DFLASH2",
+            "hidden_states_layout": "dflash_aux",
+            "target_revision": "Qwen/Qwen3-8B",
+        },
+    )
+    src3.write_many([_make_sample(0), _make_sample(1)])
+    src3.flush()
+    enrich.enrich_store(
+        input_store_path=shrink_in,
+        output_store_path=shrink_out,
+        backbone=backbone,
+        lm_head=lm_head,
+        hidden_size=hidden_size,
+        target_fingerprint="target-checkpoint-v1-sha256-right",
+        batch_size=1,
+        max_samples_per_shard=1,
+        limit=1,
+        sanity_check_samples=1,
+        min_sanity_top5=0.5,
+    )
+    manifest_path = shrink_in / "manifest.jsonl"
+    manifest_lines = [
+        line
+        for line in manifest_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(manifest_lines) == 2
+    out_manifest_before = (shrink_out / "manifest.jsonl").read_text(encoding="utf-8")
+    # Omitting target_fingerprint on resume against a saved disk fingerprint
+    # must report the same clear scheme-mismatch diagnostic.
+    with pytest.raises(ValueError, match="scheme mismatch"):
+        enrich.enrich_store(
+            input_store_path=shrink_in,
+            output_store_path=shrink_out,
+            backbone=backbone,
+            lm_head=lm_head,
+            hidden_size=hidden_size,
+            batch_size=1,
+            max_samples_per_shard=1,
+            resume=True,
+            limit=None,
+            sanity_check_samples=1,
+            min_sanity_top5=0.5,
+        )
+    assert (shrink_out / "manifest.jsonl").read_text(
+        encoding="utf-8"
+    ) == out_manifest_before
+    manifest_path.write_text(manifest_lines[0] + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="shard count changed"):
+        enrich.enrich_store(
+            input_store_path=shrink_in,
+            output_store_path=shrink_out,
+            backbone=backbone,
+            lm_head=lm_head,
+            hidden_size=hidden_size,
+            target_fingerprint="target-checkpoint-v1-sha256-right",
+            batch_size=1,
+            max_samples_per_shard=1,
+            resume=True,
+            limit=None,
+            sanity_check_samples=1,
+            min_sanity_top5=0.5,
+        )
+    assert (shrink_out / "manifest.jsonl").read_text(
+        encoding="utf-8"
+    ) == out_manifest_before
+
+    # Growing the source store after the initial snapshot must also fail closed.
+    manifest_path.write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
+    src3.write_many([_make_sample(2)])
+    src3.flush()
+    with pytest.raises(ValueError, match="shard count changed"):
+        enrich.enrich_store(
+            input_store_path=shrink_in,
+            output_store_path=shrink_out,
+            backbone=backbone,
+            lm_head=lm_head,
+            hidden_size=hidden_size,
+            target_fingerprint="target-checkpoint-v1-sha256-right",
+            batch_size=1,
+            max_samples_per_shard=1,
+            resume=True,
+            limit=None,
+            sanity_check_samples=1,
+            min_sanity_top5=0.5,
+        )
+    assert (shrink_out / "manifest.jsonl").read_text(
+        encoding="utf-8"
+    ) == out_manifest_before
+
+
+def test_dflash_rejects_opd_e2e_tv_combined_with_standalone_tv() -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+
+    from verl_speco.backends.dflash_trainer_backend import DFlashTrainingModel
+    from verl_speco.models.dflash import DFlashConfig, DFlashDraftModel
+
+    cfg = DFlashConfig(
+        hidden_size=8,
+        intermediate_size=16,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        num_hidden_layers=1,
+        vocab_size=24,
+        num_target_layers=4,
+        num_context_layers=2,
+        target_hidden_size=8,
+        target_num_hidden_layers=4,
+        target_layer_ids=[1, 3],
+        mask_token_id=23,
+        block_size=4,
+        num_anchors=4,
+        rms_norm_eps=1e-6,
+        max_position_embeddings=64,
+    )
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        DFlashTrainingModel(
+            draft_model=DFlashDraftModel(cfg),
+            block_size=cfg.block_size,
+            num_anchors=cfg.num_anchors,
+            tv_loss_alpha=1.0,
+            drafter_opd_config={"enable": True, "loss": "e2e_tv"},
+        )
+    ok = DFlashTrainingModel(
+        draft_model=DFlashDraftModel(cfg),
+        block_size=cfg.block_size,
+        num_anchors=cfg.num_anchors,
+        tv_loss_alpha=0.0,
+        drafter_opd_config={"enable": True, "loss": "e2e_tv"},
+    )
+    assert ok.opd_objective is not None and ok.opd_objective.loss_type == "e2e_tv"

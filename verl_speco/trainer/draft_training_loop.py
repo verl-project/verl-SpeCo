@@ -4362,7 +4362,10 @@ def _validate_reference_part_loss_recipe(trainer):
             or getattr(model.draft_model.config, "attention_dropout", 0.0)
         ):
             raise ValueError(
-                "DFlash2 reference parts require deterministic CE and selector losses"
+                "DFlash2 reference parts support deterministic CE, TV, and "
+                "selector losses with fixed_exp_decay weights "
+                "(dflash2_lk_loss_alpha, dpace, VAT, and Draft-OPD require "
+                "non-split reference or torch_shard training)"
             )
         return model
     if (

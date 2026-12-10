@@ -301,10 +301,10 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
         block-multiple guard. Resolve once and apply to both.
         """
         training_cfg = self.config.rollout.drafter.training
-        return int(
-            training_cfg.get(
-                "dflash2_block_size", getattr(drafter_config, "block_size", 8)
-            )
+        return self._cfg_int(
+            training_cfg,
+            "dflash2_block_size",
+            int(getattr(drafter_config, "block_size", 8)),
         )
 
     def _build_fallback_config(self, target_hf_config):
@@ -376,15 +376,17 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
             target_num_hidden_layers=target_num_hidden_layers,
             target_layer_ids=target_layer_ids,
             mask_token_id=mask_token_id,
-            block_size=int(training_cfg.get("dflash2_block_size", 8)),
-            num_anchors=int(training_cfg.get("dflash2_num_anchors", 512)),
-            loss_decay_gamma=float(training_cfg.get("dflash2_loss_decay_gamma", 7.0)),
-            conv_kernel_size=int(training_cfg.get("dflash2_conv_kernel_size", 2)),
-            conv_group_size=int(training_cfg.get("dflash2_conv_group_size", 16)),
-            selector_rank=int(training_cfg.get("dflash2_selector_rank", 256)),
-            selector_top_k=int(training_cfg.get("dflash2_selector_top_k", 16)),
-            selector_loss_weight=float(
-                training_cfg.get("dflash2_selector_loss_weight", 1.0)
+            block_size=self._cfg_int(training_cfg, "dflash2_block_size", 8),
+            num_anchors=self._cfg_int(training_cfg, "dflash2_num_anchors", 512),
+            loss_decay_gamma=self._cfg_float(
+                training_cfg, "dflash2_loss_decay_gamma", 7.0
+            ),
+            conv_kernel_size=self._cfg_int(training_cfg, "dflash2_conv_kernel_size", 2),
+            conv_group_size=self._cfg_int(training_cfg, "dflash2_conv_group_size", 16),
+            selector_rank=self._cfg_int(training_cfg, "dflash2_selector_rank", 256),
+            selector_top_k=self._cfg_int(training_cfg, "dflash2_selector_top_k", 16),
+            selector_loss_weight=self._cfg_float(
+                training_cfg, "dflash2_selector_loss_weight", 1.0
             ),
             architectures=["DFlash2DraftModel"],
         )
@@ -448,43 +450,32 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
             if clip is not None and float(clip) > 0
             else None,
             block_size=block_size,
-            num_anchors=int(
-                training_cfg.get(
-                    "dflash2_num_anchors", getattr(drafter_config, "num_anchors", 512)
-                )
+            num_anchors=self._cfg_int(
+                training_cfg,
+                "dflash2_num_anchors",
+                int(getattr(drafter_config, "num_anchors", 512)),
             ),
-            loss_decay_gamma=float(
-                training_cfg.get(
-                    "dflash2_loss_decay_gamma",
-                    getattr(drafter_config, "loss_decay_gamma", 7.0),
-                )
+            loss_decay_gamma=self._cfg_float(
+                training_cfg,
+                "dflash2_loss_decay_gamma",
+                float(getattr(drafter_config, "loss_decay_gamma", 7.0)),
             ),
-            front_position_weight=float(
-                self._training_value(
-                    training_cfg,
-                    "dflash2_front_position_weight",
-                    "dflash_front_position_weight",
-                    1.0,
-                )
+            front_position_weight=self._cfg_float(
+                training_cfg, "dflash2_front_position_weight", 1.0
             ),
-            front_position_count=int(
-                self._training_value(
-                    training_cfg,
-                    "dflash2_front_position_count",
-                    "dflash_front_position_count",
-                    0,
-                )
+            front_position_count=self._cfg_int(
+                training_cfg, "dflash2_front_position_count", 0
             ),
-            ce_loss_alpha=float(training_cfg.get("dflash2_ce_loss_alpha", 1.0)),
-            lk_loss_alpha=float(training_cfg.get("dflash2_lk_loss_alpha", 0.0)),
-            lk_temperature=float(training_cfg.get("lk_temperature", 1.0)),
+            ce_loss_alpha=self._cfg_float(training_cfg, "dflash2_ce_loss_alpha", 1.0),
+            lk_loss_alpha=self._cfg_float(training_cfg, "dflash2_lk_loss_alpha", 0.0),
+            lk_temperature=self._cfg_float(training_cfg, "lk_temperature", 1.0),
             lk_loss_type=str(training_cfg.get("dflash2_lk_loss_type") or "alpha"),
-            lk_hybrid_eta=float(training_cfg.get("dflash2_lk_hybrid_eta", 3.0)),
-            lk_chunk_size=int(training_cfg.get("lk_chunk_size", 1024)),
-            tv_loss_alpha=float(training_cfg.get("dflash2_tv_loss_alpha", 0.0)),
+            lk_hybrid_eta=self._cfg_float(training_cfg, "dflash2_lk_hybrid_eta", 3.0),
+            lk_chunk_size=self._cfg_int(training_cfg, "lk_chunk_size", 1024),
+            tv_loss_alpha=self._cfg_float(training_cfg, "dflash2_tv_loss_alpha", 0.0),
             tv_loss_type=str(training_cfg.get("dflash2_tv_loss_type") or "e2e_tv"),
-            tv_temperature=float(training_cfg.get("dflash2_tv_temperature", 1.0)),
-            tv_chunk_size=int(training_cfg.get("dflash2_tv_chunk_size", 1024)),
+            tv_temperature=self._cfg_float(training_cfg, "dflash2_tv_temperature", 1.0),
+            tv_chunk_size=self._cfg_int(training_cfg, "dflash2_tv_chunk_size", 1024),
             distribution_loss_impl=str(
                 training_cfg.get("dflash2_distribution_loss_impl") or "auto"
             ),
@@ -492,14 +483,13 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
                 training_cfg.get("dflash2_per_position_loss_weight")
                 or "fixed_exp_decay"
             ),
-            dpace_alpha=float(training_cfg.get("dflash2_dpace_alpha", 0.5)),
-            vat_config=training_cfg.get("vat", {}),
-            drafter_opd_config=training_cfg.get("drafter_opd", {}),
-            selector_loss_weight=float(
-                training_cfg.get(
-                    "dflash2_selector_loss_weight",
-                    getattr(drafter_config, "selector_loss_weight", 1.0),
-                )
+            dpace_alpha=self._cfg_float(training_cfg, "dflash2_dpace_alpha", 0.5),
+            vat_config=training_cfg.get("vat") or {},
+            drafter_opd_config=training_cfg.get("drafter_opd") or {},
+            selector_loss_weight=self._cfg_float(
+                training_cfg,
+                "dflash2_selector_loss_weight",
+                float(getattr(drafter_config, "selector_loss_weight", 1.0)),
             ),
             selector_loss_type=str(
                 training_cfg.get("dflash2_selector_loss_type") or "ce"

@@ -655,6 +655,8 @@ actor_rollout_ref:
         dflash2_block_size: 8
         dflash2_num_anchors: 512
         dflash2_loss_decay_gamma: 7.0
+        dflash2_front_position_weight: 1.0
+        dflash2_front_position_count: 0
         dflash2_hidden_size: null
         dflash2_num_target_layers: 5
         dflash2_num_hidden_layers: 5
@@ -671,9 +673,14 @@ actor_rollout_ref:
         # null inherits dflash2_tv_temperature.
         dflash2_selector_tv_temperature: null
         # DFlash2 backbone loss weights (explicit 0.0 disables each term; does not
-        # inherit dflash_* keys). Requires dflash_aux_plus_last when tv/lk > 0.
+        # inherit dflash_* keys, including dflash2_front_position_*). Requires
+        # dflash_aux_plus_last when tv/lk > 0.
         # Note: e2e_tv optimizes Bebop Eq. 13 equal-weight survival length and
         # ignores positive position-weight magnitudes (only zero-weight masking applies).
+        # Note: dflash2_lk_loss_alpha, dpace, and VAT are supported on non-split
+        # reference / saved_hidden and torch_shard paths; Draft-OPD additionally
+        # requires opd_trace supervision (not plain saved_hidden or
+        # reference_owned_windows).
         dflash2_ce_loss_alpha: 1.0
         dflash2_tv_loss_alpha: 0.0
         dflash2_tv_loss_type: e2e_tv

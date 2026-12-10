@@ -1444,9 +1444,10 @@ class DrafterBaseTrainer:
             )
         tv_e2e_blocks = sums.get(f"{prefix}/tv_e2e_block_count", 0.0)
         if tv_e2e_blocks > 0:
-            # Expected accepted drafted tokens (0..K-1); add 1.0 to align with
-            # mean_acceptance_length / served tok/verify. Also reported as a
-            # diagnostic when tv_loss_type='tv'.
+            # Intentionally reports expected accepted drafted tokens only
+            # (0..K-1, excluding the target model's guaranteed token; unlike
+            # greedy mean_acceptance_length which includes +1.0). Also reported
+            # as a diagnostic when tv_loss_type='tv'.
             metrics[f"{prefix}/tv_e2e_accept_len"] = (
                 sums.get(f"{prefix}/tv_e2e_accept_len_sum", 0.0) / tv_e2e_blocks
             )

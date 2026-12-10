@@ -151,15 +151,12 @@ def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> s
     if algorithm == "DFLASH2":
         dflash2_tv_alpha = _get_nested(training_cfg, ("dflash2_tv_loss_alpha",), 0.0)
         dflash2_lk_alpha = _get_nested(training_cfg, ("dflash2_lk_loss_alpha",), 0.0)
+        sel_weight = _get_nested(training_cfg, ("dflash2_selector_loss_weight",), 1.0)
         if (
             float(dflash2_tv_alpha or 0.0) > 0
             or float(dflash2_lk_alpha or 0.0) > 0
             or (
-                float(
-                    _get_nested(training_cfg, ("dflash2_selector_loss_weight",), 1.0)
-                    or 0.0
-                )
-                > 0
+                float(1.0 if sel_weight is None else sel_weight) > 0
                 and str(
                     _get_nested(training_cfg, ("dflash2_selector_loss_type",), "ce")
                     or "ce"

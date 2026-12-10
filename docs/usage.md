@@ -540,7 +540,11 @@ python3 tools/enrich_dflash2_shard_last_hidden.py \
 ```
 
 Then pass `dflash2_ce_loss_alpha=0.0 dflash2_tv_loss_alpha=1.0 dflash2_tv_loss_type=e2e_tv`
-to `verl_speco.draft_train_launcher` (or the standalone TQ launcher).
+to `verl_speco.draft_train_launcher` (or the standalone TQ launcher). Note that
+`dflash2_lk_loss_alpha`, `dpace`, and VAT are supported on non-split reference /
+`saved_hidden` and `torch_shard` runs (Draft-OPD additionally requires `opd_trace`
+supervision), while `reference_owned_windows=true` supports deterministic CE, TV,
+and selector losses with `fixed_exp_decay` weights.
 
 Standalone input also accepts JSON arrays of records in `.json` files
 (case-insensitive), including ShareGPT rows

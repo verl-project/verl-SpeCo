@@ -443,6 +443,11 @@ class DFlashTrainingModel(nn.Module):
                 per_position_loss_weight=self.per_position_loss_weight,
                 temperature=lk_temperature,
             )
+            if self.opd_objective.loss_type == "e2e_tv" and self.tv_loss_alpha > 0:
+                raise ValueError(
+                    "Standalone tv_loss_alpha > 0 cannot be combined with "
+                    "drafter_opd e2e_tv (mutually exclusive objectives)"
+                )
         self.vat_objective = None
         if self.per_position_loss_weight == "vat":
             from verl_speco.backends.verification_aware import VATObjective
@@ -1932,39 +1937,51 @@ class DFlashTrainerBackend:
             target_hidden_clip_value=float(clip)
             if clip is not None and float(clip) > 0
             else None,
-            block_size=int(training_cfg.get("dflash_block_size", 16)),
-            num_anchors=int(training_cfg.get("dflash_num_anchors", 512)),
-            loss_decay_gamma=float(training_cfg.get("dflash_loss_decay_gamma", 7.0)),
-            front_position_weight=float(
-                training_cfg.get("dflash_front_position_weight", 1.0)
+            block_size=self._cfg_int(training_cfg, "dflash_block_size", 16),
+            num_anchors=self._cfg_int(training_cfg, "dflash_num_anchors", 512),
+            loss_decay_gamma=self._cfg_float(
+                training_cfg, "dflash_loss_decay_gamma", 7.0
             ),
-            front_position_count=int(
-                training_cfg.get("dflash_front_position_count", 0)
+            front_position_weight=self._cfg_float(
+                training_cfg, "dflash_front_position_weight", 1.0
             ),
-            loss_mode=str(training_cfg.get("dflash_loss_mode", "full_vocab")),
-            sampled_ce_negatives=int(
-                training_cfg.get("dflash_sampled_ce_negatives", 0)
+            front_position_count=self._cfg_int(
+                training_cfg, "dflash_front_position_count", 0
             ),
-            ce_loss_alpha=float(training_cfg.get("dflash_ce_loss_alpha", 1.0)),
-            lk_loss_alpha=float(training_cfg.get("dflash_lk_loss_alpha", 0.0)),
-            tv_loss_alpha=float(training_cfg.get("dflash_tv_loss_alpha", 0.0)),
+            loss_mode=str(training_cfg.get("dflash_loss_mode") or "full_vocab"),
+            sampled_ce_negatives=self._cfg_int(
+                training_cfg, "dflash_sampled_ce_negatives", 0
+            ),
+            ce_loss_alpha=self._cfg_float(training_cfg, "dflash_ce_loss_alpha", 1.0),
+            lk_loss_alpha=self._cfg_float(training_cfg, "dflash_lk_loss_alpha", 0.0),
+            tv_loss_alpha=self._cfg_float(training_cfg, "dflash_tv_loss_alpha", 0.0),
             tv_loss_type=str(training_cfg.get("dflash_tv_loss_type") or "e2e_tv"),
-            tv_temperature=float(training_cfg.get("dflash_tv_temperature", 1.0)),
-            tv_chunk_size=int(training_cfg.get("dflash_tv_chunk_size", 1024)),
+            tv_temperature=self._cfg_float(training_cfg, "dflash_tv_temperature", 1.0),
+            tv_chunk_size=self._cfg_int(training_cfg, "dflash_tv_chunk_size", 1024),
             distribution_loss_impl=str(
                 training_cfg.get("dflash_distribution_loss_impl") or "auto"
             ),
             per_position_loss_weight=str(
                 training_cfg.get("dflash_per_position_loss_weight") or "fixed_exp_decay"
             ),
-            vat_config=training_cfg.get("vat", {}),
-            drafter_opd_config=training_cfg.get("drafter_opd", {}),
-            dpace_alpha=float(training_cfg.get("dflash_dpace_alpha", 0.5)),
-            lk_temperature=float(training_cfg.get("lk_temperature", 1.0)),
+            vat_config=training_cfg.get("vat") or {},
+            drafter_opd_config=training_cfg.get("drafter_opd") or {},
+            dpace_alpha=self._cfg_float(training_cfg, "dflash_dpace_alpha", 0.5),
+            lk_temperature=self._cfg_float(training_cfg, "lk_temperature", 1.0),
             lk_loss_type=str(training_cfg.get("dflash_lk_loss_type") or "alpha"),
-            lk_hybrid_eta=float(training_cfg.get("dflash_lk_hybrid_eta", 3.0)),
-            lk_chunk_size=int(training_cfg.get("lk_chunk_size", 1024)),
+            lk_hybrid_eta=self._cfg_float(training_cfg, "dflash_lk_hybrid_eta", 3.0),
+            lk_chunk_size=self._cfg_int(training_cfg, "lk_chunk_size", 1024),
         ), drafter_config
+
+    @staticmethod
+    def _cfg_float(cfg, key: str, default: float) -> float:
+        value = cfg.get(key, default)
+        return float(default if value is None else value)
+
+    @staticmethod
+    def _cfg_int(cfg, key: str, default: int) -> int:
+        value = cfg.get(key, default)
+        return int(default if value is None else value)
 
     def _resolve_verifier_norm(self, training_cfg, target_model_path: str):
         """Load target final RMSNorm when consuming raw vLLM reference hidden states."""
@@ -2204,6 +2221,44 @@ class DFlashTrainerBackend:
             )
             if name in batch
         }
+        preselected_scale_keys = (
+            "preselected_ce_scale",
+            "preselected_selector_scale",
+            "preselected_tv_scale",
+        )
+        preselected_scaled = any(key in part_kwargs for key in preselected_scale_keys)
+        if preselected_scaled:
+            inner = model
+            seen_ids: set[int] = set()
+            while id(inner) not in seen_ids:
+                seen_ids.add(id(inner))
+                nxt = getattr(inner, "module", None)
+                if nxt is None:
+                    nxt = getattr(inner, "_orig_mod", None)
+                if nxt is None:
+                    break
+                inner = nxt
+            missing_scales: list[str] = []
+            if (
+                getattr(inner, "ce_loss_alpha", 0.0) > 0
+                and "preselected_ce_scale" not in part_kwargs
+            ):
+                missing_scales.append("preselected_ce_scale")
+            if (
+                getattr(inner, "tv_loss_alpha", 0.0) > 0
+                and "preselected_tv_scale" not in part_kwargs
+            ):
+                missing_scales.append("preselected_tv_scale")
+            if (
+                getattr(inner, "selector_loss_weight", 0.0) > 0
+                and "preselected_selector_scale" not in part_kwargs
+            ):
+                missing_scales.append("preselected_selector_scale")
+            if missing_scales:
+                raise ValueError(
+                    "Partial preselected loss scales cannot be mixed with unscaled "
+                    f"active objectives; missing={missing_scales}"
+                )
         loss, accuracy, loss_pp, acc_pp, count_pp, diagnostics = model(
             input_ids=batch["input_ids"],
             hidden_states_list=hidden_states_list,
@@ -2221,9 +2276,7 @@ class DFlashTrainerBackend:
         return {
             "total_local_vloss": torch.tensor(0.0, device=batch["input_ids"].device),
             "total_local_ploss": (
-                loss
-                if "preselected_ce_scale" in part_kwargs
-                else loss * local_num_tokens
+                loss if preselected_scaled else loss * local_num_tokens
             ),
             "local_num_tokens": local_num_tokens,
             "v_weight": 0.0,
