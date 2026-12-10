@@ -781,6 +781,54 @@ def test_owned_anchor_sampling_matches_packed_rows(tmp_path, max_packed_len, pac
         assert torch.equal(part["hidden_states"][0, local_anchor], staged["hidden_states"][plan["batch_row"], packed_anchor])
 
 
+@pytest.mark.parametrize(
+    "algorithm,length,block_size,anchors,unsupervised_position",
+    [
+        ("DFLASH2", 8, 4, [4, 6], 7),
+        ("DSPARK", 6, 2, [3, 5], None),
+    ],
+)
+def test_owned_anchor_count_clips_supervision_to_source_sample(
+    tmp_path, algorithm, length, block_size, anchors, unsupervised_position
+):
+    """A block near the document end must not read the next packed sample."""
+    from verl_speco.trainer.standalone_batch_prepare import sample_owned_anchor_windows
+
+    contract = _contract(algorithm)
+    tags = [
+        _sample(tmp_path, contract, length=length, index=index)[0]
+        for index in range(2)
+    ]
+    if unsupervised_position is not None:
+        tags[0]["request"]["loss_mask"][unsupervised_position] = 0
+    if algorithm == "DSPARK":
+        # The next sample starts with a supervised token, so a naive check
+        # would leak it into the previous document's block.
+        tags[1]["request"]["loss_mask"][0] = 1
+    fixed_keep = torch.ones(1, len(anchors), dtype=torch.bool)
+
+    def fixed_sample(*args, **kwargs):
+        return torch.tensor([anchors]), fixed_keep
+
+    model = SimpleNamespace(block_size=block_size, _sample_anchor_positions=fixed_sample)
+    _, keep, plans = sample_owned_anchor_windows(
+        tags,
+        contract,
+        model,
+        device=torch.device("cpu"),
+        windows=[3],
+        packing=True,
+        packing_block_size=block_size,
+    )
+
+    assert int(keep.sum()) == len(anchors)
+    # Both forced anchors belong to sample 0, but only the anchor whose block
+    # stays inside sample 0 may count; the boundary-crossing anchor is ignored.
+    assert len(plans) == len(anchors)
+    assert {plan["sample_index"] for plan in plans} == {0}
+    assert {plan["dpace_anchor_count"] for plan in plans} == {1}
+
+
 def test_sampled_owned_windows_match_padded_batch_gradients(tmp_path):
     from copy import deepcopy
     from verl_speco.backends.dspark_trainer_backend import DSparkTrainingModel

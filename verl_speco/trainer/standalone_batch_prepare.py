@@ -522,17 +522,27 @@ def _owned_anchor_block_is_supervised(
     *,
     block_size: int,
     label_shift: int,
+    document_end: int | None = None,
 ) -> bool:
     """Mirror the model's block mask when counting D-PACE anchors.
 
     DFlash supervises block positions 1..block_size-1 after the anchor, while
     DSpark/DOMINO shift labels by one and require the first next-token position
     (their prefix cumprod masks the remaining positions when it is invalid).
+
+    ``document_end`` clips the check to the anchor's source sample. Packed rows
+    contain several samples, and a block must never read the next sample's
+    labels even if a caller bypasses the sampler's document-boundary filter.
     """
+    limit = (
+        mask_row.numel()
+        if document_end is None
+        else min(document_end, mask_row.numel())
+    )
     if label_shift:
         index = anchor + 1
-        return index < mask_row.numel() and bool(mask_row[index] > 0)
-    end = min(anchor + block_size, mask_row.numel())
+        return index < limit and bool(mask_row[index] > 0)
+    end = min(anchor + block_size, limit)
     return anchor + 1 < end and bool((mask_row[anchor + 1 : end] > 0).any())
 
 
@@ -666,18 +676,19 @@ def sample_owned_anchor_windows(
             if not selected:
                 continue
             matches = [
-                (start, index)
+                (start, end, index)
                 for start, end, index in by_row[row]
                 if start <= anchor < end
             ]
             if len(matches) != 1:
                 raise ValueError("Sampled anchor does not identify one source document")
-            offset, sample_index = matches[0]
+            offset, document_end, sample_index = matches[0]
             if _owned_anchor_block_is_supervised(
                 mask_rows[row],
                 anchor,
                 block_size=model.block_size,
                 label_shift=label_shift,
+                document_end=document_end,
             ):
                 sample_anchor_counts[sample_index] += 1
             item = scans[sample_index]
