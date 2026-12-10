@@ -2124,3 +2124,108 @@ def test_proximal_head_payload_reuse_is_version_bound(cached_version, expected_e
     trainer._speco_sync_target_lm_head_weight()
     assert len(exports) == expected_exports
     assert received[0]["weight"] == ("proximal" if cached_version == 1 else "current")
+
+
+@pytest.mark.parametrize(
+    ("long_window", "mismatched_ids"), [(False, False), (False, True), (True, False)]
+)
+def test_dspark_prefix_preserves_actor_coordinates_through_collection(
+    long_window, mismatched_ids, monkeypatch, tmp_path
+):
+    trainer = _oldlogprob_collect_plan_trainer()
+    drafter = trainer.config.actor_rollout_ref.rollout.drafter
+    drafter.speculative_algorithm = "DSPARK"
+    drafter.training.update(
+        {
+            "dspark_response_window_sampling": True,
+            "hidden_state_window_tokens_per_sample": 2144,
+            "oldlogprob_prefix_context_rows": 2048,
+        }
+    )
+    if long_window:
+        drafter.model_path = str(tmp_path)
+        (tmp_path / "config.json").write_text('{"block_size": 8}', encoding="utf-8")
+        response_length = 3000
+        response_mask = [0] * (response_length + 1)
+        response_mask[2100:2108] = [1] * 8  # Too short for a shifted 8-token block.
+        response_mask[2200:2209] = [1] * 9
+        anchor = 2 + 2200  # Two real prompt tokens precede the response.
+        start, end = anchor - 2048, anchor + 97
+        extra_padding = [0]
+    else:
+        drafter.training["dspark_block_size"] = 3
+        response_length = 100
+        response_mask = [1] * response_length + [0]
+        response_mask[1] = response_mask[20] = 0
+        anchor, start, end = 4, 0, 101
+        extra_padding = []
+    responses = list(range(21, 21 + response_length)) + [0]
+    batch = SimpleNamespace(
+        batch={
+            "prompts": torch.tensor([[0, 11, 12]]),
+            "responses": torch.tensor([responses]),
+            "input_ids": torch.tensor([[0, 11, 12, *responses, *extra_padding]]),
+            "attention_mask": torch.tensor(
+                [[0, 1, 1, *([1] * response_length), 0, *extra_padding]]
+            ),
+            "response_mask": torch.tensor([response_mask]),
+        }
+    )
+    if mismatched_ids:
+        batch.batch["input_ids"][0, 5] = 999
+    plan = trainer._speco_build_oldlogprob_collect_plan(batch)
+    assert plan is not None
+    assert plan["hidden_positions"][0][
+        plan["hidden_position_mask"][0]
+    ].tolist() == list(range(start, end))
+    captured = []
+    trainer._speco_execute_collection = lambda plan, payload: (
+        captured.extend(payload.buckets[0]) or SimpleNamespace(collected_samples=1)
+    )
+    hidden = torch.arange(2 * start, 2 * end, dtype=torch.float32).reshape(1, -1, 2)
+    output = {_speco_ray_trainer.OLD_LOGPROB_HIDDEN_STATES_KEY: hidden}
+    if mismatched_ids:
+        with pytest.raises(RuntimeError, match="differ from the unpadded actor input"):
+            trainer._speco_collect_oldlogprob_features(batch, plan, output)
+        assert not captured
+        return
+
+    assert trainer._speco_collect_oldlogprob_features(batch, plan, output) == 1
+    (sample,) = captured
+    assert sample["input_ids"].tolist() == [[11, 12, *responses[:-1]]]
+    assert sample["responses"].tolist() == [responses[:-1]]
+    assert torch.equal(sample["hidden_states"], hidden)
+    assert sample["hidden_positions"].tolist() == [list(range(start, end))]
+    assert (sample["hidden_position_start"], sample["hidden_position_end"]) == (start, end)
+    expected_mask = torch.zeros_like(sample["input_ids"], dtype=torch.bool)
+    expected_mask[0, anchor:end] = torch.tensor(
+        response_mask[anchor - 2 : end - 2], dtype=torch.bool
+    )
+    assert torch.equal(sample["speco_window_loss_mask"], expected_mask)
+
+    from verl_speco.trainer import base_trainer
+
+    monkeypatch.setattr(base_trainer, "device_name", "cpu")
+    worker_trainer = base_trainer.DrafterBaseTrainer.__new__(
+        base_trainer.DrafterBaseTrainer
+    )
+    worker_trainer.backend = SimpleNamespace(model_type="dspark")
+    worker_trainer.config = SimpleNamespace(
+        rollout=SimpleNamespace(drafter=drafter)
+    )
+    worker_trainer.copy_stream = None
+    worker_trainer.rank = 0
+    worker_trainer.pad_token_id = 0
+    worker_trainer.model_config = SimpleNamespace(pad_token_id=0)
+    worker_trainer.current_rl_step = 1
+    worker_trainer.use_data_buffer = False
+    worker_trainer.collected_data = []
+    worker_trainer.buffer_version = 0
+
+    assert worker_trainer.collect_online_data(sample, sample["hidden_states"])
+    item, = worker_trainer.collected_data
+    assert (item["_verl_feature_start"], item["_verl_feature_end"]) == (start, end)
+    assert torch.equal(item["input_ids"], sample["input_ids"][0, start:end])
+    assert torch.equal(item["hidden_states"], hidden[0])
+    assert torch.equal(item["loss_mask"].bool(), expected_mask[0, start:end])
+    assert torch.equal(item["next_token_loss_mask"].bool(), expected_mask[0, start + 1 : end + 1])
