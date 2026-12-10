@@ -52,6 +52,8 @@ def _backend_and_inputs():
 
     class _FakeDraft:
         t2d = torch.ones(vocab_size, dtype=torch.bool)
+        d2t = torch.zeros(vocab_size, dtype=torch.long)
+        draft_vocab_size = vocab_size
 
         def __call__(self, **kwargs):
             return {

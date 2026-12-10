@@ -414,6 +414,53 @@ def _target_topk_to_draft_ids(
     return draft_ids, in_draft_vocab
 
 
+def _draft_vocab_accuracy_counts(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    t2d: torch.Tensor,
+    d2t: torch.Tensor,
+    position_mask: torch.Tensor,
+    *,
+    topk: int = 5,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Count true-token hits, treating labels outside the draft vocab as misses.
+
+    ``logits`` are over the draft vocabulary while ``labels`` are target-vocab
+    token IDs. Comparing draft/draft argmax (or target/draft argmax) would count
+    an OOV label as correct whenever the draft matches a restricted target
+    distribution. Serving semantics require the real token, so map the draft
+    prediction through ``d2t`` and reject labels whose ``t2d`` bit is false.
+    """
+
+    target_vocab_size = int(t2d.numel())
+    safe_labels = labels.clamp(min=0, max=max(target_vocab_size - 1, 0))
+    in_vocab = (labels >= 0) & (labels < target_vocab_size) & t2d[safe_labels]
+    draft_to_target = torch.arange(
+        d2t.numel(), device=logits.device, dtype=torch.long
+    ) + d2t.to(logits.device, dtype=torch.long)
+    draft_top1 = logits.argmax(dim=-1)
+    draft_target_top1 = draft_to_target[draft_top1]
+    top1_correct = (
+        ((draft_target_top1 == labels) & in_vocab & position_mask).float().sum()
+    )
+    if topk > 1:
+        draft_topk = logits.topk(min(int(topk), logits.size(-1)), dim=-1).indices
+        draft_target_topk = draft_to_target[draft_topk]
+        topk_correct = (
+            (
+                (
+                    (draft_target_topk == labels.unsqueeze(-1)) & in_vocab.unsqueeze(-1)
+                ).any(dim=-1)
+                & position_mask
+            )
+            .float()
+            .sum()
+        )
+    else:
+        topk_correct = top1_correct
+    return top1_correct, topk_correct
+
+
 def _sparse_restricted_topk_cross_entropy(
     logits: torch.Tensor,
     target_topk_logprobs: torch.Tensor,
@@ -1138,6 +1185,7 @@ class Eagle3TrainerBackend:
         ttt_length = int(self.config.rollout.drafter.training.get("ttt_length", 1))
         if ttt_length < 1:
             raise ValueError(f"EAGLE3 ttt_length must be >= 1, got {ttt_length}")
+        diagnostics_enabled = logger.isEnabledFor(logging.DEBUG)
         draft_model = model.module if hasattr(model, "module") else model
 
         # Forward pass
@@ -1154,6 +1202,7 @@ class Eagle3TrainerBackend:
         all_step_position_mask = outputs["position_masks"]
         target_scores = None
         target_topk_logprobs_for_loss = None
+        metric_input_ids = input_ids
 
         # Gather outputs if using Ulysses SP
         if getattr(self, "use_ulysses_sp", False):
@@ -1178,6 +1227,14 @@ class Eagle3TrainerBackend:
                 ).unsqueeze(0)
                 for m in all_step_position_mask
             ]
+
+            if diagnostics_enabled:
+                metric_input_ids = gather_outputs_and_unpad(
+                    input_ids.squeeze(0),
+                    gather_dim=0,
+                    unpad_dim=0,
+                    padding_size=_current_pad_size,
+                ).unsqueeze(0)
 
             loss_mask = gather_outputs_and_unpad(
                 loss_mask.squeeze(0),
@@ -1279,12 +1336,29 @@ class Eagle3TrainerBackend:
                 "p_weight": 0.0,
             }
         # With Ulysses SP, logits and masks are gathered back to full sequence
-        # length above, while input_ids remains the local SP slice. Use the
-        # actual logits length for target/mask alignment.
+        # length above, so metric_input_ids is gathered too. Use the actual
+        # logits length for target/mask/label alignment.
         seq_length = all_step_logits[0].shape[1]
         target_device = all_step_logits[0].device
         if loss_mask.device != target_device:
             loss_mask = loss_mask.to(target_device)
+        # TTT step ``idx`` supervises x[p + idx + 2]; the shifted batch stores
+        # x[p + 1] at input row p, so label_source[j] = input_ids[j + 1].
+        # The label mapping is diagnostics-only; keep the hot path free of the
+        # extra gather/index work (and of any dependency on d2t) above DEBUG.
+        if diagnostics_enabled:
+            label_source = torch.full(
+                (metric_input_ids.size(0), seq_length + length),
+                -1,
+                dtype=torch.long,
+                device=target_device,
+            )
+            available_inputs = min(metric_input_ids.size(1), seq_length + 1)
+            if available_inputs > 1:
+                label_source[:, : available_inputs - 1] = metric_input_ids[
+                    :, 1:available_inputs
+                ].to(target_device)
+            target_to_draft_mask = draft_model.t2d.to(target_device, dtype=torch.bool)
 
         target_p_padded = None
         target_lk_p_padded = None
@@ -1408,7 +1482,6 @@ class Eagle3TrainerBackend:
         # The per-step quality stats below are log-only, and every one of them
         # forces a device sync. Collect them only when the log will be emitted,
         # matching how the EAGLE-1/2 backend gates the same diagnostics.
-        diagnostics_enabled = logger.isEnabledFor(logging.DEBUG)
 
         # Preprocess shifted targets
         for idx in range(length):
@@ -1514,7 +1587,6 @@ class Eagle3TrainerBackend:
                     per_token_ploss = per_token_ploss + (
                         per_token_lk_loss * lk_loss_alpha
                     )
-                target_top1 = target_p.argmax(dim=-1)
             if diagnostics_enabled and (
                 base_valid_position.any()
                 and not valid_position[base_valid_position].all()
@@ -1526,32 +1598,17 @@ class Eagle3TrainerBackend:
                 )
             with torch.no_grad():
                 if diagnostics_enabled and valid_position.any():
-                    draft_top1 = logits.argmax(dim=-1)
-                    step_top1_correct = (
-                        (draft_top1[valid_position] == target_top1[valid_position])
-                        .float()
-                        .sum()
+                    step_labels = label_source[:, idx : idx + seq_length]
+                    step_top1_correct, step_topk_correct = _draft_vocab_accuracy_counts(
+                        logits,
+                        step_labels,
+                        target_to_draft_mask,
+                        draft_model.d2t,
+                        valid_position,
+                        topk=quality_topk,
                     )
                     quality_top1_correct += step_top1_correct
-                    if quality_topk > 1:
-                        draft_topk = logits.topk(quality_topk, dim=-1).indices
-                        step_topk_correct = (
-                            (
-                                draft_topk[valid_position]
-                                == target_top1[valid_position].unsqueeze(-1)
-                            )
-                            .any(dim=-1)
-                            .float()
-                            .sum()
-                        )
-                        quality_topk_correct += step_topk_correct
-                    else:
-                        step_topk_correct = (
-                            (draft_top1[valid_position] == target_top1[valid_position])
-                            .float()
-                            .sum()
-                        )
-                        quality_topk_correct += step_topk_correct
+                    quality_topk_correct += step_topk_correct
                     step_tokens = valid_position.float().sum()
                     quality_tokens += step_tokens
                     if collect_diagnostics:
