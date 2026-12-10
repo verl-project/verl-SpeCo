@@ -735,16 +735,6 @@ rejects changed indexes or shuffle settings. Treat the dataset as immutable duri
 training; tensor files themselves are not content-hashed by this cursor. Supply an
 existing drafter checkpoint through the usual drafter `model_path` to resume.
 
-Ray reference and TQ training compare the saved recipe by default. To resume
-from the same optimizer step and data cursor with a new base LR or schedule,
-set `actor_rollout_ref.rollout.drafter.training.resume_allow_lr_schedule_change=true`.
-This opt-in covers LR, warmup, decay, scheduler type and cosine cycles.
-Set `actor_rollout_ref.rollout.drafter.training.max_steps` explicitly if
-`training.step` changes or the checkpoint recipe did not record it.
-Without `max_steps`, `training.step` also sets the training limit.
-The other training settings and input checks still apply. Checkpoints written
-after resuming record the new schedule.
-
 Content-verified model caches (`drafter.training.target_model_cache_content_identity=true`)
 must be expanded local directories without symlinks. Standard HuggingFace
 `snapshots/<revision>` trees link files into `blobs`; first copy the snapshot to a
