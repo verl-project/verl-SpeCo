@@ -394,6 +394,18 @@ def _acquire_checkpoint_directory_across_ranks(directory, enabled, *, rank, devi
     return lease
 
 
+_STANDALONE_LR_SCHEDULE_KEYS = frozenset(
+    {
+        "lr",
+        "lr_warmup_steps",
+        "lr_scheduler_type",
+        "lr_decay_steps",
+        "min_lr_ratio",
+        "warmup_style",
+    }
+)
+
+
 def _standalone_recipe(
     training_cfg: Any, target_model_path: str | None
 ) -> dict[str, Any]:
@@ -403,7 +415,6 @@ def _standalone_recipe(
         "execution_strategy",
         "fsdp_shard_size",
         "ddp_find_unused_parameters",
-        "lr",
         "optimizer",
         "weight_decay",
         "adamw_betas",
@@ -414,11 +425,6 @@ def _standalone_recipe(
         "muon_ns_steps",
         "muon_adjust_lr_fn",
         "muon_adamw_name_hints",
-        "lr_warmup_steps",
-        "lr_scheduler_type",
-        "lr_decay_steps",
-        "min_lr_ratio",
-        "warmup_style",
         "use_logits",
         "ttt_length",
         "packing",
@@ -438,7 +444,7 @@ def _standalone_recipe(
         "logits_sparse_min_mass",
         "logits_coverage_mask_min_ratio",
         "logits_coverage_mask_require_top1",
-    }
+    } | _STANDALONE_LR_SCHEDULE_KEYS
     prefixes = (
         "dspark_",
         "dflash_",
@@ -550,16 +556,19 @@ def _standalone_recipe(
             return [plain(item) for item in value]
         return value
 
-    normalized = plain(selected)
+    return _fingerprint_standalone_recipe(plain(selected))
+
+
+def _fingerprint_standalone_recipe(settings: dict[str, Any]) -> dict[str, Any]:
     encoded = json.dumps(
-        normalized, sort_keys=True, separators=(",", ":"), allow_nan=False
+        settings, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode("utf-8")
     if len(encoded) > 65536:
         raise ValueError("Standalone training recipe exceeds 64 KiB")
     return {
         "version": 1,
         "sha256": hashlib.sha256(encoded).hexdigest(),
-        "settings": normalized,
+        "settings": settings,
     }
 
 
@@ -600,8 +609,29 @@ def _standalone_recipe_across_ranks(training_cfg, target_model_path, world_size)
     return recipe
 
 
+def _standalone_plan_without_lr_schedule(plan: dict[str, Any]) -> dict[str, Any]:
+    recipe = plan.get("recipe")
+    if not isinstance(recipe, dict) or not isinstance(recipe.get("settings"), dict):
+        return plan
+    settings = recipe["settings"]
+    if recipe != _fingerprint_standalone_recipe(settings):
+        return plan
+    # The recipe only records step and num_cycles when they affect decay.
+    lr_keys = _STANDALONE_LR_SCHEDULE_KEYS | {"step", "num_cycles"}
+    return {
+        **plan,
+        "recipe": _fingerprint_standalone_recipe(
+            {key: value for key, value in settings.items() if key not in lr_keys}
+        ),
+    }
+
+
 def _validate_resume_training_plan(
-    metadata, optimizer_step: int, training_plan: dict[str, Any]
+    metadata,
+    optimizer_step: int,
+    training_plan: dict[str, Any],
+    *,
+    allow_lr_schedule_change: bool = False,
 ) -> None:
     if metadata is None:
         return
@@ -638,13 +668,27 @@ def _validate_resume_training_plan(
             if key != "rng_device_type"
         }
     if saved_plan is not None and saved_plan != training_plan:
+        if (
+            allow_lr_schedule_change
+            and isinstance(saved_plan, dict)
+            and _standalone_plan_without_lr_schedule(saved_plan)
+            == _standalone_plan_without_lr_schedule(training_plan)
+        ):
+            logger.info("Resuming standalone training with an updated LR schedule")
+            return
         raise ValueError(
             f"Standalone resume training plan changed: saved={saved_plan}, current={training_plan}"
         )
 
 
 def _load_resume_across_ranks(
-    model_path, input_path, optimizer_step, training_plan, world_size
+    model_path,
+    input_path,
+    optimizer_step,
+    training_plan,
+    world_size,
+    *,
+    allow_lr_schedule_change=False,
 ):
     """Make local resume failures and differing progress visible on every rank."""
     consumed, metadata = set(), None
@@ -654,7 +698,15 @@ def _load_resume_across_ranks(
             raise ValueError(
                 "Standalone TQ checkpoint restored optimizer state but has no standalone_resume.json"
             )
-        _validate_resume_training_plan(metadata, optimizer_step, training_plan)
+        allow_lr_schedule_change = parse_bool_setting(
+            allow_lr_schedule_change, default=False
+        )
+        _validate_resume_training_plan(
+            metadata,
+            optimizer_step,
+            training_plan,
+            allow_lr_schedule_change=allow_lr_schedule_change,
+        )
         digest = hashlib.sha256()
         for sequence_no in sorted(consumed):
             digest.update(f"{sequence_no},".encode("ascii"))
@@ -663,6 +715,7 @@ def _load_resume_across_ranks(
             "progress": digest.hexdigest(),
             "step": optimizer_step,
             "plan": training_plan,
+            "allow_lr_schedule_change": allow_lr_schedule_change,
         }
     except Exception as exc:  # noqa: BLE001 - all ranks must enter the collective
         local = {"error": f"{type(exc).__name__}: {exc}"}
@@ -1308,6 +1361,9 @@ async def _run_standalone_draft_training_async(
                     initial_optimizer_step,
                     trainer._standalone_training_plan,
                     world_size,
+                    allow_lr_schedule_change=training_cfg.get(
+                        "resume_allow_lr_schedule_change", False
+                    ),
                 )
         else:
             resume_input_fingerprint = _resolve_input_fingerprint(

@@ -884,6 +884,48 @@ def test_resume_recipe_binds_training_semantics_but_allows_operational_changes()
                                    7, {"world_size": 2, "recipe": recipe})
 
 
+def test_resume_lr_schedule_changes_require_opt_in_and_preserve_other_checks(tmp_path):
+    from verl_speco.trainer.draft_training_loop import (
+        _load_resume_across_ranks,
+        _standalone_recipe,
+    )
+
+    base = {"lr": 0.01, "lr_scheduler_type": "cosine", "step": 10, "weight_decay": 0.1}
+    source = tmp_path / "input.jsonl"
+    source.write_text("{}\n", encoding="utf-8")
+    checkpoint = tmp_path / "checkpoint"
+    saved_plan = {"world_size": 1, "recipe": _standalone_recipe(base, None)}
+    save_standalone_resume(
+        checkpoint, [0], optimizer_step=1, input_path=source, training_plan=saved_plan
+    )
+    updated = {
+        **base,
+        "lr": 0.02,
+        "lr_scheduler_type": "linear",
+        "lr_decay_steps": 20,
+        "lr_warmup_steps": 2,
+        "min_lr_ratio": 0.2,
+    }
+    current_plan = {"world_size": 1, "recipe": _standalone_recipe(updated, None)}
+    with pytest.raises(ValueError, match="training plan changed"):
+        _load_resume_across_ranks(checkpoint, source, 1, current_plan, 1)
+    consumed, metadata = _load_resume_across_ranks(
+        checkpoint, source, 1, current_plan, 1, allow_lr_schedule_change=True
+    )
+    assert consumed == {0}
+    assert metadata["training_plan"] == saved_plan
+
+    changed_optimizer = {
+        **current_plan,
+        "recipe": _standalone_recipe({**updated, "weight_decay": 0.2}, None),
+    }
+    for changed_plan in (changed_optimizer, {**current_plan, "world_size": 2}):
+        with pytest.raises(ValueError, match="training plan changed"):
+            _load_resume_across_ranks(
+                checkpoint, source, 1, changed_plan, 1, allow_lr_schedule_change=True
+            )
+
+
 def test_resume_recipe_resolves_omegaconf_values():
     from omegaconf import OmegaConf
     from verl_speco.trainer.draft_training_loop import _standalone_recipe
