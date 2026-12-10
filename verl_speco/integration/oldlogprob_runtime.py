@@ -3782,8 +3782,8 @@ def install_oldlogprob_hidden_runtime_patch_megatron() -> bool:
             _align_megatron_microbatch_plans(data, micro_batches, indices)
             return micro_batches, indices
 
-        prepare_with_aligned_plans._speco_align_plans = True
-        module.prepare_micro_batches = prepare_with_aligned_plans
+        setattr(prepare_with_aligned_plans, "_speco_align_plans", True)
+        setattr(module, "prepare_micro_batches", prepare_with_aligned_plans)
 
     # --- Patch forward_step: install hooks before the model forward ---------
     if not getattr(
