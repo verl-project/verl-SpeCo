@@ -3894,7 +3894,7 @@ class DrafterBaseTrainer:
         for mesh_attr in ("training_device_mesh", "fsdp_device_mesh"):
             mesh = getattr(self, mesh_attr, None)
             mesh_tensor = getattr(mesh, "mesh", None) if mesh is not None else None
-            if torch.is_tensor(mesh_tensor):
+            if mesh_tensor is not None and torch.is_tensor(mesh_tensor):
                 return tuple(str(int(r)) for r in mesh_tensor.reshape(-1).tolist())
         training_pg = getattr(self, "training_process_group", None)
         if training_pg is not None and dist.is_available() and dist.is_initialized():
@@ -4135,7 +4135,7 @@ class DrafterBaseTrainer:
         token_chunks = []
         for item in self._dflash_target_lm_head_row_source_items():
             input_ids = item.get("input_ids")
-            if not torch.is_tensor(input_ids):
+            if input_ids is None or not torch.is_tensor(input_ids):
                 continue
             flat_ids = input_ids.detach().reshape(-1).to(dtype=torch.long, device="cpu")
             valid = flat_ids[(flat_ids >= 0) & (flat_ids < int(source_vocab_size))]

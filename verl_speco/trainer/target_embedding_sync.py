@@ -206,7 +206,7 @@ def compute_embedding_snapshot_host_bytes(
             continue
         for key in ("weight", "row_indices"):
             tensor = snap.get(key)
-            if torch.is_tensor(tensor):
+            if tensor is not None and torch.is_tensor(tensor):
                 nbytes = int(tensor.numel()) * int(tensor.element_size())
                 ident = (int(tensor.data_ptr()), nbytes)
                 if ident not in seen_storage:
@@ -330,13 +330,15 @@ def combine_reaped_embedding_metrics(
         for key in max_int_keys:
             if key in item:
                 prev = combined.get(key)
-                val = int(item[key])
-                combined[key] = val if prev is None else max(int(prev), val)
+                int_val = int(item[key])
+                combined[key] = int_val if prev is None else max(int(prev), int_val)
         for key in max_float_keys:
             if key in item:
                 prev = combined.get(key)
-                val = float(item[key])
-                combined[key] = val if prev is None else max(float(prev), val)
+                float_val = float(item[key])
+                combined[key] = (
+                    float_val if prev is None else max(float(prev), float_val)
+                )
         for key in sum_int_keys:
             if key in item:
                 combined[key] = int(combined.get(key, 0)) + int(item[key])
@@ -658,7 +660,8 @@ def _find_vocab_mapping_buffers(
         if d2t_found is None:
             d2t = getattr(cand, "d2t", None)
             if (
-                torch.is_tensor(d2t)
+                d2t is not None
+                and torch.is_tensor(d2t)
                 and d2t.dim() == 1
                 and not torch.is_floating_point(d2t)
                 and d2t.dtype != torch.bool
@@ -666,7 +669,12 @@ def _find_vocab_mapping_buffers(
                 d2t_found = d2t.detach().to(device="cpu", dtype=torch.long)
         if t2d_found is None:
             t2d = getattr(cand, "t2d", None)
-            if torch.is_tensor(t2d) and t2d.dim() == 1 and t2d.dtype == torch.bool:
+            if (
+                t2d is not None
+                and torch.is_tensor(t2d)
+                and t2d.dim() == 1
+                and t2d.dtype == torch.bool
+            ):
                 t2d_found = t2d.detach().to(device="cpu")
     return d2t_found, t2d_found
 
@@ -769,7 +777,7 @@ def worker_ids_cover_embedding_mesh(
     if mesh is None:
         return False
     mesh_tensor = getattr(mesh, "mesh", None)
-    if torch.is_tensor(mesh_tensor):
+    if mesh_tensor is not None and torch.is_tensor(mesh_tensor):
         mesh_ranks = {str(int(r)) for r in mesh_tensor.reshape(-1).tolist()}
         return bool(mesh_ranks) and mesh_ranks.issubset(participating)
     return False
