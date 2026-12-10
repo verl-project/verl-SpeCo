@@ -365,6 +365,8 @@ def plan_embedding_sync(
     last_attempted_step: int | None = None,
     has_in_flight_sync: bool = False,
     drafter_frozen: bool = False,
+    allow_step_zero: bool = False,
+    workers_already_covered: bool = True,
 ) -> EmbeddingSyncPlan:
     """Pure decision helper for driver-side target embedding sync gating."""
     if not config.enabled:
@@ -381,9 +383,12 @@ def plan_embedding_sync(
             reason="not_launched",
             metrics=make_skipped_embedding_sync_metrics(),
         )
-    interval_due = config.should_sync(global_step)
+    interval_due = config.should_sync(global_step) or (
+        allow_step_zero and global_step == 0
+    )
     if global_step is not None and (
-        last_synced_step == global_step or pending_step == global_step
+        pending_step == global_step
+        or (last_synced_step == global_step and workers_already_covered)
     ):
         return EmbeddingSyncPlan(
             should_run=False,
@@ -391,10 +396,19 @@ def plan_embedding_sync(
             metrics=make_skipped_embedding_sync_metrics(duplicate=True),
         )
     if (
-        last_synced_step is None
-        and not has_in_flight_sync
-        and (global_step is None or global_step > 0)
+        global_step is not None
+        and last_synced_step == global_step
+        and not workers_already_covered
     ):
+        return EmbeddingSyncPlan(
+            should_run=True,
+            reason="uncovered_workers",
+            metrics={},
+        )
+    step_eligible = (
+        global_step is None or global_step > 0 or (allow_step_zero and global_step == 0)
+    )
+    if last_synced_step is None and not has_in_flight_sync and step_eligible:
         if global_step is not None and last_attempted_step == global_step:
             return EmbeddingSyncPlan(
                 should_run=False,

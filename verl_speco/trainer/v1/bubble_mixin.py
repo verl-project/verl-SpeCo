@@ -1013,6 +1013,17 @@ class V1BubbleMixin:
             self._speco_bubble_session().close("v1_validation")
             self._speco_validation_in_progress = True
         try:
+            wait_emb = getattr(self, "_speco_wait_target_embedding_prefetch", None)
+            if callable(wait_emb):
+                emb_enabled = getattr(
+                    self, "_speco_target_embedding_sync_enabled", None
+                )
+                if (
+                    (callable(emb_enabled) and emb_enabled())
+                    or self.__dict__.get("_pending_target_embedding_sync") is not None
+                    or bool(self.__dict__.get("_deferred_embedding_reaps"))
+                ):
+                    wait_emb()
             return super().on_validate_begin()
         except BaseException:
             self._speco_validation_in_progress = False

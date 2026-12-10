@@ -3654,3 +3654,820 @@ def test_r7_row_restricted_safety_interval_fail_closed_offload_and_pp_drain(
     assert seen_devs == ["cpu", "cpu"]
     assert l2 == pytest.approx(2.0)
     assert max_abs == pytest.approx(2.0)
+
+
+def test_r8_p1_157_async_embedding_snapshots_replay_step0_and_source_version_crosscheck(
+    tmp_path, monkeypatch
+):
+    """[P1-1] Verify V1 #157 async embedding snapshots, step-0 warmup, replay, and source_target_version."""
+    from pathlib import Path
+
+    from omegaconf import OmegaConf
+
+    from verl_speco.integration.tensor_wire import load_versioned_head
+    from verl_speco.trainer.scheduler import DrafterExecutionStrategy, TrainingPlan
+    from verl_speco.trainer.speco_ray_trainer import SpecoRayPPOTrainer
+    from verl_speco.trainer.v1.speco_mixin import SpecoV1Mixin
+    from verl_speco.workers.speco_worker import SpecoWorker
+
+    # 1) TargetEmbeddingSyncConfig.should_sync(0) remains False, while explicit
+    #    allow_step_zero=True enables step-0 warmup/replay in plan_embedding_sync.
+    cfg_int1 = sync_mod.TargetEmbeddingSyncConfig(enabled=True, interval=1)
+    assert cfg_int1.should_sync(0) is False
+    assert (
+        sync_mod.plan_embedding_sync(cfg_int1, global_step=0).should_run is False
+    )
+    p0 = sync_mod.plan_embedding_sync(
+        cfg_int1, global_step=0, allow_step_zero=True
+    )
+    assert p0.should_run is True and p0.reason == "first_sync"
+
+    # 2) _speco_install_async_head_snapshots captures symmetric immutable
+    #    _speco_async_embedding_paths alongside _speco_async_head_paths, captures
+    #    target_version=0 during pre-fit warmup, prunes expired versions, and cleans up.
+    monkeypatch.setenv("SPECO_ASYNC_HEAD_STORAGE", "disk")
+    monkeypatch.setenv("SPECO_ASYNC_HEAD_WRITE_MAX_BYTES", "0")
+
+    head_w = torch.full((8, 4), 1.0)
+    emb_w = torch.full((8, 4), 10.0)
+    fetch_counts = {"head": 0, "embed": 0}
+
+    class _AsyncHarness(SpecoV1Mixin, SpecoRayPPOTrainer):
+        pass
+
+    h = _AsyncHarness.__new__(_AsyncHarness)
+    h.global_steps = 0
+    h.config = OmegaConf.create(
+        {
+            "trainer": {
+                "v1": {
+                    "trainer_mode": "separate_async",
+                    "pre_fit_rollout_warmup": True,
+                    "separate_async": {"num_warmup_batches": 0},
+                }
+            },
+            "data": {"train_batch_size": 4},
+            "skip": {"rollout_tq": {"enable": True}},
+            "actor_rollout_ref": {
+                "rollout": {
+                    "drafter": {
+                        "enable": True,
+                        "enable_drafter_training": True,
+                        "training": {
+                            "collect_hidden_states_from_vllm": True,
+                            "sample_last_n_steps": 1,
+                            "sync_target_embeddings": True,
+                            "sync_target_embeddings_interval": 1,
+                        },
+                    }
+                }
+            },
+        }
+    )
+    h._ray_get_if_needed = lambda x: x
+    h._first_non_null = lambda seq: next((item for item in seq if item is not None), None)
+    h._speco_rollout_idle_worker_enabled = lambda: False
+
+    def fetch_head(*_a, **_kw):
+        fetch_counts["head"] += 1
+        return [{"weight": head_w.clone()}]
+
+    def fetch_emb(*_a, **_kw):
+        fetch_counts["embed"] += 1
+        return [{"name": "embed_tokens.weight", "weight": emb_w.clone()}]
+
+    def publish_weights(version):
+        head_w.add_(1.0)
+        emb_w.add_(10.0)
+        return f"published:{version}"
+
+    h.actor_rollout_wg = SimpleNamespace(
+        get_actor_lm_head_weight=fetch_head,
+        get_actor_embedding_weight=fetch_emb,
+    )
+    h.checkpoint_manager = SimpleNamespace(update_weights=publish_weights)
+    h._speco_install_async_head_snapshots()
+    try:
+        # Pre-fit warmup snapshot captures target_version=0 before any update_weights.
+        h._speco_ensure_async_prefit_embedding_snapshot()
+        assert 0 in h._speco_async_embedding_paths
+        assert fetch_counts["embed"] == 1
+        snap0 = load_versioned_head(h._speco_async_embedding_paths[0], 0)
+        assert snap0["source_target_version"] == 0
+        torch.testing.assert_close(snap0["weight"], torch.full((8, 4), 10.0))
+
+        # update_weights(0) is idempotent for embedding (reuses 0) and captures head 0.
+        h.checkpoint_manager.update_weights(0)
+        assert fetch_counts["head"] == 1
+        assert fetch_counts["embed"] == 1
+        # Live actor weights are now mutated to 20.0; update_weights(1) snapshots 20.0.
+        h.checkpoint_manager.update_weights(1)
+        assert fetch_counts["embed"] == 2
+        snap1 = load_versioned_head(h._speco_async_embedding_paths[1], 1)
+        assert snap1["source_target_version"] == 1
+        torch.testing.assert_close(snap1["weight"], torch.full((8, 4), 20.0))
+        # Snapshot 0 remains immutable at 10.0 even after actor mutated to 30.0.
+        torch.testing.assert_close(
+            load_versioned_head(h._speco_async_embedding_paths[0], 0)["weight"],
+            torch.full((8, 4), 10.0),
+        )
+
+        # 3) _speco_start_target_embedding_weight_sync end-to-end with SpecoWorker -> DrafterBaseTrainer:
+        #    Step 1 collected samples from serving version 0 -> loads immutable snap 0
+        #    (10.0, NEVER live mutated 30.0) and propagates source_target_version=0!
+        worker_trainer = _make_trainer_stub(bubble=False, interval=1, enabled=True)
+        worker_trainer._rollout_versioned_heads = True
+        worker = SpecoWorker.__new__(SpecoWorker)
+        worker.enable_drafter = True
+        worker.in_drafter_train_group = True
+        worker.is_drafter_group_leader = False
+        worker._rank = 0
+        worker.replica_rank = 0
+        worker.trainer = worker_trainer
+
+        h.speco_sync_target_embeddings_weight = lambda payload, global_step=None: [
+            worker.sync_target_embeddings_weight(payload, global_step=global_step)
+        ]
+        h._speco_actor_rollout_method = lambda _name: (_ for _ in ()).throw(
+            AssertionError("Must NEVER fetch live actor weights when async snapshot exists!")
+        )
+        h.global_steps = 1
+        h._speco_rollout_collected_target = (1, 0)
+        m_step1, pending1 = h._speco_start_target_embedding_weight_sync(None)
+        assert pending1 is None
+        assert m_step1["drafter/embed_synced"] == 1
+        assert worker_trainer._target_embedding_snapshots[1]["source_target_version"] == 0
+        torch.testing.assert_close(
+            worker_trainer._target_embedding_snapshots[1]["weight"],
+            torch.full((8, 4), 10.0),
+        )
+
+        # Explicit target_version=0 warmup sync loads snap 0 with allow_step_zero=True.
+        m_v0, pending0 = h._speco_start_target_embedding_weight_sync(
+            None, target_version=0
+        )
+        assert pending0 is None
+        assert m_v0["drafter/embed_synced"] == 1
+        assert worker_trainer._target_embedding_snapshots[0]["source_target_version"] == 0
+
+        # 4) Replay plan (required_target_version=1 < global_steps=3):
+        #    Case A: workers already ready for version 1 -> reuses without live fetch.
+        h.global_steps = 3
+        replay_plan_ready = TrainingPlan(
+            launch=True,
+            reason="replay",
+            interval_matched=True,
+            execution_strategy=DrafterExecutionStrategy.SYNC,
+            source_global_step=3,
+            max_batches=1,
+            publish_after_success=False,
+            plan_id="replay-1",
+            required_target_version=1,
+            target_worker_ids=("0",),
+        )
+        m_rep_ready, p_rep_ready = h._speco_start_target_embedding_weight_sync(
+            replay_plan_ready
+        )
+        assert p_rep_ready is None
+        assert m_rep_ready["drafter/embed_snapshot_reused"] == 1
+        assert m_rep_ready["drafter/embed_synced"] == 1
+
+        #    Case B: worker NOT yet marked ready for version 1, but immutable snapshot 1
+        #    is in _speco_async_embedding_paths -> loads immutable 20.0 (NEVER live 30.0)!
+        h._speco_ready_target_embedding_versions.discard(1)
+        h._speco_ready_target_embedding_workers.pop(1, None)
+        worker_trainer._target_embedding_snapshots.pop(1, None)
+        m_rep_snap, p_rep_snap = h._speco_start_target_embedding_weight_sync(
+            replay_plan_ready
+        )
+        assert p_rep_snap is None
+        assert m_rep_snap["drafter/embed_synced"] == 1
+        assert worker_trainer._target_embedding_snapshots[1]["source_target_version"] == 1
+        torch.testing.assert_close(
+            worker_trainer._target_embedding_snapshots[1]["weight"],
+            torch.full((8, 4), 20.0),
+        )
+
+        # 5) Base trainer select_target_lm_head_version cross-checks source_target_version
+        #    between head snapshot and embedding snapshot when _rollout_versioned_heads=True.
+        worker_trainer._target_lm_head_snapshots[1] = {
+            "source_target_version": 1,
+            "weight": torch.ones((8, 4)),
+            "row_indices": None,
+            "source_vocab_size": 8,
+            "chunked_apply": False,
+        }
+        assert worker_trainer.select_target_lm_head_version(1) is True
+        assert worker_trainer._last_target_version_miss_reason is None
+
+        # Mismatch (head says source_target_version=0, embed has source_target_version=1):
+        worker_trainer._target_lm_head_snapshots[1]["source_target_version"] = 0
+        assert worker_trainer.select_target_lm_head_version(1) is False
+        assert worker_trainer._last_target_version_miss_reason == "embedding"
+        assert worker_trainer._pending_target_embedding_weight is None
+
+        # One side None vs int ALSO fails closed:
+        worker_trainer._target_lm_head_snapshots[1]["source_target_version"] = None
+        assert worker_trainer.select_target_lm_head_version(1) is False
+        assert worker_trainer._last_target_version_miss_reason == "embedding"
+
+        # 6) Pruning removes expired embedding snapshots symmetrically with heads.
+        h.global_steps = 10
+        h.checkpoint_manager.update_weights(5)
+        assert 0 not in h._speco_async_head_paths
+        assert 0 not in h._speco_async_embedding_paths
+        assert not (Path(h._speco_async_head_directory) / "embed-0.pt").exists()
+    finally:
+        h._speco_close_async_head_snapshots()
+        assert not h._speco_async_embedding_paths
+        assert not Path(h._speco_async_head_directory).exists()
+
+
+def test_r8_p1_bubble_idle_launch_topup_per_worker_coverage_and_migration():
+    """[P1-2] Verify Bubble idle launch gate, topup gate, partial-worker re-sync, first_sync block, and migration."""
+    from contextlib import nullcontext
+
+    from verl_speco.trainer.scheduler import (
+        DrafterExecutionStrategy,
+        DrafterRuntimeStatus,
+        TrainingPlan,
+    )
+    from verl_speco.trainer.speco_ray_trainer import SpecoRayPPOTrainer
+
+    # 1) _speco_try_launch_rollout_idle_training polls embedding prefetch and gates on
+    #    per-worker embedding readiness (reason="target_embedding_not_ready").
+    idle_trainer = SpecoRayPPOTrainer.__new__(SpecoRayPPOTrainer)
+    idle_trainer._target_embedding_sync_config = sync_mod.TargetEmbeddingSyncConfig(
+        enabled=True, interval=1
+    )
+    idle_trainer._speco_rollout_idle_worker_enabled = lambda: True
+    idle_trainer._speco_bubble_training_lock = nullcontext
+    idle_trainer._speco_rollout_idle_generation_open = True
+    idle_trainer._speco_validation_in_progress = False
+    idle_trainer._pending_drafter_publish_refs = None
+    idle_trainer._speco_get_drafter_runtime_state = lambda: SimpleNamespace(
+        status=DrafterRuntimeStatus.IDLE, active_plan=None
+    )
+    idle_trainer._speco_get_drafter_scheduler = lambda: SimpleNamespace(
+        rollout_generation_tail_complete=lambda: False
+    )
+    idle_trainer._speco_drafter_schedule_config = lambda: SimpleNamespace(
+        idle_worker_writer_migration_enable=False,
+        idle_worker_max_pending_publish=2,
+    )
+    idle_trainer._speco_poll_target_lm_head_prefetch = lambda: {}
+    poll_emb_calls: list[int] = []
+    idle_trainer._speco_poll_target_embedding_prefetch = lambda: (
+        poll_emb_calls.append(1) or {"drafter/embed_polled": 1}
+    )
+    idle_trainer._speco_migrate_idle_writer_if_useful = lambda _cfg: {}
+    idle_trainer._speco_ready_target_lm_head_versions = {4}
+    idle_trainer._speco_ready_target_lm_head_workers = {4: ("0", "1")}
+    idle_trainer._speco_ready_target_embedding_versions = {4}
+    idle_trainer._speco_ready_target_embedding_workers = {4: ("0",)}  # worker 1 missing!
+    launch_plan = TrainingPlan(
+        launch=True,
+        reason="idle_window_ready",
+        interval_matched=True,
+        execution_strategy=DrafterExecutionStrategy.ROLLOUT_IDLE_WORKER,
+        source_global_step=4,
+        max_batches=2,
+        publish_after_success=False,
+        plan_id="idle-p4",
+        required_target_version=4,
+        target_worker_ids=("0", "1"),
+    )
+    idle_trainer._speco_on_before_actor_update = lambda **_kw: SimpleNamespace(
+        training_plan=launch_plan, metrics={}
+    )
+    logged_plans: list[TrainingPlan] = []
+    idle_trainer._speco_log_drafter_training_plan = lambda plan, _m=None: logged_plans.append(
+        plan
+    )
+    res_blocked = idle_trainer._speco_try_launch_rollout_idle_training()
+    assert poll_emb_calls == [1]
+    assert res_blocked["bubble/target_embedding_not_ready"] == 1
+    assert res_blocked["scheduler/train_requested"] == 0
+    assert logged_plans[-1].launch is False
+    assert logged_plans[-1].reason == "target_embedding_not_ready"
+
+    # 2) _speco_gate_bubble_quota_topup defers when embedding prefetch pending OR workers not ready.
+    topup_plan = TrainingPlan(
+        launch=True,
+        reason="quota_topup_training_ready",
+        interval_matched=True,
+        execution_strategy=DrafterExecutionStrategy.ROLLOUT_IDLE_WORKER,
+        source_global_step=4,
+        max_batches=2,
+        publish_after_success=False,
+        plan_id="topup-p4",
+        required_target_version=4,
+        target_worker_ids=("0", "1"),
+    )
+    idle_trainer._pending_target_lm_head_sync = None
+    idle_trainer._pending_target_embedding_sync = None
+    deferred_nr, m_nr = idle_trainer._speco_gate_bubble_quota_topup(topup_plan)
+    assert deferred_nr.launch is False
+    assert deferred_nr.reason == "quota_topup_embedding_not_ready"
+    assert m_nr["bubble/target_embedding_not_ready"] == 1
+
+    # Cover worker 1, but leave _pending_target_embedding_sync in flight -> still deferred!
+    idle_trainer._speco_ready_target_embedding_workers[4] = ("0", "1")
+    idle_trainer._pending_target_embedding_sync = {"global_step": 4, "stage": "dispatch"}
+    deferred_pend, m_pend = idle_trainer._speco_gate_bubble_quota_topup(topup_plan)
+    assert deferred_pend.launch is False
+    assert deferred_pend.reason == "quota_topup_embedding_prefetch_pending"
+    assert m_pend["bubble/training_quota_topup_deferred"] == 1
+
+    # Clear pending -> allowed!
+    idle_trainer._pending_target_embedding_sync = None
+    accepted_plan, m_ok = idle_trainer._speco_gate_bubble_quota_topup(topup_plan)
+    assert accepted_plan is topup_plan and m_ok == {}
+
+    # 3) Partial-worker sync at step k does NOT skip uncovered worker as duplicate_step
+    #    (even when interval > 1 and k % interval != 0!).
+    sync_trainer = SpecoRayPPOTrainer.__new__(SpecoRayPPOTrainer)
+    sync_trainer._target_embedding_sync_config = sync_mod.TargetEmbeddingSyncConfig(
+        enabled=True, interval=4
+    )
+    sync_trainer.global_steps = 1
+    sync_trainer._speco_rollout_idle_worker_enabled = lambda: False
+    sync_trainer._speco_drafter_training_config = lambda: {}
+    sync_trainer._ray_get_if_needed = lambda x: x
+    sync_trainer._first_non_null = lambda seq: next((x for x in seq if x is not None), None)
+    export_calls: list[int] = []
+    dispatched_workers: list[tuple[str, ...] | None] = []
+    sync_trainer.actor_rollout_wg = SimpleNamespace(
+        get_actor_embedding_weight=lambda: (
+            export_calls.append(1) or [{"weight": torch.ones((8, 4))}]
+        )
+    )
+    sync_trainer._speco_actor_rollout_method = lambda _name: (
+        sync_trainer.actor_rollout_wg.get_actor_embedding_weight
+    )
+
+    def fake_dispatch_rpc(payload, global_step=None):
+        tids = payload.get("target_worker_ids")
+        dispatched_workers.append(tids)
+        return [
+            {
+                "worker_id": str(w),
+                "accepted": True,
+                "applied": True,
+                "l2_diff": 0.0,
+                "max_abs_diff": 0.0,
+            }
+            for w in (tids or ("0", "1"))
+        ]
+
+    sync_trainer.speco_sync_target_embeddings_weight = fake_dispatch_rpc
+
+    plan_w0 = TrainingPlan(
+        launch=True,
+        reason="ready",
+        interval_matched=True,
+        execution_strategy=DrafterExecutionStrategy.SYNC,
+        source_global_step=1,
+        max_batches=1,
+        publish_after_success=False,
+        plan_id="w0",
+        target_worker_ids=("0",),
+    )
+    m_w0, _ = sync_trainer._speco_start_target_embedding_weight_sync(plan_w0)
+    assert m_w0["drafter/embed_synced"] == 1
+    assert export_calls == [1]
+
+    # Re-syncing worker 0 skips as duplicate_step.
+    m_w0_dup, _ = sync_trainer._speco_start_target_embedding_weight_sync(plan_w0)
+    assert m_w0_dup["drafter/embed_sync_skipped_duplicate"] == 1
+    assert export_calls == [1]
+
+    # Syncing uncovered worker 1 at SAME step 1 MUST run (not duplicate_step / not interval_gated)!
+    plan_w1 = TrainingPlan(
+        launch=True,
+        reason="ready",
+        interval_matched=True,
+        execution_strategy=DrafterExecutionStrategy.SYNC,
+        source_global_step=1,
+        max_batches=1,
+        publish_after_success=False,
+        plan_id="w1",
+        target_worker_ids=("1",),
+    )
+    m_w1, _ = sync_trainer._speco_start_target_embedding_weight_sync(plan_w1)
+    assert m_w1["drafter/embed_synced"] == 1
+    assert export_calls == [1, 1]
+    assert dispatched_workers == [("0",), ("1",)]
+    assert sync_trainer._speco_target_embedding_ready_for_workers(1, ("0", "1")) is True
+
+    # 4) _speco_target_embedding_ready_for_workers blocks interval > 1 pre-due fallback
+    #    when first_sync_failures > 0, pending sync in flight, or deferred reaps non-empty.
+    t_pre = SpecoRayPPOTrainer.__new__(SpecoRayPPOTrainer)
+    t_pre._target_embedding_sync_config = sync_mod.TargetEmbeddingSyncConfig(
+        enabled=True, interval=4
+    )
+    t_pre._speco_ready_target_embedding_versions = set()
+    t_pre._speco_ready_target_embedding_workers = {}
+    assert t_pre._speco_target_embedding_ready_for_workers(2, ("0",)) is True
+    t_pre._speco_first_sync_failures = 1
+    assert t_pre._speco_target_embedding_ready_for_workers(2, ("0",)) is False
+    t_pre._speco_first_sync_failures = 0
+    t_pre._pending_target_embedding_sync = {"global_step": 1}
+    assert t_pre._speco_target_embedding_ready_for_workers(2, ("0",)) is False
+    t_pre._pending_target_embedding_sync = None
+    t_pre._deferred_embedding_reaps = [{"global_step": 1}]
+    assert t_pre._speco_target_embedding_ready_for_workers(2, ("0",)) is False
+
+    # 5) _speco_execute_writer_state_transfer preserves global readiness (None) instead
+    #    of narrowing it to only `target`, and _speco_migrate_idle_writer_if_useful blocks
+    #    between_rollout_quotas migration while embedding sync is pending/deferred.
+    mig_trainer = SpecoRayPPOTrainer.__new__(SpecoRayPPOTrainer)
+    mig_trainer._target_embedding_sync_config = sync_mod.TargetEmbeddingSyncConfig(
+        enabled=True, interval=1
+    )
+    mig_trainer._speco_ready_target_lm_head_workers = {4: ("0",)}
+    mig_trainer._speco_ready_target_embedding_versions = {4}
+    mig_trainer._speco_ready_target_embedding_workers = {}  # None -> ALL workers ready!
+    sched = SimpleNamespace(
+        idle_writer_group=lambda: ("0",),
+        _idle_worker_writer_state_version=4,
+        _writer_boundary_migration_allowed=True,
+        _training_quota_data_version=None,
+        _training_quota_debt_steps=0,
+        _training_quota_collection_step=None,
+        _latest_published_drafter_version=4,
+        _idle_worker_writer_group=("0",),
+        _idle_worker_hot_prewarmed_groups=set(),
+        _idle_optimizer_initialized_groups={("0",)},
+        record_memory_park_elapsed=lambda _v: None,
+        writer_switch_decision=lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("Migration must be blocked while embedding sync is in flight")
+        ),
+    )
+    mig_trainer._speco_get_drafter_scheduler = lambda: sched
+    mig_trainer._ray_get_if_needed = lambda x: x
+    mig_cfg = SimpleNamespace(
+        idle_worker_writer_migration_enable=True,
+        rollout_versioned_heads=True,
+        training_quota_enable=True,
+        use_logits=False,
+    )
+    mig_trainer._pending_target_embedding_sync = {"global_step": 4}
+    assert mig_trainer._speco_migrate_idle_writer_if_useful(mig_cfg) == {}
+    mig_trainer._pending_target_embedding_sync = None
+    mig_trainer._deferred_embedding_reaps = [{"global_step": 4}]
+    assert mig_trainer._speco_migrate_idle_writer_if_useful(mig_cfg) == {}
+
+    # Execute transfer when version 4 is globally ready (not in ready_emb_workers):
+    # must KEEP global readiness (None), NOT narrow to target ("1",)!
+    fake_state = {
+        "bytes": 16,
+        "optimizer_steps": 5,
+        "worker_progress": {"last_trained_step": 4},
+        "heads": {4: {}},
+        "embeddings": {"snapshots": {4: {}}, "applied_step": 4},
+    }
+    fake_group = SimpleNamespace(
+        park_drafter_training_model=lambda _w: [{"parked": True, "elapsed_sec": 0.0}],
+        export_drafter_writer_state=lambda workers, _exp=False: [
+            {"rank": int(w), "available": True, "state": fake_state} for w in workers
+        ],
+        import_drafter_writer_state=lambda workers, _refs, _val=False: [
+            {"rank": int(w), "validated": True, "optimizer_steps": 5} for w in workers
+        ],
+    )
+    import verl_speco.trainer.speco_ray_trainer as srt_mod
+
+    orig_ray = srt_mod.ray
+    try:
+        srt_mod.ray = SimpleNamespace(put=lambda v: v)
+        mig_trainer._speco_execute_writer_state_transfer(
+            fake_group, ("0",), ("1",), {}
+        )
+    finally:
+        srt_mod.ray = orig_ray
+    assert 4 in mig_trainer._speco_ready_target_embedding_versions
+    assert 4 not in mig_trainer._speco_ready_target_embedding_workers
+    assert mig_trainer._speco_target_embedding_ready_for_workers(4, ("2", "3")) is True
+
+
+def test_r8_p2_v1_separate_async_2step_dedup_row_restricted_validate_and_sglang(
+    monkeypatch,
+):
+    """[P2-2] Verify 2-step V1 separate_async dedup, row_restricted auto-wiring, eager union, V1 validate, SGLang refresh."""
+    import sys
+    import types
+
+    from verl_speco.trainer.scheduler import (
+        DrafterExecutionStrategy,
+        TrainingPlan,
+    )
+    from verl_speco.trainer.speco_ray_trainer import SpecoRayPPOTrainer
+    from verl_speco.trainer.v1.bubble_mixin import V1BubbleMixin
+    from verl_speco.trainer.v1.speco_mixin import SpecoV1Mixin
+
+    # 1) Real 2-step V1 separate_async dedup: local_trigger_step=0 captures pi_old
+    #    BEFORE local actor update 0 mutates it; local_trigger_step=1 dedups as
+    #    duplicate_step without re-exporting the mutated actor weight!
+    actor_embed = torch.full((8, 4), 1.0)
+    export_history: list[float] = []
+    worker_received: list[torch.Tensor] = []
+
+    class _BaseActorMutator:
+        def _update_actor(self, batch, metrics):
+            actor_embed.add_(10.0)
+            return {"actor_step": self.local_trigger_step}
+
+    class _RealV1SeparateAsync(SpecoV1Mixin, _BaseActorMutator, SpecoRayPPOTrainer):
+        pass
+
+    v1 = _RealV1SeparateAsync.__new__(_RealV1SeparateAsync)
+    v1.config = SimpleNamespace(
+        actor_rollout_ref=SimpleNamespace(
+            rollout={"drafter": {"training": {"sync_target_embeddings": True}}}
+        )
+    )
+    v1._target_embedding_sync_config = sync_mod.TargetEmbeddingSyncConfig(
+        enabled=True, interval=1
+    )
+    v1.parameter_sync_step = 2
+    v1.global_steps = 5
+    v1._speco_online_enabled_from_config = lambda _cfg: True
+    v1._speco_rollout_idle_worker_enabled = lambda: False
+    v1._speco_v1_collect_acceptance_feedback = lambda _batch: None
+    v1._speco_v1_opd_config = lambda: None
+    v1._speco_drafter_training_config = lambda: {"sync_target_embeddings": True}
+    v1._speco_set_drafter_global_step = lambda: None
+    v1._speco_start_target_lm_head_weight_sync = lambda _plan: (
+        {"drafter/target_lm_head_synced": 0},
+        None,
+    )
+    v1._ray_get_if_needed = lambda x: x
+    v1._first_non_null = lambda seq: next((x for x in seq if x is not None), None)
+    v1.actor_rollout_wg = SimpleNamespace(
+        get_actor_embedding_weight=lambda: (
+            export_history.append(float(actor_embed[0, 0].item()))
+            or [{"name": "embed_tokens.weight", "weight": actor_embed.clone()}]
+        )
+    )
+    v1._speco_actor_rollout_method = lambda _n: (
+        v1.actor_rollout_wg.get_actor_embedding_weight
+    )
+    v1.speco_sync_target_embeddings_weight = lambda payload, global_step=None: (
+        worker_received.append(payload["weight"].clone())
+        or [
+            {
+                "worker_id": "0",
+                "accepted": True,
+                "applied": True,
+                "l2_diff": 0.0,
+                "max_abs_diff": 0.0,
+            }
+        ]
+    )
+    plan_s5 = TrainingPlan(
+        launch=True,
+        reason="ready",
+        interval_matched=True,
+        execution_strategy=DrafterExecutionStrategy.SYNC,
+        source_global_step=5,
+        max_batches=1,
+        publish_after_success=False,
+        plan_id="sep-5",
+    )
+    v1._speco_on_before_actor_update = lambda: SimpleNamespace(
+        training_plan=plan_s5,
+        metrics=v1._speco_prepare_drafter_training_rpc(plan_s5),
+    )
+    v1._speco_train_drafter = lambda _plan: (True, {"drafter/trained": 1})
+
+    # Local step 0: exports pi_old (1.0), THEN mutates actor to 11.0.
+    v1.local_trigger_step = 0
+    m0: dict = {}
+    v1._update_actor(SimpleNamespace(), m0)
+    assert m0["drafter/embed_synced"] == 1
+    assert export_history == [1.0]
+    assert len(worker_received) == 1
+    torch.testing.assert_close(worker_received[0], torch.full((8, 4), 1.0))
+
+    # Local step 1: calls _speco_prepare_drafter_training_rpc -> dedups as duplicate_step!
+    v1.local_trigger_step = 1
+    m1: dict = {}
+    v1._update_actor(SimpleNamespace(), m1)
+    assert m1["drafter/embed_sync_skipped_duplicate"] == 1
+    assert export_history == [1.0]  # NEVER re-exported mutated 11.0!
+    assert len(worker_received) == 1
+
+    # 2) select_target_lm_head_version auto-passes required_row_indices when row_restricted=True
+    #    AND eager same-step sparse union preserves earlier rows!
+    t_rr = _make_trainer_stub(bubble=True, interval=1, enabled=True)
+    t_rr._target_embedding_sync_config = sync_mod.TargetEmbeddingSyncConfig(
+        enabled=True, interval=1, row_restricted=True
+    )
+    t_rr.collected_data = []
+    t_rr.use_data_buffer = False
+    t_rr.current_rl_step = 3
+    t_rr._target_lm_head_snapshots[3] = {
+        "source_target_version": None,
+        "weight": torch.ones((8, 4)),
+        "row_indices": None,
+        "source_vocab_size": 8,
+        "chunked_apply": False,
+    }
+    # Eager same-step sparse updates: [1, 3] then [3, 5] -> applied rows MUST union to [1, 3, 5]!
+    t_rr.sync_target_embeddings_weight(
+        torch.tensor([[1.0] * 4, [2.0] * 4]),
+        global_step=3,
+        defer_device_apply=False,
+        row_indices=[1, 3],
+        source_vocab_size=8,
+    )
+    assert t_rr._applied_target_embedding_row_indices.tolist() == [1, 3]
+    t_rr.sync_target_embeddings_weight(
+        torch.tensor([[9.0] * 4, [5.0] * 4]),
+        global_step=3,
+        defer_device_apply=False,
+        row_indices=[3, 5],
+        source_vocab_size=8,
+    )
+    assert t_rr._applied_target_embedding_row_indices.tolist() == [1, 3, 5]
+    # Existing Bubble case with empty collected_data (no input_ids) still passes cleanly:
+    assert t_rr.select_target_lm_head_version(3) is True
+    # Covered input_ids [1, 5] passes:
+    t_rr.collected_data = [{"target_version": 3, "input_ids": torch.tensor([1, 5])}]
+    assert t_rr.select_target_lm_head_version(3) is True
+    # Uncovered input_ids [1, 6] MUST fail closed with miss_reason="embedding"!
+    t_rr.collected_data = [{"target_version": 3, "input_ids": torch.tensor([1, 6])}]
+    assert t_rr.select_target_lm_head_version(3) is False
+    assert t_rr._last_target_version_miss_reason == "embedding"
+
+    # 3) V1BubbleMixin.on_validate_begin drains _speco_wait_target_embedding_prefetch().
+    val_events: list[str] = []
+
+    class _BaseVal:
+        def on_validate_begin(self):
+            val_events.append("super_validate_begin")
+            return "val_ok"
+
+    class _V1ValHarness(V1BubbleMixin, _BaseVal):
+        pass
+
+    for is_bubble in (True, False):
+        val_events.clear()
+        vh = _V1ValHarness.__new__(_V1ValHarness)
+        vh._speco_rollout_idle_worker_enabled = lambda _b=is_bubble: _b
+        vh._speco_bubble_session = lambda: SimpleNamespace(
+            close=lambda reason: val_events.append(f"close:{reason}")
+        )
+        vh._speco_target_embedding_sync_enabled = lambda: True
+        vh._speco_wait_target_embedding_prefetch = lambda: (
+            val_events.append("wait_embed") or {}
+        )
+        assert vh.on_validate_begin() == "val_ok"
+        expected = (
+            ["close:v1_validation", "wait_embed", "super_validate_begin"]
+            if is_bubble
+            else ["wait_embed", "super_validate_begin"]
+        )
+        assert val_events == expected
+
+    # 4) SGLang unshared draft embed_tokens in-place refresh after target update
+    #    (preserves data_ptr(), skips shared storage, skips peagle).
+    fake_sglang = types.ModuleType("sglang")
+    fake_srt = types.ModuleType("sglang.srt")
+    fake_serializer = types.ModuleType("sglang.srt.utils")
+    fake_serializer.MultiprocessingSerializer = SimpleNamespace(
+        deserialize=lambda x: x
+    )
+    fake_patch_torch = types.ModuleType("sglang.srt.utils.patch_torch")
+    fake_patch_torch.monkey_patch_torch_reductions = lambda: None
+    fake_entrypoints = types.ModuleType("sglang.srt.entrypoints")
+    fake_engine = types.ModuleType("sglang.srt.entrypoints.engine")
+    fake_engine.run_scheduler_process = lambda *_a, **_kw: None
+    fake_sglang.srt = fake_srt
+    fake_srt.entrypoints = fake_entrypoints
+    fake_srt.utils = fake_serializer
+    fake_entrypoints.engine = fake_engine
+    monkeypatch.setitem(sys.modules, "sglang", fake_sglang)
+    monkeypatch.setitem(sys.modules, "sglang.srt", fake_srt)
+    monkeypatch.setitem(sys.modules, "sglang.srt.entrypoints", fake_entrypoints)
+    monkeypatch.setitem(sys.modules, "sglang.srt.entrypoints.engine", fake_engine)
+    monkeypatch.setitem(sys.modules, "sglang.srt.utils", fake_serializer)
+    monkeypatch.setitem(sys.modules, "sglang.srt.utils.patch_torch", fake_patch_torch)
+    from verl_speco.integration import sglang_patch
+
+    monkeypatch.setattr(sglang_patch, "get_drafter_config_env", lambda: "")
+    target_emb = torch.nn.Parameter(torch.full((6, 4), 7.5), requires_grad=False)
+    draft_emb = torch.nn.Parameter(torch.full((6, 4), 1.0), requires_grad=False)
+    orig_ptr = draft_emb.data_ptr()
+    target_runner = SimpleNamespace(
+        model=SimpleNamespace(model=SimpleNamespace(embed_tokens=SimpleNamespace(weight=target_emb)))
+    )
+    draft_runner = SimpleNamespace(
+        model=SimpleNamespace(
+            trains_draft_embeddings=False,
+            embed_tokens=SimpleNamespace(weight=draft_emb),
+        )
+    )
+    worker_sg = SimpleNamespace(
+        draft_model_runner=draft_runner,
+        target_worker=SimpleNamespace(model_runner=target_runner),
+        speculative_algorithm="eagle3",
+    )
+    updated = sglang_patch._sync_sglang_unshared_draft_embed_from_target(
+        worker_sg, target_runner
+    )
+    assert updated == 1
+    assert draft_emb.data_ptr() == orig_ptr
+    torch.testing.assert_close(draft_emb, target_emb, rtol=0, atol=0)
+
+    # Shared storage skips copy (returns 0).
+    draft_runner_shared = SimpleNamespace(
+        model=SimpleNamespace(
+            trains_draft_embeddings=False,
+            embed_tokens=SimpleNamespace(weight=target_emb),
+        )
+    )
+    worker_shared = SimpleNamespace(
+        draft_model_runner=draft_runner_shared,
+        target_worker=SimpleNamespace(model_runner=target_runner),
+        speculative_algorithm="eagle3",
+    )
+    assert (
+        sglang_patch._sync_sglang_unshared_draft_embed_from_target(
+            worker_shared, target_runner
+        )
+        == 0
+    )
+
+    # peagle skips refresh even when unshared!
+    draft_emb_peagle = torch.nn.Parameter(torch.full((6, 4), 2.25), requires_grad=False)
+    worker_peagle = SimpleNamespace(
+        draft_model_runner=SimpleNamespace(
+            model=SimpleNamespace(
+                trains_draft_embeddings=False,
+                embed_tokens=SimpleNamespace(weight=draft_emb_peagle),
+            )
+        ),
+        target_worker=SimpleNamespace(model_runner=target_runner),
+        speculative_algorithm="peagle",
+    )
+    assert (
+        sglang_patch._sync_sglang_unshared_draft_embed_from_target(
+            worker_peagle, target_runner
+        )
+        == 0
+    )
+    torch.testing.assert_close(draft_emb_peagle, torch.full((6, 4), 2.25))
+
+    # End-to-end through patched_update_weights_from_tensor(disable_draft_model=True):
+    monkeypatch.setattr(
+        sglang_patch,
+        "MultiprocessingSerializer",
+        SimpleNamespace(deserialize=lambda blob: blob),
+    )
+    e2e_target_emb = torch.nn.Parameter(torch.full((6, 4), 1.0), requires_grad=False)
+    e2e_draft_emb = torch.nn.Parameter(torch.full((6, 4), 0.5), requires_grad=False)
+    e2e_ptr = e2e_draft_emb.data_ptr()
+    e2e_target_runner = SimpleNamespace(
+        model=SimpleNamespace(
+            model=SimpleNamespace(embed_tokens=SimpleNamespace(weight=e2e_target_emb))
+        )
+    )
+    e2e_draft_runner = SimpleNamespace(
+        model=SimpleNamespace(
+            trains_draft_embeddings=False,
+            embed_tokens=SimpleNamespace(weight=e2e_draft_emb),
+        )
+    )
+
+    def _apply_target_update(runner, tensors, _fmt):
+        assert runner is e2e_target_runner
+        with torch.no_grad():
+            e2e_target_emb.copy_(tensors[0][1])
+        return True, "ok"
+
+    monkeypatch.setattr(
+        sglang_patch, "_runner_update_weights_from_tensor", _apply_target_update
+    )
+    patched_fn = sglang_patch._make_verl_eagle_update_weights_patch(
+        lambda *_a, **_kw: (True, "orig")
+    )
+    e2e_worker = SimpleNamespace(
+        tp_rank=0,
+        speculative_algorithm="eagle3",
+        draft_model_runner=e2e_draft_runner,
+        target_worker=SimpleNamespace(model_runner=e2e_target_runner),
+    )
+    ok_sg, _ = patched_fn(
+        e2e_worker,
+        SimpleNamespace(
+            serialized_named_tensors=[[("model.embed_tokens.weight", torch.full((6, 4), 9.0))]],
+            disable_draft_model=True,
+            disable_target_model=False,
+            load_format=None,
+        ),
+    )
+    assert ok_sg is True
+    assert e2e_draft_emb.data_ptr() == e2e_ptr
+    torch.testing.assert_close(e2e_draft_emb, torch.full((6, 4), 9.0), rtol=0, atol=0)

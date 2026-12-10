@@ -402,9 +402,11 @@ actor_rollout_ref:
         target_lm_head_row_restricted_sync: true
         # Optional online co-training sync of Actor input embeddings into the
         # frozen drafter embedding table (disabled by default for zero overhead).
-        # Captures pre-update Actor embeddings at global_step (pi_old) and
-        # includes embed_tokens.weight in drafter hot publish payloads (retained
-        # even when publish_param_name_patterns filters other parameters).
+        # Captures pre-update Actor embeddings at global_step (pi_old) so
+        # training-side frozen embeddings and offline drafter checkpoints stay
+        # synced with target_lm_head, while rollout-side embeddings remain
+        # Actor-owned (excluded from drafter hot-publish payloads for frozen-
+        # embedding drafters so stale pi_old snapshots cannot roll back rollout).
         # Host RAM budget (Bubble mode): each drafter worker retains up to
         # snapshot_limit (default 2, plus protected quota/active plan versions)
         # CPU snapshots of size V * H * dtype_bytes (e.g. 152k * 4096 * 2B
@@ -423,8 +425,8 @@ actor_rollout_ref:
         # Restrict embedding transfer to unique input_ids observed in the
         # active training buffer (falls back to full vocab when unavailable).
         # Caveat: row_restricted=true only guarantees updated rows for active
-        # training-batch token IDs; unseen rollout tokens retain previous/seed
-        # rows even when the full embedding table is hot-published (tracked via
+        # training-batch token IDs; unseen tokens retain previous/seed rows in
+        # the training-side embedding table and offline checkpoints (tracked via
         # drafter/embed_sync_row_restricted and
         # drafter/embed_sync_publish_stale_rows). Row-index collection runs a
         # drafter-worker RPC before actor export (buffer stays worker-local);

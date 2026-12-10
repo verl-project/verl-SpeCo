@@ -3862,13 +3862,23 @@ class DrafterBaseTrainer:
         # Only invalidate _applied_target_embedding_weight_step when a new
         # payload replaces the same logical version (or is unversioned);
         # staging a different deferred version does not mutate model weights.
-        if (
-            global_step is None
-            or getattr(self, "_applied_target_embedding_weight_step", None)
-            == global_step
-        ):
-            self._applied_target_embedding_weight_step = None
-            self._applied_target_embedding_row_indices = None
+        # For a same-step sparse update (norm_rows is not None), preserve
+        # _applied_target_embedding_row_indices and record its step so
+        # _apply_pending_target_embedding_weight can union prior + incoming
+        # rows in both eager and deferred modes.
+        prev_applied_step = getattr(self, "_applied_target_embedding_weight_step", None)
+        if global_step is None or prev_applied_step == global_step:
+            if (
+                global_step is not None
+                and prev_applied_step == global_step
+                and norm_rows is not None
+            ):
+                self._applied_target_embedding_rows_step = int(global_step)
+                self._applied_target_embedding_weight_step = None
+            else:
+                self._applied_target_embedding_weight_step = None
+                self._applied_target_embedding_row_indices = None
+                self._applied_target_embedding_rows_step = None
 
         if global_step is not None and (
             getattr(self, "_bubble_time_enabled", False) or versioned_rollout
@@ -4051,6 +4061,7 @@ class DrafterBaseTrainer:
         """
         self._applied_target_embedding_weight_step = None
         self._applied_target_embedding_row_indices = None
+        self._applied_target_embedding_rows_step = None
         self._has_ever_applied_target_embedding = False
         self._target_embedding_checkpoint_resume_step = None
         if clear_pending:
@@ -4169,6 +4180,10 @@ class DrafterBaseTrainer:
             require_participating_workers=True,
         )
         prev_applied_step = getattr(self, "_applied_target_embedding_weight_step", None)
+        if prev_applied_step is None:
+            prev_applied_step = getattr(
+                self, "_applied_target_embedding_rows_step", None
+            )
         prev_applied_rows = getattr(self, "_applied_target_embedding_row_indices", None)
         if not isinstance(pending_rows, torch.Tensor):
             self._applied_target_embedding_row_indices = None
@@ -4189,6 +4204,7 @@ class DrafterBaseTrainer:
             else:
                 self._applied_target_embedding_row_indices = applied_rows_cpu
         self._applied_target_embedding_weight_step = step
+        self._applied_target_embedding_rows_step = step
         self._has_ever_applied_target_embedding = True
         self._target_embedding_seed_fallback_version = None
         self._clear_pending_target_embedding(clear_selection=False)
@@ -4437,13 +4453,75 @@ class DrafterBaseTrainer:
         )
         return True
 
-    def get_target_embedding_row_indices(self) -> Optional[dict[str, Any]]:
+    def get_target_embedding_row_indices(
+        self,
+        *,
+        target_version: Optional[int] = None,
+        include_full_vocab: bool = False,
+    ) -> Optional[dict[str, Any]]:
         """Return unique valid ``input_ids`` from collected samples for sparse sync."""
         source_vocab_size = self._target_lm_head_vocab_size()
+        if (source_vocab_size is None or source_vocab_size <= 0) and (
+            self.model is not None
+        ):
+            from verl_speco.trainer.target_embedding_sync import (
+                resolve_embedding_parameter,
+            )
+
+            try:
+                _, emb_param = resolve_embedding_parameter(self.model)
+                if emb_param.ndim == 2 and emb_param.shape[0] > 0:
+                    source_vocab_size = int(emb_param.shape[0])
+            except Exception:  # noqa: BLE001
+                pass
+        if (
+            source_vocab_size is None or source_vocab_size <= 0
+        ) and target_version is not None:
+            emb_snaps = getattr(self, "_target_embedding_snapshots", None) or {}
+            snap_for_ver = emb_snaps.get(int(target_version))
+            if isinstance(snap_for_ver, Mapping):
+                snap_vs = snap_for_ver.get("source_vocab_size")
+                if snap_vs is not None and int(snap_vs) > 0:
+                    source_vocab_size = int(snap_vs)
         if source_vocab_size is None or source_vocab_size <= 0:
             return None
+        source_items: list[Any]
+        if target_version is not None:
+            ver = int(target_version)
+            candidates: list[Any] = list(getattr(self, "collected_data", ()) or ())
+            if getattr(self, "use_data_buffer", False):
+                data_buffer = getattr(self, "data_buffer", None)
+                if data_buffer is not None and hasattr(
+                    data_buffer, "get_available_data"
+                ):
+                    candidates.extend(data_buffer.get_available_data())
+            matching = [
+                item
+                for item in candidates
+                if isinstance(item, Mapping)
+                and item.get("target_version", item.get("step")) is not None
+                and not isinstance(item.get("target_version", item.get("step")), bool)
+                and int(item.get("target_version", item.get("step"))) == ver
+            ]
+            has_versioned_candidates = any(
+                isinstance(item, Mapping)
+                and item.get("target_version", item.get("step")) is not None
+                for item in candidates
+            )
+            if matching:
+                source_items = matching
+            elif has_versioned_candidates:
+                source_items = []
+            else:
+                source_items = [
+                    item for item in candidates if isinstance(item, Mapping)
+                ]
+        else:
+            source_items = self._dflash_target_lm_head_row_source_items()
         token_chunks = []
-        for item in self._dflash_target_lm_head_row_source_items():
+        for item in source_items:
+            if not isinstance(item, Mapping):
+                continue
             input_ids = item.get("input_ids")
             if input_ids is None or not torch.is_tensor(input_ids):
                 continue
@@ -4459,7 +4537,9 @@ class DrafterBaseTrainer:
             .contiguous()
         )
         selected_rows = int(row_indices.numel())
-        if selected_rows <= 0 or selected_rows >= int(source_vocab_size):
+        if selected_rows <= 0 or (
+            not include_full_vocab and selected_rows >= int(source_vocab_size)
+        ):
             return None
         return {
             "row_indices": row_indices,
@@ -4472,22 +4552,68 @@ class DrafterBaseTrainer:
 
         version = int(global_step)
         self._last_target_version_miss_reason = None
-        embed_sync_enabled = bool(
-            getattr(
-                getattr(self, "_target_embedding_sync_config", None),
-                "enabled",
-                False,
-            )
-        )
+        sync_cfg = getattr(self, "_target_embedding_sync_config", None)
+        embed_sync_enabled = bool(getattr(sync_cfg, "enabled", False))
         snapshot = self._target_lm_head_snapshots.get(version)
         if snapshot is None:
             self._last_target_version_miss_reason = "head"
             if embed_sync_enabled:
                 self._clear_pending_target_embedding(clear_selection=True)
             return False
-        if embed_sync_enabled and not self.select_target_embedding_version(version):
-            self._last_target_version_miss_reason = "embedding"
-            return False
+        if embed_sync_enabled:
+            required_emb_rows = None
+            if bool(getattr(sync_cfg, "row_restricted", False)):
+                row_getter = getattr(self, "get_target_embedding_row_indices", None)
+                if callable(row_getter):
+                    try:
+                        req_row_info = row_getter(
+                            target_version=version, include_full_vocab=True
+                        )
+                    except TypeError:
+                        req_row_info = row_getter()
+                    if (
+                        isinstance(req_row_info, Mapping)
+                        and req_row_info.get("row_indices") is not None
+                    ):
+                        required_emb_rows = req_row_info["row_indices"]
+            if not self.select_target_embedding_version(
+                version, required_row_indices=required_emb_rows
+            ):
+                self._last_target_version_miss_reason = "embedding"
+                return False
+            if bool(getattr(self, "_rollout_versioned_heads", False)):
+                head_src_ver = snapshot.get("source_target_version")
+                emb_snapshots = getattr(self, "_target_embedding_snapshots", None) or {}
+                selected_emb_step = getattr(
+                    self, "_selected_target_embedding_weight_step", None
+                )
+                emb_snap = (
+                    emb_snapshots.get(int(selected_emb_step))
+                    if selected_emb_step is not None
+                    else None
+                )
+                emb_src_mismatch = (emb_snap is None and head_src_ver is not None) or (
+                    emb_snap is not None
+                    and emb_snap.get("source_target_version") != head_src_ver
+                )
+                if emb_src_mismatch:
+                    self._clear_pending_target_embedding(clear_selection=True)
+                    self._target_embedding_seed_fallback_version = None
+                    self._embed_sync_stale_versions = (
+                        int(getattr(self, "_embed_sync_stale_versions", 0)) + 1
+                    )
+                    self._last_target_version_miss_reason = "embedding"
+                    logger.warning(
+                        "[BubbleTime] target embedding source_target_version mismatch: "
+                        "rank=%s version=%s head_source=%s embed_source=%s",
+                        getattr(self, "rank", -1),
+                        version,
+                        head_src_ver,
+                        emb_snap.get("source_target_version")
+                        if isinstance(emb_snap, Mapping)
+                        else None,
+                    )
+                    return False
         if (
             self._applied_target_lm_head_weight_step == version
             and self._target_lm_head_module() is not None
