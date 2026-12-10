@@ -42,6 +42,14 @@ from torch.distributed.device_mesh import DeviceMesh
 from verl.utils.device import get_device_name, get_torch_device
 
 from verl_speco.backends.factory import build_trainer_backend
+from verl_speco.checkpoint_metadata import (
+    DSPARK_CONFIDENCE_KEYS,
+    DSPARK_LOSS_RECIPE_KEYS,
+    DSPARK_VARIANT_CONFIG_KEYS,
+    sync_dspark_dflash_recipe,
+    sync_dspark_recipe,
+    validate_loss_recipe_value,
+)
 from verl_speco.config import config_int, prefetch_depth, validate_timeout
 from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
 from verl_speco.standalone_ray_runtime import put_queue
@@ -3506,11 +3514,8 @@ _VARIANT_RUNTIME_ALIASES: dict[str, tuple[str, tuple[str, ...]]] = {
             "num_anchors",
             "markov_rank",
             "markov_head_type",
-            "confidence_head_alpha",
-            "confidence_head_with_markov",
-            "ce_loss_alpha",
-            "l1_loss_alpha",
-            "loss_decay_gamma",
+            *DSPARK_CONFIDENCE_KEYS,
+            *DSPARK_LOSS_RECIPE_KEYS,
             "target_layer_ids",
             "num_context_layers",
             "num_target_layers",
@@ -3525,11 +3530,8 @@ _VARIANT_RUNTIME_ALIASES: dict[str, tuple[str, tuple[str, ...]]] = {
             "num_anchors",
             "markov_rank",
             "markov_head_type",
-            "confidence_head_alpha",
-            "confidence_head_with_markov",
-            "ce_loss_alpha",
-            "l1_loss_alpha",
-            "loss_decay_gamma",
+            *DSPARK_CONFIDENCE_KEYS,
+            *DSPARK_LOSS_RECIPE_KEYS,
             "target_layer_ids",
             "num_context_layers",
             "num_target_layers",
@@ -3559,6 +3561,13 @@ _VARIANT_RUNTIME_ALIASES: dict[str, tuple[str, tuple[str, ...]]] = {
             "dsv4_hc_eps",
         ),
     ),
+}
+
+_LIVE_LOSS_RECIPE_KEYS: dict[str, tuple[str, ...]] = {
+    "dspark": DSPARK_LOSS_RECIPE_KEYS,
+    "dsv4_dspark": DSPARK_LOSS_RECIPE_KEYS,
+    "dflash2": ("loss_decay_gamma",),
+    "domino": ("loss_decay_gamma",),
 }
 
 _STANDALONE_TRAINING_LAYER_KEYS = {
@@ -3707,16 +3716,65 @@ def _sync_standalone_export_error(
     return failed
 
 
+def _active_loss_recipe(model: Any, recipe_keys: tuple[str, ...]) -> dict[str, float]:
+    """Read a complete loss recipe from the live training model.
+
+    Trainer wrappers can expose the recipe directly, through DDP/FSDP
+    ``module``, through ``torch.compile``'s ``_orig_mod``, or through the
+    training model's ``draft_model``. Walk all of those relationships so a
+    partial object encountered first cannot hide the complete recipe.
+    """
+
+    seen: set[int] = set()
+    pending = [model]
+    complete_recipe: dict[str, float] | None = None
+    while pending:
+        candidate = pending.pop(0)
+        if candidate is None or id(candidate) in seen:
+            continue
+        seen.add(id(candidate))
+
+        # FSDP2 mutates the training wrapper in place. Check it before
+        # following containers or descending to the draft model.
+        raw_recipe = {}
+        for key in recipe_keys:
+            value = getattr(candidate, key, None)
+            if value is not None:
+                raw_recipe[key] = value
+        if raw_recipe and len(raw_recipe) == len(recipe_keys):
+            recipe = {
+                key: validate_loss_recipe_value(key, value)
+                for key, value in raw_recipe.items()
+            }
+            if complete_recipe is None:
+                complete_recipe = recipe
+            elif complete_recipe != recipe:
+                raise ValueError(
+                    "Live training wrappers expose conflicting loss recipes: "
+                    f"{complete_recipe} and {recipe}"
+                )
+
+        for attr in ("module", "_orig_mod", "draft_model"):
+            nested = getattr(candidate, attr, None)
+            if nested is not None:
+                pending.append(nested)
+
+    if complete_recipe is not None:
+        return complete_recipe
+    return {}
+
+
 def _rewrite_standalone_block_runtime_config(
     trainer: DrafterBaseTrainer,
     checkpoint_path: str,
     completed_future=None,
 ) -> None:
-    """Export standalone DFlash/DSpark/Domino checkpoints with runtime-facing config.
+    """Export standalone DFlash-family checkpoints with runtime-facing config.
 
     The training wrapper saves an internal SpeCo config.  For standalone
-    checkpoints we keep the original drafter ``config.json`` as the runtime
-    contract and only merge the alias fields needed by vLLM/SGLang.
+    checkpoints we use the original drafter ``config.json`` as the runtime
+    contract, fill serving aliases, and record the live loss recipe plus the
+    DSpark confidence-head topology.
     """
     backend_type = getattr(getattr(trainer, "backend", None), "model_type", None)
     if backend_type not in {"dflash", "dflash2", "dspark", "dsv4_dspark", "domino"}:
@@ -3823,8 +3881,49 @@ def _rewrite_standalone_block_runtime_config(
                     "layer id must be non-negative."
                 )
 
+    recipe_keys = _LIVE_LOSS_RECIPE_KEYS.get(backend_type, ())
+    active_loss_recipe = (
+        _active_loss_recipe(getattr(trainer, "model", None), recipe_keys)
+        if recipe_keys
+        else {}
+    )
+    dspark_variant_key = DSPARK_VARIANT_CONFIG_KEYS.get(backend_type)
+    confidence_config = (
+        {
+            key: deepcopy(training_config[key])
+            for key in DSPARK_CONFIDENCE_KEYS
+            if key in training_config
+        }
+        if dspark_variant_key
+        else {}
+    )
+    if dspark_variant_key:
+        sync_dspark_recipe(
+            training_config,
+            loss_recipe=active_loss_recipe,
+            confidence=confidence_config,
+            variant_key=dspark_variant_key,
+            create_variant=True,
+        )
+    elif variant_child_key and active_loss_recipe:
+        training_config.update(active_loss_recipe)
+        _ensure_dict_child(training_config, variant_child_key).update(
+            active_loss_recipe
+        )
+    if dspark_variant_key or backend_type in {"domino", "dflash2"}:
+        sync_dspark_dflash_recipe(training_config, active_loss_recipe)
+    if recipe_keys and not active_loss_recipe:
+        logger.warning(
+            "Cannot read the complete live %s loss recipe (%s); checkpoint "
+            "metadata will retain source checkpoint values",
+            backend_type,
+            ", ".join(recipe_keys),
+        )
+
     training_config_path = os.path.join(checkpoint_path, "speco_training_config.json")
-    DrafterBaseTrainer._atomic_json_dump(training_config, training_config_path)
+    DrafterBaseTrainer._atomic_json_dump(
+        training_config, training_config_path, allow_nan=not recipe_keys
+    )
 
     runtime_config = source_runtime_config
     if runtime_config is None:
@@ -3859,6 +3958,18 @@ def _rewrite_standalone_block_runtime_config(
         else {}
     )
     _fill_if_missing(variant_config, training_config, variant_alias_keys)
+    if dspark_variant_key:
+        sync_dspark_recipe(
+            runtime_config,
+            loss_recipe=active_loss_recipe,
+            confidence=confidence_config,
+            variant_key=dspark_variant_key,
+        )
+        sync_dspark_dflash_recipe(runtime_config, active_loss_recipe)
+    elif active_loss_recipe:
+        runtime_config.update(active_loss_recipe)
+        variant_config.update(active_loss_recipe)
+        sync_dspark_dflash_recipe(runtime_config, active_loss_recipe)
     if backend_type == "domino":
         variant_config["projector_type"] = str(
             training_config.get("projector_type", "domino") or "domino"
@@ -3877,7 +3988,9 @@ def _rewrite_standalone_block_runtime_config(
         if variant_child_key:
             variant_config["target_layer_ids"] = runtime_target_layer_ids
 
-    DrafterBaseTrainer._atomic_json_dump(runtime_config, config_path)
+    DrafterBaseTrainer._atomic_json_dump(
+        runtime_config, config_path, allow_nan=not recipe_keys
+    )
 
 
 def _disable_standalone_sequence_parallel(draft_config) -> None:

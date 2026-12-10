@@ -21,6 +21,9 @@ validated on GPU by ``ci/domino_gpu_smoke.py``.
 
 from __future__ import annotations
 
+import json
+from types import SimpleNamespace
+
 import pytest
 
 
@@ -48,6 +51,145 @@ def _tiny_domino_config():
         rms_norm_eps=1e-6,
         max_position_embeddings=64,
     )
+
+
+def test_domino_build_model_persists_active_loss_gamma(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    import json
+
+    from omegaconf import OmegaConf
+
+    from verl_speco.backends.domino_trainer_backend import DominoTrainerBackend
+    from verl_speco.models.domino import DominoDraftModel
+
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source = _tiny_domino_config().to_dict()
+    source["loss_decay_gamma"] = 7.0
+    source["dflash_config"] = {
+        "loss_decay_gamma": 7.0,
+        "target_layer_ids": [1, 3],
+    }
+    (source_dir / "config.json").write_text(json.dumps(source), encoding="utf-8")
+    backend = DominoTrainerBackend(
+        OmegaConf.create(
+            {
+                "rollout": {
+                    "drafter": {
+                        "model_path": str(source_dir),
+                        "training": {"domino_loss_decay_gamma": 4.0},
+                    }
+                },
+                "model": {"path": ""},
+            }
+        ),
+        None,
+    )
+    monkeypatch.setattr(backend, "_get_target_hf_config", lambda: object())
+    monkeypatch.setattr(backend, "_normalize_dflash_config", lambda cfg, *args: cfg)
+    monkeypatch.setattr(backend, "_load_draft_state_dict", lambda path: {})
+    monkeypatch.setattr(backend, "_load_draft_checkpoint", lambda *args, **kwargs: None)
+    monkeypatch.setattr(backend, "_build_target_lm_head", lambda *args, **kwargs: None)
+    monkeypatch.setattr(DominoDraftModel, "load_embedding", lambda *args, **kwargs: None)
+
+    model, drafter_config = backend.build_model()
+    output_dir = tmp_path / "export"
+    model.draft_model.save_pretrained(output_dir)
+
+    assert model.loss_decay_gamma == pytest.approx(4.0)
+    assert drafter_config.loss_decay_gamma == pytest.approx(4.0)
+    exported = json.loads((output_dir / "config.json").read_text(encoding="utf-8"))
+    assert exported["loss_decay_gamma"] == pytest.approx(4.0)
+    assert exported["dflash_config"]["loss_decay_gamma"] == pytest.approx(4.0)
+    assert exported["dflash_config"]["target_layer_ids"] == [1, 3]
+
+
+def test_domino_direct_export_validates_gamma_without_dflash_config(tmp_path):
+    pytest.importorskip("transformers")
+    config = _tiny_domino_config()
+    config.loss_decay_gamma = float("inf")
+
+    with pytest.raises(ValueError, match="loss_decay_gamma.*finite"):
+        config.save_pretrained(tmp_path)
+
+    assert not (tmp_path / "config.json").exists()
+
+
+def test_domino_direct_and_standalone_add_missing_gamma_alias(tmp_path):
+    pytest.importorskip("transformers")
+
+    from verl_speco.models.domino import DominoConfig
+    from verl_speco.trainer.draft_training_loop import (
+        _rewrite_standalone_block_runtime_config,
+    )
+
+    source_dir = tmp_path / "source"
+    checkpoint_dir = tmp_path / "checkpoint"
+    source_dir.mkdir()
+    checkpoint_dir.mkdir()
+    source = _tiny_domino_config().to_dict()
+    source["loss_decay_gamma"] = 4.0
+    source["dflash_config"] = {"target_layer_ids": [1, 3]}
+    for directory in (source_dir, checkpoint_dir):
+        (directory / "config.json").write_text(json.dumps(source), encoding="utf-8")
+
+    direct = DominoConfig.from_domino_pretrained(str(source_dir))
+    direct.loss_decay_gamma = 4.0
+    direct_config = direct.to_dict()["dflash_config"]
+
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type="domino"),
+        model=SimpleNamespace(loss_decay_gamma=4.0),
+        config=SimpleNamespace(
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(model_path=str(source_dir), training={})
+            )
+        ),
+    )
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+    standalone = json.loads(
+        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
+    )["dflash_config"]
+
+    assert direct_config["loss_decay_gamma"] == pytest.approx(4.0)
+    assert standalone["loss_decay_gamma"] == pytest.approx(4.0)
+    assert direct_config["target_layer_ids"] == standalone["target_layer_ids"] == [1, 3]
+
+
+def test_domino_build_model_rejects_boolean_gamma_before_float(tmp_path, monkeypatch):
+    pytest.importorskip("transformers")
+
+    from omegaconf import OmegaConf
+
+    from verl_speco.backends.domino_trainer_backend import DominoTrainerBackend
+
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source = _tiny_domino_config().to_dict()
+    (source_dir / "config.json").write_text(json.dumps(source), encoding="utf-8")
+    backend = DominoTrainerBackend(
+        OmegaConf.create(
+            {
+                "rollout": {
+                    "drafter": {
+                        "model_path": str(source_dir),
+                        "training": {"domino_loss_decay_gamma": True},
+                    }
+                },
+                "model": {"path": ""},
+            }
+        ),
+        None,
+    )
+    monkeypatch.setattr(backend, "_get_target_hf_config", lambda: object())
+    monkeypatch.setattr(backend, "_normalize_dflash_config", lambda cfg, *args: cfg)
+    monkeypatch.setattr(backend, "_load_draft_state_dict", lambda path: {})
+    monkeypatch.setattr(backend, "_load_draft_checkpoint", lambda *args, **kwargs: None)
+    monkeypatch.setattr(backend, "_build_target_lm_head", lambda *args, **kwargs: None)
+
+    with pytest.raises(ValueError, match="loss_decay_gamma.*boolean"):
+        backend.build_model()
 
 
 def test_domino_model_builds_projector_head() -> None:

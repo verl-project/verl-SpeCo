@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 
+from verl_speco.checkpoint_metadata import validate_loss_recipe_value
 from verl_speco.models.dflash import DFlashConfig
 
 
@@ -49,7 +50,9 @@ class DominoConfig(DFlashConfig):
         self.architectures = architectures or ["DominoDraftModel"]
         self.block_size = int(block_size)
         self.num_anchors = int(num_anchors)
-        self.loss_decay_gamma = float(loss_decay_gamma)
+        self.loss_decay_gamma = validate_loss_recipe_value(
+            "loss_decay_gamma", loss_decay_gamma
+        )
         self.projector_type = str(projector_type)
         self.emb_dim = int(emb_dim)
         self.gru_hidden_dim = int(gru_hidden_dim)
@@ -57,6 +60,16 @@ class DominoConfig(DFlashConfig):
         self.shift_label = bool(shift_label)
         self.lambda_base_start = float(lambda_base_start)
         self.lambda_base_decay_steps = int(lambda_base_decay_steps)
+
+    def to_dict(self) -> dict:
+        """Keep a compatible DFlash loss-decay alias in sync on export."""
+        config = super().to_dict()
+        gamma = validate_loss_recipe_value("loss_decay_gamma", self.loss_decay_gamma)
+        config["loss_decay_gamma"] = gamma
+        dflash_config = config.get("dflash_config")
+        if isinstance(dflash_config, dict):
+            dflash_config["loss_decay_gamma"] = gamma
+        return config
 
     @classmethod
     def from_domino_pretrained(cls, model_path: str):

@@ -24,6 +24,7 @@ from verl_speco.backends.dflash_trainer_backend import (
     DFlashTrainerBackend,
     DFlashTrainingModel,
 )
+from verl_speco.checkpoint_metadata import validate_loss_recipe_value
 from verl_speco.models.dflash import resolve_rope_theta
 from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
@@ -311,7 +312,10 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
             mask_token_id=mask_token_id,
             block_size=int(training_cfg.get("dflash2_block_size", 8)),
             num_anchors=int(training_cfg.get("dflash2_num_anchors", 512)),
-            loss_decay_gamma=float(training_cfg.get("dflash2_loss_decay_gamma", 7.0)),
+            loss_decay_gamma=validate_loss_recipe_value(
+                "loss_decay_gamma",
+                training_cfg.get("dflash2_loss_decay_gamma", 7.0),
+            ),
             conv_kernel_size=int(training_cfg.get("dflash2_conv_kernel_size", 2)),
             conv_group_size=int(training_cfg.get("dflash2_conv_group_size", 16)),
             selector_rank=int(training_cfg.get("dflash2_selector_rank", 256)),
@@ -354,6 +358,18 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
         # convolutions and the block layout cannot drift apart.
         block_size = self._resolved_block_size(drafter_config)
         drafter_config.block_size = block_size
+        training_cfg = self.config.rollout.drafter.training
+        loss_decay_gamma = validate_loss_recipe_value(
+            "loss_decay_gamma",
+            training_cfg.get(
+                "dflash2_loss_decay_gamma",
+                getattr(drafter_config, "loss_decay_gamma", 7.0),
+            ),
+        )
+        # Direct export serializes the draft config. Persist the resolved loss
+        # recipe before constructing the model so save_pretrained cannot restore
+        # the source checkpoint's stale gamma.
+        drafter_config.loss_decay_gamma = loss_decay_gamma
 
         draft_model = DFlash2DraftModel(deepcopy(drafter_config))
         if (
@@ -370,7 +386,6 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
         self.target_lm_head = self._build_target_lm_head(
             target_model_path, target_hf_config
         )
-        training_cfg = self.config.rollout.drafter.training
         training_model = DFlash2TrainingModel(
             draft_model=draft_model,
             block_size=block_size,
@@ -379,12 +394,7 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
                     "dflash2_num_anchors", getattr(drafter_config, "num_anchors", 512)
                 )
             ),
-            loss_decay_gamma=float(
-                training_cfg.get(
-                    "dflash2_loss_decay_gamma",
-                    getattr(drafter_config, "loss_decay_gamma", 7.0),
-                )
-            ),
+            loss_decay_gamma=loss_decay_gamma,
             selector_loss_weight=float(
                 training_cfg.get(
                     "dflash2_selector_loss_weight",

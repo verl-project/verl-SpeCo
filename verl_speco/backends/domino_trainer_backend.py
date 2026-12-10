@@ -56,6 +56,7 @@ from verl_speco.backends.dflash_trainer_backend import (
     _document_boundary_validity,
 )
 from verl_speco.backends.lr_scheduler import _RESUME_OPTIMIZER_STEPS_KEY
+from verl_speco.checkpoint_metadata import validate_loss_recipe_value
 from verl_speco.integration.oldlogprob_layer_ids import (
     resolve_drafter_hidden_states_layout,
 )
@@ -592,7 +593,10 @@ class DominoTrainerBackend(DFlashTrainerBackend):
             mask_token_id=mask_token_id,
             block_size=int(training_cfg.get("domino_block_size", 16)),
             num_anchors=int(training_cfg.get("domino_num_anchors", 512)),
-            loss_decay_gamma=float(training_cfg.get("domino_loss_decay_gamma", 7.0)),
+            loss_decay_gamma=validate_loss_recipe_value(
+                "loss_decay_gamma",
+                training_cfg.get("domino_loss_decay_gamma", 7.0),
+            ),
             emb_dim=int(training_cfg.get("domino_emb_dim", 256)),
             gru_hidden_dim=int(training_cfg.get("domino_gru_hidden_dim", 1024)),
             pure_draft_prefix_len=int(
@@ -635,6 +639,19 @@ class DominoTrainerBackend(DFlashTrainerBackend):
             drafter_config, target_hf_config, normalized_state, spec_model_path
         )
 
+        training_cfg = self.config.rollout.drafter.training
+        loss_decay_gamma = validate_loss_recipe_value(
+            "loss_decay_gamma",
+            training_cfg.get(
+                "domino_loss_decay_gamma",
+                getattr(drafter_config, "loss_decay_gamma", 7.0),
+            ),
+        )
+        # Direct export serializes the draft config. Persist the resolved loss
+        # recipe before constructing the model so save_pretrained cannot restore
+        # the source checkpoint's stale gamma.
+        drafter_config.loss_decay_gamma = loss_decay_gamma
+
         draft_model = DominoDraftModel(deepcopy(drafter_config))
         if (
             spec_model_path
@@ -650,7 +667,6 @@ class DominoTrainerBackend(DFlashTrainerBackend):
         self.target_lm_head = self._build_target_lm_head(
             target_model_path, target_hf_config
         )
-        training_cfg = self.config.rollout.drafter.training
         return DominoTrainingModel(
             draft_model=draft_model,
             block_size=int(
@@ -663,12 +679,7 @@ class DominoTrainerBackend(DFlashTrainerBackend):
                     "domino_num_anchors", getattr(drafter_config, "num_anchors", 512)
                 )
             ),
-            loss_decay_gamma=float(
-                training_cfg.get(
-                    "domino_loss_decay_gamma",
-                    getattr(drafter_config, "loss_decay_gamma", 7.0),
-                )
-            ),
+            loss_decay_gamma=loss_decay_gamma,
             pure_draft_prefix_len=int(
                 training_cfg.get(
                     "domino_pure_draft_prefix_len",

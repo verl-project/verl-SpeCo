@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 
+from verl_speco.checkpoint_metadata import validate_loss_recipe_value
 from verl_speco.models.dflash import DFlashConfig
 
 # Keys the upstream z-lab DFlash2 checkpoints nest under ``dflash_config``
@@ -68,7 +69,9 @@ class DFlash2Config(DFlashConfig):
         self.architectures = architectures or ["DFlash2DraftModel"]
         self.block_size = int(block_size)
         self.num_anchors = int(num_anchors)
-        self.loss_decay_gamma = float(loss_decay_gamma)
+        self.loss_decay_gamma = validate_loss_recipe_value(
+            "loss_decay_gamma", loss_decay_gamma
+        )
         self.conv_kernel_size = int(conv_kernel_size)
         self.conv_group_size = int(conv_group_size)
         self.selector_rank = int(selector_rank)
@@ -89,8 +92,11 @@ class DFlash2Config(DFlashConfig):
         for key in _NESTED_DFLASH_KEYS:
             if output.get(key) is not None:
                 nested[key] = output[key]
-        if nested:
-            output["dflash_config"] = nested
+        # Keep the exported loss alias in sync without changing legacy loading.
+        gamma = validate_loss_recipe_value("loss_decay_gamma", self.loss_decay_gamma)
+        output["loss_decay_gamma"] = gamma
+        nested["loss_decay_gamma"] = gamma
+        output["dflash_config"] = nested
         return output
 
     @classmethod

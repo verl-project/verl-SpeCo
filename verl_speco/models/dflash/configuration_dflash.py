@@ -173,6 +173,12 @@ class DFlashConfig(PretrainedConfig):
                 )
         self.layer_types = layer_types
 
+    def to_json_file(self, json_file_path: str | os.PathLike, use_diff: bool = True):
+        """Serialize before opening the output so validation errors preserve it."""
+        payload = self.to_json_string(use_diff=use_diff)
+        with open(json_file_path, "w", encoding="utf-8") as writer:
+            writer.write(payload)
+
     @classmethod
     def from_dflash_pretrained(cls, model_path: str):
         config_path = os.path.join(model_path, "config.json")
