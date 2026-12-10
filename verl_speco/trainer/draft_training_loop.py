@@ -395,7 +395,7 @@ def _acquire_checkpoint_directory_across_ranks(directory, enabled, *, rank, devi
 
 
 def _standalone_recipe(
-    training_cfg: Any, target_model_path: str | None
+    training_cfg: Any, target_model_path: str | None, *, algorithm: str = ""
 ) -> dict[str, Any]:
     """Capture configuration that changes training data, numerics or optimizer state."""
     explicit = {
@@ -447,8 +447,10 @@ def _standalone_recipe(
         "eagle3_",
         "domino_",
         "peagle_",
-        "lilicorr_",
     )
+    # Shared defaults must leave recipes for existing algorithms compatible.
+    if algorithm.strip().upper() == "LILICORR":
+        prefixes += ("lilicorr_",)
     selected = {
         str(key): training_cfg.get(key)
         for key in training_cfg.keys()
@@ -564,7 +566,9 @@ def _standalone_recipe(
     }
 
 
-def _standalone_recipe_across_ranks(training_cfg, target_model_path, world_size):
+def _standalone_recipe_across_ranks(
+    training_cfg, target_model_path, world_size, *, algorithm: str = ""
+):
     """Reject local recipe failures or mismatches before ranks continue training."""
     recipe, error = None, None
     try:
@@ -585,7 +589,9 @@ def _standalone_recipe_across_ranks(training_cfg, target_model_path, world_size)
             raise ValueError(
                 "trainable_snapshot_initialization_path must be a nonempty path or null"
             )
-        recipe = _standalone_recipe(training_cfg, target_model_path)
+        recipe = _standalone_recipe(
+            training_cfg, target_model_path, algorithm=algorithm
+        )
     except Exception as exc:  # All ranks must reach the same startup collective.
         error = f"{type(exc).__name__}: {exc}"
     local = {
@@ -1147,13 +1153,14 @@ async def _run_standalone_draft_training_async(
     trainer._standalone_resume_format = resume_format
     trainer._standalone_preserve_packed_samples = True
     trainer._standalone_validate_grad_graph = True
+    algorithm = str(drafter_cfg.get("speculative_algorithm", ""))
     trainer._standalone_training_plan = {
         "world_size": world_size,
         "nnodes": int(config.speco.draft_training.get("nnodes", 1)),
         "nproc_per_node": int(
             config.speco.draft_training.get("nproc_per_node", world_size)
         ),
-        "algorithm": str(drafter_cfg.get("speculative_algorithm", "")),
+        "algorithm": algorithm,
         "batch_size_per_gpu": int(training_cfg.get("batch_size_per_gpu", 1)),
         "gradient_accumulation_steps": int(
             training_cfg.get("gradient_accumulation_steps", 1)
@@ -1166,7 +1173,10 @@ async def _run_standalone_draft_training_async(
         "balance_by_tokens": scheduler_cfg.get("balance_by_tokens", False),
         "tail_policy": scheduler_cfg.get("tail_policy", "drop"),
         "recipe": _standalone_recipe_across_ranks(
-            training_cfg, draft_config.model.get("path"), world_size
+            training_cfg,
+            draft_config.model.get("path"),
+            world_size,
+            algorithm=algorithm,
         ),
     }
     retention_keep = training_cfg.get("checkpoint_retention_keep_last", 0)

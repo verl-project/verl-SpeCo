@@ -476,15 +476,15 @@ def compute_lattice_terms(
         orac_sum, orac_total = orac_sum + orac_s, orac_total + orac_t
 
     denom = sup_count.clamp_min(1.0)
-    ce_loss = ce_num / denom
-    pen_loss = pen_num / denom
-    lattice_loss = w_ce * ce_loss + w_pen * pen_loss
+    lattice_loss_sum = w_ce * ce_num + w_pen * pen_num
+    lattice_loss = lattice_loss_sum / denom
 
     metrics = {
-        "lilicorr_ce_sum": ce_loss.detach(),
-        "lilicorr_ce_total": torch.ones((), dtype=torch.float32, device=device),
-        "lilicorr_penalty_sum": pen_loss.detach(),
-        "lilicorr_penalty_total": torch.ones((), dtype=torch.float32, device=device),
+        "lattice_loss_sum": lattice_loss_sum,
+        "lilicorr_ce_sum": ce_num.detach(),
+        "lilicorr_ce_total": sup_count,
+        "lilicorr_penalty_sum": pen_num.detach(),
+        "lilicorr_penalty_total": sup_count,
         "lilicorr_supervised_token_count": sup_count.detach(),
         "lilicorr_eal_sum": eal_sum,
         "lilicorr_eal_total": eal_total,

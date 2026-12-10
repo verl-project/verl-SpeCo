@@ -117,6 +117,23 @@ LILICORR_W_PEN=${LILICORR_W_PEN:-0.25}
 LILICORR_LOSS_CHUNK_ANCHORS=${LILICORR_LOSS_CHUNK_ANCHORS:-128}
 
 export "${DEVICE_ENV}=${TRAIN_DEVICES}"
+if [[ "${SPECO_LILICORR_START_TARGET:-false}" == "true" ]]; then
+    target_port=${VLLM_BASE_PORT:-8000}
+    SPECO_VLLM_ENDPOINTS="[http://127.0.0.1:${target_port}/v1]"
+    MODEL_PATH="${MODEL_PATH}" DEVICE_ENV="${DEVICE_ENV}" \
+        VLLM_DEVICES="${VLLM_DEVICES:-0}" VLLM_TP=1 VLLM_HOST=127.0.0.1 \
+        VLLM_BASE_PORT="${target_port}" HIDDEN_STATES_DIR="${HIDDEN_STATES_DIR:?}" \
+        VLLM_HIDDEN_STATE_LAYER_IDS="${VLLM_HIDDEN_STATE_LAYER_IDS:-${VLLM_AUX_HIDDEN_STATE_LAYER_IDS%]},36]}" \
+        bash tools/run_qwen3-8b_drafter_hidden_state_vllm.sh &
+    target_pid=$!
+    cleanup_target() {
+        kill "${target_pid}" 2>/dev/null || true
+        wait "${target_pid}" 2>/dev/null || true
+    }
+    trap cleanup_target EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+fi
 export SPECO_VLLM_ENDPOINTS
 
 if [[ "${DATA_SOURCE}" == "online" ]]; then

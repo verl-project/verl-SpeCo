@@ -123,8 +123,14 @@ def test_lattice_terms_match_golden_metrics():
     for key, expected in golden["lattice"].items():
         if key == "loss":
             continue
+        value = metrics[key].detach()
+        if key in {"lilicorr_ce_sum", "lilicorr_penalty_sum"}:
+            value = value / metrics["lilicorr_supervised_token_count"]
+        if key in {"lilicorr_ce_total", "lilicorr_penalty_total"}:
+            torch.testing.assert_close(value, metrics["lilicorr_supervised_token_count"])
+            continue
         assert torch.allclose(
-            metrics[key].detach(),
+            value,
             torch.tensor(expected),
             atol=1e-5,
             rtol=1e-5,

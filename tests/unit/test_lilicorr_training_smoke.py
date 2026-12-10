@@ -19,10 +19,17 @@ objective, metrics plumbing, and backward into the backbone.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import torch
 
-from verl_speco.backends.lilicorr_trainer_backend import LiLiCorrTrainingModel
-from verl_speco.models.lilicorr import LiLiCorrConfig, LiLiCorrDraftModel
+from verl_speco.backends.lilicorr_trainer_backend import (
+    LiLiCorrTrainerBackend,
+    LiLiCorrTrainingModel,
+)
+from verl_speco.models.lilicorr import LiLiCorrConfig, LiLiCorrDraftModel, compute_lattice_terms
+from verl_speco.models.lilicorr.modeling_lilicorr import LiLiCorrHead
+from verl_speco.trainer.base_trainer import DrafterBaseTrainer
 
 HIDDEN = 32
 VOCAB = 8  # == candidate_topk: keep every gt in the lattice so the smoke has supervision
@@ -106,6 +113,75 @@ def test_forward_backward_produces_lattice_metrics():
     # The lattice terms must reach the head and the backbone.
     head_grad = draft_model.lilicorr.out_head.weight.grad
     assert head_grad is not None and head_grad.abs().sum() > 0
+
+
+def test_backend_returns_separate_lattice_loss_for_training():
+    config = _tiny_config()
+    model = LiLiCorrTrainingModel(
+        draft_model=LiLiCorrDraftModel(config), block_size=BLOCK, num_anchors=2
+    )
+    backend = object.__new__(LiLiCorrTrainerBackend)
+    backend.target_lm_head = SimpleNamespace(fc=torch.nn.Linear(HIDDEN, VOCAB, bias=False))
+    batch = {
+        "input_ids": torch.randint(0, VOCAB, (1, SEQ)),
+        "loss_mask": torch.ones(1, SEQ),
+        "hidden_states": torch.randn(1, SEQ, HIDDEN * CONTEXT_LAYERS),
+        "target_last_hidden_states": torch.randn(1, SEQ, HIDDEN),
+    }
+    result = backend.compute_loss(model, batch, 0)
+    assert result["lattice_token_count"] > 0
+    head_weight = model.draft_model.lilicorr.out_head.weight
+    assert torch.autograd.grad(
+        result["total_local_ploss"], head_weight, allow_unused=True, retain_graph=True
+    )[0] is None
+    gradient = torch.autograd.grad(result["lattice_loss_sum"], head_weight)[0]
+    assert gradient.abs().sum() > 0
+
+
+def test_lattice_gradients_are_invariant_to_rank_partition():
+    torch.manual_seed(0)
+    head = LiLiCorrHead(
+        model_hidden_size=4, block_size=3, candidate_topk=2, hidden_size=4,
+        factor_dim=4, num_layers=1, num_heads=1, mlp_ratio=2.0, logit_scale=8.0,
+        vector_eps=1e-4, rms_norm_eps=1e-6,
+    )
+    embedding = torch.nn.Embedding(4, 4)
+    draft = torch.tensor([3., 2., 1., 0.]).expand(2, 1, 3, 4).clone().requires_grad_()
+    target = torch.zeros_like(draft)
+    target[0, ..., 0] = 10
+    target[1, ..., 3] = 10
+
+    def lattice_terms(rows):
+        valid = torch.ones(draft[rows].size(0), 1, dtype=torch.bool)
+        return compute_lattice_terms(
+            head=head, embed_tokens=embedding, lm_head_weight=torch.eye(4), block_size=3,
+            draft_hidden=draft[rows], target_hidden=target[rows],
+            anchor_hidden=torch.zeros(valid.size(0), 1, 4),
+            anchor_valid=valid, valid_block=valid,
+            slot_mask=valid.unsqueeze(-1).expand(-1, -1, 3),
+        )
+
+    combined_loss, _ = lattice_terms(slice(None))
+    partitions = [lattice_terms(slice(rank, rank + 1))[1] for rank in range(2)]
+    assert [item["lilicorr_supervised_token_count"].item() for item in partitions] == [2, 0]
+    totals = torch.stack([
+        sum(item["lattice_loss_sum"].detach() for item in partitions),
+        sum(item["lilicorr_supervised_token_count"] for item in partitions),
+    ])
+    trainer = object.__new__(DrafterBaseTrainer)
+    trainer._reduce_loss_statistics = lambda values: (totals, 2)
+    rank_losses = []
+    for item in partitions:
+        local_loss, global_loss = trainer._normalize_lattice_loss(
+            item["lattice_loss_sum"], item["lilicorr_supervised_token_count"]
+        )
+        torch.testing.assert_close(global_loss, combined_loss)
+        rank_losses.append(local_loss * 2)
+    params = (draft, head.out_head.weight)
+    combined_grads = torch.autograd.grad(combined_loss, params)
+    partition_grads = torch.autograd.grad(torch.stack(rank_losses).mean(), params)
+    for actual, expected in zip(partition_grads, combined_grads, strict=True):
+        torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
 
 
 def test_config_validation_rejects_bad_topk():

@@ -82,6 +82,63 @@ def test_manual_online_paths_and_strict_result(tmp_path, example):
         assert env["SPECO_ACCELERATOR_COUNT"] == "8"
 
 
+@pytest.mark.parametrize("complete", [False, True])
+def test_manual_lilicorr_checks_the_standalone_checkpoint(tmp_path, monkeypatch, complete):
+    from ci import run_manual_example
+
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("EXAMPLE", run_manual_example.LILICORR_EXAMPLE)
+    monkeypatch.setenv("EXAMPLE_ENVIRONMENT_JSON", json.dumps({
+        "MODEL_PATH": "/models/target",
+        "TRAIN_FILE": "/data/train",
+        "DRAFT_CKPTS_DIR": str(tmp_path / "checkpoints"),
+        "MAX_STEPS": "2",
+    }))
+    monkeypatch.setenv("SPECO_DFLASH_DRAFT_MODEL", "/models/incompatible-draft")
+    monkeypatch.delenv("SPECO_VLLM_ENDPOINTS", raising=False)
+    monkeypatch.delenv("DRAFTER_PATH", raising=False)
+
+    class ExampleProcess:
+        stdout = []
+
+        def wait(self):
+            return 0
+
+    def launch(command, *, env, **kwargs):
+        assert command[:2] == ["bash", run_manual_example.LILICORR_EXAMPLE]
+        assert "actor_rollout_ref.rollout.drafter.training.max_steps=2" in command
+        assert not any(arg.startswith("trainer.total_training_steps=") for arg in command)
+        assert env["SPECO_LILICORR_START_TARGET"] == "true"
+        assert "DRAFTER_PATH" not in env
+        checkpoint_dir = next(
+            json.loads(arg.split("=", 1)[1]) for arg in command
+            if arg.startswith("actor_rollout_ref.rollout.drafter.checkpoint_path=")
+        )
+        checkpoint = Path(checkpoint_dir) / "draft_step_2"
+        checkpoint.mkdir()
+        (checkpoint / "config.json").write_text(json.dumps({
+            "architectures": ["LiLiCorrDraftModel"]
+        }), encoding="utf-8")
+        (checkpoint / "pytorch_model.bin").touch()
+        (checkpoint / "metadata.json").write_text(json.dumps({
+            "step": 2, "complete": complete, "trainer_state": {"optimizer_steps_total": 2}
+        }), encoding="utf-8")
+        return ExampleProcess()
+
+    monkeypatch.setattr(run_manual_example.subprocess, "Popen", launch)
+    result_path = tmp_path / "manual-e2e" / "result.json"
+    if not complete:
+        with pytest.raises(ValueError, match="did not export a complete checkpoint"):
+            run_manual_example.main()
+        assert not result_path.exists()
+        return
+    run_manual_example.main()
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    assert result["mode"] == "standalone"
+    assert result["completed"] is True
+    assert result["optimizer_steps"] == 2
+
+
 @pytest.mark.parametrize("settings", [[], {"MAX_STEPS": 3}, {"invalid name": "x"}])
 def test_manual_rejects_invalid_environment(settings, tmp_path):
     with pytest.raises(ValueError, match="environment_json"):

@@ -710,6 +710,7 @@ class DFlashTrainingModel(nn.Module):
         preselected_anchor_keep_mask: torch.Tensor | None = None,
         preselected_ce_scale: torch.Tensor | None = None,
         preselected_selector_scale: torch.Tensor | None = None,
+        separate_lattice_loss: bool = False,
     ):
         bsz, seq_len = input_ids.shape
         device = input_ids.device
@@ -1022,7 +1023,7 @@ class DFlashTrainingModel(nn.Module):
                 seq_len=seq_len,
                 target_hidden_is_raw=target_hidden_is_raw,
             )
-            if lattice_loss is not None:
+            if lattice_loss is not None and not separate_lattice_loss:
                 loss = loss + lattice_loss
 
         if self.opd_objective is not None and self.opd_objective.loss_type == "e2e_tv":
@@ -1980,6 +1981,8 @@ class DFlashTrainerBackend:
             )
             if name in batch
         }
+        if self.model_type == "lilicorr":
+            part_kwargs["separate_lattice_loss"] = True
         loss, accuracy, loss_pp, acc_pp, count_pp, diagnostics = model(
             input_ids=batch["input_ids"],
             hidden_states_list=hidden_states_list,
@@ -1993,6 +1996,12 @@ class DFlashTrainerBackend:
             **target_norm_kwargs,
             **part_kwargs,
         )
+        lattice_terms = {}
+        if "lattice_loss_sum" in diagnostics:
+            lattice_terms = {
+                "lattice_loss_sum": diagnostics.pop("lattice_loss_sum"),
+                "lattice_token_count": diagnostics["lilicorr_supervised_token_count"],
+            }
         local_num_tokens = count_pp.sum().to(loss.device, dtype=loss.dtype)
         return {
             "total_local_vloss": torch.tensor(0.0, device=batch["input_ids"].device),
@@ -2008,6 +2017,7 @@ class DFlashTrainerBackend:
             "loss_per_position": loss_pp.detach(),
             "acc_per_position": acc_pp.detach(),
             "count_per_position": count_pp.detach(),
+            **lattice_terms,
             "diagnostics": {
                 key: value.detach() if torch.is_tensor(value) else value
                 for key, value in diagnostics.items()

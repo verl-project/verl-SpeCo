@@ -884,6 +884,41 @@ def test_resume_recipe_binds_training_semantics_but_allows_operational_changes()
                                    7, {"world_size": 2, "recipe": recipe})
 
 
+@pytest.mark.parametrize("algorithm", ["DSPARK", "DFLASH"])
+def test_legacy_resume_ignores_shared_lilicorr_defaults(tmp_path, algorithm):
+    from omegaconf import OmegaConf
+
+    from verl_speco.trainer.draft_training_loop import (
+        _load_resume_across_ranks,
+        _standalone_recipe,
+        _standalone_recipe_across_ranks,
+    )
+
+    base_path = Path(__file__).resolve().parents[2] / "verl_speco/config/speco_base.yaml"
+    defaults = OmegaConf.load(base_path).actor_rollout_ref.rollout.drafter.training
+    config = {f"{algorithm.lower()}_block_size": 7}
+    shared_defaults = {
+        key: defaults[key] for key in defaults if key.startswith("lilicorr_")
+    }
+    assert "lilicorr_w_pen" in shared_defaults
+    source = tmp_path / "input.jsonl"
+    source.write_text("{}\n", encoding="utf-8")
+    checkpoint = tmp_path / "checkpoint"
+    saved_plan = {"algorithm": algorithm, "recipe": _standalone_recipe(config, None)}
+    save_standalone_resume(
+        checkpoint, [0], optimizer_step=1, input_path=source, training_plan=saved_plan
+    )
+
+    current_plan = {
+        "algorithm": algorithm,
+        "recipe": _standalone_recipe_across_ranks(
+            {**config, **shared_defaults}, None, 1, algorithm=algorithm
+        ),
+    }
+    consumed, _ = _load_resume_across_ranks(checkpoint, source, 1, current_plan, 1)
+    assert consumed == {0}
+
+
 def test_resume_recipe_tracks_lilicorr_training_semantics():
     from copy import deepcopy
 
@@ -897,10 +932,12 @@ def test_resume_recipe_tracks_lilicorr_training_semantics():
         "lilicorr_w_pen": 0.25,
         "lilicorr_block_size": 16,
     }
-    recipe = _standalone_recipe(config, "/logical-target")
+    recipe = _standalone_recipe(config, "/logical-target", algorithm=" LiLiCorr ")
     assert recipe["settings"]["lilicorr_w_ce"] == 0.25
     assert recipe["settings"]["lilicorr_w_pen"] == 0.25
-    metadata = {"optimizer_step": 3, "training_plan": {"recipe": recipe}}
+    plan = {"recipe": recipe}
+    metadata = {"optimizer_step": 3, "training_plan": plan}
+    _validate_resume_training_plan(metadata, 3, plan)
 
     for key in ("lilicorr_w_ce", "lilicorr_w_pen"):
         changed = deepcopy(config)
@@ -909,7 +946,11 @@ def test_resume_recipe_tracks_lilicorr_training_semantics():
             _validate_resume_training_plan(
                 metadata,
                 3,
-                {"recipe": _standalone_recipe(changed, "/logical-target")},
+                {
+                    "recipe": _standalone_recipe(
+                        changed, "/logical-target", algorithm="LILICORR"
+                    )
+                },
             )
 
 

@@ -85,6 +85,16 @@ def test_complete_state_passes():
     )
 
 
+def test_checkpoint_load_rejects_mismatched_head_shape():
+    draft_model = _tiny_model()
+    state = draft_model.state_dict()
+    state["lilicorr.anchor_out_head.weight"] = torch.zeros(1)
+    with pytest.raises(ValueError, match="mismatched lattice-head.*anchor_out_head"):
+        _backend()._load_draft_checkpoint(
+            draft_model, "released-checkpoint", normalized_state=state
+        )
+
+
 def test_build_model_fallback_uses_checkpoint_block_size(tmp_path, monkeypatch):
     draft_path = tmp_path / "draft"
     draft_path.mkdir()

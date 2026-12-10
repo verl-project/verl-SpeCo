@@ -122,7 +122,7 @@ Those runtime packages are intentionally not pinned by this repository.
 | DFlash2 | vLLM via DFlash, SGLang via DFLASH | FSDP | Available |
 | DSpark | vLLM, SGLang | FSDP | vLLM GPU and Ascend examples available; SGLang adapter tested, GPU rollout unverified on SGLang |
 | Domino | vLLM, SGLang via DFlash | FSDP | Available |
-| LiLiCorr | vLLM via DFlash | FSDP | Available |
+| LiLiCorr | vLLM via DFlash | Standalone | Online hidden-state sampling |
 | P-EAGLE | Not wired in this overlay | FSDP | Training only |
 
 EAGLE-1 and EAGLE-2 share vLLM's native EAGLE draft method; EAGLE-2 adds the
@@ -190,16 +190,15 @@ states from the old-logprob pass
 (`training.collect_hidden_states_from_old_logprob=true`) rather than
 `collect_hidden_states_from_sgl`.
 
-LiLiCorr is trained with `speculative_algorithm=LILICORR` and served by vLLM's
-DFlash proposer: keep `speculative_algorithm=LILICORR` for training, and let
-vLLM dispatch on the checkpoint's `LiLiCorrDraftModel` architecture. The
+LiLiCorr supports standalone training with `speculative_algorithm=LILICORR`,
+`DATA_SOURCE=online`, and one optimizer step per scheduled batch. Serve the
+checkpoint exported by that training run through vLLM's DFlash proposer, which
+dispatches on the checkpoint's `LiLiCorrDraftModel` architecture. The
 checkpoint must keep the full verifier vocabulary, use
 `num_speculative_tokens = lilicorr_block_size - 1`, and run with eager mode
 (forced by the overlay). SGLang does not ship a LiLiCorr speculator; the
-overlay rejects that combination. LiLiCorr currently supports only
-`DATA_SOURCE=online` in the standalone recipe; `saved_hidden` is rejected with a
-message that points back to online training or to a DSpark/DFlash/DFlash2/EAGLE3
-saved-hidden recipe.
+overlay rejects that combination. For `saved_hidden`, use a
+DSpark/DFlash/DFlash2/EAGLE3 saved-hidden recipe.
 
 For vLLM DSpark on GPU, use vLLM main. The NPU example uses vLLM's V1 engine
 with the native vLLM-Ascend ModelRunnerV2 DSpark implementation. The pinned

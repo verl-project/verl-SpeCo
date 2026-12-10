@@ -1367,8 +1367,7 @@ class DrafterBaseTrainer:
             metrics[f"{prefix}/selector_loss"] = (
                 sums[f"{prefix}/selector_loss_sum"] / selector_weight
             )
-        # LiLiCorr candidate-lattice head: CE/penalty are pooled scalars, the
-        # EAL triple is a block-weighted accepted length.
+        # LiLiCorr CE and penalty are token-weighted; EAL is block-weighted.
         lilicorr_ce_total = sums.get(f"{prefix}/lilicorr_ce_total", 0.0)
         if lilicorr_ce_total > 0:
             metrics[f"{prefix}/lilicorr_ce"] = (
@@ -1677,11 +1676,10 @@ class DrafterBaseTrainer:
                     strict=False,
                 )
             ],
-            # LiLiCorr candidate-lattice head: the *_sum entries are already
-            # pooled scalars (total == 1), the EAL triple is sum/total so the
-            # ratio is the block-weighted accepted length.
-            "lilicorr_ce": scalar("lilicorr_ce_sum"),
-            "lilicorr_penalty": scalar("lilicorr_penalty_sum"),
+            "lilicorr_ce": scalar("lilicorr_ce_sum")
+            / max(scalar("lilicorr_ce_total"), 1.0),
+            "lilicorr_penalty": scalar("lilicorr_penalty_sum")
+            / max(scalar("lilicorr_penalty_total"), 1.0),
             "lilicorr_eal": (
                 scalar("lilicorr_eal_sum") / scalar("lilicorr_eal_total")
                 if scalar("lilicorr_eal_total") > 0
@@ -7922,6 +7920,16 @@ class DrafterBaseTrainer:
             reduce_world_size *= self.training_device_mesh.size()
         return metrics, reduce_world_size
 
+    def _normalize_lattice_loss(
+        self, loss_sum: torch.Tensor, token_count: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        statistics, _ = self._reduce_loss_statistics(
+            torch.stack((loss_sum.detach(), token_count.detach()))
+        )
+        global_sum, global_count = statistics.unbind()
+        denominator = global_count.clamp_min(1.0)
+        return loss_sum / denominator, global_sum / denominator
+
     def _clip_training_grad_norm(self):
         if (
             getattr(self, "_bubble_time_enabled", False)
@@ -7943,6 +7951,11 @@ class DrafterBaseTrainer:
         self.model.train()
         accumulation_steps = max(int(accumulation_steps), 1)
         accumulation_index = max(int(accumulation_index), 0)
+        if (
+            getattr(self.backend, "model_type", None) == "lilicorr"
+            and accumulation_steps != 1
+        ):
+            raise ValueError("LiLiCorr requires one optimizer step per scheduled batch")
         allow_zero_accumulation = batch.get("_speco_allow_zero_accumulation") is True
         if accumulation_index == 0:
             self.optimizer.zero_grad(set_to_none=True)
@@ -8038,6 +8051,12 @@ class DrafterBaseTrainer:
 
         # Global token-mean loss, identical on every rank; used for guards and logging.
         loss = loss_dict["v_weight"] * vloss + loss_dict["p_weight"] * ploss
+        local_lattice_loss = None
+        if "lattice_loss_sum" in loss_dict:
+            local_lattice_loss, global_lattice_loss = self._normalize_lattice_loss(
+                loss_dict["lattice_loss_sum"], loss_dict["lattice_token_count"]
+            )
+            loss = loss + global_lattice_loss
         if not torch.isfinite(loss):
             logger.error(
                 f"Step {self.training_steps + 1}: non-finite drafter loss, "
@@ -8074,6 +8093,8 @@ class DrafterBaseTrainer:
         local_loss = local_loss_sum * float(reduce_world_size)
         if accumulation_steps == 1:
             local_loss = local_loss / denom
+        if local_lattice_loss is not None:
+            local_loss = local_loss + local_lattice_loss * float(reduce_world_size)
         backward_ts = training_stage_clock(self)
         local_loss.backward()
         if self._is_ep_active():

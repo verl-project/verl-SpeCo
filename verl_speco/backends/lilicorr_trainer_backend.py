@@ -275,16 +275,28 @@ class LiLiCorrTrainerBackend(DFlashTrainerBackend):
         ``lilicorr.*`` head would leave part of the lattice head randomly
         initialized.
         """
-        model_keys = {
-            key for key in draft_model.state_dict() if key.startswith("lilicorr.")
+        head_state = {
+            key: tensor.shape
+            for key, tensor in draft_model.state_dict().items()
+            if key.startswith("lilicorr.")
         }
-        missing = sorted(key for key in model_keys if key not in normalized_state)
+        missing = sorted(head_state.keys() - normalized_state.keys())
         if missing:
             raise ValueError(
                 f"LiLiCorr checkpoint at {model_path} is missing lattice-head "
                 f"weights: {missing[:8]}{'...' if len(missing) > 8 else ''}. "
                 "The checkpoint must be a trained LiLiCorr drafter, not a plain "
                 "DFlash model."
+            )
+        mismatched = [
+            (key, tuple(shape), tuple(normalized_state[key].shape))
+            for key, shape in head_state.items()
+            if normalized_state[key].shape != shape
+        ]
+        if mismatched:
+            raise ValueError(
+                f"LiLiCorr checkpoint at {model_path} has mismatched lattice-head "
+                f"weight shapes (key, expected, actual): {mismatched[:8]}"
             )
 
     def _build_fallback_config(self, target_hf_config):
