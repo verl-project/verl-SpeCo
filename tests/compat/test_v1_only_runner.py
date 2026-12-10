@@ -72,14 +72,20 @@ def _load_runner(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "rollout, training", [(False, False), (True, False), (True, True)]
+    "rollout, training, mode",
+    [
+        (False, False, "sync"),
+        (True, False, "sync"),
+        (True, True, "sync"),
+        (True, False, "separate_async"),
+    ],
 )
 def test_original_recipe_flags_reach_correct_runner(
-    upstream, monkeypatch, rollout, training
+    upstream, monkeypatch, rollout, training, mode
 ):
     config = OmegaConf.create(
         {
-            "trainer": {"use_v1": False, "v1": {"trainer_mode": "sync"}},
+            "trainer": {"use_v1": False, "v1": {"trainer_mode": mode}},
             "transfer_queue": {"enable": False},
             "actor_rollout_ref": {
                 "rollout": {
@@ -94,6 +100,8 @@ def test_original_recipe_flags_reach_correct_runner(
             "algorithm": {},
         }
     )
+    check_sync_api = Mock()
+    monkeypatch.setattr(compat, "validate_v1_sync_trainer_api", check_sync_api)
     monkeypatch.setattr(main, "configure_compile_cache_runtime_env", lambda _: {})
     monkeypatch.setattr(main, "configure_drafter_runtime_env", lambda _: {})
     monkeypatch.setattr(main, "drafter_diagnostic_env", dict)
@@ -131,6 +139,10 @@ def test_original_recipe_flags_reach_correct_runner(
 
     upstream.run_ppo = run_ppo
     main.run(config)
+    if rollout and mode == "sync":
+        check_sync_api.assert_called_once_with()
+    else:
+        check_sync_api.assert_not_called()
 
 
 def test_native_v1_baseline_ignores_specopd_with_drafter_disabled(upstream):
@@ -144,6 +156,29 @@ def test_native_v1_baseline_ignores_specopd_with_drafter_disabled(upstream):
     assert config.trainer.use_v1 and config.transfer_queue.enable
     assert "drafter" not in config.actor_rollout_ref.rollout
     assert "speco" not in config
+
+
+def test_explicit_native_v1_ignores_broken_v0_and_speco_api_checks(
+    upstream, monkeypatch
+):
+    config = OmegaConf.load(Path(main.__file__).parent / "config" / "speco_base.yaml")
+    OmegaConf.update(config, "trainer.use_v1", True, force_add=True)
+    OmegaConf.update(config, "transfer_queue.enable", False, force_add=True)
+    broken_v0_import = Mock(side_effect=ModuleNotFoundError(name="v0_only_dependency"))
+    monkeypatch.setattr(compat, "import_optional_verl_module", broken_v0_import)
+    check_sync_api = Mock()
+    monkeypatch.setattr(compat, "validate_v1_sync_trainer_api", check_sync_api)
+    upstream.run_ppo = create_autospec(lambda config, task_runner_class: None)
+
+    main.run(config)
+
+    upstream.run_ppo.assert_called_once_with(
+        config, task_runner_class=upstream.TaskRunnerV1
+    )
+    assert config.transfer_queue.enable
+    broken_v0_import.assert_not_called()
+    compat.check_compatible_verl.assert_not_called()
+    check_sync_api.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -316,9 +351,11 @@ def test_imported_release_selects_api_contract(
     check.assert_called_once_with(expected)
 
 
-def test_v1_sync_api_checks_how_driver_calls_methods(upstream, monkeypatch):
+@pytest.mark.parametrize("mode", ["sync", " SYNC "])
+def test_v1_sync_api_checks_how_driver_calls_methods(upstream, monkeypatch, mode):
     class Trainer:
-        def init(self, optional=None):
+        @classmethod
+        def init(cls, optional=None):
             pass
 
         def fit(self, *, manager):
@@ -334,10 +371,20 @@ def test_v1_sync_api_checks_how_driver_calls_methods(upstream, monkeypatch):
         compat.V1_VERSION_RANGE,
         ((name, ("PPOTrainerSync",)),),
     )
-    missing = compat._missing_required_api(compat.V1_VERSION_RANGE)
-    assert len(missing) == 1 and "PPOTrainerSync.fit" in missing[0]
-    Trainer.fit = lambda self, renamed, optional=None: None
     assert compat._missing_required_api(compat.V1_VERSION_RANGE) == ()
+
+    config = OmegaConf.load(Path(main.__file__).parent / "config" / "speco_base.yaml")
+    config.actor_rollout_ref.rollout.drafter.enable = True
+    OmegaConf.update(config, "trainer.v1.trainer_mode", mode, force_add=True)
+    upstream.run_ppo = Mock()
+    with pytest.raises(ValueError, match=r"PPOTrainerSync\.fit"):
+        main.run(config)
+    upstream.run_ppo.assert_not_called()
+    sys.modules["ray"].remote.assert_not_called()
+
+    Trainer.fit = staticmethod(lambda renamed, optional=None: None)
+    del Trainer.close_dataloaders
+    compat.validate_v1_sync_trainer_api()
 
 
 @pytest.mark.parametrize(

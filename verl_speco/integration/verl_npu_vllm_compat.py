@@ -104,6 +104,15 @@ def _patch_uses_fused_moe(source: str) -> bool:
             return True
         if isinstance(node, ast.Attribute) and node.attr == "FusedMoE":
             return True
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value == "FusedMoE"
+        ):
+            return True
     return False
 
 

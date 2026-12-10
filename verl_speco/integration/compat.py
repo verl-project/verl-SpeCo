@@ -220,25 +220,36 @@ def _missing_required_api(
         for symbol in symbols:
             if not hasattr(module, symbol):
                 missing.append(f"{module_name}.{symbol}")
-            elif release_version == V1_VERSION_RANGE and symbol == "PPOTrainerSync":
-                # Check the positional calls the sync driver makes. Accept additional
-                # optional arguments, decorators and renamed positional parameters.
-                for method, args in (
-                    ("init", ()),
-                    ("fit", (None,)),
-                    ("close_dataloaders", ()),
-                ):
-                    fn = getattr(module.PPOTrainerSync, method, None)
-                    if not callable(fn):
-                        missing.append(
-                            f"{module_name}.{symbol}.{method} (not callable)"
-                        )
-                        continue
-                    try:
-                        inspect.signature(fn).bind(None, *args)
-                    except (TypeError, ValueError) as exc:
-                        missing.append(f"{module_name}.{symbol}.{method} ({exc})")
     return tuple(missing)
+
+
+def validate_v1_sync_trainer_api() -> None:
+    """Check the installed trainer calls used by the SpeCo V1 sync driver."""
+    from verl.trainer.ppo.v1 import PPOTrainerSync
+
+    for method, args in (
+        ("init", ()),
+        ("fit", (None,)),
+        ("close_dataloaders", ()),
+    ):
+        fn = getattr(PPOTrainerSync, method, None)
+        if method == "close_dataloaders" and fn is None:
+            continue
+        if not callable(fn):
+            raise ValueError(f"PPOTrainerSync.{method} must be callable for SpeCo sync")
+        # Class methods are already bound. Static methods receive only the call arguments.
+        descriptor = inspect.getattr_static(PPOTrainerSync, method, None)
+        call_args = (
+            args
+            if isinstance(descriptor, (classmethod, staticmethod))
+            else (None, *args)
+        )
+        try:
+            inspect.signature(fn).bind(*call_args)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"PPOTrainerSync.{method} is incompatible with the SpeCo sync call ({exc})"
+            ) from exc
 
 
 def _version_matches_release(version: str | None, allowed_version: str) -> bool:

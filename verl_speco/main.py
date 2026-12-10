@@ -340,9 +340,9 @@ def run(config) -> None:
     from verl_speco.integration.compat import (
         check_compatible_verl,
         resolve_task_runner_api,
+        validate_v1_sync_trainer_api,
     )
 
-    check_compatible_verl()
     auto_set_device(config)
     migrate_legacy_reward_impl = getattr(main_ppo, "migrate_legacy_reward_impl", None)
     if migrate_legacy_reward_impl is not None:
@@ -351,12 +351,19 @@ def run(config) -> None:
         config = migrate_legacy_reward_impl(config)
 
     bypass = should_bypass_speco(config)
-    runner_api = resolve_task_runner_api(main_ppo)
+    # An explicit native V1 recipe does not need an importable V0 shim.
+    use_v1 = _config_get(config, "trainer", "use_v1", default=False)
+    native_v1 = (
+        bypass and use_v1 and getattr(main_ppo, "TaskRunnerV1", None) is not None
+    )
+    if not bypass:
+        check_compatible_verl()
+    runner_api = None if native_v1 else resolve_task_runner_api(main_ppo)
     if not bypass:
         from verl_speco.specopd_config import validate_specopd_runner
 
         validate_specopd_runner(config, runner_api)
-    if runner_api == "v1-only":
+    if native_v1 or runner_api == "v1-only":
         from omegaconf import OmegaConf
 
         if not bypass:
@@ -372,7 +379,7 @@ def run(config) -> None:
             _config_get(config, "transfer_queue", "enable") is False
         ):
             logger.warning(
-                "Detected V1-only verl; enabling trainer.use_v1 and transfer_queue.enable before Ray initialization"
+                "Enabling trainer.use_v1 and transfer_queue.enable before Ray initialization for the V1 runner"
             )
         OmegaConf.update(config, "trainer.use_v1", True, force_add=True)
         OmegaConf.update(config, "transfer_queue.enable", True, force_add=True)
@@ -401,6 +408,15 @@ def run(config) -> None:
         else:
             main_ppo.run_ppo(config)
         return
+
+    if runner_api == "v1-only" or (runner_api == "0.9" and use_v1):
+        from verl_speco.trainer.v1.factory import normalize_v1_trainer_mode
+
+        trainer_mode = str(
+            _config_get(config, "trainer", "v1", "trainer_mode", default="sync")
+        )
+        if normalize_v1_trainer_mode(trainer_mode) == "sync":
+            validate_v1_sync_trainer_api()
 
     import ray
 

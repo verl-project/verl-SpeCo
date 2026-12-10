@@ -464,6 +464,8 @@ def test_fsdp_training_output_release_preserves_forward_only(monkeypatch) -> Non
     [
         ("from vllm.model_executor.layers.fused_moe import FusedMoE as Legacy", True),
         ("get_loader(module.FusedMoE)", True),
+        ('getattr(module, "FusedMoE").weight_loader', True),
+        ('getattr(module, "FusedMoEConfig")', False),
         ('"""FusedMoE"""\n# from vllm import FusedMoE\nraise AssertionError()', False),
         ("class FusedMoEConfig: pass", False),
     ],
