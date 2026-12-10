@@ -35,6 +35,7 @@ def test_factory_lists_every_supported_algorithm() -> None:
         "EAGLE3",
         "DFLASH",
         "DFLASH2",
+        "DSPINE",
         "DSPARK",
         "DSV4_DSPARK",
         "DOMINO",
@@ -65,6 +66,7 @@ def test_factory_rejects_unknown_algorithm_before_importing_a_backend() -> None:
         ("domino", {}, "dflash_aux"),
         # DFlash2 is likewise a DFlash variant on the same context layers.
         ("DFLASH2", {}, "dflash_aux"),
+        ("DSPINE", {}, "dflash_aux_plus_last"),
         ("dflash2", {}, "dflash_aux"),
         ("DSPARK", {}, "dflash_aux_plus_last"),
         ("DSPARK", {"dspark_l1_loss_alpha": 0.0}, "dflash_aux"),
