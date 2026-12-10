@@ -638,6 +638,7 @@ class DrafterBaseTrainer:
     _standalone_checkpoint_directory_lease: "StandaloneCheckpointDirectoryLease"
     _standalone_input_identity: dict[str, Any] | None
     _standalone_input_fingerprint_provider: Callable[[], dict[str, Any]]
+    _standalone_val_store: Any
 
     def __init__(
         self,
