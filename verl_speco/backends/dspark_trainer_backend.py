@@ -649,36 +649,43 @@ class DSparkTrainingModel(DFlashTrainingModel):
                         "DSpark LK loss requires draft logits or log probabilities"
                     )
                 temperature = self.lk_temperature
-                draft_lk_probs = torch.softmax(draft_logit_proxy / temperature, dim=-1)
-                target_lk_probs = torch.softmax(
-                    target_logits.float() / temperature, dim=-1
-                )
-                if self.lk_loss_type == "adaptive_hybrid":
-                    acceptance, forward_kl, tv = adaptive_hybrid_loss_components(
-                        draft_lk_probs,
-                        target_lk_probs,
-                        target_lk_probs,
+                if self.lk_loss_type == "neg_log_overlap":
+                    with torch.no_grad():
+                        target_lk_log_probs = F.log_softmax(
+                            target_logits.float() / temperature, dim=-1
+                        )
+                    lk_loss = negative_log_overlap_loss(
+                        F.log_softmax(draft_logit_proxy / temperature, dim=-1),
+                        target_lk_log_probs,
                     )
-                    diagnostic_count = diagnostic_count + float(end - start)
-                    acceptance_sum = acceptance_sum + acceptance.sum()
-                    forward_kl_sum = forward_kl_sum + forward_kl.sum()
-                    tv_sum = tv_sum + tv.sum()
-                    weighted_forward_kl_sum = (
-                        weighted_forward_kl_sum + (forward_kl * weights_chunk).sum()
-                    )
-                    weighted_tv_sum = weighted_tv_sum + (tv * weights_chunk).sum()
+                    lk_sum = lk_sum + (lk_loss * weights_chunk).sum()
                 else:
-                    if self.lk_loss_type == "neg_log_overlap":
-                        lk_loss = negative_log_overlap_loss(
+                    draft_lk_probs = torch.softmax(
+                        draft_logit_proxy / temperature, dim=-1
+                    )
+                    target_lk_probs = torch.softmax(
+                        target_logits.float() / temperature, dim=-1
+                    )
+                    if self.lk_loss_type == "adaptive_hybrid":
+                        acceptance, forward_kl, tv = adaptive_hybrid_loss_components(
                             draft_lk_probs,
                             target_lk_probs,
+                            target_lk_probs,
                         )
+                        diagnostic_count = diagnostic_count + float(end - start)
+                        acceptance_sum = acceptance_sum + acceptance.sum()
+                        forward_kl_sum = forward_kl_sum + forward_kl.sum()
+                        tv_sum = tv_sum + tv.sum()
+                        weighted_forward_kl_sum = (
+                            weighted_forward_kl_sum + (forward_kl * weights_chunk).sum()
+                        )
+                        weighted_tv_sum = weighted_tv_sum + (tv * weights_chunk).sum()
                     else:
                         lk_loss = negative_log_acceptance_loss(
                             draft_lk_probs,
                             target_lk_probs,
                         )
-                    lk_sum = lk_sum + (lk_loss * weights_chunk).sum()
+                        lk_sum = lk_sum + (lk_loss * weights_chunk).sum()
 
             if confidence_enabled:
                 # The head must predict the acceptance the *served* proposal

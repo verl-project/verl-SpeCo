@@ -116,6 +116,7 @@ def test_eagle3_lk_metrics_ignore_log_cadence(standalone_metrics, lk_loss_type):
         target_model=lambda x: torch.zeros(1, 2, 3),
         _compute_target_p_padded=lambda **kw: (torch.full((1, 3, 3), 1/3), torch.ones(1, 3)),
         _compute_target_acceptance_p_padded=lambda **kw: torch.full((1, 3, 3), 1/3),
+        _compute_target_acceptance_logp_padded=lambda **kw: torch.full((1, 3, 3), -math.log(3)),
     )
     if standalone_metrics is not None:
         backend.enable_standalone_training_metrics = standalone_metrics

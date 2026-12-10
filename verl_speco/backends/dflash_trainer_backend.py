@@ -500,20 +500,31 @@ class DFlashTrainingModel(nn.Module):
     ) -> tuple[torch.Tensor, ...]:
         """Chunked LK terms: (acc_sum, kl_sum, tv_sum, weighted_a, weighted_b).
 
-        For ``alpha`` only ``weighted_a`` (weighted -log acceptance) is set. For
-        ``adaptive_hybrid``, ``weighted_a``/``weighted_b`` are the weighted forward
-        KL / TV sums that the caller blends with the global mean acceptance.
+        For ``alpha`` and ``neg_log_overlap`` only ``weighted_a`` (weighted
+        ``-log`` acceptance / overlap) is set. For ``adaptive_hybrid``,
+        ``weighted_a``/``weighted_b`` are the weighted forward KL / TV sums that
+        the caller blends with the global mean acceptance.
         """
         temperature = self.lk_temperature
         weights = weights.float()
         zero = weights.new_zeros(())
-        draft_probs = torch.softmax(
-            F.linear(draft_hidden, lm_head_weight).float() / temperature, dim=-1
-        )
+        draft_logits = F.linear(draft_hidden, lm_head_weight).float() / temperature
         with torch.no_grad():
-            target_probs = torch.softmax(
-                F.linear(target_hidden, lm_head_weight).float() / temperature, dim=-1
+            target_logits = (
+                F.linear(target_hidden, lm_head_weight).float() / temperature
             )
+        if self.lk_loss_type == "neg_log_overlap":
+            with torch.no_grad():
+                target_log_probs = F.log_softmax(target_logits, dim=-1)
+            lk_loss = negative_log_overlap_loss(
+                F.log_softmax(draft_logits, dim=-1),
+                target_log_probs,
+            )
+            return zero, zero, zero, (lk_loss * weights).sum(), zero
+
+        draft_probs = torch.softmax(draft_logits, dim=-1)
+        with torch.no_grad():
+            target_probs = torch.softmax(target_logits, dim=-1)
         if self.lk_loss_type == "adaptive_hybrid":
             acceptance, forward_kl, tv = adaptive_hybrid_loss_components(
                 draft_probs, target_probs, target_probs
@@ -525,10 +536,7 @@ class DFlashTrainingModel(nn.Module):
                 (forward_kl * weights).sum(),
                 (tv * weights).sum(),
             )
-        if self.lk_loss_type == "neg_log_overlap":
-            lk_loss = negative_log_overlap_loss(draft_probs, target_probs)
-        else:
-            lk_loss = negative_log_acceptance_loss(draft_probs, target_probs)
+        lk_loss = negative_log_acceptance_loss(draft_probs, target_probs)
         return zero, zero, zero, (lk_loss * weights).sum(), zero
 
     def _dpace_weight_mask(
