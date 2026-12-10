@@ -62,6 +62,14 @@ from verl_speco.integration.drafter_config_env import (
 )
 from verl_speco.trainer.checkpoint import trim_process_host_memory
 
+from verl_speco.integration.dflash2_contract import (
+    DFLASH2_RUNTIME_KEYS as _DFLASH2_RUNTIME_KEYS,
+    DFLASH2_SERVABLE_ARCHITECTURES as _DFLASH2_SERVABLE_ARCHITECTURES,
+    DFLASH_SERVABLE_ARCHITECTURES as _DFLASH_SERVABLE_ARCHITECTURES,
+    load_dflash_drafter_config as _load_vllm_dflash_drafter_config,
+    resolve_dflash2_block_size as _resolve_dflash2_block_size,
+    validate_dflash2_drafter_config as _validate_shared_dflash2_drafter_config,
+)
 from verl_speco.integration.verify_trace import TRACE_KEY
 
 logger = logging.getLogger(__file__)
@@ -964,25 +972,6 @@ def _drafter_algorithm(drafter_cfg: dict[str, Any]) -> str:
     )
 
 
-# Draft architectures vLLM can serve through its DFlash speculative path.
-# vLLM registers DFlash2DraftModel; trainer-only architecture aliases are excluded.
-_DFLASH2_SERVABLE_ARCHITECTURES = frozenset({"DFlash2DraftModel"})
-_DFLASH_SERVABLE_ARCHITECTURES = frozenset(
-    {"DFlashDraftModel", *_DFLASH2_SERVABLE_ARCHITECTURES}
-)
-# Hyperparameters vLLM's DFlash2 draft (qwen3_dflash2.py) indexes straight out of
-# ``dflash_config`` when it builds the model; a missing key is a KeyError deep in
-# engine startup, so the checkpoint contract is checked up front instead.
-# Superset lists of the nested-key contract live in
-# verl_speco/models/dflash2/configuration_dflash2.py (_NESTED_DFLASH_KEYS) and
-# verl_speco/convert_speculators_dflash2.py (_DFLASH2_KEYS); they cannot be
-# imported here because this module must stay importable without transformers.
-_DFLASH2_RUNTIME_KEYS = (
-    "conv_kernel_size",
-    "conv_group_size",
-    "selector_rank",
-    "selector_top_k",
-)
 # vLLM module that carries the DFlash2 draft class; its presence is the
 # capability probe for DFlash2 rollout (vllm-project/vllm#52816, v0.28.0+).
 _VLLM_DFLASH2_MODULE = "vllm.model_executor.models.qwen3_dflash2"
@@ -1067,31 +1056,6 @@ def _assert_vllm_supports_dflash2() -> None:
         )
 
 
-def _dflash2_config_value(config: dict[str, Any], key: str) -> Any:
-    """Read a DFlash2 knob from the checkpoint config, top level first."""
-    return _first_present(
-        _get_nested(config, (key,), None),
-        _get_nested(config, ("dflash_config", key), None),
-    )
-
-
-def _resolve_dflash2_block_size(
-    drafter_cfg: dict[str, Any], config: dict[str, Any] | None
-) -> int | None:
-    """The trained DFlash2 conv block size.
-
-    ``drafter.training.dflash2_block_size`` wins over the checkpoint's
-    ``dflash_config`` (the trainer pins its convolutions to the former); both
-    the vLLM and the SGLang block-size validators resolve through here so the
-    precedence cannot drift between engines.
-    """
-    training_cfg = drafter_cfg.get("training") or {}
-    block_size = _positive_int_or_none(training_cfg.get("dflash2_block_size"))
-    if block_size is None and config is not None:
-        block_size = _positive_int_or_none(_dflash2_config_value(config, "block_size"))
-    return block_size
-
-
 def _validate_vllm_dflash2_block_size(
     config: dict[str, Any] | None,
     drafter_cfg: dict[str, Any],
@@ -1118,21 +1082,6 @@ def _validate_vllm_dflash2_block_size(
         )
 
 
-def _load_vllm_dflash_drafter_config(spec_model_path: Any) -> dict[str, Any] | None:
-    if not spec_model_path:
-        return None
-    config_path = os.path.join(os.fspath(spec_model_path), "config.json")
-    if not os.path.exists(config_path):
-        return None
-    try:
-        with open(config_path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except json.JSONDecodeError as exc:
-        raise ValueError(
-            f"Invalid DFlash drafter config.json at {config_path}: {exc}"
-        ) from exc
-
-
 def _validate_vllm_dflash_drafter_config(
     spec_model_path: Any,
     algorithm: str = "DFLASH",
@@ -1152,24 +1101,9 @@ def _validate_vllm_dflash_drafter_config(
         # vLLM dispatches on the architecture: only the DFlash2 names reach the
         # draft class with the convolutions and the selector. A plain DFlash
         # checkpoint would load fine and silently serve without them.
-        if _DFLASH2_SERVABLE_ARCHITECTURES.isdisjoint(architectures):
-            raise ValueError(
-                f"{engine} DFLASH2 requires actor_rollout_ref.rollout.drafter.model_path to point "
-                "to a DFlash2 drafter checkpoint with architectures in "
-                f"{sorted(_DFLASH2_SERVABLE_ARCHITECTURES)}; got architectures={architectures!r} "
-                f"from {config_path}. Use speculative_algorithm=DFLASH for a plain DFlash drafter."
-            )
-        missing = [
-            key
-            for key in _DFLASH2_RUNTIME_KEYS
-            if _dflash2_config_value(config, key) is None
-        ]
-        if missing:
-            raise ValueError(
-                f"{engine} DFLASH2 requires the drafter config.json to carry the DFlash2 "
-                f"hyperparameters {list(_DFLASH2_RUNTIME_KEYS)} (top level or under dflash_config); "
-                f"missing {missing} in {config_path}."
-            )
+        _validate_shared_dflash2_drafter_config(
+            spec_model_path, config=config, engine=engine
+        )
         return
     if algorithm == "DSPARK":
         if not _is_dspark_config(config):

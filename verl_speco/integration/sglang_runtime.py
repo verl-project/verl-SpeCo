@@ -35,6 +35,11 @@ import os
 import time
 from typing import Any, Optional, cast
 
+from verl_speco.integration.dflash2_contract import (
+    load_dflash_drafter_config as _load_dflash_drafter_config,
+    validate_dflash2_drafter_config as _validate_dflash2_drafter_config,
+    validate_sglang_dflash2_block_size as _validate_sglang_dflash2_block_size,
+)
 from verl_speco.integration.drafter_config_env import (
     SPECO_DRAFTER_CONFIG_ENV,
     clear_drafter_config_env,
@@ -1008,43 +1013,6 @@ def _assert_sglang_supports_dflash2() -> None:
         )
 
 
-def _validate_sglang_dflash2_block_size(
-    drafter_cfg: dict[str, Any],
-    spec_verify_tokens: Any,
-    config: dict[str, Any] | None = None,
-) -> None:
-    """Pin the DFlash2 block to SGLang's ``speculative_num_draft_tokens``.
-
-    Unlike vLLM (block = bonus token + ``num_speculative_tokens``), SGLang's
-    DFLASH worker uses ``speculative_num_draft_tokens`` directly as the block
-    size (``--speculative-dflash-block-size`` is an alias of it) and only logs a
-    warning when it disagrees with the checkpoint. A mismatched block makes the
-    trained convolutions index a layout they never saw, which reads as a merely
-    weak drafter, so refuse it up front.
-    """
-    from verl_speco.integration.vllm_runtime import (
-        _load_vllm_dflash_drafter_config,
-        _resolve_dflash2_block_size,
-    )
-
-    verify_tokens = _positive_int_or_none(spec_verify_tokens)
-    if verify_tokens is None:
-        return
-    if config is None:
-        config = _load_vllm_dflash_drafter_config(drafter_cfg.get("model_path"))
-    block_size = _resolve_dflash2_block_size(drafter_cfg, config)
-    if block_size is None:
-        return
-    if int(verify_tokens) != int(block_size):
-        raise ValueError(
-            "DFLASH2 rollout on SGLang requires actor_rollout_ref.rollout.drafter.rollout."
-            "spec_verify_tokens == block_size, since SGLang uses speculative_num_draft_tokens "
-            f"as the DFlash block size: got spec_verify_tokens={verify_tokens} but "
-            f"block_size={block_size} (from drafter.training.dflash2_block_size or the "
-            "checkpoint's dflash_config)."
-        )
-
-
 def _validate_sglang_dspark_config(drafter_cfg: dict[str, Any]) -> int:
     """Check the SpeCo gamma against the local SGLang DSpark checkpoint."""
     model_path = drafter_cfg.get("model_path")
@@ -1128,11 +1096,6 @@ def _server_args_overrides_from_drafter(
         # sglang; no tagged release ships it yet). Map the string here and
         # enforce the checkpoint/engine contract up front, mirroring
         # vllm_runtime.
-        from verl_speco.integration.vllm_runtime import (
-            _load_vllm_dflash_drafter_config,
-            _validate_vllm_dflash_drafter_config,
-        )
-
         _assert_sglang_supports_dflash2()
         if bool(training_cfg.get("collect_hidden_states_from_sgl")):
             # sglang main rejects return_hidden_states for the DFLASH worker
@@ -1146,12 +1109,11 @@ def _server_args_overrides_from_drafter(
                 "actor_rollout_ref.rollout.drafter.training.collect_hidden_states_from_sgl=false "
                 "and collect_hidden_states_from_old_logprob=true instead."
             )
-        drafter_checkpoint_config = _load_vllm_dflash_drafter_config(
+        drafter_checkpoint_config = _load_dflash_drafter_config(
             drafter_cfg.get("model_path")
         )
-        _validate_vllm_dflash_drafter_config(
+        _validate_dflash2_drafter_config(
             drafter_cfg.get("model_path"),
-            algorithm="DFLASH2",
             config=drafter_checkpoint_config,
             engine="SGLang",
         )

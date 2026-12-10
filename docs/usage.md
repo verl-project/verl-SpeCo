@@ -596,6 +596,107 @@ normalized feature store. The Ray standalone launcher can consume this directory
 Use a new output directory instead of appending to older normalized datasets.
 The old `vllm_hidden_states_generate` entry remains available for token-replay inputs.
 
+#### Standalone SGLang DFlash2 rollout-and-capture (Experimental)
+
+`standalone_data_generation.task=sglang_rollout_hidden` collects aligned DFlash2
+target auxiliary hidden states directly during native SGLang speculative rollout
+and writes an append-safe `torch_shard` feature store consumable by
+`verl_speco.draft_train_launcher`.
+
+> **Experimental dependency**: This mode requires an SGLang build with DFlash2
+> rejection-sampling support (`sgl-project/sglang#52791`, currently unmerged;
+> tested against `qwen-optimize-dflash2-rs` @ `e65a541ea5` / `545e98b`)
+> plus an opt-in prefill/verify trace-capture hook (`npu_dflash2_feature_capture`)
+> that writes atomic `.tmp` -> `.pt` segment files under `DFLASH2_FEATURE_TRACE_DIR`
+> synchronously before `/generate` returns.
+>
+> Match `sglang.trace_id_delivery` to the server capture hook you deploy:
+> - `custom_params` (default): for hooks reading `sampling_params.custom_params.speco_dflash2_trace_id`
+>   (e.g. `sglang-e65a541-dflash2-capture.patch`, attached/documented in
+>   `https://github.com/verl-project/verl-SpeCo/pull/178`).
+> - `rid`: for hooks matching the top-level request `rid` (`speco-feature-<32hex>`).
+>   Pass `standalone_data_generation.sglang.trace_id_delivery=rid` when using a
+>   `rid`-based capture hook.
+>
+> Until the capture hook is upstreamed into SGLang, treat this task as experimental.
+
+Start one or more SGLang servers with synchronous scheduling, radix cache disabled,
+and a shared `DFLASH2_FEATURE_TRACE_DIR` visible to the generator process. Set
+`SGLANG_OPT_DFLASH_NPU_ROW_FALLBACK=1` when matching `expected_rs_filter=split_rows`
+(leaving it unset reports `rs_filter=off`, in which case pass
+`standalone_data_generation.sglang.expected_rs_filter=off`):
+
+```bash
+export DFLASH2_FEATURE_TRACE_DIR=/shared/sglang-dflash2-traces
+export SGLANG_OPT_DFLASH_NPU_ROW_FALLBACK=1
+mkdir -p "$DFLASH2_FEATURE_TRACE_DIR"
+
+python -m sglang.launch_server \
+  --model-path /models/Qwen3-8B \
+  --speculative-algorithm DFLASH \
+  --speculative-draft-model-path /models/Qwen3-8B-DFlash2 \
+  --speculative-num-draft-tokens 8 \
+  --speculative-use-rejection-sampling \
+  --disable-radix-cache \
+  --disable-overlap-schedule \
+  --host 0.0.0.0 --port 19811
+```
+
+Then run the standalone generator against those endpoints:
+
+```bash
+python -m verl_speco.standalone_data_generate \
+  standalone_data_generation.task=sglang_rollout_hidden \
+  standalone_data_generation.input_path=/data/prompts.jsonl \
+  standalone_data_generation.output_path=/data/dflash2_store \
+  standalone_data_generation.on_error=skip \
+  'standalone_data_generation.sglang.endpoints=[http://host1:19811,http://host2:19811]' \
+  standalone_data_generation.sglang.trace_dir=/shared/sglang-dflash2-traces \
+  standalone_data_generation.sglang.target_model_path=/models/Qwen3-8B \
+  standalone_data_generation.sglang.draft_model_path=/models/Qwen3-8B-DFlash2 \
+  standalone_data_generation.sglang.expected_rs_filter=split_rows
+```
+
+Key configuration and operational notes:
+- **Capability handshake**: On startup, the client validates `/server_info` on
+  every endpoint (rejecting `dflash2_feature_capture: false`) and, when
+  `sglang.probe_capture_on_start=true` (default), sends a minimal targeted
+  prefill+verify probe per endpoint to verify that the capture hook,
+  `trace_id_delivery`, `expected_rs_filter`, and shared `trace_dir` mount all
+  work before initializing output state or processing the dataset.
+- **ID delivery modes**: Use `sglang.trace_id_delivery=custom_params` (default)
+  for capture patches reading `sampling_params.custom_params.speco_dflash2_trace_id`,
+  or `rid` for legacy hooks matching the request `rid`.
+- **Cross-container / mount paths**: `sglang.verify_server_paths=true` compares
+  local checkpoint paths against `/server_info`. Set `verify_server_paths=false`
+  when the generator and SGLang server run in different containers or mount
+  namespaces. Changing `trace_dir`, `trace_id_delivery`, `trace_ready_timeout`,
+  or `probe_capture_on_start` does not invalidate resume fingerprints.
+- **Input schema**: Inputs are parsed by `verl_speco.producer.input_reader`, so
+  every row must carry a valid `prompt` string or `conversations` chat list
+  (optionally with `tools`, which are rendered identically to `task=hidden`).
+  Pre-tokenized `prompt_ids` are passed through directly when present alongside
+  `prompt`/`conversations`; rows containing only `prompt_ids` without a prompt
+  field are rejected by the input reader.
+- **Filtering, trace retention, and shard sizing**:
+  - `sglang.max_sequence_length` defaults to `4096`. Samples exceeding the limit
+    or finishing before `min_verify_rounds` / `min_supervised_tokens` raise
+    `SampleFilteredError` without triggering HTTP retries; use `on_error=skip`
+    on uncurated datasets (or `ignore_eos=true` / `min_verify_rounds=0`) so
+    short completions do not abort the run.
+  - `sglang.trace_ready_timeout` (default `2.0`s) tolerates brief shared-filesystem
+    (NFS/Lustre) visibility lag while assuming synchronous atomic `.tmp` -> `.pt`
+    writes on the server. Failed retry attempts clean up their prior `capture_id`
+    directory; set `keep_failed_traces=false` (or periodically prune stale
+    `speco-feature-*` folders, including any late-written directories from
+    timed-out requests) on long-running jobs.
+  - `sglang.max_samples_per_shard` defaults to `8` to balance append-safe
+    resume granularity against shard memory footprint (at 4096 tokens on
+    Qwen3-8B with 5 BF16 aux layers, 8 samples is ~1.28 GiB/shard, and the
+    trainer caches `FEATURE_STORE_SHARD_CACHE_MAX=2` shards per rank).
+  - Floating-point hidden dtypes `bfloat16` (recommended), `float16`, and
+    `float32` are accepted as long as all segments of a sample share one dtype.
+
 A bounded worker pool overlaps requests and file handling. Hidden extraction releases
 HTTP request slots before file handling and uses twice as many workers as request
 slots. The file backend moves the connector's original safetensors into the dataset;
