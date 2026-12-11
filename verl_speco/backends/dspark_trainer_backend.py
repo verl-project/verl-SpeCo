@@ -983,7 +983,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
     def forward(
         self,
         input_ids: torch.Tensor,
-        hidden_states_list: list[torch.Tensor],
+        hidden_states_list: torch.Tensor | list[torch.Tensor],
         loss_mask: torch.Tensor,
         lm_head_weight: torch.Tensor,
         target_last_hidden_states: Optional[torch.Tensor] = None,
@@ -2484,11 +2484,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
         if self.target_lm_head is None:
             raise ValueError("DSpark target_lm_head is not initialized")
 
-        draft_model = model.module if hasattr(model, "module") else model
         hidden_states = batch["hidden_states"]
-        num_context_layers = draft_model.draft_model.num_context_layers
-        per_layer_dim = hidden_states.shape[-1] // num_context_layers
-        hidden_states_list = list(hidden_states.split(per_layer_dim, dim=-1))
 
         target_norm_kwargs = {}
         if batch.get("last_hidden_state_norm") not in {
@@ -2558,7 +2554,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             target_norm_kwargs["capture_sample_coverage"] = True
         loss, accuracy, loss_pp, acc_pp, count_pp, diagnostics = model(
             input_ids=batch["input_ids"],
-            hidden_states_list=hidden_states_list,
+            hidden_states_list=hidden_states,
             loss_mask=batch["loss_mask"],
             lm_head_weight=self.target_lm_head.fc.weight,
             target_last_hidden_states=batch.get("target_last_hidden_states"),
