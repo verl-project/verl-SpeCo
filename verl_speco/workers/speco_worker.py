@@ -1785,7 +1785,11 @@ class SpecoWorker(Worker):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def set_global_step(
-        self, global_step: int, opd_drafter_revision: int | None = None
+        self,
+        global_step: int,
+        opd_drafter_revision: int | None = None,
+        *,
+        report_rollout_windows: bool = False,
     ):
         if (
             not self.enable_drafter
@@ -1797,11 +1801,14 @@ class SpecoWorker(Worker):
             return
         if opd_drafter_revision is not None:
             self.trainer.opd_drafter_revision = opd_drafter_revision
-        if self.last_global_step == global_step:
-            return
-        self.last_global_step = global_step
-        self.trainer.clear_pending_publish_state_dict()
-        self.trainer.increment_rl_step(global_step)
+        if self.last_global_step != global_step:
+            self.last_global_step = global_step
+            self.trainer.clear_pending_publish_state_dict()
+            self.trainer.increment_rl_step(global_step)
+        if report_rollout_windows:
+            return self.replica_rank, self.trainer.get_training_data_stats()[
+                "eligible_samples"
+            ]
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def save_checkpoint(
@@ -4050,6 +4057,14 @@ class SpecoWorker(Worker):
                 getattr(self, "config", None), ("rollout", "drafter", "training"), None
             )
             device = getattr(self, "device_name", "")
+            rolling_npu = (
+                device == "npu"
+                and training_cfg is not None
+                and parse_bool_setting(
+                    training_cfg.get("collect_hidden_states_from_rollout"),
+                    default=False,
+                )
+            )
             numpy_transport = (
                 device == "cuda"
                 and gpu_transfer_enabled(training_cfg, "gpu_publish_numpy_transport")
@@ -4069,14 +4084,16 @@ class SpecoWorker(Worker):
                     tensor_payload_bytes,
                 )
 
-                wire = encode_cpu_tensors(weights)
+                wire = encode_cpu_tensors(weights, compact_strided=rolling_npu)
                 if wire is not None:
                     wire_bytes = tensor_payload_bytes(weights)
             encode_s = time.perf_counter() - encode_started
             put_started = time.perf_counter()
             weights_ref = ray.put(wire if wire is not None else weights)
-            defer_host_reclaim = wire is not None and not getattr(
-                self.trainer, "_bubble_time_enabled", False
+            defer_host_reclaim = (
+                wire is not None
+                and not rolling_npu
+                and not getattr(self.trainer, "_bubble_time_enabled", False)
             )
             logger.warning(
                 "[drafter publish wire] step=%s encoding=%s entries=%s payload_bytes=%s encode_s=%.4f put_s=%.4f fallback_reason=%s",

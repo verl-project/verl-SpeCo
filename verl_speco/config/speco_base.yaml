@@ -272,6 +272,9 @@ actor_rollout_ref:
         vllm_capture_pending_policy: wait
         collect_hidden_states_from_sgl: false
         collect_hidden_states_from_old_logprob: false
+        # Ascend MRV2 rolling windows via the Uni-Agent rollout capture hook.
+        collect_hidden_states_from_rollout: false
+        rollout_hidden_node_local: false
         # SGLang does not apply the target final norm to captured aux states.
         # Keep this false unless training and serving consistently use pre-norm.
         allow_sglang_prenorm_last_layer: false

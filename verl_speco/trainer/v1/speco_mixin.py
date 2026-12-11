@@ -20,7 +20,7 @@ import inspect
 import json
 import logging
 import os
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 import tempfile
 import time
@@ -2174,6 +2174,7 @@ class SpecoV1Mixin(V1BubbleMixin):
         )
         for key in (
             *rollout_fields,
+            "_speco_rollout_hidden_session",
             PROPOSAL_KEY,
             "_verl_request_mean_accept_len",
             TRACE_KEY,
@@ -2388,6 +2389,30 @@ class SpecoV1Mixin(V1BubbleMixin):
             self.config.actor_rollout_ref.rollout.get("drafter", {}).get("training", {})
             or {}
         )
+        if reference_training.get("collect_hidden_states_from_rollout", False):
+            if int(getattr(self, "local_trigger_step", 0)) != 0:
+                return super()._compute_old_log_prob(batch, metrics)
+            from verl_speco.trainer.v1.online_rollout_ingest import (
+                collect_rollout_hidden,
+                prefetch_rollout_hidden,
+            )
+
+            if reference_training.get("rollout_hidden_node_local", False):
+                from contextlib import closing
+
+                with closing(
+                    prefetch_rollout_hidden(self, batch, metrics)
+                ) as collection:
+                    next(collection, None)
+                    actor_started = time.perf_counter()
+                    result = super()._compute_old_log_prob(batch, metrics)
+                    metrics["timing_s/green_oldlogprob_actor"] = (
+                        time.perf_counter() - actor_started
+                    )
+                    next(collection, None)
+                    return result
+            collect_rollout_hidden(self, batch, metrics)
+            return super()._compute_old_log_prob(batch, metrics)
         parent_computed = rollout_reference_enabled(reference_training)
         parent_result = batch if _reference_resume else None
         if parent_computed and not _reference_resume:
@@ -3076,22 +3101,35 @@ class SpecoV1Mixin(V1BubbleMixin):
             worker.restore_model_from_cpu(local_step)
             worker.clear_cpu_model(local_step)
 
-    def _speco_start_target_lm_head_weight_sync(self, training_plan):
+    def _speco_start_target_lm_head_weight_sync(
+        self,
+        training_plan=None,
+        *,
+        history_capture: bool = False,
+        capture_metrics: dict[str, Any] | None = None,
+    ):
         from verl_speco.trainer.speco_ray_trainer import SpecoRayPPOTrainer
 
-        start = SpecoRayPPOTrainer._speco_start_target_lm_head_weight_sync
-        if not self._speco_v1_opd_config() or (
-            training_plan is not None and not training_plan.launch
+        policy: AbstractContextManager = nullcontext()
+        if self._speco_v1_opd_config() and (
+            training_plan is None or training_plan.launch
         ):
-            return start(self, training_plan)
-        # Separate-async's final local update sees a newer actor. Export the
-        # head from the same proximal snapshot that produced the features.
-        if self._speco_rollout_idle_worker_enabled():
-            raise ValueError("Draft-OPD proximal head export requires sync execution")
-        if self.__dict__.get("_speco_v1_opd_head_version") == int(self.global_steps):
-            return start(self, training_plan)
-        with self._speco_v1_old_policy():
-            return start(self, training_plan)
+            # Export the head from the same proximal snapshot as the features.
+            if self._speco_rollout_idle_worker_enabled():
+                raise ValueError(
+                    "Draft-OPD proximal head export requires sync execution"
+                )
+            if self.__dict__.get("_speco_v1_opd_head_version") != int(
+                self.global_steps
+            ):
+                policy = self._speco_v1_old_policy()
+        with policy:
+            return SpecoRayPPOTrainer._speco_start_target_lm_head_weight_sync(
+                cast(SpecoRayPPOTrainer, self),
+                training_plan,
+                history_capture=history_capture,
+                capture_metrics=capture_metrics,
+            )
 
     def speco_set_global_step(self, global_step):
         worker = self._require_speco_worker_group()

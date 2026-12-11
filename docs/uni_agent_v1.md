@@ -1,29 +1,53 @@
-# Uni-Agent V1 co-training on Ascend
+# Uni-Agent V1 rollout window prefetch on Ascend
 
-Last updated: 12/09/2026
+Last updated: 12/11/2026
 
-The two-node DSpark runs use the Uni-Agent task runner and the SpeCo V1
-synchronous trainer. Use two nodes with 16 Ascend dies per node, Actor TP4,
-PP1 and CP2, and vLLM-Ascend TP4. Supply the Uni-Agent runtime, datasets,
-target model, and vLLM-compatible draft checkpoint through your launcher.
+This opt-in DSpark recipe uses two Ascend A3 nodes with 16 dies each,
+Actor TP4/PP1/CP2 and vLLM-Ascend TP4. The reference deployment uses
+verl 0.9.1, Uni-Agent's `AgentFrameworkRolloutAdapter`, the
+`uni_agent.framework.task_runner.run_task` task runner and the MRV2 model
+runner. The capture path expects five auxiliary layers and one final
+layer, each 5,120 elements wide in BF16.
 
-## Actor hidden collection
+## Launch setup
 
-CP2 capture is experimental and requires static THD inputs with
-`use_remove_padding=true`, PP1, and TP greater than 1 with sequence
-parallelism. The V1 trainer sends the sparse hidden rows using Ray ObjectRefs.
+Provide the model, compatible DSpark checkpoint and dataset through the
+Uni-Agent launcher. On each node, stage private copies of the Uni-Agent
+and verl Python packages before importing either one. Point the following
+command at the package directories on the job's Python path.
 
-Set these keys under `actor_rollout_ref.rollout.drafter.training` in the
-composed config.
+```bash
+python -m verl_speco.integration.uni_agent_rollout_bridge \
+  --uni-agent "$UNI_AGENT_ROOT/uni_agent" --verl "$VERL_ROOT/verl"
+```
+
+The helper edits the staged session and vLLM server sources. It carries
+the session ID into the trajectory and binds each request to the target
+revision at admission. It checks both source layouts before writing.
+Use a job-specific directory on node-local storage with the same path on
+both nodes. Set `SPECO_ONLINE_ROLLOUT_HIDDEN_DIR` to this path in the
+driver and Ray worker environments. The reference image also uses
+deployment-specific verl gradient scaling, TransferQueue storage and
+vLLM-Ascend compatibility patches.
+
+Use V1 `colocate_async` with `parameter_sync_step=1`, PPO vanilla loss,
+`algorithm.rollout_correction.bypass_mode=false`, rollout log probabilities
+and prefix caching enabled. Enable online DSpark training and set these
+keys under `actor_rollout_ref.rollout.drafter.training`.
 
 ```yaml
-collect_hidden_states_from_old_logprob: true
+collect_hidden_states_from_rollout: true
+collect_hidden_states_from_old_logprob: false
+collect_hidden_states_from_vllm: false
+rollout_hidden_node_local: true
 use_data_buffer: true
-sample_last_n_steps: 2
+sample_last_n_steps: 1
+collect_interval_steps: 1
+training_interval_steps: 2
 hidden_state_window_tokens_per_sample: 2144
-dspark_response_window_sampling: true
-oldlogprob_prefix_context_rows: 2048
+hidden_state_window_min_rows: 16
 dspark_block_size: 16
+dspark_collect_samples_per_step: 80
 max_collect_samples_per_step_per_replica: 20
 max_collect_tokens_per_step_per_replica: 51220
 batch_size_per_gpu: 8
@@ -33,30 +57,23 @@ draft_update_shm_ack_timeout_s: 180
 draft_update_weights_bucket_megabytes: 256
 ```
 
-Choose one collection and training cadence.
+## What to verify
 
-| Run | `collect_interval_steps` | `training_interval_steps` |
-| --- | ---: | ---: |
-| Collect every step and train every two steps | 1 | 2 |
-| Collect every two steps and train every four steps | 2 | 4 |
+Each session supplies at most two windows with disjoint supervision spans.
+A window retains up to 2,048 prefix rows and 96 response rows. The trainer
+checks the prompt digest, token IDs, labels and target revision against the
+committed trajectory. Node-local Ray workers validate windows while the
+Actor computes PPO old log probabilities. The trainer admits one window
+per session before filling spare capacity with second windows.
 
-The 2,144-token budget reserves up to 2,048 context rows and 96 response
-rows. Capture can use 2,145 rows including the shifted-label row. Non-padding
-tool and user tokens retain their positions in the input. The loss uses only
-the assistant supervision mask. Set `packing.enable=false` for DSpark
-response-window sampling. Use `dspark_block_size: 16` only with a draft
-checkpoint that uses that block size.
+With `sample_last_n_steps=1`, samples from the current and preceding step
+can participate in a two-step update. Each sample uses the teacher head
+for its source revision. Check `drafter/rollout_hidden_collected` and
+`timing_s/green_spool_verify_tail`, then check `drafter/trained` and
+`drafter/published` on the first scheduled update. For step-level
+acceptance length, keep `drafter.vllm.acceptance_sidecar_enabled` enabled
+in both the trainer and worker settings and provide a shared, run-specific
+`trainer.default_local_dir` for the counters.
 
-`npu_publish_numpy_transport` controls the Ascend transport independently of
-the CUDA `gpu_transfer_optimizations` switch. `draft_update_shm_ack_timeout_s`
-sets the timeout for each shared-memory acknowledgement wait.
-
-The reference runs also used capture-version teacher heads, the Ascend Actor
-cache trim option, and runtime-specific verl, TransferQueue, and vLLM-Ascend
-patches. Those dependencies must be available in the deployment. Validate
-that the first scheduled update consumes Actor hidden samples, that all
-rollout workers acknowledge the draft publication, and that the next rollout
-reports the new draft revision.
-
-The Uni-Agent V1 integration builds on Chen Runping's work in
+This integration builds on Chen Runping's work in
 [#115](https://github.com/verl-project/verl-SpeCo/pull/115).

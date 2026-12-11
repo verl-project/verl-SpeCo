@@ -719,6 +719,9 @@ class DrafterBaseTrainer:
             training_cfg.get("use_data_buffer", False) or self._bubble_time_enabled
         )
         self.dspark_history_window = dspark_history_window(config.rollout.drafter)
+        self._ascend_rollout_windows = bool(
+            training_cfg.get("collect_hidden_states_from_rollout", False)
+        )
         self.current_rl_step = 0
         self.buffer_version = 0
 
@@ -784,6 +787,9 @@ class DrafterBaseTrainer:
                 )
                 or self.config.rollout.drafter.training.get(
                     "collect_hidden_states_from_sgl", False
+                )
+                or self.config.rollout.drafter.training.get(
+                    "collect_hidden_states_from_rollout", False
                 )
             )
         )
@@ -3636,6 +3642,14 @@ class DrafterBaseTrainer:
             for item in self.data_buffer.get_all_data()
             if item.get("target_version") is not None
         }
+        if getattr(self, "_ascend_rollout_windows", False):
+            current = int(
+                self.current_rl_step if keep_version is None else keep_version
+            )
+            oldest = max(1, current - self.dspark_history_window)
+            versions.update(
+                v for v in self._target_lm_head_snapshots if oldest <= v <= current
+            )
         # A Sync training RPC holds references until it returns.
         versions.update(getattr(self, "_dspark_training_versions", ()))
         applied = getattr(self, "_applied_target_lm_head_weight_step", None)
@@ -5287,8 +5301,20 @@ class DrafterBaseTrainer:
                         )
 
             # 同步 DataBuffer
-            data_item["step"] = int(self.current_rl_step)
-            data_item["target_version"] = int(self.current_rl_step)
+            source_step = None
+            if getattr(self, "_ascend_rollout_windows", False):
+                source_step = _batch_item_int(batch.get("target_version"), i)
+                oldest = max(1, self.current_rl_step - self.dspark_history_window)
+                if (
+                    source_step is None
+                    or not oldest <= source_step <= self.current_rl_step
+                ):
+                    continue
+            target_step = (
+                int(self.current_rl_step) if source_step is None else source_step
+            )
+            data_item["step"] = target_step
+            data_item["target_version"] = target_step
             if batch.get("hidden_source") == "vllm_rollout":
                 # Keep source provenance distinct from the existing scheduler
                 # target-head key. Never infer one version from the other.
@@ -5309,7 +5335,7 @@ class DrafterBaseTrainer:
                     batch.get("_speco_drafter_revision_max"), i
                 )
             if self.use_data_buffer:
-                added = self.data_buffer.add_batch(data_item)
+                added = self.data_buffer.add_batch(data_item, source_step=source_step)
 
             # 同步 collect_data (当前步训练直接使用)
             else:

@@ -3272,6 +3272,12 @@ def test_draft_shm_ack_surfaces_receiver_failure_and_times_out(monkeypatch) -> N
     with pytest.raises(RuntimeError, match="receiver failed"):
         _DraftShmAckSocket(Socket(), receiver, "draft", 180).recv()
 
+    bounded = _DraftShmAckSocket(Socket(), None, "draft", 180, send_deadline=600)
+    assert bounded.recv() == b"ack"
+    current_time[0] = 601
+    with pytest.raises(TimeoutError, match="SHM ACK timed out for draft"):
+        bounded.recv()
+
     waiting = _DraftShmAckSocket(Socket(), Future(), "draft", 180)
     timestamps = iter((500, 680))
     monkeypatch.setattr(vllm_runtime.time, "monotonic", lambda: next(timestamps))

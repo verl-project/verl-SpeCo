@@ -83,7 +83,7 @@ _DTYPES = {
 }
 
 
-def encode_cpu_tensors(tensors):
+def encode_cpu_tensors(tensors, *, compact_strided=False):
     """Return None before mutation for unsupported values; never quantize.
 
     Caller owns an independent, immutable CPU snapshot. NumPy views keep that
@@ -98,7 +98,7 @@ def encode_cpu_tensors(tensors):
             and type(tensor) is torch.Tensor
             and tensor.device.type == "cpu"
             and tensor.layout == torch.strided
-            and tensor.is_contiguous()
+            and (compact_strided or tensor.is_contiguous())
             and not tensor.is_conj()
             and not tensor.is_neg()
             and str(tensor.dtype).removeprefix("torch.") in _DTYPES
@@ -111,7 +111,11 @@ def encode_cpu_tensors(tensors):
             name: {
                 "shape": tuple(tensor.shape),
                 "dtype": str(tensor.dtype).removeprefix("torch."),
-                "data": tensor.detach().reshape(-1).view(torch.uint8).numpy(),
+                "data": tensor.detach()
+                .contiguous()
+                .reshape(-1)
+                .view(torch.uint8)
+                .numpy(),
             }
             for name, tensor in tensors.items()
         }

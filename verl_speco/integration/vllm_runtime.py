@@ -5765,11 +5765,20 @@ def _ipc_safe_allocator(enabled: bool):
 class _DraftShmAckSocket:
     """Bound the synchronous reply wait of a draft-only SHM sender."""
 
-    def __init__(self, socket, receiver_future, channel: str, timeout_s: int):
+    def __init__(
+        self,
+        socket,
+        receiver_future,
+        channel: str,
+        timeout_s: int,
+        *,
+        send_deadline=None,
+    ):
         self.socket = socket
         self.receiver_future = receiver_future
         self.channel = channel
         self.timeout_s = timeout_s
+        self.send_deadline = send_deadline
 
     def __getattr__(self, name):
         return getattr(self.socket, name)
@@ -5777,7 +5786,9 @@ class _DraftShmAckSocket:
     def recv(self, flags=0, *args, **kwargs):
         import zmq
 
-        deadline = time.monotonic() + self.timeout_s
+        deadline = self.send_deadline
+        if deadline is None:
+            deadline = time.monotonic() + self.timeout_s
         while True:
             if self.receiver_future is not None and self.receiver_future.done():
                 self.receiver_future.result()
@@ -5874,6 +5885,13 @@ async def speco_vllm_update_draft_weights(
             sender_cls = BucketedWeightSender
             if use_shm and shm_ack_timeout is not None:
                 timeout_s = shm_ack_timeout
+                # The rolling-window recipe budgets the full send, including
+                # host staging before the first acknowledgement.
+                send_deadline = (
+                    time.monotonic() + timeout_s
+                    if training_cfg.get("collect_hidden_states_from_rollout", False)
+                    else None
+                )
                 to_future = getattr(future, "future", None)
                 receiver = to_future() if callable(to_future) else None
 
@@ -5881,7 +5899,11 @@ async def speco_vllm_update_draft_weights(
                     def _init_socket(self):
                         super()._init_socket()
                         self.socket = _DraftShmAckSocket(
-                            self.socket, receiver, channel, timeout_s
+                            self.socket,
+                            receiver,
+                            channel,
+                            timeout_s,
+                            send_deadline=send_deadline,
                         )
 
                 sender_cls = BoundedDraftSender
@@ -6065,6 +6087,15 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
         )
 
         capture_config = _load_env_drafter_config()
+        training_config = capture_config.get("training") or {}
+        if training_config.get("collect_hidden_states_from_rollout", False):
+            from verl_speco.integration.vllm_rolling_window_capture import (
+                install_rolling_window_capture,
+            )
+
+            install_rolling_window_capture(
+                node_local=bool(training_config.get("rollout_hidden_node_local", False))
+            )
         if enabled(capture_config):
             if str(capture_config.get("speculative_algorithm", "")).upper() == "DSPARK":
                 patch_vllm_dspark_registry_aliases()
@@ -6152,6 +6183,11 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
         if callable(_orig_sleep):
 
             def _speco_sleep_hook(*args, **kwargs):
+                runner = getattr(instance, "model_runner", None)
+                collector = getattr(runner, "_speco_online_rollout_collector", None)
+                drain = getattr(collector, "drain", None)
+                if callable(drain):
+                    drain()
                 level = kwargs.get("level", args[0] if args else 1)
                 if int(level) == 2:
                     saved = instance._speco_prepare_draft_for_sleep(level)
@@ -7039,6 +7075,9 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
         self._speco_draft_runtime_revision = (
             int(getattr(self, "_speco_draft_runtime_revision", 0) or 0) + 1
         )
+        runner = getattr(self, "model_runner", None)
+        if runner is not None and os.getenv("SPECO_ONLINE_ROLLOUT_HIDDEN_DIR"):
+            runner._speco_online_draft_revision = self._speco_draft_runtime_revision
         logger.warning(
             "SPECO committed online drafter revision=%d loaded_params=%d "
             "buckets=%d payload_bytes=%d receive_s=%.6f callback_submit_s=%.6f "
