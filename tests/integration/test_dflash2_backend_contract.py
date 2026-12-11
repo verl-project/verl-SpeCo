@@ -104,8 +104,9 @@ def test_dflash2_build_model_persists_active_loss_gamma(
     else:
         source["loss_decay_gamma"] = source_gamma
     source["dflash_config"]["loss_decay_gamma"] = 3.0
+    source["dflash_config"]["num_anchors"] = 512
     (source_dir / "config.json").write_text(json.dumps(source), encoding="utf-8")
-    training = {"dflash2_block_size": 4}
+    training = {"dflash2_block_size": 4, "dflash2_num_anchors": 7}
     if override_gamma is not None:
         training["dflash2_loss_decay_gamma"] = override_gamma
     backend = DFlash2TrainerBackend(
@@ -137,9 +138,15 @@ def test_dflash2_build_model_persists_active_loss_gamma(
 
     assert model.loss_decay_gamma == pytest.approx(expected_gamma)
     assert drafter_config.loss_decay_gamma == pytest.approx(expected_gamma)
+    assert model.num_anchors == 7
+    assert drafter_config.num_anchors == 7
     exported = json.loads((output_dir / "config.json").read_text(encoding="utf-8"))
     assert exported.get("loss_decay_gamma", 7.0) == pytest.approx(expected_gamma)
-    assert exported["dflash_config"]["loss_decay_gamma"] == pytest.approx(expected_gamma)
+    assert exported["dflash_config"]["loss_decay_gamma"] == pytest.approx(
+        expected_gamma
+    )
+    assert exported["num_anchors"] == 7
+    assert exported["dflash_config"]["num_anchors"] == 7
 
 
 def test_dflash2_model_builds_conv_and_selector() -> None:
@@ -166,6 +173,38 @@ def test_dflash2_model_builds_conv_and_selector() -> None:
     assert selector.successor_codebook.num_embeddings == config.vocab_size
     assert selector.hidden_projection.in_features == config.hidden_size
     assert selector.hidden_projection.out_features == config.selector_rank
+
+
+@pytest.mark.parametrize(
+    "target_layer_ids",
+    ([1, 1], [1, 4], [-1, 3]),
+)
+def test_dflash2_rejects_invalid_target_layer_ids(target_layer_ids) -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.dflash2 import DFlash2DraftModel
+
+    config = _tiny_dflash2_config(
+        target_layer_ids=target_layer_ids,
+        num_context_layers=len(target_layer_ids),
+    )
+    with pytest.raises(ValueError, match="target_layer_ids"):
+        DFlash2DraftModel(config)
+
+
+def test_dflash2_accepts_the_final_decoder_layer() -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.dflash2 import DFlash2DraftModel
+
+    config = _tiny_dflash2_config(
+        target_layer_ids=[3],
+        num_context_layers=1,
+        target_num_hidden_layers=4,
+    )
+    model = DFlash2DraftModel(config)
+
+    assert model.target_layer_ids == [3]
 
 
 def test_plain_dflash_layers_keep_conv_hooks_inert() -> None:

@@ -3570,6 +3570,17 @@ _LIVE_LOSS_RECIPE_KEYS: dict[str, tuple[str, ...]] = {
     "domino": ("loss_decay_gamma",),
 }
 
+# Training-only knobs that are written to the exported variant/sidecar but are
+# resolved from the launcher rather than the source checkpoint. DFlash2 pins
+# ``block_size`` on the draft config too, but the standalone runtime config is
+# built from the source checkpoint and still needs the live value.
+_LIVE_RUNTIME_METADATA_KEYS: dict[str, tuple[str, ...]] = {
+    "dspark": ("block_size", "num_anchors"),
+    "dsv4_dspark": ("block_size", "num_anchors"),
+    "domino": ("block_size", "num_anchors"),
+    "dflash2": ("block_size", "num_anchors"),
+}
+
 _STANDALONE_TRAINING_LAYER_KEYS = {
     "dflash": "dflash_target_layer_ids",
     "dflash2": "dflash2_target_layer_ids",
@@ -3764,6 +3775,47 @@ def _active_loss_recipe(model: Any, recipe_keys: tuple[str, ...]) -> dict[str, f
     return {}
 
 
+def _active_runtime_metadata(
+    model: Any, runtime_keys: tuple[str, ...]
+) -> dict[str, int]:
+    """Read training-only integer knobs (block size, anchor count) from the model.
+
+    Unlike :func:`_active_loss_recipe` a partial result is useful: each knob is
+    independent, so a wrapper that exposes only some of them still contributes.
+    """
+
+    if not runtime_keys:
+        return {}
+    seen: set[int] = set()
+    pending = [model]
+    resolved: dict[str, int] = {}
+    while pending:
+        candidate = pending.pop(0)
+        if candidate is None or id(candidate) in seen:
+            continue
+        seen.add(id(candidate))
+        for key in runtime_keys:
+            if key in resolved:
+                continue
+            value = getattr(candidate, key, None)
+            if value is None:
+                continue
+            if isinstance(value, bool):
+                raise ValueError(f"{key} must be a positive integer, not a boolean")
+            try:
+                numeric = int(value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"{key} must be a positive integer") from exc
+            if numeric <= 0:
+                raise ValueError(f"{key} must be a positive integer")
+            resolved[key] = numeric
+        for attr in ("module", "_orig_mod", "draft_model"):
+            nested = getattr(candidate, attr, None)
+            if nested is not None:
+                pending.append(nested)
+    return resolved
+
+
 def _rewrite_standalone_block_runtime_config(
     trainer: DrafterBaseTrainer,
     checkpoint_path: str,
@@ -3881,11 +3933,14 @@ def _rewrite_standalone_block_runtime_config(
                     "layer id must be non-negative."
                 )
 
+    live_model = getattr(trainer, "model", None)
     recipe_keys = _LIVE_LOSS_RECIPE_KEYS.get(backend_type, ())
     active_loss_recipe = (
-        _active_loss_recipe(getattr(trainer, "model", None), recipe_keys)
-        if recipe_keys
-        else {}
+        _active_loss_recipe(live_model, recipe_keys) if recipe_keys else {}
+    )
+    runtime_keys = _LIVE_RUNTIME_METADATA_KEYS.get(backend_type, ())
+    active_runtime_metadata = (
+        _active_runtime_metadata(live_model, runtime_keys) if runtime_keys else {}
     )
     dspark_variant_key = DSPARK_VARIANT_CONFIG_KEYS.get(backend_type)
     confidence_config = (
@@ -3898,18 +3953,48 @@ def _rewrite_standalone_block_runtime_config(
         else {}
     )
     if dspark_variant_key:
+        # The saved dedicated variant is written from the live draft config and
+        # is therefore more authoritative for runtime knobs than the flat config,
+        # which still carries source-checkpoint keys. Prefer it before falling
+        # back to the flat config.
+        training_variant_fields = {}
+        saved_variant = training_config.get(dspark_variant_key)
+        if isinstance(saved_variant, dict):
+            training_variant_fields.update(
+                {
+                    key: deepcopy(saved_variant[key])
+                    for key in variant_alias_keys
+                    if key in saved_variant
+                }
+            )
+        for key in variant_alias_keys:
+            if key not in training_variant_fields and key in training_config:
+                training_variant_fields[key] = deepcopy(training_config[key])
+        training_variant_fields.update(active_runtime_metadata)
+        if active_runtime_metadata:
+            training_config.update(active_runtime_metadata)
         sync_dspark_recipe(
             training_config,
             loss_recipe=active_loss_recipe,
             confidence=confidence_config,
             variant_key=dspark_variant_key,
             create_variant=True,
+            variant_fields=training_variant_fields,
         )
-    elif variant_child_key and active_loss_recipe:
-        training_config.update(active_loss_recipe)
-        _ensure_dict_child(training_config, variant_child_key).update(
-            active_loss_recipe
-        )
+        resolved_variant = training_config.get(dspark_variant_key)
+        if isinstance(resolved_variant, dict):
+            training_variant_config = resolved_variant
+    elif variant_child_key:
+        if active_loss_recipe:
+            training_config.update(active_loss_recipe)
+            _ensure_dict_child(training_config, variant_child_key).update(
+                active_loss_recipe
+            )
+        if active_runtime_metadata:
+            training_config.update(active_runtime_metadata)
+            _ensure_dict_child(training_config, variant_child_key).update(
+                active_runtime_metadata
+            )
     if dspark_variant_key or backend_type in {"domino", "dflash2"}:
         sync_dspark_dflash_recipe(training_config, active_loss_recipe)
     if recipe_keys and not active_loss_recipe:
@@ -3958,6 +4043,11 @@ def _rewrite_standalone_block_runtime_config(
         else {}
     )
     _fill_if_missing(variant_config, training_config, variant_alias_keys)
+    if active_runtime_metadata:
+        # Runtime knobs are training-only and never architecture-critical, so the
+        # live values intentionally replace the source checkpoint's flat values.
+        runtime_config.update(active_runtime_metadata)
+        variant_config.update(active_runtime_metadata)
     if dspark_variant_key:
         sync_dspark_recipe(
             runtime_config,
@@ -3974,6 +4064,70 @@ def _rewrite_standalone_block_runtime_config(
         variant_config["projector_type"] = str(
             training_config.get("projector_type", "domino") or "domino"
         )
+
+    if backend_type == "dsv4_dspark":
+        # The saved weights were trained with the effective training model
+        # config, so its routing fields are authoritative for serving. The
+        # source runtime config is only a fallback for older configs; warn when
+        # both are valid but disagree. Keep the internal alias in sync so a
+        # reload cannot select a different scoring function.
+        from verl_speco.models.dsv4_dspark.configuration_dsv4_dspark import (
+            resolve_norm_topk_prob,
+            resolve_scoring_func,
+        )
+
+        training_scoring_func = resolve_scoring_func(
+            training_config.get("dsv4_score_func")
+        )
+        source_scoring_func = resolve_scoring_func(runtime_config.get("scoring_func"))
+        if training_scoring_func is None:
+            serving_scoring_func = source_scoring_func or "sqrtsoftplus"
+        else:
+            serving_scoring_func = training_scoring_func
+            if (
+                source_scoring_func is not None
+                and source_scoring_func != training_scoring_func
+            ):
+                logger.warning(
+                    "DSV4 export: source scoring_func=%r differs from training "
+                    "dsv4_score_func=%r; exporting the training value.",
+                    source_scoring_func,
+                    training_scoring_func,
+                )
+        runtime_config["scoring_func"] = serving_scoring_func
+        runtime_config["dsv4_score_func"] = serving_scoring_func
+        variant_config["dsv4_score_func"] = serving_scoring_func
+
+        training_norm_topk_prob = (
+            resolve_norm_topk_prob(training_config["norm_topk_prob"])
+            if "norm_topk_prob" in training_config
+            else None
+        )
+        source_norm_value = runtime_config.get("norm_topk_prob")
+        source_norm_topk_prob = (
+            resolve_norm_topk_prob(source_norm_value)
+            if source_norm_value is not None
+            else None
+        )
+        if training_norm_topk_prob is None:
+            norm_topk_prob = (
+                source_norm_topk_prob if source_norm_topk_prob is not None else True
+            )
+        else:
+            norm_topk_prob = training_norm_topk_prob
+            if (
+                source_norm_topk_prob is not None
+                and source_norm_topk_prob != training_norm_topk_prob
+            ):
+                logger.warning(
+                    "DSV4 export: source norm_topk_prob=%r differs from "
+                    "training norm_topk_prob=%r; exporting the training value.",
+                    source_norm_topk_prob,
+                    training_norm_topk_prob,
+                )
+        runtime_config["norm_topk_prob"] = norm_topk_prob
+        if "norm_topk_prob" in variant_config:
+            variant_config["norm_topk_prob"] = norm_topk_prob
 
     if training_decoder_layer_ids is not None:
         # Training and runtime configs use zero-based decoder-layer indices.
@@ -4429,6 +4583,7 @@ def _validate_reference_part_loss_recipe(trainer):
     if model.lk_loss_alpha > 0 and getattr(model, "lk_loss_type", None) not in {
         "alpha",
         "adaptive_hybrid",
+        "neg_log_overlap",
     }:
         raise ValueError("Reference parts do not support this LK loss type")
     adaptive = (
@@ -4706,6 +4861,7 @@ async def _owned_reference_training_step(
             read_timeout=read_timeout,
             max_output_bytes=max_host_bytes,
             hidden_states_store=hidden_states_store,
+            dpace_anchor_count=plan.get("dpace_anchor_count"),
         )
         for plan in plans
     ]
@@ -4977,6 +5133,7 @@ def _node_owned_window_parts(
                     read_timeout=read_timeout,
                     max_output_bytes=max_host_bytes,
                     hidden_states_store=hidden_states_store,
+                    dpace_anchor_count=plan.get("dpace_anchor_count"),
                 )
             return batch, 0.0
 

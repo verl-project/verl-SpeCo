@@ -22,6 +22,8 @@ from verl_speco.checkpoint_metadata import (
     DSPARK_CONFIDENCE_KEYS,
     DSPARK_LOSS_RECIPE_KEYS,
     DSPARK_VARIANT_CONFIG_KEYS,
+    DSPARK_VARIANT_RUNTIME_KEYS,
+    lift_variant_fields,
     sync_dspark_dflash_recipe,
     sync_dspark_recipe,
     validate_loss_recipe_value,
@@ -118,17 +120,27 @@ class DSparkConfig(DFlashConfig):
             for key in DSPARK_LOSS_RECIPE_KEYS
         }
         confidence_config = {key: getattr(self, key) for key in DSPARK_CONFIDENCE_KEYS}
+        variant_config = {
+            key: getattr(self, key) for key in DSPARK_VARIANT_RUNTIME_KEYS
+        }
         source_config = config.pop("_source_checkpoint_config", None)
         if source_config is not None:
             config.update(deepcopy(source_config))
         # Training can override both the confidence topology and loss recipe after
         # loading a source checkpoint. Those live values must win over the source
-        # JSON, just as they do in the training model.
+        # JSON, just as they do in the training model. The flat config and the
+        # dedicated variant describe the same run, so runtime knobs the trainer
+        # resolved (block size, anchors, layer selection) must not disagree with
+        # the variant either.
+        for key, value in variant_config.items():
+            config[key] = deepcopy(value)
         sync_dspark_recipe(
             config,
             loss_recipe=live_loss_recipe,
             confidence=confidence_config,
             variant_key=DSPARK_VARIANT_CONFIG_KEYS.get(self.model_type),
+            create_variant=True,
+            variant_fields=variant_config,
         )
         sync_dspark_dflash_recipe(config, live_loss_recipe)
         return config
@@ -170,6 +182,18 @@ class DSparkConfig(DFlashConfig):
             internal_config["target_layer_ids"] = [
                 int(layer_id) for layer_id in aux_layer_ids
             ]
+        # Older/external checkpoints may keep runtime and recipe metadata only in
+        # the dedicated variant; lift it before defaults are applied so a plain
+        # load/export round-trip preserves the checkpoint instead of rewriting it.
+        lift_variant_fields(
+            internal_config,
+            DSPARK_VARIANT_CONFIG_KEYS[cls.model_type],
+            (
+                *DSPARK_VARIANT_RUNTIME_KEYS,
+                *DSPARK_CONFIDENCE_KEYS,
+                *DSPARK_LOSS_RECIPE_KEYS,
+            ),
+        )
         if "enable_confidence_head" not in internal_config:
             internal_config["enable_confidence_head"] = (
                 float(internal_config.get("confidence_head_alpha", 0.0)) > 0.0

@@ -327,6 +327,8 @@ class DominoTrainingModel(DFlashTrainingModel):
 
         loss_per_token = torch.zeros_like(flat_weights)
         sanitized_rows = torch.zeros((), dtype=torch.float32, device=device)
+        local_ce_den = torch.zeros((), dtype=torch.float32, device=device)
+        local_ploss_sum = torch.zeros((), dtype=torch.float32, device=device)
         active_final_pred = None
         active_base_pred = None
         active_final_logits = None
@@ -360,7 +362,9 @@ class DominoTrainingModel(DFlashTrainingModel):
             final_ce = torch.where(finite, final_ce, torch.zeros_like(final_ce))
             base_ce = torch.where(finite, base_ce, torch.zeros_like(base_ce))
             active_loss_weights = active_weights * finite.to(dtype=active_weights.dtype)
-            den = active_loss_weights.sum().clamp(min=1e-6)
+            local_ce_den = active_loss_weights.sum()
+            local_ploss_sum = (final_ce * active_loss_weights).sum()
+            den = local_ce_den.clamp(min=1e-6)
             final_loss = (final_ce * active_loss_weights).sum() / den
             base_loss = (base_ce * active_loss_weights).sum() / den
             loss = (1.0 - lambda_base) * final_loss + lambda_base * base_loss
@@ -448,9 +452,9 @@ class DominoTrainingModel(DFlashTrainingModel):
             "count_per_position": count_per_position.detach(),
             "accepted_length_sum": accepted_length_sum.detach(),
             "scored_block_count": scored_block_count.detach(),
-            "local_ploss_sum": (loss_per_token * binary_eval_mask.float())
-            .sum()
-            .detach(),
+            "local_ploss_sum": local_ploss_sum.detach(),
+            "ce_loss_sum": local_ploss_sum.detach(),
+            "ce_weighted_token_count": local_ce_den.detach(),
             # Domino-specific diagnostics.
             "domino_final_loss": final_loss.detach()
             if torch.is_tensor(final_loss)
@@ -647,10 +651,22 @@ class DominoTrainerBackend(DFlashTrainerBackend):
                 getattr(drafter_config, "loss_decay_gamma", 7.0),
             ),
         )
+        block_size = int(
+            training_cfg.get(
+                "domino_block_size", getattr(drafter_config, "block_size", 16)
+            )
+        )
+        num_anchors = int(
+            training_cfg.get(
+                "domino_num_anchors", getattr(drafter_config, "num_anchors", 512)
+            )
+        )
         # Direct export serializes the draft config. Persist the resolved loss
-        # recipe before constructing the model so save_pretrained cannot restore
-        # the source checkpoint's stale gamma.
+        # recipe and training-only runtime knobs before constructing the model so
+        # save_pretrained cannot restore stale source metadata.
         drafter_config.loss_decay_gamma = loss_decay_gamma
+        drafter_config.block_size = block_size
+        drafter_config.num_anchors = num_anchors
 
         draft_model = DominoDraftModel(deepcopy(drafter_config))
         if (
@@ -669,16 +685,8 @@ class DominoTrainerBackend(DFlashTrainerBackend):
         )
         return DominoTrainingModel(
             draft_model=draft_model,
-            block_size=int(
-                training_cfg.get(
-                    "domino_block_size", getattr(drafter_config, "block_size", 16)
-                )
-            ),
-            num_anchors=int(
-                training_cfg.get(
-                    "domino_num_anchors", getattr(drafter_config, "num_anchors", 512)
-                )
-            ),
+            block_size=block_size,
+            num_anchors=num_anchors,
             loss_decay_gamma=loss_decay_gamma,
             pure_draft_prefix_len=int(
                 training_cfg.get(

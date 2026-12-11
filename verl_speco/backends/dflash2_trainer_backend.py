@@ -366,10 +366,16 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
                 getattr(drafter_config, "loss_decay_gamma", 7.0),
             ),
         )
+        num_anchors = int(
+            training_cfg.get(
+                "dflash2_num_anchors", getattr(drafter_config, "num_anchors", 512)
+            )
+        )
         # Direct export serializes the draft config. Persist the resolved loss
-        # recipe before constructing the model so save_pretrained cannot restore
-        # the source checkpoint's stale gamma.
+        # recipe and training-only anchor count before constructing the model so
+        # save_pretrained cannot restore stale source metadata.
         drafter_config.loss_decay_gamma = loss_decay_gamma
+        drafter_config.num_anchors = num_anchors
 
         draft_model = DFlash2DraftModel(deepcopy(drafter_config))
         if (
@@ -389,11 +395,7 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
         training_model = DFlash2TrainingModel(
             draft_model=draft_model,
             block_size=block_size,
-            num_anchors=int(
-                training_cfg.get(
-                    "dflash2_num_anchors", getattr(drafter_config, "num_anchors", 512)
-                )
-            ),
+            num_anchors=num_anchors,
             loss_decay_gamma=loss_decay_gamma,
             selector_loss_weight=float(
                 training_cfg.get(

@@ -1329,6 +1329,55 @@ def test_standalone_checkpoint_preserves_source_recipe_without_complete_live_rec
 
 
 @pytest.mark.parametrize(
+    ("backend_type", "variant_key", "runtime_keys"),
+    [
+        ("dspark", "dspark_config", ("block_size", "num_anchors")),
+        ("dsv4_dspark", "dsv4_dspark_config", ("block_size", "num_anchors")),
+        ("domino", "dflash_config", ("block_size", "num_anchors")),
+        ("dflash2", "dflash_config", ("block_size", "num_anchors")),
+    ],
+)
+def test_standalone_checkpoint_syncs_live_runtime_metadata(
+    tmp_path, backend_type, variant_key, runtime_keys
+):
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    stale = {"block_size": 5, "num_anchors": 512}
+    active = {"block_size": 7, "num_anchors": 32}
+    source_config = {
+        "model_type": backend_type,
+        **stale,
+        "loss_decay_gamma": 7.0,
+        variant_key: dict(stale),
+    }
+    training_config = {
+        "model_type": backend_type,
+        **stale,
+        "loss_decay_gamma": 4.0,
+        variant_key: {**stale, "loss_decay_gamma": 4.0},
+    }
+    (source_dir / "config.json").write_text(
+        json.dumps(source_config), encoding="utf-8"
+    )
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config), encoding="utf-8"
+    )
+    trainer = _export_trainer(backend_type, str(source_dir))
+    # No complete loss recipe: only the training-only runtime knobs are live.
+    trainer.model = SimpleNamespace(**active)
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    for filename in ("config.json", "speco_training_config.json"):
+        exported = json.loads((checkpoint_dir / filename).read_text(encoding="utf-8"))
+        for key in runtime_keys:
+            assert exported[key] == active[key]
+            assert exported[variant_key][key] == active[key]
+
+
+@pytest.mark.parametrize(
     ("backend_type", "variant_key"),
     [
         ("dspark", "dspark_config"),
@@ -1523,6 +1572,56 @@ def test_standalone_dspark_checkpoint_creates_variant_without_valid_source_child
         assert variant["enable_confidence_head"] is True
         assert variant["confidence_head_alpha"] == 0.6
         assert variant["confidence_head_with_markov"] is True
+
+
+@pytest.mark.parametrize(
+    ("backend_type", "variant_key"),
+    [
+        ("dspark", "dspark_config"),
+        ("dsv4_dspark", "dsv4_dspark_config"),
+    ],
+)
+def test_standalone_created_variant_receives_layer_id_migration(
+    tmp_path, backend_type, variant_key
+):
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source_config = {
+        "model_type": backend_type,
+        "target_layer_ids": [2, 10, 18],
+        "eagle_aux_hidden_state_layer_ids": [3, 11, 19],
+        variant_key: False,
+    }
+    training_config = {
+        "model_type": backend_type,
+        "architectures": ["Qwen3DSparkModel"],
+        "target_layer_ids": [1, 9, 17],
+        **_DSPARK_RECIPE,
+    }
+    (source_dir / "config.json").write_text(
+        json.dumps(source_config), encoding="utf-8"
+    )
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config), encoding="utf-8"
+    )
+    trainer = _export_trainer(backend_type, str(source_dir))
+    trainer.model = SimpleNamespace(**_DSPARK_RECIPE)
+    trainer.config.rollout.drafter.training = {
+        f"{backend_type}_target_layer_ids": [2, 10, 18]
+    }
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    runtime_config = json.loads(
+        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
+    )
+    training_sidecar = json.loads(
+        (checkpoint_dir / "speco_training_config.json").read_text(encoding="utf-8")
+    )
+    assert runtime_config[variant_key]["target_layer_ids"] == [2, 10, 18]
+    assert training_sidecar[variant_key]["target_layer_ids"] == [2, 10, 18]
 
 
 def test_standalone_dspark_checkpoint_rewrites_generic_qwen3_architecture(tmp_path):

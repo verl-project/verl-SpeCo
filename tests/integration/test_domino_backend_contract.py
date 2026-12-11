@@ -56,7 +56,6 @@ def _tiny_domino_config():
 def test_domino_build_model_persists_active_loss_gamma(tmp_path, monkeypatch):
     pytest.importorskip("torch")
     pytest.importorskip("transformers")
-    import json
 
     from omegaconf import OmegaConf
 
@@ -78,7 +77,11 @@ def test_domino_build_model_persists_active_loss_gamma(tmp_path, monkeypatch):
                 "rollout": {
                     "drafter": {
                         "model_path": str(source_dir),
-                        "training": {"domino_loss_decay_gamma": 4.0},
+                        "training": {
+                            "domino_loss_decay_gamma": 4.0,
+                            "domino_block_size": 5,
+                            "domino_num_anchors": 7,
+                        },
                     }
                 },
                 "model": {"path": ""},
@@ -91,7 +94,9 @@ def test_domino_build_model_persists_active_loss_gamma(tmp_path, monkeypatch):
     monkeypatch.setattr(backend, "_load_draft_state_dict", lambda path: {})
     monkeypatch.setattr(backend, "_load_draft_checkpoint", lambda *args, **kwargs: None)
     monkeypatch.setattr(backend, "_build_target_lm_head", lambda *args, **kwargs: None)
-    monkeypatch.setattr(DominoDraftModel, "load_embedding", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        DominoDraftModel, "load_embedding", lambda *args, **kwargs: None
+    )
 
     model, drafter_config = backend.build_model()
     output_dir = tmp_path / "export"
@@ -99,10 +104,56 @@ def test_domino_build_model_persists_active_loss_gamma(tmp_path, monkeypatch):
 
     assert model.loss_decay_gamma == pytest.approx(4.0)
     assert drafter_config.loss_decay_gamma == pytest.approx(4.0)
+    assert model.block_size == 5
+    assert model.num_anchors == 7
     exported = json.loads((output_dir / "config.json").read_text(encoding="utf-8"))
     assert exported["loss_decay_gamma"] == pytest.approx(4.0)
     assert exported["dflash_config"]["loss_decay_gamma"] == pytest.approx(4.0)
+    assert exported["dflash_config"]["block_size"] == 5
+    assert exported["dflash_config"]["num_anchors"] == 7
     assert exported["dflash_config"]["target_layer_ids"] == [1, 3]
+
+
+def test_domino_nested_dflash_only_roundtrip_preserves_metadata(tmp_path):
+    pytest.importorskip("transformers")
+    from verl_speco.models.domino import DominoConfig
+
+    source = {
+        "model_type": "qwen3",
+        "architectures": ["DominoDraftModel"],
+        "hidden_size": 8,
+        "intermediate_size": 16,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "vocab_size": 32,
+        "dflash_config": {
+            "block_size": 8,
+            "num_anchors": 17,
+            "projector_type": "domino",
+            "emb_dim": 64,
+            "gru_hidden_dim": 128,
+            "pure_draft_prefix_len": 2,
+            "target_layer_ids": [4, 5],
+            "mask_token_id": 31,
+            "loss_decay_gamma": 3.0,
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(source), encoding="utf-8")
+
+    loaded = DominoConfig.from_domino_pretrained(str(tmp_path))
+    exported = loaded.to_dict()
+
+    for config in (exported, exported["dflash_config"]):
+        assert config["block_size"] == 8
+        assert config["num_anchors"] == 17
+        assert config["projector_type"] == "domino"
+        assert config["emb_dim"] == 64
+        assert config["gru_hidden_dim"] == 128
+        assert config["pure_draft_prefix_len"] == 2
+        assert config["target_layer_ids"] == [4, 5]
+        assert config["mask_token_id"] == 31
+        assert config["loss_decay_gamma"] == pytest.approx(3.0)
 
 
 def test_domino_direct_export_validates_gamma_without_dflash_config(tmp_path):
@@ -114,6 +165,25 @@ def test_domino_direct_export_validates_gamma_without_dflash_config(tmp_path):
         config.save_pretrained(tmp_path)
 
     assert not (tmp_path / "config.json").exists()
+
+
+def test_domino_direct_export_creates_runtime_dflash_config(tmp_path):
+    pytest.importorskip("transformers")
+    from verl_speco.models.domino import DominoConfig
+
+    config = _tiny_domino_config()
+    config.save_pretrained(tmp_path)
+    exported = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    nested = exported["dflash_config"]
+
+    assert nested["block_size"] == config.block_size
+    assert nested["num_anchors"] == config.num_anchors
+    assert nested["loss_decay_gamma"] == pytest.approx(config.loss_decay_gamma)
+    assert nested["projector_type"] == "domino"
+    assert nested["target_layer_ids"] == config.target_layer_ids
+    assert nested["mask_token_id"] == config.mask_token_id
+
+    assert isinstance(DominoConfig.from_dict(exported), DominoConfig)
 
 
 def test_domino_direct_and_standalone_add_missing_gamma_alias(tmp_path):
@@ -154,7 +224,19 @@ def test_domino_direct_and_standalone_add_missing_gamma_alias(tmp_path):
 
     assert direct_config["loss_decay_gamma"] == pytest.approx(4.0)
     assert standalone["loss_decay_gamma"] == pytest.approx(4.0)
-    assert direct_config["target_layer_ids"] == standalone["target_layer_ids"] == [1, 3]
+    for key in (
+        "block_size",
+        "num_anchors",
+        "projector_type",
+        "emb_dim",
+        "gru_hidden_dim",
+        "pure_draft_prefix_len",
+        "target_layer_ids",
+        "mask_token_id",
+        "loss_decay_gamma",
+    ):
+        assert direct_config[key] == standalone[key]
+    assert direct_config["target_layer_ids"] == [1, 3]
 
 
 def test_domino_build_model_rejects_boolean_gamma_before_float(tmp_path, monkeypatch):
@@ -256,6 +338,16 @@ def test_domino_forward_computes_top5_accuracy() -> None:
     # over that many tokens must hit at least one target.
     assert top5 >= top1
     assert top5 > 0
+    # The global trainer divides by ce_weighted_token_count, so the exposed
+    # numerator must use the same weights (not the unweighted token count).
+    weighted_tokens = diagnostics["ce_weighted_token_count"]
+    assert float(weighted_tokens) > 0
+    torch.testing.assert_close(
+        diagnostics["local_ploss_sum"],
+        diagnostics["domino_final_loss"] * weighted_tokens,
+        rtol=1e-5,
+        atol=1e-5,
+    )
 
 
 def test_domino_forward_passes_dense_mask_off_cuda(monkeypatch) -> None:
@@ -612,6 +704,47 @@ def test_domino_setup_optimizer_without_resume_starts_curriculum_at_zero() -> No
 
     assert model._curriculum_step == 0
     assert model._current_lambda_base() == pytest.approx(1.0)
+
+
+def test_domino_prefix_gru_disables_cudnn_flat_weight_rebinding(monkeypatch) -> None:
+    """FSDP2 lends parameter views; cuDNN packing must not rebind them.
+
+    ``nn.GRU.forward`` calls ``flatten_parameters()`` on every step. On CUDA that
+    repacks ``_flat_weights`` into a private buffer, so the GRU would keep
+    reading the pre-optimizer-step storage. The Domino GRU must override the
+    method as a no-op.
+    """
+    pytest.importorskip("torch")
+    import torch
+    import torch.nn as nn
+
+    from verl_speco.models.domino.modeling_domino import _PrefixGRU
+
+    assert _PrefixGRU.flatten_parameters is not nn.GRU.flatten_parameters
+
+    gru = _PrefixGRU(input_size=4, hidden_size=5, num_layers=1, batch_first=True)
+    flat_ids = [id(weight) for weight in gru._flat_weights]
+
+    def _fail(*_args, **_kwargs):
+        raise AssertionError("cuDNN weight packing must stay disabled")
+
+    monkeypatch.setattr(torch, "_cudnn_rnn_flatten_weight", _fail)
+    monkeypatch.setattr(torch, "_use_cudnn_rnn_flatten_weight", lambda: True)
+
+    gru.flatten_parameters()
+
+    assert [id(weight) for weight in gru._flat_weights] == flat_ids
+
+
+def test_domino_prefix_gru_is_used_by_the_draft_model() -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.domino import DominoDraftModel
+    from verl_speco.models.domino.modeling_domino import _PrefixGRU
+
+    model = DominoDraftModel(_tiny_domino_config())
+
+    assert isinstance(model.prefix_gru, _PrefixGRU)
 
 
 def test_domino_forward_accepts_trailing_label_sequence() -> None:

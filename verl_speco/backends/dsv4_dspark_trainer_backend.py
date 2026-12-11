@@ -596,11 +596,26 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 ),
             ),
         }
+        resolved_block_size = int(
+            training_cfg.get(
+                "dsv4_dspark_block_size",
+                getattr(drafter_config, "block_size", 6),
+            )
+        )
+        resolved_num_anchors = int(
+            training_cfg.get(
+                "dsv4_dspark_num_anchors",
+                getattr(drafter_config, "num_anchors", 512),
+            )
+        )
         # ``save_pretrained`` serializes the draft config. Keep the live recipe
-        # there before constructing the draft model so exports that do not run
-        # standalone finalization still see it.
+        # and training-only runtime knobs there before constructing the draft
+        # model so exports that do not run standalone finalization still see the
+        # values the run actually used.
         for key, value in resolved_loss_recipe.items():
             setattr(drafter_config, key, value)
+        drafter_config.block_size = resolved_block_size
+        drafter_config.num_anchors = resolved_num_anchors
 
         used_released_weights = False
         if (
@@ -704,18 +719,8 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 self.target_lm_head = TargetHead(lm_head_weight)
         return DSparkTrainingModel(
             draft_model=draft_model,
-            block_size=int(
-                training_cfg.get(
-                    "dsv4_dspark_block_size",
-                    getattr(drafter_config, "block_size", 6),
-                )
-            ),
-            num_anchors=int(
-                training_cfg.get(
-                    "dsv4_dspark_num_anchors",
-                    getattr(drafter_config, "num_anchors", 512),
-                )
-            ),
+            block_size=resolved_block_size,
+            num_anchors=resolved_num_anchors,
             loss_decay_gamma=resolved_loss_recipe["loss_decay_gamma"],
             loss_mode=str(training_cfg.get("dsv4_dspark_loss_mode", "full_vocab")),
             sampled_ce_negatives=int(

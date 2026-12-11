@@ -92,6 +92,7 @@ class DFlash2Config(DFlashConfig):
         for key in _NESTED_DFLASH_KEYS:
             if output.get(key) is not None:
                 nested[key] = output[key]
+        nested["num_anchors"] = self.num_anchors
         # Keep the exported loss alias in sync without changing legacy loading.
         gamma = validate_loss_recipe_value("loss_decay_gamma", self.loss_decay_gamma)
         output["loss_decay_gamma"] = gamma
@@ -108,6 +109,11 @@ class DFlash2Config(DFlashConfig):
         # Upstream checkpoints keep the DFlash2-specific knobs in a nested
         # ``dflash_config`` block; a top-level value (from a checkpoint this
         # overlay wrote itself) always wins.
+        # ``loss_decay_gamma`` is intentionally not lifted from the legacy
+        # nested-only alias. Older DFlash2 configs did not define the training
+        # recipe there, so treating an incidental nested value as authoritative
+        # would silently alter resumed training. The launcher/top-level value is
+        # the supported source of truth.
         nested = config.get("dflash_config") or {}
         for key in _NESTED_DFLASH_KEYS:
             if key not in config and key in nested:

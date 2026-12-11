@@ -119,8 +119,8 @@ def test_dspark_build_model_persists_active_recipe_and_confidence_topology(
                     "drafter": {
                         "model_path": str(source_dir),
                         "training": {
-                            "dspark_block_size": 4,
-                            "dspark_num_anchors": 2,
+                            "dspark_block_size": 5,
+                            "dspark_num_anchors": 3,
                             "dspark_markov_rank": 4,
                             "dspark_l1_loss_alpha": 0.45,
                             "dspark_ce_loss_alpha": 0.0,
@@ -164,6 +164,13 @@ def test_dspark_build_model_persists_active_recipe_and_confidence_topology(
     assert model.l1_loss_alpha == pytest.approx(0.45)
     assert model.ce_loss_alpha == pytest.approx(0.0)
     assert model.loss_decay_gamma == pytest.approx(4.0)
+    # Training-only knobs are exported from the live run, not the source config.
+    assert model.block_size == 5
+    assert model.num_anchors == 3
+    assert exported["block_size"] == 5
+    assert exported["num_anchors"] == 3
+    assert exported["dspark_config"]["block_size"] == 5
+    assert exported["dspark_config"]["num_anchors"] == 3
     assert drafter_config.enable_confidence_head is True
     assert drafter_config.confidence_head_with_markov is True
     assert drafter_config.confidence_head_alpha == pytest.approx(1.0)
@@ -309,12 +316,33 @@ def test_dspark_checkpoint_preserves_source_config_and_vllm_weight_names(
     saved_state = _load_saved_state(output_dir)
     json_source_config = json.loads(json.dumps(source_config))
     for key, value in json_source_config.items():
-        if key == "confidence_head_alpha":
+        if key in {
+            "dspark_config",
+            "enable_confidence_head",
+            "confidence_head_alpha",
+            # Live training metadata is exported to both the flat config and the
+            # variant; it intentionally wins over the source checkpoint.
+            "num_anchors",
+        }:
             continue
         assert saved_config[key] == value
-    # The source checkpoint predates the confidence head; the live topology wins.
+    source_variant = json_source_config["dspark_config"]
+    for key, value in source_variant.items():
+        if key in {
+            "enable_confidence_head",
+            "confidence_head_alpha",
+            "confidence_head_with_markov",
+            "num_anchors",
+        }:
+            continue
+        assert saved_config["dspark_config"][key] == value
+    # Live training metadata wins in both the flat config and the variant.
+    assert saved_config["num_anchors"] == 99
+    assert saved_config["dspark_config"]["num_anchors"] == 99
     assert saved_config["enable_confidence_head"] is True
     assert saved_config["confidence_head_alpha"] == pytest.approx(1.0)
+    assert saved_config["dspark_config"]["enable_confidence_head"] is True
+    assert saved_config["dspark_config"]["confidence_head_alpha"] == pytest.approx(1.0)
     assert {
         "fc.weight",
         "hidden_norm.weight",
@@ -327,6 +355,46 @@ def test_dspark_checkpoint_preserves_source_config_and_vllm_weight_names(
     assert reloaded.model_type == "dspark"
     assert reloaded.to_dict()["model_type"] == source_config["model_type"]
     assert reloaded.to_dict()["architectures"] == source_config["architectures"]
+
+
+def test_dspark_nested_variant_only_roundtrip_preserves_metadata(tmp_path) -> None:
+    source = {
+        "model_type": "dspark",
+        "architectures": ["Qwen3DSparkModel"],
+        "hidden_size": 8,
+        "intermediate_size": 16,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "vocab_size": 32,
+        "dspark_config": {
+            "target_layer_ids": [2, 10, 18],
+            "block_size": 5,
+            "num_anchors": 33,
+            "markov_rank": 64,
+            "enable_confidence_head": False,
+            "confidence_head_alpha": 0.0,
+            "confidence_head_with_markov": False,
+            "l1_loss_alpha": 0.45,
+            "ce_loss_alpha": 0.0,
+            "loss_decay_gamma": 4.0,
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(source), encoding="utf-8")
+    loaded = DSparkConfig.from_dspark_pretrained(str(tmp_path))
+    exported = loaded.to_dict()
+
+    for config in (exported, exported["dspark_config"]):
+        assert config["target_layer_ids"] == [2, 10, 18]
+        assert config["block_size"] == 5
+        assert config["num_anchors"] == 33
+        assert config["markov_rank"] == 64
+        assert config["enable_confidence_head"] is False
+        assert config["confidence_head_alpha"] == pytest.approx(0.0)
+        assert config["confidence_head_with_markov"] is False
+        assert config["l1_loss_alpha"] == pytest.approx(0.45)
+        assert config["ce_loss_alpha"] == pytest.approx(0.0)
+        assert config["loss_decay_gamma"] == pytest.approx(4.0)
 
 
 def test_dspark_to_dict_uses_active_loss_recipe_after_source_load(tmp_path) -> None:
@@ -389,6 +457,47 @@ def test_dspark_to_dict_uses_active_loss_recipe_after_source_load(tmp_path) -> N
     assert saved["dspark_config"]["ce_loss_alpha"] == pytest.approx(0.0)
     assert saved["dspark_config"]["loss_decay_gamma"] == pytest.approx(4.0)
     assert saved["dflash_config"] == exported["dflash_config"]
+
+
+def test_dspark_direct_export_creates_runtime_variants_from_fresh_config(
+    tmp_path,
+) -> None:
+    config = DSparkConfig(
+        hidden_size=8,
+        intermediate_size=16,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        vocab_size=32,
+        target_num_hidden_layers=4,
+        num_context_layers=2,
+        target_hidden_size=8,
+        target_layer_ids=[1, 3],
+        mask_token_id=31,
+        ce_loss_alpha=0.0,
+        l1_loss_alpha=0.45,
+        loss_decay_gamma=4.0,
+    )
+    output_dir = tmp_path / "export"
+
+    config.save_pretrained(output_dir)
+
+    exported = json.loads((output_dir / "config.json").read_text(encoding="utf-8"))
+    for nested in (exported, exported["dspark_config"]):
+        assert nested["ce_loss_alpha"] == pytest.approx(0.0)
+        assert nested["l1_loss_alpha"] == pytest.approx(0.45)
+        assert nested["loss_decay_gamma"] == pytest.approx(4.0)
+        assert nested["block_size"] == 7
+        assert nested["num_anchors"] == 512
+        assert nested["markov_rank"] == 256
+        assert nested["markov_head_type"] == "vanilla"
+        assert nested["target_layer_ids"] == [1, 3]
+        assert nested["num_context_layers"] == 2
+        assert nested["target_num_hidden_layers"] == 4
+        assert nested["mask_token_id"] == 31
+    assert exported["dspark_config"]["enable_confidence_head"] is False
+    assert exported["dspark_config"]["confidence_head_alpha"] == pytest.approx(0.0)
+    assert exported["dspark_config"]["confidence_head_with_markov"] is True
 
 
 def test_dspark_direct_export_rejects_non_finite_gamma(tmp_path) -> None:
@@ -2065,8 +2174,11 @@ def test_from_dspark_dict_lifts_released_aux_layer_ids_into_serving_config(
     assert saved_training_config["target_layer_ids"] == [1, 9, 19, 29, 36]
 
 
-def test_dspark_lk_loss_matches_negative_log_probability_overlap():
-    model = _small_dspark_training_model(block_size=2, lk_loss_alpha=1.0)
+@pytest.mark.parametrize("lk_loss_type", ["alpha", "neg_log_overlap"])
+def test_dspark_lk_loss_matches_negative_log_probability_overlap(lk_loss_type):
+    model = _small_dspark_training_model(
+        block_size=2, lk_loss_alpha=1.0, lk_loss_type=lk_loss_type
+    )
     draft_probs = torch.tensor([[0.6, 0.1, 0.3]], dtype=torch.float32)
     target_probs = torch.tensor([[0.45, 0.4, 0.15]], dtype=torch.float32)
     lm_head_weight = torch.eye(3, dtype=torch.float32)
@@ -2433,7 +2545,7 @@ def test_dspark_dpace_weights_only_ce_and_keeps_fixed_distribution_weights(
 
 
 @pytest.mark.parametrize("use_fused", [False, True])
-@pytest.mark.parametrize("lk_loss_type", ["alpha", "adaptive_hybrid"])
+@pytest.mark.parametrize("lk_loss_type", ["alpha", "adaptive_hybrid", "neg_log_overlap"])
 def test_dspark_lk_confidence_and_dpace_train_together(
     monkeypatch, use_fused, lk_loss_type
 ):

@@ -212,7 +212,7 @@ def pack_target_head_reference(payload: dict, target_version: int) -> dict:
 
     weight = payload["weight"]
     if weight.device.type != "cpu" or weight.dtype != torch.bfloat16:
-        raise RuntimeError("Bubble head reference requires a CPU BF16 snapshot")
+        raise RuntimeError("Target head reference requires a CPU BF16 snapshot")
     encoded = dict(payload)
     encoded["weight"] = weight.view(torch.uint8).numpy()
     encoded["head_weight_encoding"] = "bf16_uint8"
@@ -225,6 +225,7 @@ def pack_target_head_reference(payload: dict, target_version: int) -> dict:
         "export_strategy": payload.get("export_strategy", "unknown"),
         "source_vocab_size": payload.get("source_vocab_size", 0),
         "head_payload_bytes": int(encoded["weight"].nbytes),
+        "export_diagnostics": payload.get("export_diagnostics", {}),
     }
 
 
@@ -276,6 +277,7 @@ def resolve_target_head_reference(payload: dict, target_version: int | None) -> 
             "require_target_head_ack",
             "target_worker_ids",
             "protected_target_versions",
+            "source_target_version",
         ):
             if key in payload:
                 result[key] = payload[key]
@@ -1496,6 +1498,14 @@ class DraftWeightPublishMixin:
         with _without_speco_drafter_rollout_config(self):
             result = super().init_model(*args, **kwargs)
         validate_oldlogprob_hidden_runtime_for_worker(self)
+        from verl_speco.utils.env import env_flag
+
+        if env_flag("SPECO_ACTOR_PRESYNC_CACHE_TRIM"):
+            from verl_speco.integration.actor_presync_cache import (
+                install_actor_presync_cache_trim,
+            )
+
+            install_actor_presync_cache_trim(self)
         from verl_speco.integration.phase_timing import (
             install_engine_phase_timing,
             install_ref_worker_phase_timing,
