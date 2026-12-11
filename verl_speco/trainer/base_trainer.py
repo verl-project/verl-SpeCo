@@ -54,6 +54,7 @@ from verl.utils.ulysses import (
     set_ulysses_sequence_parallel_group,
 )
 from verl_speco.trainer.checkpoint import release_checkpoint_host_memory
+from verl_speco.utils.device import current_stream_sync
 from verl_speco.trainer.feature_store import DraftFeatureSample
 from verl_speco.trainer.standalone_resume import parse_bool_setting
 from verl_speco.integration.oldlogprob_layer_ids import (
@@ -2400,7 +2401,7 @@ class DrafterBaseTrainer:
             if pending_devices:
                 started = time.perf_counter()
                 for device in pending_devices:
-                    torch.cuda.current_stream(device).synchronize()
+                    current_stream_sync(device)
                 wait_seconds += time.perf_counter() - started
                 pending_devices.clear()
                 pending_bytes = 0
