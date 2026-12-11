@@ -319,6 +319,7 @@ def test_dspark_history_capacity_skips_unpublished_samples(capacity_error, caplo
     )
     driver = cls()
     driver.global_steps = driver._speco_last_collected_step = 2
+    driver._speco_drafter_training_config = lambda: {"collect_hidden_states_from_rollout": False}
     driver._speco_dspark_history_enabled = lambda: True
     driver._speco_has_collected_drafter_samples_this_step = lambda: True
     driver._ray_get_if_needed = lambda value: value

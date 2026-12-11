@@ -16,7 +16,8 @@
 from types import SimpleNamespace
 
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 
 from verl_speco.trainer.scheduler import DrafterScheduler
 from verl_speco.trainer.scheduler.schedule_types import DrafterCollectionSource
