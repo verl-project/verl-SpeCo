@@ -525,34 +525,65 @@ class TorchShardFeatureStore:
                 self.flush()
         return keys
 
-    def flush(self) -> list[str]:
-        if not self._pending:
-            return []
+    def _commit_shard_dicts(
+        self, serialized: list[dict[str, Any]]
+    ) -> tuple[str, list[str]]:
         shard_name = f"{self.shard_prefix}_{self._next_shard_index:06d}.pt"
         shard_path = self.path / shard_name
         payload = {
-            "samples": self._pending,
+            "samples": serialized,
             "metadata": dict(self.metadata),
         }
         _atomic_torch_save(payload, shard_path)
         entry = {
             "path": shard_name,
-            "num_samples": len(self._pending),
+            "num_samples": len(serialized),
             "num_tokens": int(
-                sum(_sample_token_count(sample) for sample in self._pending)
+                sum(_sample_token_count(sample) for sample in serialized)
             ),
-            "min_global_step": _min_metadata_int(self._pending, "global_step"),
-            "max_global_step": _max_metadata_int(self._pending, "global_step"),
+            "min_global_step": _min_metadata_int(serialized, "global_step"),
+            "max_global_step": _max_metadata_int(serialized, "global_step"),
         }
         with self.manifest_path.open("a", encoding="utf-8") as manifest_file:
             manifest_file.write(
                 json.dumps(entry, ensure_ascii=True, sort_keys=True) + "\n"
             )
+            manifest_file.flush()
         self._manifest.append(entry)
-        self._pending = []
         self._next_shard_index += 1
         num_samples = int(cast(Any, entry["num_samples"]))
-        return [f"{shard_name}:{idx}" for idx in range(num_samples)]
+        return shard_name, [f"{shard_name}:{idx}" for idx in range(num_samples)]
+
+    def write_one_shard(
+        self, samples: list[DraftStoredSample | dict[str, Any]]
+    ) -> tuple[str, list[str]]:
+        """Atomically persist ``samples`` into one new shard and append its manifest entry.
+
+        Unlike :meth:`write_many` + :meth:`flush`, this method does not buffer
+        in ``self._pending``, so a failed manifest append cannot accumulate
+        duplicate pending rows across subsequent close/retry calls.
+        """
+        if self.read_only:
+            raise RuntimeError("Cannot write to a read-only TorchShardFeatureStore")
+        if not samples:
+            return "", []
+        if self._pending:
+            raise RuntimeError(
+                "Cannot call write_one_shard() while buffered _pending samples exist; "
+                "flush() first."
+            )
+        serialized = [
+            _coerce_sample(sample_like, strict=self.strict_schema).to_dict()
+            for sample_like in samples
+        ]
+        return self._commit_shard_dicts(serialized)
+
+    def flush(self) -> list[str]:
+        if not self._pending:
+            return []
+        _, keys = self._commit_shard_dicts(self._pending)
+        self._pending = []
+        return keys
 
     def flush_on_step(self, global_step: int | None, interval_steps: int) -> list[str]:
         """Flush pending samples on configured training-step boundaries."""

@@ -998,12 +998,13 @@ def prepare_generated_prefill_request(
     )
 
 
-def _prompt_ids(
+def tokenize_prompt_ids(
     prompt: str | tuple[dict[str, str], ...],
     tokenizer: Any,
     *,
     tools: list[dict[str, Any]] | None = None,
 ) -> list[int]:
+    """Tokenize a string or chat prompt identically across vLLM and SGLang paths."""
     if isinstance(prompt, str):
         if tools is not None:
             raise ValueError("Tools require a chat-message prompt, not a string prompt")
@@ -1021,6 +1022,9 @@ def _prompt_ids(
             **({"tools": tools} if tools is not None else {}),
         )
     )
+
+
+_prompt_ids = tokenize_prompt_ids
 
 
 def _tokenize_chat_response_with_explicit_boundary(

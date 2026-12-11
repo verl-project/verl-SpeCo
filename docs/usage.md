@@ -766,11 +766,19 @@ contains lock/header/validation/move times; `file_copy` is part of `file_move`.
 `input_wait` and `result_wait` include queue backpressure plus residence. Overlapping
 stage durations must not be added to estimate wall time. Timing configuration does
 not change the dataset fingerprint or the on-disk format.
-`resume=true` skips committed output records and verifies the input/config fingerprint;
-`max_samples` caps newly processed records. Use a separate output for a new config.
-`on_error=skip` records request/validation failures in a sibling `.errors.jsonl` and
-retries those records on the next run; disk write failures always abort. Keep a single
-writer process per output path. Duplicate sample IDs are rejected.
+`resume=true` skips committed output records and verifies the input/config fingerprint
+in `<output>.generation.json`; `max_samples` caps newly processed records. Use a
+separate output for a new config. `generate()` returns
+`{"written", "failed", "filtered", "resumed"}`. `on_error=skip` records
+request/validation failures and filtered samples in a sibling `<output>.errors.jsonl`
+(each record carries a `kind` field of `"failed"` or `"filtered"`) and retries those
+records on the next run; disk write failures always abort. All standalone tasks
+enforce single-writer exclusivity via a sibling `<output>.lock` file (left in place
+on disk); if the filesystem reports that `flock` is unsupported (`ENOLCK`, `ENOSYS`,
+`EOPNOTSUPP`/`ENOTSUP`) or on platforms without `fcntl`, a warning is logged and the
+process falls back to an in-process lock (callers must then ensure a single writer
+process per output path), while unexpected I/O errors still abort. Duplicate sample
+IDs are rejected.
 
 The editable wrapper `bash tools/run_standalone_data_generation.sh` defaults to the
 Qwen3-8B standalone DSpark recipe: `MODEL_PATH=/path/to/Qwen3-8B`,
@@ -800,6 +808,140 @@ Official Qwen3-8B and GLM-5.3 templates both parse this complete think format;
 local/custom templates must retain equivalent behavior. Existing response outputs
 from before this normalization cannot be resumed into the new format: use a new
 output path. Hidden extraction and training checkpoints are unaffected.
+
+#### Standalone SGLang DFlash2 rollout-and-capture (Experimental)
+
+`standalone_data_generation.task=sglang_rollout_hidden` collects aligned DFlash2
+target auxiliary hidden states directly during native SGLang speculative rollout
+and writes an append-safe `torch_shard` feature store consumable by
+`verl_speco.draft_train_launcher`.
+
+> **Experimental dependency**: This mode requires an SGLang build with DFlash2
+> rejection-sampling support (`sgl-project/sglang#52791`, currently unmerged;
+> tested against `qwen-optimize-dflash2-rs` @ `e65a541ea5` / `545e98b`)
+> plus an opt-in prefill/verify trace-capture hook (`npu_dflash2_feature_capture`)
+> that writes atomic `.tmp` -> `.pt` segment files under `DFLASH2_FEATURE_TRACE_DIR`
+> synchronously before `/generate` returns.
+>
+> Match `sglang.trace_id_delivery` to the server capture hook you deploy:
+> - `custom_params` (default): for hooks reading `sampling_params.custom_params.speco_dflash2_trace_id`
+>   (e.g. `sglang-e65a541-dflash2-capture.patch`, attached/documented in
+>   `https://github.com/verl-project/verl-SpeCo/pull/178`).
+> - `rid`: for hooks matching the top-level request `rid` (`speco-feature-<32hex>`).
+>   Pass `standalone_data_generation.sglang.trace_id_delivery=rid` when using a
+>   `rid`-based capture hook.
+>
+> Until the capture hook is upstreamed into SGLang, treat this task as experimental.
+
+Start one or more SGLang servers with synchronous scheduling, radix cache disabled,
+and a shared `DFLASH2_FEATURE_TRACE_DIR` visible to the generator process. Set
+`SGLANG_OPT_DFLASH_NPU_ROW_FALLBACK=1` when matching `expected_rs_filter=split_rows`
+(leaving it unset reports `rs_filter=off`, in which case pass
+`standalone_data_generation.sglang.expected_rs_filter=off`):
+
+```bash
+export DFLASH2_FEATURE_TRACE_DIR=/shared/sglang-dflash2-traces
+export SGLANG_OPT_DFLASH_NPU_ROW_FALLBACK=1
+mkdir -p "$DFLASH2_FEATURE_TRACE_DIR"
+
+python -m sglang.launch_server \
+  --model-path /models/Qwen3-8B \
+  --speculative-algorithm DFLASH \
+  --speculative-draft-model-path /models/Qwen3-8B-DFlash2 \
+  --speculative-num-draft-tokens 8 \
+  --speculative-use-rejection-sampling \
+  --disable-radix-cache \
+  --disable-overlap-schedule \
+  --host 0.0.0.0 --port 19811
+```
+
+Then run the standalone generator against those endpoints:
+
+```bash
+python -m verl_speco.standalone_data_generate \
+  standalone_data_generation.task=sglang_rollout_hidden \
+  standalone_data_generation.input_path=/data/prompts.jsonl \
+  standalone_data_generation.output_path=/data/dflash2_store \
+  standalone_data_generation.on_error=skip \
+  'standalone_data_generation.sglang.endpoints=[http://host1:19811,http://host2:19811]' \
+  standalone_data_generation.sglang.trace_dir=/shared/sglang-dflash2-traces \
+  standalone_data_generation.sglang.target_model_path=/models/Qwen3-8B \
+  standalone_data_generation.sglang.draft_model_path=/models/Qwen3-8B-DFlash2 \
+  standalone_data_generation.sglang.expected_rs_filter=split_rows
+```
+
+Key configuration and operational notes:
+- **Checkpoint contract**: `sglang.draft_model_path/config.json` is validated by
+  the shared DFlash2 contract (`verl_speco.integration.dflash2_contract`): it must
+  declare `architectures` containing `DFlash2DraftModel`, `target_layer_ids`,
+  `block_size`, and the DFlash2 runtime keys (`conv_kernel_size`,
+  `conv_group_size`, `selector_rank`, `selector_top_k`) either at the top level or
+  under `dflash_config`. Top-level keys take precedence over `dflash_config`,
+  matching `DFlash2Config.from_dflash2_pretrained` and the online vLLM/SGLang
+  rollout validators. If both top-level and `dflash_config` declare
+  `target_layer_ids` (or `block_size`), keep their values and ordering identical
+  because external SGLang reads `dflash_config` first; use a new output directory
+  when changing checkpoints or captured layers.
+- **Capability handshake**: On startup, the client validates `/server_info` on
+  every endpoint (rejecting `dflash2_feature_capture: false`) and, when
+  `sglang.probe_capture_on_start=true` (default), sends one real `/generate`
+  prefill+verify probe per endpoint (visible in server metrics) to verify that the
+  capture hook, `trace_id_delivery`, `expected_rs_filter`, and shared `trace_dir`
+  mount all work before initializing output state or processing the dataset. The
+  probe defaults to `input_ids=[1]`; set `sglang.probe_prompt_ids=[...]` if token
+  `1` is special or rejected by a model, or set `sglang.probe_capture_on_start=false`
+  to bypass the probe.
+- **ID delivery modes**: Use `sglang.trace_id_delivery=custom_params` (default)
+  for capture patches reading `sampling_params.custom_params.speco_dflash2_trace_id`,
+  or `rid` for legacy hooks matching the request `rid`.
+- **Cross-container / mount paths**: `sglang.verify_server_paths=true` compares
+  local checkpoint paths against `/server_info`. Set `verify_server_paths=false`
+  when the generator and SGLang server run in different containers or mount
+  namespaces. Changing `trace_dir`, `trace_id_delivery`, `trace_ready_timeout`,
+  `probe_capture_on_start`, or `probe_prompt_ids` does not invalidate resume
+  fingerprints.
+- **Input schema and tokenizer preflight**: Inputs are parsed by
+  `verl_speco.producer.input_reader`, so every row must carry a valid `prompt`
+  string or `conversations` chat list (optionally with `tools`, which are rendered
+  identically to `task=hidden`). Pre-tokenized `prompt_ids` are passed through
+  directly when present alongside `prompt`/`conversations`; rows containing only
+  `prompt_ids` without a prompt field are rejected by the input reader. When
+  `sglang.tokenizer_path` is omitted, startup scans the selected uncommitted input
+  records (skipping committed IDs and respecting `max_samples`) until it encounters
+  a row lacking `prompt_ids` so pure-`prompt_ids` slices never load `AutoTokenizer`
+  (note: all-pretokenized datasets incur one extra lightweight JSONL scan at startup).
+- **Sidecar files and resume**: In addition to `<output>.generation.json`,
+  `<output>.errors.jsonl`, and `<output>.lock`, `sglang_rollout_hidden` maintains
+  a sibling `<output>.committed.jsonl` sidecar mapping flushed shards to committed
+  sample IDs for fast resume. If `.committed.jsonl` is absent on resume, the
+  loader falls back to scanning committed `.pt` shards with
+  `torch.load(..., weights_only=True)` (this recovery path requires a PyTorch
+  version supporting `weights_only=True`).
+- **Filtering, trace retention, and shard sizing**:
+  - `sglang.max_sequence_length` defaults to `4096`. Samples exceeding the limit
+    or finishing before `min_verify_rounds` / `min_supervised_tokens` raise
+    `SampleFilteredError` without triggering HTTP retries. Under the default
+    `on_error=raise`, this aborts the run before incrementing `filtered`; under
+    `on_error=skip`, the sample is skipped, counted under `filtered`, and
+    recorded with `"kind": "filtered"` in `.errors.jsonl`. Use `on_error=skip`
+    on uncurated datasets so short or over-limit samples do not abort the run;
+    set `ignore_eos=true` when fixed-length rollouts are desired to prevent
+    early-EOS short completions.
+  - `sglang.trace_ready_timeout` (default `2.0`s) tolerates brief shared-filesystem
+    (NFS/Lustre) visibility lag while assuming synchronous atomic `.tmp` -> `.pt`
+    writes on the server. If fewer verify segments are visible than the server
+    reports in `spec_verify_ct`, the client waits until `trace_ready_timeout` and
+    then fails the sample, even if all returned tokens are already covered. Failed
+    retry attempts clean up their prior `capture_id` directory; set
+    `keep_failed_traces=false` (or periodically prune stale `speco-feature-*`
+    folders, including any late-written directories from timed-out requests) on
+    long-running jobs.
+  - `sglang.max_samples_per_shard` defaults to `8` to balance append-safe
+    resume granularity against shard memory footprint (at 4096 tokens on
+    Qwen3-8B with 5 BF16 aux layers, 8 samples is ~1.28 GiB/shard, and the
+    trainer caches `FEATURE_STORE_SHARD_CACHE_MAX=2` shards per rank).
+  - Floating-point hidden dtypes `bfloat16` (recommended), `float16`, and
+    `float32` are accepted as long as all segments of a sample share one dtype.
 
 
 ### Standalone training from saved raw hidden
