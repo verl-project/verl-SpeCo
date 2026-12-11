@@ -212,7 +212,7 @@ def pack_target_head_reference(payload: dict, target_version: int) -> dict:
 
     weight = payload["weight"]
     if weight.device.type != "cpu" or weight.dtype != torch.bfloat16:
-        raise RuntimeError("Bubble head reference requires a CPU BF16 snapshot")
+        raise RuntimeError("Target head reference requires a CPU BF16 snapshot")
     encoded = dict(payload)
     encoded["weight"] = weight.view(torch.uint8).numpy()
     encoded["head_weight_encoding"] = "bf16_uint8"
@@ -225,6 +225,7 @@ def pack_target_head_reference(payload: dict, target_version: int) -> dict:
         "export_strategy": payload.get("export_strategy", "unknown"),
         "source_vocab_size": payload.get("source_vocab_size", 0),
         "head_payload_bytes": int(encoded["weight"].nbytes),
+        "export_diagnostics": payload.get("export_diagnostics", {}),
     }
 
 

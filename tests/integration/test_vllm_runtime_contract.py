@@ -3607,6 +3607,44 @@ def test_vllm_dspark_target_sync_updates_only_outer_lm_head() -> None:
     assert draft.model.online.value == online_before
 
 
+@pytest.mark.parametrize(
+    ("offsets", "valid", "error"),
+    [
+        ([2, -1], True, None),
+        ([-1, 2], False, "outside the target vocabulary"),
+        ([2, 3], False, "outside the target vocabulary"),
+        ([1, 0], False, "multiple draft tokens"),
+    ],
+)
+def test_vllm_fixed_dspark_head_checks_target_vocabulary(
+    monkeypatch, offsets, valid, error
+):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(
+        vllm_runtime, "_load_env_drafter_config", lambda: {"enable_drafter_training": False}
+    )
+    weight = torch.ones(2, 3)
+    draft = SimpleNamespace(
+        lm_head=SimpleNamespace(weight=weight),
+        config=SimpleNamespace(draft_vocab_size=2),
+        target_vocab_size=4,
+        has_own_lm_head=True,
+        draft_id_to_target_id=torch.tensor(offsets),
+    )
+    target = SimpleNamespace(lm_head=SimpleNamespace(weight=torch.zeros(4, 3)))
+    extension = SpecoVLLMColocateWorkerExtension()
+    extension._speco_is_dspark_algorithm = lambda: True
+    extension._speco_resolve_target_model = lambda: target
+    extension._speco_resolve_draft_model = lambda: (draft, None)
+
+    if valid:
+        assert extension._speco_sync_dspark_lm_head_from_target() == 0
+    else:
+        with pytest.raises(RuntimeError, match=error):
+            extension._speco_sync_dspark_lm_head_from_target()
+    torch.testing.assert_close(weight, torch.ones_like(weight))
+
+
 def test_vllm_target_sync_source_never_reloads_draft_checkpoint() -> None:
     source = getsource(SpecoVLLMColocateWorkerExtension.update_weights_from_ipc)
 
