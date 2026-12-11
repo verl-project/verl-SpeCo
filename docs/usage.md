@@ -701,6 +701,12 @@ assistant turn. Earlier history is retained. Rows contain `sample_id` and
 Temperature, top-p, seed, request timeout and response retry settings are configurable.
 All endpoints must serve the same model and chat template.
 
+When `jsonl_token_replay` reads a directory, shard discovery and training resume
+checks skip filenames ending in `.errors.jsonl`, `.discarded.jsonl`, or
+`.committed.jsonl`. Use a different suffix for training shards in that directory.
+Passing one of those sidecar files explicitly with `feature_store.path` is
+rejected at load time instead of failing later while reading samples.
+
 Extract hidden features from existing answers, including the JSONL above:
 
 ```bash

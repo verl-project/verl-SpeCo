@@ -175,6 +175,59 @@ def test_jsonl_token_replay_reads_input_ids_and_loss_mask(tmp_path):
     assert store.get_metadata()["num_samples"] == 1
 
 
+def test_jsonl_token_replay_directory_skips_producer_sidecars(tmp_path):
+    (tmp_path / "samples.jsonl").write_text(
+        json.dumps({"input_ids": [1, 2, 3], "loss_mask": [0, 1, 1]}) + "\n",
+        encoding="utf-8",
+    )
+    extra_shard = "samples.errors.jsonl.backup.jsonl"
+    (tmp_path / extra_shard).write_text(
+        json.dumps({"input_ids": [4, 5, 6], "loss_mask": [0, 1, 1]}) + "\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "samples.jsonl.errors.jsonl").write_text(
+        json.dumps({"error": "request failed"}) + "\n", encoding="utf-8"
+    )
+    (tmp_path / "samples.jsonl.discarded.jsonl").write_text(
+        json.dumps({"reason": "too long"}) + "\n", encoding="utf-8"
+    )
+    (tmp_path / "samples.jsonl.committed.jsonl").write_text(
+        json.dumps({"sample_id": "committed"}) + "\n", encoding="utf-8"
+    )
+
+    store = JsonlTokenReplayFeatureStore(tmp_path, read_only=True)
+
+    keys = list(store.iter_keys(shuffle=False))
+    assert keys == [f"{extra_shard}:0", "samples.jsonl:0"]
+    assert store.read(keys[0]).input_ids.tolist() == [4, 5, 6]
+    assert store.read(keys[1]).input_ids.tolist() == [1, 2, 3]
+    assert store.get_metadata()["num_files"] == 2
+    assert store.get_metadata()["num_samples"] == 2
+
+
+def test_jsonl_token_replay_directory_with_only_sidecars_reports_them(tmp_path):
+    (tmp_path / "samples.errors.jsonl").write_text("{}\n", encoding="utf-8")
+
+    with pytest.raises(
+        ValueError, match=r"only producer sidecars.*samples\.errors\.jsonl"
+    ):
+        JsonlTokenReplayFeatureStore(tmp_path, read_only=True)
+
+
+@pytest.mark.parametrize(
+    "suffix", [".errors.jsonl", ".discarded.jsonl", ".committed.jsonl"]
+)
+def test_jsonl_token_replay_explicit_sidecar_path_is_rejected(tmp_path, suffix):
+    path = tmp_path / f"samples{suffix}"
+    path.write_text(
+        json.dumps({"input_ids": [1, 2, 3], "loss_mask": [0, 1, 1]}) + "\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="producer sidecar cannot be used"):
+        JsonlTokenReplayFeatureStore(path, read_only=True)
+
+
 def test_build_feature_store_from_config_supports_jsonl_token_replay(tmp_path):
     path = tmp_path / "samples.jsonl"
     path.write_text(

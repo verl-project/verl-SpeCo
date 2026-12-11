@@ -697,6 +697,7 @@ def resolve_verified_standalone_checkpoint(
             from verl_speco.trainer.standalone_resume import (
                 build_input_fingerprint,
                 input_content_identity,
+                input_fingerprint_identity,
                 load_standalone_resume,
                 validate_input_identity,
             )
@@ -724,11 +725,18 @@ def resolve_verified_standalone_checkpoint(
                         include_content_hash=has_hash,
                     )
                 current = input_fingerprints[has_hash]
-                if (
-                    input_content_identity(current) != saved_identity
-                    if saved_identity is not None
-                    else saved != current
-                ):
+                if saved_identity is not None:
+                    if input_content_identity(current) != saved_identity:
+                        continue
+                elif isinstance(saved, dict) and saved.get("format") in {
+                    "jsonl_token_replay",
+                    "directory",
+                }:
+                    if input_fingerprint_identity(saved) != input_fingerprint_identity(
+                        current
+                    ):
+                        continue
+                elif saved != current:
                     continue
             except (
                 OSError,

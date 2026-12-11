@@ -423,6 +423,48 @@ def test_rollback_accepts_bound_input_on_an_equivalent_mount(tmp_path):
         resolve_verified_standalone_checkpoint(second, input_path=alternate)
 
 
+def test_rollback_accepts_legacy_jsonl_sidecar_fingerprint(tmp_path):
+    from verl_speco.trainer.checkpoint import (
+        resolve_verified_standalone_checkpoint,
+        write_standalone_integrity_manifest,
+    )
+
+    data_dir = tmp_path / "jsonl"
+    data_dir.mkdir()
+    shard = data_dir / "samples.jsonl"
+    shard.write_text('{"input_ids": [1, 2], "loss_mask": [0, 1]}\n', encoding="utf-8")
+    sidecar = data_dir / "samples.jsonl.errors.jsonl"
+    sidecar.write_text('{"error": "request failed"}\n', encoding="utf-8")
+    root = tmp_path / "checkpoints"
+    first = _sealed_checkpoint(root, 1, "a" * 32, input_path=data_dir)
+    second = _sealed_checkpoint(root, 2, "a" * 32, input_path=data_dir)
+    (second / "pytorch_model.bin").write_bytes(b"corrupt")
+
+    metadata_path = first / "metadata.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata["complete"] = False
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    resume_path = first / "standalone_resume.json"
+    resume = json.loads(resume_path.read_text(encoding="utf-8"))
+    resume["input_fingerprint"]["files"][sidecar.name] = {
+        "size_bytes": sidecar.stat().st_size,
+        "sha256": "0" * 64,
+    }
+    resume_path.write_text(json.dumps(resume), encoding="utf-8")
+    write_standalone_integrity_manifest(first, run_id="a" * 32, require_resume=True)
+    metadata["complete"] = True
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    assert (
+        Path(resolve_verified_standalone_checkpoint(second, input_path=data_dir))
+        == first
+    )
+
+    shard.write_text('{"input_ids": [1, 3], "loss_mask": [0, 1]}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="No verified compatible checkpoint"):
+        resolve_verified_standalone_checkpoint(second, input_path=data_dir)
+
+
 def test_checkpoint_retention_plans_and_deletes_only_verified_owned_checkpoints(tmp_path):
     from verl_speco.trainer.checkpoint import retire_standalone_checkpoints, verify_standalone_checkpoint_integrity
 
@@ -1594,6 +1636,132 @@ def test_build_input_fingerprint_handles_plain_jsonl_directory(tmp_path: Path) -
     _, metadata = load_standalone_resume(checkpoint_path, input_path=data_dir)
     assert metadata is not None
     assert metadata["input_fingerprint"] == fingerprint
+
+
+def test_resume_ignores_jsonl_sidecar_changes(tmp_path: Path) -> None:
+    data_dir = tmp_path / "jsonl"
+    data_dir.mkdir()
+    shard = data_dir / "samples.jsonl"
+    shard.write_text('{"input_ids": [1, 2], "loss_mask": [0, 1]}\n', encoding="utf-8")
+    sidecars = [
+        data_dir / f"samples.jsonl.{kind}.jsonl"
+        for kind in ("errors", "discarded", "committed")
+    ]
+    for path in sidecars:
+        path.write_text("{}\n", encoding="utf-8")
+
+    checkpoint_path = tmp_path / "draft_step_1"
+    save_standalone_resume(checkpoint_path, [], optimizer_step=1, input_path=data_dir)
+    fingerprint = build_input_fingerprint(data_dir)
+    assert set(fingerprint["files"]) == {shard.name}
+
+    with sidecars[0].open("a", encoding="utf-8") as stream:
+        stream.write('{"error": "retry failed"}\n')
+    sidecars[1].unlink()
+    sidecars[2].write_text('{"sample_id": "new"}\n', encoding="utf-8")
+
+    assert build_input_fingerprint(data_dir) == fingerprint
+    _, metadata = load_standalone_resume(checkpoint_path, input_path=data_dir)
+    assert metadata["input_fingerprint"] == fingerprint
+
+    shard.write_text('{"input_ids": [1, 3], "loss_mask": [0, 1]}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="input file changed"):
+        load_standalone_resume(checkpoint_path, input_path=data_dir)
+
+
+def test_legacy_resume_fingerprint_with_jsonl_sidecars_still_resumes(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "jsonl"
+    data_dir.mkdir()
+    shard = data_dir / "samples.jsonl"
+    shard.write_text('{"input_ids": [1, 2], "loss_mask": [0, 1]}\n', encoding="utf-8")
+    sidecar = data_dir / "samples.jsonl.errors.jsonl"
+    sidecar.write_text('{"error": "request failed"}\n', encoding="utf-8")
+    checkpoint_path = tmp_path / "draft_step_1"
+    save_standalone_resume(checkpoint_path, [], optimizer_step=1, input_path=data_dir)
+
+    metadata_path = checkpoint_path / "standalone_resume.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    fingerprint = metadata["input_fingerprint"]
+    fingerprint["files"][sidecar.name] = {
+        "size_bytes": sidecar.stat().st_size,
+        "sha256": "0" * 64,
+    }
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    consumed, loaded = load_standalone_resume(checkpoint_path, input_path=data_dir)
+    assert consumed == set()
+    assert loaded is not None
+    assert set(loaded["input_fingerprint"]["files"]) == {
+        shard.name,
+        sidecar.name,
+    }
+
+
+def test_legacy_resume_fingerprint_with_generic_directory_sidecars_still_resumes(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    nested = data_dir / "nested"
+    nested.mkdir(parents=True)
+    (nested / "part.parquet").write_bytes(b"parquet")
+    sidecar = nested / "samples.errors.jsonl"
+    sidecar.write_text('{"error": "request failed"}\n', encoding="utf-8")
+    checkpoint_path = tmp_path / "draft_step_1"
+    save_standalone_resume(checkpoint_path, [], optimizer_step=1, input_path=data_dir)
+
+    metadata_path = checkpoint_path / "standalone_resume.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    fingerprint = metadata["input_fingerprint"]
+    assert fingerprint["format"] == "directory"
+    assert set(fingerprint["files"]) == {"nested/part.parquet"}
+    fingerprint["files"][f"nested/{sidecar.name}"] = {
+        "size_bytes": sidecar.stat().st_size,
+        "sha256": "0" * 64,
+    }
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    consumed, loaded = load_standalone_resume(checkpoint_path, input_path=data_dir)
+    assert consumed == set()
+    assert loaded is not None
+    assert set(loaded["input_fingerprint"]["files"]) == {
+        "nested/part.parquet",
+        f"nested/{sidecar.name}",
+    }
+
+    (nested / "part.parquet").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="input file changed"):
+        load_standalone_resume(checkpoint_path, input_path=data_dir)
+
+
+def test_input_fingerprint_reports_jsonl_directory_with_only_sidecars(tmp_path: Path) -> None:
+    sidecar = tmp_path / "samples.errors.jsonl"
+    sidecar.write_text("{}\n", encoding="utf-8")
+
+    fingerprint = build_input_fingerprint(tmp_path)
+    assert fingerprint["format"] == "directory"
+    assert fingerprint["files"] == {}
+
+    assert build_input_fingerprint(sidecar)["parser_format"] == "jsonl"
+
+
+def test_input_fingerprint_generic_directory_ignores_sidecars_in_subdirs(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    nested = data_dir / "nested"
+    nested.mkdir(parents=True)
+    (nested / "part.parquet").write_bytes(b"parquet")
+    sidecar = data_dir / "samples.errors.jsonl"
+    sidecar.write_text("{}\n", encoding="utf-8")
+
+    fingerprint = build_input_fingerprint(data_dir)
+    assert fingerprint["format"] == "directory"
+    assert set(fingerprint["files"]) == {"nested/part.parquet"}
+
+    sidecar.write_text('{"error": "changed"}\n', encoding="utf-8")
+    assert build_input_fingerprint(data_dir) == fingerprint
 
 
 def test_build_input_fingerprint_handles_generic_directory(tmp_path: Path) -> None:
