@@ -1008,9 +1008,12 @@ class DSparkTrainingModel(DFlashTrainingModel):
         dpace_anchor_count: Optional[torch.Tensor] = None,
         *,
         preselected_selector_scale: Optional[torch.Tensor] = None,
+        preselected_tv_scale: Optional[torch.Tensor] = None,
     ):
         if preselected_selector_scale is not None:
             raise ValueError("Selector loss scaling is only supported by DFlash2")
+        if preselected_tv_scale is not None:
+            raise ValueError("TV loss scaling is only supported by DFlash/DFlash2")
         if specopd_batch is not None:
             from verl_speco.backends.specopd_forward import proposal_loss
 

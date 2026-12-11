@@ -871,3 +871,108 @@ def test_saved_hidden_depth_mismatch_still_raises(tmp_path):
         build_pipeline_commands(
             config, args, ray_address="local:6379", env=_SAVED_HIDDEN_ENV
         )
+
+
+@pytest.mark.parametrize(
+    "tv_override",
+    [
+        "actor_rollout_ref.rollout.drafter.training.dflash2_tv_loss_alpha=1.0",
+        "actor_rollout_ref.rollout.drafter.training.dflash2_selector_loss_type=tv",
+    ],
+)
+def test_dflash2_tv_saved_hidden_binds_plus_last_and_rejects_aux_only(
+    tmp_path: Path, tv_override: str
+) -> None:
+    from verl_speco.trainer.standalone_batch_prepare import prepare_standalone_cpu_batch
+    from verl_speco.trainer.target_feature_replay import FeatureContract
+
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "config.json").write_text(json.dumps({"num_hidden_layers": 3}))
+    (target / "model.safetensors").write_bytes(b"checkpoint-tv")
+
+    def _write_capture(root: Path, *, include_final: bool) -> None:
+        writer = RawHiddenDatasetWriter(root)
+        n_layers = 2 if include_final else 1
+        contract = {
+            "contract_type": "raw_capture",
+            "vllm_aux_hidden_state_layer_ids": [1],
+            "include_final_hidden": include_final,
+            "target_num_hidden_layers": 3,
+            "target_model_id": str(target),
+            "target_model_revision": checkpoint_fingerprint(target),
+            "tokenizer_fingerprint": _saved_hidden_tokenizer_fingerprint(str(target)),
+            "source": "standalone_data_generate",
+        }
+        request = {
+            "input_ids": [10, 11, 12, 13],
+            "loss_mask": [0.0, 1.0, 1.0, 1.0],
+            "position_ids": [0, 1, 2, 3],
+            "feature_positions": [0, 1, 2, 3],
+            "draft_position_ids": [1, 2, 3, 4],
+            "vllm_prompt_token_ids": [10, 11, 12, 13],
+            "source_metadata": {},
+        }
+        for idx in range(2):
+            writer.write_many(
+                [
+                    RawHiddenSample(
+                        {
+                            "token_ids": torch.tensor([10, 11, 12, 13]),
+                            "hidden_states": torch.arange(
+                                4 * n_layers * 4, dtype=torch.bfloat16
+                            ).reshape(4, n_layers, 4),
+                        },
+                        f"row-{idx}",
+                        idx,
+                        copy.deepcopy(request),
+                        copy.deepcopy(contract),
+                    )
+                ]
+            )
+
+    plus_last_root = tmp_path / "capture_plus_last"
+    _write_capture(plus_last_root, include_final=True)
+    dflash2_overrides = (
+        "actor_rollout_ref.rollout.drafter.speculative_algorithm=DFLASH2",
+        "actor_rollout_ref.rollout.drafter.training.dflash2_block_size=2",
+        "actor_rollout_ref.rollout.drafter.training.max_steps=1",
+        tv_override,
+    )
+    _, producer, consumer = pipeline((plus_last_root, target), extra=dflash2_overrides)
+    expected_feat = (
+        consumer.actor_rollout_ref.rollout.drafter.training.transfer_queue.expected_feature
+    )
+    assert expected_feat.hidden_states_layout == "dflash_aux_plus_last"
+
+    stats, references = asyncio.run(collect(producer))
+    assert stats.published_count == 2
+    assert len(references) == 2
+    assert all(
+        ref["tag"]["feature_contract"]["hidden_states_layout"] == "dflash_aux_plus_last"
+        for ref in references
+    )
+    feature_contract = FeatureContract(
+        algorithm="DFLASH2",
+        target_layer_ids=[0],
+        vllm_aux_hidden_state_layer_ids=[1],
+        target_num_hidden_layers=3,
+        hidden_states_layout="dflash_aux_plus_last",
+        dtype=torch.bfloat16,
+        target_model_id=str(target),
+        target_model_revision=checkpoint_fingerprint(target),
+        tokenizer_fingerprint=_saved_hidden_tokenizer_fingerprint(str(target)),
+        require_full_alignment=True,
+    )
+    batch = prepare_standalone_cpu_batch(
+        [ref["tag"] for ref in references],
+        feature_contract,
+        pin_memory=False,
+    )
+    assert batch["target_last_hidden_states"].shape == (2, 4, 4)
+    assert batch["last_hidden_state_norm"] == "raw_target_residual"
+
+    aux_only_root = tmp_path / "capture_aux_only"
+    _write_capture(aux_only_root, include_final=False)
+    with pytest.raises(ValueError, match="final hidden"):
+        pipeline((aux_only_root, target), extra=dflash2_overrides)

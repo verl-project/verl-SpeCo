@@ -1622,3 +1622,342 @@ def test_producer_resume_path_follows_resume_setting(tmp_path) -> None:
         for item in disabled.consumer_overrides
         if item.startswith(f"{resume_key}=")
     ] == [f"{resume_key}=false"]
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "extra_args", "expected_layout", "expect_final_layer"),
+    [
+        ("DFLASH2", [], "dflash_aux", False),
+        (
+            "DFLASH2",
+            ["actor_rollout_ref.rollout.drafter.training.dflash2_tv_loss_alpha=1.0"],
+            "dflash_aux_plus_last",
+            True,
+        ),
+        (
+            "DFLASH2",
+            [
+                "actor_rollout_ref.rollout.drafter.training.dflash2_selector_loss_type=tv"
+            ],
+            "dflash_aux_plus_last",
+            True,
+        ),
+        (
+            "DFLASH2",
+            ["actor_rollout_ref.rollout.drafter.training.dflash2_lk_loss_alpha=1.0"],
+            "dflash_aux_plus_last",
+            True,
+        ),
+        (
+            "DFLASH2",
+            ["actor_rollout_ref.rollout.drafter.training.dflash_lk_loss_alpha=1.0"],
+            "dflash_aux",
+            False,
+        ),
+        (
+            "DFLASH",
+            ["actor_rollout_ref.rollout.drafter.training.dflash_tv_loss_alpha=1.0"],
+            "dflash_aux_plus_last",
+            True,
+        ),
+    ],
+)
+def test_dflash_and_dflash2_tv_selector_lk_layout_and_capture_plan(
+    tmp_path: Path,
+    algorithm: str,
+    extra_args: list[str],
+    expected_layout: str,
+    expect_final_layer: bool,
+) -> None:
+    from verl_speco.integration.oldlogprob_layer_ids import (
+        resolve_drafter_hidden_states_layout,
+    )
+
+    target = tmp_path / "Qwen3-8B"
+    target.mkdir()
+    (target / "config.json").write_text(
+        json.dumps({"num_hidden_layers": 36}), encoding="utf-8"
+    )
+    prefix = "actor_rollout_ref.rollout.drafter.training"
+    layer_key = (
+        f"{prefix}.dflash2_target_layer_ids"
+        if algorithm == "DFLASH2"
+        else f"{prefix}.dflash_target_layer_ids"
+    )
+    args = [
+        item
+        for item in _training_args()
+        if "speculative_algorithm" not in item and "actor_rollout_ref.model.path=" not in item
+    ] + [
+        f"actor_rollout_ref.model.path={target}",
+        f"actor_rollout_ref.rollout.drafter.speculative_algorithm={algorithm}",
+        f"{layer_key}=[0,5,8]",
+        *extra_args,
+    ]
+    config = resolve_pipeline_config(args, environ={})
+    commands = build_pipeline_commands(
+        config, args, ray_address="10.0.0.1:6379", python_executable="python", env={}
+    )
+    expected_prefix = f"{prefix}.transfer_queue.expected_feature"
+    assert (
+        f"{expected_prefix}.hidden_states_layout={expected_layout}"
+        in commands.consumer_overrides
+    )
+
+    producer_cfg = OmegaConf.from_dotlist(
+        [item.lstrip("+") for item in commands.producer_overrides]
+    )
+    producer_layout = resolve_drafter_hidden_states_layout(
+        algorithm, producer_cfg.actor_rollout_ref.rollout.drafter.training
+    )
+    assert producer_layout == expected_layout
+
+    assert commands.vllm is not None
+    spec_cfg = json.loads(
+        commands.vllm[commands.vllm.index("--speculative-config") + 1]
+    )
+    capture_layers = spec_cfg["draft_model_config"]["hf_config"][
+        "eagle_aux_hidden_state_layer_ids"
+    ]
+    if expect_final_layer:
+        assert capture_layers == [1, 6, 9, 36]
+        assert capture_layers.count(36) == 1
+    else:
+        assert capture_layers == [1, 6, 9]
+
+
+def test_default_dspark_launcher_preserves_l1_alpha_default() -> None:
+    args = _training_args()
+    commands = build_pipeline_commands(
+        resolve_pipeline_config(args, environ={}),
+        args,
+        ray_address="10.0.0.1:6379",
+        python_executable="python",
+        env={},
+    )
+    assert (
+        "actor_rollout_ref.rollout.drafter.training.dspark_l1_loss_alpha=0.9"
+        in commands.producer_overrides
+    )
+    assert any(
+        item.endswith("expected_feature.hidden_states_layout=dflash_aux_plus_last")
+        for item in commands.consumer_overrides
+    )
+
+
+@pytest.mark.parametrize(
+    (
+        "config_name",
+        "cli_override",
+        "expected_tv_alpha",
+        "expected_layout",
+        "expected_layers",
+    ),
+    [
+        ("child_tv", [], 1.0, "dflash_aux_plus_last", [1, 6, 9, 36]),
+        (
+            "child_tv",
+            ["actor_rollout_ref.rollout.drafter.training.dflash2_tv_loss_alpha=0.0"],
+            0.0,
+            "dflash_aux",
+            [1, 6, 9],
+        ),
+        ("child_ce", ["recipe=tv"], 1.0, "dflash_aux_plus_last", [1, 6, 9, 36]),
+        ("child_interp", [], 1.0, "dflash_aux_plus_last", [1, 6, 9, 36]),
+    ],
+)
+def test_launcher_reads_layout_knobs_from_hydra_config_file(
+    tmp_path: Path,
+    config_name: str,
+    cli_override: list[str],
+    expected_tv_alpha: float,
+    expected_layout: str,
+    expected_layers: list[int],
+) -> None:
+    from omegaconf import OmegaConf
+
+    from verl_speco.integration.oldlogprob_layer_ids import (
+        resolve_drafter_hidden_states_layout,
+    )
+    from verl_speco.standalone_ray_runtime import compose_runtime_config
+
+    target = tmp_path / "Qwen3-8B"
+    target.mkdir()
+    (target / "config.json").write_text(
+        json.dumps({"num_hidden_layers": 36}), encoding="utf-8"
+    )
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    raw_draft = OmegaConf.to_container(
+        OmegaConf.load(
+            Path(__file__).resolve().parents[2]
+            / "verl_speco"
+            / "config"
+            / "draft_trainer.yaml"
+        ),
+        resolve=False,
+    )
+    assert isinstance(raw_draft, dict)
+    raw_draft.pop("hydra", None)
+    (cfg_dir / "draft_base.yaml").write_text(
+        "# @package _global_\n" + OmegaConf.to_yaml(OmegaConf.create(raw_draft)),
+        encoding="utf-8",
+    )
+    recipe_dir = cfg_dir / "recipe"
+    recipe_dir.mkdir()
+    (recipe_dir / "ce.yaml").write_text(
+        "# @package _global_\n"
+        "actor_rollout_ref:\n"
+        "  rollout:\n"
+        "    drafter:\n"
+        "      training:\n"
+        "        dflash2_tv_loss_alpha: 0.0\n",
+        encoding="utf-8",
+    )
+    (recipe_dir / "tv.yaml").write_text(
+        "# @package _global_\n"
+        "actor_rollout_ref:\n"
+        "  rollout:\n"
+        "    drafter:\n"
+        "      training:\n"
+        "        dflash2_tv_loss_alpha: 1.0\n",
+        encoding="utf-8",
+    )
+    (cfg_dir / "child_tv.yaml").write_text(
+        "defaults:\n"
+        "  - draft_base\n"
+        "  - recipe: tv\n"
+        "  - _self_\n"
+        "hydra:\n"
+        "  searchpath:\n"
+        "    - pkg://verl_speco.config\n"
+        "    - pkg://verl.trainer.config\n",
+        encoding="utf-8",
+    )
+    (cfg_dir / "child_ce.yaml").write_text(
+        "defaults:\n"
+        "  - draft_base\n"
+        "  - recipe: ce\n"
+        "  - _self_\n"
+        "hydra:\n"
+        "  searchpath:\n"
+        "    - pkg://verl_speco.config\n"
+        "    - pkg://verl.trainer.config\n",
+        encoding="utf-8",
+    )
+    (cfg_dir / "child_interp.yaml").write_text(
+        "defaults:\n"
+        "  - draft_base\n"
+        "  - _self_\n"
+        "hydra:\n"
+        "  searchpath:\n"
+        "    - pkg://verl_speco.config\n"
+        "    - pkg://verl.trainer.config\n"
+        "tv_weight: 1.0\n"
+        "actor_rollout_ref:\n"
+        "  rollout:\n"
+        "    drafter:\n"
+        "      training:\n"
+        "        dflash2_tv_loss_alpha: ${tv_weight}\n",
+        encoding="utf-8",
+    )
+    prefix = "actor_rollout_ref.rollout.drafter.training"
+    args = [
+        item
+        for item in _training_args()
+        if "speculative_algorithm" not in item
+        and "actor_rollout_ref.model.path=" not in item
+    ] + [
+        "--config-path",
+        str(cfg_dir),
+        "--config-name",
+        config_name,
+        f"actor_rollout_ref.model.path={target}",
+        "actor_rollout_ref.rollout.drafter.speculative_algorithm=DFLASH2",
+        f"{prefix}.dflash2_target_layer_ids=[0,5,8]",
+        *cli_override,
+    ]
+    commands = build_pipeline_commands(
+        resolve_pipeline_config(args, environ={}),
+        args,
+        ray_address="10.0.0.1:6379",
+        python_executable="python",
+        env={},
+    )
+    consumer_cfg = compose_runtime_config(commands.consumer_overrides)
+    producer_cfg = compose_runtime_config(commands.producer_overrides)
+
+    consumer_train = consumer_cfg.actor_rollout_ref.rollout.drafter.training
+    producer_train = producer_cfg.actor_rollout_ref.rollout.drafter.training
+    assert float(consumer_train.dflash2_tv_loss_alpha) == expected_tv_alpha
+    assert float(producer_train.dflash2_tv_loss_alpha) == expected_tv_alpha
+    assert (
+        consumer_train.transfer_queue.expected_feature.hidden_states_layout
+        == expected_layout
+    )
+    assert (
+        resolve_drafter_hidden_states_layout("DFLASH2", producer_train)
+        == expected_layout
+    )
+    assert (
+        resolve_drafter_hidden_states_layout("DFLASH2", consumer_train)
+        == expected_layout
+    )
+    assert commands.vllm is not None
+    spec_cfg = json.loads(
+        commands.vllm[commands.vllm.index("--speculative-config") + 1]
+    )
+    assert (
+        spec_cfg["draft_model_config"]["hf_config"]["eagle_aux_hidden_state_layer_ids"]
+        == expected_layers
+    )
+
+
+def test_launcher_normalizes_null_layout_knobs_and_rejects_dflash2_lk_owned_windows(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "Qwen3-8B"
+    target.mkdir()
+    (target / "config.json").write_text(
+        json.dumps({"num_hidden_layers": 36}), encoding="utf-8"
+    )
+    prefix = "actor_rollout_ref.rollout.drafter.training"
+    base_args = [
+        item
+        for item in _training_args()
+        if "speculative_algorithm" not in item
+        and "actor_rollout_ref.model.path=" not in item
+    ] + [
+        f"actor_rollout_ref.model.path={target}",
+        "actor_rollout_ref.rollout.drafter.speculative_algorithm=DFLASH2",
+        f"{prefix}.dflash2_target_layer_ids=[0,5,8]",
+    ]
+
+    null_args = base_args + [
+        f"{prefix}.dflash2_tv_loss_alpha=null",
+        f"{prefix}.dflash2_selector_loss_type=null",
+    ]
+    commands = build_pipeline_commands(
+        resolve_pipeline_config(null_args, environ={}),
+        null_args,
+        ray_address="10.0.0.1:6379",
+        python_executable="python",
+        env={},
+    )
+    assert f"{prefix}.dflash2_tv_loss_alpha=0.0" in commands.producer_overrides
+    assert f"{prefix}.dflash2_tv_loss_alpha=0.0" in commands.consumer_overrides
+    assert f"{prefix}.dflash2_tv_loss_alpha=null" not in commands.consumer_overrides
+    assert f"{prefix}.dflash2_selector_loss_type=ce" in commands.consumer_overrides
+
+    owned_lk_args = base_args + [
+        f"{prefix}.reference_owned_windows=true",
+        f"{prefix}.dflash2_lk_loss_alpha=1.0",
+    ]
+    with pytest.raises(ValueError, match="reference_owned_windows"):
+        build_pipeline_commands(
+            resolve_pipeline_config(owned_lk_args, environ={}),
+            owned_lk_args,
+            ray_address="10.0.0.1:6379",
+            python_executable="python",
+            env={},
+        )

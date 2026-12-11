@@ -382,10 +382,10 @@ def _contract(algorithm="DSPARK", *, reuse_final=False):
     )
 
 
-def _sample(tmp_path, contract, *, length=5, index=0, positions=None, hidden_offset=0):
+def _sample(tmp_path, contract, *, length=5, index=0, positions=None, hidden_offset=0, hidden_width=2):
     path = tmp_path / f"sample-{index}.safetensors"
     layers = 2 if contract.hidden_states_layout == "dflash_aux" or contract.vllm_aux_hidden_state_layer_ids == [1, 4] else 3
-    hidden = torch.arange(length * layers * 2).reshape(length, layers, 2).float()
+    hidden = torch.arange(length * layers * hidden_width).reshape(length, layers, hidden_width).float()
     save_file({"token_ids": torch.arange(length), "hidden_states": hidden[hidden_offset:]}, path)
     values = asdict(contract)
     values["dtype"] = str(contract.dtype)
@@ -1175,7 +1175,7 @@ def test_owned_sampled_ce_with_no_negatives_preserves_rng(tmp_path, monkeypatch)
         loss_mode="sampled_ce", negatives=0)
 
 
-def _dflash2_two_rank_worker(rank, port, directory, output):
+def _dflash2_two_rank_worker(rank, port, directory, ce_alpha, tv_alpha, output):
     import asyncio
     from copy import deepcopy
     from contextlib import nullcontext
@@ -1183,26 +1183,38 @@ def _dflash2_two_rank_worker(rank, port, directory, output):
     from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainerBackend, DFlash2TrainingModel
     from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
     from verl_speco.trainer.draft_training_loop import _owned_reference_training_step, _reference_training_step_across_ranks
+    class FP32TargetNorm(torch.nn.Module):
+        def forward(self, hidden):
+            # The reference batch stages BF16 features; this test's verifier head uses FP32.
+            return torch.nn.functional.layer_norm(hidden.float(), (hidden.shape[-1],))
+
     with gloo_process_group(rank, f"tcp://127.0.0.1:{port}", timeout=45):
         torch.amp.autocast = lambda *args, **kwargs: nullcontext()
         path = Path(directory) / str(rank)
         path.mkdir()
         contract = _contract("DFLASH2")
-        tag, _ = _sample(path, contract, length=11 if rank == 0 else 6)
+        if tv_alpha:
+            contract = replace(contract, hidden_states_layout="dflash_aux_plus_last")
+        hidden_width = 8 if tv_alpha else 2
+        tag, _ = _sample(path, contract, length=11 if rank == 0 else 6, hidden_width=hidden_width)
         config = DFlash2Config(
             hidden_size=8, intermediate_size=16, num_attention_heads=2,
             num_key_value_heads=2, num_hidden_layers=1, vocab_size=32,
-            num_target_layers=4, num_context_layers=2, target_hidden_size=2,
+            num_target_layers=4, num_context_layers=2, target_hidden_size=hidden_width,
             target_layer_ids=[0, 1], block_size=4, mask_token_id=31,
             conv_group_size=4, selector_rank=6, selector_top_k=16,
         )
         torch.manual_seed(55)
         model = DFlash2TrainingModel(draft_model=DFlash2DraftModel(config),
-                                     block_size=4, num_anchors=4, loss_decay_gamma=2.0)
+                                     block_size=4, num_anchors=4, loss_decay_gamma=2.0,
+                                     ce_loss_alpha=ce_alpha, tv_loss_alpha=tv_alpha,
+                                     tv_loss_type="e2e_tv", distribution_loss_impl="eager",
+                                     verifier_norm=FP32TargetNorm() if tv_alpha else None)
         baseline_model = deepcopy(model)
         backend = DFlash2TrainerBackend.__new__(DFlash2TrainerBackend)
         backend.config = SimpleNamespace(rollout=SimpleNamespace(drafter=SimpleNamespace(
-            training={"mode": "offline", "feature_store": {"type": "ray_reference"}})))
+            training={"mode": "offline", "feature_store": {"type": "ray_reference"},
+                      "transfer_queue": {"expected_feature": {"payload_kind": "vllm_reference"}}})))
         backend.target_lm_head = SimpleNamespace(fc=torch.nn.Linear(8, 32, bias=False))
         trainer_module.device_name = "cpu"
         def make_trainer(raw):
@@ -1238,9 +1250,10 @@ def _dflash2_two_rank_worker(rank, port, directory, output):
         output.put((rank, difference, coverage, grad_difference))
 
 
-def test_dflash2_owned_windows_match_two_rank_training(tmp_path):
+@pytest.mark.parametrize(("ce_alpha", "tv_alpha"), [(1.0, 0.0), (0.0, 1.0), (0.5, 1.0)])
+def test_dflash2_owned_windows_match_two_rank_training(tmp_path, ce_alpha, tv_alpha):
     rows = collect_gloo_workers(_dflash2_two_rank_worker,
-        lambda rank, port, output: (rank, port, str(tmp_path), output), count=2, timeout=90, join_timeout=20)
+        lambda rank, port, output: (rank, port, str(tmp_path), ce_alpha, tv_alpha, output), count=2, timeout=90, join_timeout=20)
     assert all(row[1] < 0.0002 for row in rows)
     assert rows[0][2] != rows[1][2]
     assert all(row[3] < 0.001 for row in rows), rows
@@ -2459,3 +2472,319 @@ def test_node_owner_drops_duplicate_and_removed_peers(monkeypatch):
             prepare=lambda entries: pytest.fail("Failed rendezvous must not prepare data"),
             max_bytes=4096, timeout=30, peer_processes={1: (1,), 2: (2,)})
     assert notified == [2, 99, 2, 1]
+
+
+def test_dflash2_reference_contract_accepts_plus_last(tmp_path):
+    from verl_speco.trainer.standalone_batch_prepare import _validate_reference_contracts
+
+    contract = replace(_contract("DFLASH2"), hidden_states_layout="dflash_aux_plus_last")
+    tag, _ = _sample(tmp_path, contract, length=8, index=0)
+    store = SimpleNamespace(backend="file")
+    _validate_reference_contracts([tag], contract, store)
+
+    bad_contract = replace(contract, hidden_states_layout="eagle3_aux_plus_last")
+    with pytest.raises(ValueError, match="Algorithm and hidden layout do not match"):
+        _validate_reference_contracts([tag], bad_contract, store)
+
+
+@pytest.mark.parametrize(
+    (
+        "ce_alpha",
+        "tv_alpha",
+        "tv_loss_type",
+        "sel_weight",
+        "sel_loss_type",
+        "front_count",
+        "front_weight",
+    ),
+    [
+        (0.0, 1.0, "tv", 0.0, "ce", 0, 1.0),
+        (0.0, 1.0, "e2e_tv", 0.0, "ce", 0, 1.0),
+        (0.5, 1.0, "e2e_tv", 1.0, "tv", 0, 1.0),
+        (0.0, 1.0, "e2e_tv", 0.0, "ce", 1, 0.0),
+    ],
+)
+def test_dflash2_split_reference_windows_preserve_tv_loss_grads_and_step(
+    tmp_path,
+    monkeypatch,
+    ce_alpha,
+    tv_alpha,
+    tv_loss_type,
+    sel_weight,
+    sel_loss_type,
+    front_count,
+    front_weight,
+):
+    import asyncio
+    from copy import deepcopy
+
+    import verl_speco.trainer.base_trainer as trainer_module
+    from verl_speco.backends.dflash2_trainer_backend import (
+        DFlash2TrainerBackend,
+        DFlash2TrainingModel,
+    )
+    from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
+    from verl_speco.trainer.draft_training_loop import (
+        _reference_training_parts_across_ranks,
+        _reference_training_step_across_ranks,
+    )
+
+    monkeypatch.setattr(trainer_module, "device_name", "cpu")
+    device = torch.device("cpu")
+    contract = replace(_contract("DFLASH2"), hidden_states_layout="dflash_aux_plus_last")
+    tags = []
+    for index, length in enumerate((11, 8)):
+        tag, _ = _sample(tmp_path, contract, length=length, index=index)
+        # Match target_hidden_size == hidden_size == 8 so lm_head projects both.
+        hidden = torch.randn(length, 3, 8, dtype=torch.bfloat16)
+        save_file({"token_ids": torch.arange(length), "hidden_states": hidden}, Path(tag["hidden_states_path"]))
+        tags.append(tag)
+    config = DFlash2Config(
+        hidden_size=8,
+        intermediate_size=16,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        num_hidden_layers=1,
+        vocab_size=32,
+        num_target_layers=4,
+        num_context_layers=2,
+        target_hidden_size=8,
+        target_layer_ids=[0, 1],
+        block_size=4,
+        mask_token_id=31,
+        conv_group_size=4,
+        selector_rank=6,
+        selector_top_k=16,
+    )
+    torch.manual_seed(61)
+    model = DFlash2TrainingModel(
+        draft_model=DFlash2DraftModel(config),
+        verifier_norm=torch.nn.Identity(),
+        block_size=4,
+        num_anchors=1,
+        loss_decay_gamma=2.0,
+        front_position_count=front_count,
+        front_position_weight=front_weight,
+        ce_loss_alpha=ce_alpha,
+        tv_loss_alpha=tv_alpha,
+        tv_loss_type=tv_loss_type,
+        tv_temperature=1.0,
+        tv_chunk_size=4,
+        distribution_loss_impl="eager",
+        selector_loss_weight=sel_weight,
+        selector_loss_type=sel_loss_type,
+    )
+    split_model = deepcopy(model)
+    backend = DFlash2TrainerBackend.__new__(DFlash2TrainerBackend)
+    backend.config = SimpleNamespace(
+        rollout=SimpleNamespace(
+            drafter=SimpleNamespace(
+                training={
+                    "mode": "offline",
+                    "feature_store": {"type": "ray_reference"},
+                    "transfer_queue": {
+                        "expected_feature": {"payload_kind": "vllm_reference"}
+                    },
+                }
+            )
+        )
+    )
+    backend.target_lm_head = SimpleNamespace(fc=torch.nn.Linear(8, 32, bias=False))
+
+    def make_trainer(current):
+        trainer = make_cpu_trainer(current, lr=0.01, distributed=False)
+        trainer.backend, trainer.config, trainer.rank = backend, backend.config, 0
+        captured: dict[str, object] = {}
+
+        def _capture_pre_step():
+            denom = max(float(trainer._current_accumulation_valid_tokens), 1.0)
+            captured["loss"] = (
+                float(trainer._current_accumulation_vloss_sum)
+                + float(trainer._current_accumulation_ploss_sum)
+            ) / denom
+            captured["grads"] = {
+                name: param.grad.detach().clone()
+                for name, param in current.named_parameters()
+                if param.grad is not None
+            }
+            return torch.tensor(0.0)
+
+        trainer._clip_training_grad_norm = _capture_pre_step
+        return trainer, captured
+
+    full = prepare_standalone_cpu_batch(
+        tags, contract, pin_memory=False, streaming=True, packing=False, block_size=4
+    )
+    # Fix one deterministic anchor per row (matching DFlash2 part contract) with
+    # unequal valid tail lengths across rows (row 0: 3 drafted, row 1: 2 drafted).
+    fixed_anchors = torch.tensor([[1], [5]], dtype=torch.long)
+    fixed_keep = torch.tensor([[True], [True]], dtype=torch.bool)
+    full["preselected_anchor_positions"] = fixed_anchors
+    full["preselected_anchor_keep_mask"] = fixed_keep
+
+    part_a = {
+        key: (value[:1].clone() if isinstance(value, torch.Tensor) else value)
+        for key, value in full.items()
+    }
+    part_b = {
+        key: (value[1:2].clone() if isinstance(value, torch.Tensor) else value)
+        for key, value in full.items()
+    }
+    # Add an empty-mask part to verify zero-token parts never perturb window reduction.
+    part_empty = {
+        key: (value[:1].clone() if isinstance(value, torch.Tensor) else value)
+        for key, value in full.items()
+    }
+    part_empty["loss_mask"] = torch.zeros_like(part_empty["loss_mask"])
+    part_empty["preselected_anchor_keep_mask"] = torch.zeros_like(
+        part_empty["preselected_anchor_keep_mask"]
+    )
+
+    baseline, base_captured = make_trainer(model)
+    split_trainer, split_captured = make_trainer(split_model)
+    assert asyncio.run(
+        _reference_training_step_across_ranks(baseline, full, 0, device=device)
+    )
+    assert asyncio.run(
+        _reference_training_parts_across_ranks(
+            split_trainer, [part_a, part_b, part_empty], 0, device=device
+        )
+    )
+    assert baseline.optimizer_steps_total == split_trainer.optimizer_steps_total == 1
+    assert split_captured["loss"] == pytest.approx(
+        base_captured["loss"], rel=1e-4, abs=1e-5
+    )
+    base_grads = base_captured["grads"]
+    split_grads = split_captured["grads"]
+    assert isinstance(base_grads, dict) and isinstance(split_grads, dict)
+    assert base_grads and split_grads.keys() == base_grads.keys()
+    for name, expected_grad in base_grads.items():
+        torch.testing.assert_close(
+            split_grads[name],
+            expected_grad,
+            rtol=1e-2,
+            atol=2e-3,
+            msg=f"grad:{name}",
+        )
+    for name, expected in model.named_parameters():
+        torch.testing.assert_close(
+            split_model.get_parameter(name),
+            expected,
+            rtol=0.005,
+            atol=0.0005,
+            msg=name,
+        )
+
+
+def test_dflash2_lk_training_step_on_reference_batch_and_split_rejection(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    from copy import deepcopy
+
+    import verl_speco.trainer.base_trainer as trainer_module
+    from verl_speco.backends.dflash2_trainer_backend import (
+        DFlash2TrainerBackend,
+        DFlash2TrainingModel,
+    )
+    from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
+    from verl_speco.trainer.draft_training_loop import (
+        _reference_training_parts_across_ranks,
+        _reference_training_step_across_ranks,
+        _validate_reference_part_loss_recipe,
+    )
+
+    monkeypatch.setattr(trainer_module, "device_name", "cpu")
+    device = torch.device("cpu")
+    contract = replace(_contract("DFLASH2"), hidden_states_layout="dflash_aux_plus_last")
+    tags = []
+    for index, length in enumerate((10, 8)):
+        tag, _ = _sample(tmp_path, contract, length=length, index=index)
+        hidden = torch.randn(length, 3, 8, dtype=torch.bfloat16)
+        save_file(
+            {"token_ids": torch.arange(length), "hidden_states": hidden},
+            Path(tag["hidden_states_path"]),
+        )
+        tags.append(tag)
+    config = DFlash2Config(
+        hidden_size=8,
+        intermediate_size=16,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        num_hidden_layers=1,
+        vocab_size=32,
+        num_target_layers=4,
+        num_context_layers=2,
+        target_hidden_size=8,
+        target_layer_ids=[0, 1],
+        block_size=4,
+        mask_token_id=31,
+        conv_group_size=4,
+        selector_rank=6,
+        selector_top_k=16,
+    )
+    torch.manual_seed(73)
+    model = DFlash2TrainingModel(
+        draft_model=DFlash2DraftModel(config),
+        verifier_norm=torch.nn.Identity(),
+        block_size=4,
+        num_anchors=1,
+        ce_loss_alpha=0.0,
+        lk_loss_alpha=1.0,
+        lk_loss_type="alpha",
+        lk_chunk_size=4,
+        selector_loss_weight=0.0,
+    )
+    before = {name: p.detach().clone() for name, p in model.named_parameters()}
+    backend = DFlash2TrainerBackend.__new__(DFlash2TrainerBackend)
+    backend.config = SimpleNamespace(
+        rollout=SimpleNamespace(
+            drafter=SimpleNamespace(
+                training={
+                    "mode": "offline",
+                    "feature_store": {"type": "ray_reference"},
+                    "transfer_queue": {
+                        "expected_feature": {"payload_kind": "vllm_reference"}
+                    },
+                }
+            )
+        )
+    )
+    backend.target_lm_head = SimpleNamespace(fc=torch.nn.Linear(8, 32, bias=False))
+
+    trainer = make_cpu_trainer(model, lr=0.05, distributed=False)
+    trainer.backend, trainer.config, trainer.rank = backend, backend.config, 0
+
+    full = prepare_standalone_cpu_batch(
+        tags, contract, pin_memory=False, streaming=True, packing=False, block_size=4
+    )
+    full["preselected_anchor_positions"] = torch.tensor([[1], [2]], dtype=torch.long)
+    full["preselected_anchor_keep_mask"] = torch.tensor(
+        [[True], [True]], dtype=torch.bool
+    )
+    assert asyncio.run(
+        _reference_training_step_across_ranks(trainer, full, 0, device=device)
+    )
+    assert trainer.optimizer_steps_total == 1
+    assert any(
+        not torch.equal(model.get_parameter(name), prev)
+        for name, prev in before.items()
+    )
+
+    # Split reference windows explicitly reject DFlash2 LK with a clear message.
+    split_trainer = make_cpu_trainer(deepcopy(model), lr=0.05, distributed=False)
+    split_trainer.backend = backend
+    split_trainer.config = backend.config
+    split_trainer.rank = 0
+    with pytest.raises(ValueError, match="dflash2_lk_loss_alpha"):
+        _validate_reference_part_loss_recipe(split_trainer)
+    part_a = {
+        key: (value[:1].clone() if isinstance(value, torch.Tensor) else value)
+        for key, value in full.items()
+    }
+    with pytest.raises(RuntimeError, match="unsupported"):
+        asyncio.run(
+            _reference_training_parts_across_ranks(
+                split_trainer, [part_a], 0, device=device
+            )
+        )

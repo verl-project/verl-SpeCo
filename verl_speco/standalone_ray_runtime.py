@@ -278,13 +278,60 @@ def _configure_driver_logging() -> None:
     logger.setLevel(level)
 
 
+def _strip_cli_quotes(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+        return value[1:-1]
+    return value
+
+
+def extract_hydra_config_selection(
+    overrides: Sequence[str],
+) -> tuple[str | None, str | None, list[str]]:
+    """Split Hydra ``--config-path``/``--config-name`` CLI flags from overrides."""
+    config_path: str | None = None
+    config_name: str | None = None
+    remaining: list[str] = []
+    idx = 0
+    while idx < len(overrides):
+        arg = overrides[idx]
+        if arg in {"--config-path", "-cp"} and idx + 1 < len(overrides):
+            config_path = _strip_cli_quotes(overrides[idx + 1])
+            idx += 2
+            continue
+        if arg.startswith("--config-path="):
+            config_path = _strip_cli_quotes(arg.split("=", 1)[1])
+        elif arg.startswith("-cp="):
+            config_path = _strip_cli_quotes(arg.split("=", 1)[1])
+        elif arg in {"--config-name", "-cn"} and idx + 1 < len(overrides):
+            config_name = _strip_cli_quotes(overrides[idx + 1])
+            idx += 2
+            continue
+        elif arg.startswith("--config-name="):
+            config_name = _strip_cli_quotes(arg.split("=", 1)[1])
+        elif arg.startswith("-cn="):
+            config_name = _strip_cli_quotes(arg.split("=", 1)[1])
+        else:
+            remaining.append(arg)
+        idx += 1
+    return config_path, config_name, remaining
+
+
 def compose_runtime_config(overrides: Sequence[str]):
     """Compose the same Hydra config used by the former module entrypoints."""
 
-    from hydra import compose, initialize_config_module
+    from hydra import compose, initialize_config_dir, initialize_config_module
 
+    config_path, config_name, clean_overrides = extract_hydra_config_selection(
+        overrides
+    )
+    target_name = config_name or "draft_trainer"
+    if config_path:
+        config_dir = os.path.abspath(config_path)
+        with initialize_config_dir(config_dir=config_dir, version_base=None):
+            return compose(config_name=target_name, overrides=clean_overrides)
     with initialize_config_module(config_module="verl_speco.config", version_base=None):
-        return compose(config_name="draft_trainer", overrides=list(overrides))
+        return compose(config_name=target_name, overrides=clean_overrides)
 
 
 def _uses_ray_reference(config: Any) -> bool:
@@ -3699,6 +3746,7 @@ __all__ = [
     "StandaloneRayTrainer",
     "build_consumer_worker_group",
     "compose_runtime_config",
+    "extract_hydra_config_selection",
     "run_ray_actors",
     "run_ray_pipeline",
 ]

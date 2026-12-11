@@ -95,21 +95,205 @@ _PRODUCER_VLLM_AUX_LAYER_IDS_KEY = (
     "speco.standalone_tq_producer.vllm_aux_hidden_state_layer_ids"
 )
 _PRODUCER_HIDDEN_DTYPE_KEY = "speco.standalone_tq_producer.hidden_dtype"
-_DSPARK_L1_LOSS_ALPHA_KEY = (
-    "actor_rollout_ref.rollout.drafter.training.dspark_l1_loss_alpha"
+_TRAINING_PREFIX = "actor_rollout_ref.rollout.drafter.training"
+_DSPARK_L1_LOSS_ALPHA_KEY = f"{_TRAINING_PREFIX}.dspark_l1_loss_alpha"
+_DSPARK_CONFIDENCE_LOSS_ALPHA_KEY = f"{_TRAINING_PREFIX}.dspark_confidence_loss_alpha"
+_DFLASH_LK_LOSS_ALPHA_KEY = f"{_TRAINING_PREFIX}.dflash_lk_loss_alpha"
+_DFLASH_TV_LOSS_ALPHA_KEY = f"{_TRAINING_PREFIX}.dflash_tv_loss_alpha"
+_DFLASH2_LK_LOSS_ALPHA_KEY = f"{_TRAINING_PREFIX}.dflash2_lk_loss_alpha"
+_DFLASH2_TV_LOSS_ALPHA_KEY = f"{_TRAINING_PREFIX}.dflash2_tv_loss_alpha"
+_DFLASH2_SELECTOR_LOSS_WEIGHT_KEY = f"{_TRAINING_PREFIX}.dflash2_selector_loss_weight"
+_DFLASH2_SELECTOR_LOSS_TYPE_KEY = f"{_TRAINING_PREFIX}.dflash2_selector_loss_type"
+_DSPARK_LK_LOSS_ALPHA_KEY = f"{_TRAINING_PREFIX}.dspark_lk_loss_alpha"
+_DSPARK_CE_TARGET_SOURCE_KEY = f"{_TRAINING_PREFIX}.ce_target_source"
+_DRAFTER_OPD_ENABLE_KEY = f"{_TRAINING_PREFIX}.drafter_opd.enable"
+_LAYOUT_FLOAT_SETTINGS: tuple[tuple[str, str, str], ...] = (
+    ("dspark_l1_loss_alpha", _DSPARK_L1_LOSS_ALPHA_KEY, "0.9"),
+    ("dspark_confidence_loss_alpha", _DSPARK_CONFIDENCE_LOSS_ALPHA_KEY, "0.0"),
+    ("dspark_lk_loss_alpha", _DSPARK_LK_LOSS_ALPHA_KEY, "0.0"),
+    ("dflash_lk_loss_alpha", _DFLASH_LK_LOSS_ALPHA_KEY, "0.0"),
+    ("dflash_tv_loss_alpha", _DFLASH_TV_LOSS_ALPHA_KEY, "0.0"),
+    ("dflash2_lk_loss_alpha", _DFLASH2_LK_LOSS_ALPHA_KEY, "0.0"),
+    ("dflash2_tv_loss_alpha", _DFLASH2_TV_LOSS_ALPHA_KEY, "0.0"),
+    ("dflash2_selector_loss_weight", _DFLASH2_SELECTOR_LOSS_WEIGHT_KEY, "1.0"),
 )
-_DSPARK_CONFIDENCE_LOSS_ALPHA_KEY = (
-    "actor_rollout_ref.rollout.drafter.training.dspark_confidence_loss_alpha"
+_LAYOUT_STR_SETTINGS: tuple[tuple[str, str, str], ...] = (
+    ("ce_target_source", _DSPARK_CE_TARGET_SOURCE_KEY, "labels"),
+    ("dflash2_selector_loss_type", _DFLASH2_SELECTOR_LOSS_TYPE_KEY, "ce"),
+    (
+        "dspark_per_position_loss_weight",
+        f"{_TRAINING_PREFIX}.dspark_per_position_loss_weight",
+        "fixed_exp_decay",
+    ),
+    (
+        "dflash_per_position_loss_weight",
+        f"{_TRAINING_PREFIX}.dflash_per_position_loss_weight",
+        "fixed_exp_decay",
+    ),
+    (
+        "dflash2_per_position_loss_weight",
+        f"{_TRAINING_PREFIX}.dflash2_per_position_loss_weight",
+        "fixed_exp_decay",
+    ),
 )
-_DFLASH_LK_LOSS_ALPHA_KEY = (
-    "actor_rollout_ref.rollout.drafter.training.dflash_lk_loss_alpha"
-)
-_DSPARK_LK_LOSS_ALPHA_KEY = (
-    "actor_rollout_ref.rollout.drafter.training.dspark_lk_loss_alpha"
-)
-_DSPARK_CE_TARGET_SOURCE_KEY = (
-    "actor_rollout_ref.rollout.drafter.training.ce_target_source"
-)
+
+
+def _resolve_layout_training_settings(
+    normalized_training_args: Sequence[str],
+) -> tuple[dict[str, Any], list[str], list[str], bool]:
+    """Resolve layout-selecting knobs via the same Hydra compose as Consumer."""
+    from verl_speco.standalone_ray_runtime import (
+        compose_runtime_config,
+        extract_hydra_config_selection,
+    )
+
+    config_path, config_name, _ = extract_hydra_config_selection(
+        normalized_training_args
+    )
+    composed: Any = None
+    try:
+        composed = compose_runtime_config(normalized_training_args)
+    except Exception:
+        if config_path or config_name:
+            raise
+        composed = None
+
+    effective: dict[str, Any] = {}
+    producer_overrides: list[str] = []
+    consumer_null_overrides: list[str] = []
+    owned_windows_key = f"{_TRAINING_PREFIX}.reference_owned_windows"
+
+    if composed is not None:
+        for name, full_key, default in _LAYOUT_FLOAT_SETTINGS:
+            val = OmegaConf.select(composed, full_key, default=None)
+            if val is None or (
+                isinstance(val, str) and val.strip().lower() in {"", "null", "none"}
+            ):
+                raw = default
+                consumer_null_overrides.append(f"{full_key}={raw}")
+            else:
+                raw = str(val)
+            effective[name] = float(raw)
+            producer_overrides.append(f"{full_key}={raw}")
+        for name, full_key, default in _LAYOUT_STR_SETTINGS:
+            val = OmegaConf.select(composed, full_key, default=None)
+            if val is None or (
+                isinstance(val, str) and val.strip().lower() in {"", "null", "none"}
+            ):
+                raw = default
+                consumer_null_overrides.append(f"{full_key}={raw}")
+            else:
+                raw = str(val)
+            effective[name] = raw
+            producer_overrides.append(f"{full_key}={raw}")
+        opd_val = OmegaConf.select(composed, _DRAFTER_OPD_ENABLE_KEY, default=None)
+        if opd_val is None or (
+            isinstance(opd_val, str) and opd_val.strip().lower() in {"", "null", "none"}
+        ):
+            opd_enabled = False
+            consumer_null_overrides.append(f"{_DRAFTER_OPD_ENABLE_KEY}=false")
+        elif isinstance(opd_val, bool):
+            opd_enabled = opd_val
+        else:
+            opd_enabled = str(opd_val).strip().lower() in {"1", "true", "yes", "on"}
+        effective["drafter_opd"] = {"enable": opd_enabled}
+        producer_overrides.append(
+            f"{_DRAFTER_OPD_ENABLE_KEY}={'true' if opd_enabled else 'false'}"
+        )
+        owned_val = OmegaConf.select(composed, owned_windows_key, default=False)
+        if isinstance(owned_val, bool):
+            owned_windows_enabled = owned_val
+        else:
+            owned_windows_enabled = str(owned_val).strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
+        return (
+            effective,
+            producer_overrides,
+            consumer_null_overrides,
+            owned_windows_enabled,
+        )
+
+    # Fallback only when Hydra default draft_trainer cannot load (e.g. verl absent).
+    configs = [
+        OmegaConf.load(path)
+        for path in (_PRODUCER_CONFIG_PATH, _DRAFT_TRAINER_CONFIG_PATH)
+        if path.is_file()
+    ]
+    merged = OmegaConf.merge(*configs) if configs else OmegaConf.create({})
+    node = OmegaConf.select(merged, _TRAINING_PREFIX, default={})
+    file_defaults = OmegaConf.to_container(node, resolve=False) if node else {}
+    if not isinstance(file_defaults, dict):
+        file_defaults = {}
+    for name, full_key, default in _LAYOUT_FLOAT_SETTINGS:
+        file_val = file_defaults.get(name)
+        base_str = str(default if file_val is None else file_val)
+        cli_raw = _find_override(normalized_training_args, full_key, normalize_key=True)
+        if cli_raw is None:
+            raw = base_str
+        else:
+            stripped = _strip_quotes(cli_raw)
+            if stripped.lower() in {"", "null", "none"}:
+                raw = base_str
+                consumer_null_overrides.append(f"{full_key}={raw}")
+            else:
+                raw = stripped
+        effective[name] = float(raw)
+        producer_overrides.append(f"{full_key}={raw}")
+    for name, full_key, default in _LAYOUT_STR_SETTINGS:
+        file_val = file_defaults.get(name)
+        base_str = str(default if file_val is None else file_val)
+        cli_raw = _find_override(normalized_training_args, full_key, normalize_key=True)
+        if cli_raw is None:
+            raw = base_str
+        else:
+            stripped = _strip_quotes(cli_raw)
+            if stripped.lower() in {"", "null", "none"}:
+                raw = base_str
+                consumer_null_overrides.append(f"{full_key}={raw}")
+            else:
+                raw = stripped
+        effective[name] = raw
+        producer_overrides.append(f"{full_key}={raw}")
+    opd_file_cfg = file_defaults.get("drafter_opd")
+    opd_file_default = (
+        bool(opd_file_cfg.get("enable", False))
+        if isinstance(opd_file_cfg, Mapping)
+        else False
+    )
+    opd_cli = _find_override(
+        normalized_training_args, _DRAFTER_OPD_ENABLE_KEY, normalize_key=True
+    )
+    if opd_cli is None:
+        opd_enabled = opd_file_default
+    else:
+        stripped = _strip_quotes(opd_cli)
+        if stripped.lower() in {"", "null", "none"}:
+            opd_enabled = opd_file_default
+            consumer_null_overrides.append(
+                f"{_DRAFTER_OPD_ENABLE_KEY}={'true' if opd_enabled else 'false'}"
+            )
+        else:
+            opd_enabled = stripped.lower() in {"1", "true", "yes", "on"}
+    effective["drafter_opd"] = {"enable": opd_enabled}
+    producer_overrides.append(
+        f"{_DRAFTER_OPD_ENABLE_KEY}={'true' if opd_enabled else 'false'}"
+    )
+    owned_windows_enabled = _override_bool(
+        _find_override(normalized_training_args, owned_windows_key, normalize_key=True),
+        default=bool(file_defaults.get("reference_owned_windows", False)),
+    )
+    return (
+        effective,
+        producer_overrides,
+        consumer_null_overrides,
+        owned_windows_enabled,
+    )
+
+
 _ALGORITHM_TARGET_LAYER_IDS_KEYS = {
     "EAGLE3": "actor_rollout_ref.rollout.drafter.training.eagle3_target_layer_ids",
     "DFLASH": "actor_rollout_ref.rollout.drafter.training.dflash_target_layer_ids",
@@ -995,12 +1179,20 @@ def _hydra_list(values: Sequence[Any]) -> str:
 
 
 def _replace_internal_overrides(
-    training_args: Sequence[str], internal: Sequence[str]
+    training_args: Sequence[str],
+    internal: Sequence[str],
+    *,
+    extra_replaced_keys: Sequence[str] = (),
 ) -> list[str]:
+    replaced = (
+        _INTERNAL_OVERRIDE_KEYS | set(extra_replaced_keys)
+        if extra_replaced_keys
+        else _INTERNAL_OVERRIDE_KEYS
+    )
     cleaned: list[str] = []
     for item in training_args:
         parsed = _split_override(item)
-        if parsed is not None and parsed[0].lstrip("+") in _INTERNAL_OVERRIDE_KEYS:
+        if parsed is not None and parsed[0].lstrip("+") in replaced:
             continue
         cleaned.append(item)
     return [*cleaned, *internal]
@@ -1620,6 +1812,21 @@ def build_pipeline_commands(
     cache_path = _strip_quotes(cache_override) if cache_override else ""
     if cache_path.lower() in {"null", "none"}:
         cache_path = ""
+    # Ray composes Hydra directly; normalize user-facing aliases before composition
+    # so layout planning and Consumer compose the exact same overrides.
+    launch_config = resolve_launch_config(list(training_args))
+    normalized_training_args = normalize_training_args(
+        list(training_args), launch_config
+    )
+    (
+        layout_training_cfg,
+        layout_producer_overrides,
+        layout_consumer_overrides,
+        owned_windows_enabled,
+    ) = _resolve_layout_training_settings(normalized_training_args)
+    hidden_layout = resolve_drafter_hidden_states_layout(
+        config.algorithm, layout_training_cfg
+    )
     vllm = None
     if config.data_source == "online":
         parsed_endpoint = urlparse(config.vllm_endpoints[0])
@@ -1629,7 +1836,7 @@ def build_pipeline_commands(
         # extract_hidden_states uses the model's layer-output convention. Qwen3-4B/8B
         # have 36 transformer layers; the default DSpark auxiliary selection ends at
         # 33 and requests the final layer output as 36.
-        if config.algorithm == "DFLASH2":
+        if config.algorithm == "DFLASH2" and hidden_layout == "dflash_aux":
             capture_layer_ids = list(config.vllm_aux_hidden_state_layer_ids)
         else:
             final_layer_id = _target_final_layer_id(
@@ -1769,21 +1976,25 @@ def build_pipeline_commands(
     if config.data_source == "saved_hidden" and data_transport != "ray_reference":
         raise ValueError("saved_hidden requires data_transport=ray_reference")
     hidden_references = data_transport == "ray_reference"
-    owned_windows_key = (
-        "actor_rollout_ref.rollout.drafter.training.reference_owned_windows"
-    )
-    if (
-        _strip_quotes(
-            _find_override(training_args, owned_windows_key, normalize_key=True)
-            or "false"
-        ).lower()
-        == "true"
-    ):
+    if owned_windows_enabled:
+        pos_weight_mode = layout_training_cfg["dflash2_per_position_loss_weight"]
+        if config.algorithm == "DFLASH2" and (
+            layout_training_cfg["dflash2_lk_loss_alpha"] > 0
+            or pos_weight_mode != "fixed_exp_decay"
+            or layout_training_cfg["drafter_opd"]["enable"]
+        ):
+            raise ValueError(
+                "DFlash2 reference_owned_windows supports deterministic CE, TV, and "
+                "selector losses with fixed_exp_decay weights; disable "
+                "reference_owned_windows or use torch_shard for "
+                "dflash2_lk_loss_alpha, dpace, VAT, or Draft-OPD"
+            )
         workers_key = f"{_TQ_PREFIX}.consumer_batch_workers"
         workers = _find_override(training_args, workers_key, normalize_key=True)
         if workers is not None and int(_strip_quotes(workers)) != 0:
             raise ValueError("Owned windows require consumer_batch_workers=0")
         consumer_internal.append(f"{workers_key}=0")
+    consumer_internal.extend(layout_consumer_overrides)
     consumer_internal.append(f"{_DATA_SOURCE_KEY}={config.data_source}")
     consumer_internal.append(f"{_DATA_TRANSPORT_KEY}={data_transport}")
     producer_overrides.append(f"{_DATA_TRANSPORT_KEY}={data_transport}")
@@ -1855,49 +2066,8 @@ def build_pipeline_commands(
         _find_override(training_args, _PRODUCER_HIDDEN_DTYPE_KEY) or "bfloat16"
     )
     # The Producer's collected layout and the Consumer's expected layout must
-    # agree, so resolve the loss settings that select it (dflash_aux vs
-    # dflash_aux_plus_last) once here and forward the same values to both.
-    dspark_l1_loss_alpha = _strip_quotes(
-        _find_override(training_args, _DSPARK_L1_LOSS_ALPHA_KEY, normalize_key=True)
-        or "0.9"
-    )
-    dspark_confidence_loss_alpha = _strip_quotes(
-        _find_override(
-            training_args, _DSPARK_CONFIDENCE_LOSS_ALPHA_KEY, normalize_key=True
-        )
-        or "0.0"
-    )
-    dspark_lk_loss_alpha = _strip_quotes(
-        _find_override(training_args, _DSPARK_LK_LOSS_ALPHA_KEY, normalize_key=True)
-        or "0.0"
-    )
-    dflash_lk_loss_alpha = _strip_quotes(
-        _find_override(training_args, _DFLASH_LK_LOSS_ALPHA_KEY, normalize_key=True)
-        or "0.0"
-    )
-    ce_target_source = _strip_quotes(
-        _find_override(training_args, _DSPARK_CE_TARGET_SOURCE_KEY, normalize_key=True)
-        or "labels"
-    )
-    producer_overrides.extend(
-        [
-            f"{_DSPARK_L1_LOSS_ALPHA_KEY}={dspark_l1_loss_alpha}",
-            f"{_DSPARK_CONFIDENCE_LOSS_ALPHA_KEY}={dspark_confidence_loss_alpha}",
-            f"{_DSPARK_LK_LOSS_ALPHA_KEY}={dspark_lk_loss_alpha}",
-            f"{_DFLASH_LK_LOSS_ALPHA_KEY}={dflash_lk_loss_alpha}",
-            f"{_DSPARK_CE_TARGET_SOURCE_KEY}={ce_target_source}",
-        ]
-    )
-    hidden_layout = resolve_drafter_hidden_states_layout(
-        config.algorithm,
-        {
-            "dspark_l1_loss_alpha": float(dspark_l1_loss_alpha),
-            "dspark_lk_loss_alpha": float(dspark_lk_loss_alpha),
-            "dflash_lk_loss_alpha": float(dflash_lk_loss_alpha),
-            "dspark_confidence_loss_alpha": float(dspark_confidence_loss_alpha),
-            "ce_target_source": ce_target_source,
-        },
-    )
+    # agree, so forward the exact layout-selecting settings resolved above.
+    producer_overrides.extend(layout_producer_overrides)
     if capture is not None:
         hidden_dtype = {"bf16": "bfloat16", "fp16": "float16", "fp32": "float32"}.get(
             hidden_dtype.removeprefix("torch."), hidden_dtype.removeprefix("torch.")
@@ -1965,13 +2135,13 @@ def build_pipeline_commands(
         consumer_internal.append(
             f"{algorithm_layer_ids_key}={_hydra_list(config.target_layer_ids)}"
         )
-    # Ray composes Hydra directly; normalize user-facing aliases before composition.
-    launch_config = resolve_launch_config(list(training_args))
-    normalized_training_args = normalize_training_args(
-        list(training_args), launch_config
+    normalized_layout_keys = tuple(
+        item.split("=", 1)[0] for item in layout_consumer_overrides
     )
     consumer_overrides = _replace_internal_overrides(
-        normalized_training_args, [*consumer_internal, *pinned_model_override]
+        normalized_training_args,
+        [*consumer_internal, *pinned_model_override],
+        extra_replaced_keys=normalized_layout_keys,
     )
     return PipelineCommands(
         vllm=vllm,
