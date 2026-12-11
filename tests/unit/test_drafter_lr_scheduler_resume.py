@@ -1,0 +1,410 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Drafter LR-scheduler resume keeps the current run's settings."""
+
+from __future__ import annotations
+
+import math
+from types import SimpleNamespace
+
+import pytest
+import torch
+from omegaconf import OmegaConf
+
+from verl_speco.backends.lr_scheduler import build_drafter_lr_scheduler
+from verl_speco.trainer.base_trainer import DrafterBaseTrainer
+
+BASE_LR = 1.0
+PARAMS = {
+    "lr_decay_steps": "decay_steps",
+    "lr_warmup_steps": "warmup_steps",
+    "min_lr_ratio": "min_lr_ratio",
+}
+
+
+def _linear_ratio(step, decay, warmup, min_ratio):
+    if warmup > 0 and step < warmup:
+        return float(step) / float(warmup)
+    progress = min(max(step - warmup, 0) / (decay - warmup), 1.0)
+    return min_ratio + (1.0 - min_ratio) * (1.0 - progress)
+
+
+def _cosine_ratio(step, decay, warmup, min_ratio):
+    if warmup > 0 and step < warmup:
+        return float(step) / float(warmup)
+    progress = min(max(step - warmup, 0) / (decay - warmup), 1.0)
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return min_ratio + (1.0 - min_ratio) * cosine
+
+
+def _build_trainer(
+    monkeypatch,
+    current_cfg,
+    resume_steps,
+    scheduler_state,
+    *,
+    standalone=True,
+    load_optimizer=None,
+):
+    trainer = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
+    if standalone:
+        trainer._standalone_training_plan = {"world_size": 1}
+    trainer.rollout_dp_rank = 0
+    trainer.pad_token_id = 0
+    trainer.runtime_device = torch.device("cpu")
+    trainer._pending_target_lm_head_weight = None
+    trainer._applied_target_lm_head_weight_step = None
+    trainer._block_lattice_loss = None
+    trainer.use_native_dp_sp = False
+    trainer.fsdp_device_mesh = None
+    trainer.training_process_group = None
+    trainer.training_group_world_size = 1
+    trainer.config = OmegaConf.create(
+        {
+            "rollout": {
+                "drafter": {
+                    "model_path": "fake-checkpoint",
+                    "training": {
+                        "init_on_meta": False,
+                        "dsv4_dspark_random_init": False,
+                    },
+                }
+            }
+        }
+    )
+
+    backend = SimpleNamespace()
+    backend.model_type = "dflash"
+    backend.build_model = lambda: (
+        torch.nn.Linear(2, 2),
+        SimpleNamespace(pad_token_id=0),
+    )
+    backend.setup_optimizer = lambda model, cfg: torch.optim.SGD(
+        model.parameters(), lr=float(cfg["lr"])
+    )
+    backend.setup_scheduler = lambda optimizer, cfg: build_drafter_lr_scheduler(
+        optimizer, cfg
+    )
+    trainer.backend = backend
+
+    trainer._is_ep_active = lambda: False
+    trainer._is_ep_enabled = lambda: False
+    trainer._drafter_strategy = lambda: "ddp"
+    trainer._full_training_group = lambda: None
+    trainer._full_training_world_size = lambda: 1
+    trainer._prepare_training_config = lambda rollout: OmegaConf.create(
+        {
+            **current_cfg,
+            "lr": BASE_LR,
+            "resume_trainer_state_from_checkpoint": True,
+        }
+    )
+    trainer._apply_pending_target_lm_head_weight = lambda: None
+    restored = {
+        "optimizer_steps_total": resume_steps,
+        "training_steps": resume_steps,
+        "lr_scheduler": scheduler_state,
+    }
+
+    def restore_optimizer(path, metadata):
+        if load_optimizer is not None:
+            load_optimizer(trainer)
+        return restored
+
+    trainer._load_optimizer_checkpoint = restore_optimizer
+
+    monkeypatch.setattr("torch.distributed.is_initialized", lambda: False)
+    monkeypatch.setattr(
+        "verl_speco.trainer.checkpoint.get_drafter_checkpoint_metadata",
+        lambda path: {"optimizer": True},
+    )
+    monkeypatch.setattr(
+        "verl_speco.trainer.checkpoint.get_drafter_trainer_state",
+        lambda path: {
+            "optimizer_steps_total": resume_steps,
+            "training_steps": resume_steps,
+        },
+    )
+    monkeypatch.setattr(
+        "verl_speco.trainer.checkpoint.get_drafter_checkpoint_step",
+        lambda path: resume_steps,
+    )
+
+    trainer._build_draft_model()
+    assert trainer.lr_scheduler.last_epoch == resume_steps
+    return trainer
+
+
+def _assert_current_hyperparameters(trainer, current_cfg):
+    scheduler = trainer.lr_scheduler
+    for cfg_name, attr_name in PARAMS.items():
+        assert getattr(scheduler, attr_name) == current_cfg[cfg_name]
+    assert scheduler.base_lrs == [BASE_LR]
+    assert trainer.optimizer.param_groups[0]["lr"] == pytest.approx(
+        scheduler.get_lr()[0], rel=1e-12
+    )
+
+
+def _assert_schedule(trainer, expected_ratios):
+    scheduler = trainer.lr_scheduler
+    for step, ratio in expected_ratios.items():
+        assert scheduler.last_epoch == step
+        assert trainer.optimizer.param_groups[0]["lr"] == pytest.approx(
+            BASE_LR * ratio, rel=1e-9
+        )
+        trainer.optimizer.step()
+        scheduler.step()
+
+
+def test_non_standalone_resume_uses_current_schedule(monkeypatch):
+    current = {
+        "lr_scheduler_type": "linear",
+        "lr_decay_steps": 100,
+        "lr_warmup_steps": 0,
+        "min_lr_ratio": 0.0,
+    }
+    checkpoint = {
+        "last_epoch": 20,
+        "decay_steps": 50,
+        "warmup_steps": 5,
+        "min_lr_ratio": 0.5,
+        "base_lrs": [0.2],
+        "_last_lr": [0.14],
+    }
+    trainer = _build_trainer(monkeypatch, current, 20, checkpoint, standalone=False)
+    _assert_current_hyperparameters(trainer, current)
+    _assert_schedule(trainer, {20: 0.8, 21: 0.79})
+
+
+def test_non_standalone_resume_without_scheduler_state_rebuilds_lr(monkeypatch):
+    current = {
+        "lr_scheduler_type": "linear",
+        "lr_decay_steps": 100,
+        "lr_warmup_steps": 0,
+        "min_lr_ratio": 0.0,
+    }
+
+    def restore(trainer):
+        trainer.optimizer.param_groups[0]["lr"] = 0.08
+
+    trainer = _build_trainer(
+        monkeypatch, current, 20, None, standalone=False, load_optimizer=restore
+    )
+    assert trainer.optimizer.param_groups[0]["lr"] == pytest.approx(0.8)
+
+
+@pytest.mark.parametrize("scheduler_state", [{"last_epoch": 20}, None])
+@pytest.mark.parametrize("standalone", [False, True])
+def test_dcp_optimizer_lr_does_not_override_current_base_lr(
+    monkeypatch, tmp_path, scheduler_state, standalone
+):
+    import torch.distributed.checkpoint as dcp
+
+    from verl_speco.trainer.base_trainer import _DrafterOptimizerState
+
+    monkeypatch.setattr(_DrafterOptimizerState, "_is_ddp", lambda self: True)
+    old_model = torch.nn.Linear(2, 2)
+    old_optimizer = torch.optim.SGD(old_model.parameters(), lr=0.08)
+    old_optimizer.param_groups[0]["initial_lr"] = 0.2
+    checkpoint = tmp_path / "optimizer"
+    dcp.save(
+        {"optimizer": _DrafterOptimizerState(old_model, old_optimizer)},
+        checkpoint_id=checkpoint,
+    )
+
+    def restore(trainer):
+        dcp.load(
+            {"optimizer": _DrafterOptimizerState(trainer.model, trainer.optimizer)},
+            checkpoint_id=checkpoint,
+        )
+        assert trainer.optimizer.param_groups[0]["lr"] == pytest.approx(0.08)
+
+    current = {
+        "lr_scheduler_type": "linear",
+        "lr_decay_steps": 100,
+        "lr_warmup_steps": 0,
+        "min_lr_ratio": 0.0,
+    }
+    trainer = _build_trainer(
+        monkeypatch,
+        current,
+        20,
+        scheduler_state,
+        standalone=standalone,
+        load_optimizer=restore,
+    )
+    _assert_current_hyperparameters(trainer, current)
+    assert trainer.lr_scheduler.get_last_lr() == pytest.approx([0.8])
+    parameter = next(trainer.model.parameters())
+    before = parameter.detach().clone()
+    parameter.grad = torch.ones_like(parameter)
+    trainer.optimizer.step()
+    torch.testing.assert_close(parameter, before - 0.8)
+
+
+def test_decay_steps_change_uses_current_schedule(monkeypatch):
+    current = {
+        "lr_scheduler_type": "linear",
+        "lr_decay_steps": 1000,
+        "lr_warmup_steps": 10,
+        "min_lr_ratio": 0.0,
+    }
+    checkpoint = {
+        "last_epoch": 60,
+        "decay_steps": 100,
+        "warmup_steps": 10,
+        "min_lr_ratio": 0.1,
+        "base_lrs": [BASE_LR],
+    }
+    trainer = _build_trainer(monkeypatch, current, 60, checkpoint)
+    _assert_current_hyperparameters(trainer, current)
+    _assert_schedule(
+        trainer,
+        {
+            60: _linear_ratio(60, 1000, 10, 0.0),
+            61: _linear_ratio(61, 1000, 10, 0.0),
+        },
+    )
+
+
+def test_min_lr_ratio_change_uses_current_schedule(monkeypatch):
+    current = {
+        "lr_scheduler_type": "linear",
+        "lr_decay_steps": 1000,
+        "lr_warmup_steps": 0,
+        "min_lr_ratio": 0.0,
+    }
+    checkpoint = {
+        "last_epoch": 900,
+        "decay_steps": 1000,
+        "warmup_steps": 0,
+        "min_lr_ratio": 0.5,
+        "base_lrs": [BASE_LR],
+    }
+    trainer = _build_trainer(monkeypatch, current, 900, checkpoint)
+    _assert_current_hyperparameters(trainer, current)
+    _assert_schedule(trainer, {900: _linear_ratio(900, 1000, 0, 0.0)})
+
+
+def test_warmup_resume_syncs_param_group_lr(monkeypatch):
+    current = {
+        "lr_scheduler_type": "linear",
+        "lr_decay_steps": 1000,
+        "lr_warmup_steps": 100,
+        "min_lr_ratio": 0.0,
+    }
+    checkpoint = {
+        "last_epoch": 30,
+        "decay_steps": 1000,
+        "warmup_steps": 20,
+        "min_lr_ratio": 0.0,
+        "base_lrs": [BASE_LR],
+    }
+    trainer = _build_trainer(monkeypatch, current, 30, checkpoint)
+    _assert_current_hyperparameters(trainer, current)
+    _assert_schedule(trainer, {30: _linear_ratio(30, 1000, 100, 0.0)})
+
+
+def test_global_cosine_change_uses_current_schedule(monkeypatch):
+    current = {
+        "lr_scheduler_type": "global_cosine",
+        "lr_decay_steps": 1000,
+        "lr_warmup_steps": 0,
+        "min_lr_ratio": 0.1,
+    }
+    checkpoint = {
+        "last_epoch": 60,
+        "decay_steps": 100,
+        "warmup_steps": 0,
+        "min_lr_ratio": 0.1,
+        "base_lrs": [BASE_LR],
+    }
+    trainer = _build_trainer(monkeypatch, current, 60, checkpoint)
+    _assert_current_hyperparameters(trainer, current)
+    _assert_schedule(trainer, {60: _cosine_ratio(60, 1000, 0, 0.1)})
+
+
+def test_consistent_config_matches_fresh_schedule(monkeypatch):
+    current = {
+        "lr_scheduler_type": "linear",
+        "lr_decay_steps": 1000,
+        "lr_warmup_steps": 10,
+        "min_lr_ratio": 0.1,
+    }
+    checkpoint = {
+        "last_epoch": 60,
+        "decay_steps": 1000,
+        "warmup_steps": 10,
+        "min_lr_ratio": 0.1,
+        "base_lrs": [BASE_LR],
+    }
+    trainer = _build_trainer(monkeypatch, current, 60, checkpoint)
+
+    fresh_param = torch.nn.Parameter(torch.zeros(1))
+    fresh_optimizer = torch.optim.SGD([fresh_param], lr=BASE_LR)
+    fresh = build_drafter_lr_scheduler(
+        fresh_optimizer, OmegaConf.create({**current, "lr": BASE_LR})
+    )
+    for _ in range(60):
+        fresh_optimizer.step()
+        fresh.step()
+    assert fresh.last_epoch == trainer.lr_scheduler.last_epoch
+    assert fresh.get_lr() == pytest.approx(trainer.lr_scheduler.get_lr())
+
+
+def test_legacy_checkpoint_without_epoch_is_skipped(monkeypatch):
+    current = {
+        "lr_scheduler_type": "linear",
+        "lr_decay_steps": 1000,
+        "lr_warmup_steps": 10,
+        "min_lr_ratio": 0.0,
+    }
+    trainer = _build_trainer(monkeypatch, current, 60, {})
+    _assert_current_hyperparameters(trainer, current)
+
+
+def test_epoch_mismatch_fails_loud(monkeypatch):
+    current = {
+        "lr_scheduler_type": "linear",
+        "lr_decay_steps": 1000,
+        "lr_warmup_steps": 10,
+        "min_lr_ratio": 0.0,
+    }
+    checkpoint = {"last_epoch": 50}
+    with pytest.raises(RuntimeError, match="does not match"):
+        _build_trainer(monkeypatch, current, 100, checkpoint)
+
+
+@pytest.mark.parametrize("step,epoch", [(100, "abc"), (20, 20.9), (1, True)])
+def test_non_integer_epoch_fails_loud(monkeypatch, step, epoch):
+    current = {
+        "lr_scheduler_type": "linear",
+        "lr_decay_steps": 1000,
+        "lr_warmup_steps": 10,
+        "min_lr_ratio": 0.0,
+    }
+    with pytest.raises(RuntimeError, match="not an integer"):
+        _build_trainer(monkeypatch, current, step, {"last_epoch": epoch})
+
+
+def test_non_dict_scheduler_state_is_skipped(monkeypatch):
+    current = {
+        "lr_scheduler_type": "linear",
+        "lr_decay_steps": 1000,
+        "lr_warmup_steps": 10,
+        "min_lr_ratio": 0.0,
+    }
+    trainer = _build_trainer(monkeypatch, current, 60, None)
+    assert trainer.lr_scheduler.last_epoch == 60
+    assert trainer.lr_scheduler.decay_steps == current["lr_decay_steps"]
