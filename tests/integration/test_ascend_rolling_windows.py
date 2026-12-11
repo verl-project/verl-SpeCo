@@ -54,6 +54,73 @@ def test_late_rollout_window_keeps_its_source_step_and_teacher_head():
     assert trainer.data_buffer.get_all_data() == [{"target_version": 2, "step": 2}]
 
 
+@pytest.mark.parametrize(
+    ("other_source", "other_collection", "expected"),
+    [
+        (2, 3, "training_ready"),
+        (3, 3, "training_ready"),
+        (2, 2, "inconsistent_data_version"),
+    ],
+)
+def test_rollout_schedule_compares_collection_steps_across_replicas(
+    other_source, other_collection, expected
+):
+    from verl_speco.trainer.base_trainer import DrafterBaseTrainer
+    from verl_speco.trainer.data_buffer import DataBuffer
+    from verl_speco.trainer.scheduler.data_status_policy import (
+        ConservativeTrainingDataStatusPolicy,
+    )
+    from verl_speco.trainer.scheduler.schedule_types import TrainingDataStatus
+    from verl_speco.trainer.scheduler.training_trigger import IntervalAndBufferTrigger
+
+    def status(rank, source, collection):
+        trainer = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
+        trainer.config = SimpleNamespace(
+            rollout=SimpleNamespace(drafter=SimpleNamespace(training={}))
+        )
+        trainer.backend = SimpleNamespace(model_type="dspark")
+        trainer._ascend_rollout_windows = True
+        trainer.current_rl_step = 3
+        trainer.dspark_history_window = 1
+        trainer._target_lm_head_snapshots = {2: {}, 3: {}}
+        trainer._target_lm_head_weight_step = 3
+        trainer.collected_data = []
+        trainer.batch_size = 2
+        trainer.buffer_version = 1
+        trainer.use_data_buffer = True
+        trainer.data_buffer = DataBuffer()
+        trainer.data_buffer.update_rl_step(2)
+        trainer.data_buffer.add_batch({"target_version": 2, "global_step": 2})
+        trainer.data_buffer.update_rl_step(3)
+        trainer.data_buffer.add_batch(
+            {"target_version": source, "global_step": collection}, source_step=source
+        )
+        result = trainer.get_training_data_status(
+            sample_last_n_steps=1, require_full_batch=True
+        )
+        assert result["newest_sample_step"] == source
+        assert result["trainable_batches"] == 1
+        return TrainingDataStatus.from_mapping(dict(result, worker_id=str(rank)))
+
+    aggregate = ConservativeTrainingDataStatusPolicy().aggregate(
+        [status(0, 2, 3), status(1, other_source, other_collection)], global_step=3
+    )
+    decision = IntervalAndBufferTrigger().should_train(
+        SimpleNamespace(
+            training_mode="sync",
+            pending_training_count=0,
+            collected_samples_this_step=2,
+            data_status=aggregate,
+        ),
+        SimpleNamespace(use_logits=False, min_trainable_batches=1),
+        interval_matched=True,
+    )
+    assert decision.reason == expected
+    if expected == "training_ready":
+        assert aggregate.data_version == 3
+        assert all(s["data_version"] == 3 for s in aggregate.worker_snapshots.values())
+
+
 def test_rolling_windows_preserve_late_positions_and_admit_one_per_session_first(
     monkeypatch, tmp_path
 ):

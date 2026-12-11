@@ -7836,6 +7836,19 @@ class DrafterBaseTrainer:
             for item in trainable_data
             if item is not None
         ]
+        data_version = max(sample_steps, default=None)
+        if not bubble and getattr(self, "_ascend_rollout_windows", False):
+            # Late windows keep their teacher revision in step. Compare the
+            # collection step across replicas, even when their revisions differ.
+            data_version = max(
+                (
+                    int(item["global_step"])
+                    if item.get("global_step") is not None
+                    else int(item.get("step", current_step))
+                    for item in trainable_data
+                ),
+                default=None,
+            )
         trainable_valid_tokens = 0
         for item in trainable_data:
             loss_tokens = item.get("loss_tokens")
@@ -7861,7 +7874,7 @@ class DrafterBaseTrainer:
             "same_step_data_required": same_step_data_required,
             "target_version": selected_target_version,
             "buffer_version": self.buffer_version,
-            "data_version": max(sample_steps) if sample_steps else None,
+            "data_version": data_version,
             "trainable_valid_tokens": trainable_valid_tokens,
             "min_sample_step": (min(sample_steps) if sample_steps else None)
             if bubble
