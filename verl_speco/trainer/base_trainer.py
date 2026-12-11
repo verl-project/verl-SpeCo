@@ -5338,11 +5338,47 @@ class DrafterBaseTrainer:
         safe_tensor = torch.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0)
 
         if clip_value is not None:
-            row_abs_max = (
-                safe_tensor.detach().float().abs().flatten(start_dim=2).amax(dim=-1)
-            )
-            bad_rows = bad_rows | (row_abs_max > clip_value)
-            safe_tensor = safe_tensor.clamp(min=-clip_value, max=clip_value)
+            small_tensor_limit = 8 * 1024 * 1024
+            small_feature_width_limit = 4096
+            feature_width = 1
+            for dimension in safe_tensor.shape[2:]:
+                feature_width *= dimension
+            if (
+                safe_tensor.dtype not in (torch.bfloat16, torch.float16)
+                or safe_tensor.numel() <= small_tensor_limit
+                or feature_width < small_feature_width_limit
+            ):
+                # Retain the original implementation for all other dtypes, for
+                # small tensors, and for long rows whose feature width is below
+                # the measured gain region.
+                row_abs_max = (
+                    safe_tensor.detach().float().abs().flatten(start_dim=2).amax(dim=-1)
+                )
+                bad_rows = bad_rows | (row_abs_max > clip_value)
+                safe_tensor = safe_tensor.clamp(min=-clip_value, max=clip_value)
+            else:
+                # Reduce in the input dtype so only per-row extrema are cast
+                # to FP32. BF16/FP16 values are exactly representable in FP32,
+                # so comparing the row extrema is equivalent to the legacy
+                # full-sized FP32 absolute-max scan after invalid values are
+                # replaced by nan_to_num.
+                detached = safe_tensor.detach()
+                reduce_dims = tuple(range(2, detached.dim()))
+                if len(reduce_dims) == 1 or detached.is_contiguous():
+                    row_min, row_max = torch.aminmax(
+                        detached.flatten(start_dim=2), dim=-1
+                    )
+                else:
+                    # Flattening can allocate a full-sized copy when the trailing
+                    # dimensions cannot be represented as a single strided dimension.
+                    row_min = torch.amin(detached, dim=reduce_dims)
+                    row_max = torch.amax(detached, dim=reduce_dims)
+                bad_rows |= (row_min.float() < -clip_value) | (
+                    row_max.float() > clip_value
+                )
+                # nan_to_num allocated this buffer, so clipping cannot modify
+                # the caller's data or an aliased reference payload.
+                safe_tensor.clamp_(min=-clip_value, max=clip_value)
 
         if logger.isEnabledFor(logging.DEBUG):
             dropped_rows = int(bad_rows.detach().sum().cpu().item())

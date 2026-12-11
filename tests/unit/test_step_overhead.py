@@ -133,6 +133,362 @@ def test_sanitizing_does_not_read_debug_counters_back_to_cpu(monkeypatch):
     assert result["attention_mask"].tolist() == [[0., 1.]]
 
 
+@pytest.mark.parametrize(
+    "device,dtype",
+    [
+        ("cpu", torch.bfloat16),
+        ("cpu", torch.float16),
+        ("cpu", torch.float32),
+        ("cpu", torch.float64),
+        ("npu", torch.bfloat16),
+    ],
+)
+@pytest.mark.parametrize("clip_value", [None, 100.25])
+def test_hidden_row_sanitization_matches_full_precision_scan(device, dtype, clip_value):
+    if device == "npu":
+        pytest.importorskip("torch_npu")
+        if not torch.npu.is_available():
+            pytest.skip("Ascend NPU unavailable")
+
+    trainer, _ = _trainer()
+    trainer.rank = 0
+    features = torch.ones((2, 5, 2, 3), device=device, dtype=dtype).transpose(-1, -2)
+    features[0, 1, 0, 0] = float("nan")
+    features[0, 2, 1, 0] = float("inf")
+    features[0, 3, 0, 1] = float("-inf")
+    features[0, 4, 2, 0] = 102.0
+    features[1, 0, 0, 0] = -103.0
+    features[1, 1, 0, 0] = 100.25
+    features[1, 2, 1, 1] = -100.25
+    original = features.clone()
+    expected_bad = ~torch.isfinite(features).flatten(start_dim=2).all(dim=-1)
+    expected = torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
+    if clip_value is not None:
+        expected_bad |= (
+            expected.float().abs().flatten(start_dim=2).amax(dim=-1) > clip_value
+        )
+        expected = expected.clamp(-clip_value, clip_value)
+
+    actual, actual_bad = trainer._sanitize_sequence_tensor(
+        features, "hidden_states", clip_value
+    )
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(actual_bad, expected_bad)
+    torch.testing.assert_close(features, original, atol=0, rtol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("layout", ["contiguous", "transpose", "slice", "expand"])
+@pytest.mark.parametrize("clip_value", [None, 0.0, 1.0, 100.25])
+def test_hidden_row_sanitization_matches_legacy_for_layouts_and_thresholds(
+    layout, clip_value
+):
+    trainer, _ = _trainer()
+    trainer.rank = 0
+
+    base = torch.tensor(
+        [
+            [
+                [[float("nan"), 1.0, -2.0], [3.0, 100.25, -100.25]],
+                [[float("inf"), -float("inf"), 0.0], [10000.0, -10000.0, 1.0]],
+            ],
+            [
+                [[100.25, -100.25, 9.0], [-9.0, 0.0, 4.0]],
+                [[float("nan"), float("inf"), -float("inf")], [0.0, 0.0, 0.0]],
+            ],
+        ],
+        dtype=torch.float32,
+    )
+    features = {
+        "contiguous": base,
+        "transpose": base.transpose(-1, -2),
+        "slice": base[:, :, :, :2],
+        "expand": base[:, :, :, :1].expand(-1, -1, -1, 3),
+    }[layout]
+    original = features.clone()
+
+    old_bad = ~torch.isfinite(features).flatten(start_dim=2).all(dim=-1)
+    expected = torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
+    if clip_value is not None:
+        old_bad |= (
+            expected.detach().float().abs().flatten(start_dim=2).amax(dim=-1)
+            > clip_value
+        )
+        expected = expected.clamp(-clip_value, clip_value)
+
+    actual, actual_bad = trainer._sanitize_sequence_tensor(
+        features, "hidden_states", clip_value
+    )
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(actual_bad, old_bad)
+    torch.testing.assert_close(features, original, atol=0, rtol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("device", ["cpu", "npu"])
+def test_hidden_row_sanitization_bf16_production_width_noncontiguous(
+    device, monkeypatch
+):
+    if device == "npu":
+        pytest.importorskip("torch_npu")
+        if not torch.npu.is_available():
+            pytest.skip("Ascend NPU unavailable")
+    trainer, _ = _trainer()
+    trainer.rank = 0
+    features = torch.ones(
+        (1, 513, 6, 4096), device=device, dtype=torch.bfloat16
+    ).transpose(-1, -2)
+    assert features.numel() > 8 * 1024 * 1024
+    assert features.dim() > 3 and not features.is_contiguous()
+    features[0, 0, 0, 0] = float("nan")
+    features[0, 1, 2, 0] = float("inf")
+    features[0, 2, 4, 0] = -20000.0
+    features[0, 3, 1, 0] = 10000.0
+    features[0, 4, 3, 0] = -10000.0
+    features[0, 5, 5, 0] = 10000.0078125
+    original = features.clone()
+    expected_bad = ~torch.isfinite(features).flatten(start_dim=2).all(dim=-1)
+    expected = torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
+    expected_bad |= expected.float().abs().flatten(start_dim=2).amax(dim=-1) > 1.0e4
+    expected = expected.clamp(-1.0e4, 1.0e4)
+
+    # The reduction branch follows the contiguity of the buffer returned by
+    # nan_to_num, not the input layout. Derive the expectation the same way
+    # instead of asserting an allocator-specific flattening behaviour.
+    sanitized = torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
+    sanitized_is_noncontiguous = not sanitized.is_contiguous()
+    del sanitized
+    reductions = []
+    original_aminmax = torch.aminmax
+    original_amin, original_amax = torch.amin, torch.amax
+
+    def tracked_aminmax(*args, **kwargs):
+        reductions.append("aminmax")
+        return original_aminmax(*args, **kwargs)
+
+    def tracked_amin(*args, **kwargs):
+        reductions.append("amin")
+        return original_amin(*args, **kwargs)
+
+    def tracked_amax(*args, **kwargs):
+        reductions.append("amax")
+        return original_amax(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "aminmax", tracked_aminmax)
+    monkeypatch.setattr(torch, "amin", tracked_amin)
+    monkeypatch.setattr(torch, "amax", tracked_amax)
+    actual, actual_bad = trainer._sanitize_sequence_tensor(
+        features, "hidden_states", 1.0e4
+    )
+    assert reductions == (
+        ["amin", "amax"] if sanitized_is_noncontiguous else ["aminmax"]
+    )
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(actual_bad, expected_bad)
+    torch.testing.assert_close(features, original, atol=0, rtol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("device", ["cpu", "npu"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_hidden_row_sanitization_uses_large_tensor_path(device, dtype):
+    # Keep both the element count and flattened feature width above their
+    # gates so the allocation-reduced threshold path is exercised.
+    if device == "npu":
+        pytest.importorskip("torch_npu")
+        if not torch.npu.is_available():
+            pytest.skip("Ascend NPU unavailable")
+
+    trainer, _ = _trainer()
+    trainer.rank = 0
+    features = torch.ones((1, 257, 8, 4096), device=device, dtype=dtype).transpose(
+        -1, -2
+    )
+    assert features.numel() > 8 * 1024 * 1024
+    above_threshold = torch.nextafter(
+        torch.tensor(1.0e4, dtype=dtype), torch.tensor(float("inf"), dtype=dtype)
+    ).item()
+    features[0, 0, 0, 0] = float("nan")
+    features[0, 1, 0, 1] = float("inf")
+    features[0, 2, 0, 2] = -float("inf")
+    features[0, 3, 0, 3] = 10000.0078125
+    features[0, 4, 1, 0] = -10000.0078125
+    features[0, 5, 2, 0] = above_threshold
+    original = features.clone()
+
+    expected_bad = ~torch.isfinite(features).flatten(start_dim=2).all(dim=-1)
+    expected = torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
+    expected_bad |= expected.float().abs().flatten(start_dim=2).amax(dim=-1) > 1.0e4
+    expected = expected.clamp(-1.0e4, 1.0e4)
+
+    actual, actual_bad = trainer._sanitize_sequence_tensor(
+        features, "hidden_states", 1.0e4
+    )
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(actual_bad, expected_bad)
+    torch.testing.assert_close(features, original, atol=0, rtol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("feature_width", [1, 1024, 4095])
+def test_large_narrow_tensor_sanitization_retains_legacy_path(
+    monkeypatch, feature_width
+):
+    trainer, _ = _trainer()
+    trainer.rank = 0
+    token_rows = 8 * 1024 * 1024 // feature_width + 1
+    features = torch.ones((1, token_rows, feature_width), dtype=torch.bfloat16)
+    assert features.numel() > 8 * 1024 * 1024
+    features[0, 0, 0] = float("nan")
+    features[0, 1, 0] = 10001.0
+    features[0, 2, 0] = -10001.0
+    original = features.clone()
+
+    expected_bad = ~torch.isfinite(features).flatten(start_dim=2).all(dim=-1)
+    expected = torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
+    expected_bad |= expected.float().abs().flatten(start_dim=2).amax(dim=-1) > 1.0e4
+    expected = expected.clamp(-1.0e4, 1.0e4)
+
+    def fail_large_tensor_path(*args, **kwargs):
+        pytest.fail("narrow features must retain the legacy reduction path")
+
+    monkeypatch.setattr(torch, "aminmax", fail_large_tensor_path)
+    actual, actual_bad = trainer._sanitize_sequence_tensor(
+        features, "hidden_states", 1.0e4
+    )
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(actual_bad, expected_bad)
+    torch.testing.assert_close(features, original, atol=0, rtol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize(
+    "dtype,token_rows,expect_aminmax",
+    [
+        (torch.bfloat16, 8 * 1024 * 1024 // 4096, False),
+        (torch.bfloat16, 8 * 1024 * 1024 // 4096 + 1, True),
+        (torch.float16, 8 * 1024 * 1024 // 4096, False),
+        (torch.float16, 8 * 1024 * 1024 // 4096 + 1, True),
+        (torch.float32, 8 * 1024 * 1024 // 4096 + 1, False),
+    ],
+)
+@pytest.mark.parametrize("device", ["cpu", "npu"])
+def test_large_tensor_sanitization_gate_boundaries(
+    device, dtype, token_rows, expect_aminmax, monkeypatch
+):
+    if device == "npu":
+        pytest.importorskip("torch_npu")
+        if not torch.npu.is_available():
+            pytest.skip("Ascend NPU unavailable")
+
+    trainer, _ = _trainer()
+    trainer.rank = 0
+    features = torch.ones((1, token_rows, 4096), device=device, dtype=dtype)
+    if expect_aminmax:
+        assert features.numel() > 8 * 1024 * 1024
+    else:
+        assert features.numel() <= 8 * 1024 * 1024 or dtype is torch.float32
+    features[0, 0, 0] = float("nan")
+    features[0, 1, 0] = 10001.0
+    features[0, 2, 0] = -10001.0
+    original = features.clone()
+
+    expected_bad = ~torch.isfinite(features).flatten(start_dim=2).all(dim=-1)
+    expected = torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
+    expected_bad |= expected.float().abs().flatten(start_dim=2).amax(dim=-1) > 1.0e4
+    expected = expected.clamp(-1.0e4, 1.0e4)
+
+    original_aminmax = torch.aminmax
+    calls = 0
+
+    def tracked_aminmax(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original_aminmax(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "aminmax", tracked_aminmax)
+    actual, actual_bad = trainer._sanitize_sequence_tensor(
+        features, "hidden_states", 1.0e4
+    )
+    assert (calls > 0) is expect_aminmax
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(actual_bad, expected_bad)
+    torch.testing.assert_close(features, original, atol=0, rtol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_large_tensor_sanitization_preserves_gradients(dtype):
+    trainer, _ = _trainer()
+    trainer.rank = 0
+    features = torch.ones((2, 1025, 4096), dtype=dtype, requires_grad=True)
+    assert features.numel() > 8 * 1024 * 1024
+    above = torch.nextafter(
+        torch.tensor(10000.0, dtype=dtype),
+        torch.tensor(float("inf"), dtype=dtype),
+    ).item()
+    below = torch.nextafter(
+        torch.tensor(-10000.0, dtype=dtype),
+        torch.tensor(float("-inf"), dtype=dtype),
+    ).item()
+    assert abs(above) > 10000.0 and abs(below) > 10000.0
+    with torch.no_grad():
+        features[0, 0, 0] = float("nan")
+        features[1, 1, 1] = above
+        features[1, 2, 2] = below
+
+    reference = torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
+    reference_bad = ~torch.isfinite(features).flatten(start_dim=2).all(dim=-1)
+    reference_bad |= (
+        reference.detach().float().abs().flatten(start_dim=2).amax(dim=-1) > 10000.0
+    )
+    # The sanitizer's contract is value clipping, not row-level loss masking.
+    # Those masks are applied by ``_mask_loss_for_bad_inputs`` afterward.
+    (expected_grad,) = torch.autograd.grad(
+        reference.clamp(-10000.0, 10000.0).sum(), features
+    )
+
+    sanitized, actual_bad = trainer._sanitize_sequence_tensor(
+        features, "hidden_states", 10000.0
+    )
+    torch.testing.assert_close(actual_bad, reference_bad)
+    (actual_grad,) = torch.autograd.grad(sanitized.sum(), features)
+    torch.testing.assert_close(actual_grad, expected_grad, atol=0, rtol=0)
+    assert actual_grad[1, 1, 1] == 0 and actual_grad[1, 2, 2] == 0
+
+
+def test_sanitization_preserves_gradients_for_trainable_inputs():
+    trainer, _ = _trainer()
+    trainer.rank = 0
+    features = torch.tensor([[[-101.0, 50.0, 100.0, float("nan")]]], requires_grad=True)
+    reference = torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0).clamp(
+        -100.0, 100.0
+    )
+    (expected_grad,) = torch.autograd.grad(reference.sum(), features)
+
+    sanitized, _ = trainer._sanitize_sequence_tensor(features, "hidden_states", 100.0)
+    (actual_grad,) = torch.autograd.grad(sanitized.sum(), features)
+    torch.testing.assert_close(actual_grad, expected_grad, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_sanitization_preserves_nan_bit_patterns(dtype):
+    trainer, _ = _trainer()
+    trainer.rank = 0
+    bits = {
+        torch.bfloat16: (0x7FC1, 0xFFC1),
+        torch.float16: (0x7E01, 0xFE01),
+    }[dtype]
+    features = torch.ones((1, 2049, 4096), dtype=dtype)
+    assert features.numel() > 8 * 1024 * 1024
+    feature_bits = features.view(torch.uint16)
+    feature_bits[0, 0, :2] = torch.tensor(bits, dtype=torch.uint16)
+    original = feature_bits.clone()
+
+    sanitized, bad_rows = trainer._sanitize_sequence_tensor(
+        features, "hidden_states", 1.0e4
+    )
+
+    assert bad_rows[0, 0]
+    assert not bad_rows[0, 1:].any()
+    assert sanitized[0, 0, :2].tolist() == [0.0, 0.0]
+    torch.testing.assert_close(feature_bits, original, atol=0, rtol=0)
+
+
 def _metrics_function():
     path = ROOT / "verl_speco/trainer/draft_training_loop.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
