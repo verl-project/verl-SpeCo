@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from omegaconf import OmegaConf
+from transformers import Qwen3Config
 
 from verl_speco.backends import lilicorr_trainer_backend as backend_module
 from verl_speco.backends.lilicorr_trainer_backend import LiLiCorrTrainerBackend
@@ -93,6 +94,44 @@ def test_checkpoint_load_rejects_mismatched_head_shape():
         _backend()._load_draft_checkpoint(
             draft_model, "released-checkpoint", normalized_state=state
         )
+
+
+@pytest.mark.parametrize(
+    ("training", "from_checkpoint", "message"),
+    [
+        ({"lilicorr_backbone_hidden_size": 16}, False, "must match target hidden_size=32"),
+        ({}, True, "must match target hidden_size=64"),
+        ({"lilicorr_candidate_topk": 8.5}, False, "candidate_topk must be an integer"),
+        ({"lilicorr_candidate_topk": True}, False, "candidate_topk must be an integer"),
+    ],
+)
+def test_build_model_rejects_invalid_geometry(
+    tmp_path, monkeypatch, training, from_checkpoint, message
+):
+    draft_path = tmp_path / "draft"
+    if from_checkpoint:
+        _tiny_model().config.save_pretrained(draft_path)
+    backend = _backend()
+    backend.config = OmegaConf.create(
+        {
+            "model": {"path": str(tmp_path / "target")},
+            "rollout": {
+                "drafter": {"model_path": str(draft_path), "training": training}
+            },
+        }
+    )
+    target_config = Qwen3Config(
+        hidden_size=64 if from_checkpoint else HIDDEN,
+        num_hidden_layers=8,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        vocab_size=VOCAB,
+    )
+    monkeypatch.setattr(backend, "_get_target_hf_config", lambda: target_config)
+
+    # No weight files are needed to report invalid geometry.
+    with pytest.raises(ValueError, match=message):
+        backend.build_model()
 
 
 def test_build_model_fallback_uses_checkpoint_block_size(tmp_path, monkeypatch):

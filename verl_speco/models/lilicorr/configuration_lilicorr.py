@@ -82,7 +82,7 @@ class LiLiCorrConfig(DFlashConfig):
         self.block_size = int(block_size)
         self.num_anchors = int(num_anchors)
         self.loss_decay_gamma = float(loss_decay_gamma)
-        self.lilicorr_candidate_topk = int(lilicorr_candidate_topk)
+        self.lilicorr_candidate_topk = lilicorr_candidate_topk
         self.lilicorr_hidden_size = (
             None if lilicorr_hidden_size is None else int(lilicorr_hidden_size)
         )
@@ -98,6 +98,10 @@ class LiLiCorrConfig(DFlashConfig):
 
     def _validate(self) -> None:
         topk = self.lilicorr_candidate_topk
+        if isinstance(topk, bool) or not isinstance(topk, int):
+            raise ValueError(
+                f"lilicorr_candidate_topk must be an integer, got {topk!r}."
+            )
         if topk < 1 or topk > 16 or topk & (topk - 1):
             raise ValueError("lilicorr_candidate_topk must be a power of two <= 16.")
         if self.block_size < 2:

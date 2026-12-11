@@ -381,7 +381,7 @@ class LiLiCorrTrainerBackend(DFlashTrainerBackend):
             block_size=int(training_cfg.get("lilicorr_block_size", 16)),
             num_anchors=int(training_cfg.get("lilicorr_num_anchors", 128)),
             loss_decay_gamma=float(training_cfg.get("lilicorr_loss_decay_gamma", 7.0)),
-            lilicorr_candidate_topk=int(training_cfg.get("lilicorr_candidate_topk", 8)),
+            lilicorr_candidate_topk=training_cfg.get("lilicorr_candidate_topk", 8),
             lilicorr_hidden_size=int(training_cfg.get("lilicorr_hidden_size") or 1024),
             lilicorr_factor_dim=int(training_cfg.get("lilicorr_factor_dim", 1024)),
             lilicorr_num_layers=int(training_cfg.get("lilicorr_num_layers", 2)),
@@ -400,22 +400,36 @@ class LiLiCorrTrainerBackend(DFlashTrainerBackend):
             os.path.join(spec_model_path, "config.json") if spec_model_path else None
         )
         target_hf_config = self._get_target_hf_config()
-        normalized_state = None
+        has_checkpoint = config_path is not None and os.path.exists(config_path)
 
-        if config_path and os.path.exists(config_path):
+        if has_checkpoint:
             drafter_config = LiLiCorrConfig.from_lilicorr_pretrained(spec_model_path)
-            log_drafter_checkpoint_step(
-                logger, spec_model_path, action="Loading LiLiCorr drafter weights"
-            )
-            normalized_state = self._normalize_draft_state_dict(
-                self._load_draft_state_dict(spec_model_path)
-            )
         else:
             drafter_config = self._build_fallback_config(target_hf_config)
 
         if not isinstance(drafter_config, LiLiCorrConfig):
             raise TypeError(
                 f"LiLiCorr config is not a LiLiCorrConfig: {type(drafter_config)}"
+            )
+        target_text_config = getattr(target_hf_config, "text_config", target_hf_config)
+        target_hidden_size = int(
+            getattr(target_text_config, "hidden_size", None)
+            or drafter_config.target_hidden_size
+        )
+        if drafter_config.hidden_size != target_hidden_size:
+            raise ValueError(
+                f"LiLiCorr backbone hidden_size={drafter_config.hidden_size} must "
+                f"match target hidden_size={target_hidden_size} to share the target "
+                "token embeddings and LM head."
+            )
+
+        normalized_state = None
+        if has_checkpoint:
+            log_drafter_checkpoint_step(
+                logger, spec_model_path, action="Loading LiLiCorr drafter weights"
+            )
+            normalized_state = self._normalize_draft_state_dict(
+                self._load_draft_state_dict(spec_model_path)
             )
         drafter_config = self._normalize_dflash_config(
             drafter_config, target_hf_config, normalized_state, spec_model_path
@@ -455,11 +469,7 @@ class LiLiCorrTrainerBackend(DFlashTrainerBackend):
         _validate_lilicorr_loss_config(training_cfg)
 
         draft_model = LiLiCorrDraftModel(deepcopy(drafter_config))
-        if (
-            spec_model_path
-            and os.path.exists(spec_model_path)
-            and os.path.exists(config_path)
-        ):
+        if has_checkpoint:
             self._load_draft_checkpoint(
                 draft_model, spec_model_path, normalized_state=normalized_state
             )
