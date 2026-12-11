@@ -311,29 +311,77 @@ def test_dsv4_draft_model_structure():
     assert len(model.layers) == 2
 
 
-def test_dsv4_training_forward_backward_cpu():
+def test_dsv4_compute_loss_with_concatenated_features_backward_cpu(monkeypatch):
     model = _tiny_training_model()
+    backend = object.__new__(DSV4DSparkTrainerBackend)
+    backend.config = SimpleNamespace(
+        rollout=SimpleNamespace(
+            drafter=SimpleNamespace(training={"dspark_l1_loss_alpha": 0.0})
+        )
+    )
+    backend.target_lm_head = SimpleNamespace(
+        fc=SimpleNamespace(weight=torch.randn(128, 64))
+    )
+    backend.use_ulysses_sp = False
     input_ids = torch.tensor([[1, 2, 3, 4, 5, 6]], dtype=torch.long)
     loss_mask = torch.ones_like(input_ids, dtype=torch.float32)
-    hidden_states = [torch.randn(1, 6, 64), torch.randn(1, 6, 64)]
-    lm_head = torch.randn(128, 64)
+    hidden_states = torch.randn(1, 6, 128)
+    batch = {
+        "input_ids": input_ids,
+        "hidden_states": hidden_states,
+        "loss_mask": loss_mask,
+        "preselected_anchor_positions": torch.tensor([[0, 2]]),
+        "preselected_anchor_keep_mask": torch.ones(1, 2, dtype=torch.bool),
+    }
 
-    loss, accuracy, loss_pp, acc_pp, count_pp, diagnostics = model(
-        input_ids=input_ids,
-        hidden_states_list=hidden_states,
-        loss_mask=loss_mask,
-        lm_head_weight=lm_head,
+    def fail_sample(*args, **kwargs):
+        raise AssertionError("preselected anchors should bypass sampling")
+
+    monkeypatch.setattr(
+        DSparkTrainingModel, "_sample_anchor_positions", fail_sample
     )
+    result = backend.compute_loss(model, batch, 0)
+    loss = result["total_local_ploss"]
 
     assert torch.isfinite(loss)
-    assert diagnostics["ce_weighted_token_count"].item() > 0
+    assert result["local_num_tokens"].item() > 0
     loss.backward()
+    assert model.draft_model.fc.weight.grad is not None
+    assert model.draft_model.hidden_norm.weight.grad is not None
     finite = [
         p.grad is not None and torch.isfinite(p.grad).all().item()
         for p in model.parameters()
         if p.requires_grad
     ]
     assert finite and all(finite)
+
+
+def test_dsv4_context_feature_tensor_matches_layer_list():
+    torch.manual_seed(23)
+    model = DSV4DSparkDraftModel(_tiny_dsv4_config())
+    concatenated = torch.randn(1, 6, 128)
+    list_input = [
+        layer.detach().clone().requires_grad_()
+        for layer in concatenated.split(64, dim=-1)
+    ]
+    tensor_input = concatenated.detach().clone().requires_grad_()
+
+    list_output = model.extract_context_feature(list_input)
+    tensor_output = model.extract_context_feature(tensor_input)
+    torch.testing.assert_close(tensor_output, list_output, atol=0, rtol=0)
+
+    list_output.square().sum().backward()
+    list_fc_grad = model.fc.weight.grad.detach().clone()
+    list_norm_grad = model.hidden_norm.weight.grad.detach().clone()
+    list_input_grad = torch.cat([layer.grad for layer in list_input], dim=-1)
+    model.zero_grad(set_to_none=True)
+    tensor_output.square().sum().backward()
+
+    torch.testing.assert_close(tensor_input.grad, list_input_grad, atol=0, rtol=0)
+    torch.testing.assert_close(model.fc.weight.grad, list_fc_grad, atol=0, rtol=0)
+    torch.testing.assert_close(
+        model.hidden_norm.weight.grad, list_norm_grad, atol=0, rtol=0
+    )
 
 
 def test_dsv4_markov_head_biases_logits():

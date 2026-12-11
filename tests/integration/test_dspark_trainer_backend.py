@@ -285,6 +285,112 @@ def test_dspark_rejects_unknown_distribution_loss_implementation():
         _small_dspark_training_model(distribution_loss_impl="unknown")
 
 
+@pytest.mark.parametrize(
+    ("input_dtype", "weight_dtype"),
+    [
+        (torch.bfloat16, torch.bfloat16),
+        (torch.bfloat16, torch.float32),
+        (torch.float16, torch.float32),
+        (torch.float32, torch.float32),
+    ],
+)
+def test_dspark_context_feature_tensor_matches_layer_list(input_dtype, weight_dtype):
+    torch.manual_seed(17)
+    model = _small_dspark_training_model().draft_model.to(dtype=weight_dtype)
+    concatenated = torch.randn(2, 5, 16, dtype=input_dtype)
+    tensor_input = concatenated.detach().clone().requires_grad_()
+    list_input = [
+        layer.detach().clone().requires_grad_()
+        for layer in concatenated.split(8, dim=-1)
+    ]
+
+    list_output = model.extract_context_feature(list_input)
+    tensor_output = model.extract_context_feature(tensor_input)
+    torch.testing.assert_close(tensor_output, list_output, atol=0, rtol=0)
+
+    list_output.square().sum().backward()
+    list_fc_grad = model.fc.weight.grad.detach().clone()
+    list_norm_grad = model.hidden_norm.weight.grad.detach().clone()
+    list_input_grad = torch.cat([layer.grad for layer in list_input], dim=-1)
+    model.zero_grad(set_to_none=True)
+    tensor_output.square().sum().backward()
+
+    torch.testing.assert_close(tensor_input.grad, list_input_grad, atol=0, rtol=0)
+    torch.testing.assert_close(model.fc.weight.grad, list_fc_grad, atol=0, rtol=0)
+    torch.testing.assert_close(
+        model.hidden_norm.weight.grad, list_norm_grad, atol=0, rtol=0
+    )
+
+
+def test_dspark_context_feature_tensor_path_does_not_concatenate(monkeypatch):
+    model = _small_dspark_training_model().draft_model
+    concatenated = torch.randn(1, 5, 16)
+
+    def fail_cat(*args, **kwargs):
+        pytest.fail("the pre-concatenated tensor path must not call torch.cat")
+
+    monkeypatch.setattr(torch, "cat", fail_cat)
+    actual = model.extract_context_feature(concatenated)
+
+    assert actual.shape == (1, 5, 8)
+
+
+def test_dspark_context_feature_matches_strided_layer_list():
+    model = _small_dspark_training_model().draft_model
+    storage = torch.randn(2, 5, 32)
+    noncontiguous = storage[:, :, ::2]
+    reference = list(noncontiguous.contiguous().split(8, dim=-1))
+
+    actual = model.extract_context_feature(noncontiguous)
+    expected = model.extract_context_feature(reference)
+
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "value,match",
+    [
+        (torch.randn(5, 16), r"\[batch, context_tokens, 16\]"),
+        (torch.randn(1, 5, 8), r"\[batch, context_tokens, 16\]"),
+        (torch.randn(1, 5, 16, 1), r"\[batch, context_tokens, 16\]"),
+    ],
+)
+def test_dspark_context_feature_rejects_invalid_tensor_shape(value, match):
+    model = _small_dspark_training_model().draft_model
+
+    with pytest.raises(ValueError, match=match):
+        model.extract_context_feature(value)
+
+
+def test_dspark_compute_loss_passes_concatenated_tensor(monkeypatch):
+    model = _small_dspark_training_model(block_size=2, l1_loss_alpha=0.0)
+    backend = DSparkTrainerBackend.__new__(DSparkTrainerBackend)
+    backend.config = SimpleNamespace(
+        rollout=SimpleNamespace(drafter=SimpleNamespace(training={}))
+    )
+    backend.target_lm_head = SimpleNamespace(
+        fc=SimpleNamespace(weight=torch.randn(32, 8))
+    )
+    backend.use_ulysses_sp = False
+    batch = {
+        "input_ids": torch.tensor([[1, 2, 3, 4, 5]]),
+        "hidden_states": torch.randn(1, 5, 16),
+        "loss_mask": torch.ones(1, 5),
+    }
+    captured = []
+    original_forward = DSparkTrainingModel.forward
+
+    def capture_forward(self, *args, **kwargs):
+        captured.append(kwargs["hidden_states_list"])
+        return original_forward(self, *args, **kwargs)
+
+    monkeypatch.setattr(DSparkTrainingModel, "forward", capture_forward)
+    backend.compute_loss(model, batch, 0)
+
+    assert len(captured) == 1
+    assert captured[0] is batch["hidden_states"]
+
+
 def test_dspark_forced_fused_loss_fails_closed_on_cpu():
     model = _small_dspark_training_model(distribution_loss_impl="fused")
 
