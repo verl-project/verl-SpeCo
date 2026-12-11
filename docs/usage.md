@@ -382,6 +382,81 @@ before enabling `active`. The [V1 NPU example](../examples/run_qwen3-8b_v1_hard_
 exercises both options. Its thresholds are intended to trigger the smoke test.
 For Bubble Time, keep `drafter_convergence_freeze.economics.enabled=false`.
 
+### Rollout Anchor Replay (RAR)
+
+RAR samples drafter training anchors from the draft-block anchors recorded
+during rollout (the vLLM verification trace) instead of uniformly over the
+sequence. It changes only the anchor *distribution*: the **standard DSpark loss
+is unchanged**, which separates RAR from [Draft-OPD](#online-co-training)
+(Draft-OPD also changes the objective). See
+[RFC-0001](rfc/RFC-0001-rollout-anchor-replay.md) for the design.
+
+Set these options under `actor_rollout_ref.rollout.drafter.training.rar`:
+
+| Option | Default | Behavior |
+| --- | --- | --- |
+| `enable` | `false` | Turns RAR on. Mutually exclusive with `drafter_opd.enable`. |
+| `capture_verify_trace` | `false` | Capture the L1 verification trace in vLLM. Shared with Draft-OPD via `resolve_capture_verify_trace`. |
+| `anchor_planner` | `trace` | `trace` = sample anchors only from recorded rollout anchors (the RAR behavior); `mixed` = trace plus a uniform quota; `random` = uniform baseline. |
+| `random_anchor_ratio` | `0.0` | Uniform quota for `mixed` (`0`–`1`): `ceil(num_anchors * ratio)` random slots, the rest trace slots. Ignored by `trace`/`random`. |
+| `missing_trace_policy` | `error` | Rows without a usable trace: `error` (fail closed), `uniform` (fall back), `skip_sample` (drop the row's anchors). Only a *missing* trace is tolerated; a malformed trace always raises. |
+
+Requirements and scope:
+
+- `actor_rollout_ref.rollout.drafter.speculative_algorithm=DSPARK` (RAR is
+  DSpark-only; other algorithms fail fast).
+- `actor_rollout_ref.rollout.drafter.training.collect_hidden_states_from_old_logprob=true`
+  and `packing.enable=false` (same trace path as Draft-OPD).
+- `rollout.spec_verify_tokens` must equal `training.dspark_block_size`.
+- `training.dspark_bonus_anchor` is not supported with RAR (fail fast).
+- vLLM (CUDA or Ascend MRV2) with `num_sampled_tokens_per_step == 1`. SGLang is
+  not supported (it exposes only aggregate spec-decode counters).
+
+**Trace position mapping.** A trace step is recorded in absolute token
+coordinates. `preprocess_trace` maps it into the *cropped* training window:
+
+```text
+trace_index = absolute_anchor
+              - (item["_verl_feature_start"] + window_start - trace.token_offset)
+```
+
+`window_start` is the `start` selected by `dspark_max_window` (not the full
+request), and `token_offset` is the left-padding offset applied by
+`align_trace_to_prompt`. Only steps with `0 <= trace_index < window_length` and
+`visible > 0` are replay candidates; anchors outside the cropped window are
+dropped. The replay set is not restricted to response tokens: the first rollout
+anchor is the last prompt token, and RAR keeps it because DSpark's first
+supervised label is the following response token. If `dspark_max_window` cuts
+off most of the response, the usable trace set shrinks accordingly.
+
+**Too few usable anchors.** A valid trace can have fewer replay candidates than
+`dspark_num_anchors` (short response, aggressive window crop, or many steps whose
+`visible` is zero). RAR then keeps only the usable trace anchors and leaves the
+remaining anchor slots unused (`keep=False`); it does **not** backfill those
+slots with uniform anchors. With `planner=mixed`, the random quota is drawn
+first and trace anchors fill the rest, so a short trace can leave the total
+below the configured budget. If a row has no candidate with `visible > 0` at
+all, it is treated as missing and `missing_trace_policy` applies. Anchors whose
+first supervised DSpark label falls outside the loss mask are dropped rather
+than trained on an empty block (the drop count is reported as
+`rar/first_label_dropped`).
+
+Both Draft-OPD and RAR can enable `capture_verify_trace`; capture is enabled if
+either opts in. `anchor_planner=random` does not consume the trace, so capture
+can be left off for that baseline. RAR keeps the default supervision mask; it
+does not apply Draft-OPD's agent `response_mask` or first-rejection weighting.
+
+Emitted metrics (under the drafter training step, for example
+`drafter/dspark/rar/...`): `anchor_total`, `anchors_from_trace`,
+`anchors_random`, `trace_rejected`, `trace_visible_sum`, `missing_rows`,
+`skipped_rows`. Per-anchor mean visibility is `trace_visible_sum /
+anchors_from_trace`; the reject fraction is `trace_rejected /
+anchors_from_trace`.
+
+Start with the [Qwen3-8B DSpark RAR example](../examples/run_qwen3-8b_rar_drafter_dspark_vllm.sh)
+(`anchor_planner=trace`). To reproduce the naive baseline, switch to
+`anchor_planner=random` with capture disabled.
+
 ### Bubble Time
 
 Bubble Time runs drafter optimizer steps during idle rollout windows on the

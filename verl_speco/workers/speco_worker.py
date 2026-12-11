@@ -925,7 +925,11 @@ class SpecoWorker(Worker):
                 ).float()
         else:
             loss_mask[:] = 1.0
-        if batch.get(TRACE_KEY) is not None:
+        training_cfg = self.config.rollout.drafter.training
+        opd_loss_mask = bool(
+            (training_cfg.get("drafter_opd") or {}).get("enable", False)
+        )
+        if opd_loss_mask and batch.get(TRACE_KEY) is not None:
             prompt_len = batch["prompts"].numel()
             response_mask = batch["response_mask"].detach().cpu().float().reshape(-1)
             loss_mask[prompt_len : prompt_len + response_mask.numel()] = response_mask

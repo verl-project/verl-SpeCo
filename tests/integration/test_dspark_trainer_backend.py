@@ -285,6 +285,51 @@ def test_dspark_rejects_unknown_distribution_loss_implementation():
         _small_dspark_training_model(distribution_loss_impl="unknown")
 
 
+def test_rar_label_mask_accepts_prompt_boundary_and_drops_masked_label():
+    anchors = torch.tensor([[2, 3]])
+    seq_len = 6
+    # Prompt occupies [0, 3). Anchor 2 is the last prompt token; its first
+    # DSpark label (anchor + 1) is the first response token, so it is valid.
+    loss_mask = torch.tensor([[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]])
+    mask = DSparkTrainingModel._rar_anchor_first_label_mask(
+        None,
+        anchor_positions=anchors,
+        seq_len=seq_len,
+        label_mask=loss_mask,
+        next_token_loss_mask=None,
+    )
+    assert mask.tolist() == [[True, True]]
+    masked = loss_mask.clone()
+    masked[0, 3] = 0.0
+    mask = DSparkTrainingModel._rar_anchor_first_label_mask(
+        None,
+        anchor_positions=anchors,
+        seq_len=seq_len,
+        label_mask=masked,
+        next_token_loss_mask=None,
+    )
+    assert mask.tolist() == [[False, True]]
+    # Aligned next-token labels read the mask at the anchor itself.
+    next_mask = torch.tensor([[0.0, 0.0, 1.0, 1.0, 1.0, 1.0]])
+    mask = DSparkTrainingModel._rar_anchor_first_label_mask(
+        None,
+        anchor_positions=anchors,
+        seq_len=seq_len,
+        label_mask=loss_mask,
+        next_token_loss_mask=next_mask,
+    )
+    assert mask.tolist() == [[True, True]]
+    next_mask[0, 2] = 0.0
+    mask = DSparkTrainingModel._rar_anchor_first_label_mask(
+        None,
+        anchor_positions=anchors,
+        seq_len=seq_len,
+        label_mask=loss_mask,
+        next_token_loss_mask=next_mask,
+    )
+    assert mask.tolist() == [[False, True]]
+
+
 def test_dspark_forced_fused_loss_fails_closed_on_cpu():
     model = _small_dspark_training_model(distribution_loss_impl="fused")
 

@@ -1428,6 +1428,30 @@ class DrafterBaseTrainer:
             metrics[f"{prefix}/confidence_pred_mean"] = (
                 sums.get(f"{prefix}/confidence_pred_mean_sum", 0.0) / confidence_tokens
             )
+        rar_total_key = f"{prefix}/rar/anchor_total"
+        if rar_total_key in sums:
+            rar_total = sums.get(rar_total_key, 0.0)
+            from_trace = sums.get(f"{prefix}/rar/anchors_from_trace", 0.0)
+            rejected = sums.get(f"{prefix}/rar/trace_rejected", 0.0)
+            visible = sums.get(f"{prefix}/rar/trace_visible_sum", 0.0)
+            metrics[f"{prefix}/rar/anchor_total"] = rar_total / steps
+            metrics[f"{prefix}/rar/anchors_from_trace"] = from_trace / steps
+            metrics[f"{prefix}/rar/anchors_random"] = (
+                sums.get(f"{prefix}/rar/anchors_random", 0.0) / steps
+            )
+            metrics[f"{prefix}/rar/trace_rejected"] = rejected / steps
+            metrics[f"{prefix}/rar/first_label_dropped"] = (
+                sums.get(f"{prefix}/rar/first_label_dropped", 0.0) / steps
+            )
+            metrics[f"{prefix}/rar/missing_rows"] = (
+                sums.get(f"{prefix}/rar/missing_rows", 0.0) / steps
+            )
+            metrics[f"{prefix}/rar/skipped_rows"] = (
+                sums.get(f"{prefix}/rar/skipped_rows", 0.0) / steps
+            )
+            if from_trace > 0:
+                metrics[f"{prefix}/rar/mean_visible"] = visible / from_trace
+                metrics[f"{prefix}/rar/reject_fraction"] = rejected / from_trace
         for key in (
             f"{prefix}/valid_token_count",
             f"{prefix}/weighted_token_count",
@@ -1556,6 +1580,15 @@ class DrafterBaseTrainer:
             "masked_rows": f"{prefix}/masked_rows",
             "sampled_vocab_size": f"{prefix}/sampled_vocab_size",
             "loss_mode_id": f"{prefix}/loss_mode_id",
+            # Rollout Anchor Replay (RAR).
+            "rar_anchor_total": f"{prefix}/rar/anchor_total",
+            "rar_anchors_from_trace": f"{prefix}/rar/anchors_from_trace",
+            "rar_anchors_random": f"{prefix}/rar/anchors_random",
+            "rar_trace_rejected": f"{prefix}/rar/trace_rejected",
+            "rar_first_label_dropped": f"{prefix}/rar/first_label_dropped",
+            "rar_trace_visible_sum": f"{prefix}/rar/trace_visible_sum",
+            "rar_missing_rows": f"{prefix}/rar/missing_rows",
+            "rar_skipped_rows": f"{prefix}/rar/skipped_rows",
         }
         for key in (*_VAT_METRIC_KEYS, "batch_count"):
             scalar_keys[f"vat/{key}"] = f"{prefix}/vat/{key}"
@@ -4834,20 +4867,28 @@ class DrafterBaseTrainer:
 
                 if cpu_prompts is None:
                     raise ValueError(
-                        "Draft-OPD collection requires prompt token coordinates"
+                        "Draft-OPD/RAR collection requires prompt token coordinates"
                     )
                 data_item[TRACE_KEY] = align_trace_to_prompt(
                     data_item[TRACE_KEY], cpu_prompts[i].numel()
                 )
-                if batch.get("response_mask") is None:
-                    raise ValueError(
-                        "Draft-OPD collection requires the agent response_mask"
+                opd_enabled = bool(
+                    (self.config.rollout.drafter.training.get("drafter_opd") or {}).get(
+                        "enable", False
                     )
-                response_mask = (
-                    batch["response_mask"][i].detach().cpu().float()[:response_len]
                 )
-                full_loss_mask[prompt_len : prompt_len + response_len] = response_mask
-                data_item["loss_mask"] = full_loss_mask[feature_start:feature_end]
+                if opd_enabled:
+                    if batch.get("response_mask") is None:
+                        raise ValueError(
+                            "Draft-OPD collection requires the agent response_mask"
+                        )
+                    response_mask = (
+                        batch["response_mask"][i].detach().cpu().float()[:response_len]
+                    )
+                    full_loss_mask[prompt_len : prompt_len + response_len] = (
+                        response_mask
+                    )
+                    data_item["loss_mask"] = full_loss_mask[feature_start:feature_end]
             if shifted_block_labels:
                 if not 0 <= feature_start < feature_end < input_seq_length:
                     raise ValueError(
@@ -5839,7 +5880,7 @@ class DrafterBaseTrainer:
         trailing_label_rows = 0
         packing_enabled = self._packing_enabled()
         if packing_enabled and "opd_trace" in preprocessed_lists:
-            raise ValueError("Draft-OPD currently requires packing=false")
+            raise ValueError("Draft-OPD/RAR currently require packing=false")
 
         # Build training chunks inside each sample before packing. EAGLE3-style
         # models use next-token chunks, while DFlash keeps same-position blocks

@@ -1444,6 +1444,47 @@ def test_opd_capacity_is_checked_before_rollout_start(
         assert bridge_calls == []
 
 
+def test_rar_startup_validation_rejects_incomplete_config(monkeypatch):
+    monkeypatch.setattr(
+        vllm_runtime, "install_upstream_vllm_runtime_bridge", lambda: True
+    )
+    monkeypatch.setattr(vllm_runtime, "_is_vllm_ascend_runtime_hint", lambda: False)
+
+    def configure(training, verify_tokens=7, algorithm="DSPARK"):
+        drafter = _drafter(
+            speculative_algorithm=algorithm,
+            rollout={"spec_verify_tokens": verify_tokens},
+            training=training,
+        )
+        return configure_vllm_runtime_from_config(
+            {
+                "trainer": {"device": "cuda"},
+                "actor_rollout_ref": {
+                    "rollout": {"name": "vllm", "drafter": drafter}
+                },
+            }
+        )
+
+    rar = {
+        "enable": True,
+        "anchor_planner": "trace",
+        "capture_verify_trace": True,
+    }
+    base = {"dspark_block_size": 7, "rar": rar}
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        configure({**base, "drafter_opd": {"enable": True}})
+    with pytest.raises(ValueError, match="capture_verify_trace"):
+        configure(
+            {"dspark_block_size": 7, "rar": {**rar, "capture_verify_trace": False}}
+        )
+    with pytest.raises(ValueError, match="packing"):
+        configure({**base, "packing": {"enable": True}})
+    with pytest.raises(ValueError, match="spec_verify_tokens"):
+        configure(base, verify_tokens=6)
+    with pytest.raises(ValueError, match="DSPARK only"):
+        configure(base, algorithm="EAGLE3")
+
+
 def test_vllm_speculative_config_maps_dspark_to_native_gpu_contract(
     tmp_path, monkeypatch
 ) -> None:
