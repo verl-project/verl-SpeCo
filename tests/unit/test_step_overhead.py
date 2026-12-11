@@ -250,13 +250,11 @@ def test_hidden_row_sanitization_bf16_production_width_noncontiguous(
     expected_bad |= expected.float().abs().flatten(start_dim=2).amax(dim=-1) > 1.0e4
     expected = expected.clamp(-1.0e4, 1.0e4)
 
+    # The reduction branch follows the contiguity of the buffer returned by
+    # nan_to_num, not the input layout. Derive the expectation the same way
+    # instead of asserting an allocator-specific flattening behaviour.
     sanitized = torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
     sanitized_is_noncontiguous = not sanitized.is_contiguous()
-    if device == "cpu":
-        assert (
-            sanitized.flatten(start_dim=2).untyped_storage().data_ptr()
-            != sanitized.untyped_storage().data_ptr()
-        )
     del sanitized
     reductions = []
     original_aminmax = torch.aminmax
