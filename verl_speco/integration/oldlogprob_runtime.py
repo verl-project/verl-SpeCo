@@ -333,8 +333,9 @@ def _oldlogprob_hidden_object_ref_enabled(micro_batch: Any) -> bool:
 
 
 def _is_sparse_sp_non_source_context(context: dict[str, Any]) -> bool:
-    return bool(context.get("sparse_sp_merge")) and (
-        int(context.get("sp_rank", 0) or 0) != 0 or context.get("cp_rank", 0) != 0
+    return (
+        bool(context.get("sparse_sp_merge"))
+        and int(context.get("sp_rank", 0) or 0) != 0
     )
 
 
@@ -1047,21 +1048,12 @@ def _install_oldlogprob_training_worker_postprocess_patch() -> bool:
                 if indices:
                     result["_speco_microbatch_indices"] = indices
 
-                collecting = _tensor_key_present(data, OLD_LOGPROB_COLLECT_MASK_KEY)
-                row_indices = indices
-                if collecting and not row_indices and output_lst:
-                    # Fixed micro-batches are equal-sized contiguous slices.
-                    # Count empty capture micro-batches as well to retain row order.
-                    rows_per_batch, remainder = divmod(len(data), len(output_lst))
-                    if remainder or not rows_per_batch:
-                        raise RuntimeError(
-                            "SPECO fixed micro-batches do not cover the actor batch"
-                        )
-                    row_indices = [
-                        range(start, start + rows_per_batch)
-                        for start in range(0, len(data), rows_per_batch)
-                    ]
-                full_batch_size = sum(map(len, row_indices)) if row_indices else 0
+                # Determine full-batch size from indices for ref remapping.
+                # indices is a list of lists: [[full_idx, ...], ...] per micro-batch.
+                full_batch_size = 0
+                if indices:
+                    for partition in indices:
+                        full_batch_size += len(partition)
 
                 # Merge ObjectRef keys across micro-batches.
                 # refs/metas are lists indexed by local batch_idx;
@@ -1075,9 +1067,7 @@ def _install_oldlogprob_training_worker_postprocess_patch() -> bool:
                     if not isinstance(o, dict):
                         continue
                     mb_indices = (
-                        row_indices[mb_idx]
-                        if row_indices and mb_idx < len(row_indices)
-                        else None
+                        indices[mb_idx] if (indices and mb_idx < len(indices)) else None
                     )
 
                     # refs and metas: remap local → full-batch
@@ -1124,15 +1114,11 @@ def _install_oldlogprob_training_worker_postprocess_patch() -> bool:
                                 ]
                             chunk_meta_merged.append(cm)
 
-                if collecting and full_batch_size:
-                    # Every DP shard must expose the same keys for TensorDict cat.
-                    if refs_merged is None:
-                        refs_merged = [None] * full_batch_size
-                    if metas_merged is None:
-                        metas_merged = [None] * full_batch_size
-                if refs_merged is not None:
+                if refs_merged is not None and any(r is not None for r in refs_merged):
                     result[OLD_LOGPROB_HIDDEN_REFS_KEY] = refs_merged
-                if metas_merged is not None:
+                if metas_merged is not None and any(
+                    m is not None for m in metas_merged
+                ):
                     result[OLD_LOGPROB_HIDDEN_REF_META_KEY] = metas_merged
                 if chunk_refs_merged:
                     result[OLD_LOGPROB_HIDDEN_CHUNK_REFS_KEY] = chunk_refs_merged
@@ -1774,16 +1760,6 @@ def _select_rows_from_local_hidden(context: dict[str, Any], hidden: Any):
 
     started = time.perf_counter()
     hidden = _extract_hidden_tensor(hidden)
-    if context.get("cp_size", 1) > 1 and (
-        hidden is None
-        or hidden.dim() != 2
-        or hidden.size(0) != context.get("cp_local_hidden_rows")
-    ):
-        shape = tuple(hidden.shape) if hidden is not None else None
-        raise RuntimeError(
-            f"SPECO CP hidden shape {shape} does not match packed shard rows "
-            f"{context.get('cp_local_hidden_rows')}"
-        )
     try:
         if hidden is None:
             return None
@@ -2136,22 +2112,10 @@ def _merge_sp_selected(context: dict[str, Any], selected: Any):
         if context.get("sparse_sp_merge") and context.get("sp_group") is not None:
             started = time.perf_counter()
             gathered = _gather_sparse_sp_selected_to_source(context, selected)
-            use_cp = context.get("cp_size", 1) > 1
-            if use_cp:
-                from .oldlogprob_cp import merge_cp_rows
-
-                selected = merge_cp_rows(
-                    context,
-                    gathered,
-                    selected["rows"].device,
-                    _gather_sparse_sp_selected_to_source,
-                )
             context.setdefault("timing_us", {}).setdefault("sp_merge", 0.0)
             context["timing_us"]["sp_merge"] += (
                 time.perf_counter() - started
             ) * 1_000_000.0
-            if use_cp:
-                return selected, None
             if gathered is None:
                 return None, None
             rows, batch_indices, row_indices = gathered
@@ -2374,25 +2338,6 @@ def _oldlogprob_aux_layer_ids_from_batch(micro_batch: Any) -> list[int]:
 
 def _make_capture_hook(context: dict[str, Any], key: str):
     def hook(_module, _inputs, module_output):
-        if context.get("cp_size", 1) > 1:
-            if context.get("cp_capture_error"):
-                return
-            hidden = _extract_hidden_tensor(module_output)
-            if hidden is not None:
-                context["cp_capture_device"] = hidden.device
-            elif _inputs and hasattr(_inputs[0], "device"):
-                context["cp_capture_device"] = _inputs[0].device
-            if (
-                hidden is None
-                or hidden.dim() != 2
-                or hidden.size(0) != context.get("cp_local_hidden_rows")
-            ):
-                shape = tuple(hidden.shape) if hidden is not None else None
-                context["cp_capture_error"] = (
-                    f"SPECO CP hidden shape {shape} does not match packed shard rows "
-                    f"{context.get('cp_local_hidden_rows')}"
-                )
-                return
         selected = _select_rows_from_local_hidden(context, module_output)
         if selected is not None:
             context["captures"][key] = selected
@@ -2498,10 +2443,6 @@ def _consume_oldlogprob_hidden_capture(
         required_keys = list(context["aux_keys"])
         if context.get("final_key") is not None:
             required_keys.append(context["final_key"])
-        if context.get("cp_size", 1) > 1:
-            from .oldlogprob_cp import check_cp_capture_errors
-
-            check_cp_capture_errors(context, required_keys)
         missing = [key for key in required_keys if key not in captures]
         if missing:
             # For Megatron PP>1, cross-stage communication may have failed
@@ -2864,15 +2805,12 @@ def _find_megatron_layers_and_final_norm(engine: Any, model: Any):
         if eu is not None and all(eu is not existing for existing in roots):
             roots.append(eu)
 
-    # A multimodal wrapper can register a vision stack before the text decoder.
-    # Intermediate pipeline stages can legitimately lack the final language norm.
+    # mcore GPTModel layout: decoder.layers + decoder.final_layernorm
     for root in roots:
-        for decoder_path in ("language_model.decoder", "decoder"):
-            layers = _get_module_by_path(root, f"{decoder_path}.layers")
-            if isinstance(layers, (nn.ModuleList, list, tuple)) and len(layers) > 0:
-                final_norm = _get_module_by_path(
-                    root, f"{decoder_path}.final_layernorm"
-                )
+        layers = _get_module_by_path(root, "decoder.layers")
+        if isinstance(layers, (nn.ModuleList, list, tuple)) and len(layers) > 0:
+            final_norm = _get_module_by_path(root, "decoder.final_layernorm")
+            if final_norm is not None:
                 return list(layers), final_norm
 
     # Fallback: search named_modules for a ModuleList ending in "layers" or "h"
@@ -2880,14 +2818,6 @@ def _find_megatron_layers_and_final_norm(engine: Any, model: Any):
     # attribute names.
     for root in roots:
         for name, child in root.named_modules():
-            if set(name.split(".")) & {
-                "image_encoder",
-                "vision_encoder",
-                "vision_model",
-                "vision_tower",
-                "visual",
-            }:
-                continue
             if not isinstance(child, (nn.ModuleList, list, tuple)) or len(child) <= 0:
                 continue
             if not (name.endswith("layers") or name.endswith("h")):
@@ -2949,24 +2879,12 @@ def _build_megatron_selection_context(
     hidden_position_mask = micro_batch[OLD_LOGPROB_HIDDEN_POSITION_MASK_KEY].bool()
     offsets = input_ids.offsets().to(device=hidden_positions.device, dtype=torch.long)
     total_tokens = int(input_ids.values().numel())
-    mpu = _megatron_mpu()
-    use_packed_cp_layout = (
-        mpu is not None
-        and mpu.is_initialized()
-        and mpu.get_context_parallel_world_size() > 1
-    )
     # Use actual micro-batch size from offsets, not from hidden_positions.
     # When use_remove_padding=True, the dispatch may not split
     # hidden_positions/collect_mask (regular tensors in a packed batch),
     # so hidden_positions.shape[0] may be the full batch size.
     actual_batch_size = int(offsets.size(0) - 1)
     full_batch_size = hidden_positions.size(0)
-    if use_packed_cp_layout and (
-        collect_mask.size(0) != actual_batch_size
-        or full_batch_size != actual_batch_size
-        or hidden_position_mask.shape != hidden_positions.shape
-    ):
-        raise RuntimeError("SPECO CP hidden plan does not match the micro-batch rows")
     if full_batch_size > actual_batch_size:
         collect_mask = collect_mask[:actual_batch_size]
         hidden_positions = hidden_positions[:actual_batch_size]
@@ -2975,6 +2893,7 @@ def _build_megatron_selection_context(
     hidden_rows = hidden_positions.size(1)
 
     # Resolve Megatron SP information.
+    mpu = _megatron_mpu()
     sp_group = None
     sp_size = 1
     sp_rank = 0
@@ -3050,13 +2969,7 @@ def _build_megatron_selection_context(
     local_3d_batch_indices = []
     local_3d_seq_positions = []
     selected_owner_rows: dict[int, list[int]] = {}
-    # CP-local positions are set by the model pre-hook from PackedSeqParams.
-    cp_requests = []
-    if use_packed_cp_layout:
-        coordinates = (hidden_position_mask & collect_mask[:, None]).nonzero()
-        positions = hidden_positions[coordinates[:, 0], coordinates[:, 1]]
-        cp_requests = torch.cat((coordinates, positions[:, None]), dim=1).tolist()
-    for batch_idx in range(0 if use_packed_cp_layout else batch_size):
+    for batch_idx in range(batch_size):
         if not bool(collect_mask[batch_idx].item()):
             continue
         if compact_selected:
@@ -3106,7 +3019,6 @@ def _build_megatron_selection_context(
         "pp_rank": pp_rank,
         "pp_size": pp_size,
         "is_last_stage": is_last_stage,
-        "cp_requests": cp_requests,
         "total_tokens": total_tokens,
         "pad_size": pad_size,
         "timing_us": {
@@ -3263,11 +3175,6 @@ def _install_megatron_hidden_hooks(engine: Any, model: Any, micro_batch: Any) ->
         "stage_capture_keys": stage_capture_keys,
         "num_global_layers": num_global_layers,
     }
-    mpu = _megatron_mpu()
-    if mpu is not None and mpu.is_initialized():
-        from .oldlogprob_cp import install_packed_mapping
-
-        install_packed_mapping(model, context, micro_batch, mpu)
     for key, module in required_modules.items():
         context["handles"].append(
             module.register_forward_hook(_make_capture_hook(context, key))
@@ -3702,35 +3609,6 @@ def _megatron_save_stage_captures(engine: Any, micro_batch: Any) -> None:
     engine._speco_pp_stage_captures.append(saved)
 
 
-def _align_megatron_microbatch_plans(data, micro_batches, indices):
-    """Use the engine's row indices when a packed split leaves a plan unsliced."""
-    keys = (
-        OLD_LOGPROB_COLLECT_MASK_KEY,
-        OLD_LOGPROB_HIDDEN_POSITIONS_KEY,
-        OLD_LOGPROB_HIDDEN_POSITION_MASK_KEY,
-    )
-    if not _tensor_key_present(data, keys[0]):
-        return
-
-    import torch
-
-    start = 0
-    for micro_idx, micro_batch in enumerate(micro_batches):
-        rows = micro_batch["input_ids"].offsets().numel() - 1
-        for key in keys:
-            if micro_batch[key].size(0) == rows:
-                continue
-            source = data[key]
-            if indices is None:
-                micro_batch[key] = source[start : start + rows]
-            else:
-                index = torch.as_tensor(
-                    indices[micro_idx], dtype=torch.long, device=source.device
-                )
-                micro_batch[key] = source.index_select(0, index)
-        start += rows
-
-
 def install_oldlogprob_hidden_runtime_patch_megatron() -> bool:
     """Patch upstream Megatron LM-head engine methods in the current process.
 
@@ -3772,18 +3650,6 @@ def install_oldlogprob_hidden_runtime_patch_megatron() -> bool:
         return False
 
     _install_oldlogprob_training_worker_postprocess_patch()
-
-    prepare = getattr(module, "prepare_micro_batches", None)
-    if callable(prepare) and not getattr(prepare, "_speco_align_plans", False):
-
-        @wraps(prepare)
-        def prepare_with_aligned_plans(data, *args, **kwargs):
-            micro_batches, indices = prepare(data, *args, **kwargs)
-            _align_megatron_microbatch_plans(data, micro_batches, indices)
-            return micro_batches, indices
-
-        setattr(prepare_with_aligned_plans, "_speco_align_plans", True)
-        setattr(module, "prepare_micro_batches", prepare_with_aligned_plans)
 
     # --- Patch forward_step: install hooks before the model forward ---------
     if not getattr(
