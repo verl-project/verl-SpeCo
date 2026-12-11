@@ -1501,3 +1501,421 @@ def test_dflash_rejects_opd_e2e_tv_combined_with_standalone_tv() -> None:
         drafter_opd_config={"enable": True, "loss": "e2e_tv"},
     )
     assert ok.opd_objective is not None and ok.opd_objective.loss_type == "e2e_tv"
+
+
+@pytest.mark.parametrize("tv_loss_type", ["e2e_tv", "tv"])
+def test_dflash2_pure_tv_training_step_ignores_uniform_front_weight_scale(
+    monkeypatch, tv_loss_type: str
+) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+
+    import asyncio
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    import verl_speco.trainer.base_trainer as trainer_module
+    from verl_speco.backends.dflash2_trainer_backend import (
+        DFlash2TrainerBackend,
+        DFlash2TrainingModel,
+    )
+    from verl_speco.models.dflash2 import DFlash2DraftModel
+
+    try:
+        from tests.unit.standalone_test_utils import make_cpu_trainer
+    except ImportError:
+        from standalone_test_utils import make_cpu_trainer
+
+    monkeypatch.setattr(trainer_module, "device_name", "cpu")
+    config = _tiny_dflash2_config()
+    torch.manual_seed(73)
+    base_draft = DFlash2DraftModel(config)
+    lm_head_fc = torch.nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+    bsz, seq_len = 1, 10
+    batch = {
+        "input_ids": torch.randint(0, config.vocab_size, (bsz, seq_len)),
+        "hidden_states": torch.randn(
+            bsz, seq_len, config.num_context_layers * config.target_hidden_size
+        ),
+        "loss_mask": torch.ones(bsz, seq_len, dtype=torch.float32),
+        "target_last_hidden_states": torch.randn(bsz, seq_len, config.hidden_size),
+        "preselected_anchor_positions": torch.tensor([[1, 5]], dtype=torch.long),
+        "preselected_anchor_keep_mask": torch.tensor([[True, True]], dtype=torch.bool),
+    }
+
+    def _run_step(front_weight: float):
+        model = DFlash2TrainingModel(
+            draft_model=deepcopy(base_draft),
+            block_size=config.block_size,
+            num_anchors=2,
+            loss_decay_gamma=2.0,
+            front_position_count=config.block_size - 1,
+            front_position_weight=front_weight,
+            ce_loss_alpha=0.0,
+            tv_loss_alpha=1.0,
+            tv_loss_type=tv_loss_type,
+            tv_temperature=1.0,
+            tv_chunk_size=4,
+            distribution_loss_impl="eager",
+            selector_loss_weight=0.0,
+        )
+        backend = DFlash2TrainerBackend.__new__(DFlash2TrainerBackend)
+        backend.config = SimpleNamespace(
+            rollout=SimpleNamespace(drafter=SimpleNamespace(training={}))
+        )
+        backend.target_lm_head = SimpleNamespace(fc=lm_head_fc)
+        with torch.no_grad():
+            probe = backend.compute_loss(model, batch, 0)
+        trainer = make_cpu_trainer(model, lr=0.01, distributed=False)
+        trainer.backend, trainer.config, trainer.rank = backend, backend.config, 0
+        captured: dict[str, object] = {}
+
+        def _capture_pre_step():
+            raw_tokens = float(trainer._current_accumulation_valid_tokens)
+            denom = raw_tokens if raw_tokens > 0 else 1.0
+            captured["loss"] = (
+                float(trainer._current_accumulation_vloss_sum)
+                + float(trainer._current_accumulation_ploss_sum)
+            ) / denom
+            captured["grads"] = {
+                name: param.grad.detach().clone()
+                for name, param in model.named_parameters()
+                if param.grad is not None
+            }
+            return torch.tensor(0.0)
+
+        trainer._clip_training_grad_norm = _capture_pre_step
+        ok = asyncio.run(
+            trainer.training_step_from_batch(batch, 0, raise_on_error=True)
+        )
+        assert ok is True
+        return probe, captured
+
+    probe_one, cap_one = _run_step(1.0)
+    probe_low, cap_low = _run_step(0.05)
+
+    assert float(probe_low["diagnostics"]["ce_weighted_token_count"]) < 1.0
+    if tv_loss_type == "e2e_tv":
+        assert float(probe_one["local_num_tokens"]) == pytest.approx(2.0)
+        assert float(probe_low["local_num_tokens"]) == pytest.approx(2.0)
+    else:
+        assert float(probe_low["local_num_tokens"]) < 1.0
+        assert float(probe_low["local_num_tokens"]) == pytest.approx(
+            float(probe_low["diagnostics"]["tv_loss_weight_sum"])
+        )
+    assert cap_low["loss"] == pytest.approx(cap_one["loss"], rel=1e-5, abs=1e-6)
+    grads_one = cap_one["grads"]
+    grads_low = cap_low["grads"]
+    assert isinstance(grads_one, dict) and isinstance(grads_low, dict)
+    assert grads_one.keys() == grads_low.keys() and len(grads_one) > 0
+    total_norm = sum(float(g.norm()) for g in grads_one.values())
+    assert total_norm > 0.0
+    for name in grads_one:
+        torch.testing.assert_close(
+            grads_low[name], grads_one[name], rtol=1e-5, atol=1e-6
+        )
+
+
+def test_dflash2_e2e_tv_with_selector_updates_when_tv_prefix_empty(
+    monkeypatch,
+) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+
+    import asyncio
+    from types import SimpleNamespace
+
+    import verl_speco.trainer.base_trainer as trainer_module
+    from verl_speco.backends.dflash2_trainer_backend import (
+        DFlash2TrainerBackend,
+        DFlash2TrainingModel,
+    )
+    from verl_speco.models.dflash2 import DFlash2DraftModel
+
+    try:
+        from tests.unit.standalone_test_utils import make_cpu_trainer
+    except ImportError:
+        from standalone_test_utils import make_cpu_trainer
+
+    monkeypatch.setattr(trainer_module, "device_name", "cpu")
+    config = _tiny_dflash2_config(selector_top_k=24)
+    torch.manual_seed(79)
+    model = DFlash2TrainingModel(
+        draft_model=DFlash2DraftModel(config),
+        block_size=config.block_size,
+        num_anchors=2,
+        ce_loss_alpha=0.0,
+        tv_loss_alpha=1.0,
+        tv_loss_type="e2e_tv",
+        tv_temperature=1.0,
+        tv_chunk_size=4,
+        distribution_loss_impl="eager",
+        selector_loss_weight=1.0,
+        selector_loss_type="ce",
+    )
+    backend = DFlash2TrainerBackend.__new__(DFlash2TrainerBackend)
+    backend.config = SimpleNamespace(
+        rollout=SimpleNamespace(drafter=SimpleNamespace(training={}))
+    )
+    backend.target_lm_head = SimpleNamespace(
+        fc=torch.nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+    )
+    bsz, seq_len = 1, 10
+    loss_mask = torch.ones(bsz, seq_len, dtype=torch.float32)
+    # Mask the first predicted position after each anchor (1 -> 2, 5 -> 6) so
+    # e2e_tv has zero valid prefixes while later positions (3, 4, 7, 8) keep
+    # active selector supervision.
+    loss_mask[:, 2] = 0.0
+    loss_mask[:, 6] = 0.0
+    batch = {
+        "input_ids": torch.randint(0, config.vocab_size, (bsz, seq_len)),
+        "hidden_states": torch.randn(
+            bsz, seq_len, config.num_context_layers * config.target_hidden_size
+        ),
+        "loss_mask": loss_mask,
+        "target_last_hidden_states": torch.randn(bsz, seq_len, config.hidden_size),
+        "preselected_anchor_positions": torch.tensor([[1, 5]], dtype=torch.long),
+        "preselected_anchor_keep_mask": torch.tensor([[True, True]], dtype=torch.bool),
+    }
+
+    with torch.no_grad():
+        probe = backend.compute_loss(model, batch, 0)
+    assert float(probe["diagnostics"]["tv_loss_weight_sum"]) == 0.0
+    assert float(probe["diagnostics"]["selector_weight_count"]) > 0.0
+    assert float(probe["local_num_tokens"]) == pytest.approx(
+        float(probe["diagnostics"]["selector_weight_count"])
+    )
+
+    selector_before = {
+        name: param.detach().clone()
+        for name, param in model.named_parameters()
+        if "selector" in name
+    }
+    assert selector_before
+    trainer = make_cpu_trainer(model, lr=0.1, distributed=False)
+    trainer.backend, trainer.config, trainer.rank = backend, backend.config, 0
+    ok = asyncio.run(trainer.training_step_from_batch(batch, 0, raise_on_error=True))
+    assert ok is True
+    assert trainer.optimizer_steps_total == 1
+    changed = any(
+        not torch.equal(param.detach(), selector_before[name])
+        for name, param in model.named_parameters()
+        if name in selector_before
+    )
+    assert changed is True
+
+
+def test_dflash2_e2e_tv_with_lk_updates_when_tv_prefix_empty(monkeypatch) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+
+    import asyncio
+    from types import SimpleNamespace
+
+    import verl_speco.trainer.base_trainer as trainer_module
+    from verl_speco.backends.dflash2_trainer_backend import (
+        DFlash2TrainerBackend,
+        DFlash2TrainingModel,
+    )
+    from verl_speco.models.dflash2 import DFlash2DraftModel
+
+    try:
+        from tests.unit.standalone_test_utils import make_cpu_trainer
+    except ImportError:
+        from standalone_test_utils import make_cpu_trainer
+
+    monkeypatch.setattr(trainer_module, "device_name", "cpu")
+    config = _tiny_dflash2_config()
+    torch.manual_seed(83)
+    model = DFlash2TrainingModel(
+        draft_model=DFlash2DraftModel(config),
+        block_size=config.block_size,
+        num_anchors=2,
+        ce_loss_alpha=0.0,
+        lk_loss_alpha=1.0,
+        tv_loss_alpha=1.0,
+        tv_loss_type="e2e_tv",
+        tv_temperature=1.0,
+        tv_chunk_size=4,
+        distribution_loss_impl="eager",
+        selector_loss_weight=0.0,
+    )
+    backend = DFlash2TrainerBackend.__new__(DFlash2TrainerBackend)
+    backend.config = SimpleNamespace(
+        rollout=SimpleNamespace(drafter=SimpleNamespace(training={}))
+    )
+    backend.target_lm_head = SimpleNamespace(
+        fc=torch.nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+    )
+    bsz, seq_len = 1, 10
+    loss_mask = torch.ones(bsz, seq_len, dtype=torch.float32)
+    loss_mask[:, 2] = 0.0
+    loss_mask[:, 6] = 0.0
+    batch = {
+        "input_ids": torch.randint(0, config.vocab_size, (bsz, seq_len)),
+        "hidden_states": torch.randn(
+            bsz, seq_len, config.num_context_layers * config.target_hidden_size
+        ),
+        "loss_mask": loss_mask,
+        "target_last_hidden_states": torch.randn(bsz, seq_len, config.hidden_size),
+        "preselected_anchor_positions": torch.tensor([[1, 5]], dtype=torch.long),
+        "preselected_anchor_keep_mask": torch.tensor([[True, True]], dtype=torch.bool),
+    }
+
+    with torch.no_grad():
+        probe = backend.compute_loss(model, batch, 0)
+    assert float(probe["diagnostics"]["tv_loss_weight_sum"]) == 0.0
+    assert float(probe["diagnostics"]["lk_weighted_token_count"]) > 0.0
+    assert float(probe["local_num_tokens"]) == pytest.approx(
+        float(probe["diagnostics"]["lk_weighted_token_count"])
+    )
+
+    fc_before = model.draft_model.fc.weight.detach().clone()
+    trainer = make_cpu_trainer(model, lr=0.1, distributed=False)
+    trainer.backend, trainer.config, trainer.rank = backend, backend.config, 0
+    ok = asyncio.run(trainer.training_step_from_batch(batch, 0, raise_on_error=True))
+    assert ok is True
+    assert trainer.optimizer_steps_total == 1
+    assert not torch.equal(model.draft_model.fc.weight.detach(), fc_before)
+
+
+def test_dflash2_e2e_tv_with_selector_grad_accum_matches_full_batch(
+    monkeypatch,
+) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+
+    import asyncio
+    from contextlib import nullcontext
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    import verl_speco.trainer.base_trainer as trainer_module
+    from verl_speco.backends.dflash2_trainer_backend import (
+        DFlash2TrainerBackend,
+        DFlash2TrainingModel,
+    )
+    from verl_speco.models.dflash2 import DFlash2DraftModel
+
+    try:
+        from tests.unit.standalone_test_utils import make_cpu_trainer
+    except ImportError:
+        from standalone_test_utils import make_cpu_trainer
+
+    # Run in pure FP32 to avoid CPU BF16 autocast rounding masking normalization bugs.
+    monkeypatch.setattr(trainer_module, "device_name", "cpu")
+    monkeypatch.setattr(torch.amp, "autocast", lambda *args, **kwargs: nullcontext())
+    config = _tiny_dflash2_config(selector_top_k=24)
+    torch.manual_seed(89)
+    base_model = DFlash2TrainingModel(
+        draft_model=DFlash2DraftModel(config),
+        block_size=config.block_size,
+        num_anchors=2,
+        ce_loss_alpha=0.0,
+        tv_loss_alpha=1.0,
+        tv_loss_type="e2e_tv",
+        tv_temperature=1.0,
+        tv_chunk_size=4,
+        distribution_loss_impl="eager",
+        selector_loss_weight=1.0,
+        selector_loss_type="ce",
+    )
+    lm_head_fc = torch.nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+    seq_len = 10
+
+    def _make_mb(mask_first: bool) -> dict[str, torch.Tensor]:
+        mask = torch.ones(1, seq_len, dtype=torch.float32)
+        if mask_first:
+            mask[:, 2] = 0.0
+            mask[:, 6] = 0.0
+        return {
+            "input_ids": torch.randint(0, config.vocab_size, (1, seq_len)),
+            "hidden_states": torch.randn(
+                1, seq_len, config.num_context_layers * config.target_hidden_size
+            ),
+            "loss_mask": mask,
+            "target_last_hidden_states": torch.randn(1, seq_len, config.hidden_size),
+            "preselected_anchor_positions": torch.tensor([[1, 5]], dtype=torch.long),
+            "preselected_anchor_keep_mask": torch.tensor(
+                [[True, True]], dtype=torch.bool
+            ),
+        }
+
+    mb0 = _make_mb(mask_first=False)
+    mb1 = _make_mb(mask_first=True)
+    full_batch = {key: torch.cat([mb0[key], mb1[key]], dim=0) for key in mb0}
+
+    backend = DFlash2TrainerBackend.__new__(DFlash2TrainerBackend)
+    backend.config = SimpleNamespace(
+        rollout=SimpleNamespace(drafter=SimpleNamespace(training={}))
+    )
+    backend.target_lm_head = SimpleNamespace(fc=lm_head_fc)
+
+    with torch.no_grad():
+        p0 = backend.compute_loss(base_model, mb0, 0)
+        p1 = backend.compute_loss(base_model, mb1, 0)
+    assert float(p0["diagnostics"]["tv_loss_weight_sum"]) == pytest.approx(2.0)
+    assert float(p1["diagnostics"]["tv_loss_weight_sum"]) == 0.0
+    assert float(p0["diagnostics"]["selector_weight_count"]) > 0.0
+    assert float(p1["diagnostics"]["selector_weight_count"]) > 0.0
+
+    def _run_and_capture(batches: list[dict[str, torch.Tensor]]):
+        model = deepcopy(base_model)
+        trainer = make_cpu_trainer(model, lr=0.05, distributed=False)
+        trainer.backend, trainer.config, trainer.rank = backend, backend.config, 0
+        captured: dict[str, object] = {}
+
+        def _hook():
+            raw_tokens = float(trainer._current_accumulation_valid_tokens)
+            denom = raw_tokens if raw_tokens > 0 else 1.0
+            captured["loss"] = (
+                float(trainer._current_accumulation_vloss_sum)
+                + float(trainer._current_accumulation_ploss_sum)
+            ) / denom
+            captured["grads"] = {
+                name: param.grad.detach().clone()
+                for name, param in model.named_parameters()
+                if param.grad is not None
+            }
+            return torch.tensor(0.0)
+
+        trainer._clip_training_grad_norm = _hook
+
+        async def _run():
+            n = len(batches)
+            for idx, item in enumerate(batches):
+                ok = await trainer.training_step_from_batch(
+                    item,
+                    0,
+                    raise_on_error=True,
+                    accumulation_steps=n,
+                    accumulation_index=idx,
+                )
+                assert ok is True
+
+        asyncio.run(_run())
+        assert trainer.optimizer_steps_total == 1
+        params = {name: param.detach().clone() for name, param in model.named_parameters()}
+        return captured, params
+
+    full_cap, full_params = _run_and_capture([full_batch])
+    accum_cap, accum_params = _run_and_capture([mb0, mb1])
+
+    assert accum_cap["loss"] == pytest.approx(full_cap["loss"], rel=1e-5, abs=1e-6)
+    full_grads = full_cap["grads"]
+    accum_grads = accum_cap["grads"]
+    assert isinstance(full_grads, dict) and isinstance(accum_grads, dict)
+    assert full_grads.keys() == accum_grads.keys()
+    backbone_keys = [name for name in full_grads if "candidate_selector" not in name]
+    selector_keys = [name for name in full_grads if "candidate_selector" in name]
+    assert backbone_keys and selector_keys
+    assert sum(float(full_grads[k].norm()) for k in backbone_keys) > 0.0
+    assert sum(float(full_grads[k].norm()) for k in selector_keys) > 0.0
+    for name in full_grads:
+        torch.testing.assert_close(
+            accum_grads[name], full_grads[name], rtol=1e-5, atol=1e-6
+        )
+    for name in full_params:
+        torch.testing.assert_close(
+            accum_params[name], full_params[name], rtol=1e-5, atol=1e-6
+        )

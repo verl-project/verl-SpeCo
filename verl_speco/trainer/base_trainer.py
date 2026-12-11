@@ -8157,6 +8157,12 @@ class DrafterBaseTrainer:
             self._current_accumulation_valid_tokens = 0.0
             self._current_accumulation_vloss_sum = 0.0
             self._current_accumulation_ploss_sum = 0.0
+            self._current_accumulation_use_aux = False
+            self._current_accumulation_bb_valid_tokens = 0.0
+            self._current_accumulation_bb_ploss_sum = 0.0
+            self._current_accumulation_aux_valid_tokens = 0.0
+            self._current_accumulation_aux_ploss_sum = 0.0
+            self._current_accumulation_aux_param_ids: frozenset[int] = frozenset()
         sample_count = int(batch.get("_speco_sample_count", 0) or 0)
 
         # Forward pass.
@@ -8203,23 +8209,47 @@ class DrafterBaseTrainer:
         else:
             statistics = self._reduce_loss_metrics(l_v, l_p, l_n, **graph_options)
         global_vloss, global_ploss, global_tokens, reduce_world_size = statistics
+        aux_acc = loss_dict.get("auxiliary_accumulation")
+        global_bb_ploss = global_ploss
+        global_bb_tokens = global_tokens
+        global_aux_ploss: torch.Tensor | None = None
+        global_aux_tokens: torch.Tensor | None = None
+        if isinstance(aux_acc, dict):
+            aux_stats = torch.stack(
+                [
+                    aux_acc["backbone_ploss"].detach().float(),
+                    aux_acc["backbone_num_tokens"].detach().float(),
+                    aux_acc["aux_ploss"].detach().float(),
+                    aux_acc["aux_num_tokens"].detach().float(),
+                ]
+            )
+            reduced_aux, _ = self._reduce_loss_statistics(aux_stats)
+            (
+                global_bb_ploss,
+                global_bb_tokens,
+                global_aux_ploss,
+                global_aux_tokens,
+            ) = reduced_aux.unbind()
         self.record_training_timing(
             "timing_s/drafter_reduce_loss", training_stage_clock(self) - reduce_ts
         )
 
+        has_any_tokens = float(global_tokens.detach().float().item()) > 0
+        if global_aux_tokens is not None:
+            has_any_tokens = (
+                float(global_bb_tokens.detach().float().item()) > 0
+                or float(global_aux_tokens.detach().float().item()) > 0
+            )
         if (
             getattr(self, "_standalone_validate_grad_graph", False)
             and getattr(self, "_standalone_missing_grad_graph", False)
-            and (
-                float(global_tokens.detach().float().item()) > 0
-                or (accumulation_steps > 1 and allow_zero_accumulation)
-            )
+            and (has_any_tokens or (accumulation_steps > 1 and allow_zero_accumulation))
         ):
             raise RuntimeError(
                 "A standalone rank has no loss gradient graph while the distributed "
                 "batch requires backward; refusing distributed backward"
             )
-        if float(global_tokens.detach().float().item()) <= 0 and (
+        if not has_any_tokens and (
             accumulation_steps == 1 or not allow_zero_accumulation
         ):
             logger.warning(
@@ -8230,19 +8260,76 @@ class DrafterBaseTrainer:
                 f"local_ploss={float(l_p.detach().float().item()) if torch.is_tensor(l_p) else l_p})"
             )
             return False
-        self._current_accumulation_valid_tokens += float(
-            global_tokens.detach().float().item()
-        )
-        self._current_accumulation_vloss_sum += float(
-            global_vloss.detach().float().item()
-        )
-        self._current_accumulation_ploss_sum += float(
-            global_ploss.detach().float().item()
-        )
 
-        denom = global_tokens.clamp(min=1.0)
-        vloss = global_vloss / denom
-        ploss = global_ploss / denom
+        bb_denom = torch.where(
+            global_bb_tokens > 0, global_bb_tokens, torch.ones_like(global_bb_tokens)
+        )
+        aux_denom: torch.Tensor | None = None
+        if (
+            isinstance(aux_acc, dict)
+            and global_aux_ploss is not None
+            and global_aux_tokens is not None
+        ):
+            self._current_accumulation_use_aux = True
+            self._current_accumulation_aux_param_ids = aux_acc["aux_param_ids"]
+            self._current_accumulation_vloss_sum += float(
+                global_vloss.detach().float().item()
+            )
+            self._current_accumulation_bb_valid_tokens += float(
+                global_bb_tokens.detach().float().item()
+            )
+            self._current_accumulation_bb_ploss_sum += float(
+                global_bb_ploss.detach().float().item()
+            )
+            self._current_accumulation_aux_valid_tokens += float(
+                global_aux_tokens.detach().float().item()
+            )
+            self._current_accumulation_aux_ploss_sum += float(
+                global_aux_ploss.detach().float().item()
+            )
+            aux_denom = torch.where(
+                global_aux_tokens > 0,
+                global_aux_tokens,
+                torch.ones_like(global_aux_tokens),
+            )
+            vloss = global_vloss / bb_denom
+            ploss = global_bb_ploss / bb_denom + global_aux_ploss / aux_denom
+            accum_bb_mean = (
+                self._current_accumulation_bb_ploss_sum
+                / self._current_accumulation_bb_valid_tokens
+                if self._current_accumulation_bb_valid_tokens > 0
+                else 0.0
+            )
+            accum_aux_mean = (
+                self._current_accumulation_aux_ploss_sum
+                / self._current_accumulation_aux_valid_tokens
+                if self._current_accumulation_aux_valid_tokens > 0
+                else 0.0
+            )
+            combined_tokens = (
+                self._current_accumulation_aux_valid_tokens
+                if self._current_accumulation_aux_valid_tokens > 0
+                else self._current_accumulation_bb_valid_tokens
+            )
+            self._current_accumulation_valid_tokens = combined_tokens
+            self._current_accumulation_ploss_sum = (
+                accum_bb_mean + accum_aux_mean
+            ) * combined_tokens
+        else:
+            self._current_accumulation_valid_tokens += float(
+                global_tokens.detach().float().item()
+            )
+            self._current_accumulation_vloss_sum += float(
+                global_vloss.detach().float().item()
+            )
+            self._current_accumulation_ploss_sum += float(
+                global_ploss.detach().float().item()
+            )
+            denom = torch.where(
+                global_tokens > 0, global_tokens, torch.ones_like(global_tokens)
+            )
+            vloss = global_vloss / denom
+            ploss = global_ploss / denom
 
         # Global token-mean loss, identical on every rank; used for guards and logging.
         loss = loss_dict["v_weight"] * vloss + loss_dict["p_weight"] * ploss
@@ -8277,10 +8364,28 @@ class DrafterBaseTrainer:
         # mean. A single
         # micro-batch divides here; accumulated loss-sum gradients divide once
         # by the combined valid-token count immediately before optimizer.step.
-        local_loss_sum = loss_dict["v_weight"] * l_v + loss_dict["p_weight"] * l_p
-        local_loss = local_loss_sum * float(reduce_world_size)
-        if accumulation_steps == 1:
-            local_loss = local_loss / denom
+        if isinstance(aux_acc, dict) and aux_denom is not None:
+            bb_p = aux_acc["backbone_ploss"]
+            aux_p = aux_acc["aux_ploss"]
+            if accumulation_steps == 1:
+                local_loss = (
+                    (loss_dict["v_weight"] * l_v + loss_dict["p_weight"] * bb_p)
+                    * float(reduce_world_size)
+                    / bb_denom
+                    + (loss_dict["p_weight"] * aux_p)
+                    * float(reduce_world_size)
+                    / aux_denom
+                )
+            else:
+                local_loss = (
+                    loss_dict["v_weight"] * l_v
+                    + loss_dict["p_weight"] * (bb_p + aux_p)
+                ) * float(reduce_world_size)
+        else:
+            local_loss_sum = loss_dict["v_weight"] * l_v + loss_dict["p_weight"] * l_p
+            local_loss = local_loss_sum * float(reduce_world_size)
+            if accumulation_steps == 1:
+                local_loss = local_loss / denom
         backward_ts = training_stage_clock(self)
         local_loss.backward()
         if self._is_ep_active():
@@ -8309,10 +8414,26 @@ class DrafterBaseTrainer:
             )
             return False
         if accumulation_steps > 1:
-            accumulation_denom = float(max(self._current_accumulation_valid_tokens, 1))
-            for parameter in self.model.parameters():
-                if parameter.grad is not None:
-                    parameter.grad.div_(accumulation_denom)
+            if getattr(self, "_current_accumulation_use_aux", False):
+                bb_denom_f = float(self._current_accumulation_bb_valid_tokens)
+                aux_denom_f = float(self._current_accumulation_aux_valid_tokens)
+                aux_param_ids = self._current_accumulation_aux_param_ids
+                for name, parameter in self.model.named_parameters():
+                    if parameter.grad is None:
+                        continue
+                    if (
+                        id(parameter) in aux_param_ids
+                        or ".candidate_selector." in f".{name}."
+                    ):
+                        if aux_denom_f > 0:
+                            parameter.grad.div_(aux_denom_f)
+                    elif bb_denom_f > 0:
+                        parameter.grad.div_(bb_denom_f)
+            else:
+                accumulation_denom = float(self._current_accumulation_valid_tokens)
+                for parameter in self.model.parameters():
+                    if parameter.grad is not None:
+                        parameter.grad.div_(accumulation_denom)
         if self._is_ep_active():
             # Mixed DTensor placements / rank-local expert grads: use the
             # replication-corrected global norm so every rank clips identically.

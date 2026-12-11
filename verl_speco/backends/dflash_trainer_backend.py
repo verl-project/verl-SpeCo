@@ -1336,6 +1336,8 @@ class DFlashTrainingModel(nn.Module):
             else {}
         )
         loss = loss + vat_loss
+        backbone_loss = loss
+        auxiliary_loss: torch.Tensor | None = None
         auxiliary_metrics: dict[str, torch.Tensor] = {}
         if active_logits is not None or self._auxiliary_on_empty:
             auxiliary_loss, auxiliary_metrics = self._auxiliary_loss(
@@ -1549,6 +1551,10 @@ class DFlashTrainingModel(nn.Module):
             diagnostics.update(opd_metrics)
             if self.vat_objective is not None:
                 diagnostics["vat/ce_loss"] = ce_loss.detach()
+
+        if auxiliary_loss is not None:
+            diagnostics["_backbone_loss_tensor"] = backbone_loss
+            diagnostics["_auxiliary_loss_tensor"] = auxiliary_loss
 
         return (
             loss,
@@ -2294,18 +2300,18 @@ class DFlashTrainerBackend:
             "preselected_selector_scale",
             "preselected_tv_scale",
         )
+        inner = model
+        seen_ids: set[int] = set()
+        while id(inner) not in seen_ids:
+            seen_ids.add(id(inner))
+            nxt = getattr(inner, "module", None)
+            if nxt is None:
+                nxt = getattr(inner, "_orig_mod", None)
+            if nxt is None:
+                break
+            inner = nxt
         preselected_scaled = any(key in part_kwargs for key in preselected_scale_keys)
         if preselected_scaled:
-            inner = model
-            seen_ids: set[int] = set()
-            while id(inner) not in seen_ids:
-                seen_ids.add(id(inner))
-                nxt = getattr(inner, "module", None)
-                if nxt is None:
-                    nxt = getattr(inner, "_orig_mod", None)
-                if nxt is None:
-                    break
-                inner = nxt
             missing_scales: list[str] = []
             if (
                 getattr(inner, "ce_loss_alpha", 0.0) > 0
@@ -2340,11 +2346,49 @@ class DFlashTrainerBackend:
             **target_norm_kwargs,
             **part_kwargs,
         )
-        local_num_tokens = diagnostics.get("ce_weighted_token_count")
-        if not torch.is_tensor(local_num_tokens):
-            local_num_tokens = count_pp.sum()
-        local_num_tokens = local_num_tokens.to(loss.device, dtype=loss.dtype)
-        return {
+        backbone_loss_tensor = diagnostics.pop("_backbone_loss_tensor", None)
+        auxiliary_loss_tensor = diagnostics.pop("_auxiliary_loss_tensor", None)
+        ce_alpha = float(getattr(inner, "ce_loss_alpha", 1.0))
+        tv_alpha = float(getattr(inner, "tv_loss_alpha", 0.0))
+        lk_alpha = float(getattr(inner, "lk_loss_alpha", 0.0))
+        selector_weight = float(getattr(inner, "selector_loss_weight", 0.0))
+        tv_loss_type = str(getattr(inner, "tv_loss_type", "e2e_tv") or "e2e_tv")
+        vat_active = getattr(inner, "vat_objective", None) is not None
+        opd_objective = getattr(inner, "opd_objective", None)
+        opd_e2e_active = getattr(opd_objective, "loss_type", None) == "e2e_tv"
+        backbone_candidates: list[object] = []
+        if opd_e2e_active:
+            backbone_candidates.append(diagnostics.get("ce_weighted_token_count"))
+            backbone_candidates.append(count_pp.sum())
+        else:
+            if ce_alpha > 0:
+                backbone_candidates.append(diagnostics.get("ce_weighted_token_count"))
+            if tv_alpha > 0 and tv_loss_type != "e2e_tv":
+                backbone_candidates.append(diagnostics.get("tv_loss_weight_sum"))
+            if lk_alpha > 0:
+                backbone_candidates.append(diagnostics.get("lk_weighted_token_count"))
+        if vat_active:
+            backbone_candidates.append(count_pp.sum())
+        if not opd_e2e_active and tv_alpha > 0 and tv_loss_type == "e2e_tv":
+            backbone_candidates.append(diagnostics.get("tv_loss_weight_sum"))
+
+        def _pick_positive_den(candidates: list[object]) -> torch.Tensor:
+            tensors = [cand for cand in candidates if isinstance(cand, torch.Tensor)]
+            for cand in tensors:
+                if float(cand.detach().float().item()) > 0:
+                    return cand.to(loss.device, dtype=loss.dtype)
+            fallback = tensors[0] if tensors else count_pp.sum()
+            return fallback.to(loss.device, dtype=loss.dtype)
+
+        den_candidates = list(backbone_candidates)
+        if selector_weight > 0:
+            sel_den_raw = diagnostics.get("selector_weight_count")
+            if not opd_e2e_active and tv_alpha > 0 and tv_loss_type == "e2e_tv":
+                den_candidates.insert(-1, sel_den_raw)
+            else:
+                den_candidates.append(sel_den_raw)
+        local_num_tokens = _pick_positive_den(den_candidates)
+        result: dict[str, Any] = {
             "total_local_vloss": torch.tensor(0.0, device=batch["input_ids"].device),
             "total_local_ploss": (
                 loss if preselected_scaled else loss * local_num_tokens
@@ -2361,3 +2405,27 @@ class DFlashTrainerBackend:
                 for key, value in diagnostics.items()
             },
         }
+        candidate_selector = getattr(
+            getattr(inner, "draft_model", None), "candidate_selector", None
+        )
+        sel_den = diagnostics.get("selector_weight_count")
+        if (
+            not preselected_scaled
+            and isinstance(backbone_loss_tensor, torch.Tensor)
+            and isinstance(auxiliary_loss_tensor, torch.Tensor)
+            and selector_weight > 0
+            and isinstance(sel_den, torch.Tensor)
+            and candidate_selector is not None
+        ):
+            backbone_den = _pick_positive_den(backbone_candidates)
+            aux_den = sel_den.to(loss.device, dtype=loss.dtype)
+            result["auxiliary_accumulation"] = {
+                "backbone_ploss": backbone_loss_tensor * backbone_den,
+                "backbone_num_tokens": backbone_den,
+                "aux_ploss": auxiliary_loss_tensor * aux_den,
+                "aux_num_tokens": aux_den,
+                "aux_param_ids": frozenset(
+                    id(param) for param in candidate_selector.parameters()
+                ),
+            }
+        return result
