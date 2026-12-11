@@ -19,8 +19,12 @@ attends to (a) any earlier-position element at depth 0 (committed real context)
 and (b) earlier-or-equal depths of its own rollout (the masked multi-token
 chain). Documents are isolated so padded rows never cross-attend.
 
+Padding rows keep their diagonal unmasked. An all-False row makes eager
+attention compute softmax over an empty set and emit NaN, which then reaches
+the loss; the diagonal keeps every query well-defined without leaking context.
+
 Verbatim port of NeMo AutoModel's ``peagle_attention.create_peagle_mask_mod``
-(itself a port of speculators PR #480).
+(itself a port of speculators PR #480, plus the #1355 padding fix).
 """
 
 from __future__ import annotations
@@ -63,7 +67,7 @@ def create_peagle_mask_mod(
         in_depth_order = q_depth >= kv_depth
         is_anchor_causal = q_anchor_pos >= kv_anchor_pos
 
-        return (
+        return (q_idx == kv_idx) | (
             is_not_padding
             & same_document
             & ((kv_depth0 & is_anchor_causal) | (same_rollout & in_depth_order))
