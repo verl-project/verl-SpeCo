@@ -31,6 +31,7 @@ import json
 import numbers
 import os
 from collections.abc import Mapping
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,28 @@ from typing import Any
 # convention for wrapped models (e.g. DeepSeek-V4.1); RFC #169 keeps the rule
 # model-agnostic, so no model-name or extra wrapper-key branching is added.
 _NESTED_CONFIG_KEY = "text_config"
+
+# Target model families that emit post-mixer decoder hidden states directly to
+# ``lm_head`` without a trailing final RMSNorm/LayerNorm (e.g. Qwen4 terminates
+# in ``hyper_connection_mixer``). Applying an RMSNorm before the frozen target
+# head would rescale every hidden state and corrupt teacher logits.
+NO_FINAL_NORM_MODEL_TYPES: frozenset[str] = frozenset(
+    {
+        "qwen4",
+        "qwen4_text",
+        "qwen4_exp",
+        "qwen4_exp_text",
+        "qwen4_moe",
+        "qwen4_moe_text",
+    }
+)
+
+_NESTED_SUBCONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        _NESTED_CONFIG_KEY,
+        "vision_config",
+    }
+)
 
 # Container types that must never be traversed with ``getattr``: doing so would
 # turn a stray string/list value into a bogus "config" and read attributes such
@@ -112,18 +135,9 @@ def resolve_num_hidden_layers_from_config(config: Any) -> int | None:
     return _as_positive_int(_get_field(config, "num_hidden_layers"))
 
 
-def resolve_local_num_hidden_layers(
+def _read_local_config_dict(
     model_path: str | os.PathLike[str] | None,
-) -> int | None:
-    """Resolve the target depth from ``<model_path>/config.json``.
-
-    Precedence and validation are delegated to
-    :func:`resolve_num_hidden_layers_from_config`. Returns ``None`` when
-    ``model_path`` is empty, is not a local directory holding a ``config.json``,
-    or the file is unreadable, malformed, not a JSON object, or has no usable
-    depth. Callers keep their existing fallbacks (``AutoConfig`` for the
-    Producer, ``max(target_layer_ids) + 3`` for the launcher).
-    """
+) -> dict[str, Any] | None:
     if not model_path:
         return None
     try:
@@ -140,14 +154,118 @@ def resolve_local_num_hidden_layers(
         raw = json.loads(config_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError):
         # ValueError covers JSONDecodeError; a malformed local config is a
-        # "no local depth" signal, not a hard failure.
+        # "no local config" signal, not a hard failure.
         return None
-    if not isinstance(raw, Mapping):
+    return dict(raw) if isinstance(raw, Mapping) else None
+
+
+class LocalTargetConfig:
+    """Lightweight attribute-accessible view of a local target ``config.json``.
+
+    Used as a fallback when the installed Transformers version does not
+    register a target checkpoint's ``model_type`` (e.g. ``qwen4_moe`` or
+    ``qwen4_exp``), while preserving ``text_config`` attribute access,
+    ``get()``, and ``to_dict()`` compatibility with HF ``PretrainedConfig``.
+    """
+
+    def __init__(self, data: Mapping[str, Any]):
+        self._raw = deepcopy(dict(data))
+        for key, value in self._raw.items():
+            if key in _NESTED_SUBCONFIG_KEYS and isinstance(value, Mapping):
+                setattr(self, key, LocalTargetConfig(value))
+            else:
+                setattr(self, key, value)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return getattr(self, key, default)
+
+    def to_dict(self) -> dict[str, Any]:
+        return deepcopy(self._raw)
+
+
+def load_local_target_config(
+    model_path: str | os.PathLike[str] | None,
+) -> LocalTargetConfig | None:
+    """Load ``<model_path>/config.json`` into a :class:`LocalTargetConfig`."""
+    raw = _read_local_config_dict(model_path)
+    return LocalTargetConfig(raw) if raw is not None else None
+
+
+def extract_target_text_config(config: Any) -> Any:
+    """Return the text sub-config as an attribute-accessible object when present."""
+    if config is None:
+        return None
+    if isinstance(config, Mapping):
+        nested = config.get(_NESTED_CONFIG_KEY)
+        if isinstance(nested, Mapping):
+            return LocalTargetConfig(nested)
+        return LocalTargetConfig(config)
+    nested = getattr(config, _NESTED_CONFIG_KEY, None)
+    if nested is None:
+        return config
+    if isinstance(nested, Mapping):
+        return LocalTargetConfig(nested)
+    return nested
+
+
+def extract_target_model_types(target_config_or_path: Any) -> tuple[str, ...]:
+    """Return normalized ``model_type`` strings from top-level and ``text_config``."""
+    config = target_config_or_path
+    if isinstance(config, (str, os.PathLike)):
+        config = _read_local_config_dict(config)
+    if config is None or isinstance(config, _LEAF_TYPES):
+        return ()
+
+    model_types: list[str] = []
+    for container in (config, _get_field(config, _NESTED_CONFIG_KEY)):
+        if container is None or isinstance(container, _LEAF_TYPES):
+            continue
+        raw_type = _get_field(container, "model_type")
+        if isinstance(raw_type, str):
+            normalized = raw_type.strip().lower()
+            if normalized and normalized not in model_types:
+                model_types.append(normalized)
+    return tuple(model_types)
+
+
+def target_uses_final_norm(target_config_or_path: Any) -> bool:
+    """Return whether the target applies a final norm before ``lm_head``.
+
+    Returns ``False`` for architectures in :data:`NO_FINAL_NORM_MODEL_TYPES`
+    (such as Qwen4, which ends in ``hyper_connection_mixer`` with no trailing
+    RMSNorm) and ``True`` otherwise.
+    """
+    return not any(
+        model_type in NO_FINAL_NORM_MODEL_TYPES
+        for model_type in extract_target_model_types(target_config_or_path)
+    )
+
+
+def resolve_local_num_hidden_layers(
+    model_path: str | os.PathLike[str] | None,
+) -> int | None:
+    """Resolve the target depth from ``<model_path>/config.json``.
+
+    Precedence and validation are delegated to
+    :func:`resolve_num_hidden_layers_from_config`. Returns ``None`` when
+    ``model_path`` is empty, is not a local directory holding a ``config.json``,
+    or the file is unreadable, malformed, not a JSON object, or has no usable
+    depth. Callers keep their existing fallbacks (``AutoConfig`` for the
+    Producer, ``max(target_layer_ids) + 3`` for the launcher).
+    """
+    raw = _read_local_config_dict(model_path)
+    if raw is None:
         return None
     return resolve_num_hidden_layers_from_config(raw)
 
 
 __all__ = [
+    "NO_FINAL_NORM_MODEL_TYPES",
+    "LocalTargetConfig",
+    "extract_target_model_types",
+    "extract_target_text_config",
+    "load_local_target_config",
     "resolve_local_num_hidden_layers",
     "resolve_num_hidden_layers_from_config",
+    "target_uses_final_norm",
 ]
