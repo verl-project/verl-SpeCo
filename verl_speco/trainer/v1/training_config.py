@@ -104,8 +104,43 @@ def validate_v1_training_config(config) -> None:
             "verl V1 online SPECO training currently requires "
             "collect_hidden_states_from_sgl=false; use old-logprob collection"
         )
-    if not rollout_capture and not bool(
-        training.get("collect_hidden_states_from_old_logprob", False)
+    ascend_rollout_capture = bool(
+        training.get("collect_hidden_states_from_rollout", False)
+    )
+    if ascend_rollout_capture:
+        import os
+
+        rollout = config.actor_rollout_ref.rollout
+        actor = config.actor_rollout_ref.actor
+        correction = config.algorithm.get("rollout_correction", {}) or {}
+        if (
+            str(drafter.get("speculative_algorithm", "")).upper() != "DSPARK"
+            or mode != "colocate_async"
+            or bubble
+            or local_updates != 1
+            or not rollout.get("calculate_log_probs", False)
+            or not training.get("use_data_buffer", False)
+            or int(training.get("sample_last_n_steps", 0)) != 1
+            or int(training.get("collect_interval_steps", 0)) != 1
+            or int(training.get("training_interval_steps", 0)) != 2
+            or int(training.get("hidden_state_window_tokens_per_sample", 0)) != 2144
+            or int(training.get("dspark_block_size", 0)) != 16
+            or training.get("use_logits", False)
+            or training.get("collect_hidden_states_from_old_logprob", False)
+            or rollout_capture
+            or correction.get("bypass_mode", False)
+            or (actor.get("policy_loss", {}) or {}).get("loss_mode") != "vanilla"
+            or not os.getenv("SPECO_ONLINE_ROLLOUT_HIDDEN_DIR")
+        ):
+            raise ValueError(
+                "Ascend rolling hidden windows require the Uni-Agent DSpark "
+                "colocate_async recipe with 2144 rows, block size 16, "
+                "collect interval 1, train interval 2, last_n=1, and a capture spool"
+            )
+    if (
+        not ascend_rollout_capture
+        and not rollout_capture
+        and not bool(training.get("collect_hidden_states_from_old_logprob", False))
     ):
         raise ValueError(
             "verl V1 online SPECO training requires "

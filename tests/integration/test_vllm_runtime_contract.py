@@ -1150,6 +1150,37 @@ def test_vllm_npu_memory_snapshot_tolerates_missing_apis() -> None:
     assert extension._speco_format_npu_memory_snapshot({}) == "unavailable"
 
 
+@pytest.mark.parametrize(
+    ("tags", "expected"),
+    [
+        (None, ["wake", "refresh", "restore"]),
+        (["kv_cache"], ["wake", "refresh"]),
+        (["weights"], ["wake", "restore"]),
+    ],
+)
+def test_vllm_wake_refreshes_block_tables_only_for_kv_cache(tags, expected):
+    events = []
+
+    class Worker(SpecoVLLMColocateWorkerExtension):
+        def wake_up(self, tags=None):
+            events.append("wake")
+            return "ready"
+
+        def _speco_restore_draft_for_wake(self, tags=None):
+            events.append("restore")
+            return None, 0
+
+    worker = Worker()
+    worker.model_runner = SimpleNamespace(
+        block_tables=SimpleNamespace(
+            init_block_table_layout_tensors=lambda: events.append("refresh")
+        )
+    )
+
+    assert worker.wake_up(tags=tags) == "ready"
+    assert events == expected
+
+
 def test_vllm_level1_wake_keeps_online_draft_revision(monkeypatch) -> None:
     extension, _, _ = _revision_runtime_extension()
     extension._speco_draft_runtime_revision = 3
@@ -3209,6 +3240,49 @@ def test_vllm_draft_update_pauses_flushes_and_resumes_after_commit(monkeypatch, 
     assert calls[0][2] == {"reset_prefix_cache": True}
     if method != "spec_opd":
         assert calls[-2][1] == (9,)
+
+
+def test_draft_shm_ack_surfaces_receiver_failure_and_times_out(monkeypatch) -> None:
+    from concurrent.futures import Future
+
+    zmq = pytest.importorskip("zmq")
+    from verl_speco.integration.vllm_runtime import _DraftShmAckSocket
+
+    class Socket:
+        attempts = 0
+
+        def poll(self, timeout, events):
+            assert 0 < timeout <= 1000 and events == zmq.POLLIN
+            return True
+
+        def recv(self, flags):
+            assert flags & zmq.NOBLOCK
+            self.attempts += 1
+            if self.attempts == 1:
+                raise zmq.Again()
+            return b"ack"
+
+    current_time = [0]
+    monkeypatch.setattr(vllm_runtime.time, "monotonic", lambda: current_time[0])
+    socket = _DraftShmAckSocket(Socket(), None, "draft", 180)
+    current_time[0] = 500
+    assert socket.recv() == b"ack"
+    receiver = Future()
+    receiver.set_exception(RuntimeError("receiver failed"))
+    with pytest.raises(RuntimeError, match="receiver failed"):
+        _DraftShmAckSocket(Socket(), receiver, "draft", 180).recv()
+
+    bounded = _DraftShmAckSocket(Socket(), None, "draft", 180, send_deadline=600)
+    assert bounded.recv() == b"ack"
+    current_time[0] = 601
+    with pytest.raises(TimeoutError, match="SHM ACK timed out for draft"):
+        bounded.recv()
+
+    waiting = _DraftShmAckSocket(Socket(), Future(), "draft", 180)
+    timestamps = iter((500, 680))
+    monkeypatch.setattr(vllm_runtime.time, "monotonic", lambda: next(timestamps))
+    with pytest.raises(TimeoutError, match="SHM ACK timed out for draft"):
+        waiting.recv()
 
 
 @pytest.mark.parametrize("registers_confidence_head", [True, False])

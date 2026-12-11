@@ -272,6 +272,9 @@ actor_rollout_ref:
         vllm_capture_pending_policy: wait
         collect_hidden_states_from_sgl: false
         collect_hidden_states_from_old_logprob: false
+        # Ascend MRV2 rolling windows via the Uni-Agent rollout capture hook.
+        collect_hidden_states_from_rollout: false
+        rollout_hidden_node_local: false
         # SGLang does not apply the target final norm to captured aux states.
         # Keep this false unless training and serving consistently use pre-norm.
         allow_sglang_prenorm_last_layer: false
@@ -340,6 +343,8 @@ actor_rollout_ref:
         gpu_offload_pool_max_gib: 8
         publish_param_name_patterns: null
         draft_update_use_shm: null
+        npu_publish_numpy_transport: false
+        draft_update_shm_ack_timeout_s: null
         draft_update_weights_bucket_megabytes: null
         draft_update_pause_generation: true
         draft_update_flush_before: true

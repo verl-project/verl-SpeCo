@@ -20,7 +20,7 @@ import inspect
 import json
 import logging
 import os
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 import tempfile
 import time
@@ -59,6 +59,23 @@ def _plain_config(value):
         return value
 
 
+def _serialize_v1_worker_drafter_config(drafter_config):
+    """Serialize the drafter payload with its runtime sidecar locator.
+
+    V1's actor worker wrapper replaces ``VERL_SPECO_DRAFTER_CONFIG`` inside
+    the worker process. Preserve the run-scoped acceptance directory there so
+    the spawned vLLM EngineCore inherits the same locator as the trainer.
+    """
+    from verl_speco.integration.drafter_config_env import (
+        serialize_worker_drafter_config,
+    )
+
+    payload = _plain_config(drafter_config or {})
+    if not isinstance(payload, dict):
+        payload = {}
+    return serialize_worker_drafter_config(payload)
+
+
 def _unwrap_remote(cls):
     return getattr(cls, "__ray_actor_class__", cls)
 
@@ -94,9 +111,7 @@ class SpecoV1Mixin(V1BubbleMixin):
         vLLM rollout already has the required IPC receiver.  Add the narrow
         publish facade before the standalone replicas are created.
         """
-        serialized_drafter_config = json.dumps(
-            _plain_config(drafter_config or {}), sort_keys=True
-        )
+        serialized_drafter_config = _serialize_v1_worker_drafter_config(drafter_config)
         cached = getattr(
             SpecoV1Mixin, "_speco_v1_standalone_publish_worker_remote", None
         )
@@ -1148,12 +1163,13 @@ class SpecoV1Mixin(V1BubbleMixin):
         )
 
         for role, worker_cls in list(self.role_worker_mapping.items()):
-            if role not in {Role.ActorRollout, Role.ActorRolloutRef}:
+            if role not in {Role.Actor, Role.ActorRollout, Role.ActorRolloutRef}:
                 continue
             raw = _unwrap_remote(worker_cls)
             bases = []
             if not issubclass(raw, VerlNPUVLLMImportCompatMixin):
                 bases.append(VerlNPUVLLMImportCompatMixin)
+            # Its init_model also installs Actor hidden capture and phase hooks.
             if bool(
                 (drafter_config or rollout.get("drafter", {})).get("enable", False)
             ) and not issubclass(raw, DraftWeightPublishMixin):
@@ -1166,9 +1182,8 @@ class SpecoV1Mixin(V1BubbleMixin):
                 {
                     "__module__": __name__,
                     "__doc__": raw.__doc__,
-                    "_speco_drafter_config_env": json.dumps(
-                        _plain_config(drafter_config or rollout.get("drafter", {})),
-                        sort_keys=True,
+                    "_speco_drafter_config_env": _serialize_v1_worker_drafter_config(
+                        drafter_config or rollout.get("drafter", {})
                     ),
                 },
             )
@@ -1969,11 +1984,16 @@ class SpecoV1Mixin(V1BubbleMixin):
         from verl.trainer.ppo.utils import Role
         from verl_speco.workers import SpecoWorker
 
-        actor_role = (
-            Role.ActorRolloutRef
-            if Role.ActorRolloutRef in self.role_worker_mapping
-            else Role.ActorRollout
+        actor_role = next(
+            (
+                role
+                for role in (Role.Actor, Role.ActorRolloutRef, Role.ActorRollout)
+                if role in self.role_worker_mapping
+            ),
+            None,
         )
+        if actor_role is None:
+            raise RuntimeError("SPECO V1 drafter requires an Actor resource pool")
         resource_pool = self.resource_pool_manager.get_resource_pool(actor_role)
         worker_cls = self.speco_worker_cls or SpecoWorker
         remote_worker_cls = (
@@ -2154,6 +2174,7 @@ class SpecoV1Mixin(V1BubbleMixin):
         )
         for key in (
             *rollout_fields,
+            "_speco_rollout_hidden_session",
             PROPOSAL_KEY,
             "_verl_request_mean_accept_len",
             TRACE_KEY,
@@ -2368,6 +2389,30 @@ class SpecoV1Mixin(V1BubbleMixin):
             self.config.actor_rollout_ref.rollout.get("drafter", {}).get("training", {})
             or {}
         )
+        if reference_training.get("collect_hidden_states_from_rollout", False):
+            if int(getattr(self, "local_trigger_step", 0)) != 0:
+                return super()._compute_old_log_prob(batch, metrics)
+            from verl_speco.trainer.v1.online_rollout_ingest import (
+                collect_rollout_hidden,
+                prefetch_rollout_hidden,
+            )
+
+            if reference_training.get("rollout_hidden_node_local", False):
+                from contextlib import closing
+
+                with closing(
+                    prefetch_rollout_hidden(self, batch, metrics)
+                ) as collection:
+                    next(collection, None)
+                    actor_started = time.perf_counter()
+                    result = super()._compute_old_log_prob(batch, metrics)
+                    metrics["timing_s/green_oldlogprob_actor"] = (
+                        time.perf_counter() - actor_started
+                    )
+                    next(collection, None)
+                    return result
+            collect_rollout_hidden(self, batch, metrics)
+            return super()._compute_old_log_prob(batch, metrics)
         parent_computed = rollout_reference_enabled(reference_training)
         parent_result = batch if _reference_resume else None
         if parent_computed and not _reference_resume:
@@ -3056,22 +3101,35 @@ class SpecoV1Mixin(V1BubbleMixin):
             worker.restore_model_from_cpu(local_step)
             worker.clear_cpu_model(local_step)
 
-    def _speco_start_target_lm_head_weight_sync(self, training_plan):
+    def _speco_start_target_lm_head_weight_sync(
+        self,
+        training_plan=None,
+        *,
+        history_capture: bool = False,
+        capture_metrics: dict[str, Any] | None = None,
+    ):
         from verl_speco.trainer.speco_ray_trainer import SpecoRayPPOTrainer
 
-        start = SpecoRayPPOTrainer._speco_start_target_lm_head_weight_sync
-        if not self._speco_v1_opd_config() or (
-            training_plan is not None and not training_plan.launch
+        policy: AbstractContextManager = nullcontext()
+        if self._speco_v1_opd_config() and (
+            training_plan is None or training_plan.launch
         ):
-            return start(self, training_plan)
-        # Separate-async's final local update sees a newer actor. Export the
-        # head from the same proximal snapshot that produced the features.
-        if self._speco_rollout_idle_worker_enabled():
-            raise ValueError("Draft-OPD proximal head export requires sync execution")
-        if self.__dict__.get("_speco_v1_opd_head_version") == int(self.global_steps):
-            return start(self, training_plan)
-        with self._speco_v1_old_policy():
-            return start(self, training_plan)
+            # Export the head from the same proximal snapshot as the features.
+            if self._speco_rollout_idle_worker_enabled():
+                raise ValueError(
+                    "Draft-OPD proximal head export requires sync execution"
+                )
+            if self.__dict__.get("_speco_v1_opd_head_version") != int(
+                self.global_steps
+            ):
+                policy = self._speco_v1_old_policy()
+        with policy:
+            return SpecoRayPPOTrainer._speco_start_target_lm_head_weight_sync(
+                cast(SpecoRayPPOTrainer, self),
+                training_plan,
+                history_capture=history_capture,
+                capture_metrics=capture_metrics,
+            )
 
     def speco_set_global_step(self, global_step):
         worker = self._require_speco_worker_group()

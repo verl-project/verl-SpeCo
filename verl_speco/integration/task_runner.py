@@ -20,7 +20,11 @@ import socket
 from pprint import pprint
 
 import ray
-from omegaconf import OmegaConf
+from omegaconf import OmegaConf, open_dict
+from verl_speco.integration.drafter_config_env import (
+    SPECO_VLLM_SPEC_DECODE_SIDECAR_KEY,
+    serialize_worker_drafter_config,
+)
 from verl.trainer.ppo.utils import (
     need_critic,
     need_reference_policy,
@@ -53,13 +57,37 @@ logger = logging.getLogger(__name__)
 
 
 def _serialize_drafter_config(config):
+    """Persist the worker's acceptance locator for later trainer initialization."""
     try:
-        drafter = OmegaConf.to_container(
-            config.actor_rollout_ref.rollout.drafter, resolve=True
-        )
+        rollout = config.actor_rollout_ref.rollout
+        drafter_config = rollout.drafter
+        drafter = OmegaConf.to_container(drafter_config, resolve=True)
     except Exception:  # noqa: BLE001
         return ""
-    return json.dumps(drafter, sort_keys=True) if isinstance(drafter, dict) else ""
+    if not isinstance(drafter, dict):
+        return ""
+
+    try:
+        run_dir = config.trainer.default_local_dir
+    except (AttributeError, KeyError, TypeError):
+        run_dir = None
+    sidecar_key = SPECO_VLLM_SPEC_DECODE_SIDECAR_KEY
+    if rollout.get("name") == "vllm":
+        from verl_speco.integration.vllm_runtime import _vllm_acceptance_sidecar_enabled
+
+        engine_config = (rollout.get("engine_kwargs") or {}).get("vllm") or {}
+        explicit_dir = (engine_config.get("additional_config") or {}).get(sidecar_key)
+        if not _vllm_acceptance_sidecar_enabled(drafter):
+            drafter[sidecar_key] = None
+        elif explicit_dir:
+            drafter[sidecar_key] = explicit_dir
+    serialized = serialize_worker_drafter_config(drafter, run_dir=run_dir)
+    if run_dir:
+        sidecar_dir = json.loads(serialized).get(sidecar_key)
+        if sidecar_dir:
+            with open_dict(drafter_config):
+                drafter_config[sidecar_key] = sidecar_dir
+    return serialized
 
 
 def _unwrap_ray_remote_actor_class(worker_cls):
@@ -227,8 +255,6 @@ class SpecoTaskRunner(_TaskRunnerBase):
     @staticmethod
     def _v1_agent_loop_config(config):
         """Return the upstream-facing V1 agent-loop config without SPECO extensions."""
-        from omegaconf import OmegaConf, open_dict
-
         agent_config = OmegaConf.create(OmegaConf.to_container(config, resolve=True))
         rollout = agent_config.actor_rollout_ref.rollout
         if "drafter" in rollout:
@@ -297,6 +323,23 @@ class SpecoTaskRunner(_TaskRunnerBase):
                 type(trainer).__name__,
                 type(manager).__name__,
             )
+            # Uni-Agent reports rollout failures through its replay buffer.
+            check_rollout_errors = getattr(manager, "check_rollout_errors", None)
+            replay_buffer = getattr(trainer, "replay_buffer", None)
+            if callable(check_rollout_errors):
+                if replay_buffer is None:
+                    logger.warning(
+                        "Unable to attach Uni-Agent rollout error hook: no replay buffer"
+                    )
+                else:
+                    try:
+                        replay_buffer.check_rollout_errors = check_rollout_errors
+                        if replay_buffer.check_rollout_errors != check_rollout_errors:
+                            raise AttributeError("hook assignment did not take effect")
+                    except (AttributeError, TypeError) as exc:
+                        raise RuntimeError(
+                            "Unable to attach Uni-Agent rollout error hook to the replay buffer"
+                        ) from exc
             # Keep drafter activation and the first real async decode outside
             # trainer.fit(), so step 1 measures training work rather than lazy
             # runtime initialization. The warmup batch remains normal step-1

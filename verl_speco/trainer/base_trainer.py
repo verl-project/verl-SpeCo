@@ -719,6 +719,9 @@ class DrafterBaseTrainer:
             training_cfg.get("use_data_buffer", False) or self._bubble_time_enabled
         )
         self.dspark_history_window = dspark_history_window(config.rollout.drafter)
+        self._ascend_rollout_windows = bool(
+            training_cfg.get("collect_hidden_states_from_rollout", False)
+        )
         self.current_rl_step = 0
         self.buffer_version = 0
 
@@ -784,6 +787,9 @@ class DrafterBaseTrainer:
                 )
                 or self.config.rollout.drafter.training.get(
                     "collect_hidden_states_from_sgl", False
+                )
+                or self.config.rollout.drafter.training.get(
+                    "collect_hidden_states_from_rollout", False
                 )
             )
         )
@@ -1167,6 +1173,13 @@ class DrafterBaseTrainer:
                 f"fsdp_shard_size={shard_size} must divide the drafter world "
                 f"size {world_size}"
             )
+        if mesh.mesh_dim_names == ("dp", "sp") and mesh.size(1) == shard_size:
+            # FSDP and metric reductions can share the original process groups.
+            # Building another mesh with the same ranks creates separate groups.
+            logger.info(
+                "[drafter-fsdp] reusing training mesh (shard size %s)", shard_size
+            )
+            return mesh
         ranks = mesh.mesh.reshape(-1)
         logger.info(
             "[drafter-fsdp] fsdp_shard_size=%s -> HSDP mesh dp=%s x sp=%s",
@@ -3629,6 +3642,14 @@ class DrafterBaseTrainer:
             for item in self.data_buffer.get_all_data()
             if item.get("target_version") is not None
         }
+        if getattr(self, "_ascend_rollout_windows", False):
+            current = int(
+                self.current_rl_step if keep_version is None else keep_version
+            )
+            oldest = max(1, current - self.dspark_history_window)
+            versions.update(
+                v for v in self._target_lm_head_snapshots if oldest <= v <= current
+            )
         # A Sync training RPC holds references until it returns.
         versions.update(getattr(self, "_dspark_training_versions", ()))
         applied = getattr(self, "_applied_target_lm_head_weight_step", None)
@@ -5280,8 +5301,20 @@ class DrafterBaseTrainer:
                         )
 
             # 同步 DataBuffer
-            data_item["step"] = int(self.current_rl_step)
-            data_item["target_version"] = int(self.current_rl_step)
+            source_step = None
+            if getattr(self, "_ascend_rollout_windows", False):
+                source_step = _batch_item_int(batch.get("target_version"), i)
+                oldest = max(1, self.current_rl_step - self.dspark_history_window)
+                if (
+                    source_step is None
+                    or not oldest <= source_step <= self.current_rl_step
+                ):
+                    continue
+            target_step = (
+                int(self.current_rl_step) if source_step is None else source_step
+            )
+            data_item["step"] = target_step
+            data_item["target_version"] = target_step
             if batch.get("hidden_source") == "vllm_rollout":
                 # Keep source provenance distinct from the existing scheduler
                 # target-head key. Never infer one version from the other.
@@ -5302,7 +5335,7 @@ class DrafterBaseTrainer:
                     batch.get("_speco_drafter_revision_max"), i
                 )
             if self.use_data_buffer:
-                added = self.data_buffer.add_batch(data_item)
+                added = self.data_buffer.add_batch(data_item, source_step=source_step)
 
             # 同步 collect_data (当前步训练直接使用)
             else:
@@ -7803,6 +7836,19 @@ class DrafterBaseTrainer:
             for item in trainable_data
             if item is not None
         ]
+        data_version = max(sample_steps, default=None)
+        if not bubble and getattr(self, "_ascend_rollout_windows", False):
+            # Late windows keep their teacher revision in step. Compare the
+            # collection step across replicas, even when their revisions differ.
+            data_version = max(
+                (
+                    int(item["global_step"])
+                    if item.get("global_step") is not None
+                    else int(item.get("step", current_step))
+                    for item in trainable_data
+                ),
+                default=None,
+            )
         trainable_valid_tokens = 0
         for item in trainable_data:
             loss_tokens = item.get("loss_tokens")
@@ -7828,7 +7874,7 @@ class DrafterBaseTrainer:
             "same_step_data_required": same_step_data_required,
             "target_version": selected_target_version,
             "buffer_version": self.buffer_version,
-            "data_version": max(sample_steps) if sample_steps else None,
+            "data_version": data_version,
             "trainable_valid_tokens": trainable_valid_tokens,
             "min_sample_step": (min(sample_steps) if sample_steps else None)
             if bubble
