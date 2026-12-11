@@ -72,10 +72,27 @@ _BLOCK_METRIC_PASSTHROUGH_SUFFIXES = frozenset(
 )
 
 
+_OPD_METRIC_PASSTHROUGH_SUFFIXES = frozenset(
+    f"opd/{name}"
+    for name in (
+        "loss",
+        "trace_blocks",
+        "random_blocks",
+        "visible_tokens",
+        "batch_count",
+    )
+)
+
+
 def _forward_block_metrics(
     results: list[dict[str, object]],
 ) -> dict[str, float]:
     """Mean of whitelisted ``<prefix>/<suffix>`` scalars across worker results.
+
+    ``opd/replay_*`` remain per-worker mean filter-visit counts. They are
+    not unique dataset counts: replicated TP/SP ranks and repeated optimizer
+    draws can observe the same sample, so summing ranks would overcount.
+    Status/preflight queries do not record visits.
 
     Keys are kept verbatim (including their block prefix) so DSpark's
     ``dspark/confidence_*`` and DFlash's ``dflash/...`` metrics retain their
@@ -88,7 +105,17 @@ def _forward_block_metrics(
         for key, raw_value in result.items():
             if not isinstance(key, str) or "/" not in key:
                 continue
-            if key.rsplit("/", 1)[-1] not in _BLOCK_METRIC_PASSTHROUGH_SUFFIXES:
+            if (
+                key.rsplit("/", 1)[-1] not in _BLOCK_METRIC_PASSTHROUGH_SUFFIXES
+                and key.partition("/")[2] not in _OPD_METRIC_PASSTHROUGH_SUFFIXES
+                and key
+                not in {
+                    "opd/replay_candidates",
+                    "opd/replay_eligible",
+                    "opd/replay_skipped_legacy",
+                    "opd/replay_skipped_stale",
+                }
+            ):
                 continue
             value = _metric_float(raw_value)
             if value is not None:
@@ -374,6 +401,30 @@ class TrainingOutcome:
                 len(publish_leaders) == 1 and publish_leaders[0].snapshot_ready
             ),
         }
+        history_replicas = [
+            result
+            for result in normalized_results
+            if result.get("dspark_history_replica_leader")
+        ]
+        if history_replicas:
+            missing_head_key = "drafter/dspark_history_samples_without_head"
+            metrics[f"{missing_head_key}_rank_max"] = max(
+                _as_int(result.get(missing_head_key, 0))
+                for result in normalized_results
+            )
+            for name in ("sample_draws", "unique_samples"):
+                key = f"drafter/train_{name}"
+                metrics[f"{key}_global"] = sum(
+                    _as_int(result.get(key, 0)) for result in history_replicas
+                )
+            for reason in ("teacher_version_error", "batch_failed", "oom"):
+                metrics[f"drafter/dspark_history_{reason}"] = int(
+                    any(
+                        (result.get("stop_reason") or result.get("reason"))
+                        == f"dspark_history_{reason}"
+                        for result in normalized_results
+                    )
+                )
         # Surface per-block drafter training scalars (e.g. dspark/confidence_*)
         # computed by SpecoWorker.get_training_metrics() instead of dropping them.
         for block_key, block_value in _forward_block_metrics(

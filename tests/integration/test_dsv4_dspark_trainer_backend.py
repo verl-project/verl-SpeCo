@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -624,6 +625,143 @@ def test_dsv4_load_embedding_handles_multiple_index_and_nested_key(tmp_path):
     )
 
 
+def test_dsv4_load_embedding_falls_back_to_top_level_embed_weight(tmp_path):
+    """ModelSlim/W8A8 targets expose ``embed.weight`` instead of ``embed_tokens``."""
+
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    model = DSV4DSparkDraftModel(_tiny_dsv4_config())
+    embed = torch.arange(128 * 64, dtype=torch.float32).reshape(128, 64)
+    # A decoy with the same suffix must never be picked by the fallback.
+    decoy = torch.full_like(embed, -1)
+    safetensors_torch.save_file(
+        {"embed.weight": embed, "mtp.0.embed.weight": decoy},
+        str(tmp_path / "a.safetensors"),
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "embed.weight": "a.safetensors",
+                    "mtp.0.embed.weight": "a.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    model.load_embedding(str(tmp_path))
+
+    torch.testing.assert_close(
+        model.embed_tokens.weight, embed.to(model.embed_tokens.weight.dtype)
+    )
+
+
+def test_dsv4_load_embedding_rejects_ambiguous_top_level_aliases(tmp_path):
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    model = DSV4DSparkDraftModel(_tiny_dsv4_config())
+    embed = torch.zeros(128, 64)
+    safetensors_torch.save_file(
+        {"embed.weight": embed, "model.embed.weight": embed.clone()},
+        str(tmp_path / "a.safetensors"),
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "embed.weight": "a.safetensors",
+                    "model.embed.weight": "a.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(FileNotFoundError, match="top-level candidates"):
+        model.load_embedding(str(tmp_path))
+
+
+def test_dsv4_load_embedding_rejects_multiple_embed_tokens_before_fallback(tmp_path):
+    """An ambiguous ``embed_tokens`` set must not silently use ``embed.weight``."""
+
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    model = DSV4DSparkDraftModel(_tiny_dsv4_config())
+    embed = torch.zeros(128, 64)
+    safetensors_torch.save_file(
+        {
+            "alpha.embed_tokens.weight": embed,
+            "beta.embed_tokens.weight": embed.clone(),
+            "embed.weight": embed.clone(),
+        },
+        str(tmp_path / "a.safetensors"),
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "alpha.embed_tokens.weight": "a.safetensors",
+                    "beta.embed_tokens.weight": "a.safetensors",
+                    "embed.weight": "a.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(FileNotFoundError, match="embedding candidates"):
+        model.load_embedding(str(tmp_path))
+
+
+@pytest.mark.parametrize("key", ["embed.weight", "model.embed_tokens.weight"])
+def test_dsv4_load_embedding_rejects_alias_with_distinct_shards(tmp_path, key):
+    """The same alias in two indexes must not silently pick the first shard."""
+
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    model = DSV4DSparkDraftModel(_tiny_dsv4_config())
+    safetensors_torch.save_file(
+        {key: torch.zeros(128, 64)}, str(tmp_path / "a.safetensors")
+    )
+    safetensors_torch.save_file(
+        {key: torch.ones(128, 64)}, str(tmp_path / "b.safetensors")
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "a.safetensors"}}), encoding="utf-8"
+    )
+    (tmp_path / "quant_model_weights.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "b.safetensors"}}), encoding="utf-8"
+    )
+
+    with pytest.raises(FileNotFoundError, match="multiple distinct shards"):
+        model.load_embedding(str(tmp_path))
+
+
+@pytest.mark.parametrize("key", ["embed.weight", "model.embed_tokens.weight"])
+def test_dsv4_load_embedding_accepts_alias_with_one_shard_across_indexes(
+    tmp_path, key
+):
+    """Repeating an alias is fine when every index points at the same shard."""
+
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    model = DSV4DSparkDraftModel(_tiny_dsv4_config())
+    embed = torch.arange(128 * 64, dtype=torch.float32).reshape(128, 64)
+    safetensors_torch.save_file({key: embed}, str(tmp_path / "a.safetensors"))
+    # One index spells the same shard with a leading ``./``; normalization
+    # must merge it with the bare filename instead of reporting a conflict.
+    index_shards = {
+        "model.safetensors.index.json": "a.safetensors",
+        "quant_model_weights.safetensors.index.json": "./a.safetensors",
+    }
+    for index_name, shard in index_shards.items():
+        (tmp_path / index_name).write_text(
+            json.dumps({"weight_map": {key: shard}}), encoding="utf-8"
+        )
+
+    model.load_embedding(str(tmp_path))
+
+    torch.testing.assert_close(
+        model.embed_tokens.weight, embed.to(model.embed_tokens.weight.dtype)
+    )
+
+
 def test_dsv4_training_cfg_view_maps_dspark_keys():
     view = dsv4_backend._DSV4TrainingCfgView(
         {
@@ -678,6 +816,183 @@ def test_dsv4_standalone_export_writes_dsv4_dspark_config(tmp_path):
     # The DSV4 backbone knobs are exported under the ``dsv4_dspark_config`` child.
     assert runtime_config["dsv4_dspark_config"]["dsv4_num_heads"] == 4
     assert runtime_config["dsv4_dspark_config"]["target_layer_ids"] == [40, 41, 42]
+
+
+def test_dsv4_standalone_export_normalizes_null_norm_topk_prob(tmp_path):
+    from verl_speco.trainer.draft_training_loop import (
+        _rewrite_standalone_block_runtime_config,
+    )
+
+    config = _tiny_dsv4_config(num_context_layers=3, target_layer_ids=[40, 41, 42])
+    raw_config = config.to_dict()
+    raw_config["norm_topk_prob"] = None
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(raw_config), encoding="utf-8"
+    )
+    source_dir = tmp_path / "source_dsv4"
+    source_dir.mkdir()
+    (source_dir / "config.json").write_text(
+        json.dumps(raw_config), encoding="utf-8"
+    )
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type="dsv4_dspark"),
+        config=SimpleNamespace(
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(
+                    model_path=str(source_dir),
+                    training={"dsv4_dspark_target_layer_ids": [40, 41, 42]},
+                )
+            )
+        ),
+    )
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    runtime_config = json.loads(
+        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
+    )
+    # Pinned vLLM-Ascend calls int(norm_topk_prob); never export null.
+    assert runtime_config["norm_topk_prob"] is True
+    # Serving reads the standard field; it must be filled from training when
+    # the source config only carried the internal dsv4_score_func spelling.
+    assert runtime_config["scoring_func"] == "sqrtsoftplus"
+    assert runtime_config["dsv4_score_func"] == "sqrtsoftplus"
+    assert runtime_config["dsv4_dspark_config"]["dsv4_score_func"] == "sqrtsoftplus"
+
+
+def test_dsv4_standalone_export_fills_scoring_func_when_source_missing(tmp_path):
+    from verl_speco.trainer.draft_training_loop import (
+        _rewrite_standalone_block_runtime_config,
+    )
+
+    config = _tiny_dsv4_config(
+        dsv4_score_func="sigmoid", norm_topk_prob=False
+    )
+    raw_config = config.to_dict()
+    raw_config.pop("scoring_func", None)
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(raw_config), encoding="utf-8"
+    )
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type="dsv4_dspark"),
+        config=SimpleNamespace(
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(
+                    model_path=str(tmp_path / "missing_source"),
+                    training={},
+                )
+            )
+        ),
+    )
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    runtime_config = json.loads(
+        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
+    )
+    # The source runtime config is unavailable, so serving must inherit the
+    # scoring function actually used during training.
+    assert runtime_config["scoring_func"] == "sigmoid"
+    assert runtime_config["dsv4_score_func"] == "sigmoid"
+    assert runtime_config["dsv4_dspark_config"]["dsv4_score_func"] == "sigmoid"
+    assert runtime_config["norm_topk_prob"] is False
+
+
+def test_dsv4_standalone_export_uses_training_routing_settings(tmp_path, caplog):
+    from verl_speco.trainer.draft_training_loop import (
+        _rewrite_standalone_block_runtime_config,
+    )
+
+    training_config = _tiny_dsv4_config(
+        dsv4_score_func="sigmoid", norm_topk_prob=False
+    ).to_dict()
+    training_config.pop("scoring_func", None)
+    source_config = dict(training_config)
+    source_config["scoring_func"] = "softmax"
+    source_config["norm_topk_prob"] = True
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config), encoding="utf-8"
+    )
+    source_dir = tmp_path / "source_dsv4"
+    source_dir.mkdir()
+    (source_dir / "config.json").write_text(
+        json.dumps(source_config), encoding="utf-8"
+    )
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type="dsv4_dspark"),
+        config=SimpleNamespace(
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(
+                    model_path=str(source_dir),
+                    training={},
+                )
+            )
+        ),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    runtime_config = json.loads(
+        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
+    )
+    # The saved weights were trained with the training config; source routing
+    # fields must not override it. The internal alias is aligned as well.
+    assert runtime_config["scoring_func"] == "sigmoid"
+    assert runtime_config["dsv4_score_func"] == "sigmoid"
+    assert runtime_config["dsv4_dspark_config"]["dsv4_score_func"] == "sigmoid"
+    assert runtime_config["norm_topk_prob"] is False
+    assert "source scoring_func" in caplog.text
+    assert "source norm_topk_prob" in caplog.text
+
+
+def test_dsv4_standalone_export_uses_training_norm_when_source_omits_it(tmp_path):
+    from verl_speco.trainer.draft_training_loop import (
+        _rewrite_standalone_block_runtime_config,
+    )
+
+    training_config = _tiny_dsv4_config(
+        dsv4_score_func="sigmoid", norm_topk_prob=False
+    ).to_dict()
+    training_config.pop("scoring_func", None)
+    source_config = {"scoring_func": "sigmoid"}
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config), encoding="utf-8"
+    )
+    source_dir = tmp_path / "source_dsv4"
+    source_dir.mkdir()
+    (source_dir / "config.json").write_text(
+        json.dumps(source_config), encoding="utf-8"
+    )
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type="dsv4_dspark"),
+        config=SimpleNamespace(
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(
+                    model_path=str(source_dir),
+                    training={},
+                )
+            )
+        ),
+    )
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    runtime_config = json.loads(
+        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
+    )
+    # The source omits norm_topk_prob; the exported value must still match the
+    # training Router instead of defaulting to true.
+    assert runtime_config["norm_topk_prob"] is False
+    assert runtime_config["scoring_func"] == "sigmoid"
 
 
 def test_dsv4_confidence_head_detected_in_mtp_namespaced_state():
