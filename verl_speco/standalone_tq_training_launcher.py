@@ -560,7 +560,10 @@ def _parse_layer_ids(
 
 
 def _resolve_layer_ids(
-    training_args: Sequence[str], algorithm: str
+    training_args: Sequence[str],
+    algorithm: str,
+    *,
+    num_hidden_layers: int | None = None,
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
     """Resolve vLLM output IDs and canonical drafter decoder-layer IDs."""
 
@@ -604,6 +607,7 @@ def _resolve_layer_ids(
         target_ids,
         vllm_ids,
         default_vllm_ids=_DEFAULT_VLLM_AUX_LAYER_IDS,
+        num_hidden_layers=num_hidden_layers,
     )
     return normalized_vllm_ids, normalized_target_ids
 
@@ -919,7 +923,15 @@ def resolve_pipeline_config(
                 f"{_PRODUCER_VLLM_AUX_LAYER_IDS_KEY}="
                 + _hydra_list(contract["vllm_aux_hidden_state_layer_ids"])
             )
-    vllm_aux_layer_ids, target_layer_ids = _resolve_layer_ids(layer_args, algorithm)
+    vllm_aux_layer_ids, target_layer_ids = _resolve_layer_ids(
+        layer_args,
+        algorithm,
+        # Bound layer ids only when a local config yields a depth. A local
+        # config that exists but is unusable stays a ``build_pipeline_commands``
+        # error (``_resolve_strict_local_depth``), so the saved-hidden depth
+        # check keeps failing closed at the documented place.
+        num_hidden_layers=resolve_local_num_hidden_layers(model_path),
+    )
     endpoints = () if data_source == "saved_hidden" else _parse_vllm_endpoints(env)
     return PipelineConfig(
         input_path=input_path,

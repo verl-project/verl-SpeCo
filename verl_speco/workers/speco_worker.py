@@ -897,7 +897,7 @@ class SpecoWorker(Worker):
     def _build_rollout_loss_mask(
         self, batch: dict, input_ids: torch.Tensor
     ) -> torch.Tensor:
-        loss_mask_value = batch.get("loss_mask")
+        loss_mask_value = batch.get("speco_window_loss_mask", batch.get("loss_mask"))
         if torch.is_tensor(loss_mask_value):
             loss_mask_value = cast(torch.Tensor, loss_mask_value)
             return loss_mask_value.detach().cpu().float().reshape(-1)
@@ -1479,6 +1479,7 @@ class SpecoWorker(Worker):
                 "_verl_request_mean_accept_len",
                 TRACE_KEY,
                 "response_mask",
+                "speco_window_loss_mask",
                 "_speco_vllm_request_id",
                 "_verl_is_hard",
                 "_verl_hard_score",
@@ -1643,6 +1644,7 @@ class SpecoWorker(Worker):
                 "target_layer_ids",
                 "target_logprobs_position_start",
                 "target_logprobs_position_end",
+                "speco_window_loss_mask",
                 "global_step",
             ):
                 if key in sample:

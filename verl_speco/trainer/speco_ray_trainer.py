@@ -61,6 +61,12 @@ from verl_speco.integration.rollout_idle_events import (
     reserve_rollout_training_resources,
     request_rollout_training_reclaim,
 )
+from verl_speco.integration.oldlogprob_prefix_alignment import (
+    DSPARK_RESPONSE_WINDOW_CONTEXT_TOKENS,
+    PrefixWindow,
+    resolve_dspark_block_size,
+    unpack_response_mask,
+)
 from verl_speco.integration.oldlogprob_runtime import (
     OLD_LOGPROB_AUX_LAYER_ID_SPACE_KEY,
     OLD_LOGPROB_SOURCE_BATCH_INDICES_KEY,
@@ -5344,6 +5350,34 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             .strip()
             .upper()
         )
+        prefix_window = None
+        prefix_rows = int(training_cfg.get("oldlogprob_prefix_context_rows", 0))
+        if prefix_rows:
+            checkpoint_config = None
+            if "dspark_block_size" not in training_cfg:
+                draft_path = _get_nested(
+                    self._speco_drafter_config(), ("model_path",), None
+                )
+                checkpoint_config = self._speco_load_model_config(draft_path)
+            block_size = resolve_dspark_block_size(
+                training_cfg, (checkpoint_config or {}).get("block_size", 7)
+            )
+            response_rows = train_rows - prefix_rows
+            if (
+                algorithm != "DSPARK"
+                or not training_cfg.get("dspark_response_window_sampling", False)
+                or training_cfg.get("drafter_opd", {}).get("enable", False)
+                or training_cfg.get("use_logits", False)
+                or not 0 < prefix_rows <= DSPARK_RESPONSE_WINDOW_CONTEXT_TOKENS
+                or not 0 < block_size <= response_rows
+            ):
+                raise ValueError(
+                    "Old-logprob prefix capture requires DSpark response-window sampling, "
+                    f"1–{DSPARK_RESPONSE_WINDOW_CONTEXT_TOKENS} context rows, and "
+                    "hidden_state_window_tokens_per_sample large enough to fit the "
+                    "prefix and one full DSpark response block"
+                )
+            prefix_window = PrefixWindow(prefix_rows, response_rows)
         if algorithm == "DSPARK" or hard_enabled:
             collection_limit = int(
                 training_cfg.get("dspark_collect_samples_per_step", 80)
@@ -5387,7 +5421,19 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             prompt_len = int(
                 attention_mask[batch_idx, :prompt_width].detach().sum().item()
             )
-            if training_cfg.get("drafter_opd", {}).get("enable", False):
+            prefix_offsets = None
+            if prefix_window is not None:
+                assistant = unpack_response_mask(
+                    attention_mask[
+                        batch_idx,
+                        prompt_width : prompt_width
+                        + batch_tensors["responses"].size(1),
+                    ],
+                    None if response_mask is None else response_mask[batch_idx],
+                )
+                response_len = assistant.numel()
+                prefix_offsets = prefix_window.offsets(assistant, block_size)
+            elif training_cfg.get("drafter_opd", {}).get("enable", False):
                 response_len = int(
                     attention_mask[batch_idx, prompt_width:].detach().sum().item()
                 )
@@ -5404,7 +5450,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 continue
             if prompt_len <= 0:
                 continue
-            if response_len < hidden_rows:
+            if (
+                prefix_offsets.numel() == 0
+                if prefix_offsets is not None
+                else response_len < hidden_rows
+            ):
                 short_response_skipped += 1
                 continue
             stale = False
@@ -5429,6 +5479,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     "prompt_len": prompt_len,
                     "response_len": response_len,
                     "sample_key": sample_key,
+                    "prefix_offsets": prefix_offsets,
                     "request_id": request_ids[batch_idx],
                     "mean_accept_len": request_accept_lens[batch_idx],
                     "completion_index": request_completion_indices[batch_idx],
@@ -5470,18 +5521,30 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             if selected_count >= total_capacity or not owner_has_capacity(owner):
                 return False
             batch_idx = int(candidate["batch_idx"])
-            max_start_offset = max(int(candidate["response_len"]) - hidden_rows, 0)
-            if window_mode == "random":
-                random_offset = self._speco_hash_int(
+            offsets = candidate["prefix_offsets"]
+            max_start_offset = (
+                offsets.numel() - 1
+                if offsets is not None
+                else max(int(candidate["response_len"]) - hidden_rows, 0)
+            )
+            offset = (
+                self._speco_hash_int(
                     f"{candidate['sample_key']}:window", max_start_offset
                 )
+                if window_mode == "random"
+                else 0
+            )
+            if prefix_window is not None:
+                start, end = prefix_window.bounds(
+                    int(candidate["prompt_len"]) + int(offsets[offset])
+                )
             else:
-                random_offset = 0
-            start = max(int(candidate["prompt_len"]) - 1, 0) + random_offset
-            positions = torch.arange(start, start + hidden_rows, dtype=torch.long)
+                start = int(candidate["prompt_len"]) - 1 + offset
+                end = start + hidden_rows
+            positions = torch.arange(start, end, dtype=torch.long)
             collect_mask[batch_idx] = True
-            hidden_positions[batch_idx, :] = positions
-            hidden_position_mask[batch_idx, :] = True
+            hidden_positions[batch_idx, : positions.numel()] = positions
+            hidden_position_mask[batch_idx, : positions.numel()] = True
             owner_rank[batch_idx] = owner
             owner_counts[owner] += 1
             owner_token_counts[owner] += hidden_rows
@@ -5643,6 +5706,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             "prompt_lens": prompt_lens,
             "response_lens": response_lens,
             "hidden_rows": hidden_rows,
+            "prefix_window": prefix_window,
             "owner_count": owner_count,
             "eligible_owner_ranks": eligible_owner_ranks,
             "selected_count": selected_count,
@@ -5824,6 +5888,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         owner_rank = collect_plan["owner_rank"]
         prompt_lens = collect_plan["prompt_lens"]
         response_lens = collect_plan["response_lens"]
+        prefix_window = collect_plan.get("prefix_window")
         samples: list[dict[str, Any]] = []
         owners: list[int] = []
         request_mean_accept_len = collect_plan.get("request_mean_accept_len")
@@ -5906,6 +5971,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             prompt_len = int(prompt_lens[batch_idx])
             response_len = int(response_lens[batch_idx])
             valid_positions = hidden_positions[batch_idx].reshape(-1)
+            if prefix_window is not None:
+                valid_positions = valid_positions[
+                    collect_plan["hidden_position_mask"][batch_idx].reshape(-1)
+                ]
             valid_rows = int(valid_positions.numel())
             if valid_rows <= 0:
                 skipped_empty_positions += 1
@@ -5971,10 +6040,41 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     batch_idx, prompts.size(1) : prompts.size(1) + responses.size(1)
                 ].bool()
             prompt_ids = prompts[batch_idx][prompt_mask].detach().cpu()
-            response_ids = responses[batch_idx][response_mask].detach().cpu()
-            prompt_ids = prompt_ids[:prompt_len]
-            response_ids = response_ids[:response_len]
-            sample_input_ids = torch.cat([prompt_ids, response_ids], dim=0)
+            sample_loss_mask = None
+            if prefix_window is not None:
+                response_attention = attention_mask[
+                    batch_idx, prompts.size(1) : prompts.size(1) + responses.size(1)
+                ].bool()
+                response_ids = responses[batch_idx][response_attention].detach().cpu()
+                actor_ids = batch.batch["input_ids"][batch_idx][
+                    attention_mask[batch_idx].bool()
+                ]
+                sample_input_ids = torch.cat([prompt_ids, response_ids])
+                if (
+                    prompt_ids.numel() != prompt_len
+                    or response_ids.numel() != response_len
+                    or not torch.equal(sample_input_ids, actor_ids.detach().cpu())
+                ):
+                    raise RuntimeError(
+                        "DSpark prefix sample tokens differ from the unpadded actor input"
+                    )
+                assistant = (
+                    unpack_response_mask(response_attention, response_mask)
+                    .detach()
+                    .cpu()
+                )
+                sample_loss_mask = prefix_window.loss_mask(
+                    torch.cat(
+                        (torch.zeros_like(prompt_ids, dtype=torch.bool), assistant)
+                    ),
+                    valid_positions.detach().cpu(),
+                )
+            else:
+                prompt_ids = prompt_ids[:prompt_len]
+                response_ids = (
+                    responses[batch_idx][response_mask].detach().cpu()[:response_len]
+                )
+                sample_input_ids = torch.cat([prompt_ids, response_ids], dim=0)
             sample = {
                 "input_ids": sample_input_ids.unsqueeze(0),
                 "prompts": prompt_ids.unsqueeze(0),
@@ -5991,6 +6091,8 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     f"{response_len}:{int(valid_positions[0].item())}"
                 ),
             }
+            if sample_loss_mask is not None:
+                sample["speco_window_loss_mask"] = sample_loss_mask.unsqueeze(0)
             if opd_enabled:
                 traces = batch.non_tensor_batch.get(TRACE_KEY)
                 if traces is None or traces[batch_idx] is None:

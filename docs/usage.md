@@ -441,6 +441,23 @@ actor_rollout_ref.rollout.drafter.model_path=/path/to/drafter
 actor_rollout_ref.rollout.drafter.speculative_algorithm=EAGLE3
 ```
 
+### DSpark response-window sampling
+
+Set `actor_rollout_ref.rollout.drafter.training.dspark_response_window_sampling=true`
+and `packing.enable=false` in the same training config. This option supports
+DSpark. Each anchor sees at most 2,048 context tokens during training, and each
+layer keeps any smaller window from its checkpoint. Serving follows the draft
+checkpoint's attention settings. Use a checkpoint with attention windows at or
+below 2,048 when training and serving must see the same context length. Short
+response windows can use overlapping target blocks when the requested number of
+anchors does not fit at the configured spacing.
+
+For old-logprob capture, enable `collect_hidden_states_from_old_logprob` and set
+`oldlogprob_prefix_context_rows` to 1–2,048. Set
+`hidden_state_window_tokens_per_sample` to at least the prefix rows plus one
+`dspark_block_size` response block. For example, a 2,144-token budget with a
+2,048-token prefix leaves 96 supervised-window rows.
+
 ### DSpark Hard Sampling and Drafter Freeze
 
 Set these options under `actor_rollout_ref.rollout.drafter.training`.
