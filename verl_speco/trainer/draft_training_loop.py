@@ -49,6 +49,7 @@ from verl_speco.trainer.base_trainer import (
     DrafterBaseTrainer,
     resolve_drafter_strategy,
 )
+from verl_speco.trainer.checkpoint import all_ranks_true
 from verl_speco.trainer.draft_dataset import (
     DraftFeatureDataLoader,
     DraftFeatureDataLoaderConfig,
@@ -65,6 +66,18 @@ from verl_speco.trainer.standalone_batch_finalize import AsyncBatchFinalizer
 from verl_speco.trainer.standalone_data import (
     StandaloneLocalBatch,
     validate_standalone_training_source,
+)
+from verl_speco.trainer.standalone_eval import (
+    BEST_CHECKPOINT_DIRNAME,
+    BestCheckpointTracker,
+    build_validation_store_and_loader,
+    compute_eval_config_fingerprint,
+    parse_standalone_eval_config,
+    recover_best_checkpoint_directory,
+    restore_best_tracker_on_resume_across_ranks,
+    run_standalone_eval_step,
+    validate_eval_fingerprint_across_ranks,
+    validate_standalone_eval_config_across_ranks,
 )
 from verl_speco.trainer.standalone_prefetch import (
     StandalonePrefetchIterator,
@@ -1189,6 +1202,26 @@ async def _run_standalone_draft_training_async(
     _assert_standalone_layer_migration(trainer, getattr(backend, "model_type", None))
     max_steps = int(training_cfg.get("max_steps", training_cfg.get("step", 1000)) or 0)
     save_interval = int(training_cfg.get("save_interval_steps", 0) or 0)
+    eval_cfg_error: BaseException | None = None
+    eval_cfg = None
+    try:
+        eval_cfg = parse_standalone_eval_config(training_cfg)
+    except Exception as exc:  # noqa: BLE001 - synchronize parse errors across ranks
+        eval_cfg_error = exc
+    if not _all_ranks_true(eval_cfg_error is None, trainer.runtime_device):
+        if isinstance(eval_cfg_error, ValueError):
+            raise eval_cfg_error
+        raise ValueError(
+            "Standalone evaluation config validation failed on at least one rank"
+        ) from eval_cfg_error
+    validate_standalone_eval_config_across_ranks(
+        eval_cfg, training_cfg, rank=rank, device=trainer.runtime_device
+    )
+    best_tracker: BestCheckpointTracker | None = None
+    best_eval_restore: dict[str, Any] | None = None
+    last_eval_metrics: dict[str, float] | None = None
+    last_best_save: dict[str, Any] | None = None
+    last_evaluated_step = -1
     snapshot_interval = training_cfg.get("trainable_snapshot_interval_steps", 0)
     snapshot_max_bytes = training_cfg.get("trainable_snapshot_max_bytes", 0)
     if type(snapshot_interval) is not int or snapshot_interval < 0:
@@ -1211,9 +1244,18 @@ async def _run_standalone_draft_training_async(
     consumed_sequence_nos: set[int] = set()
     resume_metadata = None
     standalone_input_path = _standalone_input_path(config)
+    best_ckpt_dir = (
+        os.path.join(str(trainer.checkpoint_dir), BEST_CHECKPOINT_DIRNAME)
+        if getattr(trainer, "checkpoint_dir", None)
+        else None
+    )
     trainer._standalone_retention_protected = tuple(
         str(path)
-        for path in (drafter_cfg.get("model_path"), standalone_input_path)
+        for path in (
+            drafter_cfg.get("model_path"),
+            standalone_input_path,
+            best_ckpt_dir,
+        )
         if path
     )
     standalone_producer_shuffle = _standalone_producer_shuffle(config)
@@ -1731,6 +1773,164 @@ async def _run_standalone_draft_training_async(
                     close_timeout=prefetch_options["close_timeout"],
                 )
                 sample_source = device_prefetch
+        val_loader = None
+        if eval_cfg is not None:
+            current_stage = "open_val_feature_store"
+            val_store_error: BaseException | None = None
+            val_store = None
+            eval_config_fingerprint: str | None = None
+            try:
+                val_store, val_loader = build_validation_store_and_loader(
+                    eval_cfg, training_cfg, rank=rank, world_size=world_size
+                )
+                eval_config_fingerprint = compute_eval_config_fingerprint(
+                    eval_cfg, training_cfg, val_store=val_store
+                )
+            except Exception as exc:  # noqa: BLE001 - synchronize failure across ranks
+                val_store_error = exc
+            if not _all_ranks_true(val_store_error is None, trainer.runtime_device):
+                if val_store is not None:
+                    try:
+                        val_store.close()
+                    except Exception:  # noqa: BLE001 - do not mask startup failure
+                        logger.exception(
+                            "Failed to close validation store after startup failure"
+                        )
+                raise RuntimeError(
+                    "Validation feature store construction failed on at least one rank"
+                ) from val_store_error
+            trainer._standalone_val_store = val_store
+            assert eval_config_fingerprint is not None
+            validate_eval_fingerprint_across_ranks(
+                eval_config_fingerprint, rank=rank, device=trainer.runtime_device
+            )
+            best_tracker = BestCheckpointTracker(
+                eval_cfg.best_metric_name,
+                eval_cfg.best_metric_mode,
+                config_fingerprint=eval_config_fingerprint,
+            )
+            recover_error: BaseException | None = None
+            if (
+                rank == 0
+                and eval_cfg.save_best_checkpoint
+                and getattr(trainer, "checkpoint_dir", None)
+            ):
+                try:
+                    recover_best_checkpoint_directory(
+                        trainer.checkpoint_dir,
+                        directory_lease=getattr(
+                            trainer,
+                            "_standalone_checkpoint_directory_lease",
+                            None,
+                        ),
+                        require_lease=bool(
+                            training_cfg.get("checkpoint_directory_exclusive", False)
+                        ),
+                    )
+                except Exception as exc:  # noqa: BLE001 - sync failure across ranks
+                    recover_error = exc
+            if not _all_ranks_true(recover_error is None, trainer.runtime_device):
+                raise RuntimeError(
+                    "Best checkpoint startup recovery failed on rank 0"
+                ) from recover_error
+            should_restore_best = bool(
+                resume_enabled
+                and (resume_metadata is not None or initial_optimizer_step > 0)
+            )
+            restore_info = restore_best_tracker_on_resume_across_ranks(
+                best_tracker,
+                sidecar_state=(
+                    resume_metadata.get("eval_state")
+                    if resume_metadata is not None
+                    else None
+                ),
+                best_ckpt_dir=best_ckpt_dir,
+                save_best_checkpoint=eval_cfg.save_best_checkpoint,
+                rank=rank,
+                world_size=world_size,
+                device=trainer.runtime_device,
+                should_restore=should_restore_best,
+                sidecar_max_step=initial_optimizer_step,
+            )
+            restore_status = (
+                "skipped"
+                if restore_info.get("skipped")
+                else (restore_info.get("source") or "fresh")
+            )
+            best_eval_restore = {
+                **restore_info,
+                "status": restore_status,
+            }
+            if rank == 0:
+                logger.info(
+                    "[standalone rank=%s] best eval resume status=%s "
+                    "best_artifact_present=%s best_step=%s best_value=%s",
+                    rank,
+                    restore_status,
+                    bool(best_eval_restore.get("best_artifact_present", False)),
+                    best_tracker.best_step,
+                    best_tracker.best_value,
+                )
+
+        def _log_eval_metrics(eval_metrics: dict[str, float], eval_step: int) -> None:
+            if training_events is not None and rank == 0:
+                eval_event = {
+                    "kind": "training_metrics",
+                    "step": eval_step,
+                    "metrics": eval_metrics,
+                }
+                if batch_finalizer is not None:
+                    _submit_standalone_metrics(
+                        batch_finalizer, training_events, eval_event, tq_cfg
+                    )
+                else:
+                    training_events.put(eval_event)
+            else:
+                _log_standalone_tracking_metrics(
+                    standalone_trackers, eval_metrics, step=eval_step
+                )
+
+        def _before_best_save() -> None:
+            nonlocal current_stage
+            current_stage = "save_best_checkpoint"
+            if feature_store_type == "ray_reference":
+                _drain_batch_finalizer_across_ranks(
+                    batch_finalizer,
+                    trainer.runtime_device,
+                    timeout=commit_gate_timeout,
+                )
+            _sync_standalone_export_error(trainer, trainer.runtime_device)
+
+        def _run_periodic_eval(eval_step: int) -> None:
+            nonlocal last_eval_metrics, last_best_save
+            nonlocal last_evaluated_step, current_stage
+            assert (
+                eval_cfg is not None
+                and best_tracker is not None
+                and val_loader is not None
+            )
+            current_stage = "periodic_eval"
+            val_metrics, best_save = run_standalone_eval_step(
+                trainer,
+                val_loader,
+                eval_cfg,
+                best_tracker,
+                step=eval_step,
+                device=trainer.runtime_device,
+                rank=rank,
+                world_size=world_size,
+                log_metrics_fn=_log_eval_metrics,
+                before_best_save=_before_best_save,
+                rewrite_runtime_config=_rewrite_standalone_block_runtime_config,
+                wait_previous=_wait_standalone_finalization,
+            )
+            last_evaluated_step = eval_step
+            if val_metrics is not None:
+                last_eval_metrics = val_metrics
+            if best_save is not None:
+                last_best_save = best_save
+                _barrier()
+
         sample_iterator = iter(sample_source)
         while max_steps <= 0 or optimizer_step < max_steps:
             load_started = time.perf_counter()
@@ -2044,6 +2244,15 @@ async def _run_standalone_draft_training_async(
                     tracking_metrics,
                     step=optimizer_step,
                 )
+            if eval_cfg is not None and (
+                optimizer_step % eval_cfg.interval_steps == 0
+                or (
+                    eval_cfg.eval_on_final_step
+                    and max_steps > 0
+                    and optimizer_step >= max_steps
+                )
+            ):
+                _run_periodic_eval(optimizer_step)
             if snapshot_interval and optimizer_step % snapshot_interval == 0:
                 current_stage = "save_trainable_snapshot"
                 snapshot_started = time.perf_counter()
@@ -2099,6 +2308,11 @@ async def _run_standalone_draft_training_async(
                     data_progress=data_progress,
                     loader_config=file_loader_config,
                     input_fingerprint=resume_input_fingerprint,
+                    eval_state=(
+                        best_tracker.to_resume_state()
+                        if best_tracker is not None
+                        else None
+                    ),
                 )
                 if rank == 0:
                     logger.info(
@@ -2126,6 +2340,13 @@ async def _run_standalone_draft_training_async(
         # Catch an export failure reported after the last in-loop check, before
         # the final save can succeed and end the run as a silent partial export.
         _sync_standalone_export_error(trainer, trainer.runtime_device)
+        if (
+            eval_cfg is not None
+            and eval_cfg.eval_on_final_step
+            and successful_steps > 0
+            and optimizer_step != last_evaluated_step
+        ):
+            _run_periodic_eval(optimizer_step)
         final_save = bool(training_cfg.get("save_final_checkpoint", True))
         if final_save and successful_steps > 0 and optimizer_step != last_saved_step:
             current_stage = "save_final_checkpoint"
@@ -2156,6 +2377,9 @@ async def _run_standalone_draft_training_async(
                 data_progress=data_progress,
                 loader_config=file_loader_config,
                 input_fingerprint=resume_input_fingerprint,
+                eval_state=(
+                    best_tracker.to_resume_state() if best_tracker is not None else None
+                ),
             )
             if rank == 0:
                 logger.info(
@@ -2267,6 +2491,14 @@ async def _run_standalone_draft_training_async(
                 )
             else:
                 store.close()
+        val_store_close_error = None
+        val_store_handle = getattr(trainer, "_standalone_val_store", None)
+        if val_store_handle is not None:
+            try:
+                val_store_handle.close()
+            except Exception as error:  # noqa: BLE001 - still wait for checkpoint finalization
+                val_store_close_error = error
+                logger.exception("Failed to close validation feature store")
         finalization = getattr(trainer, "_standalone_finalization_event", None)
         checkpoint_wait_started = time.monotonic()
         checkpoint_wait_timeout = getattr(
@@ -2341,6 +2573,8 @@ async def _run_standalone_draft_training_async(
                 trainer, trainer.runtime_device, raise_on_error=False
             )
         )
+        if prefetch_cleanup_error is None and val_store_close_error is not None:
+            prefetch_cleanup_error = val_store_close_error
         all_ranks_clean = (
             original_error is None
             and prefetch_cleanup_error is None
@@ -2380,7 +2614,7 @@ async def _run_standalone_draft_training_async(
         if prefetch_cleanup_error is not None and original_error is None:
             raise prefetch_cleanup_error
 
-    return {
+    summary: dict[str, Any] = {
         "rank": rank,
         "world_size": world_size,
         "attempted_batches": attempted_batches,
@@ -2389,6 +2623,12 @@ async def _run_standalone_draft_training_async(
         "optimizer_steps_total": optimizer_step,
         "last_save": last_save_result,
     }
+    if eval_cfg is not None and best_tracker is not None:
+        summary["last_eval"] = last_eval_metrics
+        summary["best_eval"] = best_tracker.to_resume_state()
+        summary["last_best_save"] = last_best_save
+        summary["best_eval_restore"] = best_eval_restore
+    return summary
 
 
 def _build_backend(draft_config):
@@ -2641,6 +2881,7 @@ def _save_standalone_checkpoint(
     data_progress: dict[str, Any] | None = None,
     loader_config: dict[str, Any] | None = None,
     input_fingerprint: dict[str, Any] | None = None,
+    eval_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     # A Future becomes done before its callbacks finish. Do not overlap a new
     # save with the preceding sidecar/manifest publication or lose its error.
@@ -2673,6 +2914,7 @@ def _save_standalone_checkpoint(
                     data_progress=data_progress,
                     loader_config=loader_config,
                     input_fingerprint=input_fingerprint,
+                    eval_state=eval_state,
                 )
             else:
                 future = getattr(trainer, "_pending_full_checkpoint_future", None)
@@ -2688,6 +2930,7 @@ def _save_standalone_checkpoint(
                         data_progress=data_progress,
                         loader_config=loader_config,
                         input_fingerprint=input_fingerprint,
+                        eval_state=eval_state,
                     )
         return result
 
@@ -2732,6 +2975,7 @@ def _save_standalone_checkpoint(
                 data_progress=data_progress,
                 loader_config=loader_config,
                 input_fingerprint=input_fingerprint,
+                eval_state=eval_state,
             )
     elif future is not None and not defer_finalization:
         _attach_standalone_finalizer(
@@ -2745,6 +2989,7 @@ def _save_standalone_checkpoint(
             data_progress=data_progress,
             loader_config=loader_config,
             input_fingerprint=input_fingerprint,
+            eval_state=eval_state,
         )
     return {
         "saved": future is not None,
@@ -2814,6 +3059,7 @@ def _save_standalone_checkpoint_across_ranks(
     data_progress: dict[str, Any] | None = None,
     loader_config: dict[str, Any] | None = None,
     input_fingerprint: dict[str, Any] | None = None,
+    eval_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Publish only after every rank reports that its save phase returned."""
     result: dict[str, Any] = {}
@@ -2889,6 +3135,7 @@ def _save_standalone_checkpoint_across_ranks(
                 data_progress=data_progress,
                 loader_config=loader_config,
                 input_fingerprint=input_fingerprint,
+                eval_state=eval_state,
             )
             if wait:
                 _finalize_standalone_checkpoint_files(trainer, result["path"], **kwargs)
@@ -2960,6 +3207,7 @@ def _finalize_standalone_checkpoint(
     data_progress: dict[str, Any] | None = None,
     loader_config: dict[str, Any] | None = None,
     input_fingerprint: dict[str, Any] | None = None,
+    eval_state: dict[str, Any] | None = None,
 ) -> None:
     try:
         completed_future.result()
@@ -2995,6 +3243,7 @@ def _finalize_standalone_checkpoint(
             data_progress=data_progress,
             loader_config=loader_config,
             input_fingerprint=input_fingerprint,
+            eval_state=eval_state,
         )
     except Exception as exc:  # noqa: BLE001
         logger.exception(
@@ -3017,6 +3266,7 @@ def _finalize_standalone_checkpoint_files(
     data_progress: dict[str, Any] | None = None,
     loader_config: dict[str, Any] | None = None,
     input_fingerprint: dict[str, Any] | None = None,
+    eval_state: dict[str, Any] | None = None,
 ) -> None:
     """Commit standalone-only files before publishing a managed checkpoint.
 
@@ -3065,6 +3315,7 @@ def _finalize_standalone_checkpoint_files(
         data_progress=data_progress,
         loader_config=loader_config,
         input_fingerprint=input_fingerprint,
+        eval_state=eval_state,
     )
     retention_keep = getattr(trainer, "_standalone_retention_keep_last", 0)
     if retention_keep:
@@ -3155,6 +3406,7 @@ def _save_resume_sidecar(
     data_progress: dict[str, Any] | None = None,
     loader_config: dict[str, Any] | None = None,
     input_fingerprint: dict[str, Any] | None = None,
+    eval_state: dict[str, Any] | None = None,
 ) -> None:
     if consumed_snapshot is None or step is None or input_path is None:
         if expected_input_identity is not None or lease_snapshot_sha256 is not None:
@@ -3176,6 +3428,7 @@ def _save_resume_sidecar(
         data_progress=data_progress,
         loader_config=loader_config,
         input_fingerprint=input_fingerprint,
+        eval_state=eval_state,
     )
 
 
@@ -4199,12 +4452,7 @@ def _max_across_ranks_int(value: int, device: torch.device) -> int:
     return int(maximum.item())
 
 
-def _all_ranks_true(value: bool, device: torch.device) -> bool:
-    if not dist.is_initialized() or dist.get_world_size() <= 1:
-        return bool(value)
-    ready = torch.tensor(1 if value else 0, dtype=torch.int32, device=device)
-    dist.all_reduce(ready, op=dist.ReduceOp.MIN)
-    return bool(ready.item())
+_all_ranks_true = all_ranks_true
 
 
 def _max_across_ranks_float(value: float, device: torch.device) -> float:

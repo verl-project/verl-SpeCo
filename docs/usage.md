@@ -1,6 +1,6 @@
 # verl-SpeCo Usage Guide
 
-Last updated: 11/28/2026
+Last updated: 12/07/2026
 
 Use the version and runtime guidance below to install SpeCo and run online co-training or standalone drafter training. For the project overview and architecture, see the [README](../README.md).
 
@@ -884,6 +884,140 @@ SPECO_VLLM_ENDPOINTS='[http://<host>:<port>/v1]' \
 Directly using `/tmp/leases.sqlite` or a group-readable shared job directory is
 rejected. Create a private subdirectory instead of changing permissions on a shared directory.
 Keep unresolved journals for fencing/reconciliation before reusing their paths.
+
+### Periodic Validation and Best-Checkpoint Saving
+
+Standalone drafter training supports opt-in periodic evaluation on a fixed offline
+feature store (`torch_shard`, `vllm_safetensors`, or `safetensors`) and best-checkpoint
+export under `<checkpoint_dir>/best`. All options live under
+`actor_rollout_ref.rollout.drafter.training`:
+
+```bash
+python -m verl_speco.draft_train_launcher \
+  actor_rollout_ref.rollout.drafter.checkpoint_path=/path/to/drafter-ckpts \
+  actor_rollout_ref.rollout.drafter.training.feature_store.path=/path/to/train-store \
+  actor_rollout_ref.rollout.drafter.training.eval_interval_steps=100 \
+  actor_rollout_ref.rollout.drafter.training.eval_on_final_step=true \
+  actor_rollout_ref.rollout.drafter.training.eval_max_batches=0 \
+  actor_rollout_ref.rollout.drafter.training.val_feature_store.type=torch_shard \
+  actor_rollout_ref.rollout.drafter.training.val_feature_store.path=/path/to/val-store \
+  actor_rollout_ref.rollout.drafter.training.save_best_checkpoint=true \
+  actor_rollout_ref.rollout.drafter.training.best_metric_name=val/loss \
+  actor_rollout_ref.rollout.drafter.training.best_metric_mode=min
+```
+
+Key behaviors and constraints:
+
+- **Master switch**: `eval_interval_steps=0` (default) disables all validation —
+  including `eval_on_final_step` — with zero extra dataset open or runtime overhead.
+  `eval_on_final_step` only takes effect when `eval_interval_steps > 0`.
+- **Fail-fast validation store checks & fingerprint granularity**:
+  `val_feature_store.path` must point to an existing, non-empty offline store directory
+  (at least `world_size` samples) distinct from `feature_store.path`. Startup validates
+  the manifest and referenced shard files before read-side filtering:
+  - `torch_shard` checks every referenced shard in `manifest.jsonl` (`O(shards)` `stat()`
+    calls per rank — negligible with the default `max_samples_per_shard=1024`, but avoid
+    tiny values such as `max_samples_per_shard=1` on large validation sets to prevent
+    startup `stat()` overhead).
+  - `vllm_safetensors`/`safetensors` checks only a bounded initial prefix covering at
+    least `world_size` samples to avoid `O(N)` `stat()` storms; missing or corrupted
+    shards later in the manifest (including tail shards in non-rank-0 slices) are not
+    caught at startup and instead surface during the evaluation pass according to
+    `on_error` and `max_consecutive_errors`.
+  All ranks must agree on the validation settings and store fingerprint. The eval
+  fingerprint hashes `manifest.jsonl`, `metadata.json`, store type/path, and evaluation
+  config — it is a structural manifest/metadata fingerprint rather than a full
+  tensor-content hash, so in-place tensor edits without manifest updates are not
+  detected. If an evaluation pass produces zero usable samples/tokens on an unfiltered
+  store, due to shard read errors, or due to non-step-window read-side filters
+  (`min_supervised_tokens`, `strict_token_alignment`), validation fails fast with a
+  `RuntimeError` across all ranks instead of silently skipping `best/` updates. By
+  contrast, when step-window filtering (`min_sample_step` or `max_sample_step`) is
+  configured, zero shard read errors occurred during the pass (`read_errors` delta is 0),
+  and the store has readable usable samples that temporarily fall outside the step window
+  on an early eval step, validation logs a warning and skips that evaluation and `best/`
+  update cleanly without aborting training (if any shard read error occurs on an empty
+  step-window pass, validation still fails fast with `RuntimeError`; when `on_error=skip`
+  skips partial tail/shard read errors while other batches remain usable, validation logs
+  an explicit warning with the skipped error count — use `on_error=raise` for immediate
+  failure on strict validation sets).
+- **`best/` is inference-only (artifact-first & rollback-safe resume)**:
+  `<checkpoint_dir>/best` contains only exported drafter weights, config, and
+  `metadata.json` (no optimizer DCP, `trainer_state`, or `standalone_integrity.json`).
+  Always resume training from a `draft_step_*` checkpoint. Best-tracker restoration runs
+  only on genuine resume (`resume_trainer_state_from_checkpoint=true` with a loaded
+  `standalone_resume.json` sidecar or restored `optimizer_steps_total > 0`), with the
+  resume entry decision synchronized across all ranks so asymmetric sidecar state fails
+  fast without hanging; a fresh run initialized from a pretrained `model_path` establishes
+  its own best baseline rather than inheriting an old run's `best/` if `checkpoint_dir` is
+  reused (using a dedicated `checkpoint_dir` per experiment is still recommended). Sidecar
+  and disk-artifact bounds are handled separately on resume:
+  - **Sidecar consistency**: `standalone_resume.json` `eval_state.best_step` is validated
+    against the resumed `initial_optimizer_step` (including step `0`); any sidecar entry
+    with `best_step > initial_optimizer_step` is ignored as internally inconsistent with
+    that checkpoint.
+  - **Disk `best/` on rollback (`save_best_checkpoint=true`)**: an artifact-first policy
+    applies — a structurally complete, metric- and fingerprint-compatible
+    `best/metadata.json` on disk is the authoritative baseline (even if the resume sidecar
+    recorded a better metric not backed by `best/`), and is **preserved by default even
+    when `best/metadata.json` records a historical `step > initial_optimizer_step`** (for
+    example, rolling back to `draft_step_5` while `<checkpoint_dir>/best` holds an earlier
+    run's superior step-8 checkpoint) so a worse post-rollback evaluation cannot overwrite
+    the historical `best/`. To start a fresh `best/` baseline on a rolled-back branch, use
+    a new `checkpoint_dir` (recommended) or remove `<checkpoint_dir>/best` before resuming
+    (programmatic callers can also pass `max_disk_best_step` to
+    `restore_best_tracker_on_resume()`). If `best/` is missing or invalid on disk, the
+    tracker resets so the next evaluation recreates `best/`.
+  - **Canonical `best/metadata.json` schema**: `best/` validation requires canonical
+    lowercase `best_metric_mode` (`"min"` or `"max"`) alongside `best_metric_name`,
+    `best_metric_value`, and `step`. Every `best/` exported by standalone validation
+    writes these canonical fields; any legacy or hand-crafted `best/` missing
+    `best_metric_mode` (or using non-canonical casing) is treated as invalid during
+    recovery and resume so the tracker resets and the next validation exports a conformant
+    `best/` (or backfill `"best_metric_mode": "min"|"max"` in `best/metadata.json` before
+    resuming).
+  - When `save_best_checkpoint=false`, resume restores the tracker from the validated
+    resume sidecar (`best_step <= initial_optimizer_step`) and leaves any existing `best/`
+    on disk untouched. Startup logs and `summary["best_eval_restore"]` record the restore
+    status (`disk_best`, `sidecar`, `skipped`, or `fresh`).
+- **Directory replacement, crash recovery & exclusive ownership**: `best/` is updated
+  via same-filesystem directory rename with backup (`best -> .best.prev.<id>`,
+  `staging -> best`), not a cross-filesystem atomic swap. Do not concurrently share the
+  same `checkpoint_dir` across independent training runs (set
+  `checkpoint_directory_exclusive=true` to enforce exclusive ownership).
+  `recover_best_checkpoint_directory()` runs on startup when standalone validation is
+  enabled (`eval_interval_steps > 0` with `save_best_checkpoint=true`): it verifies
+  checkpoint directory lease ownership (skipping destructive cleanup if another run's
+  `.standalone-checkpoint-owner` marker is present or the current run's exclusive lease
+  cannot be verified), deletes incomplete/corrupt `.best.tmp.*` staging directories,
+  follows a conservative published-`best/`-first policy (because `best/` does not carry
+  `standalone_integrity.json` per-file checksums): valid complete `.best.tmp.*` and
+  `.best.prev.*` candidates (requiring `best_metric_name`, `best_metric_value`, `step`,
+  and in-root EP slices) are promoted **only** when `best/` is missing or invalid, while
+  any remaining `.best.tmp.*`/`.best.prev.*` leftovers — including complete `.best.tmp.*`
+  staging directories when `best/` is already valid — are cleaned as stale. `best/` is
+  protected from `checkpoint_retention_*` pruning.
+- **Expert parallelism (`DSV4_DSPARK` with `dsv4_dspark_enable_ep=true`)**: every EP
+  rank writes `ep_experts/rank_<r>.pt` into the shared staging directory and all ranks
+  synchronize success before `best/` is published; `best/metadata.json` records
+  `ep_experts` metadata so missing or zero-byte EP slices fail validation. All ranks
+  must share access to `checkpoint_dir`. Note that `best/` does not write
+  `standalone_integrity.json` and EP slice validation checks presence and non-emptiness
+  (not per-file checksums; an integrity manifest may be added in the future). Before
+  serving an EP `best/` checkpoint, merge the per-rank expert slices with
+  `python -m verl_speco.tools.convert_checkpoint --in <checkpoint_dir>/best --ep-experts-dir <checkpoint_dir>/best/ep_experts --out <merged_dir>`.
+- **Metric semantics & non-finite guards**: `val/loss` is token-weighted over the full
+  validation pass (`sum(weighted_loss) / sum(tokens)`), whereas training step losses
+  (for example `dspark/loss`) are per-step means (`sums / steps`). Any non-finite
+  validation batch sets `val/loss=NaN`, `val/valid=0`, and `val/nonfinite_batches > 0`,
+  suppressing best-checkpoint updates regardless of `best_metric_name`.
+- **I/O and streaming pipeline considerations**: when a step triggers both a new `best/`
+  export and a scheduled `draft_step_*` checkpoint, both perform a full model state-dict
+  export; stagger `eval_interval_steps` and `save_interval_steps` for large drafters if
+  peak memory or disk I/O is tight. In `ray_reference` or `tq` streaming runs,
+  validation pauses all training ranks synchronously across the validation pass — use
+  `eval_max_batches` to bound pause duration and size Producer/Consumer queue and
+  timeout budgets accordingly.
 
 ## Configuration
 

@@ -479,7 +479,13 @@ class TorchShardFeatureStore:
         self.strict_schema = bool(strict_schema)
         self.read_only = bool(read_only)
         self.shard_prefix = str(shard_prefix or "shard")
-        self.path.mkdir(parents=True, exist_ok=True)
+        if self.read_only:
+            if not self.path.is_dir():
+                raise FileNotFoundError(
+                    f"Feature store directory does not exist: {self.path}"
+                )
+        else:
+            self.path.mkdir(parents=True, exist_ok=True)
         self.manifest_path = self.path / MANIFEST_NAME
         self.metadata_path = self.path / METADATA_NAME
         self.metadata = {

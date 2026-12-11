@@ -434,6 +434,9 @@ def _select_standalone_tracking_metrics(metrics: dict[str, float]) -> dict[str, 
         for key in keys
         if key in metrics and math.isfinite(float(metrics[key]))
     }
+    for key, value in metrics.items():
+        if key.startswith("val/") and math.isfinite(float(value)):
+            selected[key] = float(value)
     wait_metric = "perf/batch_ready_wait_time"
     if all(
         key in selected for key in ("perf/step_time", wait_metric, "perf/train_time")
