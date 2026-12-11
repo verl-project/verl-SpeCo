@@ -25,8 +25,10 @@ from verl.utils.device import get_device_id, get_device_name
 from verl_speco.backends.lk_loss import (
     adaptive_diagnostics_to_rows,
     adaptive_hybrid_acceptance_loss,
+    full_vocab_subset_log_probs,
     full_vocab_subset_probs,
     negative_log_acceptance_loss,
+    negative_log_overlap_loss,
 )
 from verl_speco.backends.lr_scheduler import build_drafter_lr_scheduler
 from verl_speco.backends.optimizers import build_drafter_optimizer
@@ -412,6 +414,53 @@ def _target_topk_to_draft_ids(
     draft_ids = target_to_draft[safe_token_ids]
     draft_ids = torch.where(in_draft_vocab, draft_ids, torch.zeros_like(draft_ids))
     return draft_ids, in_draft_vocab
+
+
+def _draft_vocab_accuracy_counts(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    t2d: torch.Tensor,
+    d2t: torch.Tensor,
+    position_mask: torch.Tensor,
+    *,
+    topk: int = 5,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Count true-token hits, treating labels outside the draft vocab as misses.
+
+    ``logits`` are over the draft vocabulary while ``labels`` are target-vocab
+    token IDs. Comparing draft/draft argmax (or target/draft argmax) would count
+    an OOV label as correct whenever the draft matches a restricted target
+    distribution. Serving semantics require the real token, so map the draft
+    prediction through ``d2t`` and reject labels whose ``t2d`` bit is false.
+    """
+
+    target_vocab_size = int(t2d.numel())
+    safe_labels = labels.clamp(min=0, max=max(target_vocab_size - 1, 0))
+    in_vocab = (labels >= 0) & (labels < target_vocab_size) & t2d[safe_labels]
+    draft_to_target = torch.arange(
+        d2t.numel(), device=logits.device, dtype=torch.long
+    ) + d2t.to(logits.device, dtype=torch.long)
+    draft_top1 = logits.argmax(dim=-1)
+    draft_target_top1 = draft_to_target[draft_top1]
+    top1_correct = (
+        ((draft_target_top1 == labels) & in_vocab & position_mask).float().sum()
+    )
+    if topk > 1:
+        draft_topk = logits.topk(min(int(topk), logits.size(-1)), dim=-1).indices
+        draft_target_topk = draft_to_target[draft_topk]
+        topk_correct = (
+            (
+                (
+                    (draft_target_topk == labels.unsqueeze(-1)) & in_vocab.unsqueeze(-1)
+                ).any(dim=-1)
+                & position_mask
+            )
+            .float()
+            .sum()
+        )
+    else:
+        topk_correct = top1_correct
+    return top1_correct, topk_correct
 
 
 def _sparse_restricted_topk_cross_entropy(
@@ -1092,10 +1141,10 @@ class Eagle3TrainerBackend:
         lk_loss_type = str(
             self.config.rollout.drafter.training.get("eagle3_lk_loss_type", "alpha")
         ).lower()
-        if lk_loss_type not in {"alpha", "adaptive_hybrid"}:
+        if lk_loss_type not in {"alpha", "adaptive_hybrid", "neg_log_overlap"}:
             raise ValueError(
-                "eagle3_lk_loss_type must be 'alpha' or 'adaptive_hybrid', "
-                f"got {lk_loss_type!r}"
+                "eagle3_lk_loss_type must be 'alpha', 'adaptive_hybrid' or "
+                f"'neg_log_overlap', got {lk_loss_type!r}"
             )
         lk_hybrid_eta = float(
             self.config.rollout.drafter.training.get("eagle3_lk_hybrid_eta", 3.0)
@@ -1138,6 +1187,7 @@ class Eagle3TrainerBackend:
         ttt_length = int(self.config.rollout.drafter.training.get("ttt_length", 1))
         if ttt_length < 1:
             raise ValueError(f"EAGLE3 ttt_length must be >= 1, got {ttt_length}")
+        diagnostics_enabled = logger.isEnabledFor(logging.DEBUG)
         draft_model = model.module if hasattr(model, "module") else model
 
         # Forward pass
@@ -1154,6 +1204,7 @@ class Eagle3TrainerBackend:
         all_step_position_mask = outputs["position_masks"]
         target_scores = None
         target_topk_logprobs_for_loss = None
+        metric_input_ids = input_ids
 
         # Gather outputs if using Ulysses SP
         if getattr(self, "use_ulysses_sp", False):
@@ -1178,6 +1229,14 @@ class Eagle3TrainerBackend:
                 ).unsqueeze(0)
                 for m in all_step_position_mask
             ]
+
+            if diagnostics_enabled:
+                metric_input_ids = gather_outputs_and_unpad(
+                    input_ids.squeeze(0),
+                    gather_dim=0,
+                    unpad_dim=0,
+                    padding_size=_current_pad_size,
+                ).unsqueeze(0)
 
             loss_mask = gather_outputs_and_unpad(
                 loss_mask.squeeze(0),
@@ -1279,15 +1338,33 @@ class Eagle3TrainerBackend:
                 "p_weight": 0.0,
             }
         # With Ulysses SP, logits and masks are gathered back to full sequence
-        # length above, while input_ids remains the local SP slice. Use the
-        # actual logits length for target/mask alignment.
+        # length above, so metric_input_ids is gathered too. Use the actual
+        # logits length for target/mask/label alignment.
         seq_length = all_step_logits[0].shape[1]
         target_device = all_step_logits[0].device
         if loss_mask.device != target_device:
             loss_mask = loss_mask.to(target_device)
+        # TTT step ``idx`` supervises x[p + idx + 2]; the shifted batch stores
+        # x[p + 1] at input row p, so label_source[j] = input_ids[j + 1].
+        # The label mapping is diagnostics-only; keep the hot path free of the
+        # extra gather/index work (and of any dependency on d2t) above DEBUG.
+        if diagnostics_enabled:
+            label_source = torch.full(
+                (metric_input_ids.size(0), seq_length + length),
+                -1,
+                dtype=torch.long,
+                device=target_device,
+            )
+            available_inputs = min(metric_input_ids.size(1), seq_length + 1)
+            if available_inputs > 1:
+                label_source[:, : available_inputs - 1] = metric_input_ids[
+                    :, 1:available_inputs
+                ].to(target_device)
+            target_to_draft_mask = draft_model.t2d.to(target_device, dtype=torch.bool)
 
         target_p_padded = None
         target_lk_p_padded = None
+        target_lk_logp_padded = None
         target_position_mask_padded = None
         target_topk_logprobs_padded = None
         sparse_loss_mask_padded = None
@@ -1321,14 +1398,24 @@ class Eagle3TrainerBackend:
                 )
             )
             if lk_loss_alpha > 0:
-                target_lk_p_padded = self._compute_target_acceptance_p_padded(
-                    target_scores=target_scores,
-                    target_logz=cast(torch.Tensor, target_logz),
-                    t2d=draft_model.t2d,
-                    loss_mask=loss_mask,
-                    length=length,
-                    temperature=lk_temperature,
-                )
+                if lk_loss_type == "neg_log_overlap":
+                    target_lk_logp_padded = self._compute_target_acceptance_logp_padded(
+                        target_scores=target_scores,
+                        target_logz=cast(torch.Tensor, target_logz),
+                        t2d=draft_model.t2d,
+                        loss_mask=loss_mask,
+                        length=length,
+                        temperature=lk_temperature,
+                    )
+                else:
+                    target_lk_p_padded = self._compute_target_acceptance_p_padded(
+                        target_scores=target_scores,
+                        target_logz=cast(torch.Tensor, target_logz),
+                        t2d=draft_model.t2d,
+                        loss_mask=loss_mask,
+                        length=length,
+                        temperature=lk_temperature,
+                    )
             # Clean up large tensors to free memory
             del target_scores
 
@@ -1408,7 +1495,6 @@ class Eagle3TrainerBackend:
         # The per-step quality stats below are log-only, and every one of them
         # forces a device sync. Collect them only when the log will be emitted,
         # matching how the EAGLE-1/2 backend gates the same diagnostics.
-        diagnostics_enabled = logger.isEnabledFor(logging.DEBUG)
 
         # Preprocess shifted targets
         for idx in range(length):
@@ -1467,43 +1553,64 @@ class Eagle3TrainerBackend:
                 )
                 per_token_ploss = per_token_ce_loss * ce_loss_alpha
                 if lk_loss_alpha > 0:
-                    target_lk_p = target_lk_p_padded[
-                        :, idx : idx + seq_length, :
-                    ].contiguous()
-                    draft_lk_p = torch.softmax(logits.float() / lk_temperature, dim=-1)
-                    if lk_loss_type == "adaptive_hybrid":
-                        target_lk_mass = target_lk_p.sum(dim=-1, keepdim=True)
-                        target_kl_p = target_lk_p / target_lk_mass.clamp_min(
-                            torch.finfo(torch.float32).tiny
-                        )
-                        per_token_lk_loss, lk_diagnostics = (
-                            adaptive_hybrid_acceptance_loss(
-                                draft_probs=draft_lk_p,
-                                target_acceptance_probs=target_lk_p,
-                                target_kl_probs=target_kl_p,
-                                position_mask=valid_position,
-                                eta=lk_hybrid_eta,
-                            )
-                        )
-                        if log_adaptive_telemetry:
-                            adaptive_lk_step_stats.append((idx, lk_diagnostics))
-                        if lk_metric_sums:
-                            count = valid_position.float().sum().detach()
-                            lk_metric_sums["lk_diagnostic_token_count"] += count
-                            for key in ("acceptance", "kl_weight", "forward_kl", "tv"):
-                                lk_metric_sums[f"lk_{key}_sum"] += (
-                                    lk_diagnostics[key].detach() * count
-                                )
-                    else:
-                        per_token_lk_loss = negative_log_acceptance_loss(
-                            draft_lk_p,
-                            target_lk_p,
+                    if lk_loss_type == "neg_log_overlap":
+                        target_lk_logp = target_lk_logp_padded[
+                            :, idx : idx + seq_length, :
+                        ].contiguous()
+                        per_token_lk_loss = negative_log_overlap_loss(
+                            F.log_softmax(logits.float() / lk_temperature, dim=-1),
+                            target_lk_logp,
                         )
                         per_token_lk_loss = torch.where(
                             valid_position,
                             per_token_lk_loss,
                             torch.zeros_like(per_token_lk_loss),
                         )
+                    else:
+                        target_lk_p = target_lk_p_padded[
+                            :, idx : idx + seq_length, :
+                        ].contiguous()
+                        draft_lk_p = torch.softmax(
+                            logits.float() / lk_temperature, dim=-1
+                        )
+                        if lk_loss_type == "adaptive_hybrid":
+                            target_lk_mass = target_lk_p.sum(dim=-1, keepdim=True)
+                            target_kl_p = target_lk_p / target_lk_mass.clamp_min(
+                                torch.finfo(torch.float32).tiny
+                            )
+                            per_token_lk_loss, lk_diagnostics = (
+                                adaptive_hybrid_acceptance_loss(
+                                    draft_probs=draft_lk_p,
+                                    target_acceptance_probs=target_lk_p,
+                                    target_kl_probs=target_kl_p,
+                                    position_mask=valid_position,
+                                    eta=lk_hybrid_eta,
+                                )
+                            )
+                            if log_adaptive_telemetry:
+                                adaptive_lk_step_stats.append((idx, lk_diagnostics))
+                            if lk_metric_sums:
+                                count = valid_position.float().sum().detach()
+                                lk_metric_sums["lk_diagnostic_token_count"] += count
+                                for key in (
+                                    "acceptance",
+                                    "kl_weight",
+                                    "forward_kl",
+                                    "tv",
+                                ):
+                                    lk_metric_sums[f"lk_{key}_sum"] += (
+                                        lk_diagnostics[key].detach() * count
+                                    )
+                        else:
+                            per_token_lk_loss = negative_log_acceptance_loss(
+                                draft_lk_p,
+                                target_lk_p,
+                            )
+                            per_token_lk_loss = torch.where(
+                                valid_position,
+                                per_token_lk_loss,
+                                torch.zeros_like(per_token_lk_loss),
+                            )
                     if lk_metric_sums:
                         lk_metric_sums["lk_loss_sum"] += (
                             per_token_lk_loss.detach().sum()
@@ -1514,7 +1621,6 @@ class Eagle3TrainerBackend:
                     per_token_ploss = per_token_ploss + (
                         per_token_lk_loss * lk_loss_alpha
                     )
-                target_top1 = target_p.argmax(dim=-1)
             if diagnostics_enabled and (
                 base_valid_position.any()
                 and not valid_position[base_valid_position].all()
@@ -1526,32 +1632,17 @@ class Eagle3TrainerBackend:
                 )
             with torch.no_grad():
                 if diagnostics_enabled and valid_position.any():
-                    draft_top1 = logits.argmax(dim=-1)
-                    step_top1_correct = (
-                        (draft_top1[valid_position] == target_top1[valid_position])
-                        .float()
-                        .sum()
+                    step_labels = label_source[:, idx : idx + seq_length]
+                    step_top1_correct, step_topk_correct = _draft_vocab_accuracy_counts(
+                        logits,
+                        step_labels,
+                        target_to_draft_mask,
+                        draft_model.d2t,
+                        valid_position,
+                        topk=quality_topk,
                     )
                     quality_top1_correct += step_top1_correct
-                    if quality_topk > 1:
-                        draft_topk = logits.topk(quality_topk, dim=-1).indices
-                        step_topk_correct = (
-                            (
-                                draft_topk[valid_position]
-                                == target_top1[valid_position].unsqueeze(-1)
-                            )
-                            .any(dim=-1)
-                            .float()
-                            .sum()
-                        )
-                        quality_topk_correct += step_topk_correct
-                    else:
-                        step_topk_correct = (
-                            (draft_top1[valid_position] == target_top1[valid_position])
-                            .float()
-                            .sum()
-                        )
-                        quality_topk_correct += step_topk_correct
+                    quality_topk_correct += step_topk_correct
                     step_tokens = valid_position.float().sum()
                     quality_tokens += step_tokens
                     if collect_diagnostics:
@@ -1698,6 +1789,50 @@ class Eagle3TrainerBackend:
 
             return target_p_padded, position_mask_padded
 
+    def _target_acceptance_inputs(
+        self,
+        target_scores,
+        target_logz,
+        t2d,
+        loss_mask,
+    ):
+        """Normalize LK target inputs and build a finite-row mask."""
+
+        loss_mask = loss_mask.to(device=target_scores.device)
+        t2d = t2d.to(device=target_scores.device, dtype=torch.bool)
+        if target_scores.size(-1) == t2d.numel():
+            target_subset_scores = target_scores[..., t2d]
+        elif target_scores.size(-1) == int(t2d.sum().detach().item()):
+            target_subset_scores = target_scores
+        else:
+            raise ValueError(
+                "EAGLE3 target score vocab size mismatch for LK loss: "
+                f"target_scores={target_scores.size(-1)}, target_vocab={t2d.numel()}"
+            )
+        finite_target_mask = torch.isfinite(target_subset_scores).any(dim=-1)
+        finite_target_mask &= torch.isfinite(target_logz)
+        finite_target_mask &= loss_mask.to(dtype=torch.bool)
+        safe_scores = torch.where(
+            torch.isfinite(target_subset_scores),
+            target_subset_scores.float(),
+            torch.full_like(
+                target_subset_scores.float(), torch.finfo(torch.float32).min
+            ),
+        )
+        safe_scores = torch.where(
+            finite_target_mask.unsqueeze(-1),
+            safe_scores,
+            torch.zeros_like(safe_scores),
+        )
+        safe_logz = torch.where(
+            finite_target_mask,
+            target_logz.float(),
+            torch.full_like(
+                target_logz.float(), math.log(max(int(safe_scores.size(-1)), 1))
+            ),
+        )
+        return safe_scores, safe_logz, finite_target_mask
+
     def _compute_target_acceptance_p_padded(
         self,
         target_scores,
@@ -1708,38 +1843,11 @@ class Eagle3TrainerBackend:
         temperature=1.0,
     ):
         with torch.no_grad():
-            loss_mask = loss_mask.to(device=target_scores.device)
-            t2d = t2d.to(device=target_scores.device, dtype=torch.bool)
-            if target_scores.size(-1) == t2d.numel():
-                target_subset_scores = target_scores[..., t2d]
-            elif target_scores.size(-1) == int(t2d.sum().detach().item()):
-                target_subset_scores = target_scores
-            else:
-                raise ValueError(
-                    "EAGLE3 target score vocab size mismatch for LK loss: "
-                    f"target_scores={target_scores.size(-1)}, target_vocab={t2d.numel()}"
-                )
-            finite_target_mask = torch.isfinite(target_subset_scores).any(dim=-1)
-            finite_target_mask &= torch.isfinite(target_logz)
-            finite_target_mask &= loss_mask.to(dtype=torch.bool)
-            safe_scores = torch.where(
-                torch.isfinite(target_subset_scores),
-                target_subset_scores.float(),
-                torch.full_like(
-                    target_subset_scores.float(), torch.finfo(torch.float32).min
-                ),
-            )
-            safe_scores = torch.where(
-                finite_target_mask.unsqueeze(-1),
-                safe_scores,
-                torch.zeros_like(safe_scores),
-            )
-            safe_logz = torch.where(
-                finite_target_mask,
-                target_logz.float(),
-                torch.full_like(
-                    target_logz.float(), math.log(max(int(safe_scores.size(-1)), 1))
-                ),
+            safe_scores, safe_logz, finite_target_mask = self._target_acceptance_inputs(
+                target_scores=target_scores,
+                target_logz=target_logz,
+                t2d=t2d,
+                loss_mask=loss_mask,
             )
             target_probs = full_vocab_subset_probs(
                 safe_scores,
@@ -1763,6 +1871,46 @@ class Eagle3TrainerBackend:
                 value=0.0,
             )
             return target_probs.detach()
+
+    def _compute_target_acceptance_logp_padded(
+        self,
+        target_scores,
+        target_logz,
+        t2d,
+        loss_mask,
+        length,
+        temperature=1.0,
+    ):
+        with torch.no_grad():
+            safe_scores, safe_logz, finite_target_mask = self._target_acceptance_inputs(
+                target_scores=target_scores,
+                target_logz=target_logz,
+                t2d=t2d,
+                loss_mask=loss_mask,
+            )
+            target_log_probs = full_vocab_subset_log_probs(
+                safe_scores,
+                safe_logz,
+                temperature=float(temperature),
+                validation_tolerance=float(
+                    self.config.rollout.drafter.training.get(
+                        "lk_target_logz_tolerance", 5e-2
+                    )
+                ),
+            )
+            floor = math.log(torch.finfo(torch.float32).tiny)
+            target_log_probs = torch.where(
+                finite_target_mask.unsqueeze(-1),
+                target_log_probs,
+                torch.full_like(target_log_probs, floor),
+            )
+            target_log_probs = F.pad(
+                target_log_probs,
+                pad=(0, 0, 0, length),
+                mode="constant",
+                value=floor,
+            )
+            return target_log_probs.detach()
 
     def _compute_target_p(self, target_scores, t2d, loss_mask):
         loss_mask = loss_mask.to(device=target_scores.device)

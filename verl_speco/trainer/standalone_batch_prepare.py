@@ -150,11 +150,11 @@ def prepare_standalone_cpu_batch(
 
 def _validate_reference_contracts(tags, feature_contract, store):
     algorithm = feature_contract.algorithm.upper()
-    if algorithm not in {"DSPARK", "DSV4_DSPARK", "DFLASH", "EAGLE3"} or (
+    if algorithm not in {"DSPARK", "DSV4_DSPARK", "DFLASH", "DFLASH2", "EAGLE3"} or (
         feature_contract.use_logits
     ):
         raise ValueError(
-            "Reference prefetch supports DSPARK/DSV4_DSPARK/DFLASH/EAGLE3 hidden "
+            "Reference prefetch supports DSPARK/DSV4_DSPARK/DFLASH/DFLASH2/EAGLE3 hidden "
             "supervision only"
         )
     if not feature_contract.require_full_alignment:
@@ -164,6 +164,7 @@ def _validate_reference_contracts(tags, feature_contract, store):
         # DSV4-Flash DSpark shares the DSpark block-drafter context layouts.
         "DSV4_DSPARK": {"dflash_aux", "dflash_aux_plus_last"},
         "DFLASH": {"dflash_aux", "dflash_aux_plus_last"},
+        "DFLASH2": {"dflash_aux"},
         "EAGLE3": {"eagle3_aux_plus_last"},
     }
     if feature_contract.hidden_states_layout not in valid_layouts[algorithm]:
@@ -329,6 +330,7 @@ def prepare_owned_anchor_window(
     read_timeout=30.0,
     max_output_bytes=0,
     hidden_states_store=None,
+    dpace_anchor_count=None,
 ):
     """Read one file-backed owned window for an already sampled anchor.
 
@@ -340,7 +342,8 @@ def prepare_owned_anchor_window(
         if hidden_states_store is not None
         else FileHiddenStatesStore()
     )
-    if _validate_reference_contracts([tag], feature_contract, store) != "DSPARK":
+    algorithm = _validate_reference_contracts([tag], feature_contract, store)
+    if algorithm not in {"DSPARK", "DFLASH2"}:
         raise ValueError(
             "Owned anchor windows currently require the block training backend"
         )
@@ -351,8 +354,14 @@ def prepare_owned_anchor_window(
         or read_timeout <= 0
         or type(max_output_bytes) is not int
         or max_output_bytes < 0
+        or (
+            dpace_anchor_count is not None
+            and (type(dpace_anchor_count) is not int or dpace_anchor_count < 0)
+        )
     ):
-        raise ValueError("Invalid owned-window read timeout or byte limit")
+        raise ValueError(
+            "Invalid owned-window read timeout, byte limit, or D-PACE anchor count"
+        )
     positions = tag["request"]["feature_positions"]
     if source_window is None:
         source_window = (0, len(positions))
@@ -371,7 +380,7 @@ def prepare_owned_anchor_window(
         [anchor - source_start],
         [True],
         block_size=block_size,
-        label_shift=1,
+        label_shift=int(algorithm == "DSPARK"),
         windows=windows,
         world_size=1,
     )[0][0]
@@ -383,14 +392,10 @@ def prepare_owned_anchor_window(
     ):
         raise ValueError("Owned window omits required context or labels")
     mask = tag["request"]["loss_mask"]
-    supervised = (
-        torch.tensor(
-            [mask[positions[anchor]], mask[positions[min(anchor + 1, source_end - 1)]]],
-            dtype=torch.float32,
-        )
-        > 0
-    )
-    if anchor + 1 >= source_end or not bool(supervised.all()):
+    if mask[positions[anchor]] <= 0 or (
+        algorithm == "DSPARK"
+        and (anchor + 1 >= source_end or mask[positions[anchor + 1]] <= 0)
+    ):
         raise ValueError("Owned window anchor is not supervised")
     deadline = time.monotonic() + read_timeout
     if max_output_bytes:
@@ -412,7 +417,7 @@ def prepare_owned_anchor_window(
     chunk = _prepare_chunk(
         tag,
         feature_contract=feature_contract,
-        algorithm="DSPARK",
+        algorithm=algorithm,
         max_window=None,
         store=store,
         read_deadline=deadline,
@@ -428,6 +433,10 @@ def prepare_owned_anchor_window(
         [[anchor - start]], dtype=torch.long
     )
     batch["preselected_anchor_keep_mask"] = torch.ones((1, 1), dtype=torch.bool)
+    if dpace_anchor_count is not None:
+        batch["dpace_anchor_count"] = torch.tensor(
+            float(dpace_anchor_count), dtype=torch.float32
+        )
     batch["hidden_source"] = "standalone_vllm_reference"
     batch["_speco_pad_size"] = 0
     if feature_contract.hidden_states_layout.endswith("_plus_last"):
@@ -452,7 +461,10 @@ def scan_owned_anchor_inputs(
         if hidden_states_store is not None
         else FileHiddenStatesStore()
     )
-    if _validate_reference_contracts([tag], feature_contract, store) != "DSPARK":
+    if _validate_reference_contracts([tag], feature_contract, store) not in {
+        "DSPARK",
+        "DFLASH2",
+    }:
         raise ValueError(
             "Owned anchor scanning currently requires the block training backend"
         )
@@ -502,6 +514,36 @@ def scan_owned_anchor_inputs(
         "feature_window": (start, end),
         "supervised_tokens": int(torch.count_nonzero(loss_mask).item()),
     }
+
+
+def _owned_anchor_block_is_supervised(
+    mask_row: torch.Tensor,
+    anchor: int,
+    *,
+    block_size: int,
+    label_shift: int,
+    document_end: int | None = None,
+) -> bool:
+    """Mirror the model's block mask when counting D-PACE anchors.
+
+    DFlash supervises block positions 1..block_size-1 after the anchor, while
+    DSpark/DOMINO shift labels by one and require the first next-token position
+    (their prefix cumprod masks the remaining positions when it is invalid).
+
+    ``document_end`` clips the check to the anchor's source sample. Packed rows
+    contain several samples, and a block must never read the next sample's
+    labels even if a caller bypasses the sampler's document-boundary filter.
+    """
+    limit = (
+        mask_row.numel()
+        if document_end is None
+        else min(document_end, mask_row.numel())
+    )
+    if label_shift:
+        index = anchor + 1
+        return index < limit and bool(mask_row[index] > 0)
+    end = min(anchor + block_size, limit)
+    return anchor + 1 < end and bool((mask_row[anchor + 1 : end] > 0).any())
 
 
 @torch.no_grad()
@@ -554,9 +596,10 @@ def sample_owned_anchor_windows(
         )
         for tag in tags
     ]
+    algorithm = feature_contract.algorithm.upper()
     lengths, placements, shape = _stream_plan(
         tags,
-        algorithm="DSPARK",
+        algorithm=algorithm,
         packing=packing,
         block_size=packing_block_size,
         max_packed_len=max_packed_len,
@@ -614,6 +657,10 @@ def sample_owned_anchor_windows(
     )
     positions = anchors.detach().cpu().tolist()
     active = keep.detach().cpu().tolist()
+    mask_rows = masks.detach().to(device="cpu", dtype=torch.float32)
+    label_shift = int(algorithm == "DSPARK")
+    sample_anchor_counts = [0] * len(tags)
+    planned = []
     result = []
     by_row = [[] for _ in range(shape[0])]
     for index, (length, (row, offset, _, _)) in enumerate(
@@ -629,13 +676,21 @@ def sample_owned_anchor_windows(
             if not selected:
                 continue
             matches = [
-                (start, index)
+                (start, end, index)
                 for start, end, index in by_row[row]
                 if start <= anchor < end
             ]
             if len(matches) != 1:
                 raise ValueError("Sampled anchor does not identify one source document")
-            offset, sample_index = matches[0]
+            offset, document_end, sample_index = matches[0]
+            if _owned_anchor_block_is_supervised(
+                mask_rows[row],
+                anchor,
+                block_size=model.block_size,
+                label_shift=label_shift,
+                document_end=document_end,
+            ):
+                sample_anchor_counts[sample_index] += 1
             item = scans[sample_index]
             source_start, source_end = item["feature_window"]
             plan = plan_owned_anchor_windows(
@@ -643,21 +698,23 @@ def sample_owned_anchor_windows(
                 [anchor - offset],
                 [True],
                 block_size=model.block_size,
-                label_shift=1,
+                label_shift=label_shift,
                 windows=windows,
                 world_size=1,
             )[0][0]
-            result.append(
-                {
-                    "sample_index": sample_index,
-                    "batch_row": row,
-                    "anchor_slot": slot,
-                    "anchor": source_start + plan["anchor"],
-                    "start": source_start + plan["start"],
-                    "end": source_start + plan["end"],
-                    "source_window": (source_start, source_end),
-                }
-            )
+            entry = {
+                "sample_index": sample_index,
+                "batch_row": row,
+                "anchor_slot": slot,
+                "anchor": source_start + plan["anchor"],
+                "start": source_start + plan["start"],
+                "end": source_start + plan["end"],
+                "source_window": (source_start, source_end),
+            }
+            result.append(entry)
+            planned.append((entry, sample_index))
+    for plan, sample_index in planned:
+        plan["dpace_anchor_count"] = sample_anchor_counts[sample_index]
     return anchors, keep, result
 
 

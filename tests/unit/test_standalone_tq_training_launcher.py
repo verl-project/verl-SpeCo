@@ -250,6 +250,28 @@ def test_pipeline_config_derives_transport_identity_from_training_args() -> None
     assert config.run_id.startswith("dspark-")
 
 
+def test_dflash2_pipeline_shares_layer_and_block_settings():
+    prefix = "actor_rollout_ref.rollout.drafter.training"
+    args = [
+        *_training_args(),
+        "actor_rollout_ref.rollout.drafter.speculative_algorithm=DFLASH2",
+        f"{prefix}.dflash2_target_layer_ids=[0,5,8]",
+        f"{prefix}.dflash2_block_size=4",
+    ]
+    config = resolve_pipeline_config(args, environ={})
+    commands = build_pipeline_commands(config, args, ray_address="ray:6379", env={})
+    assert config.target_layer_ids == (0, 5, 8)
+    assert config.vllm_aux_hidden_state_layer_ids == (1, 6, 9)
+    assert f"{prefix}.dflash2_block_size=4" in commands.producer_overrides
+    assert f"{prefix}.dflash2_num_target_layers=3" in commands.consumer_overrides
+    expected = f"{prefix}.transfer_queue.expected_feature"
+    assert f"{expected}.algorithm=DFLASH2" in commands.consumer_overrides
+    assert f"{expected}.hidden_states_layout=dflash_aux" in commands.consumer_overrides
+    assert commands.vllm is not None
+    capture = json.loads(commands.vllm[commands.vllm.index("--speculative-config") + 1])
+    assert capture["draft_model_config"]["hf_config"]["eagle_aux_hidden_state_layer_ids"] == [1, 6, 9]
+
+
 @pytest.mark.parametrize("model_name", [None, "served-qwen3", "'served qwen3'"])
 @pytest.mark.parametrize("transport", ["ray_reference", "tq"])
 def test_pipeline_respects_served_model_name(model_name, transport):

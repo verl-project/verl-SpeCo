@@ -30,6 +30,7 @@ from verl_speco.backends.dpace_loss import dpace_position_weights
 from verl_speco.backends.lk_loss import (
     adaptive_hybrid_loss_components,
     negative_log_acceptance_loss,
+    negative_log_overlap_loss,
 )
 from verl_speco.backends.lr_scheduler import build_drafter_lr_scheduler
 from verl_speco.backends.optimizers import build_drafter_optimizer
@@ -320,6 +321,8 @@ def _document_boundary_validity(
 
 
 class DFlashTrainingModel(nn.Module):
+    _auxiliary_on_empty = False
+
     """Training wrapper around DFlashDraftModel.
 
     This class is deliberately kept in the backend module rather than the model
@@ -388,10 +391,10 @@ class DFlashTrainingModel(nn.Module):
                 f"lk_temperature must be finite and positive, got {lk_temperature!r}"
             )
         self.lk_loss_type = str(lk_loss_type or "alpha").strip().lower()
-        if self.lk_loss_type not in {"alpha", "adaptive_hybrid"}:
+        if self.lk_loss_type not in {"alpha", "adaptive_hybrid", "neg_log_overlap"}:
             raise ValueError(
-                "lk_loss_type must be 'alpha' or 'adaptive_hybrid', "
-                f"got {lk_loss_type!r}"
+                "lk_loss_type must be 'alpha', 'adaptive_hybrid' or "
+                f"'neg_log_overlap', got {lk_loss_type!r}"
             )
         self.lk_chunk_size = max(int(lk_chunk_size or 0), 0)
         self.lk_hybrid_eta = float(lk_hybrid_eta)
@@ -430,9 +433,10 @@ class DFlashTrainingModel(nn.Module):
         safe_label_indices: torch.Tensor,
         active_mask: torch.Tensor,
         active_hidden: torch.Tensor,
-        active_logits: torch.Tensor,
+        active_logits: torch.Tensor | None,
         active_targets: torch.Tensor,
         active_weights: torch.Tensor,
+        loss_scale: torch.Tensor | None,
     ) -> tuple[torch.Tensor | None, dict[str, torch.Tensor]]:
         """Extra loss term contributed by a DFlash variant's own head.
 
@@ -496,20 +500,31 @@ class DFlashTrainingModel(nn.Module):
     ) -> tuple[torch.Tensor, ...]:
         """Chunked LK terms: (acc_sum, kl_sum, tv_sum, weighted_a, weighted_b).
 
-        For ``alpha`` only ``weighted_a`` (weighted -log acceptance) is set. For
-        ``adaptive_hybrid``, ``weighted_a``/``weighted_b`` are the weighted forward
-        KL / TV sums that the caller blends with the global mean acceptance.
+        For ``alpha`` and ``neg_log_overlap`` only ``weighted_a`` (weighted
+        ``-log`` acceptance / overlap) is set. For ``adaptive_hybrid``,
+        ``weighted_a``/``weighted_b`` are the weighted forward KL / TV sums that
+        the caller blends with the global mean acceptance.
         """
         temperature = self.lk_temperature
         weights = weights.float()
         zero = weights.new_zeros(())
-        draft_probs = torch.softmax(
-            F.linear(draft_hidden, lm_head_weight).float() / temperature, dim=-1
-        )
+        draft_logits = F.linear(draft_hidden, lm_head_weight).float() / temperature
         with torch.no_grad():
-            target_probs = torch.softmax(
-                F.linear(target_hidden, lm_head_weight).float() / temperature, dim=-1
+            target_logits = (
+                F.linear(target_hidden, lm_head_weight).float() / temperature
             )
+        if self.lk_loss_type == "neg_log_overlap":
+            with torch.no_grad():
+                target_log_probs = F.log_softmax(target_logits, dim=-1)
+            lk_loss = negative_log_overlap_loss(
+                F.log_softmax(draft_logits, dim=-1),
+                target_log_probs,
+            )
+            return zero, zero, zero, (lk_loss * weights).sum(), zero
+
+        draft_probs = torch.softmax(draft_logits, dim=-1)
+        with torch.no_grad():
+            target_probs = torch.softmax(target_logits, dim=-1)
         if self.lk_loss_type == "adaptive_hybrid":
             acceptance, forward_kl, tv = adaptive_hybrid_loss_components(
                 draft_probs, target_probs, target_probs
@@ -524,6 +539,35 @@ class DFlashTrainingModel(nn.Module):
         lk_loss = negative_log_acceptance_loss(draft_probs, target_probs)
         return zero, zero, zero, (lk_loss * weights).sum(), zero
 
+    @staticmethod
+    def _dpace_document_anchor_counts(
+        anchor_positions: torch.Tensor,
+        valid_blocks: torch.Tensor,
+        document_ids: torch.Tensor | None,
+        *,
+        dtype: torch.dtype = torch.float32,
+    ) -> torch.Tensor | None:
+        """Count D-PACE anchor blocks per packed document.
+
+        A packed row can contain several documents. Normalizing the physical
+        row instead would make the objective depend on the packing layout, so
+        each block is scaled by the number of valid anchors in its own
+        document. Return ``None`` when the batch has no document ids, which
+        keeps the per-row fallback for unpacked batches.
+
+        ``valid_blocks`` is the per-block mask of positions that survived the
+        loss-mask and finite-CE checks, matching ``base_loss_mask`` after
+        ``finite_loss`` is applied in :meth:`_dpace_weight_mask`.
+        """
+        if document_ids is None:
+            return None
+        positions = anchor_positions.clamp(min=0, max=max(document_ids.size(1) - 1, 0))
+        block_documents = torch.gather(document_ids, 1, positions)
+        same_document = block_documents.unsqueeze(2).eq(block_documents.unsqueeze(1))
+        counts = (same_document & valid_blocks.unsqueeze(1)).sum(dim=-1)
+        counts = counts.to(dtype=dtype)
+        return torch.where(valid_blocks, counts, torch.zeros_like(counts))
+
     def _dpace_weight_mask(
         self,
         *,
@@ -531,13 +575,17 @@ class DFlashTrainingModel(nn.Module):
         finite_loss: torch.Tensor,
         active_mask: torch.Tensor,
         base_loss_mask: torch.Tensor,
+        sequence_anchor_count: torch.Tensor | None = None,
     ) -> torch.Tensor:
         ce_grid = torch.zeros_like(base_loss_mask, dtype=torch.float32)
         ce_grid.view(-1)[active_mask] = per_token_ce.detach().float()
         valid_mask = base_loss_mask.clone()
         valid_mask.view(-1)[active_mask] *= finite_loss.to(valid_mask.dtype)
         return dpace_position_weights(
-            ce_grid, valid_mask, dpace_alpha=self.dpace_alpha
+            ce_grid,
+            valid_mask,
+            dpace_alpha=self.dpace_alpha,
+            sequence_anchor_count=sequence_anchor_count,
         ).to(dtype=base_loss_mask.dtype)
 
     def _sample_anchor_positions(
@@ -696,6 +744,12 @@ class DFlashTrainingModel(nn.Module):
         target_hidden_is_raw: bool = False,
         hidden_source: str | None = None,
         opd_trace: torch.Tensor | None = None,
+        *,
+        preselected_anchor_positions: torch.Tensor | None = None,
+        preselected_anchor_keep_mask: torch.Tensor | None = None,
+        preselected_ce_scale: torch.Tensor | None = None,
+        preselected_selector_scale: torch.Tensor | None = None,
+        dpace_anchor_count: torch.Tensor | None = None,
     ):
         bsz, seq_len = input_ids.shape
         device = input_ids.device
@@ -705,9 +759,13 @@ class DFlashTrainingModel(nn.Module):
             label_mask = loss_mask
         label_len = label_ids.shape[1]
         context_feature = self.draft_model.extract_context_feature(hidden_states_list)
-        anchor_positions, block_keep_mask = self._sample_anchor_positions(
-            label_len, label_mask, device, document_ids=document_ids
-        )
+        if preselected_anchor_positions is None:
+            anchor_positions, block_keep_mask = self._sample_anchor_positions(
+                label_len, label_mask, device, document_ids=document_ids
+            )
+        else:
+            anchor_positions = preselected_anchor_positions
+            block_keep_mask = preselected_anchor_keep_mask
         if self.opd_objective is not None:
             anchor_positions, block_keep_mask, observed, visible, rejected = (
                 self.opd_objective.plan(anchor_positions, block_keep_mask, opd_trace)
@@ -845,6 +903,7 @@ class DFlashTrainingModel(nn.Module):
         lk_forward_kl_sum = torch.zeros((), dtype=torch.float32, device=device)
         lk_tv_sum = torch.zeros((), dtype=torch.float32, device=device)
         finite_loss = torch.zeros(0, dtype=torch.bool, device=device)
+        active_logits = None
         active_loss_weights = active_weights
         vat_loss = flat_hidden[:0].sum()
         vat_metrics = {}
@@ -908,11 +967,32 @@ class DFlashTrainingModel(nn.Module):
                 finite_loss, active_loss, torch.zeros_like(active_loss)
             )
             if self.per_position_loss_weight == "dpace":
+                if dpace_anchor_count is not None and (
+                    not torch.is_tensor(dpace_anchor_count)
+                    or dpace_anchor_count.numel() != 1
+                    or dpace_anchor_count.device != device
+                    or not bool(torch.isfinite(dpace_anchor_count).all())
+                    or not bool((dpace_anchor_count >= 0).all())
+                ):
+                    raise ValueError("Invalid D-PACE sequence anchor count")
+                weight_anchor_count = dpace_anchor_count
+                if weight_anchor_count is None and document_ids is not None:
+                    block_loss_valid = torch.zeros_like(base_loss_mask)
+                    block_loss_valid.view(-1)[active_mask] = finite_loss.to(
+                        block_loss_valid.dtype
+                    )
+                    weight_anchor_count = self._dpace_document_anchor_counts(
+                        anchor_positions,
+                        block_loss_valid.gt(0).any(dim=-1),
+                        document_ids,
+                        dtype=base_loss_mask.dtype,
+                    )
                 weight_mask = self._dpace_weight_mask(
                     per_token_ce=active_loss,
                     finite_loss=finite_loss,
                     active_mask=active_mask,
                     base_loss_mask=base_loss_mask,
+                    sequence_anchor_count=weight_anchor_count,
                 )
                 flat_weights = weight_mask.view(-1)
                 active_weights = flat_weights[active_mask]
@@ -923,7 +1003,11 @@ class DFlashTrainingModel(nn.Module):
             local_ce_den = active_loss_weights.sum()
             valid_token_count = local_ce_den.clamp(min=1e-6)
             local_ploss_sum = (active_loss * active_loss_weights).sum()
-            loss = local_ploss_sum / valid_token_count
+            loss = (
+                local_ploss_sum / valid_token_count
+                if preselected_ce_scale is None
+                else local_ploss_sum * preselected_ce_scale
+            )
 
         ce_loss = loss
         lk_loss = local_ploss_sum.new_zeros(())
@@ -1019,7 +1103,7 @@ class DFlashTrainingModel(nn.Module):
         )
         loss = loss + vat_loss
         auxiliary_metrics: dict[str, torch.Tensor] = {}
-        if active_targets.numel() > 0:
+        if active_logits is not None or self._auxiliary_on_empty:
             auxiliary_loss, auxiliary_metrics = self._auxiliary_loss(
                 input_ids=input_ids,
                 safe_label_indices=safe_label_indices,
@@ -1028,6 +1112,7 @@ class DFlashTrainingModel(nn.Module):
                 active_logits=active_logits,
                 active_targets=active_targets,
                 active_weights=active_weights,
+                loss_scale=preselected_selector_scale,
             )
             if auxiliary_loss is not None:
                 loss = loss + auxiliary_loss
@@ -1039,7 +1124,7 @@ class DFlashTrainingModel(nn.Module):
             quality_token_count = torch.zeros((), dtype=torch.float32, device=device)
             quality_topk = 5
             quality_step_stats = []
-            if active_targets.numel() > 0:
+            if active_logits is not None:
                 quality_mask = finite_loss
                 quality_token_count = quality_mask.float().sum()
                 if self.loss_mode in {"restricted_ce", "sampled_ce"}:
@@ -1841,7 +1926,9 @@ class DFlashTrainerBackend:
                 "DFlash",
             )
             nonzero = torch.nonzero(item_loss_mask)
-            if nonzero.numel() > 0:
+            if max_window == 0:
+                start, end = 0, ids.size(0)
+            elif nonzero.numel() > 0:
                 r_start = nonzero[0, 0]
                 start = torch.clamp(
                     r_start - (max_window // 2),
@@ -1925,6 +2012,17 @@ class DFlashTrainerBackend:
                 "hidden_source": batch["hidden_source"],
             }
 
+        part_kwargs = {
+            name: batch[name]
+            for name in (
+                "preselected_anchor_positions",
+                "preselected_anchor_keep_mask",
+                "preselected_ce_scale",
+                "preselected_selector_scale",
+                "dpace_anchor_count",
+            )
+            if name in batch
+        }
         loss, accuracy, loss_pp, acc_pp, count_pp, diagnostics = model(
             input_ids=batch["input_ids"],
             hidden_states_list=hidden_states_list,
@@ -1936,11 +2034,19 @@ class DFlashTrainerBackend:
             label_ids=batch.get("label_ids"),
             label_mask=batch.get("label_mask"),
             **target_norm_kwargs,
+            **part_kwargs,
         )
-        local_num_tokens = count_pp.sum().to(loss.device, dtype=loss.dtype)
+        local_num_tokens = diagnostics.get("ce_weighted_token_count")
+        if not torch.is_tensor(local_num_tokens):
+            local_num_tokens = count_pp.sum()
+        local_num_tokens = local_num_tokens.to(loss.device, dtype=loss.dtype)
         return {
             "total_local_vloss": torch.tensor(0.0, device=batch["input_ids"].device),
-            "total_local_ploss": loss * local_num_tokens,
+            "total_local_ploss": (
+                loss
+                if "preselected_ce_scale" in part_kwargs
+                else loss * local_num_tokens
+            ),
             "local_num_tokens": local_num_tokens,
             "v_weight": 0.0,
             "p_weight": 1.0,

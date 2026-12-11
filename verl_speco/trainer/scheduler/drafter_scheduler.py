@@ -86,6 +86,7 @@ from verl_speco.trainer.scheduler.collection_adapter import (
     DrafterCollectionAdapter,
     OldLogProbCollectionAdapter,
     SGLangCollectionAdapter,
+    VLLMCollectionAdapter,
 )
 from verl_speco.trainer.scheduler.training_outcome import TrainingOutcome
 from verl_speco.trainer.scheduler.drafter_runtime_state import (
@@ -256,6 +257,7 @@ class DrafterScheduler:
             DrafterCollectionSource, DrafterCollectionAdapter
         ] = {
             DrafterCollectionSource.SGLANG: SGLangCollectionAdapter(),
+            DrafterCollectionSource.VLLM: VLLMCollectionAdapter(),
             DrafterCollectionSource.OLD_LOGPROB: OldLogProbCollectionAdapter(),
         }
         self.rollout_idle_execution_strategy = RolloutIdleWorkerExecutionStrategy()
@@ -602,10 +604,12 @@ class DrafterScheduler:
 
         return self._current_idle_writer_group(assign_default=False)
 
-    def prepare_collection_writer_group(self) -> tuple[str, ...] | None:
+    def prepare_collection_writer_group(
+        self, config: DrafterScheduleConfig | None = None
+    ) -> tuple[str, ...] | None:
         """Pin the initial data destination, not initialized optimizer state.
 
-        Call only after a nonempty old-logprob sample set has been selected.
+        Call only after a nonempty sample set has been selected.
         Routing the complete pool once avoids discarding other replicas' data
         when the first quota is bootstrapped on a single writer group.
         """
@@ -618,7 +622,21 @@ class DrafterScheduler:
             or self._idle_worker_writer_state_version is not None
         ):
             return None
-        writer_group = self._best_idle_bootstrap_group()
+        if config is not None and not self._metadata_idle_training_groups:
+            return None
+        if config is not None and not self.rollout_generation_tail_complete():
+            resources = self.select_idle_training_resources(
+                config, bootstrap_probe=True
+            )
+            if resources.available:
+                writer_group = resources.worker_ids
+        if writer_group is None:
+            if config is None:
+                writer_group = self._best_idle_bootstrap_group()
+            else:
+                legal_groups = self._idle_training_groups(config)
+                if legal_groups:
+                    writer_group = self._best_idle_bootstrap_group(legal_groups)
         if writer_group:
             self._idle_worker_writer_group = writer_group
             self._idle_worker_bootstrap_collection_group = writer_group
@@ -1248,11 +1266,13 @@ class DrafterScheduler:
             config, worker_ids=group
         )
 
-    def _best_idle_bootstrap_group(self) -> tuple[str, ...] | None:
+    def _best_idle_bootstrap_group(self, groups=None) -> tuple[str, ...] | None:
         """Choose the replica most likely to consume the next idle window."""
 
         candidates = []
-        for raw_group in self._metadata_idle_training_groups:
+        for raw_group in (
+            self._metadata_idle_training_groups if groups is None else groups
+        ):
             group = _normalize_worker_id_group(raw_group)
             if group and group not in self._disabled_replica_local_idle_groups:
                 candidates.append(group)
@@ -2841,7 +2861,10 @@ class DrafterScheduler:
         *,
         now: float | None = None,
         continuation: bool = False,
+        bootstrap_probe: bool = False,
+        probe_only: bool = False,
     ) -> AvailableTrainingResources:
+        """Select a group, optionally without consuming idle admission state."""
         now = time.time() if now is None else now
         if (
             self._idle_worker_suspended_until_step is not None
@@ -2850,7 +2873,8 @@ class DrafterScheduler:
         ):
             return AvailableTrainingResources(False, "generation_slowdown_cooldown")
         if (
-            self._idle_worker_suspended_until_step is not None
+            not probe_only
+            and self._idle_worker_suspended_until_step is not None
             and self._last_observed_global_step is not None
             and self._last_observed_global_step
             >= self._idle_worker_suspended_until_step
@@ -3045,7 +3069,16 @@ class DrafterScheduler:
                 worker_ids=group,
                 continuation=continuation,
             )
-            if minimum_window < min_idle_window_sec and not continuation:
+            if bootstrap_probe and (
+                source == "bootstrap_minimum"
+                or group not in self._metadata_idle_training_groups
+            ):
+                continue
+            if (
+                minimum_window < min_idle_window_sec
+                and not continuation
+                and not bootstrap_probe
+            ):
                 retry_window = self._historical_idle_readmission_window(
                     config, group, now=now
                 )
@@ -3146,9 +3179,19 @@ class DrafterScheduler:
                 chosen_source,
             ) = max(
                 ready_candidates,
-                key=lambda item: (item[2], min(item[4], default=0.0), -item[0]),
+                key=lambda item: (
+                    item[2],
+                    (
+                        self._effective_historical_idle_window_sec(worker_ids=item[1])
+                        or 0.0
+                    )
+                    if bootstrap_probe
+                    else 0.0,
+                    min(item[4], default=0.0),
+                    -item[0],
+                ),
             )
-            if chosen_source == "historical_survival":
+            if chosen_source == "historical_survival" and not probe_only:
                 rank = self._replica_ranks_for_worker_group(chosen_group)[0]
                 self._idle_readmission_attempts[chosen_group] = {
                     worker: self._idle_workers[worker].generation_epoch
@@ -3518,6 +3561,9 @@ class DrafterScheduler:
             and context.data_status is None
         )
 
+    def has_pending_training_quota(self) -> bool:
+        return self._training_quota_debt_steps > 0
+
     def training_quota_blocks_collection(
         self,
         global_step: object,
@@ -3567,9 +3613,10 @@ class DrafterScheduler:
         ):
             return
         collection_step = _as_int(plan.source_global_step)
-        if self._training_quota_collection_step is None:
-            self._training_quota_collection_step = collection_step
-        elif self._training_quota_collection_step != collection_step:
+        if (
+            self._training_quota_collection_step is not None
+            and self._training_quota_collection_step != collection_step
+        ):
             raise RuntimeError(
                 "A new drafter collection completed while the previous "
                 "training quota was still active: "
@@ -3593,6 +3640,8 @@ class DrafterScheduler:
             config=config,
             advance_completed_cycle=True,
         )
+        if self._training_quota_debt_steps > 0:
+            self._training_quota_collection_step = collection_step
 
     def _register_training_quota_cycle(
         self,
@@ -4055,7 +4104,8 @@ class DrafterScheduler:
     def needs_idle_optimizer_bootstrap(self, config: DrafterScheduleConfig) -> bool:
         """Model prewarm alone must not delay the first real optimizer quota."""
         return bool(
-            self._training_quota_debt_steps > 0
+            not config.rollout_versioned_heads
+            and self._training_quota_debt_steps > 0
             and self._training_quota_debt_steps
             >= self._training_quota_target_steps(config)
             and self._training_quota_data_version is not None
@@ -4286,6 +4336,14 @@ class DrafterScheduler:
         if config.collection_sample_rate <= 0:
             return CollectionPlan(collect=False, reason="sample_rate_zero", **common)
         return CollectionPlan(collect=True, reason="collection_enabled", **common)
+
+    @staticmethod
+    def reference_collection_boundary(training) -> str:
+        """Keep quota policy on the scheduler; deferral never crosses actor updates."""
+        policy = training.get("vllm_capture_pending_policy", "wait")
+        if policy not in {"wait", "defer"}:
+            raise ValueError("vllm_capture_pending_policy must be wait or defer")
+        return "oldlogprob" if policy == "wait" else "before_actor_update"
 
     def execute_collection_plan(self, plan: CollectionPlan, payload: CollectionPayload):
         if self._collection_executor is None:
@@ -4701,6 +4759,7 @@ class DrafterScheduler:
             )
             if (
                 cold_writer_first_real_plan
+                and not config.rollout_versioned_heads
                 and config.training_quota_allow_critical_path_fallback
             ):
                 # An unmeasured first optimizer update can take tens of seconds.
@@ -4971,14 +5030,17 @@ class DrafterScheduler:
                 context.data_status.data_version if context.data_status else None
             ),
             "required_target_version": (
-                # Sync exports the current step's head after this status query;
-                # only Bubble reuses the quota's historical target version.
+                # Actor Sync uses the current head; rollout replay and Bubble
+                # retain the immutable head belonging to their selected data.
                 None
                 if config.use_logits
                 else (
                     context.data_status.target_version
-                    if config.execution_strategy
-                    is DrafterExecutionStrategy.ROLLOUT_IDLE_WORKER
+                    if (
+                        config.execution_strategy
+                        is DrafterExecutionStrategy.ROLLOUT_IDLE_WORKER
+                        or config.rollout_versioned_heads
+                    )
                     and context.data_status is not None
                     else _as_int(context.global_step)
                 )

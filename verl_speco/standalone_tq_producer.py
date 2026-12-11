@@ -53,6 +53,10 @@ from verl_speco.producer.input_reader import (
     tokenize_record_with_render_boundary,
 )
 from verl_speco.producer.metrics import ProducerDiagnostics, producer_window_metrics
+from verl_speco.producer.target_config import (
+    resolve_local_num_hidden_layers,
+    resolve_num_hidden_layers_from_config,
+)
 from verl_speco.producer.vllm_feature_client import (
     RawVllmFeature,
     VllmEndpoint,
@@ -374,10 +378,13 @@ def _minimum_response_feature_rows(training_cfg: Mapping[str, Any]) -> int:
     algorithm = str(training_cfg.get("speculative_algorithm", "")).strip().upper()
     if algorithm in ("DSPARK", "DSV4_DSPARK"):
         return 2
-    if algorithm == "DFLASH":
-        block_size = int(training_cfg.get("dflash_block_size", 16))
+    if algorithm in {"DFLASH", "DFLASH2"}:
+        block_size_key = f"{algorithm.lower()}_block_size"
+        block_size = int(
+            training_cfg.get(block_size_key, 8 if algorithm == "DFLASH2" else 16)
+        )
         if block_size < 2:
-            raise ValueError("dflash_block_size must be at least 2 for training")
+            raise ValueError(f"{block_size_key} must be at least 2 for training")
         return block_size
     return 1
 
@@ -386,11 +393,16 @@ def standalone_token_config(producer_cfg, training_cfg):
     """Keep saved features under the same supervision constraints as live features."""
     algorithm = str(training_cfg["speculative_algorithm"]).strip().upper()
     config = dict(producer_cfg)
-    config["response_feature_budget"] = algorithm in {"DFLASH", "DSPARK", "DSV4_DSPARK"}
+    config["response_feature_budget"] = algorithm in {
+        "DFLASH",
+        "DFLASH2",
+        "DSPARK",
+        "DSV4_DSPARK",
+    }
     config["min_feature_rows"] = 3 if algorithm == "EAGLE3" else 1
     config["min_response_feature_rows"] = _minimum_response_feature_rows(training_cfg)
     config["response_block_size"] = (
-        config["min_response_feature_rows"] if algorithm == "DFLASH" else 0
+        config["min_response_feature_rows"] if algorithm in {"DFLASH", "DFLASH2"} else 0
     )
     config["preserve_prompt_context"] = config["response_feature_budget"] and bool(
         training_cfg.get("preserve_prompt_hidden_states", True)
@@ -496,6 +508,9 @@ def validate_producer_config(config: Any, *, allow_native: bool = False) -> str:
         algorithm,
         producer_cfg.get("target_layer_ids"),
         producer_cfg.get("vllm_aux_hidden_state_layer_ids"),
+        num_hidden_layers=resolve_local_num_hidden_layers(
+            producer_cfg.get("target_model_id")
+        ),
     )
     if bool(training_cfg.get("use_logits", False)):
         raise ValueError("Standalone Producer does not support use_logits=true")
@@ -737,6 +752,11 @@ async def _publish_saved_hidden(
 
     plain = _plain_config(config)
     producer_cfg, training_cfg, tq_cfg = _config_sections(config)
+    deterministic_publication = producer_cfg.get("deterministic_publication", False)
+    if type(deterministic_publication) is not bool:
+        raise ValueError("deterministic_publication must be a boolean")
+    if producer_cfg.get("source_proportional_field") is not None:
+        raise ValueError("saved_hidden does not support source_proportional_field")
     if (
         plain["speco"]["draft_training"].get("data_transport", "ray_reference")
         != "ray_reference"
@@ -747,9 +767,9 @@ async def _publish_saved_hidden(
             "saved_hidden requires scheduler reference publication with a positive batch size"
         )
     algorithm = str(training_cfg["speculative_algorithm"]).upper()
-    if algorithm not in {"DSPARK", "DFLASH", "EAGLE3"}:
+    if algorithm not in {"DSPARK", "DFLASH", "DFLASH2", "EAGLE3"}:
         raise ValueError(
-            "saved_hidden supports DSPARK, DFLASH and EAGLE3 reference training"
+            "saved_hidden supports DSPARK, DFLASH, DFLASH2 and EAGLE3 reference training"
         )
     if training_cfg.get("use_logits", False):
         raise ValueError(
@@ -826,7 +846,7 @@ async def _publish_saved_hidden(
         if (
             supervised < minimum
             or len(positions) < (3 if algorithm == "EAGLE3" else 1)
-            or (algorithm == "DFLASH" and len(positions) <= minimum)
+            or (algorithm in {"DFLASH", "DFLASH2"} and len(positions) <= minimum)
         ):
             logger.info(
                 "Skipping saved hidden sample %s: insufficient training rows",
@@ -851,6 +871,8 @@ async def _publish_saved_hidden(
         shuffle=shuffle,
         shuffle_seed=seed,
         consumed_sequence_nos=consumed,
+        deterministic_publication=deterministic_publication,
+        data_recipe=producer_data_recipe(producer_cfg),
     )
     budget = int(producer_cfg.get("max_samples", 0) or 0)
     if budget < 0:
@@ -1127,6 +1149,9 @@ async def run_producer(
             algorithm,
             producer_cfg.get("target_layer_ids"),
             producer_cfg.get("vllm_aux_hidden_state_layer_ids"),
+            num_hidden_layers=resolve_local_num_hidden_layers(
+                producer_cfg.get("target_model_id")
+            ),
         )
         feature_contract = FeatureContract(
             algorithm=algorithm,
@@ -2560,10 +2585,23 @@ async def _drain_pending_samples(
 
 
 def _load_target_depth(model_path: str, trust_remote_code: bool) -> int:
+    # DeepSeek-V4.1 ships a custom ``deepseek_v41`` config that public
+    # Transformers does not know yet. The depth rule lives in one shared
+    # resolver (issue #169) so the launcher and hidden-feature capture agree;
+    # AutoConfig remains the fallback for hub ids / remote-code checkpoints.
+    depth = resolve_local_num_hidden_layers(model_path)
+    if depth is not None:
+        return depth
+
     from transformers import AutoConfig
 
     config = AutoConfig.from_pretrained(model_path, trust_remote_code=trust_remote_code)
-    return int(getattr(config, "text_config", config).num_hidden_layers)
+    depth = resolve_num_hidden_layers_from_config(config)
+    if depth is None:
+        raise ValueError(
+            f"Target model config exposes no positive num_hidden_layers: {model_path}"
+        )
+    return depth
 
 
 def _reference_tag(request, response, contract, run_id, tq_cfg):

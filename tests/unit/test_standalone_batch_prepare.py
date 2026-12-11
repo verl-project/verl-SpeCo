@@ -375,7 +375,7 @@ def _contract(algorithm="DSPARK", *, reuse_final=False):
         target_num_hidden_layers=4,
         hidden_states_layout=(
             "eagle3_aux_plus_last" if algorithm == "EAGLE3" else
-            "dflash_aux" if algorithm == "DFLASH" else "dflash_aux_plus_last"
+            "dflash_aux" if algorithm in {"DFLASH", "DFLASH2"} else "dflash_aux_plus_last"
         ),
         dtype=torch.bfloat16, target_model_id="target", target_model_revision="rev",
         tokenizer_fingerprint="tokens", require_full_alignment=True,
@@ -420,6 +420,93 @@ def test_node_frame_roundtrips_real_prepared_batches(tmp_path, read_local_frame,
             assert torch.equal(result[key], value)
         else:
             assert result[key] == value
+
+
+@pytest.mark.parametrize("packing", [False, True])
+def test_dflash2_owned_windows_match_full_batch_optimizer(tmp_path, monkeypatch, packing):
+    import asyncio
+    from copy import deepcopy
+    from queue import Queue
+
+    import verl_speco.trainer.base_trainer as trainer_module
+    from verl_speco.backends.dflash2_trainer_backend import (
+        DFlash2TrainerBackend,
+        DFlash2TrainingModel,
+    )
+    from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
+    from verl_speco.trainer.draft_training_loop import (
+        _execute_owned_reference_batch,
+        _reference_training_step_across_ranks,
+    )
+    from verl_speco.trainer.tq_feature_store import ReadyEntry, ReferenceFeatureStore
+    from verl_speco.trainer.tq_sample_source import TQLocalBatch
+    from verl_speco.transport.drafter_sample_protocol import make_sample_key
+
+    monkeypatch.setattr(trainer_module, "device_name", "cpu")
+    device = torch.device("cpu")
+    contract = _contract("DFLASH2")
+    tags = [
+        _sample(tmp_path, contract, length=length, index=index)[0]
+        for index, length in enumerate((11, 8))
+    ]
+    config = DFlash2Config(
+        hidden_size=8, intermediate_size=16, num_attention_heads=2,
+        num_key_value_heads=2, num_hidden_layers=1, vocab_size=32,
+        num_target_layers=4, num_context_layers=2, target_hidden_size=2,
+        target_layer_ids=[0, 1], block_size=4, mask_token_id=31,
+        conv_group_size=4, selector_rank=6, selector_top_k=16,
+    )
+    torch.manual_seed(55)
+    model = DFlash2TrainingModel(
+        draft_model=DFlash2DraftModel(config), block_size=4, num_anchors=4,
+        loss_decay_gamma=2.0,
+    )
+    owned_model = deepcopy(model)
+    backend = DFlash2TrainerBackend.__new__(DFlash2TrainerBackend)
+    backend.config = SimpleNamespace(rollout=SimpleNamespace(drafter=SimpleNamespace(
+        training={"mode": "offline", "feature_store": {"type": "ray_reference"}},
+    )))
+    backend.target_lm_head = SimpleNamespace(fc=torch.nn.Linear(8, 32, bias=False))
+
+    def make_trainer(current):
+        trainer = make_cpu_trainer(current, lr=0.01, distributed=False)
+        trainer.backend, trainer.config, trainer.rank = backend, backend.config, 0
+        return trainer
+
+    baseline, owned = make_trainer(model), make_trainer(owned_model)
+    full = prepare_standalone_cpu_batch(
+        tags, contract, pin_memory=False, streaming=True, packing=packing, block_size=4,
+    )
+    torch.manual_seed(38)
+    with torch.no_grad(), torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        diagnostics = backend.compute_loss(
+            model, baseline._stage_standalone_cpu_batch(full), 0,
+        )["diagnostics"]
+    assert 0 < diagnostics["selector_weight_count"] < diagnostics["ce_weighted_token_count"]
+    torch.manual_seed(38)
+    assert asyncio.run(_reference_training_step_across_ranks(baseline, full, 0, device=device))
+
+    store = ReferenceFeatureStore({"run_id": "run", "ray": {"address": "unused"}})
+    store.connect()
+    entries = [ReadyEntry(make_sample_key(SampleMetadata.from_dict(tag)), tag) for tag in tags]
+    keys = [entry.key for entry in entries]
+    assignment = TQLocalBatch(keys, [], keys, file_entries=entries, plan_id=0, receipt_token="receipt")
+    events, counts = Queue(), {}
+    torch.manual_seed(38)
+    try:
+        assert asyncio.run(_execute_owned_reference_batch(
+            owned, store, assignment, 0, rank=0, device=device, events=events,
+            transport_config={}, token_counts=counts, packing=packing, packing_block_size=4,
+        ))
+    finally:
+        store.close()
+    assert baseline.optimizer_steps_total == owned.optimizer_steps_total == 1
+    assert events.get_nowait()["kind"] == "training_materialized"
+    assert counts["window_statistics_input_positions"] == counts["window_train_input_positions"] > 0
+    for name, expected in model.named_parameters():
+        torch.testing.assert_close(
+            owned_model.get_parameter(name), expected, rtol=0.003, atol=0.0002, msg=name,
+        )
 
 
 def test_owned_window_uses_configured_shared_file_root(tmp_path):
@@ -677,6 +764,13 @@ def test_owned_anchor_sampling_matches_packed_rows(tmp_path, max_packed_len, pac
     assert torch.equal(torch.random.get_rng_state(), expected_rng)
     assert counts == full["_speco_token_counts"] and len(plans) == int(keep.sum())
     assert torch.equal(vocabulary["ids"], torch.unique(full["input_ids"], sorted=True))
+    from collections import Counter
+
+    per_sample = Counter(plan["sample_index"] for plan in plans)
+    for plan in plans:
+        # Packed rows must keep the original sample's anchor count; using the
+        # physical row count would change the D-PACE normalization.
+        assert plan["dpace_anchor_count"] == per_sample[plan["sample_index"]]
     for plan in plans:
         part = prepare_owned_anchor_window(tags[plan["sample_index"]], contract, start=plan["start"], end=plan["end"],
                                            anchor=plan["anchor"], block_size=2, windows=[3],
@@ -685,6 +779,54 @@ def test_owned_anchor_sampling_matches_packed_rows(tmp_path, max_packed_len, pac
         local_anchor = int(part["preselected_anchor_positions"][0, 0])
         assert int(part["input_ids"][0, local_anchor]) == int(staged["input_ids"][plan["batch_row"], packed_anchor])
         assert torch.equal(part["hidden_states"][0, local_anchor], staged["hidden_states"][plan["batch_row"], packed_anchor])
+
+
+@pytest.mark.parametrize(
+    "algorithm,length,block_size,anchors,unsupervised_position",
+    [
+        ("DFLASH2", 8, 4, [4, 6], 7),
+        ("DSPARK", 6, 2, [3, 5], None),
+    ],
+)
+def test_owned_anchor_count_clips_supervision_to_source_sample(
+    tmp_path, algorithm, length, block_size, anchors, unsupervised_position
+):
+    """A block near the document end must not read the next packed sample."""
+    from verl_speco.trainer.standalone_batch_prepare import sample_owned_anchor_windows
+
+    contract = _contract(algorithm)
+    tags = [
+        _sample(tmp_path, contract, length=length, index=index)[0]
+        for index in range(2)
+    ]
+    if unsupervised_position is not None:
+        tags[0]["request"]["loss_mask"][unsupervised_position] = 0
+    if algorithm == "DSPARK":
+        # The next sample starts with a supervised token, so a naive check
+        # would leak it into the previous document's block.
+        tags[1]["request"]["loss_mask"][0] = 1
+    fixed_keep = torch.ones(1, len(anchors), dtype=torch.bool)
+
+    def fixed_sample(*args, **kwargs):
+        return torch.tensor([anchors]), fixed_keep
+
+    model = SimpleNamespace(block_size=block_size, _sample_anchor_positions=fixed_sample)
+    _, keep, plans = sample_owned_anchor_windows(
+        tags,
+        contract,
+        model,
+        device=torch.device("cpu"),
+        windows=[3],
+        packing=True,
+        packing_block_size=block_size,
+    )
+
+    assert int(keep.sum()) == len(anchors)
+    # Both forced anchors belong to sample 0, but only the anchor whose block
+    # stays inside sample 0 may count; the boundary-crossing anchor is ignored.
+    assert len(plans) == len(anchors)
+    assert {plan["sample_index"] for plan in plans} == {0}
+    assert {plan["dpace_anchor_count"] for plan in plans} == {1}
 
 
 def test_sampled_owned_windows_match_padded_batch_gradients(tmp_path):
@@ -789,6 +931,63 @@ def test_sampled_owned_windows_match_padded_batch_gradients(tmp_path):
     store.close()
 
 
+def test_dpace_packing_does_not_change_per_sample_gradient(tmp_path):
+    """Packing the same samples into one row must not change the update."""
+    from copy import deepcopy
+    from verl_speco.backends.dspark_trainer_backend import DSparkTrainingModel
+    from verl_speco.models.dspark import DSparkDraftModel
+
+    contract = _contract("DSPARK")
+    tags = [_sample(tmp_path, contract, length=6, index=index)[0] for index in range(2)]
+    unpacked = prepare_standalone_cpu_batch(tags, contract, pin_memory=False)
+    packed = prepare_standalone_cpu_batch(
+        tags, contract, pin_memory=False, packing=True, block_size=2
+    )
+    assert unpacked["input_ids"].shape == (2, 6)
+    assert packed["input_ids"].shape == (1, 12)
+    assert packed["document_ids"].tolist() == [[0] * 6 + [1] * 6]
+
+    # Sample 0 gets one anchor, sample 1 gets three, in both layouts.
+    unpacked["preselected_anchor_positions"] = torch.tensor(
+        [[1, 0, 0, 0], [1, 3, 4, 0]]
+    )
+    unpacked["preselected_anchor_keep_mask"] = torch.tensor(
+        [[True, False, False, False], [True, True, True, False]]
+    )
+    packed["preselected_anchor_positions"] = torch.tensor([[1, 7, 9, 10]])
+    packed["preselected_anchor_keep_mask"] = torch.tensor([[True, True, True, True]])
+
+    torch.manual_seed(17)
+    model = DSparkTrainingModel(
+        draft_model=DSparkDraftModel(tiny_window_config()),
+        block_size=2,
+        num_anchors=4,
+        per_position_loss_weight="dpace",
+        dpace_alpha=0.5,
+        loss_decay_gamma=0,
+        l1_loss_alpha=0.0,
+        lk_loss_alpha=0.0,
+        verifier_norm=torch.nn.LayerNorm(2),
+    ).eval()
+    local = deepcopy(model)
+    backend = dspark_reference_backend(torch.randn(32, 2))
+
+    expected = backend.compute_loss(model, unpacked, 0)
+    actual = backend.compute_loss(local, packed, 0)
+    torch.testing.assert_close(
+        expected["total_local_ploss"], actual["total_local_ploss"], rtol=2e-6, atol=2e-6
+    )
+    torch.testing.assert_close(
+        expected["local_num_tokens"], actual["local_num_tokens"]
+    )
+    expected["total_local_ploss"].backward()
+    actual["total_local_ploss"].backward()
+    for a, b in zip(model.parameters(), local.parameters(), strict=True):
+        assert (a.grad is None) == (b.grad is None)
+        if a.grad is not None:
+            torch.testing.assert_close(a.grad, b.grad, rtol=1e-5, atol=1e-7)
+
+
 @pytest.mark.parametrize("ce_target_source", ["labels", "target_argmax"])
 @pytest.mark.parametrize("l1_alpha", [0.0, 0.9])
 @pytest.mark.parametrize("lk_alpha,lk_type,confidence_alpha,confidence_mode", [
@@ -876,7 +1075,10 @@ def test_owned_file_training_matches_full_batch_optimizer(tmp_path, monkeypatch,
         if confidence_mode == "all_invalid":
             assert diagnostics["confidence_weighted_token_count"] == 0 < diagnostics["ce_weighted_token_count"]
         else:
-            assert 0 < diagnostics["confidence_weighted_token_count"] < diagnostics["ce_weighted_token_count"]
+            # D-PACE now scales each sequence by 1/A_b, so the CE denominator
+            # can be smaller than the unweighted confidence row count.
+            assert 0 < diagnostics["confidence_weighted_token_count"]
+            assert 0 < diagnostics["ce_weighted_token_count"]
     torch.manual_seed(38)
     assert asyncio.run(_reference_training_step_across_ranks(baseline, full, 0, device=torch.device("cpu")))
     baseline_rng = torch.random.get_rng_state().clone()
@@ -971,6 +1173,77 @@ def test_owned_sampled_ce_with_no_negatives_preserves_rng(tmp_path, monkeypatch)
     test_owned_file_training_matches_full_batch_optimizer(
         tmp_path, monkeypatch, "labels", 0.0, 0.0, "alpha", 0.0, "greedy", False,
         loss_mode="sampled_ce", negatives=0)
+
+
+def _dflash2_two_rank_worker(rank, port, directory, output):
+    import asyncio
+    from copy import deepcopy
+    from contextlib import nullcontext
+    import verl_speco.trainer.base_trainer as trainer_module
+    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainerBackend, DFlash2TrainingModel
+    from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
+    from verl_speco.trainer.draft_training_loop import _owned_reference_training_step, _reference_training_step_across_ranks
+    with gloo_process_group(rank, f"tcp://127.0.0.1:{port}", timeout=45):
+        torch.amp.autocast = lambda *args, **kwargs: nullcontext()
+        path = Path(directory) / str(rank)
+        path.mkdir()
+        contract = _contract("DFLASH2")
+        tag, _ = _sample(path, contract, length=11 if rank == 0 else 6)
+        config = DFlash2Config(
+            hidden_size=8, intermediate_size=16, num_attention_heads=2,
+            num_key_value_heads=2, num_hidden_layers=1, vocab_size=32,
+            num_target_layers=4, num_context_layers=2, target_hidden_size=2,
+            target_layer_ids=[0, 1], block_size=4, mask_token_id=31,
+            conv_group_size=4, selector_rank=6, selector_top_k=16,
+        )
+        torch.manual_seed(55)
+        model = DFlash2TrainingModel(draft_model=DFlash2DraftModel(config),
+                                     block_size=4, num_anchors=4, loss_decay_gamma=2.0)
+        baseline_model = deepcopy(model)
+        backend = DFlash2TrainerBackend.__new__(DFlash2TrainerBackend)
+        backend.config = SimpleNamespace(rollout=SimpleNamespace(drafter=SimpleNamespace(
+            training={"mode": "offline", "feature_store": {"type": "ray_reference"}})))
+        backend.target_lm_head = SimpleNamespace(fc=torch.nn.Linear(8, 32, bias=False))
+        trainer_module.device_name = "cpu"
+        def make_trainer(raw):
+            wrapped = torch.nn.parallel.DistributedDataParallel(raw)
+            trainer = make_cpu_trainer(wrapped, lr=0.01, distributed=True)
+            trainer.backend, trainer.config, trainer.rank = backend, backend.config, rank
+            return trainer
+        owned, baseline = make_trainer(model), make_trainer(baseline_model)
+        captured = {}
+        for name, trainer in (("owned", owned), ("baseline", baseline)):
+            original_step = trainer.optimizer.step
+            def capture_step(*args, _name=name, _trainer=trainer, _step=original_step, **kwargs):
+                captured[_name] = [
+                    None if param.grad is None else param.grad.detach().clone()
+                    for param in _trainer.model.module.parameters()
+                ]
+                return _step(*args, **kwargs)
+            trainer.optimizer.step = capture_step
+        full = prepare_standalone_cpu_batch([tag], contract, pin_memory=False, streaming=True)
+        torch.manual_seed(38)
+        with torch.no_grad(), torch.amp.autocast("cpu", dtype=torch.bfloat16):
+            diagnostics = backend.compute_loss(baseline.model, baseline._stage_standalone_cpu_batch(full), 0)["diagnostics"]
+        coverage = float(diagnostics["selector_weight_count"])
+        torch.manual_seed(38)
+        assert asyncio.run(_reference_training_step_across_ranks(baseline, full, 0, device=torch.device("cpu")))
+        torch.manual_seed(38)
+        assert asyncio.run(_owned_reference_training_step(owned, [tag], contract, 0, device=torch.device("cpu")))
+        difference = max(float((a - b).abs().max()) for a, b in zip(model.parameters(), baseline_model.parameters(), strict=True))
+        assert all((a is None) == (b is None) for a, b in zip(captured["owned"], captured["baseline"], strict=True))
+        grad_difference = max(float((a - b).abs().max())
+                              for a, b in zip(captured["owned"], captured["baseline"], strict=True)
+                              if a is not None and b is not None)
+        output.put((rank, difference, coverage, grad_difference))
+
+
+def test_dflash2_owned_windows_match_two_rank_training(tmp_path):
+    rows = collect_gloo_workers(_dflash2_two_rank_worker,
+        lambda rank, port, output: (rank, port, str(tmp_path), output), count=2, timeout=90, join_timeout=20)
+    assert all(row[1] < 0.0002 for row in rows)
+    assert rows[0][2] != rows[1][2]
+    assert all(row[3] < 0.001 for row in rows), rows
 
 
 def _owned_file_step_gloo_worker(rank, port, directory, fail, output):
@@ -1487,7 +1760,9 @@ def test_dflash_aux_plus_last_reference_batch_keeps_raw_final(tmp_path):
     assert batch["hidden_source"] == "standalone_vllm_reference"
 
 
-def _old_pack(chunks, block_size, limit, *, preserve=False, next_labels=False):
+def _old_pack(
+    chunks, block_size, limit, *, preserve=False, next_labels=False, kept_indices=None
+):
     # Execute the unchanged production packer without importing distributed/model
     # dependencies. This checks parity against actual legacy code, not a copy.
     source = Path(__file__).parents[2] / "verl_speco/trainer/base_trainer.py"
@@ -1507,7 +1782,9 @@ def _old_pack(chunks, block_size, limit, *, preserve=False, next_labels=False):
     keys = ["input_ids", "loss_mask", "hidden_states", "position_ids", "target_last_hidden_states"]
     extra = ([[c["input_ids"] + 1 for c in chunks], [c["loss_mask"] for c in chunks]]
              if next_labels else [])
-    return namespace[method.name](trainer, *[[c[k] for c in chunks] for k in keys], *extra)
+    return namespace[method.name](
+        trainer, *[[c[k] for c in chunks] for k in keys], *extra, kept_indices=kept_indices
+    )
 
 
 @pytest.mark.parametrize("limit", [0, 16])
@@ -1548,7 +1825,11 @@ def test_document_packing_uses_multiple_rows_without_dropping_samples(tmp_path):
     for tag in [a, b]:
         single = prepare_standalone_cpu_batch([tag], contract, pin_memory=False)
         chunks.append({k: v.squeeze(0) for k, v in single.items() if isinstance(v, torch.Tensor)})
-    packed = _old_pack(chunks, 4, 8, preserve=True, next_labels=True)
+    kept_indices = []
+    packed = _old_pack(
+        chunks, 4, 8, preserve=True, next_labels=True, kept_indices=kept_indices
+    )
+    assert [a, b] == [(a, b)[i] for i in kept_indices]
     assert packed[-1] == 2
     torch.testing.assert_close(packed[0], batch["input_ids"])
     torch.testing.assert_close(packed[5], batch["document_ids"])

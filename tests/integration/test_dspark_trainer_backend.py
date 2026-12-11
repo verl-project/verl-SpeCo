@@ -1675,8 +1675,11 @@ def test_from_dspark_dict_lifts_released_aux_layer_ids_into_serving_config(
     assert saved_training_config["target_layer_ids"] == [1, 9, 19, 29, 36]
 
 
-def test_dspark_lk_loss_matches_negative_log_probability_overlap():
-    model = _small_dspark_training_model(block_size=2, lk_loss_alpha=1.0)
+@pytest.mark.parametrize("lk_loss_type", ["alpha", "neg_log_overlap"])
+def test_dspark_lk_loss_matches_negative_log_probability_overlap(lk_loss_type):
+    model = _small_dspark_training_model(
+        block_size=2, lk_loss_alpha=1.0, lk_loss_type=lk_loss_type
+    )
     draft_probs = torch.tensor([[0.6, 0.1, 0.3]], dtype=torch.float32)
     target_probs = torch.tensor([[0.45, 0.4, 0.15]], dtype=torch.float32)
     lm_head_weight = torch.eye(3, dtype=torch.float32)
@@ -2043,7 +2046,7 @@ def test_dspark_dpace_weights_only_ce_and_keeps_fixed_distribution_weights(
 
 
 @pytest.mark.parametrize("use_fused", [False, True])
-@pytest.mark.parametrize("lk_loss_type", ["alpha", "adaptive_hybrid"])
+@pytest.mark.parametrize("lk_loss_type", ["alpha", "adaptive_hybrid", "neg_log_overlap"])
 def test_dspark_lk_confidence_and_dpace_train_together(
     monkeypatch, use_fused, lk_loss_type
 ):

@@ -37,7 +37,7 @@ from torch.nn import SmoothL1Loss
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
 from verl.utils.device import get_device_id, get_device_name, get_torch_device
-from verl_speco.trainer.data_buffer import DataBuffer
+from verl_speco.trainer.data_buffer import DataBuffer, dspark_history_window
 from verl.utils.fsdp_utils import (
     get_fsdp_full_state_dict,
     get_fsdp_wrap_policy,
@@ -83,6 +83,10 @@ _ALIGNMENT_DEBUG_MAX_SAMPLES_ENV = "VERL_DRAFTER_ALIGNMENT_DEBUG_MAX_SAMPLES_PER
 _ALIGNMENT_DEBUG_TOKEN_WINDOW_ENV = "VERL_DRAFTER_ALIGNMENT_DEBUG_TOKEN_WINDOW"
 _ALIGNMENT_DEBUG_RANKS_ENV = "VERL_DRAFTER_ALIGNMENT_DEBUG_RANKS"
 _LAST_HIDDEN_LOGPROB_CHECK_ENV = "VERL_DRAFTER_LAST_HIDDEN_LOGPROB_CHECK"
+
+
+class DSparkHistoryVersionError(RuntimeError):
+    """A buffered sample cannot be paired with its captured teacher head."""
 
 
 def _training_sample_uid(source_item: dict[str, Any]) -> str:
@@ -714,6 +718,7 @@ class DrafterBaseTrainer:
         self.use_data_buffer = bool(
             training_cfg.get("use_data_buffer", False) or self._bubble_time_enabled
         )
+        self.dspark_history_window = dspark_history_window(config.rollout.drafter)
         self.current_rl_step = 0
         self.buffer_version = 0
 
@@ -772,15 +777,21 @@ class DrafterBaseTrainer:
             self.config.rollout.drafter.training.get("data_buffer_max_size", 10000)
         )
         # Only store hidden states in buffer if we're collecting them during generation
-        collect_hidden_states_from_sgl = bool(
-            self.config.rollout.drafter.training.get(
-                "collect_hidden_states_from_sgl", False
+        collect_hidden_states_from_rollout = bool(
+            (
+                self.config.rollout.drafter.training.get(
+                    "collect_hidden_states_from_vllm", False
+                )
+                or self.config.rollout.drafter.training.get(
+                    "collect_hidden_states_from_sgl", False
+                )
             )
         )
 
         # DataBuffer define
         self.data_buffer = DataBuffer(
-            max_size=buffer_max_size, store_hidden_states=collect_hidden_states_from_sgl
+            max_size=buffer_max_size,
+            store_hidden_states=collect_hidden_states_from_rollout,
         )
 
         self.criterion = SmoothL1Loss(reduction="none")
@@ -807,12 +818,19 @@ class DrafterBaseTrainer:
         self._pending_target_lm_head_source_vocab_size: int | None = None
         self._pending_target_lm_head_chunked_apply = False
         self._target_lm_head_weight_step: int | None = None
+        self.opd_drafter_revision: int | None = None
         # Version currently materialized in the backend target head. Keep this
         # separate from ``_target_lm_head_weight_step``: the latter is also set
         # when a deferred CPU snapshot is merely staged.
         self._applied_target_lm_head_weight_step: int | None = None
         self._target_lm_head_snapshots: dict[int, dict[str, Any]] = {}
+        self._parked_target_lm_head_source: torch.Tensor | None = None
         self._target_lm_head_snapshot_limit = 2
+        self._rollout_versioned_heads = bool(
+            self.config.rollout.drafter.training.get(
+                "collect_hidden_states_from_vllm", False
+            )
+        )
         self._protected_target_lm_head_versions: set[int] = set()
         self._active_training_reservation_id: str | None = None
         self._active_training_target_version: int | None = None
@@ -822,7 +840,7 @@ class DrafterBaseTrainer:
         self._training_timing_steps = 0
         self._training_metric_sums: dict[str, float] = {}
         self._training_metric_steps = 0
-        self._current_accumulation_valid_tokens = 0.0
+        self._current_accumulation_valid_tokens: int | float = 0.0
         self._current_accumulation_vloss_sum = 0.0
         self._current_accumulation_ploss_sum = 0.0
         self._last_optimizer_valid_tokens = 0
@@ -1326,15 +1344,23 @@ class DrafterBaseTrainer:
         return training_cfg.get(f"dflash_{suffix}", default)
 
     def reset_training_metrics(self) -> None:
+        self._opd_replay_filter_counts: dict[str, int] = {}
         self._training_metric_sums = {}
         self._training_metric_steps = 0
         self._training_sample_draws = 0
         self._training_unique_sample_ids: set[str] = set()
+        self._dspark_history_micro_batches = 0
+        self._dspark_history_selected_samples = 0
+        self._dspark_history_prepared_samples = 0
+        self._dspark_history_samples_without_head = 0
 
     def get_training_metrics(self) -> dict[str, float]:
         sums = dict(self._training_metric_sums)
         steps = max(int(self._training_metric_steps), 1)
-        metrics: dict[str, float] = {}
+        metrics: dict[str, float] = {
+            f"opd/{key}": float(value)
+            for key, value in getattr(self, "_opd_replay_filter_counts", {}).items()
+        }
         for key, value in sums.items():
             if key.startswith("timing_s/drafter_"):
                 metrics[key] = value
@@ -1453,6 +1479,46 @@ class DrafterBaseTrainer:
         metrics["drafter/train_unique_samples"] = float(
             len(getattr(self, "_training_unique_sample_ids", ()))
         )
+        if getattr(self, "dspark_history_window", 0):
+            metrics["drafter/dspark_history_micro_batches"] = float(
+                self._dspark_history_micro_batches
+            )
+            metrics["drafter/dspark_history_evicted_samples"] = float(
+                getattr(self, "_dspark_history_evicted", 0)
+            )
+            history_counts = {
+                "selected_samples": self._dspark_history_selected_samples,
+                "prepared_samples": self._dspark_history_prepared_samples,
+                "samples_without_head": self._dspark_history_samples_without_head,
+                "capacity_evictions": self.data_buffer.capacity_evictions,
+                "capacity_rejections": self.data_buffer.capacity_rejections,
+            }
+            metrics.update(
+                {
+                    f"drafter/dspark_history_{key}": float(value)
+                    for key, value in history_counts.items()
+                }
+            )
+            metrics["drafter/dspark_history_head_versions"] = float(
+                len(self._target_lm_head_snapshots)
+            )
+            # Logical bytes referenced by this rank; shared snapshots can
+            # appear in more than one rank's metrics.
+            metrics["drafter/dspark_history_head_cpu_bytes"] = float(
+                sum(
+                    tensor.numel() * tensor.element_size()
+                    for snapshot in self._target_lm_head_snapshots.values()
+                    for tensor in (snapshot["weight"], snapshot["row_indices"])
+                    if tensor is not None
+                )
+            )
+            head = self._target_lm_head_module()
+            if head is not None:
+                metrics["drafter/dspark_history_head_device_bytes"] = float(
+                    head.weight.numel() * head.weight.element_size()
+                    if head.weight.device.type not in {"cpu", "meta"}
+                    else 0
+                )
         metrics["drafter/optimizer_steps_total"] = float(self.optimizer_steps_total)
         if self.optimizer is not None and self.optimizer.param_groups:
             metrics["drafter/current_lr"] = float(self.optimizer.param_groups[0]["lr"])
@@ -3391,13 +3457,56 @@ class DrafterBaseTrainer:
         source_vocab_size: Optional[int] = None,
         defer_device_apply: bool = False,
         protected_target_versions: tuple[int, ...] | None = None,
+        shared_snapshot: bool = False,
+        source_target_version: int | None = None,
     ) -> dict[str, Any]:
         """Update the frozen target lm_head used by last-hidden drafter training."""
         if weight is None or not torch.is_tensor(weight):
             return {"accepted": False, "applied": False, "reason": "missing_weight"}
 
+        versioned_rollout = getattr(self, "_rollout_versioned_heads", False)
+        if versioned_rollout and global_step is not None:
+            existing = self._target_lm_head_snapshots.get(int(global_step))
+            if (
+                existing is not None
+                and existing.get("source_target_version") != source_target_version
+            ):
+                raise RuntimeError(
+                    "Conflicting target source version for cached rollout head"
+                )
+            if existing is not None:
+                incoming_rows = None
+                if row_indices is not None:
+                    incoming_rows = (
+                        torch.as_tensor(row_indices).detach().cpu().long().reshape(-1)
+                    )
+                previous_rows = existing["row_indices"]
+                same_rows = (previous_rows is None and incoming_rows is None) or (
+                    previous_rows is not None
+                    and incoming_rows is not None
+                    and torch.equal(previous_rows, incoming_rows)
+                )
+                if (
+                    not torch.equal(existing["weight"], weight.detach().cpu())
+                    or not same_rows
+                    or existing["source_vocab_size"]
+                    != (
+                        int(source_vocab_size)
+                        if source_vocab_size is not None
+                        else None
+                    )
+                ):
+                    raise RuntimeError(
+                        "Conflicting target LM heads for the same rollout version"
+                    )
         weight_shape = tuple(weight.shape)
         self._pending_target_lm_head_weight = weight.detach().cpu().contiguous()
+        if versioned_rollout:
+            # CPU exports may alias reusable transport buffers. Own the bytes
+            # before the actor can mutate or recycle the exported payload.
+            self._pending_target_lm_head_weight = (
+                self._pending_target_lm_head_weight.clone()
+            )
         if row_indices is not None and torch.is_tensor(row_indices):
             self._pending_target_lm_head_row_indices = (
                 row_indices.detach().cpu().long().reshape(-1).contiguous()
@@ -3410,6 +3519,10 @@ class DrafterBaseTrainer:
             )
         else:
             self._pending_target_lm_head_row_indices = None
+        if versioned_rollout and self._pending_target_lm_head_row_indices is not None:
+            self._pending_target_lm_head_row_indices = (
+                self._pending_target_lm_head_row_indices.clone()
+            )
         self._pending_target_lm_head_source_vocab_size = (
             int(source_vocab_size) if source_vocab_size is not None else None
         )
@@ -3418,22 +3531,41 @@ class DrafterBaseTrainer:
         # A newly received payload may replace an earlier snapshot with the
         # same logical step. Force one apply before that version can train.
         self._applied_target_lm_head_weight_step = None
-        if global_step is not None and getattr(self, "_bubble_time_enabled", False):
+        history = getattr(self, "dspark_history_window", 0)
+        bubble = getattr(self, "_bubble_time_enabled", False)
+        if global_step is not None and (history or bubble or versioned_rollout):
+            version = int(global_step)
+            self._target_lm_head_snapshots[version] = {
+                "source_target_version": source_target_version,
+                "weight": self._pending_target_lm_head_weight,
+                "row_indices": self._pending_target_lm_head_row_indices,
+                "source_vocab_size": self._pending_target_lm_head_source_vocab_size,
+                "chunked_apply": self._pending_target_lm_head_chunked_apply,
+                "shared": shared_snapshot,
+            }
+            if history:
+                self._prune_dspark_history_heads(keep_version=version)
+        if global_step is not None and (bubble or versioned_rollout):
             version = int(global_step)
             if protected_target_versions is not None:
                 self._protected_target_lm_head_versions = {
                     int(item) for item in protected_target_versions
                 }
-            self._target_lm_head_snapshots[version] = {
-                "weight": self._pending_target_lm_head_weight,
-                "row_indices": self._pending_target_lm_head_row_indices,
-                "source_vocab_size": self._pending_target_lm_head_source_vocab_size,
-                "chunked_apply": self._pending_target_lm_head_chunked_apply,
-            }
             protected_versions = set(
                 getattr(self, "_protected_target_lm_head_versions", ())
             )
             protected_versions.update(getattr(self, "_training_replay_sessions", {}))
+            if versioned_rollout:
+                # The snapshot count is a soft cache limit: live sample owners
+                # take precedence. Recompute owners instead of pinning forever.
+                retained_items = list(getattr(self, "collected_data", ()))
+                if getattr(self, "use_data_buffer", False):
+                    retained_items.extend(self.data_buffer.get_available_data())
+                protected_versions.update(
+                    int(item["target_version"])
+                    for item in retained_items
+                    if item.get("target_version") is not None
+                )
             active_version = getattr(self, "_active_training_target_version", None)
             if active_version is not None:
                 protected_versions.add(active_version)
@@ -3454,8 +3586,31 @@ class DrafterBaseTrainer:
             else None
         )
         pending_source_vocab_size = self._pending_target_lm_head_source_vocab_size
+        prepare_on_host = False
+        if (
+            defer_device_apply
+            and versioned_rollout
+            and getattr(self, "_bubble_time_enabled", False)
+            and global_step is not None
+            and getattr(self, "_active_training_target_version", None) is None
+            and self._pending_target_lm_head_row_indices is None
+            and (
+                not protected_target_versions
+                or int(global_step) in protected_target_versions
+            )
+        ):
+            head = self._target_lm_head_module()
+            prepare_on_host = (
+                head is not None
+                and head.weight.device.type == "cpu"
+                and tuple(head.weight.shape) == weight_shape
+            )
+        # Prepare the dense CPU head during prefetch. Activation still moves
+        # the head to the device after the training lease is acquired.
         applied = (
-            False if defer_device_apply else self._apply_pending_target_lm_head_weight()
+            self._apply_pending_target_lm_head_weight()
+            if not defer_device_apply or prepare_on_host
+            else False
         )
         return {
             "accepted": True,
@@ -3467,6 +3622,36 @@ class DrafterBaseTrainer:
             "selected_rows": selected_rows,
             "source_vocab_size": pending_source_vocab_size,
         }
+
+    def _prune_dspark_history_heads(self, keep_version: int | None = None) -> None:
+        versions = {
+            int(item["target_version"])
+            for item in self.data_buffer.get_all_data()
+            if item.get("target_version") is not None
+        }
+        # A Sync training RPC holds references until it returns.
+        versions.update(getattr(self, "_dspark_training_versions", ()))
+        applied = getattr(self, "_applied_target_lm_head_weight_step", None)
+        if applied is not None:
+            applied_snapshot = self._target_lm_head_snapshots.get(applied)
+            # Retain the applied version only when its snapshot can serve a
+            # later _park_target_lm_head() restore. A sparse snapshot cannot
+            # park, so keeping it just pins extra host memory for nothing.
+            # Snapshots without mapping access (test placeholders) stay kept.
+            if (
+                not isinstance(applied_snapshot, dict)
+                or applied_snapshot.get("row_indices", None) is None
+            ):
+                versions.add(applied)
+        if keep_version is not None:
+            versions.add(keep_version)
+        for version in self._target_lm_head_snapshots.keys() - versions:
+            del self._target_lm_head_snapshots[version]
+        if self._target_lm_head_weight_step not in versions:
+            self._pending_target_lm_head_weight = None
+            self._pending_target_lm_head_row_indices = None
+            self._pending_target_lm_head_source_vocab_size = None
+            self._pending_target_lm_head_chunked_apply = False
 
     def select_target_lm_head_version(self, global_step: int) -> bool:
         """Stage the exact cached actor head required by buffered samples."""
@@ -3812,8 +3997,82 @@ class DrafterBaseTrainer:
             return target_lm_head.fc
         return None
 
+    @staticmethod
+    def _copy_full_target_lm_head(
+        target_weight: torch.Tensor, source_weight: torch.Tensor
+    ) -> None:
+        chunk_bytes = 256 * 1024 * 1024
+        row_bytes = max(target_weight.shape[1] * target_weight.element_size(), 1)
+        chunk_rows = max(1, chunk_bytes // row_bytes)
+        for start in range(0, target_weight.shape[0], chunk_rows):
+            end = min(start + chunk_rows, target_weight.shape[0])
+            target_weight[start:end].copy_(source_weight[start:end], non_blocking=False)
+
+    def _park_target_lm_head(self) -> bool:
+        if (
+            not self.dspark_history_window
+            or getattr(self.backend, "target_model", None) is not None
+        ):
+            return False
+        head = self._target_lm_head_module()
+        version = self._applied_target_lm_head_weight_step
+        snapshot = (
+            self._target_lm_head_snapshots.get(version) if version is not None else None
+        )
+        if (
+            type(head) is not torch.nn.Linear
+            or head.bias is not None
+            or head.weight.requires_grad
+            or head.weight.dtype != torch.float32
+            or head.weight.device.type != self.runtime_device.type
+            or snapshot is None
+            or snapshot["row_indices"] is not None
+        ):
+            return False
+        source = snapshot["weight"]
+        if (
+            source.device.type != "cpu"
+            or source.dtype != torch.bfloat16
+            or source.shape != head.weight.shape
+        ):
+            return False
+
+        if self.runtime_device.type == "npu":
+            self.device_module.synchronize()
+        # Retain the exact applied head even if history pruning drops this version.
+        head.weight = torch.nn.Parameter(
+            torch.empty_like(head.weight, device="meta"), requires_grad=False
+        )
+        self._parked_target_lm_head_source = source
+        self._parked_target_lm_head_version = version
+        self._parked_target_lm_head_shared = snapshot.get("shared", False)
+        return True
+
+    @torch.no_grad()
+    def _restore_parked_target_lm_head(self, device: torch.device | str) -> None:
+        head = self._target_lm_head_module()
+        source = self._parked_target_lm_head_source
+        if head is None or source is None:
+            raise RuntimeError("Parked target head is missing its restore source")
+        restored = torch.empty_like(head.weight, device=device)
+        self._copy_full_target_lm_head(restored, source)
+        # Make the weight visible only when every row has been restored.
+        head.weight = torch.nn.Parameter(restored, requires_grad=False)
+        self._parked_target_lm_head_source = None
+
     def _move_target_lm_head(self, device: torch.device | str) -> bool:
         """Move the backend's frozen target head to the requested device."""
+        moving_to_cpu = device == "cpu" or getattr(device, "type", None) == "cpu"
+        if getattr(self, "_parked_target_lm_head_source", None) is not None:
+            if not moving_to_cpu:
+                self._restore_parked_target_lm_head(device)
+            return True
+        if (
+            moving_to_cpu
+            and getattr(getattr(self, "runtime_device", None), "type", None) == "npu"
+            and self._park_target_lm_head()
+        ):
+            return True
         for attribute in ("target_model", "target_lm_head"):
             target_head = getattr(self.backend, attribute, None)
             if target_head is None:
@@ -3892,12 +4151,17 @@ class DrafterBaseTrainer:
     @torch.no_grad()
     def _apply_pending_target_lm_head_weight(self) -> bool:
         if self._pending_target_lm_head_weight is None:
+            # Selecting the already-applied version does not stage new weights.
+            if getattr(self, "_parked_target_lm_head_source", None) is not None:
+                self._restore_parked_target_lm_head(self.runtime_device)
             return False
 
         lm_head = self._target_lm_head_module()
         if lm_head is None:
             return False
 
+        if getattr(self, "_parked_target_lm_head_source", None) is not None:
+            self._restore_parked_target_lm_head(self.runtime_device)
         target_weight = lm_head.weight
         source_weight = self._pending_target_lm_head_weight
         source_row_indices = self._pending_target_lm_head_row_indices
@@ -3981,19 +4245,8 @@ class DrafterBaseTrainer:
             and source_weight.dim() == 2
         )
         if chunked_apply:
-            chunk_bytes = 256 * 1024 * 1024
-            row_bytes = max(
-                int(target_weight.shape[1]) * int(target_weight.element_size()),
-                1,
-            )
-            chunk_rows = max(1, chunk_bytes // row_bytes)
             copy_started = time.perf_counter()
-            for row_start in range(0, int(source_weight.shape[0]), chunk_rows):
-                row_end = min(row_start + chunk_rows, int(source_weight.shape[0]))
-                target_weight[row_start:row_end].copy_(
-                    source_weight[row_start:row_end],
-                    non_blocking=False,
-                )
+            self._copy_full_target_lm_head(target_weight, source_weight)
             if getattr(self, "rank", -1) == 0:
                 logger.info(
                     "[drafter target lm_head sync] deferred_npu_apply shape=%s "
@@ -4315,6 +4568,18 @@ class DrafterBaseTrainer:
             if cpu_target_logz.dim() == 1:
                 cpu_target_logz = cpu_target_logz.unsqueeze(0)
 
+        window_loss_mask = batch.get("speco_window_loss_mask")
+        if window_loss_mask is not None:
+            if (
+                not torch.is_tensor(window_loss_mask)
+                or window_loss_mask.dtype != torch.bool
+                or window_loss_mask.shape != cpu_input_ids.shape
+            ):
+                raise ValueError(
+                    "DSpark window loss mask must be boolean and aligned to input IDs"
+                )
+            window_loss_mask = window_loss_mask.detach().cpu()
+
         batch_size = cpu_input_ids.size(0)
 
         input_seq_length = cpu_input_ids.size(1)
@@ -4371,17 +4636,22 @@ class DrafterBaseTrainer:
                 batch.get("hidden_position_start"), i
             )
             uses_hidden_positions = hidden_positions_item is not None
-            require_sglang_positions = bool(
-                self.config.rollout.drafter.training.get(
-                    "collect_hidden_states_from_sgl", False
+            require_rollout_positions = bool(
+                (
+                    self.config.rollout.drafter.training.get(
+                        "collect_hidden_states_from_vllm", False
+                    )
+                    or self.config.rollout.drafter.training.get(
+                        "collect_hidden_states_from_sgl", False
+                    )
                 )
             )
-            if require_sglang_positions and (
+            if require_rollout_positions and (
                 hidden_positions_item is None
                 or int(hidden_positions_item.numel()) != hidden_seq_length
             ):
                 logger.warning(
-                    "[Rank %s] Drop drafter sample: missing or mismatched SGLang hidden positions "
+                    "[Rank %s] Drop drafter sample: missing or mismatched rollout hidden positions "
                     "sample=%s hidden_rows=%s positions=%s",
                     self.rank,
                     i,
@@ -4573,6 +4843,8 @@ class DrafterBaseTrainer:
                 ).float()
             else:
                 full_loss_mask[:] = 1.0
+            if window_loss_mask is not None:
+                full_loss_mask.copy_(window_loss_mask[i])
 
             target_logprobs_item = None
             target_start = None
@@ -5010,6 +5282,25 @@ class DrafterBaseTrainer:
             # 同步 DataBuffer
             data_item["step"] = int(self.current_rl_step)
             data_item["target_version"] = int(self.current_rl_step)
+            if batch.get("hidden_source") == "vllm_rollout":
+                # Keep source provenance distinct from the existing scheduler
+                # target-head key. Never infer one version from the other.
+                data_item["hidden_source"] = "vllm_rollout"
+                data_item["source_target_version"] = _batch_item_int(
+                    batch.get("target_version"), i
+                )
+                data_item["source_global_step"] = _batch_item_int(
+                    batch.get("global_step"), i
+                )
+                data_item["_speco_sample_id"] = _batch_item_value(
+                    batch.get("_speco_sample_id"), i
+                )
+                data_item["source_drafter_revision_min"] = _batch_item_int(
+                    batch.get("_speco_drafter_revision_min"), i
+                )
+                data_item["source_drafter_revision_max"] = _batch_item_int(
+                    batch.get("_speco_drafter_revision_max"), i
+                )
             if self.use_data_buffer:
                 added = self.data_buffer.add_batch(data_item)
 
@@ -5252,6 +5543,25 @@ class DrafterBaseTrainer:
         *,
         sample_index: int | None = None,
     ) -> list[dict[str, Any]]:
+        if getattr(self, "_rollout_versioned_heads", False):
+            head = (
+                self._target_lm_head_snapshots.get(self._target_lm_head_weight_step, {})
+                if self._target_lm_head_weight_step is not None
+                else {}
+            )
+            source = head.get("source_target_version")
+            if available_data and source is None:
+                raise RuntimeError(
+                    "Rollout training requires a cached LM head with an explicit source target version; "
+                    "refusing to substitute the current head"
+                )
+            if source is not None:
+                available_data = [
+                    item
+                    for item in available_data
+                    if item.get("hidden_source") == "vllm_rollout"
+                    and item.get("source_target_version") == source
+                ]
         if len(available_data) <= batch_size:
             return list(available_data)
 
@@ -5352,6 +5662,7 @@ class DrafterBaseTrainer:
         target_last_hidden_state_chunks: list[torch.Tensor],
         next_token_id_chunks: list[torch.Tensor] | None = None,
         next_token_loss_mask_chunks: list[torch.Tensor] | None = None,
+        kept_indices: list[int] | None = None,
     ) -> (
         tuple[
             torch.Tensor,
@@ -5448,6 +5759,8 @@ class DrafterBaseTrainer:
                 cast_hidden_bfloat=False,
                 flatten_hidden=False,
             )
+            if kept_indices is not None:
+                kept_indices.extend(range(len(chunks)))
             return (
                 batch["input_ids"],
                 batch["loss_mask"],
@@ -5484,6 +5797,8 @@ class DrafterBaseTrainer:
             if max_packed_len and total + real_len + pad > max_packed_len:
                 skipped += 1
                 continue
+            if kept_indices is not None:
+                kept_indices.append(idx)
             if pad:
                 ids = torch.cat([ids, torch.zeros(pad, dtype=ids.dtype, device=dev)])
                 mask = torch.cat([mask, torch.zeros(pad, dtype=mask.dtype, device=dev)])
@@ -5632,6 +5947,7 @@ class DrafterBaseTrainer:
         target_last_hidden_state_chunks: list[torch.Tensor],
         next_token_id_chunks: list[torch.Tensor] | None = None,
         next_token_loss_mask_chunks: list[torch.Tensor] | None = None,
+        kept_indices: list[int] | None = None,
     ) -> tuple[dict[str, torch.Tensor], int] | None:
         """Packing glue: pack the per-sample chunks into the training batch fields.
 
@@ -5649,6 +5965,7 @@ class DrafterBaseTrainer:
             target_last_hidden_state_chunks,
             next_token_id_chunks,
             next_token_loss_mask_chunks,
+            kept_indices=kept_indices,
         )
         if packed is None:
             return None
@@ -5679,12 +5996,84 @@ class DrafterBaseTrainer:
             fields["next_token_loss_mask"] = cast(torch.Tensor, next_token_loss_mask)
         return fields, num_packed
 
+    def _dspark_requires_target_head_revision(self) -> bool:
+        if self.backend.model_type != "dspark":
+            return False
+        training = self.config.rollout.drafter.training
+        if (
+            training.get("mode", "online") == "offline"
+            or bool(training.get("use_logits", False))
+            or not (
+                training.get("collect_hidden_states_from_old_logprob", False)
+                or training.get("collect_hidden_states_from_sgl", False)
+            )
+        ):
+            return False
+        return (
+            float(
+                training.get(
+                    "dspark_l1_loss_alpha",
+                    getattr(self.model_config, "l1_loss_alpha", 0.9),
+                )
+                or 0.0
+            )
+            > 0
+            or float(training.get("dspark_lk_loss_alpha", 0.0) or 0.0) > 0
+            or float(training.get("dspark_confidence_loss_alpha", 0.0) or 0.0) > 0
+            or str(training.get("ce_target_source", "labels") or "labels").lower()
+            == "target_argmax"
+        )
+
+    def _sync_sgl_uses_single_head(self) -> bool:
+        training = self.config.rollout.drafter.training
+        return (
+            self.use_data_buffer
+            and not getattr(self, "_bubble_time_enabled", False)
+            and not getattr(self, "dspark_history_window", 0)
+            and bool(training.get("collect_hidden_states_from_sgl", False))
+            and not training.get("collect_hidden_states_from_old_logprob", False)
+            and self._dspark_requires_target_head_revision()
+        )
+
+    @staticmethod
+    def _filter_samples_for_head(items, version):
+        if version is None:
+            return []
+        return [
+            item
+            for item in items
+            if item.get("target_version") is not None
+            and int(item["target_version"]) == int(version)
+        ]
+
+    def _validate_dspark_target_head_revision(self, items) -> None:
+        """Reject online teacher features that do not match the applied head."""
+        if not self._dspark_requires_target_head_revision():
+            return
+        applied_version = getattr(self, "_applied_target_lm_head_weight_step", None)
+        queued_version = getattr(self, "_target_lm_head_weight_step", None)
+        if applied_version is None:
+            raise RuntimeError(
+                "DSpark teacher distribution requires an applied target LM-head revision; "
+                f"applied=None queued={queued_version}. Queuing a head is not applying it."
+            )
+        for index, item in enumerate(items):
+            item_version = item.get("target_version")
+            if item_version is None or int(item_version) != int(applied_version):
+                raise RuntimeError(
+                    "DSpark teacher hidden/head revision mismatch: "
+                    f"item_index={index} target_version={item_version} "
+                    f"applied_head_version={applied_version} queued_head_version={queued_version}. "
+                    "Refusing to reconstruct teacher logits with a different head revision."
+                )
+
     def _prepare_training_batch(
         self,
         buffer_steps: int = 2,
         *,
         min_sample_step: Optional[int] = None,
         max_sample_step: Optional[int] = None,
+        selected_items: list[dict[str, Any]] | None = None,
     ) -> Optional[dict[str, torch.Tensor]]:
         """Prepare a batch for training using Ulysses SP to remove padding.
 
@@ -5720,7 +6109,9 @@ class DrafterBaseTrainer:
 
         # A Bubble Time plan owns an exact, version-homogeneous reservation.
         reservation_id = getattr(self, "_active_training_reservation_id", None)
-        if reservation_id is not None:
+        if selected_items is not None:
+            items = selected_items
+        elif reservation_id is not None:
             available_data = self.data_buffer.get_available_data(
                 target_version=self._active_training_target_version,
                 reservation_id=reservation_id,
@@ -5766,7 +6157,12 @@ class DrafterBaseTrainer:
                 available_data = self.data_buffer.get_data_from_last_n_steps(
                     buffer_steps
                 )
-            # Filter out items that are already in the active accumulation set, if any.
+            if self._sync_sgl_uses_single_head():
+                available_data = self._filter_samples_for_head(
+                    available_data,
+                    getattr(self, "_applied_target_lm_head_weight_step", None),
+                )
+            available_data = self._filter_opd_training_data(available_data)
             if len(available_data) < effective_batch_size:
                 if len(available_data) >= min_items_for_batch:
                     items = available_data
@@ -5791,6 +6187,12 @@ class DrafterBaseTrainer:
                 min_sample_step=min_sample_step,
                 max_sample_step=max_sample_step,
             )
+            if self._sync_sgl_uses_single_head():
+                current_step_data = self._filter_samples_for_head(
+                    current_step_data,
+                    getattr(self, "_applied_target_lm_head_weight_step", None),
+                )
+            current_step_data = self._filter_opd_training_data(current_step_data)
             if len(current_step_data) < effective_batch_size:
                 if len(current_step_data) >= min_items_for_batch:
                     items = current_step_data
@@ -5818,6 +6220,7 @@ class DrafterBaseTrainer:
             )
             return None
 
+        self._validate_dspark_target_head_revision(items)
         self._last_prepared_training_items = list(items)
 
         dev = next(self.model.parameters()).device
@@ -6383,6 +6786,7 @@ class DrafterBaseTrainer:
         label_mask = None
         document_ids = None
         if packing_enabled:
+            kept_indices: list[int] = []
             if trailing_label_rows:
                 # Extend each document by its trailing label rows so they stay
                 # inside the document (same document id). The packed input ids
@@ -6412,6 +6816,7 @@ class DrafterBaseTrainer:
                 target_last_hidden_state_chunks,
                 next_token_id_chunks,
                 next_token_loss_mask_chunks,
+                kept_indices=kept_indices,
             )
             if packed is None:
                 return None
@@ -6426,6 +6831,7 @@ class DrafterBaseTrainer:
             next_token_ids = packed_fields.get("next_token_ids")
             next_token_loss_mask = packed_fields.get("next_token_loss_mask")
             items_used = num_packed
+            used_sample_ids = [used_sample_ids[index] for index in kept_indices]
         elif self._is_block_drafter_backend():
             max_train_len = max(chunk.size(0) for chunk in input_id_chunks)
             hidden_dim = hidden_state_chunks[0].size(-1)
@@ -6909,6 +7315,73 @@ class DrafterBaseTrainer:
             if min_step <= int(item.get("step", current_step)) <= max_step
         ]
 
+    def _filter_opd_training_data(self, items, *, record_counts=True):
+        """Filter replay; count pool visits during batch preparation only.
+
+        Repeated optimizer attempts can inspect the same item again. These are
+        per-worker filter-visit counts, not unique or consumed sample counts.
+        Status/preflight callers must pass record_counts=False.
+        """
+        revision = getattr(self, "opd_drafter_revision", None)
+        if revision is None:
+            return items
+        from verl_speco.integration.verify_trace import TRACE_KEY, trace_staleness
+
+        from verl_speco.trainer.speco_ray_trainer import _get_nested
+
+        target = max(0, int(self.current_rl_step) - 1)
+        opd = (
+            _get_nested(
+                self.config, ("rollout", "drafter", "training", "drafter_opd"), {}
+            )
+            or {}
+        )
+        eligible = []
+        counts = (
+            self.__dict__.setdefault("_opd_replay_filter_counts", {})
+            if record_counts
+            else {}
+        )
+
+        def count(key):
+            if record_counts:
+                counts[key] = counts.get(key, 0) + 1
+
+        for item in items:
+            count("replay_candidates")
+            trace = item.get(TRACE_KEY)
+            # A buffer restored from older code may lack version evidence.
+            turns = trace.get("turns", [trace]) if trace else []
+            if (
+                not trace
+                or "target_revision_min" not in trace
+                or not turns
+                or any(
+                    "drafter_revision_min" not in turn
+                    or "drafter_revision_max" not in turn
+                    for turn in turns
+                )
+            ):
+                count("replay_skipped_legacy")
+                continue
+            try:
+                policy_lag, drafter_lag, _ = trace_staleness(
+                    trace, target_version=target, drafter_revision=revision
+                )
+            except ValueError as exc:
+                raise ValueError(
+                    f"Draft-OPD replay trace invalid at step={self.current_rl_step}, "
+                    f"request_id={item.get('request_id', item.get('_speco_vllm_request_id'))}: {exc}"
+                ) from exc
+            if policy_lag <= opd.get(
+                "max_policy_staleness", 0
+            ) and drafter_lag <= opd.get("max_drafter_staleness", 0):
+                eligible.append(item)
+                count("replay_eligible")
+            else:
+                count("replay_skipped_stale")
+        return eligible
+
     def prepare_training_batch(
         self,
         *,
@@ -6974,13 +7447,16 @@ class DrafterBaseTrainer:
             )
             if (
                 getattr(self, "_bubble_time_enabled", False)
-                and str(getattr(rollout_cfg, "name", "")).lower() == "sglang"
+                and (
+                    str(getattr(rollout_cfg, "name", "")).lower() == "sglang"
+                    or training_cfg.get("collect_hidden_states_from_vllm", False)
+                )
                 and not training_cfg.get(
                     "collect_hidden_states_from_old_logprob", False
                 )
                 and getattr(self, "_active_training_reservation_id", None) is None
             ):
-                # SGLang can commit more same-version samples while another
+                # Rollout engines can commit more same-version samples while another
                 # replica is still generating. Expand only at a plan boundary;
                 # never change an in-flight reservation or restart its sampler.
                 known_items = {id(item) for item in session["items"]}
@@ -7197,8 +7673,6 @@ class DrafterBaseTrainer:
         effective_min_sample_step = min_sample_step
         effective_max_sample_step = max_sample_step
         if not bubble:
-            # Sync retains main's complete cross-step pool and head version.
-            # Single-version replay is a Bubble quota constraint, not a Sync filter.
             if self.use_data_buffer and buffer_data:
                 if min_sample_step is not None or max_sample_step is not None:
                     trainable_data = self._filter_training_data_by_step(
@@ -7230,6 +7704,15 @@ class DrafterBaseTrainer:
                     current_step if max_sample_step is None else max_sample_step
                 )
             selected_target_version = getattr(self, "_target_lm_head_weight_step", None)
+            if self._sync_sgl_uses_single_head():
+                # Sync plans against the head that will be exported for this step.
+                # The sampler checks the revision actually applied after activation.
+                selected_target_version = current_step
+                trainable_data = self._filter_samples_for_head(
+                    trainable_data, selected_target_version
+                )
+            elif getattr(self, "dspark_history_window", 0):
+                trainable_data = self._filter_dspark_history_samples(trainable_data)
         elif self.use_data_buffer and buffer_data:
             requested_target_version = (
                 None if target_version is None else int(target_version)
@@ -7287,6 +7770,26 @@ class DrafterBaseTrainer:
                 current_step_data if selected_target_version is not None else []
             )
 
+        if getattr(self, "_rollout_versioned_heads", False):
+            selected_head = (
+                self._target_lm_head_snapshots.get(selected_target_version, {})
+                if selected_target_version is not None
+                else {}
+            )
+            source_version = selected_head.get("source_target_version")
+            trainable_data = [
+                item
+                for item in trainable_data
+                if source_version is not None
+                and item.get("hidden_source") == "vllm_rollout"
+                and item.get("source_target_version") == source_version
+            ]
+            if not trainable_data:
+                selected_target_version = None
+
+        trainable_data = self._filter_opd_training_data(
+            trainable_data, record_counts=False
+        )
         batch_size = max(int(self.batch_size), 1)
         trainable_samples = len(trainable_data)
         full_batches, remainder = divmod(trainable_samples, batch_size)
@@ -7357,6 +7860,14 @@ class DrafterBaseTrainer:
                 == int(self.current_rl_step)
             ]
 
+        # Mirror get_training_data_status(): when the DSpark history window is
+        # active, samples whose teacher-head snapshot is gone are not trainable,
+        # and reporting them here would disagree with scheduler decisions.
+        if getattr(self, "dspark_history_window", 0):
+            eligible_items = self._filter_dspark_history_samples(eligible_items)
+        eligible_items = self._filter_opd_training_data(
+            eligible_items, record_counts=False
+        )
         step_counts: dict[int, int] = {}
         for item in eligible_items:
             source_step = int(item.get("step", self.current_rl_step))
@@ -7623,6 +8134,10 @@ class DrafterBaseTrainer:
         self.last_training_error = None
         try:
             with torch.enable_grad():
+                if getattr(self, "dspark_history_window", 0):
+                    return await self._train_dspark_history_step(
+                        step, min_sample_step, max_sample_step
+                    )
                 return await self._training_step_impl(
                     step,
                     min_sample_step=min_sample_step,
@@ -7636,6 +8151,133 @@ class DrafterBaseTrainer:
             }
             logger.exception(f"Training step {step} failed with error: {e}")
             return False
+
+    def _dspark_history_collective(self, value: int, op) -> int:
+        if not dist.is_initialized() or self._full_training_world_size() <= 1:
+            return value
+        status = torch.tensor(value, device=self.runtime_device, dtype=torch.int32)
+        dist.all_reduce(status, op=op, group=self._full_training_group())
+        return int(status.item())
+
+    def _require_dspark_history_ready(self, error, phase: str) -> None:
+        if error is not None:
+            logger.error(
+                "[DSpark history] phase=%s rank=%s failed before readiness reduction",
+                phase,
+                self.rank,
+                exc_info=(type(error), error, error.__traceback__),
+            )
+        failed = self._dspark_history_collective(
+            int(error is not None), dist.ReduceOp.MAX
+        )
+        if failed:
+            if error is not None:
+                raise error
+            raise RuntimeError(f"DSpark history {phase} failed on another rank")
+
+    def _filter_dspark_history_samples(
+        self, samples: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        return [
+            item
+            for item in samples
+            if item.get("target_version") in self._target_lm_head_snapshots
+        ]
+
+    async def _train_dspark_history_step(
+        self, step: int, min_sample_step: int | None, max_sample_step: int | None
+    ) -> bool:
+        min_step = max(step - self.dspark_history_window, min_sample_step or 0)
+        candidates = self._filter_training_data_by_step(
+            self.data_buffer.get_available_data(),
+            current_step=step,
+            min_sample_step=min_step,
+            max_sample_step=step if max_sample_step is None else max_sample_step,
+        )
+        groups: dict[int, list[dict[str, Any]]] = {}
+        error = None
+        try:
+            eligible = self._filter_dspark_history_samples(candidates)
+            self._dspark_history_samples_without_head += len(candidates) - len(eligible)
+            eligible = self._filter_opd_training_data(eligible)
+            selected = (
+                self._sample_training_items(
+                    eligible,
+                    self.batch_size,
+                    random.Random((step << 16) + int(self.training_steps)),
+                )
+                if eligible
+                else []
+            )
+            self._dspark_history_selected_samples += len(selected)
+            for item in selected:
+                groups.setdefault(item["target_version"], []).append(item)
+        except Exception as exc:
+            error = exc
+        self._require_dspark_history_ready(error, "teacher preflight")
+        if not self._dspark_history_collective(int(bool(groups)), dist.ReduceOp.MIN):
+            return False
+        ordered_groups = sorted(groups.items())
+        micro_batches = self._dspark_history_collective(
+            len(ordered_groups), dist.ReduceOp.MAX
+        )
+        self._dspark_training_versions = set(groups)
+        sample_ids: list[str] = []
+        self.optimizer.zero_grad(set_to_none=True)
+        try:
+            for index in range(micro_batches):
+                padding = index >= len(ordered_groups)
+                version, items = ordered_groups[0 if padding else index]
+                batch = None
+                error = None
+                try:
+                    started = time.perf_counter()
+                    self.select_target_lm_head_version(version)
+                    self._apply_pending_target_lm_head_weight()
+                    if self._applied_target_lm_head_weight_step != version:
+                        raise DSparkHistoryVersionError(
+                            f"DSpark history cannot apply teacher head version {version}"
+                        )
+                    self.record_training_timing(
+                        "timing_s/drafter_history_head_switch",
+                        time.perf_counter() - started,
+                    )
+                    started = time.perf_counter()
+                    batch = self._prepare_training_batch(
+                        selected_items=items[:1] if padding else items
+                    )
+                    if batch is None:
+                        raise ValueError(
+                            f"DSpark history preprocessing produced no batch for version {version}"
+                        )
+                    self.record_training_timing(
+                        "timing_s/drafter_prepare_batch", time.perf_counter() - started
+                    )
+                except Exception as exc:
+                    error = exc
+                self._require_dspark_history_ready(error, "batch preparation")
+                assert batch is not None
+                if not padding:
+                    self._dspark_history_prepared_samples += int(
+                        batch.get("_speco_sample_count", 0)
+                    )
+                if not await self._training_step_on_batch(
+                    batch,
+                    step,
+                    accumulation_steps=micro_batches,
+                    accumulation_index=index,
+                    history_sample_ids=sample_ids,
+                    padding_batch=padding,
+                ):
+                    return False
+                del batch
+            self._dspark_history_micro_batches += len(ordered_groups)
+            return True
+        finally:
+            self.optimizer.zero_grad(set_to_none=True)
+            self._last_prepared_training_items = []
+            self._dspark_training_versions.clear()
+            self._prune_dspark_history_heads()
 
     async def training_accumulation_step(
         self,
@@ -7757,7 +8399,9 @@ class DrafterBaseTrainer:
             training_cfg.get("collect_hidden_states_from_old_logprob", False)
         )
         if not (
-            collect_hidden_states_from_sgl or collect_hidden_states_from_old_logprob
+            collect_hidden_states_from_sgl
+            or collect_hidden_states_from_old_logprob
+            or training_cfg.get("collect_hidden_states_from_vllm", False)
         ):
             logger.debug(
                 f"[DrafterTrainer rank {self.rank}] Skipping training step {step} "
@@ -7864,7 +8508,10 @@ class DrafterBaseTrainer:
         *,
         accumulation_steps: int = 1,
         accumulation_index: int = 0,
+        history_sample_ids: list[str] | None = None,
+        padding_batch: bool = False,
     ) -> bool:
+        history = history_sample_ids is not None
         self.model.train()
         accumulation_steps = max(int(accumulation_steps), 1)
         accumulation_index = max(int(accumulation_index), 0)
@@ -7874,33 +8521,78 @@ class DrafterBaseTrainer:
             self._current_accumulation_valid_tokens = 0.0
             self._current_accumulation_vloss_sum = 0.0
             self._current_accumulation_ploss_sum = 0.0
+            if history and self._is_checkpoint_leader():
+                self._history_optimizer_metric_start = self._training_metric_sums.copy()
         sample_count = int(batch.get("_speco_sample_count", 0) or 0)
 
         # Forward pass.
         from verl_speco.trainer.performance_diagnostics import training_stage_clock
 
         forward_ts = training_stage_clock(self)
-        with self._ulysses_group_context():
-            with torch.amp.autocast(device_type=device_name, dtype=torch.bfloat16):
-                pad_size = int(
-                    batch.get("_speco_pad_size", getattr(self, "_current_pad_size", 0))
-                    or 0
-                )
-                loss_batch = {
-                    key: value
-                    for key, value in batch.items()
-                    if not key.startswith("_speco_")
-                }
-                loss_dict = self.backend.compute_loss(self.model, loss_batch, pad_size)
-
-                l_v = loss_dict["total_local_vloss"]
-                l_p = loss_dict["total_local_ploss"]
-                l_n = loss_dict["local_num_tokens"]
-                step_accuracy: dict[str, Any] = {}
-                if not getattr(self, "combine_standalone_metrics", False):
-                    step_accuracy = (
-                        self._record_dflash_training_metrics(loss_dict) or {}
+        loss_dict = None
+        error = None
+        try:
+            with self._ulysses_group_context():
+                with torch.amp.autocast(device_type=device_name, dtype=torch.bfloat16):
+                    pad_size = int(
+                        batch.get(
+                            "_speco_pad_size", getattr(self, "_current_pad_size", 0)
+                        )
+                        or 0
                     )
+                    loss_batch = {
+                        key: value
+                        for key, value in batch.items()
+                        if not key.startswith("_speco_")
+                    }
+                    if history and not padding_batch:
+                        loss_batch["capture_sample_coverage"] = True
+                    loss_dict = self.backend.compute_loss(
+                        self.model, loss_batch, pad_size
+                    )
+            l_v = loss_dict["total_local_vloss"]
+            l_p = loss_dict["total_local_ploss"]
+            l_n = loss_dict["local_num_tokens"]
+            if padding_batch:
+                # Keep the backward graph on ranks with fewer teacher revisions.
+                l_v, l_p, l_n = l_v * 0, l_p * 0, l_n * 0
+            elif history_sample_ids is not None and float(l_n.detach().item()) > 0:
+                ids = batch.get("_speco_sample_ids", ())
+                indices = loss_dict["active_sample_indices"].tolist()
+                if any(index < 0 or index >= len(ids) for index in indices):
+                    raise IndexError(
+                        "DSpark history sample coverage index out of range"
+                    )
+                history_sample_ids.extend(ids[index] for index in indices)
+            if history:
+                # Use a fixed schema so padding and real ranks reduce the same
+                # tensors. Padding contributes neither hits nor denominators.
+                diagnostics = loss_dict.get("diagnostics", {})
+                zero = l_n.detach().new_zeros(())
+                history_accuracy = {
+                    "diagnostics": {
+                        name: zero if padding_batch else diagnostics.get(name, zero)
+                        for name in (
+                            "correct_count",
+                            "eval_token_count",
+                            "top1_correct_count",
+                            "top5_correct_count",
+                            "quality_token_count",
+                        )
+                    }
+                }
+        except Exception as exc:
+            if not history:
+                raise
+            error = exc
+        if history:
+            self._require_dspark_history_ready(error, "forward")
+        assert loss_dict is not None
+        step_accuracy: dict[str, Any] = {}
+        if history:
+            step_accuracy = self._record_dflash_training_metrics(history_accuracy) or {}
+        elif not getattr(self, "combine_standalone_metrics", False):
+            step_accuracy = self._record_dflash_training_metrics(loss_dict) or {}
         self.record_training_timing(
             "timing_s/drafter_forward_loss", training_stage_clock(self) - forward_ts
         )
@@ -7936,8 +8628,11 @@ class DrafterBaseTrainer:
                 "A standalone rank has no loss gradient graph while the distributed "
                 "batch requires backward; refusing distributed backward"
             )
-        if float(global_tokens.detach().float().item()) <= 0 and (
-            accumulation_steps == 1 or not allow_zero_accumulation
+        token_weight = float(global_tokens.detach().float().item())
+        if (
+            not history
+            and token_weight <= 0
+            and (accumulation_steps == 1 or not allow_zero_accumulation)
         ):
             logger.warning(
                 f"[DrafterTrainer rank {self.rank}] Step {self.training_steps + 1}: "
@@ -7947,9 +8642,7 @@ class DrafterBaseTrainer:
                 f"local_ploss={float(l_p.detach().float().item()) if torch.is_tensor(l_p) else l_p})"
             )
             return False
-        self._current_accumulation_valid_tokens += float(
-            global_tokens.detach().float().item()
-        )
+        self._current_accumulation_valid_tokens += token_weight
         self._current_accumulation_vloss_sum += float(
             global_vloss.detach().float().item()
         )
@@ -7957,7 +8650,7 @@ class DrafterBaseTrainer:
             global_ploss.detach().float().item()
         )
 
-        denom = global_tokens.clamp(min=1.0)
+        denom = global_tokens.clamp(min=1e-6 if history else 1.0)
         vloss = global_vloss / denom
         ploss = global_ploss / denom
 
@@ -7971,15 +8664,22 @@ class DrafterBaseTrainer:
                 f"ploss={float(ploss.detach().float().item())}, "
                 f"tokens={float(global_tokens.detach().float().item())}"
             )
+            if history:
+                raise FloatingPointError("DSpark history loss is non-finite")
             return False
 
-        if self.backend.model_type in {
-            "eagle3",
-            "dflash",
-            "dspark",
-            "dsv4_dspark",
-            "dflash2",
-        } and getattr(self.backend, "enable_standalone_training_metrics", False):
+        if (
+            not history
+            and self.backend.model_type
+            in {
+                "eagle3",
+                "dflash",
+                "dspark",
+                "dsv4_dspark",
+                "dflash2",
+            }
+            and getattr(self.backend, "enable_standalone_training_metrics", False)
+        ):
             # Log the actual globally reduced optimization objective, including
             # the backend's CE/L1 weights and token normalization.
             loss_key = f"{self.backend.model_type}/loss"
@@ -7995,6 +8695,9 @@ class DrafterBaseTrainer:
         # micro-batch divides here; accumulated loss-sum gradients divide once
         # by the combined valid-token count immediately before optimizer.step.
         local_loss_sum = loss_dict["v_weight"] * l_v + loss_dict["p_weight"] * l_p
+        # DSpark already normalizes its component losses before producing the
+        # rank-local objective. Preserve that objective and weight it by the
+        # same CE token mass used by its ordinary single-version reduction.
         local_loss = local_loss_sum * float(reduce_world_size)
         if accumulation_steps == 1:
             local_loss = local_loss / denom
@@ -8026,7 +8729,11 @@ class DrafterBaseTrainer:
             )
             return False
         if accumulation_steps > 1:
-            accumulation_denom = float(max(self._current_accumulation_valid_tokens, 1))
+            accumulation_denom = float(
+                self._current_accumulation_valid_tokens
+                if history
+                else max(self._current_accumulation_valid_tokens, 1)
+            )
             for parameter in self.model.parameters():
                 if parameter.grad is not None:
                     parameter.grad.div_(accumulation_denom)
@@ -8047,12 +8754,21 @@ class DrafterBaseTrainer:
             )
         else:
             grad_norm = self._clip_training_grad_norm()
-        if not torch.isfinite(grad_norm):
+        finite_grad_norm = bool(torch.isfinite(grad_norm))
+        if history:
+            finite_grad_norm = bool(
+                self._dspark_history_collective(
+                    int(finite_grad_norm), dist.ReduceOp.MIN
+                )
+            )
+        if not finite_grad_norm:
             logger.error(
                 f"Step {self.training_steps + 1}: non-finite drafter grad norm, "
                 f"grad_norm={float(grad_norm.detach().float().item())}"
             )
             self.optimizer.zero_grad(set_to_none=True)
+            if history:
+                raise FloatingPointError("DSpark history gradient norm is non-finite")
             return False
         current_lr = float(self.optimizer.param_groups[0]["lr"])
         self.optimizer.step()
@@ -8066,17 +8782,35 @@ class DrafterBaseTrainer:
         )
 
         self.training_steps += 1
+        successful_sample_ids = batch.get("_speco_sample_ids", ())
+        if history_sample_ids is not None:
+            successful_sample_ids = history_sample_ids
+            sample_count = len(history_sample_ids)
+            total_tokens = self._current_accumulation_valid_tokens
+            ploss = self._current_accumulation_ploss_sum / total_tokens
+            vloss = self._current_accumulation_vloss_sum / total_tokens
+            loss = loss_dict["v_weight"] * vloss + loss_dict["p_weight"] * ploss
         self._training_sample_draws = (
             getattr(self, "_training_sample_draws", 0) + sample_count
         )
         if not hasattr(self, "_training_unique_sample_ids"):
             self._training_unique_sample_ids = set()
-        self._training_unique_sample_ids.update(batch.get("_speco_sample_ids", ()))
-        acc_per_position = ",".join(
-            f"{idx}:{value:.4f}"
-            for idx, value in enumerate(step_accuracy.get("acc_per_position", []))
-        )
+        self._training_unique_sample_ids.update(successful_sample_ids)
         if self._is_checkpoint_leader():
+            if history:
+                keys = list(self._training_metric_sums)
+                step_accuracy = self._summarize_step_metrics(
+                    keys,
+                    [
+                        self._training_metric_sums[key]
+                        - self._history_optimizer_metric_start.get(key, 0.0)
+                        for key in keys
+                    ],
+                )
+            acc_per_position = ",".join(
+                f"{idx}:{value:.4f}"
+                for idx, value in enumerate(step_accuracy.get("acc_per_position", []))
+            )
             logger.info(
                 "[drafter loss] rl_step=%s drafter_step=%s optimizer_step_total=%s "
                 "samples=%s loss_tokens=%s lr=%.3e loss=%.4f vloss=%.4f ploss=%.4f "
@@ -8085,11 +8819,11 @@ class DrafterBaseTrainer:
                 self.training_steps,
                 self.optimizer_steps_total,
                 sample_count,
-                int(global_tokens.detach().item()),
+                self._last_optimizer_valid_tokens,
                 current_lr,
-                float(loss.item()),
-                float(vloss.item()),
-                float(ploss.item()),
+                float(loss),
+                float(vloss),
+                float(ploss),
                 float(step_accuracy.get("accuracy", float("nan"))),
                 float(step_accuracy.get("top1_acc", float("nan"))),
                 float(step_accuracy.get("top5_acc", float("nan"))),
@@ -8112,6 +8846,15 @@ class DrafterBaseTrainer:
                 self.collected_data.clear()
                 self._mark_buffer_changed()
         self.data_buffer.update_rl_step(self.current_rl_step)
+        history_window = getattr(self, "dspark_history_window", 0)
+        if history_window:
+            evicted = self.data_buffer.discard_before_step(
+                self.current_rl_step - history_window
+            )
+            if evicted:
+                self._mark_buffer_changed()
+            self._dspark_history_evicted = evicted
+            self._prune_dspark_history_heads()
         logger.debug(
             f"[Rank {self.rank}] DataBuffer RL step incremented to {self.data_buffer.get_current_step()}, "
             f"total samples: {len(self.data_buffer)}"
@@ -8773,7 +9516,38 @@ class DrafterBaseTrainer:
             ) from failures[0][1]
         return not failures
 
-    def local_writer_state(self, *, export: bool = False):
+    @staticmethod
+    def _writer_tensor_bytes(value, *, export=False):
+        if torch.is_tensor(value):
+            if export and value.device.type != "cpu":
+                raise RuntimeError("Writer migration requires CPU training state")
+            return value.numel() * value.element_size()
+        if isinstance(value, dict):
+            return sum(
+                DrafterBaseTrainer._writer_tensor_bytes(v, export=export)
+                for v in value.values()
+            )
+        if isinstance(value, (list, tuple, deque)):
+            return sum(
+                DrafterBaseTrainer._writer_tensor_bytes(v, export=export) for v in value
+            )
+        return 0
+
+    def prepare_writer_optimizer_size(self, version):
+        if (
+            self.optimizer is None
+            or self._training_active
+            or self._active_training_reservation_id
+        ):
+            return
+        self._writer_optimizer_size = (
+            (version, self.optimizer_steps_total, id(self.optimizer)),
+            self._writer_tensor_bytes(self.optimizer.state_dict()),
+        )
+
+    def local_writer_state(
+        self, *, export: bool = False, version=None, include_size=True
+    ):
         """Portable CPU shards for an equal-topology quota-boundary handoff."""
         if (
             self.model is None
@@ -8790,12 +9564,18 @@ class DrafterBaseTrainer:
             for p in parameters.values()
         ):
             return None
+        if not export and not include_size:
+            return {"device_resident": self._training_device_resident}
         parameter_names = {id(p): name for name, p in parameters.items()}
         groups = [
             [parameter_names[id(p)] for p in group["params"]]
             for group in self.optimizer.param_groups
         ]
-        optimizer = self.optimizer.state_dict()
+        cache_key = (version, self.optimizer_steps_total, id(self.optimizer))
+        cached_key, optimizer_bytes = getattr(self, "_writer_optimizer_size", (None, 0))
+        if export or cached_key != cache_key:
+            optimizer = self.optimizer.state_dict()
+            optimizer_bytes = self._writer_tensor_bytes(optimizer, export=export)
         buffers = {
             f"{prefix}.{name}".lstrip("."): buffer
             for prefix, module in self.model.named_modules()
@@ -8809,23 +9589,12 @@ class DrafterBaseTrainer:
             "sessions": getattr(self, "_training_replay_sessions", {}),
         }
 
-        def tensor_bytes(value):
-            if torch.is_tensor(value):
-                if export and value.device.type != "cpu":
-                    raise RuntimeError("Writer migration requires CPU training state")
-                return value.numel() * value.element_size()
-            if isinstance(value, dict):
-                return sum(tensor_bytes(v) for v in value.values())
-            if isinstance(value, (list, tuple, deque)):
-                return sum(tensor_bytes(v) for v in value)
-            return 0
-
         size = (
-            tensor_bytes(parameters)
-            + tensor_bytes(buffers)
-            + tensor_bytes(optimizer)
-            + tensor_bytes(snapshots)
-            + tensor_bytes(self.data_buffer.get_all_data())
+            self._writer_tensor_bytes(parameters, export=export)
+            + self._writer_tensor_bytes(buffers, export=export)
+            + optimizer_bytes
+            + self._writer_tensor_bytes(snapshots, export=export)
+            + self._writer_tensor_bytes(self.data_buffer.get_all_data(), export=export)
         )
         if not export:
             return {
@@ -8902,6 +9671,7 @@ class DrafterBaseTrainer:
             buffers = dict(self.model.named_buffers())
             for name, source in state["buffers"].items():
                 buffers[name].copy_(source)
+        self._writer_optimizer_size = None, 0
         self.optimizer.load_state_dict(deepcopy(state["optimizer"]))
         if self.lr_scheduler is not None and state["lr_scheduler"] is not None:
             self.lr_scheduler.load_state_dict(state["lr_scheduler"])

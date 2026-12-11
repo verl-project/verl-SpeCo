@@ -35,6 +35,26 @@ def drafter_diagnostic_env() -> dict[str, str]:
     return {
         name: os.environ[name]
         for name in (
+            "SPECO_CAPTURE_DIAGNOSTICS",
+            "SPECO_CAPTURE_RUN_ID",
+            "SPECO_CAPTURE_GPU_FILTER",
+            "SPECO_CAPTURE_EXPORT_ROOT",
+            "SPECO_CAPTURE_PACK_CHUNKS",
+            "SPECO_REFERENCE_CHUNK_MAX_BYTES",
+            "SPECO_REFERENCE_MAX_BYTES",
+            "SPECO_CAPTURE_EXPORT_MAX_BYTES",
+            "SPECO_CAPTURE_EXPORT_MAX_PENDING",
+            "SPECO_REFERENCE_SAMPLE_BYTES",
+            "SPECO_REFERENCE_PREFETCH_MAX_BYTES",
+            "SPECO_REFERENCE_PREFETCH_CAPACITY",
+            "SPECO_ASYNC_HEAD_STORAGE",
+            "SPECO_ASYNC_HEAD_MAX_BYTES",
+            "SPECO_ASYNC_HEAD_WRITE_MAX_BYTES",
+            "SPECO_CAPTURE_GPU_TIMING_STRIDE",
+            "SPECO_CAPTURE_V2_REPORT_EVERY",
+            "SPECO_CAPTURE_VERIFY_TRANSPORT",
+            "SPECO_CAPTURE_STAGE_NUMPY",
+            "SPECO_CAPTURE_DIAGNOSTICS_DETAIL",
             "VERL_DRAFTER_MEMORY_DIAGNOSTICS",
             "VERL_DRAFTER_KEEP_HOT_TRIM_CACHE",
             "VERL_SPECO_PHASE_TIMING",
@@ -59,6 +79,35 @@ def _config_get(config, *path, default=None):
         else:
             node = getattr(node, key, None)
     return default if node is None else node
+
+
+def configure_reference_run(config) -> None:
+    """Give reference files a run-scoped shared root and a fresh ownership epoch."""
+    from verl_speco.trainer.v1.training_config import rollout_reference_enabled
+
+    training = _config_get(
+        config, "actor_rollout_ref", "rollout", "drafter", "training", default={}
+    )
+    if not rollout_reference_enabled(training):
+        return
+    import uuid
+    from pathlib import Path
+
+    root = os.environ.get("SPECO_CAPTURE_EXPORT_ROOT")
+    if not root or not Path(root).is_absolute():
+        raise ValueError(
+            "Reference capture requires an absolute shared SPECO_CAPTURE_EXPORT_ROOT"
+        )
+    run_id = uuid.uuid4().hex
+    run_root = Path(root) / run_id
+    run_root.mkdir(parents=True, exist_ok=False)
+    (run_root / "run.json").write_text(json.dumps({"run_id": run_id}))
+    os.environ["SPECO_CAPTURE_RUN_ID"] = run_id
+    os.environ["SPECO_CAPTURE_EXPORT_ROOT"] = str(run_root)
+    print(
+        f"[rollout reference] event=run run_id={run_id} export_root={run_root}",
+        flush=True,
+    )
 
 
 def should_bypass_speco(config) -> bool:
@@ -125,6 +174,23 @@ def configure_phase_diagnostic_runtime_env(config) -> None:
     from omegaconf import OmegaConf
 
     for name in (
+        "SPECO_CAPTURE_DIAGNOSTICS",
+        "SPECO_CAPTURE_RUN_ID",
+        "SPECO_CAPTURE_GPU_FILTER",
+        "SPECO_CAPTURE_EXPORT_ROOT",
+        "SPECO_CAPTURE_PACK_CHUNKS",
+        "SPECO_REFERENCE_CHUNK_MAX_BYTES",
+        "SPECO_REFERENCE_MAX_BYTES",
+        "SPECO_CAPTURE_EXPORT_MAX_BYTES",
+        "SPECO_CAPTURE_EXPORT_MAX_PENDING",
+        "SPECO_REFERENCE_SAMPLE_BYTES",
+        "SPECO_REFERENCE_PREFETCH_MAX_BYTES",
+        "SPECO_REFERENCE_PREFETCH_CAPACITY",
+        "SPECO_CAPTURE_GPU_TIMING_STRIDE",
+        "SPECO_CAPTURE_V2_REPORT_EVERY",
+        "SPECO_CAPTURE_VERIFY_TRANSPORT",
+        "SPECO_CAPTURE_STAGE_NUMPY",
+        "SPECO_CAPTURE_DIAGNOSTICS_DETAIL",
         "VERL_SPECO_DIAGNOSTIC_GPU_FIRST_STEPS",
         "VERL_SPECO_DIAGNOSTIC_IDLE_REJECTIONS",
         "VERL_SPECO_DIAGNOSTIC_ROLLOUT_PERF",
@@ -203,6 +269,28 @@ def configure_drafter_runtime_env(config) -> dict[str, str]:
         force_add=True,
     )
     return {SPECO_DRAFTER_CONFIG_ENV: payload}
+
+
+def configure_actor_presync_cache_runtime_env(config) -> dict[str, str]:
+    """Forward an explicit trim setting to Ray, including prestarted clusters."""
+    from omegaconf import OmegaConf
+
+    name = "SPECO_ACTOR_PRESYNC_CACHE_TRIM"
+    path = ("ray_kwargs", "ray_init", "runtime_env", "env_vars", name)
+    value = _config_get(config, *path, default=os.getenv(name))
+    if value is None:
+        return {}
+
+    value = str(value).strip().lower()
+    if value in {"1", "true", "yes"}:
+        value = "1"
+    elif value in {"0", "false", "no"}:
+        value = "0"
+    else:
+        raise ValueError(f"{name} expects 1/0, true/false, or yes/no")
+
+    OmegaConf.update(config, ".".join(path), value, force_add=True)
+    return {name: value}
 
 
 def configure_compile_cache_runtime_env(config) -> dict[str, str]:
@@ -418,16 +506,26 @@ def run(config) -> None:
         if normalize_v1_trainer_mode(trainer_mode) == "sync":
             validate_v1_sync_trainer_api()
 
+    actor_trim_env = configure_actor_presync_cache_runtime_env(config)
+    if actor_trim_env.get("SPECO_ACTOR_PRESYNC_CACHE_TRIM") == "1":
+        strategy = _config_get(config, "actor_rollout_ref", "actor", "strategy")
+        if str(strategy).strip().lower() != "megatron":
+            raise ValueError(
+                "SPECO Actor presync cache trim requires actor_rollout_ref.actor.strategy=megatron"
+            )
+
     import ray
 
     from verl_speco.integration.task_runner import SpecoTaskRunner
 
     _forward_rl_insight_worker_env(config)
+    configure_reference_run(config)
     configure_phase_diagnostic_runtime_env(config)
     runner = ray.remote(num_cpus=1)(SpecoTaskRunner)
     diagnostic_env = {
         **configure_drafter_runtime_env(config),
         **configure_compile_cache_runtime_env(config),
+        **actor_trim_env,
         **drafter_diagnostic_env(),
     }
     if diagnostic_env:

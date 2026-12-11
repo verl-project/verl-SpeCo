@@ -53,6 +53,7 @@ from verl_speco.draft_train_launcher import (
 from verl_speco.integration.oldlogprob_layer_ids import (
     resolve_drafter_hidden_states_layout,
 )
+from verl_speco.producer.target_config import resolve_local_num_hidden_layers
 from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
 
 
@@ -112,6 +113,7 @@ _DSPARK_CE_TARGET_SOURCE_KEY = (
 _ALGORITHM_TARGET_LAYER_IDS_KEYS = {
     "EAGLE3": "actor_rollout_ref.rollout.drafter.training.eagle3_target_layer_ids",
     "DFLASH": "actor_rollout_ref.rollout.drafter.training.dflash_target_layer_ids",
+    "DFLASH2": "actor_rollout_ref.rollout.drafter.training.dflash2_target_layer_ids",
     "DSPARK": "actor_rollout_ref.rollout.drafter.training.dspark_target_layer_ids",
     "DSV4_DSPARK": "actor_rollout_ref.rollout.drafter.training.dsv4_dspark_target_layer_ids",
     "DOMINO": "actor_rollout_ref.rollout.drafter.training.domino_target_layer_ids",
@@ -374,7 +376,10 @@ def _parse_layer_ids(
 
 
 def _resolve_layer_ids(
-    training_args: Sequence[str], algorithm: str
+    training_args: Sequence[str],
+    algorithm: str,
+    *,
+    num_hidden_layers: int | None = None,
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
     """Resolve vLLM output IDs and canonical drafter decoder-layer IDs."""
 
@@ -418,6 +423,7 @@ def _resolve_layer_ids(
         target_ids,
         vllm_ids,
         default_vllm_ids=_DEFAULT_VLLM_AUX_LAYER_IDS,
+        num_hidden_layers=num_hidden_layers,
     )
     return normalized_vllm_ids, normalized_target_ids
 
@@ -618,22 +624,53 @@ def _verify_local_model_cache(source: str, cache: str) -> None:
             raise ValueError(f"Model file changed during cache verification: {name}")
 
 
-def _target_final_layer_id(model_path: str, target_layer_ids: Sequence[int]) -> int:
-    """Resolve the final transformer-layer output ID from a local HF config."""
+def _resolve_strict_local_depth(model_path: str) -> int | None:
+    """Resolve a local target depth, failing closed on a broken local config.
+
+    Returns the depth when the shared resolver succeeds, ``None`` when there is
+    no local ``config.json`` at all (e.g. a dry-run or registry model id), and
+    raises ``ValueError`` when a local ``config.json`` exists but exposes no
+    usable positive ``num_hidden_layers``.
+
+    The shared resolver (``verl_speco.producer.target_config``) stays lenient
+    for the TQ Producer's ``AutoConfig`` path, but the launcher must not guess:
+    neither the ``max(target_layer_ids) + 3`` heuristic (online) nor silently
+    skipping the saved-hidden depth check can reproduce the true depth, and
+    both would let training proceed on a depth that may disagree with the
+    Producer. Failing closed keeps the bug at launch time (RFC #169 §5.4, §10).
+    """
+
+    depth = resolve_local_num_hidden_layers(model_path)
+    if depth is not None:
+        return depth
 
     config_path = Path(model_path) / "config.json"
     if config_path.is_file():
-        try:
-            model_config = json.loads(config_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValueError(f"Cannot read target model config: {config_path}") from exc
-        for candidate in (
-            model_config.get("num_hidden_layers"),
-            (model_config.get("text_config") or {}).get("num_hidden_layers"),
-        ):
-            if candidate is not None and int(candidate) > 0:
-                return int(candidate)
-        raise ValueError(f"Target model config has no num_hidden_layers: {config_path}")
+        raise ValueError(
+            "Target model config %s exists but exposes no usable positive "
+            "num_hidden_layers (a positive integer under text_config or at the "
+            "top level is required)" % config_path
+        )
+    return None
+
+
+def _target_final_layer_id(model_path: str, target_layer_ids: Sequence[int]) -> int:
+    """Resolve the final transformer-layer output ID from a local HF config.
+
+    The local read follows the canonical rule shared with the TQ Producer
+    (``verl_speco.producer.target_config``); see issue #169. Non-local model ids
+    keep the ``max(target_layer_ids) + 3`` fallback used by dry runs and model
+    registry entries.
+
+    A local model directory whose ``config.json`` exists but exposes no usable
+    positive ``num_hidden_layers`` is a hard error (see
+    :func:`_resolve_strict_local_depth`); RFC #169 §5.4, §10.
+    """
+
+    depth = _resolve_strict_local_depth(model_path)
+    if depth is not None:
+        return depth
+
     # Keep dry-run and model-registry IDs usable. The configured Qwen3-4B/8B
     # vLLM outputs end at 33 and use transformer output 36 as the final state.
     return max(int(layer_id) for layer_id in target_layer_ids) + 3
@@ -702,7 +739,15 @@ def resolve_pipeline_config(
                 f"{_PRODUCER_VLLM_AUX_LAYER_IDS_KEY}="
                 + _hydra_list(contract["vllm_aux_hidden_state_layer_ids"])
             )
-    vllm_aux_layer_ids, target_layer_ids = _resolve_layer_ids(layer_args, algorithm)
+    vllm_aux_layer_ids, target_layer_ids = _resolve_layer_ids(
+        layer_args,
+        algorithm,
+        # Bound layer ids only when a local config yields a depth. A local
+        # config that exists but is unusable stays a ``build_pipeline_commands``
+        # error (``_resolve_strict_local_depth``), so the saved-hidden depth
+        # check keeps failing closed at the documented place.
+        num_hidden_layers=resolve_local_num_hidden_layers(model_path),
+    )
     endpoints = () if data_source == "saved_hidden" else _parse_vllm_endpoints(env)
     return PipelineConfig(
         input_path=input_path,
@@ -1474,9 +1519,9 @@ def build_pipeline_commands(
             resolve_checkpoint_path,
         )
 
-        if config.algorithm not in {"DSPARK", "DFLASH", "EAGLE3"}:
+        if config.algorithm not in {"DSPARK", "DFLASH", "DFLASH2", "EAGLE3"}:
             raise ValueError(
-                "saved_hidden supports DSPARK, DFLASH and EAGLE3 reference training"
+                "saved_hidden supports DSPARK, DFLASH, DFLASH2 and EAGLE3 reference training"
             )
         use_logits = (
             _find_override(
@@ -1584,12 +1629,15 @@ def build_pipeline_commands(
         # extract_hidden_states uses the model's layer-output convention. Qwen3-4B/8B
         # have 36 transformer layers; the default DSpark auxiliary selection ends at
         # 33 and requests the final layer output as 36.
-        final_layer_id = _target_final_layer_id(
-            config.model_path, config.vllm_aux_hidden_state_layer_ids
-        )
-        capture_layer_ids = _vllm_capture_layer_ids(
-            config.vllm_aux_hidden_state_layer_ids, final_layer_id
-        )
+        if config.algorithm == "DFLASH2":
+            capture_layer_ids = list(config.vllm_aux_hidden_state_layer_ids)
+        else:
+            final_layer_id = _target_final_layer_id(
+                config.model_path, config.vllm_aux_hidden_state_layer_ids
+            )
+            capture_layer_ids = _vllm_capture_layer_ids(
+                config.vllm_aux_hidden_state_layer_ids, final_layer_id
+            )
         speculative_config = {
             "method": "extract_hidden_states",
             "num_speculative_tokens": 1,
@@ -1646,18 +1694,16 @@ def build_pipeline_commands(
                 f"{_PRODUCER_PREFIX} in speco_base.yaml"
             )
         producer_tuning_overrides.append(item)
+    block_size_key = "actor_rollout_ref.rollout.drafter.training." + (
+        "dflash2_block_size" if config.algorithm == "DFLASH2" else "dflash_block_size"
+    )
+    block_size = _find_override(training_args, block_size_key, normalize_key=True) or (
+        "8" if config.algorithm == "DFLASH2" else "16"
+    )
     producer_overrides = [
         f"{_DATA_SOURCE_KEY}={config.data_source}",
         f"{_ALGORITHM_KEY}={config.algorithm}",
-        "actor_rollout_ref.rollout.drafter.training.dflash_block_size="
-        + (
-            _find_override(
-                training_args,
-                "actor_rollout_ref.rollout.drafter.training.dflash_block_size",
-                normalize_key=True,
-            )
-            or "16"
-        ),
+        f"{block_size_key}={block_size}",
         "actor_rollout_ref.rollout.drafter.training.preserve_prompt_hidden_states="
         + (
             _find_override(
@@ -1880,12 +1926,13 @@ def build_pipeline_commands(
             "use_logits": False,
         }
         bind_raw_hidden_contract(capture, expected)
-        if Path(config.model_path, "config.json").is_file():
-            depth = _target_final_layer_id(
-                config.model_path, config.vllm_aux_hidden_state_layer_ids
-            )
-            if capture.get("target_num_hidden_layers") != depth:
-                raise ValueError("Saved hidden target model depth mismatch")
+        # Fail closed on a broken local config here as well: silently skipping
+        # the depth check would let training proceed on hidden states that may
+        # not match the target model (RFC #169 §10). A missing local config is
+        # still skipped; saved-hidden normally pins a local snapshot anyway.
+        depth = _resolve_strict_local_depth(config.model_path)
+        if depth is not None and capture.get("target_num_hidden_layers") != depth:
+            raise ValueError("Saved hidden target model depth mismatch")
     consumer_internal.extend(
         [
             f"{_TQ_PREFIX}.expected_feature.algorithm={config.algorithm}",
@@ -1900,17 +1947,17 @@ def build_pipeline_commands(
             f"{_TQ_PREFIX}.expected_feature.hidden_dtype={hidden_dtype}",
         ]
     )
-    if config.data_source == "saved_hidden" and config.algorithm in {
-        "DSPARK",
-        "DFLASH",
-    }:
+    if config.algorithm == "DFLASH2" or (
+        config.data_source == "saved_hidden"
+        and config.algorithm in {"DSPARK", "DFLASH"}
+    ):
         count_key = f"actor_rollout_ref.rollout.drafter.training.{config.algorithm.lower()}_num_target_layers"
         explicit_count = _find_override(training_args, count_key, normalize_key=True)
         if explicit_count is not None and int(_strip_quotes(explicit_count)) != len(
             config.target_layer_ids
         ):
             raise ValueError(
-                "Saved hidden auxiliary count differs from training num_target_layers"
+                "Feature auxiliary count differs from training num_target_layers"
             )
         consumer_internal.append(f"{count_key}={len(config.target_layer_ids)}")
     algorithm_layer_ids_key = _ALGORITHM_TARGET_LAYER_IDS_KEYS.get(config.algorithm)
