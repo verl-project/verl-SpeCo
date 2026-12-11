@@ -581,7 +581,7 @@ try:
                   "SPECO_NATIVE_METADATA_SERVER": "metadata", "SPECO_NATIVE_SOURCE_MAX_BYTES": "4194304",
                   "SPECO_NATIVE_SOURCE_MAX_SLOTS": "1", "SPECO_NATIVE_MAX_RECORDS": "10",
                   "SPECO_NATIVE_READER_ENDPOINTS": '["reader"]'}
-    args = ["data.train_files=/data/train.jsonl", "actor_rollout_ref.model.path=/model",
+    args = ["data.train_files=/data/train.jsonl", "actor_rollout_ref.model.path=Qwen/Qwen3-8B",
             "actor_rollout_ref.rollout.drafter.training.batch_size_per_gpu=1",
             "actor_rollout_ref.rollout.drafter.training.max_steps=1"]
     commands = build_pipeline_commands(resolve_pipeline_config(args, environ=launch_env), args,
@@ -1311,7 +1311,7 @@ def test_ray_reference_pipeline_never_starts_tq_and_preserves_untrained_files(tm
 def test_native_ray_pipeline_owns_directory_and_preserves_unfenced_source(monkeypatch, failure, caplog):
     from verl_speco import standalone_ray_runtime as runtime
     from verl_speco.standalone_tq_training_launcher import build_pipeline_commands, resolve_pipeline_config
-    args = ["data.train_files=/data/train.jsonl", "actor_rollout_ref.model.path=/model",
+    args = ["data.train_files=/data/train.jsonl", "actor_rollout_ref.model.path=Qwen/Qwen3-8B",
             "actor_rollout_ref.rollout.drafter.model_path=/draft"]
     env = {"SPECO_VLLM_HIDDEN_STATES_STORE": "native", "SPECO_NATIVE_SOURCE_ENDPOINT": "source:1234",
            "SPECO_NATIVE_READER_ENDPOINTS": '["reader:1234"]'}
@@ -1363,7 +1363,7 @@ def test_native_ray_pipeline_owns_directory_and_preserves_unfenced_source(monkey
 def test_native_ray_pipeline_rejects_unidentified_existing_local_service():
     from verl_speco import standalone_ray_runtime as runtime
     from verl_speco.standalone_tq_training_launcher import build_pipeline_commands, resolve_pipeline_config
-    args = ["data.train_files=/data/train.jsonl", "actor_rollout_ref.model.path=/model"]
+    args = ["data.train_files=/data/train.jsonl", "actor_rollout_ref.model.path=Qwen/Qwen3-8B"]
     env = {"SPECO_VLLM_HIDDEN_STATES_STORE": "native", "SPECO_NATIVE_SOURCE_ENDPOINT": "source:1234",
            "SPECO_NATIVE_READER_ENDPOINTS": '["reader:1234"]'}
     commands = build_pipeline_commands(resolve_pipeline_config(args, environ=env), args,
@@ -2893,7 +2893,7 @@ def test_driver_validates_retried_metadata_batch_identity(monkeypatch, conflict)
 
 @pytest.mark.parametrize("tail_count,algorithm,ack_mode", [
     (1, "DSPARK", "valid"), (1, "DFLASH", "valid"), (1, "EAGLE3", "valid"),
-    (1, "DFLASH2", "valid"),
+    (1, "DFLASH2", "valid"), (1, "LILICORR", "valid"),
     (1, "UNKNOWN", "valid"), (3, "DSPARK", "valid"),
     (1, "DSPARK", "missing"), (1, "DSPARK", "stale"),
     (1, "DSPARK", "missing_applied"), (1, "DSPARK", "stale_applied"),

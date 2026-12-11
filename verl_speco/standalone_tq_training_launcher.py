@@ -53,7 +53,7 @@ from verl_speco.draft_train_launcher import (
 from verl_speco.integration.oldlogprob_layer_ids import (
     resolve_drafter_hidden_states_layout,
 )
-from verl_speco.producer.target_config import resolve_local_num_hidden_layers
+from verl_speco.producer.target_config import resolve_strict_local_num_hidden_layers
 from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
 
 
@@ -112,11 +112,16 @@ _DSPARK_CE_TARGET_SOURCE_KEY = (
 )
 _ALGORITHM_TARGET_LAYER_IDS_KEYS = {
     "EAGLE3": "actor_rollout_ref.rollout.drafter.training.eagle3_target_layer_ids",
+    "LILICORR": "actor_rollout_ref.rollout.drafter.training.lilicorr_target_layer_ids",
     "DFLASH": "actor_rollout_ref.rollout.drafter.training.dflash_target_layer_ids",
     "DFLASH2": "actor_rollout_ref.rollout.drafter.training.dflash2_target_layer_ids",
     "DSPARK": "actor_rollout_ref.rollout.drafter.training.dspark_target_layer_ids",
     "DSV4_DSPARK": "actor_rollout_ref.rollout.drafter.training.dsv4_dspark_target_layer_ids",
     "DOMINO": "actor_rollout_ref.rollout.drafter.training.domino_target_layer_ids",
+}
+_ALGORITHM_BLOCK_SIZE_KEYS = {
+    "LILICORR": "actor_rollout_ref.rollout.drafter.training.lilicorr_block_size",
+    "DFLASH2": "actor_rollout_ref.rollout.drafter.training.dflash2_block_size",
 }
 _MAX_STEPS_KEY = "actor_rollout_ref.rollout.drafter.training.max_steps"
 _BATCH_SIZE_PER_GPU_KEY = (
@@ -625,33 +630,21 @@ def _verify_local_model_cache(source: str, cache: str) -> None:
 
 
 def _resolve_strict_local_depth(model_path: str) -> int | None:
-    """Resolve a local target depth, failing closed on a broken local config.
+    """Resolve a local target depth, failing closed on broken local snapshots.
 
-    Returns the depth when the shared resolver succeeds, ``None`` when there is
-    no local ``config.json`` at all (e.g. a dry-run or registry model id), and
-    raises ``ValueError`` when a local ``config.json`` exists but exposes no
-    usable positive ``num_hidden_layers``.
+    Returns the depth when the central strict resolver succeeds and ``None``
+    for non-local identifiers (dry-run, registry id). Existing local
+    directories without a ``config.json``, local configs without a usable
+    depth, and missing absolute local paths all raise ``ValueError``.
 
-    The shared resolver (``verl_speco.producer.target_config``) stays lenient
-    for the TQ Producer's ``AutoConfig`` path, but the launcher must not guess:
-    neither the ``max(target_layer_ids) + 3`` heuristic (online) nor silently
-    skipping the saved-hidden depth check can reproduce the true depth, and
-    both would let training proceed on a depth that may disagree with the
-    Producer. Failing closed keeps the bug at launch time (RFC #169 §5.4, §10).
+    The launcher must not guess: neither the ``max(target_layer_ids) + 3``
+    heuristic (online) nor silently skipping the saved-hidden depth check can
+    reproduce the true depth, and both would let training proceed on a depth
+    that may disagree with the Producer. Failing closed keeps the bug at launch
+    time (RFC #169 §5.4, §10).
     """
 
-    depth = resolve_local_num_hidden_layers(model_path)
-    if depth is not None:
-        return depth
-
-    config_path = Path(model_path) / "config.json"
-    if config_path.is_file():
-        raise ValueError(
-            "Target model config %s exists but exposes no usable positive "
-            "num_hidden_layers (a positive integer under text_config or at the "
-            "top level is required)" % config_path
-        )
-    return None
+    return resolve_strict_local_num_hidden_layers(model_path)
 
 
 def _target_final_layer_id(model_path: str, target_layer_ids: Sequence[int]) -> int:
@@ -1521,7 +1514,11 @@ def build_pipeline_commands(
 
         if config.algorithm not in {"DSPARK", "DFLASH", "DFLASH2", "EAGLE3"}:
             raise ValueError(
-                "saved_hidden supports DSPARK, DFLASH, DFLASH2 and EAGLE3 reference training"
+                "saved_hidden supports DSPARK, DFLASH, DFLASH2 and EAGLE3 "
+                "reference training; "
+                f"{config.algorithm} does not support saved_hidden. Set "
+                "speco.draft_training.data_source=online, or use one of the "
+                "supported algorithms."
             )
         use_logits = (
             _find_override(
@@ -1694,8 +1691,9 @@ def build_pipeline_commands(
                 f"{_PRODUCER_PREFIX} in speco_base.yaml"
             )
         producer_tuning_overrides.append(item)
-    block_size_key = "actor_rollout_ref.rollout.drafter.training." + (
-        "dflash2_block_size" if config.algorithm == "DFLASH2" else "dflash_block_size"
+    block_size_key = _ALGORITHM_BLOCK_SIZE_KEYS.get(
+        config.algorithm,
+        "actor_rollout_ref.rollout.drafter.training.dflash_block_size",
     )
     block_size = _find_override(training_args, block_size_key, normalize_key=True) or (
         "8" if config.algorithm == "DFLASH2" else "16"

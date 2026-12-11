@@ -1224,6 +1224,176 @@ def _validate_vllm_dflash_drafter_config(
         )
 
 
+_LILICORR_SERVABLE_ARCHITECTURES = frozenset(
+    {"LiLiCorrDraftModel", "LiLiCorrSpeculator"}
+)
+
+
+def _validate_vllm_lilicorr_drafter_config(
+    spec_model_path: Any,
+    config: dict[str, Any] | None = None,
+    engine: str = "vLLM",
+    num_speculative_tokens: int | None = None,
+) -> None:
+    """Fail loud when a LiLiCorr checkpoint cannot be served.
+
+    vLLM's ``LiLiCorrForCausalLM`` dispatches on the architecture, requires the
+    full verifier vocabulary, and derives the lattice geometry from
+    ``dflash_config``. Serving also needs eager mode + greedy drafts, which the
+    caller enforces; this only checks the checkpoint contract.
+    """
+    if config is None:
+        config = _load_vllm_dflash_drafter_config(spec_model_path)
+    if config is None:
+        return
+    config_path = os.path.join(os.fspath(spec_model_path), "config.json")
+    architectures = config.get("architectures") or []
+    if _LILICORR_SERVABLE_ARCHITECTURES.isdisjoint(architectures):
+        raise ValueError(
+            f"{engine} LILICORR requires actor_rollout_ref.rollout.drafter.model_path "
+            "to point to a LiLiCorr drafter checkpoint with architectures in "
+            f"{sorted(_LILICORR_SERVABLE_ARCHITECTURES)}; got "
+            f"architectures={architectures!r} from {config_path}."
+        )
+    nested = config.get("dflash_config") or {}
+    block_size = _positive_int_or_none(
+        config.get("block_size", nested.get("block_size"))
+    )
+    if block_size is None:
+        raise ValueError(
+            f"{engine} LILICORR requires block_size in {config_path} (top level or "
+            "dflash_config)."
+        )
+    if num_speculative_tokens is not None and num_speculative_tokens != block_size - 1:
+        raise ValueError(
+            f"{engine} LILICORR requires spec_verify_tokens = block_size - 1 = "
+            f"{block_size - 1}; got {num_speculative_tokens}."
+        )
+    vocab_size = config.get("vocab_size")
+    draft_vocab = config.get("draft_vocab_size")
+    if vocab_size is not None and draft_vocab not in (None, vocab_size):
+        raise ValueError(
+            f"{engine} LILICORR requires the full verifier vocabulary; got "
+            f"draft_vocab_size={draft_vocab}, vocab_size={vocab_size} in "
+            f"{config_path}."
+        )
+    topk = config.get("lilicorr_candidate_topk", nested.get("lilicorr_candidate_topk"))
+    if topk is not None:
+        if isinstance(topk, bool) or not isinstance(topk, int):
+            raise ValueError(
+                f"{engine} LILICORR lilicorr_candidate_topk must be an integer, "
+                f"got {topk!r} in {config_path}."
+            )
+        if topk < 1 or topk > 16 or topk & (topk - 1):
+            raise ValueError(
+                f"{engine} LILICORR requires lilicorr_candidate_topk to be a power "
+                f"of two <= 16; got {topk} in {config_path}."
+            )
+
+
+def _validate_final_vllm_lilicorr_config(
+    drafter_cfg: dict[str, Any],
+    speculative_config: Any,
+    engine_kwargs: Any = None,
+) -> None:
+    """Validate the final LiLiCorr config after all override merging.
+
+    LiLiCorr cannot be served with a different speculative width than the
+    checkpoint block, probabilistic drafts, or graph mode. The earlier
+    checkpoint gate runs before ``speculative_config_overrides`` and
+    ``engine_kwargs.vllm.speculative_config`` are applied, so this final gate
+    must run after every merge.
+    """
+    if _drafter_algorithm(drafter_cfg) != "LILICORR":
+        return
+    if not isinstance(speculative_config, dict):
+        raise TypeError("LiLiCorr final speculative_config must be a mapping")
+
+    spec_model_path = _first_present(
+        drafter_cfg.get("model_path"),
+        drafter_cfg.get("checkpoint_path"),
+        _get_nested(drafter_cfg, ("spec_model", "path"), None),
+        _get_nested(drafter_cfg, ("model", "path"), None),
+        drafter_cfg.get("spec_model_path"),
+    )
+    final_model_path = speculative_config.get("model")
+    if final_model_path is None or spec_model_path is None:
+        raise ValueError(
+            "vLLM LILICORR requires a canonical drafter model path in the "
+            "final speculative_config"
+        )
+    try:
+        same_model = os.path.normcase(
+            os.path.abspath(os.fspath(final_model_path))
+        ) == os.path.normcase(os.path.abspath(os.fspath(spec_model_path)))
+    except TypeError:
+        same_model = final_model_path == spec_model_path
+    if not same_model:
+        raise ValueError(
+            "vLLM LILICORR does not allow "
+            "speculative_config_overrides/engine_kwargs to replace model; use "
+            f"drafter.model_path={spec_model_path!r} instead of "
+            f"{final_model_path!r}."
+        )
+
+    final_spec_method = str(speculative_config.get("method", "") or "").strip().lower()
+    expected_method = _speculative_method_from_drafter(drafter_cfg)
+    if final_spec_method != expected_method:
+        raise ValueError(
+            "vLLM LILICORR final speculative method must remain "
+            f"{expected_method!r}; got {speculative_config.get('method')!r}. "
+            "Remove the method override."
+        )
+
+    checkpoint_config = _load_vllm_dflash_drafter_config(spec_model_path)
+    if checkpoint_config is None:
+        raise ValueError(
+            "LiLiCorr requires a readable checkpoint config to validate the "
+            "final vLLM speculative configuration"
+        )
+    nested = checkpoint_config.get("dflash_config") or {}
+    block_size = _positive_int_or_none(
+        checkpoint_config.get("block_size", nested.get("block_size"))
+    )
+    if block_size is None:
+        raise ValueError("LiLiCorr checkpoint config is missing block_size")
+
+    final_tokens = _positive_int_or_none(
+        speculative_config.get("num_speculative_tokens")
+    )
+    if final_tokens != block_size - 1:
+        raise ValueError(
+            "vLLM LILICORR requires final num_speculative_tokens = "
+            f"block_size - 1 = {block_size - 1}; got "
+            f"{speculative_config.get('num_speculative_tokens')!r}. "
+            "Change the SpeCo drafter config or remove the override."
+        )
+
+    final_method = (
+        str(speculative_config.get("draft_sample_method", "") or "").strip().lower()
+    )
+    if final_method != "greedy":
+        raise ValueError(
+            "vLLM LILICORR requires final draft_sample_method='greedy'; got "
+            f"{speculative_config.get('draft_sample_method')!r}. Remove the "
+            "probabilistic draft-sampling override."
+        )
+
+    final_eager = _bool_or_none(speculative_config.get("enforce_eager"))
+    if final_eager is not True:
+        raise ValueError(
+            "vLLM LILICORR requires enforce_eager=true in the final "
+            f"speculative_config; got {speculative_config.get('enforce_eager')!r}."
+        )
+    if engine_kwargs is not None:
+        engine_eager = _get_nested(engine_kwargs, ("enforce_eager",), None)
+        if engine_eager is not None and _bool_or_none(engine_eager) is not True:
+            raise ValueError(
+                "vLLM LILICORR does not allow "
+                "engine_kwargs.vllm.enforce_eager=false; eager mode is required."
+            )
+
+
 def _load_env_drafter_config() -> dict[str, Any]:
     return _parse_env_drafter_config(get_drafter_config_env())
 
@@ -1767,6 +1937,14 @@ def _speculative_method_from_drafter(drafter_cfg: dict[str, Any]) -> str:
         # ``_validate_vllm_dflash_drafter_config`` and the engine capability by
         # ``_assert_vllm_supports_dflash2``.
         return "dflash"
+    if algorithm == "LILICORR":
+        # LiLiCorr is a DFlash variant, not an engine-level method: vLLM runs it
+        # through the DFlash proposer (method="dflash") and dispatches on the
+        # checkpoint architecture ``LiLiCorrDraftModel`` to
+        # ``vllm/v1/worker/gpu/spec_decode/lilicorr`` (the same shape DFlash2
+        # uses). LILICORR is never a valid method string. The engine requires
+        # enforce_eager, the full vocab and greedy drafts.
+        return "dflash"
     if algorithm == "DSPARK":
         # MRV1 served DSpark through a DFlash compatibility alias. MRV2 owns a
         # native DSpark speculator and must keep method=dspark so the Markov
@@ -1799,7 +1977,14 @@ def _should_force_eager(drafter_cfg: dict[str, Any]) -> bool:
         _get_nested(drafter_cfg, ("vllm", "force_eager"), None),
         _get_nested(drafter_cfg, ("training", "draft_update_enforce_eager"), None),
     )
-    return explicit is not None and bool(_bool_or_none(explicit))
+    if explicit is not None:
+        return bool(_bool_or_none(explicit))
+    if _drafter_algorithm(drafter_cfg) == "LILICORR":
+        # LiLiCorr's speculator uses a custom tree-attention path that does not
+        # support CUDA graph / piecewise compilation on either vllm-ascend or
+        # the GPU vLLM path, so opt out by default on all runtimes.
+        return True
+    return False
 
 
 # Acceptance settings that break the exact target-distribution guarantee RL relies
@@ -1980,7 +2165,13 @@ def build_vllm_speculative_config_from_drafter(
                 f"must be positive for vLLM {method.upper()} speculative decoding"
             )
         drafter_checkpoint_config = _load_vllm_dflash_drafter_config(spec_model_path)
-        if method == "dflash" or algorithm == "DSPARK":
+        if algorithm == "LILICORR":
+            _validate_vllm_lilicorr_drafter_config(
+                spec_model_path,
+                config=drafter_checkpoint_config,
+                num_speculative_tokens=num_speculative_tokens,
+            )
+        elif method == "dflash" or algorithm == "DSPARK":
             _validate_vllm_dflash_drafter_config(
                 spec_model_path,
                 algorithm=algorithm,
@@ -2103,6 +2294,7 @@ def build_vllm_speculative_config_from_drafter(
             _bool_or_none(vllm_cfg.get("allow_lossy_speculative_sampling", False))
         ),
     )
+    _validate_final_vllm_lilicorr_config(drafter_cfg, speculative_config)
     return speculative_config
 
 
@@ -4083,6 +4275,9 @@ def _ensure_vllm_drafter_speculative_config_from_env(rollout_cfg: Any) -> None:
     )
     _enforce_specopd_proposal_width(drafter_cfg, rollout_cfg, merged_speculative_config)
     _enforce_mrv2_dspark_runtime_contract(speculative_config, merged_speculative_config)
+    _validate_final_vllm_lilicorr_config(
+        drafter_cfg, merged_speculative_config, engine_kwargs
+    )
     _set_child(engine_kwargs, "speculative_config", merged_speculative_config)
     if bool(merged_speculative_config.get("enforce_eager")):
         _set_child(engine_kwargs, "enforce_eager", True)
@@ -5545,6 +5740,9 @@ def configure_vllm_runtime_from_config(config: Any) -> dict[str, Any]:
     )
     _enforce_specopd_proposal_width(drafter_cfg, rollout_cfg, merged_speculative_config)
     _enforce_mrv2_dspark_runtime_contract(speculative_config, merged_speculative_config)
+    _validate_final_vllm_lilicorr_config(
+        drafter_cfg, merged_speculative_config, engine_kwargs
+    )
     _set_child(engine_kwargs, "speculative_config", merged_speculative_config)
     if bool(drafter_cfg.get("enable")):
         _set_child(

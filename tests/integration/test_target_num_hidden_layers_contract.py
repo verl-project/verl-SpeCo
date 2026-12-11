@@ -34,7 +34,10 @@ import pytest
 from verl_speco.producer.target_config import (
     resolve_local_num_hidden_layers,
     resolve_num_hidden_layers_from_config,
+    resolve_strict_local_num_hidden_layers,
 )
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # ---------------------------------------------------------------------------
 # Shared resolver: canonical precedence
@@ -130,6 +133,13 @@ def test_plain_decimal_strings_are_accepted(candidate: str, tmp_path: Path) -> N
     assert resolve_local_num_hidden_layers(model_dir) == 40
 
 
+@pytest.mark.parametrize("candidate", [36.0, 40.0])
+def test_integral_floats_are_accepted(candidate: float, tmp_path: Path) -> None:
+    model_dir = _write_config(tmp_path, {"num_hidden_layers": candidate})
+
+    assert resolve_local_num_hidden_layers(model_dir) == int(candidate)
+
+
 @pytest.mark.parametrize(
     "payload",
     [
@@ -192,6 +202,19 @@ def test_missing_local_config_returns_none(tmp_path: Path) -> None:
     assert resolve_local_num_hidden_layers(tmp_path / "does-not-exist") is None
 
 
+def test_strict_resolver_handles_local_and_non_local_paths(tmp_path: Path) -> None:
+    model_dir = _write_config(tmp_path / "valid", {"num_hidden_layers": 36})
+    assert resolve_strict_local_num_hidden_layers(model_dir) == 36
+    assert resolve_strict_local_num_hidden_layers("Qwen/Qwen3-4B") is None
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(ValueError, match="has no config.json"):
+        resolve_strict_local_num_hidden_layers(empty)
+    with pytest.raises(ValueError, match="does not exist"):
+        resolve_strict_local_num_hidden_layers(tmp_path / "missing-absolute")
+
+
 @pytest.mark.parametrize("model_path", [None, "", "   "])
 def test_empty_model_path_returns_none(model_path) -> None:
     assert resolve_local_num_hidden_layers(model_path) is None
@@ -240,6 +263,7 @@ def test_resolver_imports_without_torch_or_transformers() -> None:
 
     result = subprocess.run(
         [sys.executable, "-c", script],
+        cwd=_REPO_ROOT,
         capture_output=True,
         text=True,
         check=False,
@@ -275,6 +299,7 @@ DIVERGENT_CONFIGS = [
     {"text_config": {"hidden_size": 16}, "num_hidden_layers": 12},
     {"num_hidden_layers": 36},
     {"text_config": {"num_hidden_layers": 36}},
+    {"text_config": {"num_hidden_layers": 36.0}},
 ]
 
 
@@ -372,56 +397,36 @@ def test_launcher_non_local_id_uses_documented_fallback(tmp_path: Path, caplog) 
     )
 
 
-def test_broken_local_config_does_not_silently_diverge_from_producer(
+def test_broken_local_config_fails_closed_in_both_components(
     tmp_path: Path,
 ) -> None:
-    """A broken local config must not yield a launcher depth that disagrees with
-    the Producer's ``AutoConfig`` depth.
+    """A broken local config must not diverge between Producer and launcher.
 
-    The Producer skips the local file and asks ``AutoConfig``, which can resolve
-    the real depth (here 40). The launcher must not fall back to
-    ``max(target_layer_ids) + 3`` (here 36) and quietly request a middle layer;
-    it raises instead so the divergence surfaces before capture.
+    Both components must reject an existing local config without a usable
+    depth instead of letting one fall back to ``AutoConfig`` and the other to
+    ``max(target_layer_ids) + 3``.
     """
     load_target_depth = _import_producer_loader()
     target_final_layer_id = _import_launcher_layer_resolver()
 
-    # A local config the shared resolver rejects, but which AutoConfig would
-    # otherwise interpret with the real depth.
     _write_config(tmp_path, {"text_config": {"num_hidden_layers": 0}})
 
     resolved = resolve_local_num_hidden_layers(tmp_path)
     assert resolved is None  # the shared resolver is lenient
 
-    heuristic = max((1, 9, 17, 25, 33)) + 3
-    assert heuristic != 40
-
     with pytest.raises(ValueError, match="no usable positive num_hidden_layers"):
         target_final_layer_id(str(tmp_path), (1, 9, 17, 25, 33))
+    with pytest.raises(ValueError, match="no usable positive num_hidden_layers"):
+        load_target_depth(str(tmp_path), False)
 
-    # The Producer still has its own AutoConfig fallback path available; ensure
-    # it is reachable (not raising) for the same shape when AutoConfig can read
-    # the depth. Stub AutoConfig to return the real depth rather than network.
-    import sys
-    import types
 
-    fake = types.ModuleType("transformers")
+def test_local_directory_without_config_fails_closed(tmp_path: Path) -> None:
+    load_target_depth = _import_producer_loader()
+    target_final_layer_id = _import_launcher_layer_resolver()
+    empty = tmp_path / "empty-model"
+    empty.mkdir()
 
-    class _Cfg:
-        text_config = None
-        num_hidden_layers = 40
-
-        @classmethod
-        def from_pretrained(cls, *_a, **_k):
-            return cls()
-
-    fake.AutoConfig = _Cfg
-    previous = sys.modules.get("transformers")
-    sys.modules["transformers"] = fake
-    try:
-        assert load_target_depth(str(tmp_path), False) == 40
-    finally:
-        if previous is None:
-            sys.modules.pop("transformers", None)
-        else:
-            sys.modules["transformers"] = previous
+    with pytest.raises(ValueError, match="has no config.json"):
+        target_final_layer_id(str(empty), (1, 9, 17, 25, 33))
+    with pytest.raises(ValueError, match="has no config.json"):
+        load_target_depth(str(empty), False)

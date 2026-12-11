@@ -395,7 +395,7 @@ def _acquire_checkpoint_directory_across_ranks(directory, enabled, *, rank, devi
 
 
 def _standalone_recipe(
-    training_cfg: Any, target_model_path: str | None
+    training_cfg: Any, target_model_path: str | None, *, algorithm: str = ""
 ) -> dict[str, Any]:
     """Capture configuration that changes training data, numerics or optimizer state."""
     explicit = {
@@ -448,6 +448,9 @@ def _standalone_recipe(
         "domino_",
         "peagle_",
     )
+    # Shared defaults must leave recipes for existing algorithms compatible.
+    if algorithm.strip().upper() == "LILICORR":
+        prefixes += ("lilicorr_",)
     selected = {
         str(key): training_cfg.get(key)
         for key in training_cfg.keys()
@@ -563,7 +566,9 @@ def _standalone_recipe(
     }
 
 
-def _standalone_recipe_across_ranks(training_cfg, target_model_path, world_size):
+def _standalone_recipe_across_ranks(
+    training_cfg, target_model_path, world_size, *, algorithm: str = ""
+):
     """Reject local recipe failures or mismatches before ranks continue training."""
     recipe, error = None, None
     try:
@@ -584,7 +589,9 @@ def _standalone_recipe_across_ranks(training_cfg, target_model_path, world_size)
             raise ValueError(
                 "trainable_snapshot_initialization_path must be a nonempty path or null"
             )
-        recipe = _standalone_recipe(training_cfg, target_model_path)
+        recipe = _standalone_recipe(
+            training_cfg, target_model_path, algorithm=algorithm
+        )
     except Exception as exc:  # All ranks must reach the same startup collective.
         error = f"{type(exc).__name__}: {exc}"
     local = {
@@ -1146,13 +1153,14 @@ async def _run_standalone_draft_training_async(
     trainer._standalone_resume_format = resume_format
     trainer._standalone_preserve_packed_samples = True
     trainer._standalone_validate_grad_graph = True
+    algorithm = str(drafter_cfg.get("speculative_algorithm", ""))
     trainer._standalone_training_plan = {
         "world_size": world_size,
         "nnodes": int(config.speco.draft_training.get("nnodes", 1)),
         "nproc_per_node": int(
             config.speco.draft_training.get("nproc_per_node", world_size)
         ),
-        "algorithm": str(drafter_cfg.get("speculative_algorithm", "")),
+        "algorithm": algorithm,
         "batch_size_per_gpu": int(training_cfg.get("batch_size_per_gpu", 1)),
         "gradient_accumulation_steps": int(
             training_cfg.get("gradient_accumulation_steps", 1)
@@ -1165,7 +1173,10 @@ async def _run_standalone_draft_training_async(
         "balance_by_tokens": scheduler_cfg.get("balance_by_tokens", False),
         "tail_policy": scheduler_cfg.get("tail_policy", "drop"),
         "recipe": _standalone_recipe_across_ranks(
-            training_cfg, draft_config.model.get("path"), world_size
+            training_cfg,
+            draft_config.model.get("path"),
+            world_size,
+            algorithm=algorithm,
         ),
     }
     retention_keep = training_cfg.get("checkpoint_retention_keep_last", 0)
@@ -3480,6 +3491,27 @@ _VARIANT_RUNTIME_ALIASES: dict[str, tuple[str, tuple[str, ...]]] = {
             "target_num_hidden_layers",
         ),
     ),
+    # LiLiCorr is served by vLLM's native lilicorr method; the head geometry
+    # travels in dflash_config so the released checkpoint layout matches.
+    "lilicorr": (
+        "dflash_config",
+        (
+            "block_size",
+            "num_anchors",
+            "loss_decay_gamma",
+            "mask_token_id",
+            "lilicorr_candidate_topk",
+            "lilicorr_hidden_size",
+            "lilicorr_factor_dim",
+            "lilicorr_num_layers",
+            "lilicorr_num_heads",
+            "lilicorr_mlp_ratio",
+            "lilicorr_logit_scale",
+            "lilicorr_vector_eps",
+            "sample_from_anchor",
+            "causal",
+        ),
+    ),
     # DFlash2 is served as a DFlash checkpoint whose dflash_config carries the
     # selector/conv hyperparameters, matching the released z-lab layout.
     "dflash2": (
@@ -3567,6 +3599,7 @@ _STANDALONE_TRAINING_LAYER_KEYS = {
     "dspark": "dspark_target_layer_ids",
     "dsv4_dspark": "dsv4_dspark_target_layer_ids",
     "domino": "domino_target_layer_ids",
+    "lilicorr": "lilicorr_target_layer_ids",
 }
 
 
@@ -3707,6 +3740,53 @@ def _sync_standalone_export_error(
     return failed
 
 
+_QWEN_TARGET_MODEL_TYPES = frozenset({"qwen2", "qwen3", "qwen2_moe", "qwen3_moe"})
+
+
+def _resolve_target_model_type(
+    trainer: DrafterBaseTrainer,
+    runtime_config: dict[str, Any],
+    training_config: dict[str, Any],
+) -> str:
+    """Resolve the target family written into a LiLiCorr runtime config.
+
+    A LiLiCorr checkpoint keeps the target-family ``model_type`` so
+    transformers AutoConfig can parse it; vLLM dispatches on the architecture.
+    Fail closed instead of hardcoding ``qwen3`` when the target is unknown.
+    """
+    for source in (runtime_config, training_config):
+        value = source.get("target_model_type")
+        if value:
+            return str(value).strip().lower()
+
+    backend = getattr(trainer, "backend", None)
+    getter = getattr(backend, "_get_target_hf_config", None)
+    if callable(getter):
+        try:
+            target_hf_config = getter()
+        except Exception:  # noqa: BLE001
+            target_hf_config = None
+        if target_hf_config is not None:
+            for config in (
+                target_hf_config,
+                getattr(target_hf_config, "text_config", None),
+            ):
+                model_type = (
+                    getattr(config, "model_type", None) if config is not None else None
+                )
+                if model_type:
+                    return str(model_type).strip().lower()
+
+    current = runtime_config.get("model_type")
+    if current in _QWEN_TARGET_MODEL_TYPES:
+        return str(current).strip().lower()
+
+    raise ValueError(
+        "Cannot determine the target model family for LiLiCorr export; "
+        "set a Qwen-family target_model_type or keep a Qwen target config."
+    )
+
+
 def _rewrite_standalone_block_runtime_config(
     trainer: DrafterBaseTrainer,
     checkpoint_path: str,
@@ -3719,7 +3799,14 @@ def _rewrite_standalone_block_runtime_config(
     contract and only merge the alias fields needed by vLLM/SGLang.
     """
     backend_type = getattr(getattr(trainer, "backend", None), "model_type", None)
-    if backend_type not in {"dflash", "dflash2", "dspark", "dsv4_dspark", "domino"}:
+    if backend_type not in {
+        "dflash",
+        "dflash2",
+        "dspark",
+        "dsv4_dspark",
+        "domino",
+        "lilicorr",
+    }:
         return
 
     if completed_future is not None:
@@ -3846,6 +3933,24 @@ def _rewrite_standalone_block_runtime_config(
         runtime_config["model_type"] = "qwen3"
         runtime_config["architectures"] = ["Qwen3DSparkModel"]
 
+    if backend_type == "lilicorr":
+        # Match the released checkpoint layout: ``model_type`` stays a target
+        # family so transformers AutoConfig can parse it, and vLLM dispatches
+        # to the lattice head from the architecture name. Keep the full
+        # verifier vocabulary (lilicorr cannot d2t).
+        target_model_type = _resolve_target_model_type(
+            trainer, runtime_config, training_config
+        )
+        if target_model_type not in _QWEN_TARGET_MODEL_TYPES:
+            raise ValueError(
+                "LiLiCorr export requires a Qwen-family target; got "
+                f"target_model_type={target_model_type!r}."
+            )
+        runtime_config["model_type"] = target_model_type
+        runtime_config["architectures"] = ["LiLiCorrDraftModel"]
+        runtime_config["draft_vocab_size"] = runtime_config.get(
+            "vocab_size", runtime_config.get("draft_vocab_size")
+        )
     runtime_config["speco_training_model_type"] = backend_type
     common_alias_keys = ("target_layer_ids", "mask_token_id", "num_context_layers")
     _fill_if_missing(runtime_config, training_config, common_alias_keys)
@@ -3982,7 +4087,14 @@ def _build_training_device_mesh(draft_config, world_size: int) -> DeviceMesh | N
 
 def _block_metric_prefix(trainer: DrafterBaseTrainer) -> str | None:
     model_type = str(getattr(getattr(trainer, "backend", None), "model_type", "") or "")
-    if model_type in {"dflash", "dspark", "eagle3", "dflash2", "dsv4_dspark"}:
+    if model_type in {
+        "dflash",
+        "dspark",
+        "eagle3",
+        "dflash2",
+        "dsv4_dspark",
+        "lilicorr",
+    }:
         return model_type
     return None
 
@@ -4043,7 +4155,7 @@ def _standalone_step_metrics(
     }
     prefix = _block_metric_prefix(trainer)
     if prefix is not None:
-        anchor_offset = 1 if prefix in {"dflash", "dflash2"} else 0
+        anchor_offset = 1 if prefix in {"dflash", "dflash2", "lilicorr"} else 0
         losses = _position_metric_series(raw_metrics, prefix, "loss_per_position")
         accuracies = _position_metric_series(
             raw_metrics, prefix, "accuracy_per_position"
@@ -4075,6 +4187,17 @@ def _standalone_step_metrics(
             metrics["train/top1_acc"] = float(raw_metrics[f"{prefix}/top1_acc"])
         if f"{prefix}/top5_acc" in raw_metrics:
             metrics["train/top5_acc"] = float(raw_metrics[f"{prefix}/top5_acc"])
+        for lilicorr_name in (
+            "lilicorr_ce",
+            "lilicorr_penalty",
+            "lilicorr_eal",
+            "lilicorr_top1_eal",
+            "lilicorr_oracle_eal",
+            "lilicorr_supervised_tokens",
+        ):
+            raw_key = f"{prefix}/{lilicorr_name}"
+            if raw_key in raw_metrics:
+                metrics[f"train/{lilicorr_name}"] = float(raw_metrics[raw_key])
         for idx, value in enumerate(pred_losses):
             metrics[f"train/ploss_{idx}"] = float(value)
         for idx, value in enumerate(pred_accuracies):
@@ -4100,6 +4223,12 @@ def _log_standalone_step_metrics(metrics: dict[str, float], *, rank: int) -> Non
         ("train/top1_acc", "top1"),
         ("train/top5_acc", "top5"),
         ("train/mean_accept_length", "mean_accept_length"),
+        ("train/lilicorr_ce", "lilicorr_ce"),
+        ("train/lilicorr_penalty", "lilicorr_penalty"),
+        ("train/lilicorr_eal", "lilicorr_eal"),
+        ("train/lilicorr_top1_eal", "lilicorr_top1_eal"),
+        ("train/lilicorr_oracle_eal", "lilicorr_oracle_eal"),
+        ("train/lilicorr_supervised_tokens", "lilicorr_sup_tokens"),
         ("train/lr", "lr"),
         ("perf/step_time", "step_time"),
         ("perf/loader_plan_wait_time", "loader_plan_wait_time"),
@@ -4316,7 +4445,7 @@ def _validate_reference_part_loss_recipe(trainer):
     """Refuse known non-additive model recipes until their reduction is implemented."""
     backend = getattr(trainer, "backend", None)
     model_type = getattr(backend, "model_type", None)
-    if model_type not in {"dspark", "dflash2"}:
+    if model_type not in {"dspark", "dflash2", "lilicorr"}:
         if getattr(backend, "reference_parts_additive", False) is True:
             return
         raise ValueError("Reference part loss recipe is not validated for this backend")

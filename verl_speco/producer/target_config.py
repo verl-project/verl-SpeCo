@@ -28,6 +28,7 @@ launch/producer paths can share it without extra dependencies or import cycles.
 from __future__ import annotations
 
 import json
+import math
 import numbers
 import os
 from collections.abc import Mapping
@@ -58,16 +59,22 @@ _LEAF_TYPES: tuple[type, ...] = (
 def _as_positive_int(candidate: Any) -> int | None:
     """Return ``candidate`` as a positive ``int``, or ``None`` when unusable.
 
-    ``bool`` is rejected even though it is an ``int`` subclass, and ``float`` is
-    rejected rather than truncated so that ``40.5`` never silently becomes a
-    different depth. Strings are accepted only when they are plain decimal
-    digits, which keeps JSON quirks such as ``"40"`` working.
+    ``bool`` is rejected even though it is an ``int`` subclass. Integral
+    floats such as ``36.0`` are accepted for backward compatibility, and
+    fractional floats such as ``36.5`` are rejected rather than truncated.
+    Strings are accepted only when they are plain decimal digits, which keeps
+    JSON quirks such as ``"40"`` working.
     """
     if candidate is None or isinstance(candidate, bool):
         return None
     if isinstance(candidate, numbers.Integral):
         value = int(candidate)
         return value if value > 0 else None
+    if isinstance(candidate, numbers.Real):
+        real_value = float(candidate)
+        if math.isfinite(real_value) and real_value > 0 and real_value.is_integer():
+            return int(real_value)
+        return None
     if isinstance(candidate, str):
         stripped = candidate.strip()
         if stripped.isascii() and stripped.isdecimal():
@@ -121,8 +128,9 @@ def resolve_local_num_hidden_layers(
     :func:`resolve_num_hidden_layers_from_config`. Returns ``None`` when
     ``model_path`` is empty, is not a local directory holding a ``config.json``,
     or the file is unreadable, malformed, not a JSON object, or has no usable
-    depth. Callers keep their existing fallbacks (``AutoConfig`` for the
-    Producer, ``max(target_layer_ids) + 3`` for the launcher).
+    depth. Components that must fail closed on an existing local snapshot use
+    :func:`resolve_strict_local_num_hidden_layers` instead; this resolver stays
+    lenient for callers that have a separate non-local fallback.
     """
     if not model_path:
         return None
@@ -147,7 +155,51 @@ def resolve_local_num_hidden_layers(
     return resolve_num_hidden_layers_from_config(raw)
 
 
+def resolve_strict_local_num_hidden_layers(
+    model_path: str | os.PathLike[str] | None,
+) -> int | None:
+    """Resolve a local target depth and fail closed on broken local snapshots.
+
+    Returns the depth when the canonical local resolver succeeds and ``None``
+    for non-local inputs (hub ids, empty paths) so callers can use their
+    non-local fallback. Raises ``ValueError`` when:
+
+    - the path is an existing directory without a ``config.json``;
+    - ``config.json`` exists but exposes no usable positive depth;
+    - the path is an absolute local path that does not exist.
+    """
+    depth = resolve_local_num_hidden_layers(model_path)
+    if depth is not None:
+        return depth
+    if not model_path:
+        return None
+    try:
+        path_str = os.fspath(model_path)
+    except TypeError:
+        return None
+    if not isinstance(path_str, str) or not path_str.strip():
+        return None
+
+    model_dir = Path(path_str)
+    config_path = model_dir / "config.json"
+    if config_path.is_file():
+        raise ValueError(
+            "Target model config %s exists but exposes no usable positive "
+            "num_hidden_layers (a positive integer under text_config or at the "
+            "top level is required)" % config_path
+        )
+    if model_dir.is_dir():
+        raise ValueError("Target model directory %s has no config.json" % model_dir)
+    if model_dir.is_absolute() and not model_dir.exists():
+        raise ValueError(
+            "Absolute local target model path %s does not exist; refusing the "
+            "non-local fallback" % model_dir
+        )
+    return None
+
+
 __all__ = [
     "resolve_local_num_hidden_layers",
     "resolve_num_hidden_layers_from_config",
+    "resolve_strict_local_num_hidden_layers",
 ]

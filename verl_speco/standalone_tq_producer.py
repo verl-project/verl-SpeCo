@@ -54,8 +54,8 @@ from verl_speco.producer.input_reader import (
 )
 from verl_speco.producer.metrics import ProducerDiagnostics, producer_window_metrics
 from verl_speco.producer.target_config import (
-    resolve_local_num_hidden_layers,
     resolve_num_hidden_layers_from_config,
+    resolve_strict_local_num_hidden_layers,
 )
 from verl_speco.producer.vllm_feature_client import (
     RawVllmFeature,
@@ -378,7 +378,7 @@ def _minimum_response_feature_rows(training_cfg: Mapping[str, Any]) -> int:
     algorithm = str(training_cfg.get("speculative_algorithm", "")).strip().upper()
     if algorithm in ("DSPARK", "DSV4_DSPARK"):
         return 2
-    if algorithm in {"DFLASH", "DFLASH2"}:
+    if algorithm in {"DFLASH", "DFLASH2", "LILICORR"}:
         block_size_key = f"{algorithm.lower()}_block_size"
         block_size = int(
             training_cfg.get(block_size_key, 8 if algorithm == "DFLASH2" else 16)
@@ -396,13 +396,16 @@ def standalone_token_config(producer_cfg, training_cfg):
     config["response_feature_budget"] = algorithm in {
         "DFLASH",
         "DFLASH2",
+        "LILICORR",
         "DSPARK",
         "DSV4_DSPARK",
     }
     config["min_feature_rows"] = 3 if algorithm == "EAGLE3" else 1
     config["min_response_feature_rows"] = _minimum_response_feature_rows(training_cfg)
     config["response_block_size"] = (
-        config["min_response_feature_rows"] if algorithm in {"DFLASH", "DFLASH2"} else 0
+        config["min_response_feature_rows"]
+        if algorithm in {"DFLASH", "DFLASH2", "LILICORR"}
+        else 0
     )
     config["preserve_prompt_context"] = config["response_feature_budget"] and bool(
         training_cfg.get("preserve_prompt_hidden_states", True)
@@ -769,7 +772,11 @@ async def _publish_saved_hidden(
     algorithm = str(training_cfg["speculative_algorithm"]).upper()
     if algorithm not in {"DSPARK", "DFLASH", "DFLASH2", "EAGLE3"}:
         raise ValueError(
-            "saved_hidden supports DSPARK, DFLASH, DFLASH2 and EAGLE3 reference training"
+            "saved_hidden supports DSPARK, DFLASH, DFLASH2 and EAGLE3 "
+            "reference training; "
+            f"{algorithm} does not support saved_hidden. Set "
+            "speco.draft_training.data_source=online, or use one of the "
+            "supported algorithms."
         )
     if training_cfg.get("use_logits", False):
         raise ValueError(
@@ -846,7 +853,10 @@ async def _publish_saved_hidden(
         if (
             supervised < minimum
             or len(positions) < (3 if algorithm == "EAGLE3" else 1)
-            or (algorithm in {"DFLASH", "DFLASH2"} and len(positions) <= minimum)
+            or (
+                algorithm in {"DFLASH", "DFLASH2", "LILICORR"}
+                and len(positions) <= minimum
+            )
         ):
             logger.info(
                 "Skipping saved hidden sample %s: insufficient training rows",
@@ -1057,7 +1067,11 @@ async def run_producer(
         )
         if on_references is None:
             if transport is None:
-                from verl_speco.integration import transferqueue_bridge as transport
+                from verl_speco.integration import (
+                    transferqueue_bridge as transport_module,
+                )
+
+                transport = transport_module
 
             if not transport.configure_transfer_queue(tq_cfg):
                 raise RuntimeError("Standalone Producer requires TransferQueue==0.1.10")
@@ -2588,8 +2602,8 @@ def _load_target_depth(model_path: str, trust_remote_code: bool) -> int:
     # DeepSeek-V4.1 ships a custom ``deepseek_v41`` config that public
     # Transformers does not know yet. The depth rule lives in one shared
     # resolver (issue #169) so the launcher and hidden-feature capture agree;
-    # AutoConfig remains the fallback for hub ids / remote-code checkpoints.
-    depth = resolve_local_num_hidden_layers(model_path)
+    # AutoConfig remains the fallback only for hub ids / non-local checkpoints.
+    depth = resolve_strict_local_num_hidden_layers(model_path)
     if depth is not None:
         return depth
 

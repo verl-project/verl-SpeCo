@@ -204,6 +204,46 @@ def test_hidden_single_writer_and_manifest_resume(tmp_path, monkeypatch):
     assert asyncio.run(generation.generate(cfg))["written"] == 0
 
 
+def test_hidden_capture_rejects_missing_local_config(tmp_path, monkeypatch):
+    import contextlib
+    import sys
+    import types
+
+    from verl_speco import checkpoint_tensor
+
+    cfg = config(tmp_path)
+    cfg["task"] = "hidden"
+    cfg["hidden"]["target_model_path"] = str(tmp_path / "missing-target")
+    cfg["hidden"]["tokenizer_path"] = str(tmp_path / "missing-target")
+
+    monkeypatch.setattr(
+        checkpoint_tensor, "resolve_checkpoint_path", lambda path: Path(path)
+    )
+    fake = types.ModuleType("transformers")
+    fake.AutoTokenizer = types.SimpleNamespace(
+        from_pretrained=lambda *args, **kwargs: object()
+    )
+    fake.AutoConfig = types.SimpleNamespace(
+        from_pretrained=lambda *args, **kwargs: pytest.fail(
+            "AutoConfig must not run for a missing absolute local path"
+        )
+    )
+    previous = sys.modules.get("transformers")
+    sys.modules["transformers"] = fake
+    try:
+        with pytest.raises(ValueError, match="does not exist"):
+            asyncio.run(
+                generation._hidden_components(
+                    cfg, contextlib.ExitStack()
+                )
+            )
+    finally:
+        if previous is None:
+            sys.modules.pop("transformers", None)
+        else:
+            sys.modules["transformers"] = previous
+
+
 def test_fatal_error_cancels_bounded_pipeline(tmp_path, monkeypatch):
     cfg = config(tmp_path)
 
