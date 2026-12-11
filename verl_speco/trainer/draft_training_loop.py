@@ -4369,9 +4369,16 @@ def _validate_reference_part_loss_recipe(trainer):
             getattr(model, "ce_target_source", None) == "target_argmax"
             and getattr(model, "l1_chunk_size", None) != 0
             and not (
-                getattr(model, "fused_joint_ce_tv", False)
-                and model.lk_loss_alpha == 0
-                and (model.l1_loss_alpha > 0 or model.confidence_head_alpha > 0)
+                (
+                    getattr(model, "fused_joint_ce_tv", False)
+                    and model.lk_loss_alpha == 0
+                    and (model.l1_loss_alpha > 0 or model.confidence_head_alpha > 0)
+                )
+                or (
+                    getattr(model, "fused_chunked_loss_mode", "false") != "false"
+                    and model.lk_loss_alpha == 0
+                    and getattr(model, "per_position_loss_weight", None) != "dpace"
+                )
             )
         )
     ):

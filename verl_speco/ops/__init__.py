@@ -15,6 +15,7 @@
 
 from verl_speco.ops.dspark_fused_loss import (
     FusedLossCapability,
+    fused_chunked_vocab_loss,
     fused_label_cross_entropy,
     fused_label_cross_entropy_with_metrics,
     fused_loss_capability,
@@ -26,6 +27,7 @@ from verl_speco.ops.dspark_fused_loss import (
 
 __all__ = [
     "FusedLossCapability",
+    "fused_chunked_vocab_loss",
     "fused_label_cross_entropy",
     "fused_label_cross_entropy_with_metrics",
     "fused_loss_capability",

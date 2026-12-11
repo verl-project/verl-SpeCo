@@ -18,6 +18,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from verl_speco.ops.dspark_fused_loss import (
+    fused_chunked_vocab_loss,
     fused_label_cross_entropy,
     fused_label_cross_entropy_with_metrics,
     fused_loss_capability,
@@ -386,3 +387,87 @@ def test_bfloat16_fused_top5_ties_across_tiles():
     labels = torch.tensor([10, 4200], device=device)
     _, metrics = fused_label_cross_entropy_with_metrics(logits, labels)
     assert metrics["top5_hit"].tolist() == [True, False]
+
+
+@pytest.mark.parametrize("teacher_ce", [False, True])
+@pytest.mark.parametrize("compute_tv", [True, False])
+@pytest.mark.parametrize("overlap_streams", [False, True])
+def test_fused_chunked_vocab_loss_triton_matches_eager_multi_tile(
+    teacher_ce: bool, compute_tv: bool, overlap_streams: bool
+):
+    device = _accelerator_device()
+    if not fused_loss_capability(device).available:
+        pytest.skip("Triton unavailable")
+    torch.manual_seed(73)
+    n, h, r, v = 9, 16, 8, 5003  # Spans multiple Ascend tiles (4096).
+    lm_head = torch.randn(v, h, device=device, dtype=torch.bfloat16) * 0.1
+    th = torch.randn(n, h, device=device, dtype=torch.bfloat16)
+    labels = torch.randint(0, v, (n,), device=device)
+    weights = torch.linspace(0.25, 1.0, n, device=device)
+    l1_alpha = 0.9 if compute_tv else 0.0
+
+    h_e = torch.randn(n, h, device=device, dtype=torch.bfloat16, requires_grad=True)
+    m_e = torch.randn(n, r, device=device, dtype=torch.bfloat16, requires_grad=True)
+    w2_e = torch.randn(v, r, device=device, dtype=torch.bfloat16, requires_grad=True)
+
+    h_t = h_e.detach().clone().requires_grad_(True)
+    m_t = m_e.detach().clone().requires_grad_(True)
+    w2_t = w2_e.detach().clone().requires_grad_(True)
+
+    eager_out = fused_chunked_vocab_loss(
+        active_hidden=h_e,
+        lm_head_weight=lm_head,
+        active_weights=weights,
+        markov_in=m_e,
+        markov_w2_weight=w2_e,
+        active_target_hidden=th,
+        labels=None if teacher_ce else labels,
+        ce_loss_alpha=0.1,
+        l1_loss_alpha=l1_alpha,
+        has_target=True,
+        teacher_ce=teacher_ce,
+        compute_tv=compute_tv,
+        compute_greedy=True,
+        return_metrics=True,
+        return_top5=True,
+        chunk_size=4,
+        validate_labels=False,
+        use_triton=False,
+        overlap_streams=False,
+    )
+    eager_out[0].backward()
+
+    triton_out = fused_chunked_vocab_loss(
+        active_hidden=h_t,
+        lm_head_weight=lm_head,
+        active_weights=weights,
+        markov_in=m_t,
+        markov_w2_weight=w2_t,
+        active_target_hidden=th,
+        labels=None if teacher_ce else labels,
+        ce_loss_alpha=0.1,
+        l1_loss_alpha=l1_alpha,
+        has_target=True,
+        teacher_ce=teacher_ce,
+        compute_tv=compute_tv,
+        compute_greedy=True,
+        return_metrics=True,
+        return_top5=True,
+        chunk_size=4,
+        validate_labels=False,
+        use_triton=True,
+        overlap_streams=overlap_streams,
+    )
+    triton_out[0].backward()
+
+    torch.testing.assert_close(triton_out[0], eager_out[0], atol=2e-4, rtol=1e-3)
+    torch.testing.assert_close(triton_out[1], eager_out[1], atol=2e-4, rtol=1e-3)
+    torch.testing.assert_close(triton_out[2], eager_out[2], atol=2e-4, rtol=1e-3)
+    torch.testing.assert_close(triton_out[3], eager_out[3], atol=2e-4, rtol=1e-3)
+    assert torch.equal(triton_out[4], eager_out[4])
+    assert torch.equal(triton_out[5], eager_out[5])
+    if teacher_ce:
+        assert torch.equal(triton_out[6], eager_out[6])
+    torch.testing.assert_close(h_t.grad, h_e.grad, atol=3e-3, rtol=3e-2)
+    torch.testing.assert_close(m_t.grad, m_e.grad, atol=3e-3, rtol=3e-2)
+    torch.testing.assert_close(w2_t.grad, w2_e.grad, atol=3e-3, rtol=3e-2)

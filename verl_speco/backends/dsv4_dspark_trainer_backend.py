@@ -722,6 +722,24 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 if training_cfg.get("dsv4_dspark_inplace_logits_grad") is None
                 else training_cfg.get("dsv4_dspark_inplace_logits_grad")
             ),
+            fused_chunked_loss=(
+                training_cfg.get("dspark_fused_chunked_loss", False)
+                if training_cfg.get("dsv4_dspark_fused_chunked_loss") is None
+                else training_cfg.get("dsv4_dspark_fused_chunked_loss")
+            ),
+            fused_chunk_size=int(
+                (
+                    training_cfg.get("dspark_fused_chunk_size", 1024)
+                    if training_cfg.get("dsv4_dspark_fused_chunk_size") is None
+                    else training_cfg.get("dsv4_dspark_fused_chunk_size")
+                )
+                or 0
+            ),
+            fused_chunked_overlap_streams=bool(
+                training_cfg.get("dspark_fused_chunked_overlap_streams", True)
+                if training_cfg.get("dsv4_dspark_fused_chunked_overlap_streams") is None
+                else training_cfg.get("dsv4_dspark_fused_chunked_overlap_streams")
+            ),
             # Without an explicit ``ce_target_source`` the training model defaults
             # to dataset labels, silently ignoring a configured target_argmax CE
             # even though the target head and aux-plus-last layout are set up.

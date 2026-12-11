@@ -507,6 +507,15 @@ actor_rollout_ref:
         # have a single autograd consumer (joint fused CE+TV, pure fused CE, or
         # restricted/sampled fused CE). Safely skipped on shared CE+TV paths.
         dspark_inplace_logits_grad: false
+        # Unified forward-backward chunked LM-head + Markov + CE/TV/metrics loss
+        # (false | true | auto). Keeps peak vocab memory at O(chunk_size * vocab),
+        # batches draft+teacher lm_head projections, computes exact top-1/top-5
+        # in-kernel, and supports both observed-label and target_argmax CE.
+        dspark_fused_chunked_loss: false
+        dspark_fused_chunk_size: 1024
+        # Double-buffer Cube GEMMs and Vector Triton loss across two streams when
+        # dspark_fused_chunked_loss processes multiple chunks on CUDA/NPU.
+        dspark_fused_chunked_overlap_streams: true
         dspark_loss_decay_gamma: 7.0
         # Hard pool: lowest request acceptance lengths among eligible scored rows.
         dspark_hard_candidate_ratio: 0.0
@@ -569,10 +578,14 @@ actor_rollout_ref:
         # Sampled draft anchors per step. 512 is memory-heavy under EP+DDP (the
         # reference reports OOM); lower it (e.g. 256 or 4) if you hit OOM.
         dsv4_dspark_num_anchors: 512
-        # null inherits dspark_fused_joint_ce_tv / dspark_fast_logits_metrics / dspark_inplace_logits_grad.
+        # null inherits dspark_fused_joint_ce_tv / dspark_fast_logits_metrics /
+        # dspark_inplace_logits_grad / dspark_fused_chunked_loss / dspark_fused_chunk_size.
         dsv4_dspark_fused_joint_ce_tv: null
         dsv4_dspark_fast_logits_metrics: null
         dsv4_dspark_inplace_logits_grad: null
+        dsv4_dspark_fused_chunked_loss: null
+        dsv4_dspark_fused_chunk_size: null
+        dsv4_dspark_fused_chunked_overlap_streams: null
         dsv4_dspark_loss_decay_gamma: 7.0
         dsv4_dspark_hidden_size: null
         dsv4_dspark_weight_dtype: bfloat16  # target dtype for dequantized weights: bfloat16|float16|float32 (int8 is rejected: post-dequant int8 cannot train)
