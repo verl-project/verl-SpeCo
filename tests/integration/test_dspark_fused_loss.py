@@ -17,6 +17,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from verl_speco.ops import dspark_fused_loss as ops
 from verl_speco.ops.dspark_fused_loss import (
     fused_chunked_vocab_loss,
     fused_label_cross_entropy,
@@ -146,6 +147,31 @@ def test_fused_label_ce_with_metrics_matches_eager_including_ties() -> None:
     top5_ref = logits.detach().topk(5, dim=-1).indices.eq(labels.unsqueeze(-1)).any(dim=-1)
     assert torch.equal(metrics["top5_hit"][:3], top5_ref[:3])
     assert metrics["top5_hit"][3].item() is False
+
+
+@pytest.mark.parametrize("inplace", [False, True])
+def test_ascend_split_loss_launches_preserve_joint_loss_and_gradients(monkeypatch, inplace):
+    device = _accelerator_device()
+    if device.type != "npu" or not fused_loss_capability(device).available:
+        pytest.skip("Ascend Triton unavailable")
+    torch.manual_seed(123)
+    draft = torch.randn(7, 5003, device=device)
+    target = torch.randn_like(draft)
+    labels = torch.tensor([0, 4096, 2, 4200, 4, 5002, 6], device=device)
+    weights = torch.linspace(0.5, 1.0, draft.size(0), device=device)
+
+    def run():
+        logits = draft.clone().requires_grad_(True)
+        tv, ce, metrics = fused_total_variation_and_label_ce_with_metrics(
+            logits, target, labels, inplace=inplace
+        )
+        (grad,) = torch.autograd.grad(((tv + 0.1 * ce) * weights).sum(), logits)
+        return tv, ce, metrics, grad
+
+    expected = run()
+    # Force row splits in forward and splits along both axes in backward.
+    monkeypatch.setattr(ops, "_MAX_ASCEND_GRID_SIZE", 1)
+    torch.testing.assert_close(run(), expected)
 
 
 @pytest.mark.parametrize("ce_source", ["labels", "teacher"])

@@ -46,6 +46,7 @@ except ImportError:  # CPU-only development and eager fallback.
 FusedLossBackend = Literal["cuda", "ascend"]
 MAX_FUSED_SIZE = 131072
 MAX_FUSED_SIZE_NPU = 4096
+_MAX_ASCEND_GRID_SIZE = 65535
 _N_STATS = 3  # draft LSE, target LSE, label or TV derivative statistic
 _CAPABILITY_CACHE: dict[tuple[str, int | None, int], FusedLossCapability] = {}
 _LOSS_STREAM_CACHE: dict[tuple[str, int | None], Any] = {}
@@ -119,6 +120,28 @@ def _validate_logits(logits: torch.Tensor, name: str) -> None:
         raise RuntimeError(f"DSpark fused loss is unavailable: {capability.reason}")
 
 
+def _launch_loss_kernel(kernel, logits, *args, tiles_per_row=None, **kwargs):
+    """Launch every row/tile while keeping Ascend's flattened grid within coreDim."""
+    rows = logits.shape[0]
+    if rows == 0:
+        return
+    num_tiles = 1 if tiles_per_row is None else tiles_per_row
+    grid_limit = (
+        _MAX_ASCEND_GRID_SIZE if logits.device.type == "npu" else rows * num_tiles
+    )
+    for tile_start in range(0, num_tiles, grid_limit):
+        tiles = min(grid_limit, num_tiles - tile_start)
+        rows_per_launch = grid_limit // tiles
+        for row_start in range(0, rows, rows_per_launch):
+            row_count = min(rows_per_launch, rows - row_start)
+            if tiles_per_row is None:
+                kernel[(row_count,)](logits, *args, row_start=row_start, **kwargs)
+            else:
+                kernel[(row_count, tiles)](
+                    logits, *args, row_start=row_start, tile_start=tile_start, **kwargs
+                )
+
+
 if triton is not None:
     _OP_LABEL_CE = tl.constexpr(0)
     _OP_TV = tl.constexpr(1)
@@ -190,6 +213,7 @@ if triton is not None:
         greedy_accept_ptr,
         stats_row,
         n_cols,
+        row_start,
         OP: tl.constexpr,
         IS_JOINT: tl.constexpr,
         AVERAGE_TIES: tl.constexpr,
@@ -200,7 +224,7 @@ if triton is not None:
         STORE_TARGET_LABEL: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
     ):
-        pid = tl.program_id(0).to(tl.int64)
+        pid = tl.program_id(0).to(tl.int64) + row_start
         logits_ptr += pid * n_cols
         if OP == _OP_LABEL_CE:
             raw_label = tl.load(labels_ptr + pid).to(tl.int64)
@@ -316,6 +340,8 @@ if triton is not None:
         stats_ptr,
         stats_row,
         n_cols,
+        row_start,
+        tile_start,
         OP: tl.constexpr,
         IS_JOINT: tl.constexpr,
         HAS_TV_GRAD: tl.constexpr,
@@ -324,7 +350,7 @@ if triton is not None:
         INPLACE: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
     ):
-        pid = tl.program_id(0).to(tl.int64)
+        pid = tl.program_id(0).to(tl.int64) + row_start
         logits_ptr += pid * n_cols
         if not INPLACE:
             grad_in_ptr += pid * n_cols
@@ -335,7 +361,7 @@ if triton is not None:
         if IS_JOINT and HAS_CE_GRAD:
             ce_go = tl.load(ce_grad_out_ptr + pid).cast(tl.float32)
         # A tile only needs its row's saved statistics. No cross-tile reduction.
-        offsets = tl.program_id(1) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        offsets = (tl.program_id(1) + tile_start) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_cols
         if go == 0.0 and ce_go == 0.0:
             if INPLACE:
@@ -428,31 +454,31 @@ if triton is not None:
                 else None
             )
             block_size, num_warps = _calculate_settings(vocab, logits.device)
-            if rows > 0:
-                _loss_forward_kernel[(rows,)](
-                    logits_flat,
-                    targets_flat,
-                    labels_flat,
-                    loss,
-                    ce_loss,
-                    stats,
-                    draft_argmax,
-                    top5_hit,
-                    target_label,
-                    None,
-                    stats.stride(0),
-                    vocab,
-                    OP=op,
-                    IS_JOINT=joint,
-                    AVERAGE_TIES=average_ties,
-                    RETURN_ARGMAX=return_metrics,
-                    RETURN_TOP5=top5_hit is not None,
-                    COMPUTE_TV=compute_tv,
-                    COMPUTE_GREEDY=False,
-                    STORE_TARGET_LABEL=(target_label is not None),
-                    BLOCK_SIZE=block_size,
-                    num_warps=num_warps,
-                )
+            _launch_loss_kernel(
+                _loss_forward_kernel,
+                logits_flat,
+                targets_flat,
+                labels_flat,
+                loss,
+                ce_loss,
+                stats,
+                draft_argmax,
+                top5_hit,
+                target_label,
+                None,
+                stats.stride(0),
+                vocab,
+                OP=op,
+                IS_JOINT=joint,
+                AVERAGE_TIES=average_ties,
+                RETURN_ARGMAX=return_metrics,
+                RETURN_TOP5=top5_hit is not None,
+                COMPUTE_TV=compute_tv,
+                COMPUTE_GREEDY=False,
+                STORE_TARGET_LABEL=(target_label is not None),
+                BLOCK_SIZE=block_size,
+                num_warps=num_warps,
+            )
             ctx.save_for_backward(
                 logits_flat, targets_flat if compute_tv else None, stats
             )
@@ -519,7 +545,8 @@ if triton is not None:
                 grad_logits = logits.detach()
             else:
                 grad_logits = torch.empty_like(logits)
-            _loss_backward_kernel[(rows, triton.cdiv(vocab, block_size))](
+            _launch_loss_kernel(
+                _loss_backward_kernel,
                 logits,
                 targets,
                 None if ctx.inplace_grad else grad_logits,
@@ -528,6 +555,7 @@ if triton is not None:
                 stats,
                 stats.stride(0),
                 vocab,
+                tiles_per_row=triton.cdiv(vocab, block_size),
                 OP=ctx.op,
                 IS_JOINT=ctx.joint,
                 HAS_TV_GRAD=has_tv_grad,
@@ -1012,7 +1040,8 @@ def _triton_chunk_vocab_step(
     )
 
     block_size, num_warps = _calculate_settings(vocab, device)
-    _loss_forward_kernel[(rows,)](
+    _launch_loss_kernel(
+        _loss_forward_kernel,
         draft_flat,
         target_flat,
         labels_flat,
@@ -1079,7 +1108,8 @@ def _triton_chunk_vocab_step(
             if inplace_grad
             else torch.empty_like(draft_flat, dtype=torch.float32)
         )
-        _loss_backward_kernel[(rows, triton.cdiv(vocab, block_size))](
+        _launch_loss_kernel(
+            _loss_backward_kernel,
             draft_flat,
             target_flat,
             None if inplace_grad else grad_c,
@@ -1088,6 +1118,7 @@ def _triton_chunk_vocab_step(
             stats,
             stats.stride(0),
             vocab,
+            tiles_per_row=triton.cdiv(vocab, block_size),
             OP=op,
             IS_JOINT=joint,
             HAS_TV_GRAD=bool(has_target and has_tv_grad),

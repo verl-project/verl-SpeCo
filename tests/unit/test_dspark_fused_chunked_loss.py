@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+from math import prod
 from types import SimpleNamespace
 
 import pytest
@@ -27,6 +28,43 @@ from verl_speco.models.dspark import DSparkConfig, DSparkDraftModel
 from verl_speco.ops import dspark_fused_loss as ops
 from verl_speco.ops.dspark_fused_loss import fused_chunked_vocab_loss
 from verl_speco.trainer.draft_training_loop import _validate_reference_part_loss_recipe
+
+
+@pytest.mark.parametrize(
+    "device,rows,tiles_per_row,expected",
+    [
+        (
+            "npu",
+            9177,
+            38,
+            [((1724, 38), 1724 * i, 0) for i in range(5)] + [((557, 38), 8620, 0)],
+        ),
+        ("npu", 65537, None, [((65535,), 0, None), ((2,), 65535, None)]),
+        ("npu", 1, 65536, [((1, 65535), 0, 0), ((1, 1), 0, 65535)]),
+        ("npu", 65535, 1, [((65535, 1), 0, 0)]),
+        ("cuda", 9177, 38, [((9177, 38), 0, 0)]),
+        ("cuda", 65537, None, [((65537,), 0, None)]),
+        ("npu", 0, None, []),
+    ],
+)
+def test_loss_launch_grid_respects_ascend_core_dim(device, rows, tiles_per_row, expected):
+    logits = SimpleNamespace(shape=(rows, 151936), device=SimpleNamespace(type=device))
+    output = object()
+    launches = []
+
+    class Kernel:
+        def __getitem__(self, grid):
+            def launch(actual_logits, actual_output, *, row_start, tile_start=None):
+                assert actual_logits is logits
+                assert actual_output is output
+                if device == "npu":
+                    assert prod(grid) <= 65535
+                launches.append((grid, row_start, tile_start))
+
+            return launch
+
+    ops._launch_loss_kernel(Kernel(), logits, output, tiles_per_row=tiles_per_row)
+    assert launches == expected
 
 
 def _dspark_model(
