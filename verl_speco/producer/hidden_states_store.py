@@ -803,7 +803,9 @@ def _wait_for_lock(
 
     deadline = time.monotonic() + timeout
     try:
-        lock_context = regular_file(lock_path, root=root, identity=identity)
+        lock_context = regular_file(
+            lock_path, root=root, identity=identity, writable=True
+        )
         lock_file = lock_context.__enter__()
     except FileNotFoundError:
         # The writer removed the lock between the exists() check and open().

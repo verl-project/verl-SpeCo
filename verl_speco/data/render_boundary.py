@@ -34,6 +34,7 @@ from typing import Any
 
 __all__ = [
     "BoundaryUnstableError",
+    "RenderRouteError",
     "boundary_from_renders",
     "common_prefix_len",
     "render_conversation",
@@ -44,6 +45,10 @@ DEFAULT_RENDER_TIMEOUT = 10.0
 
 class BoundaryUnstableError(ValueError):
     """The chat template is not prefix-stable at an assistant turn boundary."""
+
+
+class RenderRouteError(RuntimeError):
+    """The configured render route is missing or unusable; do not fall back."""
 
 
 def common_prefix_len(a: list[int], b: list[int]) -> int:
@@ -133,6 +138,12 @@ def _post_json(url: str, body: Mapping[str, Any], timeout: float) -> dict:
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as error:
         detail = error.read().decode("utf-8", errors="replace")
+        if error.code in {404, 405} or (
+            error.code == 400 and "max_tokens must be at least 1" in detail
+        ):
+            raise RenderRouteError(
+                f"Render endpoint route is unusable ({error.code}): {detail}"
+            ) from error
         raise RuntimeError(
             f"Render endpoint returned {error.code}: {detail}"
         ) from error

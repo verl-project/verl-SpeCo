@@ -370,6 +370,43 @@ def test_pool_releases_reference_when_load_fails_before_retry(monkeypatch) -> No
     assert load_calls["n"] == 2
 
 
+def test_pool_does_not_retry_permanent_http_errors(monkeypatch) -> None:
+    import httpx
+
+    endpoint = VllmEndpoint("http://vllm:8000/v1", 1)
+    calls: list[str] = []
+
+    async def fake_prefill(endpoint, client, prompt_token_ids, **kwargs):
+        del client, prompt_token_ids, kwargs
+        calls.append(endpoint.base_url)
+        request = httpx.Request("POST", endpoint.base_url)
+        response = httpx.Response(404, request=request, text="route not found")
+        raise httpx.HTTPStatusError("not found", request=request, response=response)
+
+    async def no_sleep(_seconds):
+        raise AssertionError("permanent HTTP errors must not back off")
+
+    monkeypatch.setattr(client_module, "request_prefill", fake_prefill)
+    monkeypatch.setattr(client_module.asyncio, "sleep", no_sleep)
+    pool = VllmFeatureClientPool(
+        [endpoint],
+        model="target",
+        max_inflight_requests=1,
+        request_timeout=10,
+    )
+    pool._states = [
+        client_module._EndpointState(endpoint, object(), asyncio.Semaphore(1))
+    ]
+
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(
+            pool.prefill(SimpleNamespace(prompt_token_ids=[1, 2], sample_id="sample-a"))
+        )
+
+    assert calls == [endpoint.base_url]
+    assert pool._states[0].inflight == 0
+
+
 def test_success_logging_is_rate_limited_per_endpoint_counter() -> None:
     pool = VllmFeatureClientPool(
         [VllmEndpoint("http://vllm:8000/v1", 1)],

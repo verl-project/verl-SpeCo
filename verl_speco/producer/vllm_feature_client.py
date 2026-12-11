@@ -40,6 +40,15 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_MAX_RETRIES = 3
 _RETRY_BACKOFF_BASE_SECONDS = 2
+# Requests with these statuses are configuration/permission errors, not
+# transient endpoint failures. Retrying them burns the remaining attempts and
+# hides the real cause behind a generic exhausted-retry error.
+_PERMANENT_HTTP_STATUS_CODES = frozenset({400, 401, 403, 404, 405, 422})
+
+
+def _is_permanent_http_error(exc: Exception) -> bool:
+    status_code, _request_id, _body = _http_error_detail(exc)
+    return status_code in _PERMANENT_HTTP_STATUS_CODES
 
 
 @dataclass(frozen=True)
@@ -565,8 +574,23 @@ class VllmFeatureClientPool:
                 raise
             except Exception as exc:
                 failed_in_round.add(state.endpoint.base_url)
+                status_code, request_id, response_body = _http_error_detail(exc)
+                if _is_permanent_http_error(exc):
+                    logger.error(
+                        "vLLM request hit a permanent HTTP error endpoint=%s "
+                        "request_type=%s sample_id=%s status_code=%s request_id=%s "
+                        "response_body=%s elapsed=%.3fs error=%s; not retrying",
+                        state.endpoint.base_url,
+                        "generate" if generate else "prefill",
+                        getattr(request, "sample_id", None),
+                        status_code,
+                        request_id,
+                        response_body,
+                        time.monotonic() - request_started,
+                        exc,
+                    )
+                    raise
                 if attempt >= total_attempts:
-                    status_code, request_id, response_body = _http_error_detail(exc)
                     logger.error(
                         "vLLM request failed after %s attempts last_endpoint=%s "
                         "request_type=%s sample_id=%s status_code=%s request_id=%s "

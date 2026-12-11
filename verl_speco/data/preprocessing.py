@@ -44,6 +44,7 @@ import torch
 from tqdm import tqdm
 from transformers import ImageProcessingMixin, PreTrainedTokenizer
 
+
 from datasets import Dataset as HFDataset
 
 try:
@@ -57,6 +58,44 @@ except ImportError:
 
 from .parse import GeneralParser, HarmonyParser, ThinkingParser
 from .template import TEMPLATE_REGISTRY, ChatTemplate
+
+
+def _parse_tool_column(tools_raw: Any, count: int) -> List[List[Dict]]:
+    """Normalize a per-row tools column to one list of tool dicts per row.
+
+    ``tools`` may arrive as native JSON lists (from Arrow/Parquet) or as JSON
+    strings (legacy JSONL); both are valid. ``None`` becomes an empty tool list.
+    """
+
+    if tools_raw is None:
+        return [[] for _ in range(count)]
+    if not isinstance(tools_raw, (list, tuple)):
+        warnings.warn(
+            f"Unexpected tools column type {type(tools_raw)}, using empty lists"
+        )
+        return [[] for _ in range(count)]
+    tools: List[List[Dict]] = []
+    for tool_item in tools_raw:
+        if isinstance(tool_item, list):
+            tools.append(tool_item)
+        elif isinstance(tool_item, str):
+            try:
+                parsed = json.loads(tool_item)
+            except json.JSONDecodeError:
+                warnings.warn(
+                    f"Failed to parse tools JSON string: {tool_item[:100]}..."
+                )
+                parsed = []
+            tools.append(parsed if isinstance(parsed, list) else [])
+        elif tool_item is None:
+            tools.append([])
+        else:
+            warnings.warn(f"Unexpected tools type: {type(tool_item)}, using empty list")
+            tools.append([])
+    if len(tools) < count:
+        tools.extend([] for _ in range(count - len(tools)))
+    return tools[:count]
+
 
 # define a type called conversation
 Conversation = List[Dict[str, Any]]
@@ -159,6 +198,12 @@ def preprocess_conversations(
         "loss_mask": [],
         "attention_mask": [],
     }
+    truncation_side = getattr(tokenizer, "truncation_side", "right") or "right"
+    if truncation_side != "right":
+        raise ValueError(
+            "Drafter data preprocessing requires tokenizer.truncation_side='right'; "
+            f"got {truncation_side!r}"
+        )
     if chat_template.parser_type == "general":
         parser: GeneralParser | ThinkingParser | HarmonyParser = GeneralParser(
             tokenizer, chat_template
@@ -172,14 +217,15 @@ def preprocess_conversations(
     kwargs_list: list[dict[str, Any]] = [{} for _ in range(len(conversations))]
     for key, value_list in kwargs.items():
         for i, value in enumerate(value_list):
-            kwargs_list[i][key] = value
+            if value is not None:
+                kwargs_list[i][key] = value
     if tools is None:
         tools = [[] for _ in range(len(conversations))]
     for source, tool, kwargs_item in zip(conversations, tools, kwargs_list):
         if not source:
             # if the source is None, skip it
             continue
-        input_ids, loss_mask = parser.parse(
+        parsed = parser.parse(
             cast(Conversation | str, source),
             max_length,
             preformatted=is_preformatted,
@@ -187,6 +233,9 @@ def preprocess_conversations(
             tool=tool,
             **kwargs_item,
         )
+        if parsed is None:
+            continue
+        input_ids, loss_mask = parsed
         results["input_ids"].append(input_ids[None, :])
         results["loss_mask"].append(loss_mask[None, :])
         results["attention_mask"].append(torch.ones_like(loss_mask)[None, :])
@@ -386,6 +435,9 @@ def build_eagle3_dataset(
                 raise ValueError(
                     f"Expected 'text' column for is_preformatted=True, but found columns: {list(examples.keys())}"
                 )
+            preformatted_tools = _parse_tool_column(
+                examples.pop("tools", None), len(examples["text"])
+            )
             processed = preprocess_conversations(
                 tokenizer,
                 examples["text"],
@@ -393,6 +445,8 @@ def build_eagle3_dataset(
                 max_length,
                 is_preformatted=True,
                 train_only_last_turn=train_only_last_turn,
+                tools=preformatted_tools,
+                **examples,
             )
         else:
             # Handle ShareGPT conversations
@@ -403,30 +457,7 @@ def build_eagle3_dataset(
             conversations = examples.pop("conversations")
             if "id" in examples:
                 examples.pop("id")
-            if "tools" in examples:
-                tools_raw = examples.pop("tools")
-                # Parse tools: handle JSON strings from safe_conversations_generator
-                tools = []
-                for tool_item in tools_raw:
-                    if isinstance(tool_item, (str, list)):
-                        try:
-                            tools.append(json.loads(tool_item))
-                        except json.JSONDecodeError:
-                            warnings.warn(
-                                f"Failed to parse tools JSON string: {tool_item[:100]}..."
-                            )
-                            tools.append([])
-                    elif isinstance(tool_item, list):
-                        tools.append(tool_item)
-                    elif tool_item is None:
-                        tools.append([])
-                    else:
-                        warnings.warn(
-                            f"Unexpected tools type: {type(tool_item)}, using empty list"
-                        )
-                        tools.append([])
-            else:
-                tools = [[] for _ in range(len(conversations))]
+            tools = _parse_tool_column(examples.pop("tools", None), len(conversations))
             processed = preprocess_conversations(
                 tokenizer,
                 conversations,
