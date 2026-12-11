@@ -389,6 +389,37 @@ def test_bfloat16_fused_top5_ties_across_tiles():
     assert metrics["top5_hit"].tolist() == [True, False]
 
 
+def test_fused_chunked_triton_fp16_gradients_stay_finite():
+    device = _accelerator_device()
+    if not fused_loss_capability(device).available:
+        pytest.skip("Triton unavailable")
+    hidden = torch.tensor(
+        [[0.0, 1.0], [0.0, 1.0]],
+        device=device,
+        dtype=torch.float16,
+        requires_grad=True,
+    )
+    lm_head = torch.tensor(
+        [[50000.0, 0.0], [-50000.0, 10.0]], device=device, dtype=torch.float16
+    )
+    labels = torch.zeros(2, device=device, dtype=torch.long)
+    loss, *_ = fused_chunked_vocab_loss(
+        active_hidden=hidden,
+        lm_head_weight=lm_head,
+        active_weights=torch.full((2,), 100_000.0, device=device),
+        labels=labels,
+        chunk_size=1,
+        use_triton=True,
+    )
+    reference = torch.nn.functional.cross_entropy(
+        torch.nn.functional.linear(hidden, lm_head).float(), labels
+    )
+    torch.testing.assert_close(loss, reference)
+    torch.testing.assert_close(
+        torch.autograd.grad(loss, hidden)[0], torch.autograd.grad(reference, hidden)[0]
+    )
+
+
 @pytest.mark.parametrize("teacher_ce", [False, True])
 @pytest.mark.parametrize("compute_tv", [True, False])
 @pytest.mark.parametrize("overlap_streams", [False, True])

@@ -790,11 +790,8 @@ def test_reference_part_loss_accepts_unchunked_target_argmax():
     trainer = SimpleNamespace(backend=SimpleNamespace(model_type="dspark"), model=model)
     assert _validate_reference_part_loss_recipe(trainer) is model
     model.l1_chunk_size = 1
-    with pytest.raises(ValueError, match="full-vocabulary fixed-weight CE"):
+    with pytest.raises(ValueError, match="target_argmax"):
         _validate_reference_part_loss_recipe(trainer)
-    model.fused_joint_ce_tv = True
-    model.l1_loss_alpha = 0.9
-    assert _validate_reference_part_loss_recipe(trainer) is model
 
 
 def test_reference_part_loss_requires_deterministic_adaptive_lk():
@@ -1768,6 +1765,47 @@ def test_deterministic_rng_resume_binds_device_type(caplog):
     legacy = {key: value for key, value in saved.items() if key != "rng_device_type"}
     _validate_resume_training_plan({"optimizer_step": 4, "training_plan": legacy}, 4, saved)
     assert "cannot be verified" in caplog.text
+
+
+def test_resume_accepts_legacy_recipe_with_new_dspark_defaults():
+    from verl_speco.trainer.draft_training_loop import (
+        _standalone_recipe,
+        _validate_resume_training_plan,
+    )
+
+    config = OmegaConf.load(
+        Path(__file__).resolve().parents[2] / "verl_speco/config/speco_base.yaml"
+    ).actor_rollout_ref.rollout.drafter.training
+    current = OmegaConf.to_container(config, resolve=False)
+    legacy = {
+        key: value
+        for key, value in current.items()
+        if key
+        not in {
+            "dspark_fused_joint_ce_tv",
+            "dspark_fast_logits_metrics",
+            "dspark_inplace_logits_grad",
+            "dspark_fused_chunked_loss",
+            "dspark_fused_chunk_size",
+            "dspark_fused_chunked_overlap_streams",
+        }
+    }
+    saved_plan = {"recipe": _standalone_recipe(legacy, None)}
+    metadata = {"optimizer_step": 4, "training_plan": saved_plan}
+    new_plan = {"recipe": _standalone_recipe(current, None)}
+    _validate_resume_training_plan(metadata, 4, new_plan)
+    _validate_resume_training_plan(
+        {**metadata, "training_plan": new_plan}, 4, saved_plan
+    )
+    # Checkpoints created while the options were present keep their strict checks.
+    enabled = {**current, "dspark_fused_chunked_loss": "auto"}
+    for plan in (saved_plan, new_plan):
+        with pytest.raises(ValueError, match="training plan changed"):
+            _validate_resume_training_plan(
+                {**metadata, "training_plan": plan},
+                4,
+                {"recipe": _standalone_recipe(enabled, None)},
+            )
 
 
 def test_step_rng_seeds_npu_with_the_same_rank_step_seed(monkeypatch):

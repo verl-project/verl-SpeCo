@@ -167,6 +167,17 @@ def _reference_vocab_loss(
     return combined, ce_raw, tv_raw, greedy, d_arg, top5_hit, target_argmax
 
 
+def _reference_trainer(model):
+    head = torch.nn.Linear(8, 32, bias=False).requires_grad_(False)
+    return SimpleNamespace(
+        backend=SimpleNamespace(
+            model_type="dspark", target_lm_head=SimpleNamespace(fc=head)
+        ),
+        runtime_device=torch.device("cpu"),
+        model=model,
+    )
+
+
 @pytest.mark.parametrize("teacher_ce", [False, True])
 @pytest.mark.parametrize("has_markov", [False, True])
 @pytest.mark.parametrize("chunk_size", [3, 16])
@@ -442,6 +453,61 @@ def test_chunked_fp16_markov_reduction_does_not_overflow(weight_dtype, chunk_siz
     torch.testing.assert_close(w2.grad[:, 0], expected)
 
 
+@pytest.mark.parametrize("chunk_size,vocab", [(1, 2), (2, 4097)])
+@pytest.mark.parametrize("token_weight", [1.0, 100_000.0])
+def test_chunked_fp16_input_gradients_stay_finite(chunk_size, vocab, token_weight):
+    hidden = torch.tensor([[0.0, 1.0], [0.0, 1.0]], dtype=torch.float16)
+    hidden.requires_grad_()
+    markov_in = torch.zeros(2, 1, dtype=torch.float16, requires_grad=True)
+    lm_head = torch.zeros(vocab, 2, dtype=torch.float16)
+    lm_head[:, 1] = -25
+    lm_head[0] = torch.tensor([50000.0, 0.0], dtype=torch.float16)
+    lm_head[-1] = torch.tensor([-50000.0, 10.0], dtype=torch.float16)
+    markov_w2 = lm_head[:, :1].detach().clone().requires_grad_()
+    labels = torch.zeros(2, dtype=torch.long)
+    loss, *_ = fused_chunked_vocab_loss(
+        active_hidden=hidden,
+        lm_head_weight=lm_head,
+        active_weights=torch.full((2,), token_weight),
+        markov_in=markov_in,
+        markov_w2_weight=markov_w2,
+        labels=labels,
+        chunk_size=chunk_size,
+        use_triton=False,
+    )
+    logits = F.linear(hidden, lm_head) + F.linear(markov_in, markov_w2)
+    reference = F.cross_entropy(logits.float(), labels)
+    inputs = (hidden, markov_in, markov_w2)
+    torch.testing.assert_close(loss, reference)
+    for actual, expected in zip(
+        torch.autograd.grad(loss, inputs),
+        torch.autograd.grad(reference, inputs),
+        strict=True,
+    ):
+        torch.testing.assert_close(actual, expected)
+
+
+def test_chunked_eager_tv_subgradient_matches_legacy_at_probability_ties():
+    hidden = torch.tensor([[0.0, 1.0, 0.0]], requires_grad=True)
+    teacher = torch.tensor([[1.0, 0.0, 0.0]])
+    loss, *_ = fused_chunked_vocab_loss(
+        active_hidden=hidden,
+        active_target_hidden=teacher,
+        lm_head_weight=torch.eye(3),
+        active_weights=torch.ones(1),
+        labels=torch.zeros(1, dtype=torch.long),
+        ce_loss_alpha=0.0,
+        l1_loss_alpha=1.0,
+        has_target=True,
+        use_triton=False,
+    )
+    expected = (hidden.log_softmax(-1).exp() - teacher.softmax(-1)).abs().sum()
+    torch.testing.assert_close(loss, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(loss, hidden)[0], torch.autograd.grad(expected, hidden)[0]
+    )
+
+
 @pytest.mark.parametrize("bad_input", ["hidden", "embedding"])
 def test_chunked_gated_markov_masks_invalid_rows_before_backward(bad_input):
     model = _dspark_model(fused_chunked_loss=True, markov_head_type="gated")
@@ -626,9 +692,7 @@ def test_chunked_reference_confidence_scale_matches_legacy_loss_and_gradients():
     legacy = _dspark_model(**options)
     chunked = _dspark_model(**options, fused_chunked_loss=True, l1_chunk_size=128)
     chunked.load_state_dict(legacy.state_dict())
-    trainer = SimpleNamespace(
-        backend=SimpleNamespace(model_type="dspark"), model=chunked
-    )
+    trainer = _reference_trainer(chunked)
     assert _validate_reference_part_loss_recipe(trainer) is chunked
     args = (
         torch.randint(0, 30, (2, 8)),
@@ -688,15 +752,41 @@ def test_dspark_chunked_eligibility_guards_and_recipe_validation():
         _dspark_model(fused_chunked_loss="invalid")
 
     # Reference part loss recipe accepts target_argmax + l1_chunk_size > 0 under chunked mode
-    trainer = SimpleNamespace(
-        backend=SimpleNamespace(model_type="dspark"),
-        model=_dspark_model(
+    trainer = _reference_trainer(
+        _dspark_model(
             fused_chunked_loss=True,
             ce_target_source="target_argmax",
             l1_chunk_size=128,
         ),
     )
     assert _validate_reference_part_loss_recipe(trainer) is trainer.model
+
+
+@pytest.mark.parametrize("mode,joint", [("auto", False), (False, True)])
+def test_reference_parts_reject_unavailable_fused_target_argmax(mode, joint):
+    model = _dspark_model(
+        fused_chunked_loss=mode, ce_target_source="target_argmax", l1_chunk_size=2
+    )
+    model.fused_joint_ce_tv = joint
+    trainer = _reference_trainer(model)
+    with pytest.raises(ValueError, match="target_argmax"):
+        _validate_reference_part_loss_recipe(trainer)
+
+
+@pytest.mark.parametrize("mode,joint", [("auto", False), (False, True)])
+def test_reference_parts_accept_available_fused_target_argmax(monkeypatch, mode, joint):
+    model = _dspark_model(
+        fused_chunked_loss=mode, ce_target_source="target_argmax", l1_chunk_size=2
+    )
+    model.fused_joint_ce_tv = joint
+    model.distribution_loss_impl = "auto"
+    monkeypatch.setattr(
+        dspark_backend,
+        "fused_loss_capability",
+        lambda device: ops.FusedLossCapability(True, "cuda"),
+    )
+    trainer = _reference_trainer(model)
+    assert _validate_reference_part_loss_recipe(trainer) is model
 
 
 def test_dspark_chunked_passes_prevalidated_labels_flag(monkeypatch):
@@ -855,6 +945,11 @@ def test_dual_stream_pipeline_matches_single_stream_and_enforces_overlap_events(
 
     monkeypatch.setattr(ops.F, "linear", _traced_linear)
     monkeypatch.setattr(
+        torch.Tensor,
+        "record_stream",
+        lambda tensor, stream: trace.append((stream.name, "record_gradient", 0)),
+    )
+    monkeypatch.setattr(
         ops,
         "_resolve_pipeline_streams",
         lambda device, overlap: (
@@ -904,6 +999,16 @@ def test_dual_stream_pipeline_matches_single_stream_and_enforces_overlap_events(
     assert len(vec_records) == 4
     assert vec_waits == cube_records  # vector waits on setup + every chunk fwd
     assert cube_waits == vec_records  # cube waits on every chunk loss before bwd/free
+    for index, loss_event in enumerate(vec_records):
+        wait = trace.index(("cube", "wait:vector", loss_event))
+        next_chunk = (
+            trace.index(("cube", "record", cube_records[index + 2]))
+            if index + 2 < len(cube_records)
+            else len(trace)
+        )
+        assert trace[wait:next_chunk].count(("cube", "record_gradient", 0)) == int(
+            needs_grad
+        )
 
     # Confirm chunk 1 forward GEMM is enqueued on cube AFTER chunk 0 loss starts
     # on vector and BEFORE cube waits on chunk 0 loss (F_{k+1} || L_k overlap),

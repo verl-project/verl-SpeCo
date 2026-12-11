@@ -826,8 +826,7 @@ def _eager_chunk_vocab_step(
     if has_target:
         assert target_logits_c is not None
         y = target_logits_c.float()
-        log_tp = F.log_softmax(y, dim=-1)
-        tp = log_tp.exp()
+        tp = F.softmax(y, dim=-1)
         target_valid_c = torch.isfinite(tp).all(dim=-1)
         if pre_target_valid_c is not None:
             target_valid_c = target_valid_c & pre_target_valid_c
@@ -903,19 +902,23 @@ def _eager_chunk_vocab_step(
             )
         if has_target and has_tv_grad:
             assert tp is not None
-            draft_small = torch.where(dp <= tp, dp, torch.zeros_like(dp)).sum(
-                dim=-1, keepdim=True
-            )
+            # Match the eager L1 loss's zero subgradient at equal probabilities.
+            diff_sign = (dp - tp).sign()
+            mean_sign = (dp * diff_sign).sum(dim=-1, keepdim=True)
             eff_w_tv = torch.where(
                 ce_finite & target_valid_c, w_tv_c.float(), torch.zeros_like(w_tv_c)
             )
-            g_tv = -dp * ((dp <= tp).float() - draft_small)
+            g_tv = 0.5 * dp * (diff_sign - mean_sign)
             grad_fp32 = grad_fp32 + torch.where(
                 (eff_w_tv != 0.0).unsqueeze(-1),
                 eff_w_tv.unsqueeze(-1) * g_tv,
                 torch.zeros_like(g_tv),
             )
-        grad_c = grad_fp32.to(dtype=draft_logits_c.dtype)
+        grad_c = (
+            grad_fp32
+            if draft_logits_c.dtype == torch.float16
+            else grad_fp32.to(dtype=draft_logits_c.dtype)
+        )
 
     return (
         ce_c,
@@ -957,7 +960,7 @@ def _triton_chunk_vocab_step(
     torch.Tensor,
     torch.Tensor | None,
 ]:
-    """Run unified forward kernel + 2D tiled in-place backward kernel on one chunk."""
+    """Run unified forward and vocabulary-tiled backward kernels on one chunk."""
     assert triton is not None
     rows, vocab = draft_logits_c.shape
     device = draft_logits_c.device
@@ -1069,10 +1072,17 @@ def _triton_chunk_vocab_step(
             if (has_target and has_tv_grad)
             else None
         )
+        # FP16 cannot hold every unnormalized logits gradient.
+        inplace_grad = draft_flat.dtype != torch.float16
+        grad_c = (
+            draft_flat
+            if inplace_grad
+            else torch.empty_like(draft_flat, dtype=torch.float32)
+        )
         _loss_backward_kernel[(rows, triton.cdiv(vocab, block_size))](
             draft_flat,
             target_flat,
-            None,
+            None if inplace_grad else grad_c,
             eff_w_tv if joint else eff_w_ce,
             eff_w_ce if joint else None,
             stats,
@@ -1083,11 +1093,10 @@ def _triton_chunk_vocab_step(
             HAS_TV_GRAD=bool(has_target and has_tv_grad),
             HAS_CE_GRAD=bool(has_ce_grad),
             AVERAGE_TIES=False,
-            INPLACE=True,
+            INPLACE=inplace_grad,
             BLOCK_SIZE=block_size,
             num_warps=num_warps,
         )
-        grad_c = draft_flat
 
     top5_hit = (
         top5_hit_i32.bool()
@@ -1133,8 +1142,8 @@ class _ChunkedFusedVocabLoss(torch.autograd.Function):
 
     Performs batched draft+teacher ``lm_head`` projection, Markov logit update,
     unified Triton forward (with Pass-1 top-1 / exact top-5 / greedy acceptance
-    / optional ``target_argmax``), 2D vocabulary-tiled in-place backward
-    gradient write, and compact backward matmuls one chunk at a time. When
+    / optional ``target_argmax``), 2D vocabulary-tiled backward gradient write,
+    and compact backward matmuls one chunk at a time. When
     ``overlap_streams=True`` and multiple chunks are present on CUDA/NPU,
     double-buffers forward Cube GEMMs on the current stream with Vector Triton
     loss kernels on a secondary stream.
@@ -1281,12 +1290,13 @@ class _ChunkedFusedVocabLoss(torch.autograd.Function):
 
         step_chunk = max(1, int(chunk_size))
         num_chunks = (n_active + step_chunk - 1) // step_chunk
+        grad_dtype = torch.float32 if compute_dtype == torch.float16 else compute_dtype
 
         d_hidden = (
             torch.empty(
                 (n_active, active_hidden.size(-1)),
                 device=device,
-                dtype=compute_dtype,
+                dtype=grad_dtype,
             )
             if (needs_hidden_grad and needs_any_grad)
             else None
@@ -1295,7 +1305,7 @@ class _ChunkedFusedVocabLoss(torch.autograd.Function):
             torch.empty(
                 (n_active, markov_in.size(-1)),
                 device=device,
-                dtype=compute_dtype,
+                dtype=grad_dtype,
             )
             if (needs_markov_in_grad and needs_any_grad and markov_in is not None)
             else None
@@ -1374,6 +1384,19 @@ class _ChunkedFusedVocabLoss(torch.autograd.Function):
                 safe_m_in_c,
             )
 
+        def _input_grad_chunk(
+            d_logits_c: torch.Tensor, weight: torch.Tensor, out: torch.Tensor
+        ) -> None:
+            if d_logits_c.dtype == weight.dtype:
+                torch.mm(d_logits_c, weight, out=out)
+                return
+            # Accumulate in FP32 without materializing a full FP32 LM head.
+            out.zero_()
+            vocab_tile_size = 4096
+            for start in range(0, weight.size(0), vocab_tile_size):
+                tile = slice(start, start + vocab_tile_size)
+                out.addmm_(d_logits_c[:, tile], weight[tile].float())
+
         def _backward_gemm_chunk(
             start: int,
             end: int,
@@ -1382,10 +1405,10 @@ class _ChunkedFusedVocabLoss(torch.autograd.Function):
         ) -> None:
             nonlocal d_markov_w2_acc
             if d_hidden is not None:
-                torch.mm(d_logits_c, lm_w, out=d_hidden[start:end])
+                _input_grad_chunk(d_logits_c, lm_w, d_hidden[start:end])
             if has_markov and mw2 is not None and safe_m_in_c is not None:
                 if d_markov_in is not None:
-                    torch.mm(d_logits_c, mw2, out=d_markov_in[start:end])
+                    _input_grad_chunk(d_logits_c, mw2, d_markov_in[start:end])
                 if need_dw2:
                     if single_chunk_direct_dw2:
                         d_markov_w2_acc = torch.mm(d_logits_c.t(), safe_m_in_c)
@@ -1579,6 +1602,9 @@ class _ChunkedFusedVocabLoss(torch.autograd.Function):
 
                 current_stream.wait_event(ev_loss_done)
                 if needs_any_grad and d_logits_c is not None:
+                    if d_logits_c is not draft_logits_c:
+                        # Out-of-place gradients were allocated on loss_stream.
+                        d_logits_c.record_stream(current_stream)
                     _backward_gemm_chunk(start, end, d_logits_c, safe_m_in_c)
                 del both_logits, draft_logits_c, d_logits_c, safe_m_in_c
                 cur_fwd = next_fwd

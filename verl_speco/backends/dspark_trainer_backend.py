@@ -647,6 +647,16 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 return False
         return True
 
+    def _can_use_joint_fused_ce_tv(self, use_fused_loss: bool) -> bool:
+        return (
+            self.fused_joint_ce_tv
+            and use_fused_loss
+            and self.loss_mode == "full_vocab"
+            and self.lk_loss_alpha == 0
+            and (self.l1_loss_alpha > 0 or self.confidence_loss_enabled)
+            and (self.opd_objective is None or self.opd_objective.loss_type != "e2e_tv")
+        )
+
     def _gather_aligned_target_hidden(
         self,
         *,
@@ -1667,11 +1677,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
                     loss = combined_vocab_loss
             else:
                 use_joint_fused_ce_tv = (
-                    self.fused_joint_ce_tv
-                    and use_fused_loss
-                    and self.loss_mode == "full_vocab"
-                    and self.lk_loss_alpha == 0
-                    and needs_target_distribution
+                    self._can_use_joint_fused_ce_tv(use_fused_loss)
                     and active_target_hidden is not None
                 )
                 joint_tv: torch.Tensor | None = None

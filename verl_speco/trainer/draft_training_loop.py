@@ -550,17 +550,39 @@ def _standalone_recipe(
             return [plain(item) for item in value]
         return value
 
-    normalized = plain(selected)
+    return _fingerprint_standalone_recipe(plain(selected))
+
+
+def _fingerprint_standalone_recipe(settings: dict[str, Any]) -> dict[str, Any]:
     encoded = json.dumps(
-        normalized, sort_keys=True, separators=(",", ":"), allow_nan=False
+        settings, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode("utf-8")
     if len(encoded) > 65536:
         raise ValueError("Standalone training recipe exceeds 64 KiB")
     return {
         "version": 1,
         "sha256": hashlib.sha256(encoded).hexdigest(),
-        "settings": normalized,
+        "settings": settings,
     }
+
+
+def _with_legacy_dspark_recipe_defaults(plan: dict[str, Any]) -> dict[str, Any]:
+    recipe = plan.get("recipe")
+    settings = recipe.get("settings") if isinstance(recipe, dict) else None
+    if not isinstance(settings, dict) or recipe != _fingerprint_standalone_recipe(
+        settings
+    ):
+        return plan
+    # Match the behavior before these optional features were introduced.
+    defaults = {
+        "dspark_fused_joint_ce_tv": False,
+        "dspark_fast_logits_metrics": False,
+        "dspark_inplace_logits_grad": False,
+        "dspark_fused_chunked_loss": False,
+        "dspark_fused_chunk_size": 1024,
+        "dspark_fused_chunked_overlap_streams": True,
+    }
+    return {**plan, "recipe": _fingerprint_standalone_recipe({**defaults, **settings})}
 
 
 def _standalone_recipe_across_ranks(training_cfg, target_model_path, world_size):
@@ -638,6 +660,10 @@ def _validate_resume_training_plan(
             if key != "rng_device_type"
         }
     if saved_plan is not None and saved_plan != training_plan:
+        if isinstance(saved_plan, dict) and _with_legacy_dspark_recipe_defaults(
+            saved_plan
+        ) == _with_legacy_dspark_recipe_defaults(training_plan):
+            return
         raise ValueError(
             f"Standalone resume training plan changed: saved={saved_plan}, current={training_plan}"
         )
@@ -4365,22 +4391,6 @@ def _validate_reference_part_loss_recipe(trainer):
             getattr(model, "loss_mode", None) in {"restricted_ce", "sampled_ce"}
             and getattr(model, "ce_target_source", None) != "labels"
         )
-        or (
-            getattr(model, "ce_target_source", None) == "target_argmax"
-            and getattr(model, "l1_chunk_size", None) != 0
-            and not (
-                (
-                    getattr(model, "fused_joint_ce_tv", False)
-                    and model.lk_loss_alpha == 0
-                    and (model.l1_loss_alpha > 0 or model.confidence_head_alpha > 0)
-                )
-                or (
-                    getattr(model, "fused_chunked_loss_mode", "false") != "false"
-                    and model.lk_loss_alpha == 0
-                    and getattr(model, "per_position_loss_weight", None) != "dpace"
-                )
-            )
-        )
     ):
         raise ValueError(
             "Reference parts require full-vocabulary fixed-weight CE or D-PACE CE, or restricted CE with labels"
@@ -4395,6 +4405,27 @@ def _validate_reference_part_loss_recipe(trainer):
         ):
             raise ValueError(
                 "Reference part auxiliary weights must be finite and non-negative"
+            )
+    if (
+        model.ce_target_source == "target_argmax"
+        and getattr(model, "l1_chunk_size", 0) > 0
+    ):
+        lm_head = getattr(getattr(backend, "target_lm_head", None), "fc", None)
+        can_use_fused = False
+        if lm_head is not None:
+            weight = lm_head.weight
+            use_fused = model._use_fused_distribution_loss(
+                getattr(trainer, "runtime_device", weight.device)
+            )
+            can_use_fused = model._can_use_fused_chunked_loss(
+                lm_head_weight=weight,
+                use_fused_loss=use_fused,
+                has_preselected_scales=model.per_position_loss_weight == "dpace",
+            ) or model._can_use_joint_fused_ce_tv(use_fused)
+        if not can_use_fused:
+            raise ValueError(
+                "Reference parts with DSpark target_argmax CE and a positive "
+                "dspark_l1_chunk_size require an available fused joint or chunked loss"
             )
     if model.lk_loss_alpha > 0 and getattr(model, "lk_loss_type", None) not in {
         "alpha",
