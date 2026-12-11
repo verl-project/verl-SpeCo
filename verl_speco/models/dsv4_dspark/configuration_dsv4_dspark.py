@@ -15,12 +15,44 @@ from __future__ import annotations
 
 import logging
 
+from verl_speco.checkpoint_metadata import (
+    DSPARK_CONFIDENCE_KEYS,
+    DSPARK_LOSS_RECIPE_KEYS,
+    DSPARK_VARIANT_RUNTIME_KEYS,
+    lift_variant_fields,
+)
 from verl_speco.models.dspark import DSparkConfig
 
 logger = logging.getLogger(__name__)
 
 
 DSV4_SCORING_FUNCS = frozenset({"softmax", "sigmoid", "sqrtsoftplus"})
+
+DSV4_VARIANT_KEYS = (
+    "dsv4_num_heads",
+    "dsv4_head_dim",
+    "dsv4_rope_head_dim",
+    "dsv4_q_lora_rank",
+    "dsv4_o_lora_rank",
+    "dsv4_o_groups",
+    "dsv4_window_size",
+    "dsv4_rope_theta",
+    "dsv4_rope_factor",
+    "dsv4_original_seq_len",
+    "dsv4_beta_fast",
+    "dsv4_beta_slow",
+    "dsv4_n_routed_experts",
+    "dsv4_n_shared_experts",
+    "dsv4_n_activated_experts",
+    "dsv4_moe_inter_dim",
+    "dsv4_score_func",
+    "dsv4_route_scale",
+    "dsv4_swiglu_limit",
+    "dsv4_hc_mult",
+    "dsv4_hc_sinkhorn_iters",
+    "dsv4_hc_eps",
+    "norm_topk_prob",
+)
 
 
 def resolve_scoring_func(value: object) -> str | None:
@@ -113,32 +145,12 @@ class DSV4DSparkConfig(DSparkConfig):
 
     def to_dict(self) -> dict:
         config = super().to_dict()
-        for key in (
-            "dsv4_num_heads",
-            "dsv4_head_dim",
-            "dsv4_rope_head_dim",
-            "dsv4_q_lora_rank",
-            "dsv4_o_lora_rank",
-            "dsv4_o_groups",
-            "dsv4_window_size",
-            "dsv4_rope_theta",
-            "dsv4_rope_factor",
-            "dsv4_original_seq_len",
-            "dsv4_beta_fast",
-            "dsv4_beta_slow",
-            "dsv4_n_routed_experts",
-            "dsv4_n_shared_experts",
-            "dsv4_n_activated_experts",
-            "dsv4_moe_inter_dim",
-            "dsv4_score_func",
-            "dsv4_route_scale",
-            "dsv4_swiglu_limit",
-            "dsv4_hc_mult",
-            "dsv4_hc_sinkhorn_iters",
-            "dsv4_hc_eps",
-            "norm_topk_prob",
-        ):
-            config[key] = getattr(self, key)
+        variant = config.get("dsv4_dspark_config")
+        for key in DSV4_VARIANT_KEYS:
+            value = getattr(self, key)
+            config[key] = value
+            if isinstance(variant, dict):
+                variant[key] = value
         return config
 
     def to_diff_dict(self) -> dict:
@@ -218,6 +230,19 @@ class DSV4DSparkConfig(DSparkConfig):
                 if value is not None:
                     internal_config[target_key] = value
                     break
+        # Older/external checkpoints may only carry the variant block. Lift its
+        # fields before defaults are applied so a plain load/export round-trip
+        # preserves the checkpoint.
+        lift_variant_fields(
+            internal_config,
+            "dsv4_dspark_config",
+            (
+                *DSPARK_VARIANT_RUNTIME_KEYS,
+                *DSPARK_CONFIDENCE_KEYS,
+                *DSPARK_LOSS_RECIPE_KEYS,
+                *DSV4_VARIANT_KEYS,
+            ),
+        )
         if "enable_confidence_head" not in internal_config:
             internal_config["enable_confidence_head"] = (
                 float(internal_config.get("confidence_head_alpha", 0.0)) > 0.0

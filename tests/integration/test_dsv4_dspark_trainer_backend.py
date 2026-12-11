@@ -145,6 +145,114 @@ def test_dsv4_config_pretrained_roundtrip(tmp_path):
     assert loaded.block_size == 4
 
 
+def test_dsv4_nested_variant_only_roundtrip_preserves_metadata(tmp_path):
+    full = _tiny_dsv4_config().to_dict()
+    variant = dict(full["dsv4_dspark_config"])
+    source = {key: value for key, value in full.items() if key not in variant}
+    source["dsv4_dspark_config"] = variant
+    (tmp_path / "config.json").write_text(json.dumps(source), encoding="utf-8")
+
+    loaded = DSV4DSparkConfig.from_dsv4_dspark_pretrained(str(tmp_path))
+    exported = loaded.to_dict()
+
+    for config in (exported, exported["dsv4_dspark_config"]):
+        assert config["block_size"] == 4
+        assert config["num_anchors"] == 2
+        assert config["target_layer_ids"] == [5, 6]
+        assert config["mask_token_id"] == 127
+        assert config["dsv4_num_heads"] == 4
+        assert config["dsv4_head_dim"] == 16
+        assert config["norm_topk_prob"] is True
+
+
+def test_dsv4_config_to_dict_uses_active_loss_recipe(tmp_path):
+    source = _tiny_dsv4_config().to_dict()
+    source.update(
+        {
+            "l1_loss_alpha": 0.9,
+            "ce_loss_alpha": 0.1,
+            "loss_decay_gamma": 7.0,
+        }
+    )
+    (tmp_path / "config.json").write_text(json.dumps(source), encoding="utf-8")
+
+    loaded = DSV4DSparkConfig.from_dsv4_dspark_pretrained(str(tmp_path))
+    loaded.l1_loss_alpha = 0.45
+    loaded.ce_loss_alpha = 0.0
+    loaded.loss_decay_gamma = 4.0
+    exported = loaded.to_dict()
+
+    assert exported["l1_loss_alpha"] == pytest.approx(0.45)
+    assert exported["ce_loss_alpha"] == pytest.approx(0.0)
+    assert exported["loss_decay_gamma"] == pytest.approx(4.0)
+
+
+def test_dsv4_config_to_dict_syncs_variant_confidence_topology(tmp_path):
+    source = {
+        "model_type": "dsv4_dspark",
+        "architectures": ["DSV4DSparkDraftModel"],
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "vocab_size": 128,
+        "target_layer_ids": [5, 6],
+        "enable_confidence_head": False,
+        "confidence_head_alpha": 0.0,
+        "confidence_head_with_markov": False,
+        "dsv4_dspark_config": {
+            "enable_confidence_head": False,
+            "confidence_head_alpha": 0.0,
+            "confidence_head_with_markov": False,
+            "target_layer_ids": [5, 6],
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(source), encoding="utf-8")
+    loaded = DSV4DSparkConfig.from_dsv4_dspark_pretrained(str(tmp_path))
+    loaded.enable_confidence_head = True
+    loaded.confidence_head_alpha = 0.6
+    loaded.confidence_head_with_markov = True
+
+    exported = loaded.to_dict()
+
+    for nested in (exported, exported["dsv4_dspark_config"]):
+        assert nested["enable_confidence_head"] is True
+        assert nested["confidence_head_alpha"] == pytest.approx(0.6)
+        assert nested["confidence_head_with_markov"] is True
+    assert exported["dsv4_dspark_config"]["target_layer_ids"] == [5, 6]
+
+
+def test_dsv4_direct_export_creates_runtime_variants_from_fresh_config(
+    tmp_path,
+) -> None:
+    config = _tiny_dsv4_config(
+        ce_loss_alpha=0.0,
+        l1_loss_alpha=0.4,
+        loss_decay_gamma=4.0,
+    )
+    output_dir = tmp_path / "export"
+
+    config.save_pretrained(output_dir)
+
+    exported = json.loads((output_dir / "config.json").read_text(encoding="utf-8"))
+    for nested in (
+        exported,
+        exported["dsv4_dspark_config"],
+    ):
+        assert nested["ce_loss_alpha"] == pytest.approx(0.0)
+        assert nested["l1_loss_alpha"] == pytest.approx(0.4)
+        assert nested["loss_decay_gamma"] == pytest.approx(4.0)
+        assert nested["block_size"] == 4
+        assert nested["num_anchors"] == 2
+        assert nested["target_layer_ids"] == [5, 6]
+        assert nested["num_context_layers"] == 2
+        assert nested["target_num_hidden_layers"] == 8
+        assert nested["mask_token_id"] == 127
+    assert exported["dsv4_dspark_config"]["dsv4_num_heads"] == 4
+    assert exported["dsv4_dspark_config"]["enable_confidence_head"] is False
+
+
 # --------------------------------------------------------------------------- #
 # Backend config building / normalization
 # --------------------------------------------------------------------------- #
@@ -1218,3 +1326,84 @@ def test_dsv4_build_model_wires_ce_target_source():
 
     assert model.ce_target_source == "target_argmax"
     assert model.confidence_target_mode == "probabilistic"
+
+
+def test_dsv4_build_model_persists_active_recipe_and_confidence_topology(
+    tmp_path, monkeypatch
+):
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source = _tiny_dsv4_config().to_dict()
+    source.update(
+        {
+            "enable_confidence_head": False,
+            "confidence_head_alpha": 0.0,
+            "confidence_head_with_markov": False,
+            "l1_loss_alpha": 0.9,
+            "ce_loss_alpha": 0.1,
+            "loss_decay_gamma": 7.0,
+            "dsv4_dspark_config": {
+                "enable_confidence_head": False,
+                "confidence_head_alpha": 0.0,
+                "confidence_head_with_markov": False,
+                "l1_loss_alpha": 0.9,
+                "ce_loss_alpha": 0.1,
+                "loss_decay_gamma": 7.0,
+                "target_layer_ids": [5, 6],
+            },
+            "dflash_config": {
+                "l1_loss_alpha": 0.9,
+                "loss_decay_gamma": 7.0,
+                "target_layer_ids": [5, 6],
+            },
+        }
+    )
+    (source_dir / "config.json").write_text(json.dumps(source), encoding="utf-8")
+    training = dict(_fallback_training_cfg())
+    training.update(
+        {
+            "dsv4_dspark_confidence_head_alpha": 1.0,
+            "dsv4_dspark_confidence_loss_alpha": 0.25,
+            "dsv4_dspark_confidence_head_with_markov": True,
+            "dsv4_dspark_l1_loss_alpha": 0.4,
+            "dsv4_dspark_tv_loss_alpha": 0.2,
+            "dsv4_dspark_ce_loss_alpha": 0.0,
+            "dsv4_dspark_loss_decay_gamma": 4.0,
+            "dsv4_dspark_block_size": 5,
+            "dsv4_dspark_num_anchors": 7,
+        }
+    )
+    backend = _backend(training)
+    backend.config.rollout.drafter.model_path = str(source_dir)
+    monkeypatch.setattr(backend, "_get_target_hf_config", _target_hf_config)
+    monkeypatch.setattr(backend, "_build_target_lm_head", lambda *args: None)
+    backend._skip_weight_loading = True
+
+    model, drafter_config = backend.build_model()
+    output_dir = tmp_path / "export"
+    model.draft_model.save_pretrained(output_dir)
+
+    exported = json.loads((output_dir / "config.json").read_text(encoding="utf-8"))
+    assert model.l1_loss_alpha == pytest.approx(0.5)
+    assert model.ce_loss_alpha == pytest.approx(0.0)
+    assert model.loss_decay_gamma == pytest.approx(4.0)
+    assert model.block_size == 5
+    assert model.num_anchors == 7
+    assert exported["block_size"] == 5
+    assert exported["num_anchors"] == 7
+    assert exported["dsv4_dspark_config"]["block_size"] == 5
+    assert exported["dsv4_dspark_config"]["num_anchors"] == 7
+    assert drafter_config.enable_confidence_head is True
+    assert drafter_config.confidence_head_with_markov is True
+    assert drafter_config.confidence_head_alpha == pytest.approx(1.0)
+    for config in (exported, exported["dsv4_dspark_config"]):
+        assert config["l1_loss_alpha"] == pytest.approx(0.5)
+        assert config["ce_loss_alpha"] == pytest.approx(0.0)
+        assert config["loss_decay_gamma"] == pytest.approx(4.0)
+        assert config["enable_confidence_head"] is True
+        assert config["confidence_head_with_markov"] is True
+        assert config["confidence_head_alpha"] == pytest.approx(1.0)
+    assert exported["dflash_config"]["loss_decay_gamma"] == pytest.approx(4.0)
+    assert exported["dflash_config"]["l1_loss_alpha"] == pytest.approx(0.5)
+    assert "ce_loss_alpha" not in exported["dflash_config"]
+    assert exported["dflash_config"]["target_layer_ids"] == [5, 6]

@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
+import omegaconf
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -44,6 +45,146 @@ def _load_saved_state(output_dir):
     from safetensors.torch import load_file
 
     return load_file(str(output_dir / "model.safetensors"))
+
+
+def test_dspark_build_model_persists_active_recipe_and_confidence_topology(
+    tmp_path, monkeypatch
+):
+    target_dir = tmp_path / "target"
+    target_dir.mkdir()
+    (target_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3",
+                "hidden_size": 8,
+                "intermediate_size": 16,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "vocab_size": 32,
+            }
+        ),
+        encoding="utf-8",
+    )
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source_config = {
+        "model_type": "dspark",
+        "architectures": ["Qwen3DSparkModel"],
+        "hidden_size": 8,
+        "intermediate_size": 16,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "vocab_size": 32,
+        "num_target_layers": 4,
+        "num_context_layers": 2,
+        "target_hidden_size": 8,
+        "target_num_hidden_layers": 4,
+        "target_layer_ids": [1, 3],
+        "mask_token_id": 31,
+        "block_size": 4,
+        "num_anchors": 2,
+        "markov_rank": 4,
+        "markov_head_type": "vanilla",
+        "enable_confidence_head": False,
+        "confidence_head_alpha": 0.0,
+        "confidence_head_with_markov": False,
+        "l1_loss_alpha": 0.9,
+        "ce_loss_alpha": 0.1,
+        "loss_decay_gamma": 7.0,
+        "dspark_config": {
+            "enable_confidence_head": False,
+            "confidence_head_alpha": 0.0,
+            "confidence_head_with_markov": False,
+            "l1_loss_alpha": 0.9,
+            "ce_loss_alpha": 0.1,
+            "loss_decay_gamma": 7.0,
+            "target_layer_ids": [1, 3],
+        },
+        "dflash_config": {
+            "l1_loss_alpha": 0.9,
+            "loss_decay_gamma": 7.0,
+            "target_layer_ids": [1, 3],
+        },
+    }
+    (source_dir / "config.json").write_text(
+        json.dumps(source_config), encoding="utf-8"
+    )
+    backend = DSparkTrainerBackend(
+        omegaconf.OmegaConf.create(
+            {
+                "model": {"path": str(target_dir), "trust_remote_code": False},
+                "rollout": {
+                    "drafter": {
+                        "model_path": str(source_dir),
+                        "training": {
+                            "dspark_block_size": 5,
+                            "dspark_num_anchors": 3,
+                            "dspark_markov_rank": 4,
+                            "dspark_l1_loss_alpha": 0.45,
+                            "dspark_ce_loss_alpha": 0.0,
+                            "dspark_loss_decay_gamma": 4.0,
+                            "dspark_confidence_head_alpha": 1.0,
+                            "dspark_confidence_loss_alpha": 0.25,
+                            "dspark_confidence_head_with_markov": True,
+                        },
+                    }
+                },
+            }
+        ),
+        None,
+    )
+    monkeypatch.setattr(
+        backend,
+        "_get_target_hf_config",
+        lambda: SimpleNamespace(
+            hidden_size=8,
+            intermediate_size=16,
+            num_hidden_layers=4,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            vocab_size=32,
+            rms_norm_eps=1e-6,
+            max_position_embeddings=128,
+        ),
+    )
+    monkeypatch.setattr(backend, "_load_draft_state_dict", lambda path: {})
+    monkeypatch.setattr(backend, "_load_draft_checkpoint", lambda *args, **kwargs: None)
+    monkeypatch.setattr(backend, "_build_target_lm_head", lambda *args: None)
+    monkeypatch.setattr(
+        DSparkDraftModel, "load_embedding", lambda *args, **kwargs: None
+    )
+
+    model, drafter_config = backend.build_model()
+    output_dir = tmp_path / "export"
+    model.draft_model.save_pretrained(output_dir)
+
+    exported = json.loads((output_dir / "config.json").read_text(encoding="utf-8"))
+    assert model.l1_loss_alpha == pytest.approx(0.45)
+    assert model.ce_loss_alpha == pytest.approx(0.0)
+    assert model.loss_decay_gamma == pytest.approx(4.0)
+    # Training-only knobs are exported from the live run, not the source config.
+    assert model.block_size == 5
+    assert model.num_anchors == 3
+    assert exported["block_size"] == 5
+    assert exported["num_anchors"] == 3
+    assert exported["dspark_config"]["block_size"] == 5
+    assert exported["dspark_config"]["num_anchors"] == 3
+    assert drafter_config.enable_confidence_head is True
+    assert drafter_config.confidence_head_with_markov is True
+    assert drafter_config.confidence_head_alpha == pytest.approx(1.0)
+    for config in (exported, exported["dspark_config"]):
+        assert config["l1_loss_alpha"] == pytest.approx(0.45)
+        assert config["ce_loss_alpha"] == pytest.approx(0.0)
+        assert config["loss_decay_gamma"] == pytest.approx(4.0)
+        assert config["enable_confidence_head"] is True
+        assert config["confidence_head_with_markov"] is True
+        assert config["confidence_head_alpha"] == pytest.approx(1.0)
+    assert exported["dflash_config"]["loss_decay_gamma"] == pytest.approx(4.0)
+    assert exported["dflash_config"]["l1_loss_alpha"] == pytest.approx(0.45)
+    assert "ce_loss_alpha" not in exported["dflash_config"]
+    assert exported["dflash_config"]["target_layer_ids"] == [1, 3]
 
 
 def _preprocess_backend(max_window):
@@ -175,12 +316,33 @@ def test_dspark_checkpoint_preserves_source_config_and_vllm_weight_names(
     saved_state = _load_saved_state(output_dir)
     json_source_config = json.loads(json.dumps(source_config))
     for key, value in json_source_config.items():
-        if key == "confidence_head_alpha":
+        if key in {
+            "dspark_config",
+            "enable_confidence_head",
+            "confidence_head_alpha",
+            # Live training metadata is exported to both the flat config and the
+            # variant; it intentionally wins over the source checkpoint.
+            "num_anchors",
+        }:
             continue
         assert saved_config[key] == value
-    # The source checkpoint predates the confidence head; the live topology wins.
+    source_variant = json_source_config["dspark_config"]
+    for key, value in source_variant.items():
+        if key in {
+            "enable_confidence_head",
+            "confidence_head_alpha",
+            "confidence_head_with_markov",
+            "num_anchors",
+        }:
+            continue
+        assert saved_config["dspark_config"][key] == value
+    # Live training metadata wins in both the flat config and the variant.
+    assert saved_config["num_anchors"] == 99
+    assert saved_config["dspark_config"]["num_anchors"] == 99
     assert saved_config["enable_confidence_head"] is True
     assert saved_config["confidence_head_alpha"] == pytest.approx(1.0)
+    assert saved_config["dspark_config"]["enable_confidence_head"] is True
+    assert saved_config["dspark_config"]["confidence_head_alpha"] == pytest.approx(1.0)
     assert {
         "fc.weight",
         "hidden_norm.weight",
@@ -193,6 +355,343 @@ def test_dspark_checkpoint_preserves_source_config_and_vllm_weight_names(
     assert reloaded.model_type == "dspark"
     assert reloaded.to_dict()["model_type"] == source_config["model_type"]
     assert reloaded.to_dict()["architectures"] == source_config["architectures"]
+
+
+def test_dspark_nested_variant_only_roundtrip_preserves_metadata(tmp_path) -> None:
+    source = {
+        "model_type": "dspark",
+        "architectures": ["Qwen3DSparkModel"],
+        "hidden_size": 8,
+        "intermediate_size": 16,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "vocab_size": 32,
+        "dspark_config": {
+            "target_layer_ids": [2, 10, 18],
+            "block_size": 5,
+            "num_anchors": 33,
+            "markov_rank": 64,
+            "enable_confidence_head": False,
+            "confidence_head_alpha": 0.0,
+            "confidence_head_with_markov": False,
+            "l1_loss_alpha": 0.45,
+            "ce_loss_alpha": 0.0,
+            "loss_decay_gamma": 4.0,
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(source), encoding="utf-8")
+    loaded = DSparkConfig.from_dspark_pretrained(str(tmp_path))
+    exported = loaded.to_dict()
+
+    for config in (exported, exported["dspark_config"]):
+        assert config["target_layer_ids"] == [2, 10, 18]
+        assert config["block_size"] == 5
+        assert config["num_anchors"] == 33
+        assert config["markov_rank"] == 64
+        assert config["enable_confidence_head"] is False
+        assert config["confidence_head_alpha"] == pytest.approx(0.0)
+        assert config["confidence_head_with_markov"] is False
+        assert config["l1_loss_alpha"] == pytest.approx(0.45)
+        assert config["ce_loss_alpha"] == pytest.approx(0.0)
+        assert config["loss_decay_gamma"] == pytest.approx(4.0)
+
+
+def test_dspark_to_dict_uses_active_loss_recipe_after_source_load(tmp_path) -> None:
+    source_dir = tmp_path / "source"
+    output_dir = tmp_path / "output"
+    source_dir.mkdir()
+    source_config = {
+        "model_type": "dspark",
+        "architectures": ["Qwen3DSparkModel"],
+        "hidden_size": 8,
+        "intermediate_size": 16,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "vocab_size": 32,
+        "target_layer_ids": [1, 3],
+        "l1_loss_alpha": 0.9,
+        "ce_loss_alpha": 0.1,
+        "loss_decay_gamma": 7.0,
+        "dspark_config": {
+            "l1_loss_alpha": 0.9,
+            "ce_loss_alpha": 0.1,
+            "loss_decay_gamma": 7.0,
+        },
+        "dflash_config": {
+            "l1_loss_alpha": 0.9,
+            "ce_loss_alpha": 0.1,
+            "loss_decay_gamma": 7.0,
+            "target_layer_ids": [1, 3],
+        },
+    }
+    (source_dir / "config.json").write_text(
+        json.dumps(source_config), encoding="utf-8"
+    )
+    config = DSparkConfig.from_dspark_pretrained(str(source_dir))
+    config.l1_loss_alpha = 0.45
+    config.ce_loss_alpha = 0.0
+    config.loss_decay_gamma = 4.0
+
+    exported = config.to_dict()
+
+    assert exported["l1_loss_alpha"] == pytest.approx(0.45)
+    assert exported["ce_loss_alpha"] == pytest.approx(0.0)
+    assert exported["loss_decay_gamma"] == pytest.approx(4.0)
+    assert exported["dspark_config"]["l1_loss_alpha"] == pytest.approx(0.45)
+    assert exported["dspark_config"]["ce_loss_alpha"] == pytest.approx(0.0)
+    assert exported["dspark_config"]["loss_decay_gamma"] == pytest.approx(4.0)
+    assert exported["dflash_config"]["l1_loss_alpha"] == pytest.approx(0.45)
+    assert exported["dflash_config"]["ce_loss_alpha"] == pytest.approx(0.0)
+    assert exported["dflash_config"]["loss_decay_gamma"] == pytest.approx(4.0)
+    assert exported["dflash_config"]["target_layer_ids"] == [1, 3]
+    assert exported["architectures"] == ["Qwen3DSparkModel"]
+
+    config.save_pretrained(output_dir)
+    saved = json.loads((output_dir / "config.json").read_text(encoding="utf-8"))
+    assert saved["l1_loss_alpha"] == pytest.approx(0.45)
+    assert saved["ce_loss_alpha"] == pytest.approx(0.0)
+    assert saved["loss_decay_gamma"] == pytest.approx(4.0)
+    assert saved["dspark_config"]["l1_loss_alpha"] == pytest.approx(0.45)
+    assert saved["dspark_config"]["ce_loss_alpha"] == pytest.approx(0.0)
+    assert saved["dspark_config"]["loss_decay_gamma"] == pytest.approx(4.0)
+    assert saved["dflash_config"] == exported["dflash_config"]
+
+
+def test_dspark_direct_export_creates_runtime_variants_from_fresh_config(
+    tmp_path,
+) -> None:
+    config = DSparkConfig(
+        hidden_size=8,
+        intermediate_size=16,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        vocab_size=32,
+        target_num_hidden_layers=4,
+        num_context_layers=2,
+        target_hidden_size=8,
+        target_layer_ids=[1, 3],
+        mask_token_id=31,
+        ce_loss_alpha=0.0,
+        l1_loss_alpha=0.45,
+        loss_decay_gamma=4.0,
+    )
+    output_dir = tmp_path / "export"
+
+    config.save_pretrained(output_dir)
+
+    exported = json.loads((output_dir / "config.json").read_text(encoding="utf-8"))
+    for nested in (exported, exported["dspark_config"]):
+        assert nested["ce_loss_alpha"] == pytest.approx(0.0)
+        assert nested["l1_loss_alpha"] == pytest.approx(0.45)
+        assert nested["loss_decay_gamma"] == pytest.approx(4.0)
+        assert nested["block_size"] == 7
+        assert nested["num_anchors"] == 512
+        assert nested["markov_rank"] == 256
+        assert nested["markov_head_type"] == "vanilla"
+        assert nested["target_layer_ids"] == [1, 3]
+        assert nested["num_context_layers"] == 2
+        assert nested["target_num_hidden_layers"] == 4
+        assert nested["mask_token_id"] == 31
+    assert exported["dspark_config"]["enable_confidence_head"] is False
+    assert exported["dspark_config"]["confidence_head_alpha"] == pytest.approx(0.0)
+    assert exported["dspark_config"]["confidence_head_with_markov"] is True
+
+
+def test_dspark_direct_export_rejects_non_finite_gamma(tmp_path) -> None:
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source_config = {
+        "model_type": "dspark",
+        "hidden_size": 8,
+        "intermediate_size": 16,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "vocab_size": 32,
+        "target_layer_ids": [1, 3],
+        "loss_decay_gamma": 7.0,
+    }
+    (source_dir / "config.json").write_text(
+        json.dumps(source_config), encoding="utf-8"
+    )
+    config = DSparkConfig.from_dspark_pretrained(str(source_dir))
+    output_dir = tmp_path / "export"
+    config.save_pretrained(output_dir)
+    config_path = output_dir / "config.json"
+    original = config_path.read_bytes()
+    config.loss_decay_gamma = float("nan")
+
+    with pytest.raises(ValueError, match="loss_decay_gamma.*finite"):
+        config.save_pretrained(output_dir)
+
+    assert config_path.read_bytes() == original
+
+
+def test_dspark_build_model_rejects_boolean_recipe_before_float(
+    tmp_path, monkeypatch
+):
+    target_dir = tmp_path / "target"
+    target_dir.mkdir()
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source_config = {
+        "model_type": "dspark",
+        "hidden_size": 8,
+        "intermediate_size": 16,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "vocab_size": 32,
+        "target_layer_ids": [1, 3],
+        "loss_decay_gamma": 7.0,
+    }
+    (source_dir / "config.json").write_text(
+        json.dumps(source_config), encoding="utf-8"
+    )
+    backend = DSparkTrainerBackend(
+        omegaconf.OmegaConf.create(
+            {
+                "model": {"path": str(target_dir), "trust_remote_code": False},
+                "rollout": {
+                    "drafter": {
+                        "model_path": str(source_dir),
+                        "training": {"dspark_loss_decay_gamma": False},
+                    }
+                },
+            }
+        ),
+        None,
+    )
+    monkeypatch.setattr(
+        backend,
+        "_get_target_hf_config",
+        lambda: SimpleNamespace(
+            hidden_size=8,
+            intermediate_size=16,
+            num_hidden_layers=4,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            vocab_size=32,
+            rms_norm_eps=1e-6,
+            max_position_embeddings=128,
+        ),
+    )
+    monkeypatch.setattr(backend, "_load_draft_state_dict", lambda path: {})
+    monkeypatch.setattr(backend, "_load_draft_checkpoint", lambda *args, **kwargs: None)
+    monkeypatch.setattr(backend, "_build_target_lm_head", lambda *args: None)
+    monkeypatch.setattr(
+        DSparkDraftModel, "load_embedding", lambda *args, **kwargs: None
+    )
+
+    with pytest.raises(ValueError, match="loss_decay_gamma.*boolean"):
+        backend.build_model()
+
+
+def test_dspark_direct_export_preserves_finite_negative_gamma(tmp_path) -> None:
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source_config = {
+        "model_type": "dspark",
+        "hidden_size": 8,
+        "intermediate_size": 16,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "vocab_size": 32,
+        "target_layer_ids": [1, 3],
+        "loss_decay_gamma": 7.0,
+        "dflash_config": {"loss_decay_gamma": 7.0},
+    }
+    (source_dir / "config.json").write_text(
+        json.dumps(source_config), encoding="utf-8"
+    )
+    config = DSparkConfig.from_dspark_pretrained(str(source_dir))
+    config.loss_decay_gamma = -1.0
+    output_dir = tmp_path / "export"
+
+    config.save_pretrained(output_dir)
+
+    exported = json.loads((output_dir / "config.json").read_text(encoding="utf-8"))
+    assert exported["loss_decay_gamma"] == pytest.approx(-1.0)
+    assert exported["dflash_config"]["loss_decay_gamma"] == pytest.approx(-1.0)
+
+
+def test_dspark_to_dict_syncs_confidence_topology_in_variant(tmp_path) -> None:
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source_config = {
+        "model_type": "dspark",
+        "architectures": ["Qwen3DSparkModel"],
+        "hidden_size": 8,
+        "intermediate_size": 16,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "vocab_size": 32,
+        "target_layer_ids": [1, 3],
+        "enable_confidence_head": False,
+        "confidence_head_alpha": 0.0,
+        "confidence_head_with_markov": False,
+        "dspark_config": {
+            "enable_confidence_head": False,
+            "confidence_head_alpha": 0.0,
+            "confidence_head_with_markov": False,
+            "target_layer_ids": [1, 3],
+        },
+    }
+    (source_dir / "config.json").write_text(
+        json.dumps(source_config), encoding="utf-8"
+    )
+    config = DSparkConfig.from_dspark_pretrained(str(source_dir))
+    config.enable_confidence_head = True
+    config.confidence_head_alpha = 0.75
+    config.confidence_head_with_markov = True
+
+    exported = config.to_dict()
+
+    for nested in (exported, exported["dspark_config"]):
+        assert nested["enable_confidence_head"] is True
+        assert nested["confidence_head_alpha"] == pytest.approx(0.75)
+        assert nested["confidence_head_with_markov"] is True
+    assert exported["dspark_config"]["target_layer_ids"] == [1, 3]
+
+
+def test_dspark_to_dict_only_updates_existing_dflash_loss_aliases(tmp_path) -> None:
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source_config = {
+        "model_type": "dspark",
+        "hidden_size": 8,
+        "intermediate_size": 16,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "vocab_size": 32,
+        "target_layer_ids": [1, 3],
+        "dflash_config": {
+            "loss_decay_gamma": 7.0,
+            "target_layer_ids": [1, 3],
+            "source_only": "preserved",
+        },
+    }
+    (source_dir / "config.json").write_text(
+        json.dumps(source_config), encoding="utf-8"
+    )
+    config = DSparkConfig.from_dspark_pretrained(str(source_dir))
+    config.l1_loss_alpha = 0.45
+    config.ce_loss_alpha = 0.0
+    config.loss_decay_gamma = 4.0
+
+    nested = config.to_dict()["dflash_config"]
+
+    assert nested["loss_decay_gamma"] == pytest.approx(4.0)
+    assert "l1_loss_alpha" not in nested
+    assert "ce_loss_alpha" not in nested
+    assert nested["target_layer_ids"] == [1, 3]
+    assert nested["source_only"] == "preserved"
 
 
 def _small_dspark_training_model(

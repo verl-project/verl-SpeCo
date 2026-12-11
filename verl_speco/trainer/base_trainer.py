@@ -2636,11 +2636,13 @@ class DrafterBaseTrainer:
                 os.remove(temporary_path)
 
     @staticmethod
-    def _atomic_json_dump(payload: dict[str, Any], output_path: str) -> None:
+    def _atomic_json_dump(
+        payload: dict[str, Any], output_path: str, *, allow_nan: bool = True
+    ) -> None:
         temporary_path = f"{output_path}.tmp-{os.getpid()}"
         try:
             with open(temporary_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
+                json.dump(payload, f, indent=2, allow_nan=allow_nan)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(temporary_path, output_path)

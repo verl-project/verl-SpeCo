@@ -80,6 +80,75 @@ def _dflash2_backend(**training_overrides):
     )
 
 
+@pytest.mark.parametrize(
+    ("source_gamma", "override_gamma", "expected_gamma"),
+    [(7.0, 4.0, 4.0), (None, None, 7.0), (5.0, None, 5.0)],
+    ids=["launcher-override", "legacy-nested-only", "top-level"],
+)
+def test_dflash2_build_model_persists_active_loss_gamma(
+    tmp_path, monkeypatch, source_gamma, override_gamma, expected_gamma
+):
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+
+    from omegaconf import OmegaConf
+
+    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainerBackend
+    from verl_speco.models.dflash2 import DFlash2DraftModel
+
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source = _tiny_dflash2_config().to_dict()
+    if source_gamma is None:
+        source.pop("loss_decay_gamma", None)
+    else:
+        source["loss_decay_gamma"] = source_gamma
+    source["dflash_config"]["loss_decay_gamma"] = 3.0
+    source["dflash_config"]["num_anchors"] = 512
+    (source_dir / "config.json").write_text(json.dumps(source), encoding="utf-8")
+    training = {"dflash2_block_size": 4, "dflash2_num_anchors": 7}
+    if override_gamma is not None:
+        training["dflash2_loss_decay_gamma"] = override_gamma
+    backend = DFlash2TrainerBackend(
+        OmegaConf.create(
+            {
+                "rollout": {
+                    "drafter": {
+                        "model_path": str(source_dir),
+                        "training": training,
+                    }
+                },
+                "model": {"path": ""},
+            }
+        ),
+        None,
+    )
+    monkeypatch.setattr(backend, "_get_target_hf_config", lambda: object())
+    monkeypatch.setattr(backend, "_normalize_dflash_config", lambda cfg, *args: cfg)
+    monkeypatch.setattr(backend, "_load_draft_state_dict", lambda path: {})
+    monkeypatch.setattr(backend, "_load_draft_checkpoint", lambda *args, **kwargs: None)
+    monkeypatch.setattr(backend, "_build_target_lm_head", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        DFlash2DraftModel, "load_embedding", lambda *args, **kwargs: None
+    )
+
+    model, drafter_config = backend.build_model()
+    output_dir = tmp_path / "export"
+    model.draft_model.save_pretrained(output_dir)
+
+    assert model.loss_decay_gamma == pytest.approx(expected_gamma)
+    assert drafter_config.loss_decay_gamma == pytest.approx(expected_gamma)
+    assert model.num_anchors == 7
+    assert drafter_config.num_anchors == 7
+    exported = json.loads((output_dir / "config.json").read_text(encoding="utf-8"))
+    assert exported.get("loss_decay_gamma", 7.0) == pytest.approx(expected_gamma)
+    assert exported["dflash_config"]["loss_decay_gamma"] == pytest.approx(
+        expected_gamma
+    )
+    assert exported["num_anchors"] == 7
+    assert exported["dflash_config"]["num_anchors"] == 7
+
+
 def test_dflash2_model_builds_conv_and_selector() -> None:
     pytest.importorskip("torch")
     pytest.importorskip("transformers")

@@ -43,6 +43,7 @@ from verl_speco.integration.oldlogprob_prefix_alignment import (
 )
 from verl_speco.models.dflash import resolve_rope_theta
 from verl_speco.models.dspark import DSparkConfig, DSparkDraftModel
+from verl_speco.checkpoint_metadata import validate_loss_recipe_value
 from verl_speco.ops.dspark_fused_loss import (
     fused_label_cross_entropy,
     fused_loss_capability,
@@ -2129,8 +2130,16 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             confidence_head_with_markov=bool(
                 training_cfg.get("dspark_confidence_head_with_markov", True)
             ),
-            ce_loss_alpha=float(training_cfg.get("dspark_ce_loss_alpha", 0.1)),
-            l1_loss_alpha=float(training_cfg.get("dspark_l1_loss_alpha", 0.9)),
+            ce_loss_alpha=validate_loss_recipe_value(
+                "ce_loss_alpha", training_cfg.get("dspark_ce_loss_alpha", 0.1)
+            ),
+            l1_loss_alpha=validate_loss_recipe_value(
+                "l1_loss_alpha", training_cfg.get("dspark_l1_loss_alpha", 0.9)
+            ),
+            loss_decay_gamma=validate_loss_recipe_value(
+                "loss_decay_gamma",
+                training_cfg.get("dspark_loss_decay_gamma", 7.0),
+            ),
             **_sliding_window_config(sliding_window, num_hidden_layers),
         )
 
@@ -2161,29 +2170,13 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             drafter_config, target_hf_config, normalized_state, spec_model_path
         )
 
-        if (
-            spec_model_path
-            and os.path.exists(spec_model_path)
-            and os.path.exists(config_path)
-        ):
-            draft_model = DSparkDraftModel(deepcopy(drafter_config))
-            self._load_draft_checkpoint(
-                draft_model, spec_model_path, normalized_state=normalized_state
-            )
-        else:
-            draft_model = DSparkDraftModel(deepcopy(drafter_config))
-        draft_model.load_embedding(target_model_path)
-        draft_model.freeze_embedding()
-
-        self.target_lm_head = self._build_target_lm_head(
-            target_model_path, target_hf_config
-        )
         training_cfg = self.config.rollout.drafter.training
-        l1_loss_alpha = float(
+        l1_loss_alpha = validate_loss_recipe_value(
+            "l1_loss_alpha",
             training_cfg.get(
                 "dspark_l1_loss_alpha",
                 getattr(drafter_config, "l1_loss_alpha", 0.9),
-            )
+            ),
         )
         lk_loss_alpha = float(training_cfg.get("dspark_lk_loss_alpha", 0.0))
         verifier_norm = None
@@ -2206,26 +2199,65 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
                 ),
             )
         clip = training_cfg.get("hidden_state_clip_value", 1.0e4)
+        resolved_loss_recipe = {
+            "ce_loss_alpha": validate_loss_recipe_value(
+                "ce_loss_alpha",
+                training_cfg.get(
+                    "dspark_ce_loss_alpha",
+                    getattr(drafter_config, "ce_loss_alpha", 0.1),
+                ),
+            ),
+            "l1_loss_alpha": l1_loss_alpha,
+            "loss_decay_gamma": validate_loss_recipe_value(
+                "loss_decay_gamma",
+                training_cfg.get(
+                    "dspark_loss_decay_gamma",
+                    getattr(drafter_config, "loss_decay_gamma", 7.0),
+                ),
+            ),
+        }
+        resolved_block_size = resolve_dspark_block_size(
+            training_cfg, drafter_config.block_size
+        )
+        resolved_num_anchors = int(
+            training_cfg.get(
+                "dspark_num_anchors", getattr(drafter_config, "num_anchors", 512)
+            )
+        )
+        # ``save_pretrained`` serializes the draft config, not the live training
+        # wrapper. Resolve the active recipe and training-only runtime knobs
+        # before constructing the draft model and persist them on that config so
+        # every export path reports what the run actually used.
+        for key, value in resolved_loss_recipe.items():
+            setattr(drafter_config, key, value)
+        drafter_config.block_size = resolved_block_size
+        drafter_config.num_anchors = resolved_num_anchors
+        if (
+            spec_model_path
+            and os.path.exists(spec_model_path)
+            and os.path.exists(config_path)
+        ):
+            draft_model = DSparkDraftModel(deepcopy(drafter_config))
+            self._load_draft_checkpoint(
+                draft_model, spec_model_path, normalized_state=normalized_state
+            )
+        else:
+            draft_model = DSparkDraftModel(deepcopy(drafter_config))
+        draft_model.load_embedding(target_model_path)
+        draft_model.freeze_embedding()
+
+        self.target_lm_head = self._build_target_lm_head(
+            target_model_path, target_hf_config
+        )
         return DSparkTrainingModel(
             draft_model=draft_model,
             verifier_norm=verifier_norm,
             target_hidden_clip_value=float(clip)
             if clip is not None and float(clip) > 0
             else None,
-            block_size=resolve_dspark_block_size(
-                training_cfg, drafter_config.block_size
-            ),
-            num_anchors=int(
-                training_cfg.get(
-                    "dspark_num_anchors", getattr(drafter_config, "num_anchors", 512)
-                )
-            ),
-            loss_decay_gamma=float(
-                training_cfg.get(
-                    "dspark_loss_decay_gamma",
-                    getattr(drafter_config, "loss_decay_gamma", 7.0),
-                )
-            ),
+            block_size=resolved_block_size,
+            num_anchors=resolved_num_anchors,
+            loss_decay_gamma=resolved_loss_recipe["loss_decay_gamma"],
             loss_mode=str(training_cfg.get("dspark_loss_mode", "full_vocab")),
             sampled_ce_negatives=int(
                 training_cfg.get("dspark_sampled_ce_negatives", 0)
@@ -2236,13 +2268,8 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             vat_config=training_cfg.get("vat", {}),
             drafter_opd_config=training_cfg.get("drafter_opd", {}),
             dpace_alpha=float(training_cfg.get("dspark_dpace_alpha", 0.5)),
-            ce_loss_alpha=float(
-                training_cfg.get(
-                    "dspark_ce_loss_alpha",
-                    getattr(drafter_config, "ce_loss_alpha", 0.1),
-                )
-            ),
-            l1_loss_alpha=l1_loss_alpha,
+            ce_loss_alpha=resolved_loss_recipe["ce_loss_alpha"],
+            l1_loss_alpha=resolved_loss_recipe["l1_loss_alpha"],
             lk_loss_alpha=lk_loss_alpha,
             lk_temperature=float(training_cfg.get("lk_temperature", 1.0)),
             lk_loss_type=str(training_cfg.get("dspark_lk_loss_type", "alpha")),
