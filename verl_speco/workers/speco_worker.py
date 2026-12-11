@@ -1950,9 +1950,15 @@ class SpecoWorker(Worker):
                     }
                 )
 
-        if "target_head_ref" in payload:
-            if not getattr(self.trainer, "_bubble_time_enabled", False):
-                raise RuntimeError("Reference head transport is restricted to Bubble")
+        shared_snapshot = "target_head_ref" in payload
+        if shared_snapshot:
+            if not (
+                getattr(self.trainer, "_bubble_time_enabled", False)
+                or getattr(self.trainer, "dspark_history_window", 0)
+            ):
+                raise RuntimeError(
+                    "Target head references require Bubble or DSpark history"
+                )
             from verl_speco.integration.rollout_publish import (
                 resolve_target_head_reference,
             )
@@ -1982,6 +1988,8 @@ class SpecoWorker(Worker):
         defer_device_apply = bool(payload.get("defer_device_apply", False))
         name = payload.get("name")
         head_kwargs: dict[str, Any] = {}
+        if getattr(self.trainer, "dspark_history_window", 0):
+            head_kwargs["shared_snapshot"] = shared_snapshot
         if payload.get("source_target_version") is not None:
             head_kwargs["source_target_version"] = int(payload["source_target_version"])
         if getattr(self.trainer, "_bubble_time_enabled", False):
@@ -2005,6 +2013,118 @@ class SpecoWorker(Worker):
                 result,
             )
         return acknowledge(result)
+
+    def _dspark_protected_head_versions(self) -> set[int]:
+        trainer = self.trainer
+        protected = set(getattr(trainer, "_dspark_training_versions", ()))
+        applied = getattr(trainer, "_applied_target_lm_head_weight_step", None)
+        if applied is not None:
+            protected.add(applied)
+        if (
+            getattr(self, "_active_drafter_training_plan_id", None) is not None
+            or getattr(self, "_prepared_training_plan_id", None) is not None
+        ):
+            protected.update(trainer._target_lm_head_snapshots)
+        if trainer._parked_target_lm_head_source is not None:
+            protected.add(trainer._parked_target_lm_head_version)
+        protected.update(
+            int(item["target_version"])
+            for item in trainer.data_buffer.get_all_data()
+            if item.get("target_version") is not None
+            and (
+                item.get("_drafter_reserved_by") is not None
+                or item.get("_drafter_replay_pinned", False)
+            )
+        )
+        return protected
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def retire_dspark_history_versions(
+        self,
+        versions: tuple[int, ...],
+        check_only: bool = False,
+        rank_local_only: bool = False,
+    ):
+        if not self.in_drafter_train_group or not getattr(
+            self.trainer, "dspark_history_window", 0
+        ):
+            return None
+        with self._reclaim_control_lock():
+            if self._dspark_protected_head_versions().intersection(versions):
+                return False
+            snapshots = self.trainer._target_lm_head_snapshots
+            if rank_local_only and any(
+                snapshots.get(version, {}).get("shared", False) for version in versions
+            ):
+                return False
+            if check_only:
+                return True
+            cached = set(versions).intersection(snapshots)
+            removed_samples = sum(
+                self.discard_dspark_history_version(version) for version in versions
+            )
+            return {
+                "retired_versions": tuple(sorted(cached.difference(snapshots))),
+                "removed_samples": removed_samples,
+            }
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def get_dspark_history_head_usage(self):
+        trainer = self.trainer
+        if not self.in_drafter_train_group or not getattr(
+            trainer, "dspark_history_window", 0
+        ):
+            return None
+        versions = [
+            (
+                version,
+                snapshot["weight"].nbytes
+                + (
+                    snapshot["row_indices"].nbytes
+                    if snapshot["row_indices"] is not None
+                    else 0
+                ),
+                snapshot.get("shared", False),
+            )
+            for version, snapshot in trainer._target_lm_head_snapshots.items()
+        ]
+        parked = trainer._parked_target_lm_head_source
+        parked_version = getattr(trainer, "_parked_target_lm_head_version", None)
+        if parked is not None and not any(
+            snapshot["weight"] is parked
+            for snapshot in trainer._target_lm_head_snapshots.values()
+        ):
+            versions.append(
+                (parked_version, parked.nbytes, trainer._parked_target_lm_head_shared)
+            )
+        return {
+            "node_id": ray.get_runtime_context().get_node_id(),
+            "versions": versions,
+            "protected_versions": sorted(self._dspark_protected_head_versions()),
+            "parked_head": (
+                (parked_version, parked.nbytes)
+                if parked is not None and parked_version is not None
+                else None
+            ),
+            "parked_head_outside_buffer": parked is not None
+            and not any(
+                item.get("target_version") == parked_version
+                for item in trainer.data_buffer.get_all_data()
+            ),
+        }
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def discard_dspark_history_version(self, version: int):
+        trainer = self.trainer
+        if not self.in_drafter_train_group or not getattr(
+            trainer, "dspark_history_window", 0
+        ):
+            return 0
+        removed = trainer.data_buffer.discard_target_version(version)
+        if removed:
+            trainer._mark_buffer_changed()
+        trainer._prune_dspark_history_heads()
+        return removed
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def get_drafter_target_lm_head_row_indices(self):
@@ -2859,6 +2979,7 @@ class SpecoWorker(Worker):
             if isinstance(training_plan, dict)
             else "sync"
         )
+        dspark_history = bool(getattr(self.trainer, "dspark_history_window", 0))
         publish_leader = (
             self.is_drafter_group_leader
             if execution_strategy == "rollout_idle_worker"
@@ -3331,6 +3452,26 @@ class SpecoWorker(Worker):
                                     "message": str(step_error),
                                 }
                             )
+                        if (
+                            not step_ok
+                            and execution_strategy == "sync"
+                            and dspark_history
+                        ):
+                            history_error = training_error or (
+                                result["errors"][-1] if step_error else {}
+                            )
+                            if _is_oom_error(history_error):
+                                reason = "dspark_history_oom"
+                            elif (
+                                history_error.get("type") == "DSparkHistoryVersionError"
+                            ):
+                                reason = "dspark_history_teacher_version_error"
+                            elif history_error:
+                                reason = "dspark_history_batch_failed"
+                            else:
+                                reason = "no_trainable_batch"
+                            result["reason"] = result["stop_reason"] = reason
+                            break
                         if not step_ok and execution_strategy == "sync":
                             # Main's Sync path attempts the remaining batches and
                             # retains prior errors for the CI contract checker.
@@ -3437,6 +3578,10 @@ class SpecoWorker(Worker):
                     result["optimizer_warmup_steps"],
                 )
                 result.update(self.trainer.get_training_metrics())
+                if dspark_history:
+                    result["dspark_history_replica_leader"] = (
+                        self.is_drafter_group_leader
+                    )
                 if self.is_drafter_group_leader:
                     logger.warning(
                         "[drafter data used] rl_step=%s replica=%s "

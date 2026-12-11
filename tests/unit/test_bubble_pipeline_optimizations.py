@@ -277,6 +277,20 @@ def test_driver_reference_dispatch_does_not_materialize_or_change_version():
     assert not any(key.startswith("bubble/") for key in metrics)
     assert calls[-1][0] == {"weight": "legacy-cpu-head", "defer_device_apply": True}
 
+    driver._speco_dspark_history_enabled = lambda: True
+    _, pending = driver._speco_dispatch_target_lm_head_payload(
+        {**payload, "require_target_head_ack": True},
+        sync_started=time.perf_counter(),
+        fetch_elapsed=0,
+        selected_rows=0,
+        source_vocab_size=4,
+    )
+    assert pending["global_step"] == 8
+    assert pending["require_target_head_ack"]
+    assert calls[-1][0]["target_head_ref"] is payload["target_head_ref"]
+    assert "weight" not in calls[-1][0]
+    assert "protected_target_versions" not in calls[-1][0]
+
 
 def test_snapshot_async_rpc_is_cached_cpu_only_and_checks_source():
     cls = _methods(

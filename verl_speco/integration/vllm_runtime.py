@@ -7182,6 +7182,9 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
 
         if not self._speco_is_dspark_algorithm():
             return 0
+
+        import torch
+
         target_model = self._speco_resolve_target_model()
         draft_model, _ = self._speco_resolve_draft_model()
         if target_model is None or draft_model is None:
@@ -7198,13 +7201,58 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
                 "lm_head.weight is unavailable on this TP rank"
             )
         if tuple(target_weight.shape) != tuple(draft_weight.shape):
+            draft_config = getattr(draft_model, "config", None)
+            draft_vocab = getattr(draft_config, "draft_vocab_size", None)
+            target_vocab = getattr(draft_model, "target_vocab_size", None)
+            draft_to_target = getattr(draft_model, "draft_id_to_target_id", None)
+            if (
+                _load_env_drafter_config().get("enable_drafter_training") is False
+                and getattr(draft_model, "has_own_lm_head", False)
+                and isinstance(draft_vocab, int)
+                and isinstance(target_vocab, int)
+                and 0 < draft_vocab < target_vocab
+                and tuple(getattr(draft_to_target, "shape", ())) == (draft_vocab,)
+                and target_weight.ndim == draft_weight.ndim == 2
+                and target_weight.shape[1] == draft_weight.shape[1]
+            ):
+                # d2t stores offsets from draft IDs. Validate against the full
+                # target vocabulary, even when this worker holds a TP shard.
+                if not isinstance(
+                    draft_to_target, torch.Tensor
+                ) or draft_to_target.dtype not in (
+                    torch.int32,
+                    torch.int64,
+                ):
+                    raise RuntimeError(
+                        "Fixed DSpark checkpoint d2t must be an integer tensor"
+                    )
+                draft_ids = torch.arange(draft_vocab, device=draft_to_target.device)
+                target_ids = draft_ids + draft_to_target
+                if not bool(((target_ids >= 0) & (target_ids < target_vocab)).all()):
+                    raise RuntimeError(
+                        "Fixed DSpark checkpoint d2t maps a token outside the target vocabulary"
+                    )
+                # Duplicate target ids would leave the preserved checkpoint head
+                # with a mapping that does not describe a subset of the target
+                # vocabulary. Offsets themselves may repeat, so validate the
+                # resolved target ids on CPU to stay device-agnostic.
+                if int(torch.unique(target_ids.cpu()).numel()) != int(draft_vocab):
+                    raise RuntimeError(
+                        "Fixed DSpark checkpoint d2t maps multiple draft tokens "
+                        "to the same target token"
+                    )
+                logger.info(
+                    "SPECO preserved the fixed DSpark checkpoint LM head "
+                    "(draft vocabulary=%d, target vocabulary=%d)",
+                    draft_vocab,
+                    target_vocab,
+                )
+                return 0
             raise RuntimeError(
                 "Cannot synchronize the DSpark rollout LM head because TP-local "
                 f"shapes differ: target={tuple(target_weight.shape)} "
                 f"draft={tuple(draft_weight.shape)}"
             )
-
-        import torch
 
         with torch.no_grad():
             draft_weight.copy_(
