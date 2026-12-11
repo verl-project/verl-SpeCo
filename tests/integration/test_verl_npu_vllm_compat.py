@@ -34,66 +34,6 @@ def test_v1_only_leaves_native_npu_patch_to_verl(monkeypatch):
     assert compat.install_verl_npu_vllm_import_compat(pytest.fail) is False
 
 
-@pytest.mark.usefixtures("_legacy_patch")
-def test_v080_npu_patch_temporarily_adds_factory_weight_loader(monkeypatch) -> None:
-    vllm = types.ModuleType("vllm")
-    vllm.__version__ = "0.23.0"
-    fused_moe_module = types.ModuleType(compat._VLLM_FUSED_MOE_MODULE)
-
-    def fused_moe_factory(*args, **kwargs):
-        return args, kwargs
-
-    fused_moe_module.FusedMoE = fused_moe_factory
-    monkeypatch.setitem(sys.modules, "torch_npu", types.ModuleType("torch_npu"))
-    monkeypatch.setattr(compat, "_IMPORT_COMPAT_APPLIED", False)
-    monkeypatch.setattr(compat, "_uses_verl_v090_runner", lambda: False)
-
-    def module_importer(module_name: str):
-        if module_name == "vllm":
-            return vllm
-        if module_name == compat._VLLM_FUSED_MOE_MODULE:
-            return fused_moe_module
-        if module_name == compat._VERL_NPU_VLLM_PATCH_MODULE:
-            assert fused_moe_factory.weight_loader is compat._unused_factory_weight_loader
-            return types.ModuleType(module_name)
-        raise AssertionError(f"unexpected import: {module_name}")
-
-    assert compat.install_verl_npu_vllm_import_compat(module_importer) is True
-    assert not hasattr(fused_moe_factory, "weight_loader")
-    assert compat._IMPORT_COMPAT_APPLIED is True
-
-
-@pytest.mark.usefixtures("_legacy_patch")
-def test_unrecognized_runner_layout_falls_back_to_safe_factory_import(monkeypatch) -> None:
-    vllm = types.ModuleType("vllm")
-    # CI's release/0.9 packaging keeps main_ppo.py, so the old layout probe
-    # returns false and the v0.8 version gate rejects this vLLM revision.
-    vllm.__version__ = "0.13.0"
-    fused_moe_package = types.ModuleType(compat._VLLM_FUSED_MOE_PACKAGE)
-
-    def fused_moe_factory(*args, **kwargs):
-        return args, kwargs
-
-    fused_moe_package.FusedMoE = fused_moe_factory
-    monkeypatch.setitem(sys.modules, "torch_npu", types.ModuleType("torch_npu"))
-    monkeypatch.setattr(compat, "_IMPORT_COMPAT_APPLIED", False)
-    monkeypatch.setattr(compat, "_uses_verl_v090_runner", lambda: False)
-
-    def module_importer(module_name: str):
-        if module_name == "vllm":
-            return vllm
-        if module_name == compat._VLLM_FUSED_MOE_PACKAGE:
-            return fused_moe_package
-        if module_name == compat._VERL_NPU_VLLM_PATCH_MODULE:
-            assert fused_moe_factory.weight_loader is compat._unused_factory_weight_loader
-            return types.ModuleType(module_name)
-        raise AssertionError(f"unexpected import: {module_name}")
-
-    assert compat.install_verl_npu_vllm_import_compat(module_importer) is True
-    assert not hasattr(fused_moe_factory, "weight_loader")
-    assert compat._IMPORT_COMPAT_APPLIED is True
-
-
 def test_worker_process_setup_hook_installs_import_compat(monkeypatch) -> None:
     calls = []
     monkeypatch.setattr(
@@ -116,7 +56,6 @@ def test_v090_npu_patch_temporarily_adds_factory_weight_loader(monkeypatch) -> N
     fused_moe_layer.FusedMoE = fused_moe_factory
     monkeypatch.setitem(sys.modules, "torch_npu", types.ModuleType("torch_npu"))
     monkeypatch.setattr(compat, "_IMPORT_COMPAT_APPLIED", False)
-    monkeypatch.setattr(compat, "_uses_verl_v090_runner", lambda: True)
     imported = []
 
     def module_importer(module_name: str):
@@ -154,7 +93,6 @@ def test_v090_npu_patch_handles_package_exported_factory(monkeypatch) -> None:
     fused_moe_package.FusedMoE = fused_moe_factory
     monkeypatch.setitem(sys.modules, "torch_npu", types.ModuleType("torch_npu"))
     monkeypatch.setattr(compat, "_IMPORT_COMPAT_APPLIED", False)
-    monkeypatch.setattr(compat, "_uses_verl_v090_runner", lambda: True)
 
     def module_importer(module_name: str):
         if module_name == compat._VLLM_FUSED_MOE_PACKAGE:
@@ -176,7 +114,6 @@ def test_v090_npu_patch_skips_removed_fused_moe_factory(monkeypatch) -> None:
     fused_moe_layer = types.ModuleType(compat._VLLM_FUSED_MOE_LAYER_MODULE)
     monkeypatch.setitem(sys.modules, "torch_npu", types.ModuleType("torch_npu"))
     monkeypatch.setattr(compat, "_IMPORT_COMPAT_APPLIED", False)
-    monkeypatch.setattr(compat, "_uses_verl_v090_runner", lambda: True)
 
     def module_importer(module_name: str):
         if module_name == compat._VLLM_FUSED_MOE_PACKAGE:
@@ -201,7 +138,6 @@ def test_v090_npu_patch_removes_temporary_export_after_import_failure(
     fused_moe_layer = types.ModuleType(compat._VLLM_FUSED_MOE_LAYER_MODULE)
     monkeypatch.setitem(sys.modules, "torch_npu", types.ModuleType("torch_npu"))
     monkeypatch.setattr(compat, "_IMPORT_COMPAT_APPLIED", False)
-    monkeypatch.setattr(compat, "_uses_verl_v090_runner", lambda: True)
 
     def module_importer(module_name: str):
         if module_name == compat._VLLM_FUSED_MOE_PACKAGE:
@@ -227,7 +163,6 @@ def test_v090_npu_patch_preserves_existing_fused_moe_export(monkeypatch) -> None
     fused_moe_package.FusedMoE = LegacyFusedMoE
     monkeypatch.setitem(sys.modules, "torch_npu", types.ModuleType("torch_npu"))
     monkeypatch.setattr(compat, "_IMPORT_COMPAT_APPLIED", False)
-    monkeypatch.setattr(compat, "_uses_verl_v090_runner", lambda: True)
     imported = []
 
     def module_importer(module_name: str):
@@ -524,13 +459,28 @@ def test_fsdp_training_output_release_preserves_forward_only(monkeypatch) -> Non
     assert inference_output["model_output"] == {"log_probs": "tensor"}
 
 
-@pytest.mark.parametrize("references_legacy_symbol", [False, True])
-def test_probe_uses_installed_patch_independently_of_trainer_layout(tmp_path, monkeypatch, references_legacy_symbol):
+@pytest.mark.parametrize(
+    "source, needs_guard",
+    [
+        ("from vllm.model_executor.layers.fused_moe import FusedMoE as Legacy", True),
+        ("get_loader(module.FusedMoE)", True),
+        ('getattr(module, "FusedMoE").weight_loader', True),
+        ('getattr(module, "FusedMoEConfig")', False),
+        ('"""FusedMoE"""\n# from vllm import FusedMoE\nraise AssertionError()', False),
+        ("class FusedMoEConfig: pass", False),
+    ],
+)
+def test_probe_uses_code_references_without_importing_patch(tmp_path, monkeypatch, source, needs_guard):
     patch = tmp_path / "utils" / "vllm" / "npu_vllm_patch.py"
     patch.parent.mkdir(parents=True)
-    patch.write_text("from vllm.model_executor.layers.fused_moe import FusedMoE" if references_legacy_symbol else "raise AssertionError('must not execute probe')", encoding="utf-8")
-    monkeypatch.setattr(compat.resources, "files", lambda _: tmp_path)
-    assert compat._needs_legacy_fused_moe_guard() is references_legacy_symbol
+    patch.write_text(source, encoding="utf-8")
+    monkeypatch.setattr(compat, "package_files", lambda _: tmp_path)
+    assert compat._needs_legacy_fused_moe_guard() is needs_guard
+
+
+def test_sourceless_patch_keeps_legacy_guard(tmp_path, monkeypatch):
+    monkeypatch.setattr(compat, "package_files", lambda _: tmp_path)
+    assert compat._needs_legacy_fused_moe_guard()
 
 
 @pytest.fixture
@@ -539,7 +489,7 @@ def adapter_package(tmp_path, monkeypatch):
     marker.parent.mkdir(parents=True)
     marker.touch()
     spec = types.SimpleNamespace(submodule_search_locations=[str(tmp_path)])
-    monkeypatch.setattr(compat.importlib.util, "find_spec", lambda name: spec)
+    monkeypatch.setattr(compat, "find_spec", lambda name: spec)
     return marker
 
 
@@ -557,7 +507,7 @@ def test_npu_megatron_adapter_prepares_namespace_nvrx(monkeypatch, adapter_packa
         assert name == "megatron_adaptor"
         nvrx.__version__ = "adapter-owned-version"
 
-    monkeypatch.setattr(compat.importlib, "import_module", importer)
+    monkeypatch.setattr(compat, "import_module", importer)
     assert compat.install_npu_megatron_import_compat() is (native_version is None)
     assert nvrx.__version__ == (native_version or "adapter-owned-version")
     assert ("megatron_adaptor" in calls) is (native_version is None)
@@ -565,7 +515,7 @@ def test_npu_megatron_adapter_prepares_namespace_nvrx(monkeypatch, adapter_packa
 
 def test_unrelated_adapter_is_not_imported(monkeypatch, adapter_package):
     adapter_package.unlink()
-    monkeypatch.setattr(compat.importlib, "import_module", pytest.fail)
+    monkeypatch.setattr(compat, "import_module", pytest.fail)
     assert not compat.install_npu_megatron_import_compat()
 
 
@@ -573,7 +523,7 @@ def test_npu_megatron_adapter_skips_absent_optional_dependency(monkeypatch, adap
     def missing(name):
         raise ModuleNotFoundError(name, name=name)
 
-    monkeypatch.setattr(compat.importlib, "import_module", missing)
+    monkeypatch.setattr(compat, "import_module", missing)
     assert not compat.install_npu_megatron_import_compat()
 
 
@@ -583,7 +533,7 @@ def test_npu_megatron_adapter_reports_initialization_error(monkeypatch, adapter_
             return types.ModuleType(name)
         raise ImportError("adapter dependency missing")
 
-    monkeypatch.setattr(compat.importlib, "import_module", broken)
+    monkeypatch.setattr(compat, "import_module", broken)
     with pytest.raises(RuntimeError, match="NPU online drafter") as err:
         compat.install_npu_megatron_import_compat()
     assert isinstance(err.value.__cause__, ImportError)
