@@ -98,6 +98,8 @@ SpecOPD distills from full drafter proposals during online co-training.
 
 ### Standalone Drafter Training
 
+For a Qwen3-8B DSpine drafter, see the [four-device Ascend 910B cookbook](docs/cookbook/dspine-standalone.md) for feature capture, training, resume and BF16 export.
+
 Train a DSpark drafter against a fixed target model for deployment or to
 initialize online co-training. Start with [`examples/run_qwen3-8b_drafter_dspark_separate_training.sh`](examples/run_qwen3-8b_drafter_dspark_separate_training.sh).
 The [standalone training guide](docs/usage.md#separate-draft-model-training)

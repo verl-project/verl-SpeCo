@@ -31,6 +31,21 @@ _UNSCALED_ROPE_TYPES = frozenset({"default", ""})
 _WARNED_ROPE_TYPES: set[str] = set()
 
 
+def is_dspine_config(config: dict) -> bool:
+    """Recognize the DSpine name and the original Qwen3-8B release before its rename."""
+    architecture = config.get("architectures")
+    if architecture == ["DSpineDraftModel"]:
+        return True
+    spec = config.get("dflash_config") or {}
+    return (
+        architecture == ["DFlashDraftModel"]
+        and config.get("model_type") == "qwen3"
+        and isinstance(spec, dict)
+        and isinstance(spec.get("selected_prefix_code_bridge"), dict)
+        and isinstance(spec.get("selected_prefix_last_write_refine"), dict)
+    )
+
+
 def _lookup(source: Any, key: str):
     """Read ``key`` from either a mapping or a config object."""
     if source is None:
@@ -179,6 +194,8 @@ class DFlashConfig(PretrainedConfig):
         with open(config_path, "r", encoding="utf-8") as f:
             config = json.load(f)
         architectures = config.get("architectures") or []
+        if is_dspine_config(config):
+            raise ValueError("Choose speculative_algorithm=DSPINE for this checkpoint")
         if "DFlashForCausalLM" in architectures or config.get("model_type") == "qwen3":
             config["model_type"] = cls.model_type
             config["architectures"] = ["DFlashForCausalLM"]

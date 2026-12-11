@@ -1741,3 +1741,110 @@ def test_parse_bool_setting_handles_strings_and_numbers() -> None:
     assert parse_bool_setting(None, default=True) is True
     with pytest.raises(ValueError, match="boolean setting"):
         parse_bool_setting("nope", default=False)
+
+
+@pytest.mark.parametrize("algorithm", ["DFLASH", "DSPARK", "EAGLE3"])
+@pytest.mark.parametrize("store", ["tq", "ray_reference"])
+def test_dspine_defaults_preserve_preexisting_streaming_recipe(algorithm, store):
+    from omegaconf import OmegaConf
+    from verl_speco.trainer.draft_training_loop import _standalone_recipe
+
+    config = OmegaConf.load(
+        Path(__file__).parents[2] / "verl_speco/config/speco_base.yaml"
+    )
+    training = config.actor_rollout_ref.rollout.drafter.training
+    training.feature_store.type = store
+    without_dspine = {
+        key: value for key, value in training.items() if not key.startswith("dspine_")
+    }
+    assert _standalone_recipe(training, None, algorithm) == _standalone_recipe(
+        without_dspine, None, algorithm
+    )
+
+
+def test_pre_dspine_checkpoint_resumes_with_same_training_settings(tmp_path):
+    from verl_speco.trainer.draft_training_loop import (
+        _load_resume_across_ranks,
+        _standalone_recipe_across_ranks,
+    )
+
+    training = {
+        "lr": 0.001,
+        "dflash_num_anchors": 97,
+        "feature_store": {"type": "tq"},
+    }
+    saved = _standalone_recipe_across_ranks(training, None, 1, "DFLASH")
+    # Fingerprint produced by bad93cf86 for the fixed DFlash configuration above.
+    assert saved["sha256"] == (
+        "e5d93cf481563eba6b3ed315415831c01a30228f7908aa4fb520fa5f4beaa86e"
+    )
+    source = tmp_path / "samples.jsonl"
+    source.write_text("{}\n")
+    checkpoint = tmp_path / "draft_step_1"
+    save_standalone_resume(
+        checkpoint,
+        [0],
+        optimizer_step=1,
+        input_path=source,
+        training_plan={"algorithm": "DFLASH", "recipe": saved},
+    )
+    training.update(dspine_schedule_steps=None, dspine_projection_chunk_size=32)
+    actual = _standalone_recipe_across_ranks(training, None, 1, "DFLASH")
+    consumed, _ = _load_resume_across_ranks(
+        checkpoint, source, 1, {"algorithm": "DFLASH", "recipe": actual}, 1
+    )
+    assert consumed == {0}
+    training["lr"] *= 2
+    changed = _standalone_recipe_across_ranks(training, None, 1, "DFLASH")
+    with pytest.raises(ValueError, match="training plan changed"):
+        _load_resume_across_ranks(
+            checkpoint, source, 1, {"algorithm": "DFLASH", "recipe": changed}, 1
+        )
+
+
+def test_dspine_file_resume_schedule_and_optimizer_step(tmp_path):
+    from verl_speco.trainer.draft_training_loop import (
+        _standalone_recipe,
+        _load_resume_across_ranks,
+    )
+
+    def plan(limit, horizon):
+        cfg = {
+            "max_steps": limit,
+            "dspine_schedule_steps": horizon,
+            "feature_store": {"type": "vllm_safetensors"},
+        }
+        return {
+            "algorithm": "DSPINE",
+            "recipe": _standalone_recipe(cfg, None, "DSPINE"),
+        }
+
+    source = tmp_path / "manifest.jsonl"
+    source.write_text("{}\n")
+    ckpt = tmp_path / "draft_step_1"
+    loader = {"batch_size": 2}
+    save_standalone_resume(
+        ckpt,
+        [],
+        optimizer_step=1,
+        input_path=source,
+        training_plan=plan(1, 100),
+        loader_config=loader,
+        data_progress={"epoch": 0, "batch_index": 2, "read_errors_exact": True},
+    )
+    _, sidecar = _load_resume_across_ranks(
+        ckpt, source, 1, plan(2, 100), 1, file_loader_config=loader
+    )
+    assert sidecar["data_progress"]["batch_index"] == 2
+    with pytest.raises(ValueError, match="training plan changed"):
+        _load_resume_across_ranks(
+            ckpt, source, 1, plan(2, 200), 1, file_loader_config=loader
+        )
+    with pytest.raises(ValueError, match="restored optimizer step"):
+        _load_resume_across_ranks(
+            ckpt, source, 2, plan(2, 100), 1, file_loader_config=loader
+        )
+    with pytest.raises(ValueError, match="loader configuration changed"):
+        _load_resume_across_ranks(
+            ckpt, source, 1, plan(2, 100), 1, file_loader_config={"batch_size": 4}
+        )

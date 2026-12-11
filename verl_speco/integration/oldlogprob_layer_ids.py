@@ -21,7 +21,7 @@ from typing import Any
 # aux-plus-final layout. Domino and DFlash2 are DFlash variants, so they share
 # the layout.
 DFLASH_FAMILY_ALGORITHMS = frozenset(
-    {"DFLASH", "DFLASH2", "DSPARK", "DSV4_DSPARK", "DOMINO"}
+    {"DFLASH", "DFLASH2", "DSPINE", "DSPARK", "DSV4_DSPARK", "DOMINO"}
 )
 
 
@@ -88,6 +88,8 @@ def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> s
     """
 
     algorithm = str(algorithm or "").strip().upper()
+    if algorithm == "DSPINE":
+        return "dflash_aux_plus_last"
     if algorithm == "DOMINO":
         for key in ("dflash_lk_loss_alpha", "dspark_lk_loss_alpha"):
             if float(_get_nested(training_cfg, (key,), 0.0) or 0.0) > 0:
@@ -357,6 +359,8 @@ def resolve_oldlogprob_aux_layer_ids(
             layer_ids = _dflash_target_layer_ids_from_config(config)
             if layer_ids is not None:
                 return layer_ids
+        if algorithm == "DSPINE":
+            raise ValueError("DSpine requires dflash_config.target_layer_ids from the draft config")
         if target_num_hidden_layers is None:
             return None
         return _build_dflash_target_layer_ids(

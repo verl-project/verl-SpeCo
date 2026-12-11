@@ -2327,3 +2327,32 @@ def test_resolve_input_fingerprint_without_dist(monkeypatch, tmp_path) -> None:
     fingerprint = _resolve_input_fingerprint(str(path), rank=0)
 
     assert fingerprint == build_input_fingerprint(path)
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "offset"), [("dspine", 1), ("dflash", 1), ("dspark", 0)]
+)
+def test_position_metrics_preserve_slot_numbers_across_gaps(algorithm, offset, caplog):
+    from verl_speco.trainer.draft_training_loop import _log_standalone_step_metrics, _standalone_step_metrics
+
+    raw = {f"{algorithm}/loss": 7.0}
+    for pos, count, loss, acc in [(offset, 3, 2.0, 0.5), (offset + 2, 1, 6.0, 0.25)]:
+        for name, value in (("count", count), ("loss", loss), ("accuracy", acc)):
+            raw[f"{algorithm}/{name}_per_position/{pos}"] = value
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type=algorithm), get_training_metrics=lambda: raw
+    )
+    out = _standalone_step_metrics(
+        trainer, successful_steps=1, attempted_batches=1, step_elapsed_sec=0.0
+    )
+    assert out["train/avg_loss"] == 3.0 and out["train/avg_acc"] == 0.4375
+    assert (
+        out["train/acc_0"] == 0.5
+        and out["train/acc_2"] == 0.25
+        and "train/acc_1" not in out
+    )
+    assert out["train/simulated_acc_len"] == 0.5
+    if algorithm == "dspine":
+        with caplog.at_level("INFO"):
+            _log_standalone_step_metrics(out, rank=0)
+        assert "loss=7.0000 avg_loss=3.0000" in caplog.text
