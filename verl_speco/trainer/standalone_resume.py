@@ -31,6 +31,11 @@ from typing import Any, Callable, Iterable, Mapping
 
 import torch
 
+from verl_speco.trainer.feature_store import (
+    discover_jsonl_shards,
+    is_jsonl_sidecar_name,
+)
+
 RESUME_METADATA_NAME = "standalone_resume.json"
 CONSUMED_SEQUENCE_NAME = "consumed_sequence_nos.pt"
 CONSUMED_GZIP_NAME = "consumed_sequence_nos.i64.gz"
@@ -318,7 +323,7 @@ def build_input_fingerprint(
                 "files": fingerprints,
                 "shards": shard_fingerprints,
             }
-        jsonl_files = sorted(input_path.glob("*.jsonl"))
+        jsonl_files = discover_jsonl_shards(input_path, require_shards=False)
         if jsonl_files:
             return {
                 "path": str(input_path),
@@ -329,7 +334,9 @@ def build_input_fingerprint(
                 },
             }
         directory_files = sorted(
-            file_path for file_path in input_path.rglob("*") if file_path.is_file()
+            file_path
+            for file_path in input_path.rglob("*")
+            if file_path.is_file() and not is_jsonl_sidecar_name(file_path.name)
         )
         return {
             "path": str(input_path),
@@ -957,6 +964,7 @@ __all__ = [
     "CONSUMED_GZIP_NAME",
     "RESUME_METADATA_NAME",
     "build_input_fingerprint",
+    "input_fingerprint_identity",
     "load_standalone_resume",
     "parse_bool_setting",
     "save_standalone_resume",
@@ -989,7 +997,27 @@ def _file_content_fingerprint(file_path: Path) -> dict[str, Any]:
 def _fingerprint_identity(fingerprint: dict[str, Any]) -> dict[str, Any]:
     """Fields that must match on resume; the mount path is informational only."""
 
-    return {key: value for key, value in fingerprint.items() if key != "path"}
+    identity = {key: value for key, value in fingerprint.items() if key != "path"}
+    if identity.get("format") in {"jsonl_token_replay", "directory"}:
+        files = identity.get("files")
+        if isinstance(files, Mapping):
+            # Checkpoints written before sidecar filtering included producer
+            # logs in this map. They were never replay inputs, so removing them
+            # preserves the file digest identity without resuming wrong samples.
+            # Directory fingerprints key files by their relative path, so the
+            # basename predicate also removes nested sidecars.
+            identity["files"] = {
+                name: value
+                for name, value in files.items()
+                if not is_jsonl_sidecar_name(name)
+            }
+    return identity
+
+
+def input_fingerprint_identity(fingerprint: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the Path-independent, sidecar-normalized input identity."""
+
+    return _fingerprint_identity(dict(fingerprint))
 
 
 def validate_standalone_loader_config(

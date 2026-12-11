@@ -35,6 +35,53 @@ logger = logging.getLogger(__name__)
 SCHEMA_VERSION = 1
 MANIFEST_NAME = "manifest.jsonl"
 METADATA_NAME = "metadata.json"
+_JSONL_SIDECAR_SUFFIXES = (".errors.jsonl", ".discarded.jsonl", ".committed.jsonl")
+
+
+def is_jsonl_sidecar_name(name: str | os.PathLike[str]) -> bool:
+    """Return whether a filename is a producer/consumer JSONL sidecar."""
+
+    return os.fspath(name).endswith(_JSONL_SIDECAR_SUFFIXES)
+
+
+def _is_jsonl_sidecar(path: Path) -> bool:
+    return is_jsonl_sidecar_name(path.name)
+
+
+def discover_jsonl_shards(
+    directory: Path, *, require_shards: bool = True
+) -> list[Path]:
+    """Find replay shards in filename order, excluding producer sidecars.
+
+    Sidecars are the ``<output>.errors.jsonl`` and ``<output>.discarded.jsonl``
+    logs written beside standalone producer output, plus
+    ``<output>.committed.jsonl`` records written by feature consumers. They are
+    deliberately not rejected as shards when the directory also has real replay
+    data.
+    With ``require_shards=True`` (the feature-store path), a directory
+    containing only sidecars is a configuration error. General directory
+    fingerprinting can pass ``require_shards=False`` so it can fall back to the
+    generic directory format.
+    """
+    shards = []
+    sidecars = []
+    for path in sorted(directory.glob("*.jsonl")):
+        if _is_jsonl_sidecar(path):
+            sidecars.append(path.name)
+        else:
+            shards.append(path)
+    if sidecars:
+        ignored = ", ".join(sidecars)
+        if not shards and require_shards:
+            raise ValueError(
+                f"No JSONL training shards found at {directory}; "
+                f"only producer sidecars were found: {ignored}"
+            )
+        if shards:
+            logger.debug(
+                "Ignoring JSONL producer sidecars in %s: %s", directory, ignored
+            )
+    return shards
 
 
 @dataclass
@@ -913,9 +960,15 @@ class JsonlTokenReplayFeatureStore:
 
     def _resolve_jsonl_files(self) -> list[Path]:
         if self.path.is_file():
+            if _is_jsonl_sidecar(self.path):
+                raise ValueError(
+                    "A JSONL producer sidecar cannot be used as training input: "
+                    f"{self.path}. Pass the training shard instead, or point "
+                    "feature_store.path at the directory so sidecars are filtered."
+                )
             return [self.path]
         if self.path.is_dir():
-            files = sorted(self.path.glob("*.jsonl"))
+            files = discover_jsonl_shards(self.path)
             if files:
                 return files
         raise FileNotFoundError(f"No JSONL file found at {self.path}")
