@@ -5078,7 +5078,7 @@ async def _reference_training_parts_across_ranks(
     if (adaptive or confidence or dpace or dflash2) and _loss_statistics is None:
         statistics = {
             "values": torch.zeros(
-                4 if dflash2 else 7, dtype=torch.float32, device=device
+                5 if dflash2 else 7, dtype=torch.float32, device=device
             ),
             "fingerprints": [],
         }
@@ -5095,12 +5095,24 @@ async def _reference_training_parts_across_ranks(
         assert part_model is not None
         values, fingerprints = statistics["values"], statistics["fingerprints"]
         if dflash2:
-            # Match the unsplit rank-local objective before the trainer reduces
-            # token-weighted sums across ranks. Selector coverage and TV blocks
-            # or weighted tokens each carry their own denominator.
-            ce_scale = values[0] / values[1].clamp_min(1e-6)
-            selector_scale = values[0] / values[2].clamp_min(1e-6)
-            tv_scale = values[0] / values[3].clamp_min(1e-6)
+            outer, ce, selector, tv, backbone = values.unbind()
+            # The trainer divides the sum of pre-scaled parts by the global
+            # outer weight. Match the unsplit backbone and selector means,
+            # which the trainer reduces across the same groups independently.
+            weights = torch.stack((backbone, selector))
+            totals, _ = trainer._reduce_loss_statistics(
+                torch.stack((outer, backbone, selector))
+            )
+            global_outer, group_weights = totals[0], totals[1:]
+            safe_weights = torch.where(
+                group_weights > 0, group_weights, torch.ones_like(group_weights)
+            )
+            backbone_scale, aux_scale = (
+                global_outer * (weights / safe_weights)
+            ).unbind()
+            ce_scale = backbone_scale / ce.clamp_min(1e-6)
+            tv_scale = backbone_scale / tv.clamp_min(1e-6)
+            selector_scale = aux_scale / selector.clamp_min(1e-6)
         if adaptive:
             lk_weight = torch.exp(
                 -part_model.lk_hybrid_eta * (values[0] / values[1].clamp_min(1.0))
@@ -5366,12 +5378,16 @@ async def _reference_training_parts_across_ranks(
                         )
                     diagnostic = result["diagnostics"]
                     if dflash2:
+                        backbone_weight = result.get("auxiliary_accumulation", {}).get(
+                            "backbone_num_tokens", result["local_num_tokens"]
+                        )
                         zero = diagnostic["ce_weighted_token_count"].new_zeros(())
                         values = [
                             result["local_num_tokens"].detach().float(),
                             diagnostic["ce_weighted_token_count"].float(),
                             diagnostic.get("selector_weight_count", zero).float(),
                             diagnostic.get("tv_loss_weight_sum", zero).float(),
+                            backbone_weight.detach().float(),
                         ]
                     else:
                         values = [

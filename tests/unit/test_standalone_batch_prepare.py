@@ -382,10 +382,10 @@ def _contract(algorithm="DSPARK", *, reuse_final=False):
     )
 
 
-def _sample(tmp_path, contract, *, length=5, index=0, positions=None, hidden_offset=0):
+def _sample(tmp_path, contract, *, length=5, index=0, positions=None, hidden_offset=0, hidden_width=2):
     path = tmp_path / f"sample-{index}.safetensors"
     layers = 2 if contract.hidden_states_layout == "dflash_aux" or contract.vllm_aux_hidden_state_layer_ids == [1, 4] else 3
-    hidden = torch.arange(length * layers * 2).reshape(length, layers, 2).float()
+    hidden = torch.arange(length * layers * hidden_width).reshape(length, layers, hidden_width).float()
     save_file({"token_ids": torch.arange(length), "hidden_states": hidden[hidden_offset:]}, path)
     values = asdict(contract)
     values["dtype"] = str(contract.dtype)
@@ -1175,7 +1175,7 @@ def test_owned_sampled_ce_with_no_negatives_preserves_rng(tmp_path, monkeypatch)
         loss_mode="sampled_ce", negatives=0)
 
 
-def _dflash2_two_rank_worker(rank, port, directory, output):
+def _dflash2_two_rank_worker(rank, port, directory, ce_alpha, tv_alpha, output):
     import asyncio
     from copy import deepcopy
     from contextlib import nullcontext
@@ -1183,26 +1183,38 @@ def _dflash2_two_rank_worker(rank, port, directory, output):
     from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainerBackend, DFlash2TrainingModel
     from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
     from verl_speco.trainer.draft_training_loop import _owned_reference_training_step, _reference_training_step_across_ranks
+    class FP32TargetNorm(torch.nn.Module):
+        def forward(self, hidden):
+            # The reference batch stages BF16 features; this test's verifier head uses FP32.
+            return torch.nn.functional.layer_norm(hidden.float(), (hidden.shape[-1],))
+
     with gloo_process_group(rank, f"tcp://127.0.0.1:{port}", timeout=45):
         torch.amp.autocast = lambda *args, **kwargs: nullcontext()
         path = Path(directory) / str(rank)
         path.mkdir()
         contract = _contract("DFLASH2")
-        tag, _ = _sample(path, contract, length=11 if rank == 0 else 6)
+        if tv_alpha:
+            contract = replace(contract, hidden_states_layout="dflash_aux_plus_last")
+        hidden_width = 8 if tv_alpha else 2
+        tag, _ = _sample(path, contract, length=11 if rank == 0 else 6, hidden_width=hidden_width)
         config = DFlash2Config(
             hidden_size=8, intermediate_size=16, num_attention_heads=2,
             num_key_value_heads=2, num_hidden_layers=1, vocab_size=32,
-            num_target_layers=4, num_context_layers=2, target_hidden_size=2,
+            num_target_layers=4, num_context_layers=2, target_hidden_size=hidden_width,
             target_layer_ids=[0, 1], block_size=4, mask_token_id=31,
             conv_group_size=4, selector_rank=6, selector_top_k=16,
         )
         torch.manual_seed(55)
         model = DFlash2TrainingModel(draft_model=DFlash2DraftModel(config),
-                                     block_size=4, num_anchors=4, loss_decay_gamma=2.0)
+                                     block_size=4, num_anchors=4, loss_decay_gamma=2.0,
+                                     ce_loss_alpha=ce_alpha, tv_loss_alpha=tv_alpha,
+                                     tv_loss_type="e2e_tv", distribution_loss_impl="eager",
+                                     verifier_norm=FP32TargetNorm() if tv_alpha else None)
         baseline_model = deepcopy(model)
         backend = DFlash2TrainerBackend.__new__(DFlash2TrainerBackend)
         backend.config = SimpleNamespace(rollout=SimpleNamespace(drafter=SimpleNamespace(
-            training={"mode": "offline", "feature_store": {"type": "ray_reference"}})))
+            training={"mode": "offline", "feature_store": {"type": "ray_reference"},
+                      "transfer_queue": {"expected_feature": {"payload_kind": "vllm_reference"}}})))
         backend.target_lm_head = SimpleNamespace(fc=torch.nn.Linear(8, 32, bias=False))
         trainer_module.device_name = "cpu"
         def make_trainer(raw):
@@ -1238,9 +1250,10 @@ def _dflash2_two_rank_worker(rank, port, directory, output):
         output.put((rank, difference, coverage, grad_difference))
 
 
-def test_dflash2_owned_windows_match_two_rank_training(tmp_path):
+@pytest.mark.parametrize(("ce_alpha", "tv_alpha"), [(1.0, 0.0), (0.0, 1.0), (0.5, 1.0)])
+def test_dflash2_owned_windows_match_two_rank_training(tmp_path, ce_alpha, tv_alpha):
     rows = collect_gloo_workers(_dflash2_two_rank_worker,
-        lambda rank, port, output: (rank, port, str(tmp_path), output), count=2, timeout=90, join_timeout=20)
+        lambda rank, port, output: (rank, port, str(tmp_path), ce_alpha, tv_alpha, output), count=2, timeout=90, join_timeout=20)
     assert all(row[1] < 0.0002 for row in rows)
     assert rows[0][2] != rows[1][2]
     assert all(row[3] < 0.001 for row in rows), rows
