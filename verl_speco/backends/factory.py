@@ -51,6 +51,22 @@ def build_trainer_backend(config, model_config) -> Any:
     raw_algorithm = config.rollout.drafter.speculative_algorithm
     algorithm = str(raw_algorithm).strip().upper()
 
+    training_cfg = getattr(config.rollout.drafter, "training", None)
+    rar_cfg = (
+        training_cfg.get("rar", None)
+        if training_cfg is not None and hasattr(training_cfg, "get")
+        else None
+    )
+    if (
+        rar_cfg
+        and (rar_cfg.get("enable", False) if hasattr(rar_cfg, "get") else False)
+        and algorithm != "DSPARK"
+    ):
+        raise ValueError(
+            "Rollout Anchor Replay (training.rar) currently supports DSPARK only; "
+            f"got speculative_algorithm={algorithm}"
+        )
+
     if algorithm == "EAGLE3":
         from verl_speco.backends.eagle3_trainer_backend import Eagle3TrainerBackend
 

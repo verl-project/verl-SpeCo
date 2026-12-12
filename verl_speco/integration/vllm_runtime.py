@@ -62,7 +62,11 @@ from verl_speco.integration.drafter_config_env import (
 )
 from verl_speco.trainer.checkpoint import trim_process_host_memory
 
-from verl_speco.integration.verify_trace import TRACE_KEY
+from verl_speco.integration.verify_trace import (
+    TRACE_KEY,
+    output_req_id_map,
+    resolve_capture_verify_trace,
+)
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -1611,7 +1615,7 @@ def _record_vllm_worker_spec_decode_output(
         return
     scheduled = getattr(scheduler_output, "scheduled_spec_decode_tokens", None)
     sampled = getattr(model_runner_output, "sampled_token_ids", None)
-    req_id_to_index = getattr(model_runner_output, "req_id_to_index", None)
+    req_id_to_index = output_req_id_map(model_runner_output)
     if (
         not isinstance(scheduled, dict)
         or not sampled
@@ -3185,11 +3189,7 @@ def patch_vllm_request_acceptance_stats() -> bool:
 
         def patched_update_from_output(self, scheduler_output, model_runner_output):
             opd_cfg = _load_env_drafter_config()
-            capture = (
-                opd_cfg.get("training", {})
-                .get("drafter_opd", {})
-                .get("capture_verify_trace", False)
-            )
+            capture = resolve_capture_verify_trace(opd_cfg.get("training", {}))
             if capture:
                 from verl_speco.integration.verify_trace import snapshot_verify_step
 
@@ -4850,11 +4850,8 @@ async def _speco_generate_with_request_stats_unblocked(
                 )
 
                 finalize_rollout_sample(output, capture_config.get("training") or {})
-            if (
-                _load_env_drafter_config()
-                .get("training", {})
-                .get("drafter_opd", {})
-                .get("capture_verify_trace", False)
+            if resolve_capture_verify_trace(
+                _load_env_drafter_config().get("training", {})
             ):
                 from verl_speco.integration.verify_trace import finish_serving_trace
 
@@ -5423,8 +5420,36 @@ def configure_vllm_runtime_from_config(config: Any) -> dict[str, Any]:
         return {}
     drafter_cfg = _drafter_config_from_config(config)
     enabled = bool(drafter_cfg.get("enable"))
-    opd_cfg = drafter_cfg.get("training", {}).get("drafter_opd", {})
-    if opd_cfg.get("enable", False):
+    training_cfg = drafter_cfg.get("training", {}) or {}
+    opd_cfg = training_cfg.get("drafter_opd") or {}
+    rar_cfg = training_cfg.get("rar") or {}
+    rar_enabled = bool(rar_cfg.get("enable", False))
+    opd_enabled = bool(opd_cfg.get("enable", False))
+    if rar_enabled and opd_enabled:
+        raise ValueError("rar.enable and drafter_opd.enable are mutually exclusive")
+    if rar_enabled:
+        if not enabled:
+            raise ValueError("RAR requires drafter.enable")
+        if _drafter_algorithm(drafter_cfg) != "DSPARK":
+            raise ValueError("RAR supports DSPARK only")
+        planner = str(rar_cfg.get("anchor_planner", "trace")).lower()
+        if planner != "random":
+            if not resolve_capture_verify_trace(training_cfg):
+                raise ValueError(
+                    "RAR requires capture_verify_trace (rar or drafter_opd) "
+                    "when anchor_planner != random"
+                )
+            block_size = int(training_cfg.get("dspark_block_size", 7))
+            verify_tokens = drafter_cfg.get("rollout", {}).get("spec_verify_tokens")
+            if verify_tokens != block_size:
+                raise ValueError(
+                    "RAR requires rollout.spec_verify_tokens to match "
+                    "training.dspark_block_size: "
+                    f"spec_verify_tokens={verify_tokens}, block_size={block_size}"
+                )
+        if (training_cfg.get("packing") or {}).get("enable", False):
+            raise ValueError("RAR requires training.packing.enable=false")
+    if opd_enabled:
         if not enabled or not opd_cfg.get("capture_verify_trace", False):
             raise ValueError(
                 "Draft-OPD requires drafter.enable and capture_verify_trace"

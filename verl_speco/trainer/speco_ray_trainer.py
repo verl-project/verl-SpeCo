@@ -6095,11 +6095,14 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 payload_bytes += _speco_ref_meta_nbytes(ref_meta)
             owner = int(owner_rank[batch_idx].item())
             prompt_mask = attention_mask[batch_idx, : prompts.size(1)].bool()
-            opd_enabled = (
-                self._speco_drafter_training_config()
-                .get("drafter_opd", {})
-                .get("enable", False)
-            )
+            training_cfg = self._speco_drafter_training_config()
+            opd_enabled = (training_cfg.get("drafter_opd") or {}).get("enable", False)
+            rar_cfg = training_cfg.get("rar") or {}
+            rar_enabled = bool(rar_cfg.get("enable", False))
+            rar_planner = str(rar_cfg.get("anchor_planner", "trace")).lower()
+            rar_policy = str(rar_cfg.get("missing_trace_policy", "error")).lower()
+            rar_needs_trace = rar_enabled and rar_planner != "random"
+            trace_optional = rar_needs_trace and rar_policy != "error"
             if opd_enabled:
                 response_mask = attention_mask[
                     batch_idx, prompts.size(1) : prompts.size(1) + responses.size(1)
@@ -6164,26 +6167,35 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             }
             if sample_loss_mask is not None:
                 sample["speco_window_loss_mask"] = sample_loss_mask.unsqueeze(0)
-            if opd_enabled:
+            if opd_enabled or rar_needs_trace:
                 traces = batch.non_tensor_batch.get(TRACE_KEY)
-                if traces is None or traces[batch_idx] is None:
-                    request_id = (
-                        request_ids[batch_idx] if request_ids is not None else None
-                    )
-                    raise ValueError(
-                        "Draft-OPD verification trace missing at old-logprob collection "
-                        f"before worker dispatch: step={self.global_steps}, "
-                        f"batch_idx={batch_idx}, request_id={request_id}, "
-                        f"trace_column_present={traces is not None}. "
-                        "Check vLLM scheduler capture and agent-loop trace transport."
-                    )
-                sample[TRACE_KEY] = traces[batch_idx]
-                sample["response_mask"] = (
-                    response_mask_tensor[batch_idx][response_mask][:response_len]
-                    .detach()
-                    .cpu()
-                    .unsqueeze(0)
+                trace_row = (
+                    traces[batch_idx]
+                    if traces is not None and batch_idx < len(traces)
+                    else None
                 )
+                if trace_row is None:
+                    if not trace_optional:
+                        request_id = (
+                            request_ids[batch_idx] if request_ids is not None else None
+                        )
+                        raise ValueError(
+                            "Draft-OPD/RAR verification trace missing at old-logprob "
+                            f"collection before worker dispatch: step={self.global_steps}, "
+                            f"batch_idx={batch_idx}, request_id={request_id}, "
+                            f"trace_column_present={traces is not None}. "
+                            "Check vLLM scheduler capture and agent-loop trace transport."
+                        )
+                    # rar.missing_trace_policy uniform/skip: the backend applies it.
+                else:
+                    sample[TRACE_KEY] = trace_row
+                if opd_enabled:
+                    sample["response_mask"] = (
+                        response_mask_tensor[batch_idx][response_mask][:response_len]
+                        .detach()
+                        .cpu()
+                        .unsqueeze(0)
+                    )
             if hard_sampling_enabled:
                 if isinstance(request_ids, (list, tuple)) and batch_idx < len(
                     request_ids

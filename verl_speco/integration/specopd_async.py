@@ -9,6 +9,8 @@ the scheduler's speculative placeholders or a mutable 'latest proposal'.
 
 from functools import wraps
 
+from verl_speco.integration.verify_trace import output_req_id_map
+
 VERIFIED_KEY = "_specopd_verified_proposals"
 
 
@@ -98,7 +100,7 @@ def snapshot_result_round(scheduler, scheduled, output):
 
     evidence = getattr(output, VERIFIED_KEY, None)
     sampled = getattr(output, "sampled_token_ids", None)
-    mapping = getattr(output, "req_id_to_index", {})
+    mapping = output_req_id_map(output) or {}
     snapshots = {}
     for rid in scheduled.num_scheduled_tokens:
         request = scheduler.requests.get(rid)

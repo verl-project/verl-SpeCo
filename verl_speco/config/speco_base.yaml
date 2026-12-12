@@ -431,6 +431,15 @@ actor_rollout_ref:
           loss: e2e_tv
           first_reject_weight: 2.0
           chunk_size: 1024
+        # Rollout Anchor Replay (RAR): sample training anchors from the
+        # rollout verification trace while keeping the standard DSpark loss.
+        # Mutually exclusive with drafter_opd.enable.
+        rar:
+          enable: false
+          capture_verify_trace: false
+          anchor_planner: trace        # trace | mixed | random
+          random_anchor_ratio: 0.0     # only used by mixed
+          missing_trace_policy: error  # error | uniform | skip_sample
         vat:
           kd_weight: null
           kd_temperature: 2.0

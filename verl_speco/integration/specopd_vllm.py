@@ -29,6 +29,7 @@ from verl_speco.integration.specopd_protocol import (
     record_dict,
     encode_bundle,
 )
+from verl_speco.integration.verify_trace import output_req_id_map
 
 
 def patch_draft_token_request_tracking(runner):
@@ -132,7 +133,7 @@ def snapshot_scheduler_round(scheduler):
 def capture_scheduler_round(scheduler_output, model_output, snapshots):
     """Capture before update_from_output mutates requests or releases them."""
     sampled = getattr(model_output, "sampled_token_ids", None)
-    mapping = getattr(model_output, "req_id_to_index", {})
+    mapping = output_req_id_map(model_output) or {}
     scheduled = getattr(scheduler_output, "scheduled_spec_decode_tokens", {})
     invalid = getattr(scheduler_output, "num_invalid_spec_tokens", None) or {}
     for request_id, scheduled_ids in scheduled.items():
