@@ -247,7 +247,9 @@ class PEagleTrainerBackend(Eagle3TrainerBackend):
             os.path.join(spec_model_path, "config.json") if spec_model_path else None
         )
         if config_path and os.path.exists(config_path):
-            return PeagleConfig.from_pretrained(spec_model_path)
+            loaded_cfg = PeagleConfig.from_pretrained(spec_model_path)
+            loaded_cfg.tie_word_embeddings = False
+            return loaded_cfg
 
         training_cfg = self._training_cfg()
         cfg_dict = target_hf_config.to_dict()
@@ -292,7 +294,13 @@ class PEagleTrainerBackend(Eagle3TrainerBackend):
         draft_config = self._build_draft_config(spec_model_path, target_hf_config)
         self.vocab_size = draft_config.vocab_size
 
+        from verl_speco.utils.embedding_keys import (
+            is_embedding_param_name,
+            should_preserve_checkpoint_embedding,
+        )
+
         checkpoint_has_vocab_mapping = False
+        loaded_embed_from_ckpt = False
         if spec_model_path and os.path.exists(
             os.path.join(spec_model_path, "config.json")
         ):
@@ -309,6 +317,14 @@ class PEagleTrainerBackend(Eagle3TrainerBackend):
                 missing_keys = set(loading_info.get("missing_keys", []))
                 checkpoint_has_vocab_mapping = not {"t2d", "d2t"}.intersection(
                     missing_keys
+                )
+                mismatched_keys = {
+                    str(item[0] if isinstance(item, (tuple, list)) else item)
+                    for item in loading_info.get("mismatched_keys", [])
+                }
+                loaded_embed_from_ckpt = not any(
+                    is_embedding_param_name(str(k))
+                    for k in (missing_keys | mismatched_keys)
                 )
             else:
                 drafter_module = loaded
@@ -336,8 +352,16 @@ class PEagleTrainerBackend(Eagle3TrainerBackend):
         self._validate_vocab_mapping(drafter_module)
 
         # P-EAGLE trains the draft embeddings (speculators sets embed_requires_grad=True),
-        # so seed them from the target but do NOT freeze.
-        drafter_module.load_embedding(self.config.model.path)
+        # so seed them from the target only when the checkpoint did not already
+        # provide fine-tuned embeddings, and do NOT freeze.
+        preserve_ckpt_embed = should_preserve_checkpoint_embedding(
+            spec_model_path,
+            loaded_from_checkpoint=loaded_embed_from_ckpt,
+            trains_draft_embeddings=True,
+        )
+        self._embedding_loaded_from_checkpoint_preserved = preserve_ckpt_embed
+        if not preserve_ckpt_embed:
+            drafter_module.load_embedding(self.config.model.path)
 
         target_device = (
             torch.device(f"{device_name}:{get_device_id()}")

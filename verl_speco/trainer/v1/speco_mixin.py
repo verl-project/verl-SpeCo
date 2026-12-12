@@ -1188,8 +1188,12 @@ class SpecoV1Mixin(V1BubbleMixin):
             return
         import tempfile
         from concurrent.futures import wait
-        from shutil import rmtree
         from pathlib import Path
+        from shutil import rmtree
+
+        from verl_speco.trainer.target_embedding_sync import (
+            parse_target_embedding_sync_config,
+        )
 
         self._speco_async_head_paths = {}
         # Bound disk usage by default and require an explicit budget for RAM.
@@ -1210,12 +1214,26 @@ class SpecoV1Mixin(V1BubbleMixin):
         if async_write_max_bytes < 0:
             raise ValueError("SPECO_ASYNC_HEAD_WRITE_MAX_BYTES must be nonnegative")
         pending_write = None
+        pending_embed_write = None
         memory_sizes = {}
+        embed_memory_sizes = {}
         failed_publication_version = None
         publishing_async_version = None
         training = self.config.actor_rollout_ref.rollout.get("drafter", {}).get(
             "training", {}
         )
+        emb_sync_enabled = bool(parse_target_embedding_sync_config(training).enabled)
+        max_embed_bytes = int(
+            os.getenv("SPECO_ASYNC_EMBED_MAX_BYTES", str(max_head_bytes))
+        )
+        if emb_sync_enabled:
+            if max_embed_bytes < 0:
+                raise ValueError("SPECO_ASYNC_EMBED_MAX_BYTES must be nonnegative")
+            if memory_heads == "memory" and max_embed_bytes == 0:
+                raise ValueError(
+                    "Memory embedding storage requires SPECO_ASYNC_EMBED_MAX_BYTES"
+                )
+            self._speco_async_embedding_paths = {}
         # A rollout can collect under the PPO step following its serving version.
         sample_max_age = max(1, int(training.get("sample_last_n_steps", 2)))
         history = sample_max_age + 1
@@ -1227,27 +1245,56 @@ class SpecoV1Mixin(V1BubbleMixin):
         self._speco_async_head_directory = directory
 
         def close_snapshots():
-            nonlocal closed, pending_write
+            nonlocal closed, pending_write, pending_embed_write
             closed = True
+            active_writes = []
             if pending_write is not None:
-                _, _, future = pending_write
-                _, unfinished = wait([future], timeout=30)
+                active_writes.append(("head", pending_write))
+            if pending_embed_write is not None:
+                active_writes.append(("embedding", pending_embed_write))
+            if active_writes:
+                futures = [entry[1][2] for entry in active_writes]
+                _, unfinished = wait(futures, timeout=30)
                 if unfinished:
                     raise TimeoutError(
                         f"Async target head writer still active; preserved {directory}"
                     )
-                try:
-                    future.result()
-                except Exception:
-                    logger.exception(
-                        "Background target head write failed during shutdown"
-                    )
+                for label, (_, _, future) in active_writes:
+                    try:
+                        future.result()
+                    except Exception:
+                        logger.exception(
+                            "Background target %s write failed during shutdown", label
+                        )
                 pending_write = None
+                pending_embed_write = None
             if directory.exists():
                 rmtree(directory)
             self._speco_async_head_paths.clear()
+            if emb_sync_enabled:
+                self._speco_async_embedding_paths.clear()
 
         self._speco_close_async_head_snapshots = close_snapshots
+
+        def reap_pending_embed_write():
+            nonlocal pending_embed_write
+            if pending_embed_write is None:
+                return
+            pending_version, pending_path, future = pending_embed_write
+            if not future.done():
+                return
+            pending_embed_write = None
+            try:
+                future.result()
+            except Exception:
+                logger.exception(
+                    "Background target embedding write failed for version %s; "
+                    "retaining its in-memory snapshot",
+                    pending_version,
+                )
+            else:
+                self._speco_async_embedding_paths[pending_version] = pending_path
+                del embed_memory_sizes[pending_version]
 
         def prune_heads(cutoff, publishing_version):
             pinned = {
@@ -1283,6 +1330,131 @@ class SpecoV1Mixin(V1BubbleMixin):
                             )
                             continue
                     del self._speco_async_head_paths[old_version]
+            if emb_sync_enabled:
+                for old_version, old_path in list(
+                    self._speco_async_embedding_paths.items()
+                ):
+                    if (
+                        (
+                            pending_embed_write is None
+                            or old_version != pending_embed_write[0]
+                        )
+                        and old_version < cutoff
+                        and old_version not in pinned
+                        and old_version != publishing_version
+                    ):
+                        if isinstance(old_path, dict):
+                            embed_memory_sizes.pop(old_version, None)
+                        else:
+                            try:
+                                old_path.unlink(missing_ok=True)
+                            except OSError:
+                                logger.warning(
+                                    "Could not remove target embedding snapshot "
+                                    "version %s; keeping it charged to the budget "
+                                    "for retry",
+                                    old_version,
+                                    exc_info=True,
+                                )
+                                continue
+                        del self._speco_async_embedding_paths[old_version]
+
+        def capture_embedding_snapshot(version):
+            nonlocal pending_embed_write
+            if not emb_sync_enabled:
+                return
+            if closed:
+                raise RuntimeError("Async target embedding snapshots are closed")
+            import torch
+            from verl_speco.integration.tensor_wire import (
+                copy_versioned_head,
+                save_versioned_head,
+                submit_versioned_head,
+            )
+
+            version = int(version)
+            reap_pending_embed_write()
+            if version in self._speco_async_embedding_paths:
+                return
+            get_actor_embedding = getattr(
+                self.actor_rollout_wg, "get_actor_embedding_weight", None
+            )
+            if not callable(get_actor_embedding):
+                raise RuntimeError(
+                    "Async rollout embedding sync requires "
+                    "actor_rollout_wg.get_actor_embedding_weight"
+                )
+            emb_payload = self._first_non_null(
+                self._ray_get_if_needed(get_actor_embedding()) or []
+            )
+            if not isinstance(emb_payload, dict) or not torch.is_tensor(
+                emb_payload.get("weight")
+            ):
+                raise RuntimeError(
+                    "Async rollout requires a metadata-bearing target embedding"
+                )
+            emb_payload = dict(emb_payload)
+            emb_payload["source_target_version"] = version
+            embed_path = directory / f"embed-{version}.pt"
+            weight = emb_payload["weight"]
+            required_bytes = int(weight.numel()) * int(weight.element_size()) + 65536
+            if max_embed_bytes or memory_heads == "disk":
+                from shutil import disk_usage
+
+                retained_bytes = 0
+                if max_embed_bytes:
+                    retained_bytes = (
+                        sum(embed_memory_sizes.values())
+                        if memory_heads == "memory"
+                        else sum(
+                            (
+                                snap.stat().st_size
+                                if not isinstance(snap, dict)
+                                else embed_memory_sizes[retained_version]
+                            )
+                            for retained_version, snap in (
+                                self._speco_async_embedding_paths.items()
+                            )
+                        )
+                    )
+                install_bytes = (
+                    2 * required_bytes if memory_heads == "memory" else required_bytes
+                )
+                pending_bytes = (
+                    embed_memory_sizes.get(pending_embed_write[0], 0)
+                    if pending_embed_write
+                    else 0
+                )
+                if (
+                    max_embed_bytes and retained_bytes + install_bytes > max_embed_bytes
+                ) or (
+                    memory_heads == "disk"
+                    and required_bytes + pending_bytes
+                    > disk_usage(embed_path.parent).free
+                ):
+                    raise RuntimeError(
+                        "Insufficient async target-embedding snapshot budget before "
+                        f"weight publication (retained_bytes={retained_bytes}, "
+                        f"required_bytes={install_bytes}, "
+                        f"configured_max_bytes={max_embed_bytes})"
+                    )
+            if memory_heads == "memory":
+                self._speco_async_embedding_paths[version] = copy_versioned_head(
+                    emb_payload
+                )
+                embed_memory_sizes[version] = required_bytes
+            elif not embed_memory_sizes and required_bytes <= async_write_max_bytes:
+                snapshot = copy_versioned_head(emb_payload)
+                future = submit_versioned_head(embed_path, snapshot)
+                pending_embed_write = (version, embed_path, future)
+                embed_memory_sizes[version] = required_bytes
+                self._speco_async_embedding_paths[version] = snapshot
+            else:
+                save_versioned_head(embed_path, emb_payload)
+                self._speco_async_embedding_paths[version] = embed_path
+
+        if emb_sync_enabled:
+            self._speco_capture_async_embedding_snapshot = capture_embedding_snapshot
 
         for name in ("checkpoint_manager", "standalone_checkpoint_manager"):
             manager = getattr(self, name, None)
@@ -1329,6 +1501,7 @@ class SpecoV1Mixin(V1BubbleMixin):
                         else:
                             self._speco_async_head_paths[pending_version] = pending_path
                             del memory_sizes[pending_version]
+                reap_pending_embed_write()
                 fetch_seconds = save_seconds = 0.0
                 queued_write = False
                 # Reclaim snapshots whose retention period already expired
@@ -1415,6 +1588,8 @@ class SpecoV1Mixin(V1BubbleMixin):
                         save_versioned_head(path, payload)
                         self._speco_async_head_paths[version] = path
                     save_seconds = time.perf_counter() - save_started
+                if emb_sync_enabled:
+                    capture_embedding_snapshot(version)
                 from inspect import isawaitable
 
                 update_started = time.perf_counter()
@@ -2318,6 +2493,14 @@ class SpecoV1Mixin(V1BubbleMixin):
             validate_async_rollout_versions(
                 eligible, self._speco_async_head_paths, self.global_steps
             )
+            emb_paths = self.__dict__.get("_speco_async_embedding_paths")
+            if emb_paths is not None:
+                validate_async_rollout_versions(
+                    eligible,
+                    emb_paths,
+                    self.global_steps,
+                    snapshot_label="embedding",
+                )
         selected = {sample["_speco_sample_id"] for sample in eligible}
         carried = selected.intersection(pending)
         for identity in carried:
@@ -2492,6 +2675,7 @@ class SpecoV1Mixin(V1BubbleMixin):
                 # Keep PPO row alignment and let the normal receipt path ACK expired references.
                 rows = evidence.non_tensor_batch.get("drafter_sample", [])
                 cutoff = self.__dict__.get("_speco_head_cutoff", 0)
+                emb_paths = self.__dict__.get("_speco_async_embedding_paths")
                 expired = 0
                 for index, sample in enumerate(rows):
                     version = (
@@ -2500,7 +2684,10 @@ class SpecoV1Mixin(V1BubbleMixin):
                     if (
                         type(version) is int
                         and 0 <= version < cutoff
-                        and version not in self._speco_async_head_paths
+                        and (
+                            version not in self._speco_async_head_paths
+                            or (emb_paths is not None and version not in emb_paths)
+                        )
                     ):
                         rows[index] = None
                         expired += 1
@@ -2511,6 +2698,14 @@ class SpecoV1Mixin(V1BubbleMixin):
                     self.global_steps,
                     allow_mixed=route_versions,
                 )
+                if emb_paths is not None:
+                    validate_async_rollout_versions(
+                        rows,
+                        emb_paths,
+                        self.global_steps,
+                        allow_mixed=route_versions,
+                        snapshot_label="embedding",
+                    )
             # Keep PPO rows and receipts intact. Unselected references follow
             # the existing negative receipt path, including deferred collection.
             rejected = validate_rollout_samples(
@@ -2668,6 +2863,15 @@ class SpecoV1Mixin(V1BubbleMixin):
                 metrics.update(head_metrics)
                 if head_metrics.get("drafter/target_lm_head_synced"):
                     self._speco_rollout_prepared_head_step = int(self.global_steps)
+                    emb_enabled = getattr(
+                        self, "_speco_target_embedding_sync_enabled", None
+                    )
+                    if callable(emb_enabled) and emb_enabled():
+                        metrics.update(
+                            self._speco_sync_target_embeddings_weight(
+                                None, force_full_vocab=True
+                            )
+                        )
             if (
                 collected > 0
                 and self._speco_rollout_idle_worker_enabled()
@@ -3383,6 +3587,18 @@ class SpecoV1Mixin(V1BubbleMixin):
                 metrics.update(self._speco_capture_dspark_history_head())
         if local_trigger_step < parameter_sync_step - 1:
             metrics["drafter/training_deferred_to_global_step_end"] = 1
+            if local_trigger_step == 0:
+                emb_enabled = getattr(
+                    self, "_speco_target_embedding_sync_enabled", None
+                )
+                if callable(emb_enabled) and emb_enabled():
+                    # Capture pre-update pi_old actor embeddings before the
+                    # first local actor update mutates actor weights; later
+                    # local updates in the same global_step see duplicate_step
+                    # and will not re-export mutated weights.
+                    metrics.update(
+                        self._speco_sync_target_embeddings_weight(force_full_vocab=True)
+                    )
             actor_started = time.perf_counter()
             result = super()._update_actor(batch, metrics)
             self._speco_v1_actor_update_seconds = self.__dict__.get(
@@ -3473,6 +3689,18 @@ class SpecoV1Mixin(V1BubbleMixin):
             v1_config.get("pre_fit_rollout_warmup", True)
         )
 
+    def _speco_ensure_async_prefit_embedding_snapshot(self) -> None:
+        """Capture the initial target_version (e.g. 0) embedding snapshot before warmup."""
+        if not self._speco_async_rollout_capture_enabled():
+            return
+        emb_paths = self.__dict__.get("_speco_async_embedding_paths")
+        capture_emb = self.__dict__.get("_speco_capture_async_embedding_snapshot")
+        if emb_paths is None or not callable(capture_emb):
+            return
+        initial_version = int(getattr(self, "global_steps", 0))
+        if initial_version not in emb_paths:
+            capture_emb(initial_version)
+
     def _speco_run_async_prefit_rollout_warmup(self, agent_loop_manager) -> None:
         """Finish V1's initial rollout batch before the timed training loop.
 
@@ -3486,6 +3714,8 @@ class SpecoV1Mixin(V1BubbleMixin):
 
         if not self._speco_async_prefit_rollout_warmup_enabled():
             return
+
+        self._speco_ensure_async_prefit_embedding_snapshot()
 
         from verl.utils.skip import SkipManager
 
@@ -3552,6 +3782,7 @@ class SpecoV1Mixin(V1BubbleMixin):
                     self.checkpoint_manager.update_weights(self.global_steps)
             else:
                 self._speco_activate_drafter_training_model_before_fit()
+            self._speco_ensure_async_prefit_embedding_snapshot()
             self._speco_freeze_policy = self._speco_init_freeze_policy()
             restored_policy_version = getattr(
                 self, "_speco_v1_restored_policy_version", None
@@ -3777,6 +4008,18 @@ class SpecoV1Mixin(V1BubbleMixin):
                 if not cancelled:
                     attempt(self._speco_v1_drain_agent_loop, agent_loop_manager)
             if attempt(self._speco_online_enabled_from_config, self.config):
+                emb_enabled_fn = getattr(
+                    self, "_speco_target_embedding_sync_enabled", None
+                )
+                wait_emb_fn = getattr(
+                    self, "_speco_wait_target_embedding_prefetch", None
+                )
+                if callable(wait_emb_fn) and (
+                    (callable(emb_enabled_fn) and attempt(emb_enabled_fn))
+                    or self.__dict__.get("_pending_target_embedding_sync") is not None
+                    or self.__dict__.get("_deferred_embedding_reaps")
+                ):
+                    attempt(wait_emb_fn)
                 attempt(self._speco_wait_pending_drafter_publish)
                 attempt(self._speco_wait_pending_drafter_checkpoint)
             attempt(self._speco_v1_shutdown_dataloaders)

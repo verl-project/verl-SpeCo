@@ -431,6 +431,100 @@ def _get_sglang_target_runner(worker):
     return None
 
 
+def _resolve_sglang_embed_weight(model):
+    candidates = [model]
+    get_language_model = getattr(model, "get_language_model", None)
+    if callable(get_language_model):
+        try:
+            language_model = get_language_model()
+            if language_model is not None:
+                candidates.append(language_model)
+        except Exception:  # noqa: BLE001
+            pass
+    for root in candidates:
+        for owner in (
+            root,
+            getattr(root, "model", None),
+            getattr(root, "draft_model", None),
+        ):
+            if owner is None:
+                continue
+            for attr in ("embed_tokens", "embedding"):
+                mod = getattr(owner, attr, None)
+                weight = getattr(mod, "weight", None)
+                if weight is not None:
+                    return weight
+    return None
+
+
+def _sglang_speculative_algorithm(worker) -> str:
+    raw = get_drafter_config_env()
+    if raw:
+        try:
+            import json
+
+            loaded = json.loads(raw)
+            if isinstance(loaded, dict):
+                algo = str(loaded.get("speculative_algorithm", "") or "").strip()
+                if algo:
+                    return algo.lower()
+        except Exception:  # noqa: BLE001
+            pass
+    for obj in (
+        worker,
+        getattr(worker, "server_args", None),
+        getattr(getattr(worker, "target_worker", None), "server_args", None),
+    ):
+        raw_algo = getattr(obj, "speculative_algorithm", None)
+        if raw_algo:
+            return str(raw_algo).strip().lower()
+    return ""
+
+
+def _sync_sglang_unshared_draft_embed_from_target(worker, target_runner) -> int:
+    """Refresh an unshared, Actor-owned draft embed_tokens after target sync."""
+    if _sglang_speculative_algorithm(worker) == "peagle":
+        return 0
+    draft_runner = _get_sglang_draft_runner(worker)
+    if draft_runner is None:
+        return 0
+    target_model = getattr(target_runner, "model", None)
+    draft_model = getattr(draft_runner, "model", None)
+    if target_model is None or draft_model is None:
+        return 0
+    if getattr(draft_model, "trains_draft_embeddings", False):
+        return 0
+    target_weight = _resolve_sglang_embed_weight(target_model)
+    draft_weight = _resolve_sglang_embed_weight(draft_model)
+    if target_weight is None or draft_weight is None:
+        return 0
+    if target_weight is draft_weight:
+        return 0
+    try:
+        if (
+            int(target_weight.numel()) > 0
+            and int(draft_weight.numel()) > 0
+            and int(target_weight.data_ptr()) == int(draft_weight.data_ptr())
+        ):
+            return 0
+    except Exception:  # noqa: BLE001
+        pass
+    if tuple(target_weight.shape) != tuple(draft_weight.shape):
+        return 0
+
+    import torch
+
+    with torch.no_grad():
+        draft_weight.copy_(
+            target_weight.to(
+                device=draft_weight.device,
+                dtype=draft_weight.dtype,
+            ),
+            non_blocking=False,
+        )
+    return 1
+
+
 _SGLANG_QWEN3_ROPE_PARAMETERS_PATTERN = re.compile(
     r'(?m)^(?P<indent>[ \t]+)rope_theta = config\.rope_parameters\["rope_theta"\]\s*\n'
     r"(?P=indent)rope_scaling = config\.rope_parameters\s*$"
@@ -722,11 +816,72 @@ def _make_verl_eagle_update_weights_patch(original_update_weights):
             draft_runner = _get_sglang_draft_runner(self)
             if draft_runner is None:
                 return False, "SGLang EAGLE draft model runner is missing."
-            success, message = _runner_update_weights_from_tensor(
-                draft_runner, named_tensors, routed_load_format
-            )
-            if not success:
-                return success, message
+            draft_named_tensors = named_tensors
+            if disable_target_model:
+                target_runner = _get_sglang_target_runner(self)
+                target_model = getattr(target_runner, "model", None)
+                draft_model = getattr(draft_runner, "model", None)
+                if target_model is not None and draft_model is not None:
+                    target_ids: set[int] = set()
+                    target_ptrs: set[int] = set()
+                    for acc_name in ("named_parameters", "named_buffers"):
+                        acc = getattr(target_model, acc_name, None)
+                        if not callable(acc):
+                            continue
+                        for _, t in acc():
+                            if t is None:
+                                continue
+                            target_ids.add(id(t))
+                            try:
+                                if int(t.numel()) > 0:
+                                    target_ptrs.add(int(t.data_ptr()))
+                            except Exception:  # noqa: BLE001
+                                pass
+                    shared_names: set[str] = set()
+                    if target_ids or target_ptrs:
+                        d_acc = getattr(draft_model, "named_parameters", None)
+                        if callable(d_acc):
+                            for dname, dparam in d_acc():
+                                if dparam is None:
+                                    continue
+                                aliased = id(dparam) in target_ids
+                                if not aliased:
+                                    try:
+                                        aliased = (
+                                            int(dparam.numel()) > 0
+                                            and int(dparam.data_ptr()) in target_ptrs
+                                        )
+                                    except Exception:  # noqa: BLE001
+                                        aliased = False
+                                if aliased:
+                                    raw_name = str(dname)
+                                    shared_names.add(raw_name)
+                                    stripped = raw_name
+                                    for pfx in ("model.", "draft_model."):
+                                        if stripped.startswith(pfx):
+                                            stripped = stripped[len(pfx) :]
+                                    shared_names.add(stripped)
+                                    shared_names.add(f"model.{stripped}")
+                                    shared_names.add(f"draft_model.{stripped}")
+                    if shared_names:
+                        filtered_tensors = [
+                            (k, v)
+                            for k, v in named_tensors
+                            if str(k) not in shared_names
+                        ]
+                        if len(filtered_tensors) != len(named_tensors):
+                            logger.warning(
+                                "[speco sglang draft update] skipped %d parameter(s) "
+                                "aliasing target model storage to prevent rollback",
+                                len(named_tensors) - len(filtered_tensors),
+                            )
+                            draft_named_tensors = filtered_tensors
+            if draft_named_tensors:
+                success, message = _runner_update_weights_from_tensor(
+                    draft_runner, draft_named_tensors, routed_load_format
+                )
+                if not success:
+                    return success, message
 
         if not disable_target_model:
             target_runner = _get_sglang_target_runner(self)
@@ -737,6 +892,8 @@ def _make_verl_eagle_update_weights_patch(original_update_weights):
             )
             if not success:
                 return success, message
+            if disable_draft_model:
+                _sync_sglang_unshared_draft_embed_from_target(self, target_runner)
 
         return True, "Routed EAGLE weight update succeeded."
 

@@ -179,7 +179,14 @@ def test_target_sync_preserves_staging_and_restores_loader(
         events.append("draft_head")
         return 0
 
+    def sync_embed():
+        assert model.load_weights == original
+        assert "staging_exit" in events
+        events.append("draft_embed")
+        return 1
+
     worker._speco_sync_dspark_lm_head_from_target = sync_head
+    worker._speco_sync_target_embed_from_target = sync_embed
     if fail:
         with pytest.raises(RuntimeError, match="sync failed"):
             worker.update_weights_from_ipc(base_sync_done=True, use_shm=is_npu)
@@ -199,6 +206,6 @@ def test_target_sync_preserves_staging_and_restores_loader(
             < events.index("loaded")
             < events.index("staging_exit")
         )
-    assert ("draft_head" in events) == (
-        not fail and extension_name == "SpecoVLLMColocateWorkerExtension"
-    )
+    expect_sync = not fail and extension_name == "SpecoVLLMColocateWorkerExtension"
+    assert events.count("draft_head") == int(expect_sync)
+    assert events.count("draft_embed") == int(expect_sync)

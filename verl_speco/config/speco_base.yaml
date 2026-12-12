@@ -400,6 +400,41 @@ actor_rollout_ref:
         resume_trainer_state_from_checkpoint: true
         use_logits: false
         target_lm_head_row_restricted_sync: true
+        # Optional online co-training sync of Actor input embeddings into the
+        # frozen drafter embedding table (disabled by default for zero overhead).
+        # Captures pre-update Actor embeddings at global_step (pi_old) so
+        # training-side frozen embeddings and offline drafter checkpoints stay
+        # synced with target_lm_head, while rollout-side embeddings remain
+        # Actor-owned (excluded from drafter hot-publish payloads for frozen-
+        # embedding drafters so stale pi_old snapshots cannot roll back rollout).
+        # Host RAM budget (Bubble mode): each drafter worker retains up to
+        # snapshot_limit (default 2, plus protected quota/active plan versions)
+        # CPU snapshots of size V * H * dtype_bytes (e.g. 152k * 4096 * 2B
+        # ~= 1.25 GiB per bf16 snapshot, ~= 2.5 GiB at limit=2; smaller when
+        # row_restricted=true). Monitor via drafter/embed_snapshot_host_bytes.
+        # For synchronous DSpark old-logprob replay, set sample_last_n_steps
+        # to 0 before enabling this. Replay stores heads but not embeddings.
+        sync_target_embeddings: false
+        # Sync Actor embeddings every N global steps when enabled (>= 1).
+        # Startup semantics for interval > 1: the first eligible step
+        # (global_step > 0 before any sync has succeeded) runs immediately
+        # (reason="first_sync") so initial Bubble plans receive a synced
+        # snapshot; later syncs follow global_step % interval == 0 and
+        # intermediate steps reuse the latest synced snapshot <= version
+        # (falling back to the initial seed embedding only if no snapshot has
+        # landed yet).
+        sync_target_embeddings_interval: 1
+        # Restrict embedding transfer to unique input_ids observed in the
+        # active training buffer (falls back to full vocab when unavailable).
+        # Caveat: row_restricted=true only guarantees updated rows for active
+        # training-batch token IDs; unseen tokens retain previous/seed rows in
+        # the training-side embedding table and offline checkpoints (tracked via
+        # drafter/embed_sync_row_restricted and
+        # drafter/embed_sync_publish_stale_rows). Row-index collection runs a
+        # drafter-worker RPC before actor export (buffer stays worker-local);
+        # monitor its cost via timing_s/drafter_sync_target_embeddings_row_indices.
+        # Keep false (default) for full online train/serve A/B parity.
+        sync_target_embeddings_row_restricted: false
         logits_topk: 128
         logits_sparse_min_intersection: 1
         logits_sparse_min_mass: null

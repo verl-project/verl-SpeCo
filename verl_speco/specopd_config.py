@@ -265,6 +265,7 @@ def validate_specopd_config(config):
     # Reject unsupported features before initializing model workers.
     for path in (
         "actor_rollout_ref.rollout.drafter.training.target_lm_head_row_restricted_sync",
+        "actor_rollout_ref.rollout.drafter.training.sync_target_embeddings",
         "actor_rollout_ref.model.lora_rank",
         "actor_rollout_ref.model.lora_adapter_path",
         "actor_rollout_ref.rollout.drafter.training.collect_hidden_states_from_sgl",

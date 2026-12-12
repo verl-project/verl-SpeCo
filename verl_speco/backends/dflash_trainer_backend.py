@@ -1657,7 +1657,7 @@ class DFlashTrainerBackend:
         draft_model: DFlashDraftModel,
         model_path: str,
         normalized_state: dict[str, torch.Tensor] | None = None,
-    ) -> None:
+    ) -> bool:
         if normalized_state is None:
             normalized_state = self._normalize_draft_state_dict(
                 self._load_draft_state_dict(model_path)
@@ -1708,6 +1708,7 @@ class DFlashTrainerBackend:
                 unexpected,
                 mismatched,
             )
+        return "embed_tokens.weight" in filtered_state
 
     def build_model(self):
         target_model_path = self.config.model.path
@@ -1736,18 +1737,32 @@ class DFlashTrainerBackend:
             drafter_config, target_hf_config, normalized_state, spec_model_path
         )
 
+        loaded_embed_from_ckpt = False
         if (
             spec_model_path
             and os.path.exists(spec_model_path)
             and os.path.exists(config_path)
         ):
             draft_model = DFlashDraftModel(deepcopy(drafter_config))
-            self._load_draft_checkpoint(
+            loaded_embed_from_ckpt = self._load_draft_checkpoint(
                 draft_model, spec_model_path, normalized_state=normalized_state
             )
         else:
             draft_model = DFlashDraftModel(deepcopy(drafter_config))
-        draft_model.load_embedding(target_model_path)
+        from verl_speco.utils.embedding_keys import (
+            should_preserve_checkpoint_embedding,
+        )
+
+        preserve_ckpt_embed = should_preserve_checkpoint_embedding(
+            spec_model_path,
+            loaded_from_checkpoint=loaded_embed_from_ckpt,
+            trains_draft_embeddings=bool(
+                getattr(self, "trains_draft_embeddings", False)
+            ),
+        )
+        self._embedding_loaded_from_checkpoint_preserved = preserve_ckpt_embed
+        if not preserve_ckpt_embed:
+            draft_model.load_embedding(target_model_path)
         draft_model.freeze_embedding()
 
         self.target_lm_head = self._build_target_lm_head(

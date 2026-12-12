@@ -94,6 +94,9 @@ def test_overlay_has_expected_default_drafter_shape() -> None:
     assert drafter.training.dspark_confidence_loss_alpha == 0.0
     assert drafter.training.dspark_l1_loss_alpha == 0.9
     assert drafter.training.collect_hidden_states_from_old_logprob is False
+    assert drafter.training.sync_target_embeddings is False
+    assert drafter.training.sync_target_embeddings_interval == 1
+    assert drafter.training.sync_target_embeddings_row_restricted is False
     assert drafter.vllm.allow_lossy_speculative_sampling is False
     assert drafter.training.allow_sglang_prenorm_last_layer is False
     assert drafter.training.lr == pytest.approx(1e-5)
