@@ -268,6 +268,82 @@ enable those options with this overlay yet. Online drafter training requires
 actor old-logprob inference, so it rejects
 `algorithm.rollout_correction.bypass_mode=true`.
 
+#### vLLM rollout hidden-state collection
+
+The [DSpark GPU example](../examples/run_qwen3-8b_drafter_dspark_vllm_rollout.sh)
+uses verl V1 and vLLM ModelRunnerV2 with TP=2. V1 trainer modes include
+`sync`, `colocate_async` and `separate_async`. Asynchronous capture requires
+`parameter_sync_step=1`, and V1 Bubble Time requires the synchronous trainer.
+
+V1 vLLM rollout capture requires both DSpark hard sampling ratios to be zero.
+Use Actor hidden-state collection for hard sampling. V1 SpecOPD cannot be
+combined with vLLM rollout reference transport. These combinations are rejected
+at startup.
+The worker hooks support ModelRunnerV1 and ModelRunnerV2 where the installed
+vLLM exposes the expected sampler API. Capture requires replicated full-width
+hidden states, and only TP rank zero exports within each replica. Pipeline
+parallel and prefill context parallel capture require size 1. Treat other
+algorithm, version and hardware combinations as requiring separate validation.
+
+Set `training.collect_hidden_states_from_vllm=true` and disable old-logprob
+and SGLang hidden collection. The PPO actor still computes old log probabilities.
+With `training.vllm_capture_reference=true`, set
+`SPECO_CAPTURE_EXPORT_ROOT` to an absolute writable path visible to every
+producer and consumer. For multiple hosts use a shared filesystem. Startup
+creates a run-specific directory with `run.json`.
+
+`training.hidden_state_window_tokens_per_sample` sets the maximum response window
+size. `training.hidden_state_window_min_rows` sets the minimum number of captured
+rows required to keep a sample. The GPU example uses a 512-row window and a
+64-row minimum, so terminal short responses with enough rows can be retained.
+The default minimum is 512 rows.
+
+To check shared-filesystem visibility before co-training across hosts, set
+`SPECO_CAPTURE_EXPORT_ROOT` on each host to the same dedicated shared directory.
+From the repository root, run the writer on host A and pass the printed sample
+ID to the reader on host B.
+
+```bash
+python -m tests.special_sanity.probe_rollout_shared_window write
+python -m tests.special_sanity.probe_rollout_shared_window read SAMPLE_ID
+```
+
+The reader checks the 100-row short window and verifies that ACK releases its
+reservation. This probe exercises storage visibility and recovery on the
+selected hosts. It does not measure co-train throughput.
+
+The worker exports accepted hidden rows into file-backed windows. TransferQueue
+carries the reference. The trainer can prefetch it during actor old-logprob
+compute and, with `training.vllm_capture_pending_policy=defer`, finish
+collection before updating the actor. The consumer validates the sample and
+records its collection outcome before ACK releases the window and reservation.
+Recoverable per-sample export and I/O failures skip the auxiliary drafter sample.
+Version and identity checks still apply.
+
+| Setting | Default and scope |
+| --- | --- |
+| `SPECO_CAPTURE_EXPORT_MAX_BYTES` | 512 MiB per worker for in-flight export |
+| `SPECO_CAPTURE_EXPORT_MAX_PENDING` | 256 per worker. An explicit value counts individual fragments |
+| `SPECO_REFERENCE_MAX_BYTES` | 256 MiB for the run's fixed-window reservations |
+| `SPECO_REFERENCE_SAMPLE_BYTES` | 64 MiB initial per-window reservation when width is unknown |
+| `SPECO_REFERENCE_CHUNK_MAX_BYTES` | 256 MiB for chunk fallback reservations |
+| `SPECO_REFERENCE_PREFETCH_CAPACITY` / `SPECO_REFERENCE_PREFETCH_MAX_BYTES` | 4 tasks / 256 MiB per prefetcher |
+| `training.vllm_capture_gpu_window_max_bytes` | 0. A positive budget enables experimental CUDA V2 DSpark GPU window staging |
+| `SPECO_ASYNC_HEAD_MAX_BYTES` | Disk storage defaults to a 32 GiB per-trainer snapshot cap. Allow room for the next snapshot as well as retained versions. An explicit 0 disables the cap for disk storage. Disk snapshots still check free space before publication. Memory storage requires a positive explicit budget. |
+| `SPECO_ASYNC_HEAD_WRITE_MAX_BYTES` | Size limit for one in-memory snapshot awaiting background disk persistence (default 2 GiB). Zero disables background writes. Busy or oversized writes fall back to synchronous storage. If a background write fails, its in-memory snapshot remains readable and subsequent snapshots use synchronous storage until the failed snapshot is pruned. |
+
+Async target-head snapshots use the system temporary directory (`TMPDIR` on
+Linux). Size it for the retained full heads and the next snapshot. Memory
+storage requires an explicit byte cap. Snapshot installation precedes publication
+so a rollout cannot observe a serving version without its teacher head.
+
+After stopping the associated run and all its writers, recover the specific
+run directory containing `run.json`.
+
+```bash
+python -m verl_speco.integration.rollout_reference --recover-stopped --root /shared/capture/<run-id>
+```
+
 #### DSpark MRV2 Launch Examples
 
 ModelRunnerV2 (MRV2) refers to the rollout engine. The V1 trainer is selected
@@ -364,6 +440,23 @@ actor_rollout_ref.rollout.drafter.enable_drafter_training=True
 actor_rollout_ref.rollout.drafter.model_path=/path/to/drafter
 actor_rollout_ref.rollout.drafter.speculative_algorithm=EAGLE3
 ```
+
+### DSpark response-window sampling
+
+Set `actor_rollout_ref.rollout.drafter.training.dspark_response_window_sampling=true`
+and `packing.enable=false` in the same training config. This option supports
+DSpark. Each anchor sees at most 2,048 context tokens during training, and each
+layer keeps any smaller window from its checkpoint. Serving follows the draft
+checkpoint's attention settings. Use a checkpoint with attention windows at or
+below 2,048 when training and serving must see the same context length. Short
+response windows can use overlapping target blocks when the requested number of
+anchors does not fit at the configured spacing.
+
+For old-logprob capture, enable `collect_hidden_states_from_old_logprob` and set
+`oldlogprob_prefix_context_rows` to 1–2,048. Set
+`hidden_state_window_tokens_per_sample` to at least the prefix rows plus one
+`dspark_block_size` response block. For example, a 2,144-token budget with a
+2,048-token prefix leaves 96 supervised-window rows.
 
 ### DSpark Hard Sampling and Drafter Freeze
 
@@ -463,7 +556,7 @@ Bubble Time runs drafter optimizer steps during idle rollout windows on the
 legacy trainer. Use the [4-GPU Qwen3-8B + DSpark example](../examples/bubble_time/run_qwen3-8b_drafter_dspark_vllm.sh)
 with `SPECO_TRAINING_MODE=bubble`. For the paired synchronous run, set
 `SPECO_TRAINING_MODE=sync` and use a separate `CKPTS_DIR`. Keep the model,
-data, and drafter optimizer quota matched. V1 does not support Bubble Time.
+data, and drafter optimizer quota matched. V1 Bubble Time requires the synchronous trainer.
 See the [Bubble Time guide](bubble_time_drafter_training.md#paired-gpu-example)
 for the launch commands and runtime requirements.
 
