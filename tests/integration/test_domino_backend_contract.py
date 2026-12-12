@@ -114,6 +114,16 @@ def test_domino_forward_computes_top5_accuracy() -> None:
     # over that many tokens must hit at least one target.
     assert top5 >= top1
     assert top5 > 0
+    # The global trainer divides by ce_weighted_token_count, so the exposed
+    # numerator must use the same weights (not the unweighted token count).
+    weighted_tokens = diagnostics["ce_weighted_token_count"]
+    assert float(weighted_tokens) > 0
+    torch.testing.assert_close(
+        diagnostics["local_ploss_sum"],
+        diagnostics["domino_final_loss"] * weighted_tokens,
+        rtol=1e-5,
+        atol=1e-5,
+    )
 
 
 def test_domino_forward_passes_dense_mask_off_cuda(monkeypatch) -> None:

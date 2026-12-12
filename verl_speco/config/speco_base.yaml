@@ -412,6 +412,8 @@ actor_rollout_ref:
         # CPU snapshots of size V * H * dtype_bytes (e.g. 152k * 4096 * 2B
         # ~= 1.25 GiB per bf16 snapshot, ~= 2.5 GiB at limit=2; smaller when
         # row_restricted=true). Monitor via drafter/embed_snapshot_host_bytes.
+        # For synchronous DSpark old-logprob replay, set sample_last_n_steps
+        # to 0 before enabling this. Replay stores heads but not embeddings.
         sync_target_embeddings: false
         # Sync Actor embeddings every N global steps when enabled (>= 1).
         # Startup semantics for interval > 1: the first eligible step

@@ -112,6 +112,7 @@ from verl_speco.integration.vllm_runtime import (
 from verl_speco.rl_insight_bridge import trace_state as _rl_insight_trace_state
 from verl_speco.trainer.bubble_profiler import inject_bubble_metrics
 from verl_speco.trainer.collection_config import resolve_oldlogprob_window_train_rows
+from verl_speco.trainer.data_buffer import dspark_history_window
 from verl_speco.trainer.hard_sample_selection import partition_hard_candidates
 from verl_speco.trainer.standalone_resume import parse_bool_setting
 from verl_speco.trainer.scheduler import (
@@ -4744,12 +4745,82 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             # pending prefetch; the post-actor gate checks readiness separately.
             return {"drafter/target_lm_head_synced": 0}
         self._speco_set_drafter_global_step()
+        if self._speco_dspark_history_enabled():
+            # The collection step already exported its pre-update head.
+            return {}
         metrics, pending = self._speco_start_target_lm_head_weight_sync(training_plan)
         self._pending_target_lm_head_sync = pending
         emb_enabled = getattr(self, "_speco_target_embedding_sync_enabled", None)
         if callable(emb_enabled) and emb_enabled():
             metrics.update(self._speco_sync_target_embeddings_weight(training_plan))
         return metrics
+
+    def _speco_dspark_history_enabled(self) -> bool:
+        return bool(dspark_history_window(self._speco_drafter_config()))
+
+    def _speco_capture_dspark_history_head(self) -> dict[str, Any]:
+        """Snapshot the same actor revision used by this step's old-logprob forward."""
+        if (
+            self._speco_dspark_history_enabled()
+            and not getattr(self, "_speco_drafter_frozen", False)
+            and self._speco_has_collected_drafter_samples_this_step()
+            and self._speco_last_collected_step == int(self.global_steps)
+        ):
+            # Export and acknowledge the immutable head before PPO can
+            # mutate the actor, including on collection-only steps.
+            capture_metrics: dict[str, Any] = {}
+            try:
+                head_metrics, pending_head = (
+                    self._speco_start_target_lm_head_weight_sync(
+                        history_capture=True, capture_metrics=capture_metrics
+                    )
+                )
+                if pending_head is not None:
+                    head_metrics.update(
+                        self._speco_finish_target_lm_head_weight_sync(pending_head)
+                    )
+            except Exception as exc:
+                capacity_errors = (
+                    ray.exceptions.ObjectStoreFullError,
+                    ray.exceptions.OutOfDiskError,
+                )
+                if not isinstance(exc, capacity_errors) and not (
+                    isinstance(exc, ray.exceptions.RayError)
+                    and isinstance(getattr(exc, "cause", None), capacity_errors)
+                ):
+                    if capture_metrics.get("drafter/history_head_rotated_versions"):
+                        logger.warning(
+                            "DSpark head publication failed after history rotation: %s",
+                            capture_metrics,
+                            exc_info=True,
+                        )
+                    raise
+                logger.warning(
+                    "Ray object store could not publish DSpark head", exc_info=True
+                )
+                head_metrics = {"drafter/history_head_capacity_skipped": 1}
+            head_metrics.update(capture_metrics)
+            if head_metrics.get("drafter/history_head_capacity_skipped"):
+                version = int(self.global_steps)
+                removed = self._ray_get_if_needed(
+                    self._require_speco_worker_group().discard_dspark_history_version(
+                        version
+                    )
+                )
+                logger.warning(
+                    "Skipping DSpark history version %s: head admission failed, "
+                    "discarded current samples=%s, rotated rank samples=%s",
+                    version,
+                    removed,
+                    head_metrics.get("drafter/history_head_rotated_rank_samples", 0),
+                )
+                return {**head_metrics, "drafter/target_lm_head_synced": 0}
+            if not head_metrics.get("drafter/target_lm_head_synced"):
+                raise RuntimeError(
+                    f"DSpark history: no teacher head exported for RL step {self.global_steps}"
+                )
+            return head_metrics
+        return {}
 
     def _speco_gate_bubble_quota_topup(
         self, plan: TrainingPlan
@@ -6831,9 +6902,250 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         global_step_buckets = [source_step for _ in range(target_sync_bucket_count)]
         return payload_buckets, global_step_buckets, target_sync_bucket_count
 
+    def _speco_can_publish_dspark_history_head(
+        self,
+        new_bytes: int,
+        *,
+        shared_snapshot: bool,
+        rotate: bool = False,
+        metrics: dict[str, Any] | None = None,
+    ) -> bool:
+        """Budget head snapshots per node and optionally retire idle versions."""
+        group = self._require_speco_worker_group()
+        records = self._ray_get_if_needed(group.get_dspark_history_head_usage())
+        workers = [record for record in (records or []) if record is not None]
+        if not workers:
+            return False
+        owner_node = ray.get_runtime_context().get_node_id()
+        shared_by_node: dict[str, dict[int, int]] = {owner_node: {}}
+        private_by_node: dict[str, dict[int, int]] = {}
+        ranks_by_node: dict[str, int] = {}
+        protected: set[int] = set()
+        for record in workers:
+            node_id = record["node_id"]
+            local = shared_by_node.setdefault(node_id, {})
+            private = private_by_node.setdefault(node_id, {})
+            ranks_by_node[node_id] = ranks_by_node.get(node_id, 0) + 1
+            protected.update(record.get("protected_versions", ()))
+            for version, size, shared in record["versions"]:
+                if shared:
+                    local[version] = max(local.get(version, 0), size)
+                    owner = shared_by_node[owner_node]
+                    owner[version] = max(owner.get(version, 0), size)
+                else:
+                    private[version] = private.get(version, 0) + size
+
+        capacities = {
+            node["NodeID"]: int(node["Resources"].get("object_store_memory", 0))
+            for node in ray.nodes()
+            if node["Alive"]
+        }
+
+        # Reserve half of each store for other Ray objects (rollout, etc.).
+        # This is a head budget, not an atomic reservation of live free space.
+        def fits(excluded: set[int]) -> bool:
+            return all(
+                sum(size for v, size in shared.items() if v not in excluded)
+                + sum(
+                    size
+                    for v, size in private_by_node.get(node_id, {}).items()
+                    if v not in excluded
+                )
+                + new_bytes * (1 if shared_snapshot else ranks_by_node.get(node_id, 0))
+                <= capacities.get(node_id, 0) // 2
+                for node_id, shared in shared_by_node.items()
+            )
+
+        if fits(set()):
+            return True
+        if not rotate:
+            return False
+        # Retirement removes the version on every worker. For a rank-local
+        # incoming head, preserve versions with any shared copy on any node.
+        shared_versions = shared_by_node[owner_node]
+        candidates = {
+            version
+            for record in workers
+            for version, _, _ in record["versions"]
+            if version < int(self.global_steps)
+            and version not in protected
+            and (shared_snapshot or version not in shared_versions)
+        }
+        # Do not discard useful samples if even all eligible versions cannot
+        # make the new one fit.
+        if not candidates or not fits(candidates):
+            parked = sorted(
+                {
+                    (record["node_id"], *source)
+                    for record in workers
+                    if (source := record.get("parked_head")) is not None
+                }
+            )
+            if parked:
+                logger.warning(
+                    "DSpark history budget rejected step=%s with parked restore "
+                    "sources (node, version, bytes)=%s",
+                    self.global_steps,
+                    parked,
+                )
+                if metrics is not None:
+                    metrics["drafter/history_head_stale_parked_node_versions"] = len(
+                        {
+                            (record["node_id"], source[0])
+                            for record in workers
+                            if record.get("parked_head_outside_buffer")
+                            and (source := record.get("parked_head")) is not None
+                        }
+                    )
+            return False
+        victims: set[int] = set()
+        for version in sorted(candidates):
+            victims.add(version)
+            if fits(victims):
+                break
+        versions = tuple(sorted(victims))
+        ready = (
+            self._ray_get_if_needed(
+                group.retire_dspark_history_versions(
+                    versions, check_only=True, rank_local_only=not shared_snapshot
+                )
+            )
+            or []
+        )
+        if sum(result is True for result in ready) != len(workers) or any(
+            result is False for result in ready
+        ):
+            if metrics is not None:
+                metrics["drafter/history_head_rotation_preflight_rejected"] = 1
+            return False
+        try:
+            results = (
+                self._ray_get_if_needed(
+                    group.retire_dspark_history_versions(
+                        versions, rank_local_only=not shared_snapshot
+                    )
+                )
+                or []
+            )
+        except ray.exceptions.RayError:
+            logger.exception(
+                "DSpark history retirement ACK failed for versions %s", versions
+            )
+            raise
+        retired = [result for result in results if isinstance(result, dict)]
+        retired_versions = {
+            version for result in retired for version in result["retired_versions"]
+        }
+        removed_samples = sum(result["removed_samples"] for result in retired)
+        partial = len(retired) != len(workers) or any(
+            result is False for result in results
+        )
+        if metrics is not None:
+            metrics["drafter/history_head_rotated_versions"] = len(retired_versions)
+            metrics["drafter/history_head_rotated_rank_samples"] = removed_samples
+            metrics["drafter/history_head_rotation_partial"] = int(partial)
+        log_rotation = logger.warning if partial else logger.info
+        log_rotation(
+            "DSpark history capacity rotation versions=%s rank_samples=%s acknowledgements=%s/%s",
+            versions,
+            removed_samples,
+            len(retired),
+            len(workers),
+        )
+        # Retirement reclaims storage before dispatch and cannot be rolled back.
+        # Recheck once without retiring any more history, even after a partial ACK.
+        fits_after_rotation = self._speco_can_publish_dspark_history_head(
+            new_bytes, shared_snapshot=shared_snapshot, metrics=metrics
+        )
+        if not fits_after_rotation:
+            if metrics is not None:
+                metrics["drafter/history_head_rotation_readmission_failed"] = 1
+            logger.warning(
+                "DSpark history rotation could not admit the new head: "
+                "retired_versions=%s discarded_rank_samples=%s",
+                sorted(retired_versions),
+                removed_samples,
+            )
+        return fits_after_rotation
+
+    def _speco_prepare_dspark_history_head(
+        self, payload: dict[str, Any], metrics: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        weight = payload.get("weight")
+        indices = payload.get("row_indices")
+        referenced = "target_head_ref" in payload
+        if not referenced and "head_wire" in payload:
+            from verl_speco.integration.tensor_wire import decode_cpu_tensors
+
+            weight = decode_cpu_tensors(payload["head_wire"])["weight"]
+        packable = (
+            not referenced
+            and isinstance(weight, torch.Tensor)
+            # pack_target_head_reference() calls .numpy(); a graph-tracked
+            # tensor would raise outside the capacity error handling.
+            and not weight.requires_grad
+            and weight.device.type == "cpu"
+            and weight.dtype == torch.bfloat16
+            and weight.ndim == 2
+            and weight.is_contiguous()
+            and indices is None
+        )
+        if referenced:
+            size = int(payload.get("head_payload_bytes") or 0)
+        elif isinstance(weight, torch.Tensor):
+            size = weight.nbytes
+            if weight.device.type == "cpu":
+                # Cover both direct CPU tensors and tensors decoded from
+                # head_wire: both are materialized in the driver process.
+                metrics["drafter/history_head_driver_tensor_bytes"] = size
+            if isinstance(indices, torch.Tensor):
+                size += indices.numel() * 8
+            elif isinstance(indices, (list, tuple)):
+                size += len(indices) * 8
+        else:
+            raise ValueError("Missing DSpark historical teacher head weight")
+        if size <= 0:
+            if not referenced:
+                raise ValueError("Missing byte size for DSpark historical teacher head")
+            metrics["drafter/history_head_reference_size_unavailable"] = 1
+            logger.warning(
+                "Skipping DSpark history reference without positive "
+                "head_payload_bytes at step=%s",
+                self.global_steps,
+            )
+            return None
+        shared_snapshot = referenced or packable
+        metrics["drafter/history_head_rank_local_transport"] = int(not shared_snapshot)
+        if not self._speco_can_publish_dspark_history_head(
+            size,
+            shared_snapshot=shared_snapshot,
+            rotate=True,
+            metrics=metrics,
+        ):
+            if not shared_snapshot:
+                metrics["drafter/history_head_rank_local_capacity_skipped"] = 1
+            return None
+        if packable:
+            from verl_speco.integration.rollout_publish import (
+                pack_target_head_reference,
+            )
+
+            payload = {**payload, "weight": weight}
+            payload.pop("head_wire", None)
+            payload = pack_target_head_reference(payload, int(self.global_steps))
+        elif not shared_snapshot:
+            logger.warning(
+                "DSpark history step=%s using rank-local target head transport",
+                self.global_steps,
+            )
+        return {**payload, "require_target_head_ack": True}
+
     def _speco_start_target_lm_head_weight_sync(
         self,
         training_plan: TrainingPlan | None = None,
+        *,
+        history_capture: bool = False,
+        capture_metrics: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         sync_started = time.perf_counter()
         required_version = getattr(training_plan, "required_target_version", None)
@@ -7172,7 +7484,18 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 )
             return metrics, None
 
-        if (
+        if history_capture:
+            if capture_metrics is None:
+                capture_metrics = {}
+            payload = self._speco_prepare_dspark_history_head(payload, capture_metrics)
+            if payload is None:
+                return {
+                    **capture_metrics,
+                    "drafter/history_head_capacity_skipped": 1,
+                }, None
+            # A packed payload no longer needs the driver-side export tensor.
+            del payloads, payload_refs
+        elif (
             training_cfg.get("collect_hidden_states_from_vllm", False)
             and not self._speco_rollout_idle_worker_enabled()
             and int(getattr(self, "parameter_sync_step", 1)) > 1
@@ -7194,7 +7517,6 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             source = getattr(self, "_speco_rollout_collected_target", None)
             if source is None or source[0] != int(self.global_steps):
                 return {"drafter/target_lm_head_snapshot_cached": 1}, None
-
         metrics, pending = self._speco_dispatch_target_lm_head_payload(
             payload,
             sync_started=sync_started,
@@ -7203,6 +7525,8 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             source_vocab_size=source_vocab_size,
             target_worker_ids=target_worker_ids,
         )
+        if capture_metrics is not None:
+            metrics.update(capture_metrics)
         if bubble_prefetch:
             metrics.update(
                 {
@@ -7650,15 +7974,21 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 else {"fallback_reason": "worker_metadata_missing"},
             )
         referenced = isinstance(payload, dict) and "target_head_ref" in payload
-        if referenced and not self._speco_rollout_idle_worker_enabled():
-            raise RuntimeError("Reference head dispatch is restricted to Bubble")
-        if referenced and (
-            target_version is None
-            or payload.get("target_version") != int(target_version)
-        ):
-            raise RuntimeError(
-                "Bubble target head reference does not match its quota version"
-            )
+        if referenced:
+            bubble = self._speco_rollout_idle_worker_enabled()
+            if not bubble and not self._speco_dspark_history_enabled():
+                raise RuntimeError(
+                    "Target head references require Bubble or DSpark history"
+                )
+            if target_version is None and not bubble:
+                target_version = int(self.global_steps)
+            if target_version is None or payload.get("target_version") != int(
+                target_version
+            ):
+                version_kind = "quota" if bubble else "history"
+                raise RuntimeError(
+                    f"Target head reference does not match its {version_kind} version"
+                )
         # Reconstructing supervision from last hidden states requires a fresh
         # target head for every drafter backend. Stage the payload on CPU while
         # the actor updates, then apply it when the drafter activates.
@@ -7718,7 +8048,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             payload_arg, global_step=global_step_arg
         )
         dispatch_elapsed = time.perf_counter() - dispatch_started
-        if referenced:
+        if referenced and self._speco_rollout_idle_worker_enabled():
             logger.warning(
                 "[BubbleTime] target_head_reference_dispatched: target_version=%s "
                 "workers=%s bytes=%s driver_tensor_materialized=0 submit_s=%.4f",
@@ -7760,6 +8090,8 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             "pre_dispatch_elapsed": dispatch_started - sync_started,
             "defer_device_apply": defer_device_apply,
             "target_worker_ids": target_worker_ids,
+            "require_target_head_ack": isinstance(payload, dict)
+            and bool(payload.get("require_target_head_ack", False)),
         }
         return metrics, pending
 
@@ -7822,7 +8154,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
 
         wait_started = time.perf_counter()
         acknowledgements = self._ray_get_if_needed(pending.get("refs"))
-        if self._speco_rollout_idle_worker_enabled():
+        if self._speco_rollout_idle_worker_enabled() or pending.get(
+            "require_target_head_ack"
+        ):
             self._speco_validate_target_lm_head_acks(
                 acknowledgements,
                 pending.get("target_version", pending.get("global_step")),
@@ -10626,6 +10960,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             collection_outcome = getattr(self, "_speco_last_collection_outcome", None)
             if isinstance(collection_outcome, CollectionOutcome):
                 metrics.update(collection_outcome.metrics())
+            metrics.update(self._speco_capture_dspark_history_head())
             if self._speco_rollout_idle_worker_enabled():
                 # Advance an already-finished previous prefetch before deciding
                 # whether the current collected version needs a new one. This
@@ -10651,6 +10986,12 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             if training_plan is None:
                 raise RuntimeError(
                     "Drafter before-actor-update event returned no training plan"
+                )
+            if training_plan.launch and self._speco_dspark_history_enabled():
+                # A collection interval can leave this step without new data.
+                # Historical groups verify their exact heads worker-side.
+                training_plan = dataclasses.replace(
+                    training_plan, required_target_version=None
                 )
             metrics.update(before_actor_event.metrics or {})
             self._speco_log_drafter_training_plan(training_plan, metrics)

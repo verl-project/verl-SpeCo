@@ -195,6 +195,27 @@ def test_config_parsing_planning_and_lora_fail_fast():
     sync_mod.validate_target_embedding_sync_actor_compatibility(disabled_lora_cfg)
 
 
+@pytest.mark.parametrize("driver", [True, False])
+def test_embedding_sync_rejects_dspark_history_replay(driver):
+    training = {
+        "sync_target_embeddings": True,
+        "use_data_buffer": True,
+        "collect_hidden_states_from_old_logprob": True,
+        "sample_last_n_steps": 2,
+    }
+    drafter = {"speculative_algorithm": "DSPARK", "training": training}
+    worker = {"rollout": {"drafter": drafter}}
+    config = {"actor_rollout_ref": worker} if driver else worker
+
+    with pytest.raises(ValueError, match="DSpark history replay"):
+        sync_mod.validate_target_embedding_sync_actor_compatibility(config)
+
+    training["sync_target_embeddings"] = False
+    sync_mod.validate_target_embedding_sync_actor_compatibility(config)
+    training.update(sync_target_embeddings=True, sample_last_n_steps=0)
+    sync_mod.validate_target_embedding_sync_actor_compatibility(config)
+
+
 def test_specopd_rejects_sync_target_embeddings():
     cfg = {
         "actor_rollout_ref": {

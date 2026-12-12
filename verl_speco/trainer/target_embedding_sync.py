@@ -35,6 +35,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
+from verl_speco.trainer.data_buffer import dspark_history_window
 from verl_speco.utils.embedding_keys import (
     CANONICAL_EMBEDDING_PARAM_NAMES,
     is_embedding_param_name,
@@ -168,18 +169,20 @@ def validate_target_embedding_sync_actor_compatibility(
     sync_config: TargetEmbeddingSyncConfig | None = None,
 ) -> None:
     """Fail-fast on actor configurations incompatible with embedding sync."""
+    drafter = _cfg_get_nested(config, ("actor_rollout_ref", "rollout", "drafter"))
+    if drafter is None:
+        drafter = _cfg_get_nested(config, ("rollout", "drafter"))
     cfg = sync_config
     if cfg is None:
-        training_cfg = _cfg_get_nested(
-            config, ("actor_rollout_ref", "rollout", "drafter", "training"), None
-        )
-        if training_cfg is None:
-            training_cfg = _cfg_get_nested(
-                config, ("rollout", "drafter", "training"), None
-            )
-        cfg = parse_target_embedding_sync_config(training_cfg)
+        cfg = parse_target_embedding_sync_config(_cfg_get(drafter, "training"))
     if not cfg.enabled:
         return
+    if dspark_history_window(drafter):
+        raise ValueError(
+            "sync_target_embeddings is incompatible with DSpark history replay: "
+            "only the teacher head is captured per version. Set sample_last_n_steps=0 "
+            "or disable sync_target_embeddings."
+        )
     if actor_uses_lora(config):
         raise ValueError(
             "sync_target_embeddings is incompatible with LoRA actors "

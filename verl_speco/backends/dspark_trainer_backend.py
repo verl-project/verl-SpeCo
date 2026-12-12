@@ -34,6 +34,7 @@ from verl_speco.backends.dflash_trainer_backend import (
 from verl_speco.backends.lk_loss import (
     adaptive_hybrid_loss_components,
     negative_log_acceptance_loss,
+    negative_log_overlap_loss,
 )
 from verl_speco.backends.target_hidden import gather_aligned_target_hidden
 from verl_speco.integration.oldlogprob_prefix_alignment import (
@@ -743,30 +744,43 @@ class DSparkTrainingModel(DFlashTrainingModel):
                         "DSpark LK loss requires draft logits or log probabilities"
                     )
                 temperature = self.lk_temperature
-                draft_lk_probs = torch.softmax(draft_logit_proxy / temperature, dim=-1)
-                target_lk_probs = torch.softmax(
-                    target_logits.float() / temperature, dim=-1
-                )
-                if self.lk_loss_type == "adaptive_hybrid":
-                    acceptance, forward_kl, tv = adaptive_hybrid_loss_components(
-                        draft_lk_probs,
-                        target_lk_probs,
-                        target_lk_probs,
-                    )
-                    diagnostic_count = diagnostic_count + float(end - start)
-                    acceptance_sum = acceptance_sum + acceptance.sum()
-                    forward_kl_sum = forward_kl_sum + forward_kl.sum()
-                    tv_sum = tv_sum + tv.sum()
-                    weighted_forward_kl_sum = (
-                        weighted_forward_kl_sum + (forward_kl * weights_chunk).sum()
-                    )
-                    weighted_tv_sum = weighted_tv_sum + (tv * weights_chunk).sum()
-                else:
-                    lk_loss = negative_log_acceptance_loss(
-                        draft_lk_probs,
-                        target_lk_probs,
+                if self.lk_loss_type == "neg_log_overlap":
+                    with torch.no_grad():
+                        target_lk_log_probs = F.log_softmax(
+                            target_logits.float() / temperature, dim=-1
+                        )
+                    lk_loss = negative_log_overlap_loss(
+                        F.log_softmax(draft_logit_proxy / temperature, dim=-1),
+                        target_lk_log_probs,
                     )
                     lk_sum = lk_sum + (lk_loss * weights_chunk).sum()
+                else:
+                    draft_lk_probs = torch.softmax(
+                        draft_logit_proxy / temperature, dim=-1
+                    )
+                    target_lk_probs = torch.softmax(
+                        target_logits.float() / temperature, dim=-1
+                    )
+                    if self.lk_loss_type == "adaptive_hybrid":
+                        acceptance, forward_kl, tv = adaptive_hybrid_loss_components(
+                            draft_lk_probs,
+                            target_lk_probs,
+                            target_lk_probs,
+                        )
+                        diagnostic_count = diagnostic_count + float(end - start)
+                        acceptance_sum = acceptance_sum + acceptance.sum()
+                        forward_kl_sum = forward_kl_sum + forward_kl.sum()
+                        tv_sum = tv_sum + tv.sum()
+                        weighted_forward_kl_sum = (
+                            weighted_forward_kl_sum + (forward_kl * weights_chunk).sum()
+                        )
+                        weighted_tv_sum = weighted_tv_sum + (tv * weights_chunk).sum()
+                    else:
+                        lk_loss = negative_log_acceptance_loss(
+                            draft_lk_probs,
+                            target_lk_probs,
+                        )
+                        lk_sum = lk_sum + (lk_loss * weights_chunk).sum()
 
             if confidence_enabled:
                 # The head must predict the acceptance the *served* proposal
@@ -979,6 +993,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
         target_hidden_is_raw: bool = False,
         hidden_source: Optional[str] = None,
         opd_trace: Optional[torch.Tensor] = None,
+        capture_sample_coverage: bool = False,
         next_token_ids: Optional[torch.Tensor] = None,
         next_token_loss_mask: Optional[torch.Tensor] = None,
         preselected_anchor_positions: Optional[torch.Tensor] = None,
@@ -990,6 +1005,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
         preselected_ce_scale: Optional[torch.Tensor] = None,
         preselected_restricted_vocab: Optional[torch.Tensor] = None,
         specopd_batch: Optional[dict] = None,
+        dpace_anchor_count: Optional[torch.Tensor] = None,
         *,
         preselected_selector_scale: Optional[torch.Tensor] = None,
     ):
@@ -1397,11 +1413,32 @@ class DSparkTrainingModel(DFlashTrainingModel):
             )
             ce_active_weights = active_weights
             if self.per_position_loss_weight == "dpace":
+                if dpace_anchor_count is not None and (
+                    not torch.is_tensor(dpace_anchor_count)
+                    or dpace_anchor_count.numel() != 1
+                    or dpace_anchor_count.device != device
+                    or not bool(torch.isfinite(dpace_anchor_count).all())
+                    or not bool((dpace_anchor_count >= 0).all())
+                ):
+                    raise ValueError("Invalid D-PACE sequence anchor count")
+                weight_anchor_count = dpace_anchor_count
+                if weight_anchor_count is None and document_ids is not None:
+                    block_loss_valid = torch.zeros_like(base_loss_mask)
+                    block_loss_valid.view(-1)[active_mask] = finite_loss.to(
+                        block_loss_valid.dtype
+                    )
+                    weight_anchor_count = self._dpace_document_anchor_counts(
+                        anchor_positions,
+                        block_loss_valid.gt(0).any(dim=-1),
+                        document_ids,
+                        dtype=base_loss_mask.dtype,
+                    )
                 ce_weight_mask = self._dpace_weight_mask(
                     per_token_ce=active_loss,
                     finite_loss=finite_loss,
                     active_mask=active_mask,
                     base_loss_mask=base_loss_mask,
+                    sequence_anchor_count=weight_anchor_count,
                 )
                 ce_active_weights = ce_weight_mask.reshape(-1)[active_mask]
             active_loss_weights = ce_active_weights * finite_loss.to(
@@ -1716,6 +1753,24 @@ class DSparkTrainingModel(DFlashTrainingModel):
             diagnostics["vat/ce_loss"] = (
                 local_ploss_sum / local_ce_den.clamp_min(1e-6)
             ).detach()
+
+        if capture_sample_coverage:
+            with torch.no_grad():
+                rows = torch.arange(bsz, device=device).view(bsz, 1)
+                if document_ids is None:
+                    anchor_sample_ids = rows.expand_as(anchor_positions)
+                else:
+                    anchor_sample_ids = document_ids.gather(
+                        1, anchor_positions.clamp(max=seq_len - 1)
+                    )
+                if active_targets.numel() > 0:
+                    sample_ids = anchor_sample_ids.unsqueeze(-1).expand_as(eval_mask)
+                    active_sample_ids = sample_ids.reshape(-1)[active_mask][
+                        active_loss_weights > 0
+                    ]
+                    diagnostics["active_sample_indices"] = active_sample_ids.unique()
+                else:
+                    diagnostics["active_sample_indices"] = rows.reshape(-1)[:0]
         return (
             loss,
             accuracy,
@@ -2509,9 +2564,12 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             "preselected_lk_scale",
             "preselected_ce_scale",
             "preselected_restricted_vocab",
+            "dpace_anchor_count",
         ):
             if key in batch:
                 anchor_kwargs[key] = batch[key]
+        if batch.get("capture_sample_coverage"):
+            target_norm_kwargs["capture_sample_coverage"] = True
         loss, accuracy, loss_pp, acc_pp, count_pp, diagnostics = model(
             input_ids=batch["input_ids"],
             hidden_states_list=hidden_states_list,
@@ -2537,6 +2595,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             if "preselected_ce_scale" in batch
             else loss * local_num_tokens,
             "local_num_tokens": local_num_tokens,
+            "active_sample_indices": diagnostics.get("active_sample_indices"),
             "v_weight": 0.0,
             "p_weight": 1.0,
             "accuracy": accuracy.detach(),
