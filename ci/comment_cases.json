@@ -50,5 +50,6 @@
   "gpu-dflash-opd-v1-separate-async": "examples/run_qwen3-4b-opd_v1_drafter_dflash_separate_async_vllm.sh",
   "gpu-dspark-opd-v1": "examples/run_qwen3-8b-opd_v1_drafter_dspark_vllm.sh",
   "gpu-dspark-opd-v1-colocate-async": "examples/run_qwen3-4b-opd_v1_drafter_dspark_colocate_async_vllm.sh",
-  "gpu-dspark-opd-v1-separate-async": "examples/run_qwen3-4b-opd_v1_drafter_dspark_separate_async_vllm.sh"
+  "gpu-dspark-opd-v1-separate-async": "examples/run_qwen3-4b-opd_v1_drafter_dspark_separate_async_vllm.sh",
+  "gpu-dspark-rar": "examples/run_qwen3-8b_rar_drafter_dspark_vllm.sh"
 }
