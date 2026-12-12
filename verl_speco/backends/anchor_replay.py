@@ -254,6 +254,8 @@ def select_replay_anchors(
             # policy == "uniform": keep the uniform sampler output unchanged.
             continue
 
+        if trace_plan is None:
+            raise ValueError("RAR trace plan is missing for a row marked as traced")
         trace_row = trace_plan[row]  # [seq, 3]
         # Random quota: draw uniformly from the valid uniform-sampler slots.
         valid_slots = torch.nonzero(keep[row], as_tuple=True)[0]

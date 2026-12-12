@@ -3,6 +3,7 @@
 - Status: Draft
 - Authors: verl-SpeCo maintainers
 - Created: 2026-12-06
+- Last updated: 2026-12-12
 - Target release: TBD (post v0.2.1)
 - Duplicate-work check: completed via public API + web (see §14); re-run with `gh`
   once `GITHUB_TOKEN` is valid.

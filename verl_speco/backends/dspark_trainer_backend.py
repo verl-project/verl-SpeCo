@@ -1169,11 +1169,12 @@ class DSparkTrainingModel(DFlashTrainingModel):
         # Anchors must point at a real context row (the hidden states may be one
         # row shorter than the label sequence when a trailing label token exists).
         rar_selection = None
+        rar_config = getattr(self, "rar_config", None)
         if self.opd_objective is not None:
             anchor_positions, block_keep_mask, observed, visible, rejected = (
                 self.opd_objective.plan(anchor_positions, block_keep_mask, opd_trace)
             )
-        elif getattr(self, "rar_config", None) is not None:
+        elif rar_config is not None:
             # Rollout Anchor Replay: replace uniform anchors with recorded
             # rollout anchors while keeping the standard DSpark loss below.
             from verl_speco.backends.anchor_replay import select_replay_anchors
@@ -1182,7 +1183,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 anchors=anchor_positions,
                 keep=block_keep_mask,
                 trace_plan=opd_trace,
-                cfg=self.rar_config,
+                cfg=rar_config,
                 seq_len=seq_len,
             )
             anchor_positions = selection.anchors
