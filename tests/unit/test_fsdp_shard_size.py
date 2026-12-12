@@ -151,6 +151,7 @@ def test_ddp_build_moves_model_before_wrapping_with_non_null_mesh(monkeypatch) -
     trainer = _trainer(training={"strategy": "ddp"})
     trainer.config.rollout.drafter = OmegaConf.create({"training": {"strategy": "ddp"}})
     trainer.rollout_dp_rank = 0
+    trainer.model = None
     trainer._pending_target_lm_head_weight = None
     trainer.fsdp_device_mesh = object()
     trainer.runtime_device = torch.device("cpu")
