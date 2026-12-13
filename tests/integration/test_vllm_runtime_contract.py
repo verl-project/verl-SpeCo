@@ -1181,6 +1181,19 @@ def test_vllm_wake_refreshes_block_tables_only_for_kv_cache(tags, expected):
     assert events == expected
 
 
+def test_vllm_wake_rejects_incompatible_block_table_api():
+    class Worker(SpecoVLLMColocateWorkerExtension):
+        def wake_up(self, tags=None):
+            return "ready"
+
+    worker = Worker()
+    worker.model_runner = SimpleNamespace(
+        block_tables=SimpleNamespace(init_block_table_layout_tensors=lambda device: None)
+    )
+    with pytest.raises(RuntimeError, match="Incompatible vLLM KV-cache wake hook"):
+        worker.wake_up(tags=["kv_cache"])
+
+
 def test_vllm_level1_wake_keeps_online_draft_revision(monkeypatch) -> None:
     extension, _, _ = _revision_runtime_extension()
     extension._speco_draft_runtime_revision = 3

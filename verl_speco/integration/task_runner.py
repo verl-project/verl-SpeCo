@@ -338,7 +338,8 @@ class SpecoTaskRunner(_TaskRunnerBase):
                             raise AttributeError("hook assignment did not take effect")
                     except (AttributeError, TypeError) as exc:
                         raise RuntimeError(
-                            "Unable to attach Uni-Agent rollout error hook to the replay buffer"
+                            "Unable to attach Uni-Agent rollout error hook to "
+                            f"{type(replay_buffer).__qualname__}.check_rollout_errors"
                         ) from exc
             # Keep drafter activation and the first real async decode outside
             # trainer.fit(), so step 1 measures training work rather than lazy

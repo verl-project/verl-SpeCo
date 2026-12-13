@@ -113,6 +113,16 @@ def validate_v1_training_config(config) -> None:
         rollout = config.actor_rollout_ref.rollout
         actor = config.actor_rollout_ref.actor
         correction = config.algorithm.get("rollout_correction", {}) or {}
+        if (training.get("packing") or {}).get("enable", False):
+            raise ValueError(
+                "Ascend rollout windows require training.packing.enable=false"
+            )
+        if os.getenv("SPECO_VLLM_ACCEPTANCE_SHM_DIR") and not training.get(
+            "rollout_hidden_node_local", False
+        ):
+            raise ValueError(
+                "SPECO_VLLM_ACCEPTANCE_SHM_DIR requires rollout_hidden_node_local=true"
+            )
         if (
             str(drafter.get("speculative_algorithm", "")).upper() != "DSPARK"
             or mode != "colocate_async"

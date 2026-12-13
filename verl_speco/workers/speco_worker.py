@@ -2125,8 +2125,10 @@ class SpecoWorker(Worker):
             if check_only:
                 return True
             cached = set(versions).intersection(snapshots)
+            # Only this locked capacity rotation may evict a head still in
+            # the rolling window. Normal sample eviction preserves that head.
             removed_samples = sum(
-                self.discard_dspark_history_version(version, retire_snapshot=True)
+                self._discard_history_samples(version, retire_snapshot=True)
                 for version in versions
             )
             return {
@@ -2180,20 +2182,20 @@ class SpecoWorker(Worker):
         }
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def discard_dspark_history_version(
-        self, version: int, *, retire_snapshot: bool = False
-    ):
+    def discard_dspark_history_version(self, version: int):
         trainer = self.trainer
         if not self.in_drafter_train_group or not getattr(
             trainer, "dspark_history_window", 0
         ):
             return 0
+        return self._discard_history_samples(version, retire_snapshot=False)
+
+    def _discard_history_samples(self, version: int, *, retire_snapshot: bool) -> int:
+        trainer = self.trainer
         removed = trainer.data_buffer.discard_target_version(version)
         if removed:
             trainer._mark_buffer_changed()
         if retire_snapshot:
-            # Capacity rotation has checked protection under the reclaim lock.
-            # Remove this snapshot even if the rolling window would retain it.
             trainer._target_lm_head_snapshots.pop(version, None)
         trainer._prune_dspark_history_heads()
         return removed

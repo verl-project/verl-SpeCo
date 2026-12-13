@@ -26,6 +26,27 @@ from verl_speco.trainer.v1 import rollout_window_spool as spool
 from verl_speco.trainer.v1.rollout_hidden_sample import token_digest, verified_sample
 
 
+@pytest.mark.parametrize("packing", [True, False])
+def test_rolling_windows_reject_incompatible_storage(monkeypatch, packing):
+    from omegaconf import OmegaConf
+    from verl_speco.trainer.v1.training_config import validate_v1_training_config
+
+    monkeypatch.setenv("SPECO_VLLM_ACCEPTANCE_SHM_DIR", "/dev/shm/test")
+    config = OmegaConf.from_dotlist([
+        "actor_rollout_ref.rollout.name=vllm",
+        "actor_rollout_ref.rollout.drafter.enable=true",
+        "actor_rollout_ref.rollout.drafter.enable_drafter_training=true",
+        "actor_rollout_ref.rollout.drafter.training.collect_hidden_states_from_rollout=true",
+        f"actor_rollout_ref.rollout.drafter.training.packing.enable={packing}",
+        "actor_rollout_ref.actor.policy_loss.loss_mode=vanilla",
+        "algorithm.rollout_correction.bypass_mode=false",
+        "trainer.v1.trainer_mode=colocate_async",
+    ])
+    message = "packing.enable=false" if packing else "rollout_hidden_node_local=true"
+    with pytest.raises(ValueError, match=message):
+        validate_v1_training_config(config)
+
+
 def test_late_rollout_window_keeps_its_source_step_and_teacher_head():
     from verl_speco.trainer.base_trainer import DrafterBaseTrainer
     from verl_speco.trainer.data_buffer import DataBuffer, dspark_history_window

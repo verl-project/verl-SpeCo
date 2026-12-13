@@ -464,6 +464,7 @@ def test_dspark_history_rotation_keeps_protected_head(
         "verl_speco/workers/speco_worker.py", "SpecoWorker",
         {
             "_dspark_protected_head_versions", "retire_dspark_history_versions",
+            "_discard_history_samples",
             "discard_dspark_history_version", "get_dspark_history_head_usage",
         }, ray=ray_api,
     )

@@ -1,6 +1,6 @@
 # Uni-Agent V1 rollout window prefetch on Ascend
 
-Last updated: 12/11/2026
+Last updated: 12/13/2026
 
 This opt-in DSpark recipe uses two Ascend A3 nodes with 16 dies each,
 Actor TP4/PP1/CP2 and vLLM-Ascend TP4. The reference deployment uses
@@ -46,7 +46,14 @@ collect_interval_steps: 1
 training_interval_steps: 2
 hidden_state_window_tokens_per_sample: 2144
 hidden_state_window_min_rows: 16
+packing:
+  enable: false
 dspark_block_size: 16
+dspark_max_window: 2145
+step: 1
+lr: 5.0e-5
+fsdp_shard_size: 4
+park_hccl_after_drafter_training: true
 dspark_collect_samples_per_step: 80
 max_collect_samples_per_step_per_replica: 20
 max_collect_tokens_per_step_per_replica: 51220
@@ -56,6 +63,23 @@ npu_publish_numpy_transport: true
 draft_update_shm_ack_timeout_s: 180
 draft_update_weights_bucket_megabytes: 256
 ```
+
+For the reference checkpoint, set `drafter.rollout.spec_verify_tokens=7`.
+Its training block has 16 positions. Allow one extra position beyond the
+2,144 captured rows for the shifted labels. Set the following variables
+in the driver and all Ray workers, using a fresh job ID for both paths.
+
+```bash
+export SPECO_ONLINE_ROLLOUT_HIDDEN_DIR="/tmp/speco-${JOB_ID:?}/windows"
+export SPECO_ONLINE_ROLLOUT_HIDDEN_ROWS=2144
+export SPECO_ONLINE_ROLLOUT_HIDDEN_INTERVAL=1
+export SPECO_ONLINE_ROLLOUT_HIDDEN_MAX_SESSIONS=10
+export SPECO_VLLM_ACCEPTANCE_SHM_DIR="/dev/shm/speco-${JOB_ID:?}"
+```
+
+Set `drafter.vllm.acceptance_sidecar_enabled=false` for these node-local
+counters. Each node needs its own writable shared-memory mount visible to
+the local rollout and collection processes. Do not share it across nodes.
 
 ## What to verify
 
@@ -70,10 +94,11 @@ With `sample_last_n_steps=1`, samples from the current and preceding step
 can participate in a two-step update. Each sample uses the teacher head
 for its source revision. Check `drafter/rollout_hidden_collected` and
 `timing_s/green_spool_verify_tail`, then check `drafter/trained` and
-`drafter/published` on the first scheduled update. For step-level
-acceptance length, keep `drafter.vllm.acceptance_sidecar_enabled` enabled
-in both the trainer and worker settings and provide a shared, run-specific
-`trainer.default_local_dir` for the counters.
+`drafter/published` on the first scheduled update. With enough eligible windows,
+step 2 trains and publishes revision 1. Verify the worker commits on both
+nodes and check that the following rollout uses that revision. For this
+TP4 layout, expect eight reporting replicas across the job. Treat partial
+counter coverage as missing data when comparing acceptance length.
 
 This integration builds on Chen Runping's work in
 [#115](https://github.com/verl-project/verl-SpeCo/pull/115).

@@ -6220,6 +6220,21 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
                 block_tables = getattr(runner, "block_tables", None)
                 refresh = getattr(block_tables, "init_block_table_layout_tensors", None)
                 if callable(refresh):
+                    # Extension methods can lack a Python signature. Let those
+                    # run, and preserve errors raised inside a supported hook.
+                    try:
+                        signature = inspect.signature(refresh)
+                    except (ValueError, TypeError):
+                        signature = None
+                    if signature is not None:
+                        try:
+                            signature.bind()
+                        except TypeError as exc:
+                            raise RuntimeError(
+                                "Incompatible vLLM KV-cache wake hook: expected "
+                                "init_block_table_layout_tensors() without arguments, "
+                                f"got {signature}"
+                            ) from exc
                     refresh()
             wakes_weights = tags is None or "weights" in tags
             if not wakes_weights:
