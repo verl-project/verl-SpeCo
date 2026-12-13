@@ -30,6 +30,11 @@ class WindowStore:
         if node_local:
             torch.set_num_threads(1)
 
+    def acceptance_counts(self, directory):
+        from verl_speco.integration.acceptance_memory import read_counts
+
+        return ray.get_runtime_context().get_node_id(), read_counts(directory)
+
     def index(self, revisions, sessions):
         output = defaultdict(list)
         for order, revision in enumerate(revisions):

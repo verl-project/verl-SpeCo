@@ -1657,7 +1657,13 @@ def _record_vllm_worker_spec_decode_output(
     if getattr(worker, "_speco_spec_decode_total_drafts", 0) > before:
         # Publish once per completed model batch, including its final tail.
         # Throttling every 32 requests loses the tail of short/last batches.
-        _write_vllm_spec_decode_sidecar(worker)
+        directory = os.environ.get("SPECO_VLLM_ACCEPTANCE_SHM_DIR")
+        if directory:
+            from verl_speco.integration.acceptance_memory import publish_counts
+
+            publish_counts(worker, directory)
+        else:
+            _write_vllm_spec_decode_sidecar(worker)
 
 
 def _observe_vllm_worker_output(worker: Any, scheduler_output: Any, output: Any) -> Any:

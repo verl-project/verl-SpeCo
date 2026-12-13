@@ -3145,6 +3145,12 @@ class SpecoV1Mixin(V1BubbleMixin):
     def _speco_v1_spec_decode_sidecar_metrics(self) -> dict[str, float]:
         """Read cumulative EngineCore counters when RequestOutput has no stats."""
 
+        shm = os.environ.get("SPECO_VLLM_ACCEPTANCE_SHM_DIR")
+        if shm:
+            from verl_speco.integration.acceptance_memory import step_metrics
+
+            return step_metrics(self, shm)
+
         from verl_speco.integration.vllm_runtime import (
             _drafter_config_from_config,
             _vllm_acceptance_sidecar_enabled,

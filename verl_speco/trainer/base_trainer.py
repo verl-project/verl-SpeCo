@@ -943,7 +943,7 @@ class DrafterBaseTrainer:
         return (
             self.park_hccl_after_drafter_training
             and device_name == "npu"
-            and self._drafter_strategy() == "veomni"
+            and self._drafter_strategy() in ("veomni", "fsdp2")
             and getattr(self.backend, "model_type", None) == "dspark"
         )
 
@@ -953,11 +953,22 @@ class DrafterBaseTrainer:
         if not self._should_park_drafter_hccl() or not dist.is_initialized():
             return
 
+        started = time.perf_counter()
+        fsdp2 = self._drafter_strategy() == "fsdp2"
+        # Use the drafter WORLD as the common barrier across overlapping
+        # HSDP, SP and DP groups. Preserve the original VeOmni path.
+        candidates = [dist.group.WORLD] if fsdp2 else []
+        mesh = self.fsdp_device_mesh
+        if mesh is not None:
+            if fsdp2 and mesh.ndim > 1:
+                dims = mesh.mesh_dim_names or range(mesh.ndim)
+                candidates.extend(mesh.get_group(dim) for dim in dims)
+            else:
+                candidates.append(mesh.get_group())
+
         groups: list[Any] = []
         for group in (
-            self.fsdp_device_mesh.get_group()
-            if self.fsdp_device_mesh is not None
-            else None,
+            *candidates,
             self.training_process_group,
             self.data_parallel_process_group,
         ):
@@ -971,11 +982,15 @@ class DrafterBaseTrainer:
         for group in groups:
             get_backend = getattr(group, "_get_backend", None)
             if not callable(get_backend):
+                if fsdp2:
+                    raise RuntimeError("FSDP2 HCCL park: missing group backend API")
                 return
             backend = get_backend(npu_device)
             delete_store_key = getattr(backend, "_delete_tcpstore_key", None)
             abort_hccl = getattr(backend, "abort_hccl_comm", None)
             if not callable(delete_store_key) or not callable(abort_hccl):
+                if fsdp2:
+                    raise RuntimeError("FSDP2 HCCL park: missing HCCL release API")
                 return
             group_backends.append((delete_store_key, abort_hccl))
 
@@ -985,6 +1000,15 @@ class DrafterBaseTrainer:
         if hasattr(self.device_module, "synchronize"):
             self.device_module.synchronize()
 
+        def free_mib():
+            try:
+                return int(self.device_module.mem_get_info()[0] // (1024 * 1024))
+            except Exception:
+                return -1
+
+        if fsdp2:
+            rank = dist.get_rank()
+            free_before = free_mib()
         for delete_store_key, abort_hccl in group_backends:
             delete_store_key()
             abort_hccl("speco drafter idle")
@@ -993,6 +1017,18 @@ class DrafterBaseTrainer:
             self.device_module.synchronize()
         if hasattr(self.device_module, "empty_cache"):
             self.device_module.empty_cache()
+
+        if fsdp2:
+            logger.warning(
+                "[speco timing] drafter_hccl_park_s=%.3f rank=%s groups=%s "
+                "rl_step=%s free_before_mib=%s free_after_mib=%s",
+                time.perf_counter() - started,
+                rank,
+                len(groups),
+                getattr(self, "current_rl_step", None),
+                free_before,
+                free_mib(),
+            )
 
     def _offload_optimizer_state_to_cpu(self) -> None:
         if self.optimizer is None or not self.optimizer.state:

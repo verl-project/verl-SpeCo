@@ -1805,6 +1805,7 @@ class SpecoWorker(Worker):
             self.last_global_step = global_step
             self.trainer.clear_pending_publish_state_dict()
             self.trainer.increment_rl_step(global_step)
+            self._rebind_expired_dspark_parked_head()
         if report_rollout_windows:
             return self.replica_rank, self.trainer.get_training_data_stats()[
                 "eligible_samples"
@@ -2021,6 +2022,63 @@ class SpecoWorker(Worker):
             )
         return acknowledge(result)
 
+    def _rebind_expired_dspark_parked_head(self) -> None:
+        """Keep the rolling window's heads available when a restore source expires."""
+        trainer = self.trainer
+        if (
+            not getattr(trainer, "dspark_history_window", 0)
+            or not getattr(trainer, "_ascend_rollout_windows", False)
+            or getattr(trainer, "_bubble_time_enabled", False)
+        ):
+            return
+        with self._reclaim_control_lock():
+            parked = trainer._parked_target_lm_head_source
+            old_version = getattr(trainer, "_parked_target_lm_head_version", None)
+            oldest = max(1, trainer.current_rl_step - trainer.dspark_history_window)
+            if (
+                parked is None
+                or old_version is None
+                or old_version >= oldest
+                or getattr(self, "_active_drafter_training_plan_id", None) is not None
+                or getattr(self, "_prepared_training_plan_id", None) is not None
+                or old_version in getattr(trainer, "_dspark_training_versions", ())
+                or any(
+                    item.get("target_version") == old_version
+                    for item in trainer.data_buffer.get_all_data()
+                )
+            ):
+                return
+            for version in sorted(trainer._target_lm_head_snapshots, reverse=True):
+                if not oldest <= version <= trainer.current_rl_step:
+                    continue
+                snapshot = trainer._target_lm_head_snapshots[version]
+                weight = snapshot["weight"]
+                if (
+                    snapshot["row_indices"] is not None
+                    or weight.shape != parked.shape
+                    or weight.device.type != "cpu"
+                    or weight.dtype != parked.dtype
+                ):
+                    continue
+                # The backend weight is still on meta. Point its restore metadata
+                # at a full, immutable snapshot that the training window already
+                # needs. Normal head selection still checks the exact version.
+                trainer._parked_target_lm_head_source = weight
+                trainer._parked_target_lm_head_version = version
+                trainer._parked_target_lm_head_shared = snapshot.get("shared", False)
+                if trainer._applied_target_lm_head_weight_step == old_version:
+                    trainer._applied_target_lm_head_weight_step = version
+                trainer._prune_dspark_history_heads()
+                if self.is_drafter_group_leader:
+                    logger.warning(
+                        "SPECO_DSPARK_PARKED_HEAD_REBOUND step=%s replica=%s from=%s to=%s",
+                        trainer.current_rl_step,
+                        self.replica_rank,
+                        old_version,
+                        version,
+                    )
+                return
+
     def _dspark_protected_head_versions(self) -> set[int]:
         trainer = self.trainer
         protected = set(getattr(trainer, "_dspark_training_versions", ()))
@@ -2068,7 +2126,8 @@ class SpecoWorker(Worker):
                 return True
             cached = set(versions).intersection(snapshots)
             removed_samples = sum(
-                self.discard_dspark_history_version(version) for version in versions
+                self.discard_dspark_history_version(version, retire_snapshot=True)
+                for version in versions
             )
             return {
                 "retired_versions": tuple(sorted(cached.difference(snapshots))),
@@ -2121,7 +2180,9 @@ class SpecoWorker(Worker):
         }
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def discard_dspark_history_version(self, version: int):
+    def discard_dspark_history_version(
+        self, version: int, *, retire_snapshot: bool = False
+    ):
         trainer = self.trainer
         if not self.in_drafter_train_group or not getattr(
             trainer, "dspark_history_window", 0
@@ -2130,6 +2191,10 @@ class SpecoWorker(Worker):
         removed = trainer.data_buffer.discard_target_version(version)
         if removed:
             trainer._mark_buffer_changed()
+        if retire_snapshot:
+            # Capacity rotation has checked protection under the reclaim lock.
+            # Remove this snapshot even if the rolling window would retain it.
+            trainer._target_lm_head_snapshots.pop(version, None)
         trainer._prune_dspark_history_heads()
         return removed
 

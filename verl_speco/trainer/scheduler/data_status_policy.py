@@ -27,12 +27,21 @@ class ConservativeTrainingDataStatusPolicy:
             ),
             default=None,
         )
+        # Empty ranks still constrain batch capacity below. A rank with
+        # no sample and no reported version has no version to compare.
+        versioned_statuses = [
+            s
+            for s in statuses
+            if s.trainable_samples > 0
+            or s.data_version is not None
+            or s.newest_sample_step is not None
+        ]
         data_versions = [
             s.data_version if s.data_version is not None else s.newest_sample_step
-            for s in statuses
+            for s in versioned_statuses
         ]
         data_version_consistent = all(
-            s.data_version_consistent for s in statuses
+            s.data_version_consistent for s in versioned_statuses
         ) and all(version == data_versions[0] for version in data_versions)
         worker_snapshots: dict[str, dict[str, object]] = {}
         for s in statuses:
@@ -74,7 +83,9 @@ class ConservativeTrainingDataStatusPolicy:
             ),
             target_version_consistent=target_version_consistent,
             # Worker preflight compares the plan with each worker's snapshot.
-            data_version=data_versions[0] if data_version_consistent else None,
+            data_version=data_versions[0]
+            if data_version_consistent and data_versions
+            else None,
             data_version_consistent=data_version_consistent,
             buffer_version=min(s.buffer_version for s in statuses),
             worker_snapshots=worker_snapshots,
