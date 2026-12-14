@@ -36,6 +36,11 @@ def token_digest(tokens):
     return hashlib.sha256(np.asarray(tokens, dtype="<u4").tobytes()).hexdigest()
 
 
+def window_supervision_start(start: int, prompt: int) -> int:
+    """Use captured prompt rows, or a full prefix for a late response window."""
+    return prompt if start < prompt else start + PREFIX_ROWS
+
+
 def verified_sample(
     payload, ids, loss_mask, *, session, step, rows, width, min_version
 ):
@@ -85,13 +90,13 @@ def verified_sample(
 
     mask = loss_mask[start : start + count + 1].bool()
     anchors = mask.unfold(0, BLOCK_ROWS + 1, 1).all(dim=-1)
-    earliest = max(prompt - start, PREFIX_ROWS if start else 0)
+    earliest = window_supervision_start(start, prompt) - start
     anchors[:earliest] = False
     candidates = torch.nonzero(anchors).flatten()
     if candidates.numel() == 0:
         return None, "no_complete_block_or_prefix"
     first_anchor = int(candidates[0])
-    context_start = first_anchor - min(PREFIX_ROWS, start + first_anchor)
+    context_start = max(0, first_anchor - PREFIX_ROWS)
     context_end = min(count, first_anchor + RESPONSE_ROWS)
     retained_hidden = hidden[:, context_start:context_end]
     if not bool(torch.isfinite(retained_hidden).all()):

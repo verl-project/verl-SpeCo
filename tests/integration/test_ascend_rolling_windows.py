@@ -76,15 +76,16 @@ def test_late_rollout_window_keeps_its_source_step_and_teacher_head():
 
 
 @pytest.mark.parametrize(
-    ("other_source", "other_collection", "expected"),
+    ("step", "other_source", "other_collection", "expected"),
     [
-        (2, 3, "training_ready"),
-        (3, 3, "training_ready"),
-        (2, 2, "inconsistent_data_version"),
+        (2, 1, 1, "training_ready"),
+        (4, 3, 4, "training_ready"),
+        (4, 4, 4, "training_ready"),
+        (4, 3, 2, "inconsistent_data_version"),
     ],
 )
-def test_rollout_schedule_compares_collection_steps_across_replicas(
-    other_source, other_collection, expected
+def test_rollout_schedule_compares_collection_cycles_across_replicas(
+    step, other_source, other_collection, expected
 ):
     from verl_speco.trainer.base_trainer import DrafterBaseTrainer
     from verl_speco.trainer.data_buffer import DataBuffer
@@ -101,18 +102,21 @@ def test_rollout_schedule_compares_collection_steps_across_replicas(
         )
         trainer.backend = SimpleNamespace(model_type="dspark")
         trainer._ascend_rollout_windows = True
-        trainer.current_rl_step = 3
+        trainer.current_rl_step = step
         trainer.dspark_history_window = 1
-        trainer._target_lm_head_snapshots = {2: {}, 3: {}}
-        trainer._target_lm_head_weight_step = 3
+        trainer._target_lm_head_snapshots = {step - 1: {}, step: {}}
+        trainer._target_lm_head_weight_step = step
         trainer.collected_data = []
-        trainer.batch_size = 2
+        trainer.batch_size = 8
         trainer.buffer_version = 1
         trainer.use_data_buffer = True
         trainer.data_buffer = DataBuffer()
-        trainer.data_buffer.update_rl_step(2)
-        trainer.data_buffer.add_batch({"target_version": 2, "global_step": 2})
-        trainer.data_buffer.update_rl_step(3)
+        trainer.data_buffer.update_rl_step(step - 1)
+        for _ in range(9):
+            trainer.data_buffer.add_batch(
+                {"target_version": step - 1, "global_step": min(step - 1, collection)}
+            )
+        trainer.data_buffer.update_rl_step(step)
         trainer.data_buffer.add_batch(
             {"target_version": source, "global_step": collection}, source_step=source
         )
@@ -124,7 +128,9 @@ def test_rollout_schedule_compares_collection_steps_across_replicas(
         return TrainingDataStatus.from_mapping(dict(result, worker_id=str(rank)))
 
     aggregate = ConservativeTrainingDataStatusPolicy().aggregate(
-        [status(0, 2, 3), status(1, other_source, other_collection)], global_step=3
+        [status(i, other_source, other_collection) for i in range(7)]
+        + [status(7, step, step)],
+        global_step=step,
     )
     decision = IntervalAndBufferTrigger().should_train(
         SimpleNamespace(
@@ -138,8 +144,8 @@ def test_rollout_schedule_compares_collection_steps_across_replicas(
     )
     assert decision.reason == expected
     if expected == "training_ready":
-        assert aggregate.data_version == 3
-        assert all(s["data_version"] == 3 for s in aggregate.worker_snapshots.values())
+        assert aggregate.data_version == step
+        assert all(s["data_version"] == step for s in aggregate.worker_snapshots.values())
 
 
 def test_rolling_windows_preserve_late_positions_and_admit_one_per_session_first(
@@ -489,3 +495,133 @@ def test_rolling_npu_weight_wire_compacts_strided_bf16():
     assert decoded.is_contiguous()
     assert decoded.dtype == weight.dtype
     torch.testing.assert_close(decoded, weight, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(("dp", "pp"), [(1, 2), (2, 1)])
+def test_fsdp2_hccl_park_rejects_partial_world_before_group_creation(monkeypatch, dp, pp):
+    from omegaconf import OmegaConf
+    from verl_speco.workers import speco_worker
+
+    worker = SimpleNamespace(
+        _training_group_initialized=False,
+        _ensure_process_group_initialized=lambda: None,
+        rollout_tp=2,
+        rollout_dp=dp,
+        device_name="npu",
+        config=OmegaConf.create(
+            {
+                "rollout": {
+                    "pipeline_model_parallel_size": pp,
+                    "drafter": {
+                        "speculative_algorithm": "DSPARK",
+                        "training": {
+                            "strategy": "fsdp2",
+                            "park_hccl_after_drafter_training": True,
+                        },
+                    },
+                },
+            }
+        ),
+    )
+    monkeypatch.setattr(speco_worker.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(speco_worker.dist, "get_world_size", lambda: 4)
+    monkeypatch.setattr(
+        speco_worker,
+        "build_drafter_training_device_mesh",
+        lambda *_: pytest.fail(
+            "created a training mesh before rejecting partial world"
+        ),
+    )
+    with pytest.raises(
+        ValueError, match="FSDP2 drafter HCCL parking requires all global ranks"
+    ):
+        speco_worker.SpecoWorker._ensure_training_group_initialized(worker)
+
+
+def test_prefix_cache_hit_exports_and_verifies_short_response(tmp_path, monkeypatch):
+    from collections import Counter
+    from contextlib import nullcontext
+
+    from verl_speco.integration import vllm_rolling_window_capture as capture
+    from verl_speco.trainer.v1.rollout_hidden_memory import read_window
+
+    window_exporter = capture.WindowExporter
+
+    class CPUExporter:
+        busy = False
+
+        def __init__(self, window, *, flush):
+            self.host = window.payload()
+            self.flush = flush
+
+        def publish(self, window, path, metadata):
+            exporter = object.__new__(window_exporter)
+            exporter.device = torch.device("cpu")
+            exporter.device_module = SimpleNamespace(device=lambda _: nullcontext())
+            exporter.copy_done = SimpleNamespace(synchronize=lambda: None)
+            exporter.host = self.host
+            exporter.flush = self.flush
+            exporter._finish(path, metadata)
+            return True
+
+    monkeypatch.setattr(capture, "WindowExporter", CPUExporter)
+    prompt, cache_hit, response = 4096, 3968, 256
+    ids = torch.arange(prompt + response, dtype=torch.int32)
+    session = "session-sample-0-rollout-0-" + "0" * 32
+    collector = object.__new__(capture.RolloutCollector)
+    collector.metadata = {"request": (session, 1, prompt, token_digest(ids[:prompt]))}
+    collector.revision = 1
+    collector.interval = 1
+    collector.capacity = 8
+    collector.hidden_size = 1
+    collector.directory = tmp_path
+    collector.flush = False
+    collector.stats = Counter()
+    collector.completed = Counter()
+    collector.slots = [capture.Slot()]
+    collector.submitted_requests = set()
+    collector.max_windows = 2
+
+    def capture_rows(start, end, prefilling):
+        positions = torch.arange(start, end)
+        values = torch.ones((end - start, 1), dtype=torch.bfloat16)
+        batch = SimpleNamespace(
+            req_ids=["request"],
+            num_draft_tokens=0,
+            query_start_loc_np=[0, end - start],
+            num_computed_tokens_np=[start],
+            is_prefilling_np=[prefilling],
+            input_ids=ids[start:end],
+            positions=positions,
+            num_tokens=end - start,
+        )
+        collector.run(
+            batch,
+            values,
+            [values] * 5,
+            ids[start + 1 : end + 1][None],
+            [end - start],
+            [0],
+            0,
+        )
+
+    capture_rows(cache_hit, prompt, True)
+    for start in range(prompt, prompt + 96, 8):
+        capture_rows(start, start + 8, False)
+    collector.forget("request")
+    payload = read_window(next(tmp_path.rglob("*.shm")))
+    assert payload["start_position"] == cache_hit
+    assert payload["input_ids"].numel() == 128 + 96
+    sample, reason = verified_sample(
+        payload,
+        ids,
+        torch.arange(ids.numel()) >= prompt,
+        session=session,
+        step=2,
+        rows=2144,
+        width=1,
+        min_version=1,
+    )
+    assert reason is None
+    assert sample["hidden_states"].shape == (6, 224, 1)
+    assert sample["speco_window_loss_mask"][0, :128].sum() == 0

@@ -7874,9 +7874,9 @@ class DrafterBaseTrainer:
         ]
         data_version = max(sample_steps, default=None)
         if not bubble and getattr(self, "_ascend_rollout_windows", False):
-            # Late windows keep their teacher revision in step. Compare the
-            # collection step across replicas, even when their revisions differ.
-            data_version = max(
+            # Odd-step collection and even-step top-ups feed the same update.
+            # The buffer version still identifies each worker's exact snapshot.
+            collection_step = max(
                 (
                     int(item["global_step"])
                     if item.get("global_step") is not None
@@ -7885,6 +7885,8 @@ class DrafterBaseTrainer:
                 ),
                 default=None,
             )
+            if collection_step is not None:
+                data_version = collection_step + collection_step % 2
         trainable_valid_tokens = 0
         for item in trainable_data:
             loss_tokens = item.get("loss_tokens")

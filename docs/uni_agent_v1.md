@@ -84,14 +84,16 @@ the local rollout and collection processes. Do not share it across nodes.
 ## What to verify
 
 Each session supplies at most two windows with disjoint supervision spans.
-A window retains up to 2,048 prefix rows and 96 response rows. The trainer
+A window retains up to 2,048 prefix rows and 96 response rows. On a prefix-cache
+hit, it uses the contiguous prompt hidden rows computed after the hit. The trainer
 checks the prompt digest, token IDs, labels and target revision against the
 committed trajectory. Node-local Ray workers validate windows while the
 Actor computes PPO old log probabilities. The trainer admits one window
 per session before filling spare capacity with second windows.
 
 With `sample_last_n_steps=1`, samples from the current and preceding step
-can participate in a two-step update. Each sample uses the teacher head
+can participate in a two-step update. Replicas can supply windows collected
+on either step of that update. Each sample uses the teacher head
 for its source revision. Check `drafter/rollout_hidden_collected` and
 `timing_s/green_spool_verify_tail`, then check `drafter/trained` and
 `drafter/published` on the first scheduled update. With enough eligible windows,
@@ -99,6 +101,9 @@ step 2 trains and publishes revision 1. Verify the worker commits on both
 nodes and check that the following rollout uses that revision. For this
 TP4 layout, expect eight reporting replicas across the job. Treat partial
 counter coverage as missing data when comparing acceptance length.
+
+With FSDP2 on Ascend, HCCL parking requires all global ranks to participate
+in drafter training. Set rollout PP and DP to 1 to enable parking.
 
 This integration builds on Chen Runping's work in
 [#115](https://github.com/verl-project/verl-SpeCo/pull/115).

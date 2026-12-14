@@ -670,6 +670,22 @@ class SpecoWorker(Worker):
             rollout_dp=self.rollout_dp,
             rollout_pp=self.config.rollout.pipeline_model_parallel_size,
         )
+        drafter = self.config.rollout.drafter
+        if (
+            self.device_name == "npu"
+            and str(_config_get(drafter, "speculative_algorithm", "")).upper()
+            == "DSPARK"
+            and drafter.training.get("park_hccl_after_drafter_training", False)
+            and sum(map(len, rollout_layout.replica_training_ranks)) < world_size
+        ):
+            from verl_speco.trainer.base_trainer import resolve_drafter_strategy
+
+            if resolve_drafter_strategy(self.config) == "fsdp2":
+                raise ValueError(
+                    "FSDP2 drafter HCCL parking requires all global ranks to train. "
+                    "Set rollout PP and DP to 1, or disable "
+                    "park_hccl_after_drafter_training."
+                )
         self.num_rollout_replicas = rollout_layout.num_replicas
 
         self.global_publish_leader_rank = (

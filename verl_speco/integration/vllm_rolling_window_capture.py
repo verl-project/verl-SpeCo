@@ -37,6 +37,7 @@ from verl_speco.trainer.v1.rollout_hidden_sample import (
     SESSION_RE,
     WINDOWS_PER_SESSION,
     token_digest,
+    window_supervision_start,
 )
 
 logger = logging.getLogger(__name__)
@@ -185,9 +186,7 @@ class WindowExporter:
         missing = (~self.host["present"]).nonzero().flatten()
         count = int(missing[0]) if missing.numel() else self.host["present"].numel()
         start = metadata["start_position"]
-        earliest_anchor = max(
-            metadata["prompt_length"], start + (PREFIX_ROWS if start else 0)
-        )
+        earliest_anchor = window_supervision_start(start, metadata["prompt_length"])
         if count < earliest_anchor - start + BLOCK_ROWS:
             return
         payload = {
@@ -418,7 +417,7 @@ class RolloutCollector:
                 start = max(0, prompt - PREFIX_ROWS, computed)
                 if computed + count <= start:
                     continue
-                earliest_anchor = max(prompt, start + (PREFIX_ROWS if start else 0))
+                earliest_anchor = window_supervision_start(start, prompt)
                 rows = earliest_anchor + RESPONSE_ROWS - start
                 slot = next(
                     (
