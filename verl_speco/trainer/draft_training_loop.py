@@ -439,7 +439,7 @@ def _standalone_recipe(
         "logits_coverage_mask_min_ratio",
         "logits_coverage_mask_require_top1",
     }
-    prefixes = (
+    prefixes: tuple[str, ...] = (
         "dspark_",
         "dflash_",
         "dflash2_",

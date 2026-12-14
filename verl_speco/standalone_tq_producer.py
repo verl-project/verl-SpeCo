@@ -54,6 +54,7 @@ from verl_speco.producer.input_reader import (
 )
 from verl_speco.producer.metrics import ProducerDiagnostics, producer_window_metrics
 from verl_speco.producer.target_config import (
+    resolve_local_num_hidden_layers,
     resolve_num_hidden_layers_from_config,
     resolve_strict_local_num_hidden_layers,
 )

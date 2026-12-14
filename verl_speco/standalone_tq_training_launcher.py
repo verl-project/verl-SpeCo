@@ -53,7 +53,10 @@ from verl_speco.draft_train_launcher import (
 from verl_speco.integration.oldlogprob_layer_ids import (
     resolve_drafter_hidden_states_layout,
 )
-from verl_speco.producer.target_config import resolve_strict_local_num_hidden_layers
+from verl_speco.producer.target_config import (
+    resolve_local_num_hidden_layers,
+    resolve_strict_local_num_hidden_layers,
+)
 from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
 
 
