@@ -192,16 +192,6 @@ async def run_prepared_epoch_training(
                 "Prepared tokenizer/template differs from training tokenizer"
             )
 
-        configured_window = training.get("prepare_token_config")
-        if configured_window:
-            expected_window = dict(configured_window)
-            if online:
-                expected_window.setdefault("preserve_prompt_context", True)
-                expected_window.setdefault("response_feature_budget", True)
-            if expected_window != dataset.metadata.get("preprocessing", {}).get(
-                "token_config"
-            ):
-                raise ValueError("Prepared token-window settings differ from training")
         contract = {
             "algorithm": algorithm,
             "target_model_id": target,

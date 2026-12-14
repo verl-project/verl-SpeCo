@@ -81,8 +81,6 @@ def main(argv=None):
         ),
     ):
         default_value = os.getenv(env)
-        if default_value is None and key == "max_sequence_length":
-            default_value = "8192"
         parser.add_argument(
             "--" + flag, dest=key, type=value_type, default=default_value
         )
@@ -104,7 +102,11 @@ def main(argv=None):
         parser.error("Specify dataset or export TRAIN_FILE")
     if args.output is None:
         args.output = args.dataset.resolve().parent / f"{args.dataset.stem}_prepared"
-    if args.num_workers is None and os.getenv("PREPARE_NUM_WORKERS"):
+    if (
+        args.mode == "online"
+        and args.num_workers is None
+        and os.getenv("PREPARE_NUM_WORKERS")
+    ):
         args.num_workers = int(os.environ["PREPARE_NUM_WORKERS"])
     try:
         tokenizer, config = None, None
@@ -132,6 +134,7 @@ def main(argv=None):
             value = getattr(args, key)
             if value is not None:
                 config[key] = value
+        config.setdefault("max_sequence_length", 8192)
         # Match standalone epoch training's full-context feature window.
         if config:
             config.setdefault("preserve_prompt_context", True)

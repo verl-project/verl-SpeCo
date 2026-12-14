@@ -245,6 +245,9 @@ def test_epoch_resume_matches_continuous_optimizer_and_lr(tmp_path, monkeypatch,
     resumed.optimizer_steps_total = state["step"]
     config.actor_rollout_ref.rollout.drafter.model_path = str(checkpoint)
     active["interrupt"] = False
+    config.actor_rollout_ref.rollout.drafter.training.prepare_token_config = {
+        "max_sequence_length": 1, "min_supervised_tokens": 999
+    }
     result = asyncio.run(
         run_prepared_epoch_training(config, resumed, epochs, rank=0, world_size=1)
     )

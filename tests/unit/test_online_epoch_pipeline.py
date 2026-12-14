@@ -624,3 +624,11 @@ def test_online_auto_cache_uses_prepared_window(tmp_path, monkeypatch):
     reused = configure_epoch_pipeline(producer, consumer, [])
     assert reused.dataset.lengths == schedule.dataset.lengths
     assert reused.dataset.fingerprint == schedule.dataset.fingerprint
+
+
+def test_fresh_dsv4_epoch_uses_backend_block_default(tmp_path, monkeypatch):
+    producer, consumer, _ = setup(tmp_path, monkeypatch, budget=96)
+    for config in (producer, consumer):
+        config.actor_rollout_ref.rollout.drafter.speculative_algorithm = "DSV4_DSPARK"
+    schedule = configure_epoch_pipeline(producer, consumer, [])
+    assert schedule.planner.config.alignment == 6

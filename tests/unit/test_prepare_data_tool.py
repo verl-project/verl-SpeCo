@@ -487,3 +487,26 @@ def test_saved_filter_counts_real_discontinuous_mask(dataset):
             mode="saved_hidden",
             token_config={"max_sequence_length": 0, "min_supervised_tokens": 3},
         )
+
+
+def test_offline_cli_ignores_online_worker_environment(dataset, monkeypatch):
+    from verl_speco.data.prepare_cli import main
+
+    root, _ = dataset
+    monkeypatch.setenv("PREPARE_NUM_WORKERS", "8")
+    main([str(root), "--mode", "saved_hidden", "--output", str(root / "offline-cli")])
+    assert (root / "offline-cli" / "metadata.json").is_file()
+
+
+def test_cli_default_does_not_override_token_config(dataset, monkeypatch):
+    from verl_speco.data.prepare_cli import main
+
+    root, _ = dataset
+    monkeypatch.delenv("PRODUCER_MAX_SEQUENCE_LENGTH", raising=False)
+    config = root / "options.json"
+    config.write_text(json.dumps({"max_sequence_length": 4}))
+    output = root / "configured-cli"
+    main([str(root), "--mode", "saved_hidden", "--token-config", str(config),
+          "--output", str(output), "--num-workers", "1"])
+    metadata = json.loads((output / "metadata.json").read_text(encoding="utf-8"))
+    assert metadata["preprocessing"]["token_config"]["max_sequence_length"] == 4

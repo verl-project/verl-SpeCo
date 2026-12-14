@@ -270,7 +270,7 @@ def configure_epoch_pipeline(producer_config, consumer_config, overrides):
     draft_path = str(drafter.get("model_path") or "").strip()
     config_path = Path(draft_path) / "config.json" if draft_path else None
     algorithm = str(drafter.get("speculative_algorithm", "DSPARK")).lower()
-    defaults = {"dspark": 7, "dflash": 16, "dflash2": 8, "eagle3": 16}
+    defaults = {"dspark": 7, "dsv4_dspark": 6, "dflash": 16, "dflash2": 8, "eagle3": 16}
     block_size = int(
         training.get(f"{algorithm}_block_size", defaults.get(algorithm, 16))
     )
