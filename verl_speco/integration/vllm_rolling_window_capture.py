@@ -208,6 +208,15 @@ class WindowExporter:
             logger.exception("SPECO prefix window write failed")
 
 
+@dataclass(frozen=True)
+class CaptureRequest:
+    session: str
+    revision: int
+    prompt: int
+    digest: str
+    max_tokens: int | None
+
+
 @dataclass
 class Slot:
     request_id: str | None = None
@@ -256,7 +265,8 @@ class RolloutCollector:
         if self.rows != MAX_WINDOW_ROWS or min(self.interval, self.max_windows) < 1:
             raise ValueError("Invalid SPECO prefix window capture settings")
         self.metadata = {}
-        self.completed = Counter()
+        # The producer budgets files. Only the trainer sees committed trajectories.
+        self.exported = Counter()
         self.stats = Counter()
         self.submitted_requests = set()
         self.revision = -1
@@ -282,16 +292,17 @@ class RolloutCollector:
             for slot in self.slots:
                 slot.clear()
             self.metadata.clear()
-            self.completed.clear()
+            self.exported.clear()
             self.stats.clear()
             self.submitted_requests.clear()
             self.revision = revision
-        if self.completed[session] < WINDOWS_PER_SESSION:
-            self.metadata[request.req_id] = (
+        if self.exported[session] < WINDOWS_PER_SESSION:
+            self.metadata[request.req_id] = CaptureRequest(
                 session,
                 revision,
                 len(tokens),
                 token_digest(tokens),
+                getattr(request.sampling_params, "max_tokens", None),
             )
 
     def _poll(self):
@@ -301,7 +312,7 @@ class RolloutCollector:
             path, session, revision = slot.pending
             if revision == self.revision:
                 if path.is_file():
-                    self.completed[session] += 1
+                    self.exported[session] += 1
                     self.stats["exported"] += 1
                 else:
                     self.stats["incomplete_or_write_failed"] += 1
@@ -317,7 +328,8 @@ class RolloutCollector:
 
     def _submit(self, slot):
         req_id, window = slot.request_id, slot.window
-        session, revision, prompt, digest = self.metadata[req_id]
+        request = self.metadata[req_id]
+        session, revision = request.session, request.revision
         slot.clear()
         self.submitted_requests.add(req_id)
         path = self.directory / str(revision) / session / f"{uuid4().hex}.shm"
@@ -327,8 +339,8 @@ class RolloutCollector:
             "target_revision": revision,
             "draft_revision": slot.draft_revision,
             "start_position": window.start,
-            "prompt_length": prompt,
-            "prompt_digest": digest,
+            "prompt_length": request.prompt,
+            "prompt_digest": request.digest,
         }
         if (
             slot.exporter is None
@@ -356,7 +368,7 @@ class RolloutCollector:
         if draft_revision and batch.num_draft_tokens:
             observed = next(
                 (
-                    (self.metadata[key][1], draft_revision)
+                    (self.metadata[key].revision, draft_revision)
                     for key in batch.req_ids
                     if key in self.metadata
                 ),
@@ -374,9 +386,9 @@ class RolloutCollector:
         active = {
             slot.request_id: slot for slot in self.slots if slot.request_id is not None
         }
-        occupied = self.completed.copy()
+        occupied = self.exported.copy()
         for req_id in active:
-            occupied[self.metadata[req_id][0]] += 1
+            occupied[self.metadata[req_id].session] += 1
         for slot in self.slots:
             if slot.pending is not None and slot.pending[2] == self.revision:
                 occupied[slot.pending[1]] += 1
@@ -384,7 +396,8 @@ class RolloutCollector:
         eligible.sort(
             key=lambda i: (
                 batch.req_ids[i] not in active,
-                occupied[self.metadata[batch.req_ids[i]][0]],
+                occupied[self.metadata[batch.req_ids[i]].session],
+                not batch.is_prefilling_np[i],
                 i,
             )
         )
@@ -401,7 +414,8 @@ class RolloutCollector:
 
         for i in eligible:
             req_id = batch.req_ids[i]
-            session, _, prompt, _ = self.metadata[req_id]
+            request = self.metadata[req_id]
+            session, prompt = request.session, request.prompt
             slot = active.get(req_id)
             lo, hi = map(int, batch.query_start_loc_np[i : i + 2])
             count = hi - lo
@@ -429,6 +443,15 @@ class RolloutCollector:
                 if computed + count <= start:
                     continue
                 earliest_anchor = window_supervision_start(start, prompt)
+                # A block also needs the next token for the last row. A late
+                # decode window must first rebuild its full context.
+                if (
+                    request.max_tokens is not None
+                    and earliest_anchor + BLOCK_ROWS >= prompt + request.max_tokens
+                ):
+                    self.submitted_requests.add(req_id)
+                    self.stats["insufficient_token_budget"] += 1
+                    continue
                 rows = earliest_anchor + RESPONSE_ROWS - start
                 slot = next(
                     (
@@ -553,6 +576,18 @@ def install_rolling_window_capture(*, node_local=False):
         return
 
     def capture(runner, method, *args):
+        if method == "register":
+            params = getattr(args[0], "sampling_params", None)
+            extra = getattr(params, "extra_args", None)
+            if not isinstance(extra, dict) or not extra.get(REQUEST_KEY):
+                if not getattr(runner, "_speco_missing_session_warned", False):
+                    logger.warning(
+                        "Skipping untagged rollout request. If this is a training "
+                        "request, check the Uni-Agent session bridge and %s.",
+                        CAPTURE_DIR_ENV,
+                    )
+                    runner._speco_missing_session_warned = True
+                return
         _capture(runner, method, *args, flush=not node_local)
 
     if getattr(model_runner, "_speco_capture_online", False):
@@ -577,9 +612,7 @@ def install_rolling_window_capture(*, node_local=False):
     def add_requests(self, scheduler_output, *args, **kwargs):
         result = add(self, scheduler_output, *args, **kwargs)
         for request in scheduler_output.scheduled_new_reqs:
-            extra = getattr(request.sampling_params, "extra_args", None) or {}
-            if extra.get(REQUEST_KEY):
-                capture(self, "register", request)
+            capture(self, "register", request)
         return result
 
     @wraps(remove)

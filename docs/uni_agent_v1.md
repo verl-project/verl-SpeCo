@@ -1,6 +1,6 @@
 # Uni-Agent V1 rollout window prefetch on Ascend
 
-Last updated: 12/13/2026
+Last updated: 12/14/2026
 
 This opt-in DSpark recipe uses two Ascend A3 nodes with 16 dies each,
 Actor TP4/PP1/CP2 and vLLM-Ascend TP4. The reference deployment uses
@@ -24,6 +24,9 @@ python -m verl_speco.integration.uni_agent_rollout_bridge \
 The helper edits the staged session and vLLM server sources. It carries
 the session ID into the trajectory and binds each request to the target
 revision at admission. It checks both source layouts before writing.
+An unsupported layout reports the file fingerprint, the affected hook and
+the number of matching blocks. Check the staged dependency revisions if a
+hook is missing or ambiguous.
 Use a job-specific directory on node-local storage with the same path on
 both nodes. Set `SPECO_ONLINE_ROLLOUT_HIDDEN_DIR` to this path in the
 driver and Ray worker environments. The reference image also uses
@@ -80,14 +83,25 @@ export SPECO_VLLM_ACCEPTANCE_SHM_DIR="/dev/shm/speco-${JOB_ID:?}"
 Set `drafter.vllm.acceptance_sidecar_enabled=false` for these node-local
 counters. Each node needs its own writable shared-memory mount visible to
 the local rollout and collection processes. Do not share it across nodes.
+The spool expects exactly `trainer.nnodes` live Ray nodes advertising
+`NPU` equal to `trainer.n_gpus_per_node`. Each store checks its capture path
+against the driver's path. The acceptance counters require rollout PP=DP=1
+and a TP size that divides the devices per node.
 
 ## What to verify
 
-Each session supplies at most two windows with disjoint supervision spans.
+Each collector exports at most two files per session and target revision.
+The trainer admits at most two windows per session with disjoint supervision
+spans. `drafter/rollout_hidden_rejected_sessions` counts sessions with files
+but no valid window. Verification runs after trajectory completion, when
+the collector can no longer recapture that response.
+
 A window retains up to 2,048 prefix rows and 96 response rows. On a prefix-cache
-hit, it uses the contiguous prompt hidden rows computed after the hit. The trainer
-checks the prompt digest, token IDs, labels and target revision against the
-committed trajectory. Node-local Ray workers validate windows while the
+hit, it uses the contiguous prompt hidden rows computed after the hit.
+Late decode capture requires 2,048 context rows, a 16-row block and its
+last label. Requests with a known insufficient token budget skip allocation.
+The trainer checks the prompt digest, token IDs, labels and target revision
+against the committed trajectory. Node-local Ray workers validate windows while the
 Actor computes PPO old log probabilities. The trainer admits one window
 per session before filling spare capacity with second windows.
 

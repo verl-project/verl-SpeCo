@@ -13,6 +13,26 @@ from verl_speco.integration import vllm_runtime
 PREFIX = "drafter/spec_decode/"
 
 
+@pytest.mark.parametrize("tp,pp,dp", [(4, 2, 1), (4, 1, 2), (3, 1, 1), (0, 1, 1)])
+def test_unsupported_topology_reports_incomplete_without_reading_counters(
+    tp, pp, dp, caplog
+):
+    rollout = SimpleNamespace(
+        tensor_model_parallel_size=tp,
+        pipeline_model_parallel_size=pp,
+        data_parallel_size=dp,
+    )
+    trainer = SimpleNamespace(
+        global_steps=1,
+        config=SimpleNamespace(
+            trainer=SimpleNamespace(n_gpus_per_node=16),
+            actor_rollout_ref=SimpleNamespace(rollout=rollout),
+        ),
+    )
+    assert counters.step_metrics(trainer, "run") == {PREFIX + "shm_complete": 0}
+    assert f"TP={tp} PP={pp} DP={dp}" in caplog.text
+
+
 def test_restart_drops_dead_writer(tmp_path):
     pytest.importorskip("fcntl")
     old, new = SimpleNamespace(), SimpleNamespace()

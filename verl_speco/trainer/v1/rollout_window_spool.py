@@ -13,6 +13,7 @@
 # limitations under the License.
 """Read and validate Rollout windows on the node that wrote them."""
 
+import os
 from collections import defaultdict
 from pathlib import Path
 from time import perf_counter
@@ -21,13 +22,19 @@ import ray
 import torch
 
 from verl_speco.trainer.v1.rollout_hidden_memory import read_window
-from verl_speco.trainer.v1.rollout_hidden_sample import verified_sample
+from verl_speco.trainer.v1.rollout_hidden_sample import CAPTURE_DIR_ENV, verified_sample
 
 
 class WindowStore:
     def __init__(self, root, node_local=False):
         self.root = Path(root)
         if node_local:
+            configured = os.getenv(CAPTURE_DIR_ENV)
+            if not configured or Path(configured) != self.root:
+                raise ValueError(
+                    f"Rollout spool on node {ray.get_runtime_context().get_node_id()} "
+                    f"requires {CAPTURE_DIR_ENV}={self.root}, got {configured!r}"
+                )
             torch.set_num_threads(1)
 
     def acceptance_counts(self, directory):
@@ -99,7 +106,7 @@ class WindowStore:
 
 
 class RolloutSpool:
-    def __init__(self, root, mode):
+    def __init__(self, root, mode, *, nnodes=2, n_gpus_per_node=16):
         self.cluster = mode == "ray"
         if not self.cluster:
             self.stores = [WindowStore(root)]
@@ -107,14 +114,23 @@ class RolloutSpool:
 
         from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
+        live = {
+            node["NodeID"]: node["Resources"] for node in ray.nodes() if node["Alive"]
+        }
         nodes = sorted(
-            node["NodeID"]
-            for node in ray.nodes()
-            if node["Alive"] and node["Resources"].get("NPU", 0) == 16
+            node
+            for node, resources in live.items()
+            if resources.get("NPU", 0) == n_gpus_per_node
         )
-        if len(nodes) != 2:
+        if min(nnodes, n_gpus_per_node) <= 0 or len(nodes) != nnodes:
+            observed = {
+                node: {key: resources.get(key, 0) for key in ("CPU", "GPU", "NPU")}
+                for node, resources in live.items()
+            }
             raise RuntimeError(
-                f"Expected two live 16-NPU nodes for the Rollout spool, got {len(nodes)}"
+                f"Rollout spool expected trainer.nnodes={nnodes} with "
+                f"NPU=trainer.n_gpus_per_node={n_gpus_per_node} each, "
+                f"matched {len(nodes)}. Live Ray resources: {observed}"
             )
         worker = ray.remote(num_cpus=0)(WindowStore)
         self.stores = [
@@ -128,7 +144,7 @@ class RolloutSpool:
         if self.cluster:
             refs = [
                 getattr(store, method).remote(*args)
-                for store, args in zip(self.stores, args_by_store)
+                for store, args in zip(self.stores, args_by_store, strict=True)
             ]
             return ray.get(refs, timeout=300)
         return [getattr(self.stores[0], method)(*args_by_store[0])]
@@ -192,6 +208,16 @@ def get_spool(trainer, root, mode, metrics):
     started = perf_counter()
     spool = getattr(trainer, "_speco_rollout_spool", None)
     if spool is None:
-        spool = trainer._speco_rollout_spool = RolloutSpool(root, mode)
+        if mode == "ray":
+            config = trainer.config.trainer
+            spool = RolloutSpool(
+                root,
+                mode,
+                nnodes=int(config.nnodes),
+                n_gpus_per_node=int(config.n_gpus_per_node),
+            )
+        else:
+            spool = RolloutSpool(root, mode)
+        trainer._speco_rollout_spool = spool
     metrics["timing_s/green_spool_init"] = perf_counter() - started
     return spool

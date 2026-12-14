@@ -279,6 +279,7 @@ def prefetch_rollout_hidden(trainer, batch, metrics):
     metrics["timing_s/green_spool_publish_refs"] = perf_counter() - started
     metrics["drafter/rollout_hidden_distinct_sessions"] = len(visited)
     metrics["drafter/rollout_hidden_spool_sessions"] = spool_sessions
+    metrics["drafter/rollout_hidden_rejected_sessions"] = spool_sessions - len(visited)
     logger.warning(
         "SPECO prefix ingest step=%d eligible_sessions=%d spool_sessions=%d verified=%d admitted=%s reject=%s",
         step,

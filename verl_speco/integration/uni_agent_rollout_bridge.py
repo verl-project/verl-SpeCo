@@ -14,6 +14,7 @@
 """Stage the rolling-capture metadata bridge in job-local Uni-Agent and verl."""
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
 
@@ -65,11 +66,19 @@ _ADMITTED_REQUEST = (
 
 def _stage_source(path, edits):
     source = path.read_text(encoding="utf-8")
-    for old, new in edits:
-        if source.count(new) == 1:
+    fingerprint = hashlib.sha256(source.encode()).hexdigest()[:12]
+    for name, old, new in edits:
+        patched = source.count(new)
+        # The patched admission block includes the original guard.
+        original = source.count(old) - patched * new.count(old)
+        if patched == 1 and original == 0:
             continue
-        if source.count(old) != 1:
-            raise ValueError(f"Unsupported rolling-capture bridge source: {path}")
+        if patched or original != 1:
+            raise ValueError(
+                f"Unsupported rolling-capture bridge source: {path} "
+                f"(sha256={fingerprint}, anchor={name}, original={original}, "
+                f"patched={patched}). Check the staged Uni-Agent and verl revisions."
+            )
         source = source.replace(old, new, 1)
     compile(source, str(path), "exec")
     return source
@@ -82,6 +91,7 @@ def stage_session_bridge(uni_agent, verl):
         session,
         (
             (
+                "generate_request",
                 _GENERATE_REQUEST,
                 "                from verl_speco.integration.uni_agent_rollout_bridge import rollout_session_sampling_params\n"
                 "\n"
@@ -91,6 +101,7 @@ def stage_session_bridge(uni_agent, verl):
                 ),
             ),
             (
+                "trajectory_fields",
                 _TRAJECTORY_FIELDS,
                 "        from verl_speco.integration.uni_agent_rollout_bridge import rollout_session_trajectory_fields\n"
                 "\n"
@@ -102,6 +113,7 @@ def stage_session_bridge(uni_agent, verl):
         server,
         (
             (
+                "admitted_request",
                 _ADMITTED_REQUEST,
                 _ADMITTED_REQUEST
                 + "        from verl_speco.integration.uni_agent_rollout_bridge import bind_rolling_capture_target\n"

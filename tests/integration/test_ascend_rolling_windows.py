@@ -155,9 +155,9 @@ def test_rolling_windows_preserve_late_positions_and_admit_one_per_session_first
     mask = torch.ones_like(ids, dtype=torch.bool)
     mask[:4] = False
     mask[4200:4210] = False
-    sessions = [f"session-sample-{i}-rollout-0-" + "a" * 32 for i in range(2)]
+    sessions = [f"session-sample-{i}-rollout-0-" + "a" * 32 for i in range(3)]
     payloads = {}
-    for i, starts in enumerate(((0, 100, 2100, 5300), (0,))):
+    for i, starts in enumerate(((0, 100, 2100, 5300), (0,), (0, 100))):
         for order, start in enumerate(starts):
             rows = 2144 if start else 100
             path = tmp_path / "1" / sessions[i] / f"{order:032x}.shm"
@@ -168,7 +168,7 @@ def test_rolling_windows_preserve_late_positions_and_admit_one_per_session_first
                 "target_revision": 1,
                 "start_position": start,
                 "prompt_length": 4,
-                "prompt_digest": token_digest(ids[:4]),
+                "prompt_digest": token_digest(ids[:4]) if i < 2 else "invalid",
                 "input_ids": ids[start : start + rows].to(torch.int32),
                 "next_token_ids": ids[start + 1 : start + rows + 1],
                 "present": torch.ones(rows, dtype=torch.bool),
@@ -192,10 +192,10 @@ def test_rolling_windows_preserve_late_positions_and_admit_one_per_session_first
     batch = SimpleNamespace(
         non_tensor_batch={"_speco_rollout_hidden_session": sessions},
         batch={
-            "prompts": ids[:4].repeat(2, 1),
-            "input_ids": ids.repeat(2, 1),
-            "attention_mask": torch.ones((2, ids.numel()), dtype=torch.bool),
-            "response_mask": mask[4:].repeat(2, 1),
+            "prompts": ids[:4].repeat(len(sessions), 1),
+            "input_ids": ids.repeat(len(sessions), 1),
+            "attention_mask": torch.ones((len(sessions), ids.numel()), dtype=torch.bool),
+            "response_mask": mask[4:].repeat(len(sessions), 1),
         },
     )
     admitted = []
@@ -239,6 +239,7 @@ def test_rolling_windows_preserve_late_positions_and_admit_one_per_session_first
     ingest.collect_rollout_hidden(trainer, batch, metrics)
     identities = [item["_speco_global_sample_id"].split(":")[1] for item in admitted]
     assert identities == [sessions[0], sessions[1], sessions[0]]
+    assert metrics["drafter/rollout_hidden_rejected_sessions"] == 1
     assert metrics["drafter/rollout_hidden_overlap_rejected"] == 1
     assert metrics["drafter/rollout_hidden_two_window_admitted"] == 1
     assert all(item["target_version"] == 2 for item in admitted)
@@ -314,7 +315,7 @@ def test_node_local_window_validation_overlaps_oldlogprob(monkeypatch, actor_err
 
 
 @pytest.mark.parametrize("legacy_runner", [False, True])
-def test_rolling_window_worker_hooks_capture_once(monkeypatch, legacy_runner):
+def test_rolling_window_worker_hooks_capture_once(monkeypatch, legacy_runner, caplog):
     import sys
     from types import ModuleType
 
@@ -358,6 +359,14 @@ def test_rolling_window_worker_hooks_capture_once(monkeypatch, legacy_runner):
     capture.install_rolling_window_capture(node_local=True)
 
     runner = Runner()
+    untagged = SimpleNamespace(sampling_params=SimpleNamespace(extra_args={}))
+    for _ in range(2):
+        if legacy_runner:
+            gpu.speco_rollout_hidden_collect.call(runner, "register", untagged)
+        else:
+            runner.add_requests(SimpleNamespace(scheduled_new_reqs=[untagged]))
+    assert not events
+    assert caplog.text.count("Skipping untagged rollout request") == 1
     request = SimpleNamespace(
         sampling_params=SimpleNamespace(
             extra_args={
@@ -462,7 +471,9 @@ def test_session_bridge_stages_only_metadata_and_uses_served_revision(
     )
     server.write_text("# Unsupported source\n", encoding="utf-8")
     unchanged = session.read_bytes()
-    with pytest.raises(ValueError, match="Unsupported rolling-capture bridge source"):
+    with pytest.raises(
+        ValueError, match="sha256=.*anchor=admitted_request, original=0"
+    ):
         bridge.stage_session_bridge(gateway, verl)
     assert session.read_bytes() == unchanged
 
@@ -471,6 +482,14 @@ def test_session_bridge_stages_only_metadata_and_uses_served_revision(
     first = session.read_bytes(), server.read_bytes()
     bridge.stage_session_bridge(gateway, verl)
     assert (session.read_bytes(), server.read_bytes()) == first
+    server.write_text(
+        server.read_text(encoding="utf-8") + server_source, encoding="utf-8"
+    )
+    with pytest.raises(
+        ValueError, match="anchor=admitted_request, original=1, patched=1"
+    ):
+        bridge.stage_session_bridge(gateway, verl)
+    server.write_bytes(first[1])
     assert server.read_text(encoding="utf-8").index(
         "bind_rolling_capture_target(sampling_params"
     ) > server_source.index("return rejected")
@@ -549,8 +568,90 @@ def test_fsdp2_hccl_park_rejects_partial_world_before_group_creation(monkeypatch
         speco_worker.SpecoWorker._ensure_training_group_initialized(worker)
 
 
-def test_prefix_cache_hit_exports_and_verifies_short_response(tmp_path, monkeypatch):
+def _cpu_collector(tmp_path):
     from collections import Counter
+
+    from verl_speco.integration import vllm_rolling_window_capture as capture
+
+    collector = object.__new__(capture.RolloutCollector)
+    collector.metadata = {}
+    collector.revision = 1
+    collector.interval = 1
+    collector.capacity = 8
+    collector.hidden_size = 1
+    collector.directory = tmp_path
+    collector.flush = False
+    collector.stats = Counter()
+    collector.exported = Counter()
+    collector.slots = [capture.Slot()]
+    collector.submitted_requests = set()
+    collector.max_windows = 2
+    return collector
+
+
+@pytest.mark.parametrize(
+    "remaining,admit", [(256, False), (2064, False), (2065, True), (None, True)]
+)
+def test_late_capture_needs_context_block_and_next_token(tmp_path, remaining, admit):
+    from verl_speco.integration import vllm_rolling_window_capture as capture
+
+    collector = _cpu_collector(tmp_path)
+    session = "session-sample-0-rollout-0-" + "0" * 32
+    prompt, computed = 32, 48
+    params = SimpleNamespace(
+        extra_args={capture.REQUEST_KEY: (session, 1)},
+        max_tokens=None if remaining is None else computed - prompt + remaining,
+    )
+    collector.register(
+        SimpleNamespace(
+            req_id="request",
+            sampling_params=params,
+            prompt_token_ids=list(range(prompt)),
+            mm_features=None,
+        )
+    )
+    batch = SimpleNamespace(
+        req_ids=["request"],
+        num_draft_tokens=0,
+        query_start_loc_np=[0, 1],
+        num_computed_tokens_np=[computed],
+        is_prefilling_np=[False],
+        input_ids=torch.tensor([1]),
+        positions=torch.tensor([computed]),
+        num_tokens=1,
+    )
+    values = torch.ones((1, 1), dtype=torch.bfloat16)
+    collector.run(batch, values, [values] * 5, torch.tensor([[2]]), [1], [0], 0)
+    assert (collector.slots[0].window is not None) == admit
+    assert collector.stats["insufficient_token_budget"] == int(not admit)
+
+
+def test_prefill_takes_last_free_slot_before_late_decode(tmp_path):
+    from verl_speco.integration import vllm_rolling_window_capture as capture
+
+    collector = _cpu_collector(tmp_path)
+    collector.metadata = {
+        key: capture.CaptureRequest(key, 1, 32, "digest", 4096)
+        for key in ("decode", "prefill")
+    }
+    batch = SimpleNamespace(
+        req_ids=["decode", "prefill"],
+        num_draft_tokens=0,
+        query_start_loc_np=[0, 1, 2],
+        num_computed_tokens_np=[48, 31],
+        is_prefilling_np=[False, True],
+        input_ids=torch.tensor([1, 2]),
+        positions=torch.tensor([48, 31]),
+        num_tokens=2,
+    )
+    values = torch.ones((2, 1), dtype=torch.bfloat16)
+    collector.run(
+        batch, values, [values] * 5, torch.tensor([[2], [3]]), [1, 1], [0, 0], 0
+    )
+    assert collector.slots[0].request_id == "prefill"
+
+
+def test_prefix_cache_hit_exports_and_verifies_short_response(tmp_path, monkeypatch):
     from contextlib import nullcontext
 
     from verl_speco.integration import vllm_rolling_window_capture as capture
@@ -579,19 +680,12 @@ def test_prefix_cache_hit_exports_and_verifies_short_response(tmp_path, monkeypa
     prompt, cache_hit, response = 4096, 3968, 256
     ids = torch.arange(prompt + response, dtype=torch.int32)
     session = "session-sample-0-rollout-0-" + "0" * 32
-    collector = object.__new__(capture.RolloutCollector)
-    collector.metadata = {"request": (session, 1, prompt, token_digest(ids[:prompt]))}
-    collector.revision = 1
-    collector.interval = 1
-    collector.capacity = 8
-    collector.hidden_size = 1
-    collector.directory = tmp_path
-    collector.flush = False
-    collector.stats = Counter()
-    collector.completed = Counter()
-    collector.slots = [capture.Slot()]
-    collector.submitted_requests = set()
-    collector.max_windows = 2
+    collector = _cpu_collector(tmp_path)
+    collector.metadata = {
+        "request": capture.CaptureRequest(
+            session, 1, prompt, token_digest(ids[:prompt]), response
+        )
+    }
 
     def capture_rows(start, end, prefilling):
         positions = torch.arange(start, end)

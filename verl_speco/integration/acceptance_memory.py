@@ -74,21 +74,30 @@ def read_counts(directory):
 def _snapshot(trainer, directory):
     import ray
 
+    rollout = trainer.config.actor_rollout_ref.rollout
+    tp = int(rollout.tensor_model_parallel_size)
+    pp = int(getattr(rollout, "pipeline_model_parallel_size", 1))
+    dp = int(getattr(rollout, "data_parallel_size", 1))
+    devices = int(trainer.config.trainer.n_gpus_per_node)
+    if pp != 1 or dp != 1 or tp <= 0 or devices <= 0 or devices % tp:
+        raise ValueError(
+            "Node-local acceptance counters require TP-only rollout with one "
+            f"output worker per replica, got TP={tp} PP={pp} DP={dp} "
+            f"n_gpus_per_node={devices}"
+        )
+    expected = devices // tp
     stores = trainer._speco_rollout_spool.stores
     refs = [store.acceptance_counts.remote(directory) for store in stores]
     nodes = dict(ray.get(refs, timeout=10))
-    # Each tensor-parallel replica has exactly one output worker.
-    tp = int(trainer.config.actor_rollout_ref.rollout.tensor_model_parallel_size)
-    expected, remainder = divmod(int(trainer.config.trainer.n_gpus_per_node), tp)
     if (
-        not expected
-        or remainder
-        or not stores
+        not stores
         or len(nodes) != len(stores)
         or any(len(data) != expected for data in nodes.values())
     ):
+        observed = {node: len(data) for node, data in nodes.items()}
         raise ValueError(
-            f"Expected {expected} output workers per node, got {[len(v) for v in nodes.values()]}"
+            f"Expected {expected} output workers per node across {len(stores)} "
+            f"stores (TP={tp}), observed {observed}"
         )
     return {
         (node, key): pair for node, data in nodes.items() for key, pair in data.items()
