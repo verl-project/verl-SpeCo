@@ -198,16 +198,27 @@ class Eagle1TrainerBackend(Eagle3TrainerBackend):
 
         # Weight-tied logits from the frozen target head. Gradients flow into the
         # draft through the frozen linear; the head itself is not updated.
-        predicted_logits = self.target_model(predicted_hidden).float()
+        # Unsupervised positions add nothing to the token loss, so only the
+        # supervised rows are projected onto the vocabulary.
+        # Index tensors rather than a boolean mask: one host sync instead of one
+        # per indexing operation.
+        active = (loss_mask > 0).nonzero(as_tuple=True)
+        predicted_logits = self.target_model(predicted_hidden[active]).float()
         with torch.no_grad():
-            target_logits = self.target_model(last_hidden_states).float()
+            target_logits = self.target_model(last_hidden_states[active]).float()
             target_probs = torch.softmax(target_logits, dim=-1)
 
         # Full-vocabulary soft cross-entropy distillation. Reuse the EAGLE-3
         # helper, which sanitizes non-finite logits/targets BEFORE log_softmax so
         # masked positions cannot leak 0*NaN gradients into the draft.
-        per_token_ploss, valid_position = _masked_soft_cross_entropy(
-            predicted_logits, target_probs, loss_mask
+        active_ploss, active_valid = _masked_soft_cross_entropy(
+            predicted_logits, target_probs, loss_mask[active]
+        )
+        per_token_ploss = torch.zeros_like(loss_mask, dtype=torch.float32).index_put(
+            active, active_ploss
+        )
+        valid_position = torch.zeros_like(loss_mask, dtype=torch.bool).index_put(
+            active, active_valid
         )
         finite_hidden = torch.isfinite(predicted_hidden).all(dim=-1) & torch.isfinite(
             last_hidden_states
@@ -246,7 +257,7 @@ class Eagle1TrainerBackend(Eagle3TrainerBackend):
                 draft_top1 = predicted_logits.argmax(dim=-1)
                 target_top1 = target_probs.argmax(dim=-1)
                 acc = (
-                    (draft_top1 == target_top1) & valid_mask
+                    (draft_top1 == target_top1) & valid_mask[active]
                 ).float().sum() / num_tokens.clamp_min(1)
             logger.debug(
                 "[eagle1 loss] tokens=%s hidden_loss=%.6f token_loss=%.6f top1_acc=%.6f",
