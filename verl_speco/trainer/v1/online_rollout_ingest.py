@@ -204,7 +204,7 @@ def prefetch_rollout_hidden(trainer, batch, metrics):
                 continue
             # Shared prefixes are fine. Deduplicate overlapping supervision
             # from retries by using the sampled response interval.
-            start = int(item["_speco_global_sample_id"].rsplit(":", 2)[-2])
+            start = item["_speco_rollout_context_start"]
             first_active = int(item["speco_window_loss_mask"][0].nonzero()[0])
             span = start + first_active, start + item["input_ids"].numel()
             if any(span[0] < last and first < span[1] for first, last in spans):
@@ -258,7 +258,7 @@ def prefetch_rollout_hidden(trainer, batch, metrics):
         tokens[routing] += length
         samples.append(item)
         admitted_sessions[path[0][-1]] += 1
-        admitted_starts.append(int(item["_speco_global_sample_id"].rsplit(":", 2)[-2]))
+        admitted_starts.append(item.pop("_speco_rollout_context_start"))
         paths.append(path)
         bucket.append(routing)
     metrics["drafter/rollout_hidden_collected"] = 0

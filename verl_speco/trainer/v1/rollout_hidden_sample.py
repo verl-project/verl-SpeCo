@@ -118,5 +118,6 @@ def verified_sample(
         "hidden_states": retained_hidden,
         "global_step": step,
         "target_version": revision + 1,
-        "_speco_global_sample_id": f"rollout:{session}:{start + context_start}:{revision}",
+        "_speco_rollout_context_start": start + context_start,
+        "_speco_global_sample_id": f"rollout:{session}:{start + first_anchor}:{revision}",
     }, None

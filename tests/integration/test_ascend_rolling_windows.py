@@ -625,3 +625,53 @@ def test_prefix_cache_hit_exports_and_verifies_short_response(tmp_path, monkeypa
     assert reason is None
     assert sample["hidden_states"].shape == (6, 224, 1)
     assert sample["speco_window_loss_mask"][0, :128].sum() == 0
+
+
+def test_shared_prefix_disjoint_windows_keep_distinct_buffer_ids():
+    from verl_speco.trainer.data_buffer import DataBuffer
+
+    ids = torch.arange(281)
+    buffer = DataBuffer()
+    buffer.update_rl_step(2)
+
+    def window(prompt, start=0):
+        end = prompt + 96
+        rows = end - start
+        payload = {
+            "session": "same_session",
+            "target_revision": 1,
+            "start_position": start,
+            "prompt_length": prompt,
+            "prompt_digest": token_digest(ids[:prompt]),
+            "input_ids": ids[start:end],
+            "next_token_ids": ids[start + 1 : end + 1],
+            "hidden_states": torch.zeros((6, rows, 1), dtype=torch.bfloat16),
+            "present": torch.ones(rows, dtype=torch.bool),
+        }
+        sample, reason = verified_sample(
+            payload,
+            ids,
+            ids >= prompt,
+            session="same_session",
+            step=2,
+            rows=2144,
+            width=1,
+            min_version=1,
+        )
+        assert reason is None
+        return sample
+
+    first, second = window(64), window(172)
+    assert (
+        first["_speco_rollout_context_start"]
+        == second["_speco_rollout_context_start"]
+        == 0
+    )
+    assert first["_speco_global_sample_id"] != second["_speco_global_sample_id"]
+    assert buffer.add_batch(first, source_step=2)
+    assert buffer.add_batch(second, source_step=2)
+    retry = window(172, start=128)
+    assert retry["_speco_rollout_context_start"] == 128
+    assert retry["_speco_global_sample_id"] == second["_speco_global_sample_id"]
+    assert not buffer.add_batch(retry, source_step=2)
+    assert len(buffer.get_all_data()) == 2
