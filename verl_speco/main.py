@@ -475,7 +475,7 @@ def run(config) -> None:
 
     if runs_v1 and _config_get(config, "transfer_queue", "enable"):
         # verl 0.9 writes this key directly into the Ray runtime environment.
-        # Declare it before run_ppo so the write is valid under Hydra struct mode.
+        # Declare it before run_ppo so the write is valid under OmegaConf struct mode.
         env_path = "ray_kwargs.ray_init.runtime_env.env_vars"
         env_vars = OmegaConf.select(config, env_path) or {}
         if "TRANSFER_QUEUE_ENABLE" not in env_vars:
