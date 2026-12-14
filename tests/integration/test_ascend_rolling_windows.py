@@ -675,3 +675,65 @@ def test_shared_prefix_disjoint_windows_keep_distinct_buffer_ids():
     assert retry["_speco_global_sample_id"] == second["_speco_global_sample_id"]
     assert not buffer.add_batch(retry, source_step=2)
     assert len(buffer.get_all_data()) == 2
+
+
+@pytest.mark.parametrize("rows", [0, 1])
+def test_rollout_collection_checks_session_bridge_before_starting_spool(
+    monkeypatch, rows
+):
+    monkeypatch.setattr(ingest, "get_spool", lambda *_: pytest.fail("spool started"))
+    batch = SimpleNamespace(
+        batch={"prompts": torch.empty((rows, 16), dtype=torch.long)},
+        non_tensor_batch={},
+    )
+    metrics = {}
+    trainer = SimpleNamespace(
+        _speco_v1_batch_data=lambda batch: (None, batch),
+        _speco_plan_drafter_collection=lambda _: SimpleNamespace(
+            collect=True, metrics=lambda: {}
+        ),
+    )
+    if rows:
+        with pytest.raises(
+            RuntimeError,
+            match="_speco_rollout_hidden_session.*uni_agent_rollout_bridge",
+        ):
+            ingest.collect_rollout_hidden(trainer, batch, metrics)
+    else:
+        ingest.collect_rollout_hidden(trainer, batch, metrics)
+        assert metrics["drafter/rollout_hidden_collected"] == 0
+
+
+@pytest.mark.parametrize("batch_size", [10, 11])
+def test_rollout_window_quota_is_validated_before_launch(monkeypatch, batch_size):
+    from omegaconf import OmegaConf
+    from verl_speco.trainer.v1.training_config import validate_v1_training_config
+
+    monkeypatch.setenv("SPECO_ONLINE_ROLLOUT_HIDDEN_DIR", "/tmp/speco")
+    monkeypatch.delenv("SPECO_VLLM_ACCEPTANCE_SHM_DIR", raising=False)
+    prefix = "actor_rollout_ref.rollout.drafter.training."
+    config = OmegaConf.from_dotlist(
+        [
+            "actor_rollout_ref.rollout.name=vllm",
+            "actor_rollout_ref.rollout.calculate_log_probs=true",
+            "actor_rollout_ref.rollout.drafter.enable=true",
+            "actor_rollout_ref.rollout.drafter.enable_drafter_training=true",
+            "actor_rollout_ref.rollout.drafter.speculative_algorithm=DSPARK",
+            prefix + "collect_hidden_states_from_rollout=true",
+            prefix + "use_data_buffer=true",
+            prefix + "sample_last_n_steps=1",
+            prefix + "collect_interval_steps=1",
+            prefix + "training_interval_steps=2",
+            prefix + "hidden_state_window_tokens_per_sample=2144",
+            prefix + "dspark_block_size=16",
+            prefix + f"batch_size_per_gpu={batch_size}",
+            "actor_rollout_ref.actor.policy_loss.loss_mode=vanilla",
+            "algorithm.rollout_correction.bypass_mode=false",
+            "trainer.v1.trainer_mode=colocate_async",
+        ]
+    )
+    if batch_size == 10:
+        validate_v1_training_config(config)
+    else:
+        with pytest.raises(ValueError, match="batch_size_per_gpu=11.*quota of 10"):
+            validate_v1_training_config(config)

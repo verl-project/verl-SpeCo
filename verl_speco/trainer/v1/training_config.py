@@ -111,6 +111,14 @@ def validate_v1_training_config(config) -> None:
         import os
 
         rollout = config.actor_rollout_ref.rollout
+        from verl_speco.trainer.v1.rollout_hidden_sample import WINDOW_QUOTA_PER_REPLICA
+
+        batch_size = int(training.get("batch_size_per_gpu", 1))
+        if batch_size > WINDOW_QUOTA_PER_REPLICA:
+            raise ValueError(
+                f"Ascend rollout windows got training.batch_size_per_gpu={batch_size}, "
+                f"which exceeds the per-replica window quota of {WINDOW_QUOTA_PER_REPLICA}"
+            )
         actor = config.actor_rollout_ref.actor
         correction = config.algorithm.get("rollout_correction", {}) or {}
         if (training.get("packing") or {}).get("enable", False):

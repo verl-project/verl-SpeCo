@@ -27,6 +27,7 @@ from verl_speco.trainer.v1.rollout_hidden_sample import (
     CAPTURE_DIR_ENV,
     SESSION_KEY,
     SESSION_RE,
+    WINDOW_QUOTA_PER_REPLICA,
     WINDOWS_PER_SESSION,
 )
 
@@ -106,6 +107,19 @@ def prefetch_rollout_hidden(trainer, batch, metrics):
     if not plan.collect:
         return
 
+    _, padded = trainer._speco_v1_batch_data(batch)
+    if padded.batch["prompts"].size(0) == 0:
+        metrics["drafter/rollout_hidden_collected"] = 0
+        return
+    if SESSION_KEY not in padded.non_tensor_batch:
+        raise RuntimeError(
+            f"Rollout hidden collection requires {SESSION_KEY} on non-empty trajectories. "
+            "Stage the session bridge with "
+            "python -m verl_speco.integration.uni_agent_rollout_bridge "
+            "--uni-agent <uni_agent package path> --verl <verl package path>."
+        )
+    sessions = padded.non_tensor_batch[SESSION_KEY]
+
     step = int(trainer.global_steps)
     root = Path(os.environ[CAPTURE_DIR_ENV])
     training = trainer._speco_drafter_training_config()
@@ -115,7 +129,7 @@ def prefetch_rollout_hidden(trainer, batch, metrics):
     spool = get_spool(trainer, root, mode, metrics)
     spool.expire(min_version - 1)
     revisions = list(range(step - 1, min_version - 2, -1))
-    quota = 10
+    quota = WINDOW_QUOTA_PER_REPLICA
     if (
         int(training["training_interval_steps"]) != 2
         or history != 1
@@ -143,8 +157,6 @@ def prefetch_rollout_hidden(trainer, batch, metrics):
     if not any(room):
         metrics["drafter/rollout_hidden_collected"] = 0
         return
-    _, padded = trainer._speco_v1_batch_data(batch)
-    sessions = padded.non_tensor_batch.get(SESSION_KEY, [])
     prompt_width = padded.batch["prompts"].size(1)
     window = trainer._speco_oldlogprob_window_train_rows(training)
     sample_limit = min(
