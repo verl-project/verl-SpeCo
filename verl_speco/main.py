@@ -422,6 +422,7 @@ def _forward_rl_insight_worker_env(config) -> None:
 def run(config) -> None:
     """Resolve SPECO/verl compatibility, device and the task-runner dispatch."""
 
+    from omegaconf import OmegaConf
     from verl.trainer import main_ppo
     from verl.utils.device import auto_set_device
 
@@ -447,13 +448,13 @@ def run(config) -> None:
     if not bypass:
         check_compatible_verl()
     runner_api = None if native_v1 else resolve_task_runner_api(main_ppo)
+    v1_only = runner_api == "v1-only"
+    runs_v1 = native_v1 or v1_only or (runner_api == "0.9" and use_v1)
     if not bypass:
         from verl_speco.specopd_config import validate_specopd_runner
 
         validate_specopd_runner(config, runner_api)
-    if native_v1 or runner_api == "v1-only":
-        from omegaconf import OmegaConf
-
+    if native_v1 or v1_only:
         if not bypass:
             from verl_speco.trainer.v1.training_config import (
                 validate_v1_training_config,
@@ -471,6 +472,16 @@ def run(config) -> None:
             )
         OmegaConf.update(config, "trainer.use_v1", True, force_add=True)
         OmegaConf.update(config, "transfer_queue.enable", True, force_add=True)
+
+    if runs_v1 and _config_get(config, "transfer_queue", "enable"):
+        # verl 0.9 writes this key directly into the Ray runtime environment.
+        # Declare it before run_ppo so the write is valid under Hydra struct mode.
+        env_path = "ray_kwargs.ray_init.runtime_env.env_vars"
+        env_vars = OmegaConf.select(config, env_path) or {}
+        if "TRANSFER_QUEUE_ENABLE" not in env_vars:
+            OmegaConf.update(
+                config, f"{env_path}.TRANSFER_QUEUE_ENABLE", "1", force_add=True
+            )
 
     if bypass:
         # Native verl path: keep SPECO runtime/compat patches unloaded so the
@@ -497,7 +508,7 @@ def run(config) -> None:
             main_ppo.run_ppo(config)
         return
 
-    if runner_api == "v1-only" or (runner_api == "0.9" and use_v1):
+    if runs_v1:
         from verl_speco.trainer.v1.factory import normalize_v1_trainer_mode
 
         trainer_mode = str(
@@ -516,8 +527,13 @@ def run(config) -> None:
 
     import ray
 
-    from verl_speco.integration.task_runner import SpecoTaskRunner
+    from verl_speco.integration.task_runner import (
+        SpecoTaskRunner,
+        validate_legacy_task_runner_api,
+    )
 
+    if not runs_v1:
+        validate_legacy_task_runner_api()
     _forward_rl_insight_worker_env(config)
     configure_reference_run(config)
     configure_phase_diagnostic_runtime_env(config)

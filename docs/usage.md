@@ -1,6 +1,6 @@
 # verl-SpeCo Usage Guide
 
-Last updated: 11/30/2026
+Last updated: 12/14/2026
 
 Use the version and runtime guidance below to install SpeCo and run online co-training or standalone drafter training. For the project overview and architecture, see the [README](../README.md).
 
@@ -11,11 +11,12 @@ Use the version and runtime guidance below to install SpeCo and run online co-tr
 Install the upstream `verl` release branch specified in
 [`REQUIRED_VERL.txt`](.././REQUIRED_VERL.txt), which is mirrored in
 [`verl_speco/config/speco_base.yaml`](.././verl_speco/config/speco_base.yaml).
-By default, unsupported `verl` versions produce a warning. Set
-`VERL_SPECO_STRICT_VERL=1` to fail closed when the importable `verl` does not
-match the release/v0.8.0, release/v0.9.0, or V1-only API contract described below. The repository
-keeps release/v0.8.0 as the default and CI baseline; release/v0.9.0 is an
-additive compatibility path used by native vLLM MRV2 deployments.
+With drafter rollout enabled, unsupported `verl` versions produce a warning.
+Set `VERL_SPECO_STRICT_VERL=1` to reject installations outside the
+release/v0.8.0, release/v0.9.0, or V1-only API contracts described below.
+Runs with drafting disabled bypass this compatibility check and use verl's
+native runner. The default release and CI baseline is release/v0.8.0.
+Native vLLM MRV2 deployments also use release/v0.9.0.
 
 One typical editable setup is:
 

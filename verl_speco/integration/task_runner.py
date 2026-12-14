@@ -18,6 +18,7 @@ import logging
 import os
 import socket
 from pprint import pprint
+from typing import TYPE_CHECKING
 
 import ray
 from omegaconf import OmegaConf
@@ -31,14 +32,13 @@ from verl_speco.integration.compat import resolve_task_runner_api
 from verl_speco.integration.opd_cotrain import validate_sync_opd_cotrain_config
 
 _VERL_TASK_RUNNER_API = resolve_task_runner_api(main_ppo)
-if _VERL_TASK_RUNNER_API == "0.9":
+if TYPE_CHECKING:
+    from verl.trainer.main_ppo_v0 import BaseTaskRunner as _TaskRunnerBase
+elif _VERL_TASK_RUNNER_API == "0.9":
     from verl.trainer import main_ppo_v0
 
-    if not hasattr(main_ppo_v0, "BaseTaskRunner"):
-        raise ImportError(
-            "SpeCo requires verl.trainer.main_ppo_v0.BaseTaskRunner to extend the legacy runner"
-        )
-    from verl.trainer.main_ppo_v0 import BaseTaskRunner as _TaskRunnerBase
+    legacy_base = getattr(main_ppo_v0, "BaseTaskRunner", None)
+    _TaskRunnerBase = legacy_base if isinstance(legacy_base, type) else object
 elif _VERL_TASK_RUNNER_API == "0.8":
     from verl.trainer.main_ppo import TaskRunner as _TaskRunnerBase
 else:
@@ -46,6 +46,17 @@ else:
     _TaskRunnerBase = object
 
 logger = logging.getLogger(__name__)
+
+
+def validate_legacy_task_runner_api() -> None:
+    if _VERL_TASK_RUNNER_API not in {"0.8", "0.9"}:
+        raise RuntimeError(
+            "The legacy trainer requires a verl 0.8 or 0.9 legacy runner"
+        )
+    if _TaskRunnerBase is object:
+        raise ImportError(
+            "SpeCo requires verl.trainer.main_ppo_v0.BaseTaskRunner to extend the legacy runner"
+        )
 
 
 def _serialize_drafter_config(config):
@@ -315,10 +326,7 @@ class SpecoTaskRunner(_TaskRunnerBase):
                     logger.info("Closed SPECO V1 TransferQueue")
 
     def _run_with_speco_trainer(self, config):
-        if _VERL_TASK_RUNNER_API not in {"0.8", "0.9"}:
-            raise RuntimeError(
-                "The legacy trainer requires a verl 0.8 or 0.9 legacy runner"
-            )
+        validate_legacy_task_runner_api()
         from verl.utils.dataset.rl_dataset import collate_fn
 
         from verl_speco.trainer.speco_ray_trainer import SpecoRayPPOTrainer

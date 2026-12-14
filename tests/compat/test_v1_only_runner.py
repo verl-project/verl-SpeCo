@@ -164,6 +164,10 @@ def test_explicit_native_v1_ignores_broken_v0_and_speco_api_checks(
     config = OmegaConf.load(Path(main.__file__).parent / "config" / "speco_base.yaml")
     OmegaConf.update(config, "trainer.use_v1", True, force_add=True)
     OmegaConf.update(config, "transfer_queue.enable", False, force_add=True)
+    env_path = "ray_kwargs.ray_init.runtime_env.env_vars"
+    OmegaConf.update(config, env_path, {"EXISTING": "kept"}, force_add=True)
+    OmegaConf.set_struct(config, True)
+    monkeypatch.setenv(compat.STRICT_COMPAT_ENV, "1")
     broken_v0_import = Mock(side_effect=ModuleNotFoundError(name="v0_only_dependency"))
     monkeypatch.setattr(compat, "import_optional_verl_module", broken_v0_import)
     check_sync_api = Mock()
@@ -176,6 +180,10 @@ def test_explicit_native_v1_ignores_broken_v0_and_speco_api_checks(
         config, task_runner_class=upstream.TaskRunnerV1
     )
     assert config.transfer_queue.enable
+    assert OmegaConf.select(config, env_path) == {
+        "EXISTING": "kept",
+        "TRANSFER_QUEUE_ENABLE": "1",
+    }
     broken_v0_import.assert_not_called()
     compat.check_compatible_verl.assert_not_called()
     check_sync_api.assert_not_called()
@@ -313,13 +321,39 @@ def test_empty_v0_shim_uses_available_runner_exports(upstream, monkeypatch):
     assert issubclass(_load_runner(monkeypatch).SpecoTaskRunner, upstream.TaskRunner)
 
 
-def test_native_only_v0_shim_preserves_baseline_but_cannot_extend_runner(
-    upstream, monkeypatch
-):
+@pytest.mark.parametrize("use_v1", [True, False])
+def test_task_runner_only_v0_shim_supports_speco_v1(upstream, monkeypatch, use_v1):
     _module(monkeypatch, "verl.trainer.main_ppo_v0", TaskRunner=object())
-    assert compat.resolve_task_runner_api(upstream) == "0.9"
-    with pytest.raises(ImportError, match="main_ppo_v0.BaseTaskRunner"):
-        _load_runner(monkeypatch)
+    adapter = _load_runner(monkeypatch)
+    assert adapter._VERL_TASK_RUNNER_API == "0.9"
+    config = OmegaConf.create(
+        {
+            "trainer": {"use_v1": use_v1},
+            "actor_rollout_ref": {"rollout": {"drafter": {"enable": True}}},
+        }
+    )
+    upstream.run_ppo = create_autospec(lambda config, task_runner_class: None)
+    ray_remote = sys.modules["ray"].remote
+
+    if use_v1:
+        monkeypatch.setattr(compat, "validate_v1_sync_trainer_api", Mock())
+        delegated = Mock()
+        monkeypatch.setattr(adapter.SpecoTaskRunner, "_run_with_v1_trainer", delegated)
+        runner = Mock()
+        runner.options.return_value = runner
+        ray_remote.return_value.return_value = runner
+
+        main.run(config)
+
+        ray_remote.return_value.assert_called_once_with(adapter.SpecoTaskRunner)
+        upstream.run_ppo.assert_called_once_with(config, task_runner_class=runner)
+        adapter.SpecoTaskRunner().run(config)
+        delegated.assert_called_once_with(config)
+    else:
+        with pytest.raises(ImportError, match="main_ppo_v0.BaseTaskRunner"):
+            main.run(config)
+        upstream.run_ppo.assert_not_called()
+        ray_remote.assert_not_called()
 
 
 def test_runner_probe_propagates_missing_transitive_dependency(upstream, monkeypatch):
