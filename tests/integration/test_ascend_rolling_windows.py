@@ -151,13 +151,13 @@ def test_rollout_schedule_compares_collection_cycles_across_replicas(
 def test_rolling_windows_preserve_late_positions_and_admit_one_per_session_first(
     monkeypatch, tmp_path
 ):
-    ids = torch.arange(7001)
+    ids = torch.arange(10001)
     mask = torch.ones_like(ids, dtype=torch.bool)
     mask[:4] = False
     mask[4200:4210] = False
     sessions = [f"session-sample-{i}-rollout-0-" + "a" * 32 for i in range(2)]
     payloads = {}
-    for i, starts in enumerate(((0, 100, 2100), (0,))):
+    for i, starts in enumerate(((0, 100, 2100, 5300), (0,))):
         for order, start in enumerate(starts):
             rows = 2144 if start else 100
             path = tmp_path / "1" / sessions[i] / f"{order:032x}.shm"
@@ -321,6 +321,8 @@ def test_rolling_window_worker_hooks_capture_once(monkeypatch, legacy_runner):
     from verl_speco.integration import vllm_rolling_window_capture as capture
     from verl_speco.trainer.v1.rollout_hidden_sample import REQUEST_KEY
 
+    sampled = torch.tensor([[1]])
+
     class Runner:
         def add_requests(self, scheduler_output):
             return scheduler_output
@@ -333,7 +335,9 @@ def test_rolling_window_worker_hooks_capture_once(monkeypatch, legacy_runner):
             return self.sample()
 
         def sample(self):
-            return SimpleNamespace(sampled_token_ids="sampled"), [1], [0]
+            if getattr(self, "unsupported_sample", False):
+                return [[1]]
+            return SimpleNamespace(sampled_token_ids=sampled), [1], [0]
 
     gpu = ModuleType("vllm.v1.worker.gpu")
     gpu.model_runner = SimpleNamespace(GPUModelRunner=Runner)
@@ -375,13 +379,20 @@ def test_rolling_window_worker_hooks_capture_once(monkeypatch, legacy_runner):
         runner.execute_model_state = original_state
         assert runner.add_requests(scheduler) is scheduler
         runner._speco_online_draft_revision = 2
-        assert runner.sample_tokens()[0].sampled_token_ids == "sampled"
+        assert runner.sample_tokens()[0].sampled_token_ids is sampled
         assert runner._remove_request("request") == "request"
         assert events == [
             ("register", (request,), False),
-            ("run", ("batch", "hidden", "aux", "sampled", [1], [0], 2), False),
+            ("run", ("batch", "hidden", "aux", sampled, [1], [0], 2), False),
             ("forget", ("request",), False),
         ]
+        assert runner._speco_rolling_execution_state is None
+
+        runner.execute_model_state = original_state
+        runner.unsupported_sample = True
+        assert runner.sample_tokens() == [[1]]
+        assert runner._speco_rolling_capture_disabled
+        assert len(events) == 3
         assert runner._speco_rolling_execution_state is None
 
 
@@ -737,3 +748,130 @@ def test_rollout_window_quota_is_validated_before_launch(monkeypatch, batch_size
     else:
         with pytest.raises(ValueError, match="batch_size_per_gpu=11.*quota of 10"):
             validate_v1_training_config(config)
+
+
+def test_capture_error_disables_hooks_and_keeps_inflight_state(monkeypatch):
+    from verl_speco.integration.vllm_rolling_window_capture import _capture
+
+    events = []
+
+    def fail():
+        events.append("run")
+        raise RuntimeError("capture failed")
+
+    def drain():
+        pytest.fail("hot-path capture must not drain")
+
+    collector = SimpleNamespace(done=False, run=fail, drain=drain)
+    runner = SimpleNamespace(_speco_online_rollout_collector=collector)
+    _capture(runner, "run", flush=False)
+    _capture(runner, "run", flush=False)
+    assert events == ["run"]
+    assert runner._speco_rolling_capture_disabled
+    assert runner._speco_online_rollout_collector is collector
+
+
+@pytest.mark.parametrize(
+    "fault", ["short", "metadata", "missing", "overlap", "extent", "revision"]
+)
+def test_window_store_rejects_bad_files_without_losing_valid_windows(tmp_path, fault):
+    import json
+    import struct
+
+    from verl_speco.trainer.v1.rollout_hidden_memory import write_window
+    from verl_speco.trainer.v1.rollout_window_spool import WindowStore
+
+    session = "same"
+    good = tmp_path / "1" / session / "good.shm"
+    bad = tmp_path / "1" / session / "bad.shm"
+    ids = torch.arange(40)
+    metadata = {
+        "session": session,
+        "target_revision": 1,
+        "start_position": 0,
+        "prompt_length": 4,
+        "prompt_digest": token_digest(ids[:4]),
+    }
+    payload = {
+        "input_ids": ids[:39].clone(),
+        "next_token_ids": ids[1:].clone(),
+        "hidden_states": torch.zeros((6, 39, 1), dtype=torch.bfloat16),
+        "present": torch.ones(39, dtype=torch.bool),
+    }
+    write_window(good, metadata, payload, flush=False)
+    write_window(bad, metadata, payload, flush=False)
+    data = bytearray(bad.read_bytes())
+    (size,) = struct.unpack_from("<I", data)
+    header = json.loads(data[4 : 4 + size])
+    if fault == "short":
+        bad.write_bytes(data[:3])
+    else:
+        if fault == "metadata":
+            header["metadata"] = []
+        elif fault == "missing":
+            del header["fields"]["present"]
+        elif fault == "overlap":
+            header["fields"]["present"][2] = header["fields"]["input_ids"][2]
+        elif fault == "extent":
+            header["fields"]["hidden_states"][1][1] *= 1000
+        elif fault == "revision":
+            header["metadata"]["target_revision"] = 0
+        encoded = json.dumps(header).encode()
+        struct.pack_into("<I", data, 0, len(encoded))
+        data[4 : 4 + len(encoded)] = encoded
+        bad.write_bytes(data)
+    good_entry, bad_entry = (0, "good.shm", 1, session), (0, "bad.shm", 1, session)
+    store = WindowStore(tmp_path)
+    result = store.verify(
+        [(entry, ids, ids >= 4) for entry in (bad_entry, good_entry)],
+        step=2,
+        rows=2144,
+        width=1,
+        min_version=1,
+    )
+    assert result[bad_entry] == (
+        None,
+        "revision" if fault == "revision" else "read_error",
+        None,
+    )
+    assert result[good_entry][0] is not None
+
+
+@pytest.mark.parametrize("safe_to_release", [False, True])
+def test_failed_export_slot_released_only_after_copy_stream_sync(safe_to_release):
+    from collections import Counter
+    from contextlib import nullcontext
+
+    from verl_speco.integration.vllm_rolling_window_capture import RolloutCollector, Slot
+
+    inflight = object()
+
+    def synchronize():
+        assert exporter._inflight_window is inflight
+        if not safe_to_release:
+            raise RuntimeError("copy stream still unsafe")
+
+    exporter = SimpleNamespace(
+        writer=None,
+        busy=False,
+        failed=True,
+        _inflight_window=inflight,
+        device="npu",
+        device_module=SimpleNamespace(device=lambda _: nullcontext()),
+        copy_stream=SimpleNamespace(synchronize=synchronize),
+    )
+    collector = object.__new__(RolloutCollector)
+    slot = Slot(exporter=exporter)
+    collector.done = False
+    collector.slots = [slot]
+    collector.revision = 0
+    collector.stats = Counter()
+    if safe_to_release:
+        collector.drain()
+        assert exporter._inflight_window is None
+        assert slot.exporter is None
+    else:
+        with pytest.raises(RuntimeError, match="copy stream still unsafe"):
+            collector.drain()
+        assert exporter._inflight_window is inflight
+        assert slot.exporter is exporter

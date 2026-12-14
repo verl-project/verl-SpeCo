@@ -68,24 +68,62 @@ def write_window(path, metadata, payload, *, flush=True):
         temporary.unlink(missing_ok=True)
 
 
+def _read_header(shared):
+    if len(shared) < HEADER_BYTES:
+        raise ValueError("Truncated CPU hidden window header")
+    (length,) = struct.unpack_from("<I", shared)
+    if not 0 < length <= HEADER_BYTES - 4:
+        raise ValueError("Invalid CPU hidden window header")
+    header = json.loads(shared[4 : 4 + length])
+    if not isinstance(header, dict):
+        raise ValueError("Invalid CPU hidden window header")
+    metadata, fields = header.get("metadata"), header.get("fields")
+    if not isinstance(metadata, dict) or not isinstance(fields, dict):
+        raise ValueError("Invalid CPU hidden window metadata or fields")
+
+    descriptors = {}
+    spans = []
+    for name in FIELDS:
+        descriptor = fields.get(name)
+        if not isinstance(descriptor, list) or len(descriptor) != 3:
+            raise ValueError(f"Invalid CPU hidden tensor descriptor {name}")
+        dtype, shape, offset = descriptor
+        if (
+            not isinstance(dtype, str)
+            or dtype not in DTYPES
+            or not isinstance(shape, list)
+            or not shape
+            or any(type(dim) is not int or dim <= 0 for dim in shape)
+            or type(offset) is not int
+            or offset < HEADER_BYTES
+            or offset % 8
+        ):
+            raise ValueError(f"Invalid CPU hidden tensor descriptor {name}")
+        torch_dtype = getattr(torch, dtype)
+        count = math.prod(shape)
+        end = offset + count * torch_dtype.itemsize
+        if end > len(shared):
+            raise ValueError(f"CPU hidden tensor {name} extends beyond the file")
+        descriptors[name] = torch_dtype, count, offset, shape
+        spans.append((offset, end))
+    spans.sort()
+    if any(end > start for (_, end), (start, _) in zip(spans, spans[1:], strict=False)):
+        raise ValueError("CPU hidden window tensor regions overlap")
+    return metadata, descriptors
+
+
 def read_window(path):
     with path.open("rb") as source:
         # Private writes keep the shared tensors unchanged. frombuffer retains
         # the mapping until the CPU tensors are released.
         shared = mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_COPY)
-    (length,) = struct.unpack_from("<I", shared)
-    if not 0 < length <= HEADER_BYTES - 4:
-        raise ValueError("Invalid CPU hidden window header")
-    header = json.loads(shared[4 : 4 + length])
-    result = header["metadata"]
-    for name in FIELDS:
-        dtype, shape, offset = header["fields"][name]
-        if dtype not in DTYPES or offset < HEADER_BYTES:
-            raise ValueError(f"Invalid CPU hidden tensor descriptor {name}")
+    try:
+        result, descriptors = _read_header(shared)
+    except ValueError:
+        shared.close()
+        raise
+    for name, (dtype, count, offset, shape) in descriptors.items():
         result[name] = torch.frombuffer(
-            shared,
-            dtype=getattr(torch, dtype),
-            count=math.prod(shape),
-            offset=offset,
+            shared, dtype=dtype, count=count, offset=offset
         ).reshape(shape)
     return result

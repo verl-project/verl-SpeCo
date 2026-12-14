@@ -34,6 +34,7 @@ from verl_speco.trainer.v1.rollout_hidden_sample import (
     REQUEST_KEY,
     RESPONSE_ROWS,
     ROLLOUT_HIDDEN_LAYERS,
+    ROLLOUT_HIDDEN_WIDTH,
     SESSION_RE,
     WINDOWS_PER_SESSION,
     token_digest,
@@ -42,7 +43,6 @@ from verl_speco.trainer.v1.rollout_hidden_sample import (
 
 logger = logging.getLogger(__name__)
 SLOT_COUNT = 4
-MAX_STAGING_ROWS = 2 * (MAX_WINDOW_ROWS + 8)
 
 
 class PrefixWindow:
@@ -240,6 +240,11 @@ class RolloutCollector:
         self.directory = Path(os.environ[CAPTURE_DIR_ENV])
         self.capacity = runner.num_speculative_steps + 1
         self.hidden_size = runner.model_config.get_hidden_size()
+        if self.hidden_size != ROLLOUT_HIDDEN_WIDTH:
+            raise ValueError(
+                f"Rolling hidden capture requires hidden width {ROLLOUT_HIDDEN_WIDTH}, "
+                f"got {self.hidden_size}"
+            )
         self.flush = flush
         self.interval = int(os.environ.get("SPECO_ONLINE_ROLLOUT_HIDDEN_INTERVAL", 1))
         self.max_windows = int(
@@ -385,6 +390,12 @@ class RolloutCollector:
         )
         layers = (*aux, final) if aux is not None else (final,)
         if len(layers) != self.expected_layers:
+            if eligible and not self.stats["hidden_layout_unavailable"]:
+                logger.warning(
+                    "SPECO rolling capture expected %d hidden layers, got %d",
+                    self.expected_layers,
+                    len(layers),
+                )
             self.stats["hidden_layout_unavailable"] += len(eligible)
             return
 
@@ -431,7 +442,8 @@ class RolloutCollector:
                 )
                 if (
                     slot is None
-                    or self._staged_rows() + rows + self.capacity > MAX_STAGING_ROWS
+                    or self._staged_rows() + rows + self.capacity
+                    > WINDOWS_PER_SESSION * (MAX_WINDOW_ROWS + self.capacity)
                 ):
                     self.stats["slot_or_budget_busy"] += 1
                     continue
@@ -472,11 +484,24 @@ class RolloutCollector:
                 continue
             if exporter.writer is not None:
                 exporter.writer.join(timeout=max(0, deadline - monotonic()))
+            if (
+                exporter.failed
+                and not exporter.busy
+                and exporter._inflight_window is not None
+            ):
+                # Submission can fail after enqueueing part of a copy. Wait on
+                # the copy stream before releasing its source or reusing a slot.
+                with exporter.device_module.device(exporter.device):
+                    exporter.copy_stream.synchronize()
+                exporter._inflight_window = None
             if exporter.busy or exporter._inflight_window is not None:
                 raise RuntimeError(
                     "SPECO prefix window export has not drained before rollout sleep"
                 )
         self._poll()
+        for slot in self.slots:
+            if slot.exporter is not None and slot.exporter.failed:
+                slot.exporter = None
         logger.warning(
             "SPECO prefix capture revision=%d counts=%s",
             self.revision,
@@ -489,7 +514,7 @@ class RolloutCollector:
             or layer.shape[0] < num_tokens
             or layer.shape[1] != self.hidden_size
             or layer.device != layers[0].device
-            or layer.dtype != layers[0].dtype
+            or layer.dtype != torch.bfloat16
             for layer in layers
         ):
             shapes = [tuple(layer.shape) for layer in layers]
@@ -499,6 +524,8 @@ class RolloutCollector:
 
 
 def _capture(runner, method, *args, flush):
+    if getattr(runner, "_speco_rolling_capture_disabled", False):
+        return
     state = getattr(runner, "_speco_online_rollout_collector", None)
     if state is False or (state is not None and state.done):
         return
@@ -512,9 +539,9 @@ def _capture(runner, method, *args, flush):
             getattr(state, method)(*args)
     except Exception:  # noqa: BLE001
         logger.exception("SPECO prefix capture method %s failed", method)
-        if state is not None:
-            state.drain()
-        runner._speco_online_rollout_collector = False
+        # Keep outstanding D2H references alive until the worker sleep hook
+        # can drain them before reclaiming the device.
+        runner._speco_rolling_capture_disabled = True
 
 
 def install_rolling_window_capture(*, node_local=False):
@@ -563,7 +590,12 @@ def install_rolling_window_capture(*, node_local=False):
     @wraps(sample_tokens)
     def save_execution_state(self, *args, **kwargs):
         collector = getattr(self, "_speco_online_rollout_collector", None)
-        if not collector or collector.done or not collector.metadata:
+        if (
+            getattr(self, "_speco_rolling_capture_disabled", False)
+            or not collector
+            or collector.done
+            or not collector.metadata
+        ):
             return sample_tokens(self, *args, **kwargs)
         self._speco_rolling_execution_state = self.execute_model_state
         try:
@@ -576,6 +608,18 @@ def install_rolling_window_capture(*, node_local=False):
         result = sample(self, *args, **kwargs)
         state = getattr(self, "_speco_rolling_execution_state", None)
         if state is not None:
+            if (
+                not isinstance(result, tuple)
+                or len(result) != 3
+                or not isinstance(
+                    getattr(result[0], "sampled_token_ids", None), torch.Tensor
+                )
+            ):
+                logger.error(
+                    "Disabling SPECO rolling capture for unsupported MRV2 sample output"
+                )
+                self._speco_rolling_capture_disabled = True
+                return result
             sampler, num_sampled, num_rejected = result
             capture(
                 self,

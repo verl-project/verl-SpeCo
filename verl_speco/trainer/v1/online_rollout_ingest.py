@@ -25,6 +25,7 @@ import torch
 from verl_speco.trainer.scheduler.schedule_types import DrafterCollectionSource
 from verl_speco.trainer.v1.rollout_hidden_sample import (
     CAPTURE_DIR_ENV,
+    ROLLOUT_HIDDEN_WIDTH,
     SESSION_KEY,
     SESSION_RE,
     WINDOW_QUOTA_PER_REPLICA,
@@ -166,7 +167,6 @@ def prefetch_rollout_hidden(trainer, batch, metrics):
     sample_limit = min(sample_limit, sum(room))
     max_samples = plan.max_samples_per_replica
     max_tokens = plan.max_tokens_per_replica
-    width = 5120
     # Try one valid window from each trajectory before admitting a second.
     by_slot: list[list[tuple]] = [[] for _ in range(WINDOWS_PER_SESSION)]
     visited = set()
@@ -197,7 +197,7 @@ def prefetch_rollout_hidden(trainer, batch, metrics):
     metrics["timing_s/green_spool_index"] = perf_counter() - started
     started = perf_counter()
     verification = spool.begin_verify(
-        matches, trajectories, (step, window, width, min_version)
+        matches, trajectories, (step, window, ROLLOUT_HIDDEN_WIDTH, min_version)
     )
     yield
     wait_started = perf_counter()

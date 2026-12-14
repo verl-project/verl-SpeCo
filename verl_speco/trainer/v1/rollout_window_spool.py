@@ -53,6 +53,10 @@ class WindowStore:
         for entry, ids, mask in requests:
             try:
                 data = read_window(self.path(entry))
+                revision = data.get("target_revision")
+                if type(revision) is not int or revision != entry[2]:
+                    results[entry] = (None, "revision", None)
+                    continue
                 item, reason = verified_sample(
                     data,
                     ids,
