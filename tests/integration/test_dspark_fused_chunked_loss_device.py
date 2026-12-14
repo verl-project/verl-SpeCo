@@ -293,12 +293,12 @@ def test_dspark_training_model_triton_fused_chunked_matches_legacy_on_accelerato
     conf_mode: str,
 ) -> None:
     """Verify full DSparkTrainingModel fused-chunked vs legacy parity on real CUDA/NPU."""
+    device = _require_triton_accelerator()
     from copy import deepcopy
 
     from verl_speco.backends.dspark_trainer_backend import DSparkTrainingModel
     from verl_speco.models.dspark import DSparkConfig, DSparkDraftModel
 
-    device = _require_triton_accelerator()
     torch.manual_seed(123)
     vocab = 16385
     hidden = 64

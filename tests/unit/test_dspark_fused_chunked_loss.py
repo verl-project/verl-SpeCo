@@ -870,3 +870,36 @@ def test_dspark_fused_chunked_eligibility_guards():
     assert not model_argmax._can_use_fused_chunked_loss(
         lm_head_weight=lm_frozen, use_fused_loss=True
     )
+
+
+def test_calculate_joint_settings_caps_npu_fp32_tile_for_ub():
+    """Ascend 910B multi-buffered UB fits 4096 for 16-bit logits and 2048 for FP32."""
+    from types import SimpleNamespace
+
+    from verl_speco.ops.dspark_fused_chunked_loss import (
+        MAX_FUSED_SIZE_NPU_FP32,
+        _calculate_joint_settings,
+    )
+    from verl_speco.ops.dspark_fused_loss import MAX_FUSED_SIZE, MAX_FUSED_SIZE_NPU
+
+    npu_dev = SimpleNamespace(type="npu")
+    cuda_dev = SimpleNamespace(type="cuda")
+
+    assert (
+        _calculate_joint_settings(16385, npu_dev, torch.bfloat16)[0]
+        == MAX_FUSED_SIZE_NPU
+    )
+    assert (
+        _calculate_joint_settings(16385, npu_dev, torch.float16)[0]
+        == MAX_FUSED_SIZE_NPU
+    )
+    assert (
+        _calculate_joint_settings(16385, npu_dev, torch.float32)[0]
+        == MAX_FUSED_SIZE_NPU_FP32
+    )
+    assert MAX_FUSED_SIZE_NPU_FP32 == 2048
+    assert _calculate_joint_settings(1024, npu_dev, torch.float32)[0] == 1024
+    assert _calculate_joint_settings(16385, cuda_dev, torch.float32)[0] == 32768
+    assert (
+        _calculate_joint_settings(151936, cuda_dev, torch.float32)[0] == MAX_FUSED_SIZE
+    )

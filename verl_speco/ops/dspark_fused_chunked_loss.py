@@ -64,22 +64,52 @@ except ImportError:  # CPU-only development and eager fallback.
     tl = None
 
 
-if triton is not None:
+MAX_FUSED_SIZE_NPU_FP32 = (
+    MAX_FUSED_SIZE_NPU // 2
+)  # 2048: avoid multi-buffer UB overflow for FP32 tiles
 
-    def _calculate_joint_settings(n_cols: int, device: torch.device) -> tuple[int, int]:
-        """Match dspark_fused_loss launch policy (Ascend UB cap = 4096)."""
-        max_size = MAX_FUSED_SIZE_NPU if device.type == "npu" else MAX_FUSED_SIZE
-        block_size = min(triton.next_power_of_2(n_cols), max_size)
-        num_warps = 4
-        if block_size >= 32768:
-            num_warps = 32
-        elif block_size >= 8192:
-            num_warps = 16
-        elif block_size >= 2048:
-            num_warps = 8
-        if getattr(torch.version, "hip", None) is not None:
-            num_warps //= 2
-        return block_size, num_warps
+
+def _next_power_of_2(n: int) -> int:
+    n = max(int(n), 1)
+    return 1 << (n - 1).bit_length()
+
+
+def _calculate_joint_settings(
+    n_cols: int,
+    device: torch.device,
+    dtype: Optional[torch.dtype] = None,
+) -> tuple[int, int]:
+    """Select Triton tile size and warp count respecting Ascend 910B UB budget.
+
+    ``_joint_ce_tv_conf_grad_kernel`` holds draft/target tiles and fused CE+TV
+    intermediates simultaneously in a multi-buffered loop. On Ascend 910B
+    (192 KiB UB, 96 KiB per double-buffer half), 16-bit logits fit at
+    ``BLOCK_SIZE=4096`` (8 KiB/tile) while 32-bit logits double the GM I/O
+    buffers and require ``BLOCK_SIZE=2048`` (same 8 KiB/tile I/O footprint and
+    half the FP32 compute scratch) to avoid BiShengIR UB overflow.
+    """
+    if device.type == "npu":
+        max_size = (
+            MAX_FUSED_SIZE_NPU_FP32
+            if (dtype is not None and dtype.itemsize >= 4)
+            else MAX_FUSED_SIZE_NPU
+        )
+    else:
+        max_size = MAX_FUSED_SIZE
+    block_size = min(_next_power_of_2(n_cols), max_size)
+    num_warps = 4
+    if block_size >= 32768:
+        num_warps = 32
+    elif block_size >= 8192:
+        num_warps = 16
+    elif block_size >= 2048:
+        num_warps = 8
+    if getattr(torch.version, "hip", None) is not None:
+        num_warps //= 2
+    return block_size, num_warps
+
+
+if triton is not None:
 
     @triton.jit
     def _online_stats_joint(row_ptr, n_cols, BLOCK_SIZE: tl.constexpr):
@@ -427,7 +457,12 @@ def _run_chunk_joint_kernel(
         else torch.zeros(rows, device=device, dtype=torch.int32)
     )
 
-    block_size, num_warps = _calculate_joint_settings(vocab, device)
+    tile_dtype = (
+        draft_flat.dtype
+        if draft_flat.element_size() >= target_flat.element_size()
+        else target_flat.dtype
+    )
+    block_size, num_warps = _calculate_joint_settings(vocab, device, dtype=tile_dtype)
     _joint_ce_tv_conf_grad_kernel[(rows,)](
         draft_flat,
         target_flat,
