@@ -232,6 +232,8 @@ def test_process_prefetch_pool_shutdown_respects_deadline(monkeypatch):
     release, finished = Event(), Event()
     class Pool:
         _pool = [SimpleNamespace(is_alive=lambda: not finished.is_set())]
+        def close(self):
+            pass
         def terminate(self):
             assert release.wait(5)
         def join(self):
@@ -1224,3 +1226,45 @@ def test_epoch_progress_survives_scheduled_consumer_and_tracking():
     selected = _select_standalone_tracking_metrics({"dspark/loss": 1.0,
         **{f"train/{key}": float(value) for key, value in batch.epoch_progress.items()}})
     assert all(selected[f"train/{key}"] == value for key, value in progress.items())
+
+
+@pytest.mark.parametrize("handler_alive", [False, True])
+def test_process_prefetch_cancels_pending_results_before_pool_termination(monkeypatch, handler_alive):
+    from collections import deque
+    from threading import Condition, Event
+    from verl_speco.trainer.reference_batch_prefetch import ReferenceBatchPrefetchIterator
+    from verl_speco.trainer.tq_sample_source import TQPrefetchIterator
+
+    events = []
+
+    class Pool:
+        _pool = []
+
+        def __init__(self):
+            self._cache = {1: object()}
+            self.accepting = True
+
+        def close(self):
+            self.accepting = False
+            events.append("close")
+
+        def terminate(self):
+            assert not self.accepting
+            if not handler_alive and self._cache:
+                raise AssertionError("Cannot have cache with result_handler not alive")
+            assert not self._cache
+            events.append("terminate")
+
+        def join(self):
+            events.append("join")
+
+    stopped = SimpleNamespace(is_alive=lambda: False, join=lambda **kwargs: None)
+    source = ReferenceBatchPrefetchIterator.__new__(ReferenceBatchPrefetchIterator)
+    source.close_timeout, source.stop, source._condition = 1, Event(), Condition()
+    source._thread, source._pin_thread, source._executor = stopped, None, None
+    source._collector, source._pool, source._pending = stopped, Pool(), deque()
+    source._pool_shutdown_thread, source._pool_shutdown_error = None, None
+    monkeypatch.setattr(TQPrefetchIterator, "close", lambda self, **kwargs: None)
+    source.close()
+    assert events == ["close", "terminate", "join"]
+    assert not source.has_running_work

@@ -1169,3 +1169,38 @@ def test_reference_control_limit_rejects_large_metadata_without_deleting(tmp_pat
         trainer.run()
     assert path.exists()
     assert not any(command.get("kind") == "batch" for command in commands.items)
+
+
+
+def test_process_close_after_result_handler_exit_retains_pending_metadata(tmp_path, monkeypatch):
+    from multiprocessing.pool import TERMINATE
+
+    source, loader, paths = _process_source(
+        tmp_path, monkeypatch, locked=True, defer_cleanup=True
+    )
+    lock = paths[0].with_suffix(".safetensors.lock")
+    try:
+        with source._condition:
+            assert source._condition.wait_for(
+                lambda: len(source._pending) + int(source._active_result is not None) == 2,
+                timeout=15,
+            )
+            source.stop.set()
+            source._condition.notify_all()
+        # Reproduce a dead result handler with a cached, unfinished result.
+        assert source._pool._cache
+        handler = source._pool._result_handler
+        handler._state = TERMINATE
+        source._pool._outqueue.put(None)
+        handler.join(timeout=10)
+        assert not handler.is_alive()
+        source.close(timeout=15)
+        assert not source.has_running_work
+        assert all(not worker.is_alive() for worker in source._pool._pool)
+        assert len(loader._cleanup_entries) == 2
+        assert all(path.exists() for path in paths)
+    finally:
+        if source._test_lock is not None:
+            source._test_lock.close()
+        lock.unlink(missing_ok=True)
+        source.close(timeout=15)

@@ -423,6 +423,14 @@ class ReferenceBatchPrefetchIterator(StandalonePrefetchIterator):
 
             def shutdown_pool():
                 try:
+                    # No more results will be consumed after the collector stops.
+                    # Fence submissions, then cancel cached AsyncResults before
+                    # terminate(): CPython otherwise asserts if its result handler
+                    # has exited while another batch is still outstanding.
+                    self._pool.close()
+                    cache = getattr(self._pool, "_cache", None)
+                    if cache is not None:
+                        cache.clear()
                     self._pool.terminate()
                     self._pool.join()
                 except BaseException as exc:
