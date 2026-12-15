@@ -270,14 +270,35 @@ class GeneralParser(Parser):
             )
         else:
             end_of_turn_token = self.chat_template.end_of_turn_token
-            end_pattern = (
-                re.escape(end_of_turn_token) + "|$" if end_of_turn_token else "$"
-            )
+            if end_of_turn_token:
+                content_pattern = (
+                    r"([\s\S]*?(?:" + re.escape(end_of_turn_token) + "|$))"
+                )
+            else:
+                # Without an explicit end-of-turn marker, bound the span at
+                # the next role header. Matching to end-of-string would let
+                # one assistant span swallow every later turn.
+                if not chat_template.user_header:
+                    raise ValueError(
+                        "Chat template without end_of_turn_token requires a "
+                        "user_header to bound assistant turns"
+                    )
+                boundaries = sorted(
+                    {
+                        token
+                        for token in (
+                            chat_template.user_header,
+                            chat_template.assistant_header,
+                        )
+                        if token
+                    },
+                    key=len,
+                    reverse=True,
+                )
+                boundary_pattern = "|".join(re.escape(token) for token in boundaries)
+                content_pattern = r"([\s\S]*?)(?=(?:" + boundary_pattern + r")|$)"
             self.assistant_pattern = (
-                re.escape(self.assistant_message_separator)
-                + r"([\s\S]*?(?:"
-                + end_pattern
-                + r"))"
+                re.escape(self.assistant_message_separator) + content_pattern
             )
 
     def parse(

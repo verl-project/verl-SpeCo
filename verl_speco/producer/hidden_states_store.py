@@ -810,6 +810,17 @@ def _wait_for_lock(
     except FileNotFoundError:
         # The writer removed the lock between the exists() check and open().
         return
+    except OSError as exc:
+        if exc.errno not in {errno.EACCES, errno.EPERM, errno.EROFS}:
+            raise
+        # Shared locks do not require write access. Fall back to read-only so
+        # consumers with a different UID (or a read-only mount) can still wait
+        # on a lock file owned by the writer.
+        try:
+            lock_context = regular_file(lock_path, root=root, identity=identity)
+            lock_file = lock_context.__enter__()
+        except FileNotFoundError:
+            return
     try:
         while True:
             try:

@@ -216,6 +216,47 @@ def test_developer_role_is_preserved_and_not_mapped_to_assistant() -> None:
     assert stats["dropped_role_turns"] == 0
 
 
+def test_empty_end_of_turn_bounds_assistant_spans_at_next_role_header() -> None:
+    from verl_speco.data.template import ChatTemplate
+
+    template = ChatTemplate(
+        assistant_header="<A>",
+        user_header="<U>",
+        end_of_turn_token=None,
+    )
+    parser = GeneralParser(_ChatTokenizer(), template)
+    text = "<U>q<A>a<U>q2<A>a2"
+
+    input_ids, loss_mask = parser.parse(text, max_length=512, preformatted=True)
+    token_ids = (
+        input_ids.tolist() if hasattr(input_ids, "tolist") else list(input_ids)
+    )
+    supervised = bytes(
+        token_ids[index]
+        for index in range(len(loss_mask))
+        if loss_mask[index] == 1
+    ).decode("utf-8")
+    assert supervised == "aa2"
+
+    _, last_loss_mask = parser.parse(
+        text, max_length=512, preformatted=True, train_only_last_turn=True
+    )
+    last_supervised = bytes(
+        token_ids[index]
+        for index in range(len(last_loss_mask))
+        if last_loss_mask[index] == 1
+    ).decode("utf-8")
+    assert last_supervised == "a2"
+
+
+def test_empty_end_of_turn_requires_role_header_boundary() -> None:
+    from verl_speco.data.template import ChatTemplate
+
+    template = ChatTemplate(assistant_header="<A>", end_of_turn_token=None)
+    with pytest.raises(ValueError, match="user_header"):
+        GeneralParser(_ChatTokenizer(), template)
+
+
 def test_empty_conversation_and_missing_user_return_none() -> None:
     parser = GeneralParser(
         _ChatTokenizer(), TEMPLATE_REGISTRY.get("qwen"), parser_strict_roles=False
