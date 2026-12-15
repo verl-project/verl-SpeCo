@@ -591,6 +591,22 @@ class SpecoWorker(Worker):
             rollout_dp=self.rollout_dp,
             rollout_pp=self.config.rollout.pipeline_model_parallel_size,
         )
+        drafter = self.config.rollout.drafter
+        if (
+            self.device_name == "npu"
+            and str(_config_get(drafter, "speculative_algorithm", "")).upper()
+            == "DSPARK"
+            and drafter.training.get("park_hccl_after_drafter_training", False)
+            and sum(map(len, rollout_layout.replica_training_ranks)) < world_size
+        ):
+            from verl_speco.trainer.base_trainer import resolve_drafter_strategy
+
+            if resolve_drafter_strategy(self.config) == "fsdp2":
+                raise ValueError(
+                    "FSDP2 drafter HCCL parking requires all global ranks to train. "
+                    "Set rollout PP and DP to 1, or disable "
+                    "park_hccl_after_drafter_training."
+                )
         self.num_rollout_replicas = rollout_layout.num_replicas
 
         self.global_publish_leader_rank = (
@@ -1706,7 +1722,11 @@ class SpecoWorker(Worker):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def set_global_step(
-        self, global_step: int, opd_drafter_revision: int | None = None
+        self,
+        global_step: int,
+        opd_drafter_revision: int | None = None,
+        *,
+        report_rollout_windows: bool = False,
     ):
         if (
             not self.enable_drafter
@@ -1718,11 +1738,15 @@ class SpecoWorker(Worker):
             return
         if opd_drafter_revision is not None:
             self.trainer.opd_drafter_revision = opd_drafter_revision
-        if self.last_global_step == global_step:
-            return
-        self.last_global_step = global_step
-        self.trainer.clear_pending_publish_state_dict()
-        self.trainer.increment_rl_step(global_step)
+        if self.last_global_step != global_step:
+            self.last_global_step = global_step
+            self.trainer.clear_pending_publish_state_dict()
+            self.trainer.increment_rl_step(global_step)
+            self._rebind_expired_dspark_parked_head()
+        if report_rollout_windows:
+            return self.replica_rank, self.trainer.get_training_data_stats()[
+                "eligible_samples"
+            ]
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def save_checkpoint(
@@ -1935,6 +1959,63 @@ class SpecoWorker(Worker):
             )
         return acknowledge(result)
 
+    def _rebind_expired_dspark_parked_head(self) -> None:
+        """Keep the rolling window's heads available when a restore source expires."""
+        trainer = self.trainer
+        if (
+            not getattr(trainer, "dspark_history_window", 0)
+            or not getattr(trainer, "_ascend_rollout_windows", False)
+            or getattr(trainer, "_bubble_time_enabled", False)
+        ):
+            return
+        with self._reclaim_control_lock():
+            parked = trainer._parked_target_lm_head_source
+            old_version = getattr(trainer, "_parked_target_lm_head_version", None)
+            oldest = max(1, trainer.current_rl_step - trainer.dspark_history_window)
+            if (
+                parked is None
+                or old_version is None
+                or old_version >= oldest
+                or getattr(self, "_active_drafter_training_plan_id", None) is not None
+                or getattr(self, "_prepared_training_plan_id", None) is not None
+                or old_version in getattr(trainer, "_dspark_training_versions", ())
+                or any(
+                    item.get("target_version") == old_version
+                    for item in trainer.data_buffer.get_all_data()
+                )
+            ):
+                return
+            for version in sorted(trainer._target_lm_head_snapshots, reverse=True):
+                if not oldest <= version <= trainer.current_rl_step:
+                    continue
+                snapshot = trainer._target_lm_head_snapshots[version]
+                weight = snapshot["weight"]
+                if (
+                    snapshot["row_indices"] is not None
+                    or weight.shape != parked.shape
+                    or weight.device.type != "cpu"
+                    or weight.dtype != parked.dtype
+                ):
+                    continue
+                # The backend weight is still on meta. Point its restore metadata
+                # at a full, immutable snapshot that the training window already
+                # needs. Normal head selection still checks the exact version.
+                trainer._parked_target_lm_head_source = weight
+                trainer._parked_target_lm_head_version = version
+                trainer._parked_target_lm_head_shared = snapshot.get("shared", False)
+                if trainer._applied_target_lm_head_weight_step == old_version:
+                    trainer._applied_target_lm_head_weight_step = version
+                trainer._prune_dspark_history_heads()
+                if self.is_drafter_group_leader:
+                    logger.warning(
+                        "SPECO_DSPARK_PARKED_HEAD_REBOUND step=%s replica=%s from=%s to=%s",
+                        trainer.current_rl_step,
+                        self.replica_rank,
+                        old_version,
+                        version,
+                    )
+                return
+
     def _dspark_protected_head_versions(self) -> set[int]:
         trainer = self.trainer
         protected = set(getattr(trainer, "_dspark_training_versions", ()))
@@ -1981,8 +2062,11 @@ class SpecoWorker(Worker):
             if check_only:
                 return True
             cached = set(versions).intersection(snapshots)
+            # Only this locked capacity rotation may evict a head still in
+            # the rolling window. Normal sample eviction preserves that head.
             removed_samples = sum(
-                self.discard_dspark_history_version(version) for version in versions
+                self._discard_history_samples(version, retire_snapshot=True)
+                for version in versions
             )
             return {
                 "retired_versions": tuple(sorted(cached.difference(snapshots))),
@@ -2041,9 +2125,15 @@ class SpecoWorker(Worker):
             trainer, "dspark_history_window", 0
         ):
             return 0
+        return self._discard_history_samples(version, retire_snapshot=False)
+
+    def _discard_history_samples(self, version: int, *, retire_snapshot: bool) -> int:
+        trainer = self.trainer
         removed = trainer.data_buffer.discard_target_version(version)
         if removed:
             trainer._mark_buffer_changed()
+        if retire_snapshot:
+            trainer._target_lm_head_snapshots.pop(version, None)
         trainer._prune_dspark_history_heads()
         return removed
 
@@ -3965,16 +4055,29 @@ class SpecoWorker(Worker):
         try:
             from verl_speco.integration.rollout_publish import _get_nested
             from verl_speco.trainer.gpu_transfer import gpu_transfer_enabled
+            from verl_speco.trainer.standalone_resume import parse_bool_setting
 
-            numpy_transport = getattr(
-                self, "device_name", ""
-            ) == "cuda" and gpu_transfer_enabled(
-                _get_nested(
-                    getattr(self, "config", None),
-                    ("rollout", "drafter", "training"),
-                    None,
-                ),
-                "gpu_publish_numpy_transport",
+            training_cfg = _get_nested(
+                getattr(self, "config", None), ("rollout", "drafter", "training"), None
+            )
+            device = getattr(self, "device_name", "")
+            rolling_npu = (
+                device == "npu"
+                and training_cfg is not None
+                and parse_bool_setting(
+                    training_cfg.get("collect_hidden_states_from_rollout"),
+                    default=False,
+                )
+            )
+            numpy_transport = (
+                device == "cuda"
+                and gpu_transfer_enabled(training_cfg, "gpu_publish_numpy_transport")
+            ) or (
+                device == "npu"
+                and training_cfg is not None
+                and parse_bool_setting(
+                    training_cfg.get("npu_publish_numpy_transport"), default=False
+                )
             )
             wire = None
             wire_bytes = None
@@ -3985,14 +4088,16 @@ class SpecoWorker(Worker):
                     tensor_payload_bytes,
                 )
 
-                wire = encode_cpu_tensors(weights)
+                wire = encode_cpu_tensors(weights, compact_strided=rolling_npu)
                 if wire is not None:
                     wire_bytes = tensor_payload_bytes(weights)
             encode_s = time.perf_counter() - encode_started
             put_started = time.perf_counter()
             weights_ref = ray.put(wire if wire is not None else weights)
-            defer_host_reclaim = wire is not None and not getattr(
-                self.trainer, "_bubble_time_enabled", False
+            defer_host_reclaim = (
+                wire is not None
+                and not rolling_npu
+                and not getattr(self.trainer, "_bubble_time_enabled", False)
             )
             logger.warning(
                 "[drafter publish wire] step=%s encoding=%s entries=%s payload_bytes=%s encode_s=%.4f put_s=%.4f fallback_reason=%s",
@@ -4007,7 +4112,7 @@ class SpecoWorker(Worker):
                 else (
                     "unsupported_tensor_layout"
                     if numpy_transport
-                    else "disabled_or_non_cuda"
+                    else "disabled_or_unsupported_device"
                 ),
             )
         finally:
