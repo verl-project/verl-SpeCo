@@ -54,7 +54,7 @@ class PeagleConfig(LlamaConfig):
         **kwargs,
     ):
         super().__init__(**kwargs)
-        attention_backend = str(attention_backend or "auto").lower()
+        attention_backend = str(attention_backend or "auto").strip().lower()
         if attention_backend not in {"auto", "flex_attention", "sdpa", "eager"}:
             raise ValueError(
                 "attention_backend must be 'auto', 'flex_attention', 'sdpa' or "

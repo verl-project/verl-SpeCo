@@ -618,9 +618,10 @@ actor_rollout_ref:
         dsv4_dspark_random_init: false
         # EAGLE3 target layers whose hidden states are concatenated as drafter input.
         eagle3_target_layer_ids: null
-        # Draft attention backend: auto (SDPA on every device), flex_attention,
-        # sdpa, or fa (EAGLE3 only). auto stays on SDPA because the training
-        # forward does not yet supply the KV cache required by flex attention.
+        # Draft attention backend: auto (SDPA on every device), sdpa, eager, or
+        # fa (EAGLE3 only). auto stays on SDPA and flex_attention is rejected
+        # because the training forward does not yet supply the KV cache and 2D
+        # padding mask required by LlamaFlexAttention.
         eagle3_attention_backend: auto
         # P-EAGLE (parallel drafting: COD-subsampled multi-depth forward + KL loss).
         peagle_num_draft_layers: 4

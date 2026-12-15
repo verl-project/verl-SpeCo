@@ -253,6 +253,100 @@ def test_peagle_auto_backend_is_dense_off_cuda() -> None:
     assert isinstance(mask, torch.Tensor)
 
 
+def test_peagle_auto_backend_only_uses_flex_on_cuda() -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from types import SimpleNamespace
+
+    from verl_speco.models.peagle.modeling_peagle import _resolve_attention_backend
+
+    config = _tiny_peagle_config()
+    config.attention_backend = "auto"
+    assert (
+        _resolve_attention_backend(config, SimpleNamespace(type="cuda"))
+        == "flex_attention"
+    )
+    for device_type in ("cpu", "npu", "xpu", "mps"):
+        assert (
+            _resolve_attention_backend(config, SimpleNamespace(type=device_type))
+            == "sdpa"
+        )
+
+
+def test_peagle_dense_attention_does_not_rebuild_diagonal(monkeypatch) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    import verl_speco.models.peagle.modeling_peagle as modeling_peagle
+    from verl_speco.models.peagle import LlamaForCausalLMPeagle
+
+    config = _tiny_peagle_config()
+    config.attention_backend = "sdpa"
+    model = LlamaForCausalLMPeagle(config).eval()
+    n = 4
+    mask = model.build_peagle_block_mask(
+        anchor_pos=torch.arange(n),
+        depth=torch.zeros(n, dtype=torch.long),
+        lengths=torch.tensor([n]),
+        total_seq_len=n,
+    )
+    assert isinstance(mask, torch.Tensor)
+    assert bool(torch.diagonal(mask, dim1=-2, dim2=-1).all())
+
+    def fail_eye(*_args, **_kwargs):
+        raise AssertionError("dense P-EAGLE attention must not rebuild a diagonal mask")
+
+    monkeypatch.setattr(modeling_peagle.torch, "eye", fail_eye)
+    with torch.no_grad():
+        out = model.forward_peagle(
+            sampled_input_ids=torch.arange(n).unsqueeze(0),
+            sampled_projected_hidden=torch.randn(1, n, config.hidden_size),
+            position_ids=torch.arange(n).unsqueeze(0),
+            block_mask=mask,
+        )
+    assert torch.isfinite(out).all()
+
+
+def test_peagle_target_config_attention_backend_is_overridden() -> None:
+    pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    pytest.importorskip("omegaconf")
+    from omegaconf import OmegaConf
+
+    from verl_speco.backends.peagle_trainer_backend import PEagleTrainerBackend
+
+    backend = PEagleTrainerBackend(
+        OmegaConf.create(
+            {
+                "rollout": {
+                    "drafter": {
+                        "training": {"peagle_attention_backend": "sdpa"}
+                    }
+                },
+                "model": {"path": "/tmp/none"},
+            }
+        ),
+        OmegaConf.create({}),
+    )
+    base_config = transformers.LlamaConfig(
+        hidden_size=8,
+        intermediate_size=16,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        num_hidden_layers=1,
+        vocab_size=32,
+    )
+    cfg_dict = base_config.to_dict()
+    cfg_dict["attention_backend"] = "flex_attention"
+    cfg_dict["parallel_drafting"] = False
+    target_config = transformers.LlamaConfig.from_dict(cfg_dict)
+    assert target_config.to_dict()["attention_backend"] == "flex_attention"
+    assert target_config.to_dict()["parallel_drafting"] is False
+
+    draft_config = backend._build_draft_config(None, target_config)
+    assert draft_config.attention_backend == "sdpa"
+    assert draft_config.parallel_drafting is True
+
+
 def test_peagle_model_modules() -> None:
     pytest.importorskip("torch")
     pytest.importorskip("transformers")

@@ -79,9 +79,11 @@ def _run_flex_attention(q, k, v, *, block_mask, scale):
 
 
 def _resolve_attention_backend(config, device: torch.device) -> str:
-    requested = str(getattr(config, "attention_backend", "auto") or "auto").lower()
+    requested = (
+        str(getattr(config, "attention_backend", "auto") or "auto").strip().lower()
+    )
     if requested == "auto":
-        return "flex_attention" if device.type not in {"cpu", "npu"} else "sdpa"
+        return "flex_attention" if device.type == "cuda" else "sdpa"
     if requested not in {"flex_attention", "sdpa", "eager"}:
         raise ValueError(f"Unsupported P-EAGLE attention backend {requested!r}")
     return requested
@@ -176,8 +178,8 @@ class PeagleAttention(nn.Module):
                 raise ValueError(
                     f"{backend} P-EAGLE attention requires a dense boolean mask"
                 )
-            # The diagonal guard keeps padding rows finite even when the mask
-            # builder (or a legacy mask_mod) produced an all-False row.
+            # create_peagle_mask_mod already keeps the diagonal unmasked, so
+            # padding rows stay finite without rebuilding a diagonal per layer.
             dense_mask = block_mask
             if dense_mask.dtype != torch.bool:
                 dense_mask = dense_mask.bool()
@@ -185,11 +187,6 @@ class PeagleAttention(nn.Module):
                 dense_mask = dense_mask.unsqueeze(0).unsqueeze(0)
             elif dense_mask.ndim == 3:
                 dense_mask = dense_mask.unsqueeze(1)
-            q_len, kv_len = dense_mask.shape[-2:]
-            diagonal = torch.eye(
-                max(q_len, kv_len), dtype=torch.bool, device=dense_mask.device
-            )[:q_len, :kv_len].view(1, 1, q_len, kv_len)
-            dense_mask = dense_mask | diagonal
             if backend == "sdpa":
                 attn_output = _run_sdpa(q, k, v, mask=dense_mask, scale=self.scaling)
             else:

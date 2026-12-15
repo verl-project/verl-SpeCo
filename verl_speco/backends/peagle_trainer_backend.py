@@ -56,6 +56,19 @@ _TARGET_CONFIG_DROP_KEYS = (
     "_name_or_path",
     "torch_dtype",
     "tie_word_embeddings",
+    # Passed explicitly by _build_draft_config; drop target-side copies so a
+    # target config carrying any of these fields cannot trigger duplicate kwargs.
+    "attention_backend",
+    "num_draft_layers",
+    "target_hidden_size",
+    "num_aux_hidden_states",
+    "draft_vocab_size",
+    "num_depths",
+    "down_sample_ratio",
+    "down_sample_ratio_min",
+    "mask_token_id",
+    "fc_norm",
+    "parallel_drafting",
 )
 
 

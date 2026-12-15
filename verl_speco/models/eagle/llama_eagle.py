@@ -37,7 +37,7 @@ try:
     from flash_attn import flash_attn_func
 except ImportError:
     warnings.warn(
-        "flash_attn is not found, falling back to flex_attention. "
+        "flash_attn is not found; the flash attention backend is unavailable. "
         "Please install flash_attn if you want to use the flash attention backend."
     )
     flash_attn_func = None
@@ -637,9 +637,10 @@ class LlamaYarnRotaryEmbedding(LlamaRotaryEmbedding):
 class LlamaAttention(nn.Module):
     """Multi-headed attention from 'Attention Is All You Need' paper"""
 
-    def __init__(self, config):
+    def __init__(self, config, eager_attention: bool = False):
         super().__init__()
         self.config = config
+        self.eager_attention = bool(eager_attention)
         self.hidden_size = config.hidden_size
         self.num_heads = config.num_attention_heads
         if hasattr(config, "head_dim"):
@@ -798,14 +799,43 @@ class LlamaAttention(nn.Module):
             key_states = repeat_kv(key_states, self.num_key_value_groups)
             value_states = repeat_kv(value_states, self.num_key_value_groups)
 
-            attn_output = torch.nn.functional.scaled_dot_product_attention(
-                query_states,
-                key_states,
-                value_states,
-                attn_mask=attention_mask,
-                is_causal=attention_mask is None,
-                dropout_p=0.0,
-            )
+            if self.eager_attention:
+                attn_weights = torch.matmul(
+                    query_states, key_states.transpose(2, 3)
+                ) / math.sqrt(self.head_dim)
+                if attention_mask is not None:
+                    if attention_mask.dtype == torch.bool:
+                        attn_weights = attn_weights.masked_fill(
+                            ~attention_mask, torch.finfo(attn_weights.dtype).min
+                        )
+                    else:
+                        attn_weights = attn_weights + attention_mask
+                elif q_len > 1:
+                    causal_mask = torch.triu(
+                        torch.ones(
+                            q_len,
+                            q_len,
+                            dtype=torch.bool,
+                            device=query_states.device,
+                        ),
+                        diagonal=1,
+                    )
+                    attn_weights = attn_weights.masked_fill(
+                        causal_mask, torch.finfo(attn_weights.dtype).min
+                    )
+                attn_weights = nn.functional.softmax(
+                    attn_weights, dim=-1, dtype=torch.float32
+                ).to(query_states.dtype)
+                attn_output = torch.matmul(attn_weights, value_states)
+            else:
+                attn_output = torch.nn.functional.scaled_dot_product_attention(
+                    query_states,
+                    key_states,
+                    value_states,
+                    attn_mask=attention_mask,
+                    is_causal=attention_mask is None,
+                    dropout_p=0.0,
+                )
 
         else:
             lck = len(cache_hidden[0])
@@ -1378,6 +1408,8 @@ class LlamaDecoderLayer(nn.Module):
 
         if attention_backend == "sdpa":
             self.self_attn = LlamaAttention(config=config)
+        elif attention_backend == "eager":
+            self.self_attn = LlamaAttention(config=config, eager_attention=True)
         elif attention_backend == "flex_attention":
             logger.info("Using flex attention on draft model training!")
             self.self_attn = LlamaFlexAttention(config=config)
@@ -1473,14 +1505,21 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
             # padding mask that LlamaFlexAttention requires, so keep auto on
             # the portable SDPA path until flex training inputs are wired in.
             requested_backend = "sdpa"
-        elif requested_backend == "eager":
-            # EAGLE3's SDPA path is torch's math/eager-capable kernel and is the
-            # portable fallback on backends without a fused SDPA implementation.
-            requested_backend = "sdpa"
-        if requested_backend not in {"sdpa", "flex_attention", "fa"}:
+        elif requested_backend == "flex_attention":
             raise ValueError(
-                "EAGLE3 attention_backend must be auto, flex_attention, sdpa, "
-                f"eager or fa, got {requested_backend!r}"
+                "EAGLE3 attention_backend='flex_attention' is disabled: the training "
+                "forward does not provide the KV cache and 2D padding mask required "
+                "by LlamaFlexAttention; use 'auto', 'sdpa', 'eager' or 'fa'."
+            )
+        if requested_backend not in {"sdpa", "eager", "fa"}:
+            raise ValueError(
+                "EAGLE3 attention_backend must be auto, sdpa, eager or fa, "
+                f"got {requested_backend!r}"
+            )
+        if requested_backend == "fa" and flash_attn_func is None:
+            raise ImportError(
+                "EAGLE3 attention_backend='fa' requires flash_attn; install "
+                "flash_attn or use 'auto', 'sdpa' or 'eager'."
             )
         self.attention_backend = requested_backend
 
