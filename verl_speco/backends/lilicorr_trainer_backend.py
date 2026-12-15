@@ -19,8 +19,8 @@ predecessor, greedy walk for metrics), so it plugs into the block-layout hook
 ``DFlashTrainingModel._block_lattice_loss`` instead of the flattened
 ``_auxiliary_loss``. Everything else — anchor sampling, FSDP/DDP, Muon, LR, TQ,
 checkpoints — is inherited unchanged. The lattice objective and head wiring are
-adapted from speculators' ``models/lilicorr`` (commit d8c73a88, Apache-2.0,
-itself ported from NVIDIA ModelOpt).
+a modified adaptation of speculators' ``models/lilicorr`` (commit d8c73a88;
+Apache-2.0; itself derived from NVIDIA ModelOpt) for verl-SpeCo.
 """
 
 from __future__ import annotations

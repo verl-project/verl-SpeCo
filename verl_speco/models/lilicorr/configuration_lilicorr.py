@@ -15,9 +15,9 @@
 
 LiLiCorr binds the DFlash backbone and adds a candidate-lattice head that
 rescores the backbone's per-slot top-k candidates. The serving contract lives in
-vLLM's ``vllm/model_executor/models/lilicorr.py``; the training-side reference
-is speculators' ``models/lilicorr/{config,model_definitions}.py`` (commit
-d8c73a88).
+vLLM's ``vllm/model_executor/models/lilicorr.py``. This file is a modified port
+of speculators' ``models/lilicorr/{config,model_definitions}.py`` (commit
+d8c73a88; Apache-2.0; itself derived from NVIDIA ModelOpt) for verl-SpeCo.
 
 Geometry is config-driven: the released Qwen3.8-27B LiLiCorr checkpoint and the
 Qwen3-8B paper recipe differ in block size, aux layer ids, decay gamma and vocab,

@@ -13,9 +13,10 @@
 # limitations under the License.
 """LiLiCorr draft model: DFlash backbone + candidate-lattice head.
 
-The head is a faithful port of speculators'
+The head is a modified port of speculators'
 ``src/speculators/models/lilicorr/model_definitions.py`` (commit d8c73a88,
-Apache-2.0, itself ported from NVIDIA ModelOpt). Submodule names follow vLLM's
+Apache-2.0, itself ported from NVIDIA ModelOpt) for verl-SpeCo. Submodule names
+follow vLLM's
 ``vllm/model_executor/models/lilicorr.py`` so a checkpoint saved from here loads
 there directly: the serving loader collects keys under ``model.lilicorr.*`` and
 hands them to an ``AutoWeightsLoader`` that never applies the backbone's
