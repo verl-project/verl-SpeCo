@@ -620,6 +620,7 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
         if not skip_loading and not used_released_weights:
             draft_model.load_embedding(target_model_path)
         draft_model.freeze_embedding()
+        self._configure_decoder_checkpointing(draft_model)
 
         if not skip_loading:
             self.target_lm_head = self._build_target_lm_head(

@@ -1202,12 +1202,14 @@ def test_dsv4_router_init_is_non_degenerate():
     )
 
 
-def test_dsv4_build_model_wires_ce_target_source():
+@pytest.mark.parametrize("enable_decoder_checkpointing", [False, True])
+def test_dsv4_build_model_wires_ce_target_source(caplog, enable_decoder_checkpointing):
     # Regression: the DSV4 build_model dropped ``ce_target_source`` so a
     # configured target_argmax CE was silently ignored (defaulted to labels).
     training = dict(_fallback_training_cfg())
     training["ce_target_source"] = "target_argmax"
     training["dsv4_dspark_confidence_target_mode"] = "probabilistic"
+    training["enable_drafter_gradient_checkpointing"] = enable_decoder_checkpointing
     backend = _backend(training)
     backend.config.rollout.drafter.model_path = ""
     backend._get_target_hf_config = _target_hf_config
@@ -1218,3 +1220,5 @@ def test_dsv4_build_model_wires_ce_target_source():
 
     assert model.ce_target_source == "target_argmax"
     assert model.confidence_target_mode == "probabilistic"
+    assert not model.draft_model.is_gradient_checkpointing
+    assert ("DSPARK_RECOMPUTE" in caplog.text) is enable_decoder_checkpointing

@@ -30,6 +30,8 @@ from .configuration_dsv4_dspark import DSV4DSparkConfig, resolve_norm_topk_prob
 class DSV4DSparkDraftModel(DSparkDraftModel):
     config_class = DSV4DSparkConfig
     _no_split_modules = ["MhcDecoderBlock"]
+    # Its own decoder handles activation replay through DSPARK_RECOMPUTE.
+    supports_gradient_checkpointing = False
     # Registered in __init__ as a non-persistent buffer; annotated so mypy can
     # type _rebuild_freqs' device read.
     freqs_cis: torch.Tensor
