@@ -378,10 +378,14 @@ trainer's existing source-field readers: explicit output IDs take precedence ove
 CI uses the same plan on both sides.
 The existing standalone DSpark example trains on NPUs 2,3. Prompt-only rows use
 `on_missing_response=generate`: generate a response, then prefill the complete
-sequence to extract hidden states. File transfer and TQ SimpleStorage are used;
+sequence to extract hidden states. File-backed hidden states use `ray_reference` transport;
 no Mooncake service is required. TransferQueue 0.1.10 is installed with
 `--no-deps`, retaining the container's existing dependency versions. Both editable
 checkouts use the same pip installation commands as the NPU cotrain workflow.
+CI disables learning-rate warmup and sets confidence loss to 1.0 in both training
+and checkpoint verification. The runner label matches the NPU cotrain workflow.
+The environment precheck requires vLLM >= 0.23.0 and fails before model loading
+or service startup when the installed version is older.
 
 Only the final step is saved to reduce checkpoint I/O. A separate verifier checks
 checkpoint completeness, actual optimizer step count, finite logged training

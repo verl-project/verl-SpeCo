@@ -21,7 +21,7 @@ exec > >(tee "$run_dir/runner.log") 2>&1
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 export VERL_LOGGING_LEVEL=INFO
 export SPECO_STANDALONE_LOG_LEVEL=INFO
-# File hidden-state transfer and SimpleStorage TQ need no external Mooncake service.
+# File-backed hidden references need no external Mooncake service.
 export SPECO_VLLM_HIDDEN_STATES_STORE=file
 export SPECO_TQ_STORAGE_BACKEND=SimpleStorage
 export SPECO_VLLM_ENDPOINTS='[http://127.0.0.1:8000/v1]'
@@ -30,6 +30,18 @@ npu-smi info
 python - <<'PY'
 import importlib.metadata
 import socket
+import sys
+from packaging.version import Version
+
+vllm_version = importlib.metadata.version('vllm')
+if Version(vllm_version) < Version('0.23.0'):
+    print(
+        f'::error::Standalone DSpark CI requires vLLM >= 0.23.0; found {vllm_version}. '
+        'Use a runtime image with a supported vLLM version.',
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
 import torch
 import torch_npu
 import vllm
@@ -87,8 +99,9 @@ TRAIN_FILE="$SPECO_TRAIN_FILE" DEVICE_ENV=ASCEND_RT_VISIBLE_DEVICES \
 TRAIN_DEVICES=2,3 TRAIN_GPUS=2 MAX_STEPS="$steps" BATCH_SIZE_PER_GPU=1 \
 SAVE_INTERVAL_STEPS="$steps" SAVE_FINAL_CHECKPOINT=true \
 DRAFT_CKPTS_DIR="$run_dir/checkpoints" TRAIN_LOGGERS='["console"]' \
-LEARNING_RATE=1e-5 DSPARK_BLOCK_SIZE=7 DSPARK_NUM_ANCHORS=8 DSPARK_MAX_WINDOW=64 \
+LEARNING_RATE=1e-5 LR_WARMUP_STEPS=0 DSPARK_BLOCK_SIZE=7 DSPARK_NUM_ANCHORS=8 DSPARK_MAX_WINDOW=64 \
 DSPARK_LOSS_MODE=restricted_ce DSPARK_L1_LOSS_ALPHA=0.9 \
+DSPARK_CONFIDENCE_HEAD_ALPHA=1.0 DSPARK_CONFIDENCE_LOSS_ALPHA=1.0 \
 VLLM_AUX_HIDDEN_STATE_LAYER_IDS="$AUX_LAYER_IDS" \
 VLLM_MAX_INFLIGHT_REQUESTS=4 VLLM_PER_ENDPOINT_CONCURRENCY=4 \
 PRODUCER_INPUT_QUEUE_SIZE=8 PRODUCER_PUBLISH_QUEUE_SIZE=8 PRODUCER_PUBLISH_WORKERS=2 \
@@ -96,6 +109,7 @@ PRODUCER_MAX_PENDING_SAMPLES=32 SCHEDULER_LOW_WATERMARK_SAMPLES=8 \
 SCHEDULER_HIGH_WATERMARK_SAMPLES=16 PRODUCER_MAX_FEATURE_LENGTH=64 \
 PRODUCER_GENERATION_MAX_TOKENS=512 \
 bash examples/run_qwen3-8b_drafter_dspark_separate_training.sh \
+  speco.draft_training.data_transport=ray_reference \
   speco.standalone_tq_producer.on_missing_response=generate \
   actor_rollout_ref.rollout.drafter.training.gradient_accumulation_steps=1 \
   actor_rollout_ref.rollout.drafter.training.dspark_target_layer_ids="$TARGET_LAYER_IDS" \
