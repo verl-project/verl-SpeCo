@@ -88,6 +88,8 @@ upstream verl checkout and rollout runtime.
 
 For Ascend, use [`examples/run_qwen3-8b_drafter_dspark_vllm_npu.sh`](examples/run_qwen3-8b_drafter_dspark_vllm_npu.sh). See [hardware smoke tests](docs/usage.md#hardware-smoke-tests) for the CI cases.
 
+For two-node Uni-Agent training on Ascend, see the [V1 rollout window prefetch recipe](docs/uni_agent_v1.md).
+
 | Training method | Qwen3-8B vLLM examples | Availability |
 | --- | --- | --- |
 | Draft-OPD | [DFlash](examples/run_qwen3-8b-opd_drafter_dflash_vllm.sh) · [DSpark](examples/run_qwen3-8b-opd_drafter_dspark_vllm.sh) | v0.2.1 |
@@ -148,7 +150,7 @@ Join the verl-SpeCo Feishu or WeChat group to discuss setup and training.
 
 | Feishu | WeChat |
 | :---: | :---: |
-| <img src="docs/assets/Lark_QR_Code.png" alt="verl-SpeCo Feishu group QR code" width="220"> | <img src="docs/assets/WeChat_QR_Code.png" alt="verl-SpeCo WeCom group QR code for WeChat users" width="220"> |
+| <img src="docs/assets/Lark_QR_Code.png" alt="verl-SpeCo Feishu group QR code" width="220"> | <img src="https://raw.githubusercontent.com/vx120/verl-speco-assets/main/wechat.png" alt="verl-SpeCo WeCom group QR code for WeChat users" width="220"> |
 
 Before contributing, follow [AGENTS.md](AGENTS.md), including duplicate-work
 checks and test reporting. See the usage guide for test commands.
