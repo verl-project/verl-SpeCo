@@ -394,3 +394,56 @@ def test_dspark_training_model_triton_fused_chunked_matches_legacy_on_accelerato
     for name in leg_g:
         assert torch.isfinite(fus_g[name]).all(), f"non-finite grad on {name}"
         torch.testing.assert_close(fus_g[name], leg_g[name], atol=2e-2, rtol=2e-2)
+
+
+def test_fused_chunked_vocab_loss_triton_fp16_unnormalized_markov_grad_no_overflow() -> (
+    None
+):
+    """Verify real CUDA/Ascend Triton FP16 unnormalized Markov grad (131072 -> 128) does not overflow."""
+    device = _require_triton_accelerator()
+    n_tokens = 1024
+    lm_head = torch.zeros(2, 2, device=device, dtype=torch.float16)
+    h_base = torch.zeros(n_tokens, 2, device=device, dtype=torch.float16)
+    m_base = torch.zeros(n_tokens, 2, device=device, dtype=torch.float16)
+    m_base[:, 0] = 256.0
+    w2_base = torch.zeros(2, 2, device=device, dtype=torch.float16)
+    labels = torch.zeros(n_tokens, device=device, dtype=torch.long)
+    weights = torch.ones(n_tokens, device=device, dtype=torch.float32)
+
+    h_ref = h_base.clone().requires_grad_(True)
+    m_ref = m_base.clone().requires_grad_(True)
+    w2_ref = w2_base.clone().requires_grad_(True)
+    logits_ref = F.linear(h_ref, lm_head) + F.linear(m_ref, w2_ref)
+    loss_ref = F.cross_entropy(logits_ref.float(), labels, reduction="mean")
+    loss_ref.backward()
+
+    h_tri = h_base.clone().requires_grad_(True)
+    m_tri = m_base.clone().requires_grad_(True)
+    w2_tri = w2_base.clone().requires_grad_(True)
+    loss_tri, *_ = fused_chunked_dspark_vocab_loss(
+        active_hidden=h_tri,
+        markov_in=m_tri,
+        markov_w2_weight=w2_tri,
+        lm_head_weight=lm_head,
+        active_target_hidden=None,
+        ce_targets=labels,
+        active_weights=weights,
+        finite_target_hidden=None,
+        ce_loss_alpha=1.0,
+        l1_loss_alpha=0.0,
+        has_target=False,
+        compute_greedy=False,
+        compute_top5=False,
+        chunk_size=1024,
+        use_triton=True,
+    )
+    loss_tri.backward()
+
+    expected_w2_grad = torch.tensor(
+        [[-128.0, 0.0], [128.0, 0.0]], device=device, dtype=torch.float16
+    )
+    assert torch.isfinite(loss_tri)
+    assert torch.isfinite(w2_tri.grad).all()
+    torch.testing.assert_close(loss_tri, loss_ref, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(w2_tri.grad, expected_w2_grad, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(w2_tri.grad, w2_ref.grad, atol=1e-2, rtol=1e-2)

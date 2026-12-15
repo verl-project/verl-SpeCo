@@ -903,3 +903,108 @@ def test_calculate_joint_settings_caps_npu_fp32_tile_for_ub():
     assert (
         _calculate_joint_settings(151936, cuda_dev, torch.float32)[0] == MAX_FUSED_SIZE
     )
+
+
+def test_fp16_unnormalized_markov_w2_grad_does_not_overflow():
+    """Review P2: unnormalized FP16 markov_w2 grad (1024*256*0.5=131072 > 65504) must not overflow."""
+    n_tokens = 1024
+    lm_head = torch.zeros(2, 2, dtype=torch.float16)
+    h_base = torch.zeros(n_tokens, 2, dtype=torch.float16)
+    m_base = torch.zeros(n_tokens, 2, dtype=torch.float16)
+    m_base[:, 0] = 256.0
+    w2_base = torch.zeros(2, 2, dtype=torch.float16)
+    labels = torch.zeros(n_tokens, dtype=torch.long)
+    weights = torch.ones(n_tokens, dtype=torch.float32)
+
+    # Legacy reference: divides by final_den in FP32 before back-projecting.
+    h_ref = h_base.clone().requires_grad_(True)
+    m_ref = m_base.clone().requires_grad_(True)
+    w2_ref = w2_base.clone().requires_grad_(True)
+    logits_ref = F.linear(h_ref, lm_head) + F.linear(m_ref, w2_ref)
+    loss_ref = F.cross_entropy(logits_ref.float(), labels, reduction="mean")
+    loss_ref.backward()
+
+    h_fus = h_base.clone().requires_grad_(True)
+    m_fus = m_base.clone().requires_grad_(True)
+    w2_fus = w2_base.clone().requires_grad_(True)
+    loss_fus, *_ = fused_chunked_dspark_vocab_loss(
+        active_hidden=h_fus,
+        markov_in=m_fus,
+        markov_w2_weight=w2_fus,
+        lm_head_weight=lm_head,
+        active_target_hidden=None,
+        ce_targets=labels,
+        active_weights=weights,
+        finite_target_hidden=None,
+        ce_loss_alpha=1.0,
+        l1_loss_alpha=0.0,
+        has_target=False,
+        compute_greedy=False,
+        compute_top5=False,
+        chunk_size=1024,
+        use_triton=False,
+    )
+    loss_fus.backward()
+
+    expected_w2_grad = torch.tensor([[-128.0, 0.0], [128.0, 0.0]], dtype=torch.float16)
+    assert torch.isfinite(loss_fus)
+    assert torch.isfinite(w2_fus.grad).all()
+    assert torch.isfinite(h_fus.grad).all()
+    assert torch.isfinite(m_fus.grad).all()
+    torch.testing.assert_close(loss_fus, loss_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(w2_fus.grad, expected_w2_grad, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(w2_fus.grad, w2_ref.grad, atol=0.0, rtol=0.0)
+
+
+def test_fp16_unnormalized_hidden_markov_in_and_large_weights_do_not_overflow():
+    """Unnormalized FP16 d_hidden/d_markov_in and large uniform weights must match legacy."""
+    n_tokens = 1024
+    # Zero hidden/markov inputs keep logits=0 (finite loss=log(2)), while
+    # weights=32768 makes unnormalized d_logits_c (>16384) and unnormalized
+    # d_hidden/d_markov_in (weights * 0.5 * 8 = 131072 > 65504) overflow FP16
+    # if projected or stored before final normalization.
+    lm_head = torch.tensor([[8.0, 0.0], [-8.0, 0.0]], dtype=torch.float16)
+    h_base = torch.zeros(n_tokens, 2, dtype=torch.float16)
+    m_base = torch.zeros(n_tokens, 2, dtype=torch.float16)
+    w2_base = torch.tensor([[8.0, 0.0], [-8.0, 0.0]], dtype=torch.float16)
+    labels = torch.zeros(n_tokens, dtype=torch.long)
+    weights = torch.full((n_tokens,), 32768.0, dtype=torch.float32)
+
+    h_ref = h_base.clone().requires_grad_(True)
+    m_ref = m_base.clone().requires_grad_(True)
+    w2_ref = w2_base.clone().requires_grad_(True)
+    logits_ref = F.linear(h_ref, lm_head) + F.linear(m_ref, w2_ref)
+    ce_ref = F.cross_entropy(logits_ref.float(), labels, reduction="none")
+    loss_ref = (ce_ref * weights).sum() / weights.sum()
+    loss_ref.backward()
+
+    h_fus = h_base.clone().requires_grad_(True)
+    m_fus = m_base.clone().requires_grad_(True)
+    w2_fus = w2_base.clone().requires_grad_(True)
+    loss_fus, *_ = fused_chunked_dspark_vocab_loss(
+        active_hidden=h_fus,
+        markov_in=m_fus,
+        markov_w2_weight=w2_fus,
+        lm_head_weight=lm_head,
+        active_target_hidden=None,
+        ce_targets=labels,
+        active_weights=weights,
+        finite_target_hidden=None,
+        ce_loss_alpha=1.0,
+        l1_loss_alpha=0.0,
+        has_target=False,
+        compute_greedy=False,
+        compute_top5=False,
+        chunk_size=512,
+        use_triton=False,
+    )
+    loss_fus.backward()
+
+    assert torch.isfinite(loss_fus)
+    assert torch.isfinite(h_fus.grad).all()
+    assert torch.isfinite(m_fus.grad).all()
+    assert torch.isfinite(w2_fus.grad).all()
+    torch.testing.assert_close(loss_fus, loss_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(h_fus.grad, h_ref.grad, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(m_fus.grad, m_ref.grad, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(w2_fus.grad, w2_ref.grad, atol=1e-3, rtol=1e-3)

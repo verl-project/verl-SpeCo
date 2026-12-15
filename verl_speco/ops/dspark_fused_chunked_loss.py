@@ -619,11 +619,14 @@ class _ChunkedFusedVocabLossFn(torch.autograd.Function):
         top5_correct = torch.zeros((), device=device, dtype=torch.float32)
         target_logits_valid = torch.zeros(n_active, device=device, dtype=torch.bool)
 
+        fp16_safe_backproj = compute_dtype == torch.float16
+        backproj_dtype = torch.float32 if fp16_safe_backproj else compute_dtype
+
         d_hidden = (
             torch.empty(
                 (n_active, active_hidden.size(-1)),
                 device=device,
-                dtype=compute_dtype,
+                dtype=backproj_dtype,
             )
             if needs_hidden_grad and needs_any_grad
             else None
@@ -632,7 +635,7 @@ class _ChunkedFusedVocabLossFn(torch.autograd.Function):
             torch.empty(
                 (n_active, markov_in.size(-1)),
                 device=device,
-                dtype=compute_dtype,
+                dtype=backproj_dtype,
             )
             if needs_markov_in_grad and needs_any_grad and markov_in is not None
             else None
@@ -648,6 +651,8 @@ class _ChunkedFusedVocabLossFn(torch.autograd.Function):
         )
 
         step_chunk = max(1, int(chunk_size))
+        vocab_size = int(lm_w.size(0))
+        fp16_vocab_slice = 16384
         autocast_off: Any = (
             torch.autocast(device_type=device.type, enabled=False)
             if device.type in {"cuda", "npu", "cpu"}
@@ -659,8 +664,23 @@ class _ChunkedFusedVocabLossFn(torch.autograd.Function):
             w_tv_vec: torch.Tensor,
             *,
             record_forward: bool,
-        ) -> None:
+        ) -> float | torch.Tensor:
             nonlocal top5_correct
+            # Keep in-place FP16 d_logits_c strictly inside FP16 range even when
+            # row weights or pre_ce_den / pre_l1_den ratios are very large.
+            logit_grad_scale: float | torch.Tensor = 1.0
+            w_ce_run = w_ce_vec
+            w_tv_run = w_tv_vec
+            if fp16_safe_backproj and needs_any_grad:
+                max_row_w = (w_ce_vec.abs() + w_tv_vec.abs()).max()
+                need_scale = torch.isfinite(max_row_w) & (max_row_w > 16384.0)
+                logit_grad_scale = torch.where(
+                    need_scale, max_row_w / 16384.0, max_row_w.new_ones(())
+                )
+                inv_logit_scale = 1.0 / logit_grad_scale
+                w_ce_run = w_ce_vec * inv_logit_scale
+                w_tv_run = w_tv_vec * inv_logit_scale
+
             for start in range(0, n_active, step_chunk):
                 end = min(start + step_chunk, n_active)
                 h_c = active_hidden[start:end].detach().to(dtype=compute_dtype)
@@ -700,8 +720,8 @@ class _ChunkedFusedVocabLossFn(torch.autograd.Function):
                     draft_logits_c,
                     target_logits_c,
                     labels_c,
-                    w_ce_vec[start:end],
-                    w_tv_vec[start:end],
+                    w_ce_run[start:end],
+                    w_tv_run[start:end],
                     has_target=has_target,
                     compute_greedy=(compute_greedy if record_forward else False),
                     compute_grad=needs_any_grad,
@@ -723,26 +743,61 @@ class _ChunkedFusedVocabLossFn(torch.autograd.Function):
 
                 # 5) Immediate backward projections into compact non-vocab tensors.
                 if needs_any_grad and d_logits_c is not None:
-                    if d_hidden is not None:
-                        torch.mm(d_logits_c, lm_w, out=d_hidden[start:end])
-                    if has_markov and mw2 is not None and m_in_c is not None:
-                        if d_markov_in is not None:
-                            torch.mm(d_logits_c, mw2, out=d_markov_in[start:end])
-                        if d_markov_w2_fp32 is not None:
-                            # Mask non-finite rows of m_in_c before matmul so 0.0 * NaN
-                            # from a gated Markov NaN row cannot taint d_markov_w2.
-                            safe_m_in_c = torch.where(
-                                torch.isfinite(ce_c).unsqueeze(-1),
-                                m_in_c,
-                                torch.zeros_like(m_in_c),
-                            )
-                            d_markov_w2_fp32.add_(
-                                torch.mm(d_logits_c.t(), safe_m_in_c).float()
-                            )
+                    if fp16_safe_backproj:
+                        # Accumulate unnormalized FP16 back-projections in FP32
+                        # (sliced along vocab to bound temp memory) so sums across
+                        # C or V never overflow FP16 (65504) before / final_den.
+                        if d_hidden is not None:
+                            d_hidden[start:end].zero_()
+                        safe_m_in_c_f32: Optional[torch.Tensor] = None
+                        if has_markov and mw2 is not None and m_in_c is not None:
+                            if d_markov_in is not None:
+                                d_markov_in[start:end].zero_()
+                            if d_markov_w2_fp32 is not None:
+                                safe_m_in_c_f32 = torch.where(
+                                    torch.isfinite(ce_c).unsqueeze(-1),
+                                    m_in_c,
+                                    torch.zeros_like(m_in_c),
+                                ).float()
+                        for vs in range(0, vocab_size, fp16_vocab_slice):
+                            ve = min(vs + fp16_vocab_slice, vocab_size)
+                            dl_v = d_logits_c[:, vs:ve].float()
+                            if d_hidden is not None:
+                                d_hidden[start:end].addmm_(dl_v, lm_w[vs:ve].float())
+                            if has_markov and mw2 is not None and m_in_c is not None:
+                                if d_markov_in is not None:
+                                    d_markov_in[start:end].addmm_(
+                                        dl_v, mw2[vs:ve].float()
+                                    )
+                                if (
+                                    d_markov_w2_fp32 is not None
+                                    and safe_m_in_c_f32 is not None
+                                ):
+                                    d_markov_w2_fp32[vs:ve].addmm_(
+                                        dl_v.t(), safe_m_in_c_f32
+                                    )
+                    else:
+                        if d_hidden is not None:
+                            torch.mm(d_logits_c, lm_w, out=d_hidden[start:end])
+                        if has_markov and mw2 is not None and m_in_c is not None:
+                            if d_markov_in is not None:
+                                torch.mm(d_logits_c, mw2, out=d_markov_in[start:end])
+                            if d_markov_w2_fp32 is not None:
+                                # Mask non-finite rows of m_in_c before matmul so 0.0 * NaN
+                                # from a gated Markov NaN row cannot taint d_markov_w2.
+                                safe_m_in_c = torch.where(
+                                    torch.isfinite(ce_c).unsqueeze(-1),
+                                    m_in_c,
+                                    torch.zeros_like(m_in_c),
+                                )
+                                d_markov_w2_fp32.add_(
+                                    torch.mm(d_logits_c.t(), safe_m_in_c).float()
+                                )
                 del draft_logits_c, d_logits_c
+            return logit_grad_scale
 
         with torch.no_grad(), autocast_off:
-            _run_chunks(w_ce_all, w_tv_all, record_forward=True)
+            grad_scale = _run_chunks(w_ce_all, w_tv_all, record_forward=True)
 
             finite_ce = torch.isfinite(ce_per_token)
             safe_ce = torch.where(
@@ -794,7 +849,9 @@ class _ChunkedFusedVocabLossFn(torch.autograd.Function):
                         * weights_fp32
                         * (finite_ce & effective_target_valid).float()
                     )
-                    _run_chunks(w_ce_exact, w_tv_exact, record_forward=False)
+                    grad_scale = _run_chunks(
+                        w_ce_exact, w_tv_exact, record_forward=False
+                    )
 
             combined_loss = ce_loss_scalar * float(
                 ce_loss_alpha
@@ -802,7 +859,7 @@ class _ChunkedFusedVocabLossFn(torch.autograd.Function):
 
             # Finalize compact cached gradients by dividing by the exact denominator once.
             final_den = actual_ce_den if has_ce_grad else actual_l1_den
-            inv_den = (1.0 / final_den).to(dtype=torch.float32)
+            inv_den = grad_scale / final_den.float()
             if d_hidden is not None:
                 d_hidden = (d_hidden.float() * inv_den).to(dtype=active_hidden.dtype)
             if d_markov_in is not None and markov_in is not None:
