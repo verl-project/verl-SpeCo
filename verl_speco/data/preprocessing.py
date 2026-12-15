@@ -60,6 +60,41 @@ from .parse import GeneralParser, HarmonyParser, ThinkingParser
 from .template import TEMPLATE_REGISTRY, ChatTemplate
 
 
+# Dataset columns that must not be forwarded as chat-template keyword
+# arguments: they are either structural columns or names already bound by
+# preprocess_conversations()/Parser.parse()/apply_chat_template(). Passing any
+# of them through **examples raises "multiple values for argument" TypeError.
+_RESERVED_TEMPLATE_KWARGS = frozenset(
+    {
+        "add_generation_prompt",
+        "add_special_tokens",
+        "chat_template",
+        "conversation",
+        "conversations",
+        "id",
+        "is_preformatted",
+        "max_length",
+        "messages",
+        "preformatted",
+        "self",
+        "text",
+        "tokenize",
+        "tool",
+        "tools",
+        "tokenizer",
+        "train_only_last_turn",
+    }
+)
+
+
+def _filter_template_kwargs(examples: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        key: value
+        for key, value in examples.items()
+        if key not in _RESERVED_TEMPLATE_KWARGS
+    }
+
+
 def _parse_tool_column(tools_raw: Any, count: int) -> List[List[Dict]]:
     """Normalize a per-row tools column to one list of tool dicts per row.
 
@@ -446,7 +481,7 @@ def build_eagle3_dataset(
                 is_preformatted=True,
                 train_only_last_turn=train_only_last_turn,
                 tools=preformatted_tools,
-                **examples,
+                **_filter_template_kwargs(examples),
             )
         else:
             # Handle ShareGPT conversations
@@ -466,7 +501,7 @@ def build_eagle3_dataset(
                 is_preformatted=False,
                 train_only_last_turn=train_only_last_turn,
                 tools=tools,
-                **examples,
+                **_filter_template_kwargs(examples),
             )
 
         return processed

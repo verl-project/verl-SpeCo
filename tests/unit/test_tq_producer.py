@@ -1604,6 +1604,53 @@ def test_run_producer_renders_off_the_event_loop(tmp_path: Path, monkeypatch) ->
     assert all(ident != main_thread for ident in render_threads)
 
 
+def test_run_producer_render_route_error_fails_closed(tmp_path: Path, monkeypatch) -> None:
+    """A missing render route must not silently fall back to the local tokenizer."""
+
+    import verl_speco.standalone_tq_producer as producer_module
+    from verl_speco.data.render_boundary import RenderRouteError
+
+    input_path = tmp_path / "chat.jsonl"
+    input_path.write_text(
+        json.dumps(
+            {
+                "sample_id": "chat-1",
+                "prompt": [{"role": "user", "content": "Q1"}],
+                "response": "A1",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def fake_build_render_fn(endpoint, *, timeout):
+        def fail_render(*args, **kwargs):
+            raise RenderRouteError("render route is unusable")
+
+        return fail_render
+
+    monkeypatch.setattr(producer_module, "build_render_fn", fake_build_render_fn)
+
+    transport = _Transport()
+    pool = _Pool(tmp_path)
+    config = _config(input_path)
+    config["speco"]["standalone_tq_producer"]["render_boundary"] = {"enabled": True}
+
+    with pytest.raises(RenderRouteError, match="route is unusable"):
+        asyncio.run(
+            run_producer(
+                config,
+                transport=transport,
+                tokenizer=_Tokenizer(),
+                client_pool=pool,
+            )
+        )
+
+    assert not any(
+        tag.get("record_type") == "sample" for tag in transport.records.values()
+    )
+
+
 def test_run_producer_misaligned_drop_survives_cleanup_failure(
     tmp_path: Path, monkeypatch, caplog
 ) -> None:

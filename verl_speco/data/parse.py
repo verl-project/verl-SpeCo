@@ -506,6 +506,9 @@ class HarmonyParser(Parser):
             if not conversation_items:
                 warnings.warn("Skipping empty conversation")
                 return None
+            if not any(message.get("role") == "user" for message in conversation_items):
+                warnings.warn("Skipping conversation without a user turn")
+                return None
             prompt_text = ""
             for j, message in enumerate(conversation_items):
                 if j == 0 and message["role"] not in (

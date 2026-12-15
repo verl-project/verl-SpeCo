@@ -64,6 +64,7 @@ class _ChatTokenizer:
         tokenize=False,
         add_generation_prompt=False,
         tools=None,
+        add_special_tokens=True,
         **kwargs,
     ):
         self.template_kwargs = dict(kwargs)
@@ -159,3 +160,129 @@ def test_preformatted_dataset_accepts_native_tools_column() -> None:
 
     assert len(processed) == 1
     assert len(processed[0]["input_ids"]) > 0
+
+
+def test_preformatted_dataset_ignores_reserved_metadata_columns() -> None:
+    from datasets import Dataset
+
+    tokenizer = _ChatTokenizer()
+    dataset = Dataset.from_dict(
+        {
+            "text": ["<|im_start|>assistant\nhello<|im_end|>"],
+            "conversations": ["unused legacy column"],
+            "id": ["metadata"],
+            "max_length": [16],
+            "chat_template": ["metadata"],
+            "tokenizer": ["metadata"],
+            "preformatted": [False],
+            "tool": ["metadata"],
+            "add_special_tokens": [False],
+        }
+    )
+
+    processed = build_eagle3_dataset(
+        dataset,
+        tokenizer,
+        chat_template="qwen",
+        max_length=64,
+        num_proc=1,
+        is_preformatted=True,
+    )
+
+    assert len(processed) == 1
+    assert len(processed[0]["input_ids"]) > 0
+
+
+def test_conversation_dataset_filters_reserved_metadata_columns() -> None:
+    from datasets import Dataset
+
+    tokenizer = _ChatTokenizer()
+    dataset = Dataset.from_dict(
+        {
+            "conversations": [
+                [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "hello"},
+                ]
+            ],
+            "max_length": [16],
+            "chat_template": ["metadata"],
+            "tokenizer": ["metadata"],
+            "preformatted": [False],
+            "tool": ["metadata"],
+            "add_special_tokens": [True],
+            "extra_column": [7],
+        }
+    )
+
+    processed = build_eagle3_dataset(
+        dataset,
+        tokenizer,
+        chat_template="qwen3-thinking",
+        max_length=128,
+        num_proc=None,
+        is_preformatted=False,
+    )
+
+    assert len(processed) == 1
+    assert tokenizer.template_kwargs["extra_column"] == 7
+    for reserved in (
+        "max_length",
+        "chat_template",
+        "tokenizer",
+        "preformatted",
+        "tool",
+        "add_special_tokens",
+    ):
+        assert reserved not in tokenizer.template_kwargs
+
+
+class _OffsetTokenizer:
+    pad_token_id = None
+    unk_token_id = 0
+
+    def __call__(
+        self,
+        text,
+        return_offsets_mapping=False,
+        max_length=None,
+        truncation=True,
+        return_tensors=None,
+        add_special_tokens=False,
+        **kwargs,
+    ):
+        chars = list(text)
+        if truncation and max_length is not None:
+            chars = chars[:max_length]
+        ids = [ord(char) % 251 for char in chars]
+        return types.SimpleNamespace(
+            input_ids=torch.tensor([ids], dtype=torch.long),
+            offset_mapping=[[(i, i + 1) for i in range(len(chars))]],
+        )
+
+
+def test_harmony_parser_skips_conversation_without_user_turn() -> None:
+    from verl_speco.data.parse import HarmonyParser
+
+    parser = HarmonyParser(_OffsetTokenizer(), TEMPLATE_REGISTRY.get("gpt-oss"))
+    assert (
+        parser.parse(
+            [
+                {"role": "system", "content": "policy"},
+                {"role": "assistant_final", "content": "answer"},
+            ],
+            max_length=512,
+        )
+        is None
+    )
+
+    parsed = parser.parse(
+        [
+            {"role": "user", "content": "question"},
+            {"role": "assistant_final", "content": "answer"},
+        ],
+        max_length=512,
+    )
+    assert parsed is not None
+    _, loss_mask = parsed
+    assert int(loss_mask.sum().item()) > 0

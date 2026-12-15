@@ -31,6 +31,7 @@ import numpy as np
 import torch
 
 from verl_speco.config import config_int
+from verl_speco.data.render_boundary import RenderRouteError
 from verl_speco.integration.oldlogprob_layer_ids import (
     resolve_drafter_hidden_states_layout,
 )
@@ -1459,6 +1460,11 @@ async def run_producer(
                                     record, tokenizer, producer_cfg, render_fn
                                 )
                             except SampleFilteredError:
+                                raise
+                            except RenderRouteError:
+                                # A missing/misconfigured render route cannot be
+                                # fixed per row; falling back would silently
+                                # change tokenization semantics.
                                 raise
                             except Exception as exc:  # noqa: BLE001 - fall back locally
                                 logger.warning(
