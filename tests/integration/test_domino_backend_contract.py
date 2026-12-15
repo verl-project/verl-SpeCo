@@ -114,6 +114,16 @@ def test_domino_forward_computes_top5_accuracy() -> None:
     # over that many tokens must hit at least one target.
     assert top5 >= top1
     assert top5 > 0
+    # The global trainer divides by ce_weighted_token_count, so the exposed
+    # numerator must use the same weights (not the unweighted token count).
+    weighted_tokens = diagnostics["ce_weighted_token_count"]
+    assert float(weighted_tokens) > 0
+    torch.testing.assert_close(
+        diagnostics["local_ploss_sum"],
+        diagnostics["domino_final_loss"] * weighted_tokens,
+        rtol=1e-5,
+        atol=1e-5,
+    )
 
 
 def test_domino_forward_passes_dense_mask_off_cuda(monkeypatch) -> None:
@@ -164,6 +174,81 @@ def test_domino_forward_passes_dense_mask_off_cuda(monkeypatch) -> None:
     assert dense_mask.dtype == torch.bool
 
 
+def test_domino_forward_accepts_target_last_hidden_states() -> None:
+    """DFlashTrainerBackend.compute_loss passes ``target_last_hidden_states``
+    to every inheriting model; Domino must accept (and ignore) it."""
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    import torch
+
+    from verl_speco.backends.domino_trainer_backend import DominoTrainingModel
+    from verl_speco.models.domino import DominoDraftModel
+
+    torch.manual_seed(0)
+    config = _tiny_domino_config()
+    model = DominoTrainingModel(
+        draft_model=DominoDraftModel(config),
+        block_size=config.block_size,
+        num_anchors=config.num_anchors,
+        pure_draft_prefix_len=config.pure_draft_prefix_len,
+    )
+    bsz, seq_len = 2, 16
+    input_ids = torch.randint(0, config.vocab_size, (bsz, seq_len))
+    hidden_states_list = [
+        torch.randn(bsz, seq_len, config.target_hidden_size)
+        for _ in config.target_layer_ids
+    ]
+    loss_mask = torch.ones(bsz, seq_len, dtype=torch.long)
+    lm_head_weight = torch.randn(config.vocab_size, config.hidden_size)
+
+    for last_hidden in (None, torch.randn(bsz, seq_len, config.target_hidden_size)):
+        model(
+            input_ids,
+            hidden_states_list,
+            loss_mask,
+            lm_head_weight,
+            target_last_hidden_states=last_hidden,
+        )
+
+
+def test_domino_trailing_label_keeps_final_context_anchor() -> None:
+    """A one-row context with a trailing label token must keep one valid
+    anchor: Domino supervises the token after the anchor."""
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    import torch
+
+    from verl_speco.backends.domino_trainer_backend import DominoTrainingModel
+    from verl_speco.models.domino import DominoDraftModel
+
+    torch.manual_seed(0)
+    config = _tiny_domino_config()
+    model = DominoTrainingModel(
+        draft_model=DominoDraftModel(config),
+        block_size=config.block_size,
+        num_anchors=config.num_anchors,
+        pure_draft_prefix_len=config.pure_draft_prefix_len,
+    )
+    hidden_states_list = [
+        torch.randn(1, 1, config.target_hidden_size) for _ in config.target_layer_ids
+    ]
+    input_ids = torch.randint(0, config.vocab_size, (1, 1))
+    loss_mask = torch.ones(1, 1, dtype=torch.long)
+    label_ids = torch.randint(0, config.vocab_size, (1, 2))
+    label_mask = torch.ones(1, 2, dtype=torch.long)
+    lm_head_weight = torch.randn(config.vocab_size, config.hidden_size)
+
+    _, _, _, _, count_pp, _ = model(
+        input_ids,
+        hidden_states_list,
+        loss_mask,
+        lm_head_weight,
+        label_ids=label_ids,
+        label_mask=label_mask,
+    )
+    assert float(count_pp.sum()) > 0
+
+
 def test_domino_lambda_base_schedule() -> None:
     # get_lambda_base is pure-python, but its module (domino_trainer_backend)
     # subclasses the torch-based DFlash backend at import time, so it cannot be
@@ -193,6 +278,19 @@ def test_domino_backend_is_block_drafter_metadata() -> None:
         OmegaConf.create({}),
     )
     assert backend.model_type == "domino"
+
+
+@pytest.mark.parametrize("key", ["dflash_lk_loss_alpha", "dspark_lk_loss_alpha"])
+def test_domino_backend_rejects_lk_before_building_model(key) -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from omegaconf import OmegaConf
+
+    from verl_speco.backends.domino_trainer_backend import DominoTrainerBackend
+
+    config = OmegaConf.create({"rollout": {"drafter": {"training": {key: 0.5}}}})
+    with pytest.raises(ValueError, match=f"Domino does not support LK loss.*{key}"):
+        DominoTrainerBackend(config, OmegaConf.create({}))
 
 
 def test_domino_config_from_file_routes_to_domino(tmp_path) -> None:
@@ -382,6 +480,47 @@ def test_domino_setup_optimizer_without_resume_starts_curriculum_at_zero() -> No
 
     assert model._curriculum_step == 0
     assert model._current_lambda_base() == pytest.approx(1.0)
+
+
+def test_domino_prefix_gru_disables_cudnn_flat_weight_rebinding(monkeypatch) -> None:
+    """FSDP2 lends parameter views; cuDNN packing must not rebind them.
+
+    ``nn.GRU.forward`` calls ``flatten_parameters()`` on every step. On CUDA that
+    repacks ``_flat_weights`` into a private buffer, so the GRU would keep
+    reading the pre-optimizer-step storage. The Domino GRU must override the
+    method as a no-op.
+    """
+    pytest.importorskip("torch")
+    import torch
+    import torch.nn as nn
+
+    from verl_speco.models.domino.modeling_domino import _PrefixGRU
+
+    assert _PrefixGRU.flatten_parameters is not nn.GRU.flatten_parameters
+
+    gru = _PrefixGRU(input_size=4, hidden_size=5, num_layers=1, batch_first=True)
+    flat_ids = [id(weight) for weight in gru._flat_weights]
+
+    def _fail(*_args, **_kwargs):
+        raise AssertionError("cuDNN weight packing must stay disabled")
+
+    monkeypatch.setattr(torch, "_cudnn_rnn_flatten_weight", _fail)
+    monkeypatch.setattr(torch, "_use_cudnn_rnn_flatten_weight", lambda: True)
+
+    gru.flatten_parameters()
+
+    assert [id(weight) for weight in gru._flat_weights] == flat_ids
+
+
+def test_domino_prefix_gru_is_used_by_the_draft_model() -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.domino import DominoDraftModel
+    from verl_speco.models.domino.modeling_domino import _PrefixGRU
+
+    model = DominoDraftModel(_tiny_domino_config())
+
+    assert isinstance(model.prefix_gru, _PrefixGRU)
 
 
 def test_domino_forward_accepts_trailing_label_sequence() -> None:

@@ -14,10 +14,14 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
+pytest.importorskip("torch")
+
 from verl_speco.trainer import checkpoint as checkpoint_utils
+from verl_speco.trainer.base_trainer import DrafterBaseTrainer
 from verl_speco.trainer.checkpoint import (
     DrafterCheckpointMetadataError,
     get_drafter_checkpoint_metadata,
@@ -29,6 +33,27 @@ from verl_speco.trainer.checkpoint import (
     resolve_drafter_checkpoint_path,
     trim_process_host_memory,
 )
+
+
+def test_checkpoint_buffer_state_preserves_nonempty_samples_and_versions() -> None:
+    trainer = SimpleNamespace(
+        use_data_buffer=True,
+        buffer_version=7,
+        current_rl_step=3,
+        data_buffer=SimpleNamespace(_current_step=2, buffer=["sample-a", "sample-b"]),
+        collected_data=["pending"],
+    )
+
+    state = DrafterBaseTrainer._speco_checkpoint_buffer_state(trainer)
+
+    assert state == {
+        "version": 1,
+        "buffer_version": 7,
+        "current_rl_step": 3,
+        "data_buffer_step": 2,
+        "data_buffer": ["sample-a", "sample-b"],
+        "collected_data": ["pending"],
+    }
 
 
 def test_drafter_checkpoint_reads_nested_trainer_state(tmp_path) -> None:
@@ -131,6 +156,15 @@ def test_optimizer_manifest_requires_complete_dcp_state(tmp_path) -> None:
 
     (optimizer / "trainer_state.pt").write_bytes(b"trainer state")
     assert get_drafter_optimizer_checkpoint_path(checkpoint) == str(optimizer)
+
+
+@pytest.mark.parametrize("path", ["../external", "C:external", "C:/external", "//server/share/optimizer"])
+def test_optimizer_manifest_rejects_paths_outside_checkpoint(tmp_path, path):
+    from verl_speco.trainer.checkpoint import get_drafter_optimizer_manifest
+    (tmp_path / "metadata.json").write_text(json.dumps({"optimizer": {
+        "format": "torch_distributed_checkpoint", "path": path}}), encoding="utf-8")
+    with pytest.raises(DrafterCheckpointMetadataError, match="Invalid drafter optimizer checkpoint path"):
+        get_drafter_optimizer_manifest(tmp_path)
 
 
 def test_resolve_rejects_checkpoint_with_mismatched_metadata_step(tmp_path) -> None:

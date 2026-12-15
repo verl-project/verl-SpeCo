@@ -21,16 +21,44 @@ from pathlib import Path
 # Files that are allowed to mention CUDA because they select backend/runtime
 # behavior at the verl/SpeCo integration boundary.
 CUDA_KEYWORD_CHECK_WHITELIST = [
+    # Entry point forwards opt-in diagnostics for the configured CUDA runtime;
+    # it does not allocate tensors or invoke accelerator APIs.
+    "verl_speco/main.py",
+    # Actor-side collection selects CUDA communication/transport implementations.
+    "verl_speco/integration/oldlogprob_runtime.py",
+    # Native vLLM launch, weight transfer and CUDA/NPU capability checks
+    # belong to this runtime adapter boundary.
+    "verl_speco/integration/vllm_runtime.py",
+    # Read-only build/allocator metadata; never moves tensors or synchronizes.
+    "verl_speco/trainer/performance_diagnostics.py",
     "verl_speco/backends/dflash_trainer_backend.py",
     "verl_speco/backends/domino_trainer_backend.py",
     "verl_speco/backends/dspark_trainer_backend.py",
     "verl_speco/integration/sglang_patch.py",
     "verl_speco/integration/sglang_runtime.py",
+    # Version-gated CUDA runner capture is an explicit engine boundary.
+    "verl_speco/integration/vllm_rollout_capture.py",
+    # GPU-only transfer dispatch at the actor/drafter publication boundary.
+    "verl_speco/integration/rollout_publish.py",
+    # Host residency and snapshot copy implementations own device dispatch.
+    "verl_speco/trainer/gpu_transfer.py",
+    "verl_speco/trainer/publish_state.py",
     # Dispatches on ``device.type`` and only names the backends in literals;
     # no device API is called from this module.
     "verl_speco/ops/dspark_fused_loss.py",
+    # Synchronizes the active accelerator behind a device-name guard for the
+    # optional forward profiler; it selects CUDA vs NPU by device name only.
+    "verl_speco/models/dsv4_dspark/backbone/block.py",
+    # FlexAttention kernel dispatch distinguishes CUDA training from inference
+    # and non-CUDA backends; no tensor placement/device allocation occurs here.
+    "verl_speco/models/dflash/flex_attention.py",
     "verl_speco/trainer/base_trainer.py",
+    # Maps pinned Ray worker resources to the upstream worker device type.
+    "verl_speco/standalone_ray_runtime.py",
     "verl_speco/trainer/draft_training_loop.py",
+    # The V1 adapter passes the configured runtime device through to upstream
+    # V1 Ray workers and is therefore an explicit verl runtime boundary.
+    "verl_speco/trainer/v1/speco_mixin.py",
     "verl_speco/workers/speco_worker.py",
 ]
 

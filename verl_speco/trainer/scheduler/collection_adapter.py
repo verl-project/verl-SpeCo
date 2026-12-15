@@ -67,8 +67,10 @@ def _build_payload(
     )
 
 
-class SGLangCollectionAdapter:
-    source = DrafterCollectionSource.SGLANG
+class RolloutCollectionAdapter:
+    """Common routing for request samples collected by either rollout engine."""
+
+    source: DrafterCollectionSource
 
     def prepare_payload(
         self,
@@ -80,16 +82,17 @@ class SGLangCollectionAdapter:
         collection_id: str = "",
         owners: Sequence[int] | None = None,
     ) -> CollectionPayload:
-        if owners is not None:
-            raise ValueError("SGLang collection owners are read from replica_rank")
         replica_owners = []
-        for sample in samples:
-            replica_rank = sample.get("replica_rank")
-            if replica_rank is None:
-                raise ValueError(
-                    "drafter_sample is missing replica_rank for owner routing"
-                )
-            replica_owners.append(int(replica_rank))
+        if owners is not None:
+            replica_owners = [int(owner) for owner in owners]
+        else:
+            for sample in samples:
+                replica_rank = sample.get("replica_rank")
+                if replica_rank is None:
+                    raise ValueError(
+                        "drafter_sample is missing replica_rank for owner routing"
+                    )
+                replica_owners.append(int(replica_rank))
         return _build_payload(
             source=self.source,
             samples=samples,
@@ -99,6 +102,16 @@ class SGLangCollectionAdapter:
             raw_samples=raw_samples,
             collection_id=collection_id,
         )
+
+
+class SGLangCollectionAdapter(RolloutCollectionAdapter):
+    source = DrafterCollectionSource.SGLANG
+
+
+class VLLMCollectionAdapter(RolloutCollectionAdapter):
+    """Use the same request-sample contract with a distinct source identity."""
+
+    source = DrafterCollectionSource.VLLM
 
 
 class OldLogProbCollectionAdapter:
@@ -125,3 +138,7 @@ class OldLogProbCollectionAdapter:
             raw_samples=raw_samples,
             collection_id=collection_id,
         )
+
+
+class AscendRolloutCollectionAdapter(OldLogProbCollectionAdapter):
+    source = DrafterCollectionSource.ROLLOUT

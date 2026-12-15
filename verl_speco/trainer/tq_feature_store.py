@@ -15,8 +15,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from verl_speco.integration.transferqueue_bridge import (
     clear_samples,
@@ -28,20 +29,14 @@ from verl_speco.integration.transferqueue_bridge import (
     list_samples,
 )
 from verl_speco.trainer.feature_store import DraftFeatureSample
+from verl_speco.trainer.reference_feature_store import ReferenceFeatureStore
+from verl_speco.trainer.standalone_data import ReadyEntry
 from verl_speco.transport.drafter_sample_protocol import (
     PROTOCOL_SCHEMA_VERSION,
     ExpectedFeatureConfig,
     decode_sample,
     parse_ready_tag,
 )
-
-
-@dataclass(frozen=True)
-class ReadyEntry:
-    """One discoverable sample record; payload tensors are not loaded yet."""
-
-    key: str
-    tag: dict[str, Any]
 
 
 @dataclass(frozen=True)
@@ -61,6 +56,8 @@ class TQFeatureStore:
     store protocol. TQ keys are added by the Producer and removed after a
     successful optimizer step, so discovery must happen for every global batch.
     """
+
+    uses_transfer_queue = True
 
     def __init__(self, config: Mapping[str, Any]):
         self.config = _plain_dict(config)
@@ -97,7 +94,7 @@ class TQFeatureStore:
         )
 
     @classmethod
-    def from_config(cls, config: Any) -> "TQFeatureStore":
+    def from_config(cls, config: Any) -> TQFeatureStore:
         return cls(_plain_dict(config))
 
     def connect(self) -> None:
@@ -167,6 +164,10 @@ class TQFeatureStore:
                 )
             )
         return samples
+
+    # Some scheduled callers can still materialize file tags through this adapter.
+    prepare_batch = ReferenceFeatureStore.prepare_batch
+    reference_contract = ReferenceFeatureStore.reference_contract
 
     def clear_many(self, keys: Sequence[str]) -> None:
         self._require_connected()
@@ -242,4 +243,4 @@ def _optional_string(value: Any) -> str | None:
     return normalized or None
 
 
-__all__ = ["EosMetadata", "ReadyEntry", "TQFeatureStore"]
+__all__ = ["EosMetadata", "ReadyEntry", "ReferenceFeatureStore", "TQFeatureStore"]

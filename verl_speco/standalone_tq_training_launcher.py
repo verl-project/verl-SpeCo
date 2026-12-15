@@ -23,23 +23,26 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib
+import ipaddress
 import json
 import logging
+import math
 import os
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
-from functools import lru_cache
-from pathlib import Path
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import urlopen
-import uuid
 
 from omegaconf import OmegaConf
 
@@ -50,15 +53,38 @@ from verl_speco.draft_train_launcher import (
 from verl_speco.integration.oldlogprob_layer_ids import (
     resolve_drafter_hidden_states_layout,
 )
-from verl_speco.producer.hidden_states_store import _local_ip
+from verl_speco.producer.target_config import resolve_local_num_hidden_layers
 from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
-from verl_speco.trainer.standalone_resume import load_standalone_resume
+
+
+def _local_ip() -> str:
+    from verl_speco.producer.hidden_states_store import _local_ip as resolve
+
+    return resolve()
+
+
+def load_standalone_resume(*args, **kwargs):
+    from verl_speco.trainer.standalone_resume import load_standalone_resume as load
+
+    return load(*args, **kwargs)
+
+
+def parse_bool_setting(*args, **kwargs):
+    from verl_speco.trainer.standalone_resume import parse_bool_setting as parse
+
+    return parse(*args, **kwargs)
 
 
 logger = logging.getLogger(__name__)
 
 _MODEL_PATH_KEY = "actor_rollout_ref.model.path"
 _DRAFTER_PATH_KEY = "actor_rollout_ref.rollout.drafter.model_path"
+_RESUME_TRAINER_STATE_KEY = (
+    "actor_rollout_ref.rollout.drafter.training.resume_trainer_state_from_checkpoint"
+)
+_RESUME_LR_SCHEDULER_KEY = (
+    "actor_rollout_ref.rollout.drafter.training.resume_lr_scheduler_from_checkpoint"
+)
 _ALGORITHM_KEY = "actor_rollout_ref.rollout.drafter.speculative_algorithm"
 _TRAIN_FILES_KEY = "data.train_files"
 _TOKENIZER_PATH_KEY = (
@@ -72,10 +98,24 @@ _PRODUCER_HIDDEN_DTYPE_KEY = "speco.standalone_tq_producer.hidden_dtype"
 _DSPARK_L1_LOSS_ALPHA_KEY = (
     "actor_rollout_ref.rollout.drafter.training.dspark_l1_loss_alpha"
 )
+_DSPARK_CONFIDENCE_LOSS_ALPHA_KEY = (
+    "actor_rollout_ref.rollout.drafter.training.dspark_confidence_loss_alpha"
+)
+_DFLASH_LK_LOSS_ALPHA_KEY = (
+    "actor_rollout_ref.rollout.drafter.training.dflash_lk_loss_alpha"
+)
+_DSPARK_LK_LOSS_ALPHA_KEY = (
+    "actor_rollout_ref.rollout.drafter.training.dspark_lk_loss_alpha"
+)
+_DSPARK_CE_TARGET_SOURCE_KEY = (
+    "actor_rollout_ref.rollout.drafter.training.ce_target_source"
+)
 _ALGORITHM_TARGET_LAYER_IDS_KEYS = {
     "EAGLE3": "actor_rollout_ref.rollout.drafter.training.eagle3_target_layer_ids",
     "DFLASH": "actor_rollout_ref.rollout.drafter.training.dflash_target_layer_ids",
+    "DFLASH2": "actor_rollout_ref.rollout.drafter.training.dflash2_target_layer_ids",
     "DSPARK": "actor_rollout_ref.rollout.drafter.training.dspark_target_layer_ids",
+    "DSV4_DSPARK": "actor_rollout_ref.rollout.drafter.training.dsv4_dspark_target_layer_ids",
     "DOMINO": "actor_rollout_ref.rollout.drafter.training.domino_target_layer_ids",
 }
 _MAX_STEPS_KEY = "actor_rollout_ref.rollout.drafter.training.max_steps"
@@ -99,6 +139,8 @@ _TQ_PREFIX = "actor_rollout_ref.rollout.drafter.training.transfer_queue"
 _FEATURE_STORE_PREFIX = "actor_rollout_ref.rollout.drafter.training.feature_store"
 _PRODUCER_PREFIX = "speco.standalone_tq_producer"
 _RUNTIME_BACKEND_KEY = "speco.draft_training.runtime_backend"
+_DATA_TRANSPORT_KEY = "speco.draft_training.data_transport"
+_DATA_SOURCE_KEY = "speco.draft_training.data_source"
 # Every user override under this prefix is forwarded to the Producer, except the
 # fields the unified launcher computes and sets itself (paths, identities,
 # endpoints, and the sample budget). Forwarding the whole prefix keeps newly
@@ -120,6 +162,7 @@ _PRODUCER_LAUNCHER_OWNED_KEYS = frozenset(
     }
 )
 _PRODUCER_CONFIG_PATH = Path(__file__).with_name("config") / "speco_base.yaml"
+_DRAFT_TRAINER_CONFIG_PATH = Path(__file__).with_name("config") / "draft_trainer.yaml"
 _INTERNAL_OVERRIDE_KEYS = frozenset(
     {
         f"{_FEATURE_STORE_PREFIX}.type",
@@ -136,6 +179,7 @@ _INTERNAL_OVERRIDE_KEYS = frozenset(
         f"{_TQ_PREFIX}.backend.SimpleStorage.total_storage_size",
         f"{_TQ_PREFIX}.backend.SimpleStorage.num_data_storage_units",
         f"{_TQ_PREFIX}.expected_feature.algorithm",
+        f"{_TQ_PREFIX}.expected_feature.payload_kind",
         f"{_TQ_PREFIX}.expected_feature.target_model_path",
         f"{_TQ_PREFIX}.expected_feature.target_revision",
         f"{_TQ_PREFIX}.expected_feature.tokenizer_fingerprint",
@@ -143,6 +187,8 @@ _INTERNAL_OVERRIDE_KEYS = frozenset(
         f"{_TQ_PREFIX}.expected_feature.hidden_states_layout",
         f"{_TQ_PREFIX}.expected_feature.hidden_dtype",
         _RUNTIME_BACKEND_KEY,
+        _DATA_TRANSPORT_KEY,
+        _RESUME_TRAINER_STATE_KEY,
     }
 )
 
@@ -155,7 +201,7 @@ _VLLM_HIDDEN_STATES_DIR = "__SPECO_HIDDEN_STATES_DIR__"
 _TQ_NAMESPACE = "speco-drafter"
 _TQ_PARTITION = "speco_drafter_features"
 _TQ_STORAGE_BACKENDS = ("SimpleStorage", "MooncakeStore")
-_HS_STORES = ("file", "mooncake")
+_HS_STORES = ("file", "mooncake", "native")
 _HS_STORE_ENV = "SPECO_VLLM_HIDDEN_STATES_STORE"
 _MOONCAKE_MASTER_DEFAULT = "127.0.0.1:50051"
 _MOONCAKE_AUTO_INIT_DEFAULT = False
@@ -171,6 +217,8 @@ class PipelineConfig:
     vllm_aux_hidden_state_layer_ids: tuple[int, ...]
     vllm_endpoints: tuple[str, ...]
     run_id: str
+    data_source: str = "online"
+    saved_hidden_contract: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -178,19 +226,23 @@ class PipelineCommands:
     vllm: list[str] | None
     vllm_endpoints: tuple[str, ...]
     owner: list[str]
-    producer: list[str]
-    consumer: list[str]
     producer_overrides: tuple[str, ...]
     consumer_overrides: tuple[str, ...]
+    data_source: str = "online"
+    local_model_cache: tuple[str, str] | None = None
+    native_settings: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
 class RaySession:
     module: Any
     address: str
+    owns_connection: bool = True
 
     def close(self) -> None:
-        self.module.shutdown()
+        if self.owns_connection:
+            # Disconnect this driver, never stop an external Ray cluster.
+            self.module.shutdown()
 
 
 def _split_override(item: str) -> tuple[str, str] | None:
@@ -232,7 +284,7 @@ def _producer_config_keys() -> frozenset[str]:
 
 
 def _find_override(
-    overrides: Sequence[str], key: str, *, normalize_key: bool = False
+    overrides: Sequence[str], key: str, *, normalize_key: bool = True
 ) -> str | None:
     for item in reversed(overrides):
         parsed = _split_override(item)
@@ -243,11 +295,12 @@ def _find_override(
     return None
 
 
-def _find_first_override(overrides: Sequence[str], keys: Sequence[str]) -> str | None:
-    for key in keys:
-        value = _find_override(overrides, key)
-        if value is not None:
-            return value
+def _find_last_override(overrides: Sequence[str], keys: Sequence[str]) -> str | None:
+    wanted = set(keys)
+    for item in reversed(overrides):
+        parsed = _split_override(item)
+        if parsed and parsed[0].lstrip("+") in wanted:
+            return parsed[1]
     return None
 
 
@@ -256,6 +309,39 @@ def _strip_quotes(value: str) -> str:
     if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
         return value[1:-1]
     return value
+
+
+def _override_bool(value: str | None, *, default: bool) -> bool:
+    if value is None:
+        return default
+    return parse_bool_setting(_strip_quotes(value), default=default)
+
+
+@lru_cache(maxsize=1)
+def _default_resume_enabled() -> bool:
+    node: Any = OmegaConf.load(_PRODUCER_CONFIG_PATH)
+    training = node["actor_rollout_ref"]["rollout"]["drafter"]["training"]
+    value = training.get("resume_trainer_state_from_checkpoint", None)
+    if value is None:
+        value = training.get("resume_lr_scheduler_from_checkpoint", True)
+    return bool(value)
+
+
+def _standalone_resume_enabled_from_args(training_args: Sequence[str]) -> bool:
+    """Match the trainer's resume setting for the Producer resume sidecar.
+
+    The value comes from CLI overrides, falling back to the repo default config.
+    When using a custom base config, pass
+    ``actor_rollout_ref.rollout.drafter.training.resume_trainer_state_from_checkpoint``
+    explicitly as an override; the resolved value is forwarded to the Consumer.
+    """
+
+    raw = _find_override(training_args, _RESUME_TRAINER_STATE_KEY, normalize_key=True)
+    if raw is None or _strip_quotes(raw).strip().lower() in {"", "null", "none"}:
+        raw = _find_override(
+            training_args, _RESUME_LR_SCHEDULER_KEY, normalize_key=True
+        )
+    return _override_bool(raw, default=_default_resume_enabled())
 
 
 def _single_train_file(value: str | None) -> str:
@@ -290,7 +376,10 @@ def _parse_layer_ids(
 
 
 def _resolve_layer_ids(
-    training_args: Sequence[str], algorithm: str
+    training_args: Sequence[str],
+    algorithm: str,
+    *,
+    num_hidden_layers: int | None = None,
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
     """Resolve vLLM output IDs and canonical drafter decoder-layer IDs."""
 
@@ -334,6 +423,7 @@ def _resolve_layer_ids(
         target_ids,
         vllm_ids,
         default_vllm_ids=_DEFAULT_VLLM_AUX_LAYER_IDS,
+        num_hidden_layers=num_hidden_layers,
     )
     return normalized_vllm_ids, normalized_target_ids
 
@@ -377,7 +467,7 @@ def _required_override(overrides: Sequence[str], key: str) -> str:
 def _positive_int_override(
     overrides: Sequence[str], keys: Sequence[str], *, default: int
 ) -> int:
-    raw = _find_first_override(overrides, keys)
+    raw = _find_last_override(overrides, keys)
     value = int(_strip_quotes(raw)) if raw is not None else int(default)
     if value <= 0:
         raise ValueError(f"{keys[0]} must be positive, got {value}")
@@ -389,7 +479,7 @@ def _producer_max_samples(
 ) -> int:
     """Return samples needed for exactly max_steps complete global batches."""
 
-    raw_max_steps = _find_override(training_args, _MAX_STEPS_KEY)
+    raw_max_steps = _find_override(training_args, _MAX_STEPS_KEY, normalize_key=True)
     max_steps = int(_strip_quotes(raw_max_steps)) if raw_max_steps is not None else 1000
     if max_steps <= 0:
         # An unbounded training run cannot have a finite Producer target. Keep
@@ -409,22 +499,178 @@ def _stable_path_identity(kind: str, path: str) -> str:
     return f"{kind}-path-sha256-{digest}"
 
 
-def _target_final_layer_id(model_path: str, target_layer_ids: Sequence[int]) -> int:
-    """Resolve the final transformer-layer output ID from a local HF config."""
+def _saved_hidden_tokenizer_fingerprint(path: str) -> str:
+    """Identify the tokenizer used to capture or train on saved hidden states."""
+    names = (
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "special_tokens_map.json",
+        "vocab.json",
+        "merges.txt",
+        "tokenizer.model",
+        "spiece.model",
+        "chat_template.jinja",
+    )
+    digest = hashlib.sha256()
+    found = False
+    for name in names:
+        source = Path(path) / name
+        if not Path(path).is_dir():
+            from transformers.utils.hub import cached_file
+
+            resolved = cached_file(
+                path, name, _raise_exceptions_for_missing_entries=False
+            )
+            if resolved is None:
+                continue
+            source = Path(resolved)
+        if source.is_file():
+            found = True
+            digest.update(name.encode())
+            with source.open("rb") as stream:
+                file_digest = hashlib.sha256()
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    file_digest.update(chunk)
+                digest.update(file_digest.digest())
+    if not found:
+        # Some old local models bundle tokenizer settings in config.json only.
+        source = Path(path) / "config.json"
+        if not source.is_file():
+            raise ValueError(f"Cannot identify tokenizer files at {path}")
+        digest.update(source.read_bytes())
+    return f"tokenizer-files-sha256-{digest.hexdigest()}"
+
+
+def _verify_local_model_cache(source: str, cache: str) -> None:
+    """Compare every local model file before launching a cache-backed service."""
+
+    def inventory(root_name: str) -> dict[str, Path]:
+        root = Path(root_name)
+        if (
+            root.is_symlink()
+            or getattr(os.path, "isjunction", lambda _: False)(root)
+            or not root.is_dir()
+        ):
+            raise ValueError(
+                f"Model cache comparison requires a real directory: {root}"
+            )
+        files: dict[str, Path] = {}
+
+        def fail(error: OSError) -> None:
+            raise error
+
+        for directory, dirs, names in os.walk(root, followlinks=False, onerror=fail):
+            for name in dirs:
+                candidate = Path(directory) / name
+                if candidate.is_symlink() or getattr(
+                    os.path, "isjunction", lambda _: False
+                )(candidate):
+                    raise ValueError(
+                        f"Model cache directory contains a link: {candidate}"
+                    )
+            for name in names:
+                candidate = Path(directory) / name
+                if not stat.S_ISREG(candidate.lstat().st_mode):
+                    raise ValueError(
+                        f"Model cache contains a non-regular file: {candidate}"
+                    )
+                files[candidate.relative_to(root).as_posix()] = candidate
+                if len(files) > 100_000:
+                    raise ValueError("Model cache has too many files")
+        if not files:
+            raise ValueError(f"Model cache directory contains no files: {root}")
+        return files
+
+    def signature(path: Path) -> tuple[int, int, int, int, int]:
+        value = path.lstat()
+        if not stat.S_ISREG(value.st_mode):
+            raise ValueError(f"Model cache file changed type: {path}")
+        return (
+            value.st_dev,
+            value.st_ino,
+            value.st_size,
+            value.st_mtime_ns,
+            value.st_ctime_ns,
+        )
+
+    def digest(path: Path) -> bytes:
+        result = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                result.update(chunk)
+        return result.digest()
+
+    source_files, cache_files = inventory(source), inventory(cache)
+    if source_files.keys() != cache_files.keys():
+        raise ValueError(
+            "Local model cache file inventory differs from the source model"
+        )
+    signatures = {}
+    for name in sorted(source_files):
+        original, replica = source_files[name], cache_files[name]
+        before = signature(original), signature(replica)
+        if before[0][2] != before[1][2] or digest(original) != digest(replica):
+            raise ValueError(f"Local model cache content differs for {name}")
+        if (signature(original), signature(replica)) != before:
+            raise ValueError(f"Model file changed during cache verification: {name}")
+        signatures[name] = before
+    if (
+        inventory(source).keys() != source_files.keys()
+        or inventory(cache).keys() != cache_files.keys()
+    ):
+        raise ValueError("Model file inventory changed during cache verification")
+    for name, before in signatures.items():
+        if (signature(source_files[name]), signature(cache_files[name])) != before:
+            raise ValueError(f"Model file changed during cache verification: {name}")
+
+
+def _resolve_strict_local_depth(model_path: str) -> int | None:
+    """Resolve a local target depth, failing closed on a broken local config.
+
+    Returns the depth when the shared resolver succeeds, ``None`` when there is
+    no local ``config.json`` at all (e.g. a dry-run or registry model id), and
+    raises ``ValueError`` when a local ``config.json`` exists but exposes no
+    usable positive ``num_hidden_layers``.
+
+    The shared resolver (``verl_speco.producer.target_config``) stays lenient
+    for the TQ Producer's ``AutoConfig`` path, but the launcher must not guess:
+    neither the ``max(target_layer_ids) + 3`` heuristic (online) nor silently
+    skipping the saved-hidden depth check can reproduce the true depth, and
+    both would let training proceed on a depth that may disagree with the
+    Producer. Failing closed keeps the bug at launch time (RFC #169 §5.4, §10).
+    """
+
+    depth = resolve_local_num_hidden_layers(model_path)
+    if depth is not None:
+        return depth
 
     config_path = Path(model_path) / "config.json"
     if config_path.is_file():
-        try:
-            model_config = json.loads(config_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValueError(f"Cannot read target model config: {config_path}") from exc
-        for candidate in (
-            model_config.get("num_hidden_layers"),
-            (model_config.get("text_config") or {}).get("num_hidden_layers"),
-        ):
-            if candidate is not None and int(candidate) > 0:
-                return int(candidate)
-        raise ValueError(f"Target model config has no num_hidden_layers: {config_path}")
+        raise ValueError(
+            "Target model config %s exists but exposes no usable positive "
+            "num_hidden_layers (a positive integer under text_config or at the "
+            "top level is required)" % config_path
+        )
+    return None
+
+
+def _target_final_layer_id(model_path: str, target_layer_ids: Sequence[int]) -> int:
+    """Resolve the final transformer-layer output ID from a local HF config.
+
+    The local read follows the canonical rule shared with the TQ Producer
+    (``verl_speco.producer.target_config``); see issue #169. Non-local model ids
+    keep the ``max(target_layer_ids) + 3`` fallback used by dry runs and model
+    registry entries.
+
+    A local model directory whose ``config.json`` exists but exposes no usable
+    positive ``num_hidden_layers`` is a hard error (see
+    :func:`_resolve_strict_local_depth`); RFC #169 §5.4, §10.
+    """
+
+    depth = _resolve_strict_local_depth(model_path)
+    if depth is not None:
+        return depth
+
     # Keep dry-run and model-registry IDs usable. The configured Qwen3-4B/8B
     # vLLM outputs end at 33 and use transformer output 36 as the final state.
     return max(int(layer_id) for layer_id in target_layer_ids) + 3
@@ -459,8 +705,50 @@ def resolve_pipeline_config(
     ).upper()
     if not algorithm:
         raise ValueError(f"{_ALGORITHM_KEY} must not be empty")
-    vllm_aux_layer_ids, target_layer_ids = _resolve_layer_ids(training_args, algorithm)
-    endpoints = _parse_vllm_endpoints(env)
+    data_source = _strip_quotes(
+        _find_override(training_args, _DATA_SOURCE_KEY, normalize_key=True) or "online"
+    )
+    if data_source not in {"online", "saved_hidden"}:
+        raise ValueError(f"{_DATA_SOURCE_KEY} must be online or saved_hidden")
+    layer_args = list(training_args)
+    saved_hidden_contract = None
+    if data_source == "saved_hidden":
+        from verl_speco.producer.hidden_states_store import load_raw_hidden_manifest
+
+        if not Path(input_path).is_dir():
+            raise ValueError(
+                "saved_hidden requires data.train_files to be a dataset directory"
+            )
+        rows = load_raw_hidden_manifest(input_path)
+        if not rows:
+            raise ValueError("Saved hidden dataset contains no committed samples")
+        contract = rows[0]["feature_contract"]
+        saved_hidden_contract = dict(contract)
+        if any(row["feature_contract"] != contract for row in rows):
+            raise ValueError("Saved hidden dataset contains mixed feature contracts")
+        layer_keys = (
+            _PRODUCER_TARGET_LAYER_IDS_KEY,
+            _PRODUCER_VLLM_AUX_LAYER_IDS_KEY,
+            _ALGORITHM_TARGET_LAYER_IDS_KEYS.get(algorithm, ""),
+        )
+        if not any(
+            _find_override(training_args, key, normalize_key=True) is not None
+            for key in layer_keys
+        ):
+            layer_args.append(
+                f"{_PRODUCER_VLLM_AUX_LAYER_IDS_KEY}="
+                + _hydra_list(contract["vllm_aux_hidden_state_layer_ids"])
+            )
+    vllm_aux_layer_ids, target_layer_ids = _resolve_layer_ids(
+        layer_args,
+        algorithm,
+        # Bound layer ids only when a local config yields a depth. A local
+        # config that exists but is unusable stays a ``build_pipeline_commands``
+        # error (``_resolve_strict_local_depth``), so the saved-hidden depth
+        # check keeps failing closed at the documented place.
+        num_hidden_layers=resolve_local_num_hidden_layers(model_path),
+    )
+    endpoints = () if data_source == "saved_hidden" else _parse_vllm_endpoints(env)
     return PipelineConfig(
         input_path=input_path,
         model_path=model_path,
@@ -469,7 +757,14 @@ def resolve_pipeline_config(
         target_layer_ids=target_layer_ids,
         vllm_aux_hidden_state_layer_ids=vllm_aux_layer_ids,
         vllm_endpoints=endpoints,
-        run_id=f"{algorithm.lower()}-{uuid.uuid4().hex}",
+        run_id=(
+            str(env.get("SPECO_NATIVE_RUN_ID", "")).strip()
+            if _resolve_hidden_states_store(env) == "native"
+            and env.get("SPECO_NATIVE_RUN_ID")
+            else f"{algorithm.lower()}-{uuid.uuid4().hex}"
+        ),
+        data_source=data_source,
+        saved_hidden_contract=saved_hidden_contract,
     )
 
 
@@ -478,9 +773,10 @@ def start_ray_session(
     environ: Mapping[str, str] | None = None,
     ray_module: Any | None = None,
 ) -> RaySession:
-    """Create a task-local Ray control plane for the hidden TQ pipeline."""
+    """Own a local runtime or explicitly connect to an external control plane."""
 
     env = os.environ if environ is None else environ
+    external_address = _external_ray_address(env)
     ray_runtime = ray_module
     if ray_runtime is None:
         try:
@@ -489,40 +785,209 @@ def start_ray_session(
             raise RuntimeError(
                 "Standalone TQ training requires Ray and TransferQueue==0.1.10"
             ) from exc
-    # ``ray.init()`` consults RAY_ADDRESS when no explicit address is supplied.
-    # This launcher owns the complete Producer/TQ/Consumer lifetime, so an
-    # inherited address (often left by another job) must never select its
-    # control plane.  ``local`` explicitly starts this task's Ray runtime.
+    if getattr(ray_runtime, "is_initialized", lambda: False)():
+        context = ray_runtime.get_runtime_context()
+        if (
+            not external_address
+            or str(context.gcs_address).strip() != external_address
+            or context.namespace != _TQ_NAMESPACE
+        ):
+            raise ValueError(
+                "Ray is already initialized with a different address or namespace; "
+                "use a fresh driver or explicitly select its address"
+            )
+        return RaySession(ray_runtime, external_address, owns_connection=False)
+    # Ignore stale inherited RAY_ADDRESS unless this task explicitly opts in.
     init_kwargs: dict[str, Any] = {
-        "address": "local",
+        "address": external_address or "local",
         "namespace": _TQ_NAMESPACE,
-        "include_dashboard": False,
     }
+    if not external_address:
+        init_kwargs["include_dashboard"] = False
     num_cpus = str(env.get("SPECO_RAY_NUM_CPUS", "")).strip()
-    if num_cpus:
+    if num_cpus and not external_address:
+        if int(num_cpus) <= 0:
+            raise ValueError("SPECO_RAY_NUM_CPUS must be positive")
         init_kwargs["num_cpus"] = int(num_cpus)
     ray_runtime.init(**init_kwargs)
-    address = str(ray_runtime.get_runtime_context().gcs_address).strip()
-    if not address:
+    try:
+        address = str(ray_runtime.get_runtime_context().gcs_address).strip()
+        if not address:
+            raise RuntimeError("Ray did not report a GCS address for TQ clients")
+    except Exception:
         ray_runtime.shutdown()
-        raise RuntimeError("Ray did not report a GCS address for TQ clients")
+        raise
     return RaySession(module=ray_runtime, address=address)
 
 
+def _external_ray_address(env: Mapping[str, str]) -> str:
+    """Only explicit GCS host:port addresses are valid for TQ subprocess clients."""
+    address = str(env.get("SPECO_EXTERNAL_RAY_ADDRESS", "")).strip()
+    if not address:
+        return ""
+    try:
+        parsed = urlparse("//" + address)
+        if (
+            not parsed.hostname
+            or parsed.port is None
+            or not 0 < parsed.port < 65536
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path
+            or parsed.query
+            or parsed.fragment
+            or any(char.isspace() for char in address)
+        ):
+            raise ValueError
+    except ValueError:
+        raise ValueError(
+            "SPECO_EXTERNAL_RAY_ADDRESS requires an explicit GCS host:port "
+            "(not auto, local or a ray:// client URL)"
+        ) from None
+    return address
+
+
 def _validate_runtime_backend_topology(
-    runtime_backend: str, training_args: Sequence[str]
+    runtime_backend: str,
+    training_args: Sequence[str],
+    *,
+    environ: Mapping[str, str] | None = None,
 ) -> None:
-    """Reject multi-node Ray jobs until external-cluster ownership is supported."""
+    """Keep unsupported multi-node data paths from failing after model startup."""
 
     if runtime_backend != "ray":
-        return
-    nnodes = _positive_int_override(training_args, _NNODES_KEYS, default=1)
-    if nnodes != 1:
         raise ValueError(
-            "Standalone Ray backend currently requires "
-            "speco.draft_training.nnodes=1 because the launcher starts a "
-            "task-local single-node Ray runtime"
+            "Standalone subprocess training was removed; runtime_backend must be ray"
         )
+    env = os.environ if environ is None else environ
+    external_address = _external_ray_address(env)
+    nnodes = _positive_int_override(training_args, _NNODES_KEYS, default=1)
+    _positive_int_override(training_args, _NPROC_KEYS, default=1)
+    if nnodes != 1 and not external_address:
+        raise ValueError(
+            "Standalone local Ray requires speco.draft_training.nnodes=1; "
+            "multi-node training needs SPECO_EXTERNAL_RAY_ADDRESS"
+        )
+    if (
+        nnodes != 1
+        or _find_override(
+            training_args, "speco.draft_training.trainer_node_ips", normalize_key=True
+        )
+        is not None
+    ):
+        _trainer_node_ips(training_args, nnodes)
+    shared_root = _shared_hidden_states_root(env)
+    source = _strip_quotes(_find_override(training_args, _DATA_SOURCE_KEY) or "online")
+    if external_address and source == "online":
+        backend = _resolve_hidden_states_store(env)
+        if backend not in {"mooncake", "native"} and shared_root is None:
+            raise ValueError(
+                "External Ray requires the mooncake hidden-state store or an explicit shared file root; "
+                "local temporary file references are not shared across nodes"
+            )
+        endpoints = _parse_vllm_endpoints(env)
+        if any(
+            urlparse(endpoint).hostname in {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
+            for endpoint in endpoints
+        ):
+            raise ValueError(
+                "Multi-node Ray requires remotely reachable vLLM endpoints"
+            )
+        if backend == "mooncake":
+            settings = _hidden_states_mooncake_settings(env)
+            host = urlparse("//" + settings["master_server_address"]).hostname
+            if host in {None, "localhost", "127.0.0.1", "0.0.0.0", "::1"}:
+                raise ValueError(
+                    "Multi-node Ray requires a remotely reachable Mooncake master"
+                )
+            if settings["local_hostname"]:
+                raise ValueError(
+                    "Multi-node Ray must resolve Mooncake local_hostname on each worker; "
+                    "unset the shared local-hostname override"
+                )
+
+
+def _producer_only_input(training_args: Sequence[str], env: Mapping[str, str]) -> bool:
+    def setting(key, default=""):
+        return _strip_quotes(
+            _find_override(training_args, key, normalize_key=True) or default
+        )
+
+    return bool(
+        _external_ray_address(env)
+        and setting("speco.draft_training.producer_node_ip", "null")
+        not in {"null", "None", "none", ""}
+        and setting(_DATA_SOURCE_KEY, "online") == "online"
+        and setting(_DATA_TRANSPORT_KEY, "ray_reference") == "ray_reference"
+        and not Path(
+            _single_train_file(_find_override(training_args, _TRAIN_FILES_KEY))
+        ).exists()
+    )
+
+
+def _trainer_node_ips(training_args: Sequence[str], nnodes: int) -> list[str]:
+    raw = _find_override(
+        training_args, "speco.draft_training.trainer_node_ips", normalize_key=True
+    )
+    try:
+        value = _strip_quotes(raw or "")
+        if not value.startswith("[") or not value.endswith("]"):
+            raise ValueError
+        parts = value[1:-1].split(",")
+        if len(parts) != nnodes:
+            raise ValueError
+        nodes = [str(ipaddress.ip_address(_strip_quotes(part))) for part in parts]
+        if len(set(nodes)) != nnodes:
+            raise ValueError
+        # verl's WorkerGroup orders placement groups by node IP for rank assignment.
+        return sorted(nodes)
+    except (ValueError, TypeError):
+        raise ValueError(
+            "trainer_node_ips must contain one distinct IP per trainer node"
+        ) from None
+
+
+def _trainer_topology_plan(
+    runtime_backend: str, training_args: Sequence[str]
+) -> dict[str, Any]:
+    """Describe logical trainer ranks without allocating Ray or devices."""
+    nnodes = _positive_int_override(training_args, _NNODES_KEYS, default=1)
+    nproc = _positive_int_override(training_args, _NPROC_KEYS, default=1)
+    addresses = (
+        _trainer_node_ips(training_args, nnodes)
+        if runtime_backend == "ray"
+        and (
+            nnodes > 1
+            or _find_override(
+                training_args,
+                "speco.draft_training.trainer_node_ips",
+                normalize_key=True,
+            )
+            is not None
+        )
+        else None
+    )
+    nodes = [
+        {
+            "node_rank": rank,
+            "address": addresses[rank] if addresses else None,
+            "ranks": [
+                {"local_rank": local, "global_rank": rank * nproc + local}
+                for local in range(nproc)
+            ],
+        }
+        for rank in range(nnodes)
+    ]
+    plan = {
+        "schema_version": 1,
+        "backend": runtime_backend,
+        "nodes": nodes,
+        "processes_per_node": nproc,
+        "world_size": nnodes * nproc,
+    }
+    payload = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    plan["topology_sha256"] = hashlib.sha256(payload).hexdigest()
+    return plan
 
 
 def _hydra_list(values: Sequence[Any]) -> str:
@@ -535,7 +1000,7 @@ def _replace_internal_overrides(
     cleaned: list[str] = []
     for item in training_args:
         parsed = _split_override(item)
-        if parsed is not None and parsed[0] in _INTERNAL_OVERRIDE_KEYS:
+        if parsed is not None and parsed[0].lstrip("+") in _INTERNAL_OVERRIDE_KEYS:
             continue
         cleaned.append(item)
     return [*cleaned, *internal]
@@ -664,6 +1129,17 @@ def _resolve_hidden_states_store(env: Mapping[str, str]) -> str:
     return backend
 
 
+def _shared_hidden_states_root(env: Mapping[str, str]) -> str | None:
+    raw = str(env.get("SPECO_VLLM_SHARED_HIDDEN_STATES_ROOT", "")).strip()
+    if not raw:
+        return None
+    if not Path(raw).is_absolute() or _resolve_hidden_states_store(env) != "file":
+        raise ValueError(
+            "SPECO_VLLM_SHARED_HIDDEN_STATES_ROOT requires an absolute path and file store"
+        )
+    return raw
+
+
 def _hidden_states_mooncake_settings(env: Mapping[str, str]) -> dict[str, Any]:
     """Resolve Mooncake settings, falling back to the TQ Mooncake variables."""
 
@@ -679,14 +1155,11 @@ def _hidden_states_mooncake_settings(env: Mapping[str, str]) -> dict[str, Any]:
                 f"{name} (or {fallback}) must be an integer, got {raw!r}"
             ) from exc
 
-    local_hostname = (
-        pick(
-            "SPECO_VLLM_HIDDEN_STATES_MOONCAKE_LOCAL_HOSTNAME",
-            "SPECO_TQ_MOONCAKE_LOCAL_HOSTNAME",
-            "",
-        )
-        or _local_ip()
-    )
+    local_hostname = pick(
+        "SPECO_VLLM_HIDDEN_STATES_MOONCAKE_LOCAL_HOSTNAME",
+        "SPECO_TQ_MOONCAKE_LOCAL_HOSTNAME",
+        "",
+    ) or ("" if _external_ray_address(env) else _local_ip())
     return {
         "local_hostname": local_hostname,
         "metadata_server": pick(
@@ -728,10 +1201,16 @@ def _hidden_states_mooncake_settings(env: Mapping[str, str]) -> dict[str, Any]:
 
 
 def _vllm_kv_transfer_config(env: Mapping[str, str]) -> dict[str, Any]:
+    shared_root = _shared_hidden_states_root(env)
     """Build the vLLM ``--kv-transfer-config`` for the selected backend."""
-    if _resolve_hidden_states_store(env) == "mooncake":
+    backend = _resolve_hidden_states_store(env)
+    if backend in {"mooncake", "native"}:
         return {
-            "kv_connector": "SpecoMooncakeHiddenStatesConnector",
+            "kv_connector": (
+                "SpecoNativeHiddenStatesConnector"
+                if backend == "native"
+                else "SpecoMooncakeHiddenStatesConnector"
+            ),
             "kv_connector_module_path": "verl_speco.mooncake_hidden_states_connector",
             "kv_role": "kv_producer",
             "kv_connector_extra_config": {
@@ -742,7 +1221,7 @@ def _vllm_kv_transfer_config(env: Mapping[str, str]) -> dict[str, Any]:
         "kv_connector": "ExampleHiddenStatesConnector",
         "kv_role": "kv_producer",
         "kv_connector_extra_config": {
-            "shared_storage_path": _VLLM_HIDDEN_STATES_DIR,
+            "shared_storage_path": shared_root or _VLLM_HIDDEN_STATES_DIR,
             "use_synchronization_lock": True,
         },
     }
@@ -750,8 +1229,18 @@ def _vllm_kv_transfer_config(env: Mapping[str, str]) -> dict[str, Any]:
 
 def _hidden_states_store_overrides(env: Mapping[str, str]) -> list[str]:
     """Producer-side overrides that select the consumer store backend."""
-    if _resolve_hidden_states_store(env) != "mooncake":
-        return []
+    root = _shared_hidden_states_root(env)
+    backend = _resolve_hidden_states_store(env)
+    if backend == "native":
+        return [f"{_PRODUCER_PREFIX}.hidden_states_store.backend=native"]
+    if backend != "mooncake":
+        return (
+            []
+            if root is None
+            else [
+                f"{_PRODUCER_PREFIX}.hidden_states_store.file_root={json.dumps(root, ensure_ascii=False)}"
+            ]
+        )
     settings = _hidden_states_mooncake_settings(env)
     prefix = f"{_PRODUCER_PREFIX}.hidden_states_store"
     return [
@@ -765,6 +1254,209 @@ def _hidden_states_store_overrides(env: Mapping[str, str]) -> list[str]:
         f"{prefix}.mooncake.device_name={settings['device_name']}",
         f"{prefix}.mooncake.num_writer_threads={settings['num_writer_threads']}",
     ]
+
+
+def _native_launch_settings(
+    config: PipelineConfig,
+    training_args: Sequence[str],
+    env: Mapping[str, str],
+    *,
+    launcher_owned: bool,
+) -> tuple[dict[str, Any], list[str], list[str]]:
+    """Resolve bounded source/reader resources and scheduler preconditions."""
+    if (
+        _strip_quotes(
+            _find_override(training_args, _RUNTIME_BACKEND_KEY, normalize_key=True)
+            or "ray"
+        )
+        != "ray"
+    ):
+        raise ValueError("Native hidden states require the Ray runtime")
+    world_size = _positive_int_override(
+        training_args, _NNODES_KEYS, default=1
+    ) * _positive_int_override(training_args, _NPROC_KEYS, default=1)
+    batch = world_size * _positive_int_override(
+        training_args, (_BATCH_SIZE_PER_GPU_KEY,), default=4
+    )
+
+    def integer(name, default, minimum, maximum):
+        try:
+            value = int(_env(env, name, str(default)))
+        except ValueError:
+            raise ValueError(f"{name} must be an integer") from None
+        if not minimum <= value <= maximum:
+            raise ValueError(f"{name} must be between {minimum} and {maximum}")
+        return value
+
+    try:
+        endpoints = json.loads(_env(env, "SPECO_NATIVE_READER_ENDPOINTS", "[]"))
+    except (TypeError, ValueError):
+        raise ValueError("SPECO_NATIVE_READER_ENDPOINTS must be a JSON array") from None
+    if (
+        not isinstance(endpoints, list)
+        or len(endpoints) != world_size
+        or any(
+            not isinstance(item, str)
+            or not item.strip()
+            or item != item.strip()
+            or len(item) > 256
+            for item in endpoints
+        )
+        or len(set(endpoints)) != world_size
+    ):
+        raise ValueError(
+            "SPECO_NATIVE_READER_ENDPOINTS must contain one distinct endpoint per rank"
+        )
+    source_endpoint = _env(env, "SPECO_NATIVE_SOURCE_ENDPOINT")
+    if launcher_owned and (
+        not source_endpoint
+        or len(source_endpoint) > 256
+        or source_endpoint in endpoints
+    ):
+        raise ValueError(
+            "Launcher-owned native vLLM needs a source endpoint distinct from reader endpoints"
+        )
+    directory = _env(env, "SPECO_NATIVE_DIRECTORY")
+    reuse_existing = bool(directory and _env(env, "SPECO_NATIVE_RUN_ID"))
+    if not directory:
+        if not launcher_owned:
+            raise ValueError(
+                "External native vLLM requires SPECO_NATIVE_DIRECTORY and SPECO_NATIVE_RUN_ID"
+            )
+        directory = f"speco_native_{uuid.uuid4().hex}"
+    if not launcher_owned and not _env(env, "SPECO_NATIVE_RUN_ID"):
+        raise ValueError(
+            "External native vLLM requires SPECO_NATIVE_DIRECTORY and SPECO_NATIVE_RUN_ID"
+        )
+    if reuse_existing and _env(env, "SPECO_NATIVE_RUN_ID") != config.run_id:
+        raise ValueError("Native vLLM and launcher must use the same run identity")
+    if len(directory) > 256 or not config.run_id or len(config.run_id) > 256:
+        raise ValueError("Invalid native directory name or run identity")
+    align = 2 * 1024**2
+    execution_override = _find_override(
+        training_args,
+        f"{_PRODUCER_PREFIX}.max_reference_execution_slots",
+        normalize_key=True,
+    )
+    execution_slots = (
+        int(_strip_quotes(execution_override))
+        if execution_override is not None
+        else batch
+    )
+    source_slots = integer(
+        "SPECO_NATIVE_SOURCE_MAX_SLOTS", max(batch, execution_slots), batch, 4096
+    )
+    reader_bytes = integer(
+        "SPECO_NATIVE_READER_MAX_BYTES", 2 * 1024**3, 2 * align - 1, 2**63 - 1
+    )
+    source_bytes = integer(
+        "SPECO_NATIVE_SOURCE_MAX_BYTES",
+        min(source_slots * reader_bytes, 2**63 - 1),
+        batch * (2 * align - 1),
+        2**63 - 1,
+    )
+    reusable_buffer_bytes = integer("SPECO_NATIVE_REUSE_BUFFER_BYTES", 0, 0, 2**63 - 1)
+    slot_bytes = 2 * align - 1
+    if reusable_buffer_bytes:
+        from verl_speco.transport.native_feature_transport import (
+            native_buffer_allocation_bytes,
+        )
+
+        slot_bytes = native_buffer_allocation_bytes(reusable_buffer_bytes)
+        if not _env(env, "SPECO_NATIVE_SOURCE_MAX_BYTES"):
+            source_bytes = source_slots * slot_bytes
+        if source_slots * slot_bytes > source_bytes:
+            raise ValueError(
+                "SPECO_NATIVE_SOURCE_MAX_BYTES must cover every pre-registered source slot"
+            )
+        if reader_bytes < slot_bytes:
+            raise ValueError(
+                "SPECO_NATIVE_READER_MAX_BYTES must cover the reusable buffer and alignment"
+            )
+    chunk = integer("SPECO_NATIVE_CHUNK_BYTES", align, align, 2**63 - 1)
+    if chunk % align:
+        raise ValueError("SPECO_NATIVE_CHUNK_BYTES must be a multiple of 2 MiB")
+    try:
+        timeout = float(_env(env, "SPECO_NATIVE_CONTROL_TIMEOUT", "30"))
+    except ValueError:
+        raise ValueError(
+            "SPECO_NATIVE_CONTROL_TIMEOUT must be a positive finite number"
+        ) from None
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(
+            "SPECO_NATIVE_CONTROL_TIMEOUT must be a positive finite number"
+        )
+    settings = {
+        "directory": directory,
+        "run_id": config.run_id,
+        "reuse_existing": reuse_existing,
+        "namespace": _env(env, "SPECO_NATIVE_RAY_NAMESPACE", "transfer_queue"),
+        "generation": integer("SPECO_NATIVE_GENERATION", 0, 0, 2**63 - 1),
+        "max_sources": integer(
+            "SPECO_NATIVE_MAX_SOURCES", len(config.vllm_endpoints), 1, 4096
+        ),
+        "max_records": integer("SPECO_NATIVE_MAX_RECORDS", 1_000_000, 1, 10_000_000),
+        "max_descriptor_bytes": integer(
+            "SPECO_NATIVE_MAX_DESCRIPTOR_BYTES", 256 * 1024**2, 1, 16 * 1024**3
+        ),
+        "metadata_server": _env(env, "SPECO_NATIVE_METADATA_SERVER", "P2PHANDSHAKE"),
+        "source_endpoint": source_endpoint,
+        "reader_endpoints": endpoints,
+        "source_max_bytes": source_bytes,
+        "source_max_slots": source_slots,
+        "reusable_buffer_bytes": reusable_buffer_bytes,
+        "chunk_bytes": chunk,
+        "timeout": timeout,
+    }
+    if not settings["namespace"] or not settings["metadata_server"]:
+        raise ValueError("Native Ray namespace and metadata server must not be empty")
+    source_overrides, consumer_overrides = [], []
+    for key in ("max_published_references", "max_reference_execution_slots"):
+        full = f"{_PRODUCER_PREFIX}.{key}"
+        raw = _find_override(training_args, full, normalize_key=True)
+        value = int(_strip_quotes(raw)) if raw is not None else batch
+        if value < batch or (
+            key == "max_reference_execution_slots" and value > source_slots
+        ):
+            raise ValueError(
+                f"{full} must cover one batch and execution slots must fit the source"
+            )
+        if key == "max_reference_execution_slots" and source_bytes < value * slot_bytes:
+            raise ValueError(
+                "SPECO_NATIVE_SOURCE_MAX_BYTES must cover every execution slot, "
+                "including reusable buffer size and alignment when enabled"
+            )
+        if raw is None:
+            source_overrides.append(f"{full}={value}")
+            consumer_overrides.append(f"{full}={value}")
+    for key, required in (
+        ("speco.draft_training.scheduler.per_rank_reference_ack", "true"),
+        (f"{_TQ_PREFIX}.consumer_batch_workers", "0"),
+    ):
+        raw = _find_override(training_args, key, normalize_key=True)
+        if raw is None:
+            consumer_overrides.append(f"{key}={required}")
+        elif _strip_quotes(raw).lower() != required:
+            raise ValueError(f"Native hidden states require {key}={required}")
+    for key in (
+        f"{_TQ_PREFIX}.consumer_node_reference_owner",
+        "actor_rollout_ref.rollout.drafter.training.reference_owned_windows",
+    ):
+        raw = _find_override(training_args, key, normalize_key=True)
+        if raw is not None and _strip_quotes(raw).lower() != "false":
+            raise ValueError(f"Native hidden states require {key}=false")
+    prefix = "actor_rollout_ref.rollout.drafter.training.target_feature_replay.hidden_states_store.native"
+    consumer_overrides.extend(
+        [
+            f"{prefix}.endpoints={json.dumps(endpoints, separators=(',', ':'))}",
+            f"{prefix}.metadata_server={json.dumps(settings['metadata_server'])}",
+            f"{prefix}.generation={settings['generation']}",
+            f"{prefix}.max_bytes={reader_bytes}",
+            f"{prefix}.chunk_bytes={chunk}",
+            f"{prefix}.reusable_buffer_bytes={reusable_buffer_bytes}",
+        ]
+    )
+    return settings, source_overrides, consumer_overrides
 
 
 def validate_hidden_states_store(
@@ -807,16 +1499,105 @@ def build_pipeline_commands(
     """Build the internal commands without exposing transport options.
 
     ``env`` selects the TQ storage backend (defaults to ``os.environ``); pass
-    the same mapping to :func:`run_pipeline` so backend selection and master
+    the same mapping to ``run_ray_pipeline`` so backend selection and master
     validation read one source.
     """
     backend_env = os.environ if env is None else env
+    target_identity = _stable_path_identity("target", config.model_path)
+    tokenizer_identity = _stable_path_identity("tokenizer", config.tokenizer_path)
+    pinned_model_override = []
+    capture: Mapping[str, Any] | None = None
+    if config.data_source == "saved_hidden":
+        from verl_speco.producer.hidden_states_store import (
+            bind_raw_hidden_contract,
+            load_raw_hidden_manifest,
+            require_saved_hidden_checkpoint_fingerprint,
+        )
+
+        from verl_speco.checkpoint_tensor import (
+            checkpoint_fingerprint,
+            resolve_checkpoint_path,
+        )
+
+        if config.algorithm not in {"DSPARK", "DFLASH", "DFLASH2", "EAGLE3"}:
+            raise ValueError(
+                "saved_hidden supports DSPARK, DFLASH, DFLASH2 and EAGLE3 reference training"
+            )
+        use_logits = (
+            _find_override(
+                training_args,
+                "actor_rollout_ref.rollout.drafter.training.use_logits",
+                normalize_key=True,
+            )
+            or "false"
+        )
+        if _strip_quotes(use_logits).lower() not in {"false", "0"}:
+            raise ValueError(
+                "saved_hidden reference training does not support use_logits=true"
+            )
+        accumulation = (
+            _find_override(
+                training_args,
+                "actor_rollout_ref.rollout.drafter.training.gradient_accumulation_steps",
+                normalize_key=True,
+            )
+            or "1"
+        )
+        if int(_strip_quotes(accumulation)) != 1:
+            raise ValueError(
+                "saved_hidden reference training requires gradient_accumulation_steps=1"
+            )
+        capture = config.saved_hidden_contract
+        if capture is None:
+            rows = load_raw_hidden_manifest(config.input_path)
+            if not rows:
+                raise ValueError("Saved hidden dataset contains no committed samples")
+            capture = rows[0]["feature_contract"]
+            if any(row["feature_contract"] != capture for row in rows):
+                raise ValueError(
+                    "Saved hidden dataset contains mixed feature contracts"
+                )
+        require_saved_hidden_checkpoint_fingerprint(capture)
+        checkpoint_path = resolve_checkpoint_path(config.model_path)
+        target_identity = checkpoint_fingerprint(checkpoint_path)
+        # Point training at the same snapshot that supplied the fingerprint.
+        runtime_model_path = checkpoint_path.as_posix()
+        if runtime_model_path != config.model_path:
+            encoded_path = json.dumps(runtime_model_path, ensure_ascii=False)
+            pinned_model_override.append(f"{_MODEL_PATH_KEY}={encoded_path}")
+            config = replace(
+                config,
+                model_path=runtime_model_path,
+                tokenizer_path=(
+                    runtime_model_path
+                    if config.tokenizer_path == config.model_path
+                    else config.tokenizer_path
+                ),
+            )
+        tokenizer_identity = _saved_hidden_tokenizer_fingerprint(config.tokenizer_path)
+        # Ambient Mooncake/TQ settings must not initialize transports for disk input.
+        backend_env = {
+            **backend_env,
+            "SPECO_VLLM_HIDDEN_STATES_STORE": "file",
+            "SPECO_TQ_STORAGE_BACKEND": "SimpleStorage",
+        }
 
     drafter_path = _strip_quotes(_find_override(training_args, _DRAFTER_PATH_KEY) or "")
-    _, resume_metadata = load_standalone_resume(
-        drafter_path or None,
-        input_path=config.input_path,
-    )
+    resume_enabled = _standalone_resume_enabled_from_args(training_args)
+    if resume_enabled:
+        _, resume_metadata = load_standalone_resume(
+            drafter_path or None,
+            input_path=None
+            if _producer_only_input(training_args, backend_env)
+            else config.input_path,
+        )
+    else:
+        resume_metadata = None
+        logger.info(
+            "resume_trainer_state_from_checkpoint=false; Producer will not resume "
+            "the saved consumed-sequence cursor under %s",
+            drafter_path or None,
+        )
     resumed_optimizer_step = (
         int(resume_metadata.get("optimizer_step", 0))
         if resume_metadata is not None
@@ -831,49 +1612,67 @@ def build_pipeline_commands(
         f"{_TQ_PREFIX}.drop_last=true",
         *_tq_backend_overrides(backend_env),
     ]
-    parsed_endpoint = urlparse(config.vllm_endpoints[0])
-    vllm_port = parsed_endpoint.port or (
-        443 if parsed_endpoint.scheme == "https" else 80
+    cache_override = _find_override(
+        training_args,
+        "speco.draft_training.local_target_cache_path",
+        normalize_key=True,
     )
-    # extract_hidden_states uses the model's layer-output convention. Qwen3-4B/8B
-    # have 36 transformer layers; the default DSpark auxiliary selection ends at
-    # 33 and requests the final layer output as 36.
-    final_layer_id = _target_final_layer_id(
-        config.model_path, config.vllm_aux_hidden_state_layer_ids
-    )
-    capture_layer_ids = _vllm_capture_layer_ids(
-        config.vllm_aux_hidden_state_layer_ids, final_layer_id
-    )
-    speculative_config = {
-        "method": "extract_hidden_states",
-        "num_speculative_tokens": 1,
-        "draft_model_config": {
-            "hf_config": {"eagle_aux_hidden_state_layer_ids": capture_layer_ids}
-        },
-    }
-    kv_transfer_config = _vllm_kv_transfer_config(backend_env)
+    cache_path = _strip_quotes(cache_override) if cache_override else ""
+    if cache_path.lower() in {"null", "none"}:
+        cache_path = ""
     vllm = None
-    if len(config.vllm_endpoints) == 1 and parsed_endpoint.hostname in {
-        "127.0.0.1",
-        "localhost",
-        "0.0.0.0",
-    }:
-        vllm = [
-            "vllm",
-            "serve",
-            config.model_path,
-            "--host",
+    if config.data_source == "online":
+        parsed_endpoint = urlparse(config.vllm_endpoints[0])
+        vllm_port = parsed_endpoint.port or (
+            443 if parsed_endpoint.scheme == "https" else 80
+        )
+        # extract_hidden_states uses the model's layer-output convention. Qwen3-4B/8B
+        # have 36 transformer layers; the default DSpark auxiliary selection ends at
+        # 33 and requests the final layer output as 36.
+        if config.algorithm == "DFLASH2":
+            capture_layer_ids = list(config.vllm_aux_hidden_state_layer_ids)
+        else:
+            final_layer_id = _target_final_layer_id(
+                config.model_path, config.vllm_aux_hidden_state_layer_ids
+            )
+            capture_layer_ids = _vllm_capture_layer_ids(
+                config.vllm_aux_hidden_state_layer_ids, final_layer_id
+            )
+        speculative_config = {
+            "method": "extract_hidden_states",
+            "num_speculative_tokens": 1,
+            "draft_model_config": {
+                "hf_config": {"eagle_aux_hidden_state_layer_ids": capture_layer_ids}
+            },
+        }
+        kv_transfer_config = _vllm_kv_transfer_config(backend_env)
+        vllm = None
+        if len(config.vllm_endpoints) == 1 and parsed_endpoint.hostname in {
             "127.0.0.1",
-            "--port",
-            str(vllm_port),
-            "--gpu-memory-utilization",
-            _DEFAULT_VLLM_GPU_MEMORY_UTILIZATION,
-            "--speculative-config",
-            json.dumps(speculative_config, separators=(",", ":")),
-            "--kv-transfer-config",
-            json.dumps(kv_transfer_config, separators=(",", ":")),
-            "--no-enable-chunked-prefill",
-        ]
+            "localhost",
+            "0.0.0.0",
+        }:
+            vllm = [
+                "vllm",
+                "serve",
+                cache_path or config.model_path,
+                *(["--served-model-name", config.model_path] if cache_path else []),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(vllm_port),
+                "--gpu-memory-utilization",
+                _DEFAULT_VLLM_GPU_MEMORY_UTILIZATION,
+                "--speculative-config",
+                json.dumps(speculative_config, separators=(",", ":")),
+                "--kv-transfer-config",
+                json.dumps(kv_transfer_config, separators=(",", ":")),
+                "--no-enable-chunked-prefill",
+            ]
+    if cache_path and vllm is None:
+        raise ValueError(
+            "Local target cache requires a launcher-owned local vLLM endpoint"
+        )
     owner = [
         python_executable,
         "-m",
@@ -883,9 +1682,9 @@ def build_pipeline_commands(
     producer_tuning_overrides = []
     for item in training_args:
         parsed = _split_override(item)
-        if parsed is None or not _is_forwarded_producer_override(parsed[0]):
+        if parsed is None or not _is_forwarded_producer_override(parsed[0].lstrip("+")):
             continue
-        key = parsed[0]
+        key = parsed[0].lstrip("+")
         if key in _PRODUCER_LAUNCHER_OWNED_KEYS:
             # The launcher computes these and sets them on the Producer command.
             continue
@@ -895,17 +1694,16 @@ def build_pipeline_commands(
                 f"{_PRODUCER_PREFIX} in speco_base.yaml"
             )
         producer_tuning_overrides.append(item)
+    block_size_key = "actor_rollout_ref.rollout.drafter.training." + (
+        "dflash2_block_size" if config.algorithm == "DFLASH2" else "dflash_block_size"
+    )
+    block_size = _find_override(training_args, block_size_key, normalize_key=True) or (
+        "8" if config.algorithm == "DFLASH2" else "16"
+    )
     producer_overrides = [
+        f"{_DATA_SOURCE_KEY}={config.data_source}",
         f"{_ALGORITHM_KEY}={config.algorithm}",
-        "actor_rollout_ref.rollout.drafter.training.dflash_block_size="
-        + (
-            _find_override(
-                training_args,
-                "actor_rollout_ref.rollout.drafter.training.dflash_block_size",
-                normalize_key=True,
-            )
-            or "16"
-        ),
+        f"{block_size_key}={block_size}",
         "actor_rollout_ref.rollout.drafter.training.preserve_prompt_hidden_states="
         + (
             _find_override(
@@ -921,18 +1719,23 @@ def build_pipeline_commands(
         "speco.standalone_tq_producer.resume_checkpoint_path="
         + (drafter_path if resume_metadata is not None else "null"),
         f"speco.standalone_tq_producer.tokenizer_path={config.tokenizer_path}",
-        "speco.standalone_tq_producer.tokenizer_fingerprint="
-        + _stable_path_identity("tokenizer", config.tokenizer_path),
-        f"speco.standalone_tq_producer.target_model_id={config.model_path}",
-        "speco.standalone_tq_producer.target_model_revision="
-        + _stable_path_identity("target", config.model_path),
+        "speco.standalone_tq_producer.tokenizer_fingerprint=" + tokenizer_identity,
+        "speco.standalone_tq_producer.target_model_id="
+        + json.dumps(config.model_path, ensure_ascii=False),
+        "speco.standalone_tq_producer.target_model_revision=" + target_identity,
         "speco.standalone_tq_producer.target_layer_ids="
         + _hydra_list(config.target_layer_ids),
         "speco.standalone_tq_producer.vllm_aux_hidden_state_layer_ids="
         + _hydra_list(config.vllm_aux_hidden_state_layer_ids),
         "speco.standalone_tq_producer.vllm_endpoints="
         + _hydra_list(config.vllm_endpoints),
-        f"speco.standalone_tq_producer.vllm_model={config.model_path}",
+        f"{_PRODUCER_PREFIX}.vllm_model="
+        + (
+            _find_override(
+                training_args, f"{_PRODUCER_PREFIX}.vllm_model", normalize_key=True
+            )
+            or config.model_path
+        ),
         "speco.standalone_tq_producer.max_samples="
         + str(
             _producer_max_samples(
@@ -947,78 +1750,238 @@ def build_pipeline_commands(
         f"{_FEATURE_STORE_PREFIX}.path=null",
         f"{_FEATURE_STORE_PREFIX}.shuffle=false",
         f"{_FEATURE_STORE_PREFIX}.repeat=false",
+        # Keep the Consumer cursor decision identical to the Producer side even
+        # when the setting came from a custom base config.
+        f"{_RESUME_TRAINER_STATE_KEY}={str(resume_enabled).lower()}",
         *tq_overrides,
     ]
+    runtime_backend = _strip_quotes(
+        _find_override(training_args, _RUNTIME_BACKEND_KEY) or "ray"
+    )
+    _validate_runtime_backend_topology(
+        runtime_backend, training_args, environ=backend_env
+    )
+    data_transport = _strip_quotes(
+        _find_override(training_args, _DATA_TRANSPORT_KEY) or "ray_reference"
+    )
+    if data_transport not in {"ray_reference", "tq"}:
+        raise ValueError(f"{_DATA_TRANSPORT_KEY} must be ray_reference or tq")
+    if config.data_source == "saved_hidden" and data_transport != "ray_reference":
+        raise ValueError("saved_hidden requires data_transport=ray_reference")
+    hidden_references = data_transport == "ray_reference"
+    owned_windows_key = (
+        "actor_rollout_ref.rollout.drafter.training.reference_owned_windows"
+    )
+    if (
+        _strip_quotes(
+            _find_override(training_args, owned_windows_key, normalize_key=True)
+            or "false"
+        ).lower()
+        == "true"
+    ):
+        workers_key = f"{_TQ_PREFIX}.consumer_batch_workers"
+        workers = _find_override(training_args, workers_key, normalize_key=True)
+        if workers is not None and int(_strip_quotes(workers)) != 0:
+            raise ValueError("Owned windows require consumer_batch_workers=0")
+        consumer_internal.append(f"{workers_key}=0")
+    consumer_internal.append(f"{_DATA_SOURCE_KEY}={config.data_source}")
+    consumer_internal.append(f"{_DATA_TRANSPORT_KEY}={data_transport}")
+    producer_overrides.append(f"{_DATA_TRANSPORT_KEY}={data_transport}")
+    if not hidden_references:
+        producer_overrides.append(f"{_FEATURE_STORE_PREFIX}.type=tq")
+        consumer_internal.append(f"{_TQ_PREFIX}.expected_feature.payload_kind=null")
+    native_settings = None
+    if _resolve_hidden_states_store(backend_env) == "native":
+        if not hidden_references:
+            raise ValueError(
+                "Native hidden states require data_transport=ray_reference"
+            )
+        controlled = (
+            f"{_PRODUCER_PREFIX}.hidden_states_store",
+            "actor_rollout_ref.rollout.drafter.training.target_feature_replay.hidden_states_store",
+        )
+        for item in training_args:
+            parsed = _split_override(item)
+            if parsed and any(
+                parsed[0].lstrip("+") == prefix
+                or parsed[0].lstrip("+").startswith(prefix + ".")
+                for prefix in controlled
+            ):
+                raise ValueError(
+                    "Native hidden-state store settings are configured by SPECO_NATIVE_* environment variables"
+                )
+        native_settings, source_native, consumer_native = _native_launch_settings(
+            config, training_args, backend_env, launcher_owned=vllm is not None
+        )
+        sample_budget = _producer_max_samples(
+            training_args, resumed_optimizer_step=resumed_optimizer_step
+        )
+        if sample_budget > native_settings["max_records"]:
+            raise ValueError(
+                "SPECO_NATIVE_MAX_RECORDS must cover the requested sample budget; "
+                "allow extra records for filtered samples"
+            )
+        producer_overrides.extend(source_native)
+        consumer_internal.extend(consumer_native)
+    if hidden_references:
+        consumer_internal.extend(
+            item.replace(
+                f"{_PRODUCER_PREFIX}.hidden_states_store",
+                "actor_rollout_ref.rollout.drafter.training.target_feature_replay.hidden_states_store",
+            )
+            for item in _hidden_states_store_overrides(backend_env)
+        )
+        owner = []
+        consumer_internal[0] = f"{_FEATURE_STORE_PREFIX}.type=ray_reference"
+        producer_overrides.extend(
+            [
+                f"{_FEATURE_STORE_PREFIX}.type=ray_reference",
+                f"{_TQ_PREFIX}.enable=false",
+            ]
+        )
+        consumer_internal.append(f"{_TQ_PREFIX}.enable=false")
+        kind_override = f"{_TQ_PREFIX}.expected_feature.payload_kind=vllm_reference"
+        producer_overrides.append(kind_override)
+        consumer_internal.append(kind_override)
+        depth_key = f"{_TQ_PREFIX}.consumer_prefetch_batches"
+        requested_depth = _find_override(training_args, depth_key, normalize_key=True)
+        if requested_depth is not None and int(_strip_quotes(requested_depth)) < 1:
+            raise ValueError(
+                "Standalone vLLM file input requires consumer_prefetch_batches >= 1"
+            )
+        if requested_depth is None:
+            consumer_internal.append(f"{depth_key}=4")
     hidden_dtype = _strip_quotes(
         _find_override(training_args, _PRODUCER_HIDDEN_DTYPE_KEY) or "bfloat16"
     )
-    dspark_l1_loss_alpha = float(
-        _strip_quotes(_find_override(training_args, _DSPARK_L1_LOSS_ALPHA_KEY) or "0.9")
+    # The Producer's collected layout and the Consumer's expected layout must
+    # agree, so resolve the loss settings that select it (dflash_aux vs
+    # dflash_aux_plus_last) once here and forward the same values to both.
+    dspark_l1_loss_alpha = _strip_quotes(
+        _find_override(training_args, _DSPARK_L1_LOSS_ALPHA_KEY, normalize_key=True)
+        or "0.9"
+    )
+    dspark_confidence_loss_alpha = _strip_quotes(
+        _find_override(
+            training_args, _DSPARK_CONFIDENCE_LOSS_ALPHA_KEY, normalize_key=True
+        )
+        or "0.0"
+    )
+    dspark_lk_loss_alpha = _strip_quotes(
+        _find_override(training_args, _DSPARK_LK_LOSS_ALPHA_KEY, normalize_key=True)
+        or "0.0"
+    )
+    dflash_lk_loss_alpha = _strip_quotes(
+        _find_override(training_args, _DFLASH_LK_LOSS_ALPHA_KEY, normalize_key=True)
+        or "0.0"
+    )
+    ce_target_source = _strip_quotes(
+        _find_override(training_args, _DSPARK_CE_TARGET_SOURCE_KEY, normalize_key=True)
+        or "labels"
+    )
+    producer_overrides.extend(
+        [
+            f"{_DSPARK_L1_LOSS_ALPHA_KEY}={dspark_l1_loss_alpha}",
+            f"{_DSPARK_CONFIDENCE_LOSS_ALPHA_KEY}={dspark_confidence_loss_alpha}",
+            f"{_DSPARK_LK_LOSS_ALPHA_KEY}={dspark_lk_loss_alpha}",
+            f"{_DFLASH_LK_LOSS_ALPHA_KEY}={dflash_lk_loss_alpha}",
+            f"{_DSPARK_CE_TARGET_SOURCE_KEY}={ce_target_source}",
+        ]
     )
     hidden_layout = resolve_drafter_hidden_states_layout(
         config.algorithm,
         {
-            "dspark_l1_loss_alpha": dspark_l1_loss_alpha,
-            "ce_target_source": _strip_quotes(
-                _find_override(
-                    training_args,
-                    "actor_rollout_ref.rollout.drafter.training.ce_target_source",
-                    normalize_key=True,
-                )
-                or "labels"
-            ),
+            "dspark_l1_loss_alpha": float(dspark_l1_loss_alpha),
+            "dspark_lk_loss_alpha": float(dspark_lk_loss_alpha),
+            "dflash_lk_loss_alpha": float(dflash_lk_loss_alpha),
+            "dspark_confidence_loss_alpha": float(dspark_confidence_loss_alpha),
+            "ce_target_source": ce_target_source,
         },
     )
+    if capture is not None:
+        hidden_dtype = {"bf16": "bfloat16", "fp16": "float16", "fp32": "float32"}.get(
+            hidden_dtype.removeprefix("torch."), hidden_dtype.removeprefix("torch.")
+        )
+        producer_overrides.extend(
+            [
+                f"{_PRODUCER_PREFIX}.hidden_dtype={hidden_dtype}",
+                f"{_PRODUCER_PREFIX}.hidden_states_store.backend=file",
+            ]
+        )
+        consumer_internal.append(
+            "actor_rollout_ref.rollout.drafter.training.target_feature_replay.hidden_states_store.backend=file"
+        )
+        expected = {
+            "algorithm": config.algorithm,
+            "target_model_id": config.model_path,
+            "target_model_revision": target_identity,
+            "tokenizer_fingerprint": tokenizer_identity,
+            "target_layer_ids": list(config.target_layer_ids),
+            "vllm_aux_hidden_state_layer_ids": list(
+                config.vllm_aux_hidden_state_layer_ids
+            ),
+            "hidden_states_layout": hidden_layout,
+            "dtype": "torch." + hidden_dtype.removeprefix("torch."),
+            "require_full_alignment": True,
+            "use_logits": False,
+        }
+        bind_raw_hidden_contract(capture, expected)
+        # Fail closed on a broken local config here as well: silently skipping
+        # the depth check would let training proceed on hidden states that may
+        # not match the target model (RFC #169 §10). A missing local config is
+        # still skipped; saved-hidden normally pins a local snapshot anyway.
+        depth = _resolve_strict_local_depth(config.model_path)
+        if depth is not None and capture.get("target_num_hidden_layers") != depth:
+            raise ValueError("Saved hidden target model depth mismatch")
     consumer_internal.extend(
         [
             f"{_TQ_PREFIX}.expected_feature.algorithm={config.algorithm}",
             f"{_TQ_PREFIX}.expected_feature.target_model_path="
-            + json.dumps(config.model_path),
-            f"{_TQ_PREFIX}.expected_feature.target_revision="
-            + _stable_path_identity("target", config.model_path),
+            + json.dumps(config.model_path, ensure_ascii=False),
+            f"{_TQ_PREFIX}.expected_feature.target_revision=" + target_identity,
             f"{_TQ_PREFIX}.expected_feature.tokenizer_fingerprint="
-            + _stable_path_identity("tokenizer", config.tokenizer_path),
+            + tokenizer_identity,
             f"{_TQ_PREFIX}.expected_feature.target_layer_ids="
             + _hydra_list(config.target_layer_ids),
             f"{_TQ_PREFIX}.expected_feature.hidden_states_layout={hidden_layout}",
             f"{_TQ_PREFIX}.expected_feature.hidden_dtype={hidden_dtype}",
         ]
     )
+    if config.algorithm == "DFLASH2" or (
+        config.data_source == "saved_hidden"
+        and config.algorithm in {"DSPARK", "DFLASH"}
+    ):
+        count_key = f"actor_rollout_ref.rollout.drafter.training.{config.algorithm.lower()}_num_target_layers"
+        explicit_count = _find_override(training_args, count_key, normalize_key=True)
+        if explicit_count is not None and int(_strip_quotes(explicit_count)) != len(
+            config.target_layer_ids
+        ):
+            raise ValueError(
+                "Feature auxiliary count differs from training num_target_layers"
+            )
+        consumer_internal.append(f"{count_key}={len(config.target_layer_ids)}")
     algorithm_layer_ids_key = _ALGORITHM_TARGET_LAYER_IDS_KEYS.get(config.algorithm)
     if algorithm_layer_ids_key is not None:
         consumer_internal.append(
             f"{algorithm_layer_ids_key}={_hydra_list(config.target_layer_ids)}"
         )
-    # The subprocess path normally passes through draft_train_launcher, which
-    # removes user-facing aliases such as num_gpus_per_node before Hydra sees
-    # them. Ray composes Hydra directly, so apply the exact same normalization.
+    # Ray composes Hydra directly; normalize user-facing aliases before composition.
     launch_config = resolve_launch_config(list(training_args))
     normalized_training_args = normalize_training_args(
         list(training_args), launch_config
     )
     consumer_overrides = _replace_internal_overrides(
-        normalized_training_args, consumer_internal
+        normalized_training_args, [*consumer_internal, *pinned_model_override]
     )
-    producer = [
-        python_executable,
-        "-m",
-        "verl_speco.standalone_tq_producer",
-        *producer_overrides,
-    ]
-    consumer = [
-        python_executable,
-        "-m",
-        "verl_speco.draft_train_launcher",
-        *consumer_overrides,
-    ]
     return PipelineCommands(
         vllm=vllm,
         vllm_endpoints=config.vllm_endpoints,
         owner=owner,
-        producer=producer,
-        consumer=consumer,
         producer_overrides=tuple(producer_overrides),
         consumer_overrides=tuple(consumer_overrides),
+        data_source=config.data_source,
+        local_model_cache=(config.model_path, cache_path) if cache_path else None,
+        native_settings=native_settings,
     )
 
 
@@ -1071,126 +2034,72 @@ def _wait_for_vllm_ready(
         sleep(1.0)
 
 
+def _cleanup_hidden_states_directory(path):
+    import shutil
+
+    path = Path(path)
+    resolved = path.resolve()
+    if (
+        path.is_symlink()
+        or resolved.parent != Path(tempfile.gettempdir()).resolve()
+        or not resolved.name.startswith("speco-vllm-hidden-states-")
+    ):
+        raise RuntimeError("Refusing to remove an unowned hidden-state directory")
+    shutil.rmtree(resolved)
+
+
+def _start_process(popen, command, *, env):
+    # Only real, task-owned Linux children get a dedicated process session.
+    grouped = os.name == "posix" and popen is subprocess.Popen
+    process = popen(
+        command, env=env, **({"start_new_session": True} if grouped else {})
+    )
+    if grouped:
+        process._speco_process_group = process.pid
+    return process
+
+
 def _stop_process(process: subprocess.Popen[Any] | None) -> None:
-    if process is None or process.poll() is not None:
+    if process is None:
         return
-    process.terminate()
+    import signal
+
+    group = getattr(process, "_speco_process_group", None)
+
+    def confirm_group_exit():
+        if os.name == "posix" and group is not None and group == process.pid:
+            try:
+                os.killpg(group, 0)
+            except ProcessLookupError:
+                return
+            # The leader may already have been reaped and its PID reused. Do
+            # not signal an unproven group; keep resources for explicit recovery.
+            raise RuntimeError(
+                f"Process group {group} exit is unconfirmed; retaining resources"
+            )
+
+    if process.poll() is not None:
+        confirm_group_exit()
+        return
+
+    def stop(kill=False):
+        group = getattr(process, "_speco_process_group", None)
+        if os.name == "posix" and group is not None and group == process.pid:
+            try:
+                if os.getpgid(process.pid) == group:
+                    os.killpg(group, signal.SIGKILL if kill else signal.SIGTERM)
+                    return
+            except ProcessLookupError:
+                return
+        process.kill() if kill else process.terminate()
+
+    stop()
     try:
         process.wait(timeout=10)
     except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
-
-
-def run_pipeline(
-    commands: PipelineCommands,
-    *,
-    ray_address: str,
-    environ: Mapping[str, str] | None = None,
-    popen: Callable[..., subprocess.Popen[Any]] = subprocess.Popen,
-    poll_interval_seconds: float = 0.2,
-    owner_ready_timeout_seconds: float = 120,
-    vllm_ready_timeout_seconds: float = 900,
-    endpoint_ready: Callable[[str], bool] = _vllm_is_ready,
-) -> int:
-    """Run the internal processes and return the training Consumer status."""
-
-    base_env = dict(os.environ if environ is None else environ)
-    # Ray itself also reads RAY_ADDRESS.  Pin every child (including the
-    # torchrun ranks created by the Consumer launcher) to the control plane
-    # created above instead of allowing a stale inherited value to win.
-    base_env["RAY_ADDRESS"] = ray_address
-    validate_tq_backend(base_env)
-    validate_hidden_states_store(base_env)
-    owner: subprocess.Popen[Any] | None = None
-    producer: subprocess.Popen[Any] | None = None
-    consumer: subprocess.Popen[Any] | None = None
-    vllm: subprocess.Popen[Any] | None = None
-    hidden_states_temp: tempfile.TemporaryDirectory[str] | None = None
-    try:
-        with tempfile.TemporaryDirectory(prefix="speco-tq-launch-") as temp_dir:
-            ready_file = Path(temp_dir) / "owner.ready"
-            hidden_states_temp = tempfile.TemporaryDirectory(
-                prefix="speco-vllm-hidden-states-"
-            )
-            hidden_states_dir = Path(hidden_states_temp.name)
-            unavailable_endpoints = [
-                endpoint
-                for endpoint in commands.vllm_endpoints
-                if not endpoint_ready(endpoint)
-            ]
-            if unavailable_endpoints:
-                if commands.vllm is None:
-                    raise RuntimeError(
-                        "The configured hidden-state vLLM endpoints are unavailable: "
-                        + ", ".join(unavailable_endpoints)
-                    )
-                config_endpoint = commands.vllm_endpoints[0]
-                vllm_command = [
-                    part.replace(_VLLM_HIDDEN_STATES_DIR, str(hidden_states_dir))
-                    for part in commands.vllm
-                ]
-                logger.info("Starting hidden-state vLLM at %s", config_endpoint)
-                vllm = popen(vllm_command, env=base_env)
-            owner_env = {**base_env, "SPECO_TQ_OWNER_READY_FILE": str(ready_file)}
-            logger.info("Starting TransferQueue owner")
-            owner = popen(commands.owner, env=owner_env)
-            _wait_for_owner_ready(
-                owner,
-                ready_file,
-                timeout_seconds=owner_ready_timeout_seconds,
-            )
-            if vllm is not None:
-                _wait_for_vllm_ready(
-                    vllm,
-                    config_endpoint,
-                    timeout_seconds=vllm_ready_timeout_seconds,
-                    endpoint_ready=endpoint_ready,
-                )
-            else:
-                unavailable_endpoints = [
-                    endpoint
-                    for endpoint in commands.vllm_endpoints
-                    if not endpoint_ready(endpoint)
-                ]
-                if unavailable_endpoints:
-                    raise RuntimeError(
-                        "hidden-state vLLM became unavailable at: "
-                        + ", ".join(unavailable_endpoints)
-                    )
-            logger.info("Starting standalone DSpark Consumer")
-            consumer = popen(commands.consumer, env=base_env)
-            logger.info("Starting standalone vLLM Producer")
-            producer = popen(commands.producer, env=base_env)
-
-            while True:
-                owner_status = owner.poll()
-                vllm_status = None if vllm is None else vllm.poll()
-                producer_status = producer.poll()
-                consumer_status = consumer.poll()
-                if owner_status is not None:
-                    raise RuntimeError(
-                        f"TransferQueue owner exited during training ({owner_status})"
-                    )
-                if producer_status is not None and producer_status != 0:
-                    return int(producer_status)
-                if vllm_status is not None:
-                    raise RuntimeError(
-                        f"hidden-state vLLM exited during training ({vllm_status})"
-                    )
-                if consumer_status is not None:
-                    return int(consumer_status)
-                time.sleep(poll_interval_seconds)
-    except KeyboardInterrupt:
-        logger.warning("Standalone DSpark training interrupted")
-        return 130
-    finally:
-        _stop_process(producer)
-        _stop_process(consumer)
-        _stop_process(owner)
-        _stop_process(vllm)
-        if hidden_states_temp is not None:
-            hidden_states_temp.cleanup()
+        stop(kill=True)
+        process.wait(timeout=10)
+    confirm_group_exit()
 
 
 def _format_command(command: Sequence[str]) -> str:
@@ -1199,16 +2108,82 @@ def _format_command(command: Sequence[str]) -> str:
     return " ".join(shlex.quote(part) for part in command)
 
 
-def _preflight_input_file(input_path: str) -> None:
+def _preflight_input_file(
+    input_path: str,
+    *,
+    max_jsonl_line_bytes: int | None = None,
+    max_json_array_bytes: int = 0,
+) -> None:
     path = Path(input_path)
     if not path.is_file():
-        raise ValueError(f"Training file does not exist: {input_path}")
+        raise ValueError(f"Training input must be a regular file: {input_path}")
     from verl_speco.producer.input_reader import iter_input_records
 
     try:
-        next(iter_input_records(path))
+        records = (
+            iter_input_records(path, max_json_array_bytes=max_json_array_bytes)
+            if max_jsonl_line_bytes is None
+            else iter_input_records(
+                path,
+                max_jsonl_line_bytes=max_jsonl_line_bytes,
+                max_json_array_bytes=max_json_array_bytes,
+            )
+        )
+        next(records)
     except StopIteration as exc:
         raise ValueError(f"Training file contains no samples: {input_path}") from exc
+
+
+def _resolve_checkpoint_rollback(
+    training_args: Sequence[str],
+    *,
+    require_input: bool = True,
+) -> list[str]:
+    """Resolve an explicitly enabled rollback before Producer and Consumer diverge."""
+    key = "actor_rollout_ref.rollout.drafter.training.checkpoint_auto_rollback"
+    raw = _find_override(training_args, key, normalize_key=True)
+    if raw is None:
+        base = OmegaConf.load(_DRAFT_TRAINER_CONFIG_PATH)
+        default = OmegaConf.select(base, key, default=False)
+        if type(default) is not bool:
+            raise ValueError(f"{key} must be true or false")
+        value = str(default).lower()
+    else:
+        value = _strip_quotes(raw).lower()
+    if value not in {"true", "false"}:
+        raise ValueError(f"{key} must be true or false")
+    if value == "false":
+        return list(training_args)
+    requested = _strip_quotes(
+        _find_override(training_args, _DRAFTER_PATH_KEY, normalize_key=True) or ""
+    )
+    if not requested:
+        raise ValueError("Automatic rollback requires a requested drafter checkpoint")
+    input_path = (
+        _single_train_file(_find_override(training_args, _TRAIN_FILES_KEY))
+        if require_input
+        else None
+    )
+    from verl_speco.trainer.checkpoint import resolve_verified_standalone_checkpoint
+
+    selected = resolve_verified_standalone_checkpoint(requested, input_path=input_path)
+    if os.path.normcase(os.path.abspath(selected)) == os.path.normcase(
+        os.path.abspath(requested)
+    ):
+        return list(training_args)
+    logger.warning(
+        "Rolling back standalone checkpoint from %s to %s", requested, selected
+    )
+    filtered = [
+        item
+        for item in training_args
+        if (override := _split_override(item)) is None
+        or override[0].lstrip("+") != _DRAFTER_PATH_KEY
+    ]
+    return [
+        *filtered,
+        f"{_DRAFTER_PATH_KEY}={json.dumps(selected.replace(chr(92), '/'), ensure_ascii=False)}",
+    ]
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1216,10 +2191,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="Launch standalone DSpark training through Producer/TQ/Consumer."
     )
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--dry-run-topology",
+        action="store_true",
+        help="Print the logical topology without loading models or connecting to services.",
+    )
     parser.add_argument("--python-executable", default=sys.executable)
     parser.add_argument(
         "--runtime-backend",
-        choices=("subprocess", "ray"),
+        choices=("ray",),
         default=None,
         help="Override speco.draft_training.runtime_backend.",
     )
@@ -1231,26 +2211,86 @@ def main(argv: Sequence[str] | None = None) -> int:
             _find_override(training_args, _RUNTIME_BACKEND_KEY) or "ray"
         ).lower()
     )
-    if runtime_backend not in {"subprocess", "ray"}:
-        parser.error(f"{_RUNTIME_BACKEND_KEY} must be either subprocess or ray")
+    if runtime_backend != "ray":
+        parser.error(
+            "Standalone subprocess training was removed; runtime_backend must be ray"
+        )
+    # Keep command composition consistent with the explicit CLI backend too.
+    training_args = [*training_args, f"{_RUNTIME_BACKEND_KEY}={runtime_backend}"]
 
     try:
+        if args.dry_run_topology:
+            _validate_runtime_backend_topology(runtime_backend, training_args)
+            plan = _trainer_topology_plan(runtime_backend, training_args)
+            plan["ray_address"] = _external_ray_address(os.environ) or "local"
+            plan["hidden_states_store"] = _resolve_hidden_states_store(os.environ)
+            plan["vllm_endpoints"] = _parse_vllm_endpoints(os.environ)
+            canonical = {
+                key: value for key, value in plan.items() if key != "topology_sha256"
+            }
+            plan["topology_sha256"] = hashlib.sha256(
+                json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode(
+                    "utf-8"
+                )
+            ).hexdigest()
+            print(json.dumps(plan, sort_keys=True))
+            return 0
+        remote_input = _producer_only_input(training_args, os.environ)
+        training_args = _resolve_checkpoint_rollback(
+            training_args, require_input=not remote_input
+        )
         config = resolve_pipeline_config(training_args)
         _validate_runtime_backend_topology(runtime_backend, training_args)
         if args.dry_run:
+            nnodes = _positive_int_override(training_args, _NNODES_KEYS, default=1)
+            nproc = _positive_int_override(training_args, _NPROC_KEYS, default=1)
+            print(
+                "runtime: "
+                + json.dumps(
+                    {
+                        "backend": runtime_backend,
+                        "ray_address": _external_ray_address(os.environ) or "local",
+                        "trainer_nodes": nnodes,
+                        "trainer_node_ips": _trainer_node_ips(training_args, nnodes)
+                        if runtime_backend == "ray"
+                        and (
+                            nnodes > 1
+                            or _find_override(
+                                training_args,
+                                "speco.draft_training.trainer_node_ips",
+                                normalize_key=True,
+                            )
+                            is not None
+                        )
+                        else None,
+                        "processes_per_node": nproc,
+                        "world_size": nnodes * nproc,
+                        "trainer_topology": _trainer_topology_plan(
+                            runtime_backend, training_args
+                        ),
+                        "hidden_states_store": _resolve_hidden_states_store(os.environ),
+                        "vllm_endpoints": config.vllm_endpoints,
+                    },
+                    sort_keys=True,
+                )
+            )
             commands = build_pipeline_commands(
                 config,
                 training_args,
-                ray_address="127.0.0.1:6379",
+                ray_address=_external_ray_address(os.environ) or "127.0.0.1:6379",
                 python_executable=args.python_executable,
             )
+            if config.data_source == "saved_hidden":
+                print(f"saved hidden directory: {config.input_path}")
             printable_commands = [
                 ("vllm", commands.vllm),
                 ("owner", commands.owner),
-                ("producer", commands.producer),
-                ("consumer", commands.consumer),
             ]
             for role, command in printable_commands:
+                if role == "owner" and not command:
+                    continue
+                if command is None and config.data_source == "saved_hidden":
+                    continue
                 if command is None:
                     print(
                         f"{role}: external services at "
@@ -1258,8 +2298,35 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                     continue
                 print(f"{role}: {_format_command(command)}")
+            print("producer: Ray actor (StandaloneProducerActor)")
+            print("producer overrides: " + _format_command(commands.producer_overrides))
+            print("consumer: Ray WorkerGroup (StandaloneDrafterWorker)")
+            print("consumer overrides: " + _format_command(commands.consumer_overrides))
             return 0
-        _preflight_input_file(config.input_path)
+        if config.data_source == "online" and not remote_input:
+            line_limit = _find_override(
+                training_args,
+                "speco.standalone_tq_producer.max_jsonl_line_bytes",
+                normalize_key=True,
+            )
+            array_limit = int(
+                _strip_quotes(
+                    _find_override(
+                        training_args,
+                        "speco.standalone_tq_producer.max_json_array_bytes",
+                        normalize_key=True,
+                    )
+                    or "0"
+                )
+            )
+            if line_limit is None and not array_limit:
+                _preflight_input_file(config.input_path)
+            else:
+                _preflight_input_file(
+                    config.input_path,
+                    max_jsonl_line_bytes=int(_strip_quotes(line_limit or "0")),
+                    max_json_array_bytes=array_limit,
+                )
         ray_session = start_ray_session()
         try:
             commands = build_pipeline_commands(
@@ -1268,16 +2335,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ray_address=ray_session.address,
                 python_executable=args.python_executable,
             )
-            logger.info("Using task-local Ray control plane at %s", ray_session.address)
-            if runtime_backend == "ray":
-                from verl_speco.standalone_ray_runtime import run_ray_pipeline
+            logger.info("Using Ray control plane at %s", ray_session.address)
+            from verl_speco.standalone_ray_runtime import run_ray_pipeline
 
-                return run_ray_pipeline(
-                    commands,
-                    ray_module=ray_session.module,
-                    ray_address=ray_session.address,
-                )
-            return run_pipeline(commands, ray_address=ray_session.address)
+            return run_ray_pipeline(
+                commands,
+                ray_module=ray_session.module,
+                ray_address=ray_session.address,
+            )
         finally:
             ray_session.close()
     except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
@@ -1296,6 +2361,5 @@ __all__ = [
     "build_pipeline_commands",
     "main",
     "resolve_pipeline_config",
-    "run_pipeline",
     "start_ray_session",
 ]

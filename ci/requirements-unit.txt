@@ -11,3 +11,14 @@ safetensors
 pillow
 scipy
 psutil
+torchdata
+# Native V1 trainer import chain: profiler, tracking, and tensor reshaping.
+codetiming
+orjson
+einops
+cachetools
+fastapi
+uvicorn
+httpx
+# Upstream verl's reward loop imports this when loading main_ppo.
+aiohttp

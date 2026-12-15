@@ -112,6 +112,90 @@ def test_peagle_mask_isolates_documents() -> None:
     assert bool(merged(z, z, torch.tensor(2), torch.tensor(1)))
 
 
+def test_peagle_padding_rows_keep_diagonal_self_attention() -> None:
+    """Padding rows must not be all-False: eager softmax over an empty row is NaN."""
+    torch = pytest.importorskip("torch")
+    from verl_speco.models.peagle.peagle_mask import create_peagle_mask_mod
+
+    # Document 0 covers positions [0, 1]; positions 2 and 3 are tail padding.
+    anchor_pos = torch.tensor([0, 1, 2, 3])
+    depth = torch.tensor([0, 0, 0, 0])
+    mod = create_peagle_mask_mod(
+        anchor_pos, depth, torch.tensor([2]), total_seq_len=4
+    )
+    z = torch.tensor(0)
+
+    for q in range(4):
+        row = torch.stack([mod(z, z, torch.tensor(q), torch.tensor(k)) for k in range(4)])
+        assert bool(row.any()), f"row {q} is fully masked"
+    # Padding rows see only themselves; they do not leak into each other.
+    assert bool(mod(z, z, torch.tensor(2), torch.tensor(2)))
+    assert not bool(mod(z, z, torch.tensor(2), torch.tensor(3)))
+    assert bool(mod(z, z, torch.tensor(3), torch.tensor(3)))
+    assert not bool(mod(z, z, torch.tensor(3), torch.tensor(2)))
+
+
+def test_peagle_oov_labels_are_counted_as_misses(monkeypatch) -> None:
+    """A draft hit on a restricted target argmax must not count an OOV label."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.backends import peagle_trainer_backend as peagle_backend
+    from verl_speco.backends.peagle_trainer_backend import PEagleTrainingModel
+    from verl_speco.models.peagle import LlamaForCausalLMPeagle
+
+    config = _tiny_peagle_config()
+    config.vocab_size = 4
+    config.draft_vocab_size = 2
+    config.num_depths = 1
+    draft = LlamaForCausalLMPeagle(config)
+    # Draft ids [0, 1] map to target ids [0, 2]; target id 3 is out of vocab.
+    draft.t2d.zero_()
+    draft.t2d[[0, 2]] = True
+    draft.d2t.zero_()
+    draft.d2t[1] = 1
+    model = PEagleTrainingModel(
+        draft, num_depths=1, down_sample_ratio=1.0, down_sample_ratio_min=1.0
+    )
+
+    def fake_sample_indices(**_kwargs):
+        return torch.arange(4), torch.zeros(4, dtype=torch.long)
+
+    monkeypatch.setattr(
+        peagle_backend, "generate_cod_sample_indices", fake_sample_indices
+    )
+    draft.masked_projected_hidden = lambda: torch.zeros(1, config.hidden_size)
+    draft.project_hidden_states = lambda hidden: torch.zeros(
+        1, hidden.shape[1], config.hidden_size
+    )
+    draft.build_peagle_block_mask = lambda **_kwargs: None
+    draft.forward_peagle = lambda **kwargs: torch.zeros(
+        1, kwargs["sampled_input_ids"].shape[1], config.hidden_size
+    )
+
+    def fake_compute_logits(hidden):
+        logits = torch.zeros(1, hidden.shape[1], config.draft_vocab_size)
+        logits[..., 0] = 10.0
+        return logits
+
+    draft.compute_logits = fake_compute_logits
+
+    seq_len = 4
+    # labels for rows p=0..3 are input_ids[p+1] = 0, 3(OOV), 2(in-vocab), -1.
+    input_ids = torch.tensor([[0, 0, 3, 2]], dtype=torch.long)
+    _, loss_den, correct = model(
+        input_ids=input_ids,
+        aux_hidden=torch.zeros(1, seq_len, 3 * config.target_hidden_size),
+        loss_mask=torch.ones(1, seq_len),
+        attention_mask=torch.ones(1, seq_len, dtype=torch.long),
+        target_logits=torch.zeros(1, seq_len, config.vocab_size),
+        seq_lengths=torch.tensor([seq_len]),
+    )
+
+    assert float(loss_den) == 4.0
+    # Only row 0 (label 0, draft id 0) is a true in-vocab hit.
+    assert float(correct) == 1.0
+
+
 def test_peagle_model_modules() -> None:
     pytest.importorskip("torch")
     pytest.importorskip("transformers")

@@ -30,6 +30,95 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 RUNNER = ROOT / "ci" / "run_example_test.sh"
 
 
+@pytest.mark.parametrize("missing", [False, True])
+def test_npu_model_preparation_stages_complete_pinned_snapshots(tmp_path, missing):
+    from ci.prepare_npu_models import complete, prepare
+    source = tmp_path / "cached"
+    source.mkdir()
+    (source / "config.json").write_text("{}")
+    (source / "model.safetensors").write_bytes(b"weights")
+    pinned = tmp_path / "models--deepseek-ai--dspark_qwen3_8b_block7" / "snapshots" / ("a" * 40)
+    calls = []
+    def download(**kwargs):
+        calls.append(kwargs)
+        return str(source)
+    staged = prepare(pinned if missing else source, tmp_path / "staged", download=download)
+    assert complete(staged) and not (staged / "model.safetensors").is_symlink()
+    assert (staged / "model.safetensors").read_bytes() == b"weights"
+    assert bool(calls) is missing
+    if missing:
+        assert calls[0]["revision"] == "a" * 40
+        assert calls[0]["repo_id"] == "deepseek-ai/dspark_qwen3_8b_block7"
+    (staged / "model.safetensors").write_bytes(b"")
+    assert not complete(staged)
+    with pytest.raises(ValueError, match="Missing or incomplete local model"):
+        prepare(staged, tmp_path / "invalid", download=download)
+
+
+@pytest.mark.parametrize("status,attempts", [(503, 3), (429, 3), (401, 1), (404, 1)])
+def test_npu_model_download_retries_only_transient_http_errors(monkeypatch, status, attempts):
+    from types import SimpleNamespace
+
+    from ci.prepare_npu_models import _download_snapshot
+
+    error = RuntimeError("download failed")
+    error.response = SimpleNamespace(status_code=status)
+    calls, delays = [], []
+    monkeypatch.setattr("ci.prepare_npu_models.time.sleep", delays.append)
+
+    def download(**options):
+        calls.append(options)
+        raise error
+
+    with pytest.raises(RuntimeError, match="download failed"):
+        _download_snapshot(download, repo_id="org/model", revision="a" * 40)
+    assert len(calls) == attempts
+    assert delays == ([15, 30] if attempts == 3 else [])
+    if attempts == 3:
+        calls.clear()
+
+        def recovered(**options):
+            calls.append(options)
+            if len(calls) == 1:
+                raise error
+            return "snapshot"
+
+        assert _download_snapshot(recovered, repo_id="org/model", revision="a" * 40) == "snapshot"
+        assert len(calls) == 2
+
+
+def test_npu_download_uses_metadata_and_pins_all_file_requests(monkeypatch, tmp_path):
+    import sys
+    from types import SimpleNamespace
+
+    from ci.prepare_npu_models import _fetch_snapshot
+
+    revision = "a" * 40
+    filenames = ["nested/tokenizer.json", "config.json", "model.safetensors"]
+    info = SimpleNamespace(sha=revision, siblings=[SimpleNamespace(rfilename=name) for name in filenames])
+    metadata_calls, file_calls = [], []
+
+    def model_info(repo_id, **options):
+        metadata_calls.append((repo_id, options))
+        return info
+
+    def download(**options):
+        file_calls.append(options)
+        return str(tmp_path / options["filename"])
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(
+        HfApi=lambda: SimpleNamespace(model_info=model_info), hf_hub_download=download,
+    ))
+    assert _fetch_snapshot("org/model", revision) == tmp_path
+    assert metadata_calls == [("org/model", {"revision": revision})]
+    assert {call["filename"] for call in file_calls} == set(filenames)
+    assert all(call["revision"] == revision and call["repo_id"] == "org/model" for call in file_calls)
+    info.sha = "b" * 40
+    with pytest.raises(ValueError, match="requested revision"):
+        _fetch_snapshot("org/model", revision)
+    assert len(file_calls) == len(filenames)
+
+
 def _workflow(name: str) -> dict:
     path = WORKFLOWS / name
     assert path.is_file(), f"missing workflow: {name}"
@@ -105,17 +194,42 @@ def test_cpu_unit_workflow_is_lightweight_pr_gate() -> None:
     assert "pip install -e ." not in source
     assert "uv pip install --system -e ." not in source
     assert "python -m compileall verl_speco" in source
-    assert "bash -n examples/*.sh" in source
+    assert 'find examples -type f -name "*.sh"' in source
+    assert "xargs -0 -r bash -n" in source
     assert "tests/compat" in source
     assert "tests/config" in source
     assert "tests/examples" in source
     assert "tests/integration" in source
     unit_job = _workflow("cpu_unit_tests.yml")["jobs"]["unit-tests"]
-    unit_run = next(step["run"] for step in unit_job["steps"] if "pytest" in step.get("run", ""))
+    unit_run = next(
+        step["run"] for step in unit_job["steps"] if "pytest" in step.get("run", "")
+    )
     assert "tests/unit" in shlex.split(unit_run)
+    assert "tests/integration" in shlex.split(unit_run)
     assert not any(arg.startswith("tests/unit/") for arg in shlex.split(unit_run))
     assert "requirements-unit.txt" in source
     assert "tests/ci" not in source
+
+
+def test_torch_unit_dependencies_include_v1_stateful_dataloader() -> None:
+    requirements = (ROOT / "ci" / "requirements-unit.txt").read_text()
+    assert {
+        "torchdata",
+        "codetiming",
+        "orjson",
+        "einops",
+        "cachetools",
+        "fastapi",
+        "uvicorn",
+    } <= set(requirements.splitlines())
+
+
+def test_v1_contracts_retain_a_torch_cpu_gate_after_upstream_ci_reorganization() -> (
+    None
+):
+    steps = _workflow("cpu_unit_tests.yml")["jobs"]["unit-tests"]["steps"]
+    assert any("ci/requirements-unit.txt" in step.get("run", "") for step in steps)
+    assert any("tests/v1" in step.get("run", "") for step in steps)
 
 
 def test_gpu_and_npu_workflows_run_examples_on_self_hosted_runners() -> None:
@@ -208,17 +322,12 @@ def test_gpu_and_npu_workflows_run_examples_on_self_hosted_runners() -> None:
                 in source
             )
             assert (
-                "SPECO_TRAIN_BATCH_SIZE: ${{ vars.SPECO_TRAIN_BATCH_SIZE }}"
-                in source
+                "SPECO_TRAIN_BATCH_SIZE: ${{ vars.SPECO_TRAIN_BATCH_SIZE }}" in source
             )
             assert (
-                "SPECO_TRAIN_MAX_SAMPLES: ${{ vars.SPECO_TRAIN_MAX_SAMPLES }}"
-                in source
+                "SPECO_TRAIN_MAX_SAMPLES: ${{ vars.SPECO_TRAIN_MAX_SAMPLES }}" in source
             )
-            assert (
-                "SPECO_VAL_MAX_SAMPLES: ${{ vars.SPECO_VAL_MAX_SAMPLES }}"
-                in source
-            )
+            assert "SPECO_VAL_MAX_SAMPLES: ${{ vars.SPECO_VAL_MAX_SAMPLES }}" in source
             assert (
                 "SPECO_PPO_MINI_BATCH_SIZE: ${{ vars.SPECO_PPO_MINI_BATCH_SIZE }}"
                 in source
@@ -235,13 +344,13 @@ def test_gpu_and_npu_workflows_run_examples_on_self_hosted_runners() -> None:
         for job in workflow["jobs"].values():
             labels = set(job["runs-on"])
             if accelerator == "npu":
-                assert labels == {"linux-aarch64-a2-8"}
+                assert labels == {"linux-aarch64-a2b3-8"}
             else:
                 assert "self-hosted" in labels
                 assert "gpu" in labels
 
         if accelerator == "npu":
-            assert "linux-aarch64-a2-8" in source
+            assert "linux-aarch64-a2b3-8" in source
             assert "linux-aarch64-a2-4" not in source
 
 
@@ -321,9 +430,7 @@ def test_example_runner_covers_gpu_and_npu_backend_matrix() -> None:
     assert "examples/run_qwen3-8b_drafter_dspark_vllm_npu.sh" in source
     assert "gpu/vllm/peagle" in source
     assert "gpu/vllm/domino" in source
-    assert (
-        "examples/run_qwen3-8b_drafter_domino_peagle_separate_training.sh" in source
-    )
+    assert "examples/run_qwen3-8b_drafter_domino_peagle_separate_training.sh" in source
     # P-EAGLE attends through torch flex_attention, which the NPU runtime does
     # not provide, so the separate-training lane stays GPU-only.
     assert "npu/vllm/peagle" not in source
@@ -367,10 +474,65 @@ def test_example_runner_dry_run_covers_npu_dspark() -> None:
     assert "actor_rollout_ref.rollout.drafter.rollout.spec_verify_tokens=7" in stdout
 
 
+def test_npu_workflow_uses_container_independent_result_paths() -> None:
+    workflow = _workflow("npu_vllm_unit_tests.yml")
+    steps = {step["name"]: step for step in workflow["jobs"]["example"]["steps"]}
+    result = "outputs/npu-ci/${{ matrix.drafter }}/result.json"
+    assert steps["Run example script"]["env"]["SPECO_CI_RESULT_PATH"] == result
+    # Absolute github.workspace paths differ between the host and job container;
+    # the runner's container hook only rewrites the first path in a multiline value.
+    assert steps["Upload CI result"]["with"]["path"].splitlines() == [
+        result,
+        result + ".log",
+        result + ".timing.json",
+        "outputs/npu-ci/${{ matrix.drafter }}/diagnostics/",
+    ]
+    assert 'output="outputs/npu-ci/' in steps["Collect runtime diagnostics"]["run"]
+
+
+@pytest.mark.parametrize("drafter", ["eagle3", "dflash", "dspark"])
+def test_npu_workflow_default_topology_and_configured_device_count(drafter) -> None:
+    workflow = _workflow("npu_vllm_unit_tests.yml")
+    count = workflow["on"]["workflow_dispatch"]["inputs"]["accelerator_count"][
+        "default"
+    ]
+    assert count == "8"
+    matrix = workflow["jobs"]["example"]["strategy"]["matrix"]["include"]
+    case = next(entry for entry in matrix if entry["drafter"] == drafter)
+    tensor_parallel_size = case.get("tensor_parallel_size", "1")
+    assert tensor_parallel_size == ("2" if drafter == "dspark" else "1")
+    stdout = _dry_run(
+        drafter,
+        platform="npu",
+        accelerator_count=count,
+        tensor_parallel_size=tensor_parallel_size,
+    )
+    assert "trainer.n_gpus_per_node=8" in stdout
+    assert f"actor_rollout_ref.rollout.tensor_model_parallel_size={tensor_parallel_size}" in stdout
+    assert "ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7" in stdout
+    configured = _dry_run(drafter, platform="npu", accelerator_count="4")
+    assert "trainer.n_gpus_per_node=4" in configured
+    assert "ASCEND_RT_VISIBLE_DEVICES=0,1,2,3" in configured
+
+
+def test_npu_smoke_bounds_dataset_filter_workers_and_preserves_overrides():
+    stdout = _dry_run("dspark", platform="npu")
+    assert "data.filter_overlong_prompts_workers=1" in stdout
+    configured = _dry_run(
+        "dspark",
+        platform="npu",
+        ci_variables='{"SPECO_FILTER_OVERLONG_PROMPTS_WORKERS":"3"}',
+    )
+    assert "data.filter_overlong_prompts_workers=3" in configured
+
+
 def test_example_runner_dry_run_omits_ulysses_overrides_for_npu_megatron() -> None:
     stdout = _dry_run("megatron-eagle3", platform="npu", accelerator_count="8")
 
-    assert "example=examples/run_qwen3-4b_actor_megatron_drafter_eagle3_vllm_npu.sh" in stdout
+    assert (
+        "example=examples/run_qwen3-4b_actor_megatron_drafter_eagle3_vllm_npu.sh"
+        in stdout
+    )
     assert "draft_algorithm=EAGLE3" in stdout
     assert "ulysses_sequence_parallel_size" not in stdout
 
@@ -383,6 +545,7 @@ def _dry_run(
     accelerator_count: str = "1",
     extra_hydra_args: str | None = None,
     ci_variables: str | None = None,
+    tensor_parallel_size: str = "1",
 ) -> str:
     """Dump the Hydra overrides the runner would pass, without launching a job."""
     bash = _require_working_bash()
@@ -396,6 +559,7 @@ def _dry_run(
         "SPECO_TEST_FILE": "/data/test.parquet",
         "SPECO_CKPT_DIR": "/tmp/speco",
         "SPECO_ACCELERATOR_COUNT": accelerator_count,
+        "SPECO_TENSOR_PARALLEL_SIZE": tensor_parallel_size,
     }
     if extra_hydra_args is not None:
         env["SPECO_EXTRA_HYDRA_ARGS"] = extra_hydra_args
@@ -510,9 +674,7 @@ def test_example_runner_skips_the_offline_stage_without_training() -> None:
 
 def test_separate_training_example_takes_its_device_count_from_the_env() -> None:
     example = (
-        ROOT
-        / "examples"
-        / "run_qwen3-8b_drafter_domino_peagle_separate_training.sh"
+        ROOT / "examples" / "run_qwen3-8b_drafter_domino_peagle_separate_training.sh"
     ).read_text(encoding="utf-8")
 
     assert "draft_train_gpus_per_node=${DRAFT_TRAIN_GPUS_PER_NODE:-8}" in example
@@ -538,25 +700,35 @@ def test_npu_examples_run_without_smoke_dependency() -> None:
         assert "ci/check_result.py" in paths
 
 
-
 @pytest.mark.parametrize("platform", ["gpu", "npu"])
 def test_online_log_capture_preserves_failure_and_timing(platform: str) -> None:
     import json
 
     bash = _require_working_bash()
-    tail = "  export SPECO_CI_RESULT_PATH" + _runner_script().split("else\n  export SPECO_CI_RESULT_PATH")[-1]
+    tail = (
+        "  export SPECO_CI_RESULT_PATH"
+        + _runner_script().split("else\n  export SPECO_CI_RESULT_PATH")[-1]
+    )
     tail = tail.rsplit("\nfi", 1)[0]
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         example = root / "failure.sh"
-        example.write_text("echo stdout\necho stderr >&2\nexit 7\n", encoding="utf-8", newline="\n")
+        example.write_text(
+            "echo stdout\necho stderr >&2\nexit 7\n", encoding="utf-8", newline="\n"
+        )
         result = root / "evidence.json"
         script = root / "run.sh"
         script.write_text(
             f"set -euo pipefail\nplatform={platform}\noverrides=()\n"
-            + "example=" + shlex.quote(_bash_path(example, bash)) + "\n"
-            + "SPECO_CI_RESULT_PATH=" + shlex.quote(_bash_path(result, bash)) + "\n"
-            + tail, encoding="utf-8", newline="\n",
+            + "example="
+            + shlex.quote(_bash_path(example, bash))
+            + "\n"
+            + "SPECO_CI_RESULT_PATH="
+            + shlex.quote(_bash_path(result, bash))
+            + "\n"
+            + tail,
+            encoding="utf-8",
+            newline="\n",
         )
         process = subprocess.run([bash, _bash_path(script, bash)], capture_output=True)
         assert process.returncode == 7
@@ -567,43 +739,70 @@ def test_online_log_capture_preserves_failure_and_timing(platform: str) -> None:
         assert timing["elapsed_seconds"] >= 0
 
 
-@pytest.mark.parametrize("initial,overrides,expected", [
-    ("true", ["False"], "false"),
-    ("false", ["True"], "true"),
-    ("true", ["False", "True", "False"], "false"),
-])
+@pytest.mark.parametrize(
+    "initial,overrides,expected",
+    [
+        ("true", ["False"], "false"),
+        ("false", ["True"], "true"),
+        ("true", ["False", "True", "False"], "false"),
+    ],
+)
 def test_result_check_uses_final_hydra_training_mode(initial, overrides, expected):
     bash = _require_working_bash()
     mode_logic = _runner_script().split("# Match the mode actually passed to Hydra")[1]
-    mode_logic = mode_logic[mode_logic.index("for override"):].split('if [[ "${SPECO_DRY_RUN')[0]
-    arguments = ["actor_rollout_ref.rollout.drafter.enable_drafter_training=" + value for value in overrides]
-    script = "enable_training=" + initial + "\noverrides=(" + " ".join(map(shlex.quote, arguments)) + ")\n"
+    mode_logic = mode_logic[mode_logic.index("for override") :].split(
+        'if [[ "${SPECO_DRY_RUN'
+    )[0]
+    arguments = [
+        "actor_rollout_ref.rollout.drafter.enable_drafter_training=" + value
+        for value in overrides
+    ]
+    script = (
+        "enable_training="
+        + initial
+        + "\noverrides=("
+        + " ".join(map(shlex.quote, arguments))
+        + ")\n"
+    )
     script += mode_logic + '\nprintf "%s" "$enable_training"\n'
-    result = subprocess.run([bash, "-s"], input=script.encode("utf-8"), capture_output=True, check=True)
+    result = subprocess.run(
+        [bash, "-s"], input=script.encode("utf-8"), capture_output=True, check=True
+    )
     assert result.stdout.decode("utf-8") == expected
 
 
 def test_automatic_runner_reads_algorithm_variables_from_github():
     import json
 
-    stdout = _dry_run("dspark", platform="npu", ci_variables=json.dumps({
-        "SPECO_DSPARK_SPEC_STEPS": "2",
-        "SPECO_DRAFT_TENSOR_PARALLEL_SIZE": "2",
-    }))
+    stdout = _dry_run(
+        "dspark",
+        platform="npu",
+        ci_variables=json.dumps(
+            {
+                "SPECO_DSPARK_SPEC_STEPS": "2",
+                "SPECO_DRAFT_TENSOR_PARALLEL_SIZE": "2",
+            }
+        ),
+    )
     assert "drafter.rollout.spec_steps=2" in stdout
     assert "drafter.vllm.draft_tensor_parallel_size=2" in stdout
 
 
 @pytest.mark.parametrize("algorithm", ["domino", "peagle"])
-def test_manual_separate_example_passes_configured_paths_to_both_stages(algorithm, tmp_path):
+def test_manual_separate_example_passes_configured_paths_to_both_stages(
+    algorithm, tmp_path
+):
     from ci.run_manual_example import prepare
 
     bash = _require_working_bash()
     example = "examples/run_qwen3-8b_drafter_domino_peagle_separate_training.sh"
     settings = {
-        "DRAFT_ALGO": algorithm, "RUN_STAGE": "both",
-        "MODEL_PATH": "/models/target", "TRAIN_FILE": "/data/train",
-        "TEST_FILE": "/data/test", "COLLECT_DRAFTER_PATH": "/models/collect",
+        "DRAFT_ALGO": algorithm,
+        "RUN_STAGE": "both",
+        "MODEL_PATH": "/models/target",
+        "TRAIN_FILE": "/data/train",
+        "TEST_FILE": "/data/test",
+        "COLLECT_DRAFTER_PATH": "/models/collect",
         "DRAFT_INIT_PATH": "/models/initial",
     }
     env, args, online = prepare(example, settings, "", tmp_path)
@@ -614,8 +813,9 @@ def test_manual_separate_example_passes_configured_paths_to_both_stages(algorith
         for key in (*settings, "CKPTS_DIR", "FEATURE_STORE_DIR", "DRAFT_CKPTS_DIR")
     )
     script += "bash " + shlex.quote(_bash_path(ROOT / example, bash)) + "\n"
-    result = subprocess.run([bash, "-s"], input=script.encode("utf-8"),
-                            capture_output=True, check=True)
+    result = subprocess.run(
+        [bash, "-s"], input=script.encode("utf-8"), capture_output=True, check=True
+    )
     arguments = result.stdout.decode("utf-8").splitlines()
     assert "verl_speco.main" in arguments
     assert "verl_speco.draft_train_launcher" in arguments

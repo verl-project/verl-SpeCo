@@ -43,3 +43,44 @@ def test_eagle3_keeps_training_and_vllm_ids_identical() -> None:
 def test_layer_id_mismatch_is_rejected() -> None:
     with pytest.raises(ValueError, match="algorithm convention"):
         normalize_standalone_layer_ids("DSPARK", [0, 8], [1, 10])
+
+
+def test_duplicate_layer_ids_are_rejected() -> None:
+    with pytest.raises(ValueError, match="duplicate"):
+        normalize_standalone_layer_ids("DSPARK", [0, 8, 8], None)
+    with pytest.raises(ValueError, match="duplicate"):
+        normalize_standalone_layer_ids("DSPARK", None, [1, 9, 9])
+
+
+def test_negative_layer_ids_are_rejected() -> None:
+    with pytest.raises(ValueError, match="non-negative"):
+        normalize_standalone_layer_ids("DSPARK", [0, -1], None)
+    with pytest.raises(ValueError, match="positive"):
+        normalize_standalone_layer_ids("DSPARK", None, [0, 9])
+
+
+def test_target_layer_id_upper_bound_uses_decoder_ids() -> None:
+    assert normalize_standalone_layer_ids(
+        "DFLASH", [0, 35], None, num_hidden_layers=36
+    ) == ((0, 35), (1, 36))
+    assert normalize_standalone_layer_ids(
+        "DFLASH", None, [1, 36], num_hidden_layers=36
+    ) == ((0, 35), (1, 36))
+    with pytest.raises(ValueError, match="<= 35"):
+        normalize_standalone_layer_ids(
+            "DFLASH", [0, 36], None, num_hidden_layers=36
+        )
+    with pytest.raises(ValueError, match="<= 35"):
+        normalize_standalone_layer_ids(
+            "DFLASH", None, [1, 37], num_hidden_layers=36
+        )
+
+
+def test_eagle3_keeps_target_vllm_output_ids_at_the_final_layer() -> None:
+    assert normalize_standalone_layer_ids(
+        "EAGLE3", [1, 36], None, num_hidden_layers=36
+    ) == ((1, 36), (1, 36))
+    with pytest.raises(ValueError, match="<= 36"):
+        normalize_standalone_layer_ids(
+            "EAGLE3", [1, 37], None, num_hidden_layers=36
+        )

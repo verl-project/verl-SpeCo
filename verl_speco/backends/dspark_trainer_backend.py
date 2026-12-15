@@ -31,6 +31,16 @@ from verl_speco.backends.dflash_trainer_backend import (
     build_dflash_attention_masks,
     _document_boundary_validity,
 )
+from verl_speco.backends.lk_loss import (
+    adaptive_hybrid_loss_components,
+    negative_log_acceptance_loss,
+    negative_log_overlap_loss,
+)
+from verl_speco.backends.target_hidden import gather_aligned_target_hidden
+from verl_speco.integration.oldlogprob_prefix_alignment import (
+    DSPARK_RESPONSE_WINDOW_CONTEXT_TOKENS,
+    resolve_dspark_block_size,
+)
 from verl_speco.models.dflash import resolve_rope_theta
 from verl_speco.models.dspark import DSparkConfig, DSparkDraftModel
 from verl_speco.ops.dspark_fused_loss import (
@@ -47,6 +57,20 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 _CE_TARGET_SOURCE_LABELS = "labels"
 _CE_TARGET_SOURCE_TARGET_ARGMAX = "target_argmax"
 _CE_TARGET_SOURCES = {_CE_TARGET_SOURCE_LABELS, _CE_TARGET_SOURCE_TARGET_ARGMAX}
+
+
+def _nested_get(config: Any, path: tuple[str, ...], default: Any = None) -> Any:
+    """Read a nested config value from a mapping or attribute chain."""
+
+    current = config
+    for key in path:
+        if current is None:
+            return default
+        if hasattr(current, "get"):
+            current = current.get(key, default)
+        else:
+            current = getattr(current, key, default)
+    return current
 
 
 class DSparkTrainingModel(DFlashTrainingModel):
@@ -71,15 +95,28 @@ class DSparkTrainingModel(DFlashTrainingModel):
         loss_decay_gamma: float = 7.0,
         loss_mode: str = "full_vocab",
         sampled_ce_negatives: int = 0,
+        per_position_loss_weight: str = "fixed_exp_decay",
+        dpace_alpha: float = 0.5,
         ce_loss_alpha: float = 0.1,
         l1_loss_alpha: float = 0.9,
+        lk_loss_alpha: float = 0.0,
+        lk_temperature: float = 1.0,
+        lk_loss_type: str = "alpha",
+        lk_hybrid_eta: float = 3.0,
         confidence_head_alpha: float = 0.0,
         l1_chunk_size: int = 0,
         distribution_loss_impl: str = "auto",
         ce_target_source: str = _CE_TARGET_SOURCE_LABELS,
+        confidence_target_mode: str = "greedy",
+        vat_config: dict | None = None,
+        drafter_opd_config: dict | None = None,
         debug_log: bool = False,
         debug_log_first_n: int = 2,
         debug_log_interval: int = 100,
+        verifier_norm: Optional[torch.nn.Module] = None,
+        target_hidden_clip_value: Optional[float] = None,
+        response_window_sampling: bool = False,
+        rolling_rollout_windows: bool = False,
     ):
         super().__init__(
             draft_model=draft_model,
@@ -90,9 +127,29 @@ class DSparkTrainingModel(DFlashTrainingModel):
             front_position_count=0,
             loss_mode=loss_mode,
             sampled_ce_negatives=sampled_ce_negatives,
+            per_position_loss_weight=per_position_loss_weight,
+            dpace_alpha=dpace_alpha,
+            vat_config=vat_config,
+            vat_layout="dspark",
+            drafter_opd_config=drafter_opd_config,
+            lk_temperature=lk_temperature,
+            lk_loss_type=lk_loss_type,
+            lk_hybrid_eta=lk_hybrid_eta,
         )
+        self.response_window_sampling = (
+            response_window_sampling or rolling_rollout_windows
+        )
+        self.rolling_rollout_windows = rolling_rollout_windows
+        self.min_anchor_gap = self.block_size
         self.ce_loss_alpha = float(ce_loss_alpha)
+        self.verifier_norm = (
+            verifier_norm.eval().requires_grad_(False)
+            if verifier_norm is not None
+            else None
+        )
+        self.target_hidden_clip_value = target_hidden_clip_value
         self.l1_loss_alpha = float(l1_loss_alpha)
+        self.lk_loss_alpha = float(lk_loss_alpha)
         self.confidence_head_alpha = float(confidence_head_alpha)
         self.l1_chunk_size = int(l1_chunk_size or 0)
         self.distribution_loss_impl = str(distribution_loss_impl).lower()
@@ -108,19 +165,57 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 "ce_target_source must be one of: "
                 f"{', '.join(sorted(_CE_TARGET_SOURCES))}"
             )
+        self.confidence_target_mode = str(confidence_target_mode or "greedy").lower()
+        if self.confidence_target_mode not in {"greedy", "probabilistic"}:
+            raise ValueError(
+                "dspark_confidence_target_mode must be one of: greedy, probabilistic"
+            )
         self._logged_distribution_loss_backend: Optional[str] = None
         self._distribution_loss_by_device: dict[str, bool] = {}
-        if self.confidence_head_alpha > 0:
-            raise NotImplementedError(
-                "DSpark confidence loss needs target acceptance targets from target logits; "
-                "set dspark_confidence_loss_alpha=0 for the current CE-only trainer path."
-            )
         confidence_head = getattr(self.draft_model, "confidence_head", None)
-        if confidence_head is not None:
-            confidence_head.requires_grad_(False)
-            logger.info(
-                "[dspark-trainer] confidence head is loaded but frozen because confidence loss is disabled"
+        self.confidence_loss_enabled = (
+            self.confidence_head_alpha > 0 and self.vat_objective is None
+        )
+        if self.vat_objective is not None:
+            if getattr(self.config, "dspark_bonus_anchor", False):
+                raise ValueError("VAT does not support DSpark bonus-anchor checkpoints")
+            if confidence_head is None:
+                raise ValueError("DSpark VAT requires a confidence head")
+        elif self.confidence_loss_enabled and confidence_head is None:
+            raise ValueError(
+                "DSpark confidence loss is enabled but the draft model has no "
+                "confidence head; set dspark_confidence_head_alpha=0 or load a "
+                "checkpoint that carries one."
             )
+        if confidence_head is not None:
+            train_confidence_head = (
+                self.vat_objective is not None or self.confidence_loss_enabled
+            )
+            confidence_head.requires_grad_(train_confidence_head)
+            if self.vat_objective is not None:
+                logger.info(
+                    "[dspark-trainer] confidence head is trainable (VAT supervision)"
+                )
+            elif self.confidence_loss_enabled:
+                logger.info(
+                    "[dspark-trainer] confidence head is trainable (alpha=%.4f)",
+                    self.confidence_head_alpha,
+                )
+            else:
+                logger.info(
+                    "[dspark-trainer] confidence head is loaded but frozen because confidence loss is disabled"
+                )
+        if self.opd_objective is not None:
+            if getattr(self.config, "dspark_bonus_anchor", False):
+                raise ValueError(
+                    "Draft-OPD does not support DSpark bonus-anchor checkpoints"
+                )
+            if self.ce_target_source != "labels":
+                raise ValueError("Draft-OPD requires ce_target_source=labels")
+            if self.confidence_loss_enabled:
+                raise ValueError(
+                    "Draft-OPD observed confidence supervision requires VAT; disable the original confidence loss"
+                )
         self.debug_log = bool(debug_log)
         self.debug_log_first_n = max(int(debug_log_first_n), 0)
         self.debug_log_interval = max(int(debug_log_interval), 1)
@@ -149,15 +244,113 @@ class DSparkTrainingModel(DFlashTrainingModel):
         self._distribution_loss_by_device[device_key] = use_fused
         return use_fused
 
+    def _sample_window_anchors(self, context_len, loss_mask, next_token_loss_mask):
+        """Sample complete response blocks with a bounded gap between anchors."""
+        bsz = loss_mask.shape[0]
+        device = loss_mask.device
+        labels = loss_mask if next_token_loss_mask is None else next_token_loss_mask
+        label_shift = int(next_token_loss_mask is None)
+        last_anchor = min(context_len, labels.shape[1] - label_shift) - self.block_size
+        if last_anchor < 0:
+            shape = (bsz, self.num_anchors)
+            return torch.zeros(shape, dtype=torch.long, device=device), torch.zeros(
+                shape, dtype=torch.bool, device=device
+            )
+        positions = torch.arange(last_anchor + 1, device=device)
+        valid = loss_mask[:, positions] > 0.5
+        for offset in range(label_shift, label_shift + self.block_size):
+            valid = valid & (labels[:, positions + offset] > 0.5)
+
+        def right_limits(gap):
+            limits = []
+            upper = torch.full_like(gap, last_anchor)
+            for _ in range(self.num_anchors):
+                upper = torch.where(
+                    valid & (positions <= upper[:, None]), positions, -1
+                ).amax(dim=1)
+                limits.append(upper)
+                upper = upper - gap
+            return limits
+
+        # Reserve enough room to the right and preserve the configured gap when it fits.
+        gap = torch.full((bsz,), self.min_anchor_gap, device=device, dtype=torch.long)
+        latest = right_limits(gap)
+        relax = ((loss_mask > 0.5).sum(dim=1) < 512) & (latest[-1] < 0)
+        candidate_count = valid.sum(dim=1)
+        short_gap = ((candidate_count - 1) // max(self.num_anchors - 1, 1)).clamp(
+            1, self.min_anchor_gap
+        )
+        gap = torch.where(relax, short_gap, gap)
+        latest = [
+            torch.where(relax, short, normal)
+            for short, normal in zip(right_limits(gap), latest, strict=True)
+        ]
+        if self.rolling_rollout_windows:
+            # Preserve the reference rollout's uniform draws over feasible anchors.
+            selected, active = [], []
+            lower = torch.zeros_like(gap)
+            for upper in reversed(latest):
+                eligible = (
+                    valid
+                    & (positions >= lower[:, None])
+                    & (positions <= upper[:, None])
+                )
+                has_anchor = eligible.any(dim=1)
+                scores = torch.rand(valid.shape, device=device).masked_fill(
+                    ~eligible, 2.0
+                )
+                anchor = positions[scores.argmin(dim=1)]
+                selected.append(torch.where(has_anchor, anchor, 0))
+                active.append(has_anchor)
+                lower = torch.where(has_anchor, anchor + gap, lower)
+            return torch.stack(selected, dim=1), torch.stack(active, dim=1)
+
+        # Draw one target per stratum of the candidate span. Choosing the
+        # nearest feasible anchor keeps the gap and reserves space for later anchors.
+        first = torch.where(valid, positions, last_anchor + 1).amin(dim=1)
+        span = (latest[0] - first + 1).clamp_min(0)
+        count = (torch.stack(latest, dim=1) >= 0).sum(dim=1)
+        jitter = torch.rand((bsz, self.num_anchors), device=device)
+        selected = []
+        active = []
+        lower = torch.zeros_like(gap)
+        for slot, upper in enumerate(reversed(latest)):
+            eligible = (
+                valid & (positions >= lower[:, None]) & (positions <= upper[:, None])
+            )
+            has_anchor = upper >= 0
+            ordinal = count - self.num_anchors + slot
+            target = first + span * (ordinal + jitter[:, slot]) / count.clamp_min(1)
+            distance = (positions - target[:, None]).abs()
+            index = distance.masked_fill(~eligible, torch.inf).argmin(dim=1)
+            anchor = positions[index]
+            selected.append(torch.where(has_anchor, anchor, 0))
+            active.append(has_anchor)
+            lower = torch.where(has_anchor, anchor + gap, lower)
+        return torch.stack(selected, dim=1), torch.stack(active, dim=1)
+
     def _sample_anchor_positions(
         self,
         seq_len: int,
         loss_mask: torch.Tensor,
         device: torch.device,
         document_ids: Optional[torch.Tensor] = None,
+        next_token_loss_mask: Optional[torch.Tensor] = None,
+        context_len: int | None = None,
     ):
+        if getattr(self, "response_window_sampling", False):
+            if document_ids is not None:
+                raise ValueError(
+                    "DSpark response-window sampling requires unpacked training samples"
+                )
+            return self._sample_window_anchors(
+                seq_len if context_len is None else context_len,
+                loss_mask,
+                next_token_loss_mask,
+            )
         bsz = loss_mask.shape[0]
-        num_candidates = max(seq_len - 1, 0)
+        uses_aligned_next_tokens = next_token_loss_mask is not None
+        num_candidates = max(seq_len if uses_aligned_next_tokens else seq_len - 1, 0)
         if num_candidates <= 0:
             anchors = torch.zeros(
                 bsz, self.num_anchors, dtype=torch.long, device=device
@@ -167,9 +360,15 @@ class DSparkTrainingModel(DFlashTrainingModel):
             )
             return anchors, keep_mask
 
-        valid = (loss_mask[:, :num_candidates] > 0.5) & (
-            loss_mask[:, 1 : num_candidates + 1] > 0.5
-        )
+        if uses_aligned_next_tokens:
+            aligned_next_mask = cast(torch.Tensor, next_token_loss_mask)
+            valid = (loss_mask[:, :num_candidates] > 0.5) & (
+                aligned_next_mask[:, :num_candidates] > 0.5
+            )
+        else:
+            valid = (loss_mask[:, :num_candidates] > 0.5) & (
+                loss_mask[:, 1 : num_candidates + 1] > 0.5
+            )
         indices = (
             self._cached_arange("dspark_anchor_indices", num_candidates, device)
             .unsqueeze(0)
@@ -184,7 +383,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 document_ids=document_ids,
                 block_size=self.block_size,
                 seq_len=seq_len,
-                label_shift=1,
+                label_shift=0 if uses_aligned_next_tokens else 1,
             )
         valid_counts = valid.sum(dim=1)
         masked_indices = torch.where(valid, indices, seq_len + 1)
@@ -210,6 +409,77 @@ class DSparkTrainingModel(DFlashTrainingModel):
         ).unsqueeze(0) < valid_counts.unsqueeze(1).clamp(max=self.num_anchors)
         return torch.where(keep_mask, selected, 0), keep_mask
 
+    def _validate_preselected_anchors(
+        self, anchors, keep, *, seq_len, label_mask, document_ids, next_token_loss_mask
+    ):
+        """Accept an existing sample only when it remains valid for this batch."""
+        if (
+            not isinstance(anchors, torch.Tensor)
+            or not isinstance(keep, torch.Tensor)
+            or anchors.dtype != torch.long
+            or keep.dtype != torch.bool
+            or anchors.device != label_mask.device
+            or keep.device != label_mask.device
+            or anchors.ndim != 2
+            or anchors.shape != keep.shape
+            or anchors.size(0) != label_mask.size(0)
+            or not 0 < anchors.size(1) <= self.num_anchors
+        ):
+            raise ValueError("Invalid preselected anchor tensors")
+        aligned = next_token_loss_mask is not None
+        if aligned and (
+            next_token_loss_mask.shape != label_mask.shape
+            or next_token_loss_mask.device != label_mask.device
+        ):
+            raise ValueError(
+                "Preselected anchor next-token mask must match the loss mask"
+            )
+        if document_ids is not None and (
+            document_ids.shape != label_mask.shape
+            or document_ids.device != label_mask.device
+        ):
+            raise ValueError("Preselected anchor document IDs must match the loss mask")
+        candidates = max(label_mask.size(1) if aligned else label_mask.size(1) - 1, 0)
+        if bool(
+            (
+                keep & ((anchors < 0) | (anchors >= candidates) | (anchors >= seq_len))
+            ).any()
+        ):
+            raise ValueError("Preselected anchor is outside the valid context")
+        safe = torch.where(keep, anchors, 0)
+        if candidates:
+            selected = torch.gather(label_mask, 1, safe) > 0.5
+            next_mask = next_token_loss_mask if aligned else label_mask
+            next_index = safe if aligned else safe + 1
+            selected &= torch.gather(next_mask, 1, next_index) > 0.5
+            if getattr(self, "response_window_sampling", False):
+                if document_ids is not None:
+                    raise ValueError(
+                        "DSpark response-window sampling requires unpacked training samples"
+                    )
+                last_index = next_index + self.block_size - 1
+                selected &= (last_index < next_mask.size(1)) & (
+                    safe + self.block_size <= seq_len
+                )
+                for offset in range(1, self.block_size):
+                    index = (next_index + offset).clamp(max=next_mask.size(1) - 1)
+                    selected &= torch.gather(next_mask, 1, index) > 0.5
+            if document_ids is not None:
+                docs = torch.gather(document_ids, 1, safe)
+                tail = (safe + self.block_size - 1 + (0 if aligned else 1)).clamp(
+                    max=label_mask.size(1) - 1
+                )
+                selected &= (docs >= 0) & (docs == torch.gather(document_ids, 1, tail))
+            if bool((keep & ~selected).any()):
+                raise ValueError(
+                    "Preselected anchor violates loss or document boundaries"
+                )
+        for positions, active in zip(safe, keep, strict=True):
+            selected = positions[active]
+            if selected.numel() != torch.unique(selected).numel():
+                raise ValueError("Preselected anchors must be unique within a row")
+        return safe, keep
+
     def _build_label_tensors(
         self,
         *,
@@ -217,6 +487,8 @@ class DSparkTrainingModel(DFlashTrainingModel):
         loss_mask: torch.Tensor,
         anchor_positions: torch.Tensor,
         block_keep_mask: torch.Tensor,
+        next_token_ids: Optional[torch.Tensor] = None,
+        next_token_loss_mask: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         bsz, seq_len = input_ids.shape
         device = input_ids.device
@@ -228,18 +500,38 @@ class DSparkTrainingModel(DFlashTrainingModel):
             + 1
         )
         label_indices = anchor_positions.unsqueeze(-1) + label_offsets
-        valid_label_mask = label_indices < seq_len
-        safe_label_indices = label_indices.clamp(max=max(seq_len - 1, 0))
+        label_source = input_ids
+        label_mask_source = loss_mask
+        gather_indices = label_indices
+        if next_token_ids is not None:
+            if next_token_loss_mask is None:
+                raise ValueError("DSpark next_token_ids requires next_token_loss_mask")
+            if (
+                next_token_ids.shape != input_ids.shape
+                or next_token_loss_mask.shape != loss_mask.shape
+            ):
+                raise ValueError(
+                    "DSpark next-token labels must align with context rows: "
+                    f"input={tuple(input_ids.shape)} next_ids={tuple(next_token_ids.shape)} "
+                    f"mask={tuple(loss_mask.shape)} next_mask={tuple(next_token_loss_mask.shape)}"
+                )
+            label_source = next_token_ids
+            label_mask_source = next_token_loss_mask
+            gather_indices = label_indices - 1
+        valid_label_mask = gather_indices < label_source.size(1)
+        safe_label_indices = gather_indices.clamp(max=max(label_source.size(1) - 1, 0))
         safe_label_indices = torch.where(
             block_keep_mask.unsqueeze(-1),
             safe_label_indices,
             torch.zeros_like(safe_label_indices),
         )
         target_ids = torch.gather(
-            input_ids.unsqueeze(1).expand(-1, n_blocks, -1), 2, safe_label_indices
+            label_source.unsqueeze(1).expand(-1, n_blocks, -1), 2, safe_label_indices
         )
         target_loss_mask = torch.gather(
-            loss_mask.unsqueeze(1).expand(-1, n_blocks, -1), 2, safe_label_indices
+            label_mask_source.unsqueeze(1).expand(-1, n_blocks, -1),
+            2,
+            safe_label_indices,
         )
         eval_mask = (
             valid_label_mask & (target_loss_mask > 0.5) & block_keep_mask.unsqueeze(-1)
@@ -292,50 +584,11 @@ class DSparkTrainingModel(DFlashTrainingModel):
         label_indices: torch.Tensor,
         block_keep_mask: torch.Tensor,
     ) -> Optional[torch.Tensor]:
-        if target_last_hidden_states is None:
-            return None
-        if target_last_hidden_states.dim() != 3:
-            raise ValueError(
-                "DSpark target_last_hidden_states must have shape [batch, seq, hidden], "
-                f"got {tuple(target_last_hidden_states.shape)}"
-            )
-        seq_len = int(target_last_hidden_states.size(1))
-        if seq_len <= 0:
-            return None
-        target_pred_indices = (label_indices - 1).clamp(min=0, max=seq_len - 1)
-        target_pred_indices = torch.where(
-            block_keep_mask.unsqueeze(-1),
-            target_pred_indices,
-            torch.zeros_like(target_pred_indices),
-        )
-        batch_size, _, hidden_size = target_last_hidden_states.shape
-        if target_pred_indices.size(0) != batch_size:
-            raise ValueError(
-                "DSpark label_indices batch size must match target_last_hidden_states: "
-                f"{target_pred_indices.size(0)} != {batch_size}"
-            )
-
-        # Convert each per-batch token index into a row index of a flattened
-        # [batch * seq, hidden] tensor.  The previous gather input was an
-        # expanded [batch, anchors, seq, hidden] view; Ascend may materialize
-        # that view and allocate tens of GiB before gather executes.
-        batch_offsets = (
-            torch.arange(
-                batch_size,
-                device=target_pred_indices.device,
-                dtype=target_pred_indices.dtype,
-            ).view(batch_size, 1, 1)
-            * seq_len
-        )
-        flat_indices = (target_pred_indices + batch_offsets).reshape(-1)
-        flat_target_hidden = target_last_hidden_states.reshape(
-            batch_size * seq_len, hidden_size
-        )
-        return flat_target_hidden.index_select(0, flat_indices).view(
-            *target_pred_indices.shape, hidden_size
+        return gather_aligned_target_hidden(
+            target_last_hidden_states, label_indices, block_keep_mask
         )
 
-    def _compute_l1_loss_for_active(
+    def _compute_distribution_losses_for_active(
         self,
         *,
         active_hidden: torch.Tensor,
@@ -343,31 +596,97 @@ class DSparkTrainingModel(DFlashTrainingModel):
         active_target_hidden: torch.Tensor,
         active_weights: torch.Tensor,
         lm_head_weight: torch.Tensor,
+        use_fused: bool = False,
+        active_draft_logits: Optional[torch.Tensor] = None,
         active_draft_log_probs: Optional[torch.Tensor] = None,
         active_target_logits: Optional[torch.Tensor] = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        preselected_lk_weight: Optional[torch.Tensor] = None,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        dict[str, torch.Tensor],
+    ]:
+        """Compute the DSpark distribution losses for the active (valid) rows.
+
+        Returns ``(l1_sum, l1_den, confidence_sum, confidence_den,
+        acceptance_sum, confidence_pred_sum, lk_sum, lk_den, lk_diagnostics)``.
+
+        The confidence head learns the analytical rejection-sampling acceptance
+        rate ``alpha = sum_v min(p_v, q_v) = 1 - d_TV`` between the target
+        (verifier) and draft distributions, mirroring ``speculators``. The
+        acceptance target is built from the frozen full-vocab distributions and
+        is detached; the confidence term itself flows into the head and, through
+        the shared draft hidden/Markov features, the draft backbone. Both losses
+        share the same per-chunk draft/target distributions, so the draft
+        full-vocab forward is not repeated when both are enabled.
+
+        ``active_target_logits`` may carry the verifier logits already computed
+        for target-argmax CE, avoiding a second target LM-head projection.
+        """
         if active_hidden.numel() == 0:
             zero = active_weights.new_zeros(())
-            return zero, zero
+            return (
+                zero,
+                zero,
+                zero,
+                zero,
+                zero,
+                zero,
+                zero,
+                zero,
+                {
+                    "count": zero,
+                    "acceptance_sum": zero,
+                    "kl_weight_sum": zero,
+                    "forward_kl_sum": zero,
+                    "tv_sum": zero,
+                },
+            )
+
+        l1_enabled = self.l1_loss_alpha > 0
+        confidence_enabled = self.confidence_loss_enabled
 
         l1_sum = active_weights.new_zeros((), dtype=torch.float32)
-        l1_den = active_weights.float().sum()
+        l1_den = active_weights.new_zeros((), dtype=torch.float32)
+        if l1_enabled:
+            l1_den = active_weights.float().sum()
+        conf_sum = active_weights.new_zeros((), dtype=torch.float32)
+        conf_den = active_weights.new_zeros((), dtype=torch.float32)
+        accept_sum = active_weights.new_zeros((), dtype=torch.float32)
+        pred_sum = active_weights.new_zeros((), dtype=torch.float32)
+
+        lk_sum = active_weights.new_zeros((), dtype=torch.float32)
+        loss_den = (
+            active_weights.float().sum()
+            if self.lk_loss_alpha > 0
+            else active_weights.new_zeros((), dtype=torch.float32)
+        )
+        diagnostic_count = active_weights.new_zeros((), dtype=torch.float32)
+        acceptance_sum = active_weights.new_zeros((), dtype=torch.float32)
+        forward_kl_sum = active_weights.new_zeros((), dtype=torch.float32)
+        tv_sum = active_weights.new_zeros((), dtype=torch.float32)
+        weighted_forward_kl_sum = active_weights.new_zeros((), dtype=torch.float32)
+        weighted_tv_sum = active_weights.new_zeros((), dtype=torch.float32)
         active_count = int(active_hidden.size(0))
-        if active_draft_log_probs is not None:
-            expected_shape = (active_count, int(lm_head_weight.size(0)))
-            if tuple(active_draft_log_probs.shape) != expected_shape:
+        expected_shape = (active_count, int(lm_head_weight.size(0)))
+        for name, tensor in (
+            ("draft log probabilities", active_draft_log_probs),
+            ("draft logits", active_draft_logits),
+            ("target logits", active_target_logits),
+        ):
+            if tensor is not None and tuple(tensor.shape) != expected_shape:
                 raise ValueError(
-                    "DSpark precomputed draft log probabilities must have shape "
-                    f"{expected_shape}, got {tuple(active_draft_log_probs.shape)}"
+                    f"DSpark precomputed {name} must have shape "
+                    f"{expected_shape}, got {tuple(tensor.shape)}"
                 )
+
         chunk_size = self.l1_chunk_size if self.l1_chunk_size > 0 else active_count
-        if active_target_logits is not None:
-            expected_shape = (active_count, int(lm_head_weight.size(0)))
-            if tuple(active_target_logits.shape) != expected_shape:
-                raise ValueError(
-                    "DSpark precomputed target logits must have shape "
-                    f"{expected_shape}, got {tuple(active_target_logits.shape)}"
-                )
         for start in range(0, active_count, chunk_size):
             end = min(start + chunk_size, active_count)
             hidden_chunk = active_hidden[start:end]
@@ -375,66 +694,15 @@ class DSparkTrainingModel(DFlashTrainingModel):
             target_hidden_chunk = active_target_hidden[start:end]
             weights_chunk = active_weights[start:end].float()
 
-            if active_draft_log_probs is None:
-                draft_logits = F.linear(hidden_chunk, lm_head_weight)
-                markov_bias = self._markov_bias_for_active(
-                    active_hidden=hidden_chunk,
-                    active_prev_tokens=prev_chunk,
-                    restricted_vocab=None,
-                )
-                if markov_bias is not None:
-                    draft_logits = draft_logits + markov_bias
-                draft_probs = torch.softmax(draft_logits.float(), dim=-1)
-            else:
+            draft_logits: torch.Tensor | None = None
+            draft_probs: torch.Tensor | None
+            target_probs: torch.Tensor | None = None
+            if not use_fused and active_draft_log_probs is not None:
                 draft_probs = active_draft_log_probs[start:end].exp()
-            target_logits = (
-                active_target_logits[start:end]
-                if active_target_logits is not None
-                else F.linear(target_hidden_chunk, lm_head_weight)
-            )
-            target_probs = torch.softmax(target_logits.float(), dim=-1)
-            l1_dist = (draft_probs - target_probs).abs().sum(dim=-1)
-            l1_sum = l1_sum + (l1_dist * weights_chunk).sum()
-        return l1_sum, l1_den
-
-    def _compute_fused_l1_loss_for_active(
-        self,
-        *,
-        active_hidden: torch.Tensor,
-        active_prev_tokens: torch.Tensor,
-        active_target_hidden: torch.Tensor,
-        active_weights: torch.Tensor,
-        lm_head_weight: torch.Tensor,
-        active_draft_logits: Optional[torch.Tensor] = None,
-        active_target_logits: Optional[torch.Tensor] = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        if active_hidden.numel() == 0:
-            zero = active_weights.new_zeros((), dtype=torch.float32)
-            return zero, zero
-        active_count = int(active_hidden.size(0))
-        if active_draft_logits is not None:
-            expected_shape = (active_count, int(lm_head_weight.size(0)))
-            if tuple(active_draft_logits.shape) != expected_shape:
-                raise ValueError(
-                    "DSpark precomputed draft logits must have shape "
-                    f"{expected_shape}, got {tuple(active_draft_logits.shape)}"
-                )
-        if active_target_logits is not None:
-            expected_shape = (active_count, int(lm_head_weight.size(0)))
-            if tuple(active_target_logits.shape) != expected_shape:
-                raise ValueError(
-                    "DSpark precomputed target logits must have shape "
-                    f"{expected_shape}, got {tuple(active_target_logits.shape)}"
-                )
-
-        l1_sum = active_weights.new_zeros((), dtype=torch.float32)
-        l1_den = active_weights.float().sum()
-        chunk_size = self.l1_chunk_size if self.l1_chunk_size > 0 else active_count
-        for start in range(0, active_count, chunk_size):
-            end = min(start + chunk_size, active_count)
-            hidden_chunk = active_hidden[start:end]
-            prev_chunk = active_prev_tokens[start:end]
-            if active_draft_logits is None:
+            elif use_fused and active_draft_logits is not None:
+                draft_logits = active_draft_logits[start:end]
+                draft_probs = None
+            else:
                 draft_logits = F.linear(hidden_chunk, lm_head_weight)
                 markov_bias = self._markov_bias_for_active(
                     active_hidden=hidden_chunk,
@@ -443,18 +711,193 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 )
                 if markov_bias is not None:
                     draft_logits = draft_logits + markov_bias
-            else:
-                draft_logits = active_draft_logits[start:end]
+                draft_probs = (
+                    None if use_fused else torch.softmax(draft_logits.float(), dim=-1)
+                )
+
             with torch.no_grad():
                 target_logits = (
                     active_target_logits[start:end]
                     if active_target_logits is not None
-                    else F.linear(active_target_hidden[start:end], lm_head_weight)
+                    else F.linear(target_hidden_chunk, lm_head_weight)
                 )
-            l1_per_token = 2.0 * fused_total_variation(draft_logits, target_logits)
-            weights_chunk = active_weights[start:end].float()
-            l1_sum = l1_sum + (l1_per_token * weights_chunk).sum()
-        return l1_sum, l1_den
+                if not use_fused:
+                    target_probs = torch.softmax(target_logits.float(), dim=-1)
+
+            if use_fused:
+                if draft_logits is None:
+                    raise RuntimeError(
+                        "DSpark fused distribution loss requires draft logits"
+                    )
+                if l1_enabled:
+                    tv = fused_total_variation(draft_logits, target_logits)
+                else:
+                    # Confidence-only: the varying part is discarded, so skip
+                    # building an autograd graph for the fused TV.
+                    with torch.no_grad():
+                        tv = fused_total_variation(draft_logits, target_logits)
+                l1_dist = 2.0 * tv
+                probabilistic_target = (1.0 - tv).clamp(0.0, 1.0)
+            else:
+                if draft_probs is None:
+                    if draft_logits is None:
+                        raise RuntimeError(
+                            "DSpark distribution loss requires draft logits or "
+                            "probabilities"
+                        )
+                    draft_probs = torch.softmax(draft_logits.float(), dim=-1)
+                if l1_enabled:
+                    l1_dist = (draft_probs - target_probs).abs().sum(dim=-1)
+                else:
+                    # Confidence-only: the varying part is discarded, so skip
+                    # building an autograd graph for the eager L1 distance.
+                    with torch.no_grad():
+                        l1_dist = (draft_probs - target_probs).abs().sum(dim=-1)
+                probabilistic_target = (1.0 - 0.5 * l1_dist).clamp(0.0, 1.0)
+
+            if l1_enabled:
+                l1_sum = l1_sum + (l1_dist * weights_chunk).sum()
+
+            if self.lk_loss_alpha > 0:
+                if active_draft_log_probs is not None:
+                    draft_logit_proxy = active_draft_log_probs[start:end].float()
+                elif draft_logits is not None:
+                    draft_logit_proxy = draft_logits.float()
+                else:
+                    raise RuntimeError(
+                        "DSpark LK loss requires draft logits or log probabilities"
+                    )
+                temperature = self.lk_temperature
+                if self.lk_loss_type == "neg_log_overlap":
+                    with torch.no_grad():
+                        target_lk_log_probs = F.log_softmax(
+                            target_logits.float() / temperature, dim=-1
+                        )
+                    lk_loss = negative_log_overlap_loss(
+                        F.log_softmax(draft_logit_proxy / temperature, dim=-1),
+                        target_lk_log_probs,
+                    )
+                    lk_sum = lk_sum + (lk_loss * weights_chunk).sum()
+                else:
+                    draft_lk_probs = torch.softmax(
+                        draft_logit_proxy / temperature, dim=-1
+                    )
+                    target_lk_probs = torch.softmax(
+                        target_logits.float() / temperature, dim=-1
+                    )
+                    if self.lk_loss_type == "adaptive_hybrid":
+                        acceptance, forward_kl, tv = adaptive_hybrid_loss_components(
+                            draft_lk_probs,
+                            target_lk_probs,
+                            target_lk_probs,
+                        )
+                        diagnostic_count = diagnostic_count + float(end - start)
+                        acceptance_sum = acceptance_sum + acceptance.sum()
+                        forward_kl_sum = forward_kl_sum + forward_kl.sum()
+                        tv_sum = tv_sum + tv.sum()
+                        weighted_forward_kl_sum = (
+                            weighted_forward_kl_sum + (forward_kl * weights_chunk).sum()
+                        )
+                        weighted_tv_sum = weighted_tv_sum + (tv * weights_chunk).sum()
+                    else:
+                        lk_loss = negative_log_acceptance_loss(
+                            draft_lk_probs,
+                            target_lk_probs,
+                        )
+                        lk_sum = lk_sum + (lk_loss * weights_chunk).sum()
+
+            if confidence_enabled:
+                # The head must predict the acceptance the *served* proposal
+                # mode yields. 'probabilistic' drafting samples the draft
+                # softmax, so acceptance = sum_v min(p_draft, p_target) = 1-TV.
+                # 'greedy' drafting (the serving default) proposes
+                # argmax(p_draft) and the rejection sampler treats the draft as
+                # one-hot, so acceptance collapses to p_target[argmax(p_draft)].
+                if self.confidence_target_mode == "greedy":
+                    # argmax is invariant to the softmax, so reuse draft_probs
+                    # when present (eager) and fall back to the logits (fused).
+                    draft_source = (
+                        draft_probs if draft_probs is not None else draft_logits
+                    )
+                    if draft_source is None:
+                        raise RuntimeError(
+                            "DSpark greedy confidence target requires draft logits"
+                        )
+                    if target_probs is None:
+                        target_probs = torch.softmax(target_logits.float(), dim=-1)
+                    draft_argmax = draft_source.argmax(dim=-1, keepdim=True)
+                    acceptance_target = (
+                        target_probs.gather(-1, draft_argmax).squeeze(-1).detach()
+                    )
+                else:
+                    acceptance_target = probabilistic_target.detach()
+                confidence_logits = self.draft_model.predict_confidence(
+                    hidden_chunk, prev_token_ids=prev_chunk
+                )
+                if confidence_logits is None:
+                    raise ValueError(
+                        "DSpark confidence loss requires draft_model.confidence_head"
+                    )
+                if confidence_logits.shape != l1_dist.shape:
+                    raise ValueError(
+                        "DSpark confidence logits must match the active-token shape: "
+                        f"expected={tuple(l1_dist.shape)} got={tuple(confidence_logits.shape)}"
+                    )
+                bce = F.binary_cross_entropy_with_logits(
+                    confidence_logits.float(), acceptance_target, reduction="none"
+                )
+                finite_confidence = torch.isfinite(bce)
+                confidence_weights = weights_chunk * finite_confidence.to(
+                    dtype=weights_chunk.dtype
+                )
+                conf_sum = (
+                    conf_sum
+                    + (
+                        torch.where(finite_confidence, bce, torch.zeros_like(bce))
+                        * confidence_weights
+                    ).sum()
+                )
+                conf_den = conf_den + confidence_weights.sum()
+                # Weight the acceptance and prediction diagnostics by the same
+                # finite-token mask as the loss so ``accept_sum / conf_den`` and
+                # ``pred_sum / conf_den`` stay valid weighted means.
+                accept_sum = accept_sum + (acceptance_target * confidence_weights).sum()
+                pred_sum = (
+                    pred_sum
+                    + (
+                        confidence_logits.detach().float().sigmoid()
+                        * confidence_weights
+                    ).sum()
+                )
+        kl_weight = diagnostic_count.new_zeros(())
+        if self.lk_loss_alpha > 0 and self.lk_loss_type == "adaptive_hybrid":
+            mean_acceptance = acceptance_sum / diagnostic_count.clamp_min(1.0)
+            kl_weight = (
+                torch.exp(-self.lk_hybrid_eta * mean_acceptance.detach())
+                if preselected_lk_weight is None
+                else preselected_lk_weight.detach()
+            )
+            lk_sum = (
+                kl_weight * weighted_forward_kl_sum
+                + (1.0 - kl_weight) * weighted_tv_sum
+            )
+        return (
+            l1_sum,
+            l1_den,
+            conf_sum,
+            conf_den,
+            accept_sum,
+            pred_sum,
+            lk_sum,
+            loss_den,
+            {
+                "count": diagnostic_count,
+                "acceptance_sum": acceptance_sum,
+                "kl_weight_sum": kl_weight * diagnostic_count,
+                "forward_kl_sum": forward_kl_sum,
+                "tv_sum": tv_sum,
+            },
+        )
 
     def _should_debug_log(self) -> bool:
         if not self.debug_log:
@@ -515,50 +958,43 @@ class DSparkTrainingModel(DFlashTrainingModel):
             float(loss.detach().float().cpu().item()),
         )
 
-    def forward(
+    def _forward_anchor_blocks(
         self,
-        input_ids: torch.Tensor,
-        hidden_states_list: list[torch.Tensor],
-        loss_mask: torch.Tensor,
-        lm_head_weight: torch.Tensor,
-        document_ids: Optional[torch.Tensor] = None,
-        label_ids: Optional[torch.Tensor] = None,
-        label_mask: Optional[torch.Tensor] = None,
-        target_last_hidden_states: Optional[torch.Tensor] = None,
+        input_ids,
+        context_feature,
+        anchor_positions,
+        block_keep_mask,
+        *,
+        document_ids=None,
     ):
-        bsz, seq_len = input_ids.shape
+        seq_len = input_ids.shape[1]
         device = input_ids.device
-        self._debug_forward_count += 1
-        if label_ids is None:
-            label_ids = input_ids
-        if label_mask is None:
-            label_mask = loss_mask
-        label_len = label_ids.shape[1]
-        context_feature = self.draft_model.extract_context_feature(hidden_states_list)
-        anchor_positions, block_keep_mask = self._sample_anchor_positions(
-            label_len, label_mask, device, document_ids=document_ids
-        )
-        # Anchors must point at a real context row (the hidden states may be one
-        # row shorter than the label sequence when a trailing label token exists).
-        block_keep_mask = block_keep_mask & (anchor_positions < seq_len)
-        n_blocks = anchor_positions.shape[1]
         noise_embedding = self._create_noise_embed(
             input_ids, anchor_positions, block_keep_mask
         )
         context_position_ids, draft_position_ids = self._create_position_ids(
             anchor_positions, seq_len
         )
+        windows = _resolve_sliding_windows(self.draft_model.config)
+        if getattr(self, "response_window_sampling", False):
+            # The bound applies independently to each anchor and each layer.
+            windows = [
+                DSPARK_RESPONSE_WINDOW_CONTEXT_TOKENS
+                if window is None
+                else min(window, DSPARK_RESPONSE_WINDOW_CONTEXT_TOKENS)
+                for window in windows
+            ]
         block_mask, dense_attention_mask = build_dflash_attention_masks(
             anchor_positions=anchor_positions,
             block_keep_mask=block_keep_mask,
             ctx_len=seq_len,
             block_size=self.block_size,
             device=device,
-            windows=_resolve_sliding_windows(self.draft_model.config),
+            windows=windows,
             document_ids=document_ids,
         )
 
-        draft_hidden = self.draft_model(
+        return self.draft_model(
             draft_input_ids=None,
             context_feature=context_feature,
             draft_position_ids=draft_position_ids,
@@ -566,14 +1002,171 @@ class DSparkTrainingModel(DFlashTrainingModel):
             block_mask=block_mask,
             dense_attention_mask=dense_attention_mask,
             noise_embedding=noise_embedding,
+        )
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        hidden_states_list: list[torch.Tensor],
+        loss_mask: torch.Tensor,
+        lm_head_weight: torch.Tensor,
+        target_last_hidden_states: Optional[torch.Tensor] = None,
+        document_ids: Optional[torch.Tensor] = None,
+        label_ids: Optional[torch.Tensor] = None,
+        label_mask: Optional[torch.Tensor] = None,
+        target_hidden_is_raw: bool = False,
+        hidden_source: Optional[str] = None,
+        opd_trace: Optional[torch.Tensor] = None,
+        capture_sample_coverage: bool = False,
+        next_token_ids: Optional[torch.Tensor] = None,
+        next_token_loss_mask: Optional[torch.Tensor] = None,
+        preselected_anchor_positions: Optional[torch.Tensor] = None,
+        preselected_anchor_keep_mask: Optional[torch.Tensor] = None,
+        preselected_lk_weight: Optional[torch.Tensor] = None,
+        preselected_confidence_scale: Optional[torch.Tensor] = None,
+        preselected_l1_scale: Optional[torch.Tensor] = None,
+        preselected_lk_scale: Optional[torch.Tensor] = None,
+        preselected_ce_scale: Optional[torch.Tensor] = None,
+        preselected_restricted_vocab: Optional[torch.Tensor] = None,
+        specopd_batch: Optional[dict] = None,
+        dpace_anchor_count: Optional[torch.Tensor] = None,
+        *,
+        preselected_selector_scale: Optional[torch.Tensor] = None,
+    ):
+        if preselected_selector_scale is not None:
+            raise ValueError("Selector loss scaling is only supported by DFlash2")
+        if specopd_batch is not None:
+            from verl_speco.backends.specopd_forward import proposal_loss
+
+            return proposal_loss(self, specopd_batch, lm_head_weight)
+        bsz, seq_len = input_ids.shape
+        device = input_ids.device
+        if preselected_restricted_vocab is not None and (
+            self.loss_mode not in {"restricted_ce", "sampled_ce"}
+            or not isinstance(preselected_restricted_vocab, torch.Tensor)
+            or preselected_restricted_vocab.ndim != 1
+            or preselected_restricted_vocab.dtype != torch.long
+            or preselected_restricted_vocab.device != device
+            or (
+                preselected_restricted_vocab.numel() > 0
+                and (
+                    bool((preselected_restricted_vocab < 0).any())
+                    or bool(
+                        (preselected_restricted_vocab >= lm_head_weight.size(0)).any()
+                    )
+                    or bool(
+                        (
+                            preselected_restricted_vocab[1:]
+                            <= preselected_restricted_vocab[:-1]
+                        ).any()
+                    )
+                )
+            )
+        ):
+            raise ValueError("Invalid preselected restricted vocabulary")
+        if preselected_lk_weight is not None and (
+            self.lk_loss_type != "adaptive_hybrid"
+            or self.lk_loss_alpha <= 0
+            or not isinstance(preselected_lk_weight, torch.Tensor)
+            or preselected_lk_weight.numel() != 1
+            or preselected_lk_weight.device != device
+            or not bool(torch.isfinite(preselected_lk_weight).all())
+            or not bool(
+                ((preselected_lk_weight >= 0) & (preselected_lk_weight <= 1)).all()
+            )
+        ):
+            raise ValueError("Invalid preselected adaptive LK weight")
+        if preselected_confidence_scale is not None and (
+            not self.confidence_loss_enabled
+            or not isinstance(preselected_confidence_scale, torch.Tensor)
+            or preselected_confidence_scale.numel() != 1
+            or preselected_confidence_scale.device != device
+            or not bool(torch.isfinite(preselected_confidence_scale).all())
+            or not bool((preselected_confidence_scale >= 0).all())
+        ):
+            raise ValueError("Invalid preselected confidence loss scale")
+        for scale, enabled in (
+            (preselected_l1_scale, self.l1_loss_alpha > 0),
+            (preselected_lk_scale, self.lk_loss_alpha > 0),
+        ):
+            if scale is not None and (
+                not enabled
+                or not isinstance(scale, torch.Tensor)
+                or scale.numel() != 1
+                or scale.device != device
+                or not bool(torch.isfinite(scale).all())
+                or not bool((scale >= 0).all())
+            ):
+                raise ValueError("Invalid preselected auxiliary loss scale")
+        if preselected_ce_scale is not None and (
+            self.per_position_loss_weight != "dpace"
+            or not isinstance(preselected_ce_scale, torch.Tensor)
+            or preselected_ce_scale.numel() != 1
+            or preselected_ce_scale.device != device
+            or not bool(torch.isfinite(preselected_ce_scale).all())
+            or not bool(
+                ((preselected_ce_scale >= 0) & (preselected_ce_scale <= 1)).all()
+            )
+            or (self.l1_loss_alpha > 0 and preselected_l1_scale is None)
+            or (self.lk_loss_alpha > 0 and preselected_lk_scale is None)
+            or (self.confidence_head_alpha > 0 and preselected_confidence_scale is None)
+        ):
+            raise ValueError("Invalid preselected D-PACE numerator scales")
+        self._debug_forward_count += 1
+        if label_ids is None:
+            label_ids = input_ids
+        if label_mask is None:
+            label_mask = loss_mask
+        label_len = label_ids.shape[1]
+        context_feature = self.draft_model.extract_context_feature(hidden_states_list)
+        uses_aligned_next_tokens = next_token_loss_mask is not None
+        if (
+            preselected_anchor_positions is None
+            and preselected_anchor_keep_mask is None
+        ):
+            anchor_positions, block_keep_mask = self._sample_anchor_positions(
+                seq_len if uses_aligned_next_tokens else label_len,
+                loss_mask if uses_aligned_next_tokens else label_mask,
+                device,
+                document_ids=document_ids,
+                next_token_loss_mask=next_token_loss_mask,
+                context_len=seq_len,
+            )
+        else:
+            anchor_positions, block_keep_mask = self._validate_preselected_anchors(
+                preselected_anchor_positions,
+                preselected_anchor_keep_mask,
+                seq_len=seq_len,
+                label_mask=loss_mask if uses_aligned_next_tokens else label_mask,
+                document_ids=document_ids,
+                next_token_loss_mask=next_token_loss_mask,
+            )
+        # Anchors must point at a real context row (the hidden states may be one
+        # row shorter than the label sequence when a trailing label token exists).
+        if self.opd_objective is not None:
+            anchor_positions, block_keep_mask, observed, visible, rejected = (
+                self.opd_objective.plan(anchor_positions, block_keep_mask, opd_trace)
+            )
+        block_keep_mask = block_keep_mask & (anchor_positions < seq_len)
+        n_blocks = anchor_positions.shape[1]
+        draft_hidden = self._forward_anchor_blocks(
+            input_ids,
+            context_feature,
+            anchor_positions,
+            block_keep_mask,
+            document_ids=document_ids,
         ).view(bsz, n_blocks, self.block_size, -1)
 
+        label_source_ids = input_ids if uses_aligned_next_tokens else label_ids
+        label_source_mask = loss_mask if uses_aligned_next_tokens else label_mask
         target_ids, prev_token_ids, eval_mask, label_indices = (
             self._build_label_tensors(
-                input_ids=label_ids,
-                loss_mask=label_mask,
+                input_ids=label_source_ids,
+                loss_mask=label_source_mask,
                 anchor_positions=anchor_positions,
                 block_keep_mask=block_keep_mask,
+                next_token_ids=next_token_ids,
+                next_token_loss_mask=next_token_loss_mask,
             )
         )
         aligned_target_hidden = self._gather_aligned_target_hidden(
@@ -581,9 +1174,49 @@ class DSparkTrainingModel(DFlashTrainingModel):
             label_indices=label_indices,
             block_keep_mask=block_keep_mask,
         )
+        if target_hidden_is_raw:
+            if (
+                hidden_source != "standalone_vllm_reference"
+                or self.verifier_norm is None
+            ):
+                raise ValueError(
+                    "Raw DSpark targets require the standalone vLLM file model path"
+                )
+            if aligned_target_hidden is None:
+                raise ValueError("Target final norm requires target_last_hidden_states")
+            # Like speculators: select supervision positions first, then apply
+            # the frozen verifier norm in forward before projecting targets.
+            with (
+                torch.no_grad(),
+                torch.autocast(device_type=device.type, enabled=False),
+            ):
+                self.verifier_norm.eval()
+                aligned_target_hidden = self.verifier_norm(aligned_target_hidden)
+                bad_target_rows = ~torch.isfinite(aligned_target_hidden).all(dim=-1)
+                clip = self.target_hidden_clip_value
+                if clip is not None:
+                    bad_target_rows |= (
+                        aligned_target_hidden.float().abs().amax(dim=-1) > clip
+                    )
+                aligned_target_hidden = torch.nan_to_num(
+                    aligned_target_hidden, nan=0.0, posinf=0.0, neginf=0.0
+                )
+                if clip is not None:
+                    aligned_target_hidden = aligned_target_hidden.clamp(-clip, clip)
+            eval_mask = eval_mask & ~bad_target_rows
 
-        weight_mask = eval_mask.float()
-        if self.loss_decay_gamma is not None and self.loss_decay_gamma > 0:
+        if self.opd_objective is not None:
+            eval_mask = self.opd_objective.mask(eval_mask, visible).bool()
+        base_loss_mask = eval_mask.float()
+        # DSpark's auxiliary distribution losses retain the fixed exponential
+        # position weights even when CE uses dynamic D-PACE weights.
+        weight_mask = base_loss_mask
+        if (
+            self.opd_objective is None
+            and self.vat_objective is None
+            and self.loss_decay_gamma is not None
+            and self.loss_decay_gamma > 0
+        ):
             positions = self._cached_arange(
                 "dspark_decay_positions", self.block_size, device, view_shape=(1, 1, -1)
             )
@@ -591,6 +1224,13 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 -positions.float() / float(self.loss_decay_gamma)
             )
 
+        if self.opd_objective is not None:
+            weight_mask = self.opd_objective.weights(
+                weight_mask,
+                observed,
+                rejected,
+                gamma=self.loss_decay_gamma if self.vat_objective is None else None,
+            )
         flat_targets = target_ids.reshape(-1)
         flat_prev_tokens = prev_token_ids.reshape(-1)
         flat_weights = weight_mask.reshape(-1)
@@ -614,12 +1254,98 @@ class DSparkTrainingModel(DFlashTrainingModel):
         local_ce_den = torch.zeros((), dtype=torch.float32, device=device)
         local_l1_sum = torch.zeros((), dtype=torch.float32, device=device)
         local_l1_den = torch.zeros((), dtype=torch.float32, device=device)
+        local_lk_sum = torch.zeros((), dtype=torch.float32, device=device)
+        local_lk_den = torch.zeros((), dtype=torch.float32, device=device)
+        lk_diagnostics = {
+            "count": torch.zeros((), dtype=torch.float32, device=device),
+            "acceptance_sum": torch.zeros((), dtype=torch.float32, device=device),
+            "kl_weight_sum": torch.zeros((), dtype=torch.float32, device=device),
+            "forward_kl_sum": torch.zeros((), dtype=torch.float32, device=device),
+            "tv_sum": torch.zeros((), dtype=torch.float32, device=device),
+        }
+        local_conf_sum = torch.zeros((), dtype=torch.float32, device=device)
+        local_conf_den = torch.zeros((), dtype=torch.float32, device=device)
+        confidence_accept_sum = torch.zeros((), dtype=torch.float32, device=device)
+        confidence_pred_sum = torch.zeros((), dtype=torch.float32, device=device)
         active_logits = None
         active_log_probs = None
         restricted_vocab = None
         use_fused_loss = self._use_fused_distribution_loss(device)
+        vat_loss = flat_hidden[:0].sum()
+        vat_metrics = {}
+        if self.vat_objective is not None:
+            vat_logits = F.linear(active_hidden, lm_head_weight)
+            markov_bias = self._markov_bias_for_active(
+                active_hidden=active_hidden,
+                active_prev_tokens=active_prev_tokens,
+                restricted_vocab=None,
+            )
+            if markov_bias is not None:
+                vat_logits = vat_logits + markov_bias
+            confidence_logits = self.draft_model.predict_confidence(
+                active_hidden, prev_token_ids=active_prev_tokens
+            )
+            weight_mask, vat_loss, vat_metrics = self.vat_objective(
+                vat_logits,
+                active_hidden,
+                active_target_hidden,
+                lm_head_weight,
+                base_loss_mask,
+                active_mask,
+                active_targets,
+                confidence_logits,
+                observed_accepted=observed if self.opd_objective is not None else None,
+            )
+            if self.opd_objective is not None:
+                weight_mask = self.opd_objective.weights(
+                    weight_mask, observed, rejected
+                )
+            flat_weights = weight_mask.reshape(-1)
+            active_weights = flat_weights[active_mask]
         if active_targets.numel() == 0:
-            loss = flat_weights.sum() * 0.0
+            # Preserve zero-gradient paths through the backbone and optional
+            # heads so other ranks can safely reduce a nonempty batch.
+            dummy_hidden = torch.nan_to_num(
+                flat_hidden[:1], nan=0.0, posinf=0.0, neginf=0.0
+            )
+            dummy_prev = flat_prev_tokens[:1]
+            loss = (dummy_hidden * 0.0).sum()
+            markov_head = getattr(self.draft_model, "markov_head", None)
+            # RNN Markov training is already unsupported for active anchors;
+            # keep an empty batch usable rather than introducing a new error.
+            dummy_bias = (
+                None
+                if markov_head is not None
+                and markov_head.__class__.__name__ == "DSparkRNNMarkovHead"
+                else self._markov_bias_for_active(
+                    active_hidden=dummy_hidden,
+                    active_prev_tokens=dummy_prev,
+                    restricted_vocab=None,
+                )
+            )
+            if dummy_bias is not None:
+                loss = (
+                    loss
+                    + (
+                        torch.nan_to_num(dummy_bias, nan=0.0, posinf=0.0, neginf=0.0)
+                        * 0.0
+                    ).sum()
+                )
+            if self.confidence_loss_enabled:
+                dummy_confidence = self.draft_model.predict_confidence(
+                    dummy_hidden,
+                    prev_token_ids=dummy_prev,
+                )
+                if dummy_confidence is not None:
+                    loss = (
+                        loss
+                        + (
+                            torch.nan_to_num(
+                                dummy_confidence, nan=0.0, posinf=0.0, neginf=0.0
+                            )
+                            * 0.0
+                        ).sum()
+                    )
         else:
             ce_targets = active_targets
             active_target_logits = None
@@ -643,10 +1369,30 @@ class DSparkTrainingModel(DFlashTrainingModel):
                         active_target_hidden, lm_head_weight
                     )
                     ce_targets = active_target_logits.argmax(dim=-1)
+                    # Align the accuracy/acceptance diagnostics with the training
+                    # objective: measure draft argmax against the TARGET model's
+                    # argmax (the real speculative acceptance reference) rather
+                    # than the dataset label. This makes `sim_acc_len` the same
+                    # quantity that serving measures.
+                    active_targets = ce_targets
             if self.loss_mode in {"restricted_ce", "sampled_ce"}:
-                restricted_vocab = self._build_restricted_vocab(
-                    input_ids, ce_targets, int(lm_head_weight.shape[0])
+                restricted_vocab = (
+                    self._build_restricted_vocab(
+                        input_ids, ce_targets, int(lm_head_weight.shape[0])
+                    )
+                    if preselected_restricted_vocab is None
+                    else preselected_restricted_vocab
                 )
+                if preselected_restricted_vocab is not None:
+                    indices = torch.searchsorted(restricted_vocab, ce_targets)
+                    if (
+                        not restricted_vocab.numel()
+                        or bool((indices >= restricted_vocab.numel()).any())
+                        or not bool((restricted_vocab[indices] == ce_targets).all())
+                    ):
+                        raise ValueError(
+                            "Preselected restricted vocabulary omits CE targets"
+                        )
                 restricted_weight = lm_head_weight.index_select(0, restricted_vocab)
                 active_logits = F.linear(active_hidden, restricted_weight)
                 markov_bias = self._markov_bias_for_active(
@@ -665,14 +1411,17 @@ class DSparkTrainingModel(DFlashTrainingModel):
                     )
                 )
             else:
-                active_logits = F.linear(active_hidden, lm_head_weight)
-                markov_bias = self._markov_bias_for_active(
-                    active_hidden=active_hidden,
-                    active_prev_tokens=active_prev_tokens,
-                    restricted_vocab=None,
-                )
-                if markov_bias is not None:
-                    active_logits = active_logits + markov_bias
+                if self.vat_objective is not None:
+                    active_logits = vat_logits
+                else:
+                    active_logits = F.linear(active_hidden, lm_head_weight)
+                    markov_bias = self._markov_bias_for_active(
+                        active_hidden=active_hidden,
+                        active_prev_tokens=active_prev_tokens,
+                        restricted_vocab=None,
+                    )
+                    if markov_bias is not None:
+                        active_logits = active_logits + markov_bias
                 if use_fused_loss:
                     active_loss = fused_label_cross_entropy(active_logits, ce_targets)
                 else:
@@ -686,7 +1435,40 @@ class DSparkTrainingModel(DFlashTrainingModel):
             active_loss = torch.where(
                 finite_loss, active_loss, torch.zeros_like(active_loss)
             )
-            active_loss_weights = active_weights * finite_loss.to(
+            ce_active_weights = active_weights
+            if self.per_position_loss_weight == "dpace":
+                if dpace_anchor_count is not None and (
+                    not torch.is_tensor(dpace_anchor_count)
+                    or dpace_anchor_count.numel() != 1
+                    or dpace_anchor_count.device != device
+                    or not bool(torch.isfinite(dpace_anchor_count).all())
+                    or not bool((dpace_anchor_count >= 0).all())
+                ):
+                    raise ValueError("Invalid D-PACE sequence anchor count")
+                weight_anchor_count = dpace_anchor_count
+                if weight_anchor_count is None and document_ids is not None:
+                    block_loss_valid = torch.zeros_like(base_loss_mask)
+                    block_loss_valid.view(-1)[active_mask] = finite_loss.to(
+                        block_loss_valid.dtype
+                    )
+                    weight_anchor_count = self._dpace_document_anchor_counts(
+                        anchor_positions,
+                        block_loss_valid.gt(0).any(dim=-1),
+                        document_ids,
+                        dtype=base_loss_mask.dtype,
+                    )
+                ce_weight_mask = self._dpace_weight_mask(
+                    per_token_ce=active_loss,
+                    finite_loss=finite_loss,
+                    active_mask=active_mask,
+                    base_loss_mask=base_loss_mask,
+                    sequence_anchor_count=weight_anchor_count,
+                )
+                ce_active_weights = ce_weight_mask.reshape(-1)[active_mask]
+            active_loss_weights = ce_active_weights * finite_loss.to(
+                dtype=ce_active_weights.dtype
+            )
+            distribution_loss_weights = active_weights * finite_loss.to(
                 dtype=active_weights.dtype
             )
             loss_per_token[active_mask] = active_loss
@@ -694,91 +1476,177 @@ class DSparkTrainingModel(DFlashTrainingModel):
             valid_token_count = local_ce_den.clamp(min=1e-6)
             local_ploss_sum = (active_loss * active_loss_weights).sum()
             ce_loss = local_ploss_sum / valid_token_count
-            if self.l1_loss_alpha > 0:
+            needs_target_distribution = (
+                self.l1_loss_alpha > 0
+                or self.lk_loss_alpha > 0
+                or self.confidence_loss_enabled
+            ) and not (
+                self.opd_objective is not None
+                and self.opd_objective.loss_type == "e2e_tv"
+            )
+            if needs_target_distribution:
                 if active_target_hidden is None:
                     raise ValueError(
-                        "DSpark L1 loss requires target_last_hidden_states. "
-                        "Enable old-logprob dflash_aux_plus_last collection or set dspark_l1_loss_alpha=0."
+                        "DSpark L1/LK/confidence losses require target_last_hidden_states. "
+                        "Enable old-logprob dflash_aux_plus_last collection or disable "
+                        "dspark_l1_loss_alpha, dspark_lk_loss_alpha and dspark_confidence_loss_alpha."
                     )
                 finite_target_hidden = torch.isfinite(active_target_hidden).all(dim=-1)
-                l1_mask = finite_loss & finite_target_hidden
-                if l1_mask.any():
-                    all_l1_rows = bool(l1_mask.all())
-                    l1_hidden = active_hidden if all_l1_rows else active_hidden[l1_mask]
-                    l1_prev = (
-                        active_prev_tokens
-                        if all_l1_rows
-                        else active_prev_tokens[l1_mask]
-                    )
-                    l1_target_hidden = (
-                        active_target_hidden
-                        if all_l1_rows
-                        else active_target_hidden[l1_mask]
-                    )
-                    l1_weights = (
-                        active_loss_weights
-                        if all_l1_rows
-                        else active_loss_weights[l1_mask]
-                    )
-                    if use_fused_loss:
-                        reusable_draft_logits = None
-                        if restricted_vocab is None:
+                distribution_mask = finite_loss & finite_target_hidden
+                if distribution_mask.any():
+                    all_rows = bool(distribution_mask.all())
+                    reusable_draft_logits = None
+                    reusable_draft_log_probs = None
+                    # Full-vocab CE already normalizes the complete LM head and Markov
+                    # bias. Restricted/sampled CE must rebuild full-vocab probabilities
+                    # for the L1 and confidence targets inside the loss helper.
+                    if restricted_vocab is None:
+                        if use_fused_loss:
                             reusable_draft_logits = (
-                                active_logits if all_l1_rows else active_logits[l1_mask]
+                                active_logits
+                                if all_rows
+                                else active_logits[distribution_mask]
                             )
-                        local_l1_sum, local_l1_den = (
-                            self._compute_fused_l1_loss_for_active(
-                                active_hidden=l1_hidden,
-                                active_prev_tokens=l1_prev,
-                                active_target_hidden=l1_target_hidden,
-                                active_weights=l1_weights,
-                                lm_head_weight=lm_head_weight,
-                                active_draft_logits=reusable_draft_logits,
-                                active_target_logits=(
-                                    active_target_logits
-                                    if all_l1_rows
-                                    else (
-                                        active_target_logits[l1_mask]
-                                        if active_target_logits is not None
-                                        else None
-                                    )
-                                ),
-                            )
-                        )
-                    else:
-                        reusable_draft_log_probs = None
-                        if restricted_vocab is None:
+                        else:
                             if active_log_probs is None:
                                 raise ValueError(
-                                    "DSpark L1 loss requires active_log_probs"
+                                    "DSpark distribution losses require active_log_probs"
                                 )
                             reusable_draft_log_probs = (
                                 active_log_probs
-                                if all_l1_rows
-                                else active_log_probs[l1_mask]
+                                if all_rows
+                                else active_log_probs[distribution_mask]
                             )
-                        local_l1_sum, local_l1_den = self._compute_l1_loss_for_active(
-                            active_hidden=l1_hidden,
-                            active_prev_tokens=l1_prev,
-                            active_target_hidden=l1_target_hidden,
-                            active_weights=l1_weights,
-                            lm_head_weight=lm_head_weight,
-                            active_draft_log_probs=reusable_draft_log_probs,
-                            active_target_logits=(
-                                active_target_logits
-                                if all_l1_rows
-                                else (
-                                    active_target_logits[l1_mask]
-                                    if active_target_logits is not None
-                                    else None
-                                )
-                            ),
-                        )
-                l1_loss = local_l1_sum / local_l1_den.clamp(min=1e-6)
+                    (
+                        local_l1_sum,
+                        local_l1_den,
+                        local_conf_sum,
+                        local_conf_den,
+                        confidence_accept_sum,
+                        confidence_pred_sum,
+                        local_lk_sum,
+                        local_lk_den,
+                        lk_diagnostics,
+                    ) = self._compute_distribution_losses_for_active(
+                        active_hidden=(
+                            active_hidden
+                            if all_rows
+                            else active_hidden[distribution_mask]
+                        ),
+                        active_prev_tokens=(
+                            active_prev_tokens
+                            if all_rows
+                            else active_prev_tokens[distribution_mask]
+                        ),
+                        active_target_hidden=(
+                            active_target_hidden
+                            if all_rows
+                            else active_target_hidden[distribution_mask]
+                        ),
+                        active_weights=(
+                            distribution_loss_weights
+                            if all_rows
+                            else distribution_loss_weights[distribution_mask]
+                        ),
+                        lm_head_weight=lm_head_weight,
+                        use_fused=use_fused_loss,
+                        active_draft_logits=reusable_draft_logits,
+                        active_draft_log_probs=reusable_draft_log_probs,
+                        active_target_logits=(
+                            active_target_logits
+                            if all_rows
+                            else (
+                                active_target_logits[distribution_mask]
+                                if active_target_logits is not None
+                                else None
+                            )
+                        ),
+                        preselected_lk_weight=preselected_lk_weight,
+                    )
+                if preselected_ce_scale is None:
+                    l1_loss = (
+                        local_l1_sum / local_l1_den.clamp(min=1e-6)
+                        if preselected_l1_scale is None
+                        else local_l1_sum
+                        * preselected_l1_scale.detach()
+                        / local_ce_den.clamp(min=1e-6)
+                    )
+                    lk_loss = (
+                        local_lk_sum / local_lk_den.clamp(min=1e-6)
+                        if preselected_lk_scale is None
+                        else local_lk_sum
+                        * preselected_lk_scale.detach()
+                        / local_ce_den.clamp(min=1e-6)
+                    )
+                    confidence_loss = (
+                        local_conf_sum / local_conf_den.clamp(min=1e-6)
+                        if preselected_confidence_scale is None
+                        else local_conf_sum
+                        * preselected_confidence_scale.detach()
+                        / local_ce_den.clamp(min=1e-6)
+                    )
             else:
                 l1_loss = local_ploss_sum.new_zeros(())
-            loss = (ce_loss * self.ce_loss_alpha) + (l1_loss * self.l1_loss_alpha)
+                lk_loss = local_ploss_sum.new_zeros(())
+                confidence_loss = local_ploss_sum.new_zeros(())
+            if preselected_ce_scale is None:
+                loss = (
+                    (ce_loss * self.ce_loss_alpha)
+                    + (l1_loss * self.l1_loss_alpha)
+                    + (lk_loss * self.lk_loss_alpha)
+                    + (confidence_loss * self.confidence_head_alpha)
+                )
+            else:
+                loss = (
+                    local_ploss_sum * preselected_ce_scale.detach() * self.ce_loss_alpha
+                )
+                if preselected_l1_scale is not None:
+                    loss = (
+                        loss
+                        + local_l1_sum
+                        * preselected_l1_scale.detach()
+                        * self.l1_loss_alpha
+                    )
+                if preselected_lk_scale is not None:
+                    loss = (
+                        loss
+                        + local_lk_sum
+                        * preselected_lk_scale.detach()
+                        * self.lk_loss_alpha
+                    )
+                if preselected_confidence_scale is not None:
+                    loss = (
+                        loss
+                        + local_conf_sum
+                        * preselected_confidence_scale.detach()
+                        * self.confidence_head_alpha
+                    )
 
+        if self.opd_objective is not None and self.opd_objective.loss_type == "e2e_tv":
+            opd_logits = active_logits
+            if opd_logits is None:
+                opd_logits = F.linear(active_hidden, lm_head_weight)
+                bias = self._markov_bias_for_active(
+                    active_hidden=active_hidden,
+                    active_prev_tokens=active_prev_tokens,
+                    restricted_vocab=None,
+                )
+                if bias is not None:
+                    opd_logits = opd_logits + bias
+            loss = self.opd_objective(
+                opd_logits,
+                active_target_hidden,
+                lm_head_weight,
+                base_loss_mask,
+                active_mask,
+                position_weights=weight_mask,
+            )
+        opd_metrics = (
+            self.opd_objective.metrics(loss, observed, base_loss_mask)
+            if self.opd_objective is not None
+            else {}
+        )
+        loss = loss + vat_loss
         with torch.no_grad():
             flat_eval_mask = eval_mask.reshape(-1)
             binary_eval_mask = flat_eval_mask & (flat_weights > 0)
@@ -864,9 +1732,23 @@ class DSparkTrainingModel(DFlashTrainingModel):
             "valid_token_count": valid_token_count.detach(),
             "weighted_token_count": weighted_token_count.detach(),
             "ce_loss_sum": local_ploss_sum.detach(),
+            "active_target_count": torch.tensor(
+                active_targets.numel(), dtype=torch.float32, device=device
+            ),
             "ce_weighted_token_count": local_ce_den.detach(),
             "l1_loss_sum": local_l1_sum.detach(),
             "l1_weighted_token_count": local_l1_den.detach(),
+            "lk_loss_sum": local_lk_sum.detach(),
+            "lk_weighted_token_count": local_lk_den.detach(),
+            "lk_diagnostic_token_count": lk_diagnostics["count"].detach(),
+            "lk_acceptance_sum": lk_diagnostics["acceptance_sum"].detach(),
+            "lk_kl_weight_sum": lk_diagnostics["kl_weight_sum"].detach(),
+            "lk_forward_kl_sum": lk_diagnostics["forward_kl_sum"].detach(),
+            "lk_tv_sum": lk_diagnostics["tv_sum"].detach(),
+            "confidence_loss_sum": local_conf_sum.detach(),
+            "confidence_weighted_token_count": local_conf_den.detach(),
+            "confidence_accept_rate_sum": confidence_accept_sum.detach(),
+            "confidence_pred_mean_sum": confidence_pred_sum.detach(),
             "sanitized_rows": sanitized_rows.detach(),
             "masked_rows": (~binary_eval_mask & flat_eval_mask).float().sum().detach(),
             "sampled_vocab_size": sampled_vocab_size.detach(),
@@ -889,6 +1771,30 @@ class DSparkTrainingModel(DFlashTrainingModel):
             "scored_block_count": scored_block_count.detach(),
             "local_ploss_sum": local_ploss_sum.detach(),
         }
+        diagnostics.update(vat_metrics)
+        diagnostics.update(opd_metrics)
+        if self.vat_objective is not None:
+            diagnostics["vat/ce_loss"] = (
+                local_ploss_sum / local_ce_den.clamp_min(1e-6)
+            ).detach()
+
+        if capture_sample_coverage:
+            with torch.no_grad():
+                rows = torch.arange(bsz, device=device).view(bsz, 1)
+                if document_ids is None:
+                    anchor_sample_ids = rows.expand_as(anchor_positions)
+                else:
+                    anchor_sample_ids = document_ids.gather(
+                        1, anchor_positions.clamp(max=seq_len - 1)
+                    )
+                if active_targets.numel() > 0:
+                    sample_ids = anchor_sample_ids.unsqueeze(-1).expand_as(eval_mask)
+                    active_sample_ids = sample_ids.reshape(-1)[active_mask][
+                        active_loss_weights > 0
+                    ]
+                    diagnostics["active_sample_indices"] = active_sample_ids.unique()
+                else:
+                    diagnostics["active_sample_indices"] = rows.reshape(-1)[:0]
         return (
             loss,
             accuracy,
@@ -900,6 +1806,20 @@ class DSparkTrainingModel(DFlashTrainingModel):
 
 
 class DSparkTrainerBackend(DFlashTrainerBackend):
+    def __init__(self, config, target_model_config):
+        training_cfg = _nested_get(config, ("rollout", "drafter", "training"), {})
+        if _nested_get(training_cfg, ("dspark_response_window_sampling",), False):
+            if self.model_type != "dspark":
+                raise ValueError(
+                    f"{self.model_type} does not support dspark_response_window_sampling."
+                )
+            if _nested_get(training_cfg, ("packing", "enable"), False):
+                raise ValueError(
+                    "DSpark response-window sampling requires unpacked training samples. "
+                    "Set actor_rollout_ref.rollout.drafter.training.packing.enable=false."
+                )
+        super().__init__(config, target_model_config)
+
     @property
     def model_type(self):
         return "dspark"
@@ -948,12 +1868,189 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
                 drafter_config.num_context_layers = int(
                     training_cfg["dspark_num_target_layers"]
                 )
-        return super()._normalize_dflash_config(
+        drafter_config = super()._normalize_dflash_config(
             drafter_config,
             target_hf_config,
             normalized_state,
             spec_model_path,
         )
+        return self._normalize_dspark_confidence_config(
+            drafter_config, normalized_state, spec_model_path, training_cfg
+        )
+
+    def _normalize_dspark_confidence_config(
+        self, drafter_config, normalized_state, spec_model_path, training_cfg
+    ):
+        """Resolve the confidence-head topology from config, checkpoint and training.
+
+        Whether the head exists, and whether its input includes the Markov
+        previous-token embedding, follows what is actually present. Training
+        knobs may only align with the checkpoint topology; a mismatch fails
+        closed instead of silently loading an incompatible head through
+        ``strict=False``. A markov-less head with ``markov_rank>0`` is only
+        valid for offline training because the served vLLM head is Markov-fused.
+        """
+        training_head_alpha = float(
+            training_cfg.get("dspark_confidence_head_alpha", 0.0) or 0.0
+        )
+        training_loss_alpha = float(
+            training_cfg.get("dspark_confidence_loss_alpha", 0.0) or 0.0
+        )
+        if training_head_alpha < 0 or training_loss_alpha < 0:
+            raise ValueError(
+                "DSpark confidence-head and loss alphas must be non-negative"
+            )
+
+        state = normalized_state or {}
+        confidence_weight = state.get("confidence_head.proj.weight")
+        confidence_bias = state.get("confidence_head.proj.bias")
+        if (confidence_weight is None) != (confidence_bias is None):
+            raise ValueError(
+                "DSpark checkpoint must contain both confidence_head.proj.weight "
+                f"and confidence_head.proj.bias: model_path={spec_model_path}"
+            )
+
+        training_requests_head = training_head_alpha > 0 or training_loss_alpha > 0
+        config_enables_head = bool(
+            getattr(drafter_config, "enable_confidence_head", False)
+        )
+        checkpoint_has_head = confidence_weight is not None
+        enable_confidence_head = (
+            training_requests_head or config_enables_head or checkpoint_has_head
+        )
+        confidence_with_markov = bool(
+            getattr(drafter_config, "confidence_head_with_markov", True)
+        )
+        if training_requests_head:
+            confidence_with_markov = bool(
+                training_cfg.get("dspark_confidence_head_with_markov", True)
+            )
+
+        if checkpoint_has_head:
+            if confidence_weight.ndim != 2 or int(confidence_weight.shape[0]) != 1:
+                raise ValueError(
+                    "DSpark confidence_head.proj.weight must have shape [1, input_dim], "
+                    f"got {tuple(confidence_weight.shape)} in {spec_model_path}"
+                )
+            if confidence_bias.ndim != 1 or tuple(confidence_bias.shape) != (1,):
+                raise ValueError(
+                    "DSpark confidence_head.proj.bias must have shape [1], "
+                    f"got {tuple(confidence_bias.shape)} in {spec_model_path}"
+                )
+            hidden_size = int(drafter_config.hidden_size)
+            markov_rank = int(getattr(drafter_config, "markov_rank", 0))
+            confidence_input_dim = int(confidence_weight.shape[1])
+            if confidence_input_dim == hidden_size:
+                checkpoint_with_markov = False
+            elif confidence_input_dim == hidden_size + markov_rank and markov_rank > 0:
+                checkpoint_with_markov = True
+            else:
+                raise ValueError(
+                    "DSpark confidence-head input dim is incompatible with the draft "
+                    f"hidden/Markov dimensions: checkpoint={confidence_input_dim} "
+                    f"hidden_size={hidden_size} markov_rank={markov_rank} "
+                    f"model_path={spec_model_path}"
+                )
+            source_config = getattr(drafter_config, "_source_checkpoint_config", None)
+            topology_is_explicit = training_requests_head or (
+                isinstance(source_config, dict)
+                and "confidence_head_with_markov" in source_config
+            )
+            if (
+                topology_is_explicit
+                and confidence_with_markov != checkpoint_with_markov
+            ):
+                raise ValueError(
+                    "DSpark confidence-head topology disagrees with its checkpoint: "
+                    f"configured_with_markov={confidence_with_markov} "
+                    f"checkpoint_with_markov={checkpoint_with_markov} "
+                    f"model_path={spec_model_path}"
+                )
+            confidence_with_markov = checkpoint_with_markov
+
+        if enable_confidence_head:
+            markov_rank = int(getattr(drafter_config, "markov_rank", 0))
+            if confidence_with_markov and markov_rank <= 0:
+                raise ValueError(
+                    "DSpark confidence_head_with_markov requires dspark_markov_rank > 0"
+                )
+            training_mode = (
+                str(training_cfg.get("mode", "online") or "online").strip().lower()
+            )
+            if (
+                training_mode not in {"offline", "collect_only"}
+                and training_requests_head
+                and not checkpoint_has_head
+                and not config_enables_head
+            ):
+                # A fresh head is created from a checkpoint that does not declare
+                # one. The running engine was built without it, so it will skip
+                # the published weights until it is restarted from a checkpoint
+                # whose config.json declares the head.
+                logger.warning(
+                    "[dspark-trainer] training a fresh confidence head from a "
+                    "checkpoint that does not declare one; a rollout engine "
+                    "started from this checkpoint will not register the head and "
+                    "will skip its published weights. Restart the engine from a "
+                    "checkpoint whose config.json declares "
+                    "enable_confidence_head=true to serve the trained head."
+                )
+            dynamic_spec_config = _nested_get(
+                self.config,
+                (
+                    "rollout",
+                    "engine_kwargs",
+                    "vllm",
+                    "additional_config",
+                    "dynamic_spec_config",
+                ),
+                None,
+            )
+            dynamic_method = (
+                dynamic_spec_config.get("method")
+                if hasattr(dynamic_spec_config, "get")
+                else getattr(dynamic_spec_config, "method", None)
+            )
+            dynamic_serving = (
+                dynamic_method is not None
+                and str(dynamic_method).strip().lower() == "dspark"
+            )
+            if dynamic_serving and not confidence_with_markov and markov_rank > 0:
+                # The vLLM-Ascend confidence-thresholded dynamic verify budget
+                # assumes a Markov-fused confidence head. The engine itself
+                # follows the checkpoint topology, so this only restricts the
+                # dynamic path; static serving and offline export may be
+                # markov-less.
+                raise ValueError(
+                    "DSpark dynamic_spec_config.method=dspark requires "
+                    "dspark_confidence_head_with_markov=True because the "
+                    "vLLM-Ascend dynamic verify-budget consumer assumes a "
+                    "Markov-fused head. Set dspark_confidence_head_with_markov=True, "
+                    "or drop rollout.engine_kwargs.vllm.additional_config."
+                    "dynamic_spec_config (static serving and offline training may "
+                    "be markov-less)."
+                )
+            drafter_config.enable_confidence_head = True
+            drafter_config.confidence_head_with_markov = confidence_with_markov
+            drafter_config.confidence_detach_backbone = bool(
+                training_cfg.get("dspark_confidence_detach_backbone", False)
+            )
+            drafter_config.confidence_head_alpha = max(
+                float(getattr(drafter_config, "confidence_head_alpha", 0.0)),
+                training_head_alpha,
+                training_loss_alpha,
+            )
+            logger.info(
+                "[dspark-trainer] confidence head enabled "
+                "(with_markov=%s detach_backbone=%s head_alpha=%.4f loss_alpha=%.4f "
+                "checkpoint_has_head=%s)",
+                confidence_with_markov,
+                drafter_config.confidence_detach_backbone,
+                training_head_alpha,
+                training_loss_alpha,
+                checkpoint_has_head,
+            )
+        return drafter_config
 
     def _build_fallback_config(self, target_hf_config):
         training_cfg = self.config.rollout.drafter.training
@@ -992,6 +2089,13 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             target_layer_ids = build_target_layer_ids(
                 num_context_layers, target_num_hidden_layers
             )
+        confidence_head_alpha = max(
+            float(training_cfg.get("dspark_confidence_head_alpha", 0.0) or 0.0),
+            float(training_cfg.get("dspark_confidence_loss_alpha", 0.0) or 0.0),
+        )
+        confidence_loss_alpha = float(
+            training_cfg.get("dspark_confidence_loss_alpha", 0.0)
+        )
         intermediate_size_cfg = self._training_value(
             training_cfg, "dspark_intermediate_size", "dflash_intermediate_size", None
         )
@@ -1042,8 +2146,9 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             markov_head_type=str(
                 training_cfg.get("dspark_markov_head_type", "vanilla")
             ),
-            confidence_head_alpha=float(
-                training_cfg.get("dspark_confidence_head_alpha", 0.0)
+            confidence_head_alpha=confidence_head_alpha,
+            enable_confidence_head=bool(
+                confidence_head_alpha > 0.0 or confidence_loss_alpha > 0.0
             ),
             confidence_head_with_markov=bool(
                 training_cfg.get("dspark_confidence_head_with_markov", True)
@@ -1098,12 +2203,41 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             target_model_path, target_hf_config
         )
         training_cfg = self.config.rollout.drafter.training
+        l1_loss_alpha = float(
+            training_cfg.get(
+                "dspark_l1_loss_alpha",
+                getattr(drafter_config, "l1_loss_alpha", 0.9),
+            )
+        )
+        lk_loss_alpha = float(training_cfg.get("dspark_lk_loss_alpha", 0.0))
+        verifier_norm = None
+        tq_expected = training_cfg.get("transfer_queue", {}).get("expected_feature", {})
+        if (
+            training_cfg.get("mode") == "offline"
+            and training_cfg.get("feature_store", {}).get("type")
+            in {"tq", "ray_reference"}
+            and not training_cfg.get("use_logits", False)
+            and tq_expected.get("payload_kind") == "vllm_reference"
+            and tq_expected.get("hidden_states_layout") == "dflash_aux_plus_last"
+        ):
+            from verl_speco.trainer.target_feature_replay import load_vllm_final_norm
+
+            verifier_norm = load_vllm_final_norm(
+                target_model_path,
+                dtype=torch.bfloat16,
+                trust_remote_code=bool(
+                    self.config.model.get("trust_remote_code", False)
+                ),
+            )
+        clip = training_cfg.get("hidden_state_clip_value", 1.0e4)
         return DSparkTrainingModel(
             draft_model=draft_model,
-            block_size=int(
-                training_cfg.get(
-                    "dspark_block_size", getattr(drafter_config, "block_size", 7)
-                )
+            verifier_norm=verifier_norm,
+            target_hidden_clip_value=float(clip)
+            if clip is not None and float(clip) > 0
+            else None,
+            block_size=resolve_dspark_block_size(
+                training_cfg, drafter_config.block_size
             ),
             num_anchors=int(
                 training_cfg.get(
@@ -1120,41 +2254,92 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             sampled_ce_negatives=int(
                 training_cfg.get("dspark_sampled_ce_negatives", 0)
             ),
+            per_position_loss_weight=str(
+                training_cfg.get("dspark_per_position_loss_weight", "fixed_exp_decay")
+            ),
+            vat_config=training_cfg.get("vat", {}),
+            drafter_opd_config=training_cfg.get("drafter_opd", {}),
+            dpace_alpha=float(training_cfg.get("dspark_dpace_alpha", 0.5)),
             ce_loss_alpha=float(
                 training_cfg.get(
                     "dspark_ce_loss_alpha",
                     getattr(drafter_config, "ce_loss_alpha", 0.1),
                 )
             ),
-            l1_loss_alpha=float(
-                training_cfg.get(
-                    "dspark_l1_loss_alpha",
-                    getattr(drafter_config, "l1_loss_alpha", 0.9),
-                )
-            ),
+            l1_loss_alpha=l1_loss_alpha,
+            lk_loss_alpha=lk_loss_alpha,
+            lk_temperature=float(training_cfg.get("lk_temperature", 1.0)),
+            lk_loss_type=str(training_cfg.get("dspark_lk_loss_type", "alpha")),
+            lk_hybrid_eta=float(training_cfg.get("dspark_lk_hybrid_eta", 3.0)),
             confidence_head_alpha=float(
                 training_cfg.get("dspark_confidence_loss_alpha", 0.0)
             ),
             l1_chunk_size=int(training_cfg.get("dspark_l1_chunk_size", 0)),
+            response_window_sampling=bool(
+                training_cfg.get("dspark_response_window_sampling", False)
+            ),
+            rolling_rollout_windows=bool(
+                training_cfg.get("collect_hidden_states_from_rollout", False)
+            ),
             distribution_loss_impl=str(
                 training_cfg.get("dspark_distribution_loss_impl", "auto")
             ),
             ce_target_source=str(training_cfg.get("ce_target_source", "labels")),
+            confidence_target_mode=str(
+                training_cfg.get("dspark_confidence_target_mode", "greedy")
+            ),
             debug_log=bool(training_cfg.get("dspark_debug_log", False)),
             debug_log_first_n=int(training_cfg.get("dspark_debug_log_first_n", 2)),
             debug_log_interval=int(training_cfg.get("dspark_debug_log_interval", 100)),
         ), drafter_config
 
+    def _preprocess_label(self) -> str:
+        """Backend name used in preprocessing error messages."""
+        return "DSpark"
+
+    def _preprocess_window_key(self) -> str:
+        """Training-config key holding the optional preprocessing crop."""
+        return "dspark_max_window"
+
+    def _preprocess_default_num_target_layers(self) -> int:
+        """Fallback context-layer count when the model config does not set one."""
+        return 5
+
+    def _preprocess_requires_target_hidden(self, training_cfg) -> bool:
+        """Whether the configured losses need the final target hidden state.
+
+        When True, items carrying the aux-only layout are rejected up front: the
+        l1/confidence/target-argmax losses cannot be computed without
+        ``target_last_hidden_states``. Mirrors the DSpark build defaults
+        (``dspark_l1_loss_alpha`` defaults to 0.9, matching the hidden-states
+        layout resolver).
+        """
+        return (
+            float(training_cfg.get("dspark_l1_loss_alpha", 0.9) or 0.0) > 0
+            or float(training_cfg.get("dspark_confidence_loss_alpha", 0.0) or 0.0) > 0
+            or str(training_cfg.get("ce_target_source", "labels") or "labels").lower()
+            == "target_argmax"
+        )
+
     def preprocess_individual_items(self, items, device, model_config):
-        res = {"ids": [], "h_states": [], "masks": [], "target_last_h_states": []}
-        raw_max_window = self.config.rollout.drafter.training.get("dspark_max_window")
+        label = self._preprocess_label()
+        window_key = self._preprocess_window_key()
+        res = {
+            "ids": [],
+            "h_states": [],
+            "masks": [],
+            "target_last_h_states": [],
+            "next_token_ids": [],
+            "next_token_masks": [],
+        }
+        raw_max_window = self.config.rollout.drafter.training.get(window_key)
         max_window = (
             None
             if raw_max_window is None or str(raw_max_window).strip() == ""
             else int(raw_max_window)
         )
         if max_window is not None and max_window < 0:
-            raise ValueError("dspark_max_window must be non-negative")
+            raise ValueError(f"{window_key} must be non-negative")
         if max_window == 0:
             max_window = None
         pad_id = int(getattr(model_config, "pad_token_id", 0) or 0)
@@ -1165,17 +2350,34 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             getattr(
                 model_config,
                 "num_context_layers",
-                getattr(model_config, "num_target_layers", 5),
+                getattr(
+                    model_config,
+                    "num_target_layers",
+                    self._preprocess_default_num_target_layers(),
+                ),
             )
         )
         expected_hidden_dim = h_dim * num_context_layers
+        requires_target_hidden = self._preprocess_requires_target_hidden(
+            self.config.rollout.drafter.training
+        )
 
+        opd_cfg = self.config.rollout.drafter.training.get("drafter_opd", {})
+        if opd_cfg.get("enable", False):
+            res["opd_trace"] = []
         for item in items:
             layout = item.get("hidden_states_layout")
             if layout not in (None, "dflash_aux", "dflash_aux_plus_last"):
                 raise ValueError(
-                    f"DSpark expected hidden_states_layout='dflash_aux' or 'dflash_aux_plus_last', got {layout!r}. "
-                    "This usually means EAGLE3 aux+last hidden states were routed into DSpark training."
+                    f"{label} expected hidden_states_layout='dflash_aux' or 'dflash_aux_plus_last', got {layout!r}. "
+                    f"This usually means EAGLE3 aux+last hidden states were routed into {label} training."
+                )
+            if requires_target_hidden and layout == "dflash_aux":
+                raise ValueError(
+                    f"{label} target-hidden losses are enabled (l1/tv/"
+                    "confidence/target-argmax) but the feature item layout is "
+                    "'dflash_aux'; expected 'dflash_aux_plus_last' with the final "
+                    "target hidden states."
                 )
             ids = item["input_ids"].to(device, non_blocking=True)
             raw_h = item["hidden_states"]
@@ -1185,7 +2387,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             full_h = full_h.to(device, dtype=torch.bfloat16)
             if full_h.size(-1) < expected_hidden_dim:
                 raise ValueError(
-                    f"DSpark expected at least {expected_hidden_dim} hidden dims "
+                    f"{label} expected at least {expected_hidden_dim} hidden dims "
                     f"({num_context_layers} context layers of size {h_dim}), got {full_h.size(-1)}"
                 )
             target_last_h = None
@@ -1193,7 +2395,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
                 expected_with_last = expected_hidden_dim + h_dim
                 if full_h.size(-1) != expected_with_last:
                     raise ValueError(
-                        "DSpark hidden_states_layout='dflash_aux_plus_last' expected exactly "
+                        f"{label} hidden_states_layout='dflash_aux_plus_last' expected exactly "
                         f"{expected_with_last} hidden dims ({num_context_layers} context layers plus final hidden), "
                         f"got {full_h.size(-1)}"
                     )
@@ -1201,7 +2403,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
                 full_h = full_h[..., :expected_hidden_dim]
             elif layout == "dflash_aux" and full_h.size(-1) != expected_hidden_dim:
                 raise ValueError(
-                    f"DSpark hidden_states_layout='dflash_aux' expected exactly {expected_hidden_dim} hidden dims "
+                    f"{label} hidden_states_layout='dflash_aux' expected exactly {expected_hidden_dim} hidden dims "
                     f"({num_context_layers} context layers of size {h_dim}), got {full_h.size(-1)}"
                 )
 
@@ -1220,11 +2422,31 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
                 item_loss_mask = torch.zeros_like(ids, dtype=torch.float32)
                 item_loss_mask[:] = 1.0
 
+            next_token_ids = item.get("next_token_ids")
+            next_token_mask = item.get("next_token_loss_mask")
+            if next_token_ids is not None or next_token_mask is not None:
+                if next_token_ids is None or next_token_mask is None:
+                    raise ValueError(
+                        "DSpark requires both next_token_ids and next_token_loss_mask"
+                    )
+                next_token_ids = next_token_ids.to(device, non_blocking=True)
+                next_token_mask = next_token_mask.to(
+                    device, dtype=torch.float32, non_blocking=True
+                )
+                if next_token_ids.size(0) != ids.size(0) or next_token_mask.size(
+                    0
+                ) != ids.size(0):
+                    raise ValueError(
+                        "DSpark next-token labels must match input rows: "
+                        f"input_rows={ids.size(0)}, next_ids={next_token_ids.size(0)}, "
+                        f"next_mask={next_token_mask.size(0)}"
+                    )
+
             _check_block_drafter_rows(
                 int(ids.size(0)),
                 int(full_h.size(0)),
                 int(item_loss_mask.size(0)),
-                "DSpark",
+                label,
             )
             if max_window is None:
                 start, end = 0, ids.size(0)
@@ -1241,12 +2463,36 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
                 else:
                     start, end = max(0, ids.size(0) - max_window), ids.size(0)
 
+            if opd_cfg.get("enable", False):
+                from verl_speco.backends.drafter_opd import preprocess_trace
+
+                res["opd_trace"].append(
+                    preprocess_trace(
+                        item,
+                        start=start,
+                        end=end,
+                        layout="dspark",
+                        capacity=int(
+                            self.config.rollout.drafter.training.get(
+                                "dspark_block_size", model_config.block_size
+                            )
+                        ),
+                        device=device,
+                        aligned_next_tokens=next_token_ids is not None,
+                    )
+                )
             # ``ids`` / ``item_loss_mask`` carry the (optional) trailing label
             # token; the hidden context is one row shorter when it is present.
             hidden_end = max(start, min(end, int(full_h.size(0))))
             res["ids"].append(ids[start:end])
             res["h_states"].append(full_h[start:hidden_end, :expected_hidden_dim])
             res["masks"].append(item_loss_mask[start:end])
+            res["next_token_ids"].append(
+                next_token_ids[start:end] if next_token_ids is not None else None
+            )
+            res["next_token_masks"].append(
+                next_token_mask[start:end] if next_token_mask is not None else None
+            )
             if target_last_h is not None:
                 res["target_last_h_states"].append(target_last_h[start:hidden_end])
             else:
@@ -1254,6 +2500,10 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
         return res
 
     def compute_loss(self, model, batch, _current_pad_size):
+        if batch.get("specopd", False):
+            from verl_speco.backends.specopd_forward import compute_specopd_backend_loss
+
+            return compute_specopd_backend_loss(self, model, batch)
         if getattr(self, "use_ulysses_sp", False):
             raise NotImplementedError(
                 "DSpark drafter training does not support Ulysses sequence parallel yet"
@@ -1267,6 +2517,72 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
         per_layer_dim = hidden_states.shape[-1] // num_context_layers
         hidden_states_list = list(hidden_states.split(per_layer_dim, dim=-1))
 
+        target_norm_kwargs = {}
+        if batch.get("last_hidden_state_norm") not in {
+            None,
+            "target_final_norm",
+            "raw_target_residual",
+        }:
+            raise ValueError("Unknown DSpark final hidden state")
+        if batch.get("last_hidden_state_norm") == "raw_target_residual":
+            training = self.config.rollout.drafter.training
+            if (
+                batch.get("hidden_source") != "standalone_vllm_reference"
+                or training.get("mode") != "offline"
+                or training.get("feature_store", {}).get("type")
+                not in {"tq", "ray_reference"}
+                or training.get("use_logits", False)
+                or training.get("transfer_queue", {})
+                .get("expected_feature", {})
+                .get("payload_kind")
+                != "vllm_reference"
+            ):
+                raise ValueError(
+                    "Raw DSpark targets are restricted to standalone vLLM file input"
+                )
+            target_norm_kwargs = {
+                "target_hidden_is_raw": True,
+                "hidden_source": batch["hidden_source"],
+            }
+        anchor_kwargs = {}
+        if (
+            "preselected_anchor_positions" in batch
+            or "preselected_anchor_keep_mask" in batch
+        ):
+            if any(
+                not isinstance(batch.get(key), torch.Tensor)
+                for key in (
+                    "preselected_anchor_positions",
+                    "preselected_anchor_keep_mask",
+                )
+            ):
+                raise ValueError(
+                    "Preselected anchor positions and keep mask must both be tensors"
+                )
+            anchor_kwargs = {
+                key: batch.get(key)
+                for key in (
+                    "preselected_anchor_positions",
+                    "preselected_anchor_keep_mask",
+                )
+            }
+        if "preselected_lk_weight" in batch:
+            anchor_kwargs["preselected_lk_weight"] = batch["preselected_lk_weight"]
+        if "preselected_confidence_scale" in batch:
+            anchor_kwargs["preselected_confidence_scale"] = batch[
+                "preselected_confidence_scale"
+            ]
+        for key in (
+            "preselected_l1_scale",
+            "preselected_lk_scale",
+            "preselected_ce_scale",
+            "preselected_restricted_vocab",
+            "dpace_anchor_count",
+        ):
+            if key in batch:
+                anchor_kwargs[key] = batch[key]
+        if batch.get("capture_sample_coverage"):
+            target_norm_kwargs["capture_sample_coverage"] = True
         loss, accuracy, loss_pp, acc_pp, count_pp, diagnostics = model(
             input_ids=batch["input_ids"],
             hidden_states_list=hidden_states_list,
@@ -1274,8 +2590,13 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             lm_head_weight=self.target_lm_head.fc.weight,
             target_last_hidden_states=batch.get("target_last_hidden_states"),
             document_ids=batch.get("document_ids"),
+            opd_trace=batch.get("opd_trace"),
+            next_token_ids=batch.get("next_token_ids"),
+            next_token_loss_mask=batch.get("next_token_loss_mask"),
             label_ids=batch.get("label_ids"),
             label_mask=batch.get("label_mask"),
+            **anchor_kwargs,
+            **target_norm_kwargs,
         )
         local_num_tokens = diagnostics.get("ce_weighted_token_count")
         if not torch.is_tensor(local_num_tokens):
@@ -1283,8 +2604,11 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
         local_num_tokens = local_num_tokens.to(loss.device, dtype=loss.dtype)
         return {
             "total_local_vloss": torch.tensor(0.0, device=batch["input_ids"].device),
-            "total_local_ploss": loss * local_num_tokens,
+            "total_local_ploss": loss
+            if "preselected_ce_scale" in batch
+            else loss * local_num_tokens,
             "local_num_tokens": local_num_tokens,
+            "active_sample_indices": diagnostics.get("active_sample_indices"),
             "v_weight": 0.0,
             "p_weight": 1.0,
             "accuracy": accuracy.detach(),

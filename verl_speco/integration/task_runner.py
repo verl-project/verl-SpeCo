@@ -20,22 +20,36 @@ import socket
 from pprint import pprint
 
 import ray
-from omegaconf import OmegaConf
+from omegaconf import OmegaConf, open_dict
+from verl_speco.integration.drafter_config_env import (
+    SPECO_VLLM_SPEC_DECODE_SIDECAR_KEY,
+    serialize_worker_drafter_config,
+)
 from verl.trainer.ppo.utils import (
     need_critic,
     need_reference_policy,
 )
 from verl.utils.config import validate_config
+from verl_speco.integration.opd_cotrain import validate_sync_opd_cotrain_config
 
 try:
     from verl.trainer.main_ppo_v0 import BaseTaskRunner as _TaskRunnerBase
-except ImportError:
-    # verl 0.8 exposes the legacy runner directly from main_ppo.  Keep this
-    # import isolated from the 0.9-only module so importing verl-SpeCo does not
-    # require both release APIs to exist in the same environment.
-    from verl.trainer.main_ppo import TaskRunner as _TaskRunnerBase
+except ModuleNotFoundError as exc:
+    if exc.name != "verl.trainer.main_ppo_v0":
+        raise
+    from verl.trainer import main_ppo
 
-    _VERL_TASK_RUNNER_API = "0.8"
+    if hasattr(main_ppo, "TaskRunner"):
+        from verl.trainer.main_ppo import TaskRunner as _TaskRunnerBase
+
+        _VERL_TASK_RUNNER_API = "0.8"
+    elif hasattr(main_ppo, "TaskRunnerV1"):
+        # TaskRunnerV1 is already a Ray actor. SpeCo wraps its own driver
+        # exactly once and delegates training to the upstream V1 trainer.
+        _TaskRunnerBase = object
+        _VERL_TASK_RUNNER_API = "v1-only"
+    else:
+        raise ImportError("verl exposes no supported PPO task runner") from exc
 else:
     _VERL_TASK_RUNNER_API = "0.9"
 
@@ -43,13 +57,37 @@ logger = logging.getLogger(__name__)
 
 
 def _serialize_drafter_config(config):
+    """Persist the worker's acceptance locator for later trainer initialization."""
     try:
-        drafter = OmegaConf.to_container(
-            config.actor_rollout_ref.rollout.drafter, resolve=True
-        )
+        rollout = config.actor_rollout_ref.rollout
+        drafter_config = rollout.drafter
+        drafter = OmegaConf.to_container(drafter_config, resolve=True)
     except Exception:  # noqa: BLE001
         return ""
-    return json.dumps(drafter, sort_keys=True) if isinstance(drafter, dict) else ""
+    if not isinstance(drafter, dict):
+        return ""
+
+    try:
+        run_dir = config.trainer.default_local_dir
+    except (AttributeError, KeyError, TypeError):
+        run_dir = None
+    sidecar_key = SPECO_VLLM_SPEC_DECODE_SIDECAR_KEY
+    if rollout.get("name") == "vllm":
+        from verl_speco.integration.vllm_runtime import _vllm_acceptance_sidecar_enabled
+
+        engine_config = (rollout.get("engine_kwargs") or {}).get("vllm") or {}
+        explicit_dir = (engine_config.get("additional_config") or {}).get(sidecar_key)
+        if not _vllm_acceptance_sidecar_enabled(drafter):
+            drafter[sidecar_key] = None
+        elif explicit_dir:
+            drafter[sidecar_key] = explicit_dir
+    serialized = serialize_worker_drafter_config(drafter, run_dir=run_dir)
+    if run_dir:
+        sidecar_dir = json.loads(serialized).get(sidecar_key)
+        if sidecar_dir:
+            with open_dict(drafter_config):
+                drafter_config[sidecar_key] = sidecar_dir
+    return serialized
 
 
 def _unwrap_ray_remote_actor_class(worker_cls):
@@ -92,12 +130,7 @@ def _install_vllm_import_compat_for_task_runner(config) -> bool:
 
 
 class SpecoTaskRunner(_TaskRunnerBase):
-    """External TaskRunner that swaps in SpecoRayPPOTrainer.
-
-    The upstream runner moved from ``main_ppo.TaskRunner`` in verl 0.8 to
-    ``main_ppo_v0.BaseTaskRunner`` in verl 0.9.  The shared SPECO hooks are the
-    same, while dataset/model construction is selected below per release.
-    """
+    """Run SpeCo with the installed legacy or V1 PPO trainer."""
 
     def add_actor_rollout_worker(self, config):
         worker_cls, ray_worker_group_cls = super().add_actor_rollout_worker(config)
@@ -159,7 +192,7 @@ class SpecoTaskRunner(_TaskRunnerBase):
             {
                 "__module__": __name__,
                 "__doc__": raw_worker_cls.__doc__,
-                "_speco_sglang_drafter_config_env": _serialize_drafter_config(config),
+                "_speco_drafter_config_env": _serialize_drafter_config(config),
             },
         )
         for role, role_worker_cls in list(self.role_worker_mapping.items()):
@@ -171,15 +204,40 @@ class SpecoTaskRunner(_TaskRunnerBase):
         return _remotify_like_worker_mapping_value(worker_cls, wrapped_cls)
 
     def run(self, config):
+        from verl_speco.specopd_config import validate_specopd_config
+
+        if _VERL_TASK_RUNNER_API == "v1-only":
+            import torch
+            from verl.trainer.constants_ppo import available_physical_cores
+            from verl.utils.logging_utils import configure_verl_logging
+
+            threads = available_physical_cores()
+            os.environ["OMP_NUM_THREADS"] = str(threads)
+            torch.set_num_threads(threads)
+            configure_verl_logging()
+
+        specopd = validate_specopd_config(config)
+        if specopd.enable and _VERL_TASK_RUNNER_API != "0.9":
+            raise RuntimeError(
+                "SpecOPD requires verl release/v0.9.0 for the V1 trainer"
+            )
+        validate_sync_opd_cotrain_config(config)
         from verl_speco.integration.compat import check_compatible_verl
 
         check_compatible_verl()
-        if _VERL_TASK_RUNNER_API == "0.9" and bool(config.trainer.get("use_v1", False)):
-            raise RuntimeError(
-                "verl-SpeCo extends the legacy RayPPOTrainer on release/v0.9.0; "
-                "set trainer.use_v1=false. The V1 trainer does not expose the "
-                "online drafter training and atomic weight-publish hooks yet."
-            )
+        trainer_config = getattr(config, "trainer", None)
+        use_v1 = (
+            trainer_config.get("use_v1", False)
+            if hasattr(trainer_config, "get")
+            else getattr(trainer_config, "use_v1", False)
+        )
+        if _VERL_TASK_RUNNER_API == "v1-only" or (
+            _VERL_TASK_RUNNER_API == "0.9" and bool(use_v1)
+        ):
+            # Install this in the task-runner process before V1 creates its
+            # LLMServerManager and Ray workers, just as the legacy path does.
+            _install_vllm_import_compat_for_task_runner(config)
+            return self._run_with_v1_trainer(config)
         if not _drafter_rollout_enabled(config):
             # The no-drafter path must reach verl through the entry-level bypass
             # in ``verl_speco.main`` so SPECO runtime/compat patches stay
@@ -194,7 +252,125 @@ class SpecoTaskRunner(_TaskRunnerBase):
         _install_vllm_import_compat_for_task_runner(config)
         return self._run_with_speco_trainer(config)
 
+    @staticmethod
+    def _v1_agent_loop_config(config):
+        """Return the upstream-facing V1 agent-loop config without SPECO extensions."""
+        agent_config = OmegaConf.create(OmegaConf.to_container(config, resolve=True))
+        rollout = agent_config.actor_rollout_ref.rollout
+        if "drafter" in rollout:
+            with open_dict(rollout):
+                del rollout["drafter"]
+        return agent_config
+
+    def _run_with_v1_trainer(self, config):
+        """Run SPECO through verl's native V1 TransferQueue trainer.
+
+        V1 owns dataset construction, workers, replay-buffer sampling, and
+        checkpoint lifecycle.  The SPECO adapter is selected by mode and does
+        not replace the V1 agent-loop manager; this is important for a later
+        Uni-Agent integration.
+        """
+        if _VERL_TASK_RUNNER_API == "0.8":
+            raise RuntimeError("trainer.use_v1 requires a verl V1 trainer")
+
+        import transfer_queue as tq
+        from pprint import pprint
+
+        from verl.trainer.ppo.v1 import AgentLoopManagerTQ
+        from verl.utils.import_utils import load_class_from_fqn
+        from verl_speco.integration.agent_loop_runtime import (
+            install_agent_loop_runtime_patch,
+            install_v1_agent_loop_worker_bridge,
+        )
+        from verl_speco.trainer.v1.factory import get_speco_v1_trainer_cls
+
+        OmegaConf.resolve(config)
+        mode = str(config.trainer.v1.get("trainer_mode", "sync"))
+        trainer_cls = get_speco_v1_trainer_cls(mode)
+        config.transfer_queue.enable = True
+        pprint(OmegaConf.to_container(config, resolve=True))
+
+        logger.info("Initializing SPECO V1 TransferQueue")
+        tq.init(config.transfer_queue)
+        logger.info("Initialized SPECO V1 TransferQueue")
+        succeeded = False
+        trainer = None
+        try:
+            trainer = trainer_cls(config=config)
+            trainer.init()
+            manager_fqn = config.actor_rollout_ref.rollout.get("agent", {}).get(
+                "agent_loop_manager_class"
+            )
+            manager_cls = (
+                load_class_from_fqn(manager_fqn, "AgentLoopManager")
+                if manager_fqn
+                else AgentLoopManagerTQ
+            )
+            # V1 constructs agent-loop actors directly rather than through the
+            # legacy trainer.  Install the request-context and drain bridge
+            # before Ray snapshots their method table.
+            if _drafter_rollout_enabled(config):
+                install_agent_loop_runtime_patch()
+                install_v1_agent_loop_worker_bridge(manager_cls)
+            manager = manager_cls.create(
+                config=self._v1_agent_loop_config(config),
+                llm_client=trainer.get_llm_client(),
+                teacher_client=trainer.get_teacher_client(),
+                reward_loop_worker_handles=trainer.get_reward_handles(),
+            )
+            logger.info(
+                "SPECO V1 trainer=%s manager=%s",
+                type(trainer).__name__,
+                type(manager).__name__,
+            )
+            # Uni-Agent reports rollout failures through its replay buffer.
+            check_rollout_errors = getattr(manager, "check_rollout_errors", None)
+            replay_buffer = getattr(trainer, "replay_buffer", None)
+            if callable(check_rollout_errors):
+                if replay_buffer is None:
+                    logger.warning(
+                        "Unable to attach Uni-Agent rollout error hook: no replay buffer"
+                    )
+                else:
+                    try:
+                        replay_buffer.check_rollout_errors = check_rollout_errors
+                        if replay_buffer.check_rollout_errors != check_rollout_errors:
+                            raise AttributeError("hook assignment did not take effect")
+                    except (AttributeError, TypeError) as exc:
+                        raise RuntimeError(
+                            "Unable to attach Uni-Agent rollout error hook to "
+                            f"{type(replay_buffer).__qualname__}.check_rollout_errors"
+                        ) from exc
+            # Keep drafter activation and the first real async decode outside
+            # trainer.fit(), so step 1 measures training work rather than lazy
+            # runtime initialization. The warmup batch remains normal step-1
+            # data in TransferQueue and is not regenerated or discarded.
+            trainer.prepare_for_fit(manager)
+            trainer.fit(manager)
+            logger.info("Completed SPECO V1 trainer fit")
+            succeeded = True
+        finally:
+            try:
+                close_dataloaders = getattr(trainer, "close_dataloaders", None)
+                if close_dataloaders is not None:
+                    close_dataloaders()
+            finally:
+                try:
+                    tracking = getattr(trainer, "logger", None)
+                    if tracking is not None:
+                        logger.info("Finishing SPECO V1 tracking")
+                        tracking.finish(exit_code=0 if succeeded else 1)
+                        logger.info("Finished SPECO V1 tracking")
+                finally:
+                    logger.info("Closing SPECO V1 TransferQueue")
+                    tq.close()
+                    logger.info("Closed SPECO V1 TransferQueue")
+
     def _run_with_speco_trainer(self, config):
+        if _VERL_TASK_RUNNER_API not in {"0.8", "0.9"}:
+            raise RuntimeError(
+                "The legacy trainer requires a verl 0.8 or 0.9 legacy runner"
+            )
         from verl.utils.dataset.rl_dataset import collate_fn
 
         from verl_speco.trainer.speco_ray_trainer import SpecoRayPPOTrainer

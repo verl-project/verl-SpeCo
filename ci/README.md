@@ -12,7 +12,7 @@ The repository uses six CI workflow layers:
 The hardware workflows require self-hosted runner labels:
 
 - GPU: `self-hosted`, `linux`, `x64`, `gpu`
-- NPU: `self-hosted`, `linux-aarch64-a2-8`
+- NPU vLLM and manual NPU end-to-end examples: `linux-aarch64-a2b3-8` (8 Ascend 910B3 devices)
 
 The NPU vLLM workflow targets an 8-card NPU runner by default and sets
 `SPECO_ACCELERATOR_COUNT=8` unless the GitHub environment variable or manual
@@ -312,7 +312,7 @@ comments alone never start hardware tests. Fork authors do not need Actions
 write permission. The controller runs only on GitHub-hosted runners and never
 checks out PR code or executes comment text as shell commands.
 
-`ci/comment_cases.json` lists aliases for all 21 scripts. An unknown alias
+`ci/comment_cases.json` lists aliases for all example scripts. An unknown alias
 returns the available names. Other scripts use descriptive GPU/NPU aliases.
 The approved SHA is checked again by the dispatched workflow: new commits,
 edited requests, closed PRs, and duplicate approvals cannot silently start a

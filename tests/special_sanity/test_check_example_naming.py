@@ -43,6 +43,17 @@ def test_npu_suffix_passes():
     assert _violations("run_qwen3-8b_drafter_eagle3_vllm_npu.sh") == []
 
 
+def test_async_v1_trainer_modes_pass():
+    assert (
+        _violations("run_qwen3-8b_drafter_dspark_colocate_async_vllm_npu.sh")
+        == []
+    )
+    assert (
+        _violations("run_qwen3-8b_drafter_dspark_separate_async_vllm_npu.sh")
+        == []
+    )
+
+
 def test_actor_backend_with_multiple_tokens_passes():
     assert (
         _violations(
@@ -103,6 +114,20 @@ def test_unknown_suffix_rejected():
 
 def test_repo_tree_passes():
     assert main(["--root", "examples", "--repo-root", "."]) == 0
+
+
+def test_hidden_service_exceptions_do_not_skip_other_glm_scripts(tmp_path):
+    examples = tmp_path / "examples"
+    glm = examples / "glm53-train"
+    glm.mkdir(parents=True)
+    for name in ("glm53_hidden_serve_node0.sh", "glm53_hidden_serve_node1.sh"):
+        (glm / name).write_text("#!/bin/bash\n")
+    (glm / "run_glm53_drafter_dspark_separate_training.sh").write_text("#!/bin/bash\n")
+    args = ["--root", str(examples), "--repo-root", str(tmp_path)]
+    assert main(args) == 0
+
+    (glm / "invalid_training_name.sh").write_text("#!/bin/bash\n")
+    assert main(args) == 1
 
 
 def test_synthetic_violation_fails(tmp_path):
