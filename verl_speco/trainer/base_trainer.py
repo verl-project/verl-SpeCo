@@ -55,7 +55,10 @@ from verl.utils.ulysses import (
 )
 from verl_speco.trainer.checkpoint import release_checkpoint_host_memory
 from verl_speco.trainer.feature_store import DraftFeatureSample
-from verl_speco.trainer.standalone_resume import parse_bool_setting
+from verl_speco.trainer.standalone_resume import (
+    parse_bool_setting,
+    read_standalone_resume_metadata,
+)
 from verl_speco.integration.oldlogprob_layer_ids import (
     resolve_drafter_hidden_states_layout,
 )
@@ -2058,6 +2061,24 @@ class DrafterBaseTrainer:
         restored_trainer_state = None
         restored_optimizer_lrs = None
         if resume_enabled and resume_metadata.get("optimizer") is not None:
+            configured_options = None
+            if standalone_resume:
+                standalone_metadata = read_standalone_resume_metadata(spec_model_path)
+                saved_plan = (standalone_metadata or {}).get("training_plan") or {}
+                if "recipe" not in saved_plan:
+                    overridable_keys = (
+                        "weight_decay",
+                        "betas",
+                        "eps",
+                        "momentum",
+                        "nesterov",
+                        "ns_steps",
+                        "adjust_lr_fn",
+                    )
+                    configured_options = [
+                        {key: group[key] for key in overridable_keys if key in group}
+                        for group in self.optimizer.param_groups
+                    ]
             configured_base_lrs = (
                 [param_group["lr"] for param_group in self.optimizer.param_groups]
                 if standalone_resume
@@ -2081,6 +2102,27 @@ class DrafterBaseTrainer:
                 ):
                     param_group["lr"] = base_lr
                     param_group["initial_lr"] = base_lr
+            if configured_options is not None:
+                differences = []
+                for index, (group, options) in enumerate(
+                    zip(self.optimizer.param_groups, configured_options, strict=True)
+                ):
+                    for key, value in options.items():
+                        if key not in group:
+                            differences.append(
+                                f"group {index} {key}: checkpoint=<missing>, current={value!r}"
+                            )
+                        elif group[key] != value:
+                            differences.append(
+                                f"group {index} {key}: checkpoint={group[key]!r}, current={value!r}"
+                            )
+                    group.update(options)
+                if differences and self.rollout_dp_rank == 0:
+                    logger.warning(
+                        "[drafter resume] legacy checkpoint optimizer settings differ; "
+                        "using current values: %s",
+                        ", ".join(differences),
+                    )
         self.lr_scheduler = self.backend.setup_scheduler(
             self.optimizer, drafter_train_config
         )

@@ -56,6 +56,7 @@ def _build_trainer(
     *,
     standalone=True,
     load_optimizer=None,
+    setup_optimizer=None,
 ):
     trainer = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
     if standalone:
@@ -90,8 +91,8 @@ def _build_trainer(
         torch.nn.Linear(2, 2),
         SimpleNamespace(pad_token_id=0),
     )
-    backend.setup_optimizer = lambda model, cfg: torch.optim.SGD(
-        model.parameters(), lr=float(cfg["lr"])
+    backend.setup_optimizer = setup_optimizer or (
+        lambda model, cfg: torch.optim.SGD(model.parameters(), lr=float(cfg["lr"]))
     )
     backend.setup_scheduler = lambda optimizer, cfg: build_drafter_lr_scheduler(
         optimizer, cfg
@@ -248,6 +249,66 @@ def test_dcp_optimizer_lr_does_not_override_current_base_lr(
     parameter.grad = torch.ones_like(parameter)
     trainer.optimizer.step()
     torch.testing.assert_close(parameter, before - 0.8)
+
+
+@pytest.mark.parametrize("has_recipe", [False, True])
+def test_adamw_resume_uses_current_options_only_without_recipe(
+    monkeypatch, caplog, has_recipe
+):
+    if has_recipe:
+        monkeypatch.setattr(
+            "verl_speco.trainer.base_trainer.read_standalone_resume_metadata",
+            lambda path: {"training_plan": {"recipe": {"sha256": "recipe"}}},
+        )
+    old_parameter = torch.nn.Parameter(torch.ones(2, 2))
+    old_optimizer = torch.optim.AdamW(
+        [old_parameter], lr=0.1, weight_decay=0.1, betas=(0.8, 0.9), eps=1e-6
+    )
+    old_parameter.grad = torch.ones_like(old_parameter)
+    old_optimizer.step()
+
+    def restore(trainer):
+        trainer.optimizer.load_state_dict(old_optimizer.state_dict())
+
+    def setup_optimizer(model, cfg):
+        return torch.optim.AdamW(
+            [model.weight],
+            lr=float(cfg["lr"]),
+            weight_decay=0.5,
+            betas=(0.9, 0.999),
+            eps=1e-8,
+        )
+
+    trainer = _build_trainer(
+        monkeypatch,
+        {"lr_scheduler_type": "linear", "lr_decay_steps": 100, "lr_warmup_steps": 0},
+        1,
+        {"last_epoch": 1},
+        load_optimizer=restore,
+        setup_optimizer=setup_optimizer,
+    )
+    state = trainer.optimizer.state[trainer.model.weight]
+    for key in ("step", "exp_avg", "exp_avg_sq"):
+        torch.testing.assert_close(state[key], old_optimizer.state[old_parameter][key])
+
+    observed = []
+    with trainer.optimizer.register_step_pre_hook(
+        lambda optimizer, args, kwargs: observed.append(dict(optimizer.param_groups[0]))
+    ):
+        trainer.model.weight.grad = torch.ones_like(trainer.model.weight)
+        trainer.optimizer.step()
+    if has_recipe:
+        for key in ("weight_decay", "betas", "eps"):
+            assert observed[0][key] == old_optimizer.param_groups[0][key]
+        assert "legacy checkpoint optimizer settings differ" not in caplog.text
+        return
+
+    assert observed[0]["weight_decay"] == 0.5
+    assert observed[0]["betas"] == (0.9, 0.999)
+    assert observed[0]["eps"] == 1e-8
+    assert "group 0 weight_decay: checkpoint=0.1, current=0.5" in caplog.text
+    assert "group 0 betas: checkpoint=(0.8, 0.9), current=(0.9, 0.999)" in caplog.text
+    assert "group 0 eps: checkpoint=1e-06, current=1e-08" in caplog.text
 
 
 def test_decay_steps_change_uses_current_schedule(monkeypatch):
