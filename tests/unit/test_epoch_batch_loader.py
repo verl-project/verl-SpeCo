@@ -7,10 +7,9 @@ import pytest
 import torch
 from test_standalone_batch_prepare import _contract, _sample
 
-from verl_speco.data.epoch_batching import EpochBatchConfig
+from verl_speco.data.epoch_batching import EpochBatchConfig, EpochBatchPlanner, epoch_context_limit
 from verl_speco.data.prepare import prepare_data
 from verl_speco.data.prepared_dataset import PreparedDataset
-from verl_speco.trainer.epoch_batch_loader import EpochBatchLoader
 from verl_speco.trainer.reference_feature_store import ReferenceFeatureStore
 from verl_speco.trainer.standalone_batch_prepare import prepare_standalone_cpu_batch
 from verl_speco.trainer.standalone_data import ReadyEntry
@@ -49,12 +48,10 @@ def test_epoch_assignments_use_existing_packer_and_preserve_supervision(
     dataset = PreparedDataset(output)
     store = ReferenceFeatureStore({"run_id": "run", "reference_lifetime": "persistent"})
     store.connect()
-    loader = EpochBatchLoader(
-        dataset, EpochBatchConfig(2, 20), store, num_replicas=2, block_size=4
-    )
-    assert loader.config.alignment == 4
+    config = EpochBatchConfig(2, 20, alignment=4)
+    planner = EpochBatchPlanner(dataset.lengths, config, num_replicas=2, dataset_fingerprint=dataset.fingerprint)
     for epoch in range(2):
-        plan = loader.planner.plan_epoch(epoch)
+        plan = planner.plan_epoch(epoch)
         for batch_plan in plan.batches:
             for rank, indices in enumerate(batch_plan.assignments):
                 seen = []
@@ -66,9 +63,10 @@ def test_epoch_assignments_use_existing_packer_and_preserve_supervision(
                         make_sample_key(SampleMetadata.from_dict(tag)), tag
                     )
 
-                actual = loader.prepare_batch(
-                    batch_plan, rank, resolve, pin_memory=False, streaming=streaming
-                )
+                entries = [resolve(dataset[i], epoch) for i in indices]
+                entries = [ReadyEntry(e.key, {**e.tag, "epoch_context_limit": epoch_context_limit(config)}) for e in entries]
+                actual = store.prepare_batch(entries, max_window=None, packing=True,
+                    block_size=4, max_packed_len=20, pin_memory=False, streaming=streaming)
                 expected = prepare_standalone_cpu_batch(
                     [tags[i] for i in indices],
                     contract,
@@ -146,18 +144,14 @@ def test_epoch_right_truncation_keeps_aligned_prefix_and_source_file(
     store = ReferenceFeatureStore({"run_id": "run", "reference_lifetime": "persistent"})
     store.connect()
     with pytest.warns(UserWarning, match="Right-truncating"):
-        loader = EpochBatchLoader(
-            dataset, EpochBatchConfig(1, 6), store, num_replicas=1, block_size=4
-        )
-    plan = loader.planner.plan_epoch(0).batches[0]
+        config = EpochBatchConfig(1, 6, alignment=4)
+        planner = EpochBatchPlanner(dataset.lengths, config, num_replicas=1, dataset_fingerprint=dataset.fingerprint)
+    plan = planner.plan_epoch(0).batches[0]
     assert plan.packed_tokens == (4,)
-    result = loader.prepare_batch(
-        plan,
-        0,
-        lambda *a: ReadyEntry(make_sample_key(SampleMetadata.from_dict(tag)), tag),
-        pin_memory=False,
-        streaming=streaming,
-    )
+    entry = ReadyEntry(make_sample_key(SampleMetadata.from_dict(tag)),
+                       {**tag, "epoch_context_limit": epoch_context_limit(config)})
+    result = store.prepare_batch([entry], max_window=None, packing=True, block_size=4,
+                                 max_packed_len=6, pin_memory=False, streaming=streaming)
     selected = tag["request"]["feature_positions"][:4]
     assert result["input_ids"].tolist() == [selected]
     assert result["loss_mask"].tolist() == [[0.0, 1.0, 1.0, 1.0]]

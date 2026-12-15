@@ -953,32 +953,13 @@ async def _run_standalone_draft_training_async(
     draft_config = config.actor_rollout_ref
     drafter_cfg = draft_config.rollout.drafter
     training_cfg = drafter_cfg.training
-    epoch_config = None
     if not training_cfg.get("_epoch_pipeline") and (
         training_cfg.get("num_epochs") is not None
         or training_cfg.get("max_packed_tokens") is not None
     ):
-        from verl_speco.data.epoch_batching import EpochBatchConfig
-
-        epoch_config = EpochBatchConfig.from_training(
-            training_cfg, explicit_fields=training_cfg.get("_epoch_explicit_fields", ())
+        raise ValueError(
+            "Epoch training requires the standalone Ray Producer/Consumer launcher"
         )
-        source_path = training_cfg.feature_store.get("path")
-        if source_path and Path(source_path).is_dir():
-            raise ValueError(
-                "Saved-hidden epoch training uses verl_speco.standalone_tq_training_launcher "
-                "with speco.draft_training.data_source=saved_hidden and data.train_files; "
-                "the direct prepared launcher is only for online text"
-            )
-        if (
-            scheduled_commands is not None
-            or str(training_cfg.feature_store.get("type", "")).strip().lower()
-            != "prepared"
-        ):
-            raise ValueError(
-                "Epoch training requires feature_store.type=prepared "
-                "and the direct draft_train launcher"
-            )
     resume_format = training_cfg.get("checkpoint_resume_format", "tensor")
     if not isinstance(resume_format, str) or resume_format not in {"tensor", "gzip"}:
         raise ValueError("checkpoint_resume_format must be tensor or gzip")
@@ -1303,17 +1284,6 @@ async def _run_standalone_draft_training_async(
         ):
             raise ValueError("Epoch planner and Consumer block alignment differ")
         initial_optimizer_step = int(trainer.optimizer_steps_total)
-        if epoch_config is not None:
-            from verl_speco.trainer.epoch_executor import run_prepared_epoch_training
-
-            return await run_prepared_epoch_training(
-                config,
-                trainer,
-                epoch_config,
-                rank=rank,
-                world_size=world_size,
-                trackers=standalone_trackers,
-            )
         optimizer_step = initial_optimizer_step
         last_saved_step = optimizer_step
         resume_input_path = _standalone_resume_input_path(

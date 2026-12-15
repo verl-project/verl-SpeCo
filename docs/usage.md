@@ -1,6 +1,6 @@
 # verl-SpeCo Usage Guide
 
-Last updated: 11/28/2026
+Last updated: 12/15/2026
 
 Use the version and runtime guidance below to install SpeCo and run online co-training or standalone drafter training. For the project overview and architecture, see the [README](../README.md).
 
@@ -884,6 +884,162 @@ SPECO_VLLM_ENDPOINTS='[http://<host>:<port>/v1]' \
 Directly using `/tmp/leases.sqlite` or a group-readable shared job directory is
 rejected. Create a private subdirectory instead of changing permissions on a shared directory.
 Keep unresolved journals for fencing/reconciliation before reusing their paths.
+
+### Epoch training with a token budget
+
+The Ray Producer/Consumer launcher supports epoch-based, token-budget batching
+for online text and offline `saved_hidden` data. Both use
+`speco.draft_training.data_transport=ray_reference`. This is standalone training;
+`DATA_SOURCE=online` here means requesting features from an existing target-model
+service, rather than PPO co-training.
+
+For the Qwen3-8B DSpark wrapper, set **both** `NUM_EPOCHS` and
+`MAX_PACKED_TOKENS`:
+
+```bash
+export NUM_EPOCHS=2
+export MAX_PACKED_TOKENS=8192
+export TRAIN_SEED=42
+export IN_ORDER=true
+export PREPARED_METADATA=null
+export PREPARE_NUM_WORKERS=8
+export SAVE_INTERVAL_EPOCHS=1
+export SAVE_INTERVAL_STEPS=0
+export SAVE_FINAL_CHECKPOINT=true
+
+# Online: the target feature-extraction service must already be running.
+export DATA_SOURCE=online
+export TRAIN_FILE=/data/responses.jsonl
+export MODEL_PATH=/models/target
+export SPECO_VLLM_ENDPOINTS='[http://127.0.0.1:8000/v1]'
+export DRAFT_CKPTS_DIR=/checkpoints/drafter
+bash examples/run_qwen3-8b_drafter_dspark_separate_training.sh
+```
+
+Keep the model architecture, target hidden-state capture layers, loss settings,
+and device allocation configured as in the ordinary standalone example. Online
+epoch input must contain complete prompt/response samples; regenerate responses
+before preparation if the source contains only prompts. Preparation uses the
+local tokenizer, which must match the target service.
+
+For offline training, use the same command with:
+
+```bash
+export DATA_SOURCE=saved_hidden
+export TRAIN_FILE=/data/saved_hidden
+export PREPARED_METADATA=null
+bash examples/run_qwen3-8b_drafter_dspark_separate_training.sh
+```
+
+The offline source must be a committed `standalone_raw_hidden` dataset containing
+`metadata.json`, `manifest.jsonl`, and its referenced feature files. It does not
+need a running target service. Target weights and configuration are still needed
+for training. Saved feature files remain persistent across epochs and resume.
+
+The wrapper automatically omits `max_steps` and `batch_size_per_gpu` when
+`NUM_EPOCHS` is set. Do not append explicit `training.max_steps`, `training.step`,
+`training.batch_size_per_gpu`, or Producer `max_samples` overrides in epoch mode.
+Leave `gradient_accumulation_steps=1` and `packing.enable=true`.
+Without `NUM_EPOCHS`, the wrapper retains its existing step-based behavior.
+
+| Setting | Meaning |
+| --- | --- |
+| `NUM_EPOCHS` | Number of passes over the prepared dataset. |
+| `MAX_PACKED_TOKENS` | Maximum packed context tokens per rank per training batch, including block-alignment padding. |
+| `TRAIN_SEED` | Seed for the scheduler's epoch-specific sample permutation and deterministic training-step RNG. |
+| `IN_ORDER=true` | Publish complete local batches in planned order. |
+| `IN_ORDER=false` | Publish complete local batches as they become ready within an epoch; assign them to ranks at dispatch time. |
+| `PREPARED_METADATA` | Existing prepared directory; `null` enables automatic preparation or cache reuse. |
+| `PREPARE_NUM_WORKERS` | Parallel tokenizer processes for online preparation. |
+| `SAVE_INTERVAL_EPOCHS` | Save every N completed epochs; `0` disables epoch-triggered saves. |
+
+The scheduler constructs local batches from prepared sample lengths. A local
+batch is not permanently assigned to a rank. An incomplete final set of local
+batches is dropped so every training rank has work. The final optimizer-step
+count is derived from these plans; it is not a fixed samples-per-rank count.
+
+#### Manual and automatic preparation
+
+To prepare online data manually:
+
+```bash
+python tools/prepare_data.py /data/responses.jsonl \
+  --mode online \
+  --tokenizer /models/target \
+  --output /data/responses_prepared \
+  --max-sequence-length 8192 \
+  --num-workers 8 \
+  --algorithm DSPARK \
+  --block-size 8
+```
+
+For saved hidden states:
+
+```bash
+python tools/prepare_data.py /data/saved_hidden \
+  --mode saved_hidden \
+  --output /data/saved_hidden_prepared \
+  --max-sequence-length 8192 \
+  --algorithm DSPARK \
+  --block-size 8
+```
+
+Set `--block-size` to the actual drafter training block size. Run
+`python tools/prepare_data.py --help` for all options. Preparation writes
+`metadata.json`, `samples.jsonl`, and `index.jsonl` into the output directory.
+It stores token requests and lengths, not a second copy of hidden-state tensors;
+offline training still needs the original feature files.
+
+To train with that output:
+
+```bash
+export PREPARED_METADATA=/data/responses_prepared
+# Use /data/saved_hidden_prepared for the offline example.
+bash examples/run_qwen3-8b_drafter_dspark_separate_training.sh
+```
+
+With `PREPARED_METADATA=null`, startup prepares automatically into
+`<source-name>_prepared` next to the source, or reuses an existing compatible
+cache. The training configuration `prepared_cache_dir` can select another output
+directory. Automatic preparation derives the preprocessing settings from the
+Producer configuration, including `PRODUCER_MAX_SEQUENCE_LENGTH`.
+
+The preparation length limit applies to each sample's prompt and response
+combined. Longer samples are right-truncated; samples with insufficient remaining
+supervision are filtered out. Existing prepared data owns its saved token window:
+changing the current Producer truncation limit does not reprocess that directory.
+Choose a new output directory to apply different preparation settings. Online
+training still checks tokenizer/template compatibility.
+
+`max_packed_tokens` is a separate batch budget. If a prepared sample exceeds it,
+training uses the largest right-truncated context prefix that fits after block
+alignment. Prefer preparing with a suitable per-sample limit so that truncating
+to the batch budget does not remove the answer's supervision.
+
+#### Epoch checkpoints and resume
+
+With `SAVE_INTERVAL_EPOCHS=1`, completed epoch checkpoints are named `epoch1`,
+`epoch2`, and so on. Checkpoints triggered mid-epoch by `SAVE_INTERVAL_STEPS`
+retain the `draft_step_<step>` names. Keep the entire checkpoint directory,
+including optimizer state and standalone resume metadata.
+
+Resume through the same wrapper:
+
+```bash
+export DRAFTER_PATH=/checkpoints/drafter/epoch1
+export NUM_EPOCHS=2
+export MAX_PACKED_TOKENS=8192
+export PREPARED_METADATA=/data/responses_prepared
+bash examples/run_qwen3-8b_drafter_dspark_separate_training.sh
+```
+
+`NUM_EPOCHS` is the total target, not the number of additional epochs. Keep the
+prepared dataset, seed, token budget, rank topology, and `IN_ORDER` setting
+consistent with the checkpoint. Resume uses consumed occurrence IDs, including
+noncontiguous IDs from out-of-order publication, to avoid repeating committed
+local batches. Online features not covered by the checkpoint may be requested
+again. Training logs include `epoch` and `epoch_batch`; `local_batch` may move
+backward when `IN_ORDER=false`.
 
 ## Configuration
 

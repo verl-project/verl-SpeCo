@@ -89,7 +89,6 @@ actor_rollout_ref:
         prepare_num_workers: 8
         prepare_trust_remote_code: false
         prepare_token_config: {}
-        epoch_feature_concurrency: 8
         save_interval_steps: 100
         # Save on the last global batch of every N epochs; 0 disables.
         save_interval_epochs: 0

@@ -12,8 +12,8 @@ from verl_speco.standalone_ray_runtime import (
     _accept_reference_entries,
     _release_reference_entries,
 )
-from verl_speco.trainer.scheduler.saved_epoch_pipeline import (
-    configure_saved_epoch_pipeline,
+from verl_speco.trainer.scheduler.epoch_pipeline import (
+    configure_epoch_pipeline,
 )
 
 
@@ -48,7 +48,7 @@ def configure(dataset, tmp_path, replicas=2, budget=8):
             },
         }
     )
-    return producer, consumer, configure_saved_epoch_pipeline(producer, consumer, [])
+    return producer, consumer, configure_epoch_pipeline(producer, consumer, [])
 
 
 def test_saved_epoch_producer_shared_ready_path_and_resume(dataset, tmp_path):
@@ -292,7 +292,7 @@ def test_epoch_cli_composition_uses_scheduler_budget_and_rejects_step_limits(
         [o.lstrip("+") for o in commands.consumer_overrides]
     )
     assert producer.speco.standalone_tq_producer.max_samples == 0
-    schedule = configure_saved_epoch_pipeline(
+    schedule = configure_epoch_pipeline(
         producer, consumer, commands.consumer_overrides
     )
     assert len(schedule.batches) == 3
@@ -309,7 +309,7 @@ def test_epoch_fresh_drafter_uses_training_block_size(dataset, tmp_path, draft_p
     consumer.actor_rollout_ref.rollout.drafter.speculative_algorithm = "DSPARK"
     consumer.actor_rollout_ref.rollout.drafter.training.dspark_block_size = 8
     consumer.actor_rollout_ref.rollout.drafter.training.max_packed_tokens = 16
-    schedule = configure_saved_epoch_pipeline(producer, consumer, [])
+    schedule = configure_epoch_pipeline(producer, consumer, [])
     assert schedule.planner.config.alignment == 8
 
 
@@ -348,7 +348,7 @@ def test_offline_manual_metadata_uses_prepared_window(dataset, tmp_path):
     )
     producer.speco.standalone_tq_producer.min_supervised_tokens = 3
     producer.speco.standalone_tq_producer.max_sequence_length = 1
-    reused = configure_saved_epoch_pipeline(producer, consumer, [])
+    reused = configure_epoch_pipeline(producer, consumer, [])
     assert reused.dataset.lengths == schedule.dataset.lengths
     assert reused.dataset.fingerprint == schedule.dataset.fingerprint
 
@@ -360,6 +360,6 @@ def test_offline_auto_cache_uses_prepared_window(dataset, tmp_path):
     training.prepared_cache_dir = str(schedule.dataset.root)
     producer.speco.standalone_tq_producer.max_sequence_length = 1
     producer.speco.standalone_tq_producer.min_supervised_tokens = 999
-    reused = configure_saved_epoch_pipeline(producer, consumer, [])
+    reused = configure_epoch_pipeline(producer, consumer, [])
     assert reused.dataset.lengths == schedule.dataset.lengths
     assert reused.dataset.fingerprint == schedule.dataset.fingerprint

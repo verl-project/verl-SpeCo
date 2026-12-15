@@ -632,3 +632,44 @@ def test_fresh_dsv4_epoch_uses_backend_block_default(tmp_path, monkeypatch):
         config.actor_rollout_ref.rollout.drafter.speculative_algorithm = "DSV4_DSPARK"
     schedule = configure_epoch_pipeline(producer, consumer, [])
     assert schedule.planner.config.alignment == 6
+
+
+def test_epoch_pipeline_identity_stays_compatible_with_existing_checkpoints(tmp_path, monkeypatch):
+    import hashlib
+    from dataclasses import asdict
+
+    _, _, pipeline = setup(tmp_path, monkeypatch)
+    planner = pipeline.planner
+    base = hashlib.sha256(json.dumps({
+        "planner": planner.version,
+        "dataset": planner.dataset_fingerprint,
+        "config": asdict(planner.config),
+        "replicas": planner.num_replicas,
+        "total_steps": planner.total_optimizer_steps(),
+    }, sort_keys=True).encode()).hexdigest()
+    expected = hashlib.sha256(json.dumps({
+        "base": base, "local_batch_policy": 2, "in_order": pipeline.in_order,
+    }, sort_keys=True).encode()).hexdigest()
+    assert pipeline.identity == expected
+    completed = set(range(pipeline.offsets[1]))
+    metadata = {"training_plan": {"epoch_pipeline_identity": expected}, "optimizer_step": 1}
+    remaining = list(pipeline.publications(completed, metadata))
+    assert {sequence for sequence, _ in remaining} == set(range(pipeline.offsets[1], pipeline.offsets[-1]))
+
+
+def test_pipeline_constructs_each_epoch_plan_once(tmp_path, monkeypatch):
+    from verl_speco.data.epoch_batching import EpochBatchPlanner
+    from verl_speco.trainer.scheduler.epoch_pipeline import EpochReferencePipeline
+
+    _, _, original = setup(tmp_path, monkeypatch)
+    plan_epoch = EpochBatchPlanner.plan_epoch
+    calls = []
+
+    def counted(self, epoch):
+        calls.append(epoch)
+        return plan_epoch(self, epoch)
+
+    monkeypatch.setattr(EpochBatchPlanner, "plan_epoch", counted)
+    pipeline = EpochReferencePipeline(original.recipe)
+    assert calls == list(range(pipeline.planner.config.num_epochs))
+    assert pipeline.identity == original.identity

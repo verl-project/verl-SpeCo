@@ -14,7 +14,6 @@ from verl_speco.data.epoch_batching import (
     epoch_context_limit,
 )
 from verl_speco.data.prepared_dataset import PreparedDataset
-from verl_speco.trainer.scheduler.epoch_scheduler import StandaloneEpochScheduler
 
 
 class EpochReferencePipeline:
@@ -29,7 +28,23 @@ class EpochReferencePipeline:
             dataset_fingerprint=self.dataset.fingerprint,
         )
         self.in_order = recipe.get("in_order", True)
-        base_identity = StandaloneEpochScheduler(self.planner).identity
+        self.batches = tuple(
+            batch
+            for epoch in range(config.num_epochs)
+            for batch in self.planner.plan_epoch(epoch).batches
+        )
+        base_identity = hashlib.sha256(
+            json.dumps(
+                {
+                    "planner": self.planner.version,
+                    "dataset": self.planner.dataset_fingerprint,
+                    "config": asdict(self.planner.config),
+                    "replicas": self.planner.num_replicas,
+                    "total_steps": len(self.batches),
+                },
+                sort_keys=True,
+            ).encode()
+        ).hexdigest()
         self.identity = hashlib.sha256(
             json.dumps(
                 {
@@ -40,11 +55,6 @@ class EpochReferencePipeline:
                 sort_keys=True,
             ).encode()
         ).hexdigest()
-        self.batches = tuple(
-            batch
-            for epoch in range(config.num_epochs)
-            for batch in self.planner.plan_epoch(epoch).batches
-        )
         self.epoch_batch_counts = Counter(batch.epoch for batch in self.batches)
         self.offsets = [0]
         for batch in self.batches:
@@ -131,13 +141,6 @@ class EpochReferencePipeline:
             "epoch_batch": batch.batch_index + 1,
             "epoch_batches": self.epoch_batch_counts[batch.epoch],
         }
-
-    def batch_size(self, step):
-        return (
-            self.offsets[step + 1] - self.offsets[step]
-            if step < len(self.batches)
-            else 1
-        )
 
     def assignments(self, step, entries):
         epoch = self.batches[step].epoch

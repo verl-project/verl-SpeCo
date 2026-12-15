@@ -841,9 +841,9 @@ async def _publish_saved_hidden(
     )
     epoch_recipe = training_cfg.get("_epoch_pipeline")
     if epoch_recipe:
-        from verl_speco.trainer.scheduler.saved_epoch_pipeline import SavedEpochPipeline
+        from verl_speco.trainer.scheduler.epoch_pipeline import EpochReferencePipeline
 
-        prepared_schedule = SavedEpochPipeline(epoch_recipe)
+        prepared_schedule = EpochReferencePipeline(epoch_recipe)
         prepared_indices = {
             e["sample_id"]: i for i, e in enumerate(prepared_schedule.dataset.entries)
         }
