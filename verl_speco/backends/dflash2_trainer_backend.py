@@ -365,6 +365,7 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
             )
         draft_model.load_embedding(target_model_path)
         draft_model.freeze_embedding()
+        self._configure_decoder_checkpointing(draft_model)
 
         self.target_lm_head = self._build_target_lm_head(
             target_model_path, target_hf_config
