@@ -1139,6 +1139,7 @@ async def _run_standalone_draft_training_async(
         ),
         data_parallel_process_group=None,
         backend=backend,
+        rebuild_lr_scheduler_on_resume=True,
     )
     if lease_snapshot_provider is not None:
         trainer._standalone_lease_snapshot_provider = lease_snapshot_provider

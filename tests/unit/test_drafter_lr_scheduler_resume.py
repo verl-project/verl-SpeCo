@@ -57,10 +57,12 @@ def _build_trainer(
     standalone=True,
     load_optimizer=None,
     setup_optimizer=None,
+    restored_optimizer_step=None,
 ):
     trainer = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
+    trainer._standalone_training_plan = {"world_size": 1}
     if standalone:
-        trainer._standalone_training_plan = {"world_size": 1}
+        trainer._rebuild_lr_scheduler_on_resume = True
     trainer.rollout_dp_rank = 0
     trainer.pad_token_id = 0
     trainer.runtime_device = torch.device("cpu")
@@ -113,7 +115,9 @@ def _build_trainer(
     )
     trainer._apply_pending_target_lm_head_weight = lambda: None
     restored = {
-        "optimizer_steps_total": resume_steps,
+        "optimizer_steps_total": (
+            resume_steps if restored_optimizer_step is None else restored_optimizer_step
+        ),
         "training_steps": resume_steps,
         "lr_scheduler": scheduler_state,
     }
@@ -442,6 +446,17 @@ def test_epoch_mismatch_fails_loud(monkeypatch):
     checkpoint = {"last_epoch": 50}
     with pytest.raises(RuntimeError, match="does not match"):
         _build_trainer(monkeypatch, current, 100, checkpoint)
+
+
+def test_trainer_step_conflict_takes_precedence_over_scheduler_epoch(monkeypatch):
+    current = {"lr_scheduler_type": "linear", "lr_decay_steps": 100}
+    with pytest.raises(
+        RuntimeError,
+        match="trainer state mismatch for optimizer_steps_total: metadata=20 optimizer_checkpoint=21",
+    ):
+        _build_trainer(
+            monkeypatch, current, 20, {"last_epoch": 21}, restored_optimizer_step=21
+        )
 
 
 @pytest.mark.parametrize("step,epoch", [(100, "abc"), (20, 20.9), (1, True)])

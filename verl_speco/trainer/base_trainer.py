@@ -642,6 +642,8 @@ class DrafterBaseTrainer:
     _standalone_input_identity: dict[str, Any] | None
     _standalone_input_fingerprint_provider: Callable[[], dict[str, Any]]
 
+    _rebuild_lr_scheduler_on_resume = False
+
     def __init__(
         self,
         config,
@@ -651,8 +653,11 @@ class DrafterBaseTrainer:
         backend,
         training_process_group=None,
         data_parallel_process_group=None,
+        *,
+        rebuild_lr_scheduler_on_resume: bool = False,
     ):
         self.config = config
+        self._rebuild_lr_scheduler_on_resume = rebuild_lr_scheduler_on_resume
         self.world_size = world_size
         self.rollout_dp_rank = rollout_dp_rank
         self.backend = backend
@@ -2055,14 +2060,13 @@ class DrafterBaseTrainer:
         with open_dict(drafter_train_config):
             drafter_train_config["_resume_optimizer_steps"] = resume_optimizer_steps
 
-        # Only the standalone launcher sets a training plan before activation.
-        standalone_resume = getattr(self, "_standalone_training_plan", None) is not None
+        rebuild_scheduler = self._rebuild_lr_scheduler_on_resume
         self.optimizer = self.backend.setup_optimizer(self.model, drafter_train_config)
         restored_trainer_state = None
         restored_optimizer_lrs = None
         if resume_enabled and resume_metadata.get("optimizer") is not None:
             configured_options = None
-            if standalone_resume:
+            if rebuild_scheduler:
                 standalone_metadata = read_standalone_resume_metadata(spec_model_path)
                 saved_plan = (standalone_metadata or {}).get("training_plan") or {}
                 if "recipe" not in saved_plan:
@@ -2081,7 +2085,7 @@ class DrafterBaseTrainer:
                     ]
             configured_base_lrs = (
                 [param_group["lr"] for param_group in self.optimizer.param_groups]
-                if standalone_resume
+                if rebuild_scheduler
                 else None
             )
             restored_trainer_state = self._load_optimizer_checkpoint(
@@ -2123,32 +2127,36 @@ class DrafterBaseTrainer:
                         "using current values: %s",
                         ", ".join(differences),
                     )
-        self.lr_scheduler = self.backend.setup_scheduler(
-            self.optimizer, drafter_train_config
-        )
         if restored_trainer_state is not None:
-            scheduler_state = restored_trainer_state.get("lr_scheduler")
-            has_scheduler_state = isinstance(scheduler_state, dict)
-            if self.lr_scheduler is not None and (
-                standalone_resume or has_scheduler_state
+            for key, expected in (
+                ("optimizer_steps_total", resume_optimizer_steps),
+                ("training_steps", resume_training_steps),
             ):
-                if standalone_resume:
-                    # Standalone already initialized the scheduler on the
-                    # configured curve at the restored optimizer step.
-                    restored_epoch = (
-                        self._restore_lr_scheduler_epoch(scheduler_state)
-                        if has_scheduler_state
-                        else None
+                restored_value = int(restored_trainer_state.get(key, expected) or 0)
+                if restored_value != expected:
+                    raise RuntimeError(
+                        f"Drafter checkpoint trainer state mismatch for {key}: "
+                        f"metadata={expected} optimizer_checkpoint={restored_value}"
                     )
-                    current_epoch = self.lr_scheduler.last_epoch
-                    if restored_epoch is not None and restored_epoch != current_epoch:
-                        raise RuntimeError(
-                            "Drafter checkpoint lr_scheduler.last_epoch does not match "
-                            f"optimizer_steps_total: scheduler={restored_epoch} "
-                            f"expected={current_epoch}"
-                        )
-                else:
-                    self.lr_scheduler.load_state_dict(scheduler_state)
+        scheduler_state = (
+            restored_trainer_state.get("lr_scheduler")
+            if restored_trainer_state is not None
+            else None
+        )
+        if rebuild_scheduler:
+            self.lr_scheduler = self._build_resumed_lr_scheduler(
+                drafter_train_config, scheduler_state
+            )
+        else:
+            self.lr_scheduler = self.backend.setup_scheduler(
+                self.optimizer, drafter_train_config
+            )
+            if self.lr_scheduler is not None and isinstance(scheduler_state, dict):
+                self.lr_scheduler.load_state_dict(scheduler_state)
+        if restored_trainer_state is not None:
+            if self.lr_scheduler is not None and (
+                rebuild_scheduler or isinstance(scheduler_state, dict)
+            ):
                 restored_optimizer_lrs = [
                     float(lr) for lr in self.lr_scheduler.get_last_lr()
                 ]
@@ -2163,16 +2171,6 @@ class DrafterBaseTrainer:
                     strict=True,
                 ):
                     param_group["lr"] = restored_lr
-            for key, expected in (
-                ("optimizer_steps_total", resume_optimizer_steps),
-                ("training_steps", resume_training_steps),
-            ):
-                restored_value = int(restored_trainer_state.get(key, expected) or 0)
-                if restored_value != expected:
-                    raise RuntimeError(
-                        f"Drafter checkpoint trainer state mismatch for {key}: "
-                        f"metadata={expected} optimizer_checkpoint={restored_value}"
-                    )
         self.optimizer_steps_total = resume_optimizer_steps
         self.training_steps = resume_training_steps
         buffer_state_file = (
@@ -2843,6 +2841,19 @@ class DrafterBaseTrainer:
                     exc,
                 )
         return manifest
+
+    def _build_resumed_lr_scheduler(self, training_config, scheduler_state):
+        """Build the effective LR schedule at the validated optimizer step."""
+        scheduler = self.backend.setup_scheduler(self.optimizer, training_config)
+        if scheduler is not None and isinstance(scheduler_state, dict):
+            restored_epoch = self._restore_lr_scheduler_epoch(scheduler_state)
+            if restored_epoch is not None and restored_epoch != scheduler.last_epoch:
+                raise RuntimeError(
+                    "Drafter checkpoint lr_scheduler.last_epoch does not match "
+                    f"optimizer_steps_total: scheduler={restored_epoch} "
+                    f"expected={scheduler.last_epoch}"
+                )
+        return scheduler
 
     @staticmethod
     def _restore_lr_scheduler_epoch(scheduler_state: dict[str, Any]) -> int | None:
