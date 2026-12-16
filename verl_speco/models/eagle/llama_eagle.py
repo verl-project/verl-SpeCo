@@ -125,20 +125,25 @@ def _is_pure_causal_attention_mask(
 ) -> bool:
     if attention_mask is None:
         return True
-    if attention_mask.ndim < 2:
+    if attention_mask.ndim not in (2, 3, 4):
         return False
-    if attention_mask.shape[-2] not in (1, q_len):
+    if attention_mask.shape[-2:] != (q_len, q_len):
         return False
-    if attention_mask.shape[-1] != q_len:
-        return False
-    if attention_mask.dtype == torch.bool:
-        allowed = attention_mask
-    else:
-        allowed = attention_mask == 0
     causal = torch.ones(
         (q_len, q_len), dtype=torch.bool, device=attention_mask.device
     ).tril()
-    return torch.equal(allowed, causal.expand_as(allowed))
+    lower = causal.expand_as(attention_mask)
+    if attention_mask.dtype == torch.bool:
+        return torch.equal(attention_mask, lower)
+    if not torch.is_floating_point(attention_mask):
+        return False
+    masked_value = torch.finfo(attention_mask.dtype).min
+    matches_causal = torch.where(
+        lower,
+        attention_mask == 0,
+        attention_mask <= masked_value,
+    )
+    return bool(matches_causal.all())
 
 
 # Copied from transformers.models.bart.modeling_bart._make_causal_mask
@@ -1071,6 +1076,9 @@ class LlamaFlashAttention(LlamaAttention):
         - hidden_states: input hidden states
         - position_ids: position ids
         - attention_mask: only pure causal masks use flash; others fall back to SDPA
+        - attention_mask_is_causal_only: optional precomputed mask classification
+          from LlamaForCausalLMEagle3.forward; direct callers leave it None and
+          pay the one-time mask probe.
     """
 
     def forward(

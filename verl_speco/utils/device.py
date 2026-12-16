@@ -31,12 +31,19 @@ __all__ = [
 
 def accelerator_type() -> str:
     """Return the current accelerator backend type without assuming one vendor."""
-    try:
-        device = torch.accelerator.current_accelerator()
-    except (AttributeError, RuntimeError):
-        device = None
-    if device is not None:
-        return str(getattr(device, "type", device))
+    accelerator = getattr(torch, "accelerator", None)
+    if accelerator is not None:
+        try:
+            is_available = bool(accelerator.is_available())
+        except (AttributeError, RuntimeError):
+            is_available = False
+        if is_available:
+            try:
+                device = accelerator.current_accelerator()
+            except (AttributeError, RuntimeError):
+                device = None
+            if device is not None:
+                return str(getattr(device, "type", device))
     npu = getattr(torch, "npu", None)
     if npu is not None and callable(getattr(npu, "is_available", None)):
         try:

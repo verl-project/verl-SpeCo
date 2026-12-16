@@ -179,6 +179,22 @@ def test_eagle3_pure_causal_mask_probe() -> None:
     padded[:, :, :, 2:] = torch.finfo(torch.float32).min
     assert not _is_pure_causal_attention_mask(padded, q_len)
 
+    neg_inf = torch.zeros((q_len, q_len), dtype=torch.float32)
+    upper = torch.triu(torch.ones(q_len, q_len, dtype=torch.bool), diagonal=1)
+    neg_inf = neg_inf.masked_fill(upper, float("-inf"))
+    assert _is_pure_causal_attention_mask(neg_inf, q_len)
+
+    finite_bias = torch.zeros((q_len, q_len), dtype=torch.float32)
+    finite_bias = finite_bias.masked_fill(upper, -1.0)
+    assert not _is_pure_causal_attention_mask(finite_bias, q_len)
+
+    for non_standard in (
+        torch.zeros((2, 1, 1, q_len), dtype=torch.float32),
+        torch.zeros((1, q_len), dtype=torch.float32),
+        torch.zeros((q_len, q_len), dtype=torch.int64),
+    ):
+        assert not _is_pure_causal_attention_mask(non_standard, q_len)
+
 
 def test_eagle3_fa_pure_causal_path_skips_mask_probe(monkeypatch) -> None:
     torch = pytest.importorskip("torch")
