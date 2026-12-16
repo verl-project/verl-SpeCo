@@ -343,6 +343,16 @@ class GeneralParser(Parser):
                 # template. A template error for a present template must not be
                 # swallowed: it usually means the data/template contract is
                 # broken and silently generating different text hides it.
+                if tool or any(
+                    message.get("role") == "tool" or message.get("tool_calls")
+                    for message in messages
+                ):
+                    warnings.warn(
+                        "Tokenizer does not have a chat_template and cannot "
+                        "render tools/tool_calls/tool messages; skipping "
+                        "tool-use conversation."
+                    )
+                    return None
                 warnings.warn(
                     "Tokenizer does not have a chat_template, using fallback rendering."
                 )

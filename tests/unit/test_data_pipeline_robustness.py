@@ -138,6 +138,103 @@ def test_empty_conversations_are_skipped() -> None:
     assert results["input_ids"] == []
 
 
+def test_default_tools_processes_all_conversations() -> None:
+    tokenizer = _ChatTokenizer()
+    results = preprocess_conversations(
+        tokenizer,
+        [
+            [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+            ],
+            [
+                {"role": "user", "content": "bye"},
+                {"role": "assistant", "content": "goodbye"},
+            ],
+        ],
+        TEMPLATE_REGISTRY.get("qwen"),
+        max_length=128,
+    )
+
+    assert len(results["input_ids"]) == 2
+    assert len(results["loss_mask"]) == 2
+    assert len(results["attention_mask"]) == 2
+
+
+@pytest.mark.parametrize(
+    "conversation,tool",
+    [
+        (
+            [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+            ],
+            [{"type": "function", "function": {"name": "lookup"}}],
+        ),
+        (
+            [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": "calling",
+                    "tool_calls": [
+                        {
+                            "id": "call-1",
+                            "type": "function",
+                            "function": {"name": "lookup", "arguments": "{}"},
+                        }
+                    ],
+                },
+            ],
+            None,
+        ),
+        (
+            [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "calling"},
+                {"role": "tool", "content": "tool result"},
+            ],
+            None,
+        ),
+    ],
+)
+def test_fallback_rendering_skips_tool_semantics(conversation, tool) -> None:
+    from verl_speco.data.parse import GeneralParser
+
+    tokenizer = _ChatTokenizer()
+    tokenizer.chat_template = None
+    parser = GeneralParser(tokenizer, TEMPLATE_REGISTRY.get("qwen"))
+
+    with pytest.warns(UserWarning, match="tool"):
+        parsed = parser.parse(
+            conversation,
+            max_length=256,
+            tool=tool or [],
+        )
+    assert parsed is None
+
+
+def test_fallback_rendering_still_handles_plain_conversations() -> None:
+    from verl_speco.data.parse import GeneralParser
+
+    tokenizer = _ChatTokenizer()
+    tokenizer.chat_template = None
+    parser = GeneralParser(tokenizer, TEMPLATE_REGISTRY.get("qwen"))
+
+    with pytest.warns(UserWarning, match="fallback rendering"):
+        parsed = parser.parse(
+            [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+            ],
+            max_length=256,
+        )
+    assert parsed is not None
+    input_ids, loss_mask = parsed
+    assert len(input_ids) > 0
+    assert int(loss_mask.sum().item()) > 0
+
+
 def test_preformatted_dataset_accepts_native_tools_column() -> None:
     from datasets import Dataset
 

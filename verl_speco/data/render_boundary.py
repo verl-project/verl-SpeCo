@@ -138,7 +138,7 @@ def _post_json(url: str, body: Mapping[str, Any], timeout: float) -> dict:
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as error:
         detail = error.read().decode("utf-8", errors="replace")
-        if error.code in {404, 405} or (
+        if error.code in {401, 403, 404, 405} or (
             error.code == 400 and "max_tokens must be at least 1" in detail
         ):
             raise RenderRouteError(

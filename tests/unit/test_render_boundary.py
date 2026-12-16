@@ -139,8 +139,10 @@ def test_render_conversation_client_missing_token_ids(monkeypatch) -> None:
         )
 
 
-@pytest.mark.parametrize("status_code", [404, 405])
-def test_render_route_errors_are_not_silently_rewritten(monkeypatch, status_code) -> None:
+@pytest.mark.parametrize("status_code", [401, 403, 404, 405])
+def test_render_route_errors_are_not_silently_rewritten(
+    monkeypatch, status_code
+) -> None:
     import urllib.error
 
     def fake_urlopen(request, timeout):
