@@ -469,6 +469,17 @@ def _standalone_recipe(
         selected["num_cycles"] = float(0.5 if cycles is None else cycles)
     if scheduler in {"linear", "linear_decay"} and "lr_decay_steps" not in training_cfg:
         selected["step"] = int(training_cfg.get("step", 0) or 0)
+    # Preserve the recipe of checkpoints predating the opt-in planner.
+    if selected.get("packing"):
+        packing = dict(selected["packing"])
+        for key, default in (
+            ("cost_aware", False),
+            ("lookahead_steps", 1),
+            ("static_buckets", []),
+        ):
+            if packing.get(key) == default:
+                packing.pop(key)
+        selected["packing"] = packing
     if training_cfg.get("reference_owned_windows", False):
         selected["reference_owned_windows"] = True
     feature_store = training_cfg.get("feature_store") or {}
@@ -1538,6 +1549,7 @@ async def _run_standalone_draft_training_async(
                         )
                     ),
                     max_packed_len=int(packing_cfg.get("max_packed_len", 0) or 0),
+                    static_buckets=tuple(packing_cfg.get("static_buckets", ())),
                     streaming=streaming_prepare,
                     max_output_bytes=tq_cfg.get("consumer_prefetch_batch_bytes", 0),
                 )
@@ -1910,6 +1922,7 @@ async def _run_standalone_draft_training_async(
                     packing=prepare_batch.keywords["packing"],
                     packing_block_size=prepare_batch.keywords["block_size"],
                     max_packed_len=prepare_batch.keywords["max_packed_len"],
+                    static_buckets=prepare_batch.keywords["static_buckets"],
                     node_ranks_per_host=node_ranks_per_host,
                 )
                 batch["_speco_token_counts"] = token_counts
@@ -2029,6 +2042,9 @@ async def _run_standalone_draft_training_async(
             if training_events is not None and rank == 0:
                 event = {
                     "kind": "training_metrics",
+                    "plan_id": (
+                        tq_local_batch.plan_id if tq_local_batch is not None else None
+                    ),
                     "step": optimizer_step,
                     "metrics": tracking_metrics,
                 }
@@ -4484,6 +4500,7 @@ async def _execute_owned_reference_batch(
     packing=False,
     packing_block_size=None,
     max_packed_len=0,
+    static_buckets=(),
     node_ranks_per_host=0,
     source_payload_safe=False,
 ):
@@ -4522,6 +4539,7 @@ async def _execute_owned_reference_batch(
         packing=packing,
         packing_block_size=packing_block_size,
         max_packed_len=max_packed_len,
+        static_buckets=static_buckets,
         hidden_states_store=getattr(store, "hidden_states_store", None),
         node_context=(
             {
@@ -4568,6 +4586,7 @@ async def _owned_reference_training_step(
     packing=False,
     packing_block_size=None,
     max_packed_len=0,
+    static_buckets=(),
     node_context=None,
     hidden_states_store=None,
 ):
@@ -4614,6 +4633,7 @@ async def _owned_reference_training_step(
             packing=packing,
             packing_block_size=packing_block_size,
             max_packed_len=max_packed_len,
+            static_buckets=static_buckets,
             vocabulary=vocabulary,
             hidden_states_store=hidden_states_store,
         )

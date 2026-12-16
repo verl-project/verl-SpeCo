@@ -561,6 +561,67 @@ chat-message prompt; string prompts with `tools` are rejected. Non-Parquet files
 with other extensions, including files without
 an extension, retain line-by-line JSONL parsing and its per-record error policy.
 
+For standalone DSpark with `ray_reference` and `packing.enable=true`, append
+these optional overrides to the example command above. All three options
+default to the existing FIFO, dynamic-width behavior.
+
+```bash
+  actor_rollout_ref.rollout.drafter.training.packing.cost_aware=true \
+  actor_rollout_ref.rollout.drafter.training.packing.lookahead_steps=4 \
+  'actor_rollout_ref.rollout.drafter.training.packing.static_buckets=[4096,8192,16384,32768]'
+```
+
+- Start with `cost_aware=true` alone to rebalance ranks within each global
+  batch. The scheduler estimates packed work from aligned context, physical
+  anchor slots, document-local history and supervised label prefixes. It
+  prefers assignments that avoid anchor overflow and compares the resulting
+  packed shapes against FIFO. Starting from the better feasible assignment,
+  it tries up to 256 document swaps across rank batches in the window.
+  Each accepted change must improve at least one metric without increasing
+  the sum of per-step maximum costs or padded slots, or reducing complete
+  anchors or total valid anchors (including partial blocks at the row end).
+- `lookahead_steps` defaults to 1. Larger values require cost-aware scheduling
+  and permit regrouping across that many complete ready updates. The window
+  shrinks when supply is low or the step budget runs out. No extra feature
+  reads are issued for planning. Arrival timing can affect grouping. Resume
+  skips consumed occurrences and replans outstanding work.
+- `static_buckets` defaults to an empty list. Widths must increase strictly
+  and be positive multiples of the DSpark block size. A positive
+  `max_packed_len` must name a bucket when static widths are enabled.
+  With static widths and no explicit cap, the largest bucket caps each row.
+  Dynamic packing retains the existing ordered multi-row behavior. Whole documents spill into
+  extra rows of the same width. A single oversized document raises an error.
+  Budget memory for the row count times the width, including padding.
+
+The driver logs one planning record per window. The first update in each
+window also reports these metrics to the training tracker under `planner/`.
+
+- `configured_lookahead_steps`, `available_steps` and `actual_lookahead_steps`
+  distinguish the requested depth, ready batches and selected window size.
+- `reorder_rate` and `fallback_rate` are cumulative fractions of windows.
+  A fallback means a rejected greedy proposal with no improving swap.
+  Equal-score proposals left in FIFO order count as neither. `swaps` counts
+  accepted exchanges in this window.
+- `anchor_coverage` measures the fraction of complete candidate anchors
+  retained after row caps. `anchor_overflow` counts the rest. `valid_anchors`
+  includes partial blocks. `padding_ratio` measures extra bucket padding
+  as a fraction of physical slots after block alignment. Compare these
+  counts and padding with their `_before` values for FIFO.
+- `shape_count` counts distinct (rows, width) pairs. `cost_before` and
+  `cost_after` use estimated work units. `plan_time_ms` measures CPU planning
+  time for the whole window.
+
+For complete batches, cost-aware placement takes precedence over
+`speco.draft_training.scheduler.balance_by_tokens`. Partial tails keep
+the configured tail policy and rank assignment. Static widths also apply
+to streaming preparation and owned-window sampling. The driver reports
+`tokens/pipeline_source_per_second` separately at normal completion.
+
+Regrouping changes which documents share each row's anchor budget. Extra rows
+also increase physical anchor slots. Compare supervised tokens per second,
+loss and acceptance alongside step latency. These options do not freeze
+random anchors or guarantee identical optimizer trajectories.
+
 Streaming standalone training runs the Producer as a Ray actor and the Consumer
 as a Ray WorkerGroup. `speco.draft_training.data_transport=ray_reference` is the
 default: the scheduler assigns hidden-state references to Consumers. Set

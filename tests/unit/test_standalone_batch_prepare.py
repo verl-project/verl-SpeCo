@@ -731,9 +731,9 @@ def test_owned_anchor_sampling_preserves_padded_batch_rng_and_windows(tmp_path, 
         assert torch.equal(part["hidden_states"][0], full["hidden_states"][row, a:b])
 
 
-@pytest.mark.parametrize("max_packed_len", [0, 12])
+@pytest.mark.parametrize("max_packed_len,static_buckets", [(0, ()), (12, ()), (12, (12, 24))])
 @pytest.mark.parametrize("packing_block_size", [2, 3])
-def test_owned_anchor_sampling_matches_packed_rows(tmp_path, max_packed_len, packing_block_size):
+def test_owned_anchor_sampling_matches_packed_rows(tmp_path, max_packed_len, packing_block_size, static_buckets):
     from verl_speco.backends.dspark_trainer_backend import DSparkTrainingModel
     from verl_speco.trainer.base_trainer import DrafterBaseTrainer
     from verl_speco.trainer.standalone_batch_prepare import sample_owned_anchor_windows, prepare_owned_anchor_window
@@ -741,7 +741,7 @@ def test_owned_anchor_sampling_matches_packed_rows(tmp_path, max_packed_len, pac
     tags = [_sample(tmp_path, contract, length=length, index=index)[0]
             for index, length in enumerate((5, 3, 4, 7))]
     full = prepare_standalone_cpu_batch(tags, contract, pin_memory=False, streaming=True, packing=True,
-                                         block_size=packing_block_size, max_packed_len=max_packed_len)
+                                         block_size=packing_block_size, max_packed_len=max_packed_len, static_buckets=static_buckets)
     trainer = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
     trainer.config = SimpleNamespace(rollout=SimpleNamespace(drafter=SimpleNamespace(training={
         "mode": "offline", "feature_store": {"type": "ray_reference"},
@@ -758,7 +758,7 @@ def test_owned_anchor_sampling_matches_packed_rows(tmp_path, max_packed_len, pac
     torch.manual_seed(42)
     counts, vocabulary = {}, {"size": 32}
     anchors, keep, plans = sample_owned_anchor_windows(tags, contract, model, device=torch.device("cpu"), windows=[3],
-                                                        packing=True, packing_block_size=packing_block_size, max_packed_len=max_packed_len,
+                                                        packing=True, packing_block_size=packing_block_size, max_packed_len=max_packed_len, static_buckets=static_buckets,
                                                         token_counts=counts, vocabulary=vocabulary)
     assert torch.equal(anchors, expected) and torch.equal(keep, expected_keep)
     assert torch.equal(torch.random.get_rng_state(), expected_rng)
@@ -2459,3 +2459,55 @@ def test_node_owner_drops_duplicate_and_removed_peers(monkeypatch):
             prepare=lambda entries: pytest.fail("Failed rendezvous must not prepare data"),
             max_bytes=4096, timeout=30, peer_processes={1: (1,), 2: (2,)})
     assert notified == [2, 99, 2, 1]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_static_packing_preserves_documents_and_features(tmp_path, streaming):
+    contract = _contract()
+    samples = [
+        _sample(tmp_path, contract, length=n, index=i)
+        for i, n in enumerate([3, 5, 6, 4])
+    ]
+    batch = prepare_standalone_cpu_batch(
+        [tag for tag, _ in samples],
+        contract,
+        packing=True,
+        block_size=2,
+        static_buckets=(8, 10, 12),
+        streaming=streaming,
+        pin_memory=False,
+    )
+    docs = batch["document_ids"]
+    assert docs.shape == (2, 10)
+    assert batch["_speco_token_counts"] == {
+        "source_tokens": 18,
+        "window_tokens": 18,
+        "supervised_tokens": 14,
+        "padding_tokens": 2,
+        "samples": 4,
+    }
+    for i, (_, hidden) in enumerate(samples):
+        mask = docs == i
+        assert batch["position_ids"][mask].tolist() == list(range(len(hidden)))
+        torch.testing.assert_close(
+            batch["hidden_states"][mask], hidden[:, :2].flatten(1).bfloat16()
+        )
+        torch.testing.assert_close(
+            batch["target_last_hidden_states"][mask], hidden[:, 2].bfloat16()
+        )
+    assert not batch["loss_mask"][docs == -1].any()
+    assert not batch["hidden_states"][docs == -1].any()
+
+
+def test_static_packing_rejects_oversized_document(tmp_path):
+    contract = _contract()
+    tag, _ = _sample(tmp_path, contract, length=9)
+    with pytest.raises(ValueError, match="exceeds"):
+        prepare_standalone_cpu_batch(
+            [tag],
+            contract,
+            packing=True,
+            block_size=4,
+            static_buckets=(4, 8),
+            pin_memory=False,
+        )

@@ -55,6 +55,7 @@ from verl_speco.trainer.scheduler import (
     QueueStatus,
     StandaloneQueueState,
 )
+from verl_speco.trainer.standalone_packing import DraftPlanner
 from verl_speco.trainer.standalone_retry import retry_io
 from verl_speco.trainer.standalone_sample_cleanup import cleanup_standalone_samples
 from verl_speco.trainer.standalone_tracking import (
@@ -2297,6 +2298,10 @@ class StandaloneRayTrainer:
         if job_started_at is None:
             job_started_at = time.monotonic()
         balance_by_tokens = _balance_assignments_by_tokens(self.consumer_config)
+        planner = DraftPlanner.from_config(
+            self.consumer_config.actor_rollout_ref.rollout.drafter,
+            references=_uses_ray_reference(self.consumer_config),
+        )
         scheduler_cfg = self.consumer_config.speco.draft_training.get("scheduler") or {}
         start_timeout = scheduler_cfg.get("producer_start_timeout_seconds", 1800)
         validate_timeout(start_timeout, "scheduler.producer_start_timeout_seconds")
@@ -2515,6 +2520,8 @@ class StandaloneRayTrainer:
         shutdown_entries: dict[str, ReadyEntry] = {}
         pipeline_failed = False
         trackers: list[Any] = []
+        window_metrics = {}
+        windows = reorders = fallbacks = 0
         final_run_metrics: dict[str, Any] = {}
         final_run_step: int | None = None
 
@@ -2522,6 +2529,7 @@ class StandaloneRayTrainer:
             nonlocal tq_list_count, tq_list_seconds, final_run_metrics, final_run_step
             if event.get("kind") == "training_metrics":
                 metrics = dict(event["metrics"])
+                metrics.update(window_metrics.pop(event.get("plan_id"), {}))
                 if "tokens/run_source" in metrics:
                     final_run_metrics = dict(metrics)
                     final_run_step = int(event["step"])
@@ -2648,7 +2656,10 @@ class StandaloneRayTrainer:
                 selected_entries,
                 batch_size=config.global_batch_size // world_size,
                 world_size=world_size,
-                balance_by_tokens=balance_by_tokens,
+                # Full windows already contain the planned rank assignments.
+                balance_by_tokens=balance_by_tokens and (
+                    planner is None or len(selected_entries) < config.global_batch_size
+                ),
                 allow_uneven=tail_policy == "partial",
                 allow_empty=tail_policy == "partial" and supports_empty_ranks,
             )
@@ -2822,6 +2833,7 @@ class StandaloneRayTrainer:
 
         def reconcile_and_schedule(trigger: str) -> bool:
             nonlocal producer_paused, consumer_stop_requested
+            nonlocal windows, reorders, fallbacks
             nonlocal tq_list_count, tq_list_seconds, producer_pause_count, tail_dropped
             refreshed = False
 
@@ -2875,6 +2887,42 @@ class StandaloneRayTrainer:
                 if not consumer_refs:
                     raise RuntimeError(
                         "Standalone Consumer exited before the Scheduler could submit the next TrainingPlan"
+                    )
+                if planner and not plans.planned_samples:
+                    # Build up lookahead behind in-flight work, never starve an
+                    # idle consumer or wait on a paused/finished producer.
+                    remaining = context(len(plans.ready)).remaining_steps
+                    target = planner.lookahead
+                    if remaining is not None:
+                        target = min(target, remaining - len(plans.pending))
+                    if (
+                        len(plans.pending) > 1
+                        and not producer_done
+                        and not producer_paused
+                        and len(plans.ready) < target * config.global_batch_size
+                    ):
+                        break
+                    metrics = planner.reorder(plans, world_size, remaining)
+                    windows += 1
+                    reorders += metrics["reordered"]
+                    fallbacks += metrics["fallback"]
+                    metrics.update(
+                        configured_lookahead_steps=planner.lookahead,
+                        available_steps=len(plans.ready) // config.global_batch_size,
+                        reorder_rate=reorders / windows,
+                        fallback_rate=fallbacks / windows,
+                    )
+                    # Attach once, to the first plan of this window. Prefetch
+                    # can put the scheduler several updates ahead of training.
+                    window_metrics[plans.next_id] = {
+                        f"planner/{k}": v for k, v in metrics.items()
+                    }
+                    logger.info("Standalone planner plan=%s %s", plans.next_id, metrics)
+                    training = replace(
+                        training,
+                        selected_keys=tuple(
+                            e.key for e in islice(plans.ready, config.global_batch_size)
+                        ),
                     )
                 pending, selected = plans.reserve()
                 scheduler.execute_standalone_training_plan(

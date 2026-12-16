@@ -19,6 +19,7 @@ from verl_speco.producer.hidden_states_store import (
     FileHiddenStatesStore,
     HiddenStatesStore,
 )
+from verl_speco.trainer.standalone_packing import packed_layout, validate_buckets
 from verl_speco.trainer.target_feature_replay import (
     FeatureContract,
     feature_from_vllm_payload,
@@ -35,6 +36,7 @@ def prepare_standalone_cpu_batch(
     packing: bool = False,
     block_size: int = 16,
     max_packed_len: int = 0,
+    static_buckets: Sequence[int] = (),
     pin_memory: bool = True,
     executor: Executor | None = None,
     hidden_states_store: HiddenStatesStore | None = None,
@@ -78,13 +80,14 @@ def prepare_standalone_cpu_batch(
         read_timeout=read_timeout,
         partial_file_reads=streaming,
     )
-    if streaming:
+    if streaming or static_buckets:
         plan = _stream_plan(
             tags,
             algorithm=algorithm,
             packing=packing,
             block_size=block_size,
             max_packed_len=max_packed_len,
+            static_buckets=static_buckets,
             max_window=max_window,
         )
         if max_output_bytes and type(store) is FileHiddenStatesStore:
@@ -200,7 +203,9 @@ def _validate_reference_contracts(tags, feature_contract, store):
     return algorithm
 
 
-def _stream_plan(tags, *, algorithm, packing, block_size, max_packed_len, max_window):
+def _stream_plan(
+    tags, *, algorithm, packing, block_size, max_packed_len, max_window, static_buckets=()
+):
     """Plan all rows from metadata before materializing features."""
     lengths = [len(tag["request"]["feature_positions"]) for tag in tags]
     if algorithm == "EAGLE3":
@@ -209,6 +214,16 @@ def _stream_plan(tags, *, algorithm, packing, block_size, max_packed_len, max_wi
         lengths = [min(length, max_window) for length in lengths]
     if any(length <= 0 for length in lengths):
         raise ValueError("Reference training sample has no usable feature rows")
+    if static_buckets:
+        if not packing or algorithm != "DSPARK":
+            raise ValueError("static_buckets requires DSPARK and packing.enable")
+        validate_buckets(static_buckets, block_size, max_packed_len)
+        offsets, shape = packed_layout(lengths, block_size, static_buckets, max_packed_len)
+        placements = [
+            (row, offset, n + (-n) % block_size, index)
+            for index, ((row, offset), n) in enumerate(zip(offsets, lengths, strict=True))
+        ]
+        return lengths, placements, shape
     placements = []
     row_sizes = [0]
     for index, length in enumerate(lengths):
@@ -563,6 +578,7 @@ def sample_owned_anchor_windows(
     packing=False,
     packing_block_size=None,
     max_packed_len=0,
+    static_buckets=(),
     vocabulary=None,
     hidden_states_store=None,
 ):
@@ -602,6 +618,7 @@ def sample_owned_anchor_windows(
         algorithm=algorithm,
         packing=packing,
         block_size=packing_block_size,
+        static_buckets=static_buckets,
         max_packed_len=max_packed_len,
         max_window=max_window,
     )
