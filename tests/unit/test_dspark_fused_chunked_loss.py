@@ -1008,3 +1008,318 @@ def test_fp16_unnormalized_hidden_markov_in_and_large_weights_do_not_overflow():
     torch.testing.assert_close(h_fus.grad, h_ref.grad, atol=1e-3, rtol=1e-3)
     torch.testing.assert_close(m_fus.grad, m_ref.grad, atol=1e-3, rtol=1e-3)
     torch.testing.assert_close(w2_fus.grad, w2_ref.grad, atol=1e-3, rtol=1e-3)
+
+
+def test_dspark_training_model_defaults_to_disabled_and_dsv4_opt_in_isolated():
+    """Review P2: DSparkTrainingModel defaults fused_chunked_loss to false so DSV4 is unaffected."""
+    from pathlib import Path
+
+    from omegaconf import OmegaConf
+
+    dspark_backend = pytest.importorskip("verl_speco.backends.dspark_trainer_backend")
+    dspark_models = pytest.importorskip("verl_speco.models.dspark")
+    DSparkTrainingModel = dspark_backend.DSparkTrainingModel
+    DSparkConfig = dspark_models.DSparkConfig
+    DSparkDraftModel = dspark_models.DSparkDraftModel
+
+    cfg = DSparkConfig(
+        vocab_size=32,
+        mask_token_id=31,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=8,
+        target_layer_ids=[0, 1],
+        num_context_layers=2,
+        num_target_layers=2,
+        target_hidden_size=16,
+        block_size=4,
+        markov_rank=4,
+    )
+    lm_frozen = torch.randn(32, 16)
+
+    # Direct constructor without explicit fused_chunked_loss stays disabled.
+    default_model = DSparkTrainingModel(
+        draft_model=DSparkDraftModel(cfg),
+        block_size=4,
+        num_anchors=2,
+    )
+    assert default_model.fused_chunked_loss_mode == "false"
+    assert not default_model._can_use_fused_chunked_loss(
+        lm_head_weight=lm_frozen, use_fused_loss=True
+    )
+
+    # Verify speco_base.yaml keeps DSpark on "auto" and DSV4 on "false" by default.
+    base_yaml = (
+        Path(__file__).resolve().parents[2]
+        / "verl_speco"
+        / "config"
+        / "speco_base.yaml"
+    )
+    speco_cfg = OmegaConf.load(base_yaml)
+    train_cfg = speco_cfg.actor_rollout_ref.rollout.drafter.training
+    assert train_cfg.dspark_fused_chunked_loss == "auto"
+    assert train_cfg.dspark_fused_chunk_size == 1024
+    assert train_cfg.dsv4_dspark_fused_chunked_loss is False
+    assert train_cfg.dsv4_dspark_fused_chunk_size == 1024
+
+
+def test_dsv4_backend_passes_dedicated_fused_chunked_config(monkeypatch):
+    """DSV4 backend must default fused_chunked_loss to false and honor dedicated overrides."""
+    from types import SimpleNamespace
+
+    from omegaconf import OmegaConf
+
+    dsv4_mod = pytest.importorskip("verl_speco.backends.dsv4_dspark_trainer_backend")
+    dsv4_models = pytest.importorskip("verl_speco.models.dsv4_dspark")
+
+    tiny_cfg = dsv4_models.DSV4DSparkConfig(
+        vocab_size=64,
+        hidden_size=32,
+        num_hidden_layers=1,
+        num_context_layers=1,
+        target_hidden_size=32,
+        target_num_hidden_layers=4,
+        target_layer_ids=[1],
+        mask_token_id=63,
+        block_size=4,
+        num_anchors=2,
+        markov_rank=4,
+        dsv4_num_heads=2,
+        dsv4_head_dim=16,
+        dsv4_rope_head_dim=8,
+        dsv4_q_lora_rank=16,
+        dsv4_o_lora_rank=16,
+        dsv4_o_groups=1,
+        dsv4_window_size=16,
+        dsv4_n_routed_experts=4,
+        dsv4_n_shared_experts=1,
+        dsv4_n_activated_experts=2,
+        dsv4_moe_inter_dim=32,
+        dsv4_hc_mult=2,
+    )
+
+    def _build_model(extra_training_cfg: dict):
+        backend = dsv4_mod.DSV4DSparkTrainerBackend.__new__(
+            dsv4_mod.DSV4DSparkTrainerBackend
+        )
+        backend._skip_weight_loading = True
+        backend.config = OmegaConf.create(
+            {
+                "model": {"path": "/tmp/dummy", "trust_remote_code": False},
+                "rollout": {
+                    "drafter": {
+                        "model_path": "",
+                        "training": {
+                            "dsv4_dspark_block_size": 4,
+                            "dsv4_dspark_num_anchors": 2,
+                            "dsv4_dspark_l1_chunk_size": 128,
+                            **extra_training_cfg,
+                        },
+                    }
+                },
+            }
+        )
+        target_cfg = SimpleNamespace(vocab_size=64, hidden_size=32, num_hidden_layers=4)
+        monkeypatch.setattr(backend, "_get_target_hf_config", lambda: target_cfg)
+        monkeypatch.setattr(backend, "_build_fallback_config", lambda _cfg: tiny_cfg)
+        monkeypatch.setattr(
+            backend, "_normalize_dflash_config", lambda cfg, *_a, **_kw: cfg
+        )
+        model, _ = backend.build_model()
+        return model
+
+    # Default DSV4 config keeps fused_chunked_loss disabled and honors dsv4_dspark_l1_chunk_size.
+    m_default = _build_model({})
+    assert m_default.fused_chunked_loss_mode == "false"
+    assert m_default.l1_chunk_size == 128
+
+    # Explicit DSV4 override enables fused_chunked_loss with dedicated chunk size.
+    m_opt_in = _build_model(
+        {"dsv4_dspark_fused_chunked_loss": "auto", "dsv4_dspark_fused_chunk_size": 256}
+    )
+    assert m_opt_in.fused_chunked_loss_mode == "auto"
+    assert m_opt_in.fused_chunk_size == 256
+
+
+def test_markov_bias_and_inputs_share_gated_and_rnn_guard():
+    """Review P3: _markov_bias_for_active reuses _markov_inputs_for_active and RNN guard."""
+    dspark_backend = pytest.importorskip("verl_speco.backends.dspark_trainer_backend")
+    dspark_models = pytest.importorskip("verl_speco.models.dspark")
+
+    cfg = dspark_models.DSparkConfig(
+        vocab_size=32,
+        mask_token_id=31,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=8,
+        target_layer_ids=[0, 1],
+        num_context_layers=2,
+        num_target_layers=2,
+        target_hidden_size=16,
+        block_size=4,
+        markov_rank=4,
+        markov_head_type="gated",
+    )
+    model = dspark_backend.DSparkTrainingModel(
+        draft_model=dspark_models.DSparkDraftModel(cfg),
+        block_size=4,
+        num_anchors=2,
+    )
+    active_hidden = torch.randn(5, 16)
+    active_prev = torch.randint(0, 32, (5,))
+    restricted = torch.tensor([0, 3, 7, 15], dtype=torch.long)
+
+    m_in, m_w2 = model._markov_inputs_for_active(
+        active_hidden=active_hidden, active_prev_tokens=active_prev
+    )
+    assert m_in is not None and m_w2 is not None
+    expected = F.linear(m_in, m_w2.index_select(0, restricted))
+    actual = model._markov_bias_for_active(
+        active_hidden=active_hidden,
+        active_prev_tokens=active_prev,
+        restricted_vocab=restricted,
+    )
+    torch.testing.assert_close(actual, expected, atol=0.0, rtol=0.0)
+
+    # Verify RNN Markov head raises NotImplementedError consistently on both helpers.
+    class DSparkRNNMarkovHead(torch.nn.Module):
+        pass
+
+    model.draft_model.markov_head = DSparkRNNMarkovHead()  # type: ignore[assignment]
+    with pytest.raises(NotImplementedError):
+        model._markov_inputs_for_active(
+            active_hidden=active_hidden, active_prev_tokens=active_prev
+        )
+    with pytest.raises(NotImplementedError):
+        model._markov_bias_for_active(
+            active_hidden=active_hidden,
+            active_prev_tokens=active_prev,
+            restricted_vocab=None,
+        )
+
+
+def test_standalone_recipe_tracks_non_default_dsv4_fused_chunked_loss():
+    """Non-default dsv4_dspark_fused_chunked_loss enters recipe while default stays legacy-compatible."""
+    from verl_speco.trainer.draft_training_loop import (
+        _standalone_recipe,
+        _validate_resume_training_plan,
+    )
+
+    legacy_cfg = {"strategy": "ddp", "lr": 1e-4}
+    default_cfg = {
+        **legacy_cfg,
+        "dsv4_dspark_fused_chunked_loss": False,
+        "dsv4_dspark_fused_chunk_size": 1024,
+    }
+    legacy_recipe = _standalone_recipe(legacy_cfg, "/logical-target")
+    default_recipe = _standalone_recipe(default_cfg, "/logical-target")
+    assert default_recipe == legacy_recipe
+    assert "dsv4_dspark_fused_chunked_loss" not in default_recipe["settings"]
+
+    enabled_bool = _standalone_recipe(
+        {**default_cfg, "dsv4_dspark_fused_chunked_loss": True},
+        "/logical-target",
+    )
+    enabled_str = _standalone_recipe(
+        {**default_cfg, "dsv4_dspark_fused_chunked_loss": "true"},
+        "/logical-target",
+    )
+    assert enabled_bool == enabled_str
+    assert enabled_bool["sha256"] != legacy_recipe["sha256"]
+    assert enabled_bool["settings"]["dsv4_dspark_fused_chunked_loss"] == "true"
+    assert enabled_bool["settings"]["dsv4_dspark_fused_chunk_size"] == 1024
+
+    enabled_auto = _standalone_recipe(
+        {
+            **default_cfg,
+            "dsv4_dspark_fused_chunked_loss": "auto",
+            "dsv4_dspark_fused_chunk_size": 512,
+        },
+        "/logical-target",
+    )
+    assert enabled_auto["sha256"] != enabled_bool["sha256"]
+    assert enabled_auto["settings"]["dsv4_dspark_fused_chunked_loss"] == "auto"
+    assert enabled_auto["settings"]["dsv4_dspark_fused_chunk_size"] == 512
+
+    # Effective chunk size fallback (fused=0 -> l1_chunk_size -> 1024) must match
+    # DSparkTrainingModel's runtime resolution across A/B/C configs.
+    cfg_a = _standalone_recipe(
+        {
+            **legacy_cfg,
+            "dsv4_dspark_fused_chunked_loss": True,
+            "dsv4_dspark_fused_chunk_size": 0,
+            "dsv4_dspark_l1_chunk_size": 128,
+        },
+        "/logical-target",
+    )
+    cfg_b = _standalone_recipe(
+        {
+            **legacy_cfg,
+            "dsv4_dspark_fused_chunked_loss": True,
+            "dsv4_dspark_fused_chunk_size": 0,
+            "dsv4_dspark_l1_chunk_size": 512,
+        },
+        "/logical-target",
+    )
+    cfg_c = _standalone_recipe(
+        {
+            **legacy_cfg,
+            "dsv4_dspark_fused_chunked_loss": True,
+            "dsv4_dspark_fused_chunk_size": 128,
+            "dsv4_dspark_l1_chunk_size": 128,
+        },
+        "/logical-target",
+    )
+    cfg_zero_both = _standalone_recipe(
+        {
+            **legacy_cfg,
+            "dsv4_dspark_fused_chunked_loss": True,
+            "dsv4_dspark_fused_chunk_size": 0,
+            "dsv4_dspark_l1_chunk_size": 0,
+        },
+        "/logical-target",
+    )
+    assert cfg_a["settings"]["dsv4_dspark_fused_chunk_size"] == 128
+    assert cfg_b["settings"]["dsv4_dspark_fused_chunk_size"] == 512
+    assert cfg_c["settings"]["dsv4_dspark_fused_chunk_size"] == 128
+    assert cfg_zero_both["settings"]["dsv4_dspark_fused_chunk_size"] == 1024
+    # A -> C has identical effective chunk size (128) and resumes cleanly.
+    assert cfg_a == cfg_c
+    assert cfg_zero_both == enabled_bool
+    # A -> B changes effective chunk size (128 -> 512) and must be rejected.
+    assert cfg_a["sha256"] != cfg_b["sha256"]
+    with pytest.raises(ValueError, match="training plan changed"):
+        _validate_resume_training_plan(
+            {"optimizer_step": 3, "training_plan": {"world_size": 2, "recipe": cfg_a}},
+            3,
+            {"world_size": 2, "recipe": cfg_b},
+        )
+    _validate_resume_training_plan(
+        {"optimizer_step": 3, "training_plan": {"world_size": 2, "recipe": cfg_a}},
+        3,
+        {"world_size": 2, "recipe": cfg_c},
+    )
+
+    # Switching from legacy/default to enabled on resume must be rejected.
+    with pytest.raises(ValueError, match="training plan changed"):
+        _validate_resume_training_plan(
+            {
+                "optimizer_step": 3,
+                "training_plan": {"world_size": 2, "recipe": legacy_recipe},
+            },
+            3,
+            {"world_size": 2, "recipe": enabled_bool},
+        )
+
+    # Invalid mode fails fast.
+    with pytest.raises(ValueError, match="dsv4_dspark_fused_chunked_loss"):
+        _standalone_recipe(
+            {**default_cfg, "dsv4_dspark_fused_chunked_loss": "invalid"},
+            "/logical-target",
+        )

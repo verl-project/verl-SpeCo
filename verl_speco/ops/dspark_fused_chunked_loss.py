@@ -51,27 +51,42 @@ import torch
 import torch.nn.functional as F
 
 from verl_speco.ops.dspark_fused_loss import (
-    MAX_FUSED_SIZE,
     MAX_FUSED_SIZE_NPU,
+    _calculate_settings,
     fused_loss_capability,
 )
 
 try:
     import triton
     import triton.language as tl
+
+    from verl_speco.ops.dspark_fused_loss import _online_stats
 except ImportError:  # CPU-only development and eager fallback.
     triton = None
     tl = None
+    _online_stats = None
 
 
 MAX_FUSED_SIZE_NPU_FP32 = (
     MAX_FUSED_SIZE_NPU // 2
 )  # 2048: avoid multi-buffer UB overflow for FP32 tiles
+DEFAULT_FUSED_CHUNK_SIZE = 1024
 
 
-def _next_power_of_2(n: int) -> int:
-    n = max(int(n), 1)
-    return 1 << (n - 1).bit_length()
+def resolve_dspark_fused_chunk_size(
+    fused_chunk_size: Any, l1_chunk_size: Any = 0
+) -> int:
+    """Resolve effective token chunk size for fused chunked DSpark vocab loss.
+
+    A positive ``fused_chunk_size`` takes precedence; otherwise ``0``/``None``
+    falls back to a positive ``l1_chunk_size`` and finally
+    ``DEFAULT_FUSED_CHUNK_SIZE`` (1024).
+    """
+    fused = max(int(fused_chunk_size or 0), 0)
+    if fused > 0:
+        return fused
+    l1 = max(int(l1_chunk_size or 0), 0)
+    return l1 if l1 > 0 else DEFAULT_FUSED_CHUNK_SIZE
 
 
 def _calculate_joint_settings(
@@ -88,44 +103,15 @@ def _calculate_joint_settings(
     buffers and require ``BLOCK_SIZE=2048`` (same 8 KiB/tile I/O footprint and
     half the FP32 compute scratch) to avoid BiShengIR UB overflow.
     """
-    if device.type == "npu":
-        max_size = (
-            MAX_FUSED_SIZE_NPU_FP32
-            if (dtype is not None and dtype.itemsize >= 4)
-            else MAX_FUSED_SIZE_NPU
-        )
-    else:
-        max_size = MAX_FUSED_SIZE
-    block_size = min(_next_power_of_2(n_cols), max_size)
-    num_warps = 4
-    if block_size >= 32768:
-        num_warps = 32
-    elif block_size >= 8192:
-        num_warps = 16
-    elif block_size >= 2048:
-        num_warps = 8
-    if getattr(torch.version, "hip", None) is not None:
-        num_warps //= 2
-    return block_size, num_warps
+    max_size_npu = (
+        MAX_FUSED_SIZE_NPU_FP32
+        if (dtype is not None and dtype.itemsize >= 4)
+        else MAX_FUSED_SIZE_NPU
+    )
+    return _calculate_settings(n_cols, device, max_size_npu=max_size_npu)
 
 
 if triton is not None:
-
-    @triton.jit
-    def _online_stats_joint(row_ptr, n_cols, BLOCK_SIZE: tl.constexpr):
-        m = float("-inf")
-        d = 0.0
-        for i in range(0, n_cols, BLOCK_SIZE):
-            offsets = i + tl.arange(0, BLOCK_SIZE)
-            mask = offsets < n_cols
-            x = tl.load(row_ptr + offsets, mask=mask, other=float("-inf")).cast(
-                tl.float32
-            )
-            block_max = tl.max(tl.where(mask, x, float("-inf")))
-            m_new = tl.maximum(m, block_max)
-            d = d * tl.exp(m - m_new) + tl.sum(tl.where(mask, tl.exp(x - m_new), 0.0))
-            m = m_new
-        return m, d
 
     @triton.jit
     def _joint_ce_tv_conf_grad_kernel(
@@ -153,7 +139,7 @@ if triton is not None:
         n_cols_f = n_cols.to(tl.float32)
 
         # Pass 1a: draft online softmax stats.
-        m_d, z_d = _online_stats_joint(draft_row, n_cols, BLOCK_SIZE)
+        m_d, z_d, _ = _online_stats(draft_row, n_cols, BLOCK_SIZE, False)
         lse_d = m_d + tl.log(z_d)
         label_logit = tl.load(draft_row + label).cast(tl.float32)
         ce_val = lse_d - label_logit
@@ -180,7 +166,7 @@ if triton is not None:
         if HAS_TARGET:
             target_row = target_ptr + pid * n_cols
             # Pass 1b: target online softmax stats.
-            m_t, z_t = _online_stats_joint(target_row, n_cols, BLOCK_SIZE)
+            m_t, z_t, _ = _online_stats(target_row, n_cols, BLOCK_SIZE, False)
             lse_t = m_t + tl.log(z_t)
             target_finite = (lse_t == lse_t) & ((lse_t - lse_t) == 0.0)
             tl.store(target_valid_out_ptr + pid, target_finite.to(tl.int32))

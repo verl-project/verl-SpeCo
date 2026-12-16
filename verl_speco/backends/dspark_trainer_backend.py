@@ -38,7 +38,10 @@ from verl_speco.backends.lk_loss import (
 from verl_speco.backends.target_hidden import gather_aligned_target_hidden
 from verl_speco.models.dflash import resolve_rope_theta
 from verl_speco.models.dspark import DSparkConfig, DSparkDraftModel
-from verl_speco.ops.dspark_fused_chunked_loss import fused_chunked_dspark_vocab_loss
+from verl_speco.ops.dspark_fused_chunked_loss import (
+    fused_chunked_dspark_vocab_loss,
+    resolve_dspark_fused_chunk_size,
+)
 from verl_speco.ops.dspark_fused_loss import (
     fused_label_cross_entropy,
     fused_loss_capability,
@@ -109,7 +112,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
         debug_log: bool = False,
         debug_log_first_n: int = 2,
         debug_log_interval: int = 100,
-        fused_chunked_loss: str | bool = "auto",
+        fused_chunked_loss: str | bool = "false",
         fused_chunk_size: int = 1024,
         verifier_norm: Optional[torch.nn.Module] = None,
         target_hidden_clip_value: Optional[float] = None,
@@ -214,7 +217,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
             fused_chunked_mode = "true" if fused_chunked_loss else "false"
         else:
             fused_chunked_mode = (
-                str(fused_chunked_loss if fused_chunked_loss is not None else "auto")
+                str(fused_chunked_loss if fused_chunked_loss is not None else "false")
                 .strip()
                 .lower()
             )
@@ -445,13 +448,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
         )
         return target_ids, prev_token_ids, eval_mask, label_indices
 
-    def _markov_bias_for_active(
-        self,
-        *,
-        active_hidden: torch.Tensor,
-        active_prev_tokens: torch.Tensor,
-        restricted_vocab: Optional[torch.Tensor],
-    ) -> Optional[torch.Tensor]:
+    def _get_supported_markov_head(self):
         markov_head = getattr(self.draft_model, "markov_head", None)
         if markov_head is None:
             return None
@@ -459,22 +456,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
             raise NotImplementedError(
                 "DSpark rnn markov_head_type requires full-block logits and is not supported yet"
             )
-
-        if restricted_vocab is None:
-            return markov_head.compute_step_bias(active_prev_tokens, active_hidden)
-
-        prev_embeddings = markov_head.get_prev_embeddings(active_prev_tokens)
-        if hasattr(markov_head, "gate_proj"):
-            gate = torch.sigmoid(
-                markov_head.gate_proj(
-                    torch.cat([active_hidden, prev_embeddings], dim=-1)
-                )
-            )
-            prev_embeddings = gate.to(prev_embeddings.dtype) * prev_embeddings
-        markov_w2 = markov_head.markov_w2.weight.index_select(
-            0, restricted_vocab.to(markov_head.markov_w2.weight.device)
-        )
-        return F.linear(prev_embeddings, markov_w2.to(prev_embeddings.dtype))
+        return markov_head
 
     def _markov_inputs_for_active(
         self,
@@ -482,14 +464,10 @@ class DSparkTrainingModel(DFlashTrainingModel):
         active_hidden: torch.Tensor,
         active_prev_tokens: torch.Tensor,
     ) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
-        """Return ``(markov_in, markov_w2_weight)`` for chunked fused projection."""
-        markov_head = getattr(self.draft_model, "markov_head", None)
+        """Return ``(markov_in, markov_w2_weight)`` for gated/vanilla Markov projection."""
+        markov_head = self._get_supported_markov_head()
         if markov_head is None:
             return None, None
-        if markov_head.__class__.__name__ == "DSparkRNNMarkovHead":
-            raise NotImplementedError(
-                "DSpark rnn markov_head_type requires full-block logits and is not supported yet"
-            )
         prev_embeddings = markov_head.get_prev_embeddings(active_prev_tokens)
         if hasattr(markov_head, "gate_proj"):
             gate = torch.sigmoid(
@@ -499,6 +477,30 @@ class DSparkTrainingModel(DFlashTrainingModel):
             )
             prev_embeddings = gate.to(prev_embeddings.dtype) * prev_embeddings
         return prev_embeddings, markov_head.markov_w2.weight
+
+    def _markov_bias_for_active(
+        self,
+        *,
+        active_hidden: torch.Tensor,
+        active_prev_tokens: torch.Tensor,
+        restricted_vocab: Optional[torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        markov_head = self._get_supported_markov_head()
+        if markov_head is None:
+            return None
+
+        if restricted_vocab is None:
+            return markov_head.compute_step_bias(active_prev_tokens, active_hidden)
+
+        prev_embeddings, markov_w2_weight = self._markov_inputs_for_active(
+            active_hidden=active_hidden,
+            active_prev_tokens=active_prev_tokens,
+        )
+        assert prev_embeddings is not None and markov_w2_weight is not None
+        markov_w2 = markov_w2_weight.index_select(
+            0, restricted_vocab.to(markov_w2_weight.device)
+        )
+        return F.linear(prev_embeddings, markov_w2.to(prev_embeddings.dtype))
 
     def _can_use_fused_chunked_loss(
         self,
@@ -1302,10 +1304,8 @@ class DSparkTrainingModel(DFlashTrainingModel):
                     "Enable old-logprob dflash_aux_plus_last collection or disable "
                     "dspark_l1_loss_alpha, dspark_lk_loss_alpha and dspark_confidence_loss_alpha."
                 )
-            resolved_chunk_size = (
-                self.fused_chunk_size
-                if self.fused_chunk_size > 0
-                else (self.l1_chunk_size if self.l1_chunk_size > 0 else 1024)
+            resolved_chunk_size = resolve_dspark_fused_chunk_size(
+                self.fused_chunk_size, self.l1_chunk_size
             )
             if not self._logged_fused_chunked_loss:
                 logger.info(
