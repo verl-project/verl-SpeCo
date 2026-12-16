@@ -15,10 +15,13 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field
 
 import torch
+
+logger = logging.getLogger(__name__)
 
 _HC_SITE = {"hc_attn": "attn_hc", "hc_ffn": "ffn_hc"}
 
@@ -32,7 +35,11 @@ _MISSING_KEY_ALLOWLIST = frozenset({"lm_head.weight"})
 _OPTIONAL_MISSING_PREFIXES = ("confidence_head.",)
 
 # Keys whose absence means the checkpoint is not a usable DSV4 DSpark drafter.
-_ESSENTIAL_LOADED_KEYS = ("fc.weight",)
+# ``embed_tokens.weight`` is essential because the released-load path never
+# calls ``load_embedding`` — the noise/anchor pathway reads ``embed_tokens``
+# (``_create_noise_embed``), so a package without ``embed.weight`` must fail
+# loudly instead of silently training (and exporting) a random embedding.
+_ESSENTIAL_LOADED_KEYS = ("fc.weight", "embed_tokens.weight")
 
 
 @dataclass
@@ -71,19 +78,16 @@ def map_released_key(key: str, n_draft_layers: int = 3) -> str | None:
     if stage >= n_draft_layers:
         # A stage beyond the configured draft depth cannot exist in the model.
         return None
-    if rest in (
-        "embed.weight",
-        "head.weight",
-        "norm.weight",
-        "main_proj.weight",
-        "main_norm.weight",
-    ):
-        if rest == "main_proj.weight":
-            return "fc.weight"
-        if rest == "main_norm.weight":
-            return "hidden_norm.weight"
-        if rest == "norm.weight":
-            return "norm.weight"
+    # The draft model keeps single-instance ``fc``/``hidden_norm``/``norm``/
+    # ``markov_head``/``confidence_head`` modules. vLLM's own drafter loader
+    # maps these keys to model-level params from ANY ``mtp.{i}`` stage, so
+    # mirror that permissiveness here; ``load_released_draft`` resolves any
+    # multi-stage duplicates deterministically (canonical stage first).
+    if rest in ("main_proj.weight", "main_norm.weight"):
+        return "fc.weight" if rest == "main_proj.weight" else "hidden_norm.weight"
+    if rest == "norm.weight":
+        return "norm.weight"
+    if rest in ("embed.weight", "head.weight"):
         return None
     if rest.startswith("markov_head."):
         return rest
@@ -433,6 +437,54 @@ def load_released_draft(
         for future in as_completed(future_to_shard):
             all_results.update(future.result())
 
+    # Model-level params (fc/hidden_norm/norm/markov_head/confidence_head)
+    # receive keys from any ``mtp.{i}`` stage. If a package carries several
+    # copies, shard iteration order would make the survivor nondeterministic;
+    # resolve deterministically instead: prefer the canonical exporting stage
+    # (main at 0, head-stack at the last stage), else the lowest stage, and log
+    # whatever was dropped.
+    def _stage_of(key: str) -> int:
+        m = re.match(r"^mtp\.(\d+)\.", key)
+        return int(m.group(1)) if m else -1
+
+    def _canonical_stage(mapped: str) -> int:
+        if mapped in ("fc.weight", "hidden_norm.weight"):
+            return 0
+        if mapped == "norm.weight" or mapped.startswith(
+            ("markov_head.", "confidence_head.", "hc_head.")
+        ):
+            return n_draft_layers - 1
+        return -1
+
+    by_target: dict[str, list[str]] = {}
+    for key, (mapped, _tensor) in all_results.items():
+        if "_idx_" in mapped and ".experts." in mapped:
+            continue  # per-expert targets are unique by construction
+        by_target.setdefault(mapped, []).append(key)
+
+    for mapped, keys in by_target.items():
+        if len(keys) == 1:
+            continue
+        canonical = _canonical_stage(mapped)
+        ranked = sorted(
+            keys,
+            key=lambda k: (
+                0 if _stage_of(k) == canonical else 1,
+                _stage_of(k),
+                k,
+            ),
+        )
+        for dropped in ranked[1:]:
+            del all_results[dropped]
+        logger.warning(
+            "DSV4 DSpark: released package carries %d copies of %s; kept %r "
+            "(dropped %s).",
+            len(keys),
+            mapped,
+            ranked[0],
+            ranked[1:],
+        )
+
     # When expert parallelism is active the model holds only its local expert
     # slice, so released experts are routed to their owner rank instead of being
     # written positionally (see the context resolution above).
@@ -530,9 +582,6 @@ def load_released_draft(
                 confidence_proj.bias.zero_()
 
     if verbose:
-        import logging
-
-        logger = logging.getLogger(__name__)
         logger.info(
             "DSV4 DSpark: loaded %d tensors, %d skipped, %d optional missing, "
             "target_dtype=%s",

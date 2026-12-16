@@ -168,7 +168,19 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                     "embed.weight",
                     "head.weight",
                 ):
-                    key_to_shard[key] = weight_map[key]
+                    shard = os.path.normpath(weight_map[key])
+                    previous = key_to_shard.get(key)
+                    if previous is not None and previous != shard:
+                        # Two indexes disagree about where a drafter tensor
+                        # lives (e.g. a bf16 and a quantized index in one
+                        # directory); the metadata scan and the actual loader
+                        # could then read different shard sets. Fail closed.
+                        raise ValueError(
+                            "DSV4 DSpark checkpoint has conflicting index "
+                            f"entries for {key!r}: {previous!r} vs {shard!r} "
+                            f"({path}); remove the stale index or merge them."
+                        )
+                    key_to_shard[key] = shard
         return key_to_shard, set(key_to_shard.values()), index_paths
 
     def _load_draft_state_dict(self, model_path: str) -> dict:
@@ -312,6 +324,52 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             drafter_config.target_layer_ids = [
                 int(layer_id) for layer_id in target_layer_ids_cfg
             ]
+        elif (
+            target_layer_ids_cfg is not None
+            and getattr(drafter_config, "target_layer_ids", None) is not None
+            and list(target_layer_ids_cfg)
+            != list(getattr(drafter_config, "target_layer_ids"))
+        ):
+            # A checkpoint-provided selection intentionally wins over the
+            # training override; make that visible instead of letting a user
+            # edit ``dsv4_dspark_target_layer_ids`` and wonder why nothing
+            # changed.
+            logger.warning(
+                "DSV4 DSpark: checkpoint config provides target_layer_ids=%s; "
+                "ignoring the training override dsv4_dspark_target_layer_ids=%s "
+                "(the checkpoint selection wins).",
+                list(getattr(drafter_config, "target_layer_ids")),
+                list(target_layer_ids_cfg),
+            )
+        # Legacy checkpoints may store output-index aux IDs (== target depth)
+        # instead of decoder IDs. DFlash validates target_layer_ids as decoder
+        # indices, so migrate that legacy spelling before building the model
+        # instead of crashing on a checkpoint vLLM itself accepts.
+        checkpoint_layer_ids = getattr(drafter_config, "target_layer_ids", None)
+        if checkpoint_layer_ids:
+            target_text_config = getattr(
+                target_hf_config, "text_config", target_hf_config
+            )
+            target_depth = getattr(
+                target_text_config,
+                "num_hidden_layers",
+                getattr(drafter_config, "target_num_hidden_layers", None),
+            )
+            if target_depth is not None:
+                target_depth = int(target_depth)
+                migrated = [int(layer_id) for layer_id in checkpoint_layer_ids]
+                if any(1 <= layer_id <= target_depth for layer_id in migrated) and any(
+                    layer_id >= target_depth for layer_id in migrated
+                ):
+                    if all(layer_id >= 1 for layer_id in migrated):
+                        migrated = [layer_id - 1 for layer_id in migrated]
+                        logger.warning(
+                            "DSV4 DSpark: migrating legacy output-index "
+                            "target_layer_ids=%s -> decoder IDs=%s.",
+                            list(checkpoint_layer_ids),
+                            migrated,
+                        )
+                        drafter_config.target_layer_ids = migrated
         if (
             training_cfg.get("dsv4_dspark_num_target_layers", None) is not None
             and getattr(drafter_config, "num_context_layers", None) is None
@@ -515,6 +573,16 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
         training_cfg = self.config.rollout.drafter.training
         normalized_state = None
         skip_loading = getattr(self, "_skip_weight_loading", False)
+        if skip_loading:
+            # Random init must be byte-identical on every rank. The EP paths
+            # never broadcast non-expert params (fully_shard runs without
+            # sync_module_states; EP+DDP all-reduces gradients only), and each
+            # rank's ambient RNG state has already diverged by build time
+            # (sampling, dataloading), so without pinning the seed here every
+            # rank would silently train a different attention / norm / mHC /
+            # router / embedding. GroupedExperts re-seeds itself per rank for
+            # its (disjoint) expert slices.
+            torch.manual_seed(0xD5A4)
 
         if config_path and os.path.exists(config_path):
             drafter_config = DSV4DSparkConfig.from_dsv4_dspark_pretrained(
@@ -583,7 +651,14 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                     # int8 would re-quantize the dequantized values (and int8
                     # params cannot train).
                 }
-                target_dtype = dtype_map.get(target_dtype_str, torch.bfloat16)
+                if target_dtype_str not in dtype_map:
+                    # A typo'd spelling must not silently fall back to bf16
+                    # (e.g. "flop16" would silently train in bf16).
+                    raise ValueError(
+                        f"Unknown dsv4_dspark_weight_dtype={target_dtype_str!r}; "
+                        f"expected one of {sorted(dtype_map)}."
+                    )
+                target_dtype = dtype_map[target_dtype_str]
                 ep_rank, experts_per_rank = self._released_load_ep_context(
                     drafter_config
                 )
@@ -627,13 +702,12 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             )
         else:
             # skip_loading (random init) still needs a REAL target head whenever
-            # the loss reads target logits (target-argmax CE / distribution TV).
-            # An empty placeholder would make those losses produce zero tokens.
-            needs_real_head = (
-                str(training_cfg.get("ce_target_source", "labels")) == "target_argmax"
-                or float(training_cfg.get("dsv4_dspark_tv_loss_alpha", 0) or 0) > 0
-                or float(training_cfg.get("dsv4_dspark_l1_loss_alpha", 0) or 0) > 0
-            )
+            # the loss reads target logits (target-argmax CE / distribution TV /
+            # greedy confidence target). An empty placeholder would make those
+            # losses produce garbage; reuse the shared feature-layout predicate
+            # so the head requirement can never drift from the preprocessing
+            # requirement.
+            needs_real_head = self._preprocess_requires_target_hidden(training_cfg)
             if needs_real_head:
                 self.target_lm_head = self._build_target_lm_head(
                     target_model_path, target_hf_config
@@ -657,6 +731,17 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 )
                 self.target_lm_head = TargetHead(lm_head_weight)
 
+        tv_loss_alpha = float(training_cfg.get("dsv4_dspark_tv_loss_alpha", 0.0) or 0.0)
+        if tv_loss_alpha > 0:
+            # Make the folding visible: the training-model l1 loss weight below
+            # carries 0.5 * tv_loss_alpha, so metric logs showing
+            # "distribution/l1" actually report the TV-scaled term.
+            logger.info(
+                "DSV4 DSpark: folding dsv4_dspark_tv_loss_alpha=%g into the "
+                "distribution (l1) loss weight as %g (L1 = 2 * TV).",
+                tv_loss_alpha,
+                0.5 * tv_loss_alpha,
+            )
         return DSparkTrainingModel(
             draft_model=draft_model,
             block_size=int(
@@ -700,8 +785,22 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 # as 0.5 * tv_loss_alpha so ``l1 * alpha`` reproduces the TV loss.
                 + 0.5 * float(training_cfg.get("dsv4_dspark_tv_loss_alpha", 0.0))
             ),
-            confidence_head_alpha=float(
-                training_cfg.get("dsv4_dspark_confidence_loss_alpha", 0.0)
+            confidence_head_alpha=(
+                # Mirror the DSpark base semantics: the head EXISTS when either
+                # knob is set (``head_alpha`` builds/loads the topology via
+                # _DSV4TrainingCfgView), and the BCE loss weight is the max of
+                # the two. Passing only ``loss_alpha`` here would silently
+                # freeze a head that ``head_alpha`` built.
+                max(
+                    float(
+                        training_cfg.get("dsv4_dspark_confidence_head_alpha", 0.0)
+                        or 0.0
+                    ),
+                    float(
+                        training_cfg.get("dsv4_dspark_confidence_loss_alpha", 0.0)
+                        or 0.0
+                    ),
+                )
             ),
             l1_chunk_size=int(training_cfg.get("dsv4_dspark_l1_chunk_size", 0)),
             distribution_loss_impl=str(
@@ -735,11 +834,21 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
 
     def _preprocess_requires_target_hidden(self, training_cfg) -> bool:
         # The l1/tv/confidence losses and target-argmax CE read the final target
-        # hidden state, so aux-only feature items cannot serve them.
+        # hidden state, so aux-only feature items cannot serve them. The
+        # confidence BCE weight is max(head_alpha, loss_alpha) (mirrors the
+        # DSpark base), so either knob activates the greedy confidence target
+        # and requires target logits.
         return (
             float(training_cfg.get("dsv4_dspark_l1_loss_alpha", 0.0) or 0.0) > 0
             or float(training_cfg.get("dsv4_dspark_tv_loss_alpha", 0.0) or 0.0) > 0
-            or float(training_cfg.get("dsv4_dspark_confidence_loss_alpha", 0.0) or 0.0)
+            or max(
+                float(
+                    training_cfg.get("dsv4_dspark_confidence_head_alpha", 0.0) or 0.0
+                ),
+                float(
+                    training_cfg.get("dsv4_dspark_confidence_loss_alpha", 0.0) or 0.0
+                ),
+            )
             > 0
             or str(training_cfg.get("ce_target_source", "labels") or "labels").lower()
             == "target_argmax"
