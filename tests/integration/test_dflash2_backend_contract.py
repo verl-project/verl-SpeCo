@@ -1003,3 +1003,244 @@ def test_default_rope_type_is_not_warned_about(caplog) -> None:
             {"rope_parameters": {"rope_theta": 1e7, "rope_type": "default"}}
         )
     assert caplog.text == ""
+
+
+_YARN_PARAMETERS = {
+    "rope_type": "yarn",
+    "rope_theta": 10_000_000.0,
+    "factor": 32.0,
+    "original_max_position_embeddings": 8192,
+    "beta_fast": 32.0,
+    "beta_slow": 1.0,
+}
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"attention_factor": 1.25, "truncate": False},
+        {"mscale": 0.75, "mscale_all_dim": 0.25},
+        {"factor": None},
+        {"beta_slow": 0.0},
+    ],
+)
+def test_yarn_rotary_matches_transformers(overrides):
+    torch = pytest.importorskip("torch")
+    from transformers import Qwen3Config
+    from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding
+
+    from verl_speco.models.dflash.modeling_dflash import DFlashRotaryEmbedding
+
+    parameters = {**_YARN_PARAMETERS, **overrides}
+    reference_config = Qwen3Config(
+        hidden_size=128,
+        num_attention_heads=1,
+        num_key_value_heads=1,
+        head_dim=128,
+        max_position_embeddings=262144,
+        rope_parameters=parameters.copy(),
+    )
+    reference = Qwen3RotaryEmbedding(reference_config)
+    actual = DFlashRotaryEmbedding(
+        128,
+        max_position_embeddings=262144 if overrides.get("factor", 32.0) is None else 32,
+        base=10_000_000.0,
+        rope_parameters=parameters,
+    )
+
+    torch.testing.assert_close(actual.inv_freq, reference.inv_freq, rtol=0, atol=0)
+    assert actual.attention_factor == reference.attention_scaling
+    positions = torch.arange(320)
+    inputs = torch.empty(1, dtype=torch.bfloat16)
+    actual = actual.to(torch.bfloat16)
+    cos, sin = actual(inputs, positions.numel())
+    expected_cos, expected_sin = reference(inputs, positions.unsqueeze(0))
+    torch.testing.assert_close(cos.squeeze(1), expected_cos, rtol=0, atol=0)
+    torch.testing.assert_close(sin.squeeze(1), expected_sin, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"factor": 0}, "factor"),
+        ({"factor": float("nan")}, "factor"),
+        (
+            {"original_max_position_embeddings": None},
+            "original_max_position_embeddings",
+        ),
+        ({"original_max_position_embeddings": 1.5}, "must be an integer"),
+        ({"beta_slow": -1}, "beta_slow"),
+        ({"beta_fast": 1, "beta_slow": 4}, "greater than or equal"),
+        ({"attention_factor": 0}, "attention_factor"),
+        ({"mscale": float("inf")}, "mscale"),
+        ({"partial_rotary_factor": 0.25}, "partial_rotary_factor=1.0"),
+    ],
+)
+def test_yarn_rotary_rejects_invalid_parameters(overrides, message):
+    from verl_speco.models.dflash.modeling_dflash import DFlashRotaryEmbedding
+
+    with pytest.raises(ValueError, match=message):
+        DFlashRotaryEmbedding(
+            128,
+            max_position_embeddings=32,
+            base=10_000_000.0,
+            rope_parameters={**_YARN_PARAMETERS, **overrides},
+        )
+
+
+@pytest.mark.parametrize("family", ["dflash", "dflash2", "dspark"])
+def test_yarn_checkpoint_configuration_reaches_draft_rotary(family, tmp_path, caplog):
+    from verl_speco.models.dflash import DFlashConfig, DFlashDraftModel
+    from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
+    from verl_speco.models.dspark import DSparkConfig, DSparkDraftModel
+
+    config_class, model_class = {
+        "dflash": (DFlashConfig, DFlashDraftModel),
+        "dflash2": (DFlash2Config, DFlash2DraftModel),
+        "dspark": (DSparkConfig, DSparkDraftModel),
+    }[family]
+    values = _tiny_dflash2_config().to_dict()
+    values["rope_parameters"] = {**_YARN_PARAMETERS, "attention_factor": 1.25}
+    values["rope_theta"] = None
+    original_config = config_class.from_dict(values)
+    original_config.save_pretrained(tmp_path)
+    restored = config_class.from_pretrained(tmp_path)
+    assert restored.rope_parameters == values["rope_parameters"]
+    assert restored.rope_theta == 10_000_000.0
+    model = model_class(restored)
+    rotary = getattr(model, "rotary_emb", None) or model.layers[0].self_attn.rotary_emb
+    assert rotary.attention_factor == 1.25
+    assert not any("rotary_emb" in key for key in model.state_dict())
+    assert "ignores rope_type='yarn'" not in caplog.text
+
+
+def test_yarn_legacy_rope_scaling_uses_the_declared_base():
+    from verl_speco.models.dflash import DFlashConfig
+
+    legacy = dict(_YARN_PARAMETERS)
+    legacy["type"] = legacy.pop("rope_type")
+    config = DFlashConfig(rope_scaling=legacy)
+    assert config.rope_parameters["rope_type"] == "yarn"
+    assert config.rope_theta == 10_000_000.0
+
+
+@pytest.mark.parametrize("family", ["dflash", "dflash2", "dspark"])
+def test_yarn_legacy_factor_only_checkpoint_loads(family, tmp_path):
+    torch = pytest.importorskip("torch")
+    from transformers import Qwen3Config
+    from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding
+
+    from verl_speco.models.dflash import DFlashConfig, DFlashDraftModel
+    from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
+    from verl_speco.models.dspark import DSparkConfig, DSparkDraftModel
+
+    config_class, model_class = {
+        "dflash": (DFlashConfig, DFlashDraftModel),
+        "dflash2": (DFlash2Config, DFlash2DraftModel),
+        "dspark": (DSparkConfig, DSparkDraftModel),
+    }[family]
+    values = _tiny_dflash2_config().to_dict()
+    values.pop("rope_parameters", None)
+    values.pop("rope_scaling", None)
+    values["rope_scaling"] = {"type": "yarn", "factor": 4.0}
+    original_config = config_class.from_dict(values)
+    original_config.save_pretrained(tmp_path)
+    restored = config_class.from_pretrained(tmp_path)
+    assert (
+        restored.rope_parameters["original_max_position_embeddings"]
+        == values["max_position_embeddings"]
+    )
+    model = model_class(restored)
+    rotary = getattr(model, "rotary_emb", None) or model.layers[0].self_attn.rotary_emb
+
+    reference = Qwen3RotaryEmbedding(
+        Qwen3Config(
+            hidden_size=values["hidden_size"],
+            num_attention_heads=values["num_attention_heads"],
+            num_key_value_heads=values["num_key_value_heads"],
+            head_dim=values["hidden_size"] // values["num_attention_heads"],
+            max_position_embeddings=values["max_position_embeddings"],
+            rope_parameters={
+                "rope_type": "yarn",
+                "factor": 4.0,
+                "original_max_position_embeddings": values[
+                    "max_position_embeddings"
+                ],
+            },
+        )
+    )
+    torch.testing.assert_close(rotary.inv_freq, reference.inv_freq, rtol=0, atol=0)
+    assert rotary.attention_factor == reference.attention_scaling
+
+
+def test_unsupported_draft_rope_scaling_still_warns(caplog, monkeypatch):
+    from verl_speco.models.dflash import DFlashConfig
+    from verl_speco.models.dflash import configuration_dflash
+
+    monkeypatch.setattr(configuration_dflash, "_WARNED_ROPE_TYPES", set())
+    DFlashConfig(rope_parameters={"rope_type": "linear", "factor": 4.0})
+    assert "ignores rope_type='linear'" in caplog.text
+
+
+def test_yarn_ascend_cache_growth_matches_fp32_reference(record_property):
+    import os
+
+    npu_index = os.environ.get("SPECO_TEST_NPU")
+    if npu_index is None:
+        pytest.skip("set SPECO_TEST_NPU to exercise the Ascend rotary cache")
+    import torch
+    import torch_npu  # noqa: F401
+    from transformers import Qwen3Config
+    from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding
+
+    from verl_speco.models.dflash.modeling_dflash import DFlashRotaryEmbedding
+
+    device = torch.device(f"npu:{npu_index}")
+    torch.npu.set_device(device)
+    torch.manual_seed(416)
+    reference = Qwen3RotaryEmbedding(
+        Qwen3Config(
+            hidden_size=5120,
+            head_dim=128,
+            num_attention_heads=32,
+            max_position_embeddings=262144,
+            rope_parameters=_YARN_PARAMETERS.copy(),
+        )
+    )
+    actual = DFlashRotaryEmbedding(
+        128,
+        max_position_embeddings=8192,
+        base=10_000_000.0,
+        rope_parameters=_YARN_PARAMETERS,
+    ).to(device=device, dtype=torch.bfloat16)
+    input_tensor = torch.empty(1, dtype=torch.bfloat16, device=device)
+    initial_cos, initial_sin = actual(input_tensor, 8192)
+    cos, sin = actual(input_tensor, 524288)
+    cached_positions = torch.arange(0, 8192, 32)
+    sampled_positions = torch.cat(
+        (cached_positions, torch.arange(0, 524288, 257), torch.tensor([524287]))
+    )
+    expected_cos, expected_sin = reference(
+        input_tensor.cpu(), sampled_positions.unsqueeze(0)
+    )
+    sample_indices = sampled_positions.to(device)
+    actual_cos = cos.squeeze(1).index_select(1, sample_indices).cpu()
+    actual_sin = sin.squeeze(1).index_select(1, sample_indices).cpu()
+    for name, new, expected, original in (
+        ("cos", actual_cos, expected_cos, initial_cos),
+        ("sin", actual_sin, expected_sin, initial_sin),
+    ):
+        torch.testing.assert_close(new, expected, rtol=0, atol=0.0078125)
+        torch.testing.assert_close(
+            new[:, : cached_positions.numel()],
+            original.squeeze(1).index_select(1, cached_positions.to(device)).cpu(),
+            rtol=0,
+            atol=0,
+        )
+        record_property(
+            f"{name}_max_absolute_error",
+            (new.float() - expected.float()).abs().max().item(),
+        )
+    record_property("sequence_length", 524288)
+    record_property("sampled_positions", sampled_positions.numel())
