@@ -28,7 +28,7 @@ from time import perf_counter
 import hydra
 from omegaconf import OmegaConf
 
-from verl_speco.data.render_boundary import RenderRouteError
+from verl_speco.data.render_boundary import RenderRequestError, RenderRouteError
 
 logger = logging.getLogger(__name__)
 
@@ -424,9 +424,10 @@ async def _hidden_components(config, stack):
                 )
             except SampleFilteredError:
                 raise
-            except RenderRouteError:
-                # A missing/misconfigured render route cannot be fixed per row;
-                # falling back would silently change tokenization semantics.
+            except (RenderRouteError, RenderRequestError):
+                # Render failures must not fall back to the local tokenizer.
+                # RenderRouteError always aborts; RenderRequestError then
+                # follows the configured per-row on_error policy.
                 raise
             except Exception as exc:  # noqa: BLE001 - match Producer local-tokenizer fallback
                 logger.warning(

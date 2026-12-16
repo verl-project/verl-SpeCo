@@ -259,6 +259,28 @@ def test_fallback_rendering_skips_reasoning_content() -> None:
     assert parsed is None
 
 
+def test_fallback_rendering_skips_reasoning_content_for_general_parser() -> None:
+    from verl_speco.data.parse import GeneralParser
+
+    tokenizer = _ChatTokenizer()
+    tokenizer.chat_template = None
+    parser = GeneralParser(tokenizer, TEMPLATE_REGISTRY.get("qwen"))
+
+    with pytest.warns(UserWarning, match="reasoning_content"):
+        parsed = parser.parse(
+            [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "hidden reasoning",
+                    "content": "hello",
+                },
+            ],
+            max_length=256,
+        )
+    assert parsed is None
+
+
 def test_fallback_rendering_still_handles_plain_conversations() -> None:
     from verl_speco.data.parse import GeneralParser
 

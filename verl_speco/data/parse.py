@@ -325,6 +325,9 @@ class GeneralParser(Parser):
             if not conversation_items:
                 warnings.warn("Skipping empty conversation")
                 return None
+            has_reasoning_content = any(
+                message.get("reasoning_content") for message in conversation_items
+            )
             messages = []
 
             if conversation_items[0]["role"] in ("system", "developer"):
@@ -353,11 +356,13 @@ class GeneralParser(Parser):
                 # template. A template error for a present template must not be
                 # swallowed: it usually means the data/template contract is
                 # broken and silently generating different text hides it.
-                if tool or any(
-                    message.get("role") == "tool"
-                    or message.get("tool_calls")
-                    or message.get("reasoning_content")
-                    for message in messages
+                if (
+                    has_reasoning_content
+                    or tool
+                    or any(
+                        message.get("role") == "tool" or message.get("tool_calls")
+                        for message in messages
+                    )
                 ):
                     warnings.warn(
                         "Tokenizer does not have a chat_template and cannot "

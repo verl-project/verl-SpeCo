@@ -451,19 +451,25 @@ class VllmFeatureClientPool:
     ) -> RawVllmFeature | VllmResponse:
         total_attempts = _DEFAULT_MAX_RETRIES + 1
         failed_in_round: set[str] = set()
+        route_missing: set[str] = set()
         timings = {"endpoint_wait": 0.0, "http": 0.0, "retry_backoff": 0.0}
         route = getattr(request, "source_route", None)
         routed_states = self._states if route is None else [self._states[route]]
         attempt = 1
         while attempt <= total_attempts:
-            candidates = [
+            available = [
                 state
                 for state in routed_states
+                if state.endpoint.base_url not in route_missing
+            ]
+            candidates = [
+                state
+                for state in available
                 if state.endpoint.base_url not in failed_in_round
             ]
             if not candidates:
                 failed_in_round.clear()
-                candidates = routed_states
+                candidates = available
             token_cost = max(1, len(request.prompt_token_ids))
             if generate:
                 token_cost += max(0, int(request.max_tokens))
@@ -577,13 +583,13 @@ class VllmFeatureClientPool:
                 # errors, equivalent to speculators' InvalidResponseError.
                 raise
             except Exception as exc:
-                failed_in_round.add(state.endpoint.base_url)
                 status_code, request_id, response_body = _http_error_detail(exc)
                 if status_code in _ENDPOINT_ROUTE_HTTP_STATUS_CODES:
+                    route_missing.add(state.endpoint.base_url)
                     remaining = [
                         candidate
                         for candidate in routed_states
-                        if candidate.endpoint.base_url not in failed_in_round
+                        if candidate.endpoint.base_url not in route_missing
                     ]
                     if not remaining:
                         logger.error(
@@ -610,7 +616,9 @@ class VllmFeatureClientPool:
                         getattr(request, "sample_id", None),
                         status_code,
                     )
+                    failed_in_round.discard(state.endpoint.base_url)
                     continue
+                failed_in_round.add(state.endpoint.base_url)
                 if _is_permanent_http_error(exc):
                     logger.error(
                         "vLLM request hit a permanent HTTP error endpoint=%s "

@@ -27,6 +27,7 @@ import pytest
 
 from verl_speco.data.render_boundary import (
     BoundaryUnstableError,
+    RenderRequestError,
     RenderRouteError,
     boundary_from_renders,
     common_prefix_len,
@@ -139,7 +140,7 @@ def test_render_conversation_client_missing_token_ids(monkeypatch) -> None:
         )
 
 
-@pytest.mark.parametrize("status_code", [400, 401, 403, 404, 405, 422])
+@pytest.mark.parametrize("status_code", [401, 403, 404, 405])
 def test_render_route_errors_are_not_silently_rewritten(
     monkeypatch, status_code
 ) -> None:
@@ -177,6 +178,28 @@ def test_render_bad_request_max_tokens_is_a_route_error(monkeypatch) -> None:
 
     monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
     with pytest.raises(RenderRouteError, match="route is unusable"):
+        render_conversation(
+            "http://localhost:8000",
+            [{"role": "user", "content": "hi"}],
+            add_generation_prompt=False,
+        )
+
+
+@pytest.mark.parametrize("status_code", [400, 422])
+def test_render_request_errors_are_not_route_errors(monkeypatch, status_code) -> None:
+    import urllib.error
+
+    def fake_urlopen(request, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url,
+            status_code,
+            "bad request",
+            hdrs=None,
+            fp=BytesIO(b"invalid message or tool schema"),
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    with pytest.raises(RenderRequestError, match="rejected request"):
         render_conversation(
             "http://localhost:8000",
             [{"role": "user", "content": "hi"}],

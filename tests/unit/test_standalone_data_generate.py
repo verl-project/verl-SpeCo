@@ -260,6 +260,52 @@ def test_render_route_error_aborts_even_with_on_error_skip(tmp_path, monkeypatch
         asyncio.run(generation.generate(cfg))
 
 
+@pytest.mark.parametrize("task", ["responses", "hidden"])
+@pytest.mark.parametrize("on_error", ["skip", "raise"])
+def test_render_request_error_follows_on_error_policy(
+    tmp_path, monkeypatch, task, on_error
+):
+    from types import SimpleNamespace
+
+    from verl_speco.data.render_boundary import RenderRequestError
+
+    cfg = config(tmp_path)
+    cfg.update(task=task, on_error=on_error, max_samples=1)
+
+    if task == "responses":
+        async def fail_generate(self, record, sampling):
+            raise RenderRequestError("sample-level render error")
+
+        async def start_without_http_clients(self):
+            pass
+
+        monkeypatch.setattr(generation.ResponseClient, "generate", fail_generate)
+        monkeypatch.setattr(
+            generation.ResponseClient, "start", start_without_http_clients
+        )
+    else:
+        async def components(config, stack):
+            del config, stack
+
+            async def process(record):
+                raise RenderRequestError("sample-level render error")
+
+            return process, SimpleNamespace()
+
+        monkeypatch.setattr(generation, "_hidden_components", components)
+
+    if on_error == "raise":
+        with pytest.raises(RenderRequestError, match="sample-level render error"):
+            asyncio.run(generation.generate(cfg))
+    else:
+        stats = asyncio.run(generation.generate(cfg))
+        assert stats["written"] == 0
+        assert stats["failed"] == 1
+        assert "sample-level render error" in (
+            Path(str(cfg["output_path"]) + ".errors.jsonl").read_text()
+        )
+
+
 @pytest.mark.parametrize("response", ["a", "answer" * 100])
 @pytest.mark.parametrize("backend", ["file", "mooncake"])
 def test_hidden_preserves_raw_values_and_replays_through_existing_cpu_preparation(

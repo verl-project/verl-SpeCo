@@ -500,6 +500,71 @@ def test_pool_fails_after_trying_all_endpoints_missing_route(monkeypatch) -> Non
     assert all(state.inflight == 0 for state in pool._states)
 
 
+def test_pool_retries_transient_endpoint_after_other_endpoint_missing_route(
+    monkeypatch,
+) -> None:
+    import httpx
+
+    first = VllmEndpoint("http://first:8000/v1", 1)
+    second = VllmEndpoint("http://second:8000/v1", 1)
+    calls: list[str] = []
+    first_calls = 0
+
+    async def fake_prefill(endpoint, client, prompt_token_ids, **kwargs):
+        nonlocal first_calls
+        del client, prompt_token_ids, kwargs
+        calls.append(endpoint.base_url)
+        request = httpx.Request("POST", endpoint.base_url)
+        if endpoint.base_url == first.base_url:
+            first_calls += 1
+            if first_calls == 1:
+                response = httpx.Response(503, request=request, text="unavailable")
+                raise httpx.HTTPStatusError(
+                    "unavailable", request=request, response=response
+                )
+            return VllmResponse(None, endpoint.base_url, handle="hs-ok")
+        response = httpx.Response(404, request=request, text="route not found")
+        raise httpx.HTTPStatusError("not found", request=request, response=response)
+
+    def fake_load(response, store=None):
+        del store
+        return RawVllmFeature(
+            payload={},
+            temporary_path=response.reference,
+            endpoint_url=response.endpoint_url,
+            byte_size=0,
+        )
+
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(client_module, "request_prefill", fake_prefill)
+    monkeypatch.setattr(client_module, "load_hidden_state_result", fake_load)
+    monkeypatch.setattr(client_module.asyncio, "sleep", fake_sleep)
+    pool = VllmFeatureClientPool(
+        [first, second],
+        model="target",
+        max_inflight_requests=1,
+        request_timeout=10,
+        hidden_states_store=_RecordingStore(),
+    )
+    pool._states = [
+        client_module._EndpointState(first, object(), asyncio.Semaphore(1)),
+        client_module._EndpointState(second, object(), asyncio.Semaphore(1)),
+    ]
+
+    raw = asyncio.run(
+        pool.prefill(SimpleNamespace(prompt_token_ids=[1, 2], sample_id="sample-a"))
+    )
+
+    assert calls == [first.base_url, second.base_url, first.base_url]
+    assert raw.endpoint_url == first.base_url
+    assert sleeps == [2]
+    assert all(state.inflight == 0 for state in pool._states)
+
+
 def test_success_logging_is_rate_limited_per_endpoint_counter() -> None:
     pool = VllmFeatureClientPool(
         [VllmEndpoint("http://vllm:8000/v1", 1)],
