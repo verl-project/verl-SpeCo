@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import os
@@ -25,6 +26,7 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -746,8 +748,6 @@ async def _publish_saved_hidden(
     on_metrics=None,
 ) -> ProducerStats:
     """Index permanent files once; publish the existing reference protocol only."""
-    from pathlib import Path
-
     from verl_speco.producer.hidden_states_store import (
         bind_raw_hidden_contract,
         load_raw_hidden_manifest,
@@ -1873,6 +1873,22 @@ async def run_producer(
                     (f"prefill_{key}", value) for key, value in raw.timings.items()
                 )
                 timing["reference_ready_at"] = reference_ready_at
+                if algorithm == "LILICORR" and not raw.is_handle:
+                    path = (
+                        raw.hidden_states_path
+                        if isinstance(raw, VllmResponse)
+                        else raw.temporary_path
+                    )
+                    if path:
+                        try:
+                            await asyncio.to_thread(
+                                _validate_lilicorr_capture_layers,
+                                path,
+                                feature_contract,
+                            )
+                        except (OSError, ValueError):
+                            await _delete_result_best_effort(raw)
+                            raise
                 if hidden_references:
                     reference = _as_vllm_reference(raw)
                     unsubmitted_references[reference.reference] = reference
@@ -2617,6 +2633,33 @@ def _load_target_depth(model_path: str, trust_remote_code: bool) -> int:
             f"Target model config exposes no positive num_hidden_layers: {model_path}"
         )
     return depth
+
+
+def _validate_lilicorr_capture_layers(path: str, contract: FeatureContract) -> None:
+    """Check the capture plan published beside files by the vLLM service script."""
+    try:
+        with (
+            Path(path)
+            .with_name("speco_capture_layer_ids.json")
+            .open(encoding="utf-8") as stream
+        ):
+            actual = json.load(stream)
+    except FileNotFoundError:
+        # External services may use the stock connector without a capture plan.
+        return
+    expected = [
+        *(contract.vllm_aux_hidden_state_layer_ids or []),
+        contract.target_num_hidden_layers,
+    ]
+    if (
+        not isinstance(actual, list)
+        or any(type(layer_id) is not int for layer_id in actual)
+        or actual != expected
+    ):
+        raise ValueError(
+            f"LiLiCorr vLLM capture layer IDs {actual!r} do not match "
+            f"the Producer's expected IDs {expected!r} for {path}"
+        )
 
 
 def _reference_tag(request, response, contract, run_id, tq_cfg):

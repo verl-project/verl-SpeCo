@@ -20,8 +20,9 @@ repo_root=$(cd -- "${script_dir}/.." && pwd)
 cd "${repo_root}"
 
 # Standalone LiLiCorr (arXiv:2608.20530) drafter training for Qwen3-8B against
-# an already-running hidden-state vLLM. Start
-# tools/run_qwen3-8b_drafter_hidden_state_vllm.sh in another terminal first.
+# an already-running hidden-state vLLM. Start the Qwen3-8B capture service with:
+# VLLM_HIDDEN_STATE_LAYER_IDS='[2,10,18,26,34,36]' \
+#     bash tools/run_qwen3-8b_drafter_hidden_state_vllm.sh
 #
 # The recipe follows speculators' lilicorr_qwen3_8b_online.sh: block 16
 # (15 speculative tokens), K=8 candidates, 5 draft layers fed by verifier

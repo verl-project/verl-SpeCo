@@ -468,6 +468,15 @@ class LiLiCorrTrainerBackend(DFlashTrainerBackend):
             )
         _validate_lilicorr_loss_config(training_cfg)
 
+        drafter_config.num_anchors = int(
+            training_cfg.get("lilicorr_num_anchors", drafter_config.num_anchors)
+        )
+        drafter_config.loss_decay_gamma = float(
+            training_cfg.get(
+                "lilicorr_loss_decay_gamma", drafter_config.loss_decay_gamma
+            )
+        )
+        drafter_config.sync_dflash_config()
         draft_model = LiLiCorrDraftModel(deepcopy(drafter_config))
         if has_checkpoint:
             self._load_draft_checkpoint(
@@ -511,18 +520,8 @@ class LiLiCorrTrainerBackend(DFlashTrainerBackend):
             block_size=int(
                 training_cfg.get("lilicorr_block_size", drafter_config.block_size)
             ),
-            num_anchors=int(
-                training_cfg.get(
-                    "lilicorr_num_anchors",
-                    getattr(drafter_config, "num_anchors", 128),
-                )
-            ),
-            loss_decay_gamma=float(
-                training_cfg.get(
-                    "lilicorr_loss_decay_gamma",
-                    getattr(drafter_config, "loss_decay_gamma", 7.0),
-                )
-            ),
+            num_anchors=drafter_config.num_anchors,
+            loss_decay_gamma=drafter_config.loss_decay_gamma,
             loss_mode="full_vocab",
             lilicorr_w_ce=float(training_cfg.get("lilicorr_w_ce", 0.25)),
             lilicorr_w_pen=float(training_cfg.get("lilicorr_w_pen", 0.25)),

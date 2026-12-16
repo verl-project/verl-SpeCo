@@ -27,6 +27,7 @@ so nothing here may be hardcoded to one target.
 from __future__ import annotations
 
 import json
+import logging
 import os
 
 from verl_speco.models.dflash import DFlashConfig
@@ -36,6 +37,8 @@ from verl_speco.models.dflash import DFlashConfig
 # lifts them so the rest of the overlay can read them as plain attributes.
 _NESTED_LILICORR_KEYS = (
     "block_size",
+    "num_anchors",
+    "loss_decay_gamma",
     "mask_token_id",
     "target_layer_ids",
     "sample_from_anchor",
@@ -49,6 +52,8 @@ _NESTED_LILICORR_KEYS = (
     "lilicorr_logit_scale",
     "lilicorr_vector_eps",
 )
+
+logger = logging.getLogger(__name__)
 
 
 class LiLiCorrConfig(DFlashConfig):
@@ -135,6 +140,18 @@ class LiLiCorrConfig(DFlashConfig):
             config = json.load(f)
 
         nested = config.get("dflash_config") or {}
+        conflicting_keys = [
+            key
+            for key in _NESTED_LILICORR_KEYS
+            if key in config and key in nested and config[key] != nested[key]
+        ]
+        if conflicting_keys:
+            logger.warning(
+                "LiLiCorr checkpoint %s has conflicting dflash_config fields %s; "
+                "using the top-level values.",
+                config_path,
+                conflicting_keys,
+            )
         for key in _NESTED_LILICORR_KEYS:
             if key not in config and key in nested:
                 config[key] = nested[key]
@@ -149,6 +166,13 @@ class LiLiCorrConfig(DFlashConfig):
             **{key: config[key] for key in _NESTED_LILICORR_KEYS if key in config},
         }
         return cls.from_dict(merged)
+
+    def sync_dflash_config(self) -> None:
+        """Keep the serving aliases aligned with the effective model config."""
+        self.dflash_config = {
+            **(getattr(self, "dflash_config", None) or {}),
+            **{key: getattr(self, key) for key in _NESTED_LILICORR_KEYS},
+        }
 
 
 __all__ = ["LiLiCorrConfig"]

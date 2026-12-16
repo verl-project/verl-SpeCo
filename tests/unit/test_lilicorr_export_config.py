@@ -18,12 +18,15 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from verl_speco.trainer.draft_training_loop import (
     _rewrite_standalone_block_runtime_config,
 )
 
 
-def test_export_writes_vllm_servable_config(tmp_path):
+@pytest.mark.parametrize("with_source", [False, True])
+def test_export_writes_vllm_servable_config(tmp_path, with_source):
     training_config = {
         "model_type": "lilicorr",
         "architectures": ["LiLiCorrDraftModel"],
@@ -32,6 +35,8 @@ def test_export_writes_vllm_servable_config(tmp_path):
         "vocab_size": 151936,
         "draft_vocab_size": 151936,
         "block_size": 16,
+        "num_anchors": 11,
+        "loss_decay_gamma": 3.5,
         "mask_token_id": 151669,
         "target_layer_ids": [1, 9, 17, 25, 33],
         "lilicorr_candidate_topk": 8,
@@ -49,12 +54,26 @@ def test_export_writes_vllm_servable_config(tmp_path):
     }
     (tmp_path / "config.json").write_text(json.dumps(training_config))
 
+    source = None
+    if with_source:
+        source = tmp_path / "source"
+        source.mkdir()
+        stale = {
+            "lilicorr_candidate_topk": 4,
+            "num_anchors": 2,
+            "loss_decay_gamma": 7.0,
+        }
+        source_config = {**training_config, **stale}
+        source_config["lilicorr_candidate_topk"] = 8
+        source_config["dflash_config"] = {**stale, "block_size": 16}
+        (source / "config.json").write_text(json.dumps(source_config))
+
     trainer = SimpleNamespace(
         backend=SimpleNamespace(model_type="lilicorr"),
         config=SimpleNamespace(
             rollout=SimpleNamespace(
                 drafter=SimpleNamespace(
-                    model_path=None,
+                    model_path=source,
                     training={"lilicorr_target_layer_ids": [1, 9, 17, 25, 33]},
                 )
             )
@@ -71,6 +90,8 @@ def test_export_writes_vllm_servable_config(tmp_path):
     assert exported["draft_vocab_size"] == exported["vocab_size"]
     nested = exported["dflash_config"]
     for key in (
+        "num_anchors",
+        "loss_decay_gamma",
         "lilicorr_candidate_topk",
         "lilicorr_hidden_size",
         "lilicorr_factor_dim",
@@ -81,5 +102,5 @@ def test_export_writes_vllm_servable_config(tmp_path):
         "lilicorr_vector_eps",
         "mask_token_id",
     ):
-        assert key in nested, key
+        assert nested[key] == exported[key] == training_config[key], key
     assert nested["target_layer_ids"] == [1, 9, 17, 25, 33]

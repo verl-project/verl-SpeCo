@@ -200,6 +200,14 @@ checkpoint must keep the full verifier vocabulary, use
 overlay rejects that combination. For `saved_hidden`, use a
 DSpark/DFlash/DFlash2/EAGLE3 saved-hidden recipe.
 
+For a manually started Qwen3-8B capture service, pass
+`VLLM_HIDDEN_STATE_LAYER_IDS='[2,10,18,26,34,36]'` to
+`tools/run_qwen3-8b_drafter_hidden_state_vllm.sh`. The Producer checks the
+ordered layer IDs recorded by this script alongside the captures. For an
+external service that does not publish `speco_capture_layer_ids.json` beside
+its captures, configure the same layer IDs on the service and verify them
+before training.
+
 For vLLM DSpark on GPU, use vLLM main. The NPU example uses vLLM's V1 engine
 with the native vLLM-Ascend ModelRunnerV2 DSpark implementation. The pinned
 pair above contains Qwen DSpark MRV2 support, FULL-graph support, and the

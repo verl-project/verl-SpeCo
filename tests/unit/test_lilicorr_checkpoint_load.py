@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -99,7 +100,11 @@ def test_checkpoint_load_rejects_mismatched_head_shape():
 @pytest.mark.parametrize(
     ("training", "from_checkpoint", "message"),
     [
-        ({"lilicorr_backbone_hidden_size": 16}, False, "must match target hidden_size=32"),
+        (
+            {"lilicorr_backbone_hidden_size": 16},
+            False,
+            "must match target hidden_size=32",
+        ),
         ({}, True, "must match target hidden_size=64"),
         ({"lilicorr_candidate_topk": 8.5}, False, "candidate_topk must be an integer"),
         ({"lilicorr_candidate_topk": True}, False, "candidate_topk must be an integer"),
@@ -134,7 +139,7 @@ def test_build_model_rejects_invalid_geometry(
         backend.build_model()
 
 
-def test_build_model_fallback_uses_checkpoint_block_size(tmp_path, monkeypatch):
+def test_build_model_persists_effective_training_parameters(tmp_path, monkeypatch):
     draft_path = tmp_path / "draft"
     draft_path.mkdir()
     (draft_path / "config.json").write_text("{}")
@@ -145,7 +150,10 @@ def test_build_model_fallback_uses_checkpoint_block_size(tmp_path, monkeypatch):
             "rollout": {
                 "drafter": {
                     "model_path": str(draft_path),
-                    "training": {},
+                    "training": {
+                        "lilicorr_num_anchors": 11,
+                        "lilicorr_loss_decay_gamma": 3.5,
+                    },
                 }
             },
         }
@@ -169,7 +177,12 @@ def test_build_model_fallback_uses_checkpoint_block_size(tmp_path, monkeypatch):
         load_embedding=lambda *args: None,
         freeze_embedding=lambda: None,
     )
-    monkeypatch.setattr(backend_module, "LiLiCorrDraftModel", lambda config: fake_draft)
+
+    def build_draft(config):
+        fake_draft.config = config
+        return fake_draft
+
+    monkeypatch.setattr(backend_module, "LiLiCorrDraftModel", build_draft)
     captured = {}
 
     class FakeTrainingModel:
@@ -182,6 +195,16 @@ def test_build_model_fallback_uses_checkpoint_block_size(tmp_path, monkeypatch):
 
     assert isinstance(model, FakeTrainingModel)
     assert captured["block_size"] == 8
+    saved = tmp_path / "saved"
+    fake_draft.config.save_pretrained(saved)
+    saved_config = json.loads((saved / "config.json").read_text(encoding="utf-8"))
+    for key, expected in {"num_anchors": 11, "loss_decay_gamma": 3.5}.items():
+        assert (
+            captured[key]
+            == saved_config[key]
+            == saved_config["dflash_config"][key]
+            == expected
+        )
 
 
 def test_build_model_rejects_explicit_block_size_mismatch(tmp_path, monkeypatch):

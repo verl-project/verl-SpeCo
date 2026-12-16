@@ -3963,7 +3963,23 @@ def _rewrite_standalone_block_runtime_config(
         if variant_child_key
         else {}
     )
-    _fill_if_missing(variant_config, training_config, variant_alias_keys)
+    if backend_type == "lilicorr":
+        # The saved weights match the effective training configuration.
+        # Source checkpoint fields can still describe an older lattice head.
+        effective_config = {
+            **(
+                training_variant_config
+                if isinstance(training_variant_config, dict)
+                else {}
+            ),
+            **training_config,
+        }
+        for key in variant_alias_keys:
+            if key in effective_config:
+                runtime_config[key] = deepcopy(effective_config[key])
+                variant_config[key] = deepcopy(effective_config[key])
+    else:
+        _fill_if_missing(variant_config, training_config, variant_alias_keys)
     if backend_type == "domino":
         variant_config["projector_type"] = str(
             training_config.get("projector_type", "domino") or "domino"

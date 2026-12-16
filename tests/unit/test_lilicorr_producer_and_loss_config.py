@@ -15,9 +15,11 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
+import torch
 from omegaconf import OmegaConf
 
 from verl_speco.backends.lilicorr_trainer_backend import (
@@ -25,12 +27,47 @@ from verl_speco.backends.lilicorr_trainer_backend import (
 )
 from verl_speco.standalone_tq_producer import (
     _minimum_response_feature_rows,
+    _validate_lilicorr_capture_layers,
     standalone_token_config,
 )
+from verl_speco.trainer.target_feature_replay import FeatureContract
 
 _BASE_CONFIG = (
     Path(__file__).resolve().parents[2] / "verl_speco" / "config" / "speco_base.yaml"
 )
+
+
+@pytest.mark.parametrize(
+    ("captured_ids", "matches"),
+    [
+        ([2, 10, 18, 26, 34, 36], True),
+        ([1, 9, 17, 25, 33, 36], False),
+        ([2, 10, 18, 26, 36, 34], False),
+        (None, True),
+    ],
+)
+def test_lilicorr_checks_capture_layer_ids(tmp_path, captured_ids, matches):
+    contract = FeatureContract(
+        algorithm="LILICORR",
+        target_layer_ids=[1, 9, 17, 25, 33],
+        vllm_aux_hidden_state_layer_ids=[2, 10, 18, 26, 34],
+        hidden_states_layout="dflash_aux_plus_last",
+        dtype=torch.bfloat16,
+        target_model_id="Qwen/Qwen3-8B",
+        target_model_revision=None,
+        tokenizer_fingerprint="test",
+        target_num_hidden_layers=36,
+    )
+    if captured_ids is not None:
+        (tmp_path / "speco_capture_layer_ids.json").write_text(
+            json.dumps(captured_ids), encoding="utf-8"
+        )
+    path = str(tmp_path / "capture.safetensors")
+    if matches:
+        _validate_lilicorr_capture_layers(path, contract)
+    else:
+        with pytest.raises(ValueError, match="do not match"):
+            _validate_lilicorr_capture_layers(path, contract)
 
 
 def test_lilicorr_minimum_response_rows_uses_block_size():
