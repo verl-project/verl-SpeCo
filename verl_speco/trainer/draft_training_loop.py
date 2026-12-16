@@ -476,6 +476,8 @@ def _standalone_recipe(
             ("cost_aware", False),
             ("lookahead_steps", 1),
             ("static_buckets", []),
+            ("sliding_lookahead", False),
+            ("balance_uneven_ranks", False),
         ):
             if packing.get(key) == default:
                 packing.pop(key)

@@ -175,3 +175,195 @@ def test_dynamic_limit_matches_streaming_row_boundaries():
         max_window=None,
     )
     assert p._packed_stats([p.describe(e) for e in entries]).shape == shape == (3, 10)
+
+
+def test_roofline_cost_is_monotonic_in_bucket_width_and_respects_sliding_window():
+    entry = sample(1, 200)
+    p_tight = planner(static_buckets=[256, 1024])
+    p_wide = planner(static_buckets=[1024])
+    doc = p_tight.describe(entry)
+    assert p_tight.cost([doc]) < p_wide.cost([doc])
+
+    p_full = DraftPlanner.from_config(
+        SimpleNamespace(
+            training={
+                "dspark_block_size": 4,
+                "dspark_num_anchors": 32,
+                "packing": {"enable": True, "cost_aware": True},
+            },
+            speculative_algorithm="DSPARK",
+        ),
+        references=True,
+    )
+    p_sw = DraftPlanner.from_config(
+        SimpleNamespace(
+            training={
+                "dspark_block_size": 4,
+                "dspark_num_anchors": 32,
+                "dspark_sliding_window": 16,
+                "packing": {"enable": True, "cost_aware": True},
+            },
+            speculative_algorithm="DSPARK",
+        ),
+        references=True,
+    )
+    assert p_sw.describe(entry).history < p_full.describe(entry).history
+    assert p_sw.cost([p_sw.describe(entry)]) < p_full.cost([p_full.describe(entry)])
+
+
+def test_straggler_guided_search_balances_8gpu_4step_window_across_all_gaps():
+    # 8 GPUs x batch_size 4 x lookahead 4 = 32 groups (128 samples).
+    # Naive gap=1 enumeration (496 pairs) exhausts a 256-move budget before
+    # trying any cross-step or distant-rank swap; straggler-guided search
+    # clusters outliers and eliminates straggler bubbles across steps.
+    lengths = []
+    for step in range(4):
+        for rank in range(8):
+            if rank == 0:
+                lengths.extend([1024, 128, 128, 128])
+            elif rank == 7:
+                lengths.extend([1024, 128, 128, 128])
+            else:
+                lengths.extend([128, 128, 128, 128])
+    entries = [sample(i, n) for i, n in enumerate(lengths)]
+    p = DraftPlanner.from_config(
+        SimpleNamespace(
+            training={
+                "dspark_block_size": 8,
+                "dspark_num_anchors": 32,
+                "packing": {
+                    "enable": True,
+                    "cost_aware": True,
+                    "lookahead_steps": 4,
+                    "static_buckets": [512, 1024, 1536, 2048, 3072, 4096],
+                },
+            },
+            speculative_algorithm="DSPARK",
+        ),
+        references=True,
+    )
+    metrics = {}
+    p.plan(entries, world_size=8, batch_size=4, metrics=metrics)
+    assert metrics["reordered"] == 1
+    assert metrics["fallback"] == 0
+    assert metrics["cost_after"] < metrics["cost_before"] * 0.75
+
+
+def test_balance_uneven_ranks_isolates_heavy_tail_outliers():
+    # 4 ranks, batch_size=2 (global=8): two 1024-token outliers + six 128-token docs.
+    # Fixed batch_size=2 forces (1024+128)=1152 -> bucket 2048 on ranks 0 & 1.
+    # Uneven ranks isolates [1024] on ranks 0 & 1 (-> bucket 1024) and packs
+    # three 128-token docs on ranks 2 & 3 (-> bucket 512), halving max width.
+    lengths = [1024, 128, 1024, 128, 128, 128, 128, 128]
+    entries = [sample(i, n) for i, n in enumerate(lengths)]
+    base_training = {
+        "dspark_block_size": 8,
+        "dspark_num_anchors": 32,
+        "packing": {
+            "enable": True,
+            "cost_aware": True,
+            "static_buckets": [512, 1024, 2048],
+        },
+    }
+    p_even = DraftPlanner.from_config(
+        SimpleNamespace(training=base_training, speculative_algorithm="DSPARK"),
+        references=True,
+    )
+    uneven_training = {
+        **base_training,
+        "packing": {**base_training["packing"], "balance_uneven_ranks": True},
+    }
+    p_uneven = DraftPlanner.from_config(
+        SimpleNamespace(training=uneven_training, speculative_algorithm="DSPARK"),
+        references=True,
+    )
+    m_even, m_uneven = {}, {}
+    p_even.plan_steps(entries, world_size=4, batch_size=2, metrics=m_even)
+    steps_uneven = p_uneven.plan_steps(
+        entries, world_size=4, batch_size=2, metrics=m_uneven
+    )
+    rank_groups = steps_uneven[0]
+    assert len(rank_groups) == 4
+    assert all(len(g) >= 1 for g in rank_groups)
+    assert sorted(len(g) for g in rank_groups) == [1, 1, 3, 3]
+    assert m_uneven["cost_after"] < m_even["cost_after"]
+
+
+def test_sliding_lookahead_reservoir_clusters_and_prevents_starvation():
+    # Stream with 1 long outlier per batch; sliding reservoir holds outliers
+    # across dispatches until they pair up or hit max_age, never starving them.
+    queue = StandaloneQueueState(4, 2)
+    entries = [sample(i, n) for i, n in enumerate([1024, 128, 1024, 128, 128, 128], 1)]
+    queue.refresh(entries)
+    p = DraftPlanner.from_config(
+        SimpleNamespace(
+            training={
+                "dspark_block_size": 8,
+                "dspark_num_anchors": 32,
+                "packing": {
+                    "enable": True,
+                    "cost_aware": True,
+                    "lookahead_steps": 2,
+                    "sliding_lookahead": True,
+                    "static_buckets": [256, 1024],
+                },
+            },
+            speculative_algorithm="DSPARK",
+        ),
+        references=True,
+    )
+    dispatched = []
+    for _ in range(3):
+        metrics = p.reorder(queue, world_size=2, remaining=None)
+        assert queue.planned_samples == 2
+        assert metrics["reservoir_max_age"] <= 2 * p.lookahead if len(queue.ready) > 2 else True
+        _, selected = queue.reserve()
+        dispatched.append(sorted(len(e.tag["request"]["loss_mask"]) for e in selected))
+    # First two dispatches pick clean homogeneous 128-pairs; the two 1024
+    # outliers automatically pair together in one balanced step!
+    assert dispatched == [[128, 128], [128, 128], [1024, 1024]]
+
+
+def test_dsv4_dspark_and_precomputed_doc_stats_and_recipe_compat():
+    from omegaconf import OmegaConf
+
+    from verl_speco.trainer.draft_training_loop import _standalone_recipe
+
+    p = DraftPlanner.from_config(
+        SimpleNamespace(
+            training={
+                "dsv4_dspark_block_size": 6,
+                "dsv4_dspark_num_anchors": 64,
+                "packing": {"enable": True, "cost_aware": True},
+            },
+            speculative_algorithm="DSV4_DSPARK",
+        ),
+        references=True,
+    )
+    assert (p.block, p.anchors) == (6, 64)
+
+    e = sample(10, 24)
+    expected = p.describe(e)
+    e2 = sample(11, 24)
+    e2.tag["_speco_doc_stats"] = {
+        "block": 6,
+        "window": 0,
+        "sliding_window": None,
+        "length": expected.length,
+        "candidates": expected.candidates,
+        "history": expected.history,
+        "labels": expected.labels,
+        "partial_candidates": expected.partial_candidates,
+    }
+    assert p.describe(e2) == expected
+
+    legacy = {"packing": {"enable": True, "max_packed_len": 0}}
+    training = OmegaConf.create(legacy)
+    training.packing.update(
+        cost_aware=False,
+        lookahead_steps=1,
+        static_buckets=[],
+        sliding_lookahead=False,
+        balance_uneven_ranks=False,
+    )
+    assert _standalone_recipe(training, None) == _standalone_recipe(legacy, None)

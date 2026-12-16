@@ -2511,3 +2511,61 @@ def test_static_packing_rejects_oversized_document(tmp_path):
             static_buckets=(4, 8),
             pin_memory=False,
         )
+
+
+def test_static_packing_uses_executor_when_not_streaming(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    contract = _contract()
+    samples = [_sample(tmp_path, contract, length=n, index=i) for i, n in enumerate([3, 5, 6, 4])]
+    calls = []
+
+    class TrackingExecutor(ThreadPoolExecutor):
+        def map(self, fn, *iterables, **kwargs):
+            calls.append(True)
+            return super().map(fn, *iterables, **kwargs)
+
+    with TrackingExecutor(max_workers=2) as pool:
+        batch = prepare_standalone_cpu_batch(
+            [tag for tag, _ in samples],
+            contract,
+            packing=True,
+            block_size=2,
+            static_buckets=(8, 10, 12),
+            streaming=False,
+            executor=pool,
+            pin_memory=False,
+        )
+        assert len(calls) == 1
+        assert batch["document_ids"].shape == (2, 10)
+        assert not batch["hidden_states"][batch["document_ids"] == -1].any()
+
+        # Streaming mode must remain sequential (not using the executor).
+        streamed = prepare_standalone_cpu_batch(
+            [tag for tag, _ in samples],
+            contract,
+            packing=True,
+            block_size=2,
+            static_buckets=(8, 10, 12),
+            streaming=True,
+            executor=pool,
+            pin_memory=False,
+        )
+        assert len(calls) == 1
+        torch.testing.assert_close(streamed["hidden_states"], batch["hidden_states"])
+
+
+def test_packed_valid_prefix_h2d_matches_full_copy():
+    from verl_speco.trainer.reference_batch_prefetch import (
+        _packed_row_valid_lengths,
+        _transfer_packed_valid_prefix,
+    )
+
+    doc_ids = torch.tensor([[0, 0, 0, -1, -1, -1], [1, 1, -1, -1, -1, -1]], dtype=torch.long)
+    hidden = torch.zeros((2, 6, 4), dtype=torch.bfloat16)
+    hidden[0, :3] = torch.arange(12, dtype=torch.bfloat16).view(3, 4) + 1
+    hidden[1, :2] = torch.arange(8, dtype=torch.bfloat16).view(2, 4) + 20
+    info = _packed_row_valid_lengths({"document_ids": doc_ids, "hidden_states": hidden})
+    assert info == (6, (3, 2))
+    transferred = _transfer_packed_valid_prefix(hidden, torch.device("cpu"), info[1])
+    assert torch.equal(transferred, hidden)

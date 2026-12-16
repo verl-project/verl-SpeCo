@@ -115,6 +115,7 @@ def prepare_standalone_cpu_batch(
             algorithm=algorithm,
             packing=packing,
             plan=plan,
+            executor=None if streaming else executor,
         )
     else:
         chunks = (
@@ -215,8 +216,8 @@ def _stream_plan(
     if any(length <= 0 for length in lengths):
         raise ValueError("Reference training sample has no usable feature rows")
     if static_buckets:
-        if not packing or algorithm != "DSPARK":
-            raise ValueError("static_buckets requires DSPARK and packing.enable")
+        if not packing or algorithm not in {"DSPARK", "DSV4_DSPARK"}:
+            raise ValueError("static_buckets requires DSPARK/DSV4_DSPARK and packing.enable")
         validate_buckets(static_buckets, block_size, max_packed_len)
         offsets, shape = packed_layout(lengths, block_size, static_buckets, max_packed_len)
         placements = [
@@ -763,19 +764,23 @@ def prepare_empty_owned_window(
     return batch
 
 
-def _stream_batch(tags, prepare, *, algorithm, packing, plan):
-    """Materialize a planned batch while holding at most one sample."""
+def _stream_batch(tags, prepare, *, algorithm, packing, plan, executor=None):
+    """Materialize a planned batch while holding at most one sample when streaming."""
     lengths, placements, shape = plan
+    rows, width = shape
     batch = None
+    data_keys: tuple[str, ...] = ()
     supervised = 0
-    for tag, length, (row, offset, padded, document) in zip(
-        tags, lengths, placements, strict=True
+    occupied: list[list[tuple[int, int]]] = [[] for _ in range(rows)]
+    chunks = executor.map(prepare, tags) if executor is not None else map(prepare, tags)
+    for chunk, length, (row, offset, padded, document) in zip(
+        chunks, lengths, placements, strict=True
     ):
-        chunk = prepare(tag)
         if chunk["input_ids"].numel() != length:
             raise ValueError("Reference feature length differs from planned metadata")
         if batch is None:
-            batch = _batch_buffers(chunk, shape)
+            data_keys = tuple(chunk.keys())
+            batch = _batch_buffers(chunk, shape, zero_init=False)
             if packing:
                 batch["document_ids"] = torch.full(
                     shape, -1, dtype=torch.long, device=chunk["input_ids"].device
@@ -784,11 +789,25 @@ def _stream_batch(tags, prepare, *, algorithm, packing, plan):
                 shape, dtype=torch.long, device=chunk["input_ids"].device
             )
         _copy_chunk(batch, chunk, row, offset)
+        occupied[row].append((offset, offset + length))
         supervised += int(torch.count_nonzero(chunk["loss_mask"]).item())
         if packing:
             batch["document_ids"][row, offset : offset + length] = document
         batch["attention_mask"][row, offset : offset + padded] = 1
         del chunk
+    # Zero only padding gaps and row tails instead of zero-filling overwritten slices.
+    if batch is not None:
+        for row, spans in enumerate(occupied):
+            spans.sort()
+            cursor = 0
+            for start, end in spans:
+                if start > cursor:
+                    for key in data_keys:
+                        batch[key][row, cursor:start].zero_()
+                cursor = max(cursor, end)
+            if cursor < width:
+                for key in data_keys:
+                    batch[key][row, cursor:width].zero_()
     if algorithm != "EAGLE3" and not packing:
         batch["label_ids"] = batch["input_ids"].clone()
         batch["label_mask"] = batch["loss_mask"].clone()
@@ -939,8 +958,10 @@ def _batch_buffers(
     *,
     cast_hidden_bfloat: bool = True,
     flatten_hidden: bool = True,
+    zero_init: bool = True,
 ) -> dict[str, torch.Tensor]:
     """Allocate final buffers once; hidden conversion happens during copy_."""
+    alloc = torch.zeros if zero_init else torch.empty
     buffers = {}
     for key, tensor in example.items():
         trailing = tuple(tensor.shape[1:])
@@ -951,9 +972,7 @@ def _batch_buffers(
             if cast_hidden_bfloat and "hidden_states" in key
             else tensor.dtype
         )
-        buffers[key] = torch.zeros(
-            (*rows, *trailing), dtype=dtype, device=tensor.device
-        )
+        buffers[key] = alloc((*rows, *trailing), dtype=dtype, device=tensor.device)
     return buffers
 
 

@@ -79,6 +79,8 @@ actor_rollout_ref:
           cost_aware: false
           lookahead_steps: 1
           static_buckets: []
+          sliding_lookahead: false
+          balance_uneven_ranks: false
         # Retain prompt context in standalone DFlash/DSpark feature samples.
         # Explicit feature/sequence/training-window limits still apply.
         preserve_prompt_hidden_states: true
