@@ -1650,9 +1650,14 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
         attention_mask_is_causal_only = None
         if self.attention_backend == "fa":
             attention_mask_is_causal_only = bool((attention_mask == 1).all().item())
-        attention_mask = prepare_decoder_attention_mask(
-            attention_mask, (batch_size, seq_length), hidden_states, 0
-        )
+        if attention_mask_is_causal_only is True:
+            # FlashAttention uses causal=True directly and ignores attention_mask;
+            # skip the O(B*S^2) dense mask allocation on the pure-causal path.
+            attention_mask = None
+        else:
+            attention_mask = prepare_decoder_attention_mask(
+                attention_mask, (batch_size, seq_length), hidden_states, 0
+            )
 
         pad_id = self.config.pad_token_id
         if pad_id is None:

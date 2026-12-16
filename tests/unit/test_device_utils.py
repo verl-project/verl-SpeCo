@@ -137,6 +137,8 @@ def test_accelerator_type_requires_available_backend(monkeypatch) -> None:
     )
     if hasattr(torch, "npu"):
         monkeypatch.setattr(torch.npu, "is_available", lambda: False)
+    if getattr(torch, "cuda", None) is not None:
+        monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
 
     assert device_utils.accelerator_type() == "cpu"
     assert device_utils.is_accelerator_device(None) is False
@@ -160,15 +162,31 @@ def test_performance_metadata_reports_backend_without_cuda_only_fields() -> None
         assert "cuda" not in metadata
 
 
-def test_performance_metadata_keeps_cuda_initialized_on_cpu(monkeypatch) -> None:
+@pytest.mark.parametrize("cuda_initialized", [False, True])
+def test_performance_metadata_keeps_cuda_initialized_on_cpu(
+    monkeypatch, cuda_initialized
+) -> None:
     """CPU-only rollout diagnostics still require the legacy cuda_initialized key."""
+    from types import SimpleNamespace
+
     import verl_speco.utils.device as device_utils
     from verl_speco.trainer.performance_diagnostics import (
         accelerator_runtime_metadata,
     )
 
     monkeypatch.setattr(device_utils, "accelerator_type", lambda: "cpu")
+    cuda_module = getattr(torch, "cuda", None)
+    if cuda_module is not None:
+        monkeypatch.setattr(
+            cuda_module, "is_initialized", lambda: cuda_initialized
+        )
+    else:
+        monkeypatch.setattr(
+            torch,
+            "cuda",
+            SimpleNamespace(is_initialized=lambda: cuda_initialized),
+        )
     metadata = accelerator_runtime_metadata()
 
     assert metadata["accelerator"] == "cpu"
-    assert metadata["cuda_initialized"] is False
+    assert metadata["cuda_initialized"] is cuda_initialized

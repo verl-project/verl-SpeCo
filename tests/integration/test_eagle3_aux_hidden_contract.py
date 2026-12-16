@@ -196,7 +196,10 @@ def test_eagle3_pure_causal_mask_probe() -> None:
         assert not _is_pure_causal_attention_mask(non_standard, q_len)
 
 
-def test_eagle3_fa_pure_causal_path_skips_mask_probe(monkeypatch) -> None:
+@pytest.mark.parametrize("mask_value", [None, "ones"])
+def test_eagle3_fa_pure_causal_path_skips_mask_probe(
+    monkeypatch, mask_value
+) -> None:
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")
     from verl_speco.models.auto import AutoDraftModelConfig
@@ -213,12 +216,51 @@ def test_eagle3_fa_pure_causal_path_skips_mask_probe(monkeypatch) -> None:
         "LlamaForCausalLMEagle3"
     ].from_dict(_minimal_eagle3_config())
     model = LlamaForCausalLMEagle3(config, attention_backend="fa").eval()
+    attention_mask = (
+        None if mask_value is None else torch.ones(1, 4, dtype=torch.long)
+    )
     with torch.no_grad():
         out = model(
             input_ids=torch.tensor([[1, 2, 3, 4]]),
             hidden_states=torch.randn(1, 4, 12),
             loss_mask=torch.ones(1, 4),
-            attention_mask=torch.ones(1, 4, dtype=torch.long),
+            attention_mask=attention_mask,
+            position_ids=torch.arange(4).unsqueeze(0),
+        )
+    assert torch.isfinite(out["logits"][0]).all()
+
+
+@pytest.mark.parametrize("mask_value", [None, "ones"])
+def test_eagle3_fa_pure_causal_skips_dense_mask(
+    monkeypatch, mask_value
+) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.auto import AutoDraftModelConfig
+    from verl_speco.models.eagle import llama_eagle
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    _install_fake_flash_attn(monkeypatch)
+
+    def fail_prepare(*_args, **_kwargs):
+        raise AssertionError("pure causal fa forward must not allocate a dense mask")
+
+    monkeypatch.setattr(
+        llama_eagle, "prepare_decoder_attention_mask", fail_prepare
+    )
+    config = AutoDraftModelConfig._config_mapping[
+        "LlamaForCausalLMEagle3"
+    ].from_dict(_minimal_eagle3_config())
+    model = LlamaForCausalLMEagle3(config, attention_backend="fa").eval()
+    attention_mask = (
+        None if mask_value is None else torch.ones(1, 4, dtype=torch.long)
+    )
+    with torch.no_grad():
+        out = model(
+            input_ids=torch.tensor([[1, 2, 3, 4]]),
+            hidden_states=torch.randn(1, 4, 12),
+            loss_mask=torch.ones(1, 4),
+            attention_mask=attention_mask,
             position_ids=torch.arange(4).unsqueeze(0),
         )
     assert torch.isfinite(out["logits"][0]).all()
@@ -322,6 +364,18 @@ def test_eagle3_fa_backend_falls_back_to_sdpa_for_padding_mask(monkeypatch) -> N
 
     calls = []
     _install_fake_flash_attn(monkeypatch, calls)
+    from verl_speco.models.eagle import llama_eagle
+
+    prepare_calls = []
+    original_prepare = llama_eagle.prepare_decoder_attention_mask
+
+    def spy_prepare(*args, **kwargs):
+        prepare_calls.append(1)
+        return original_prepare(*args, **kwargs)
+
+    monkeypatch.setattr(
+        llama_eagle, "prepare_decoder_attention_mask", spy_prepare
+    )
     config = AutoDraftModelConfig._config_mapping[
         "LlamaForCausalLMEagle3"
     ].from_dict(_minimal_eagle3_config())
@@ -345,6 +399,7 @@ def test_eagle3_fa_backend_falls_back_to_sdpa_for_padding_mask(monkeypatch) -> N
             attention_mask=attention_mask,
             position_ids=position_ids,
         )
+        prepare_calls.clear()
         fa_out = fa(
             input_ids=input_ids,
             hidden_states=hidden_states,
@@ -354,6 +409,7 @@ def test_eagle3_fa_backend_falls_back_to_sdpa_for_padding_mask(monkeypatch) -> N
         )
 
     assert calls == []
+    assert len(prepare_calls) == 1
     for sdpa_logits, fa_logits in zip(
         sdpa_out["logits"], fa_out["logits"], strict=True
     ):
