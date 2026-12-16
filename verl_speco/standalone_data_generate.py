@@ -28,6 +28,8 @@ from time import perf_counter
 import hydra
 from omegaconf import OmegaConf
 
+from verl_speco.data.render_boundary import RenderRouteError
+
 logger = logging.getLogger(__name__)
 
 
@@ -302,7 +304,6 @@ async def _hidden_components(config, stack):
         checkpoint_fingerprint,
         resolve_checkpoint_path,
     )
-    from verl_speco.data.render_boundary import RenderRouteError
     from verl_speco.producer.hidden_states_store import (
         RawHiddenDatasetWriter,
         build_hidden_states_store,
@@ -760,8 +761,10 @@ async def generate(config):
                 try:
                     value = await process(record)
                 except Exception as exc:
-                    if config["on_error"] == "raise" or (
-                        config["task"] == "hidden" and isinstance(exc, OSError)
+                    if (
+                        config["on_error"] == "raise"
+                        or isinstance(exc, RenderRouteError)
+                        or (config["task"] == "hidden" and isinstance(exc, OSError))
                     ):
                         raise
                     await results.put(

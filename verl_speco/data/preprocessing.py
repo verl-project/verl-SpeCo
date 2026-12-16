@@ -44,7 +44,6 @@ import torch
 from tqdm import tqdm
 from transformers import ImageProcessingMixin, PreTrainedTokenizer
 
-
 from datasets import Dataset as HFDataset
 
 try:
@@ -256,6 +255,11 @@ def preprocess_conversations(
                 kwargs_list[i][key] = value
     if tools is None:
         tools = [[] for _ in range(len(conversations))]
+    elif len(tools) != len(conversations):
+        raise ValueError(
+            f"tools length ({len(tools)}) must match conversations length "
+            f"({len(conversations)})"
+        )
     for source, tool, kwargs_item in zip(conversations, tools, kwargs_list):
         if not source:
             # if the source is None, skip it
@@ -470,9 +474,9 @@ def build_eagle3_dataset(
                 raise ValueError(
                     f"Expected 'text' column for is_preformatted=True, but found columns: {list(examples.keys())}"
                 )
-            preformatted_tools = _parse_tool_column(
-                examples.pop("tools", None), len(examples["text"])
-            )
+            # Preformatted text already contains its rendered tool context;
+            # keep a tools metadata column out of template kwargs without
+            # pretending to apply it during this branch.
             processed = preprocess_conversations(
                 tokenizer,
                 examples["text"],
@@ -480,7 +484,6 @@ def build_eagle3_dataset(
                 max_length,
                 is_preformatted=True,
                 train_only_last_turn=train_only_last_turn,
-                tools=preformatted_tools,
                 **_filter_template_kwargs(examples),
             )
         else:

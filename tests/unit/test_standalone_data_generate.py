@@ -225,6 +225,41 @@ def test_fatal_error_cancels_bounded_pipeline(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("task", ["responses", "hidden"])
+def test_render_route_error_aborts_even_with_on_error_skip(tmp_path, monkeypatch, task):
+    from types import SimpleNamespace
+
+    from verl_speco.data.render_boundary import RenderRouteError
+
+    cfg = config(tmp_path)
+    cfg.update(task=task, on_error="skip", max_samples=1)
+
+    if task == "responses":
+        async def fail_generate(self, record, sampling):
+            raise RenderRouteError("render route is unusable")
+
+        async def start_without_http_clients(self):
+            pass
+
+        monkeypatch.setattr(generation.ResponseClient, "generate", fail_generate)
+        monkeypatch.setattr(
+            generation.ResponseClient, "start", start_without_http_clients
+        )
+    else:
+        async def components(config, stack):
+            del config, stack
+
+            async def process(record):
+                raise RenderRouteError("render route is unusable")
+
+            return process, SimpleNamespace()
+
+        monkeypatch.setattr(generation, "_hidden_components", components)
+
+    with pytest.raises(RenderRouteError, match="route is unusable"):
+        asyncio.run(generation.generate(cfg))
+
+
 @pytest.mark.parametrize("response", ["a", "answer" * 100])
 @pytest.mark.parametrize("backend", ["file", "mooncake"])
 def test_hidden_preserves_raw_values_and_replays_through_existing_cpu_preparation(

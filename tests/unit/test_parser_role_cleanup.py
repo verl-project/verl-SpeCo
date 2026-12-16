@@ -216,6 +216,28 @@ def test_developer_role_is_preserved_and_not_mapped_to_assistant() -> None:
     assert stats["dropped_role_turns"] == 0
 
 
+def test_mid_conversation_developer_is_dropped_without_losing_assistant() -> None:
+    conversation = [
+        {"role": "user", "content": "question"},
+        {"role": "developer", "content": "mid instructions"},
+        {"role": "assistant", "content": "answer"},
+    ]
+    parser, loss_mask = _parse(conversation, strict_roles=False)
+    assert parser.role_cleanup_stats["dropped_role_turns"] == 1
+    assert int(loss_mask.sum().item()) > 0
+
+
+def test_mid_conversation_developer_truncates_in_strict_mode() -> None:
+    conversation = [
+        {"role": "user", "content": "question"},
+        {"role": "developer", "content": "mid instructions"},
+        {"role": "assistant", "content": "answer"},
+    ]
+    parser, loss_mask = _parse(conversation, strict_roles=True)
+    assert parser.role_cleanup_stats["dropped_role_turns"] == 0
+    assert int(loss_mask.sum().item()) == 0
+
+
 def test_empty_end_of_turn_bounds_assistant_spans_at_next_role_header() -> None:
     from verl_speco.data.template import ChatTemplate
 

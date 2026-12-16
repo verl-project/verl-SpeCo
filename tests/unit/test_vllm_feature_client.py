@@ -407,6 +407,99 @@ def test_pool_does_not_retry_permanent_http_errors(monkeypatch) -> None:
     assert pool._states[0].inflight == 0
 
 
+def test_pool_fails_over_when_endpoint_route_is_missing(monkeypatch) -> None:
+    import httpx
+
+    first = VllmEndpoint("http://first:8000/v1", 1)
+    second = VllmEndpoint("http://second:8000/v1", 1)
+    calls: list[str] = []
+
+    async def fake_prefill(endpoint, client, prompt_token_ids, **kwargs):
+        del client, prompt_token_ids, kwargs
+        calls.append(endpoint.base_url)
+        if endpoint.base_url == first.base_url:
+            request = httpx.Request("POST", endpoint.base_url)
+            response = httpx.Response(404, request=request, text="route not found")
+            raise httpx.HTTPStatusError("not found", request=request, response=response)
+        return VllmResponse(None, endpoint.base_url, handle="hs-ok")
+
+    def fake_load(response, store=None):
+        del store
+        return RawVllmFeature(
+            payload={},
+            temporary_path=response.reference,
+            endpoint_url=response.endpoint_url,
+            byte_size=0,
+        )
+
+    async def no_sleep(_seconds):
+        raise AssertionError("route failover must not back off")
+
+    monkeypatch.setattr(client_module, "request_prefill", fake_prefill)
+    monkeypatch.setattr(client_module, "load_hidden_state_result", fake_load)
+    monkeypatch.setattr(client_module.asyncio, "sleep", no_sleep)
+    pool = VllmFeatureClientPool(
+        [first, second],
+        model="target",
+        max_inflight_requests=1,
+        request_timeout=10,
+        hidden_states_store=_RecordingStore(),
+    )
+    pool._states = [
+        client_module._EndpointState(first, object(), asyncio.Semaphore(1)),
+        client_module._EndpointState(second, object(), asyncio.Semaphore(1)),
+    ]
+
+    raw = asyncio.run(
+        pool.prefill(SimpleNamespace(prompt_token_ids=[1, 2], sample_id="sample-a"))
+    )
+
+    assert calls == [first.base_url, second.base_url]
+    assert raw.endpoint_url == second.base_url
+    assert all(state.inflight == 0 for state in pool._states)
+
+
+def test_pool_fails_after_trying_all_endpoints_missing_route(monkeypatch) -> None:
+    import httpx
+
+    first = VllmEndpoint("http://first:8000/v1", 1)
+    second = VllmEndpoint("http://second:8000/v1", 1)
+    calls: list[str] = []
+
+    async def fake_prefill(endpoint, client, prompt_token_ids, **kwargs):
+        del client, prompt_token_ids, kwargs
+        calls.append(endpoint.base_url)
+        request = httpx.Request("POST", endpoint.base_url)
+        response = httpx.Response(405, request=request, text="route not allowed")
+        raise httpx.HTTPStatusError(
+            "method not allowed", request=request, response=response
+        )
+
+    async def no_sleep(_seconds):
+        raise AssertionError("route failover must not back off")
+
+    monkeypatch.setattr(client_module, "request_prefill", fake_prefill)
+    monkeypatch.setattr(client_module.asyncio, "sleep", no_sleep)
+    pool = VllmFeatureClientPool(
+        [first, second],
+        model="target",
+        max_inflight_requests=1,
+        request_timeout=10,
+    )
+    pool._states = [
+        client_module._EndpointState(first, object(), asyncio.Semaphore(1)),
+        client_module._EndpointState(second, object(), asyncio.Semaphore(1)),
+    ]
+
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(
+            pool.prefill(SimpleNamespace(prompt_token_ids=[1, 2], sample_id="sample-a"))
+        )
+
+    assert calls == [first.base_url, second.base_url]
+    assert all(state.inflight == 0 for state in pool._states)
+
+
 def test_success_logging_is_rate_limited_per_endpoint_counter() -> None:
     pool = VllmFeatureClientPool(
         [VllmEndpoint("http://vllm:8000/v1", 1)],

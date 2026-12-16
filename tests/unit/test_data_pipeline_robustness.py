@@ -161,6 +161,29 @@ def test_default_tools_processes_all_conversations() -> None:
     assert len(results["attention_mask"]) == 2
 
 
+@pytest.mark.parametrize("tools", [[[]], [[], [], []]])
+def test_explicit_tools_length_mismatch_is_rejected(tools) -> None:
+    tokenizer = _ChatTokenizer()
+    conversations = [
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+        ],
+        [
+            {"role": "user", "content": "bye"},
+            {"role": "assistant", "content": "goodbye"},
+        ],
+    ]
+    with pytest.raises(ValueError, match="tools length"):
+        preprocess_conversations(
+            tokenizer,
+            conversations,
+            TEMPLATE_REGISTRY.get("qwen"),
+            max_length=128,
+            tools=tools,
+        )
+
+
 @pytest.mark.parametrize(
     "conversation,tool",
     [
@@ -214,6 +237,28 @@ def test_fallback_rendering_skips_tool_semantics(conversation, tool) -> None:
     assert parsed is None
 
 
+def test_fallback_rendering_skips_reasoning_content() -> None:
+    from verl_speco.data.parse import ThinkingParser
+
+    tokenizer = _ChatTokenizer()
+    tokenizer.chat_template = None
+    parser = ThinkingParser(tokenizer, TEMPLATE_REGISTRY.get("qwen3-thinking"))
+
+    with pytest.warns(UserWarning, match="reasoning_content"):
+        parsed = parser.parse(
+            [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "hidden reasoning",
+                    "content": "hello",
+                },
+            ],
+            max_length=256,
+        )
+    assert parsed is None
+
+
 def test_fallback_rendering_still_handles_plain_conversations() -> None:
     from verl_speco.data.parse import GeneralParser
 
@@ -235,19 +280,26 @@ def test_fallback_rendering_still_handles_plain_conversations() -> None:
     assert int(loss_mask.sum().item()) > 0
 
 
-def test_preformatted_dataset_accepts_native_tools_column() -> None:
+def test_preformatted_dataset_ignores_native_tools_column() -> None:
     from datasets import Dataset
 
     tokenizer = _ChatTokenizer()
-    dataset = Dataset.from_dict(
-        {
-            "text": ["<|im_start|>assistant\nhello<|im_end|>"],
-            "tools": [[{"type": "function", "function": {"name": "lookup"}}]],
-        }
-    )
-
+    text = "<|im_start|>assistant\nhello<|im_end|>"
     processed = build_eagle3_dataset(
-        dataset,
+        Dataset.from_dict(
+            {
+                "text": [text],
+                "tools": [[{"type": "function", "function": {"name": "lookup"}}]],
+            }
+        ),
+        tokenizer,
+        chat_template="qwen",
+        max_length=64,
+        num_proc=1,
+        is_preformatted=True,
+    )
+    plain = build_eagle3_dataset(
+        Dataset.from_dict({"text": [text]}),
         tokenizer,
         chat_template="qwen",
         max_length=64,
@@ -256,7 +308,8 @@ def test_preformatted_dataset_accepts_native_tools_column() -> None:
     )
 
     assert len(processed) == 1
-    assert len(processed[0]["input_ids"]) > 0
+    assert torch.equal(processed[0]["input_ids"], plain[0]["input_ids"])
+    assert torch.equal(processed[0]["loss_mask"], plain[0]["loss_mask"])
 
 
 def test_preformatted_dataset_ignores_reserved_metadata_columns() -> None:

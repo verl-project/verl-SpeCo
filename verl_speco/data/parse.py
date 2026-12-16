@@ -90,6 +90,14 @@ def clean_conversation_roles(
                 f"A leading '{prev_role}' message must be followed by a 'user' "
                 f"message, but found '{role}'."
             )
+        elif role in ("system", "developer") and prev_role not in (
+            "system",
+            "developer",
+        ):
+            violation = (
+                f"A '{role}' message is only allowed at the beginning of the "
+                f"conversation, but was preceded by '{prev_role}'."
+            )
         elif role == "tool" and prev_role not in ("assistant", "tool"):
             violation = (
                 f"A 'tool' message must follow an 'assistant' or 'tool' message, "
@@ -307,9 +315,11 @@ class GeneralParser(Parser):
         max_length: int,
         preformatted: bool = False,
         train_only_last_turn: bool = False,
-        tool: List[Dict] = [],
+        tool: List[Dict] | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if tool is None:
+            tool = []
         if not preformatted:
             conversation_items = cast(Conversation, conversation)
             if not conversation_items:
@@ -344,13 +354,15 @@ class GeneralParser(Parser):
                 # swallowed: it usually means the data/template contract is
                 # broken and silently generating different text hides it.
                 if tool or any(
-                    message.get("role") == "tool" or message.get("tool_calls")
+                    message.get("role") == "tool"
+                    or message.get("tool_calls")
+                    or message.get("reasoning_content")
                     for message in messages
                 ):
                     warnings.warn(
                         "Tokenizer does not have a chat_template and cannot "
-                        "render tools/tool_calls/tool messages; skipping "
-                        "tool-use conversation."
+                        "render tools/tool_calls/tool messages/reasoning_content; "
+                        "skipping unsupported conversation."
                     )
                     return None
                 warnings.warn(
@@ -507,7 +519,7 @@ class HarmonyParser(Parser):
         max_length: int,
         preformatted: bool = False,
         train_only_last_turn: bool = False,
-        tool: List[Dict] = [],
+        tool: List[Dict] | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         # conversation = process_harmony_conversations(conversation)
@@ -618,7 +630,7 @@ class ThinkingParser(GeneralParser):
         max_length: int,
         preformatted: bool = False,
         train_only_last_turn: bool = False,
-        tool: List[Dict] = [],
+        tool: List[Dict] | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Parse conversation, processing all assistant turns for loss mask."""

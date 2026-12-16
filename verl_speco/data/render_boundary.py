@@ -41,6 +41,7 @@ __all__ = [
 ]
 
 DEFAULT_RENDER_TIMEOUT = 10.0
+_RENDER_ROUTE_ERROR_STATUS_CODES = frozenset({400, 401, 403, 404, 405, 422})
 
 
 class BoundaryUnstableError(ValueError):
@@ -138,9 +139,7 @@ def _post_json(url: str, body: Mapping[str, Any], timeout: float) -> dict:
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as error:
         detail = error.read().decode("utf-8", errors="replace")
-        if error.code in {401, 403, 404, 405} or (
-            error.code == 400 and "max_tokens must be at least 1" in detail
-        ):
+        if error.code in _RENDER_ROUTE_ERROR_STATUS_CODES:
             raise RenderRouteError(
                 f"Render endpoint route is unusable ({error.code}): {detail}"
             ) from error
