@@ -243,7 +243,7 @@ class DFlashAttention(nn.Module):
         )
         q = self.q_norm(q)
 
-        if dflash_fuse_kv_input_enabled():
+        if dflash_fuse_kv_input_enabled(context_hidden.device):
             kv_input = torch.cat([context_hidden, draft_hidden], dim=1)
             k = self.k_proj(kv_input)
             v = self.v_proj(kv_input)
@@ -520,6 +520,24 @@ class DFlashDraftModel(PreTrainedModel):
         else:
             draft_hidden = self.embed_tokens(draft_input_ids).to(context_feature.dtype)
 
+        def _has_mask(mask_arg) -> bool:
+            if mask_arg is None:
+                return False
+            if isinstance(mask_arg, list):
+                return any(item is not None for item in mask_arg)
+            return True
+
+        provided_masks = (
+            int(_has_mask(block_mask))
+            + int(_has_mask(dense_attention_mask))
+            + int(split_attention_spec is not None)
+        )
+        if provided_masks > 1:
+            raise ValueError(
+                "DFlashDraftModel received conflicting attention mask inputs "
+                "(block_mask, dense_attention_mask, split_attention_spec)"
+            )
+
         block_masks = block_mask if isinstance(block_mask, list) else None
         dense_masks = (
             dense_attention_mask if isinstance(dense_attention_mask, list) else None
@@ -527,14 +545,25 @@ class DFlashDraftModel(PreTrainedModel):
         split_specs = (
             split_attention_spec if isinstance(split_attention_spec, list) else None
         )
+        if split_specs is not None and len(split_specs) != len(self.layers):
+            raise ValueError(
+                "split_attention_spec list length must match num_hidden_layers "
+                f"({len(self.layers)}), got {len(split_specs)}"
+            )
         for index, layer in enumerate(self.layers):
             layer_kwargs = {}
             if split_attention_spec is not None:
-                layer_kwargs["split_attention_spec"] = (
+                layer_spec = (
                     split_specs[index]
                     if split_specs is not None
                     else split_attention_spec
                 )
+                if not isinstance(layer_spec, DFlashSplitAttentionSpec):
+                    raise TypeError(
+                        "split_attention_spec entries must be DFlashSplitAttentionSpec, "
+                        f"got {type(layer_spec).__name__}"
+                    )
+                layer_kwargs["split_attention_spec"] = layer_spec
             draft_hidden = layer(
                 draft_hidden=draft_hidden,
                 context_hidden=context_feature,

@@ -210,9 +210,10 @@ def test_npu_rms_norm_and_rotary_mul_match_eager_forward_and_backward(
     device = _require_npu_device()
     torch.manual_seed(23)
 
-    # 1) DFlashRMSNorm on both DDP (bf16, fp32) and FSDP2 (bf16, bf16) dtype pairs.
+    # 1) DFlashRMSNorm on DDP mixed-precision (bf16/fp16, fp32) and FSDP2 (bf16, bf16) pairs.
     for x_dtype, w_dtype in (
         (torch.bfloat16, torch.float32),
+        (torch.float16, torch.float32),
         (torch.bfloat16, torch.bfloat16),
     ):
         x_base = torch.randn(2, 16, 128, device=device, dtype=x_dtype)

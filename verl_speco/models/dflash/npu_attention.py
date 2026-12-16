@@ -52,14 +52,15 @@ Also provides Ascend 910B guarded wrappers for ``torch_npu.npu_rms_norm`` and
 from __future__ import annotations
 
 import inspect
-import os
 from dataclasses import dataclass
 from typing import Optional
 
 import torch
 
+from verl_speco.utils.env import env_flag
+
 _FALSEY_ENV_VALUES = frozenset({"0", "false", "no", "off", "eager", "disabled"})
-_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on", "npu", "enabled"})
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on", "npu", "enabled", "auto"})
 
 # Ascend A2/A3 supported (input, weight) dtype pairs for torch_npu.npu_rms_norm
 # (CANN 8.5 & 9.0). (FP32, BF16) and (FP32, FP16) are excluded because A2 only
@@ -96,15 +97,12 @@ def _get_torch_npu():
 
 
 def _env_flag_enabled(env_name: str, default: bool = True) -> bool:
-    raw = os.environ.get(env_name)
-    if raw is None or not raw.strip():
-        return default
-    value = raw.strip().lower()
-    if value in _FALSEY_ENV_VALUES:
-        return False
-    if value in _TRUTHY_ENV_VALUES or value == "auto":
-        return True
-    return default
+    return env_flag(
+        env_name,
+        default=default,
+        truthy=_TRUTHY_ENV_VALUES,
+        falsey=_FALSEY_ENV_VALUES,
+    )
 
 
 def npu_split_attention_available() -> bool:
@@ -140,8 +138,13 @@ def npu_per_doc_context_enabled() -> bool:
     return _env_flag_enabled("VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT", default=True)
 
 
-def dflash_fuse_kv_input_enabled() -> bool:
-    """Return True when context/draft hidden states are concatenated before KV proj."""
+def dflash_fuse_kv_input_enabled(device: torch.device) -> bool:
+    """Return True when context/draft hidden states should be concatenated before KV proj.
+
+    Strictly gated to Ascend NPU so CUDA/CPU execution and peak memory remain unchanged.
+    """
+    if device is None or device.type != "npu":
+        return False
     return _env_flag_enabled("VERL_SPECO_DFLASH_FUSE_KV_INPUT", default=True)
 
 
@@ -161,17 +164,46 @@ def _unwrap_draft_model(draft_model):
 
 
 def _forward_accepts_split_attention_spec(model) -> bool:
-    """Return True when ``model.forward`` accepts ``split_attention_spec``."""
+    """Return True only when ``model.forward`` explicitly declares ``split_attention_spec``.
+
+    Fail-closed on uninspectable signatures and never treat ``**kwargs`` alone
+    as evidence that a model consumes ``split_attention_spec`` (otherwise a
+    model could accept and silently ignore it after the backend sets
+    ``dense_attention_mask=None``).
+    """
     forward = getattr(model, "forward", None)
     if forward is None:
         return False
     try:
         params = inspect.signature(forward).parameters
     except (TypeError, ValueError):
-        return True
-    if "split_attention_spec" in params:
-        return True
-    return any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+        return False
+    param = params.get("split_attention_spec")
+    return param is not None and param.kind in {
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    }
+
+
+def _model_declares_split_attention_support(model) -> bool:
+    """Verify explicit opt-in capability on the class implementing ``forward``.
+
+    Subclasses that inherit ``DFlashDraftModel.forward`` unchanged inherit its
+    ``_supports_dflash_split_attention = True`` capability. Any subclass that
+    overrides ``forward`` must explicitly declare
+    ``_supports_dflash_split_attention = True`` on that overriding class to
+    opt in, preventing silent mask loss if a new subclass overrides ``forward``.
+    """
+    if not getattr(model, "_supports_dflash_split_attention", False):
+        return False
+    # If ``forward`` is defined on a class (not an instance callable stub),
+    # require the class that actually owns ``forward`` to opt in explicitly.
+    if "forward" not in getattr(model, "__dict__", {}):
+        for cls in type(model).__mro__:
+            if "forward" in cls.__dict__:
+                return bool(cls.__dict__.get("_supports_dflash_split_attention", False))
+        return False
+    return True
 
 
 def should_use_dflash_split_attention(draft_model, device: torch.device) -> bool:
@@ -179,7 +211,7 @@ def should_use_dflash_split_attention(draft_model, device: torch.device) -> bool
     if device.type != "npu":
         return False
     unwrapped = _unwrap_draft_model(draft_model)
-    if not getattr(unwrapped, "_supports_dflash_split_attention", False):
+    if not _model_declares_split_attention_support(unwrapped):
         return False
     if not _forward_accepts_split_attention_spec(unwrapped):
         return False
@@ -215,6 +247,15 @@ def apply_dflash_rms_norm(
 
     Falls back cleanly to the exact FP32-variance eager formula on CPU, non-NPU
     accelerators, 1D tensors, or unsupported dtype pairs.
+
+    Mixed-precision dtype contract:
+      On Ascend A2/A3, ``torch_npu.npu_rms_norm`` computes variance and scaling
+      in FP32 internally and returns ``hidden_states.dtype`` for mixed
+      ``(bf16/fp16, fp32)`` inputs (whereas eager ``weight * x.to(input_dtype)``
+      promotes to FP32). Preserving ``hidden_states.dtype`` on the NPU path is
+      intentional for DDP ``autocast`` training: it avoids promoting context
+      features, residual streams, and Q/K tensors to FP32 and eliminates
+      redundant Cast kernels across every decoder layer.
     """
     if (
         hidden_states.device.type == "npu"
@@ -369,28 +410,33 @@ class DFlashSplitAttentionSpec:
     doc_slices: Optional[tuple[_DocContextSlice, ...]] = None
 
 
-def _try_plan_per_doc_context_slices_direct(
+@dataclass(frozen=True)
+class _PackedDocMeta:
+    """Host-side parsed document/anchor metadata shared across sliding windows."""
+
+    doc_ids_list: list[int]
+    anchors_list: list[int]
+    keep_list: list[int]
+    doc_kv_bounds: dict[int, list[int]]
+
+
+_UNAVAILABLE_PER_DOC_META = object()
+
+
+def _extract_packed_doc_meta(
     *,
     anchor_positions: torch.Tensor,
     keep_bool: torch.Tensor,
     document_ids: torch.Tensor,
     ctx_len: int,
     num_blocks: int,
-    block_size: int,
-    sliding_window: int | None,
-) -> tuple[Optional[tuple[_DocContextSlice, ...]], Optional[torch.Tensor]]:
-    """Plan packed ``B == 1`` per-doc slices in one tiny D2H transfer and build
-    only the small per-doc masks (never materializing the full ``[1, num_blocks, ctx_len]``
-    mask when per-doc slicing is selected).
+) -> Optional[_PackedDocMeta]:
+    """Transfer packed ``B == 1`` metadata once and verify >=2 disjoint documents."""
+    if anchor_positions.shape[0] != 1 or ctx_len < 2 or num_blocks < 2:
+        return None
 
-    Returns ``(doc_slices, global_row_has_ctx)``.
-    """
-    if anchor_positions.shape[0] != 1 or ctx_len <= 0 or num_blocks <= 0:
-        return None, None
-
-    device = anchor_positions.device
     # Pack doc_ids, anchors, keep into ONE tiny 1D D2H transfer (~20 KB for
-    # ctx_len=2048, num_blocks=512) instead of three separate device syncs.
+    # ctx_len=2048, num_blocks=512) instead of separate device syncs.
     packed_meta = (
         torch.cat(
             [
@@ -418,7 +464,7 @@ def _try_plan_per_doc_context_slices_direct(
             bounds[1] = pos + 1
 
     if len(doc_kv_bounds) < 2:
-        return None, None
+        return None
 
     # Verify document key spans are pairwise disjoint (contiguous packed docs,
     # allowing internal -1 holes that stay masked inside the per-doc atten_mask).
@@ -428,7 +474,60 @@ def _try_plan_per_doc_context_slices_direct(
     )
     for prev_span, cur_span in zip(sorted_kv_spans[:-1], sorted_kv_spans[1:]):
         if prev_span[1] > cur_span[0]:
-            return None, None
+            return None
+
+    return _PackedDocMeta(
+        doc_ids_list=doc_ids_list,
+        anchors_list=anchors_list,
+        keep_list=keep_list,
+        doc_kv_bounds=doc_kv_bounds,
+    )
+
+
+def _try_plan_per_doc_context_slices_direct(
+    *,
+    anchor_positions: torch.Tensor,
+    keep_bool: torch.Tensor,
+    document_ids: torch.Tensor,
+    ctx_len: int,
+    num_blocks: int,
+    block_size: int,
+    sliding_window: int | None,
+    packed_meta: _PackedDocMeta | object | None = None,
+) -> tuple[Optional[tuple[_DocContextSlice, ...]], Optional[torch.Tensor]]:
+    """Plan packed ``B == 1`` per-doc slices in one tiny D2H transfer and build
+    only the small per-doc masks (never materializing the full ``[1, num_blocks, ctx_len]``
+    mask when per-doc slicing is selected).
+
+    Returns ``(doc_slices, global_row_has_ctx)``.
+    """
+    if sliding_window is not None and sliding_window <= 0:
+        return (), None
+    if anchor_positions.shape[0] != 1 or ctx_len < 2 or num_blocks < 2:
+        return None, None
+    if packed_meta is _UNAVAILABLE_PER_DOC_META:
+        return None, None
+
+    device = anchor_positions.device
+    if packed_meta is None:
+        meta = _extract_packed_doc_meta(
+            anchor_positions=anchor_positions,
+            keep_bool=keep_bool,
+            document_ids=document_ids,
+            ctx_len=ctx_len,
+            num_blocks=num_blocks,
+        )
+    else:
+        assert isinstance(packed_meta, _PackedDocMeta)
+        meta = packed_meta
+
+    if meta is None:
+        return None, None
+
+    doc_ids_list = meta.doc_ids_list
+    anchors_list = meta.anchors_list
+    keep_list = meta.keep_list
+    doc_kv_bounds = meta.doc_kv_bounds
 
     # Compute exact per-block has_ctx on CPU in O(num_blocks) without waiting for
     # a full NPU ctx_allowed tensor.
@@ -552,6 +651,7 @@ def build_dflash_split_attention_spec(
     sliding_window: int | None = None,
     document_ids: torch.Tensor | None = None,
     enable_per_doc_context: bool | None = None,
+    _packed_doc_meta: _PackedDocMeta | object | None = None,
 ) -> DFlashSplitAttentionSpec:
     """Build a :class:`DFlashSplitAttentionSpec` for one sliding-window setting."""
     bsz, num_blocks = anchor_positions.shape
@@ -587,6 +687,7 @@ def build_dflash_split_attention_spec(
             num_blocks=num_blocks,
             block_size=block_size,
             sliding_window=sliding_window,
+            packed_meta=_packed_doc_meta,
         )
         if doc_slices is not None:
             return DFlashSplitAttentionSpec(
@@ -653,6 +754,36 @@ def build_dflash_split_attention_specs(
     for window in windows:
         if window not in unique_windows:
             unique_windows.append(window)
+
+    # For hybrid multi-window backbones (e.g. [128, None]), extract packed doc
+    # metadata at most once so we never repeat D2H syncs across window configs.
+    shared_packed_meta: _PackedDocMeta | object | None = None
+    use_per_doc = (
+        npu_per_doc_context_enabled()
+        if enable_per_doc_context is None
+        else bool(enable_per_doc_context)
+    )
+    has_positive_window = any(w is None or w > 0 for w in unique_windows)
+    if (
+        len(unique_windows) > 1
+        and use_per_doc
+        and has_positive_window
+        and document_ids is not None
+        and anchor_positions.shape[0] == 1
+        and ctx_len >= 2
+        and anchor_positions.shape[1] >= 2
+    ):
+        extracted = _extract_packed_doc_meta(
+            anchor_positions=anchor_positions,
+            keep_bool=block_keep_mask.to(dtype=torch.bool).contiguous(),
+            document_ids=document_ids,
+            ctx_len=ctx_len,
+            num_blocks=anchor_positions.shape[1],
+        )
+        shared_packed_meta = (
+            extracted if extracted is not None else _UNAVAILABLE_PER_DOC_META
+        )
+
     cache = {
         window: build_dflash_split_attention_spec(
             anchor_positions=anchor_positions,
@@ -662,6 +793,7 @@ def build_dflash_split_attention_specs(
             sliding_window=window,
             document_ids=document_ids,
             enable_per_doc_context=enable_per_doc_context,
+            _packed_doc_meta=shared_packed_meta,
         )
         for window in unique_windows
     }

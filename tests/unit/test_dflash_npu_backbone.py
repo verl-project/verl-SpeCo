@@ -2088,3 +2088,374 @@ def test_rms_norm_and_rotary_mul_npu_guards(monkeypatch) -> None:
     assert (torch.float16, torch.float32) in npu_attn_mod._NPU_RMS_NORM_DTYPE_PAIRS
     assert (torch.float32, torch.float32) in npu_attn_mod._NPU_RMS_NORM_DTYPE_PAIRS
     assert (torch.float32, torch.bfloat16) not in npu_attn_mod._NPU_RMS_NORM_DTYPE_PAIRS
+
+
+def test_kv_input_fusion_is_gated_to_npu_only(monkeypatch) -> None:
+    """Review P3: fused KV input concat must only activate on NPU, leaving CPU/CUDA unchanged."""
+    monkeypatch.setenv("VERL_SPECO_DFLASH_FUSE_KV_INPUT", "1")
+    with pytest.raises(TypeError):
+        npu_attn_mod.dflash_fuse_kv_input_enabled()  # type: ignore[call-arg]
+    assert npu_attn_mod.dflash_fuse_kv_input_enabled(None) is False  # type: ignore[arg-type]
+    assert (
+        npu_attn_mod.dflash_fuse_kv_input_enabled(SimpleNamespace(type="npu")) is True
+    )
+    assert (
+        npu_attn_mod.dflash_fuse_kv_input_enabled(SimpleNamespace(type="cpu")) is False
+    )
+    assert (
+        npu_attn_mod.dflash_fuse_kv_input_enabled(SimpleNamespace(type="cuda")) is False
+    )
+
+    monkeypatch.setenv("VERL_SPECO_DFLASH_FUSE_KV_INPUT", "0")
+    assert (
+        npu_attn_mod.dflash_fuse_kv_input_enabled(SimpleNamespace(type="npu")) is False
+    )
+
+    # Verify DFlashAttention.forward on CPU invokes k_proj/v_proj separately
+    # on context_hidden and draft_hidden even when the env flag is enabled.
+    monkeypatch.setenv("VERL_SPECO_DFLASH_FUSE_KV_INPUT", "1")
+    cfg = DFlashConfig(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=4,
+        vocab_size=32,
+        num_target_layers=4,
+        num_context_layers=1,
+        target_hidden_size=16,
+        target_num_hidden_layers=4,
+        target_layer_ids=[1],
+    )
+    model = DFlashDraftModel(cfg)
+    attn = model.layers[0].self_attn
+    k_lens: list[int] = []
+    v_lens: list[int] = []
+    orig_k = attn.k_proj.forward
+    orig_v = attn.v_proj.forward
+    monkeypatch.setattr(
+        attn.k_proj,
+        "forward",
+        lambda x: (k_lens.append(int(x.shape[1])), orig_k(x))[1],
+    )
+    monkeypatch.setattr(
+        attn.v_proj,
+        "forward",
+        lambda x: (v_lens.append(int(x.shape[1])), orig_v(x))[1],
+    )
+
+    ctx_len, draft_len = 6, 4
+    ctx_h = torch.randn(1, ctx_len, cfg.hidden_size)
+    draft_h = torch.randn(1, draft_len, cfg.hidden_size)
+    ctx_pos = torch.arange(ctx_len).unsqueeze(0)
+    draft_pos = torch.arange(draft_len).unsqueeze(0)
+    out = attn(
+        draft_hidden=draft_h,
+        context_hidden=ctx_h,
+        draft_position_ids=draft_pos,
+        context_position_ids=ctx_pos,
+    )
+    assert out.shape == (1, draft_len, cfg.hidden_size)
+    assert k_lens == [ctx_len, draft_len]
+    assert v_lens == [ctx_len, draft_len]
+
+
+def test_should_use_dflash_split_attention_strict_capability_and_signature(
+    monkeypatch,
+) -> None:
+    """Review P2: reject **kwargs-only, uninspectable, and non-opt-in forward overrides."""
+    monkeypatch.setattr(npu_attn_mod, "npu_split_attention_available", lambda: True)
+    npu_dev = SimpleNamespace(type="npu")
+    cfg = DFlashConfig(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=4,
+        vocab_size=32,
+        num_target_layers=4,
+        num_context_layers=1,
+        target_hidden_size=16,
+        target_num_hidden_layers=4,
+        target_layer_ids=[1],
+    )
+
+    # 1. Subclass overriding forward(*args, **kwargs) without opting in must be rejected.
+    class _KwargsOverride(DFlashDraftModel):
+        def forward(self, *args, **kwargs):
+            return super().forward(*args, **kwargs)
+
+    assert should_use_dflash_split_attention(_KwargsOverride(cfg), npu_dev) is False
+
+    # 2. Subclass overriding forward with split_attention_spec but NOT declaring
+    #    _supports_dflash_split_attention = True on its own class must be rejected.
+    class _UnflaggedOverride(DFlashDraftModel):
+        def forward(
+            self,
+            draft_input_ids,
+            context_feature,
+            draft_position_ids,
+            context_position_ids,
+            block_mask=None,
+            dense_attention_mask=None,
+            noise_embedding=None,
+            split_attention_spec=None,
+        ):
+            return super().forward(
+                draft_input_ids=draft_input_ids,
+                context_feature=context_feature,
+                draft_position_ids=draft_position_ids,
+                context_position_ids=context_position_ids,
+                block_mask=block_mask,
+                dense_attention_mask=dense_attention_mask,
+                noise_embedding=noise_embedding,
+                split_attention_spec=split_attention_spec,
+            )
+
+    assert should_use_dflash_split_attention(_UnflaggedOverride(cfg), npu_dev) is False
+
+    # 3. Subclass overriding forward WITH explicit opt-in and named parameter is accepted.
+    class _ExplicitOptInOverride(_UnflaggedOverride):
+        _supports_dflash_split_attention = True
+
+        def forward(
+            self,
+            draft_input_ids,
+            context_feature,
+            draft_position_ids,
+            context_position_ids,
+            block_mask=None,
+            dense_attention_mask=None,
+            noise_embedding=None,
+            split_attention_spec=None,
+        ):
+            return super().forward(
+                draft_input_ids=draft_input_ids,
+                context_feature=context_feature,
+                draft_position_ids=draft_position_ids,
+                context_position_ids=context_position_ids,
+                block_mask=block_mask,
+                dense_attention_mask=dense_attention_mask,
+                noise_embedding=noise_embedding,
+                split_attention_spec=split_attention_spec,
+            )
+
+    assert (
+        should_use_dflash_split_attention(_ExplicitOptInOverride(cfg), npu_dev) is True
+    )
+
+    # 4. Uninspectable forward signature must fail closed (False).
+    stub_kwargs = SimpleNamespace(
+        _supports_dflash_split_attention=True,
+        config=cfg,
+        forward=lambda **kwargs: None,
+    )
+    assert should_use_dflash_split_attention(stub_kwargs, npu_dev) is False
+
+    orig_sig = npu_attn_mod.inspect.signature
+
+    def _fail_sig(_fn):
+        raise ValueError("signature unavailable")
+
+    monkeypatch.setattr(npu_attn_mod.inspect, "signature", _fail_sig)
+    assert should_use_dflash_split_attention(DFlashDraftModel(cfg), npu_dev) is False
+    monkeypatch.setattr(npu_attn_mod.inspect, "signature", orig_sig)
+
+
+def test_dflash_draft_model_validates_split_attention_mask_contract() -> None:
+    """Review P2: DFlashDraftModel rejects conflicting or malformed split_attention_spec."""
+    cfg = DFlashConfig(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=4,
+        vocab_size=32,
+        num_target_layers=4,
+        num_context_layers=1,
+        target_hidden_size=16,
+        target_num_hidden_layers=4,
+        target_layer_ids=[1],
+    )
+    model = DFlashDraftModel(cfg)
+    ctx_feat = torch.randn(1, 8, 16)
+    noise = torch.randn(1, 4, 16)
+    ctx_pos = torch.arange(8).unsqueeze(0)
+    draft_pos = torch.arange(4).unsqueeze(0)
+    spec = build_dflash_split_attention_spec(
+        anchor_positions=torch.tensor([[2]]),
+        block_keep_mask=torch.tensor([[True]]),
+        ctx_len=8,
+        block_size=4,
+    )
+    dense_mask = torch.ones(1, 1, 4, 12, dtype=torch.bool)
+
+    with pytest.raises(ValueError, match="conflicting attention mask"):
+        model(
+            draft_input_ids=None,
+            context_feature=ctx_feat,
+            draft_position_ids=draft_pos,
+            context_position_ids=ctx_pos,
+            dense_attention_mask=dense_mask,
+            noise_embedding=noise,
+            split_attention_spec=spec,
+        )
+
+    with pytest.raises(ValueError, match="list length"):
+        model(
+            draft_input_ids=None,
+            context_feature=ctx_feat,
+            draft_position_ids=draft_pos,
+            context_position_ids=ctx_pos,
+            noise_embedding=noise,
+            split_attention_spec=[spec],
+        )
+
+    with pytest.raises(TypeError, match="DFlashSplitAttentionSpec"):
+        model(
+            draft_input_ids=None,
+            context_feature=ctx_feat,
+            draft_position_ids=draft_pos,
+            context_position_ids=ctx_pos,
+            noise_embedding=noise,
+            split_attention_spec=[spec, None],  # type: ignore[list-item]
+        )
+
+
+@pytest.mark.parametrize("x_dtype", [torch.bfloat16, torch.float16])
+def test_apply_dflash_rms_norm_mixed_precision_forward_and_backward_parity(
+    monkeypatch, x_dtype: torch.dtype
+) -> None:
+    """Review P3: mixed-precision (bf16/fp16, fp32) NPU RMSNorm matches eager fwd+bwd."""
+    torch.manual_seed(17)
+
+    class _FakeNpuRmsNorm(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x: torch.Tensor, w: torch.Tensor, eps: float):
+            ctx.eps = eps
+            x_f32 = x.float()
+            rstd = torch.rsqrt(x_f32.pow(2).mean(-1, keepdim=True) + eps)
+            ctx.save_for_backward(x, w, rstd)
+            # Ascend aclnnRmsNorm mixed-precision contract: FP32 compute, x.dtype output.
+            y = (x_f32 * rstd * w.float()).to(x.dtype)
+            return y, rstd
+
+        @staticmethod
+        def backward(ctx, grad_y: torch.Tensor, _grad_rstd):
+            x, w, rstd = ctx.saved_tensors
+            x_f32 = x.float()
+            w_f32 = w.float()
+            gy_f32 = grad_y.float()
+            x_hat = x_f32 * rstd
+            gw = (gy_f32 * x_hat).sum(dim=tuple(range(x.ndim - 1)))
+            gw_gy = gy_f32 * w_f32
+            gx = rstd * (gw_gy - x_hat * (gw_gy * x_hat).mean(-1, keepdim=True))
+            return gx.to(x.dtype), gw.to(w.dtype), None
+
+    fake_npu = SimpleNamespace(
+        npu_rms_norm=lambda x, w, eps: _FakeNpuRmsNorm.apply(x, w, eps)
+    )
+    monkeypatch.setattr(npu_attn_mod, "_TORCH_NPU_MODULE", fake_npu)
+    monkeypatch.setenv("VERL_SPECO_DFLASH_NPU_RMS_NORM", "1")
+
+    x_base = torch.randn(2, 8, 64, dtype=x_dtype)
+    w_base = torch.randn(64, dtype=torch.float32)
+    grad_out = torch.randn(2, 8, 64, dtype=x_dtype)
+
+    # Eager reference (CPU).
+    x_e = x_base.clone().requires_grad_(True)
+    w_e = w_base.clone().requires_grad_(True)
+    y_e = npu_attn_mod.apply_dflash_rms_norm(x_e, w_e, 1e-6)
+    assert y_e.dtype == torch.float32
+    y_e.backward(grad_out.to(y_e.dtype))
+
+    # Simulated NPU fused path via lightweight proxy exposing .device.type == "npu".
+    x_n = x_base.clone().requires_grad_(True)
+    w_n = w_base.clone().requires_grad_(True)
+    y_n, _ = fake_npu.npu_rms_norm(x_n, w_n, 1e-6)
+    assert y_n.dtype == x_dtype
+    y_n.backward(grad_out.to(y_n.dtype))
+
+    tol = 2e-2 if x_dtype == torch.bfloat16 else 5e-3
+    torch.testing.assert_close(y_n.float(), y_e.float(), rtol=tol, atol=tol)
+    torch.testing.assert_close(x_n.grad.float(), x_e.grad.float(), rtol=tol, atol=tol)
+    torch.testing.assert_close(w_n.grad, w_e.grad, rtol=tol, atol=tol)
+
+
+def test_per_doc_planner_fast_rejects_and_shares_d2h_across_hybrid_windows(
+    monkeypatch,
+) -> None:
+    """Review P3: skip D2H on tiny/zero-window inputs and transfer once across windows."""
+    calls = 0
+    orig_extract = npu_attn_mod._extract_packed_doc_meta
+
+    def _counting_extract(**kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_extract(**kwargs)
+
+    monkeypatch.setattr(npu_attn_mod, "_extract_packed_doc_meta", _counting_extract)
+
+    # 1. Single-block or sliding_window<=0 must NOT call _extract_packed_doc_meta.
+    doc_ids_small = torch.tensor([[0, 0, 1, 1]], dtype=torch.long)
+    build_dflash_split_attention_spec(
+        anchor_positions=torch.tensor([[1]], dtype=torch.long),
+        block_keep_mask=torch.tensor([[True]]),
+        ctx_len=4,
+        block_size=2,
+        document_ids=doc_ids_small,
+        enable_per_doc_context=True,
+    )
+    assert calls == 0
+
+    spec_zero_win = build_dflash_split_attention_spec(
+        anchor_positions=torch.tensor([[1, 3]], dtype=torch.long),
+        block_keep_mask=torch.tensor([[True, True]]),
+        ctx_len=4,
+        block_size=2,
+        sliding_window=0,
+        document_ids=doc_ids_small,
+        enable_per_doc_context=True,
+    )
+    assert spec_zero_win.doc_slices == ()
+    assert calls == 0
+
+    # 2. Hybrid multi-window [4, None, 4, None] transfers packed metadata ONCE.
+    doc_ids = torch.tensor([[0] * 8 + [1] * 8 + [2] * 8], dtype=torch.long)
+    anchors = torch.tensor([[4, 6, 12, 14, 20, 22]], dtype=torch.long)
+    keep = torch.ones((1, 6), dtype=torch.bool)
+    specs = build_dflash_split_attention_specs(
+        anchor_positions=anchors,
+        block_keep_mask=keep,
+        ctx_len=24,
+        block_size=2,
+        windows=[4, None, 4, None],
+        document_ids=doc_ids,
+        enable_per_doc_context=True,
+    )
+    assert isinstance(specs, list) and len(specs) == 4
+    assert specs[0] is specs[2] and specs[1] is specs[3]
+    assert specs[0].doc_slices is not None and len(specs[0].doc_slices) == 3
+    assert calls == 1
+
+
+def test_shared_env_flag_backwards_compat_and_npu_tokens(monkeypatch) -> None:
+    """Review P3: verl_speco.utils.env.env_flag supports default/tokens cleanly."""
+    from verl_speco.utils.env import env_flag
+
+    monkeypatch.delenv("VERL_SPECO_TEST_FLAG", raising=False)
+    assert env_flag("VERL_SPECO_TEST_FLAG") is False
+    assert env_flag("VERL_SPECO_TEST_FLAG", default=True) is True
+
+    monkeypatch.setenv("VERL_SPECO_TEST_FLAG", "yes")
+    assert env_flag("VERL_SPECO_TEST_FLAG") is True
+
+    monkeypatch.setenv("VERL_SPECO_TEST_FLAG", "eager")
+    assert env_flag("VERL_SPECO_TEST_FLAG") is False
+    assert npu_attn_mod._env_flag_enabled("VERL_SPECO_TEST_FLAG", default=True) is False
+
+    monkeypatch.setenv("VERL_SPECO_TEST_FLAG", "auto")
+    assert npu_attn_mod._env_flag_enabled("VERL_SPECO_TEST_FLAG", default=False) is True

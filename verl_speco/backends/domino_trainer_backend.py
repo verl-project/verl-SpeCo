@@ -52,18 +52,13 @@ from verl_speco.backends.dflash_trainer_backend import (
     DFlashTrainingModel,
     _block_acceptance_counts,
     _resolve_sliding_windows,
-    build_dflash_attention_masks,
     _document_boundary_validity,
 )
 from verl_speco.backends.lr_scheduler import _RESUME_OPTIMIZER_STEPS_KEY
 from verl_speco.integration.oldlogprob_layer_ids import (
     resolve_drafter_hidden_states_layout,
 )
-from verl_speco.models.dflash import (
-    build_dflash_split_attention_specs,
-    resolve_rope_theta,
-    should_use_dflash_split_attention,
-)
+from verl_speco.models.dflash import resolve_rope_theta
 from verl_speco.models.domino import DominoConfig, DominoDraftModel
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 
@@ -268,30 +263,16 @@ class DominoTrainingModel(DFlashTrainingModel):
         context_position_ids, draft_position_ids = self._create_position_ids(
             anchor_positions, seq_len
         )
-        windows = _resolve_sliding_windows(self.draft_model.config)
-        if should_use_dflash_split_attention(self.draft_model, device):
-            block_mask, dense_attention_mask = None, None
-            extra_model_kwargs = {
-                "split_attention_spec": build_dflash_split_attention_specs(
-                    anchor_positions=anchor_positions,
-                    block_keep_mask=block_keep_mask,
-                    ctx_len=seq_len,
-                    block_size=self.block_size,
-                    windows=windows,
-                    document_ids=document_ids,
-                )
-            }
-        else:
-            block_mask, dense_attention_mask = build_dflash_attention_masks(
+        block_mask, dense_attention_mask, extra_model_kwargs = (
+            self._build_draft_attention_inputs(
                 anchor_positions=anchor_positions,
                 block_keep_mask=block_keep_mask,
                 ctx_len=seq_len,
-                block_size=self.block_size,
                 device=device,
-                windows=windows,
+                windows=_resolve_sliding_windows(self.draft_model.config),
                 document_ids=document_ids,
             )
-            extra_model_kwargs = {}
+        )
 
         draft_hidden = self.draft_model(
             draft_input_ids=None,

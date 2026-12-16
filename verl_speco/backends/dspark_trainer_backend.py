@@ -28,7 +28,6 @@ from verl_speco.backends.dflash_trainer_backend import (
     _check_block_drafter_rows,
     _resolve_sliding_windows,
     _sliding_window_config,
-    build_dflash_attention_masks,
     _document_boundary_validity,
 )
 from verl_speco.backends.lk_loss import (
@@ -41,11 +40,7 @@ from verl_speco.integration.oldlogprob_prefix_alignment import (
     DSPARK_RESPONSE_WINDOW_CONTEXT_TOKENS,
     resolve_dspark_block_size,
 )
-from verl_speco.models.dflash import (
-    build_dflash_split_attention_specs,
-    resolve_rope_theta,
-    should_use_dflash_split_attention,
-)
+from verl_speco.models.dflash import resolve_rope_theta
 from verl_speco.models.dspark import DSparkConfig, DSparkDraftModel
 from verl_speco.ops.dspark_fused_loss import (
     fused_label_cross_entropy,
@@ -964,29 +959,16 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 else min(window, DSPARK_RESPONSE_WINDOW_CONTEXT_TOKENS)
                 for window in windows
             ]
-        if should_use_dflash_split_attention(self.draft_model, device):
-            block_mask, dense_attention_mask = None, None
-            extra_model_kwargs = {
-                "split_attention_spec": build_dflash_split_attention_specs(
-                    anchor_positions=anchor_positions,
-                    block_keep_mask=block_keep_mask,
-                    ctx_len=seq_len,
-                    block_size=self.block_size,
-                    windows=windows,
-                    document_ids=document_ids,
-                )
-            }
-        else:
-            block_mask, dense_attention_mask = build_dflash_attention_masks(
+        block_mask, dense_attention_mask, extra_model_kwargs = (
+            self._build_draft_attention_inputs(
                 anchor_positions=anchor_positions,
                 block_keep_mask=block_keep_mask,
                 ctx_len=seq_len,
-                block_size=self.block_size,
                 device=device,
                 windows=windows,
                 document_ids=document_ids,
             )
-            extra_model_kwargs = {}
+        )
 
         return self.draft_model(
             draft_input_ids=None,
