@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import logging
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional, cast
@@ -220,6 +221,61 @@ def test_cpu_stage_only_moves_data_and_preserves_raw_target(store_type, invalid_
         assert torch.isfinite(result["hidden_states"]).all()
         assert result["loss_mask"][0, 1] == 0
         assert result["attention_mask"][0, 1] == 0
+
+
+@pytest.mark.parametrize("invalid_aux", [False, True])
+def test_cpu_stage_preserves_host_context_tensors(invalid_aux):
+    cls = _load_class(
+        "verl_speco/trainer/base_trainer.py",
+        "DrafterBaseTrainer",
+        {
+            "_stage_standalone_cpu_batch",
+            "_sanitize_training_batch",
+            "_sanitize_sequence_tensor",
+            "_get_hidden_state_clip_value",
+            "_mask_loss_for_bad_inputs",
+        },
+    )
+    trainer = cls()
+    trainer.config = _config()
+    trainer.config.rollout.drafter.training["dflash_context_cpu_offload"] = True
+    npu_index = os.environ.get("SPECO_TEST_NPU")
+    if npu_index is not None:
+        import torch_npu  # noqa: F401
+
+        trainer.runtime_device = torch.device(f"npu:{npu_index}")
+        torch.npu.set_device(trainer.runtime_device)
+    else:
+        trainer.runtime_device = torch.device("cpu")
+    trainer.backend = SimpleNamespace(model_type="dflash2")
+    trainer.rank = 0
+    hidden = torch.randn(1, 3, 4)
+    target = torch.randn(1, 3, 2)
+    batch = {
+        "input_ids": torch.ones(1, 3, dtype=torch.long),
+        "attention_mask": torch.ones(1, 3),
+        "loss_mask": torch.ones(1, 3),
+        "hidden_states": hidden,
+        "target_last_hidden_states": target,
+        "_speco_host_context": True,
+    }
+
+    if invalid_aux:
+        hidden[0, 0, 0] = float("nan")
+        hidden[0, 1, 0] = 2e4
+
+    result = trainer._stage_standalone_cpu_batch(batch)
+
+    assert result["hidden_states"].device.type == "cpu"
+    assert result["target_last_hidden_states"].device.type == "cpu"
+    assert result["loss_mask"].device == trainer.runtime_device
+    if invalid_aux:
+        assert result["hidden_states"][0, :2, 0].tolist() == [0.0, 1e4]
+        assert result["loss_mask"].cpu().tolist() == [[0.0, 0.0, 1.0]]
+    else:
+        torch.testing.assert_close(result["hidden_states"], hidden, rtol=0, atol=0)
+    torch.testing.assert_close(result["target_last_hidden_states"], target, rtol=0, atol=0)
+    assert result["_speco_host_context"] is True
 
 
 def test_eagle_target_norm_masks_nonfinite_raw_rows_after_cpu_scan_is_skipped():
