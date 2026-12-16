@@ -8648,6 +8648,9 @@ class DrafterBaseTrainer:
         else:
             statistics = self._reduce_loss_metrics(l_v, l_p, l_n, **graph_options)
         global_vloss, global_ploss, global_tokens, reduce_world_size = statistics
+        # TV and pre-scaled selector losses can require an exact denominator
+        # below one. Ordinary CE keeps the same floor for full and split batches.
+        exact_mass = loss_dict.get("normalize_by_exact_mass", False)
         aux_acc = loss_dict.get("auxiliary_accumulation")
         global_bb_ploss = global_ploss
         global_bb_tokens = global_tokens
@@ -8766,7 +8769,10 @@ class DrafterBaseTrainer:
             self._current_accumulation_ploss_sum += float(
                 global_ploss.detach().float().item()
             )
-            denom = global_tokens.clamp_min(1e-6) if history else bb_denom
+            if history:
+                denom = global_tokens.clamp_min(1e-6)
+            else:
+                denom = bb_denom if exact_mass else global_tokens.clamp_min(1.0)
             vloss = global_vloss / denom
             ploss = global_ploss / denom
 
@@ -8874,6 +8880,8 @@ class DrafterBaseTrainer:
                         parameter.grad.div_(bb_denom_f)
             else:
                 accumulation_denom = float(self._current_accumulation_valid_tokens)
+                if not history and not exact_mass:
+                    accumulation_denom = max(accumulation_denom, 1.0)
                 for parameter in self.model.parameters():
                     if parameter.grad is not None:
                         parameter.grad.div_(accumulation_denom)

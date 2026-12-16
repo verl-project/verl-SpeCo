@@ -1752,18 +1752,38 @@ def test_default_dspark_launcher_preserves_l1_alpha_default() -> None:
         "expected_tv_alpha",
         "expected_layout",
         "expected_layers",
+        "expected_block_size",
+        "expected_preserve_prompt",
     ),
     [
-        ("child_tv", [], 1.0, "dflash_aux_plus_last", [1, 6, 9, 36]),
+        ("child_tv", [], 1.0, "dflash_aux_plus_last", [1, 6, 9, 36], 16, False),
         (
             "child_tv",
-            ["actor_rollout_ref.rollout.drafter.training.dflash2_tv_loss_alpha=0.0"],
+            [
+                "actor_rollout_ref.rollout.drafter.training.dflash2_tv_loss_alpha=0.0",
+                "actor_rollout_ref.rollout.drafter.training.dflash2_block_size=32",
+                "actor_rollout_ref.rollout.drafter.training.preserve_prompt_hidden_states=true",
+            ],
             0.0,
             "dflash_aux",
             [1, 6, 9],
+            32,
+            True,
         ),
-        ("child_ce", ["recipe=tv"], 1.0, "dflash_aux_plus_last", [1, 6, 9, 36]),
-        ("child_interp", [], 1.0, "dflash_aux_plus_last", [1, 6, 9, 36]),
+        (
+            "child_tv",
+            [
+                "actor_rollout_ref.rollout.drafter.training.dflash2_block_size=null",
+                "actor_rollout_ref.rollout.drafter.model_path=null",
+            ],
+            1.0,
+            "dflash_aux_plus_last",
+            [1, 6, 9, 36],
+            8,
+            False,
+        ),
+        ("child_ce", ["recipe=tv"], 1.0, "dflash_aux_plus_last", [1, 6, 9, 36], 16, False),
+        ("child_interp", [], 1.0, "dflash_aux_plus_last", [1, 6, 9, 36], 8, True),
     ],
 )
 def test_launcher_reads_layout_knobs_from_hydra_config_file(
@@ -1773,6 +1793,8 @@ def test_launcher_reads_layout_knobs_from_hydra_config_file(
     expected_tv_alpha: float,
     expected_layout: str,
     expected_layers: list[int],
+    expected_block_size: int,
+    expected_preserve_prompt: bool,
 ) -> None:
     from omegaconf import OmegaConf
 
@@ -1820,7 +1842,9 @@ def test_launcher_reads_layout_knobs_from_hydra_config_file(
         "  rollout:\n"
         "    drafter:\n"
         "      training:\n"
-        "        dflash2_tv_loss_alpha: 1.0\n",
+        "        dflash2_tv_loss_alpha: 1.0\n"
+        "        dflash2_block_size: 16\n"
+        "        preserve_prompt_hidden_states: false\n",
         encoding="utf-8",
     )
     (cfg_dir / "child_tv.yaml").write_text(
@@ -1889,6 +1913,10 @@ def test_launcher_reads_layout_knobs_from_hydra_config_file(
 
     consumer_train = consumer_cfg.actor_rollout_ref.rollout.drafter.training
     producer_train = producer_cfg.actor_rollout_ref.rollout.drafter.training
+    assert consumer_train.dflash2_block_size == expected_block_size
+    assert producer_train.dflash2_block_size == expected_block_size
+    assert bool(consumer_train.preserve_prompt_hidden_states) is expected_preserve_prompt
+    assert bool(producer_train.preserve_prompt_hidden_states) is expected_preserve_prompt
     assert float(consumer_train.dflash2_tv_loss_alpha) == expected_tv_alpha
     assert float(producer_train.dflash2_tv_loss_alpha) == expected_tv_alpha
     assert (
@@ -1957,6 +1985,155 @@ def test_launcher_normalizes_null_layout_knobs_and_rejects_dflash2_lk_owned_wind
         build_pipeline_commands(
             resolve_pipeline_config(owned_lk_args, environ={}),
             owned_lk_args,
+            ray_address="10.0.0.1:6379",
+            python_executable="python",
+            env={},
+        )
+
+
+def test_launcher_null_block_size_respects_dflash2_checkpoint_and_fails_closed(
+    tmp_path: Path,
+) -> None:
+    from omegaconf import OmegaConf
+
+    from verl_speco.standalone_ray_runtime import compose_runtime_config
+    from verl_speco.standalone_tq_producer import (
+        _config_sections,
+        standalone_token_config,
+    )
+
+    target = tmp_path / "Qwen3-8B"
+    target.mkdir()
+    (target / "config.json").write_text(
+        json.dumps({"num_hidden_layers": 36}), encoding="utf-8"
+    )
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    raw_draft = OmegaConf.to_container(
+        OmegaConf.load(
+            Path(__file__).resolve().parents[2]
+            / "verl_speco"
+            / "config"
+            / "draft_trainer.yaml"
+        ),
+        resolve=False,
+    )
+    assert isinstance(raw_draft, dict)
+    raw_draft.pop("hydra", None)
+    (cfg_dir / "draft_base.yaml").write_text(
+        "# @package _global_\n" + OmegaConf.to_yaml(OmegaConf.create(raw_draft)),
+        encoding="utf-8",
+    )
+    (cfg_dir / "null_block.yaml").write_text(
+        "defaults:\n"
+        "  - draft_base\n"
+        "  - _self_\n"
+        "hydra:\n"
+        "  searchpath:\n"
+        "    - pkg://verl_speco.config\n"
+        "    - pkg://verl.trainer.config\n"
+        "actor_rollout_ref:\n"
+        "  rollout:\n"
+        "    drafter:\n"
+        "      training:\n"
+        "        dflash2_block_size: null\n",
+        encoding="utf-8",
+    )
+    (cfg_dir / "str_null_block.yaml").write_text(
+        "defaults:\n"
+        "  - draft_base\n"
+        "  - _self_\n"
+        "hydra:\n"
+        "  searchpath:\n"
+        "    - pkg://verl_speco.config\n"
+        "    - pkg://verl.trainer.config\n"
+        "actor_rollout_ref:\n"
+        "  rollout:\n"
+        "    drafter:\n"
+        "      training:\n"
+        '        dflash2_block_size: "null"\n',
+        encoding="utf-8",
+    )
+
+    ckpt_nested = tmp_path / "dflash2_nested"
+    ckpt_nested.mkdir()
+    (ckpt_nested / "config.json").write_text(
+        json.dumps({"dflash_config": {"block_size": 16}}), encoding="utf-8"
+    )
+    ckpt_top = tmp_path / "dflash2_top"
+    ckpt_top.mkdir()
+    (ckpt_top / "config.json").write_text(
+        json.dumps({"block_size": 12, "dflash_config": {"block_size": 16}}),
+        encoding="utf-8",
+    )
+
+    prefix = "actor_rollout_ref.rollout.drafter.training"
+    base_args = [
+        item
+        for item in _training_args()
+        if "speculative_algorithm" not in item
+        and "actor_rollout_ref.model.path=" not in item
+    ] + [
+        f"actor_rollout_ref.model.path={target}",
+        "actor_rollout_ref.rollout.drafter.speculative_algorithm=DFLASH2",
+        f"{prefix}.dflash2_target_layer_ids=[0,5,8]",
+    ]
+
+    # Native YAML null + local checkpoint (nested dflash_config.block_size=16).
+    nested_args = base_args + [
+        "--config-path",
+        str(cfg_dir),
+        "--config-name",
+        "null_block",
+        f"actor_rollout_ref.rollout.drafter.model_path={ckpt_nested}",
+    ]
+    commands = build_pipeline_commands(
+        resolve_pipeline_config(nested_args, environ={}),
+        nested_args,
+        ray_address="10.0.0.1:6379",
+        python_executable="python",
+        env={},
+    )
+    consumer_cfg = compose_runtime_config(commands.consumer_overrides)
+    producer_cfg = compose_runtime_config(commands.producer_overrides)
+    assert consumer_cfg.actor_rollout_ref.rollout.drafter.training.dflash2_block_size == 16
+    assert producer_cfg.actor_rollout_ref.rollout.drafter.training.dflash2_block_size == 16
+    producer_section, training_section, _ = _config_sections(producer_cfg)
+    token_cfg = standalone_token_config(producer_section, training_section)
+    assert token_cfg["response_block_size"] == 16
+
+    # String YAML "null" + local checkpoint (top-level block_size=12 wins over nested 16).
+    top_args = base_args + [
+        "--config-path",
+        str(cfg_dir),
+        "--config-name",
+        "str_null_block",
+        f"actor_rollout_ref.rollout.drafter.model_path={ckpt_top}",
+    ]
+    commands = build_pipeline_commands(
+        resolve_pipeline_config(top_args, environ={}),
+        top_args,
+        ray_address="10.0.0.1:6379",
+        python_executable="python",
+        env={},
+    )
+    consumer_cfg = compose_runtime_config(commands.consumer_overrides)
+    producer_cfg = compose_runtime_config(commands.producer_overrides)
+    assert consumer_cfg.actor_rollout_ref.rollout.drafter.training.dflash2_block_size == 12
+    assert producer_cfg.actor_rollout_ref.rollout.drafter.training.dflash2_block_size == 12
+    producer_section, training_section, _ = _config_sections(producer_cfg)
+    token_cfg = standalone_token_config(producer_section, training_section)
+    assert token_cfg["response_block_size"] == 12
+
+    # Explicit null + unreadable/remote drafter checkpoint must fail closed.
+    remote_args = base_args + [
+        "actor_rollout_ref.rollout.drafter.model_path=org/remote-dflash2",
+        f"{prefix}.dflash2_block_size=null",
+    ]
+    with pytest.raises(ValueError, match="dflash2_block_size"):
+        build_pipeline_commands(
+            resolve_pipeline_config(remote_args, environ={}),
+            remote_args,
             ray_address="10.0.0.1:6379",
             python_executable="python",
             env={},

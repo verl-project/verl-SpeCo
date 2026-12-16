@@ -1028,6 +1028,27 @@ def test_standalone_tracking_selects_dflash_and_dflash2_tv_metrics() -> None:
             assert selected["dflash2/selector_accuracy"] == pytest.approx(0.66)
 
 
+def test_dflash_fallback_defaults_null_layer_counts() -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from types import SimpleNamespace
+
+    from verl_speco.backends.dflash_trainer_backend import DFlashTrainerBackend
+
+    backend = DFlashTrainerBackend.__new__(DFlashTrainerBackend)
+    training = {"dflash_num_target_layers": None, "dflash_num_hidden_layers": None}
+    backend.config = SimpleNamespace(
+        rollout=SimpleNamespace(drafter=SimpleNamespace(training=training))
+    )
+    target = SimpleNamespace(
+        hidden_size=16, num_hidden_layers=12, num_attention_heads=4, vocab_size=64
+    )
+    config = backend._build_fallback_config(target)
+    assert config.num_context_layers == 5
+    assert len(config.target_layer_ids) == 5
+    assert config.num_hidden_layers == 1
+
+
 def test_dflash2_tv_null_string_knobs_use_defaults() -> None:
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")
@@ -1504,8 +1525,9 @@ def test_dflash_rejects_opd_e2e_tv_combined_with_standalone_tv() -> None:
 
 
 @pytest.mark.parametrize("tv_loss_type", ["e2e_tv", "tv"])
+@pytest.mark.parametrize("accumulation_steps", [1, 2])
 def test_dflash2_pure_tv_training_step_ignores_uniform_front_weight_scale(
-    monkeypatch, tv_loss_type: str
+    monkeypatch, tv_loss_type: str, accumulation_steps: int
 ) -> None:
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")
@@ -1585,21 +1607,31 @@ def test_dflash2_pure_tv_training_step_ignores_uniform_front_weight_scale(
             return torch.tensor(0.0)
 
         trainer._clip_training_grad_norm = _capture_pre_step
-        ok = asyncio.run(
-            trainer.training_step_from_batch(batch, 0, raise_on_error=True)
-        )
-        assert ok is True
+        for index in range(accumulation_steps):
+            ok = asyncio.run(
+                trainer.training_step_from_batch(
+                    batch,
+                    0,
+                    raise_on_error=True,
+                    accumulation_steps=accumulation_steps,
+                    accumulation_index=index,
+                )
+            )
+            assert ok is True
+        assert trainer.optimizer_steps_total == 1
         return probe, captured
 
     probe_one, cap_one = _run_step(1.0)
-    probe_low, cap_low = _run_step(0.05)
+    # Accumulation scales gradients before BF16 backward. Use a power of two
+    # to isolate denominator handling from rounding in the scaled gradients.
+    probe_low, cap_low = _run_step(0.05 if accumulation_steps == 1 else 1 / 16)
 
     assert float(probe_low["diagnostics"]["ce_weighted_token_count"]) < 1.0
     if tv_loss_type == "e2e_tv":
         assert float(probe_one["local_num_tokens"]) == pytest.approx(2.0)
         assert float(probe_low["local_num_tokens"]) == pytest.approx(2.0)
     else:
-        assert float(probe_low["local_num_tokens"]) < 1.0
+        assert float(probe_low["local_num_tokens"]) * accumulation_steps < 1.0
         assert float(probe_low["local_num_tokens"]) == pytest.approx(
             float(probe_low["diagnostics"]["tv_loss_weight_sum"])
         )

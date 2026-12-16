@@ -107,6 +107,7 @@ _DFLASH2_SELECTOR_LOSS_TYPE_KEY = f"{_TRAINING_PREFIX}.dflash2_selector_loss_typ
 _DSPARK_LK_LOSS_ALPHA_KEY = f"{_TRAINING_PREFIX}.dspark_lk_loss_alpha"
 _DSPARK_CE_TARGET_SOURCE_KEY = f"{_TRAINING_PREFIX}.ce_target_source"
 _DRAFTER_OPD_ENABLE_KEY = f"{_TRAINING_PREFIX}.drafter_opd.enable"
+_PRESERVE_PROMPT_HIDDEN_STATES_KEY = f"{_TRAINING_PREFIX}.preserve_prompt_hidden_states"
 _LAYOUT_FLOAT_SETTINGS: tuple[tuple[str, str, str], ...] = (
     ("dspark_l1_loss_alpha", _DSPARK_L1_LOSS_ALPHA_KEY, "0.9"),
     ("dspark_confidence_loss_alpha", _DSPARK_CONFIDENCE_LOSS_ALPHA_KEY, "0.0"),
@@ -138,10 +139,57 @@ _LAYOUT_STR_SETTINGS: tuple[tuple[str, str, str], ...] = (
 )
 
 
+def _is_null_config_value(value: Any) -> bool:
+    return value is None or (
+        isinstance(value, str) and value.strip().lower() in {"", "null", "none"}
+    )
+
+
+def _resolve_null_dflash_block_size(
+    algorithm: str,
+    full_key: str,
+    drafter_model_path: Any,
+) -> int:
+    """Resolve an explicit null block_size while preserving DFlash2 checkpoint fallback."""
+    if algorithm != "DFLASH2":
+        return 16
+    if _is_null_config_value(drafter_model_path):
+        return 8
+    path_str = _strip_quotes(str(drafter_model_path)).strip()
+    if not path_str or path_str.lower() in {"null", "none"}:
+        return 8
+    config_path = Path(path_str) / "config.json"
+    if not config_path.is_file():
+        raise ValueError(
+            f"{full_key} is null and drafter checkpoint {path_str!r} has no local "
+            f"config.json; explicitly set {full_key} so Producer and Consumer agree "
+            "on block size"
+        )
+    try:
+        raw_cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(
+            f"{full_key} is null and {config_path} could not be parsed ({exc}); "
+            f"explicitly set {full_key}"
+        ) from exc
+    if not isinstance(raw_cfg, Mapping):
+        raise ValueError(
+            f"{full_key} is null and {config_path} is not a JSON object; "
+            f"explicitly set {full_key}"
+        )
+    nested = raw_cfg.get("dflash_config")
+    nested_cfg = nested if isinstance(nested, Mapping) else {}
+    ckpt_block = raw_cfg.get("block_size")
+    if _is_null_config_value(ckpt_block):
+        ckpt_block = nested_cfg.get("block_size")
+    return 8 if _is_null_config_value(ckpt_block) else int(ckpt_block)
+
+
 def _resolve_layout_training_settings(
     normalized_training_args: Sequence[str],
+    algorithm: str,
 ) -> tuple[dict[str, Any], list[str], list[str], bool]:
-    """Resolve layout-selecting knobs via the same Hydra compose as Consumer."""
+    """Resolve feature layout, block size, and prompt context via Consumer Hydra."""
     from verl_speco.standalone_ray_runtime import (
         compose_runtime_config,
         extract_hydra_config_selection,
@@ -164,6 +212,37 @@ def _resolve_layout_training_settings(
     owned_windows_key = f"{_TRAINING_PREFIX}.reference_owned_windows"
 
     if composed is not None:
+        if algorithm in {"DFLASH", "DFLASH2"}:
+            block_key = f"{algorithm.lower()}_block_size"
+            block_full_key = f"{_TRAINING_PREFIX}.{block_key}"
+            raw_block = OmegaConf.select(composed, block_full_key, default=None)
+            if _is_null_config_value(raw_block):
+                drafter_model_path = OmegaConf.select(
+                    composed, _DRAFTER_PATH_KEY, default=None
+                )
+                resolved_block = _resolve_null_dflash_block_size(
+                    algorithm, block_full_key, drafter_model_path
+                )
+                consumer_null_overrides.append(f"{block_full_key}={resolved_block}")
+            else:
+                resolved_block = int(_strip_quotes(str(raw_block)))
+            effective[block_key] = resolved_block
+        preserve_val = OmegaConf.select(
+            composed, _PRESERVE_PROMPT_HIDDEN_STATES_KEY, default=None
+        )
+        if _is_null_config_value(preserve_val):
+            preserve_prompt = True
+            consumer_null_overrides.append(f"{_PRESERVE_PROMPT_HIDDEN_STATES_KEY}=true")
+        elif isinstance(preserve_val, bool):
+            preserve_prompt = preserve_val
+        else:
+            preserve_prompt = str(preserve_val).strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
+        effective["preserve_prompt_hidden_states"] = preserve_prompt
         for name, full_key, default in _LAYOUT_FLOAT_SETTINGS:
             val = OmegaConf.select(composed, full_key, default=None)
             if val is None or (
@@ -286,6 +365,50 @@ def _resolve_layout_training_settings(
         _find_override(normalized_training_args, owned_windows_key, normalize_key=True),
         default=bool(file_defaults.get("reference_owned_windows", False)),
     )
+    if algorithm in {"DFLASH", "DFLASH2"}:
+        block_key = f"{algorithm.lower()}_block_size"
+        block_full_key = f"{_TRAINING_PREFIX}.{block_key}"
+        block_cli = _find_override(
+            normalized_training_args, block_full_key, normalize_key=True
+        )
+        raw_block = (
+            _strip_quotes(block_cli)
+            if block_cli is not None
+            else file_defaults.get(block_key)
+        )
+        if _is_null_config_value(raw_block):
+            drafter_model_path = _find_override(
+                normalized_training_args, _DRAFTER_PATH_KEY, normalize_key=True
+            ) or OmegaConf.select(merged, _DRAFTER_PATH_KEY, default=None)
+            resolved_block = _resolve_null_dflash_block_size(
+                algorithm, block_full_key, drafter_model_path
+            )
+            consumer_null_overrides.append(f"{block_full_key}={resolved_block}")
+        else:
+            resolved_block = int(str(raw_block))
+        effective[block_key] = resolved_block
+    preserve_file_val = file_defaults.get("preserve_prompt_hidden_states", True)
+    preserve_default = (
+        True if _is_null_config_value(preserve_file_val) else bool(preserve_file_val)
+    )
+    preserve_cli = _find_override(
+        normalized_training_args,
+        _PRESERVE_PROMPT_HIDDEN_STATES_KEY,
+        normalize_key=True,
+    )
+    if preserve_cli is None:
+        preserve_prompt = preserve_default
+    else:
+        stripped = _strip_quotes(preserve_cli)
+        if _is_null_config_value(stripped):
+            preserve_prompt = preserve_default
+            consumer_null_overrides.append(
+                f"{_PRESERVE_PROMPT_HIDDEN_STATES_KEY}="
+                f"{'true' if preserve_prompt else 'false'}"
+            )
+        else:
+            preserve_prompt = stripped.lower() in {"1", "true", "yes", "on"}
+    effective["preserve_prompt_hidden_states"] = preserve_prompt
     return (
         effective,
         producer_overrides,
@@ -1823,7 +1946,7 @@ def build_pipeline_commands(
         layout_producer_overrides,
         layout_consumer_overrides,
         owned_windows_enabled,
-    ) = _resolve_layout_training_settings(normalized_training_args)
+    ) = _resolve_layout_training_settings(normalized_training_args, config.algorithm)
     hidden_layout = resolve_drafter_hidden_states_layout(
         config.algorithm, layout_training_cfg
     )
@@ -1901,25 +2024,24 @@ def build_pipeline_commands(
                 f"{_PRODUCER_PREFIX} in speco_base.yaml"
             )
         producer_tuning_overrides.append(item)
-    block_size_key = "actor_rollout_ref.rollout.drafter.training." + (
+    block_name = (
         "dflash2_block_size" if config.algorithm == "DFLASH2" else "dflash_block_size"
     )
-    block_size = _find_override(training_args, block_size_key, normalize_key=True) or (
-        "8" if config.algorithm == "DFLASH2" else "16"
+    block_size_key = f"{_TRAINING_PREFIX}.{block_name}"
+    block_size = layout_training_cfg.get(block_name)
+    if block_size is None:
+        block_size = _find_override(
+            training_args, block_size_key, normalize_key=True
+        ) or ("8" if config.algorithm == "DFLASH2" else "16")
+    preserve_prompt_hidden = layout_training_cfg.get(
+        "preserve_prompt_hidden_states", True
     )
     producer_overrides = [
         f"{_DATA_SOURCE_KEY}={config.data_source}",
         f"{_ALGORITHM_KEY}={config.algorithm}",
         f"{block_size_key}={block_size}",
-        "actor_rollout_ref.rollout.drafter.training.preserve_prompt_hidden_states="
-        + (
-            _find_override(
-                training_args,
-                "actor_rollout_ref.rollout.drafter.training.preserve_prompt_hidden_states",
-                normalize_key=True,
-            )
-            or "true"
-        ),
+        f"{_PRESERVE_PROMPT_HIDDEN_STATES_KEY}="
+        f"{'true' if preserve_prompt_hidden else 'false'}",
         *tq_overrides,
         *producer_tuning_overrides,
         f"speco.standalone_tq_producer.input_path={config.input_path}",

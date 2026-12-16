@@ -1643,7 +1643,7 @@ class DFlashTrainerBackend:
             if hidden_size_cfg is not None
             else target_text_config.hidden_size
         )
-        num_context_layers = int(training_cfg.get("dflash_num_target_layers", 5))
+        num_context_layers = self._cfg_int(training_cfg, "dflash_num_target_layers", 5)
         target_num_hidden_layers = int(
             getattr(target_text_config, "num_hidden_layers", 36)
         )
@@ -1659,7 +1659,7 @@ class DFlashTrainerBackend:
             target_layer_ids = build_target_layer_ids(
                 num_context_layers, target_num_hidden_layers
             )
-        num_hidden_layers = int(training_cfg.get("dflash_num_hidden_layers", 1))
+        num_hidden_layers = self._cfg_int(training_cfg, "dflash_num_hidden_layers", 1)
         return DFlashConfig(
             hidden_size=hidden_size,
             intermediate_size=int(
@@ -2395,6 +2395,9 @@ class DFlashTrainerBackend:
                 loss if preselected_scaled else loss * local_num_tokens
             ),
             "local_num_tokens": local_num_tokens,
+            "normalize_by_exact_mass": (
+                tv_alpha > 0 or (preselected_scaled and selector_weight > 0)
+            ),
             "v_weight": 0.0,
             "p_weight": 1.0,
             "accuracy": accuracy.detach(),
