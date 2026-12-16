@@ -164,7 +164,7 @@ def _validate_reference_contracts(tags, feature_contract, store):
         # DSV4-Flash DSpark shares the DSpark block-drafter context layouts.
         "DSV4_DSPARK": {"dflash_aux", "dflash_aux_plus_last"},
         "DFLASH": {"dflash_aux", "dflash_aux_plus_last"},
-        "DFLASH2": {"dflash_aux"},
+        "DFLASH2": {"dflash_aux", "dflash_aux_plus_last"},
         "EAGLE3": {"eagle3_aux_plus_last"},
     }
     if feature_contract.hidden_states_layout not in valid_layouts[algorithm]:

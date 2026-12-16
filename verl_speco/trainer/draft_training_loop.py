@@ -4075,6 +4075,17 @@ def _standalone_step_metrics(
             metrics["train/top1_acc"] = float(raw_metrics[f"{prefix}/top1_acc"])
         if f"{prefix}/top5_acc" in raw_metrics:
             metrics["train/top5_acc"] = float(raw_metrics[f"{prefix}/top5_acc"])
+        for raw_key, train_key in (
+            ("tv_loss", "train/tv_loss"),
+            ("tv_overlap", "train/tv_overlap"),
+            ("tv_e2e_accept_len", "train/tv_e2e_accept_len"),
+            ("ce_loss", "train/ce_loss"),
+            ("selector_loss", "train/selector_loss"),
+            ("selector_accuracy", "train/selector_acc"),
+        ):
+            full_key = f"{prefix}/{raw_key}"
+            if full_key in raw_metrics:
+                metrics[train_key] = float(raw_metrics[full_key])
         for idx, value in enumerate(pred_losses):
             metrics[f"train/ploss_{idx}"] = float(value)
         for idx, value in enumerate(pred_accuracies):
@@ -4096,6 +4107,12 @@ def _log_standalone_step_metrics(metrics: dict[str, float], *, rank: int) -> Non
     fields = [f"step={int(metrics.get('train/step', 0.0))}"]
     for key, label in (
         ("train/avg_loss", "avg_loss"),
+        ("train/tv_loss", "tv_loss"),
+        ("train/tv_overlap", "tv_overlap"),
+        ("train/tv_e2e_accept_len", "tv_e2e_accept_len"),
+        ("train/ce_loss", "ce_loss"),
+        ("train/selector_loss", "selector_loss"),
+        ("train/selector_acc", "selector_acc"),
         ("train/avg_acc", "avg_acc"),
         ("train/top1_acc", "top1"),
         ("train/top5_acc", "top5"),
@@ -4345,7 +4362,10 @@ def _validate_reference_part_loss_recipe(trainer):
             or getattr(model.draft_model.config, "attention_dropout", 0.0)
         ):
             raise ValueError(
-                "DFlash2 reference parts require deterministic CE and selector losses"
+                "DFlash2 reference parts support deterministic CE, TV, and "
+                "selector losses with fixed_exp_decay weights "
+                "(dflash2_lk_loss_alpha, dpace, VAT, and Draft-OPD require "
+                "non-split reference or torch_shard training)"
             )
         return model
     if (
@@ -5048,7 +5068,7 @@ async def _reference_training_parts_across_ranks(
             trainer.optimizer.zero_grad(set_to_none=True)
         raise RuntimeError("Reference loss statistics prepass differs across ranks")
     lk_weight = confidence_scale = l1_scale = lk_scale = ce_scale = None
-    selector_scale = None
+    selector_scale = tv_scale = None
     fingerprints = None
     vocabulary_fingerprint = None
     if work_counts is not None and _loss_statistics is None:
@@ -5058,7 +5078,7 @@ async def _reference_training_parts_across_ranks(
     if (adaptive or confidence or dpace or dflash2) and _loss_statistics is None:
         statistics = {
             "values": torch.zeros(
-                3 if dflash2 else 7, dtype=torch.float32, device=device
+                5 if dflash2 else 7, dtype=torch.float32, device=device
             ),
             "fingerprints": [],
         }
@@ -5075,11 +5095,24 @@ async def _reference_training_parts_across_ranks(
         assert part_model is not None
         values, fingerprints = statistics["values"], statistics["fingerprints"]
         if dflash2:
-            # Match the unsplit rank-local objective before the trainer reduces
-            # token-weighted sums across ranks. Selector coverage provides its
-            # own denominator independently of the main CE.
-            ce_scale = values[0] / values[1].clamp_min(1e-6)
-            selector_scale = values[0] / values[2].clamp_min(1e-6)
+            outer, ce, selector, tv, backbone = values.unbind()
+            # The trainer divides the sum of pre-scaled parts by the global
+            # outer weight. Match the unsplit backbone and selector means,
+            # which the trainer reduces across the same groups independently.
+            weights = torch.stack((backbone, selector))
+            totals, _ = trainer._reduce_loss_statistics(
+                torch.stack((outer, backbone, selector))
+            )
+            global_outer, group_weights = totals[0], totals[1:]
+            safe_weights = torch.where(
+                group_weights > 0, group_weights, torch.ones_like(group_weights)
+            )
+            backbone_scale, aux_scale = (
+                global_outer * (weights / safe_weights)
+            ).unbind()
+            ce_scale = backbone_scale / ce.clamp_min(1e-6)
+            tv_scale = backbone_scale / tv.clamp_min(1e-6)
+            selector_scale = aux_scale / selector.clamp_min(1e-6)
         if adaptive:
             lk_weight = torch.exp(
                 -part_model.lk_hybrid_eta * (values[0] / values[1].clamp_min(1.0))
@@ -5130,6 +5163,11 @@ async def _reference_training_parts_across_ranks(
                     + (
                         selector_scale.numel() * selector_scale.element_size()
                         if selector_scale is not None
+                        else 0
+                    )
+                    + (
+                        tv_scale.numel() * tv_scale.element_size()
+                        if tv_scale is not None
                         else 0
                     )
                     > max_device_bytes
@@ -5205,7 +5243,12 @@ async def _reference_training_parts_across_ranks(
                     if (
                         getattr(part_model, "l1_loss_alpha", 0) > 0
                         or getattr(part_model, "lk_loss_alpha", 0) > 0
+                        or getattr(part_model, "tv_loss_alpha", 0) > 0
                         or getattr(part_model, "confidence_head_alpha", 0) > 0
+                        or (
+                            getattr(part_model, "selector_loss_weight", 0) > 0
+                            and getattr(part_model, "selector_loss_type", "ce") == "tv"
+                        )
                     ) and (
                         target is None
                         or staged.get("last_hidden_state_norm") != "raw_target_residual"
@@ -5335,13 +5378,16 @@ async def _reference_training_parts_across_ranks(
                         )
                     diagnostic = result["diagnostics"]
                     if dflash2:
+                        backbone_weight = result.get("auxiliary_accumulation", {}).get(
+                            "backbone_num_tokens", result["local_num_tokens"]
+                        )
+                        zero = diagnostic["ce_weighted_token_count"].new_zeros(())
                         values = [
                             result["local_num_tokens"].detach().float(),
                             diagnostic["ce_weighted_token_count"].float(),
-                            diagnostic.get(
-                                "selector_weight_count",
-                                diagnostic["ce_weighted_token_count"].new_zeros(()),
-                            ).float(),
+                            diagnostic.get("selector_weight_count", zero).float(),
+                            diagnostic.get("tv_loss_weight_sum", zero).float(),
+                            backbone_weight.detach().float(),
                         ]
                     else:
                         values = [
@@ -5391,6 +5437,8 @@ async def _reference_training_parts_across_ranks(
                 staged["preselected_ce_scale"] = ce_scale
             if selector_scale is not None:
                 staged["preselected_selector_scale"] = selector_scale
+            if tv_scale is not None:
+                staged["preselected_tv_scale"] = tv_scale
             staged["_speco_allow_zero_accumulation"] = True
             error, ok = None, False
             try:
