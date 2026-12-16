@@ -18,15 +18,20 @@ import os
 from copy import deepcopy
 from typing import Optional
 
+from verl_speco.draft_attention_runtime import GQA_DSPARK, MLA_DSPARK
 from verl_speco.models.dflash import DFlashConfig
+from verl_speco.models.dflash.draft_attention import draft_attention_fields
+
+from verl_speco.models.dflash.draft_attention.profile import normalize_checkpoint_fields
 
 # Speculators snapshots nest the transformer architecture under
 # ``transformer_layer_config``; mirror ``convert_speculators_dflash2`` and copy
 # these keys into the flat config used to build the draft model.
 _SPECULATOR_TRANSFORMER_KEYS = (
+    *draft_attention_fields("dspark"),
+    "draft_attn",
     "attention_bias",
     "attention_dropout",
-    "head_dim",
     "hidden_act",
     "hidden_size",
     "initializer_range",
@@ -34,21 +39,10 @@ _SPECULATOR_TRANSFORMER_KEYS = (
     "max_position_embeddings",
     "num_attention_heads",
     "num_hidden_layers",
-    "num_key_value_heads",
     "rms_norm_eps",
     "rope_scaling",
     "rope_theta",
-    "rope_parameters",
     "vocab_size",
-)
-
-# Sliding-window attention knobs live in the same nested config. Lift them too
-# so a checkpoint configured with SWA does not silently fall back to full
-# attention (mirrors ``convert_speculators_dflash2._SLIDING_WINDOW_KEYS``).
-_SPECULATOR_SLIDING_WINDOW_KEYS = (
-    "layer_types",
-    "sliding_window",
-    "use_sliding_window",
 )
 
 
@@ -83,7 +77,11 @@ class DSparkConfig(DFlashConfig):
         # Native vLLM MRV2 dispatches Qwen DSpark by this architecture name.
         # ``DSparkDraftModel`` is registered to the unrelated DeepSeek-V4
         # implementation in current vLLM and is not a safe generic fallback.
-        self.architectures = architectures or ["Qwen3DSparkModel"]
+        self.architectures = (
+            [MLA_DSPARK.architecture]
+            if getattr(self, "draft_attn", None) == "mla"
+            else architectures or [GQA_DSPARK.architecture]
+        )
         self.block_size = int(block_size)
         self.num_anchors = int(num_anchors)
         self.markov_rank = int(markov_rank)
@@ -114,6 +112,33 @@ class DSparkConfig(DFlashConfig):
         # A source checkpoint may predate the confidence head. Training can add the
         # head later, so these live values must win over the preserved source JSON.
         config.update(confidence_config)
+        if getattr(self, "draft_attn", None) == "mla":
+            active = super().to_dict()
+            for key in (
+                *draft_attention_fields("dspark"),
+                "draft_attn",
+                "architectures",
+                "hidden_size",
+                "intermediate_size",
+                "num_attention_heads",
+                "num_hidden_layers",
+                "rope_theta",
+                "max_position_embeddings",
+                "target_hidden_size",
+                "target_num_hidden_layers",
+                "num_target_layers",
+                "num_context_layers",
+                "target_layer_ids",
+                "markov_rank",
+                "markov_head_type",
+            ):
+                if key in active:
+                    config[key] = active[key]
+            transformer = config.get("transformer_layer_config")
+            if isinstance(transformer, dict):
+                for key in _SPECULATOR_TRANSFORMER_KEYS:
+                    if key in config:
+                        transformer[key] = deepcopy(config[key])
         return config
 
     def to_diff_dict(self) -> dict:
@@ -124,17 +149,18 @@ class DSparkConfig(DFlashConfig):
     @classmethod
     def from_dspark_dict(cls, config: dict) -> "DSparkConfig":
         source_config = deepcopy(config)
-        internal_config = deepcopy(config)
+        internal_config = deepcopy(
+            normalize_checkpoint_fields(
+                config, (*_SPECULATOR_TRANSFORMER_KEYS, "rope_parameters")
+            )
+        )
         internal_config["model_type"] = cls.model_type
+
         # Speculators snapshots nest the transformer architecture under
         # ``transformer_layer_config``; normalize it before building the config
         # so the released draft checkpoint matches the constructed model.
         transformer = internal_config.pop("transformer_layer_config", None)
         if isinstance(transformer, dict):
-            for key in _SPECULATOR_TRANSFORMER_KEYS + _SPECULATOR_SLIDING_WINDOW_KEYS:
-                value = transformer.get(key)
-                if value is not None:
-                    internal_config[key] = value
             rope_parameters = transformer.get("rope_parameters")
             if (
                 internal_config.get("rope_theta") is None

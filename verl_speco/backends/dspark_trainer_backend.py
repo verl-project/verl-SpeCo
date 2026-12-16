@@ -27,7 +27,6 @@ from verl_speco.backends.dflash_trainer_backend import (
     _block_acceptance_counts,
     _check_block_drafter_rows,
     _resolve_sliding_windows,
-    _sliding_window_config,
     build_dflash_attention_masks,
     _document_boundary_validity,
 )
@@ -41,7 +40,7 @@ from verl_speco.integration.oldlogprob_prefix_alignment import (
     DSPARK_RESPONSE_WINDOW_CONTEXT_TOKENS,
     resolve_dspark_block_size,
 )
-from verl_speco.models.dflash import resolve_rope_theta
+from verl_speco.draft_attention_runtime import MLA_WEIGHT_NAMES
 from verl_speco.models.dspark import DSparkConfig, DSparkDraftModel
 from verl_speco.ops.dspark_fused_loss import (
     fused_label_cross_entropy,
@@ -1806,6 +1805,29 @@ class DSparkTrainingModel(DFlashTrainingModel):
 
 
 class DSparkTrainerBackend(DFlashTrainerBackend):
+    _CHECKPOINT_KEY_ALIASES = {v: k for k, v in MLA_WEIGHT_NAMES.items()}
+
+    def pretrained_export_weights(self, config, state):
+        if getattr(config, "draft_attn", None) != "mla":
+            return state
+        from verl_speco.draft_attention_runtime import (
+            UnsupportedDraftRuntime,
+            resolve_export_platform,
+            validate_runtime,
+        )
+
+        platform = resolve_export_platform(
+            self.config.rollout.drafter.training.get("export_platform")
+        )
+        try:
+            validate_runtime("dspark", config.to_dict(), platform)
+        except UnsupportedDraftRuntime:
+            # The standalone finalizer reports this after saving resume state.
+            return state
+        return {
+            MLA_WEIGHT_NAMES.get(name, name): value for name, value in state.items()
+        }
+
     def __init__(self, config, target_model_config):
         training_cfg = _nested_get(config, ("rollout", "drafter", "training"), {})
         if _nested_get(training_cfg, ("dspark_response_window_sampling",), False):
@@ -1824,13 +1846,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
     def model_type(self):
         return "dspark"
 
-    def _training_value(
-        self, training_cfg, dspark_key: str, dflash_key: str, default: Any
-    ):
-        value = training_cfg.get(dspark_key, None)
-        if value is not None:
-            return value
-        return training_cfg.get(dflash_key, default)
+    _key_prefixes = ("dspark", "dflash")
 
     def _build_target_lm_head(self, target_model_path: str, target_hf_config=None):
         target_lm_head = super()._build_target_lm_head(
@@ -2055,34 +2071,27 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
     def _build_fallback_config(self, target_hf_config):
         training_cfg = self.config.rollout.drafter.training
         target_text_config = getattr(target_hf_config, "text_config", target_hf_config)
-        hidden_size_cfg = self._training_value(
-            training_cfg, "dspark_hidden_size", "dflash_hidden_size", None
-        )
+        hidden_size_cfg = self._read_draft_option(training_cfg, "hidden_size", None)
         hidden_size = int(
             hidden_size_cfg
             if hidden_size_cfg is not None
             else target_text_config.hidden_size
         )
         num_context_layers = int(
-            self._training_value(
-                training_cfg, "dspark_num_target_layers", "dflash_num_target_layers", 5
-            )
+            self._read_draft_option(training_cfg, "num_target_layers", 5)
         )
         target_num_hidden_layers = int(
             getattr(target_text_config, "num_hidden_layers", 36)
         )
-        mask_token_id_cfg = self._training_value(
-            training_cfg, "dspark_mask_token_id", "dflash_mask_token_id", None
-        )
+        mask_token_id_cfg = self._read_draft_option(training_cfg, "mask_token_id", None)
         mask_token_id = int(
             mask_token_id_cfg
             if mask_token_id_cfg is not None
             else target_text_config.vocab_size - 1
         )
-        target_layer_ids = self._training_value(
-            training_cfg, "dspark_target_layer_ids", "dflash_target_layer_ids", None
+        target_layer_ids = self._read_draft_option(
+            training_cfg, "target_layer_ids", None
         )
-        target_head_dim = getattr(target_text_config, "head_dim", None)
         if target_layer_ids is None:
             from verl_speco.models.dflash import build_target_layer_ids
 
@@ -2096,8 +2105,8 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
         confidence_loss_alpha = float(
             training_cfg.get("dspark_confidence_loss_alpha", 0.0)
         )
-        intermediate_size_cfg = self._training_value(
-            training_cfg, "dspark_intermediate_size", "dflash_intermediate_size", None
+        intermediate_size_cfg = self._read_draft_option(
+            training_cfg, "intermediate_size", None
         )
         intermediate_size = int(
             intermediate_size_cfg
@@ -2105,35 +2114,21 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             else getattr(target_text_config, "intermediate_size", hidden_size * 4)
         )
         num_hidden_layers = int(
-            self._training_value(
-                training_cfg,
-                "dspark_num_hidden_layers",
-                "dflash_num_hidden_layers",
-                1,
-            )
-        )
-        sliding_window = self._training_value(
-            training_cfg, "dspark_sliding_window", "dflash_sliding_window", None
+            self._read_draft_option(training_cfg, "num_hidden_layers", 1)
         )
         return DSparkConfig(
             hidden_size=hidden_size,
             intermediate_size=intermediate_size,
             num_hidden_layers=num_hidden_layers,
             num_attention_heads=int(getattr(target_text_config, "num_attention_heads")),
-            num_key_value_heads=int(
-                getattr(
-                    target_text_config,
-                    "num_key_value_heads",
-                    getattr(target_text_config, "num_attention_heads"),
-                )
+            **self._resolve_draft_attention(
+                training_cfg, target_hf_config, num_hidden_layers
             ),
-            head_dim=int(target_head_dim) if target_head_dim is not None else None,
             vocab_size=int(target_text_config.vocab_size),
             rms_norm_eps=float(getattr(target_text_config, "rms_norm_eps", 1e-6)),
             max_position_embeddings=int(
                 getattr(target_text_config, "max_position_embeddings", 32768)
             ),
-            rope_theta=resolve_rope_theta(target_text_config),
             num_target_layers=target_num_hidden_layers,
             num_context_layers=num_context_layers,
             target_hidden_size=int(target_text_config.hidden_size),
@@ -2155,17 +2150,19 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             ),
             ce_loss_alpha=float(training_cfg.get("dspark_ce_loss_alpha", 0.1)),
             l1_loss_alpha=float(training_cfg.get("dspark_l1_loss_alpha", 0.9)),
-            **_sliding_window_config(sliding_window, num_hidden_layers),
         )
 
     def build_model(self):
         target_model_path = self.config.model.path
         spec_model_path = self.config.rollout.drafter.model_path
-        config_path = os.path.join(spec_model_path, "config.json")
+        config_path = (
+            os.path.join(spec_model_path, "config.json") if spec_model_path else None
+        )
         target_hf_config = self._get_target_hf_config()
         normalized_state = None
 
         if config_path and os.path.exists(config_path):
+            self._warn_checkpoint_attention(spec_model_path)
             drafter_config = DSparkConfig.from_dspark_pretrained(spec_model_path)
             if spec_model_path and os.path.exists(spec_model_path):
                 log_drafter_checkpoint_step(
@@ -2184,6 +2181,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
         drafter_config = self._normalize_dflash_config(
             drafter_config, target_hf_config, normalized_state, spec_model_path
         )
+        self._check_draft_runtime(drafter_config, target_hf_config)
 
         if (
             spec_model_path

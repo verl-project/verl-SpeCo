@@ -2971,6 +2971,11 @@ class DrafterBaseTrainer:
         export_started = time.perf_counter()
         export_model, _ = self._get_pretrained_export_model()
         model_state_dict = self._get_pretrained_export_state_dict()
+        export_weights = getattr(
+            getattr(self, "backend", None), "pretrained_export_weights", None
+        )
+        if model_state_dict and callable(export_weights):
+            model_state_dict = export_weights(export_model.config, model_state_dict)
         export_elapsed = time.perf_counter() - export_started
         if not self._is_checkpoint_leader() or not model_state_dict:
             return None

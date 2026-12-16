@@ -394,6 +394,16 @@ def _acquire_checkpoint_directory_across_ranks(directory, enabled, *, rank, devi
     return lease
 
 
+_OPTIONAL_ATTENTION_RECIPE_KEYS = (
+    "dflash_target_aware_attn",
+    "dspark_target_aware_attn",
+    "dflash2_target_aware_attn",
+    "domino_target_aware_attn",
+    "dflash2_sliding_window",
+    "domino_sliding_window",
+)
+
+
 def _standalone_recipe(
     training_cfg: Any, target_model_path: str | None
 ) -> dict[str, Any]:
@@ -454,6 +464,9 @@ def _standalone_recipe(
         if key in explicit
         or (str(key).startswith(prefixes) and "debug" not in str(key))
     }
+    for key in _OPTIONAL_ATTENTION_RECIPE_KEYS:
+        if selected.get(key) is None:
+            selected.pop(key, None)
     scheduler = (
         str(
             training_cfg.get("warmup_style")
@@ -637,6 +650,28 @@ def _validate_resume_training_plan(
             for key, value in training_plan.items()
             if key != "rng_device_type"
         }
+    if isinstance(saved_plan, dict):
+        saved_plan = deepcopy(saved_plan)
+        training_plan = deepcopy(training_plan)
+        for plan in (saved_plan, training_plan):
+            recipe = plan.get("recipe")
+            if isinstance(recipe, dict) and isinstance(recipe.get("settings"), dict):
+                settings = recipe["settings"]
+                if any(
+                    key in settings and settings[key] is None
+                    for key in _OPTIONAL_ATTENTION_RECIPE_KEYS
+                ):
+                    for key in _OPTIONAL_ATTENTION_RECIPE_KEYS:
+                        if settings.get(key) is None:
+                            settings.pop(key, None)
+                    recipe["sha256"] = hashlib.sha256(
+                        json.dumps(
+                            settings,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                            allow_nan=False,
+                        ).encode("utf-8")
+                    ).hexdigest()
     if saved_plan is not None and saved_plan != training_plan:
         raise ValueError(
             f"Standalone resume training plan changed: saved={saved_plan}, current={training_plan}"
@@ -1121,6 +1156,7 @@ async def _run_standalone_draft_training_async(
 
     _configure_device(local_rank)
     backend = _build_backend(draft_config)
+    setattr(backend, "standalone_training", True)
     setattr(backend, "enable_standalone_training_metrics", True)
     training_device_mesh = _build_training_device_mesh(draft_config, world_size)
     trainer = DrafterBaseTrainer(
@@ -3026,7 +3062,15 @@ def _finalize_standalone_checkpoint_files(
     """
 
     _set_standalone_checkpoint_complete(checkpoint_path, complete=False)
-    _rewrite_standalone_block_runtime_config(trainer, checkpoint_path)
+    from verl_speco.draft_attention_runtime import UnsupportedDraftRuntime
+
+    export_error = None
+    try:
+        _rewrite_standalone_block_runtime_config(trainer, checkpoint_path)
+    except UnsupportedDraftRuntime as exc:
+        # A capability mismatch leaves the original training config and weights
+        # intact. Finish the resume transaction before reporting export failure.
+        export_error = exc
     lease_snapshot = None
     provider = getattr(trainer, "_standalone_lease_snapshot_provider", None)
     if provider is not None:
@@ -3076,6 +3120,8 @@ def _finalize_standalone_checkpoint_files(
             require_resume=input_path is not None and consumed_snapshot is not None,
         )
     _set_standalone_checkpoint_complete(checkpoint_path, complete=True)
+    if export_error is not None:
+        raise export_error
     if retention_keep:
         from verl_speco.trainer.checkpoint import retire_standalone_checkpoints
 
@@ -3833,18 +3879,67 @@ def _rewrite_standalone_block_runtime_config(
             "Source drafter config is unavailable; deriving runtime config from SpeCo training config"
         )
 
-    if (
-        source_runtime_config is None
-        and backend_type == "dspark"
-        and runtime_config.get("model_type") == "dspark"
-        and runtime_config.get("architectures")
-        in (["DSparkDraftModel"], ["Qwen3DSparkModel"])
-        and runtime_config.get("speculators_config") is None
-    ):
-        # save_pretrained records SpeCo's training class name. vLLM uses that
-        # name for DeepSeek-V4, so export the identity of this draft backbone.
-        runtime_config["model_type"] = "qwen3"
-        runtime_config["architectures"] = ["Qwen3DSparkModel"]
+    if backend_type != "dsv4_dspark":
+        from verl_speco.draft_attention_runtime import (
+            resolve_export_platform,
+            validate_runtime,
+        )
+        from verl_speco.models.dflash.draft_attention import (
+            detect_draft_attention,
+            get_draft_attention,
+        )
+
+        drafter = getattr(
+            getattr(getattr(trainer, "config", None), "rollout", None), "drafter", None
+        )
+        training = getattr(drafter, "training", None)
+        platform = resolve_export_platform(
+            getattr(training, "export_platform", None)
+            if not hasattr(training, "get")
+            else training.get("export_platform")
+        )
+        kind = training_config.get("draft_attn")
+        if kind is None:
+            kind = detect_draft_attention(training_config)
+        binding = validate_runtime(
+            backend_type, {**training_config, "draft_attn": kind}, platform
+        )
+        fields = get_draft_attention(kind).config_fields
+        if kind == "mla":
+            runtime_config["hidden_act"] = "silu"
+        _fill_if_missing(runtime_config, training_config, fields)
+        if "draft_attn" in training_config or kind != "gqa":
+            runtime_config["draft_attn"] = kind
+        if kind == "mla":
+            # Training dimensions and head topology take precedence over source aliases.
+            for key in (
+                *fields,
+                "head_dim",
+                "num_key_value_heads",
+                "num_attention_heads",
+                "num_hidden_layers",
+                "rope_theta",
+                "markov_rank",
+                "markov_head_type",
+                "confidence_head_with_markov",
+                "enable_confidence_head",
+            ):
+                if key in training_config:
+                    runtime_config[key] = training_config[key]
+        if kind == "mla" or (
+            source_runtime_config is None
+            and backend_type == "dspark"
+            and runtime_config.get("model_type") == "dspark"
+            and runtime_config.get("architectures")
+            in (["DSparkDraftModel"], ["Qwen3DSparkModel"])
+            and runtime_config.get("speculators_config") is None
+        ):
+            runtime_config["model_type"] = binding.model_type
+            runtime_config["architectures"] = [binding.architecture]
+        if runtime_config.get("use_sliding_window") or "sliding_attention" in (
+            runtime_config.get("layer_types") or []
+        ):
+            runtime_config["is_causal"] = False
 
     runtime_config["speco_training_model_type"] = backend_type
     common_alias_keys = ("target_layer_ids", "mask_token_id", "num_context_layers")

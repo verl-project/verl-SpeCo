@@ -28,6 +28,13 @@ import inspect
 import json
 import logging
 
+from verl_speco.draft_attention_runtime import (
+    GQA_DSPARK,
+    MLA_DSPARK,
+    UnsupportedDraftRuntime,
+    runtime_binding,
+    validate_runtime,
+)
 from verl_speco.integration.specopd_protocol import (
     PROPOSAL_KEY,
     TRACE_KEY as SPECOPD_TRACE_KEY,
@@ -848,6 +855,16 @@ def _int_list_or_none(value: Any, field_name: str) -> list[int] | None:
         raise ValueError(f"{field_name} must contain only integers") from exc
 
 
+def _is_mla_dspark(config: Any) -> bool:
+    return (
+        _get_nested(config, ("draft_attn",), None) == "mla"
+        or _get_nested(config, ("model_type",), None)
+        in (MLA_DSPARK.model_type, "glm5_dspark")
+        or MLA_DSPARK.architecture
+        in (_get_nested(config, ("architectures",), None) or [])
+    )
+
+
 def _is_dspark_config(config: Any) -> bool:
     architectures = _get_nested(config, ("architectures",), None) or []
     if isinstance(architectures, str):
@@ -857,6 +874,7 @@ def _is_dspark_config(config: Any) -> bool:
         _has_config_field(config, "markov_head_type")
         or _has_config_field(config, "dspark_config")
         or architecture_names.intersection(_DSPARK_VLLM_ARCHITECTURES)
+        or _is_mla_dspark(config)
     )
 
 
@@ -1148,6 +1166,18 @@ def _validate_vllm_dflash_drafter_config(
 
     architectures = config.get("architectures") or []
     algorithm = str(algorithm or "DFLASH").strip().upper()
+    if _is_mla_dspark(config):
+        if algorithm != "DSPARK" or engine.lower() != "vllm":
+            raise UnsupportedDraftRuntime("MLA drafts require the vLLM DSPARK method")
+        platform = "vllm_ascend" if _is_vllm_ascend_runtime_hint() else "vllm"
+        binding = validate_runtime("dspark", {"draft_attn": "mla", **config}, platform)
+        if config.get("model_type") != binding.model_type or architectures != [
+            binding.architecture
+        ]:
+            raise UnsupportedDraftRuntime(
+                f"Expected {MLA_DSPARK.model_type} and {MLA_DSPARK.architecture} in {config_path}"
+            )
+        binding.probe()
     if algorithm == "DFLASH2":
         # vLLM dispatches on the architecture: only the DFlash2 names reach the
         # draft class with the convolutions and the selector. A plain DFlash
@@ -1187,7 +1217,7 @@ def _validate_vllm_dflash_drafter_config(
                     f"layout in {config_path} is not compatible."
                 )
             model_type = str(config.get("model_type", "") or "").lower()
-            if model_type == "qwen3" and "Qwen3DSparkModel" not in {
+            if model_type == GQA_DSPARK.model_type and GQA_DSPARK.architecture not in {
                 str(name) for name in architectures
             }:
                 raise ValueError(
@@ -1986,6 +2016,8 @@ def build_vllm_speculative_config_from_drafter(
                 f"must be positive for vLLM {method.upper()} speculative decoding"
             )
         drafter_checkpoint_config = _load_vllm_dflash_drafter_config(spec_model_path)
+        if algorithm == "DSPARK" and _is_mla_dspark(drafter_checkpoint_config):
+            method = "dspark"
         if method == "dflash" or algorithm == "DSPARK":
             _validate_vllm_dflash_drafter_config(
                 spec_model_path,
@@ -3575,7 +3607,9 @@ def patch_vllm_dflash_config_aliases() -> bool:
         if str(method or "eagle").strip().lower() == "dflash":
             _normalize_dflash_target_layer_aliases(self)
             _normalize_dflash2_runtime_aliases(self)
-            if _is_dspark_hf_config(self):
+            if _is_mla_dspark(self):
+                _set_child(self, "architectures", [MLA_DSPARK.architecture])
+            elif _is_dspark_hf_config(self):
                 _set_child(self, "architectures", ["DFlashDraftModel"])
 
     setattr(patched_eagle_config_init, "_speco_dflash_config_aliases", True)
@@ -3610,15 +3644,25 @@ def patch_vllm_dspark_registry_aliases() -> bool:
         return False
 
     existing_models = getattr(model_registry, "models", {})
-    for architecture in sorted(
-        _DSPARK_VLLM_ARCHITECTURES
-        | {"DFlashDSparkDraftModel", "DFlashQwen3DSparkModel"}
-    ):
-        if architecture not in existing_models:
-            register_model(
-                architecture,
-                "vllm.model_executor.models.qwen3_dflash:DFlashQwen3ForCausalLM",
-            )
+    platform = "vllm_ascend" if _is_vllm_ascend_runtime_hint() else "vllm"
+    bindings = [runtime_binding("dspark", "gqa", platform)]
+    if platform == "vllm_ascend":
+        bindings.append(runtime_binding("dspark", "mla", platform))
+    for binding in bindings:
+        aliases = {binding.architecture}
+        if binding != MLA_DSPARK:
+            aliases.update(_DSPARK_VLLM_ARCHITECTURES)
+            aliases.update({"DFlashDSparkDraftModel", "DFlashQwen3DSparkModel"})
+        missing = aliases.difference(existing_models)
+        if not missing:
+            continue
+        try:
+            binding.probe()
+        except UnsupportedDraftRuntime as exc:
+            logger.debug("Skipping DSpark aliases: %s", exc)
+            continue
+        for architecture in sorted(missing):
+            register_model(architecture, binding.impl)
     _VLLM_DSPARK_REGISTRY_ALIAS_PATCHED = True
     return True
 
@@ -4403,6 +4447,34 @@ class _SpecoVLLMHttpServerMixin:
             gate = RolloutAdmission()
             self._speco_rollout_admission_gate = gate
         return gate
+
+    async def speco_pause_mla_update(self):
+        if getattr(self, "_speco_mla_update_paused", False):
+            raise RuntimeError(
+                "MLA scheduler already paused; resolve the prior update first"
+            )
+        self._speco_rollout_admission().close()
+        await self.engine.pause_generation(
+            wait_for_inflight_requests=False, clear_cache=True
+        )
+        self._speco_mla_update_paused = True
+        await self._speco_rollout_admission().wait_idle()
+        return {"paused": True}
+
+    async def speco_clear_mla_cache(self):
+        if not getattr(self, "_speco_mla_update_paused", False):
+            raise RuntimeError("MLA cache reset requires a paused scheduler")
+        result = await self.engine.reset_prefix_cache(reset_connector=True)
+        if result is not True:
+            raise RuntimeError("Engine did not confirm MLA cache reset")
+        return True
+
+    async def speco_resume_mla_update(self):
+        if not getattr(self, "_speco_mla_update_paused", False):
+            raise RuntimeError("No paused MLA publication")
+        await self.engine.resume_generation()
+        self._speco_mla_update_paused = False
+        self._speco_rollout_admission().resume()
 
     async def speco_close_rollout_admission(self):
         self._speco_rollout_admission().close()
@@ -5236,6 +5308,9 @@ def _patch_upstream_vllm_http_server_methods(upstream_cls: type[Any]) -> bool:
     import inspect
 
     helper_names = (
+        "speco_pause_mla_update",
+        "speco_clear_mla_cache",
+        "speco_resume_mla_update",
         "_speco_rollout_admission",
         "speco_close_rollout_admission",
         "speco_wait_rollout_idle",
@@ -5817,6 +5892,13 @@ async def speco_vllm_update_draft_weights(
     del args
     if not weights:
         return
+
+    if "mla_revision" in kwargs:
+        from verl_speco.integration.mla_publish import publish_vllm_mla_weights
+
+        return await publish_vllm_mla_weights(
+            self, weights, kwargs.pop("mla_revision"), **kwargs
+        )
 
     drafter_cfg = _load_env_drafter_config()
     training_cfg = drafter_cfg.get("training") or {}
@@ -6833,6 +6915,124 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
             )
         return len(requested)
 
+    def mla_update_preflight(self, revision):
+        import socket
+
+        model, _ = self._speco_resolve_draft_model()
+        if (
+            model is None
+            or not _is_mla_dspark(getattr(model, "config", None))
+            or getattr(type(model), "supports_speco_mla_online_update", False)
+            is not True
+        ):
+            raise UnsupportedDraftRuntime(
+                "MLA device hot updates require a hardware-validated engine implementation"
+            )
+        base = int(getattr(self, "_speco_draft_runtime_revision", 0) or 0)
+        if type(revision) is not int or revision <= base:
+            raise ValueError("MLA revision must increase monotonically")
+        if getattr(self, "_speco_mla_session", None) is not None:
+            raise RuntimeError(
+                "MLA worker requires recreation or completion of its pending update"
+            )
+        if not getattr(model, "_mla_weights_valid", False):
+            raise RuntimeError("MLA worker is invalid; recreate it")
+        return dict(
+            rank=int(getattr(self, "rank", self.local_rank)),
+            host=socket.gethostname(),
+            revision=revision,
+            base_revision=base,
+            phase="ready",
+            channel=self._get_speco_draft_zmq_handle(),
+        )
+
+    def prepare_mla_weights_from_ipc(self, revision, use_shm=True, timeout_s=300):
+        import torch
+        import zmq
+        from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import (
+            BucketedWeightReceiver,
+        )
+        from verl_speco.integration.mla_publish import MLAWorkerUpdateSession
+
+        status = self.mla_update_preflight(revision)
+        patch_verl_bucketed_weight_transfer_rebuild_ipc()
+        patch_verl_bucketed_weight_transfer_shm_reuse()
+        device = torch.device(self.device)
+        if device.type not in ("cuda", "npu") or not use_shm:
+            raise UnsupportedDraftRuntime(
+                "MLA device publication currently requires CUDA/NPU shared-memory transfer"
+            )
+        if not isinstance(timeout_s, (int, float)) or not 0 < timeout_s <= 3600:
+            raise ValueError("MLA receive timeout must be within (0, 3600] seconds")
+
+        class Receiver(BucketedWeightReceiver):
+            def _init_socket(receiver):
+                super()._init_socket()
+                receiver.socket.setsockopt(zmq.RCVTIMEO, int(timeout_s * 1000))
+                receiver.socket.setsockopt(zmq.SNDTIMEO, int(timeout_s * 1000))
+                receiver.socket.setsockopt(zmq.LINGER, 0)
+
+        model, _ = self._speco_resolve_draft_model()
+        session = MLAWorkerUpdateSession(
+            model,
+            status["rank"],
+            status["base_revision"],
+            synchronize=lambda: getattr(torch, device.type).synchronize(device),
+        )
+        self._speco_mla_session = session
+        return session.prepare(
+            Receiver(status["channel"], device=device, use_shm=True), revision
+        )
+
+    def commit_mla_weight_update(self, revision, cache_invalidated=False):
+        session = getattr(self, "_speco_mla_session", None)
+        if session is None:
+            raise RuntimeError("No prepared MLA update")
+        result = session.commit(revision, cache_invalidated)
+        self._speco_draft_runtime_revision = revision
+        self._speco_draft_weight_source = "online"
+        self._speco_mla_session = None
+        return result
+
+    def abort_mla_weight_update(self, revision=None):
+        del revision
+        session = getattr(self, "_speco_mla_session", None)
+        if session is not None:
+            session.abort()
+        model, _ = self._speco_resolve_draft_model()
+        if model is not None:
+            model._mla_weights_valid = False
+        self._speco_mla_recreation_required = True
+        return {"recreation_required": True}
+
+    def _speco_receive_mla_draft_weights(
+        self, receiver, revision, *, synchronize, invalidate_cache, agree
+    ):
+        """Experimental receiver seam; device IPC remains gated.
+
+        The caller must keep execution paused across all ranks and supply real
+        scheduler invalidation, device synchronization and rank agreement.
+        """
+        from verl_speco.integration.mla_weight_update import receive_mla_weight_update
+
+        model, _ = self._speco_resolve_draft_model()
+        if model is None:
+            raise RuntimeError("MLA receiver cannot resolve the draft model")
+        report = receive_mla_weight_update(
+            model,
+            receiver,
+            revision,
+            synchronize=synchronize,
+            invalidate_cache=invalidate_cache,
+            agree=agree,
+            expected_base_revision=int(
+                getattr(self, "_speco_draft_runtime_revision", 0) or 0
+            ),
+        )
+        self._speco_draft_runtime_revision = report["revision"]
+        self._speco_draft_weight_source = "online"
+        return report
+
     def update_draft_weights_from_ipc(self, use_shm: bool = False):
         """Receive and load draft-model weights through the verl bucketed IPC path.
 
@@ -6880,6 +7080,11 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
         is_dflash = draft_method == "dflash"
         is_dspark = draft_method == "dspark"
         is_eagle3 = draft_method == "eagle3"
+        if _is_mla_dspark(getattr(draft_model, "config", None)):
+            raise UnsupportedDraftRuntime(
+                "MLA device hot updates remain disabled pending hardware validation. "
+                "The legacy inner-model IPC loader cannot safely update MLA weights."
+            )
 
         # Translate training-side names.  DFlash/DSpark publish into the inner
         # DFlashQwen3Model/Qwen3DSparkModel, while EAGLE3 publishes into the

@@ -54,6 +54,7 @@ def resolve_norm_topk_prob(value: object) -> bool:
 
 class DSV4DSparkConfig(DSparkConfig):
     model_type = "dsv4_dspark"
+    _uses_dflash_attention = False
 
     def __init__(
         self,

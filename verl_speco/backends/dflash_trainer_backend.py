@@ -1385,6 +1385,125 @@ class DFlashTrainerBackend:
             ),
         )
 
+    def _read_draft_option(self, training_cfg, name, default=None):
+        for prefix in self._key_prefixes:
+            value = training_cfg.get(f"{prefix}_{name}", None)
+            if value is not None:
+                return value
+        return default
+
+    _key_prefixes = ("dflash",)
+
+    def _resolve_draft_attention(self, training_cfg, target_hf_config, num_layers):
+        from verl_speco.models.dflash.draft_attention import (
+            inspect_target_attention,
+            select_draft_attention,
+            get_draft_attention,
+        )
+
+        mode = self._read_draft_option(training_cfg, "target_aware_attn")
+        window = self._read_draft_option(training_cfg, "sliding_window")
+        text = getattr(target_hf_config, "text_config", None) or target_hf_config
+        # The default path reads only the legacy scalar GQA dimensions.
+        # Per-layer inspection is opt-in, including structural validation.
+        if mode is None:
+            profile = inspect_target_attention(
+                {
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": text.num_attention_heads,
+                    "num_key_value_heads": getattr(text, "num_key_value_heads", None),
+                    "head_dim": getattr(text, "head_dim", None),
+                    "qk_rope_head_dim": getattr(text, "qk_rope_head_dim", None),
+                }
+            )
+        else:
+            profile = inspect_target_attention(text)
+        spec = select_draft_attention(profile, mode=mode, draft_model=self.model_type)
+        kwargs = dict(spec.config_kwargs)
+        if spec.name == "gqa":
+            # These variants have always inferred head_dim from the draft width.
+            if self.model_type in ("dflash2", "domino"):
+                kwargs.pop("head_dim", None)
+        kwargs.update(get_draft_attention(spec.name).window_config(window, num_layers))
+        return dict(
+            draft_attn=spec.name,
+            rope_theta=resolve_rope_theta(text, warn_unscaled=spec.name == "gqa"),
+            **kwargs,
+        )
+
+    def _warn_checkpoint_attention(self, path):
+        training = self.config.rollout.drafter.training
+        ignored = [
+            name
+            for name in ("target_aware_attn", "sliding_window")
+            if self._read_draft_option(training, name) is not None
+        ]
+        if ignored:
+            logger.warning(
+                "Using draft attention from checkpoint %s. Ignoring %s", path, ignored
+            )
+
+    def _check_draft_runtime(self, config, target_hf_config):
+        from verl_speco.draft_attention_runtime import (
+            UnsupportedDraftRuntime,
+            resolve_export_platform,
+            runtime_binding,
+            validate_runtime,
+        )
+        from verl_speco.models.dflash.draft_attention.cache import cache_bytes
+
+        rollout = self.config.rollout
+        training = rollout.drafter.training
+        standalone = getattr(self, "standalone_training", False)
+        requested = training.get("export_platform")
+        platform = resolve_export_platform(requested if standalone else None)
+        kind = config.draft_attn
+        if standalone:
+            try:
+                runtime_binding(self.model_type, kind, platform)
+            except UnsupportedDraftRuntime as exc:
+                logger.warning("Training only: %s", exc)
+            return
+        if kind == "gqa" and (
+            self._read_draft_option(training, "target_aware_attn") is None
+            or getattr(config, "_source_checkpoint_config", None) is not None
+        ):
+            return
+        tp = int(getattr(rollout, "tensor_model_parallel_size", 1) or 1)
+        size = cache_bytes(config, 1, tp_size=tp)
+        if kind == "gqa" and getattr(rollout, "name", None) == "vllm":
+            validate_runtime(self.model_type, config.to_dict(), platform, probe=True)
+        if kind == "mla":
+            if getattr(rollout, "name", "vllm") != "vllm":
+                raise UnsupportedDraftRuntime("DSpark MLA requires vLLM-Ascend")
+            validate_runtime(self.model_type, config.to_dict(), platform, probe=True)
+            text = getattr(target_hf_config, "text_config", None) or target_hf_config
+            baseline = dict(
+                num_hidden_layers=config.num_hidden_layers,
+                hidden_size=config.hidden_size,
+                num_attention_heads=config.num_attention_heads,
+                num_key_value_heads=getattr(text, "num_key_value_heads", None)
+                or config.num_attention_heads,
+                head_dim=getattr(text, "head_dim", None) or None,
+            )
+            try:
+                gqa = cache_bytes(baseline, 1, tp_size=tp)
+            except ValueError as exc:
+                logger.warning("Cannot estimate GQA baseline: %s", exc)
+            else:
+                if size > gqa:
+                    logger.warning(
+                        "TP=%d draft KV bytes/token/rank at 2 bytes per element: MLA=%d > GQA=%d",
+                        tp,
+                        size,
+                        gqa,
+                    )
+        if not runtime_binding(self.model_type, kind, platform).online_update:
+            raise UnsupportedDraftRuntime(
+                f"{kind.upper()} online weight updates are not supported yet. "
+                "Use standalone training and static inference."
+            )
+
     def _build_fallback_config(self, target_hf_config):
         training_cfg = self.config.rollout.drafter.training
         target_text_config = getattr(target_hf_config, "text_config", target_hf_config)
@@ -1404,7 +1523,6 @@ class DFlashTrainerBackend:
             if mask_token_id_cfg is not None
             else target_text_config.vocab_size - 1
         )
-        target_head_dim = getattr(target_text_config, "head_dim", None)
         target_layer_ids = training_cfg.get("dflash_target_layer_ids", None)
         if target_layer_ids is None:
             target_layer_ids = build_target_layer_ids(
@@ -1418,29 +1536,20 @@ class DFlashTrainerBackend:
             ),
             num_hidden_layers=num_hidden_layers,
             num_attention_heads=int(getattr(target_text_config, "num_attention_heads")),
-            num_key_value_heads=int(
-                getattr(
-                    target_text_config,
-                    "num_key_value_heads",
-                    getattr(target_text_config, "num_attention_heads"),
-                )
+            **self._resolve_draft_attention(
+                training_cfg, target_hf_config, num_hidden_layers
             ),
-            head_dim=int(target_head_dim) if target_head_dim is not None else None,
             vocab_size=int(target_text_config.vocab_size),
             rms_norm_eps=float(getattr(target_text_config, "rms_norm_eps", 1e-6)),
             max_position_embeddings=int(
                 getattr(target_text_config, "max_position_embeddings", 32768)
             ),
-            rope_theta=resolve_rope_theta(target_text_config),
             num_target_layers=target_num_hidden_layers,
             num_context_layers=num_context_layers,
             target_hidden_size=int(target_text_config.hidden_size),
             target_num_hidden_layers=target_num_hidden_layers,
             target_layer_ids=target_layer_ids,
             mask_token_id=mask_token_id,
-            **_sliding_window_config(
-                training_cfg.get("dflash_sliding_window", None), num_hidden_layers
-            ),
             architectures=["DFlashDraftModel"],
         )
 
@@ -1712,11 +1821,14 @@ class DFlashTrainerBackend:
     def build_model(self):
         target_model_path = self.config.model.path
         spec_model_path = self.config.rollout.drafter.model_path
-        config_path = os.path.join(spec_model_path, "config.json")
+        config_path = (
+            os.path.join(spec_model_path, "config.json") if spec_model_path else None
+        )
         target_hf_config = self._get_target_hf_config()
         normalized_state = None
 
         if config_path and os.path.exists(config_path):
+            self._warn_checkpoint_attention(spec_model_path)
             drafter_config = DFlashConfig.from_dflash_pretrained(spec_model_path)
             if spec_model_path and os.path.exists(spec_model_path):
                 log_drafter_checkpoint_step(
@@ -1735,6 +1847,7 @@ class DFlashTrainerBackend:
         drafter_config = self._normalize_dflash_config(
             drafter_config, target_hf_config, normalized_state, spec_model_path
         )
+        self._check_draft_runtime(drafter_config, target_hf_config)
 
         if (
             spec_model_path

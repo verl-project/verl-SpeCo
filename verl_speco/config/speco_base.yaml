@@ -475,6 +475,16 @@ actor_rollout_ref:
         dflash_front_position_count: 0
         dflash_hard_sample_ratio: 0.0
         dflash_hidden_size: null
+        # From scratch only. null keeps GQA, target follows supported layers,
+        # mla explicitly selects DSpark MLA. Model-specific values take precedence.
+        dflash_target_aware_attn: null
+        dspark_target_aware_attn: null
+        dflash2_target_aware_attn: null
+        domino_target_aware_attn: null
+        # Standalone runtime export: null (local device), vllm or vllm_ascend.
+        export_platform: null
+        dflash2_sliding_window: null
+        domino_sliding_window: null
         dflash_sliding_window: null
         dflash_num_target_layers: 5
         dflash_num_hidden_layers: 1

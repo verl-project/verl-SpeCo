@@ -24,7 +24,6 @@ from verl_speco.backends.dflash_trainer_backend import (
     DFlashTrainerBackend,
     DFlashTrainingModel,
 )
-from verl_speco.models.dflash import resolve_rope_theta
 from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 
@@ -186,11 +185,7 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
     def model_type(self):
         return "dflash2"
 
-    def _training_value(self, training_cfg, dflash2_key: str, dflash_key: str, default):
-        value = training_cfg.get(dflash2_key, None)
-        if value is not None:
-            return value
-        return training_cfg.get(dflash_key, default)
+    _key_prefixes = ("dflash2", "dflash")
 
     def _validate_normalized_state(
         self, draft_model, normalized_state, model_path: str
@@ -243,32 +238,26 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
     def _build_fallback_config(self, target_hf_config):
         training_cfg = self.config.rollout.drafter.training
         target_text_config = getattr(target_hf_config, "text_config", target_hf_config)
-        hidden_size_cfg = self._training_value(
-            training_cfg, "dflash2_hidden_size", "dflash_hidden_size", None
-        )
+        hidden_size_cfg = self._read_draft_option(training_cfg, "hidden_size", None)
         hidden_size = int(
             hidden_size_cfg
             if hidden_size_cfg is not None
             else target_text_config.hidden_size
         )
         num_context_layers = int(
-            self._training_value(
-                training_cfg, "dflash2_num_target_layers", "dflash_num_target_layers", 5
-            )
+            self._read_draft_option(training_cfg, "num_target_layers", 5)
         )
         target_num_hidden_layers = int(
             getattr(target_text_config, "num_hidden_layers", 36)
         )
-        mask_token_id_cfg = self._training_value(
-            training_cfg, "dflash2_mask_token_id", "dflash_mask_token_id", None
-        )
+        mask_token_id_cfg = self._read_draft_option(training_cfg, "mask_token_id", None)
         mask_token_id = int(
             mask_token_id_cfg
             if mask_token_id_cfg is not None
             else target_text_config.vocab_size - 1
         )
-        target_layer_ids = self._training_value(
-            training_cfg, "dflash2_target_layer_ids", "dflash_target_layer_ids", None
+        target_layer_ids = self._read_draft_option(
+            training_cfg, "target_layer_ids", None
         )
         if target_layer_ids is None:
             from verl_speco.models.dflash import build_target_layer_ids
@@ -276,33 +265,24 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
             target_layer_ids = build_target_layer_ids(
                 num_context_layers, target_num_hidden_layers
             )
+        num_hidden_layers = int(
+            self._read_draft_option(training_cfg, "num_hidden_layers", 5)
+        )
         return DFlash2Config(
             hidden_size=hidden_size,
             intermediate_size=int(
                 getattr(target_text_config, "intermediate_size", hidden_size * 4)
             ),
-            num_hidden_layers=int(
-                self._training_value(
-                    training_cfg,
-                    "dflash2_num_hidden_layers",
-                    "dflash_num_hidden_layers",
-                    5,
-                )
-            ),
+            num_hidden_layers=num_hidden_layers,
             num_attention_heads=int(getattr(target_text_config, "num_attention_heads")),
-            num_key_value_heads=int(
-                getattr(
-                    target_text_config,
-                    "num_key_value_heads",
-                    getattr(target_text_config, "num_attention_heads"),
-                )
+            **self._resolve_draft_attention(
+                training_cfg, target_hf_config, num_hidden_layers
             ),
             vocab_size=int(target_text_config.vocab_size),
             rms_norm_eps=float(getattr(target_text_config, "rms_norm_eps", 1e-6)),
             max_position_embeddings=int(
                 getattr(target_text_config, "max_position_embeddings", 32768)
             ),
-            rope_theta=resolve_rope_theta(target_text_config),
             num_target_layers=target_num_hidden_layers,
             num_context_layers=num_context_layers,
             target_hidden_size=int(target_text_config.hidden_size),
@@ -332,6 +312,7 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
         normalized_state = None
 
         if config_path and os.path.exists(config_path):
+            self._warn_checkpoint_attention(spec_model_path)
             drafter_config = DFlash2Config.from_dflash2_pretrained(spec_model_path)
             if spec_model_path and os.path.exists(spec_model_path):
                 log_drafter_checkpoint_step(
@@ -350,6 +331,7 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
         drafter_config = self._normalize_dflash_config(
             drafter_config, target_hf_config, normalized_state, spec_model_path
         )
+        self._check_draft_runtime(drafter_config, target_hf_config)
         # Pin the config's block size to the one the trainer will use, so the
         # convolutions and the block layout cannot drift apart.
         block_size = self._resolved_block_size(drafter_config)

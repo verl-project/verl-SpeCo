@@ -19,12 +19,10 @@ from typing import Any, Optional
 
 from transformers import PretrainedConfig
 
+from .draft_attention import detect_draft_attention, get_draft_attention
+from .rope import DEFAULT_ROPE_THETA, _UNSCALED_ROPE_TYPES
+
 logger = logging.getLogger(__name__)
-
-DEFAULT_ROPE_THETA = 10000.0
-
-# rope_type values that need no scaling beyond the base.
-_UNSCALED_ROPE_TYPES = frozenset({"default", ""})
 
 # rope_type values already warned about, so a per-layer rotary build does not
 # repeat the same line once per decoder layer.
@@ -43,7 +41,7 @@ def _lookup(source: Any, key: str):
 def _warn_once_if_scaling_is_ignored(source: Any, rope_parameters: Any) -> None:
     """Warn when the config asks for RoPE scaling the DFlash draft cannot apply.
 
-    ``DFlashRotaryEmbedding`` takes only a base, so a target using yarn, linear
+    GQA passes only a base, so a target using yarn, linear
     or llama3 scaling gets a draft whose rotary phase diverges from it past the
     original context length. That is invisible for the same reason a defaulted
     base is, so say it once per distinct ``rope_type``.
@@ -66,7 +64,9 @@ def _warn_once_if_scaling_is_ignored(source: Any, rope_parameters: Any) -> None:
     )
 
 
-def resolve_rope_theta(source: Any, default: float = DEFAULT_ROPE_THETA) -> float:
+def resolve_rope_theta(
+    source: Any, default: float = DEFAULT_ROPE_THETA, *, warn_unscaled: bool = True
+) -> float:
     """Resolve the RoPE base from a config that may nest it under ``rope_parameters``.
 
     transformers 5 moved the RoPE base out of a top-level ``rope_theta`` and into
@@ -86,7 +86,8 @@ def resolve_rope_theta(source: Any, default: float = DEFAULT_ROPE_THETA) -> floa
         float: The resolved RoPE base.
     """
     rope_parameters = _lookup(source, "rope_parameters")
-    _warn_once_if_scaling_is_ignored(source, rope_parameters)
+    if warn_unscaled:
+        _warn_once_if_scaling_is_ignored(source, rope_parameters)
     top_level = _lookup(source, "rope_theta")
     if top_level is not None:
         return float(top_level)
@@ -106,6 +107,7 @@ class DFlashConfig(PretrainedConfig):
     """
 
     model_type = "dflash"
+    _uses_dflash_attention = True
 
     def __init__(
         self,
@@ -129,11 +131,21 @@ class DFlashConfig(PretrainedConfig):
         use_sliding_window: bool = False,
         layer_types: Optional[list[str]] = None,
         tie_word_embeddings: bool = False,
+        draft_attn: Optional[str] = None,
         **kwargs,
     ):
         # Transformers can validate YaRN settings during base initialization.
         self.max_position_embeddings = max_position_embeddings
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
+        if type(self)._uses_dflash_attention:
+            kind = get_draft_attention(
+                detect_draft_attention(kwargs) if draft_attn is None else draft_attn
+            )
+            if type(self).model_type not in kind.draft_models:
+                raise ValueError(
+                    f"draft_attn={kind.name!r} is unavailable for {type(self).model_type}"
+                )
+            self.draft_attn = kind.name
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
         self.num_hidden_layers = num_hidden_layers
@@ -147,7 +159,11 @@ class DFlashConfig(PretrainedConfig):
         # attribute, but accept the transformers-5 ``rope_parameters`` spelling
         # the released checkpoints use.
         self.rope_theta = resolve_rope_theta(
-            {"rope_theta": rope_theta, "rope_parameters": kwargs.get("rope_parameters")}
+            {
+                "rope_theta": rope_theta,
+                "rope_parameters": kwargs.get("rope_parameters"),
+            },
+            warn_unscaled=getattr(self, "draft_attn", "gqa") == "gqa",
         )
         self.num_target_layers = num_target_layers
         self.num_context_layers = num_context_layers
@@ -173,6 +189,8 @@ class DFlashConfig(PretrainedConfig):
                     f"num_hidden_layers={num_hidden_layers}"
                 )
         self.layer_types = layer_types
+        if type(self)._uses_dflash_attention:
+            kind.validate(self)
 
     @classmethod
     def from_dflash_pretrained(cls, model_path: str):
