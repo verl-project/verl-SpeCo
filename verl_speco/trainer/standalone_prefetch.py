@@ -30,12 +30,24 @@ def _prepared_host_bytes(batch):
     return sum(storages.values()) + pin_bytes
 
 
-def _reference_device_transfer_bytes(batch):
+def _reference_device_transfer_bytes(batch, *, host_resident_keys=()):
     """Conservatively account every tensor copied by the device staging path."""
+    host_resident_keys = frozenset(host_resident_keys)
     return sum(
         max(value.untyped_storage().nbytes(), value.numel() * value.element_size())
-        for value in batch.values()
-        if torch.is_tensor(value)
+        for key, value in batch.items()
+        if torch.is_tensor(value) and key not in host_resident_keys
+    )
+
+
+def _reference_host_resident_keys(batch):
+    """Return context tensors deliberately retained by the DFlash host path."""
+    if batch.get("_speco_host_context") is not True:
+        return frozenset()
+    return frozenset(
+        key
+        for key in ("hidden_states", "target_last_hidden_states")
+        if torch.is_tensor(batch.get(key)) and batch[key].device.type == "cpu"
     )
 
 
