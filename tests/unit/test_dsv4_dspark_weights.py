@@ -32,6 +32,22 @@ _dequant_fp8 = dsv4_weights._dequant_fp8
 load_released_draft = dsv4_weights.load_released_draft
 
 
+def _require_dsv4_model_stack() -> None:
+    """Skip model-building tests where the modeling chain is unusable.
+
+    The package lazy-imports the modeling (see ``dsv4_dspark/__init__``), so the
+    pure mapping/dequantization tests below run everywhere; these guards keep
+    sandboxes with a broken transformers/torch_npu stack clean instead of
+    erroring.
+    """
+
+    pytest.importorskip("verl_speco.models.dsv4_dspark.modeling_dsv4_dspark")
+
+
+def _require_backend_stack() -> None:
+    pytest.importorskip("verl_speco.backends.dsv4_dspark_trainer_backend")
+
+
 def test_map_released_key_covers_every_namespace():
     assert map_released_key("embed.weight") == "embed_tokens.weight"
     assert map_released_key("head.weight") == "lm_head.weight"
@@ -84,6 +100,7 @@ def test_dequant_fp8_block_scale():
 
 
 def _tiny_dsv4_model():
+    _require_dsv4_model_stack()
     from verl_speco.models.dsv4_dspark import DSV4DSparkConfig, DSV4DSparkDraftModel
 
     config = DSV4DSparkConfig(
@@ -122,9 +139,9 @@ def test_load_released_draft_bf16(tmp_path):
     released = {
         "mtp.0.main_proj.weight": model.fc.weight.detach().clone(),
         "mtp.0.ffn.gate.weight": model.layers[0].ffn.router.weight.detach().clone(),
-        "mtp.0.ffn.experts.0.w1.weight": model.layers[
-            0
-        ].ffn.experts.w1.detach()[0].clone(),
+        "mtp.0.ffn.experts.0.w1.weight": model.layers[0]
+        .ffn.experts.w1.detach()[0]
+        .clone(),
     }
     # Perturb so a successful load is observable.
     for value in released.values():
@@ -132,17 +149,17 @@ def test_load_released_draft_bf16(tmp_path):
     safetensors_torch.save_file(released, str(tmp_path / "model-00001.safetensors"))
     (tmp_path / "model.safetensors.index.json").write_text(
         json.dumps(
-            {
-                "weight_map": {
-                    key: "model-00001.safetensors" for key in released
-                }
-            }
+            {"weight_map": {key: "model-00001.safetensors" for key in released}}
         ),
         encoding="utf-8",
     )
 
     loaded = load_released_draft(
-        model, str(tmp_path), n_draft_layers=2, verbose=False, target_dtype=torch.float32
+        model,
+        str(tmp_path),
+        n_draft_layers=2,
+        verbose=False,
+        target_dtype=torch.float32,
     )
 
     assert loaded
@@ -234,7 +251,9 @@ def test_load_released_draft_routes_experts_to_owner_rank(tmp_path):
         )
     _write_index(tmp_path, tensors)
 
-    load_released_draft(model, str(tmp_path), n_draft_layers=2, target_dtype=torch.float32)
+    load_released_draft(
+        model, str(tmp_path), n_draft_layers=2, target_dtype=torch.float32
+    )
 
     # Rank 1 owns global experts 2 and 3; they land in local slots 0 and 1.
     torch.testing.assert_close(
@@ -246,6 +265,7 @@ def test_load_released_draft_routes_experts_to_owner_rank(tmp_path):
 
 
 def test_dsv4_load_draft_state_dict_selects_mtp_index(tmp_path):
+    _require_backend_stack()
     from verl_speco.backends.dsv4_dspark_trainer_backend import (
         DSV4DSparkTrainerBackend,
     )
@@ -264,9 +284,7 @@ def test_dsv4_load_draft_state_dict_selects_mtp_index(tmp_path):
         str(tmp_path / "main.safetensors"),
     )
     (tmp_path / "quant_model_weights.safetensors.index.json").write_text(
-        json.dumps(
-            {"weight_map": {"layers.0.attn.wq_a.weight": "main.safetensors"}}
-        ),
+        json.dumps({"weight_map": {"layers.0.attn.wq_a.weight": "main.safetensors"}}),
         encoding="utf-8",
     )
 
@@ -298,6 +316,7 @@ def test_load_released_draft_rejects_mismatched_ep_context(tmp_path):
 
 
 def test_dsv4_load_draft_state_dict_merges_split_mtp_indices(tmp_path):
+    _require_backend_stack()
     from verl_speco.backends.dsv4_dspark_trainer_backend import (
         DSV4DSparkTrainerBackend,
     )
@@ -408,6 +427,7 @@ def test_load_released_draft_loads_mhc_scale_params(tmp_path):
 
 
 def test_dsv4_key_mapping_roundtrip_exhaustive():
+    _require_dsv4_model_stack()
     from verl_speco.models.dsv4_dspark import DSV4DSparkConfig, DSV4DSparkDraftModel
     from verl_speco.tools.convert_checkpoint import _map_key
 
@@ -481,6 +501,7 @@ def test_convert_checkpoint_end_to_end():
 
 
 def _tiny_dsv4_model_with_confidence():
+    _require_dsv4_model_stack()
     from verl_speco.models.dsv4_dspark import DSV4DSparkConfig, DSV4DSparkDraftModel
 
     config = DSV4DSparkConfig(
@@ -536,6 +557,7 @@ def test_load_released_draft_zeroes_bias_for_biasless_confidence_head(tmp_path):
 
 
 def test_dsv4_load_draft_state_dict_filters_shards_in_single_combined_index(tmp_path):
+    _require_backend_stack()
     from verl_speco.backends.dsv4_dspark_trainer_backend import (
         DSV4DSparkTrainerBackend,
     )
@@ -567,6 +589,7 @@ def test_dsv4_load_draft_state_dict_filters_shards_in_single_combined_index(tmp_
 
 
 def test_dsv4_load_draft_state_metadata_reads_only_drafter_keys(tmp_path):
+    _require_backend_stack()
     from verl_speco.backends.dsv4_dspark_trainer_backend import (
         DSV4DSparkTrainerBackend,
         _TensorMeta,
@@ -603,6 +626,7 @@ def test_dsv4_load_draft_state_metadata_reads_only_drafter_keys(tmp_path):
 
 
 def test_dsv4_load_draft_state_metadata_tolerates_missing_shard(tmp_path):
+    _require_backend_stack()
     from verl_speco.backends.dsv4_dspark_trainer_backend import (
         DSV4DSparkTrainerBackend,
     )
@@ -745,9 +769,7 @@ def test_convert_checkpoint_merges_ep_expert_slices(tmp_path):
     assert merged["layers.0.ffn.experts.w1"].shape == (4, 3, 2)
     # Rank r owns experts [r*local, (r+1)*local): rank0 rows 0-1, rank1 rows 2-3.
     torch.testing.assert_close(merged["layers.0.ffn.experts.w1"][0], torch.zeros(3, 2))
-    torch.testing.assert_close(
-        merged["layers.0.ffn.experts.w1"][1], torch.ones(3, 2)
-    )
+    torch.testing.assert_close(merged["layers.0.ffn.experts.w1"][1], torch.ones(3, 2))
     torch.testing.assert_close(
         merged["layers.0.ffn.experts.w1"][2], torch.full((3, 2), 10.0)
     )
@@ -780,18 +802,14 @@ def test_convert_checkpoint_merge_rejects_wrong_expert_count(tmp_path):
     ep_dir = tmp_path / "ep_experts"
     ep_dir.mkdir()
     # ...but only one 2-expert slice is present -> merged rows 2 != 4.
-    torch.save(
-        {"layers.0.ffn.experts.w1": torch.zeros(2, 3, 2)}, ep_dir / "rank_0.pt"
-    )
+    torch.save({"layers.0.ffn.experts.w1": torch.zeros(2, 3, 2)}, ep_dir / "rank_0.pt")
     sd = _load_state_dict(tmp_path)
 
     with pytest.raises(SystemExit, match="n_routed_experts"):
         _merge_ep_expert_slices(sd, ep_dir)
 
 
-def test_convert_checkpoint_merge_validates_against_config_rows(
-    tmp_path, capsys
-):
+def test_convert_checkpoint_merge_validates_against_config_rows(tmp_path, capsys):
     from verl_speco.tools.convert_checkpoint import (
         _load_state_dict,
         _merge_ep_expert_slices,
@@ -805,9 +823,7 @@ def test_convert_checkpoint_merge_validates_against_config_rows(
     )
     ep_dir = tmp_path / "ep_experts"
     ep_dir.mkdir()
-    torch.save(
-        {"layers.0.ffn.experts.w1": torch.zeros(2, 3, 2)}, ep_dir / "rank_0.pt"
-    )
+    torch.save({"layers.0.ffn.experts.w1": torch.zeros(2, 3, 2)}, ep_dir / "rank_0.pt")
     sd = _load_state_dict(tmp_path)
 
     merged = _merge_ep_expert_slices(sd, ep_dir, expected_expert_rows=2)
