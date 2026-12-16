@@ -27,6 +27,7 @@ build that ``render_fn`` in production.
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
@@ -56,6 +57,22 @@ class RenderRouteError(RuntimeError):
 
 class RenderRequestError(ValueError):
     """The render endpoint rejected one request; follow the row error policy."""
+
+
+def _is_max_tokens_config_error(detail: str) -> bool:
+    normalized = re.sub(r"\s+", " ", detail.lower())
+    if "max_tokens" not in normalized:
+        return False
+    return any(
+        phrase in normalized
+        for phrase in (
+            "must be at least 1",
+            "must be >= 1",
+            "must be >=1",
+            "must be positive",
+            "must be greater than 0",
+        )
+    )
 
 
 def common_prefix_len(a: list[int], b: list[int]) -> int:
@@ -146,7 +163,7 @@ def _post_json(url: str, body: Mapping[str, Any], timeout: float) -> dict:
     except urllib.error.HTTPError as error:
         detail = error.read().decode("utf-8", errors="replace")
         if error.code in _RENDER_ROUTE_ERROR_STATUS_CODES or (
-            error.code == 400 and "max_tokens must be at least 1" in detail
+            error.code == 400 and _is_max_tokens_config_error(detail)
         ):
             raise RenderRouteError(
                 f"Render endpoint route is unusable ({error.code}): {detail}"

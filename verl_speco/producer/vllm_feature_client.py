@@ -43,7 +43,7 @@ _RETRY_BACKOFF_BASE_SECONDS = 2
 # Requests with these statuses are configuration/permission errors, not
 # transient endpoint failures. Retrying them burns the remaining attempts and
 # hides the real cause behind a generic exhausted-retry error.
-_PERMANENT_HTTP_STATUS_CODES = frozenset({400, 401, 403, 404, 405, 422})
+_PERMANENT_HTTP_STATUS_CODES = frozenset({400, 401, 403, 422})
 # A missing route can be endpoint-specific (for example during a rolling
 # upgrade), so try the other configured endpoints before failing the request.
 _ENDPOINT_ROUTE_HTTP_STATUS_CODES = frozenset({404, 405})
@@ -616,7 +616,6 @@ class VllmFeatureClientPool:
                         getattr(request, "sample_id", None),
                         status_code,
                     )
-                    failed_in_round.discard(state.endpoint.base_url)
                     continue
                 failed_in_round.add(state.endpoint.base_url)
                 if _is_permanent_http_error(exc):

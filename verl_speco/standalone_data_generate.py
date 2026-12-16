@@ -40,6 +40,35 @@ class _GenerationResult:
     diagnostics: object | None = None
 
 
+def _tokenize_hidden_record(record, tokenizer, token_config, render_fn):
+    from verl_speco.producer.input_reader import (
+        SampleFilteredError,
+        tokenize_record,
+        tokenize_record_with_render_boundary,
+    )
+
+    if render_fn is not None:
+        try:
+            return tokenize_record_with_render_boundary(
+                record, tokenizer, token_config, render_fn
+            )
+        except SampleFilteredError:
+            raise
+        except (RenderRouteError, RenderRequestError):
+            # Render failures must not fall back to the local tokenizer.
+            # RenderRouteError always aborts; RenderRequestError then
+            # follows the configured per-row on_error policy.
+            raise
+        except Exception as exc:  # noqa: BLE001 - match Producer fallback
+            logger.warning(
+                "Render-boundary tokenization failed for %s (%s); "
+                "falling back to the local tokenizer",
+                record.sample_id,
+                exc,
+            )
+    return tokenize_record(record, tokenizer, token_config)
+
+
 def _log_generation_timing(rows, elapsed, stats, inputs, results, diagnostics):
     elapsed = max(elapsed, 1e-9)
     total_bytes = sum(row.get("file_bytes", 0) for row in rows)
@@ -311,12 +340,7 @@ async def _hidden_components(config, stack):
         prepare_raw_hidden_sample,
         require_saved_hidden_checkpoint_fingerprint,
     )
-    from verl_speco.producer.input_reader import (
-        SampleFilteredError,
-        build_render_fn,
-        tokenize_record,
-        tokenize_record_with_render_boundary,
-    )
+    from verl_speco.producer.input_reader import build_render_fn
     from verl_speco.producer.target_config import (
         resolve_local_num_hidden_layers,
         resolve_num_hidden_layers_from_config,
@@ -416,28 +440,6 @@ async def _hidden_components(config, stack):
         else None
     )
 
-    def tokenize(record):
-        if render_fn is not None:
-            try:
-                return tokenize_record_with_render_boundary(
-                    record, tokenizer, token_config, render_fn
-                )
-            except SampleFilteredError:
-                raise
-            except (RenderRouteError, RenderRequestError):
-                # Render failures must not fall back to the local tokenizer.
-                # RenderRouteError always aborts; RenderRequestError then
-                # follows the configured per-row on_error policy.
-                raise
-            except Exception as exc:  # noqa: BLE001 - match Producer local-tokenizer fallback
-                logger.warning(
-                    "Render-boundary tokenization failed for %s (%s); "
-                    "falling back to the local tokenizer",
-                    record.sample_id,
-                    exc,
-                )
-        return tokenize_record(record, tokenizer, token_config)
-
     file_slots = asyncio.Semaphore(file_concurrency)
     file_executor = ThreadPoolExecutor(
         max_workers=file_concurrency, thread_name_prefix="hidden-file"
@@ -478,7 +480,9 @@ async def _hidden_components(config, stack):
     async def process(record):
         timings = {}
         started = perf_counter()
-        request = await asyncio.to_thread(tokenize, record)
+        request = await asyncio.to_thread(
+            _tokenize_hidden_record, record, tokenizer, token_config, render_fn
+        )
         timings["tokenize"] = perf_counter() - started
         timings["input_tokens"] = len(request.prompt_token_ids)
         # Only HTTP occupies the request slots; file I/O has its own budget.

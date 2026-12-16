@@ -238,13 +238,16 @@ class GeneralParser(Parser):
         self.set_assistant_pattern(chat_template)
 
     def _clean_conversation_roles(
-        self, conversation_items: List[Dict[str, Any]]
+        self,
+        conversation_items: List[Dict[str, Any]],
+        *,
+        sanitize: Any = None,
     ) -> List[Dict[str, Any]]:
         """Normalize roles, dropping order-violating turns unless strict."""
         cleaned, _ = clean_conversation_roles(
             conversation_items,
             strict=self.parser_strict_roles,
-            sanitize=self._sanitize_message,
+            sanitize=sanitize or self._sanitize_message,
             stats=self.role_cleanup_stats,
         )
         return cleaned
@@ -325,12 +328,13 @@ class GeneralParser(Parser):
             if not conversation_items:
                 warnings.warn("Skipping empty conversation")
                 return None
-            has_reasoning_content = any(
-                message.get("reasoning_content") for message in conversation_items
-            )
+            has_reasoning_content = False
             messages = []
 
             if conversation_items[0]["role"] in ("system", "developer"):
+                has_reasoning_content = bool(
+                    conversation_items[0].get("reasoning_content")
+                )
                 warnings.warn(
                     "The first message is a system/developer instruction; using it "
                     "instead of the template system prompt"
@@ -346,7 +350,16 @@ class GeneralParser(Parser):
                 if self.system_prompt:
                     messages.append({"role": "system", "content": self.system_prompt})
 
-            conversation_items = self._clean_conversation_roles(conversation_items)
+            def sanitize_keeping_reasoning_flag(message: dict) -> dict:
+                nonlocal has_reasoning_content
+                if message.get("reasoning_content"):
+                    has_reasoning_content = True
+                return self._sanitize_message(message)
+
+            conversation_items = self._clean_conversation_roles(
+                conversation_items,
+                sanitize=sanitize_keeping_reasoning_flag,
+            )
             messages.extend(conversation_items)
             if not any(message["role"] == "user" for message in messages):
                 warnings.warn("Skipping conversation without a user turn")

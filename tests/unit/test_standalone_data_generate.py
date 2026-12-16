@@ -306,6 +306,53 @@ def test_render_request_error_follows_on_error_policy(
         )
 
 
+def test_hidden_tokenizer_does_not_fallback_for_render_errors(monkeypatch):
+    from verl_speco.data.render_boundary import RenderRequestError, RenderRouteError
+    from verl_speco.producer.input_reader import InputRecord
+
+    record = InputRecord(
+        sequence_no=0,
+        sample_id="sample-a",
+        prompt=({"role": "user", "content": "hi"},),
+        response="yo",
+        source_metadata={},
+    )
+
+    def fail_local_tokenize(*args, **kwargs):
+        raise AssertionError("local tokenizer fallback must not run")
+
+    monkeypatch.setattr(
+        "verl_speco.producer.input_reader.tokenize_record",
+        fail_local_tokenize,
+    )
+
+    for error in (
+        RenderRequestError("sample render error"),
+        RenderRouteError("render route error"),
+    ):
+        def fail_render(*args, _error=error, **kwargs):
+            raise _error
+
+        with pytest.raises(type(error), match="render"):
+            generation._tokenize_hidden_record(record, object(), {}, fail_render)
+
+    sentinel = object()
+    monkeypatch.setattr(
+        "verl_speco.producer.input_reader.tokenize_record",
+        lambda *args, **kwargs: sentinel,
+    )
+
+    def transient_render_failure(*args, **kwargs):
+        raise RuntimeError("transient render failure")
+
+    assert (
+        generation._tokenize_hidden_record(
+            record, object(), {}, transient_render_failure
+        )
+        is sentinel
+    )
+
+
 @pytest.mark.parametrize("response", ["a", "answer" * 100])
 @pytest.mark.parametrize("backend", ["file", "mooncake"])
 def test_hidden_preserves_raw_values_and_replays_through_existing_cpu_preparation(

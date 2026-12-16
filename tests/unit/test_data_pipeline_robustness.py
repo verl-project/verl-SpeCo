@@ -93,6 +93,15 @@ def test_parse_tool_column_accepts_native_lists_and_json_strings() -> None:
     assert parsed[2] == []
 
 
+def test_parse_tool_column_handles_invalid_json_and_unexpected_types() -> None:
+    with pytest.warns(UserWarning):
+        parsed = _parse_tool_column(
+            ['{"not": "a list"}', "not json", 123, ("tuple",)],
+            4,
+        )
+    assert parsed == [[], [], [], []]
+
+
 def test_none_template_kwargs_are_filtered() -> None:
     tokenizer = _ChatTokenizer()
     template = TEMPLATE_REGISTRY.get("qwen")
@@ -279,6 +288,31 @@ def test_fallback_rendering_skips_reasoning_content_for_general_parser() -> None
             max_length=256,
         )
     assert parsed is None
+
+
+def test_fallback_rendering_ignores_dropped_reasoning_turn() -> None:
+    from verl_speco.data.parse import GeneralParser
+
+    tokenizer = _ChatTokenizer()
+    tokenizer.chat_template = None
+    parser = GeneralParser(tokenizer, TEMPLATE_REGISTRY.get("qwen"))
+
+    with pytest.warns(UserWarning, match="fallback rendering"):
+        parsed = parser.parse(
+            [
+                {
+                    "role": "assistant",
+                    "reasoning_content": "dropped reasoning",
+                    "content": "preemptive answer",
+                },
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+            ],
+            max_length=256,
+        )
+    assert parsed is not None
+    _, loss_mask = parsed
+    assert int(loss_mask.sum().item()) > 0
 
 
 def test_fallback_rendering_still_handles_plain_conversations() -> None:
