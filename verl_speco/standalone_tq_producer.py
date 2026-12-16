@@ -31,6 +31,7 @@ import numpy as np
 import torch
 
 from verl_speco.config import config_int
+from verl_speco.data.render_boundary import RenderRequestError, RenderRouteError
 from verl_speco.integration.oldlogprob_layer_ids import (
     resolve_drafter_hidden_states_layout,
 )
@@ -1460,6 +1461,20 @@ async def run_producer(
                                 )
                             except SampleFilteredError:
                                 raise
+                            except RenderRouteError:
+                                # A missing/misconfigured render route cannot be
+                                # fixed per row; falling back would silently
+                                # change tokenization semantics.
+                                raise
+                            except RenderRequestError as exc:
+                                # Do not fall back to the local tokenizer; let
+                                # the configured row policy decide whether to skip.
+                                if (
+                                    str(producer_cfg.get("on_error", "skip") or "skip")
+                                    == "raise"
+                                ):
+                                    raise
+                                raise SampleFilteredError(str(exc)) from exc
                             except Exception as exc:  # noqa: BLE001 - fall back locally
                                 logger.warning(
                                     "Render-boundary tokenization failed for %s (%s); "
