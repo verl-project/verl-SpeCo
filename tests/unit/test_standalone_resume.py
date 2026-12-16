@@ -887,29 +887,49 @@ def test_resume_recipe_binds_training_semantics_but_allows_operational_changes()
 def test_resume_recipe_tracks_ddp_comm_dtype_but_allows_bucket_tuning(tmp_path: Path):
     from copy import deepcopy
     from verl_speco.trainer.draft_training_loop import (
+        _effective_ddp_comm_dtype,
         _load_file_store_resume,
         _standalone_recipe,
         _validate_resume_training_plan,
     )
 
+    # _effective_ddp_comm_dtype requires explicit resolved strategy and world_size.
+    with pytest.raises(TypeError):
+        _effective_ddp_comm_dtype({"strategy": "ddp", "ddp_comm_dtype": "bf16"})  # type: ignore[call-arg]
+
     base = {"strategy": "ddp", "lr": 1e-4}
-    recipe = _standalone_recipe(base, "/logical-target", world_size=2)
-    metadata = {"optimizer_step": 3, "training_plan": {"world_size": 2, "recipe": recipe}}
+    recipe = _standalone_recipe(
+        base, "/logical-target", drafter_strategy="ddp", world_size=2
+    )
+    metadata = {
+        "optimizer_step": 3,
+        "training_plan": {"world_size": 2, "recipe": recipe},
+    }
 
     # Operational bucket knobs and explicit default fp32 keep backward compatibility.
     tuned = deepcopy(base)
     tuned["ddp_gradient_as_bucket_view"] = True
     tuned["ddp_bucket_cap_mb"] = 128
     tuned["ddp_comm_dtype"] = "fp32"
-    assert _standalone_recipe(tuned, "/logical-target", world_size=2) == recipe
+    assert (
+        _standalone_recipe(
+            tuned, "/logical-target", drafter_strategy="ddp", world_size=2
+        )
+        == recipe
+    )
 
     # Switching communication dtype to bf16 on multi-rank DDP alters recipe.
     bf16 = deepcopy(tuned)
     bf16["ddp_comm_dtype"] = "bfloat16"
-    bf16_recipe = _standalone_recipe(bf16, "/logical-target", world_size=2)
+    bf16_recipe = _standalone_recipe(
+        bf16, "/logical-target", drafter_strategy="ddp", world_size=2
+    )
     assert bf16_recipe["settings"]["ddp_comm_dtype"] == "bf16"
     assert bf16_recipe == _standalone_recipe(
-        {**base, "ddp_comm_dtype": "bf16"}, "/logical-target", world_size=2
+        {**base, "ddp_comm_dtype": "bf16"},
+        "/logical-target",
+        drafter_strategy="ddp",
+        world_size=2,
     )
     with pytest.raises(ValueError, match="training plan changed"):
         _validate_resume_training_plan(
@@ -962,7 +982,10 @@ def test_resume_recipe_tracks_ddp_comm_dtype_but_allows_bucket_tuning(tmp_path: 
     assert single_ddp_fp32 == single_ddp_bf16
     assert "ddp_comm_dtype" not in single_ddp_bf16["settings"]
     _validate_resume_training_plan(
-        {"optimizer_step": 3, "training_plan": {"world_size": 1, "recipe": single_ddp_fp32}},
+        {
+            "optimizer_step": 3,
+            "training_plan": {"world_size": 1, "recipe": single_ddp_fp32},
+        },
         3,
         {"world_size": 1, "recipe": single_ddp_bf16},
     )
@@ -981,64 +1004,9 @@ def test_resume_recipe_tracks_ddp_comm_dtype_but_allows_bucket_tuning(tmp_path: 
                 legacy_meta, 3, {"world_size": 2, "recipe": bf16_recipe}
             )
 
-    # Checkpoints from an earlier commit (e.g. 6582d55) that wrote inactive
-    # ddp_comm_dtype="bf16" into single-rank DDP or multi-rank FSDP2 recipes
-    # must resume cleanly under the same config on both streaming and file-store
-    # entries, including recipe SHA-256 verification.
-    from verl_speco.trainer.draft_training_loop import _recipe_sha256
-
-    def _legacy_bf16_saved_plan(base_recipe: dict, *, world_size: int) -> dict:
-        settings_with_bf16 = {**base_recipe["settings"], "ddp_comm_dtype": "bf16"}
-        return {
-            "world_size": world_size,
-            "recipe": {
-                "version": 1,
-                "sha256": _recipe_sha256(settings_with_bf16),
-                "settings": settings_with_bf16,
-            },
-        }
-
+    # File-store resume path validates effective ddp_comm_dtype in both directions.
     data_file = tmp_path / "shards.jsonl"
     data_file.write_text('{"input_ids": [1, 2]}\n', encoding="utf-8")
-
-    for label, current_recipe, ws in (
-        ("single_ddp", single_ddp_bf16, 1),
-        ("fsdp2_2rank", fsdp_bf16, 2),
-    ):
-        legacy_saved_plan = _legacy_bf16_saved_plan(current_recipe, world_size=ws)
-        current_plan = {"world_size": ws, "recipe": current_recipe}
-        _validate_resume_training_plan(
-            {"optimizer_step": 3, "training_plan": legacy_saved_plan},
-            3,
-            current_plan,
-        )
-        # Tampered SHA-256 must not be masked by normalization.
-        tampered = deepcopy(legacy_saved_plan)
-        tampered["recipe"]["sha256"] = "0" * 64
-        with pytest.raises(ValueError, match="training plan changed"):
-            _validate_resume_training_plan(
-                {"optimizer_step": 3, "training_plan": tampered}, 3, current_plan
-            )
-
-        compat_ckpt = tmp_path / f"ckpt_compat_{label}"
-        save_standalone_resume(
-            compat_ckpt,
-            [],
-            optimizer_step=3,
-            input_path=data_file,
-            training_plan=legacy_saved_plan,
-            data_progress={"epoch": 0, "batch_index": 3},
-        )
-        _, loaded_compat = _load_file_store_resume(
-            compat_ckpt,
-            input_path=data_file,
-            current_fingerprint=None,
-            initial_optimizer_step=3,
-            training_plan=current_plan,
-        )
-        assert loaded_compat is not None
-
-    # File-store resume path validates effective ddp_comm_dtype in both directions.
     fp32_plan = {"world_size": 2, "recipe": recipe}
     bf16_plan = {"world_size": 2, "recipe": bf16_recipe}
 
