@@ -139,8 +139,6 @@ def accelerator_runtime_metadata():
         "device_free_bytes": free,
         "device_total_bytes": total,
     }
-    if kind == "cuda":
-        result["cuda_initialized"] = cuda_initialized
     return result
 
 

@@ -23,6 +23,7 @@ __all__ = [
     "device_module",
     "device_name",
     "empty_cache",
+    "is_accelerator_device",
     "mem_get_info",
     "synchronize",
 ]
@@ -62,14 +63,30 @@ def device_module(device: torch.device | str | None = None):
         return getattr(torch, kind, torch)
 
 
+def _normalize_device(device: torch.device | str | None) -> torch.device | None:
+    if isinstance(device, str):
+        return torch.device(device)
+    return device
+
+
+def is_accelerator_device(device: torch.device | str | None) -> bool:
+    """Return whether the device resolves to a non-CPU accelerator."""
+    device = _normalize_device(device)
+    if isinstance(device, torch.device):
+        return device.type != "cpu"
+    return accelerator_type() != "cpu"
+
+
 def synchronize(device: torch.device | str | None = None) -> None:
+    device = _normalize_device(device)
     module = device_module(device)
     sync = getattr(module, "synchronize", None)
     if callable(sync):
-        sync(device) if isinstance(device, torch.device) else sync()
+        sync(device) if device is not None else sync()
 
 
 def current_stream_sync(device: torch.device | str) -> None:
+    device = _normalize_device(device)
     module = device_module(device)
     current_stream = getattr(module, "current_stream", None)
     if callable(current_stream):
@@ -82,6 +99,7 @@ def current_stream_sync(device: torch.device | str) -> None:
 
 
 def mem_get_info(device: torch.device | str | None = None) -> tuple[int, int]:
+    device = _normalize_device(device)
     module = device_module(device)
     getter = getattr(module, "mem_get_info", None)
     if not callable(getter):
@@ -97,12 +115,11 @@ def empty_cache(device: torch.device | str | None = None) -> None:
 
 
 def device_name(device: torch.device | str | None = None) -> str:
+    device = _normalize_device(device)
     module = device_module(device)
     getter = getattr(module, "get_device_name", None)
     if callable(getter):
         return str(getter(device) if device is not None else getter())
     if isinstance(device, torch.device):
         return device.type
-    if isinstance(device, str):
-        return device.split(":", 1)[0]
     return accelerator_type()

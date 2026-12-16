@@ -39,6 +39,61 @@ def test_accelerator_helpers_are_device_agnostic() -> None:
     empty_cache("cpu")
 
 
+def test_device_helpers_preserve_string_device_index(monkeypatch) -> None:
+    import verl_speco.utils.device as device_utils
+
+    sync_devices = []
+    stream_devices = []
+    memory_devices = []
+    name_devices = []
+
+    class FakeStream:
+        def synchronize(self):
+            return None
+
+    class FakeModule:
+        @staticmethod
+        def synchronize(device=None):
+            sync_devices.append(device)
+
+        @staticmethod
+        def current_stream(device):
+            stream_devices.append(device)
+            return FakeStream()
+
+        @staticmethod
+        def mem_get_info(device):
+            memory_devices.append(device)
+            return (1024, 2048)
+
+        @staticmethod
+        def get_device_name(device):
+            name_devices.append(device)
+            return "fake-device"
+
+    monkeypatch.setattr(device_utils, "device_module", lambda device: FakeModule)
+
+    device_utils.synchronize("npu:1")
+    device_utils.current_stream_sync("npu:1")
+    device_utils.mem_get_info("npu:1")
+    assert device_utils.device_name("npu:1") == "fake-device"
+
+    expected = torch.device("npu:1")
+    assert sync_devices == [expected]
+    assert stream_devices == [expected]
+    assert memory_devices == [expected]
+    assert name_devices == [expected]
+
+
+def test_is_accelerator_device() -> None:
+    import verl_speco.utils.device as device_utils
+
+    assert device_utils.is_accelerator_device("cpu") is False
+    assert device_utils.is_accelerator_device(torch.device("cpu")) is False
+    assert device_utils.is_accelerator_device("npu:1") is True
+    assert device_utils.is_accelerator_device(torch.device("cuda:1")) is True
+
+
 def test_performance_metadata_reports_backend_without_cuda_only_fields() -> None:
     from verl_speco.trainer.performance_diagnostics import (
         accelerator_runtime_metadata,

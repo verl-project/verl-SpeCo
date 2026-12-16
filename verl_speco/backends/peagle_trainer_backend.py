@@ -40,6 +40,9 @@ import torch.nn as nn
 from verl_speco.backends.eagle3_trainer_backend import Eagle3TrainerBackend
 from verl_speco.models.peagle import LlamaForCausalLMPeagle, PeagleConfig
 from verl_speco.models.peagle.cod_sampling import generate_cod_sample_indices
+from verl_speco.models.peagle.configuration_peagle import (
+    normalize_peagle_attention_backend,
+)
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 from verl.utils.device import get_device_name
 from verl.utils.fsdp_utils import get_device_id
@@ -261,7 +264,7 @@ class PEagleTrainerBackend(Eagle3TrainerBackend):
         )
         if config_path and os.path.exists(config_path):
             config = PeagleConfig.from_pretrained(spec_model_path)
-            config.attention_backend = str(
+            config.attention_backend = normalize_peagle_attention_backend(
                 self._training_cfg().get("peagle_attention_backend", "auto")
             )
             return config

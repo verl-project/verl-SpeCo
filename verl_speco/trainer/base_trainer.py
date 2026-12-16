@@ -54,7 +54,7 @@ from verl.utils.ulysses import (
     set_ulysses_sequence_parallel_group,
 )
 from verl_speco.trainer.checkpoint import release_checkpoint_host_memory
-from verl_speco.utils.device import current_stream_sync
+from verl_speco.utils.device import current_stream_sync, is_accelerator_device
 from verl_speco.trainer.feature_store import DraftFeatureSample
 from verl_speco.trainer.standalone_resume import parse_bool_setting
 from verl_speco.integration.oldlogprob_layer_ids import (
@@ -2383,7 +2383,7 @@ class DrafterBaseTrainer:
                 size_bytes = value.numel() * value.element_size()
                 non_blocking = (
                     batch_copy
-                    and value.device.type == "cuda"
+                    and is_accelerator_device(value.device)
                     and value.is_contiguous()
                     and size_bytes <= copy_budget_bytes
                 )

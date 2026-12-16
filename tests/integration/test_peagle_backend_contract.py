@@ -306,6 +306,38 @@ def test_peagle_dense_attention_does_not_rebuild_diagonal(monkeypatch) -> None:
     assert torch.isfinite(out).all()
 
 
+def test_peagle_checkpoint_attention_backend_is_validated(tmp_path) -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    pytest.importorskip("omegaconf")
+    from omegaconf import OmegaConf
+
+    from verl_speco.backends.peagle_trainer_backend import PEagleTrainerBackend
+
+    config = _tiny_peagle_config()
+    config.save_pretrained(tmp_path)
+
+    def make_backend(backend: str) -> PEagleTrainerBackend:
+        return PEagleTrainerBackend(
+            OmegaConf.create(
+                {
+                    "rollout": {
+                        "drafter": {
+                            "training": {"peagle_attention_backend": backend}
+                        }
+                    },
+                    "model": {"path": "/tmp/none"},
+                }
+            ),
+            OmegaConf.create({}),
+        )
+
+    with pytest.raises(ValueError, match="attention_backend"):
+        make_backend("garbage")._build_draft_config(str(tmp_path), None)
+    loaded = make_backend(" SDPA ")._build_draft_config(str(tmp_path), None)
+    assert loaded.attention_backend == "sdpa"
+
+
 def test_peagle_target_config_attention_backend_is_overridden() -> None:
     pytest.importorskip("torch")
     transformers = pytest.importorskip("transformers")

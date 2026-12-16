@@ -26,7 +26,7 @@ from torch.distributed.checkpoint.state_dict import (
 )
 from torch.distributed.tensor import DTensor
 
-from verl_speco.utils.device import current_stream_sync
+from verl_speco.utils.device import current_stream_sync, is_accelerator_device
 
 logger = logging.getLogger(__name__)
 
@@ -103,7 +103,11 @@ def export_fsdp2_publish_state(
         if leader:
             source_bytes += tensor.numel() * tensor.element_size()
             cast_started = time.perf_counter()
-            if cast_before_copy and tensor.device.type == "cuda" and dtype is not None:
+            if (
+                cast_before_copy
+                and is_accelerator_device(tensor.device)
+                and dtype is not None
+            ):
                 tensor = tensor.to(dtype=dtype)
             cast_s += time.perf_counter() - cast_started
             # copy=True also isolates replicated CPU buffers from later updates.
@@ -111,7 +115,7 @@ def export_fsdp2_publish_state(
             target_dtype = dtype or tensor.dtype
             batched = (
                 cast_before_copy
-                and tensor.device.type == "cuda"
+                and is_accelerator_device(tensor.device)
                 and tensor.dtype == target_dtype
                 and tensor.is_contiguous()
             )
