@@ -59,20 +59,20 @@ class RenderRequestError(ValueError):
     """The render endpoint rejected one request; follow the row error policy."""
 
 
+_MAX_TOKENS_CONFIG_ERROR_PATTERN = re.compile(
+    r"\bmax[_ ]?tokens\b\s*(?:[:=]\s*)?must\s+be\s+(?:"
+    r"at\s+least\s+1\b"
+    r"|>=\s*1\b"
+    r"|greater\s+than\s+or\s+equal\s+to\s+1\b"
+    r"|greater\s+than\s+0\b"
+    r"|positive\b"
+    r")"
+)
+
+
 def _is_max_tokens_config_error(detail: str) -> bool:
     normalized = re.sub(r"\s+", " ", detail.lower())
-    if "max_tokens" not in normalized:
-        return False
-    return any(
-        phrase in normalized
-        for phrase in (
-            "must be at least 1",
-            "must be >= 1",
-            "must be >=1",
-            "must be positive",
-            "must be greater than 0",
-        )
-    )
+    return bool(_MAX_TOKENS_CONFIG_ERROR_PATTERN.search(normalized))
 
 
 def common_prefix_len(a: list[int], b: list[int]) -> int:

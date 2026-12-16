@@ -217,6 +217,35 @@ def test_render_max_tokens_error_variants_are_route_errors(monkeypatch, detail) 
         )
 
 
+@pytest.mark.parametrize(
+    "detail",
+    [
+        b"temperature must be at least 1; max_tokens is valid",
+        b"max_tokens is valid; temperature must be at least 1",
+        b"max_tokens must be at least 10",
+    ],
+)
+def test_unrelated_max_tokens_text_is_a_request_error(monkeypatch, detail) -> None:
+    import urllib.error
+
+    def fake_urlopen(request, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url,
+            400,
+            "bad request",
+            hdrs=None,
+            fp=BytesIO(detail),
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    with pytest.raises(RenderRequestError, match="rejected request"):
+        render_conversation(
+            "http://localhost:8000",
+            [{"role": "user", "content": "hi"}],
+            add_generation_prompt=False,
+        )
+
+
 @pytest.mark.parametrize("status_code", [400, 422])
 def test_render_request_errors_are_not_route_errors(monkeypatch, status_code) -> None:
     import urllib.error

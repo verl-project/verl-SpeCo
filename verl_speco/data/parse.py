@@ -300,6 +300,7 @@ class GeneralParser(Parser):
                         for token in (
                             chat_template.user_header,
                             chat_template.assistant_header,
+                            chat_template.tool_header,
                         )
                         if token
                     },
@@ -363,6 +364,19 @@ class GeneralParser(Parser):
             messages.extend(conversation_items)
             if not any(message["role"] == "user" for message in messages):
                 warnings.warn("Skipping conversation without a user turn")
+                return None
+            if (
+                not self.chat_template.end_of_turn_token
+                and not self.chat_template.tool_header
+                and any(
+                    message.get("role") == "tool" or message.get("tool_calls")
+                    for message in messages
+                )
+            ):
+                warnings.warn(
+                    "Chat template without end_of_turn_token requires a "
+                    "tool_header to bound tool messages; skipping conversation."
+                )
                 return None
             if not getattr(self.tokenizer, "chat_template", None):
                 # Only synthesize text when the tokenizer genuinely has no
