@@ -57,13 +57,17 @@ def _build_trainer(
     standalone=True,
     load_optimizer=None,
     setup_optimizer=None,
-    restored_optimizer_step=None,
+    restored_steps=None,
+    has_recipe=False,
+    scheduler_enabled=True,
 ):
     trainer = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
     trainer._standalone_training_plan = {"world_size": 1}
     if standalone:
         trainer._rebuild_lr_scheduler_on_resume = True
+        trainer._legacy_standalone_optimizer_resume = not has_recipe
     trainer.rollout_dp_rank = 0
+    trainer._is_checkpoint_leader = lambda: True
     trainer.pad_token_id = 0
     trainer.runtime_device = torch.device("cpu")
     trainer._pending_target_lm_head_weight = None
@@ -94,11 +98,20 @@ def _build_trainer(
         SimpleNamespace(pad_token_id=0),
     )
     backend.setup_optimizer = setup_optimizer or (
-        lambda model, cfg: torch.optim.SGD(model.parameters(), lr=float(cfg["lr"]))
+        lambda model, cfg: torch.optim.SGD(
+            model.parameters(), lr=float(cfg["lr"]), foreach=False, fused=False
+        )
     )
-    backend.setup_scheduler = lambda optimizer, cfg: build_drafter_lr_scheduler(
-        optimizer, cfg
-    )
+
+    def setup_scheduler(optimizer, cfg):
+        assert restored_steps is None, (
+            "Scheduler initialized before validating restored steps"
+        )
+        if scheduler_enabled:
+            return build_drafter_lr_scheduler(optimizer, cfg)
+        return None
+
+    backend.setup_scheduler = setup_scheduler
     trainer.backend = backend
 
     trainer._is_ep_active = lambda: False
@@ -115,11 +128,10 @@ def _build_trainer(
     )
     trainer._apply_pending_target_lm_head_weight = lambda: None
     restored = {
-        "optimizer_steps_total": (
-            resume_steps if restored_optimizer_step is None else restored_optimizer_step
-        ),
+        "optimizer_steps_total": resume_steps,
         "training_steps": resume_steps,
         "lr_scheduler": scheduler_state,
+        **(restored_steps or {}),
     }
 
     def restore_optimizer(path, metadata):
@@ -147,7 +159,8 @@ def _build_trainer(
     )
 
     trainer._build_draft_model()
-    assert trainer.lr_scheduler.last_epoch == resume_steps
+    if scheduler_enabled:
+        assert trainer.lr_scheduler.last_epoch == resume_steps
     return trainer
 
 
@@ -218,11 +231,16 @@ def test_dcp_optimizer_lr_does_not_override_current_base_lr(
 ):
     import torch.distributed.checkpoint as dcp
 
-    from verl_speco.trainer.base_trainer import _DrafterOptimizerState
+    from verl_speco.trainer.base_trainer import (
+        _DrafterOptimizerState,
+        _legacy_optimizer_load_planner,
+    )
 
     monkeypatch.setattr(_DrafterOptimizerState, "_is_ddp", lambda self: True)
     old_model = torch.nn.Linear(2, 2)
-    old_optimizer = torch.optim.SGD(old_model.parameters(), lr=0.08)
+    old_optimizer = torch.optim.SGD(
+        old_model.parameters(), lr=0.08, foreach=False, fused=False
+    )
     old_optimizer.param_groups[0]["initial_lr"] = 0.2
     checkpoint = tmp_path / "optimizer"
     dcp.save(
@@ -232,8 +250,13 @@ def test_dcp_optimizer_lr_does_not_override_current_base_lr(
 
     def restore(trainer):
         dcp.load(
-            {"optimizer": _DrafterOptimizerState(trainer.model, trainer.optimizer)},
+            {
+                "optimizer": _DrafterOptimizerState(
+                    trainer.model, trainer.optimizer, validate_groups=True
+                )
+            },
             checkpoint_id=checkpoint,
+            planner=_legacy_optimizer_load_planner(),
         )
         assert trainer.optimizer.param_groups[0]["lr"] == pytest.approx(0.08)
 
@@ -255,18 +278,51 @@ def test_dcp_optimizer_lr_does_not_override_current_base_lr(
     torch.testing.assert_close(parameter, before - 0.8)
 
 
+def test_legacy_dcp_rejects_different_optimizer_group_schema(tmp_path):
+    import torch.distributed.checkpoint as dcp
+
+    from verl_speco.trainer.base_trainer import _legacy_optimizer_load_planner
+
+    parameter = torch.nn.Parameter(torch.ones(2))
+    adamw = torch.optim.AdamW([parameter], foreach=False, fused=False)
+    sgd = torch.optim.SGD([parameter], lr=0.1, foreach=False, fused=False)
+    checkpoint = tmp_path / "optimizer"
+    dcp.save({"optimizer": adamw.state_dict()}, checkpoint_id=checkpoint)
+    with pytest.raises(
+        dcp.CheckpointException, match="algorithm or parameter-group schema"
+    ):
+        dcp.load(
+            {"optimizer": sgd.state_dict()},
+            checkpoint_id=checkpoint,
+            planner=_legacy_optimizer_load_planner(),
+        )
+
+
+def test_standalone_resume_without_scheduler_keeps_configured_base_lr(monkeypatch):
+    def restore(trainer):
+        trainer.optimizer.param_groups[0]["lr"] = 0.08
+
+    trainer = _build_trainer(
+        monkeypatch, {}, 2, None, load_optimizer=restore, scheduler_enabled=False
+    )
+    assert trainer.lr_scheduler is None
+    assert trainer.optimizer.param_groups[0]["lr"] == BASE_LR
+
+
 @pytest.mark.parametrize("has_recipe", [False, True])
 def test_adamw_resume_uses_current_options_only_without_recipe(
     monkeypatch, caplog, has_recipe
 ):
-    if has_recipe:
-        monkeypatch.setattr(
-            "verl_speco.trainer.base_trainer.read_standalone_resume_metadata",
-            lambda path: {"training_plan": {"recipe": {"sha256": "recipe"}}},
-        )
+    caplog.set_level("WARNING", logger="verl_speco.trainer.base_trainer")
     old_parameter = torch.nn.Parameter(torch.ones(2, 2))
     old_optimizer = torch.optim.AdamW(
-        [old_parameter], lr=0.1, weight_decay=0.1, betas=(0.8, 0.9), eps=1e-6
+        [old_parameter],
+        lr=0.1,
+        weight_decay=0.1,
+        betas=(0.8, 0.9),
+        eps=1e-6,
+        foreach=False,
+        fused=False,
     )
     old_parameter.grad = torch.ones_like(old_parameter)
     old_optimizer.step()
@@ -281,6 +337,8 @@ def test_adamw_resume_uses_current_options_only_without_recipe(
             weight_decay=0.5,
             betas=(0.9, 0.999),
             eps=1e-8,
+            foreach=False,
+            fused=False,
         )
 
     trainer = _build_trainer(
@@ -290,6 +348,7 @@ def test_adamw_resume_uses_current_options_only_without_recipe(
         {"last_epoch": 1},
         load_optimizer=restore,
         setup_optimizer=setup_optimizer,
+        has_recipe=has_recipe,
     )
     state = trainer.optimizer.state[trainer.model.weight]
     for key in ("step", "exp_avg", "exp_avg_sq"):
@@ -414,7 +473,9 @@ def test_consistent_config_matches_fresh_schedule(monkeypatch):
     trainer = _build_trainer(monkeypatch, current, 60, checkpoint)
 
     fresh_param = torch.nn.Parameter(torch.zeros(1))
-    fresh_optimizer = torch.optim.SGD([fresh_param], lr=BASE_LR)
+    fresh_optimizer = torch.optim.SGD(
+        [fresh_param], lr=BASE_LR, foreach=False, fused=False
+    )
     fresh = build_drafter_lr_scheduler(
         fresh_optimizer, OmegaConf.create({**current, "lr": BASE_LR})
     )
@@ -448,14 +509,15 @@ def test_epoch_mismatch_fails_loud(monkeypatch):
         _build_trainer(monkeypatch, current, 100, checkpoint)
 
 
-def test_trainer_step_conflict_takes_precedence_over_scheduler_epoch(monkeypatch):
+@pytest.mark.parametrize("key", ["optimizer_steps_total", "training_steps"])
+def test_trainer_step_conflict_takes_precedence_over_scheduler_epoch(monkeypatch, key):
     current = {"lr_scheduler_type": "linear", "lr_decay_steps": 100}
     with pytest.raises(
         RuntimeError,
-        match="trainer state mismatch for optimizer_steps_total: metadata=20 optimizer_checkpoint=21",
+        match=rf"trainer state mismatch for {key}: metadata=20 optimizer_checkpoint=21",
     ):
         _build_trainer(
-            monkeypatch, current, 20, {"last_epoch": 21}, restored_optimizer_step=21
+            monkeypatch, current, 20, {"last_epoch": 21}, restored_steps={key: 21}
         )
 
 
@@ -469,6 +531,12 @@ def test_non_integer_epoch_fails_loud(monkeypatch, step, epoch):
     }
     with pytest.raises(RuntimeError, match="not an integer"):
         _build_trainer(monkeypatch, current, step, {"last_epoch": epoch})
+
+
+def test_scheduler_epoch_negative_boundaries():
+    assert DrafterBaseTrainer._restore_lr_scheduler_epoch({"last_epoch": -1}) == -1
+    with pytest.raises(RuntimeError, match="out of range"):
+        DrafterBaseTrainer._restore_lr_scheduler_epoch({"last_epoch": -2})
 
 
 def test_non_dict_scheduler_state_is_skipped(monkeypatch):

@@ -767,21 +767,6 @@ def save_standalone_resume(
         raise
 
 
-def read_standalone_resume_metadata(
-    checkpoint_path: str | os.PathLike[str],
-) -> dict[str, Any] | None:
-    metadata_path = Path(checkpoint_path) / RESUME_METADATA_NAME
-    if metadata_path.is_symlink():
-        raise ValueError("Standalone resume metadata must not be a symlink")
-    if not metadata_path.is_file():
-        return None
-    with regular_file(metadata_path) as stream:
-        metadata = json.load(stream)
-    if not isinstance(metadata, dict):
-        raise ValueError(f"Invalid standalone resume metadata: {metadata_path}")
-    return metadata
-
-
 def load_standalone_resume(
     checkpoint_path: str | os.PathLike[str] | None,
     *,
@@ -795,9 +780,14 @@ def load_standalone_resume(
         return set(), None
     checkpoint_dir = Path(checkpoint_path)
     metadata_path = checkpoint_dir / RESUME_METADATA_NAME
-    metadata = read_standalone_resume_metadata(checkpoint_dir)
-    if metadata is None:
+    if metadata_path.is_symlink():
+        raise ValueError("Standalone resume metadata must not be a symlink")
+    if not metadata_path.is_file():
         return set(), None
+    with regular_file(metadata_path) as stream:
+        metadata = json.load(stream)
+    if not isinstance(metadata, dict):
+        raise ValueError(f"Invalid standalone resume metadata: {metadata_path}")
     if "reference_lease_snapshot_sha256" in metadata:
         _load_reference_lease_snapshot(
             checkpoint_dir, metadata["reference_lease_snapshot_sha256"]

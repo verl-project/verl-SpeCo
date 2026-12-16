@@ -601,11 +601,12 @@ def _standalone_recipe_across_ranks(training_cfg, target_model_path, world_size)
 
 
 def _validate_resume_training_plan(
-    metadata, optimizer_step: int, training_plan: dict[str, Any]
+    metadata, optimizer_step: int | None, training_plan: dict[str, Any]
 ) -> None:
     if metadata is None:
         return
-    if int(metadata.get("optimizer_step", -1)) != optimizer_step:
+    saved_step = int(metadata.get("optimizer_step", -1))
+    if optimizer_step is not None and saved_step != optimizer_step:
         raise ValueError(
             "Standalone resume progress does not match restored optimizer step"
         )
@@ -644,13 +645,22 @@ def _validate_resume_training_plan(
 
 
 def _load_resume_across_ranks(
-    model_path, input_path, optimizer_step, training_plan, world_size
+    model_path,
+    input_path,
+    optimizer_step,
+    training_plan,
+    world_size,
+    *,
+    input_fingerprint=None,
 ):
     """Make local resume failures and differing progress visible on every rank."""
     consumed, metadata = set(), None
     try:
-        consumed, metadata = load_standalone_resume(model_path, input_path=input_path)
-        if optimizer_step > 0 and metadata is None:
+        load_kwargs = {"input_path": input_path}
+        if input_fingerprint is not None:
+            load_kwargs["current_fingerprint"] = input_fingerprint
+        consumed, metadata = load_standalone_resume(model_path, **load_kwargs)
+        if optimizer_step is not None and optimizer_step > 0 and metadata is None:
             raise ValueError(
                 "Standalone TQ checkpoint restored optimizer state but has no standalone_resume.json"
             )
@@ -662,7 +672,9 @@ def _load_resume_across_ranks(
             "error": None,
             "progress": digest.hexdigest(),
             "step": optimizer_step,
-            "plan": training_plan,
+            "metadata": hashlib.sha256(
+                json.dumps(metadata, sort_keys=True).encode("utf-8")
+            ).hexdigest(),
         }
     except Exception as exc:  # noqa: BLE001 - all ranks must enter the collective
         local = {"error": f"{type(exc).__name__}: {exc}"}
@@ -1240,25 +1252,6 @@ async def _run_standalone_draft_training_async(
         # receives Producer windows. Subprocess/file training logs locally.
         if training_events is None:
             standalone_trackers = _build_standalone_tracking(config, rank=rank)
-        stage_started = time.perf_counter()
-        logger.info(
-            "[standalone rank=%s] activating drafter model algorithm=%s",
-            rank,
-            drafter_cfg.speculative_algorithm,
-        )
-        activated = await trainer.activate_training_model()
-        if not activated:
-            raise RuntimeError(
-                f"Failed to activate standalone drafter trainer on rank={rank}"
-            )
-        logger.info(
-            "[standalone rank=%s] drafter model activated elapsed=%.3fs",
-            rank,
-            time.perf_counter() - stage_started,
-        )
-        initial_optimizer_step = int(trainer.optimizer_steps_total)
-        optimizer_step = initial_optimizer_step
-        last_saved_step = optimizer_step
         resume_input_path = _standalone_resume_input_path(
             config, feature_store_type, feature_store_cfg
         )
@@ -1302,34 +1295,67 @@ async def _run_standalone_draft_training_async(
                     trainer._standalone_input_fingerprint_provider = (
                         input_fingerprint_provider
                     )
-            if resume_enabled:
-                consumed_sequence_nos, resume_metadata = _load_resume_across_ranks(
-                    drafter_cfg.get("model_path"),
-                    resume_input_path,
-                    initial_optimizer_step,
-                    trainer._standalone_training_plan,
-                    world_size,
-                )
         else:
             resume_input_fingerprint = _resolve_input_fingerprint(
                 resume_input_path, rank=rank
+            )
+        if resume_enabled:
+            consumed_sequence_nos, resume_metadata = _load_resume_across_ranks(
+                drafter_cfg.get("model_path"),
+                resume_input_path,
+                None,
+                trainer._standalone_training_plan,
+                world_size,
+                input_fingerprint=resume_input_fingerprint,
+            )
+            saved_plan = (resume_metadata or {}).get("training_plan") or {}
+            trainer._legacy_standalone_optimizer_resume = "recipe" not in saved_plan
+        stage_started = time.perf_counter()
+        logger.info(
+            "[standalone rank=%s] activating drafter model algorithm=%s",
+            rank,
+            drafter_cfg.speculative_algorithm,
+        )
+        activated = await trainer.activate_training_model()
+        if not activated:
+            raise RuntimeError(
+                f"Failed to activate standalone drafter trainer on rank={rank}"
+            )
+        logger.info(
+            "[standalone rank=%s] drafter model activated elapsed=%.3fs",
+            rank,
+            time.perf_counter() - stage_started,
+        )
+        initial_optimizer_step = int(trainer.optimizer_steps_total)
+        optimizer_step = initial_optimizer_step
+        last_saved_step = optimizer_step
+        if resume_enabled:
+            error = None
+            if (
+                resume_metadata is not None
+                and int(resume_metadata.get("optimizer_step", -1))
+                != initial_optimizer_step
+            ):
+                error = (
+                    "Standalone resume progress does not match restored optimizer step"
+                )
+            elif (
+                initial_optimizer_step > 0
+                and resume_metadata is None
+                and feature_store_type in {"tq", "ray_reference"}
+            ):
+                error = "Standalone TQ checkpoint restored optimizer state but has no standalone_resume.json"
+            _require_matching_rank_records(
+                {"error": error, "step": initial_optimizer_step},
+                world_size,
+                "Standalone resume step differs or failed across ranks",
             )
         if (
             feature_store_type not in {"tq", "ray_reference"}
             and resume_enabled
             and resume_input_path is not None
         ):
-            consumed_sequence_nos, resume_metadata = load_standalone_resume(
-                drafter_cfg.get("model_path"),
-                input_path=resume_input_path,
-                current_fingerprint=resume_input_fingerprint,
-            )
             if initial_optimizer_step > 0 and resume_metadata is None:
-                if feature_store_type in {"tq", "ray_reference"}:
-                    raise ValueError(
-                        "Standalone TQ checkpoint restored optimizer state but has no "
-                        "standalone_resume.json; exact data resume is unavailable"
-                    )
                 logger.warning(
                     "[standalone rank=%s] checkpoint restored optimizer state but has "
                     "no standalone_resume.json; file-store data cursor restarts at "
