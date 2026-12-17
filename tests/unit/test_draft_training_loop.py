@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -518,8 +519,12 @@ def test_standalone_checkpoint_waits_when_requested():
 def test_standalone_checkpoint_wait_timeout_keeps_running_future():
     trainer = _FakeTrainer()
     trainer._standalone_checkpoint_timeout = 0.02
-    with pytest.raises(TimeoutError):
+    with pytest.raises(
+        TimeoutError,
+        match="Standalone checkpoint save did not finish within the configured timeout",
+    ) as error:
         _save_standalone_checkpoint(trainer, 5, wait=True)
+    assert isinstance(error.value.__cause__, FutureTimeoutError)
     assert trainer._pending_full_checkpoint_future is trainer.future
     assert not trainer.future.cancelled() and not trainer.future.done()
 
@@ -541,10 +546,39 @@ def test_base_checkpoint_wait_timeout_keeps_running_future(monkeypatch, tmp_path
     trainer._save_checkpoint_async = save_async
     monkeypatch.setattr(base, "device_name", "cpu")
     trainer._dump_ep_expert_slices_or_fail = lambda path: None
-    with pytest.raises(TimeoutError):
+    with pytest.raises(
+        TimeoutError,
+        match="Checkpoint write did not finish within the configured timeout",
+    ) as error:
         DrafterBaseTrainer.save_checkpoint(trainer, 5, wait=True, defer_completion=True)
+    assert isinstance(error.value.__cause__, FutureTimeoutError)
     assert trainer._pending_full_checkpoint_future is future
     assert not future.cancelled() and not future.done()
+
+
+def test_base_checkpoint_preserves_future_timeout_error(monkeypatch, tmp_path):
+    import verl_speco.trainer.base_trainer as base
+    future = Future()
+    original = TimeoutError("checkpoint writer I/O timed out")
+    future.set_exception(original)
+    trainer = SimpleNamespace(
+        checkpoint_dir=str(tmp_path), rollout_dp_rank=0, rank=0,
+        _pending_full_checkpoint_future=None, _standalone_checkpoint_timeout=0.02,
+        _is_checkpoint_leader=lambda: True,
+        _sync_checkpoint_phase_error=lambda error, phase: None,
+        model=torch.nn.Linear(1, 1), training_device_mesh=None,
+        _save_optimizer_checkpoint=lambda path: {"format": "test"},
+    )
+    def save_async(step, manifest, *, defer_completion):
+        trainer._pending_full_checkpoint_future = future
+        return future
+    trainer._save_checkpoint_async = save_async
+    monkeypatch.setattr(base, "device_name", "cpu")
+    trainer._dump_ep_expert_slices_or_fail = lambda path: None
+    with pytest.raises(TimeoutError) as error:
+        DrafterBaseTrainer.save_checkpoint(trainer, 5, wait=True, defer_completion=True)
+    assert error.value is original
+    assert trainer._pending_full_checkpoint_future is None
 
 
 def test_base_previous_checkpoint_wait_timeout_keeps_running_future(tmp_path):
@@ -556,10 +590,43 @@ def test_base_previous_checkpoint_wait_timeout_keeps_running_future(tmp_path):
                               _pending_full_checkpoint_future=future, _standalone_checkpoint_timeout=0.02,
                               _is_checkpoint_leader=lambda: True, _sync_checkpoint_phase_error=sync)
     trainer._dump_ep_expert_slices_or_fail = lambda path: None
-    with pytest.raises(TimeoutError):
+    with pytest.raises(
+        TimeoutError,
+        match="Previous checkpoint save did not finish within the configured timeout",
+    ) as error:
         DrafterBaseTrainer.save_checkpoint(trainer, 6, wait=True, defer_completion=True)
+    assert isinstance(error.value.__cause__, FutureTimeoutError)
     assert trainer._pending_full_checkpoint_future is future
     assert not future.cancelled() and not future.done()
+
+
+def test_base_previous_checkpoint_preserves_future_timeout_error(tmp_path):
+    future = Future()
+    original = TimeoutError("previous checkpoint writer timed out")
+    future.set_exception(original)
+    seen = []
+    def sync(error, phase):
+        assert phase == "previous save wait"
+        seen.append(error)
+        raise error
+    trainer = SimpleNamespace(checkpoint_dir=str(tmp_path), rollout_dp_rank=0, rank=0,
+                              _pending_full_checkpoint_future=future, _standalone_checkpoint_timeout=0.02,
+                              _is_checkpoint_leader=lambda: True, _sync_checkpoint_phase_error=sync)
+    trainer._dump_ep_expert_slices_or_fail = lambda path: None
+    with pytest.raises(TimeoutError) as error:
+        DrafterBaseTrainer.save_checkpoint(trainer, 6, wait=True, defer_completion=True)
+    assert error.value is original and seen == [original]
+    assert trainer._pending_full_checkpoint_future is None
+
+
+def test_standalone_checkpoint_preserves_future_timeout_error():
+    trainer = _FakeTrainer()
+    original = TimeoutError("standalone checkpoint writer I/O timed out")
+    trainer.future.set_exception(original)
+    with pytest.raises(TimeoutError) as error:
+        _save_standalone_checkpoint(trainer, 5, wait=True)
+    assert error.value is original
+    assert trainer._pending_full_checkpoint_future is None
 
 
 def test_checkpoint_error_sync_waits_for_finalization_callback(monkeypatch):
