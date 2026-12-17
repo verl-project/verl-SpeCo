@@ -9,10 +9,12 @@ never distributed collectives. Failed tasks remain observable until shutdown.
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 import threading
 import time
 
 from verl_speco.config import validate_timeout
+from verl_speco.utils.futures import result_with_timeout
 
 
 class AsyncBatchFinalizer:
@@ -59,8 +61,12 @@ class AsyncBatchFinalizer:
         self.check()
         if len(self._pending) >= self.capacity:
             try:
-                self._pending[0].result(timeout=self.timeout)
-            except TimeoutError:
+                result_with_timeout(
+                    self._pending[0],
+                    self.timeout,
+                    "Batch finalization timed out waiting for pending work",
+                )
+            except (TimeoutError, FutureTimeoutError):
                 self._stopped.set()
                 raise
             self._pending.popleft()
@@ -75,8 +81,12 @@ class AsyncBatchFinalizer:
                 None if deadline is None else max(0.0, deadline - time.monotonic())
             )
             try:
-                self._pending[0].result(timeout=remaining)
-            except TimeoutError:
+                result_with_timeout(
+                    self._pending[0],
+                    remaining,
+                    "Batch finalization timed out waiting for pending work",
+                )
+            except (TimeoutError, FutureTimeoutError):
                 self._stopped.set()
                 raise
             self._pending.popleft()
