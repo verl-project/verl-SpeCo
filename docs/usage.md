@@ -720,6 +720,27 @@ assistant turn. Earlier history is retained. Rows contain `sample_id` and
 Temperature, top-p, seed, request timeout and response retry settings are configurable.
 All endpoints must serve the same model and chat template.
 
+When `jsonl_token_replay` reads a directory, shard discovery and training resume
+checks skip files (not directories) whose names end in `.errors.jsonl`,
+`.discarded.jsonl`, or `.committed.jsonl`. Directory fingerprinting for
+`jsonl_token_replay` always uses this same shard discovery set, even when the
+directory also contains `metadata.json` or `manifest.jsonl`. Use a different
+suffix for training shards in that directory. Passing one of those sidecar files explicitly with
+`feature_store.path` is rejected at load time instead of failing later while
+reading samples. Legacy checkpoints whose saved `jsonl_token_replay` or generic
+`directory` fingerprint still includes sidecars can resume only when the
+remaining real payload digests match. Resume must fail closed and start a fresh
+run in these cases:
+
+- the legacy fingerprint includes sidecars and the checkpoint also records a
+  file-store `data_progress` batch cursor, because the old cursor was computed
+  over a sample order that may have included sidecars;
+- a pre-fix checkpoint classified a non-JSONL directory as `jsonl_token_replay`
+  because of a top-level `.jsonl` sidecar, so its fingerprint never covered the
+  real parquet/subdirectory payload;
+- the old file-store loader recorded `read_errors_exact=false` after scanning
+  unreadable sidecar rows.
+
 Extract hidden features from existing answers, including the JSONL above:
 
 ```bash

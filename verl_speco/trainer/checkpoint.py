@@ -689,21 +689,41 @@ def resolve_verified_standalone_checkpoint(
         ):
             continue
         candidates.append((step, candidate))
+    from verl_speco.trainer.standalone_resume import (
+        JSONL_FINGERPRINT_FORMATS,
+        build_input_fingerprint,
+        has_unverifiable_legacy_sidecar_cursor,
+        input_content_identity,
+        input_fingerprint_identity,
+        load_standalone_resume,
+        load_standalone_resume_metadata,
+        validate_input_identity,
+    )
+
     input_fingerprints: dict[bool, dict[str, Any]] = {}
     for step, candidate in sorted(candidates, key=lambda value: value[0], reverse=True):
+        try:
+            resume = load_standalone_resume_metadata(candidate)
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            RuntimeError,
+            EOFError,
+            pickle.UnpicklingError,
+        ):
+            continue
+        if resume is not None and (
+            has_unverifiable_legacy_sidecar_cursor(resume)
+            or resume.get("optimizer_step") != step
+        ):
+            continue
         if not verify_standalone_checkpoint_integrity(candidate):
             continue
         if input_path is not None:
-            from verl_speco.trainer.standalone_resume import (
-                build_input_fingerprint,
-                input_content_identity,
-                load_standalone_resume,
-                validate_input_identity,
-            )
-
             try:
                 _, resume = load_standalone_resume(candidate)
-                if resume is None:
+                if resume is None or has_unverifiable_legacy_sidecar_cursor(resume):
                     continue
                 saved = resume.get("input_fingerprint")
                 has_identity = "input_content_identity" in resume
@@ -724,15 +744,24 @@ def resolve_verified_standalone_checkpoint(
                         include_content_hash=has_hash,
                     )
                 current = input_fingerprints[has_hash]
-                if (
-                    input_content_identity(current) != saved_identity
-                    if saved_identity is not None
-                    else saved != current
+                if saved_identity is not None:
+                    if input_content_identity(current) != saved_identity:
+                        continue
+                elif (
+                    isinstance(saved, dict)
+                    and isinstance(saved.get("format"), str)
+                    and saved.get("format") in JSONL_FINGERPRINT_FORMATS
                 ):
+                    if input_fingerprint_identity(saved) != input_fingerprint_identity(
+                        current
+                    ):
+                        continue
+                elif saved != current:
                     continue
             except (
                 OSError,
                 ValueError,
+                TypeError,
                 RuntimeError,
                 EOFError,
                 pickle.UnpicklingError,

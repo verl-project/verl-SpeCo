@@ -2359,6 +2359,60 @@ def test_standalone_resume_input_path_prefers_raw_hidden_directory(
     )
 
 
+@pytest.mark.parametrize("feature_store_type", ["jsonl_token_replay", "jsonl"])
+def test_standalone_resume_input_path_keeps_jsonl_directory_for_mixed_payload(
+    tmp_path, feature_store_type
+) -> None:
+    data_dir = tmp_path / "mixed"
+    data_dir.mkdir()
+    metadata_path = data_dir / "metadata.json"
+    metadata_path.write_text("{}\n", encoding="utf-8")
+    (data_dir / "manifest.jsonl").write_text("{}\n", encoding="utf-8")
+    (data_dir / "samples.jsonl").write_text("{}\n", encoding="utf-8")
+
+    assert (
+        _standalone_resume_input_path(
+            {}, feature_store_type, {"path": str(data_dir)}
+        )
+        == str(data_dir)
+    )
+
+    metadata_path.unlink()
+    assert (
+        _standalone_resume_input_path(
+            {}, feature_store_type, {"path": str(data_dir)}
+        )
+        == str(data_dir)
+    )
+
+
+def test_resolve_input_fingerprint_uses_jsonl_shards_for_mixed_directory(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setattr(
+        "verl_speco.trainer.draft_training_loop.dist.is_initialized",
+        lambda: False,
+    )
+    data_dir = tmp_path / "mixed"
+    data_dir.mkdir()
+    (data_dir / "metadata.json").write_text("{}\n", encoding="utf-8")
+    (data_dir / "manifest.jsonl").write_text("{}\n", encoding="utf-8")
+    shard = data_dir / "samples.jsonl"
+    shard.write_text("{}\n", encoding="utf-8")
+
+    fingerprint = _resolve_input_fingerprint(
+        str(data_dir), rank=0, feature_store_type="jsonl_token_replay"
+    )
+    assert fingerprint["format"] == "jsonl_token_replay"
+    assert set(fingerprint["files"]) == {"manifest.jsonl", "samples.jsonl"}
+
+    shard.write_text('{"changed": true}\n', encoding="utf-8")
+    changed = _resolve_input_fingerprint(
+        str(data_dir), rank=0, feature_store_type="jsonl_token_replay"
+    )
+    assert changed != fingerprint
+
+
 def test_resolve_input_fingerprint_without_dist(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(
         "verl_speco.trainer.draft_training_loop.dist.is_initialized",
