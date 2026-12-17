@@ -157,8 +157,11 @@ rar:
     run (both want to own anchor selection). Validate and fail if both set.
   - `capture_verify_trace` resolution order:
     `rar.capture_verify_trace or drafter_opd.capture_verify_trace` via a shared
-    helper `resolve_capture_verify_trace(training_cfg)`. `anchor_planner=random`
-    does not consume the trace, so capture may stay off for that baseline.
+    helper `resolve_capture_verify_trace(training_cfg)`. `capture_verify_trace`
+    is an independent opt-in and still captures when `rar.enable=false` (for
+    trace collection/diagnostics). `anchor_planner=random` does not consume the
+    trace, so capture is disabled/ignored for that baseline unless Draft-OPD
+    opts in.
   - Trace-based planners require `rollout.spec_verify_tokens ==
     training.dspark_block_size`, `training.packing.enable=false`, and
     `drafter.enable=true`; all are checked at startup.

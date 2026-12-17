@@ -1204,6 +1204,11 @@ class DSparkTrainingModel(DFlashTrainingModel):
         elif rar_config is not None:
             # Rollout Anchor Replay: replace uniform anchors with recorded
             # rollout anchors while keeping the standard DSpark loss below.
+            # Drop out-of-context uniform anchors first so the mixed random
+            # quota can never index the trace plan out of bounds.
+            block_keep_mask = (
+                block_keep_mask & (anchor_positions >= 0) & (anchor_positions < seq_len)
+            )
             from verl_speco.backends.anchor_replay import select_replay_anchors
 
             selection = select_replay_anchors(
@@ -1226,14 +1231,15 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 next_token_loss_mask=next_token_loss_mask,
             )
             dropped = block_keep_mask & ~first_label_mask
-            if bool(dropped.any()):
+            dropped_count = int(dropped.sum())
+            if dropped_count:
                 block_keep_mask = block_keep_mask & first_label_mask
-                rar_label_dropped = dropped.sum().float()
+                rar_label_dropped = dropped_count
                 if not getattr(self, "_rar_drop_logged", False):
                     self._rar_drop_logged = True
                     logger.warning(
                         "[RAR] dropped %d anchor(s) with no supervised first label",
-                        int(dropped.sum()),
+                        dropped_count,
                     )
         rar_diagnostics: dict[str, torch.Tensor] = {}
         if rar_selection is not None:

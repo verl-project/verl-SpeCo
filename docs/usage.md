@@ -554,9 +554,12 @@ than trained on an empty block (the drop count is reported as
 `rar/first_label_dropped`).
 
 Both Draft-OPD and RAR can enable `capture_verify_trace`; capture is enabled if
-either opts in. `anchor_planner=random` does not consume the trace, so capture
-can be left off for that baseline. RAR keeps the default supervision mask; it
-does not apply Draft-OPD's agent `response_mask` or first-rejection weighting.
+either opts in. `rar.capture_verify_trace=true` is an independent opt-in: it
+still captures traces when `rar.enable=false` (for trace collection or
+diagnostics without replay training). `anchor_planner=random` does not consume
+the trace, so capture is disabled/ignored for that baseline unless Draft-OPD
+opts in. RAR keeps the default supervision mask; it does not apply Draft-OPD's
+agent `response_mask` or first-rejection weighting.
 
 Emitted metrics (under the drafter training step, for example
 `drafter/dspark/rar/...`): `anchor_total`, `anchors_from_trace`,

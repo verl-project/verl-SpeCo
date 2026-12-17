@@ -43,6 +43,10 @@ def resolve_capture_verify_trace(training_cfg) -> bool:
 
     ``training_cfg`` is the ``actor_rollout_ref.rollout.drafter.training``
     mapping. Draft-OPD and RAR can each opt in; either enables capture.
+    ``capture_verify_trace=true`` under ``rar`` is an independent opt-in, so it
+    still captures traces when ``rar.enable=false`` (for trace collection or
+    diagnostics without replay training). ``anchor_planner=random`` does not
+    consume traces and therefore never enables capture by itself.
     """
     for block in ("rar", "drafter_opd"):
         cfg = _node_get(training_cfg, block)

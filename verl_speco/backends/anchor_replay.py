@@ -167,10 +167,11 @@ def _validate_selected_anchors(
         raise ValueError(
             f"RAR selected an anchor outside the [0, {seq_len}) training window"
         )
-    for row in range(anchors.size(0)):
-        selected = anchors[row][active[row]]
-        if selected.numel() != torch.unique(selected).numel():
-            raise ValueError("RAR anchors must be unique within a row")
+    ordered = torch.where(active, anchors, -1).sort(dim=1).values
+    if ordered.size(1) > 1 and bool(
+        ((ordered[:, 1:] == ordered[:, :-1]) & (ordered[:, 1:] >= 0)).any()
+    ):
+        raise ValueError("RAR anchors must be unique within a row")
 
 
 def select_replay_anchors(
@@ -237,9 +238,10 @@ def select_replay_anchors(
     random_count = _random_count(cfg.planner, budget, cfg.random_ratio)
     missing_rows = 0
     skipped_rows = 0
+    has_trace_list = has_trace.tolist()
 
     for row in range(bsz):
-        if not bool(has_trace[row]):
+        if not has_trace_list[row]:
             missing_rows += 1
             policy = cfg.missing_trace_policy
             if policy == "error":

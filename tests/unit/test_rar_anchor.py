@@ -96,6 +96,7 @@ def test_output_req_id_map_prefers_mapping_and_falls_back_to_req_ids():
     [
         ({}, False),
         ({"rar": {"capture_verify_trace": True}}, True),
+        ({"rar": {"enable": False, "capture_verify_trace": True}}, True),
         ({"drafter_opd": {"capture_verify_trace": True}}, True),
         ({"rar": {"enable": True}}, False),
         ({"rar": {"capture_verify_trace": True, "anchor_planner": "random"}}, False),
