@@ -1744,16 +1744,30 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
             position_ids = position_ids.unsqueeze(0)
 
         # Attention and supervision must agree on which positions are padding.
-        if valid is None:
+        valid_was_none = valid is None
+        if valid_was_none:
             valid = torch.ones(
                 (batch_size, seq_length), dtype=torch.bool, device=device
             )
         attention_mask_is_causal_only = None
         if self.attention_backend == "fa":
-            attention_mask_is_causal_only = bool(valid.all().item())
+            attention_mask_is_causal_only = valid_was_none or bool(valid.all().item())
+        elif (
+            self.attention_backend == "sdpa"
+            and ttt_length == 1
+            and past_key_value is None
+        ):
+            # Only skip a 2D padding mask when all positions are visible.
+            # Avoid reading tensor values while compiling or tracing a graph.
+            attention_mask_is_causal_only = valid_was_none or (
+                valid.shape == (batch_size, seq_length)
+                and not torch.compiler.is_compiling()
+                and not torch.jit.is_tracing()
+                and bool(valid.all().item())
+            )
         if attention_mask_is_causal_only is True:
-            # FlashAttention uses causal=True directly and ignores attention_mask;
-            # skip the O(B*S^2) dense mask allocation on the pure-causal path.
+            # FlashAttention and single-step SDPA handle causality internally.
+            # An explicit dense mask can prevent dispatch to a fused kernel.
             attention_mask = None
         else:
             attention_mask = prepare_decoder_attention_mask(
