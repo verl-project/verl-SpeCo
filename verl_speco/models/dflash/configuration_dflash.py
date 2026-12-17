@@ -131,6 +131,8 @@ class DFlashConfig(PretrainedConfig):
         tie_word_embeddings: bool = False,
         **kwargs,
     ):
+        # Transformers can validate YaRN settings during base initialization.
+        self.max_position_embeddings = max_position_embeddings
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
@@ -141,7 +143,6 @@ class DFlashConfig(PretrainedConfig):
             self.head_dim = int(head_dim)
         self.vocab_size = vocab_size
         self.rms_norm_eps = rms_norm_eps
-        self.max_position_embeddings = max_position_embeddings
         # ``modeling_dflash`` reads ``rope_theta`` directly, so keep it a plain
         # attribute, but accept the transformers-5 ``rope_parameters`` spelling
         # the released checkpoints use.

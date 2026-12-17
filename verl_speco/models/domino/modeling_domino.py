@@ -20,6 +20,24 @@ from verl_speco.models.dflash import DFlashDraftModel
 from .configuration_domino import DominoConfig
 
 
+class _PrefixGRU(nn.GRU):
+    """GRU whose cuDNN weight packing never rebinds the lent flat weights.
+
+    FSDP/FSDP2 lend parameter views to the module for each forward. The base
+    ``nn.GRU`` calls ``flatten_parameters()`` from ``forward``; on CUDA, cuDNN
+    repacks ``_flat_weights`` into a private buffer, so subsequent forwards keep
+    reading the pre-optimizer-step storage while the optimizer updates the
+    sharded parameters. That fails silently: loss still decreases because the
+    other parameters train. Disable the packing and let the GRU consume the
+    current weight views directly.
+    """
+
+    def flatten_parameters(self) -> None:
+        # cuDNN packing rebinds each weight to a private buffer; a sharding
+        # runtime lends views of its own storage, which would then go stale.
+        return
+
+
 class DominoDraftModel(DFlashDraftModel):
     """DFlash block drafter plus the Domino causal correction head.
 
@@ -45,7 +63,7 @@ class DominoDraftModel(DFlashDraftModel):
         self.emb_dim = int(getattr(config, "emb_dim", 256))
         self.gru_hidden_dim = int(getattr(config, "gru_hidden_dim", 1024))
 
-        self.prefix_gru = nn.GRU(
+        self.prefix_gru = _PrefixGRU(
             input_size=config.hidden_size,
             hidden_size=self.gru_hidden_dim,
             num_layers=1,

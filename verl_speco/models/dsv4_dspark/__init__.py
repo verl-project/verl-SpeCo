@@ -12,7 +12,7 @@ loader (key mapping + FP8/FP4/INT8/BF16 dequantization).
 """
 
 from .configuration_dsv4_dspark import DSV4DSparkConfig
-from .modeling_dsv4_dspark import DSV4DSparkDraftModel
+from .modeling_dsv4_dspark import DSV4DSparkDraftModel, _BackboneConfig
 from .weights import load_released_draft, map_released_key
 
 __all__ = [
@@ -20,4 +20,5 @@ __all__ = [
     "DSV4DSparkDraftModel",
     "load_released_draft",
     "map_released_key",
+    "_BackboneConfig",
 ]

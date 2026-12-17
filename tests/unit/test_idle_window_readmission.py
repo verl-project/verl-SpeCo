@@ -319,6 +319,10 @@ def test_log44_step18_short_forecast_can_be_reconsidered(monkeypatch):
 
 def test_readmission_is_one_attempt_with_budgeted_optimizer_steps(monkeypatch, caplog):
     scheduler, config, group = _hot_writer(monkeypatch)
+    for _ in range(2):
+        probe = scheduler.select_idle_training_resources(config, probe_only=True)
+        assert probe.available and probe.idle_window_source == "historical_survival"
+        assert not scheduler._idle_readmission_attempts
     context = replace(_context(), data_status=_status("0", batches=20))
     plan = scheduler.prepare_idle_worker_training_plan(context, config)
     assert plan.launch
@@ -681,7 +685,7 @@ def test_quiet_poll_rechecks_only_while_generation_is_open(
     driver._speco_rollout_idle_generation_open = open_generation
     driver._speco_historical_window_readmission_enabled = True
     driver._speco_bubble_training_lock = nullcontext
-    driver._speco_drain_rollout_idle_events = lambda: {}
+    driver._speco_drain_rollout_idle_events = lambda **kwargs: {}
     driver._speco_release_completed_rollout_training_lease = lambda: {}
     driver._speco_rollout_idle_worker_enabled = lambda: True
     driver._speco_drafter_schedule_config = lambda: object()
@@ -705,7 +709,7 @@ def test_disabled_quiet_poll_adds_no_scheduler_queries():
     driver = cls()
     driver._speco_rollout_idle_generation_open = True
     driver._speco_bubble_training_lock = nullcontext
-    driver._speco_drain_rollout_idle_events = lambda: {}
+    driver._speco_drain_rollout_idle_events = lambda **kwargs: {}
     driver._speco_release_completed_rollout_training_lease = lambda: {}
     driver._speco_record_rollout_idle_metrics = lambda metrics: None
     driver._speco_get_drafter_scheduler = lambda: pytest.fail(
@@ -841,9 +845,9 @@ def test_quiet_retry_does_not_parse_config_outside_live_idle(monkeypatch, blocke
     )
 
 
-@pytest.mark.parametrize("has_event", [False, True])
+@pytest.mark.parametrize("event_metrics", [{}, {"bubble/direct_sample_committed": 1}])
 def test_no_quota_quiet_gate_preserves_event_and_completion_servicing(
-    monkeypatch, has_event
+    monkeypatch, event_metrics
 ):
     scheduler, _, _ = _hot_writer(monkeypatch)
     scheduler._training_quota_debt_steps = 0
@@ -858,9 +862,9 @@ def test_no_quota_quiet_gate_preserves_event_and_completion_servicing(
     driver._speco_historical_window_readmission_enabled = True
     driver._speco_bubble_training_lock = nullcontext
 
-    def drain():
+    def drain(**kwargs):
         serviced.append("events")
-        return {"bubble/events": 1} if has_event else {}
+        return dict(event_metrics)
 
     driver._speco_drain_rollout_idle_events = drain
     driver._speco_release_completed_rollout_training_lease = (
@@ -875,4 +879,4 @@ def test_no_quota_quiet_gate_preserves_event_and_completion_servicing(
     )
     driver._speco_record_rollout_idle_metrics = lambda metrics: None
     driver._speco_service_rollout_idle_events()
-    assert serviced == ["events", "completion"] + (["launch"] if has_event else [])
+    assert serviced == ["events", "completion"] + (["launch"] if event_metrics else [])

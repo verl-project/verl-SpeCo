@@ -22,6 +22,7 @@ distribution aligned with verl.
 
 import inspect
 import json
+import logging
 import os
 
 import hydra
@@ -32,6 +33,26 @@ def drafter_diagnostic_env() -> dict[str, str]:
     return {
         name: os.environ[name]
         for name in (
+            "SPECO_CAPTURE_DIAGNOSTICS",
+            "SPECO_CAPTURE_RUN_ID",
+            "SPECO_CAPTURE_GPU_FILTER",
+            "SPECO_CAPTURE_EXPORT_ROOT",
+            "SPECO_CAPTURE_PACK_CHUNKS",
+            "SPECO_REFERENCE_CHUNK_MAX_BYTES",
+            "SPECO_REFERENCE_MAX_BYTES",
+            "SPECO_CAPTURE_EXPORT_MAX_BYTES",
+            "SPECO_CAPTURE_EXPORT_MAX_PENDING",
+            "SPECO_REFERENCE_SAMPLE_BYTES",
+            "SPECO_REFERENCE_PREFETCH_MAX_BYTES",
+            "SPECO_REFERENCE_PREFETCH_CAPACITY",
+            "SPECO_ASYNC_HEAD_STORAGE",
+            "SPECO_ASYNC_HEAD_MAX_BYTES",
+            "SPECO_ASYNC_HEAD_WRITE_MAX_BYTES",
+            "SPECO_CAPTURE_GPU_TIMING_STRIDE",
+            "SPECO_CAPTURE_V2_REPORT_EVERY",
+            "SPECO_CAPTURE_VERIFY_TRANSPORT",
+            "SPECO_CAPTURE_STAGE_NUMPY",
+            "SPECO_CAPTURE_DIAGNOSTICS_DETAIL",
             "VERL_DRAFTER_MEMORY_DIAGNOSTICS",
             "VERL_DRAFTER_KEEP_HOT_TRIM_CACHE",
             "VERL_SPECO_PHASE_TIMING",
@@ -56,6 +77,35 @@ def _config_get(config, *path, default=None):
         else:
             node = getattr(node, key, None)
     return default if node is None else node
+
+
+def configure_reference_run(config) -> None:
+    """Give reference files a run-scoped shared root and a fresh ownership epoch."""
+    from verl_speco.trainer.v1.training_config import rollout_reference_enabled
+
+    training = _config_get(
+        config, "actor_rollout_ref", "rollout", "drafter", "training", default={}
+    )
+    if not rollout_reference_enabled(training):
+        return
+    import uuid
+    from pathlib import Path
+
+    root = os.environ.get("SPECO_CAPTURE_EXPORT_ROOT")
+    if not root or not Path(root).is_absolute():
+        raise ValueError(
+            "Reference capture requires an absolute shared SPECO_CAPTURE_EXPORT_ROOT"
+        )
+    run_id = uuid.uuid4().hex
+    run_root = Path(root) / run_id
+    run_root.mkdir(parents=True, exist_ok=False)
+    (run_root / "run.json").write_text(json.dumps({"run_id": run_id}))
+    os.environ["SPECO_CAPTURE_RUN_ID"] = run_id
+    os.environ["SPECO_CAPTURE_EXPORT_ROOT"] = str(run_root)
+    print(
+        f"[rollout reference] event=run run_id={run_id} export_root={run_root}",
+        flush=True,
+    )
 
 
 def should_bypass_speco(config) -> bool:
@@ -122,6 +172,23 @@ def configure_phase_diagnostic_runtime_env(config) -> None:
     from omegaconf import OmegaConf
 
     for name in (
+        "SPECO_CAPTURE_DIAGNOSTICS",
+        "SPECO_CAPTURE_RUN_ID",
+        "SPECO_CAPTURE_GPU_FILTER",
+        "SPECO_CAPTURE_EXPORT_ROOT",
+        "SPECO_CAPTURE_PACK_CHUNKS",
+        "SPECO_REFERENCE_CHUNK_MAX_BYTES",
+        "SPECO_REFERENCE_MAX_BYTES",
+        "SPECO_CAPTURE_EXPORT_MAX_BYTES",
+        "SPECO_CAPTURE_EXPORT_MAX_PENDING",
+        "SPECO_REFERENCE_SAMPLE_BYTES",
+        "SPECO_REFERENCE_PREFETCH_MAX_BYTES",
+        "SPECO_REFERENCE_PREFETCH_CAPACITY",
+        "SPECO_CAPTURE_GPU_TIMING_STRIDE",
+        "SPECO_CAPTURE_V2_REPORT_EVERY",
+        "SPECO_CAPTURE_VERIFY_TRANSPORT",
+        "SPECO_CAPTURE_STAGE_NUMPY",
+        "SPECO_CAPTURE_DIAGNOSTICS_DETAIL",
         "VERL_SPECO_DIAGNOSTIC_GPU_FIRST_STEPS",
         "VERL_SPECO_DIAGNOSTIC_IDLE_REJECTIONS",
         "VERL_SPECO_DIAGNOSTIC_ROLLOUT_PERF",
@@ -200,6 +267,28 @@ def configure_drafter_runtime_env(config) -> dict[str, str]:
         force_add=True,
     )
     return {SPECO_DRAFTER_CONFIG_ENV: payload}
+
+
+def configure_actor_presync_cache_runtime_env(config) -> dict[str, str]:
+    """Forward an explicit trim setting to Ray, including prestarted clusters."""
+    from omegaconf import OmegaConf
+
+    name = "SPECO_ACTOR_PRESYNC_CACHE_TRIM"
+    path = ("ray_kwargs", "ray_init", "runtime_env", "env_vars", name)
+    value = _config_get(config, *path, default=os.getenv(name))
+    if value is None:
+        return {}
+
+    value = str(value).strip().lower()
+    if value in {"1", "true", "yes"}:
+        value = "1"
+    elif value in {"0", "false", "no"}:
+        value = "0"
+    else:
+        raise ValueError(f"{name} expects 1/0, true/false, or yes/no")
+
+    OmegaConf.update(config, ".".join(path), value, force_add=True)
+    return {name: value}
 
 
 def configure_compile_cache_runtime_env(config) -> dict[str, str]:
@@ -334,7 +423,7 @@ def run(config) -> None:
     from verl.trainer import main_ppo
     from verl.utils.device import auto_set_device
 
-    from verl_speco.integration.compat import check_compatible_verl
+    from verl_speco.integration.compat import check_compatible_verl, has_only_v1_runner
 
     check_compatible_verl()
     auto_set_device(config)
@@ -344,7 +433,38 @@ def run(config) -> None:
         # runner.  Apply it only where upstream still defines the migration.
         config = migrate_legacy_reward_impl(config)
 
-    if should_bypass_speco(config):
+    bypass = should_bypass_speco(config)
+    if has_only_v1_runner(main_ppo):
+        from omegaconf import OmegaConf
+
+        if not bypass:
+            from verl_speco.specopd_config import (
+                spec_opd_enabled,
+                specopd_training_config,
+            )
+            from verl_speco.trainer.v1.training_config import (
+                validate_v1_training_config,
+            )
+
+            if spec_opd_enabled(specopd_training_config(config)):
+                raise ValueError(
+                    "SpecOPD on V1-only verl is unsupported; use release/v0.9.0 "
+                    "with trainer.use_v1=true and trainer.v1.trainer_mode=sync"
+                )
+            validate_v1_training_config(config)
+
+        # Older recipes explicitly disable both. run_ppo reads the queue flag
+        # while building the Ray environment, before the task runner starts.
+        if _config_get(config, "trainer", "use_v1") is False or (
+            _config_get(config, "transfer_queue", "enable") is False
+        ):
+            logging.getLogger(__name__).warning(
+                "Detected V1-only verl; enabling trainer.use_v1 and transfer_queue.enable before Ray initialization"
+            )
+        OmegaConf.update(config, "trainer.use_v1", True, force_add=True)
+        OmegaConf.update(config, "transfer_queue.enable", True, force_add=True)
+
+    if bypass:
         # Native verl path: keep SPECO runtime/compat patches unloaded so the
         # actor -> rollout weight sync matches verl exactly.  verl selects its
         # own TaskRunner (legacy on 0.8, legacy or V1 on 0.9).
@@ -369,16 +489,26 @@ def run(config) -> None:
             main_ppo.run_ppo(config)
         return
 
+    actor_trim_env = configure_actor_presync_cache_runtime_env(config)
+    if actor_trim_env.get("SPECO_ACTOR_PRESYNC_CACHE_TRIM") == "1":
+        strategy = _config_get(config, "actor_rollout_ref", "actor", "strategy")
+        if str(strategy).strip().lower() != "megatron":
+            raise ValueError(
+                "SPECO Actor presync cache trim requires actor_rollout_ref.actor.strategy=megatron"
+            )
+
     import ray
 
     from verl_speco.integration.task_runner import SpecoTaskRunner
 
     _forward_rl_insight_worker_env(config)
+    configure_reference_run(config)
     configure_phase_diagnostic_runtime_env(config)
     runner = ray.remote(num_cpus=1)(SpecoTaskRunner)
     diagnostic_env = {
         **configure_drafter_runtime_env(config),
         **configure_compile_cache_runtime_env(config),
+        **actor_trim_env,
         **drafter_diagnostic_env(),
     }
     if diagnostic_env:

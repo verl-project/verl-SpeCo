@@ -18,7 +18,7 @@ from verl_speco.trainer.standalone_data import validate_standalone_training_sour
 def _args():
     return [
         "data.train_files=/data/train.jsonl",
-        "actor_rollout_ref.model.path=/models/target",
+        "actor_rollout_ref.model.path=Qwen/Qwen3-8B",
         "actor_rollout_ref.rollout.drafter.speculative_algorithm=DSPARK",
         "actor_rollout_ref.rollout.drafter.training.max_steps=1",
     ]

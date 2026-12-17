@@ -16,6 +16,19 @@
 from transformers import LlamaConfig
 
 
+PEAGLE_ATTENTION_BACKENDS = {"auto", "flex_attention", "sdpa", "eager"}
+
+
+def normalize_peagle_attention_backend(attention_backend: str | None) -> str:
+    backend = str(attention_backend or "auto").strip().lower()
+    if backend not in PEAGLE_ATTENTION_BACKENDS:
+        raise ValueError(
+            "attention_backend must be 'auto', 'flex_attention', 'sdpa' or "
+            f"'eager', got {backend!r}"
+        )
+    return backend
+
+
 class PeagleConfig(LlamaConfig):
     """Llama-style parallel-drafting EAGLE draft config.
 
@@ -31,6 +44,8 @@ class PeagleConfig(LlamaConfig):
         down_sample_ratio / down_sample_ratio_min: COD geometric decay + floor.
         mask_token_id: token id used for masked (depth>=1) draft slots.
         fc_norm / norm_output: EAGLE-3.1-style toggles.
+        attention_backend: ``auto|flex_attention|sdpa|eager``; ``auto`` uses
+            flex_attention on CUDA and SDPA elsewhere (e.g. Ascend NPU).
     """
 
     model_type = "llama_peagle"
@@ -47,10 +62,12 @@ class PeagleConfig(LlamaConfig):
         mask_token_id: int | None = None,
         fc_norm: bool = False,
         norm_output: bool = False,
+        attention_backend: str = "auto",
         parallel_drafting: bool = True,
         **kwargs,
     ):
         super().__init__(**kwargs)
+        self.attention_backend = normalize_peagle_attention_backend(attention_backend)
         self.num_draft_layers = int(num_draft_layers)
         self.target_hidden_size = (
             int(target_hidden_size)

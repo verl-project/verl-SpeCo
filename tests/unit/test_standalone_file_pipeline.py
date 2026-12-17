@@ -841,8 +841,10 @@ def test_exhausted_release_failure_never_sends_training_completion(tmp_path, mon
     assert len(calls) == loop._TQ_CLEAR_MAX_ATTEMPTS
 
 
-@pytest.mark.parametrize("algorithm", ["DFLASH", "EAGLE3"])
-def test_padding_rank_reads_template_without_credit_and_waits_for_shared_cleanup(tmp_path, algorithm):
+@pytest.mark.parametrize("algorithm", ["DFLASH", "EAGLE3", "LILICORR"])
+def test_padding_rank_reads_template_without_credit_and_waits_for_shared_cleanup(
+    tmp_path, algorithm
+):
     from functools import partial
     from verl_speco.trainer.draft_training_loop import _zero_standalone_padding_batch
     entry, path = _entry(tmp_path)
@@ -850,6 +852,10 @@ def test_padding_rank_reads_template_without_credit_and_waits_for_shared_cleanup
         save_file({"token_ids": torch.arange(4), "hidden_states": torch.ones(4, 3, 2)}, path)
         entry.tag["feature_contract"]["algorithm"] = algorithm
         entry.tag["feature_contract"]["hidden_states_layout"] = "eagle3_aux_plus_last"
+    elif algorithm == "LILICORR":
+        save_file({"token_ids": torch.arange(4), "hidden_states": torch.ones(4, 3, 2)}, path)
+        entry.tag["feature_contract"]["algorithm"] = algorithm
+        entry.tag["feature_contract"]["hidden_states_layout"] = "dflash_aux_plus_last"
     wire = {"key": entry.key, "tag": entry.tag}
     command = {"kind": "batch", "plan_id": 0, "global_keys": [entry.key],
                "global_sequence_nos": [0], "assignments": [[wire], []],

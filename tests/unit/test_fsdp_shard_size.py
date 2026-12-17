@@ -101,6 +101,15 @@ def test_non_divisible_shard_size_raises() -> None:
         trainer._shard_sized_fsdp_mesh(_fake_mesh(4))
 
 
+def test_matching_shard_size_reuses_training_process_groups() -> None:
+    mesh = SimpleNamespace(
+        size=lambda dim=None: 16 if dim is None else 4,
+        mesh_dim_names=("dp", "sp"),
+    )
+    trainer = _trainer(training={"fsdp_shard_size": 4})
+    assert trainer._shard_sized_fsdp_mesh(mesh) is mesh
+
+
 def test_ddp_full_training_group_spans_full_mesh() -> None:
     sentinel = object()
     mesh = _fake_mesh(8)

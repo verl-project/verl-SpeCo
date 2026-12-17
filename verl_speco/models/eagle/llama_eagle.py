@@ -37,7 +37,7 @@ try:
     from flash_attn import flash_attn_func
 except ImportError:
     warnings.warn(
-        "flash_attn is not found, falling back to flex_attention. "
+        "flash_attn is not found; the flash attention backend is unavailable. "
         "Please install flash_attn if you want to use the flash attention backend."
     )
     flash_attn_func = None
@@ -106,6 +106,44 @@ def resolve_eagle3_num_aux_hidden_states(config) -> int:
             f"EAGLE3 num_aux_hidden_states must be positive, got {num_aux_hidden_states}"
         )
     return num_aux_hidden_states
+
+
+def validate_eagle3_attention_backend_ttt(
+    attention_backend: str | None, ttt_length: int
+) -> None:
+    backend = str(attention_backend or "auto").strip().lower()
+    if backend == "fa" and int(ttt_length) > 1:
+        raise ValueError(
+            "EAGLE3 attention_backend='fa' only supports ttt_length=1: multi-step "
+            "TTT requires gradients through softmax_lse, which flash_attn does not "
+            "provide; use 'sdpa' or 'eager' for ttt_length > 1."
+        )
+
+
+def _is_pure_causal_attention_mask(
+    attention_mask: Optional[torch.Tensor], q_len: int
+) -> bool:
+    if attention_mask is None:
+        return True
+    if attention_mask.ndim not in (2, 3, 4):
+        return False
+    if attention_mask.shape[-2:] != (q_len, q_len):
+        return False
+    causal = torch.ones(
+        (q_len, q_len), dtype=torch.bool, device=attention_mask.device
+    ).tril()
+    lower = causal.expand_as(attention_mask)
+    if attention_mask.dtype == torch.bool:
+        return torch.equal(attention_mask, lower)
+    if not torch.is_floating_point(attention_mask):
+        return False
+    masked_value = torch.finfo(attention_mask.dtype).min
+    matches_causal = torch.where(
+        lower,
+        attention_mask == 0,
+        attention_mask <= masked_value,
+    )
+    return bool(matches_causal.all())
 
 
 # Copied from transformers.models.bart.modeling_bart._make_causal_mask
@@ -637,9 +675,10 @@ class LlamaYarnRotaryEmbedding(LlamaRotaryEmbedding):
 class LlamaAttention(nn.Module):
     """Multi-headed attention from 'Attention Is All You Need' paper"""
 
-    def __init__(self, config):
+    def __init__(self, config, eager_attention: bool = False):
         super().__init__()
         self.config = config
+        self.eager_attention = bool(eager_attention)
         self.hidden_size = config.hidden_size
         self.num_heads = config.num_attention_heads
         if hasattr(config, "head_dim"):
@@ -758,6 +797,7 @@ class LlamaAttention(nn.Module):
         past_key_values: Optional[Cache] = None,
         output_attentions: bool = False,
         use_cache: bool = False,
+        attention_mask_is_causal_only: Optional[bool] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
         assert position_ids is not None, "position_ids must be provided"
         bsz, q_len, _ = hidden_states.size()
@@ -798,14 +838,43 @@ class LlamaAttention(nn.Module):
             key_states = repeat_kv(key_states, self.num_key_value_groups)
             value_states = repeat_kv(value_states, self.num_key_value_groups)
 
-            attn_output = torch.nn.functional.scaled_dot_product_attention(
-                query_states,
-                key_states,
-                value_states,
-                attn_mask=attention_mask,
-                is_causal=attention_mask is None,
-                dropout_p=0.0,
-            )
+            if self.eager_attention:
+                attn_weights = torch.matmul(
+                    query_states, key_states.transpose(2, 3)
+                ) / math.sqrt(self.head_dim)
+                if attention_mask is not None:
+                    if attention_mask.dtype == torch.bool:
+                        attn_weights = attn_weights.masked_fill(
+                            ~attention_mask, torch.finfo(attn_weights.dtype).min
+                        )
+                    else:
+                        attn_weights = attn_weights + attention_mask
+                elif q_len > 1:
+                    causal_mask = torch.triu(
+                        torch.ones(
+                            q_len,
+                            q_len,
+                            dtype=torch.bool,
+                            device=query_states.device,
+                        ),
+                        diagonal=1,
+                    )
+                    attn_weights = attn_weights.masked_fill(
+                        causal_mask, torch.finfo(attn_weights.dtype).min
+                    )
+                attn_weights = nn.functional.softmax(
+                    attn_weights, dim=-1, dtype=torch.float32
+                ).to(query_states.dtype)
+                attn_output = torch.matmul(attn_weights, value_states)
+            else:
+                attn_output = torch.nn.functional.scaled_dot_product_attention(
+                    query_states,
+                    key_states,
+                    value_states,
+                    attn_mask=attention_mask,
+                    is_causal=attention_mask is None,
+                    dropout_p=0.0,
+                )
 
         else:
             lck = len(cache_hidden[0])
@@ -901,6 +970,7 @@ class LlamaFlexAttention(LlamaAttention):
         past_key_values: Optional[Cache] = None,
         output_attentions: bool = False,
         use_cache: bool = False,
+        attention_mask_is_causal_only: Optional[bool] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
         assert position_ids is not None, "position_ids must be provided"
         assert attention_mask is not None, "attention_mask must be provided"
@@ -1005,7 +1075,10 @@ class LlamaFlashAttention(LlamaAttention):
     The used parameters are:
         - hidden_states: input hidden states
         - position_ids: position ids
-        - cache_hidden: manual cache used for storing past key and value states
+        - attention_mask: only pure causal masks use flash; others fall back to SDPA
+        - attention_mask_is_causal_only: optional precomputed mask classification
+          from LlamaForCausalLMEagle3.forward; direct callers leave it None and
+          pay the one-time mask probe.
     """
 
     def forward(
@@ -1017,7 +1090,29 @@ class LlamaFlashAttention(LlamaAttention):
         past_key_values: Optional[Cache] = None,
         output_attentions: bool = False,
         use_cache: bool = False,
+        attention_mask_is_causal_only: Optional[bool] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
+        if cache_hidden is not None:
+            raise ValueError(
+                "LlamaFlashAttention only supports ttt_length=1 (cache_hidden must "
+                "be None); multi-step TTT requires softmax_lse gradients that "
+                "flash_attn does not provide."
+            )
+        q_len = hidden_states.size(1)
+        if attention_mask_is_causal_only is None:
+            attention_mask_is_causal_only = _is_pure_causal_attention_mask(
+                attention_mask, q_len
+            )
+        if not attention_mask_is_causal_only:
+            return super().forward(
+                hidden_states=hidden_states,
+                cache_hidden=None,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                output_attentions=output_attentions,
+                use_cache=use_cache,
+            )
         assert position_ids is not None, "position_ids must be provided"
         bsz, q_len, _ = hidden_states.size()
 
@@ -1033,9 +1128,8 @@ class LlamaFlashAttention(LlamaAttention):
             bsz, q_len, self.num_key_value_heads, self.head_dim
         )
 
-        lck = 0 if cache_hidden is None else len(cache_hidden[0])
         if isinstance(self.rotary_emb, LlamaMutiRotaryEmbedding):
-            cos, sin = self.rotary_emb(query_states, position_ids + lck)
+            cos, sin = self.rotary_emb(query_states, position_ids)
             cos, sin = cos.to(query_states.device), sin.to(query_states.device)
             query_states, key_states = apply_multimodal_rotary_pos_emb(
                 query_states,
@@ -1046,10 +1140,7 @@ class LlamaFlashAttention(LlamaAttention):
                 unsqueeze_dim=2,
             )
         else:
-            shifted_position_ids = position_ids + lck
-            rotary_seq_len = _rotary_seq_len_for_position_ids(
-                q_len + lck, shifted_position_ids
-            )
+            rotary_seq_len = _rotary_seq_len_for_position_ids(q_len, position_ids)
             cos, sin = self.rotary_emb(query_states, seq_len=rotary_seq_len)
             cos, sin = cos.to(query_states.device), sin.to(query_states.device)
             query_states, key_states = apply_rotary_pos_emb(
@@ -1057,69 +1148,23 @@ class LlamaFlashAttention(LlamaAttention):
                 key_states,
                 cos,
                 sin,
-                shifted_position_ids,
+                position_ids,
                 unsqueeze_dim=2,
             )
-
-        if cache_hidden is not None:
-            cache_hidden[0] = cache_hidden[0] + [key_states]
-            cache_hidden[1] = cache_hidden[1] + [value_states]
-
-            cache_k = cache_hidden[0]
-            cache_v = cache_hidden[1]
-        else:
-            cache_k = [key_states]
-            cache_v = [value_states]
-
-        k0 = cache_k[0]
-        v0 = cache_v[0]
 
         assert flash_attn_func is not None, (
             "flash_attn is not installed, please install flash_attn if you want to use the flash attention backend"
         )
-        attn_output, lse, _ = flash_attn_func(
+        attn_output = flash_attn_func(
             query_states,
-            k0,
-            v0,
+            key_states,
+            value_states,
             dropout_p=0.0,
             softmax_scale=1.0 / math.sqrt(self.head_dim),
             causal=True,
-            return_attn_probs=True,
         )
-        lse = lse.transpose(1, 2)
-
-        lck = len(cache_k)
-        if lck > 1:
-            q_shape_expanded = (
-                bsz,
-                q_len,
-                self.num_key_value_heads,
-                self.num_key_value_groups,
-                self.head_dim,
-            )
-            attn_outputs = [attn_output.view(q_shape_expanded)]
-            lses = [lse.view(q_shape_expanded[:-1])]
-
-            for i in range(1, lck):
-                ki = cache_k[i].unsqueeze(-2)
-                qi = query_states.view(q_shape_expanded)
-                vi = cache_v[i].unsqueeze(-2)
-
-                attn_outputs.append(vi)
-                lses.append((qi * ki).sum(-1) / math.sqrt(self.head_dim))
-
-            lse = torch.logsumexp(torch.stack(lses, dim=-1), dim=-1)
-            attn_output = sum(
-                attn_outputi * torch.exp(lsei - lse).unsqueeze(-1)
-                for attn_outputi, lsei in zip(attn_outputs, lses)
-            )
-            # lse is fp32, downcast attn_output back
-            attn_output = attn_output.to(self.o_proj.weight.dtype)
-
         attn_output = attn_output.reshape(bsz, q_len, self.head_dim * self.num_heads)
-
         attn_output = self.o_proj(attn_output)
-
         return attn_output
 
 
@@ -1378,9 +1423,14 @@ class LlamaDecoderLayer(nn.Module):
 
         if attention_backend == "sdpa":
             self.self_attn = LlamaAttention(config=config)
+        elif attention_backend == "eager":
+            self.self_attn = LlamaAttention(config=config, eager_attention=True)
         elif attention_backend == "flex_attention":
-            logger.info("Using flex attention on draft model training!")
-            self.self_attn = LlamaFlexAttention(config=config)
+            raise ValueError(
+                "EAGLE3 attention_backend='flex_attention' is disabled: the training "
+                "forward does not provide the KV cache and 2D padding mask required "
+                "by LlamaFlexAttention."
+            )
         elif attention_backend == "fa":
             self.self_attn = LlamaFlashAttention(config=config)
         # elif attention_backend == "usp":
@@ -1409,6 +1459,7 @@ class LlamaDecoderLayer(nn.Module):
         past_key_values: Optional[Cache] = None,
         output_attentions: Optional[bool] = False,
         use_cache: Optional[bool] = False,
+        attention_mask_is_causal_only: Optional[bool] = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """
         Args:
@@ -1440,6 +1491,7 @@ class LlamaDecoderLayer(nn.Module):
             past_key_values=past_key_values,
             output_attentions=output_attentions,
             use_cache=use_cache,
+            attention_mask_is_causal_only=attention_mask_is_causal_only,
         )
         hidden_states = residual + hidden_states
 
@@ -1459,11 +1511,37 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
     config_class = LlamaConfig
     _no_split_modules = ["LlamaDecoderLayer"]
 
-    def __init__(self, config, quant_config=None, attention_backend="sdpa") -> None:
+    def __init__(self, config, quant_config=None, attention_backend=None) -> None:
         super().__init__(config)
 
         self.config = config
         self.quant_config = quant_config
+        requested_backend = attention_backend or getattr(
+            config, "attention_backend", "auto"
+        )
+        requested_backend = str(requested_backend or "auto").strip().lower()
+        if requested_backend == "auto":
+            # The EAGLE3 training forward does not provide the KV cache or 2D
+            # padding mask that LlamaFlexAttention requires, so keep auto on
+            # the portable SDPA path until flex training inputs are wired in.
+            requested_backend = "sdpa"
+        elif requested_backend == "flex_attention":
+            raise ValueError(
+                "EAGLE3 attention_backend='flex_attention' is disabled: the training "
+                "forward does not provide the KV cache and 2D padding mask required "
+                "by LlamaFlexAttention; use 'auto', 'sdpa', 'eager' or 'fa'."
+            )
+        if requested_backend not in {"sdpa", "eager", "fa"}:
+            raise ValueError(
+                "EAGLE3 attention_backend must be auto, sdpa, eager or fa, "
+                f"got {requested_backend!r}"
+            )
+        if requested_backend == "fa" and flash_attn_func is None:
+            raise ImportError(
+                "EAGLE3 attention_backend='fa' requires flash_attn; install "
+                "flash_attn or use 'auto', 'sdpa' or 'eager'."
+            )
+        self.attention_backend = requested_backend
 
         self.vocab_size = config.vocab_size
         self.draft_vocab_size = getattr(config, "draft_vocab_size", config.vocab_size)
@@ -1474,7 +1552,9 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
         self.embed_tokens = nn.Embedding(
             config.vocab_size, config.hidden_size, config.pad_token_id
         )
-        self.midlayer = LlamaDecoderLayer(config, attention_backend=attention_backend)
+        self.midlayer = LlamaDecoderLayer(
+            config, attention_backend=self.attention_backend
+        )
 
         self.fc = torch.nn.Linear(
             self.target_hidden_size * self.num_aux_hidden_states,
@@ -1537,6 +1617,7 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
             position_ids (`torch.LongTensor`, *optional*): position ids of shape `(batch, seq_len)`
             ttt_length (`int`): 棰勬祴闀垮害
         """
+        validate_eagle3_attention_backend_ttt(self.attention_backend, ttt_length)
         if ttt_length == 1:
             logger.info("using ttt_length 1, no need to cache hidden states")
             cache_hidden = None
@@ -1566,9 +1647,17 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
             attention_mask = torch.ones(
                 (batch_size, seq_length), dtype=torch.bool, device=hidden_states.device
             )
-        attention_mask = prepare_decoder_attention_mask(
-            attention_mask, (batch_size, seq_length), hidden_states, 0
-        )
+        attention_mask_is_causal_only = None
+        if self.attention_backend == "fa":
+            attention_mask_is_causal_only = bool((attention_mask == 1).all().item())
+        if attention_mask_is_causal_only is True:
+            # FlashAttention uses causal=True directly and ignores attention_mask;
+            # skip the O(B*S^2) dense mask allocation on the pure-causal path.
+            attention_mask = None
+        else:
+            attention_mask = prepare_decoder_attention_mask(
+                attention_mask, (batch_size, seq_length), hidden_states, 0
+            )
 
         pad_id = self.config.pad_token_id
         if pad_id is None:
@@ -1597,6 +1686,7 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
                 past_key_values=None,
                 output_attentions=False,
                 use_cache=False,
+                attention_mask_is_causal_only=attention_mask_is_causal_only,
             )
 
             # 璁＄畻logits
@@ -1655,6 +1745,7 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
         past_key_values: Optional[Cache] = None,
         output_attentions: bool = False,
         use_cache: bool = True,
+        attention_mask_is_causal_only: Optional[bool] = None,
     ) -> torch.Tensor:
         # FSDP2 reconstructs the input containers when it adds autograd hooks.
         # Return the new cache tensors through the wrapped layer's output.
@@ -1667,6 +1758,7 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
             past_key_values=past_key_values,
             output_attentions=output_attentions,
             use_cache=use_cache,
+            attention_mask_is_causal_only=attention_mask_is_causal_only,
         )
         if cache_hidden is not None and new_kv is not None:
             key_states, value_states = new_kv

@@ -221,6 +221,58 @@ def test_dspark_oldlogprob_uses_dspark_training_defaults() -> None:
     ) == [1, 9, 17, 25, 33]
 
 
+def test_lilicorr_oldlogprob_uses_custom_num_target_layers() -> None:
+    drafter_cfg = {
+        "speculative_algorithm": "LILICORR",
+        "training": {
+            "lilicorr_num_target_layers": 3,
+            "dflash_num_target_layers": 5,
+            "domino_num_target_layers": 5,
+        },
+    }
+
+    assert resolve_oldlogprob_aux_layer_ids(
+        drafter_cfg,
+        target_num_hidden_layers=36,
+        model_configs=[],
+    ) == [1, 17, 33]
+
+
+def test_lilicorr_oldlogprob_prefers_explicit_target_layer_ids() -> None:
+    drafter_cfg = {
+        "speculative_algorithm": "LILICORR",
+        "training": {
+            "lilicorr_target_layer_ids": [2, 10, 18],
+            "lilicorr_num_target_layers": 3,
+            "dflash_num_target_layers": 5,
+        },
+    }
+
+    assert resolve_oldlogprob_aux_layer_ids(
+        drafter_cfg,
+        target_num_hidden_layers=36,
+        model_configs=[],
+    ) == [2, 10, 18]
+
+
+def test_lilicorr_oldlogprob_rejects_conflicting_explicit_target_layer_ids() -> None:
+    drafter_cfg = {
+        "speculative_algorithm": "LILICORR",
+        "training": {"lilicorr_target_layer_ids": [2, 10, 18]},
+        "dflash_config": {"target_layer_ids": [1, 9, 17]},
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="lilicorr_target_layer_ids conflicts with dflash_config",
+    ):
+        resolve_oldlogprob_aux_layer_ids(
+            drafter_cfg,
+            target_num_hidden_layers=36,
+            model_configs=[],
+        )
+
+
 def _selection_context(*, batch_size: int, hidden_rows: int) -> dict:
     return {
         "batch_size": batch_size,

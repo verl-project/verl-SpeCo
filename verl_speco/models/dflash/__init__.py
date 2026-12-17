@@ -20,6 +20,7 @@ from .modeling_dflash import (
     DFlashRMSNorm,
     DFlashRotaryEmbedding,
     build_target_layer_ids,
+    validate_target_layer_ids,
 )
 
 __all__ = [
@@ -31,5 +32,6 @@ __all__ = [
     "DFlashRMSNorm",
     "DFlashRotaryEmbedding",
     "build_target_layer_ids",
+    "validate_target_layer_ids",
     "resolve_rope_theta",
 ]

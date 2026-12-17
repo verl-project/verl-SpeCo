@@ -31,6 +31,7 @@ class _ChatTokenizer:
     pad_token_id = None
     unk_token_id = 0
     bos_token = ""
+    chat_template = "dummy"
 
     def __call__(
         self,
@@ -192,4 +193,178 @@ def test_cleaner_requires_user_after_leading_system() -> None:
         "assistant",
     ]
     assert stats["dropped_role_turns"] == 1
+
+
+def test_developer_role_is_preserved_and_not_mapped_to_assistant() -> None:
+    from verl_speco.data.parse import clean_conversation_roles
+
+    cleaned, stats = clean_conversation_roles(
+        [
+            {"role": "system", "content": "global policy"},
+            {"role": "developer", "content": "developer instructions"},
+            {"role": "user", "content": "question"},
+            {"role": "assistant", "content": "answer"},
+        ]
+    )
+    assert [message["role"] for message in cleaned] == [
+        "system",
+        "developer",
+        "user",
+        "assistant",
+    ]
+    assert stats["mapped_roles"] == 0
+    assert stats["dropped_role_turns"] == 0
+
+
+def test_mid_conversation_developer_is_dropped_without_losing_assistant() -> None:
+    conversation = [
+        {"role": "user", "content": "question"},
+        {"role": "developer", "content": "mid instructions"},
+        {"role": "assistant", "content": "answer"},
+    ]
+    parser, loss_mask = _parse(conversation, strict_roles=False)
+    assert parser.role_cleanup_stats["dropped_role_turns"] == 1
+    assert int(loss_mask.sum().item()) > 0
+
+
+def test_mid_conversation_developer_truncates_in_strict_mode() -> None:
+    conversation = [
+        {"role": "user", "content": "question"},
+        {"role": "developer", "content": "mid instructions"},
+        {"role": "assistant", "content": "answer"},
+    ]
+    parser, loss_mask = _parse(conversation, strict_roles=True)
+    assert parser.role_cleanup_stats["dropped_role_turns"] == 0
+    assert int(loss_mask.sum().item()) == 0
+
+
+def test_empty_end_of_turn_bounds_assistant_spans_at_next_role_header() -> None:
+    from verl_speco.data.template import ChatTemplate
+
+    template = ChatTemplate(
+        assistant_header="<A>",
+        user_header="<U>",
+        end_of_turn_token=None,
+    )
+    parser = GeneralParser(_ChatTokenizer(), template)
+    text = "<U>q<A>a<U>q2<A>a2"
+
+    input_ids, loss_mask = parser.parse(text, max_length=512, preformatted=True)
+    token_ids = (
+        input_ids.tolist() if hasattr(input_ids, "tolist") else list(input_ids)
+    )
+    supervised = bytes(
+        token_ids[index]
+        for index in range(len(loss_mask))
+        if loss_mask[index] == 1
+    ).decode("utf-8")
+    assert supervised == "aa2"
+
+    _, last_loss_mask = parser.parse(
+        text, max_length=512, preformatted=True, train_only_last_turn=True
+    )
+    last_supervised = bytes(
+        token_ids[index]
+        for index in range(len(last_loss_mask))
+        if last_loss_mask[index] == 1
+    ).decode("utf-8")
+    assert last_supervised == "a2"
+
+
+def test_empty_end_of_turn_requires_role_header_boundary() -> None:
+    from verl_speco.data.template import ChatTemplate
+
+    template = ChatTemplate(assistant_header="<A>", end_of_turn_token=None)
+    with pytest.raises(ValueError, match="user_header"):
+        GeneralParser(_ChatTokenizer(), template)
+
+
+def test_empty_conversation_and_missing_user_return_none() -> None:
+    parser = GeneralParser(
+        _ChatTokenizer(), TEMPLATE_REGISTRY.get("qwen"), parser_strict_roles=False
+    )
+    assert parser.parse([], max_length=128) is None
+    assert (
+        parser.parse(
+            [
+                {"role": "system", "content": "only system"},
+                {"role": "assistant", "content": "no user"},
+            ],
+            max_length=128,
+        )
+        is None
+    )
+
+
+class _ToolHeaderTokenizer(_ChatTokenizer):
+    def apply_chat_template(self, messages, **kwargs):
+        del kwargs
+        headers = {"system": "", "user": "<U>", "assistant": "<A>", "tool": "<T>"}
+        return "".join(
+            f"{headers[message['role']]}{message.get('content', '')}"
+            for message in messages
+            if message["role"] in headers
+        )
+
+
+def test_missing_end_of_turn_uses_tool_header_as_boundary() -> None:
+    from verl_speco.data.template import ChatTemplate
+
+    template = ChatTemplate(
+        assistant_header="<A>",
+        user_header="<U>",
+        tool_header="<T>",
+        end_of_turn_token=None,
+    )
+    parser = GeneralParser(_ToolHeaderTokenizer(), template)
+    input_ids, loss_mask = parser.parse(
+        [
+            {"role": "user", "content": "q"},
+            {
+                "role": "assistant",
+                "content": "call",
+                "tool_calls": [
+                    {
+                        "id": "call-1",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "content": "tool result"},
+            {"role": "assistant", "content": "done"},
+        ],
+        max_length=512,
+    )
+    token_ids = (
+        input_ids.tolist() if hasattr(input_ids, "tolist") else list(input_ids)
+    )
+    supervised = bytes(
+        token_ids[index]
+        for index in range(len(loss_mask))
+        if loss_mask[index] == 1
+    ).decode("utf-8")
+    assert supervised == "calldone"
+
+
+def test_missing_end_of_turn_and_tool_header_skips_tool_conversation() -> None:
+    from verl_speco.data.template import ChatTemplate
+
+    template = ChatTemplate(
+        assistant_header="<A>",
+        user_header="<U>",
+        end_of_turn_token=None,
+    )
+    parser = GeneralParser(_ToolHeaderTokenizer(), template)
+    with pytest.warns(UserWarning, match="tool_header"):
+        parsed = parser.parse(
+            [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": "call"},
+                {"role": "tool", "content": "tool result"},
+                {"role": "assistant", "content": "done"},
+            ],
+            max_length=512,
+        )
+    assert parsed is None
 

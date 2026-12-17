@@ -92,14 +92,19 @@ def test_dflash_empty_target_and_flat_gather(monkeypatch):
 
 
 @pytest.mark.parametrize("standalone_metrics", [None, False, True])
-@pytest.mark.parametrize("lk_loss_type", ["alpha", "adaptive_hybrid"])
+@pytest.mark.parametrize("lk_loss_type", ["alpha", "adaptive_hybrid", "neg_log_overlap"])
 def test_eagle3_lk_metrics_ignore_log_cadence(standalone_metrics, lk_loss_type):
-    from verl_speco.backends.lk_loss import adaptive_hybrid_acceptance_loss, negative_log_acceptance_loss
+    from verl_speco.backends.lk_loss import (
+        adaptive_hybrid_acceptance_loss,
+        negative_log_acceptance_loss,
+        negative_log_overlap_loss,
+    )
 
     path = "verl_speco/backends/eagle3_trainer_backend.py"
     compute = load_function(path, "compute_loss", math=math,
                             adaptive_hybrid_acceptance_loss=adaptive_hybrid_acceptance_loss,
                             negative_log_acceptance_loss=negative_log_acceptance_loss,
+                            negative_log_overlap_loss=negative_log_overlap_loss,
                             _masked_soft_cross_entropy=load_function(path, "_masked_soft_cross_entropy"))
     class Config(dict):
         __getattr__ = dict.__getitem__
@@ -111,12 +116,15 @@ def test_eagle3_lk_metrics_ignore_log_cadence(standalone_metrics, lk_loss_type):
         target_model=lambda x: torch.zeros(1, 2, 3),
         _compute_target_p_padded=lambda **kw: (torch.full((1, 3, 3), 1/3), torch.ones(1, 3)),
         _compute_target_acceptance_p_padded=lambda **kw: torch.full((1, 3, 3), 1/3),
+        _compute_target_acceptance_logp_padded=lambda **kw: torch.full((1, 3, 3), -math.log(3)),
     )
     if standalone_metrics is not None:
         backend.enable_standalone_training_metrics = standalone_metrics
     logits = torch.nn.Parameter(torch.zeros(1, 2, 3))
     class Model:
         t2d = torch.ones(3, dtype=torch.bool)
+        d2t = torch.zeros(3, dtype=torch.long)
+        draft_vocab_size = 3
         def __call__(self, **kw):
             return dict(logits=[logits], position_masks=[torch.ones(1, 2)])
     batch = dict(input_ids=torch.zeros(1, 2, dtype=torch.long), hidden_states=torch.zeros(1, 2, 3),

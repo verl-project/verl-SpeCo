@@ -99,16 +99,68 @@ def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
 
 
 def build_target_layer_ids(num_target_layers: int, num_hidden_layers: int) -> list[int]:
-    """Select uniformly spaced target layers following the TorchSpec DFlash convention."""
+    """Select uniformly spaced target layers following the TorchSpec DFlash convention.
+
+    The TorchSpec window (``1 .. num_hidden_layers - 3``) only exists for deep
+    targets. A shallow (mostly tiny-test) target would otherwise produce a
+    negative or repeated id there, so keep the historical spacing when it is a
+    valid decoder-indexed plan and spread over every layer only when it is not.
+    """
+    if num_target_layers < 1:
+        raise ValueError("num_target_layers must be >= 1")
+    if num_hidden_layers < 1:
+        raise ValueError("num_hidden_layers must be >= 1")
     if num_target_layers == 1:
         return [num_hidden_layers // 2]
     start = 1
     end = num_hidden_layers - 3
     span = end - start
-    return [
+    layer_ids = [
         int(round(start + (i * span) / (num_target_layers - 1)))
         for i in range(num_target_layers)
     ]
+    if all(0 <= layer_id < num_hidden_layers for layer_id in layer_ids) and len(
+        set(layer_ids)
+    ) == len(layer_ids):
+        return layer_ids
+    span = num_hidden_layers - 1
+    return [
+        int(round((i * span) / (num_target_layers - 1)))
+        for i in range(num_target_layers)
+    ]
+
+
+def validate_target_layer_ids(
+    target_layer_ids: list[int],
+    target_num_hidden_layers: int,
+) -> list[int]:
+    """Validate decoder-indexed target layers before they build the FC input.
+
+    Duplicate IDs silently concatenate the same hidden state twice, while an
+    out-of-range decoder ID reads the wrong layer or fails much later. The final
+    transformer layer is decoder ID ``num_hidden_layers - 1``; vLLM's output ID
+    for that layer is ``num_hidden_layers`` and must be shifted before it
+    reaches this function.
+    """
+
+    if not target_layer_ids:
+        raise ValueError("target_layer_ids must not be empty")
+    if any(layer_id < 0 for layer_id in target_layer_ids):
+        raise ValueError("target_layer_ids must contain non-negative decoder IDs")
+    if len(set(target_layer_ids)) != len(target_layer_ids):
+        raise ValueError(
+            "target_layer_ids must not contain duplicate decoder IDs, got "
+            f"{target_layer_ids}"
+        )
+    if target_num_hidden_layers < 1:
+        raise ValueError("target_num_hidden_layers must be positive")
+    if max(target_layer_ids) >= target_num_hidden_layers:
+        raise ValueError(
+            "target_layer_ids must be decoder IDs in "
+            f"[0, {target_num_hidden_layers - 1}] for a "
+            f"{target_num_hidden_layers}-layer target model, got {target_layer_ids}"
+        )
+    return target_layer_ids
 
 
 class DFlashAttention(nn.Module):
@@ -341,6 +393,7 @@ class DFlashDraftModel(PreTrainedModel):
             raise ValueError(
                 f"DFlash expected {self.num_context_layers} target layer ids, got {len(self.target_layer_ids)}"
             )
+        validate_target_layer_ids(self.target_layer_ids, target_num_hidden)
         self.fc = nn.Linear(
             self.num_context_layers * self.target_hidden_size,
             self.hidden_size,

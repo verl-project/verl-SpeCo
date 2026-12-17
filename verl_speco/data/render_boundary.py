@@ -27,6 +27,7 @@ build that ``render_fn`` in production.
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
@@ -34,16 +35,44 @@ from typing import Any
 
 __all__ = [
     "BoundaryUnstableError",
+    "RenderRequestError",
+    "RenderRouteError",
     "boundary_from_renders",
     "common_prefix_len",
     "render_conversation",
 ]
 
 DEFAULT_RENDER_TIMEOUT = 10.0
+_RENDER_ROUTE_ERROR_STATUS_CODES = frozenset({401, 403, 404, 405})
+_RENDER_REQUEST_ERROR_STATUS_CODES = frozenset({400, 422})
 
 
 class BoundaryUnstableError(ValueError):
     """The chat template is not prefix-stable at an assistant turn boundary."""
+
+
+class RenderRouteError(RuntimeError):
+    """The configured render route is missing or unusable; do not fall back."""
+
+
+class RenderRequestError(ValueError):
+    """The render endpoint rejected one request; follow the row error policy."""
+
+
+_MAX_TOKENS_CONFIG_ERROR_PATTERN = re.compile(
+    r"\bmax[_ ]?tokens\b\s*(?:[:=]\s*)?must\s+be\s+(?:"
+    r"at\s+least\s+1\b"
+    r"|>=\s*1\b"
+    r"|greater\s+than\s+or\s+equal\s+to\s+1\b"
+    r"|greater\s+than\s+0\b"
+    r"|positive\b"
+    r")"
+)
+
+
+def _is_max_tokens_config_error(detail: str) -> bool:
+    normalized = re.sub(r"\s+", " ", detail.lower())
+    return bool(_MAX_TOKENS_CONFIG_ERROR_PATTERN.search(normalized))
 
 
 def common_prefix_len(a: list[int], b: list[int]) -> int:
@@ -133,6 +162,16 @@ def _post_json(url: str, body: Mapping[str, Any], timeout: float) -> dict:
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as error:
         detail = error.read().decode("utf-8", errors="replace")
+        if error.code in _RENDER_ROUTE_ERROR_STATUS_CODES or (
+            error.code == 400 and _is_max_tokens_config_error(detail)
+        ):
+            raise RenderRouteError(
+                f"Render endpoint route is unusable ({error.code}): {detail}"
+            ) from error
+        if error.code in _RENDER_REQUEST_ERROR_STATUS_CODES:
+            raise RenderRequestError(
+                f"Render endpoint rejected request ({error.code}): {detail}"
+            ) from error
         raise RuntimeError(
             f"Render endpoint returned {error.code}: {detail}"
         ) from error

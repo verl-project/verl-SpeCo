@@ -124,7 +124,7 @@ def test_service_retries_without_another_idle_event_after_ready_plan(
     driver, plan, outcome, state, calls = _ready_idle_driver(continuation_driver_class)
     lock = threading.RLock()
     driver._speco_bubble_training_lock = lambda: lock
-    driver._speco_drain_rollout_idle_events = lambda: {}
+    driver._speco_drain_rollout_idle_events = lambda **kwargs: {}
 
     def launch():
         assert state.status is DrafterRuntimeStatus.IDLE

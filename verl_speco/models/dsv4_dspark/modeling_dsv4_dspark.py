@@ -24,7 +24,7 @@ from verl_speco.models.dspark import DSparkDraftModel
 from .backbone.block import MhcDecoderBlock
 from .backbone.hyper import HyperHead
 from .backbone.rotary import precompute_freqs_cis
-from .configuration_dsv4_dspark import DSV4DSparkConfig
+from .configuration_dsv4_dspark import DSV4DSparkConfig, resolve_norm_topk_prob
 
 
 class DSV4DSparkDraftModel(DSparkDraftModel):
@@ -114,8 +114,13 @@ class DSV4DSparkDraftModel(DSparkDraftModel):
         if not os.path.exists(model_path):
             model_path = snapshot_download(repo_id=model_path)
 
-        index_json_path = glob_mod.glob(os.path.join(model_path, "*.index.json"))
+        index_json_path = sorted(
+            glob_mod.glob(os.path.join(model_path, "*.index.json"))
+        )
         if len(index_json_path) == 0:
+            # Consolidated single-file checkpoints keep the parent loader's
+            # exact-key behavior; the top-level embed.weight alias fallback
+            # below is intentionally limited to indexed ModelSlim/W8A8 shards.
             super().load_embedding(model_path, embedding_key)
             return
 
@@ -141,6 +146,28 @@ class DSV4DSparkDraftModel(DSparkDraftModel):
                     if key.endswith("embed_tokens.weight")
                 }
             )
+            if not candidates:
+                # ModelSlim/W8A8 targets publish the top-level target embedding
+                # as ``embed.weight`` (no ``embed_tokens``). Accept only exact
+                # top-level aliases so ``mtp.*.embed.weight`` / markov / engram
+                # embeddings can never be selected by a suffix match. If any
+                # ``embed_tokens`` candidate exists we keep the old fail-closed
+                # behavior instead of silently preferring the top-level alias.
+                top_level = sorted(
+                    {
+                        key
+                        for weight_map in weight_maps
+                        for key in weight_map
+                        if key in ("embed.weight", "model.embed.weight")
+                    }
+                )
+                if len(top_level) != 1:
+                    raise FileNotFoundError(
+                        f"{embedding_key!r} not found in any index.json under "
+                        f"{model_path} (embedding candidates: {candidates}; "
+                        f"top-level candidates: {top_level})"
+                    )
+                candidates = top_level
             if len(candidates) != 1:
                 raise FileNotFoundError(
                     f"{embedding_key!r} not found in any index.json under "
@@ -148,15 +175,32 @@ class DSV4DSparkDraftModel(DSparkDraftModel):
                 )
             embedding_key = candidates[0]
 
-        ckpt_file = None
-        for weight_map in weight_maps:
+        # Several indexes can repeat the same key (e.g. a quantized and a
+        # dequantized index). Accept them only when they agree on the shard:
+        # taking the first match would silently load an arbitrary tensor when
+        # the indexes disagree.
+        shard_to_indexes: dict[str, list[str]] = {}
+        for ip, weight_map in zip(index_json_path, weight_maps):
             if embedding_key in weight_map:
-                ckpt_file = weight_map[embedding_key]
-                break
-        if ckpt_file is None:
+                # Compare normalized shard paths: ``a.safetensors`` and
+                # ``./a.safetensors`` are the same file and must not be
+                # reported as a conflict.
+                shard = os.path.normpath(weight_map[embedding_key])
+                shard_to_indexes.setdefault(shard, []).append(os.path.basename(ip))
+        if not shard_to_indexes:
             raise FileNotFoundError(
                 f"{embedding_key!r} not found in any index.json under {model_path}"
             )
+        if len(shard_to_indexes) > 1:
+            conflicts = "; ".join(
+                f"{shard} <- {', '.join(indexes)}"
+                for shard, indexes in sorted(shard_to_indexes.items())
+            )
+            raise FileNotFoundError(
+                f"{embedding_key!r} resolves to multiple distinct shards under "
+                f"{model_path}: {conflicts}"
+            )
+        ckpt_file = next(iter(shard_to_indexes))
 
         if ckpt_file.endswith(".safetensors"):
             with safe_open(os.path.join(model_path, ckpt_file), framework="pt") as f:
@@ -362,3 +406,12 @@ class _BackboneConfig:
         self.hc_mult = int(config.dsv4_hc_mult)
         self.hc_sinkhorn_iters = int(config.dsv4_hc_sinkhorn_iters)
         self.hc_eps = float(config.dsv4_hc_eps)
+        # Serving contract: renormalize = config.norm_topk_prob (default True)
+        # reaches the fused top-k for every scoring func. Forward it explicitly
+        # — the backbone reads plain attributes, and a missed forward here
+        # silently reverts Router's renormalization to the default. Normalize
+        # null here too so plain-attribute configs cannot leak it to the
+        # pinned vLLM-Ascend router, which evaluates int(None).
+        self.norm_topk_prob = resolve_norm_topk_prob(
+            getattr(config, "norm_topk_prob", None)
+        )

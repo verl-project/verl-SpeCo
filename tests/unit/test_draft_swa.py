@@ -1387,3 +1387,14 @@ def test_dspark_rnn_empty_supervision_preserves_zero_loss():
                    hidden_states_list=[torch.randn(1, 5, 8)], loss_mask=torch.zeros(1, 5),
                    lm_head_weight=torch.randn(16, 8))
     assert torch.isfinite(result[0]) and result[0].item() == 0
+
+
+def test_default_target_layer_ids_stay_decoder_indexed_for_shallow_targets():
+    from verl_speco.models.dflash import build_target_layer_ids
+
+    # A 2-layer target cannot host the TorchSpec window (1 .. depth - 3), but
+    # the default plan must still be distinct decoder ids in [0, depth - 1].
+    assert build_target_layer_ids(2, 2) == [0, 1]
+    assert build_target_layer_ids(1, 2) == [1]
+    # Deep targets keep the historical TorchSpec spacing unchanged.
+    assert build_target_layer_ids(5, 36) == [1, 9, 17, 25, 33]

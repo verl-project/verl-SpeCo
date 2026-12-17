@@ -33,6 +33,10 @@ class RolloutAdmission:
         self._idle.set()
         self._active = 0
 
+    @property
+    def active_requests(self):
+        return self._active
+
     def close(self):
         # No await between checking admission and incrementing active below.
         self._open.clear()

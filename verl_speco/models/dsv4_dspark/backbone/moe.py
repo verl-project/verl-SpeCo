@@ -35,6 +35,12 @@ class Router(nn.Module):
         self.topk = cfg.n_activated_experts
         self.route_scale = cfg.route_scale
         self.score_func = cfg.score_func
+        # Serving applies ``norm_topk_prob`` per scoring function: softmax and
+        # sigmoid honor the flag (sigmoid + false falls back to Ascend's grouped
+        # router, which skips normalization), while sqrtsoftplus is always
+        # renormalized by the pinned fused hash op. Do not reject the flag here;
+        # the forward pass below reproduces each serving path.
+        self.renormalize = bool(getattr(cfg, "norm_topk_prob", True))
         self.weight = nn.Parameter(torch.empty(cfg.n_routed_experts, cfg.hidden_size))
         # Explicit init: an uninitialized ``torch.empty`` router gives degenerate
         # (constant or garbage) logits, collapsing every token onto the same few
@@ -59,7 +65,13 @@ class Router(nn.Module):
         selection = scores + self.bias.float()
         indices = selection.topk(self.topk, dim=-1)[1]
         weights = scores.gather(1, indices)
-        if self.score_func != "softmax":
+        # Serving contract: the returned weight is the UNBIASED score (bias
+        # steers selection only — noaux_tc). On the pinned fused path,
+        # sqrtsoftplus is always renormalized regardless of ``norm_topk_prob``;
+        # softmax and sigmoid renormalize exactly when the checkpoint sets the
+        # flag (sigmoid + false falls back to Ascend's grouped router, which
+        # skips normalization).
+        if self.score_func == "sqrtsoftplus" or self.renormalize:
             weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-8)
         weights = weights * self.route_scale
         if self._balance and self.training:

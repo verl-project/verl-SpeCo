@@ -39,6 +39,7 @@ def test_factory_lists_every_supported_algorithm() -> None:
         "DSV4_DSPARK",
         "DOMINO",
         "PEAGLE",
+        "LILICORR",
     }
 
 

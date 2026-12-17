@@ -30,6 +30,7 @@ torch = pytest.importorskip("torch")
 from verl_speco.producer.vllm_feature_client import RawVllmFeature, VllmResponse
 from verl_speco.standalone_tq_producer import (
     _drain_pending_samples,
+    _load_target_depth,
     run_producer,
     validate_producer_config,
 )
@@ -1603,6 +1604,129 @@ def test_run_producer_renders_off_the_event_loop(tmp_path: Path, monkeypatch) ->
     assert all(ident != main_thread for ident in render_threads)
 
 
+def test_run_producer_render_route_error_fails_closed(tmp_path: Path, monkeypatch) -> None:
+    """A missing render route must not silently fall back to the local tokenizer."""
+
+    import verl_speco.standalone_tq_producer as producer_module
+    from verl_speco.data.render_boundary import RenderRouteError
+
+    input_path = tmp_path / "chat.jsonl"
+    input_path.write_text(
+        json.dumps(
+            {
+                "sample_id": "chat-1",
+                "prompt": [{"role": "user", "content": "Q1"}],
+                "response": "A1",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def fake_build_render_fn(endpoint, *, timeout):
+        def fail_render(*args, **kwargs):
+            raise RenderRouteError("render route is unusable")
+
+        return fail_render
+
+    monkeypatch.setattr(producer_module, "build_render_fn", fake_build_render_fn)
+
+    transport = _Transport()
+    pool = _Pool(tmp_path)
+    config = _config(input_path)
+    config["speco"]["standalone_tq_producer"]["render_boundary"] = {"enabled": True}
+
+    with pytest.raises(RenderRouteError, match="route is unusable"):
+        asyncio.run(
+            run_producer(
+                config,
+                transport=transport,
+                tokenizer=_Tokenizer(),
+                client_pool=pool,
+            )
+        )
+
+    assert not any(
+        tag.get("record_type") == "sample" for tag in transport.records.values()
+    )
+
+
+@pytest.mark.parametrize("on_error", ["skip", "raise"])
+def test_run_producer_render_request_error_uses_on_error_policy(
+    tmp_path: Path, monkeypatch, on_error: str
+) -> None:
+    import verl_speco.standalone_tq_producer as producer_module
+    from verl_speco.data.render_boundary import RenderRequestError
+
+    input_path = tmp_path / "chat.jsonl"
+    records = [
+        {
+            "sample_id": "bad-chat",
+            "prompt": [{"role": "user", "content": "bad"}],
+            "response": "A1",
+        },
+        {
+            "sample_id": "good-chat",
+            "prompt": [{"role": "user", "content": "good"}],
+            "response": "A2",
+        },
+    ]
+    input_path.write_text(
+        "".join(json.dumps(record) + "\n" for record in records),
+        encoding="utf-8",
+    )
+
+    def fake_build_render_fn(endpoint, *, timeout):
+        def fake_render(messages, *, add_generation_prompt, max_length=None):
+            if any(message.get("content") == "bad" for message in messages):
+                raise RenderRequestError("invalid render request")
+            if add_generation_prompt:
+                return [1, 2, 3]
+            return [1, 2, 3, 4, 5]
+
+        return fake_render
+
+    monkeypatch.setattr(producer_module, "build_render_fn", fake_build_render_fn)
+
+    transport = _Transport()
+    pool = _Pool(tmp_path)
+    config = _config(input_path)
+    config["speco"]["standalone_tq_producer"].update(
+        render_boundary={"enabled": True},
+        on_error=on_error,
+    )
+
+    if on_error == "raise":
+        with pytest.raises(RenderRequestError, match="invalid render request"):
+            asyncio.run(
+                run_producer(
+                    config,
+                    transport=transport,
+                    tokenizer=_Tokenizer(),
+                    client_pool=pool,
+                )
+            )
+        assert not any(
+            tag.get("record_type") == "sample"
+            for tag in transport.records.values()
+        )
+    else:
+        stats = asyncio.run(
+            run_producer(
+                config,
+                transport=transport,
+                tokenizer=_Tokenizer(),
+                client_pool=pool,
+            )
+        )
+        assert stats.filtered_count == 1
+        assert stats.published_count == 1
+        assert not any(
+            tag.get("sample_id") == "bad-chat"
+            for tag in transport.records.values()
+        )
+
+
 def test_run_producer_misaligned_drop_survives_cleanup_failure(
     tmp_path: Path, monkeypatch, caplog
 ) -> None:
@@ -2231,6 +2355,101 @@ def test_eagle3_filters_short_reference_and_fills_batch_budget(tmp_path, monkeyp
     assert batch["input_ids"].shape == (1, 6)
 
 
+def test_load_target_depth_prefers_local_config(tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "deepseek_v41",
+                "text_config": {"num_hidden_layers": 40},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def fail_autoconfig(*args, **kwargs):
+        raise AssertionError("AutoConfig should not be called for a local config")
+
+    monkeypatch.setattr("transformers.AutoConfig.from_pretrained", fail_autoconfig)
+
+    assert _load_target_depth(str(tmp_path), False) == 40
+
+
+def test_load_target_depth_accepts_top_level_config(tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text(
+        json.dumps({"num_hidden_layers": 12}), encoding="utf-8"
+    )
+
+    def fail_autoconfig(*args, **kwargs):
+        raise AssertionError("AutoConfig should not be called for a local config")
+
+    monkeypatch.setattr("transformers.AutoConfig.from_pretrained", fail_autoconfig)
+
+    assert _load_target_depth(str(tmp_path), True) == 12
+
+
+def test_load_target_depth_rejects_malformed_local_config(tmp_path):
+    (tmp_path / "config.json").write_text("{not-json", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="exists but exposes no usable"):
+        _load_target_depth(str(tmp_path), True)
+
+
+def test_load_target_depth_falls_back_to_autoconfig_for_non_local_id(monkeypatch):
+    class _TextConfig:
+        num_hidden_layers = 7
+
+    class _Config:
+        text_config = _TextConfig()
+
+    monkeypatch.setattr(
+        "transformers.AutoConfig.from_pretrained",
+        lambda *args, **kwargs: _Config(),
+    )
+
+    assert _load_target_depth("Qwen/Qwen3-4B", True) == 7
+
+
+def test_load_target_depth_uses_top_level_when_text_config_lacks_depth(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {"text_config": {"model_type": "deepseek_v41"}, "num_hidden_layers": 9}
+        ),
+        encoding="utf-8",
+    )
+
+    def fail_autoconfig(*args, **kwargs):
+        raise AssertionError("AutoConfig should not be called for a local config")
+
+    monkeypatch.setattr("transformers.AutoConfig.from_pretrained", fail_autoconfig)
+
+    assert _load_target_depth(str(tmp_path), False) == 9
+
+
+def test_load_target_depth_rejects_unparseable_local_value(tmp_path):
+    (tmp_path / "config.json").write_text(
+        json.dumps({"num_hidden_layers": "not-a-number"}), encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="exists but exposes no usable"):
+        _load_target_depth(str(tmp_path), True)
+
+
+def test_load_target_depth_skips_non_positive_local_value(tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text(
+        json.dumps({"text_config": {"num_hidden_layers": 0}, "num_hidden_layers": 9}),
+        encoding="utf-8",
+    )
+
+    def fail_autoconfig(*args, **kwargs):
+        raise AssertionError("AutoConfig should not be called for a local config")
+
+    monkeypatch.setattr("transformers.AutoConfig.from_pretrained", fail_autoconfig)
+
+    assert _load_target_depth(str(tmp_path), False) == 9
+
+
 @pytest.fixture
 def reference_config(monkeypatch):
     monkeypatch.setattr("verl_speco.standalone_tq_producer._load_target_depth", lambda *args: 32)
@@ -2268,10 +2487,16 @@ async def _release_reference_batch(actor, batch, plan_id, receipt_token):
     await actor.release_references(actor._incarnation, plan_id, receipt_token, keys)
 
 
-def test_ordered_reference_publication_preserves_input_order_with_bounded_window(tmp_path, reference_config):
+@pytest.mark.parametrize("algorithm", ["DSPARK", "DFLASH2"])
+def test_ordered_reference_publication_preserves_input_order_with_bounded_window(
+    tmp_path, reference_config, algorithm,
+):
     source = tmp_path / "input.jsonl"
     _write_input(source)
     config = reference_config(source)
+    drafter = config["actor_rollout_ref"]["rollout"]["drafter"]
+    drafter["speculative_algorithm"] = algorithm
+    drafter["training"]["dflash2_block_size"] = 2
     options = config["speco"]["standalone_tq_producer"]
     options.update(deterministic_publication=True, max_ordered_inflight=2, max_samples=4)
     completed, published = [], []
@@ -2283,6 +2508,12 @@ def test_ordered_reference_publication_preserves_input_order_with_bounded_window
             path.write_bytes(b"reference")
             return VllmResponse(str(path), "http://vllm:8000/v1")
     async def submit(entries):
+        for item in entries:
+            contract = item["tag"]["feature_contract"]
+            assert contract["algorithm"] == algorithm
+            assert contract["hidden_states_layout"] == (
+                "dflash_aux" if algorithm == "DFLASH2" else "dflash_aux_plus_last"
+            )
         published.extend(int(item["tag"]["sequence_no"]) for item in entries)
     async def run():
         return await asyncio.wait_for(run_producer(

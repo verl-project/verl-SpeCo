@@ -100,7 +100,7 @@ env:
 jobs:
   example:
     name: NPU vLLM ${{ matrix.drafter }} example
-    runs-on: [linux-aarch64-a2-8]
+    runs-on: [linux-aarch64-a2b3-8]
     container:
       image: swr.cn-north-4.myhuaweicloud.com/mindspeed/verl0.8.0_vllm_910b_speco:v1
       options: --shm-size 16g

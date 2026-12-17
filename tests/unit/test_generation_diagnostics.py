@@ -337,7 +337,7 @@ def test_empty_poll_ablation_preserves_post_rollout_drain(monkeypatch):
     assert owner._speco_idle_poll_diagnostics == {"diagnostic_empty_poll_paused": 1}
     calls = []
     owner._speco_bubble_training_lock = nullcontext
-    owner._speco_drain_rollout_idle_events = lambda: calls.append("drain") or {
+    owner._speco_drain_rollout_idle_events = lambda **kwargs: calls.append("drain") or {
         "events": 2
     }
     owner._speco_release_completed_rollout_training_lease = (

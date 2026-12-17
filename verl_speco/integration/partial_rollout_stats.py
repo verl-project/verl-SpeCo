@@ -39,6 +39,15 @@ def record_serving_segment(output):
 def merge_serving_segments(fields, segments):
     if not segments:
         return
+    # The async client can rebuild the final output from generated tokens.
+    # Carry the completed segment's capture through that reconstruction.
+    if fields.get("drafter_sample") is None:
+        for segment in reversed(segments):
+            if segment.get("drafter_sample") is not None:
+                fields["drafter_sample"] = segment["drafter_sample"]
+                if "_speco_capture_rows" in segment:
+                    fields["_speco_capture_rows"] = segment["_speco_capture_rows"]
+                break
     fields[_PREFIX + "id"] = segments[0].get(_PREFIX + "id")
     for name in ("verify_rounds", "draft_tokens", "accepted_tokens", "elapsed_sec"):
         values = [segment.get(_PREFIX + name) for segment in segments]

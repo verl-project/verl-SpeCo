@@ -390,7 +390,7 @@ def _select_standalone_tracking_metrics(metrics: dict[str, float]) -> dict[str, 
     prefix = next(
         (
             name
-            for name in ("eagle3", "dflash", "dspark", "dflash2")
+            for name in ("eagle3", "dflash", "dspark", "dflash2", "lilicorr")
             if any(key.startswith(f"{name}/") for key in metrics)
         ),
         None,
@@ -429,6 +429,12 @@ def _select_standalone_tracking_metrics(metrics: dict[str, float]) -> dict[str, 
         keys += (f"{prefix}/mean_acceptance_length",)
     if prefix == "dflash2":
         keys += ("dflash2/selector_loss", "dflash2/selector_accuracy")
+    if prefix == "lilicorr":
+        keys += (
+            "lilicorr/lilicorr_ce",
+            "lilicorr/lilicorr_penalty",
+            "lilicorr/lilicorr_eal",
+        )
     selected = {
         key: float(metrics[key])
         for key in keys

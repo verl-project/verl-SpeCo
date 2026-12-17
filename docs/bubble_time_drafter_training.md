@@ -526,6 +526,17 @@ because main-workload parking is disabled in that mode. Non-park cleanup (includ
 optional cache trimming) and final snapshot costs remain in their respective
 budgets. Disabling keep-hot retains the measured park reserve for OOM safety.
 
+## Ascend Actor cache trim before gradient sync
+
+With SPECO drafting enabled, set `SPECO_ACTOR_PRESYNC_CACHE_TRIM=1` for an
+Ascend Megatron Actor with `overlap_grad_reduce=False`. The default is off.
+Set the flag in the driver environment or in
+`ray_kwargs.ray_init.runtime_env.env_vars`. The explicit Ray value takes
+precedence, and the task runner forwards it to workers on prestarted Ray clusters.
+The Actor returns unused allocator blocks just before gradient finalization.
+Measure Actor update and end-to-end step time with and without trimming on a
+configuration that can complete both runs. Cache reallocation can add overhead.
+
 ## Boundary and budget verification
 
 The rollout-return timestamp is captured before event-thread shutdown and

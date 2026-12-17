@@ -1249,6 +1249,49 @@ def test_standalone_dflash_checkpoint_preserves_source_runtime_config(tmp_path):
     assert saved_training_config == training_config
 
 
+@pytest.mark.parametrize("backend_type", ["dflash", "dflash2"])
+def test_standalone_dflash_checkpoint_keeps_non_qwen_source_model_type(
+    tmp_path, backend_type
+):
+    # Regression guard for review P1-3: the DFlash/DFlash2 export must never
+    # overwrite a non-Qwen source ``model_type`` with ``"qwen3"``.
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    source_dir = tmp_path / "source_llama"
+    source_dir.mkdir()
+    source_config = {
+        "model_type": "llama",
+        "architectures": ["LlamaForCausalLM"],
+    }
+    (source_dir / "config.json").write_text(json.dumps(source_config), encoding="utf-8")
+    training_config = {
+        "model_type": backend_type,
+        "architectures": ["DFlashDraftModel"],
+        "target_layer_ids": [1, 9, 17],
+        "mask_token_id": 128001,
+        "num_context_layers": 3,
+    }
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config), encoding="utf-8"
+    )
+    trainer = _export_trainer(backend_type, str(source_dir))
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    runtime_config = json.loads(
+        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
+    )
+    saved_training_config = json.loads(
+        (checkpoint_dir / "speco_training_config.json").read_text(encoding="utf-8")
+    )
+    assert runtime_config["model_type"] == "llama"
+    assert runtime_config["architectures"] == ["LlamaForCausalLM"]
+    assert runtime_config["speco_training_model_type"] == backend_type
+    assert runtime_config["target_layer_ids"] == [1, 9, 17]
+    assert runtime_config["dflash_config"]["target_layer_ids"] == [1, 9, 17]
+    assert saved_training_config == training_config
+
+
 @pytest.mark.parametrize("source_model_type", [None, "dspark", "qwen3"])
 def test_standalone_dspark_checkpoint_normalizes_identity_only_without_source(
     tmp_path, source_model_type
