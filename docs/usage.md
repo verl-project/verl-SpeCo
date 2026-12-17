@@ -820,9 +820,11 @@ missing-opening-tag form `reasoning</think>answer`, and separate string
 `reasoning_content` / `reasoning` fields. It writes one complete
 `<think>\nreasoning\n</think>\n\nanswer` into the assistant `value`; ordinary
 answers remain unchanged. Duplicate reasoning is merged, conflicting fields are
-rejected, and truncated results (`finish_reason=length`), unfinished think blocks,
-reasoning without a final answer, tool calls, refusals and unsupported content
-structures follow `on_error` instead of being committed as successful samples.
+rejected, and unfinished think blocks, reasoning without a final answer, tool
+calls, refusals and unsupported content follow `on_error`. By default
+`finish_reason=length` also follows `on_error`. Set
+`standalone_data_generation.responses.allow_length_truncation=true` to accept
+otherwise valid truncated responses. This client option is never sent to the server.
 Official Qwen3-8B and GLM-5.3 templates both parse this complete think format;
 local/custom templates must retain equivalent behavior. Existing response outputs
 from before this normalization cannot be resumed into the new format: use a new
@@ -897,10 +899,12 @@ Key configuration and operational notes:
   `conv_group_size`, `selector_rank`, `selector_top_k`) either at the top level or
   under `dflash_config`. Top-level keys take precedence over `dflash_config`,
   matching `DFlash2Config.from_dflash2_pretrained` and the online vLLM/SGLang
-  rollout validators. If both top-level and `dflash_config` declare
-  `target_layer_ids` (or `block_size`), keep their values and ordering identical
-  because external SGLang reads `dflash_config` first; use a new output directory
-  when changing checkpoints or captured layers.
+  rollout validators. Standalone capture rejects conflicting `target_layer_ids`
+  (including order) or `block_size` declarations before contacting SGLang.
+  Omit unused declarations of these two fields. Explicit JSON `null` is invalid
+  at either level because the training loader only falls back for absent keys.
+  The four runtime keys and block size must be positive integers. Capture requires
+  contiguous prefill coverage from token zero, even for chunked prefill.
 - **Capability handshake**: On startup, the client validates `/server_info` on
   every endpoint (rejecting `dflash2_feature_capture: false`) and, when
   `sglang.probe_capture_on_start=true` (default), sends one real `/generate`
@@ -909,7 +913,10 @@ Key configuration and operational notes:
   mount all work before initializing output state or processing the dataset. The
   probe defaults to `input_ids=[1]`; set `sglang.probe_prompt_ids=[...]` if token
   `1` is special or rejected by a model, or set `sglang.probe_capture_on_start=false`
-  to bypass the probe.
+  to bypass the probe. If the server does not advertise capture support, this
+  bypass logs a warning. Under `on_error=skip`, a run with no new writes and
+  only missing trace files as failures raises after logging the affected samples.
+  Empty, fully resumed and filtered-only runs are unaffected.
 - **ID delivery modes**: Use `sglang.trace_id_delivery=custom_params` (default)
   for capture patches reading `sampling_params.custom_params.speco_dflash2_trace_id`,
   or `rid` for legacy hooks matching the request `rid`.
@@ -935,7 +942,16 @@ Key configuration and operational notes:
   sample IDs for fast resume. If `.committed.jsonl` is absent on resume, the
   loader falls back to scanning committed `.pt` shards with
   `torch.load(..., weights_only=True)` (this recovery path requires a PyTorch
-  version supporting `weights_only=True`).
+  version supporting `weights_only=True`). A leftover sidecar blocks a new run
+  even when empty. On resume, a sidecar shard absent from the manifest aborts
+  recovery before endpoint probes. The v2 fingerprint binds ordered layers,
+  block size, target hidden size and layout. Use a fresh output directory for
+  previous v1 captures or changed checkpoints, including weight-only changes
+  that leave these fields unchanged. Training checks recorded fields against
+  the effective DFlash2 configuration. Plain DFlash checks target width and
+  available layer IDs without imposing the DFlash2 convolution block size.
+  Older samples lack block size and target
+  width metadata and can only be checked against the fields they contain.
 - **Filtering, trace retention, and shard sizing**:
   - `sglang.max_sequence_length` defaults to `4096`. Samples exceeding the limit
     or finishing before `min_verify_rounds` / `min_supervised_tokens` raise

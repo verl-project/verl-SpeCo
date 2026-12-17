@@ -1897,6 +1897,29 @@ class DFlashTrainerBackend:
         if opd_cfg.get("enable", False):
             res["opd_trace"] = []
         for item in items:
+            if item.get("source") == "standalone_sglang_dflash2_rollout":
+                expected = {"target_hidden_size": h_dim}
+                layers = getattr(model_config, "target_layer_ids", None)
+                if layers is not None:
+                    expected["target_layer_ids"] = list(layers)
+                # Only DFlash2 has a capture-time convolution block contract.
+                # Its build_model pins block_size to the training override.
+                if self.model_type == "dflash2":
+                    if layers is None:
+                        raise ValueError(
+                            "DFlash2 training requires resolved target_layer_ids"
+                        )
+                    block_size = getattr(model_config, "block_size", None)
+                    if block_size is None:
+                        raise ValueError(
+                            "DFlash2 training requires a resolved block_size"
+                        )
+                    expected["block_size"] = block_size
+                for key, value in expected.items():
+                    if key in item and item[key] != value:
+                        raise ValueError(
+                            f"SGLang capture {key}={item[key]!r} conflicts with training {key}={value!r}"
+                        )
             layout = item.get("hidden_states_layout")
             if layout not in (None, "dflash_aux", "dflash_aux_plus_last"):
                 raise ValueError(

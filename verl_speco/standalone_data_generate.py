@@ -600,8 +600,8 @@ def _validate_sglang_rollout_config(sglang):
     if max_samples_per_shard <= 0:
         raise ValueError("sglang.max_samples_per_shard must be positive")
     trace_ready_timeout = float(sglang.get("trace_ready_timeout", 2.0))
-    if trace_ready_timeout < 0:
-        raise ValueError("sglang.trace_ready_timeout must be non-negative")
+    if not 0 <= trace_ready_timeout < float("inf"):
+        raise ValueError("sglang.trace_ready_timeout must be finite and non-negative")
     raw_probe_prompt_ids = sglang.get("probe_prompt_ids")
     probe_prompt_ids: list[int] | None = None
     if raw_probe_prompt_ids is not None:
@@ -643,6 +643,13 @@ def _validate_sglang_rollout_config(sglang):
 
     contract = load_dflash2_contract(target_path, draft_path)
     expected_rs_filter = sglang.get("expected_rs_filter")
+    if sglang.get("probe_capture_on_start", True) and (
+        len(probe_prompt_ids or [1]) + contract.probe_tokens(expected_rs_filter)
+        > max_sequence_length
+    ):
+        raise ValueError(
+            "sglang.probe_prompt_ids plus probe output exceed max_sequence_length"
+        )
     sampling = validate_sglang_sampling(
         sglang.get("sampling") or {},
         block_size=contract.block_size,
@@ -763,8 +770,15 @@ async def _sglang_rollout_hidden_components(
                 return
             selected += 1
 
-    if not state_existed:
-        await asyncio.to_thread(_preflight_tokenizer_if_needed, set())
+    target_output = output if output is not None else Path(config["output_path"])
+    state_path = Path(str(target_output) + ".generation.json")
+    completed: set[str] = set()
+    if state_existed:
+        # Recover local state before any endpoint probes or metadata writes.
+        completed = await asyncio.to_thread(
+            load_torch_shard_committed_ids, target_output
+        )
+    await asyncio.to_thread(_preflight_tokenizer_if_needed, completed)
 
     pool = SGLangFeatureClientPool(
         validated["endpoints"],
@@ -789,27 +803,15 @@ async def _sglang_rollout_hidden_components(
     stack.push_async_callback(pool.close)
     await pool.start()
 
-    target_output = output if output is not None else Path(config["output_path"])
-    state_path = Path(str(target_output) + ".generation.json")
-    if not state_existed:
-        if fingerprint is not None:
-            await asyncio.to_thread(_write_state_file_atomic, state_path, fingerprint)
-        completed: set[str] = set()
-    else:
-        # Repair any truncated manifest/sidecar tail before TorchShardFeatureStore
-        # reads manifest.jsonl inside TorchShardResumeWriter.__init__.
-        completed = await asyncio.to_thread(
-            load_torch_shard_committed_ids, target_output
-        )
-        await asyncio.to_thread(_preflight_tokenizer_if_needed, completed)
+    if not state_existed and fingerprint is not None:
+        await asyncio.to_thread(_write_state_file_atomic, state_path, fingerprint)
 
     writer = TorchShardResumeWriter(
         target_output,
         max_samples_per_shard=max_samples_per_shard,
         metadata={
             "algorithm": "DFLASH2",
-            "hidden_states_layout": "dflash_aux",
-            "target_layer_ids": list(contract.target_layer_ids),
+            **contract.capture_metadata(),
             "target_model_path": contract.target_model_path,
             "drafter_model_path": contract.draft_model_path,
             "source": "standalone_sglang_dflash2_rollout",
@@ -905,10 +907,14 @@ async def _sglang_rollout_hidden_components(
     return process, writer, completed
 
 
-def _compute_generation_fingerprint(config) -> str:
+def _compute_generation_fingerprint(config, capture_metadata=None) -> str:
     """Compute a deterministic config+input fingerprint for resume verification."""
     task = config["task"]
     if task == "sglang_rollout_hidden":
+        if capture_metadata is None:
+            capture_metadata = _validate_sglang_rollout_config(config["sglang"])[
+                "contract"
+            ].capture_metadata()
         sglang_cfg = dict(config.get("sglang") or {})
         runtime_only = {
             "endpoints",
@@ -938,7 +944,8 @@ def _compute_generation_fingerprint(config) -> str:
                 for key, value in sglang_cfg.items()
                 if key not in runtime_only
             },
-            "sglang_format": "standalone_sglang_torch_shard_v1",
+            "sglang_format": "standalone_sglang_torch_shard_v2",
+            "capture": capture_metadata,
         }
     else:
         identity = {
@@ -980,18 +987,42 @@ def _compute_generation_fingerprint(config) -> str:
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
-def _check_resume_identity(config, output: Path) -> tuple[str, bool]:
+def _check_resume_identity(
+    config, output: Path, capture_metadata=None
+) -> tuple[str, bool]:
     """Read-only verification of resume state without writing any files."""
     state_path = Path(str(output) + ".generation.json")
-    fingerprint = _compute_generation_fingerprint(config)
+    fingerprint = _compute_generation_fingerprint(config, capture_metadata)
     if state_path.exists():
         if not config["resume"]:
             raise FileExistsError(f"Generation output already initialized: {output}")
-        if (
-            json.loads(state_path.read_text(encoding="utf-8"))["fingerprint"]
-            != fingerprint
-        ):
-            raise ValueError("Resume input/config differs from the original generation")
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        saved_fingerprint = (
+            state.get("fingerprint") if isinstance(state, dict) else None
+        )
+        if not isinstance(saved_fingerprint, str) or not saved_fingerprint:
+            raise ValueError(f"Invalid generation fingerprint in {state_path}")
+        if saved_fingerprint != fingerprint:
+            hint = (
+                ". Use a new output for changed or legacy capture contracts."
+                if capture_metadata is not None
+                else ""
+            )
+            raise ValueError(
+                "Resume input/config differs from the original generation" + hint
+            )
+        if capture_metadata is not None:
+            path = output / "metadata.json"
+            if path.exists():
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(saved, dict) or any(
+                    saved.get(k) != v for k, v in capture_metadata.items()
+                ):
+                    raise ValueError(
+                        f"Resume metadata differs from capture contract: {path}"
+                    )
+            elif (output / "manifest.jsonl").exists():
+                raise ValueError(f"Missing resume metadata: {path}")
         return fingerprint, True
     if output.exists() and (output.is_file() or any(output.iterdir())):
         raise FileExistsError(f"Refusing to append to unmanaged output: {output}")
@@ -1220,7 +1251,10 @@ async def generate(config):
                 stream.flush()
         elif task == "sglang_rollout_hidden":
             sglang_fingerprint, sglang_state_existed = await asyncio.to_thread(
-                _check_resume_identity, config, output
+                _check_resume_identity,
+                config,
+                output,
+                validated_sglang["contract"].capture_metadata(),
             )
             process, store, completed = await _sglang_rollout_hidden_components(
                 config,
@@ -1243,6 +1277,7 @@ async def generate(config):
         errors = stack.enter_context(
             Path(str(output) + ".errors.jsonl").open("a", encoding="utf-8")  # noqa: ASYNC230, SIM115
         )
+        missing_captures = 0
         stats = {
             "written": 0,
             "failed": 0,
@@ -1340,7 +1375,7 @@ async def generate(config):
                 await inputs.put(None)
 
         async def worker():
-            nonlocal active_workers
+            nonlocal active_workers, missing_captures
             while (item := await inputs.get()) is not None:
                 record, read_time, queued = item
                 started = perf_counter()
@@ -1357,6 +1392,13 @@ async def generate(config):
                         )
                     ):
                         raise
+                    if task == "sglang_rollout_hidden":
+                        from verl_speco.producer.sglang_feature_client import (
+                            MissingCaptureError,
+                        )
+
+                        if isinstance(exc, MissingCaptureError):
+                            missing_captures += 1
                     is_filtered = isinstance(exc, SampleFilteredError)
                     await results.put(
                         (
@@ -1460,6 +1502,15 @@ async def generate(config):
                 task.cancel()
             await asyncio.gather(*tasks, monitor, return_exceptions=True)
             log_window()
+    if (
+        missing_captures
+        and not stats["written"]
+        and missing_captures == stats["failed"]
+    ):
+        raise RuntimeError(
+            f"No SGLang capture files available for {missing_captures} rollout(s). "
+            "Check the capture hook, trace ID delivery and shared trace directory."
+        )
     logger.info("Standalone generation finished: %s", stats)
     return stats
 

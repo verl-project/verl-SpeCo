@@ -8,8 +8,7 @@ import asyncio
 import errno
 import json
 import logging
-import threading
-import time
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -313,6 +312,7 @@ def test_sglang_multi_endpoint_concurrent_capture_resume_and_inspect(
     assert meta["num_shards"] == 2
     assert meta["rs_filter"] == "split_rows"
     assert meta["request_concurrency"] == 8
+    assert meta["block_size"] == 4 and meta["target_hidden_size"] == 2
 
     seen_ids = set()
     for key in store.iter_keys():
@@ -323,6 +323,8 @@ def test_sglang_multi_endpoint_concurrent_capture_resume_and_inspect(
         assert sample.hidden_states.dtype == torch.bfloat16
         assert sample.hidden_states.shape == (7, 4)
         assert sample.metadata["rs_filter"] == "split_rows"
+        assert sample.metadata["block_size"] == 4
+        assert sample.metadata["target_hidden_size"] == 2
         assert sample.metadata["hidden_states_layout"] == "dflash_aux"
         assert sample.metadata["hidden_dtype"] == "bfloat16"
         assert sample.metadata["target_layer_ids"] == [0, 8]
@@ -1195,7 +1197,7 @@ def test_sglang_concurrent_writers_on_same_output_rejected(
     assert _read_all_manifest_sample_ids(Path(shared_output)) == ["A"]
 
     # Cross-process flock contention: holding an OS flock on <output>.lock blocks generate().
-    import fcntl
+    fcntl = pytest.importorskip("fcntl")
 
     lock_path = Path(str(Path(shared_output).resolve()) + ".lock")
     with lock_path.open("a+", encoding="utf-8") as ext_lock:
@@ -1288,7 +1290,7 @@ def test_cross_task_output_lock_blocks_responses_during_sglang_probe(
 
 
 def test_read_and_validate_trace_delayed_segments_and_boundaries(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     trace_dir = tmp_path / "traces"
     trace_dir.mkdir()
@@ -1344,14 +1346,20 @@ def test_read_and_validate_trace_delayed_segments_and_boundaries(
     _write_trace_segment(trace_dir / cid_mid, 0, "prefill", [10, 20])
     _write_trace_segment(trace_dir / cid_mid, 5, "verify", [4, 5])
 
-    def write_mid_later():
-        time.sleep(0.05)
-        _write_trace_segment(trace_dir / cid_mid, 2, "verify", [1, 2, 3])
+    loads = []
+    original_load = torch.load
 
-    t1 = threading.Thread(target=write_mid_later)
-    t1.start()
-    sample_mid = _call(cid_mid, [10, 20], [1, 2, 3, 4, 5], verify_ct=2)
-    t1.join()
+    def count_load(path, **kwargs):
+        loads.append(path)
+        return original_load(path, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(torch, "load", count_load)
+        m.setattr(sglang_client, "sleep", lambda _: _write_trace_segment(
+            trace_dir / cid_mid, 2, "verify", [1, 2, 3]
+        ))
+        sample_mid = _call(cid_mid, [10, 20], [1, 2, 3, 4, 5], verify_ct=2)
+    assert len(loads) == len(set(loads)) == 3
     assert sample_mid.input_ids.tolist() == [10, 20, 1, 2, 3, 4, 5]
 
     # 2. Boundary late final segment: verify #1 already covers len(served) - 1 (6 rows),
@@ -1360,14 +1368,25 @@ def test_read_and_validate_trace_delayed_segments_and_boundaries(
     _write_trace_segment(trace_dir / cid_last, 0, "prefill", [10, 20])
     _write_trace_segment(trace_dir / cid_last, 2, "verify", [1, 2, 3, 4])
 
-    def write_last_later():
-        time.sleep(0.06)
-        _write_trace_segment(trace_dir / cid_last, 6, "verify", [5])
+    with monkeypatch.context() as m:
+        m.setattr(sglang_client, "sleep", lambda _: _write_trace_segment(
+            trace_dir / cid_last, 6, "verify", [5]
+        ))
+        sample_last = _call(cid_last, [10, 20], [1, 2, 3, 4, 5], verify_ct=2)
 
-    t2 = threading.Thread(target=write_last_later)
-    t2.start()
-    sample_last = _call(cid_last, [10, 20], [1, 2, 3, 4, 5], verify_ct=2)
-    t2.join()
+    # Chunked prefill can arrive out of order, but cannot omit hidden rows.
+    folder = trace_dir / "chunked"
+    _write_trace_segment(folder, 1, "prefill", [20])
+    _write_trace_segment(folder, 2, "verify", [1, 2])
+    with pytest.raises(ValueError, match="prefix"):
+        _call("chunked", [10, 20], [1, 2, 3], verify_ct=1, timeout=0)
+    # Failed traces were removed, so publish the late-first-segment case afresh.
+    _write_trace_segment(folder, 1, "prefill", [20])
+    _write_trace_segment(folder, 2, "verify", [1, 2])
+    with monkeypatch.context() as m:
+        m.setattr(sglang_client, "sleep", lambda _: _write_trace_segment(folder, 0, "prefill", [10]))
+        chunked = _call("chunked", [10, 20], [1, 2, 3], verify_ct=1)
+    assert chunked.input_ids.tolist() == [10, 20, 1, 2]
     # Must include all 7 tokens (did not return early with 6 rows and delete folder!).
     assert sample_last.input_ids.tolist() == [10, 20, 1, 2, 3, 4, 5]
 
@@ -1381,10 +1400,10 @@ def test_read_and_validate_trace_delayed_segments_and_boundaries(
     cid_overlap = "speco-feature-" + "d" * 32
     _write_trace_segment(trace_dir / cid_overlap, 0, "prefill", [10, 20])
     _write_trace_segment(trace_dir / cid_overlap, 1, "verify", [20, 1, 2, 3])
-    t0 = time.perf_counter()
+    monkeypatch.setattr(sglang_client, "sleep", lambda _: pytest.fail("unexpected poll"))
     with pytest.raises(ValueError, match="Overlapping segment start"):
         _call(cid_overlap, [10, 20], [1, 2, 3, 4], verify_ct=1, timeout=2.0)
-    assert time.perf_counter() - t0 < 0.5
+
 
     # 5. Verify span boundary: block_size (4) accepted; block_size + 1 (5) rejected!
     cid_exact_b = "speco-feature-" + "e" * 32
@@ -1667,7 +1686,7 @@ def test_shared_dflash2_contract_validation(tmp_path: Path) -> None:
     )
 
     # Top-level checkpoint fields take precedence over nested dflash_config across
-    # shared contract, SGLang, standalone, and (when importable) vLLM loaders;
+    # shared contract, online SGLang and (when importable) vLLM loaders;
     # explicit training config still wins.
     top_wins_cfg = json.loads(json.dumps(ckpt_cfg))
     top_wins_cfg["block_size"] = 16
@@ -1694,6 +1713,10 @@ def test_shared_dflash2_contract_validation(tmp_path: Path) -> None:
     (target_dir / "config.json").write_text(
         json.dumps({"hidden_size": 2}), encoding="utf-8"
     )
+    (draft_dir / "config.json").write_text(json.dumps(top_wins_cfg), encoding="utf-8")
+    with pytest.raises(ValueError, match="block_size"):
+        sglang_client.load_dflash2_contract(target_dir, draft_dir)
+    top_wins_cfg["dflash_config"]["block_size"] = 16
     (draft_dir / "config.json").write_text(json.dumps(top_wins_cfg), encoding="utf-8")
     standalone_contract = sglang_client.load_dflash2_contract(target_dir, draft_dir)
     assert standalone_contract.block_size == 16
@@ -1787,15 +1810,17 @@ def test_responses_allow_length_truncation_opt_in_and_http_body_stripping(
     assert sent_payloads[0]["max_tokens"] == 16
 
 
+@pytest.mark.parametrize("unsupported", sorted(generation._FLOCK_UNSUPPORTED_ERRNOS))
 def test_output_lock_flock_oserror_falls_back_to_in_process_guard(
+    unsupported,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    import fcntl
+    fcntl = pytest.importorskip("fcntl")
 
     def _fail_flock(_fd: int, _op: int) -> None:
-        raise OSError(errno.ENOLCK, "No locks available")
+        raise OSError(unsupported, "No locks available")
 
     monkeypatch.setattr(fcntl, "flock", _fail_flock)
 
@@ -2081,6 +2106,32 @@ def test_resume_aborts_when_manifest_missing_committed_sidecar_shard(
     assert manifest.is_file()
     before_bytes = shard0.read_bytes()
 
+    def no_network(**kwargs):
+        pytest.fail("resume validation must precede client creation")
+
+    monkeypatch.setattr(httpx, "AsyncClient", no_network)
+    cfg["sglang"]["probe_capture_on_start"] = True
+    old_metadata = (output_dir / "metadata.json").read_bytes()
+    for name, key, value in [
+        ("draft", "target_layer_ids", [8, 0]),
+        ("draft", "block_size", 3),
+        ("target", "hidden_size", 3),
+    ]:
+        path = tmp_path / name / "config.json"
+        original_config = path.read_bytes()
+        raw = json.loads(original_config)
+        raw["text_config" if name == "target" else "dflash_config"][key] = value
+        path.write_text(json.dumps(raw))
+        with pytest.raises(ValueError, match="Resume input/config"):
+            asyncio.run(generation.generate(cfg))
+        path.write_bytes(original_config)
+        assert (output_dir / "metadata.json").read_bytes() == old_metadata
+        assert shard0.read_bytes() == before_bytes
+    (output_dir / "metadata.json").write_text(json.dumps({"block_size": 9}))
+    with pytest.raises(ValueError, match="metadata"):
+        asyncio.run(generation.generate(cfg))
+    (output_dir / "metadata.json").write_bytes(old_metadata)
+
     # Removing manifest.jsonl while .committed.jsonl still records shard_000000.pt
     # must abort resume instead of restarting at shard 0 and overwriting shard_000000.pt.
     manifest.unlink()
@@ -2114,3 +2165,398 @@ def test_resume_aborts_when_manifest_missing_committed_sidecar_shard(
         asyncio.run(generation.generate(cfg))
     assert not state_path.exists()
     assert not output_dir.exists()
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("top_p", 2.0),
+        ("top_p", float("nan")),
+        ("top_k", -5),
+        ("top_k", "1"),
+        ("top_k", 2.9),
+        ("temperature", True),
+        ("temperature", float("inf")),
+    ],
+)
+def test_invalid_sampling_even_with_filter_off(key, value):
+    with pytest.raises(ValueError, match=key):
+        sglang_client.validate_sglang_sampling(
+            {"temperature": 0.8, "max_new_tokens": 5, key: value},
+            block_size=4,
+            expected_rs_filter="off",
+        )
+
+
+def test_capture_schema_boundaries(tmp_path):
+    cfg = _make_sglang_config(tmp_path)["sglang"]
+    target = tmp_path / "target/config.json"
+    draft = tmp_path / "draft/config.json"
+    target.write_text("[]")
+    with pytest.raises(ValueError, match="object"):
+        generation._validate_sglang_rollout_config(cfg)
+    target.write_text(json.dumps({"hidden_size": 2, "num_hidden_layers": 9}))
+    raw = json.loads(draft.read_text())
+    for override in (
+        {"target_layer_ids": [8, 0]},
+        {"block_size": 4.1},
+        {"selector_top_k": 0},
+        {"conv_group_size": 0},
+    ):
+        draft.write_text(json.dumps({**raw, **override}))
+        with pytest.raises(ValueError, match=next(iter(override))):
+            generation._validate_sglang_rollout_config(cfg)
+    for layers in ([0, 0], [0, 9]):
+        draft.write_text(
+            json.dumps(
+                {
+                    **raw,
+                    "dflash_config": {
+                        **raw["dflash_config"],
+                        "target_layer_ids": layers,
+                    },
+                }
+            )
+        )
+        with pytest.raises(ValueError, match="target_layer_ids"):
+            generation._validate_sglang_rollout_config(cfg)
+    draft.write_text(json.dumps(raw))
+    cfg["probe_prompt_ids"] = [1] * 28
+    with pytest.raises(ValueError, match="probe_prompt_ids"):
+        generation._validate_sglang_rollout_config(cfg)
+    assert dflash2_contract._positive_int_or_none(float("inf")) is None
+    assert dflash2_contract._positive_int_or_none(3.5) is None
+    (tmp_path / "5.pt").mkdir()
+    with pytest.raises(ValueError, match="5.pt"):
+        sglang_client._sorted_trace_segments(tmp_path)
+    (tmp_path / "out.committed.jsonl").write_text("[]\n")
+    with pytest.raises(ValueError, match="committed.jsonl"):
+        sglang_client.load_torch_shard_committed_ids(tmp_path / "out")
+
+
+def test_probe_failure_drains_sibling_before_close(tmp_path, monkeypatch):
+    cfg = _make_sglang_config(tmp_path)
+    events = []
+    started = asyncio.Event()
+
+    async def get(client, path):
+        if client.base_url.host == "sgl-a":
+            await asyncio.wait_for(started.wait(), timeout=2)
+            raise RuntimeError("server_info failed")
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            events.append("drained")
+
+    original_close = httpx.AsyncClient.aclose
+
+    async def close(client):
+        events.append("closed")
+        await original_close(client)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    monkeypatch.setattr(httpx.AsyncClient, "aclose", close)
+    with pytest.raises(RuntimeError, match="server_info failed"):
+        asyncio.run(generation.generate(cfg))
+    assert events == ["drained", "closed", "closed"]
+
+
+def test_output_lock_without_fcntl(tmp_path, monkeypatch, caplog):
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    with generation._acquire_output_lock(tmp_path / "output"):
+        assert "fcntl not available" in caplog.text
+        with pytest.raises(RuntimeError):
+            with generation._acquire_output_lock(tmp_path / "output"):
+                pytest.fail("in-process lock bypassed")
+
+
+def test_missing_capture_cannot_silently_skip_entire_run(tmp_path, monkeypatch, caplog):
+    cfg = _make_sglang_config(tmp_path, num_rows=2)
+    cfg["sglang"].update(probe_capture_on_start=False, trace_ready_timeout=0)
+    cfg["on_error"] = "skip"
+
+    partial = False
+
+    async def handler(request):
+        if request.url.path == "/server_info":
+            return httpx.Response(200, json=_server_info_payload(cfg))
+        body = json.loads(request.content)
+        if partial and body["input_ids"][0] == 10:
+            folder = Path(cfg["sglang"]["trace_dir"]) / _extract_capture_id(body)
+            _write_trace_segment(folder, 0, "prefill", body["input_ids"])
+            _write_trace_segment(folder, 2, "verify", [1, 2, 3, 4])
+        return httpx.Response(
+            200,
+            json={"output_ids": [1, 2, 3, 4, 5], "meta_info": {"spec_verify_ct": 1}},
+        )
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: original(**kwargs, transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(RuntimeError, match="No SGLang capture"):
+        asyncio.run(generation.generate(cfg))
+    assert "capability unverified" in caplog.text
+    assert len(Path(cfg["output_path"] + ".errors.jsonl").read_text().splitlines()) == 2
+    partial = True
+    stats = asyncio.run(generation.generate(cfg))
+    assert stats["written"] == stats["failed"] == 1
+
+
+def test_recovery_never_retries_without_safe_loading(tmp_path, monkeypatch):
+    (tmp_path / "manifest.jsonl").write_text('{"path":"s.pt"}\n')
+    (tmp_path / "s.pt").touch()
+
+    def unsupported(*args, **kwargs):
+        assert kwargs["weights_only"] is True
+        raise TypeError("unsupported keyword")
+
+    monkeypatch.setattr(torch, "load", unsupported)
+    with pytest.raises(RuntimeError, match="weights_only=True"):
+        sglang_client.load_torch_shard_committed_ids(tmp_path)
+
+
+def test_sglang_worker_disk_error_aborts_under_skip(tmp_path, monkeypatch):
+    cfg = _make_sglang_config(tmp_path, num_rows=1)
+    cfg["on_error"] = "skip"
+
+    async def components(*args, **kwargs):
+        async def process(record):
+            raise OSError("disk full")
+
+        return process, None, set()
+
+    monkeypatch.setattr(generation, "_sglang_rollout_hidden_components", components)
+    with pytest.raises(OSError, match="disk full"):
+        asyncio.run(generation.generate(cfg))
+
+
+def test_probe_respects_advertised_context(tmp_path, monkeypatch):
+    cfg = _make_sglang_config(tmp_path)
+
+    async def handler(request):
+        assert request.url.path == "/server_info"
+        return httpx.Response(
+            200, json={**_server_info_payload(cfg), "context_length": 5}
+        )
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: original(**kwargs, transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(ValueError, match="context_length"):
+        asyncio.run(generation.generate(cfg))
+
+
+@pytest.mark.parametrize("key", ["block_size", "target_layer_ids"])
+@pytest.mark.parametrize("nested_null", [False, True])
+def test_capture_rejects_explicit_null_with_field_path(tmp_path, key, nested_null):
+    cfg = _make_sglang_config(tmp_path)["sglang"]
+    path = tmp_path / "draft/config.json"
+    raw = json.loads(path.read_text())
+    raw[key] = raw["dflash_config"][key]
+    owner = raw["dflash_config"] if nested_null else raw
+    field = f"dflash_config.{key}" if nested_null else key
+    owner[key] = None
+    path.write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match=rf"{field} is null.*{path}"):
+        generation._validate_sglang_rollout_config(cfg)
+    del owner[key]
+    path.write_text(json.dumps(raw))
+    generation._validate_sglang_rollout_config(cfg)
+
+
+@pytest.mark.parametrize("ids", [["A"], ["A", "A"], ["A", "B", "C"]])
+def test_resume_rejects_inconsistent_sidecar_ids(tmp_path, ids):
+    store = tmp_path / "store"
+    writer = sglang_client.TorchShardResumeWriter(store, max_samples_per_shard=2)
+    for sample_id in ("A", "B"):
+        writer.commit(_make_dummy_sample(sample_id), sample_id)
+    writer.close()
+    sidecar = tmp_path / "store.committed.jsonl"
+    row = json.loads(sidecar.read_text())
+    row["sample_ids"] = ids
+    sidecar.write_text(json.dumps(row) + "\n")
+    before = {p: p.read_bytes() for p in [sidecar, *store.iterdir()]}
+    with pytest.raises(ValueError, match="committed IDs.*shard_000000.pt"):
+        sglang_client.load_torch_shard_committed_ids(store)
+    assert all(p.read_bytes() == data for p, data in before.items())
+    sidecar.unlink()
+    assert sglang_client.load_torch_shard_committed_ids(store) == {"A", "B"}
+
+
+@pytest.mark.parametrize("case", ["path", "indexed", "mixed", "fallback"])
+def test_resume_rejects_duplicate_shard_or_sample(tmp_path, case):
+    store = tmp_path / "store"
+    writer = sglang_client.TorchShardResumeWriter(store, max_samples_per_shard=1)
+    for key in ("A", "A" if case == "fallback" else "B"):
+        writer.commit(_make_dummy_sample(key), key)
+    writer.close()
+    sidecar = tmp_path / "store.committed.jsonl"
+    first, second = map(json.loads, sidecar.read_text().splitlines())
+    if case == "fallback":
+        sidecar.unlink()
+    else:
+        rows = {
+            "path": [first, second, dict(second, sample_ids=["C"])],
+            "indexed": [first, dict(second, sample_ids=["A"])],
+            "mixed": [dict(first, sample_ids=["B"])],
+        }[case]
+        sidecar.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    with pytest.raises(ValueError, match="Duplicate.*shard_000001.pt"):
+        sglang_client.load_torch_shard_committed_ids(store)
+    assert all(p.read_bytes() == data for p, data in before.items())
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [[], {}, {"path": 1}, {"path": ""}, {"num_samples": True}, {"num_samples": 1.0}],
+)
+def test_resume_reports_invalid_manifest_entry(tmp_path, entry):
+    store = tmp_path / "store"
+    writer = sglang_client.TorchShardResumeWriter(store, max_samples_per_shard=1)
+    writer.commit(_make_dummy_sample("A"), "A")
+    writer.close()
+    manifest = store / "manifest.jsonl"
+    if "num_samples" in entry:
+        entry = {**json.loads(manifest.read_text()), **entry}
+    manifest.write_text("\n" + json.dumps(entry) + "\n")
+    with pytest.raises(ValueError, match="manifest.jsonl:2"):
+        sglang_client.load_torch_shard_committed_ids(store)
+
+
+@pytest.mark.parametrize("state", [[], {}, {"fingerprint": None}, {"fingerprint": ""}])
+def test_resume_reports_invalid_generation_state(tmp_path, state):
+    cfg = _make_sglang_config(tmp_path)
+    path = Path(cfg["output_path"] + ".generation.json")
+    path.write_text(json.dumps(state))
+    with pytest.raises(ValueError, match="generation.json"):
+        generation._check_resume_identity(cfg, Path(cfg["output_path"]))
+    assert json.loads(path.read_text()) == state
+
+
+@pytest.mark.parametrize("cancellations", [1, 2])
+def test_probe_cancellation_waits_for_trace_reader(
+    tmp_path, monkeypatch, cancellations
+):
+    import threading
+
+    cfg = _make_sglang_config(tmp_path)
+    contract = generation._validate_sglang_rollout_config(cfg["sglang"])["contract"]
+    pool = sglang_client.SGLangFeatureClientPool(
+        ["http://sgl-a"],
+        contract=contract,
+        max_inflight_requests=1,
+        per_endpoint_concurrency=1,
+        trace_dir=tmp_path,
+    )
+    release = threading.Event()
+    events = []
+
+    async def request(client, method, url, **kwargs):
+        body = (
+            _server_info_payload(cfg)
+            if method == "GET"
+            else {"output_ids": [1, 2], "meta_info": {"spec_verify_ct": 1}}
+        )
+        return httpx.Response(200, json=body, request=httpx.Request(method, url))
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+
+        def read(*, folder, **kwargs):
+            folder.mkdir()
+            loop.call_soon_threadsafe(started.set)
+            if release.wait(5) and folder.is_dir():
+                events.append("read")
+
+        cleanup = pool._cleanup_trace_folder
+
+        def record_cleanup(capture_id):
+            events.append("cleanup")
+            cleanup(capture_id)
+
+        monkeypatch.setattr(httpx.AsyncClient, "request", request)
+        monkeypatch.setattr(sglang_client, "_load_segments_with_wait", read)
+        monkeypatch.setattr(pool, "_cleanup_trace_folder", record_cleanup)
+        task = asyncio.create_task(pool.start())
+        try:
+            await asyncio.wait_for(started.wait(), timeout=3)
+            for _ in range(cancellations):
+                task.cancel()
+                # Deliver each cancellation in a separate event-loop turn.
+                await asyncio.sleep(0)
+            done, _ = await asyncio.wait({task}, timeout=0.1)
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=3)
+        assert not done
+        assert events == ["read", "cleanup"]
+        assert not pool.clients
+
+    asyncio.run(run())
+
+
+def test_probe_startup_cancel_during_client_close(tmp_path, monkeypatch):
+    cfg = _make_sglang_config(tmp_path)
+    contract = generation._validate_sglang_rollout_config(cfg["sglang"])["contract"]
+    pool = sglang_client.SGLangFeatureClientPool(
+        ["http://sgl-a"],
+        contract=contract,
+        max_inflight_requests=1,
+        per_endpoint_concurrency=1,
+        trace_dir=tmp_path,
+    )
+
+    async def fail(client, path):
+        raise RuntimeError("server_info failed")
+
+    async def run():
+        closing, release = asyncio.Event(), asyncio.Event()
+        close = httpx.AsyncClient.aclose
+
+        async def delayed_close(client):
+            closing.set()
+            await release.wait()
+            await close(client)
+
+        monkeypatch.setattr(httpx.AsyncClient, "get", fail)
+        monkeypatch.setattr(httpx.AsyncClient, "aclose", delayed_close)
+        task = asyncio.create_task(pool.start())
+        await asyncio.wait_for(closing.wait(), timeout=3)
+        client = pool.clients[0]
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=3)
+        assert client.is_closed and not pool.clients
+
+    asyncio.run(run())
+
+
+def test_resume_legacy_manifest_fallback_and_invalid_counts(tmp_path):
+    store = tmp_path / "store"
+    writer = sglang_client.TorchShardResumeWriter(store, max_samples_per_shard=1)
+    writer.commit(_make_dummy_sample("A"), "A")
+    writer.close()
+    manifest = store / "manifest.jsonl"
+    row = json.loads(manifest.read_text())
+    manifest.write_text(json.dumps(row) + "\n" + json.dumps(row) + "\n")
+    with pytest.raises(ValueError, match="Duplicate shard.*manifest.jsonl:2"):
+        sglang_client.load_torch_shard_committed_ids(store)
+    manifest.write_text(json.dumps({"path": row["path"]}) + "\n")
+    with pytest.raises(ValueError, match="num_samples.*manifest.jsonl:1"):
+        sglang_client.load_torch_shard_committed_ids(store)
+    (tmp_path / "store.committed.jsonl").unlink()
+    assert sglang_client.load_torch_shard_committed_ids(store) == {"A"}
+    manifest.write_text(json.dumps(dict(row, num_samples=2)) + "\n")
+    with pytest.raises(ValueError, match="sample count"):
+        sglang_client.load_torch_shard_committed_ids(store)

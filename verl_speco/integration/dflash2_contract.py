@@ -38,7 +38,7 @@ DFLASH2_RUNTIME_KEYS = (
 
 
 def _positive_int_or_none(value: Any) -> int | None:
-    if value is None or isinstance(value, bool):
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
         return None
     if isinstance(value, str) and value.strip().lower() in {"", "none", "null"}:
         return None

@@ -1003,3 +1003,74 @@ def test_default_rope_type_is_not_warned_about(caplog) -> None:
             {"rope_parameters": {"rope_theta": 1e7, "rope_type": "default"}}
         )
     assert caplog.text == ""
+
+
+def test_sglang_capture_semantics_checked_before_dflash2_training():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    backend = _dflash2_backend()
+    config = _tiny_dflash2_config()
+    item = {
+        "source": "standalone_sglang_dflash2_rollout",
+        "input_ids": torch.arange(8),
+        "hidden_states": torch.randn(8, 16),
+        "loss_mask": torch.ones(8),
+        "hidden_states_layout": "dflash_aux",
+        "target_layer_ids": [1, 3],
+    }
+
+    def preprocess(**changes):
+        return backend.preprocess_individual_items(
+            [{**item, **changes}], torch.device("cpu"), config
+        )
+
+    preprocess()  # Existing v1 shards have no block size or target width.
+    preprocess(block_size=4, target_hidden_size=8)
+    preprocess(source="other", block_size=8)
+    for field, value in (("target_layer_ids", [3, 1]), ("block_size", 8), ("target_hidden_size", 4)):
+        with pytest.raises(ValueError, match=field):
+            preprocess(**{field: value})
+
+
+@pytest.mark.parametrize("missing", ["target_layer_ids", "block_size"])
+def test_sglang_capture_requires_resolved_dflash2_config(missing):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    config = _tiny_dflash2_config()
+    setattr(config, missing, None)
+    item = {
+        "source": "standalone_sglang_dflash2_rollout",
+        "target_layer_ids": [1, 3],
+        "block_size": 4,
+    }
+    with pytest.raises(ValueError, match=f"DFlash2 training requires.*{missing}"):
+        _dflash2_backend().preprocess_individual_items([item], torch.device("cpu"), config)
+
+
+def test_plain_dflash_checks_capture_layers_and_width_without_conv_block():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.backends.dflash_trainer_backend import DFlashTrainerBackend
+    from verl_speco.models.dflash.configuration_dflash import DFlashConfig
+
+    settings = _dflash2_backend().config
+    settings.rollout.drafter.speculative_algorithm = "DFLASH"
+    backend = DFlashTrainerBackend(settings, None)
+    config = DFlashConfig(target_hidden_size=8, num_context_layers=2, target_layer_ids=[1, 3])
+    item = {
+        "source": "standalone_sglang_dflash2_rollout",
+        "input_ids": torch.arange(8),
+        "hidden_states": torch.randn(8, 16),
+        "loss_mask": torch.ones(8),
+        "hidden_states_layout": "dflash_aux",
+        "target_layer_ids": [1, 3],
+        "target_hidden_size": 8,
+        "block_size": 4,
+    }
+    device = torch.device("cpu")
+    backend.preprocess_individual_items([item], device, config)
+    for key, value in (("target_layer_ids", [3, 1]), ("target_hidden_size", 4)):
+        with pytest.raises(ValueError, match=key):
+            backend.preprocess_individual_items([{**item, key: value}], device, config)
+    config.target_layer_ids = None
+    backend.preprocess_individual_items([item], device, config)

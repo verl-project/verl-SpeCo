@@ -18,22 +18,23 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter, sleep
-from typing import Any, Mapping, TypeGuard
+from typing import Any, Coroutine, Mapping, TypeGuard
 from uuid import uuid4
 
 from verl_speco.integration.dflash2_contract import (
+    DFLASH2_RUNTIME_KEYS,
     dflash2_config_value,
     load_dflash_drafter_config,
-    resolve_dflash2_block_size,
     validate_dflash2_drafter_config,
-    validate_sglang_dflash2_block_size,
 )
 from verl_speco.producer.input_reader import SampleFilteredError
 from verl_speco.producer.metrics import ProducerDiagnostics
+from verl_speco.producer.target_config import resolve_num_hidden_layers_from_config
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,10 @@ TRACE_ID_PARAM = "speco_dflash2_trace_id"
 VALID_CAPTURE_MODES = ("trace_dir",)
 VALID_TRACE_DELIVERIES = ("custom_params", "rid")
 VALID_RS_FILTERS = ("off", "split_rows", "split_shadow")
+
+
+class MissingCaptureError(RuntimeError):
+    """A completed rollout produced no readable capture files."""
 
 
 class _TraceNotReadyError(RuntimeError):
@@ -60,6 +65,17 @@ class SGLangDFlash2Contract:
     target_hidden_size: int
     target_model_path: str
     draft_model_path: str
+
+    def capture_metadata(self) -> dict[str, Any]:
+        return {
+            "hidden_states_layout": "dflash_aux",
+            "target_layer_ids": list(self.target_layer_ids),
+            "block_size": self.block_size,
+            "target_hidden_size": self.target_hidden_size,
+        }
+
+    def probe_tokens(self, expected_rs_filter: str | None) -> int:
+        return self.block_size + 1 if expected_rs_filter is not None else 2
 
     @property
     def width(self) -> int:
@@ -101,7 +117,13 @@ def load_dflash2_contract(
         )
 
     target_raw = json.loads(target_config_path.read_text(encoding="utf-8"))
-    target_text = target_raw.get("text_config") or target_raw
+    if not isinstance(target_raw, dict):
+        raise ValueError(f"{target_config_path} must be a JSON object")
+    target_text = target_raw.get("text_config")
+    if target_text is None:
+        target_text = target_raw
+    if not isinstance(target_text, dict):
+        raise ValueError(f"text_config in {target_config_path} must be a JSON object")
     hidden_size = target_text.get("hidden_size")
     if not _is_nonneg_int(hidden_size) or hidden_size <= 0:
         raise ValueError(
@@ -120,17 +142,42 @@ def load_dflash2_contract(
         model_path_arg="sglang.draft_model_path",
     )
 
+    # External capture may read nested values first, unlike the online adapters.
+    nested = draft_raw.get("dflash_config") or {}
+    for key in ("target_layer_ids", "block_size"):
+        # Training only falls back to nested values for absent keys.
+        for scope, values in (("", draft_raw), ("dflash_config.", nested)):
+            if key in values and values[key] is None:
+                raise ValueError(
+                    f"{scope}{key} is null in {draft_config_path}. Remove the null field "
+                    "and keep a valid declaration, or set matching explicit values."
+                )
+        # Compare JSON types too: Python considers True == 1 and 4.0 == 4.
+        if (
+            key in draft_raw
+            and key in nested
+            and json.dumps(draft_raw[key]) != json.dumps(nested[key])
+        ):
+            raise ValueError(f"Conflicting {key} declarations in {draft_config_path}")
+    for key in DFLASH2_RUNTIME_KEYS:
+        value = dflash2_config_value(draft_raw, key)
+        if not _is_nonneg_int(value) or value == 0:
+            raise ValueError(f"{key} must be a positive integer in {draft_config_path}")
+
+    depth = resolve_num_hidden_layers_from_config(target_raw)
     layers = dflash2_config_value(draft_raw, "target_layer_ids")
     if (
         not isinstance(layers, list)
         or not layers
         or any(not _is_nonneg_int(layer_id) for layer_id in layers)
+        or len(set(layers)) != len(layers)
+        or (depth is not None and max(layers) >= depth)
     ):
         raise ValueError(
-            f"DFlash2 capture requires explicit non-negative integer target_layer_ids in {draft_config_path}"
+            f"DFlash2 capture requires unique in-range integer target_layer_ids in {draft_config_path}"
         )
-    block_size = resolve_dflash2_block_size({}, draft_raw)
-    if block_size is None or block_size <= 0:
+    block_size = dflash2_config_value(draft_raw, "block_size")
+    if not _is_nonneg_int(block_size) or block_size <= 0:
         raise ValueError(
             f"DFlash2 capture requires a positive integer block_size in {draft_config_path}"
         )
@@ -159,6 +206,19 @@ def validate_sglang_sampling(
         or max_new_tokens <= 0
     ):
         raise ValueError("sglang.sampling.max_new_tokens must be a positive integer")
+    for key in ("temperature", "top_p"):
+        value = normalized.get(key)
+        if value is None:
+            continue
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"sglang.sampling.{key} must be a finite number")
+        if key == "top_p" and not 0 < value <= 1:
+            raise ValueError("sglang.sampling.top_p must be in (0, 1]")
+        if key == "temperature" and value < 0:
+            raise ValueError("sglang.sampling.temperature must be non-negative")
+    top_k = normalized.get("top_k")
+    if top_k is not None and (type(top_k) is not int or (top_k != -1 and top_k <= 0)):
+        raise ValueError("sglang.sampling.top_k must be -1 or a positive integer")
     if expected_rs_filter is not None and expected_rs_filter not in VALID_RS_FILTERS:
         raise ValueError(
             f"sglang.expected_rs_filter must be one of {VALID_RS_FILTERS} or null, got {expected_rs_filter!r}"
@@ -170,7 +230,6 @@ def validate_sglang_sampling(
                 "to exercise DFlash2 verification"
             )
         temperature = normalized.get("temperature")
-        top_k = normalized.get("top_k")
         top_p = normalized.get("top_p")
         if temperature is None or float(temperature) <= 0 or top_k == 1:
             raise ValueError(
@@ -214,14 +273,11 @@ def validate_sglang_server_info(
             f"SGLang server must run speculative_algorithm=DFLASH, got {algorithm!r}"
         )
     draft_tokens = server.get("speculative_num_draft_tokens")
-    if not _is_nonneg_int(draft_tokens) or draft_tokens <= 0:
+    if not _is_nonneg_int(draft_tokens) or draft_tokens != contract.block_size:
         raise ValueError(
-            f"SGLang speculative_num_draft_tokens ({draft_tokens}) != drafter block_size ({contract.block_size})"
+            f"SGLang speculative_num_draft_tokens must be an integer matching "
+            f"drafter block_size={contract.block_size}, got {draft_tokens!r}"
         )
-    validate_sglang_dflash2_block_size(
-        {"training": {"dflash2_block_size": contract.block_size}},
-        draft_tokens,
-    )
     if capture_mode == "trace_dir":
         if not server.get("disable_radix_cache") or not server.get(
             "disable_overlap_schedule"
@@ -254,6 +310,8 @@ def _sorted_trace_segments(folder: Path) -> list[tuple[int, Path]]:
         return []
     entries: list[tuple[int, Path]] = []
     for path in folder.glob("*.pt"):
+        if not path.is_file():
+            raise ValueError(f"Expected a trace file at {path}")
         stem = path.stem
         if not stem or not stem.isascii() or not stem.isdigit():
             raise ValueError(
@@ -274,6 +332,7 @@ def _load_segments_once(
     contract: SGLangDFlash2Contract,
     expected_rs_filter: str | None,
     require_verify_segment: bool = False,
+    cache: dict[Path, tuple[int, int, int, Any]],
 ) -> tuple[list[Any], set[str], int, int]:
     """Read and validate one snapshot of a trace folder.
 
@@ -301,9 +360,20 @@ def _load_segments_once(
     observed_dtype: Any = None
 
     for stem_start, path in segment_entries:
+        if stem_start > offset:
+            raise _TraceNotReadyError(
+                f"Unexpected segment start {stem_start} != expected {offset} at {path}"
+                + (" (missing prefill prefix from offset 0)" if offset == 0 else "")
+            )
         try:
-            total_bytes += path.stat().st_size
-            part = torch.load(path, map_location="cpu", weights_only=True)
+            stat = path.stat()
+            total_bytes += stat.st_size
+            identity = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+            cached = cache.get(path)
+            if cached is not None and cached[:3] == identity:
+                part = cached[3]
+            else:
+                part = torch.load(path, map_location="cpu", weights_only=True)
         except FileNotFoundError as exc:
             raise _TraceNotReadyError(
                 f"Trace segment vanished while loading {path}", missing_files=True
@@ -331,10 +401,6 @@ def _load_segments_once(
         if start < offset:
             raise ValueError(
                 f"Overlapping segment start {start} < expected {offset} at {path}"
-            )
-        if start > offset:
-            raise _TraceNotReadyError(
-                f"Unexpected segment start {start} != expected {offset} at {path}"
             )
         if (
             ids is None
@@ -392,6 +458,9 @@ def _load_segments_once(
             raise ValueError(
                 f"Captured token_ids disagree with served sequence at {path}"
             )
+        # The hook publishes complete segments by atomic rename. Revalidate
+        # coverage on every poll, but deserialize unchanged segments only once.
+        cache[path] = (*identity, part)
         offset = end
 
     if len(observed_filters) != 1:
@@ -434,6 +503,7 @@ def _load_segments_with_wait(
     deadline = perf_counter() + timeout
     poll = max(0.005, float(trace_poll_interval))
     wait_time = 0.0
+    cache: dict[Path, tuple[int, int, int, Any]] = {}
 
     while True:
         try:
@@ -445,19 +515,37 @@ def _load_segments_with_wait(
                 contract=contract,
                 expected_rs_filter=expected_rs_filter,
                 require_verify_segment=require_verify_segment,
+                cache=cache,
             )
             return tensors, filters, total_bytes, verify_ct, wait_time
         except _TraceNotReadyError as exc:
             remaining = deadline - perf_counter()
             if remaining <= 0:
                 if exc.missing_files:
-                    raise RuntimeError(str(exc)) from None
+                    raise MissingCaptureError(str(exc)) from None
                 raise ValueError(str(exc)) from None
             sleep_for = min(poll, remaining)
             wait_started = perf_counter()
             sleep(sleep_for)
             wait_time += perf_counter() - wait_started
             poll = min(poll * 1.5, 0.1)
+
+
+async def _finish_probe_work(work: Coroutine[Any, Any, Any]) -> None:
+    """Defer repeated cancellation until the owned read or cleanup finishes."""
+    task = asyncio.create_task(work)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # Cancelling to_thread does not stop the filesystem thread. Keep the
+        # drain shielded too, and retrieve any late exception before re-raising.
+        drain = asyncio.gather(task, return_exceptions=True)
+        while not drain.done():
+            try:
+                await asyncio.shield(drain)
+            except asyncio.CancelledError:
+                continue
+        raise
 
 
 class SGLangFeatureClientPool:
@@ -593,11 +681,7 @@ class SGLangFeatureClientPool:
             for key, value in self.probe_sampling.items()
             if key in {"temperature", "top_k", "top_p"} and value is not None
         }
-        min_probe_tokens = (
-            max(2, self.contract.block_size + 1)
-            if self.expected_rs_filter is not None
-            else 2
-        )
+        min_probe_tokens = self.contract.probe_tokens(self.expected_rs_filter)
         sampling["max_new_tokens"] = min_probe_tokens
         sampling["ignore_eos"] = True
         payload = self._build_generate_payload(
@@ -627,7 +711,7 @@ class SGLangFeatureClientPool:
                     f"Startup probe ran {verify_rounds} verify rounds (expected >= 1)"
                 )
             served = probe_prompt + list(output_ids)
-            await asyncio.to_thread(
+            read = asyncio.to_thread(
                 _load_segments_with_wait,
                 folder=self.trace_dir / probe_id,
                 prompt_ids=probe_prompt,
@@ -639,6 +723,7 @@ class SGLangFeatureClientPool:
                 trace_poll_interval=0.02,
                 require_verify_segment=True,
             )
+            await _finish_probe_work(read)
         except Exception as exc:
             raise RuntimeError(
                 f"Startup capture probe failed for endpoint={endpoint} "
@@ -648,7 +733,9 @@ class SGLangFeatureClientPool:
                 f"and DFLASH2_FEATURE_TRACE_DIR maps to {self.trace_dir}."
             ) from exc
         finally:
-            await asyncio.to_thread(self._cleanup_trace_folder, probe_id)
+            await _finish_probe_work(
+                asyncio.to_thread(self._cleanup_trace_folder, probe_id)
+            )
 
     async def start(self) -> None:
         import httpx
@@ -684,26 +771,50 @@ class SGLangFeatureClientPool:
                 verify_server_paths=self.verify_server_paths,
             )
             if self.capture_mode == "trace_dir" and self.probe_capture_on_start:
+                context = info.get("context_length")
+                if (
+                    _is_nonneg_int(context)
+                    and context
+                    and (
+                        len(self.probe_prompt_ids)
+                        + self.contract.probe_tokens(self.expected_rs_filter)
+                        > context
+                    )
+                ):
+                    raise ValueError(
+                        f"sglang.probe_prompt_ids plus probe output exceed context_length={context} at {endpoint}"
+                    )
                 await self._probe_endpoint_capture(client, endpoint)
             return info
 
+        probes = [
+            asyncio.create_task(probe(client, endpoint))
+            for client, endpoint in zip(self.clients, self.endpoints)
+        ]
         try:
-            self.server_infos = list(
-                await asyncio.gather(
-                    *(
-                        probe(client, endpoint)
-                        for client, endpoint in zip(self.clients, self.endpoints)
-                    )
+            self.server_infos = list(await asyncio.gather(*probes))
+            if not self.probe_capture_on_start and any(
+                info.get("dflash2_feature_capture") is not True
+                for info in self.server_infos
+            ):
+                logger.warning(
+                    "SGLang capture capability unverified: startup probe disabled and server capability unknown"
                 )
-            )
             if self.probe_count > 0:
                 logger.info(
                     "SGLang startup capture probe passed on %d endpoint(s) (probes=%d)",
                     len(self.endpoints),
                     self.probe_count,
                 )
-        except Exception:
-            await self.close()
+        except BaseException:
+            for task in probes:
+                task.cancel()
+
+            async def drain_and_close() -> None:
+                await asyncio.gather(*probes, return_exceptions=True)
+                await self.close()
+
+            await _finish_probe_work(drain_and_close())
             raise
 
     async def close(self) -> None:
@@ -886,9 +997,8 @@ def read_and_validate_trace(
             "sample_id": sample_id,
             "sequence_no": int(sequence_no),
             "source": "standalone_sglang_dflash2_rollout",
-            "hidden_states_layout": "dflash_aux",
+            **contract.capture_metadata(),
             "hidden_dtype": str(rows.dtype).replace("torch.", ""),
-            "target_layer_ids": list(contract.target_layer_ids),
             "target_model_path": contract.target_model_path,
             "drafter_model_path": contract.draft_model_path,
             "request_id": response.capture_id,
@@ -1032,25 +1142,60 @@ def load_torch_shard_committed_ids(output: Path) -> set[str]:
     sidecar_by_shard: dict[str, list[str]] = {}
     if sidecar_path.exists():
         with sidecar_path.open(encoding="utf-8") as stream:
-            for line in stream:
+            for number, line in enumerate(stream, 1):
                 if not line.strip():
                     continue
                 row = json.loads(line)
-                shard_name = str(row.get("path") or "")
-                ids = row.get("sample_ids")
-                if shard_name and isinstance(ids, list):
-                    sidecar_by_shard[shard_name] = [str(item) for item in ids]
+                if (
+                    not isinstance(row, dict)
+                    or not isinstance(row.get("path"), str)
+                    or not row["path"]
+                    or not isinstance(row.get("sample_ids"), list)
+                    or not row["sample_ids"]
+                    or not all(isinstance(i, str) and i for i in row["sample_ids"])
+                ):
+                    raise ValueError(
+                        f"Invalid committed IDs at {sidecar_path}:{number}"
+                    )
+                if row["path"] in sidecar_by_shard:
+                    raise ValueError(
+                        f"Duplicate shard {row['path']} at {sidecar_path}:{number}"
+                    )
+                sidecar_by_shard[row["path"]] = row["sample_ids"]
 
-    committed_shards: list[str] = []
+    committed_shards: dict[str, int | None] = {}
     if manifest_path.exists():
         with manifest_path.open(encoding="utf-8") as stream:
-            for line in stream:
-                if line.strip():
-                    committed_shards.append(str(json.loads(line)["path"]))
+            for number, line in enumerate(stream, 1):
+                if not line.strip():
+                    continue
+                entry = json.loads(line)
+                name = entry.get("path") if isinstance(entry, dict) else None
+                if not isinstance(name, str) or not name:
+                    raise ValueError(f"Invalid shard path at {manifest_path}:{number}")
+                if name in committed_shards:
+                    raise ValueError(
+                        f"Duplicate shard {name} at {manifest_path}:{number}"
+                    )
+                count = entry.get("num_samples")
+                ids = sidecar_by_shard.get(name)
+                # A legacy path-only manifest can still recover from the shard.
+                if ids is not None or "num_samples" in entry:
+                    if not _is_nonneg_int(count) or count == 0:
+                        raise ValueError(
+                            f"Invalid num_samples at {manifest_path}:{number}"
+                        )
+                if ids is not None and (len(ids) != count or len(set(ids)) != len(ids)):
+                    raise ValueError(
+                        f"Inconsistent committed IDs for {name} in {sidecar_path}. "
+                        "Check the shard and manifest before rebuilding the index."
+                    )
+                committed_shards[name] = count
 
-    shard_set = set(committed_shards)
     missing_in_manifest = [
-        shard_name for shard_name in sidecar_by_shard if shard_name not in shard_set
+        shard_name
+        for shard_name in sidecar_by_shard
+        if shard_name not in committed_shards
     ]
     if missing_in_manifest:
         raise RuntimeError(
@@ -1062,14 +1207,17 @@ def load_torch_shard_committed_ids(output: Path) -> set[str]:
         return set()
 
     completed: set[str] = set()
-    for shard_name in committed_shards:
+    for shard_name, count in committed_shards.items():
         shard_path = output / shard_name
         if not shard_path.is_file():
             raise FileNotFoundError(
                 f"Committed torch_shard file missing during resume: {shard_path}"
             )
         if shard_name in sidecar_by_shard:
-            completed.update(sidecar_by_shard[shard_name])
+            ids = sidecar_by_shard[shard_name]
+            if not completed.isdisjoint(ids):
+                raise ValueError(f"Duplicate sample ID in {shard_name}")
+            completed.update(ids)
             continue
         try:
             payload = torch.load(shard_path, map_location="cpu", weights_only=True)
@@ -1078,8 +1226,13 @@ def load_torch_shard_committed_ids(output: Path) -> set[str]:
                 "Safe torch_shard resume requires PyTorch with torch.load(..., weights_only=True); "
                 f"refusing unrestricted pickle deserialization for {shard_path}"
             ) from exc
-        for sample in payload.get("samples") or []:
+        samples = payload.get("samples") or []
+        if count is not None and len(samples) != count:
+            raise ValueError(f"Inconsistent sample count for {shard_name}")
+        for sample in samples:
             sample_id = (sample.get("metadata") or {}).get("sample_id")
             if sample_id:
+                if str(sample_id) in completed:
+                    raise ValueError(f"Duplicate sample ID in {shard_name}")
                 completed.add(str(sample_id))
     return completed
