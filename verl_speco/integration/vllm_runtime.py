@@ -855,7 +855,19 @@ def _int_list_or_none(value: Any, field_name: str) -> list[int] | None:
         raise ValueError(f"{field_name} must contain only integers") from exc
 
 
+def _is_dflash_mla(config: Any) -> bool:
+    return _get_nested(config, ("draft_attn",), None) == "mla" and (
+        _get_nested(config, ("model_type",), None) == "dflash"
+        or _get_nested(config, ("speco_training_model_type",), None) == "dflash"
+        or _get_nested(config, ("speculators_model_type",), None) == "dflash"
+        or "DFlashMLATrainingModel"
+        in (_get_nested(config, ("architectures",), None) or [])
+    )
+
+
 def _is_mla_dspark(config: Any) -> bool:
+    if _is_dflash_mla(config):
+        return False
     return (
         _get_nested(config, ("draft_attn",), None) == "mla"
         or _get_nested(config, ("model_type",), None)
@@ -1166,6 +1178,10 @@ def _validate_vllm_dflash_drafter_config(
 
     architectures = config.get("architectures") or []
     algorithm = str(algorithm or "DFLASH").strip().upper()
+    if _is_dflash_mla(config):
+        raise UnsupportedDraftRuntime(
+            "DFlash MLA checkpoint is training-only; no vLLM runtime binding is available"
+        )
     if _is_mla_dspark(config):
         if algorithm != "DSPARK" or engine.lower() != "vllm":
             raise UnsupportedDraftRuntime("MLA drafts require the vLLM DSPARK method")

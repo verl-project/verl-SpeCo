@@ -143,6 +143,70 @@ def test_settings_default_hostname_is_non_empty() -> None:
     assert settings.local_hostname
 
 
+def test_mooncake_legacy_key_read():
+    class LegacyStore:
+        def get_sample(self, key, timeout=120.0):
+            assert key == "sample" and timeout == 7
+            return {"token_ids": torch.tensor([1, 2])}
+
+    store = MooncakeHiddenStatesStore(MooncakeStoreSettings())
+    store._store = LegacyStore()
+    payload, size = store.load({"handle": "sample"}, timeout=7)
+    assert payload["token_ids"].tolist() == [1, 2] and size == 16
+    with pytest.raises(ValueError, match="nonempty handle"):
+        store.load({"handle": ""})
+
+
+@pytest.mark.parametrize("manifest_api", [False, True])
+@pytest.mark.parametrize("fail_write", [False, True])
+def test_mooncake_publish_protocols_without_device(monkeypatch, manifest_api, fail_write):
+    import ast
+    import contextlib
+    import logging
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    path = Path(__file__).resolve().parents[2] / "verl_speco/mooncake_hidden_states_connector.py"
+    tree = ast.parse(path.read_text(encoding="utf8"))
+    helper = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_pending_store_reference")
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "SpecoMooncakeHiddenStatesConnector")
+    publish = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_publish_sample")
+    events = []
+    stream = SimpleNamespace(wait_event=lambda _: None, synchronize=lambda: events.append("synced"))
+    hidden = torch.arange(6).reshape(2, 3).float()
+    namespace = dict(Any=object, torch=torch, logger=logging.getLogger(__name__),
+        get_torch_device=lambda: SimpleNamespace(stream=lambda _: contextlib.nullcontext()),
+        _upstream_hs=SimpleNamespace(extract_from_kv_cache=lambda *a: hidden, assert_finite=lambda *a: None))
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[helper, publish], type_ignores=[])), str(path), "exec"), namespace)
+    empty_like = torch.empty_like
+    monkeypatch.setattr(torch, "empty_like", lambda x, **kw: empty_like(x, device="cpu"))
+    pending = SimpleNamespace(block_ids=[0], token_ids=torch.tensor([1, 2]), mooncake_key="sample", req_id="req")
+    reference = {"handle": "sample", "tensors": {}} if manifest_api else "sample"
+    if manifest_api:
+        pending.transfer_manifest = reference
+
+    class Store:
+        def put_sample(self, ref, tensors):
+            assert events == ["synced"] and ref == reference
+            torch.testing.assert_close(tensors["hidden_states"], hidden)
+            if fail_write:
+                raise RuntimeError("write failed")
+            events.append("written")
+
+        def put_error(self, ref, error):
+            assert ref == reference and error == "write failed"
+            events.append("error")
+
+    connector = SimpleNamespace(_kv_cache=hidden, _copy_stream=stream, _block_size=4, _store=Store())
+    if fail_write:
+        with pytest.raises(RuntimeError, match="write failed"):
+            namespace["_publish_sample"](connector, pending, object())
+        assert events == ["synced", "error"]
+    else:
+        namespace["_publish_sample"](connector, pending, object())
+        assert events == ["synced", "written"]
+
+
 def test_mooncake_store_load_and_release_round_trip() -> None:
     settings = MooncakeStoreSettings(master_server_address="10.0.0.1:50051")
     store = MooncakeHiddenStatesStore(settings)

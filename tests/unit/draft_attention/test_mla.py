@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import pytest
+import math
 
 torch = pytest.importorskip("torch")
 
@@ -277,9 +278,23 @@ def test_mla_attention_rejects_two_masks() -> None:
 
 @pytest.mark.parametrize("interleaved", [True, False])
 @pytest.mark.parametrize("q_rank", [8, None])
-def test_mla_reference_outputs_and_gradients(interleaved, q_rank):
+@pytest.mark.parametrize("yarn", [False, True])
+def test_mla_reference_outputs_and_gradients(interleaved, q_rank, yarn):
     """Reconstruct the unpadded attention and rotations without calling SDPA."""
-    attn = _tiny_attention(q_lora_rank=q_rank, rope_interleave=interleaved)
+    rope = (
+        dict(
+            rope_type="yarn",
+            factor=4.0,
+            original_max_position_embeddings=16,
+            attention_factor=1.25,
+            mscale_all_dim=1.0,
+        )
+        if yarn
+        else None
+    )
+    attn = _tiny_attention(
+        q_lora_rank=q_rank, rope_interleave=interleaved, rope_parameters=rope
+    )
     draft = torch.randn(2, 2, 16, requires_grad=True)
     context = torch.randn(2, 3, 16, requires_grad=True)
     positions = torch.tensor([[1, 3, 5, 7, 8], [2, 6, 8, 10, 11]])
@@ -290,13 +305,18 @@ def test_mla_reference_outputs_and_gradients(interleaved, q_rank):
 
     def rotate(x, pos):
         # x is [batch, sequence, heads, 4]. Pair adjacent or split-half channels.
-        phase = pos.float()[..., None, None] * torch.tensor([1.0, 0.01])
+        # For dim=4, base=10000, original context=16 and beta=32/1,
+        # YaRN's ramp is [0,1]. Only the second frequency is interpolated.
+        phase = pos.float()[..., None, None] * torch.tensor(
+            [1.0, 0.0025 if yarn else 0.01]
+        )
         if not interleaved:
             x = x[..., [0, 2, 1, 3]]
         pairs = torch.view_as_complex(x.contiguous().reshape(*x.shape[:-1], 2, 2))
         rotated = torch.view_as_real(
             pairs * torch.polar(torch.ones_like(phase), phase)
         ).flatten(-2)
+        rotated = rotated * (1.25 if yarn else 1.0)
         return rotated if interleaved else rotated[..., [0, 2, 1, 3]]
 
     q = (
@@ -317,7 +337,8 @@ def test_mla_reference_outputs_and_gradients(interleaved, q_rank):
         rotate(q_rot, positions[:, 3:]),
         rotate(k_rot.unsqueeze(2), positions).squeeze(2),
     )
-    weights = (scores / 8**0.5).masked_fill(~mask, -torch.inf).softmax(-1)
+    scale = (1 + 0.1 * math.log(4.0)) ** 2 if yarn else 1.0
+    weights = (scores * scale / 8**0.5).masked_fill(~mask, -torch.inf).softmax(-1)
     expected = attn.o_proj(torch.einsum("bhqk,bkhd->bqhd", weights, value).flatten(2))
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
     inputs = (draft, context, *attn.parameters())
@@ -407,13 +428,56 @@ def test_flex_and_dense_mla_agree(monkeypatch):
 
 
 def test_mla_not_available_to_other_drafters():
-    from verl_speco.models.dflash import DFlashConfig
     from verl_speco.models.dflash2 import DFlash2Config
     from verl_speco.models.domino import DominoConfig
 
-    for cls in (DFlashConfig, DFlash2Config, DominoConfig):
+    for cls in (DFlash2Config, DominoConfig):
         with pytest.raises(ValueError, match="unavailable"):
             cls(draft_attn="mla", **_MLA_DIMS)
+
+
+@pytest.mark.parametrize("preset", ["default", "glm5"])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_preset_flex_matches_dense(monkeypatch, preset, device):
+    from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+    from verl_speco.models.dflash.draft_attention.selection import MLA_PRESETS
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is required for compiled FlexAttention backward")
+    # PyTorch explicitly disallows FlexAttention backward on CPU. Compare real
+    # CPU forward; the CUDA case runs the generated forward/backward kernels.
+    if device == "cpu":
+        monkeypatch.setattr(
+            "verl_speco.models.dflash.draft_attention.mla.compile_friendly_flex_attention",
+            flex_attention,
+        )
+    config = {**MLA_PRESETS[preset], "q_lora_rank": 6, "kv_lora_rank": 4}
+    attention = _tiny_attention(**config).to(device)
+    hidden = torch.randn(1, 2, 16, device=device, requires_grad=True)
+    context = torch.randn(1, 3, 16, device=device, requires_grad=True)
+    positions = (
+        torch.tensor([[93, 94]], device=device),
+        torch.tensor([[80, 84, 90]], device=device),
+    )
+    mask = create_block_mask(lambda b, h, q, kv: kv != 1, 1, 1, 2, 5, device=device)
+    dense_mask = torch.tensor([True, False, True, True, True], device=device)[
+        None, None, None, :
+    ]
+    with torch.set_grad_enabled(device == "cuda"):
+        actual = attention(hidden, context, *positions, block_mask=mask)
+        expected = attention(
+            hidden, context, *positions, dense_attention_mask=dense_mask
+        )
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
+    if device == "cuda":
+        inputs = (hidden, context, *attention.parameters())
+        gradient = torch.randn_like(expected)
+        torch.testing.assert_close(
+            torch.autograd.grad(actual, inputs, gradient),
+            torch.autograd.grad(expected, inputs, gradient),
+            atol=1e-5,
+            rtol=1e-4,
+        )
 
 
 def test_nested_legacy_mla_checkpoint_restores_weights():

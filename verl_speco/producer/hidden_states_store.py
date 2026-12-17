@@ -611,7 +611,20 @@ class MooncakeHiddenStatesStore(HiddenStatesStore):
                 "alone lacks the tensor layout get_sample decodes payloads with"
             )
         store = self._ensure_store()
-        payload = dict(store.get_sample(dict(reference), timeout=timeout))
+        # Older hs_connectors reads key:meta to discover tensor layout;
+        # newer versions require the full packed manifest from the response.
+        # Select before issuing IO; never retry a failed read with another
+        # protocol, which would hide real integrity/timeout errors.
+        import inspect
+
+        first_parameter = next(iter(inspect.signature(store.get_sample).parameters))
+        if first_parameter == "key":
+            store_reference = reference.get("handle")
+            if not isinstance(store_reference, str) or not store_reference:
+                raise ValueError("Mooncake key-based API requires a nonempty handle")
+        else:
+            store_reference = dict(reference)
+        payload = dict(store.get_sample(store_reference, timeout=timeout))
         byte_size = sum(
             int(tensor.numel()) * int(tensor.element_size())
             for tensor in payload.values()

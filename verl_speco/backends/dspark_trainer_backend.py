@@ -116,6 +116,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
         target_hidden_clip_value: Optional[float] = None,
         response_window_sampling: bool = False,
         rolling_rollout_windows: bool = False,
+        force_dense_attention: bool = False,
     ):
         super().__init__(
             draft_model=draft_model,
@@ -135,6 +136,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
             lk_loss_type=lk_loss_type,
             lk_hybrid_eta=lk_hybrid_eta,
         )
+        self.force_dense_attention = force_dense_attention
         self.response_window_sampling = (
             response_window_sampling or rolling_rollout_windows
         )
@@ -974,6 +976,23 @@ class DSparkTrainingModel(DFlashTrainingModel):
         context_position_ids, draft_position_ids = self._create_position_ids(
             anchor_positions, seq_len
         )
+        if getattr(self.draft_model.config, "draft_attn", None) == "mamba2_block":
+            if document_ids is not None or getattr(
+                self, "response_window_sampling", False
+            ):
+                raise ValueError(
+                    "mamba2_block requires unpacked data without response windows"
+                )
+            if self.block_size != self.draft_model.config.block_size:
+                raise ValueError("mamba2_block block_size must match checkpoint")
+            return self.draft_model(
+                draft_input_ids=None,
+                context_feature=context_feature,
+                draft_position_ids=draft_position_ids,
+                context_position_ids=context_position_ids,
+                noise_embedding=noise_embedding,
+                block_layout=(anchor_positions, block_keep_mask),
+            )
         windows = _resolve_sliding_windows(self.draft_model.config)
         if getattr(self, "response_window_sampling", False):
             # The bound applies independently to each anchor and each layer.
@@ -991,6 +1010,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
             device=device,
             windows=windows,
             document_ids=document_ids,
+            force_dense=getattr(self, "force_dense_attention", False),
         )
 
         return self.draft_model(

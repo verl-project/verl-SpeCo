@@ -4,7 +4,9 @@
 
 import torch
 
+from verl_speco.backends.dflash_trainer_backend import DFlashTrainingModel
 from verl_speco.backends.dspark_trainer_backend import DSparkTrainingModel
+from verl_speco.models.dflash import DFlashConfig, DFlashDraftModel
 from verl_speco.models.dflash.draft_attention import (
     inspect_target_attention,
     select_draft_attention,
@@ -12,7 +14,7 @@ from verl_speco.models.dflash.draft_attention import (
 from verl_speco.models.dspark import DSparkConfig, DSparkDraftModel
 
 
-def make_mla_training_model(shape="tiny", confidence=True):
+def make_mla_training_model(shape="tiny", confidence=True, algorithm="dspark"):
     if shape == "tiny":
         dims = dict(
             q_lora_rank=8,
@@ -36,11 +38,22 @@ def make_mla_training_model(shape="tiny", confidence=True):
         dims = select_draft_attention(
             inspect_target_attention(target), draft_model="dspark", mode="target"
         ).config_kwargs
-    config = DSparkConfig(
+    config_cls = DSparkConfig if algorithm == "dspark" else DFlashConfig
+    head_options = (
+        dict(
+            markov_rank=4,
+            markov_head_type="vanilla",
+            enable_confidence_head=confidence,
+            confidence_head_alpha=0.2 if confidence else 0.0,
+            confidence_head_with_markov=True,
+        )
+        if algorithm == "dspark"
+        else {}
+    )
+    config = config_cls(
         draft_attn="mla",
         block_size=2,
         num_anchors=2,
-        confidence_head_alpha=0.2 if confidence else 0.0,
         hidden_size=8,
         intermediate_size=16,
         num_hidden_layers=1,
@@ -53,17 +66,21 @@ def make_mla_training_model(shape="tiny", confidence=True):
         target_layer_ids=[1],
         mask_token_id=15,
         max_position_embeddings=32,
-        markov_rank=4,
-        markov_head_type="vanilla",
-        enable_confidence_head=confidence,
-        confidence_head_with_markov=True,
+        **head_options,
         **dims,
     )
-    return wrap_mla_draft(DSparkDraftModel(config))
+    model_cls = DSparkDraftModel if algorithm == "dspark" else DFlashDraftModel
+    return wrap_mla_draft(model_cls(config))
 
 
 def wrap_mla_draft(draft):
     draft.freeze_embedding()
+    if draft.config.model_type == "dflash":
+        return DFlashTrainingModel(
+            draft,
+            block_size=draft.config.block_size,
+            num_anchors=draft.config.num_anchors,
+        )
     return DSparkTrainingModel(
         draft_model=draft,
         block_size=draft.config.block_size,

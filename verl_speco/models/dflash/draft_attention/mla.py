@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""DSpark MLA training attention adapted from verl-project/verl-SpeCo#162."""
+"""SpeCo MLA training attention adapted from verl-project/verl-SpeCo#162."""
 
 from copy import deepcopy
 from typing import Optional
@@ -38,7 +38,7 @@ from .profile import TargetAttentionProfile, read_field
 class MLAAttentionKind:
     name = "mla"
     target_attention_types = ("mla",)
-    draft_models = frozenset({"dspark"})
+    draft_models = frozenset({"dflash", "dspark"})
     defaults = {
         "q_lora_rank": 1536,
         "kv_lora_rank": 512,
@@ -78,8 +78,6 @@ class MLAAttentionKind:
             or len(ids) != config.get("num_context_layers", len(ids))
         ):
             raise ValueError("MLA target_layer_ids must match num_context_layers")
-        if config.get("markov_head_type", "vanilla") != "vanilla":
-            raise ValueError("MLA serving requires the vanilla Markov head")
         if config.get("rope_interleave", True) is not True:
             raise ValueError("MLA serving requires interleaved RoPE")
 

@@ -242,6 +242,7 @@ def build_dflash_attention_masks(
     device: torch.device,
     windows: list[int | None],
     document_ids: torch.Tensor | None = None,
+    force_dense: bool = False,
 ):
     """Build the attention masks shared by the DFlash-family training models.
 
@@ -253,7 +254,7 @@ def build_dflash_attention_masks(
     draft_len = num_blocks * block_size
 
     def build(window: int | None):
-        if device.type == "cuda":
+        if device.type == "cuda" and not force_dense:
             block_mask = compile_friendly_create_block_mask(
                 mask_mod=_create_dflash_mask_mod(
                     anchor_positions,
@@ -1401,30 +1402,79 @@ class DFlashTrainerBackend:
             get_draft_attention,
         )
 
+        explicit = self._read_draft_option(training_cfg, "draft_attn")
         mode = self._read_draft_option(training_cfg, "target_aware_attn")
         window = self._read_draft_option(training_cfg, "sliding_window")
         text = getattr(target_hf_config, "text_config", None) or target_hf_config
-        # The default path reads only the legacy scalar GQA dimensions.
-        # Per-layer inspection is opt-in, including structural validation.
-        if mode is None:
-            profile = inspect_target_attention(
-                {
-                    "num_hidden_layers": 1,
-                    "num_attention_heads": text.num_attention_heads,
-                    "num_key_value_heads": getattr(text, "num_key_value_heads", None),
-                    "head_dim": getattr(text, "head_dim", None),
-                    "qk_rope_head_dim": getattr(text, "qk_rope_head_dim", None),
-                }
-            )
-        else:
-            profile = inspect_target_attention(text)
-        spec = select_draft_attention(profile, mode=mode, draft_model=self.model_type)
+        # Only deprecated target matching scans the target's layer labels.
+        # Explicit MLA uses its own preset, including its own rotary width.
+        dimensions = {
+            "num_hidden_layers": 1,
+            "num_attention_heads": text.num_attention_heads,
+        }
+        for name in ("num_key_value_heads", "head_dim", "qk_rope_head_dim"):
+            value = getattr(text, name, None)
+            if isinstance(value, (list, tuple)):
+                value = None
+            dimensions[name] = value
+        kv_override = self._read_draft_option(training_cfg, "num_key_value_heads")
+        if kv_override is not None and explicit != "mla":
+            dimensions["num_key_value_heads"] = kv_override
+        profile = inspect_target_attention(dimensions)
+        if explicit is None and mode is not None:
+            try:
+                profile = inspect_target_attention(text)
+            except ValueError as exc:
+                logger.warning(
+                    "Cannot inspect legacy target attention: %s. Using scalar draft dimensions",
+                    exc,
+                )
+        options = {
+            name: self._read_draft_option(training_cfg, name)
+            for name in ("mla_preset", "mla_q_lora_rank", "mla_kv_lora_rank")
+        }
+        spec = select_draft_attention(
+            profile,
+            mode=mode,
+            draft_attn=explicit,
+            draft_model=self.model_type,
+            **options,
+        )
         kwargs = dict(spec.config_kwargs)
         if spec.name == "gqa":
             # These variants have always inferred head_dim from the draft width.
             if self.model_type in ("dflash2", "domino"):
                 kwargs.pop("head_dim", None)
+            if kv_override is not None:
+                from verl_speco.models.dflash.draft_attention.base import (
+                    positive_dimension,
+                )
+
+                kv = positive_dimension("num_key_value_heads", kv_override)
+                if text.num_attention_heads % kv:
+                    raise ValueError(
+                        "num_key_value_heads must divide num_attention_heads"
+                    )
+                kwargs["num_key_value_heads"] = kv
         kwargs.update(get_draft_attention(spec.name).window_config(window, num_layers))
+        sources = {
+            name: next(
+                (
+                    f"{prefix}_{name}"
+                    for prefix in self._key_prefixes
+                    if training_cfg.get(f"{prefix}_{name}") is not None
+                ),
+                "default",
+            )
+            for name in ("draft_attn", "target_aware_attn", *options)
+        }
+        logger.info(
+            "Resolved %s draft attention=%s params=%s sources=%s",
+            self.model_type,
+            spec.name,
+            kwargs,
+            sources,
+        )
         return dict(
             draft_attn=spec.name,
             rope_theta=resolve_rope_theta(text, warn_unscaled=spec.name == "gqa"),
@@ -1435,7 +1485,15 @@ class DFlashTrainerBackend:
         training = self.config.rollout.drafter.training
         ignored = [
             name
-            for name in ("target_aware_attn", "sliding_window")
+            for name in (
+                "draft_attn",
+                "target_aware_attn",
+                "sliding_window",
+                "num_key_value_heads",
+                "mla_preset",
+                "mla_q_lora_rank",
+                "mla_kv_lora_rank",
+            )
             if self._read_draft_option(training, name) is not None
         ]
         if ignored:
@@ -1464,8 +1522,13 @@ class DFlashTrainerBackend:
             except UnsupportedDraftRuntime as exc:
                 logger.warning("Training only: %s", exc)
             return
+        if kind == "mamba2_block":
+            raise UnsupportedDraftRuntime("mamba2_block requires standalone training")
         if kind == "gqa" and (
-            self._read_draft_option(training, "target_aware_attn") is None
+            (
+                self._read_draft_option(training, "target_aware_attn") is None
+                and self._read_draft_option(training, "draft_attn") is None
+            )
             or getattr(config, "_source_checkpoint_config", None) is not None
         ):
             return
@@ -1475,7 +1538,9 @@ class DFlashTrainerBackend:
             validate_runtime(self.model_type, config.to_dict(), platform, probe=True)
         if kind == "mla":
             if getattr(rollout, "name", "vllm") != "vllm":
-                raise UnsupportedDraftRuntime("DSpark MLA requires vLLM-Ascend")
+                raise UnsupportedDraftRuntime(
+                    f"{self.model_type} MLA requires a vLLM runtime binding"
+                )
             validate_runtime(self.model_type, config.to_dict(), platform, probe=True)
             text = getattr(target_hf_config, "text_config", None) or target_hf_config
             baseline = dict(
@@ -1783,6 +1848,27 @@ class DFlashTrainerBackend:
         self._validate_normalized_state(draft_model, normalized_state, model_path)
 
         model_state = draft_model.state_dict()
+        if getattr(draft_model.config, "draft_attn", None) == "mla":
+            # Never silently resume an MLA backbone with random/mismatched
+            # projections. Embedding is intentionally supplied by the target.
+            required = {
+                key
+                for key in model_state
+                if not key.startswith(("embed_tokens.", "confidence_head."))
+            }
+            invalid = sorted(
+                key
+                for key in model_state
+                if (key in required and key not in normalized_state)
+                or (
+                    key in normalized_state
+                    and normalized_state[key].shape != model_state[key].shape
+                )
+            )
+            if invalid:
+                raise ValueError(
+                    f"Invalid MLA checkpoint tensors in {model_path}: {invalid}"
+                )
         filtered_state: dict[str, torch.Tensor] = {}
         unexpected = []
         mismatched = []

@@ -97,13 +97,13 @@ def test_mla_cpu_two_ranks_match_single_process(strategy):
         assert parameter_error < 1e-5
 
 
-def _mla_training_worker(rank, port, strategy, confidence, results):
+def _mla_training_worker(rank, port, strategy, confidence, results, algorithm="dspark"):
     from mla_test_utils import make_mla_training_model, mla_training_inputs
 
     torch.set_num_threads(1)
     with gloo_process_group(rank, f"tcp://127.0.0.1:{port}", timeout=60):
         torch.manual_seed(101)
-        raw = make_mla_training_model(confidence=confidence)
+        raw = make_mla_training_model(confidence=confidence, algorithm=algorithm)
         reference = deepcopy(raw)
         if strategy == "ddp":
             model = torch.nn.parallel.DistributedDataParallel(
@@ -173,6 +173,19 @@ def test_mla_full_training_zero_supervision_rank(strategy, confidence):
     rows = collect_gloo_workers(
         _mla_training_worker,
         lambda rank, port, results: (rank, port, strategy, confidence, results),
+        timeout=120,
+    )
+    for _, gradient_error, parameter_error in rows:
+        assert gradient_error < 1e-5
+        assert parameter_error < 1e-5
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="Gloo is unavailable")
+@pytest.mark.parametrize("strategy", ["ddp", "fsdp2"])
+def test_dflash_mla_training_zero_supervision_rank(strategy):
+    rows = collect_gloo_workers(
+        _mla_training_worker,
+        lambda rank, port, results: (rank, port, strategy, False, results, "dflash"),
         timeout=120,
     )
     for _, gradient_error, parameter_error in rows:

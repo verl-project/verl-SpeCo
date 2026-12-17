@@ -270,6 +270,7 @@ class DFlashDecoderLayer(nn.Module):
         context_position_ids: torch.Tensor,
         block_mask=None,
         dense_attention_mask: Optional[torch.Tensor] = None,
+        block_layout=None,
     ) -> torch.Tensor:
         residual = draft_hidden
         draft_hidden = self.input_layernorm(draft_hidden)
@@ -283,6 +284,7 @@ class DFlashDecoderLayer(nn.Module):
             context_position_ids=context_position_ids,
             block_mask=block_mask,
             dense_attention_mask=dense_attention_mask,
+            **({"block_layout": block_layout} if block_layout is not None else {}),
         )
         if attention_kernel is not None:
             draft_hidden = self.attention_conv.finish(draft_hidden, attention_kernel)
@@ -381,6 +383,7 @@ class DFlashDraftModel(PreTrainedModel):
         block_mask=None,
         dense_attention_mask: Optional[torch.Tensor] = None,
         noise_embedding: Optional[torch.Tensor] = None,
+        block_layout=None,
     ) -> torch.Tensor:
         if noise_embedding is not None:
             draft_hidden = noise_embedding.to(context_feature.dtype)
@@ -405,6 +408,7 @@ class DFlashDraftModel(PreTrainedModel):
                     if dense_masks is not None
                     else dense_attention_mask
                 ),
+                **({"block_layout": block_layout} if block_layout is not None else {}),
             )
         return self.norm(draft_hidden)
 

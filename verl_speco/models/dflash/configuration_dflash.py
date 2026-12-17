@@ -169,7 +169,9 @@ class DFlashConfig(PretrainedConfig):
         self.num_context_layers = num_context_layers
         self.target_hidden_size = target_hidden_size
         self.target_num_hidden_layers = target_num_hidden_layers
-        self.target_layer_ids = target_layer_ids
+        self.target_layer_ids = (
+            list(target_layer_ids) if target_layer_ids is not None else None
+        )
         self.mask_token_id = mask_token_id
         self.sliding_window = (
             int(sliding_window) if sliding_window is not None else None
@@ -191,6 +193,20 @@ class DFlashConfig(PretrainedConfig):
         self.layer_types = layer_types
         if type(self)._uses_dflash_attention:
             kind.validate(self)
+            if type(self).model_type == "dflash" and kind.name == "mla":
+                # Training is supported independently of a serving binding.
+                self.architectures = ["DFlashMLATrainingModel"]
+
+    def to_dict(self):
+        config = super().to_dict()
+        if (
+            type(self).model_type == "dflash"
+            and getattr(self, "draft_attn", None) == "mla"
+        ):
+            # HF save_pretrained replaces architectures with the Python model
+            # class name. Keep this unbound training checkpoint unambiguous.
+            config["architectures"] = ["DFlashMLATrainingModel"]
+        return config
 
     @classmethod
     def from_dflash_pretrained(cls, model_path: str):

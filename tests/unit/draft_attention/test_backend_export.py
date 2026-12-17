@@ -87,8 +87,11 @@ def test_fallback_and_per_model_options(cls):
     assert cfg.draft_attn == "gqa"
     assert cfg.sliding_window == 32
     assert cfg.layer_types == ["sliding_attention"] * cfg.num_hidden_layers
-    with pytest.raises(ValueError, match="unavailable|sliding_window"):
-        b._build_fallback_config(glm())
+    if cls in (DFlashTrainerBackend, DSparkTrainerBackend):
+        with pytest.raises(ValueError, match="sliding_window"):
+            b._build_fallback_config(glm())
+    else:
+        assert b._build_fallback_config(glm()).draft_attn == "gqa"
 
 
 def test_dspark_precedence_and_checkpoint_warning(caplog):
@@ -145,16 +148,19 @@ def test_export_failure_preserves_training_checkpoint(tmp_path, caplog):
     model.save_pretrained(tmp_path, state_dict=state)
     before = (tmp_path / "config.json").read_bytes()
     (tmp_path / "metadata.json").write_text('{"complete":false}')
-    with pytest.raises(UnsupportedDraftRuntime, match="No vllm binding"):
-        _finalize_standalone_checkpoint_files(
-            SimpleNamespace(config=b.config, backend=b),
-            str(tmp_path),
-            consumed_snapshot=None,
-            step=2,
-            input_path=None,
-        )
+    _finalize_standalone_checkpoint_files(
+        SimpleNamespace(config=b.config, backend=b),
+        str(tmp_path),
+        consumed_snapshot=None,
+        step=2,
+        input_path=None,
+    )
     assert (tmp_path / "config.json").read_bytes() == before
     assert json.loads((tmp_path / "metadata.json").read_text())["complete"] is True
+    assert (
+        json.loads((tmp_path / "runtime_export.json").read_text())["status"]
+        == "training_only"
+    )
 
 
 def test_cotrain_uses_local_platform(monkeypatch):

@@ -475,8 +475,24 @@ actor_rollout_ref:
         dflash_front_position_count: 0
         dflash_hard_sample_ratio: 0.0
         dflash_hidden_size: null
-        # From scratch only. null keeps GQA, target follows supported layers,
-        # mla explicitly selects DSpark MLA. Model-specific values take precedence.
+        # From scratch only. Explicit draft choice, independent of target type.
+        # null defaults to GQA. Algorithm prefix overrides shared dflash values.
+        # MLA training: DFlash / DSpark. mamba2_block: DSpark standalone only.
+        dflash_draft_attn: null
+        dspark_draft_attn: null
+        dflash2_draft_attn: null
+        domino_draft_attn: null
+        dflash_mla_preset: null  # default (1536/512), glm5 (2048/512)
+        dspark_mla_preset: null
+        dflash_mla_q_lora_rank: null
+        dspark_mla_q_lora_rank: null
+        dflash_mla_kv_lora_rank: null
+        dspark_mla_kv_lora_rank: null
+        dflash_num_key_value_heads: null
+        dspark_num_key_value_heads: null
+        dflash2_num_key_value_heads: null
+        domino_num_key_value_heads: null
+        # Deprecated compatibility aliases. New draft_attn fields win.
         dflash_target_aware_attn: null
         dspark_target_aware_attn: null
         dflash2_target_aware_attn: null

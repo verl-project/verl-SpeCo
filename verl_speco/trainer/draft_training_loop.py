@@ -394,7 +394,19 @@ def _acquire_checkpoint_directory_across_ranks(directory, enabled, *, rank, devi
     return lease
 
 
+_SCRATCH_ATTENTION_RECIPE_KEYS = tuple(
+    f"{model}_{option}"
+    for model in ("dflash", "dspark", "dflash2", "domino")
+    for option in (
+        "draft_attn",
+        "mla_preset",
+        "mla_q_lora_rank",
+        "mla_kv_lora_rank",
+        "num_key_value_heads",
+    )
+)
 _OPTIONAL_ATTENTION_RECIPE_KEYS = (
+    *_SCRATCH_ATTENTION_RECIPE_KEYS,
     "dflash_target_aware_attn",
     "dspark_target_aware_attn",
     "dflash2_target_aware_attn",
@@ -660,7 +672,11 @@ def _validate_resume_training_plan(
                 if any(
                     key in settings and settings[key] is None
                     for key in _OPTIONAL_ATTENTION_RECIPE_KEYS
-                ):
+                ) or any(key in settings for key in _SCRATCH_ATTENTION_RECIPE_KEYS):
+                    # Resume always loads the checkpoint topology. These scratch
+                    # options have already been ignored by the model loader.
+                    for key in _SCRATCH_ATTENTION_RECIPE_KEYS:
+                        settings.pop(key, None)
                     for key in _OPTIONAL_ATTENTION_RECIPE_KEYS:
                         if settings.get(key) is None:
                             settings.pop(key, None)
@@ -3069,8 +3085,25 @@ def _finalize_standalone_checkpoint_files(
         _rewrite_standalone_block_runtime_config(trainer, checkpoint_path)
     except UnsupportedDraftRuntime as exc:
         # A capability mismatch leaves the original training config and weights
-        # intact. Finish the resume transaction before reporting export failure.
+        # intact. Standalone training must not require a serving engine.
         export_error = exc
+        logger.warning("Saved training checkpoint without runtime export: %s", exc)
+    from verl_speco.trainer.checkpoint import atomic_write_json
+
+    if getattr(getattr(trainer, "backend", None), "model_type", None) in {
+        "dflash",
+        "dspark",
+        "dflash2",
+        "domino",
+    }:
+        atomic_write_json(
+            os.path.join(checkpoint_path, "runtime_export.json"),
+            {
+                "status": "training_only" if export_error else "exported",
+                "inference_verified": False,
+                "reason": str(export_error) if export_error else None,
+            },
+        )
     lease_snapshot = None
     provider = getattr(trainer, "_standalone_lease_snapshot_provider", None)
     if provider is not None:
@@ -3120,8 +3153,6 @@ def _finalize_standalone_checkpoint_files(
             require_resume=input_path is not None and consumed_snapshot is not None,
         )
     _set_standalone_checkpoint_complete(checkpoint_path, complete=True)
-    if export_error is not None:
-        raise export_error
     if retention_keep:
         from verl_speco.trainer.checkpoint import retire_standalone_checkpoints
 

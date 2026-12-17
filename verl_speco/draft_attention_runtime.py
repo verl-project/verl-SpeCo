@@ -158,6 +158,12 @@ def validate_runtime(model, config, platform, *, probe=False):
 
     try:
         get_draft_attention(kind).validate_serving(config)
+        if (
+            model == "dspark"
+            and kind == "mla"
+            and config.get("markov_head_type", "vanilla") != "vanilla"
+        ):
+            raise ValueError("DSpark MLA serving requires the vanilla Markov head")
     except ValueError as exc:
         raise UnsupportedDraftRuntime(str(exc)) from exc
     if probe:

@@ -89,6 +89,16 @@ def _probe_write(line: str) -> None:
             pass
 
 
+def _pending_store_reference(pending: Any) -> Any:
+    manifest = getattr(pending, "transfer_manifest", None)
+    if manifest is not None:
+        return manifest
+    key = getattr(pending, "mooncake_key", None)
+    if not isinstance(key, str) or not key:
+        raise ValueError("PendingSave has neither transfer_manifest nor mooncake_key")
+    return key
+
+
 class SpecoMooncakeHiddenStatesConnector(_UpstreamMooncakeHiddenStatesConnector):
     """Mooncake hidden-state connector with rank-0-only completion tracking."""
 
@@ -180,19 +190,18 @@ class SpecoMooncakeHiddenStatesConnector(_UpstreamMooncakeHiddenStatesConnector)
             # Wait for the DtoH copy to complete before handing data to the store.
             copy_stream.synchronize()
 
-            # The hs_connectors store API takes the transfer manifest, not the
-            # bare key: put_sample reads the packed layout (tensors,
-            # metadata.total_aligned_bytes) from it, matching the upstream
-            # connector this wrapper overrides.
+            # hs_connectors has both manifest-based and older key-based APIs.
+            # PendingSave is created by that same upstream connector, so its
+            # fields identify the matching write protocol.
             self._store.put_sample(
-                pending.transfer_manifest,
+                _pending_store_reference(pending),
                 {"hidden_states": pinned_hs, "token_ids": pending.token_ids},
             )
         except Exception as exc:
             try:
                 # Store error marker instead of the sample, so consumer can
                 # re-request.
-                self._store.put_error(pending.transfer_manifest, str(exc))
+                self._store.put_error(_pending_store_reference(pending), str(exc))
             except Exception:
                 logger.exception(
                     "Failed to publish Mooncake error marker for %s",

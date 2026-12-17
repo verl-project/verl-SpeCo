@@ -79,6 +79,12 @@ start_vllm() {
     shift 3
     local kv_transfer_config
     kv_transfer_config=$(printf '{"kv_connector":"ExampleHiddenStatesConnector","kv_role":"kv_producer","kv_connector_extra_config":{"shared_storage_path":"%s","use_synchronization_lock":true}}' "${hidden_states_dir}")
+    if [[ "${SPECO_VLLM_HIDDEN_STATES_STORE:-file}" == mooncake ]]; then
+        # Share connector/settings resolution with the training launcher so the
+        # separately managed teacher uses exactly the same Mooncake protocol.
+        kv_transfer_config=$("${PYTHON_BIN:-python3}" -c \
+            'import json, os; from verl_speco.standalone_tq_training_launcher import _vllm_kv_transfer_config; print(json.dumps(_vllm_kv_transfer_config(os.environ)))')
+    fi
     env "${DEVICE_ENV}=${devices}" vllm serve "${MODEL_PATH}" \
         --host "${VLLM_HOST}" \
         --port "${port}" \
