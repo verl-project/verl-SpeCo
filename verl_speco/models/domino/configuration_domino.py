@@ -15,8 +15,28 @@ from __future__ import annotations
 
 import json
 import os
+from copy import deepcopy
 
+from verl_speco.checkpoint_metadata import (
+    sync_eagle_aux_layer_ids,
+    validate_loss_recipe_value,
+)
 from verl_speco.models.dflash import DFlashConfig
+
+_RUNTIME_DFLASH_KEYS = (
+    "block_size",
+    "num_anchors",
+    "loss_decay_gamma",
+    "projector_type",
+    "emb_dim",
+    "gru_hidden_dim",
+    "pure_draft_prefix_len",
+    "target_layer_ids",
+    "num_context_layers",
+    "num_target_layers",
+    "target_num_hidden_layers",
+    "mask_token_id",
+)
 
 
 class DominoConfig(DFlashConfig):
@@ -49,7 +69,9 @@ class DominoConfig(DFlashConfig):
         self.architectures = architectures or ["DominoDraftModel"]
         self.block_size = int(block_size)
         self.num_anchors = int(num_anchors)
-        self.loss_decay_gamma = float(loss_decay_gamma)
+        self.loss_decay_gamma = validate_loss_recipe_value(
+            "loss_decay_gamma", loss_decay_gamma
+        )
         self.projector_type = str(projector_type)
         self.emb_dim = int(emb_dim)
         self.gru_hidden_dim = int(gru_hidden_dim)
@@ -57,6 +79,24 @@ class DominoConfig(DFlashConfig):
         self.shift_label = bool(shift_label)
         self.lambda_base_start = float(lambda_base_start)
         self.lambda_base_decay_steps = int(lambda_base_decay_steps)
+
+    def to_dict(self) -> dict:
+        """Export the DFlash-compatible projector block used by serving."""
+        config = super().to_dict()
+        gamma = validate_loss_recipe_value("loss_decay_gamma", self.loss_decay_gamma)
+        config["loss_decay_gamma"] = gamma
+        dflash_config = dict(config.get("dflash_config") or {})
+        for key in _RUNTIME_DFLASH_KEYS:
+            value = gamma if key == "loss_decay_gamma" else getattr(self, key)
+            if value is not None:
+                dflash_config[key] = value
+        config["dflash_config"] = dflash_config
+        target_layer_ids = config.get("target_layer_ids")
+        if target_layer_ids is not None:
+            sync_eagle_aux_layer_ids(
+                config, [int(layer_id) for layer_id in target_layer_ids]
+            )
+        return config
 
     @classmethod
     def from_domino_pretrained(cls, model_path: str):
@@ -66,5 +106,14 @@ class DominoConfig(DFlashConfig):
 
         config["model_type"] = cls.model_type
         config["architectures"] = ["DominoDraftModel"]
+        # External/older Domino checkpoints may keep the serving/runtime knobs
+        # only in the DFlash-compatible block. Lift missing flat values so a
+        # plain load/export round-trip preserves them instead of substituting
+        # class defaults. A flat value still wins when both are present.
+        dflash_config = config.get("dflash_config")
+        if isinstance(dflash_config, dict):
+            for key in _RUNTIME_DFLASH_KEYS:
+                if config.get(key) is None and key in dflash_config:
+                    config[key] = deepcopy(dflash_config[key])
         config.setdefault("projector_type", "domino")
         return cls.from_dict(config)
