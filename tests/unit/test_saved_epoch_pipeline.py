@@ -317,28 +317,10 @@ def test_saved_producer_publishes_truncation_for_consumer(dataset, tmp_path):
     from verl_speco.trainer.reference_feature_store import ReferenceFeatureStore
     from verl_speco.trainer.standalone_data import ReadyEntry
 
-    with pytest.warns(UserWarning, match="Right-truncating"):
-        producer, _, _schedule = configure(dataset, tmp_path, budget=2)
-    with pytest.warns(UserWarning, match="Right-truncating"):
-        _, wire = asyncio.run(collect(producer, batch_size=1))
-    store = ReferenceFeatureStore(
-        {"run_id": wire[0]["tag"]["run_id"], "reference_lifetime": "persistent"}
-    )
-    store.connect()
-    for item in wire:
-        assert item["tag"]["epoch_context_limit"] == 2
-        assert len(item["tag"]["request"]["feature_positions"]) == 4
-        batch = store.prepare_batch(
-            [ReadyEntry(item["key"], item["tag"])],
-            max_window=None,
-            packing=True,
-            block_size=2,
-            max_packed_len=2,
-            streaming=True,
-            pin_memory=False,
-        )
-        assert batch["input_ids"].tolist() == [[10, 11]]
-        assert batch["loss_mask"].tolist() == [[0, 1]]
+    with pytest.warns(UserWarning, match="Right-truncating"), pytest.raises(
+        ValueError, match="after supervision filtering"
+    ):
+        configure(dataset, tmp_path, budget=2)
 
 
 def test_offline_manual_metadata_uses_prepared_window(dataset, tmp_path):
@@ -353,13 +335,15 @@ def test_offline_manual_metadata_uses_prepared_window(dataset, tmp_path):
     assert reused.dataset.fingerprint == schedule.dataset.fingerprint
 
 
-def test_offline_auto_cache_uses_prepared_window(dataset, tmp_path):
+@pytest.mark.parametrize("option,value", [
+    ("max_sequence_length", 1),
+    ("min_supervised_tokens", 999),
+])
+def test_offline_auto_cache_rejects_changed_preprocessing(dataset, tmp_path, option, value):
     producer, consumer, schedule = configure(dataset, tmp_path)
     training = consumer.actor_rollout_ref.rollout.drafter.training
     training.prepared_metadata = None
     training.prepared_cache_dir = str(schedule.dataset.root)
-    producer.speco.standalone_tq_producer.max_sequence_length = 1
-    producer.speco.standalone_tq_producer.min_supervised_tokens = 999
-    reused = configure_epoch_pipeline(producer, consumer, [])
-    assert reused.dataset.lengths == schedule.dataset.lengths
-    assert reused.dataset.fingerprint == schedule.dataset.fingerprint
+    producer.speco.standalone_tq_producer[option] = value
+    with pytest.raises(ValueError, match="different data or settings"):
+        configure_epoch_pipeline(producer, consumer, [])

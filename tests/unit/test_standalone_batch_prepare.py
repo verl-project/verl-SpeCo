@@ -2467,7 +2467,7 @@ def test_unavailable_samples_do_not_read_payload_or_supervise(tmp_path, monkeypa
     from types import SimpleNamespace
     from transformers import AutoConfig
 
-    monkeypatch.setattr(AutoConfig, "from_pretrained", lambda *_a, **_kw: SimpleNamespace(hidden_size=2))
+    monkeypatch.setattr(AutoConfig, "from_pretrained", lambda *_a, **_kw: pytest.fail("worker loaded model config"))
     contract = _contract()
     good, _ = _sample(tmp_path, contract, index=0)
     failed, _ = _sample(tmp_path, contract, index=1)
@@ -2476,7 +2476,7 @@ def test_unavailable_samples_do_not_read_payload_or_supervise(tmp_path, monkeypa
     failed["request"]["loss_mask"] = [0] * 5
     tags = [failed] if all_failed else [good, failed]
     batch = prepare_standalone_cpu_batch(tags, contract, pin_memory=False,
-        streaming=streaming, packing=True, block_size=2, max_packed_len=12)
+        streaming=streaming, packing=True, block_size=2, max_packed_len=12, target_hidden_size=2)
     assert batch["_speco_failed_samples"] == 1
     assert batch["_speco_token_counts"]["samples"] == (0 if all_failed else 1)
     assert int(batch["loss_mask"].sum()) == (0 if all_failed else 4)

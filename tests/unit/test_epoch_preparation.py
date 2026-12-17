@@ -54,8 +54,9 @@ def test_online_auto_prepare_reuses_cache_without_retokenizing(tmp_path, monkeyp
         "max_sequence_length": 1,
         "min_supervised_tokens": 999,
     }
-    assert epoch_preparation.ensure_prepared(config, rank=0) == path
-    assert PreparedDataset(path).lengths == (6,)
+    with pytest.raises(ValueError, match="different data or settings"):
+        epoch_preparation.ensure_prepared(config, rank=0)
+    config.actor_rollout_ref.rollout.drafter.training.prepare_token_config = {}
     source.write_text(json.dumps({"prompt": "changed", "response": "def"}) + "\n")
     with pytest.raises(ValueError, match="different data or settings"):
         epoch_preparation.ensure_prepared(config, rank=0)

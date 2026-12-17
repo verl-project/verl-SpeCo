@@ -4,6 +4,7 @@
 
 import hashlib
 import json
+import logging
 from collections import Counter
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -15,17 +16,59 @@ from verl_speco.data.epoch_batching import (
 )
 from verl_speco.data.prepared_dataset import PreparedDataset
 
+logger = logging.getLogger(__name__)
+
 
 class EpochReferencePipeline:
     def __init__(self, recipe):
         self.recipe = dict(recipe)
         self.dataset = PreparedDataset(recipe["prepared_metadata"])
         config = EpochBatchConfig(**dict(recipe["batch_config"]))
+        limit = epoch_context_limit(config)
+        options = self.dataset.metadata["preprocessing"].get("token_config") or {}
+        algorithm = str(
+            recipe.get(
+                "algorithm",
+                self.dataset.metadata.get("feature_contract", {}).get("algorithm", ""),
+            )
+        ).upper()
+        label_offset = 2 if algorithm == "EAGLE3" else 0
+        minimum = max(
+            1,
+            int(options.get("min_supervised_tokens", 1)),
+            int(options.get("min_response_feature_rows", 1)),
+        )
+        valid_indices = []
+        for index, entry in enumerate(self.dataset.entries):
+            if entry["context_length"] > limit + label_offset:
+                request = self.dataset[index]["request"]
+                mask = request["loss_mask"]
+                if (
+                    sum(
+                        mask[position]
+                        for position in request["feature_positions"][
+                            label_offset : limit + label_offset
+                        ]
+                    )
+                    < minimum
+                ):
+                    continue
+            valid_indices.append(index)
+        filtered = len(self.dataset) - len(valid_indices)
+        if filtered:
+            logger.warning(
+                "Epoch budget filtered %s/%s samples with insufficient supervision after truncation (context limit=%s, minimum=%s)",
+                filtered,
+                len(self.dataset),
+                limit,
+                minimum,
+            )
         self.planner = EpochBatchPlanner(
             self.dataset.lengths,
             config,
             num_replicas=int(recipe["num_replicas"]),
             dataset_fingerprint=self.dataset.fingerprint,
+            valid_indices=valid_indices,
         )
         self.in_order = recipe.get("in_order", True)
         self.batches = tuple(
@@ -41,6 +84,7 @@ class EpochReferencePipeline:
                     "config": asdict(self.planner.config),
                     "replicas": self.planner.num_replicas,
                     "total_steps": len(self.batches),
+                    **({"valid_indices": valid_indices} if filtered else {}),
                 },
                 sort_keys=True,
             ).encode()
@@ -372,6 +416,7 @@ def configure_epoch_pipeline(producer_config, consumer_config, overrides):
         "prepared_metadata": prepared,
         "batch_config": asdict(config),
         "num_replicas": replicas,
+        **({"algorithm": "EAGLE3"} if str(algorithm_name).upper() == "EAGLE3" else {}),
         "source_mode": source_mode,
         "feature_recovery": {
             "retries": producer.get("generation_validation_retries", 2),

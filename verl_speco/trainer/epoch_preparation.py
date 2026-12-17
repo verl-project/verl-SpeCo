@@ -90,6 +90,8 @@ def ensure_prepared(config, *, rank):
                     source,
                     mode,
                     tokenizer,
+                    options,
+                    identity.get("parser_strict_roles", False),
                 ):
                     raise ValueError(
                         f"Prepared directory {cache} belongs to different data or settings; "
@@ -119,15 +121,22 @@ def ensure_prepared(config, *, rank):
     return str(cache)
 
 
-def _matches_source(dataset, source, mode, tokenizer):
-    """Reuse stored preprocessing while checking source and tokenizer identity."""
+def _matches_source(dataset, source, mode, tokenizer, options, parser_strict_roles):
+    """Reuse compatible prepared data after checking its preprocessing settings."""
     from verl_speco.data.prepare import tokenizer_fingerprint
 
     meta = dataset.metadata
     if meta.get("source_mode", "saved_hidden") != mode:
         return False
     recorded_options = meta["preprocessing"].get("token_config")
+    if recorded_options != options:
+        return False
     if mode == "online":
+        if (
+            meta["preprocessing"].get("parser_strict_roles", False)
+            != parser_strict_roles
+        ):
+            return False
         settings = {
             "token_config": recorded_options,
             "parser_strict_roles": meta["preprocessing"].get(

@@ -36,7 +36,9 @@ class UnavailableEpochCapture(RuntimeError):
         self.tag = tag
 
 
-def prepare_standalone_cpu_batch(tags, feature_contract, **options):
+def prepare_standalone_cpu_batch(
+    tags, feature_contract, *, defer_epoch_breaker=False, **options
+):
     """Prepare a batch, excluding exhausted epoch captures before packing."""
     tags = list(tags)
     if not any("epoch_context_limit" in tag for tag in tags):
@@ -45,15 +47,23 @@ def prepare_standalone_cpu_batch(tags, feature_contract, **options):
     if store is None:
         store = FileHiddenStatesStore()
         options["hidden_states_store"] = store
+    read_failures = 0
     while True:
         try:
             batch = _prepare_standalone_cpu_batch(tags, feature_contract, **options)
-            if any(not tag.get("sample_unavailable") for tag in tags):
+            if not defer_epoch_breaker and not batch["_speco_failed_samples"]:
                 store._epoch_read_failures = 0
+            batch["_speco_read_failures"] = read_failures
             return batch
         except UnavailableEpochCapture as exc:
-            failures = getattr(store, "_epoch_read_failures", 0) + 1
-            store._epoch_read_failures = failures
+            read_failures += 1
+            failures = (
+                read_failures
+                if defer_epoch_breaker
+                else getattr(store, "_epoch_read_failures", 0) + 1
+            )
+            if not defer_epoch_breaker:
+                store._epoch_read_failures = failures
             policy = exc.tag.get("epoch_feature_recovery", {})
             maximum = int(policy.get("max_consecutive_failures", 20))
             if maximum > 0 and failures >= maximum:
@@ -86,6 +96,7 @@ def _prepare_standalone_cpu_batch(
     read_timeout: float = 30.0,
     streaming: bool = False,
     max_output_bytes: int = 0,
+    target_hidden_size: int | None = None,
 ) -> dict[str, Any]:
     """Prepare one assigned batch without trainer state, GPU work or deletion.
 
@@ -139,6 +150,7 @@ def _prepare_standalone_cpu_batch(
         read_deadline=read_deadline,
         read_timeout=read_timeout,
         partial_file_reads=streaming,
+        target_hidden_size=target_hidden_size,
     )
     if streaming:
         plan = _stream_plan(
@@ -819,6 +831,7 @@ def prepare_empty_owned_window(
     read_timeout=30.0,
     max_output_bytes=0,
     hidden_states_store=None,
+    target_hidden_size=None,
 ):
     """Build a graph-compatible zero-loss part without reading a full sample."""
     batch = prepare_standalone_cpu_batch(
@@ -830,6 +843,7 @@ def prepare_empty_owned_window(
         streaming=True,
         max_output_bytes=max_output_bytes,
         hidden_states_store=hidden_states_store,
+        target_hidden_size=target_hidden_size,
     )
     batch["loss_mask"].zero_()
     batch["label_mask"].zero_()
@@ -883,10 +897,11 @@ def _read_reference_chunk(
     read_timeout,
     partial_file_reads=False,
     owned_window=None,
+    target_hidden_size=None,
 ):
     """One scheduler-assigned sample; workers perform CPU work only."""
     if tag.get("sample_unavailable"):
-        return _unavailable_chunk(tag, feature_contract, algorithm)
+        return _unavailable_chunk(tag, feature_contract, algorithm, target_hidden_size)
     reference = (
         # The Mooncake store consumes the full transfer manifest the producer
         # recorded; the bare handle lacks the tensor layout get_sample needs.
@@ -1119,20 +1134,21 @@ def _pack(
     return batch
 
 
-def _unavailable_chunk(tag, contract, algorithm):
+def _unavailable_chunk(tag, contract, algorithm, target_hidden_size=None):
     """Materialize no remote payload for a terminal failed occurrence."""
     import json
     from pathlib import Path
 
-    config_file = Path(contract.target_model_id) / "config.json"
-    if config_file.is_file():
-        config = json.loads(config_file.read_text(encoding="utf-8"))
-        width = int(config.get("text_config", config)["hidden_size"])
-    else:
-        from transformers import AutoConfig
-
-        config = AutoConfig.from_pretrained(contract.target_model_id)
-        width = int(getattr(config, "text_config", config).hidden_size)
+    width = target_hidden_size
+    if width is None:
+        config_file = Path(contract.target_model_id) / "config.json"
+        if config_file.is_file():
+            config = json.loads(config_file.read_text(encoding="utf-8"))
+            width = int(config.get("text_config", config)["hidden_size"])
+    if type(width) is not int or width <= 0:
+        raise ValueError(
+            "target_hidden_size is required to prepare an unavailable sample"
+        )
     rows = len(tag["request"]["feature_positions"])
     length = rows - 2 if algorithm == "EAGLE3" else rows
     length = _epoch_prefix_length(tag, length)

@@ -9,6 +9,57 @@ from test_standalone_batch_prepare import _contract, _sample
 from verl_speco.trainer.standalone_batch_prepare import prepare_standalone_cpu_batch
 
 
+def test_partial_failures_accumulate_across_batches_and_success_resets(tmp_path):
+    from pathlib import Path
+
+    from verl_speco.producer.hidden_states_store import FileHiddenStatesStore
+    from verl_speco.trainer.reference_batch_prefetch import _update_epoch_read_failures
+    from verl_speco.trainer.standalone_data import ReadyEntry
+
+    contract = _contract()
+    good, _ = _sample(tmp_path, contract, length=6, index=0)
+    bad, _ = _sample(tmp_path, contract, length=6, index=1)
+    Path(bad["hidden_states_path"]).unlink()
+    for tag in (good, bad):
+        tag["epoch_context_limit"] = 6
+        tag["epoch_feature_recovery"] = {"retries": 0, "max_consecutive_failures": 3}
+    store = FileHiddenStatesStore()
+
+    def prepare(tags):
+        return prepare_standalone_cpu_batch(
+            tags, contract, pin_memory=False, hidden_states_store=store,
+            defer_epoch_breaker=True,
+        )
+
+    entries = [ReadyEntry(str(i), tag) for i, tag in enumerate((good, bad))]
+    partial = prepare([good, bad])
+    assert partial["_speco_failed_samples"] == partial["_speco_read_failures"] == 1
+    count = _update_epoch_read_failures(0, partial, entries)
+    count = _update_epoch_read_failures(count, prepare([good, bad]), entries)
+    with pytest.raises(RuntimeError, match="consecutive failure limit"):
+        _update_epoch_read_failures(count, prepare([good, bad]), entries)
+    count = _update_epoch_read_failures(count, prepare([good]), entries)
+    assert count == 0
+    assert _update_epoch_read_failures(count, prepare([good, bad]), entries) == 1
+    for _ in range(2):
+        prepare_standalone_cpu_batch(
+            [good, bad], contract, pin_memory=False, hidden_states_store=store
+        )
+    assert store._epoch_read_failures == 2
+    prepare_standalone_cpu_batch(
+        [good], contract, pin_memory=False, hidden_states_store=store
+    )
+    assert store._epoch_read_failures == 0
+    for _ in range(2):
+        prepare_standalone_cpu_batch(
+            [good, bad], contract, pin_memory=False, hidden_states_store=store
+        )
+    with pytest.raises(RuntimeError, match="consecutive failure limit"):
+        prepare_standalone_cpu_batch(
+            [good, bad], contract, pin_memory=False, hidden_states_store=store
+        )
+
+
 @pytest.mark.parametrize("damage", ["missing", "tokens", "nan", "shape"])
 @pytest.mark.parametrize("streaming", [False, True])
 def test_consumer_excludes_exhausted_capture_and_zeroes_empty_batch(
@@ -17,7 +68,7 @@ def test_consumer_excludes_exhausted_capture_and_zeroes_empty_batch(
     from transformers import AutoConfig
 
     monkeypatch.setattr(
-        AutoConfig, "from_pretrained", lambda *a, **kw: SimpleNamespace(hidden_size=2)
+        AutoConfig, "from_pretrained", lambda *a, **kw: pytest.fail("worker loaded model config")
     )
     contract = _contract()
     good, _ = _sample(tmp_path, contract, length=6, index=0)
@@ -45,7 +96,7 @@ def test_consumer_excludes_exhausted_capture_and_zeroes_empty_batch(
     assert batch["_speco_token_counts"]["samples"] == 1
     assert int(batch["loss_mask"].sum()) == 5
     empty = prepare_standalone_cpu_batch(
-        [bad], contract, pin_memory=False, streaming=streaming
+        [bad], contract, pin_memory=False, streaming=streaming, target_hidden_size=2
     )
     assert empty["_speco_token_counts"]["samples"] == 0
     assert not empty["loss_mask"].any()

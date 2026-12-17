@@ -104,7 +104,9 @@ class EpochPlan:
 class EpochBatchPlanner:
     version = 2
 
-    def __init__(self, lengths, config, *, num_replicas, dataset_fingerprint):
+    def __init__(
+        self, lengths, config, *, num_replicas, dataset_fingerprint, valid_indices=None
+    ):
         if type(num_replicas) is not int or num_replicas <= 0:
             raise ValueError("num_replicas must be a positive integer")
         if not dataset_fingerprint:
@@ -125,9 +127,14 @@ class EpochBatchPlanner:
         self.costs = tuple(
             packed_cost(min(n, limit), config.alignment) for n in self.lengths
         )
-        if len(self.lengths) < num_replicas:
+        self.valid_indices = (
+            tuple(range(len(self.lengths)))
+            if valid_indices is None
+            else tuple(valid_indices)
+        )
+        if len(self.valid_indices) < num_replicas:
             raise ValueError(
-                "Dataset cannot produce a non-empty batch on every replica"
+                "Dataset cannot produce a non-empty batch on every replica after supervision filtering"
             )
         self.config, self.num_replicas = config, num_replicas
         self.dataset_fingerprint = dataset_fingerprint
@@ -151,11 +158,14 @@ class EpochBatchPlanner:
     def plan_epoch(self, epoch):
         if type(epoch) is not int or not 0 <= epoch < self.config.num_epochs:
             raise ValueError("epoch is outside the configured range")
-        order = (
-            np.random.default_rng(self.config.seed + epoch)
-            .permutation(len(self.lengths))
-            .tolist()
-        )
+        order = [
+            self.valid_indices[i]
+            for i in (
+                np.random.default_rng(self.config.seed + epoch)
+                .permutation(len(self.valid_indices))
+                .tolist()
+            )
+        ]
         cumulative = np.cumsum([self.costs[i] for i in order], dtype=np.int64)
         cursor, batches = 0, []
         while len(order) - cursor >= self.num_replicas:
@@ -191,6 +201,11 @@ class EpochBatchPlanner:
             "epoch": epoch,
             "batches": [asdict(b) for b in batches],
             "dropped": order[cursor:],
+            **(
+                {"valid_indices": self.valid_indices}
+                if len(self.valid_indices) != len(self.lengths)
+                else {}
+            ),
         }
         fingerprint = hashlib.sha256(
             json.dumps(payload, sort_keys=True).encode()

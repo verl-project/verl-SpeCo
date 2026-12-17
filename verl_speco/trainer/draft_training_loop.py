@@ -183,6 +183,8 @@ def _zero_standalone_padding_batch(batch: dict[str, Any]) -> dict[str, Any]:
             counts["padding_tokens"] = int(result["input_ids"].numel())
         result["_speco_token_counts"] = counts
     result["_speco_sample_count"] = 0
+    if "_speco_failed_samples" in result:
+        result["_speco_failed_samples"] = 0
     result["_speco_sample_ids"] = ()
     return result
 
@@ -1550,6 +1552,10 @@ async def _run_standalone_draft_training_async(
                     raise ValueError("reference_streaming_prepare must be a boolean")
                 prepare_batch = partial(
                     store.prepare_batch,
+                    target_hidden_size=int(
+                        getattr(trainer.model_config, "target_hidden_size", None)
+                        or trainer.model_config.hidden_size
+                    ),
                     max_window=None
                     if training_cfg.get("_epoch_pipeline")
                     else training_cfg.get(
@@ -2024,6 +2030,14 @@ async def _run_standalone_draft_training_async(
             if feature_store_type == "ray_reference":
                 step_metrics["perf/commit_gate_wait_time"] = commit_gate_seconds
             if feature_store_type == "ray_reference":
+                failed_samples = torch.tensor(
+                    batch.get("_speco_failed_samples", 0),
+                    dtype=torch.int64,
+                    device=trainer.runtime_device,
+                )
+                if world_size > 1:
+                    dist.all_reduce(failed_samples, op=dist.ReduceOp.SUM)
+                step_metrics["data/failed_samples"] = float(failed_samples.item())
                 step_metrics.update(
                     token_window.update(
                         batch.get("_speco_token_counts"),
@@ -4743,6 +4757,10 @@ async def _owned_reference_training_step(
             read_timeout=read_timeout,
             max_output_bytes=max_host_bytes,
             hidden_states_store=hidden_states_store,
+            target_hidden_size=int(
+                getattr(trainer.model_config, "target_hidden_size", None)
+                or trainer.model_config.hidden_size
+            ),
         )
         for _ in range(count - len(parts))
     )
@@ -4759,6 +4777,10 @@ async def _owned_reference_training_step(
                 max_host_bytes=max_host_bytes,
                 device=device,
                 hidden_states_store=hidden_states_store,
+                target_hidden_size=int(
+                    getattr(trainer.model_config, "target_hidden_size", None)
+                    or trainer.model_config.hidden_size
+                ),
             )
         except Exception:
             if getattr(trainer, "optimizer", None) is not None:
@@ -4832,6 +4854,7 @@ def _node_owned_window_parts(
     max_host_bytes,
     device,
     hidden_states_store=None,
+    target_hidden_size=None,
 ):
     """Route each aligned window through its node owner using bounded local frames."""
     from verl_speco.trainer.reference_shared_frame import (
@@ -4989,6 +5012,7 @@ def _node_owned_window_parts(
                     read_timeout=read_timeout,
                     max_output_bytes=max_host_bytes,
                     hidden_states_store=hidden_states_store,
+                    target_hidden_size=target_hidden_size,
                 )
             else:
                 batch = prepare_owned_anchor_window(

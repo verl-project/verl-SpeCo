@@ -15,7 +15,7 @@ from verl_speco.trainer.scheduler.epoch_pipeline import configure_epoch_pipeline
 from verl_speco.trainer.standalone_resume import save_standalone_resume
 
 
-def setup(tmp_path, monkeypatch, budget=12, in_order=True, count=5):
+def setup(tmp_path, monkeypatch, budget=12, in_order=True, count=5, prompt="abc", response="def"):
     from transformers import AutoTokenizer
 
     tokenizer = CharacterTokenizer()
@@ -23,7 +23,7 @@ def setup(tmp_path, monkeypatch, budget=12, in_order=True, count=5):
     source = tmp_path / "responses.jsonl"
     source.write_text(
         "\n".join(
-            json.dumps({"sample_id": str(i), "prompt": "abc", "response": "def"})
+            json.dumps({"sample_id": str(i), "prompt": prompt, "response": response})
             for i in range(count)
         )
     )
@@ -206,7 +206,7 @@ def test_online_long_sample_is_right_truncated_by_real_consumer(tmp_path, monkey
     from verl_speco.trainer.standalone_data import ReadyEntry
 
     with pytest.warns(UserWarning, match="Right-truncating"):
-        producer, _, schedule = setup(tmp_path, monkeypatch, budget=4)
+        producer, _, schedule = setup(tmp_path, monkeypatch, budget=4, prompt="ab", response="cdef")
 
     class Pool(_Pool):
         async def prefill_reference(self, request):
@@ -251,7 +251,7 @@ def test_online_long_sample_is_right_truncated_by_real_consumer(tmp_path, monkey
             pin_memory=False,
         )
         assert result["input_ids"].tolist() == [list(map(ord, "abcd"))]
-        assert result["loss_mask"].tolist() == [[0, 0, 0, 1]]
+        assert result["loss_mask"].tolist() == [[0, 0, 1, 1]]
         assert result["target_last_hidden_states"].shape[1] == 4
         assert result["hidden_states"].shape[1] == 4
 
@@ -610,20 +610,75 @@ def test_explicit_online_prepared_ignores_current_truncation_and_filters(
     assert all(ids == list(map(ord, "abcdef")) for ids in requests)
 
 
-def test_online_auto_cache_uses_prepared_window(tmp_path, monkeypatch):
+@pytest.mark.parametrize("option,value", [
+    ("max_sequence_length", 1),
+    ("min_supervised_tokens", 999),
+])
+def test_online_auto_cache_rejects_changed_preprocessing(tmp_path, monkeypatch, option, value):
     producer, consumer, schedule = setup(tmp_path, monkeypatch)
     training = consumer.actor_rollout_ref.rollout.drafter.training
     training.prepared_metadata = None
     training.prepared_cache_dir = str(schedule.dataset.root)
-    producer.speco.standalone_tq_producer.max_sequence_length = 1
-    producer.speco.standalone_tq_producer.min_supervised_tokens = 999
+    producer.speco.standalone_tq_producer[option] = value
     monkeypatch.setattr(
         "verl_speco.trainer.epoch_preparation.prepare_data",
         lambda *a, **kw: pytest.fail("retokenized cache"),
     )
-    reused = configure_epoch_pipeline(producer, consumer, [])
-    assert reused.dataset.lengths == schedule.dataset.lengths
-    assert reused.dataset.fingerprint == schedule.dataset.fingerprint
+    with pytest.raises(ValueError, match="different data or settings"):
+        configure_epoch_pipeline(producer, consumer, [])
+
+
+def test_truncated_supervision_filters_before_planning_and_resume(monkeypatch, caplog):
+    from verl_speco.trainer.scheduler.epoch_pipeline import EpochReferencePipeline
+
+    class Dataset:
+        metadata = {"preprocessing": {"token_config": {"min_supervised_tokens": 2}}}
+        fingerprint = "dataset"
+        lengths = (8, 8, 4, 8)
+        entries = [
+            {"sample_id": str(i), "context_length": length}
+            for i, length in enumerate(lengths)
+        ]
+        records = [
+            {"sample_id": "0", "request": {"feature_positions": [0, 2, 4, 6, 8, 10, 12, 14], "loss_mask": [0] * 8 + [1] * 7}},
+            {"sample_id": "1", "request": {"feature_positions": [0, 2, 4, 6, 8, 10, 12, 14], "loss_mask": [0, 0, 1, 0, 1] + [0] * 10}},
+            {"sample_id": "2", "request": {"feature_positions": [0, 1, 2, 3], "loss_mask": [0, 1, 1, 1]}},
+            {"sample_id": "3", "request": {"feature_positions": list(range(8)), "loss_mask": [0, 0, 1, 0, 0, 1, 1, 1]}},
+        ]
+
+        def __init__(self, _):
+            pass
+
+        def __len__(self):
+            return len(self.entries)
+
+        def __getitem__(self, i):
+            return self.records[i]
+
+    monkeypatch.setattr("verl_speco.trainer.scheduler.epoch_pipeline.PreparedDataset", Dataset)
+    recipe = {
+        "prepared_metadata": "unused", "batch_config": {
+            "num_epochs": 2, "max_packed_tokens": 5, "alignment": 2,
+        }, "num_replicas": 2, "in_order": False,
+    }
+    schedule = EpochReferencePipeline(recipe)
+    assert schedule.planner.valid_indices == (1, 2)
+    assert "filtered 2/4" in caplog.text
+    assert all(set().union(*map(set, batch.assignments)) == {1, 2} for batch in schedule.batches)
+    completed = set(range(schedule.offsets[1]))
+    meta = {"training_plan": {"epoch_pipeline_identity": schedule.identity}, "optimizer_step": 1}
+    remaining = list(schedule.publications(completed, meta))
+    assert {sample["sample_id"] for _, sample in remaining} == {"1", "2"}
+    changed = EpochReferencePipeline({**recipe, "batch_config": {**recipe["batch_config"], "max_packed_tokens": 8}})
+    assert changed.identity != schedule.identity
+    with pytest.raises(ValueError, match="different dataset or schedule"):
+        changed.publications(completed, meta).__next__()
+    Dataset.records[3]["request"]["loss_mask"][1] = 1
+    changed_members = EpochReferencePipeline(recipe)
+    assert changed_members.planner.valid_indices == (1, 2, 3)
+    assert changed_members.identity != schedule.identity
+    with pytest.raises(ValueError, match="after supervision filtering"):
+        EpochReferencePipeline({**recipe, "num_replicas": 4})
 
 
 def test_fresh_dsv4_epoch_uses_backend_block_default(tmp_path, monkeypatch):

@@ -1006,15 +1006,21 @@ Producer configuration, including `PRODUCER_MAX_SEQUENCE_LENGTH`.
 
 The preparation length limit applies to each sample's prompt and response
 combined. Longer samples are right-truncated; samples with insufficient remaining
-supervision are filtered out. Existing prepared data owns its saved token window:
-changing the current Producer truncation limit does not reprocess that directory.
-Choose a new output directory to apply different preparation settings. Online
-training still checks tokenizer/template compatibility.
+supervision are filtered out. Automatic cache reuse checks the effective
+preprocessing settings, including the Producer length limit and minimum
+supervised tokens. If they differ from the existing cache, startup reports an
+error. Choose a new cache directory or remove the existing cache to prepare
+again. When `PREPARED_METADATA` explicitly selects prepared data, its saved
+token window and filters remain authoritative. Online training still checks
+tokenizer/template compatibility.
 
 `max_packed_tokens` is a separate batch budget. If a prepared sample exceeds it,
 training uses the largest right-truncated context prefix that fits after block
 alignment. Prefer preparing with a suitable per-sample limit so that truncating
 to the batch budget does not remove the answer's supervision.
+At startup, samples whose retained prefix has fewer supervised tokens than the
+prepared minimum are excluded from the epoch plan. The number excluded is logged.
+If too few samples remain to fill every training rank, startup reports an error.
 
 #### Epoch checkpoints and resume
 
