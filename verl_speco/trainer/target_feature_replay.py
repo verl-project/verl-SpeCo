@@ -457,6 +457,7 @@ def feature_from_vllm_payload(
         "DSPINE",
         "DSPARK",
         "DSV4_DSPARK",
+        "LILICORR",
     }:
         raise ValueError(f"Unsupported vLLM feature algorithm {algorithm!r}")
     configured_vllm_ids = (
@@ -742,6 +743,7 @@ class TargetFeatureReplayer:
             "DSPINE",
             "DSPARK",
             "DSV4_DSPARK",
+            "LILICORR",
         }:
             raise ValueError(
                 f"Token replay does not support drafter algorithm {self.algorithm!r}"

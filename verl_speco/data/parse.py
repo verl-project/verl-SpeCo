@@ -31,7 +31,7 @@ __all__ = [
 
 Conversation = List[Dict[str, Any]]
 
-VALID_CHAT_ROLES = {"system", "user", "assistant", "tool"}
+VALID_CHAT_ROLES = {"system", "developer", "user", "assistant", "tool"}
 
 # Unknown roles are mapped to assistant once per role, across all conversations,
 # so a noisy dataset does not flood the log.
@@ -74,17 +74,29 @@ def clean_conversation_roles(
 
         violation: str | None = None
         if prev_role is None:
-            # A single leading ``system`` turn is valid (the chat template
-            # often needs it); the first non-system turn must still be ``user``.
-            if role not in ("user", "system"):
+            # A single leading ``system``/``developer`` turn is valid (the chat
+            # template often needs it); the first non-instruction turn must
+            # still be ``user``.
+            if role not in ("user", "system", "developer"):
                 violation = (
                     "Conversation must start with a 'user' role (or one leading "
-                    f"'system' turn), but found '{role}'."
+                    f"'system'/'developer' turn), but found '{role}'."
                 )
-        elif prev_role == "system" and role != "user":
+        elif prev_role in ("system", "developer") and role not in (
+            "user",
+            "developer",
+        ):
             violation = (
-                "A leading 'system' message must be followed by a 'user' message, "
-                f"but found '{role}'."
+                f"A leading '{prev_role}' message must be followed by a 'user' "
+                f"message, but found '{role}'."
+            )
+        elif role in ("system", "developer") and prev_role not in (
+            "system",
+            "developer",
+        ):
+            violation = (
+                f"A '{role}' message is only allowed at the beginning of the "
+                f"conversation, but was preceded by '{prev_role}'."
             )
         elif role == "tool" and prev_role not in ("assistant", "tool"):
             violation = (
@@ -226,13 +238,16 @@ class GeneralParser(Parser):
         self.set_assistant_pattern(chat_template)
 
     def _clean_conversation_roles(
-        self, conversation_items: List[Dict[str, Any]]
+        self,
+        conversation_items: List[Dict[str, Any]],
+        *,
+        sanitize: Any = None,
     ) -> List[Dict[str, Any]]:
         """Normalize roles, dropping order-violating turns unless strict."""
         cleaned, _ = clean_conversation_roles(
             conversation_items,
             strict=self.parser_strict_roles,
-            sanitize=self._sanitize_message,
+            sanitize=sanitize or self._sanitize_message,
             stats=self.role_cleanup_stats,
         )
         return cleaned
@@ -265,12 +280,37 @@ class GeneralParser(Parser):
                 + "|$))"
             )
         else:
-            end_of_turn_token = self.chat_template.end_of_turn_token or ""
+            end_of_turn_token = self.chat_template.end_of_turn_token
+            if end_of_turn_token:
+                content_pattern = (
+                    r"([\s\S]*?(?:" + re.escape(end_of_turn_token) + "|$))"
+                )
+            else:
+                # Without an explicit end-of-turn marker, bound the span at
+                # the next role header. Matching to end-of-string would let
+                # one assistant span swallow every later turn.
+                if not chat_template.user_header:
+                    raise ValueError(
+                        "Chat template without end_of_turn_token requires a "
+                        "user_header to bound assistant turns"
+                    )
+                boundaries = sorted(
+                    {
+                        token
+                        for token in (
+                            chat_template.user_header,
+                            chat_template.assistant_header,
+                            chat_template.tool_header,
+                        )
+                        if token
+                    },
+                    key=len,
+                    reverse=True,
+                )
+                boundary_pattern = "|".join(re.escape(token) for token in boundaries)
+                content_pattern = r"([\s\S]*?)(?=(?:" + boundary_pattern + r")|$)"
             self.assistant_pattern = (
-                re.escape(self.assistant_message_separator)
-                + r"([\s\S]*?(?:"
-                + re.escape(end_of_turn_token)
-                + "|$))"
+                re.escape(self.assistant_message_separator) + content_pattern
             )
 
     def parse(
@@ -279,33 +319,84 @@ class GeneralParser(Parser):
         max_length: int,
         preformatted: bool = False,
         train_only_last_turn: bool = False,
-        tool: List[Dict] = [],
+        tool: List[Dict] | None = None,
         **kwargs,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if tool is None:
+            tool = []
         if not preformatted:
             conversation_items = cast(Conversation, conversation)
+            if not conversation_items:
+                warnings.warn("Skipping empty conversation")
+                return None
+            has_reasoning_content = False
             messages = []
 
-            if conversation_items[0]["role"] == "system":
+            if conversation_items[0]["role"] in ("system", "developer"):
+                has_reasoning_content = bool(
+                    conversation_items[0].get("reasoning_content")
+                )
                 warnings.warn(
-                    "The first message is from system, we will use the system prompt from the data and ignore the system prompt from the template"
+                    "The first message is a system/developer instruction; using it "
+                    "instead of the template system prompt"
                 )
                 messages.append(
-                    {"role": "system", "content": conversation_items[0]["content"]}
+                    {
+                        "role": conversation_items[0]["role"],
+                        "content": conversation_items[0]["content"],
+                    }
                 )
                 conversation_items = conversation_items[1:]
             else:
                 if self.system_prompt:
                     messages.append({"role": "system", "content": self.system_prompt})
 
-            conversation_items = self._clean_conversation_roles(conversation_items)
+            def sanitize_keeping_reasoning_flag(message: dict) -> dict:
+                nonlocal has_reasoning_content
+                if message.get("reasoning_content"):
+                    has_reasoning_content = True
+                return self._sanitize_message(message)
+
+            conversation_items = self._clean_conversation_roles(
+                conversation_items,
+                sanitize=sanitize_keeping_reasoning_flag,
+            )
             messages.extend(conversation_items)
-            try:
-                conversation_text = self.apply_chat_template(
-                    messages, tool=tool, **kwargs
+            if not any(message["role"] == "user" for message in messages):
+                warnings.warn("Skipping conversation without a user turn")
+                return None
+            if (
+                not self.chat_template.end_of_turn_token
+                and not self.chat_template.tool_header
+                and any(
+                    message.get("role") == "tool" or message.get("tool_calls")
+                    for message in messages
                 )
-            except (ValueError, TypeError):
-                # Fallback rendering for tokenizers without built-in chat_template
+            ):
+                warnings.warn(
+                    "Chat template without end_of_turn_token requires a "
+                    "tool_header to bound tool messages; skipping conversation."
+                )
+                return None
+            if not getattr(self.tokenizer, "chat_template", None):
+                # Only synthesize text when the tokenizer genuinely has no
+                # template. A template error for a present template must not be
+                # swallowed: it usually means the data/template contract is
+                # broken and silently generating different text hides it.
+                if (
+                    has_reasoning_content
+                    or tool
+                    or any(
+                        message.get("role") == "tool" or message.get("tool_calls")
+                        for message in messages
+                    )
+                ):
+                    warnings.warn(
+                        "Tokenizer does not have a chat_template and cannot "
+                        "render tools/tool_calls/tool messages/reasoning_content; "
+                        "skipping unsupported conversation."
+                    )
+                    return None
                 warnings.warn(
                     "Tokenizer does not have a chat_template, using fallback rendering."
                 )
@@ -315,18 +406,21 @@ class GeneralParser(Parser):
                 assistant_header = self.chat_template.assistant_header or ""
                 end_of_turn = self.chat_template.end_of_turn_token or ""
 
-                # Add BOS token at the start
                 if bos_token:
                     parts.append(bos_token)
 
                 for msg in messages:
-                    if msg["role"] == "system":
+                    if msg["role"] in ("system", "developer"):
                         parts.append(msg["content"])
                     elif msg["role"] == "user":
                         parts.append(f"{user_header}{msg['content']}")
                     elif msg["role"] == "assistant":
                         parts.append(f"{assistant_header}{msg['content']}{end_of_turn}")
                 conversation_text = "".join(parts)
+            else:
+                conversation_text = self.apply_chat_template(
+                    messages, tool=tool, **kwargs
+                )
         else:
             conversation_text = str(conversation)
 
@@ -457,11 +551,18 @@ class HarmonyParser(Parser):
         max_length: int,
         preformatted: bool = False,
         train_only_last_turn: bool = False,
-        tool: List[Dict] = [],
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        tool: List[Dict] | None = None,
+        **kwargs,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
         # conversation = process_harmony_conversations(conversation)
         if not preformatted:
             conversation_items = cast(Conversation, conversation)
+            if not conversation_items:
+                warnings.warn("Skipping empty conversation")
+                return None
+            if not any(message.get("role") == "user" for message in conversation_items):
+                warnings.warn("Skipping conversation without a user turn")
+                return None
             prompt_text = ""
             for j, message in enumerate(conversation_items):
                 if j == 0 and message["role"] not in (
@@ -561,9 +662,9 @@ class ThinkingParser(GeneralParser):
         max_length: int,
         preformatted: bool = False,
         train_only_last_turn: bool = False,
-        tool: List[Dict] = [],
+        tool: List[Dict] | None = None,
         **kwargs,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Parse conversation, processing all assistant turns for loss mask."""
         if self.chat_template.enable_thinking:
             kwargs["enable_thinking"] = True

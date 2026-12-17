@@ -138,3 +138,7 @@ class OldLogProbCollectionAdapter:
             raw_samples=raw_samples,
             collection_id=collection_id,
         )
+
+
+class AscendRolloutCollectionAdapter(OldLogProbCollectionAdapter):
+    source = DrafterCollectionSource.ROLLOUT
