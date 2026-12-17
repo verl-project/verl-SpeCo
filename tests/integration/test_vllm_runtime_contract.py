@@ -41,6 +41,7 @@ from verl_speco.integration.vllm_runtime import (
     _decode_vllm_request_stats_trace_header,
     _describe_vllm_draft_logits,
     _dspark_confidence_head_enabled,
+    _ensure_vllm_drafter_speculative_config_from_env,
     _ensure_vllm_server_drafter_env,
     _invoke_bucket_received_callback,
     _new_vllm_spec_decode_stats,
@@ -108,6 +109,116 @@ def _drafter(**overrides):
     }
     config.update(overrides)
     return config
+
+
+def _lilicorr_drafter(tmp_path: Path, **overrides):
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["LiLiCorrDraftModel"],
+                "block_size": 16,
+                "vocab_size": 128,
+                "dflash_config": {
+                    "block_size": 16,
+                    "lilicorr_candidate_topk": 8,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    config = _drafter(
+        speculative_algorithm="LILICORR",
+        model_path=str(tmp_path),
+        rollout={"spec_verify_tokens": 15},
+        training={},
+        vllm={},
+    )
+    config.update(overrides)
+    return config
+
+
+def test_vllm_lilicorr_final_config_is_eager_greedy_and_block_aligned(
+    tmp_path: Path,
+) -> None:
+    config = build_vllm_speculative_config_from_drafter(
+        _lilicorr_drafter(tmp_path)
+    )
+
+    assert config["num_speculative_tokens"] == 15
+    assert config["draft_sample_method"] == "greedy"
+    assert config["enforce_eager"] is True
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        (
+            {"speculative_config_overrides": {"num_speculative_tokens": 8}},
+            "num_speculative_tokens",
+        ),
+        (
+            {"speculative_config_overrides": {"draft_sample_method": "probabilistic"}},
+            "draft_sample_method",
+        ),
+        (
+            {"force_eager": False},
+            "enforce_eager",
+        ),
+        (
+            {"speculative_config_overrides": {"model": "other-checkpoint"}},
+            "replace model",
+        ),
+        (
+            {"speculative_config_overrides": {"method": "dspark"}},
+            "final speculative method",
+        ),
+    ],
+)
+def test_vllm_lilicorr_rejects_invalid_drafter_overrides(
+    tmp_path: Path, overrides: dict, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        build_vllm_speculative_config_from_drafter(
+            _lilicorr_drafter(tmp_path, vllm=overrides)
+        )
+
+
+@pytest.mark.parametrize(
+    ("engine_kwargs", "message"),
+    [
+        (
+            {"vllm": {"enforce_eager": False}},
+            "enforce_eager=false",
+        ),
+        (
+            {"vllm": {"speculative_config": {"num_speculative_tokens": 8}}},
+            "num_speculative_tokens",
+        ),
+        (
+            {"vllm": {"speculative_config": {"draft_sample_method": "probabilistic"}}},
+            "draft_sample_method",
+        ),
+        (
+            {"vllm": {"speculative_config": {"model": "other-checkpoint"}}},
+            "replace model",
+        ),
+        (
+            {"vllm": {"speculative_config": {"method": "dspark"}}},
+            "final speculative method",
+        ),
+    ],
+)
+def test_vllm_lilicorr_rejects_invalid_final_merge(
+    tmp_path: Path, monkeypatch, engine_kwargs: dict, message: str
+) -> None:
+    config = _lilicorr_drafter(tmp_path)
+    monkeypatch.setattr(
+        vllm_runtime, "_load_env_drafter_config", lambda: config
+    )
+    rollout = {"engine_kwargs": engine_kwargs}
+
+    with pytest.raises(ValueError, match=message):
+        _ensure_vllm_drafter_speculative_config_from_env(rollout)
 
 
 def test_vllm_speculative_config_maps_eagle3_contract() -> None:

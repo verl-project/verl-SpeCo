@@ -1032,7 +1032,10 @@ class DSparkTrainingModel(DFlashTrainingModel):
         dpace_anchor_count: Optional[torch.Tensor] = None,
         *,
         preselected_selector_scale: Optional[torch.Tensor] = None,
+        separate_lattice_loss: bool = False,
     ):
+        if separate_lattice_loss:
+            raise ValueError("Separate lattice loss is only supported by LiLiCorr")
         if preselected_selector_scale is not None:
             raise ValueError("Selector loss scaling is only supported by DFlash2")
         if specopd_batch is not None:

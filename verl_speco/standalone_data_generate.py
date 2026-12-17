@@ -342,8 +342,8 @@ async def _hidden_components(config, stack):
     )
     from verl_speco.producer.input_reader import build_render_fn
     from verl_speco.producer.target_config import (
-        resolve_local_num_hidden_layers,
         resolve_num_hidden_layers_from_config,
+        resolve_strict_local_num_hidden_layers,
     )
     from verl_speco.producer.vllm_feature_client import (
         VllmEndpoint,
@@ -366,7 +366,7 @@ async def _hidden_components(config, stack):
         trust_remote_code=hidden["trust_remote_code"],
     )
     target_depth = await asyncio.to_thread(
-        resolve_local_num_hidden_layers, checkpoint_path
+        resolve_strict_local_num_hidden_layers, checkpoint_path
     )
     if target_depth is None:
         model_config = await asyncio.to_thread(

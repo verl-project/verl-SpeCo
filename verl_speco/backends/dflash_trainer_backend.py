@@ -332,6 +332,12 @@ class DFlashTrainingModel(nn.Module):
 
     _no_split_modules = ["DFlashDecoderLayer"]
 
+    # Optional block-level auxiliary objective. Subclasses whose head needs whole
+    # blocks (rather than the flattened supervised rows ``_auxiliary_loss`` sees)
+    # set this to a callable and get the full block layout below. Returns
+    # ``(loss_or_None, metrics)``.
+    _block_lattice_loss = None
+
     def __init__(
         self,
         draft_model: DFlashDraftModel,
@@ -750,6 +756,7 @@ class DFlashTrainingModel(nn.Module):
         preselected_ce_scale: torch.Tensor | None = None,
         preselected_selector_scale: torch.Tensor | None = None,
         dpace_anchor_count: torch.Tensor | None = None,
+        separate_lattice_loss: bool = False,
     ):
         bsz, seq_len = input_ids.shape
         device = input_ids.device
@@ -1068,6 +1075,24 @@ class DFlashTrainingModel(nn.Module):
                 lk_loss = local_lk_sum / local_lk_den.clamp(min=1e-6)
         loss = (ce_loss * self.ce_loss_alpha) + (lk_loss * self.lk_loss_alpha)
 
+        lattice_metrics: dict[str, torch.Tensor] = {}
+        if self._block_lattice_loss is not None:
+            lattice_loss, lattice_metrics = self._block_lattice_loss(
+                draft_hidden=draft_hidden,
+                lm_head_weight=lm_head_weight,
+                aligned_target_hidden=aligned_target_hidden,
+                base_loss_mask=base_loss_mask,
+                valid_label_mask=valid_label_mask,
+                block_keep_mask=block_keep_mask,
+                anchor_positions=anchor_positions,
+                context_feature=context_feature,
+                document_ids=document_ids,
+                seq_len=seq_len,
+                target_hidden_is_raw=target_hidden_is_raw,
+            )
+            if lattice_loss is not None and not separate_lattice_loss:
+                loss = loss + lattice_loss
+
         if self.opd_objective is not None and self.opd_objective.loss_type == "e2e_tv":
             opd_logits = (
                 active_logits
@@ -1305,6 +1330,7 @@ class DFlashTrainingModel(nn.Module):
             diagnostics.update(auxiliary_metrics)
             diagnostics.update(vat_metrics)
             diagnostics.update(opd_metrics)
+            diagnostics.update(lattice_metrics)
             if self.vat_objective is not None:
                 diagnostics["vat/ce_loss"] = ce_loss.detach()
 
@@ -2023,6 +2049,8 @@ class DFlashTrainerBackend:
             )
             if name in batch
         }
+        if self.model_type == "lilicorr":
+            part_kwargs["separate_lattice_loss"] = True
         loss, accuracy, loss_pp, acc_pp, count_pp, diagnostics = model(
             input_ids=batch["input_ids"],
             hidden_states_list=hidden_states_list,
@@ -2036,6 +2064,12 @@ class DFlashTrainerBackend:
             **target_norm_kwargs,
             **part_kwargs,
         )
+        lattice_terms = {}
+        if "lattice_loss_sum" in diagnostics:
+            lattice_terms = {
+                "lattice_loss_sum": diagnostics.pop("lattice_loss_sum"),
+                "lattice_token_count": diagnostics["lilicorr_supervised_token_count"],
+            }
         local_num_tokens = diagnostics.get("ce_weighted_token_count")
         if not torch.is_tensor(local_num_tokens):
             local_num_tokens = count_pp.sum()
@@ -2054,6 +2088,7 @@ class DFlashTrainerBackend:
             "loss_per_position": loss_pp.detach(),
             "acc_per_position": acc_pp.detach(),
             "count_per_position": count_pp.detach(),
+            **lattice_terms,
             "diagnostics": {
                 key: value.detach() if torch.is_tensor(value) else value
                 for key, value in diagnostics.items()
