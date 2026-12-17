@@ -49,37 +49,123 @@ class DFlashRotaryEmbedding(nn.Module):
         self.dim = dim
         self.max_position_embeddings = max_position_embeddings
         self.base = base
-        inv_freq = 1.0 / (
-            self.base ** (torch.arange(0, self.dim, 2).float() / self.dim)
+        self.max_seq_len_cached = 0
+        # Shared decoder layers may live on different devices. Keep one table per
+        # device so each layer reuses a cache resident on its own device instead
+        # of copying the full table on every forward.
+        self._device_cache: dict[
+            torch.device, tuple[int, torch.dtype, torch.Tensor, torch.Tensor]
+        ] = {}
+        self.reset_cache()
+
+    def _inv_freq_fp32(self, device: Optional[torch.device] = None) -> torch.Tensor:
+        # Always derive the inverse frequencies in FP32 from ``base``/``dim``.
+        # The registered ``inv_freq`` buffer is cast to the model dtype, so once
+        # the model is BF16/FP16 it holds rounded values; reusing it on growth
+        # would shift the RoPE phase of positions that were already computed.
+        positions = torch.arange(0, self.dim, 2, device=device, dtype=torch.float32)
+        return 1.0 / (self.base ** (positions / self.dim))
+
+    def _build_cos_sin_cache(
+        self, seq_len: int, dtype: torch.dtype, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Build positions and frequencies in FP32 even when the cached buffer is
+        # BF16/FP16. A low-precision arange rounds large integer positions (BF16
+        # is exact only up to 256), which corrupts the rotary phase whenever the
+        # cache grows past that point. Recompute the frequencies from ``base``
+        # and ``dim`` so growth does not inherit the rounded ``inv_freq`` buffer.
+        t = torch.arange(seq_len, device=device, dtype=torch.float32)
+        freqs = torch.einsum("i,j->ij", t, self._inv_freq_fp32(device))
+        emb = torch.cat((freqs, freqs), dim=-1)
+        return (
+            emb.cos()[None, None, :, :].to(dtype),
+            emb.sin()[None, None, :, :].to(dtype),
         )
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
-        self._set_cos_sin_cache(
-            max_position_embeddings + 20, self.inv_freq.device, torch.float32
-        )
+
+    def reset_cache(
+        self, device: Optional[torch.device] = None, dtype: torch.dtype = torch.float32
+    ) -> None:
+        # Match a fresh FP32 cache followed by model.to(dtype): round only
+        # after computing the frequencies and trigonometric values.
+        inv_freq = self._inv_freq_fp32(device)
+        self.register_buffer("inv_freq", inv_freq.to(dtype), persistent=False)
+        self._device_cache.clear()
+        self._set_cos_sin_cache(self.max_position_embeddings + 20, dtype, device)
 
     def _set_cos_sin_cache(
-        self, seq_len: int, device: torch.device, dtype: torch.dtype
-    ):
+        self,
+        seq_len: int,
+        dtype: torch.dtype,
+        device: Optional[torch.device] = None,
+    ) -> None:
+        if device is None:
+            device = self.get_buffer("inv_freq").device
+        device = torch.device(device)
+        cos, sin = self._build_cos_sin_cache(seq_len, dtype, device)
         self.max_seq_len_cached = seq_len
-        t = torch.arange(
-            self.max_seq_len_cached, device=device, dtype=self.inv_freq.dtype
-        )
-        freqs = torch.einsum("i,j->ij", t, self.inv_freq)
-        emb = torch.cat((freqs, freqs), dim=-1)
-        self.register_buffer(
-            "cos_cached", emb.cos()[None, None, :, :].to(dtype), persistent=False
-        )
-        self.register_buffer(
-            "sin_cached", emb.sin()[None, None, :, :].to(dtype), persistent=False
-        )
+        self.register_buffer("cos_cached", cos, persistent=False)
+        self.register_buffer("sin_cached", sin, persistent=False)
+        self._device_cache.clear()
+        self._device_cache[device] = (seq_len, dtype, cos, sin)
+
+    def _apply(self, fn, recurse: bool = True):
+        # Drop per-device caches whose device/dtype may no longer match after
+        # model.to(). The primary buffers below are moved by super()._apply().
+        self._device_cache.clear()
+        return super()._apply(fn, recurse=recurse)
+
+    def _cache_for_device(
+        self, device: torch.device, seq_len: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.dtype]:
+        device = torch.device(device)
+        inv_freq_device = self.get_buffer("inv_freq").device
+        # Keep every device-local table at the model's baseline cache dtype.
+        # Building it from the current request dtype would let a low-precision
+        # autocast call poison the shared device table for later high-precision
+        # requests, which could then not recover the rounded values.
+        cache_dtype = self.get_buffer("cos_cached").dtype
+        entry = self._device_cache.get(device)
+        if entry is not None:
+            cached_len, cached_dtype, cos, sin = entry
+            if cached_len >= seq_len:
+                return cos, sin, cached_dtype
+        else:
+            cos_buf = self.get_buffer("cos_cached")
+            sin_buf = self.get_buffer("sin_cached")
+            if (
+                inv_freq_device == device
+                and cos_buf.device == device
+                and sin_buf.device == device
+                and cos_buf.shape[2] >= seq_len
+            ):
+                cached_len = int(cos_buf.shape[2])
+                cached_dtype = cos_buf.dtype
+                self._device_cache[device] = (
+                    cached_len,
+                    cached_dtype,
+                    cos_buf,
+                    sin_buf,
+                )
+                return cos_buf, sin_buf, cached_dtype
+        cos, sin = self._build_cos_sin_cache(seq_len, cache_dtype, device)
+        self._device_cache[device] = (seq_len, cache_dtype, cos, sin)
+        if seq_len > self.max_seq_len_cached:
+            self.max_seq_len_cached = seq_len
+        if inv_freq_device == device:
+            self.register_buffer("cos_cached", cos, persistent=False)
+            self.register_buffer("sin_cached", sin, persistent=False)
+        return cos, sin, cache_dtype
 
     def forward(self, x: torch.Tensor, seq_len: int):
-        if seq_len > self.max_seq_len_cached:
-            self._set_cos_sin_cache(seq_len=seq_len, device=x.device, dtype=x.dtype)
-        return (
-            self.cos_cached[:, :, :seq_len, ...].to(dtype=x.dtype),
-            self.sin_cached[:, :, :seq_len, ...].to(dtype=x.dtype),
-        )
+        cos, sin, cached_dtype = self._cache_for_device(x.device, seq_len)
+        # Slice before converting so an autocast request only allocates the
+        # active prefix instead of a full-length copy of the cached table.
+        cos = cos[:, :, :seq_len, ...]
+        sin = sin[:, :, :seq_len, ...]
+        if cached_dtype != x.dtype:
+            cos = cos.to(dtype=x.dtype)
+            sin = sin.to(dtype=x.dtype)
+        return cos, sin
 
 
 def rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -172,7 +258,7 @@ class DFlashAttention(nn.Module):
     mask generated by the backend.
     """
 
-    def __init__(self, config: PretrainedConfig):
+    def __init__(self, config: PretrainedConfig, *, use_shared_rotary: bool = False):
         super().__init__()
         self.hidden_size = config.hidden_size
         self.num_heads = config.num_attention_heads
@@ -193,11 +279,16 @@ class DFlashAttention(nn.Module):
         )
         self.q_norm = DFlashRMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = DFlashRMSNorm(self.head_dim, eps=config.rms_norm_eps)
-        self.rotary_emb = DFlashRotaryEmbedding(
-            self.head_dim,
-            max_position_embeddings=getattr(config, "max_position_embeddings", 32768),
-            base=resolve_rope_theta(config),
+        self.rope_max_position_embeddings = int(
+            getattr(config, "max_position_embeddings", 32768)
         )
+        self.rope_theta = float(resolve_rope_theta(config))
+        if not use_shared_rotary:
+            self.rotary_emb = DFlashRotaryEmbedding(
+                self.head_dim,
+                max_position_embeddings=self.rope_max_position_embeddings,
+                base=self.rope_theta,
+            )
 
     def forward(
         self,
@@ -207,6 +298,8 @@ class DFlashAttention(nn.Module):
         context_position_ids: torch.Tensor,
         block_mask=None,
         dense_attention_mask: Optional[torch.Tensor] = None,
+        *,
+        shared_rotary: Optional[DFlashRotaryEmbedding] = None,
     ) -> torch.Tensor:
         bsz, draft_len, _ = draft_hidden.shape
         ctx_len = context_hidden.shape[1]
@@ -229,7 +322,15 @@ class DFlashAttention(nn.Module):
         v = v.view(bsz, total_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
 
         full_position_ids = torch.cat([context_position_ids, draft_position_ids], dim=1)
-        cos, sin = self.rotary_emb(q, seq_len=total_len)
+        rotary = shared_rotary
+        if rotary is None:
+            rotary = getattr(self, "rotary_emb", None)
+            if rotary is None:
+                raise ValueError(
+                    "DFlashAttention was constructed with use_shared_rotary=True; "
+                    "pass shared_rotary=... to forward()"
+                )
+        cos, sin = rotary(q, seq_len=total_len)
         cos = cos.to(q.device).squeeze(1).squeeze(0)
         sin = sin.to(q.device).squeeze(1).squeeze(0)
 
@@ -290,9 +391,9 @@ class DFlashMLP(nn.Module):
 
 
 class DFlashDecoderLayer(nn.Module):
-    def __init__(self, config: PretrainedConfig):
+    def __init__(self, config: PretrainedConfig, *, use_shared_rotary: bool = False):
         super().__init__()
-        self.self_attn = DFlashAttention(config)
+        self.self_attn = DFlashAttention(config, use_shared_rotary=use_shared_rotary)
         self.mlp = DFlashMLP(config)
         self.input_layernorm = DFlashRMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
@@ -314,6 +415,8 @@ class DFlashDecoderLayer(nn.Module):
         context_position_ids: torch.Tensor,
         block_mask=None,
         dense_attention_mask: Optional[torch.Tensor] = None,
+        *,
+        shared_rotary: Optional[DFlashRotaryEmbedding] = None,
     ) -> torch.Tensor:
         residual = draft_hidden
         draft_hidden = self.input_layernorm(draft_hidden)
@@ -327,6 +430,7 @@ class DFlashDecoderLayer(nn.Module):
             context_position_ids=context_position_ids,
             block_mask=block_mask,
             dense_attention_mask=dense_attention_mask,
+            shared_rotary=shared_rotary,
         )
         if attention_kernel is not None:
             draft_hidden = self.attention_conv.finish(draft_hidden, attention_kernel)
@@ -343,13 +447,33 @@ class DFlashDecoderLayer(nn.Module):
         return residual + draft_hidden
 
 
+def _rotary_signature(
+    config: PretrainedConfig,
+) -> tuple[int, int, float]:
+    """Return the rotary parameters that every shared cache must agree on."""
+
+    return (
+        int(
+            getattr(
+                config,
+                "head_dim",
+                config.hidden_size // config.num_attention_heads,
+            )
+        ),
+        int(getattr(config, "max_position_embeddings", 32768)),
+        float(resolve_rope_theta(config)),
+    )
+
+
 class DFlashDraftModel(PreTrainedModel):
     """DFlash draft model with target-context feature injection."""
 
     config_class = DFlashConfig
     _no_split_modules = ["DFlashDecoderLayer"]
-    _tied_weights_keys: list[str] = []
-    all_tied_weights_keys: list[str] = []
+    # Transformers 5 expects derived tied-key mappings here. DFlash has no tied
+    # weights, so both forms are empty and the public Auto* load path works.
+    _tied_weights_keys: dict[str, str] = {}
+    all_tied_weights_keys: dict[str, str] = {}
 
     def __init__(self, config: PretrainedConfig):
         super().__init__(config)
@@ -402,9 +526,81 @@ class DFlashDraftModel(PreTrainedModel):
         self.hidden_norm = DFlashRMSNorm(self.hidden_size, eps=config.rms_norm_eps)
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList(
-            [DFlashDecoderLayer(config) for _ in range(self.num_layers)]
+            DFlashDecoderLayer(config, use_shared_rotary=True)
+            for _ in range(self.num_layers)
         )
+        # DSV4-DSpark constructs the parent with zero DFlash layers and uses its
+        # own decoder and rotary buffers.
+        if self.layers:
+            head_dim, max_position_embeddings, base = _rotary_signature(config)
+            self.rotary_emb = DFlashRotaryEmbedding(
+                head_dim, max_position_embeddings=max_position_embeddings, base=base
+            )
         self.norm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        if getattr(self, "rotary_emb", None) is not None:
+            # Validate once at construction (and on explicit re-validation)
+            # instead of on every forward, so this check cannot introduce a
+            # graph break under torch.compile.
+            self._validate_shared_rotary()
+
+    def _validate_shared_rotary(self) -> None:
+        """Check the runtime config and each DFlash attention layer's RoPE settings.
+
+        Runs once during construction; call it explicitly after changing the
+        config or layer layout at runtime. Layers without a
+        :class:`DFlashAttention` (test doubles, wrappers, or pipeline stages) are
+        skipped: the shared cache only applies to the standard decoder stack, and
+        those layers own their rotary handling.
+        """
+        expected = (
+            self.rotary_emb.dim,
+            self.rotary_emb.max_position_embeddings,
+            self.rotary_emb.base,
+        )
+        actual = _rotary_signature(self.config)
+        if actual != expected:
+            raise ValueError(
+                "DFlash model-level RoPE cache does not match the runtime "
+                f"config: cached={expected}, config={actual}"
+            )
+        for index, layer in enumerate(self.layers):
+            attention = getattr(layer, "self_attn", None)
+            if not isinstance(attention, DFlashAttention):
+                continue
+            layer_signature = (
+                int(attention.head_dim),
+                attention.rope_max_position_embeddings,
+                attention.rope_theta,
+            )
+            if layer_signature != expected:
+                raise ValueError(
+                    "DFlash model-level RoPE cache cannot be shared with "
+                    f"layer {index}: cached={expected}, layer={layer_signature}"
+                )
+            rotary = getattr(attention, "rotary_emb", None)
+            if rotary is not None and rotary is not self.rotary_emb:
+                rotary_signature = (
+                    int(rotary.dim),
+                    int(rotary.max_position_embeddings),
+                    float(rotary.base),
+                )
+                if rotary_signature != expected:
+                    raise ValueError(
+                        "DFlash layer owns a different per-layer RoPE cache; "
+                        f"layer {index} requires {rotary_signature}, shared "
+                        f"cache provides {expected}"
+                    )
+
+    def _init_weights(self, module: nn.Module) -> None:
+        # Transformers materializes non-persistent buffers without values
+        # when loading from meta. Initialize the shared cache on its assigned
+        # device before any device-map offload hooks are installed.
+        if isinstance(module, DFlashRotaryEmbedding):
+            module.reset_cache(
+                module.get_buffer("inv_freq").device, self.embed_tokens.weight.dtype
+            )
+        else:
+            super()._init_weights(module)
 
     def extract_context_feature(
         self, all_hidden_states: list[torch.Tensor]
@@ -431,6 +627,9 @@ class DFlashDraftModel(PreTrainedModel):
         else:
             draft_hidden = self.embed_tokens(draft_input_ids).to(context_feature.dtype)
 
+        # Rotation configuration is validated once at construction; call
+        # ``_validate_shared_rotary()`` explicitly if it changes at runtime.
+        shared_rotary = getattr(self, "rotary_emb", None)
         block_masks = block_mask if isinstance(block_mask, list) else None
         dense_masks = (
             dense_attention_mask if isinstance(dense_attention_mask, list) else None
@@ -449,6 +648,7 @@ class DFlashDraftModel(PreTrainedModel):
                     if dense_masks is not None
                     else dense_attention_mask
                 ),
+                shared_rotary=shared_rotary,
             )
         return self.norm(draft_hidden)
 
