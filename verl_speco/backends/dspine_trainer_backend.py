@@ -13,7 +13,7 @@
 # limitations under the License.
 """Train Tencent's Qwen3 DSpine drafter on target hidden-state captures."""
 
-import os
+import logging
 from pathlib import Path
 
 import torch
@@ -31,6 +31,9 @@ from verl_speco.backends.dflash_trainer_backend import DFlashTrainerBackend
 from verl_speco.models.dspine import DSpineConfig, DSpineDraftModel
 from verl_speco.models.dspine.checkpoint import load_dspine_checkpoint
 from verl_speco.trainer.feature_store import validate_dspine_dtypes
+
+
+logger = logging.getLogger(__name__)
 
 
 def _validate_loss_config(training):
@@ -78,15 +81,16 @@ class DSpineTrainingModel(nn.Module):
         self.block_size = int(config.block_size)
         self.num_anchors = int(training.get("dflash_num_anchors", 512))
 
-        self.anchor_chunk = int(os.environ.get("DSPINE_ANCHOR_CHUNK", "0"))
-        if self.anchor_chunk < 0:
-            raise ValueError("DSPINE_ANCHOR_CHUNK must be zero or a positive integer")
+        self.anchor_chunk = training.get("dspine_anchor_chunk", 0)
+        if type(self.anchor_chunk) is not int or self.anchor_chunk < 0:
+            raise ValueError("dspine_anchor_chunk must be a non-negative integer")
         self._logged_chunked_forward = False
         if self.anchor_chunk:
-            print(
-                f"DSPINE_ANCHOR_CONFIG sampled_cap={self.num_anchors} "
-                f"physical_chunk={self.anchor_chunk} block_size={self.block_size}",
-                flush=True,
+            logger.info(
+                "DSPINE_ANCHOR_CONFIG sampled_cap=%s physical_chunk=%s block_size=%s",
+                self.num_anchors,
+                self.anchor_chunk,
+                self.block_size,
             )
         self.gamma = float(training.get("dflash_loss_decay_gamma", 7.0))
         self.chunk_size = int(training.get("dspine_projection_chunk_size", 32))
@@ -239,10 +243,11 @@ class DSpineTrainingModel(nn.Module):
 
         if self.anchor_chunk and nblocks > self.anchor_chunk:
             if not self._logged_chunked_forward:
-                print(
-                    f"DSPINE_ANCHOR_CHUNK_ACTIVE sampled_shape={nblocks} "
-                    f"chunk={self.anchor_chunk} logical_step={optimizer_step}",
-                    flush=True,
+                logger.info(
+                    "DSPINE_ANCHOR_CHUNK_ACTIVE sampled_shape=%s chunk=%s logical_step=%s",
+                    nblocks,
+                    self.anchor_chunk,
+                    optimizer_step,
                 )
                 self._logged_chunked_forward = True
             pieces = []

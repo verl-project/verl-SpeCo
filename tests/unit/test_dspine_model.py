@@ -532,7 +532,7 @@ def test_dspine_rejects_ignored_loss_overrides():
             _validate_loss_config(options)
 
 
-def _training_wrapper(draft):
+def _training_wrapper(draft, **overrides):
     from verl_speco.backends.dspine_trainer_backend import DSpineTrainingModel
 
     spec = draft.config.dflash_config
@@ -546,8 +546,18 @@ def _training_wrapper(draft):
     spec["selected_prefix_feature_gt_training"] = True
     spec["selected_prefix_last_write_refine"]["weight"] = 1.0
     return DSpineTrainingModel(
-        draft, {"dflash_num_anchors": 3, "dspine_projection_chunk_size": 3}
+        draft, {"dflash_num_anchors": 3, "dspine_projection_chunk_size": 3, **overrides}
     )
+
+
+def test_anchor_chunk_config(model, monkeypatch):
+    # The legacy environment variable must not affect training config.
+    monkeypatch.setenv("DSPINE_ANCHOR_CHUNK", "8")
+    assert _training_wrapper(model).anchor_chunk == 0
+    assert _training_wrapper(model, dspine_anchor_chunk=2).anchor_chunk == 2
+    for invalid in (-1, 0.5, True):
+        with pytest.raises(ValueError, match="dspine_anchor_chunk"):
+            _training_wrapper(model, dspine_anchor_chunk=invalid)
 
 
 def _ragged_inputs(rank=0, micro=0, *, rows=2, empty_first=True):
@@ -569,10 +579,10 @@ def _ragged_inputs(rank=0, micro=0, *, rows=2, empty_first=True):
     )
 
 
-def test_ragged_teacher_lookup_and_chunked_gradients(model, monkeypatch):
+def test_ragged_teacher_lookup_and_chunked_gradients(model, monkeypatch, caplog):
     import verl_speco.backends.dspine_trainer_backend as backend
 
-    wrapper = _training_wrapper(model)
+    caplog.set_level("INFO", logger=backend.__name__)
     batch = _ragged_inputs()
     ids, hidden = batch["input_ids"], batch["target_last_hidden_states"]
     checked_rows = set()
@@ -590,7 +600,7 @@ def test_ragged_teacher_lookup_and_chunked_gradients(model, monkeypatch):
     head = torch.randn(24, 12)
     results = []
     for chunk in (0, 1):
-        wrapper.anchor_chunk = chunk
+        wrapper = _training_wrapper(model, dspine_anchor_chunk=chunk)
         wrapper.zero_grad(set_to_none=True)
         out = wrapper(
             ids,
@@ -616,6 +626,8 @@ def test_ragged_teacher_lookup_and_chunked_gradients(model, monkeypatch):
             )
         )
     assert checked_rows == {0, 1}
+    assert caplog.text.count("DSPINE_ANCHOR_CONFIG") == 1
+    assert caplog.text.count("DSPINE_ANCHOR_CHUNK_ACTIVE") == 1
     torch.testing.assert_close(results[0], results[1], atol=2e-5, rtol=2e-4)
 
 

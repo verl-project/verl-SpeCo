@@ -1802,6 +1802,16 @@ def test_pre_dspine_checkpoint_resumes_with_same_training_settings(tmp_path):
         )
 
 
+def test_dspine_default_anchor_chunk_preserves_existing_recipe():
+    from verl_speco.trainer.draft_training_loop import _standalone_recipe
+
+    def recipe(**training):
+        return _standalone_recipe(training, None, "DSPINE")["sha256"]
+
+    assert recipe() == recipe(dspine_anchor_chunk=0)
+    assert recipe(dspine_anchor_chunk=8) != recipe(dspine_anchor_chunk=0)
+
+
 def test_dspine_file_resume_schedule_and_optimizer_step(tmp_path):
     from verl_speco.trainer.draft_training_loop import (
         _standalone_recipe,

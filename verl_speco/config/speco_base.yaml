@@ -647,6 +647,8 @@ actor_rollout_ref:
         # DSpine offline teacher replacement and vocabulary projection.
         dspine_schedule_steps: null
         dspine_projection_chunk_size: 32
+        # Anchors per forward chunk. Zero processes all sampled anchors together.
+        dspine_anchor_chunk: 0
         # DFlash2 (DFlash variant: two-tap dynamic depthwise convolutions around
         # each sublayer + a candidate selector that re-ranks the drafter's own
         # top-k with a low-rank bilinear score over adjacent candidates).

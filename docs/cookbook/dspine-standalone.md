@@ -1,6 +1,6 @@
 # Train a Qwen3-8B DSpine drafter on four Ascend 910Bs
 
-Last updated: 2026-12-08
+Last updated: 2026-12-17
 
 Use a frozen Qwen3-8B to capture features on one NPU, release that device, then train the drafter with four DDP ranks. The integration workflow saves after one optimizer update, resumes for one more update and exports BF16 serving weights. The final deployment check loads that export in a new process. The two updates exercise the training pipeline. Use a fully trained checkpoint for quality or throughput comparisons. [RFC #175](https://github.com/verl-project/verl-SpeCo/issues/175)
 
@@ -87,7 +87,14 @@ Record `peak_allocated_bytes` from the `stage=standalone_update` log on each ran
 
 For a longer run, choose `SCHEDULE_STEPS`, `LR`, `ANCHORS`, `MAX_LEN` and `BATCH_PER_RANK` before starting. `SCHEDULE_STEPS` controls teacher-code replacement and must match on resume. Configure the learning-rate schedule separately. File training accepts the override `actor_rollout_ref.rollout.drafter.training.gradient_accumulation_steps=2` to group two loader batches per optimizer update. The alignment term uses a single detached CE across all ranks and microbatches in the update. Refinement uses each microbatch's own coverage and teacher-mass denominators. The structured `dspine/loss` metric reports the full objective per input sequence.
 
-Use `DSPINE_ANCHOR_CHUNK` to process anchors in smaller groups if the attention mask exceeds device memory. For example, the production recipe allowed up to 512 anchors and used chunks of 8. After an interrupted checkpoint write, set `DRAFT` to the highest complete step in the run and keep `RUN` and `FEATURES` unchanged.
+If the attention mask exceeds device memory, set `dspine_anchor_chunk` to split the sampled anchors into smaller groups. The default (`0`) processes all sampled anchors together. This example samples up to 512 anchors and processes at most 8 at a time.
+
+```bash
+RUN="$WORK/chunked" ANCHORS=512 bash "$ENTRY" train \
+  actor_rollout_ref.rollout.drafter.training.dspine_anchor_chunk=8
+```
+
+Use the same chunk size when resuming. After an interrupted checkpoint write, set `DRAFT` to the highest complete step in the run and keep `RUN` and `FEATURES` unchanged.
 
 ## Export and cold-load on Ascend
 

@@ -539,6 +539,9 @@ def _standalone_recipe(
         or (str(key).startswith(prefixes) and "debug" not in str(key))
     }
     if is_dspine:
+        # Keep the default recipe compatible with checkpoints predating this key.
+        if selected.get("dspine_anchor_chunk") == 0:
+            selected.pop("dspine_anchor_chunk")
         # Window CE and microbatch-local refinement change the optimizer trajectory.
         selected["dspine_objective_version"] = 2
     scheduler = (
