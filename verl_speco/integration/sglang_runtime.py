@@ -1103,6 +1103,11 @@ def _server_args_overrides_from_drafter(
         return {}
 
     algorithm = str(drafter_cfg.get("speculative_algorithm", "") or "").strip().upper()
+    if algorithm == "LILICORR":
+        raise ValueError(
+            "LiLiCorr is vLLM-only (SGLang does not ship a lilicorr speculator); "
+            "use vLLM or the standalone training path instead."
+        )
     if algorithm == "DOMINO":
         # Domino is a DFlash variant, not an engine-level method: engines expose it as
         # "dflash" and enable the causal correction head (prefix_gru + embed_proj) from
@@ -2884,16 +2889,17 @@ class _SpecoSGLangHttpServerMixin:
                 ):
                     drafter_sample = None
                 else:
+                    from verl_speco.producer.feature_export import (
+                        rollout_feature_fields,
+                    )
+
                     drafter_sample = {
-                        "input_ids": torch.cat(
-                            [prompt_tensor, response_tensor], dim=0
-                        ).unsqueeze(0),
-                        "prompts": prompt_tensor.unsqueeze(0),
-                        "responses": response_tensor.unsqueeze(0),
-                        "hidden_states": hidden_states.unsqueeze(0).cpu(),
-                        "hidden_positions": hidden_positions.unsqueeze(0).cpu()
-                        if hidden_positions is not None
-                        else None,
+                        **rollout_feature_fields(
+                            prompt_tensor,
+                            response_tensor,
+                            hidden_states,
+                            hidden_positions,
+                        ),
                         "hidden_position_start": hidden_position_start,
                         "hidden_position_end": hidden_position_end,
                         "hidden_prefix_cache_rows": hidden_prefix_cache_rows,

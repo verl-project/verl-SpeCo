@@ -42,11 +42,9 @@ def test_v1_request_evidence_excludes_tagged_padding_without_hiding_duplicates(
     ]
 
     def get(**kwargs):
-        return (
-            {"extra_fields": cells}
-            if kwargs["select_fields"] == ["extra_fields"]
-            else data
-        )
+        assert kwargs["keys"] == ["a", "b", "pad"]
+        assert set(kwargs["select_fields"]) == {*data, "extra_fields"}
+        return {**data, "extra_fields": cells}
 
     monkeypatch.setitem(
         sys.modules, "transfer_queue", SimpleNamespace(kv_batch_get=get)

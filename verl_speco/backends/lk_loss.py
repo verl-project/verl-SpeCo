@@ -17,27 +17,14 @@ import math
 import torch
 
 
-def full_vocab_subset_probs(
+def _full_vocab_subset_log_probs_and_probs(
     subset_logits: torch.Tensor,
     target_logz: torch.Tensor,
     *,
     temperature: float = 1.0,
     validation_tolerance: float = 5e-2,
-) -> torch.Tensor:
-    """Recover exact full-vocabulary probabilities for selected logits.
-
-    ``target_logz`` must be computed by the actor from the same model snapshot
-    as ``subset_logits`` using ``logsumexp(full_logits / temperature)``.  This
-    keeps probability mass outside the draft vocabulary in the denominator
-    without copying the full target LM head to the drafter.
-
-    The consistency checks are evaluated with a single scalar-tensor transfer
-    and raise a regular ``ValueError`` on every device (a device-side assert
-    would poison the accelerator context). ``validation_tolerance`` must absorb
-    bf16 numerical noise between the actor and drafter-side logits, so it is
-    deliberately loose: it only needs to catch gross snapshot/temperature
-    mismatches, not rounding differences.
-    """
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Validate and return full-vocabulary subset log-probs and probs."""
 
     if not math.isfinite(float(temperature)) or float(temperature) <= 0:
         raise ValueError(
@@ -74,7 +61,62 @@ def full_vocab_subset_probs(
             "selected target probability mass exceeds one; target_logz alignment "
             "or temperature is inconsistent"
         )
+    return log_probs, probs
+
+
+def full_vocab_subset_probs(
+    subset_logits: torch.Tensor,
+    target_logz: torch.Tensor,
+    *,
+    temperature: float = 1.0,
+    validation_tolerance: float = 5e-2,
+) -> torch.Tensor:
+    """Recover exact full-vocabulary probabilities for selected logits.
+
+    ``target_logz`` must be computed by the actor from the same model snapshot
+    as ``subset_logits`` using ``logsumexp(full_logits / temperature)``.  This
+    keeps probability mass outside the draft vocabulary in the denominator
+    without copying the full target LM head to the drafter.
+
+    The consistency checks are evaluated with a single scalar-tensor transfer
+    and raise a regular ``ValueError`` on every device (a device-side assert
+    would poison the accelerator context). ``validation_tolerance`` must absorb
+    bf16 numerical noise between the actor and drafter-side logits, so it is
+    deliberately loose: it only needs to catch gross snapshot/temperature
+    mismatches, not rounding differences.
+    """
+
+    _, probs = _full_vocab_subset_log_probs_and_probs(
+        subset_logits,
+        target_logz,
+        temperature=temperature,
+        validation_tolerance=validation_tolerance,
+    )
     return probs
+
+
+def full_vocab_subset_log_probs(
+    subset_logits: torch.Tensor,
+    target_logz: torch.Tensor,
+    *,
+    temperature: float = 1.0,
+    validation_tolerance: float = 5e-2,
+) -> torch.Tensor:
+    """Recover exact full-vocabulary log-probabilities for selected logits.
+
+    This applies the same normalization and consistency checks as
+    :func:`full_vocab_subset_probs`, but returns the log-probabilities before
+    the final ``exp``. Log-space losses can then avoid an ``exp``/``log``
+    round-trip that would underflow extremely small probabilities.
+    """
+
+    log_probs, _ = _full_vocab_subset_log_probs_and_probs(
+        subset_logits,
+        target_logz,
+        temperature=temperature,
+        validation_tolerance=validation_tolerance,
+    )
+    return log_probs
 
 
 def adaptive_diagnostics_to_rows(
@@ -104,9 +146,44 @@ def negative_log_acceptance_loss(
     draft_probs: torch.Tensor, target_probs: torch.Tensor
 ) -> torch.Tensor:
     acceptance = torch.minimum(draft_probs.float(), target_probs.float()).sum(dim=-1)
-    # Clamp at float32 tiny (not a coarse epsilon) so gradients survive early
-    # training when the draft/target overlap is still very small.
-    return -torch.log(acceptance.clamp_min(torch.finfo(torch.float32).tiny))
+    # Select before taking the log: log(0) would produce -inf on the forward
+    # pass and can leak NaNs through the backward graph. Zero-acceptance rows
+    # contribute a finite zero loss instead of a saturated ~87 constant.
+    #
+    # Positive acceptances are clamped at float32 tiny before the log. Without
+    # that guard, a subnormal acceptance (for example 1e-40) still has a finite
+    # forward value, but its -1/acceptance backward overflows float32 and turns
+    # into inf/NaN. Keep non-finite and negative values visible: only exact
+    # zeros and positive subnormals take the guarded branch.
+    tiny = torch.finfo(torch.float32).tiny
+    zero = acceptance == 0
+    positive = acceptance > 0
+    safe_acceptance = torch.where(
+        zero,
+        torch.ones_like(acceptance),
+        torch.where(positive, acceptance.clamp_min(tiny), acceptance),
+    )
+    log_acceptance = torch.log(safe_acceptance)
+    return -torch.where(zero, torch.zeros_like(log_acceptance), log_acceptance)
+
+
+def negative_log_overlap_loss(
+    log_draft_probs: torch.Tensor, log_target_probs: torch.Tensor
+) -> torch.Tensor:
+    """Return ``-log sum_v min(p_v, q_v)`` from log-probabilities.
+
+    Callers should pass ``F.log_softmax`` of the draft and target logits (or
+    the equivalent full-vocabulary log-probs). Taking log-probabilities as
+    inputs avoids the softmax underflow and per-element ``clamp_min`` that
+    would otherwise turn extremely small overlap terms into constants with
+    zero gradient. For a restricted draft vocabulary, target log-probs must
+    still use the full-vocabulary ``logits / temperature - target_logz``
+    normalization rather than renormalizing over the draft vocabulary.
+    """
+
+    return -torch.logsumexp(
+        torch.minimum(log_draft_probs.float(), log_target_probs.float()), dim=-1
+    )
 
 
 def adaptive_hybrid_loss_components(

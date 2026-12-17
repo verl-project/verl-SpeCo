@@ -13,7 +13,43 @@ hyperparameters (latent attention, MoE and mHC), mirroring the released config.
 
 from __future__ import annotations
 
+import logging
+
 from verl_speco.models.dspark import DSparkConfig
+
+logger = logging.getLogger(__name__)
+
+
+DSV4_SCORING_FUNCS = frozenset({"softmax", "sigmoid", "sqrtsoftplus"})
+
+
+def resolve_scoring_func(value: object) -> str | None:
+    """Return a supported serving scoring function, or None when unset/invalid."""
+    if value is None:
+        return None
+    value = str(value)
+    return value if value in DSV4_SCORING_FUNCS else None
+
+
+def resolve_norm_topk_prob(value: object) -> bool:
+    """Normalize ``norm_topk_prob`` to the boolean the fused router consumes.
+
+    The pinned vLLM-Ascend fused router evaluates
+    ``int(config.norm_topk_prob)``, so a JSON ``null`` cannot be passed through
+    to serving. Treat null as the documented default (true), and reject other
+    unsupported values early instead of letting ``int(None)`` fail at serving
+    time. SpeCo normalizes the value when it loads *and* exports a config.
+    """
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    raise TypeError(
+        "norm_topk_prob must be a boolean or null, "
+        f"got {type(value).__name__}: {value!r}"
+    )
 
 
 class DSV4DSparkConfig(DSparkConfig):
@@ -44,12 +80,14 @@ class DSV4DSparkConfig(DSparkConfig):
         dsv4_hc_mult: int = 4,
         dsv4_hc_sinkhorn_iters: int = 20,
         dsv4_hc_eps: float = 1e-6,
+        norm_topk_prob: bool | None = None,
         **kwargs,
     ):
         architectures = kwargs.pop("architectures", None) or ["DSV4DSparkDraftModel"]
         self.max_position_embeddings = kwargs.get("max_position_embeddings", 32768)
         self.rope_theta = kwargs.get("rope_theta", 10000.0)
         super().__init__(*args, architectures=architectures, **kwargs)
+        self.norm_topk_prob = resolve_norm_topk_prob(norm_topk_prob)
         self.dsv4_num_heads = int(dsv4_num_heads)
         self.dsv4_head_dim = int(dsv4_head_dim)
         self.dsv4_rope_head_dim = int(dsv4_rope_head_dim)
@@ -98,8 +136,17 @@ class DSV4DSparkConfig(DSparkConfig):
             "dsv4_hc_mult",
             "dsv4_hc_sinkhorn_iters",
             "dsv4_hc_eps",
+            "norm_topk_prob",
         ):
             config[key] = getattr(self, key)
+        return config
+
+    def to_diff_dict(self) -> dict:
+        config = super().to_diff_dict()
+        # PretrainedConfig may omit values equal to the class default; serving
+        # still needs an explicit bool because pinned vLLM-Ascend cannot
+        # normalize a missing/null ``norm_topk_prob``.
+        config["norm_topk_prob"] = bool(self.norm_topk_prob)
         return config
 
     @classmethod
@@ -109,6 +156,15 @@ class DSV4DSparkConfig(DSparkConfig):
         source_config = deepcopy(config)
         internal_config = deepcopy(config)
         internal_config["model_type"] = cls.model_type
+        if (
+            "norm_topk_prob" in internal_config
+            and internal_config["norm_topk_prob"] is None
+        ):
+            logger.warning(
+                "DSV4 config has norm_topk_prob=null; normalizing to the documented "
+                "default (true) for training and SpeCo exports. Pinned vLLM-Ascend "
+                "requires an explicit boolean when serving a raw checkpoint."
+            )
         # The released checkpoint records the noise token as
         # ``dspark_noise_token_id``; map it onto ``mask_token_id`` so the draft
         # model uses the correct noise embedding (128799 for DeepSeek-V4-Flash).
@@ -118,6 +174,28 @@ class DSV4DSparkConfig(DSparkConfig):
                 noise_token_id = internal_config.get("dsv4_dspark_mask_token_id")
             if noise_token_id is not None:
                 internal_config["mask_token_id"] = int(noise_token_id)
+        # Serving reads the standard ``scoring_func`` field, while the DSV4
+        # backbone reads the internal ``dsv4_score_func`` spelling. The standard
+        # field is authoritative because it is what vLLM serves. Older SpeCo
+        # exports can contain both fields with a stale internal default
+        # (``scoring_func=softmax`` + ``dsv4_score_func=sqrtsoftplus``); prefer
+        # the serving field and warn instead of rejecting that checkpoint in
+        # Router's fail-closed ``norm_topk_prob`` check.
+        scoring_func = internal_config.get("scoring_func")
+        if scoring_func is not None:
+            internal_score_func = internal_config.get("dsv4_score_func")
+            if internal_score_func is None:
+                internal_config["dsv4_score_func"] = str(scoring_func)
+            elif str(internal_score_func) != str(scoring_func):
+                logger.warning(
+                    "DSV4 config has conflicting scoring_func=%r and "
+                    "dsv4_score_func=%r; using the serving field scoring_func=%r "
+                    "(legacy SpeCo exports may carry the old sqrtsoftplus default).",
+                    scoring_func,
+                    internal_score_func,
+                    scoring_func,
+                )
+                internal_config["dsv4_score_func"] = str(scoring_func)
         # The released checkpoint is the target config plus a ``dspark_*``/``hc_*``
         # draft section. Consume those draft keys (target_layer_ids must be
         # explicit so a variant selection is not silently replaced by a default).
