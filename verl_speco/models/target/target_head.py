@@ -36,6 +36,21 @@ class TargetHead(nn.Module):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.fc(hidden_states)
 
+    def restrict_vocab(self, t2d: torch.Tensor) -> None:
+        """Keep the same ascending vocabulary rows as logits[..., t2d]."""
+        t2d = t2d.to(device="cpu", dtype=torch.bool)
+        if t2d.ndim != 1 or t2d.numel() != self.fc.out_features:
+            raise ValueError("t2d must match the full target vocabulary")
+        target_token_ids = t2d.nonzero(as_tuple=True)[0]
+        if target_token_ids.numel() == 0:
+            raise ValueError("t2d must select at least one vocabulary row")
+        with torch.no_grad():
+            selected_weight = self.fc.weight.index_select(
+                0, target_token_ids.to(device=self.fc.weight.device)
+            ).contiguous()
+        self.fc.weight = nn.Parameter(selected_weight, requires_grad=False)
+        self.fc.out_features = int(target_token_ids.numel())
+
     @classmethod
     def from_pretrained(
         cls,
