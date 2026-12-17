@@ -102,27 +102,37 @@ def _validate_logits(logits: torch.Tensor, name: str) -> None:
         raise RuntimeError(f"DSpark fused loss is unavailable: {capability.reason}")
 
 
+def _next_power_of_2(n: int) -> int:
+    n = max(int(n), 1)
+    return 1 << (n - 1).bit_length()
+
+
+def _calculate_settings(
+    n_cols: int,
+    device: torch.device,
+    max_size_npu: int = MAX_FUSED_SIZE_NPU,
+) -> tuple[int, int]:
+    """Match speculators' deterministic fused-loss launch policy."""
+    max_size = max_size_npu if device.type == "npu" else MAX_FUSED_SIZE
+    block_size = min(_next_power_of_2(n_cols), max_size)
+    # Use speculators' fixed vocabulary-size heuristic on every backend;
+    # Ascend's smaller cap additionally avoids UB overflow.
+    num_warps = 4
+    if block_size >= 32768:
+        num_warps = 32
+    elif block_size >= 8192:
+        num_warps = 16
+    elif block_size >= 2048:
+        num_warps = 8
+    if getattr(torch.version, "hip", None) is not None:
+        num_warps //= 2
+    return block_size, num_warps
+
+
 if triton is not None:
     _OP_LABEL_CE = tl.constexpr(0)
     _OP_TV = tl.constexpr(1)
     _OP_TV_CE = tl.constexpr(2)
-
-    def _calculate_settings(n_cols: int, device: torch.device) -> tuple[int, int]:
-        """Match speculators' deterministic fused-loss launch policy."""
-        max_size = MAX_FUSED_SIZE_NPU if device.type == "npu" else MAX_FUSED_SIZE
-        block_size = min(triton.next_power_of_2(n_cols), max_size)
-        # Use speculators' fixed vocabulary-size heuristic on every backend;
-        # Ascend's smaller cap additionally avoids UB overflow.
-        num_warps = 4
-        if block_size >= 32768:
-            num_warps = 32
-        elif block_size >= 8192:
-            num_warps = 16
-        elif block_size >= 2048:
-            num_warps = 8
-        if getattr(torch.version, "hip", None) is not None:
-            num_warps //= 2
-        return block_size, num_warps
 
     @triton.jit
     def _online_stats(

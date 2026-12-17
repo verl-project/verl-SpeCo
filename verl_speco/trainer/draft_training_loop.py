@@ -457,6 +457,30 @@ def _standalone_recipe(
         if key in explicit
         or (str(key).startswith(prefixes) and "debug" not in str(key))
     }
+    raw_dsv4_fused = training_cfg.get("dsv4_dspark_fused_chunked_loss", False)
+    if isinstance(raw_dsv4_fused, bool):
+        dsv4_fused_mode = "true" if raw_dsv4_fused else "false"
+    else:
+        dsv4_fused_mode = (
+            str(raw_dsv4_fused if raw_dsv4_fused is not None else "false")
+            .strip()
+            .lower()
+        )
+    if dsv4_fused_mode not in {"auto", "true", "false"}:
+        raise ValueError(
+            "dsv4_dspark_fused_chunked_loss must be 'auto', 'true', or 'false', "
+            f"got {raw_dsv4_fused!r}"
+        )
+    if dsv4_fused_mode != "false":
+        from verl_speco.ops.dspark_fused_chunked_loss import (
+            resolve_dspark_fused_chunk_size,
+        )
+
+        selected["dsv4_dspark_fused_chunked_loss"] = dsv4_fused_mode
+        selected["dsv4_dspark_fused_chunk_size"] = resolve_dspark_fused_chunk_size(
+            training_cfg.get("dsv4_dspark_fused_chunk_size", 1024),
+            training_cfg.get("dsv4_dspark_l1_chunk_size", 0),
+        )
     scheduler = (
         str(
             training_cfg.get("warmup_style")

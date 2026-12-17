@@ -43,9 +43,10 @@ CUDA_KEYWORD_CHECK_WHITELIST = [
     # Host residency and snapshot copy implementations own device dispatch.
     "verl_speco/trainer/gpu_transfer.py",
     "verl_speco/trainer/publish_state.py",
-    # Dispatches on ``device.type`` and only names the backends in literals;
-    # no device API is called from this module.
+    # Dispatch on ``device.type`` and only name the backends in literals;
+    # no device API is called from these modules.
     "verl_speco/ops/dspark_fused_loss.py",
+    "verl_speco/ops/dspark_fused_chunked_loss.py",
     # Synchronizes the active accelerator behind a device-name guard for the
     # optional forward profiler; it selects CUDA vs NPU by device name only.
     "verl_speco/models/dsv4_dspark/backbone/block.py",
