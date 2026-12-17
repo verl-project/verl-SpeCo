@@ -14,7 +14,10 @@ import pytest
 
 def _config(*, enabled=True, use_logits=False):
     return SimpleNamespace(
-        idle_worker_writer_migration_enable=enabled, use_logits=use_logits
+        idle_worker_writer_migration_enable=enabled,
+        use_logits=use_logits,
+        rollout_versioned_heads=False,
+        training_quota_enable=True,
     )
 
 
@@ -80,7 +83,7 @@ def _driver(*, target_hot=True, rejection=None, source_resident=False):
         _effective_idle_startup_reserve_sec=lambda config, workers: 0
         if workers in hot
         else 3,
-        select_idle_training_resources=lambda config: SimpleNamespace(
+        select_idle_training_resources=lambda config, *, probe_only: SimpleNamespace(
             available=True, minimum_idle_window_sec=30
         ),
     )
@@ -97,7 +100,7 @@ def _driver(*, target_hot=True, rejection=None, source_resident=False):
         imports = 0
         target_resident = target_hot
 
-        def export_drafter_writer_state(self, workers, export=False):
+        def export_drafter_writer_state(self, workers, export=False, size_workers=None):
             if export:
                 self.exports += 1
                 assert not self.target_resident
@@ -106,6 +109,7 @@ def _driver(*, target_hot=True, rejection=None, source_resident=False):
                     for worker in workers
                 ]
             self.metadata_calls += 1
+            assert size_workers is None or tuple(size_workers) == source
             return [
                 {
                     "rank": int(worker),
@@ -211,8 +215,10 @@ def test_migration_prices_target_group_cleanup_and_optimizer_step():
 
     scheduler._effective_idle_tail_reserve_sec = tail
     scheduler._effective_idle_batch_estimate_sec = batch
-    scheduler.select_idle_training_resources = lambda config: SimpleNamespace(
-        available=True, minimum_idle_window_sec=8.0
+    scheduler.select_idle_training_resources = (
+        lambda config, *, probe_only: SimpleNamespace(
+            available=True, minimum_idle_window_sec=8.0
+        )
     )
     result = obj._speco_migrate_idle_writer_if_useful(_config())
     # Transfer >= 0.5s + cold startup 3s + target tail 4s + target step 2s
@@ -260,6 +266,60 @@ def test_migration_disabled_does_no_work():
     assert not (group.metadata_calls or parked or costs or leases)
 
 
+def test_rollout_migration_skips_metadata_rpc_when_destination_is_busy():
+    obj, scheduler, group, _, _, parked, _, leases, _ = _driver()
+    scheduler.select_idle_training_resources = (
+        lambda config, *, probe_only: SimpleNamespace(available=False)
+    )
+    config = _config()
+    config.rollout_versioned_heads = True
+    result = obj._speco_migrate_idle_writer_if_useful(config)
+    assert result["bubble/writer_migration_target_not_idle"] == 1
+    assert not (group.metadata_calls or parked or leases)
+
+
+def test_busy_candidate_prepares_only_source_size_once_per_published_version():
+    obj, scheduler, group, source, _, parked, _, leases, _ = _driver()
+    scheduler._training_quota_debt_steps = 0
+    scheduler._training_quota_data_version = None
+    scheduler._training_quota_collection_step = None
+    scheduler.select_idle_training_resources = (
+        lambda config, *, probe_only: SimpleNamespace(available=False)
+    )
+    prepared = []
+    group.prepare_drafter_writer_size = lambda workers, version: prepared.append(
+        (tuple(workers), version)
+    )
+    config = _config()
+    config.rollout_versioned_heads = True
+    for _ in range(2):
+        obj._speco_migrate_idle_writer_if_useful(config)
+    assert prepared == [(source, 4)]
+    assert not (group.metadata_calls or parked or leases)
+
+
+@pytest.mark.parametrize(
+    "rollout,collection_step", [(True, None), (False, None), (True, 4)]
+)
+def test_between_quota_migration_requires_rollout_capture_and_publish_ack(
+    rollout, collection_step
+):
+    obj, scheduler, group, source, target, _, _, leases, released = _driver()
+    scheduler._training_quota_debt_steps = 0
+    scheduler._training_quota_data_version = None
+    scheduler._training_quota_collection_step = collection_step
+    config = _config()
+    config.rollout_versioned_heads = rollout
+    obj._speco_target_lm_head_ready_for_workers = lambda *args: pytest.fail(
+        "Migration between quotas has no current target head"
+    )
+    result = obj._speco_migrate_idle_writer_if_useful(config)
+    migrated = rollout and collection_step is None
+    assert bool(result.get("bubble/writer_state_migrated")) is migrated
+    assert scheduler._idle_worker_writer_group == (target if migrated else source)
+    assert len(leases) == len(released) == int(migrated)
+
+
 def test_untrained_writer_needs_no_state_migration():
     obj, scheduler, group, source, target, parked, costs, leases, released = _driver()
     scheduler._idle_worker_writer_state_version = None
@@ -276,9 +336,11 @@ def test_migration_rejection_never_parks_a_busy_group(blocked):
     )
     if blocked in {"target_busy", "source_busy"}:
         busy_group = target if blocked == "target_busy" else source
-        scheduler.select_idle_training_resources = lambda config: SimpleNamespace(
-            available=scheduler._metadata_idle_training_groups != (busy_group,),
-            minimum_idle_window_sec=30,
+        scheduler.select_idle_training_resources = (
+            lambda config, *, probe_only: SimpleNamespace(
+                available=scheduler._metadata_idle_training_groups != (busy_group,),
+                minimum_idle_window_sec=30,
+            )
         )
     elif blocked == "lease_raced":
         namespace = obj._speco_migrate_idle_writer_if_useful.__func__.__globals__

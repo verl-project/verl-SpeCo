@@ -344,13 +344,13 @@ def test_gpu_and_npu_workflows_run_examples_on_self_hosted_runners() -> None:
         for job in workflow["jobs"].values():
             labels = set(job["runs-on"])
             if accelerator == "npu":
-                assert labels == {"linux-aarch64-a2-8"}
+                assert labels == {"linux-aarch64-a2b3-8"}
             else:
                 assert "self-hosted" in labels
                 assert "gpu" in labels
 
         if accelerator == "npu":
-            assert "linux-aarch64-a2-8" in source
+            assert "linux-aarch64-a2b3-8" in source
             assert "linux-aarch64-a2-4" not in source
 
 
