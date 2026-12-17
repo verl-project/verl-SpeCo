@@ -697,11 +697,14 @@ def resolve_verified_standalone_checkpoint(
     requested: str | os.PathLike,
     *,
     input_path: str | os.PathLike | None = None,
+    feature_store_type: str | None = None,
 ) -> str:
     """Return the newest verified checkpoint no later than the requested one.
 
     Rollback remains within the requested checkpoint's original audited run.
-    Replay input must match when the caller supplies one.
+    Replay input must match when the caller supplies one. When the saved
+    fingerprint belongs to a JSONL replay store, its shard discovery set is
+    reused for the current input unless ``feature_store_type`` overrides it.
     """
     path = Path(requested)
     requested_step = _managed_checkpoint_step(str(path))
@@ -721,21 +724,42 @@ def resolve_verified_standalone_checkpoint(
         ):
             continue
         candidates.append((step, candidate))
-    input_fingerprints: dict[bool, dict[str, Any]] = {}
+    from verl_speco.trainer.standalone_resume import (
+        JSONL_FINGERPRINT_FORMATS,
+        build_input_fingerprint,
+        has_unverifiable_legacy_sidecar_cursor,
+        input_content_identity,
+        input_fingerprint_identity,
+        load_standalone_resume,
+        load_standalone_resume_metadata,
+        validate_input_identity,
+        validate_legacy_manifest_jsonl_transition,
+    )
+
+    input_fingerprints: dict[tuple[bool, str | None], dict[str, Any]] = {}
     for step, candidate in sorted(candidates, key=lambda value: value[0], reverse=True):
+        try:
+            resume = load_standalone_resume_metadata(candidate)
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            RuntimeError,
+            EOFError,
+            pickle.UnpicklingError,
+        ):
+            continue
+        if resume is not None and (
+            has_unverifiable_legacy_sidecar_cursor(resume)
+            or resume.get("optimizer_step") != step
+        ):
+            continue
         if not verify_standalone_checkpoint_integrity(candidate):
             continue
         if input_path is not None:
-            from verl_speco.trainer.standalone_resume import (
-                build_input_fingerprint,
-                input_content_identity,
-                load_standalone_resume,
-                validate_input_identity,
-            )
-
             try:
                 _, resume = load_standalone_resume(candidate)
-                if resume is None:
+                if resume is None or has_unverifiable_legacy_sidecar_cursor(resume):
                     continue
                 saved = resume.get("input_fingerprint")
                 has_identity = "input_content_identity" in resume
@@ -750,21 +774,40 @@ def resolve_verified_standalone_checkpoint(
                 has_hash = saved_identity is not None or (
                     isinstance(saved, dict) and "sha256" in saved
                 )
-                if has_hash not in input_fingerprints:
-                    input_fingerprints[has_hash] = build_input_fingerprint(
+                current_store_type = feature_store_type
+                if current_store_type is None and (
+                    isinstance(saved, dict)
+                    and saved.get("format") == "jsonl_token_replay"
+                ):
+                    current_store_type = "jsonl_token_replay"
+                fingerprint_key = (has_hash, current_store_type)
+                if fingerprint_key not in input_fingerprints:
+                    input_fingerprints[fingerprint_key] = build_input_fingerprint(
                         input_path,
                         include_content_hash=has_hash,
+                        feature_store_type=current_store_type,
                     )
-                current = input_fingerprints[has_hash]
-                if (
-                    input_content_identity(current) != saved_identity
-                    if saved_identity is not None
-                    else saved != current
+                current = input_fingerprints[fingerprint_key]
+                if validate_legacy_manifest_jsonl_transition(saved, current):
+                    pass
+                elif saved_identity is not None:
+                    if input_content_identity(current) != saved_identity:
+                        continue
+                elif (
+                    isinstance(saved, dict)
+                    and isinstance(saved.get("format"), str)
+                    and saved.get("format") in JSONL_FINGERPRINT_FORMATS
                 ):
+                    if input_fingerprint_identity(saved) != input_fingerprint_identity(
+                        current
+                    ):
+                        continue
+                elif saved != current:
                     continue
             except (
                 OSError,
                 ValueError,
+                TypeError,
                 RuntimeError,
                 EOFError,
                 pickle.UnpicklingError,
