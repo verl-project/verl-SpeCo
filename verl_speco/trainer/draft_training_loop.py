@@ -648,7 +648,9 @@ def _validate_resume_training_plan(
             for key, value in training_plan.items()
             if key != "rng_device_type"
         }
-    if isinstance(saved_plan, dict) and saved_plan.get("recipe") != training_plan.get("recipe"):
+    if isinstance(saved_plan, dict) and saved_plan.get("recipe") != training_plan.get(
+        "recipe"
+    ):
         saved_recipe = saved_plan.get("recipe")
         current_recipe = training_plan.get("recipe")
         if isinstance(saved_recipe, dict) and isinstance(current_recipe, dict):
@@ -656,7 +658,12 @@ def _validate_resume_training_plan(
             # handled by resolve_standalone_lr_plan restored to their saved values.
             settings = dict(current_recipe["settings"])
             original = saved_recipe["settings"]
-            for key in ("lr_decay_steps", "lr_warmup_steps", "min_lr_ratio", "num_cycles"):
+            for key in (
+                "lr_decay_steps",
+                "lr_warmup_steps",
+                "min_lr_ratio",
+                "num_cycles",
+            ):
                 if key in original:
                     settings[key] = original[key]
                 else:

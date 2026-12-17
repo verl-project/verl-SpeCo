@@ -158,7 +158,11 @@ def resolve_standalone_lr_plan(train_cfg, saved_plan, scheduler_state):
         "num_cycles": 0.5,
     }
     kind = train_cfg.get("warmup_style") or train_cfg.get("lr_scheduler_type")
-    cosine = str(kind).strip().lower() in {"cosine", "global_cosine", "clamped_global_cosine"}
+    cosine = str(kind).strip().lower() in {
+        "cosine",
+        "global_cosine",
+        "clamped_global_cosine",
+    }
     saved_plan = saved_plan or {}
     resuming = bool(scheduler_state or train_cfg.get(_RESUME_OPTIMIZER_STEPS_KEY))
     plan = {}
@@ -193,7 +197,9 @@ def restore_drafter_scheduler(scheduler, state, *, standalone):
         # Construction at the completed optimizer step already applied the
         # resolved plan, including the LR for the first resumed update.
         if state.get("last_epoch", scheduler.last_epoch) != scheduler.last_epoch:
-            raise ValueError("Checkpoint scheduler last_epoch disagrees with optimizer steps")
+            raise ValueError(
+                "Checkpoint scheduler last_epoch disagrees with optimizer steps"
+            )
         return
     scheduler.load_state_dict(state)
 

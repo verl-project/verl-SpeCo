@@ -818,7 +818,7 @@ class DrafterBaseTrainer:
         self._pending_publish_ready = False
         self.model: Any = None
         self.optimizer: Any = None
-        self.lr_schedule_plan = None
+        self.lr_schedule_plan: dict[str, int | float] | None = None
         self.lr_scheduler: Any = None
         self.drafter_train_config = None
         self._pending_target_lm_head_weight: Any = None
@@ -2252,7 +2252,9 @@ class DrafterBaseTrainer:
             if standalone:
                 # Distributed optimizer checkpoints may omit initial_lr and
                 # restore only the already-decayed LR.
-                for group, lr in zip(self.optimizer.param_groups, base_lrs, strict=True):
+                for group, lr in zip(
+                    self.optimizer.param_groups, base_lrs, strict=True
+                ):
                     group["initial_lr"] = lr
             else:
                 restored_optimizer_lrs = [
@@ -2267,7 +2269,9 @@ class DrafterBaseTrainer:
         if standalone:
             saved_epoch = resume_state.get("lr_scheduler_last_epoch")
             if saved_epoch is not None and int(saved_epoch) != resume_optimizer_steps:
-                raise ValueError("Checkpoint scheduler last_epoch disagrees with optimizer steps")
+                raise ValueError(
+                    "Checkpoint scheduler last_epoch disagrees with optimizer steps"
+                )
             self.lr_schedule_plan = resolve_standalone_lr_plan(
                 drafter_train_config,
                 resume_state.get("lr_schedule_plan", {}),
@@ -3091,7 +3095,7 @@ class DrafterBaseTrainer:
         metadata_path = os.path.join(checkpoint_path, "metadata.json")
         buffer_state = self._speco_checkpoint_buffer_state()
         buffer_state_file = "buffer_state.pt" if buffer_state is not None else None
-        trainer_state = {
+        trainer_state: dict[str, Any] = {
             "version": 2,
             "optimizer_steps_total": int(self.optimizer_steps_total),
             "training_steps": int(self.training_steps),
@@ -3107,8 +3111,9 @@ class DrafterBaseTrainer:
             ),
         }
 
-        if getattr(self, "lr_schedule_plan", None) is not None:
-            trainer_state["lr_schedule_plan"] = dict(self.lr_schedule_plan)
+        lr_schedule_plan = getattr(self, "lr_schedule_plan", None)
+        if lr_schedule_plan is not None:
+            trainer_state["lr_schedule_plan"] = dict(lr_schedule_plan)
 
         def _write_full_checkpoint():
             write_started = time.perf_counter()
