@@ -18,7 +18,10 @@ from typing import Any
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 
-from verl.utils.torch_functional import get_constant_schedule_with_warmup
+from verl.utils.torch_functional import (
+    get_constant_schedule_with_warmup,
+    get_cosine_schedule_with_warmup,
+)
 
 
 _RESUME_OPTIMIZER_STEPS_KEY = "_resume_optimizer_steps"
@@ -136,6 +139,7 @@ _PLAN_ATTRIBUTES = {
     "lr_decay_steps": "decay_steps",
     "lr_warmup_steps": "warmup_steps",
     "min_lr_ratio": "min_lr_ratio",
+    "num_cycles": "num_cycles",
 }
 
 
@@ -151,13 +155,28 @@ def resolve_standalone_lr_plan(train_cfg, saved_plan, scheduler_state):
         "lr_decay_steps": _standalone_decay_budget(train_cfg),
         "lr_warmup_steps": 0,
         "min_lr_ratio": 0.1,
+        "num_cycles": 0.5,
     }
+    kind = train_cfg.get("warmup_style") or train_cfg.get("lr_scheduler_type")
+    cosine = str(kind).strip().lower() in {"cosine", "global_cosine", "clamped_global_cosine"}
+    saved_plan = saved_plan or {}
+    resuming = bool(scheduler_state or train_cfg.get(_RESUME_OPTIMIZER_STEPS_KEY))
     plan = {}
     for key, attr in _PLAN_ATTRIBUTES.items():
-        saved = saved_plan.get(key, scheduler_state.get(attr))
+        if key == "num_cycles" and not cosine:
+            continue
+        saved = saved_plan.get(key)
+        if saved is None:
+            saved = scheduler_state.get(attr)
         explicit = train_cfg.get(key)
         value = explicit if explicit is not None else saved
-        convert = float if key == "min_lr_ratio" else int
+        if cosine and resuming and value is None:
+            # Clamped schedulers predating num_cycles always used half a cycle.
+            if key != "num_cycles" or "decay_steps" not in scheduler_state:
+                raise ValueError(
+                    f"Cannot recover cosine LR plan from checkpoint. Set training.{key} explicitly."
+                )
+        convert = float if key in {"min_lr_ratio", "num_cycles"} else int
         plan[key] = convert(defaults[key] if value is None else value)
         if saved is not None and explicit is not None and plan[key] != saved:
             logging.getLogger(__name__).warning(
@@ -171,9 +190,11 @@ def resolve_standalone_lr_plan(train_cfg, saved_plan, scheduler_state):
 
 def restore_drafter_scheduler(scheduler, state, *, standalone):
     if standalone:
-        # The constructor already applied the merged plan. Restore progress
-        # and the checkpoint LR without reverting explicit schedule overrides.
-        state = {k: v for k, v in state.items() if k not in _PLAN_ATTRIBUTES.values()}
+        # Construction at the completed optimizer step already applied the
+        # resolved plan, including the LR for the first resumed update.
+        if state.get("last_epoch", scheduler.last_epoch) != scheduler.last_epoch:
+            raise ValueError("Checkpoint scheduler last_epoch disagrees with optimizer steps")
+        return
     scheduler.load_state_dict(state)
 
 
@@ -199,6 +220,17 @@ def build_drafter_lr_scheduler(optimizer: Optimizer, train_cfg: Any) -> LRSchedu
             num_warmup_steps=warmup_steps,
             last_epoch=last_epoch,
         )
+    if scheduler_type == "cosine" and "_standalone_max_steps" not in train_cfg:
+        min_lr_ratio = train_cfg.get("min_lr_ratio", 0.0)
+        num_cycles = train_cfg.get("num_cycles", 0.5)
+        return get_cosine_schedule_with_warmup(
+            optimizer=optimizer,
+            num_warmup_steps=warmup_steps,
+            num_training_steps=int(train_cfg.get("step", 0) or 0),
+            min_lr_ratio=float(min_lr_ratio or 0.0),
+            num_cycles=float(0.5 if num_cycles is None else num_cycles),
+            last_epoch=last_epoch,
+        )
     if scheduler_type in {"cosine", "global_cosine", "clamped_global_cosine"}:
         legacy_alias = scheduler_type != "cosine"
         decay_steps = train_cfg.get("lr_decay_steps")
@@ -206,7 +238,7 @@ def build_drafter_lr_scheduler(optimizer: Optimizer, train_cfg: Any) -> LRSchedu
             if "_standalone_max_steps" in train_cfg:
                 decay_steps = _standalone_decay_budget(train_cfg)
             else:
-                decay_steps = 100 if legacy_alias else train_cfg.get("step", 0)
+                decay_steps = 100
         min_lr_ratio = train_cfg.get("min_lr_ratio")
         if min_lr_ratio is None:
             min_lr_ratio = 0.1 if legacy_alias else 0.0

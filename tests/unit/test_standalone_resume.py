@@ -1541,15 +1541,21 @@ def test_resume_rejects_relocated_input_using_a_different_parser(tmp_path, legac
         validate_resume_input_fingerprint(metadata, build_input_fingerprint(different, include_content_hash=True))
 
 
-@pytest.mark.parametrize("key,value", [("step", 200), ("num_cycles", 1.0)])
-def test_resume_recipe_tracks_effective_cosine_parameters(key, value):
-    from verl_speco.trainer.draft_training_loop import _standalone_recipe, _validate_resume_training_plan
-    cfg = {"lr_scheduler_type": "cosine", "step": 100}
+@pytest.mark.parametrize("store", ["tq", "ray_reference"])
+def test_resume_recipe_allows_cosine_plan_overrides(store, monkeypatch):
+    from verl_speco.trainer import draft_training_loop as loop
+
+    _standalone_recipe = loop._standalone_recipe
+    cfg = {"lr_scheduler_type": "cosine", "step": 100, "feature_store": {"type": store}}
     recipe = _standalone_recipe(cfg, None)
     assert recipe == _standalone_recipe({**cfg, "num_cycles": None}, None)
+    metadata = {"optimizer_step": 1, "training_plan": {"recipe": recipe}}
+    cfg.update(lr_decay_steps=200, lr_warmup_steps=5, min_lr_ratio=0.2, num_cycles=1.0)
+    monkeypatch.setattr(loop, "load_standalone_resume", lambda *args, **kwargs: ({0}, metadata))
+    loop._load_resume_across_ranks(None, None, 1, {"recipe": _standalone_recipe(cfg, None)}, 1)
     with pytest.raises(ValueError, match="training plan changed"):
-        _validate_resume_training_plan({"optimizer_step": 1, "training_plan": {"recipe": recipe}},
-                                      1, {"recipe": _standalone_recipe({**cfg, key: value}, None)})
+        changed = _standalone_recipe({**cfg, "lr": 0.01}, None)
+        loop._load_resume_across_ranks(None, None, 1, {"recipe": changed}, 1)
 
 
 

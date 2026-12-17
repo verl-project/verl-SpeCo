@@ -554,6 +554,10 @@ def _standalone_recipe(
         return value
 
     normalized = plain(selected)
+    return _recipe_with_hash(normalized)
+
+
+def _recipe_with_hash(normalized):
     encoded = json.dumps(
         normalized, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode("utf-8")
@@ -644,6 +648,20 @@ def _validate_resume_training_plan(
             for key, value in training_plan.items()
             if key != "rng_device_type"
         }
+    if isinstance(saved_plan, dict) and saved_plan.get("recipe") != training_plan.get("recipe"):
+        saved_recipe = saved_plan.get("recipe")
+        current_recipe = training_plan.get("recipe")
+        if isinstance(saved_recipe, dict) and isinstance(current_recipe, dict):
+            # Compare against the original fingerprint with only the fields
+            # handled by resolve_standalone_lr_plan restored to their saved values.
+            settings = dict(current_recipe["settings"])
+            original = saved_recipe["settings"]
+            for key in ("lr_decay_steps", "lr_warmup_steps", "min_lr_ratio", "num_cycles"):
+                if key in original:
+                    settings[key] = original[key]
+                else:
+                    settings.pop(key, None)
+            training_plan = {**training_plan, "recipe": _recipe_with_hash(settings)}
     if saved_plan is not None and saved_plan != training_plan:
         raise ValueError(
             f"Standalone resume training plan changed: saved={saved_plan}, current={training_plan}"

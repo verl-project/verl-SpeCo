@@ -83,6 +83,7 @@ actor_rollout_ref:
         lr_decay_steps: null
         lr_warmup_steps: null
         min_lr_ratio: null
+        num_cycles: null
         save_interval_steps: 100
         # Separate trainable-parameter export; zero disables, never a resume checkpoint.
         trainable_snapshot_interval_steps: 0

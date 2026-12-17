@@ -28,9 +28,26 @@ from verl_speco.backends.lr_scheduler import (  # noqa: E402
 )
 
 
+class _CPUOptimizer(torch.optim.Optimizer):
+    """Keep CPU schedule tests independent of torch_npu's optimizer step hooks."""
+
+    def __init__(self, params, lr):
+        super().__init__(params, {"lr": lr})
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        for group in self.param_groups:
+            for param in group["params"]:
+                if param.grad is not None:
+                    self.state[param]["step"] = self.state[param].get("step", 0) + 1
+                    param.add_(param.grad, alpha=-group["lr"])
+
+    step.hooked = True  # Skip the global profile_hook_step wrapper.
+
+
 def _optimizer(lr: float = 1e-5):
     parameter = torch.nn.Parameter(torch.ones(()))
-    return torch.optim.SGD([parameter], lr=lr)
+    return _CPUOptimizer([parameter], lr=lr)
 
 
 def _step(optimizer, scheduler, count: int) -> None:
@@ -71,6 +88,15 @@ def test_cosine_scheduler_follows_optimizer_step_budget(standalone) -> None:
     }
     if standalone:
         config["_standalone_max_steps"] = config["max_steps"]
+    else:
+        from pathlib import Path
+
+        from omegaconf import OmegaConf
+
+        base = OmegaConf.load(Path(__file__).parents[2] / "verl_speco/config/speco_base.yaml")
+        config = base.actor_rollout_ref.rollout.drafter.training
+        config.lr_scheduler_type = "cosine"
+        config.lr_warmup_steps = 2
 
     total = config["max_steps"] if standalone else config["step"]
     warmup = config["lr_warmup_steps"]
@@ -293,13 +319,14 @@ def test_resume_extended_run_uses_resolved_plan(kind, override, caplog):
     assert resolved == expected_plan
 
     resumed_opt = _optimizer(1.0)
-    resumed = build_drafter_lr_scheduler(resumed_opt, {**resume, **resolved})
+    resumed = build_drafter_lr_scheduler(
+        resumed_opt, {**resume, **resolved, "_resume_optimizer_steps": 6}
+    )
     restore_drafter_scheduler(resumed, state, standalone=True)
-    resumed_opt.param_groups[0]["lr"] = resumed.get_last_lr()[0]
-    assert resumed.get_last_lr() == scheduler.get_last_lr()
     reference_opt = _optimizer(1.0)
     reference = build_drafter_lr_scheduler(reference_opt, {**config, **expected_plan})
     _step(reference_opt, reference, 6)
+    assert resumed_opt.param_groups[0]["lr"] == pytest.approx(reference.get_last_lr()[0])
     for _ in range(14):
         _step(reference_opt, reference, 1)
         _step(resumed_opt, resumed, 1)
@@ -326,6 +353,7 @@ def test_cosine_aliases_hold_floor_after_custom_cycles(kind):
         opt,
         {
             "lr_scheduler_type": kind,
+            "_standalone_max_steps": 8,
             "lr_decay_steps": 8,
             "step": 4,
             "num_cycles": 1.0,
@@ -354,7 +382,7 @@ def test_standalone_entry_resumes_decay_plan(tmp_path, monkeypatch, stop):
     backend = SimpleNamespace(
         model_type="test",
         build_model=lambda: (TinyModel(1, 1), SimpleNamespace(pad_token_id=0)),
-        setup_optimizer=lambda model, cfg: torch.optim.AdamW(
+        setup_optimizer=lambda model, cfg: _CPUOptimizer(
             model.parameters(), lr=1.0
         ),
         setup_scheduler=build_drafter_lr_scheduler,
@@ -363,12 +391,12 @@ def test_standalone_entry_resumes_decay_plan(tmp_path, monkeypatch, stop):
 
     async def train_batch(trainer, batch, step):
         trainer.model(torch.ones(1)).sum().backward()
+        rates.append(trainer.optimizer.param_groups[0]["lr"])
         trainer.optimizer.step()
         trainer.optimizer.zero_grad()
         trainer.lr_scheduler.step()
         trainer.optimizer_steps_total += 1
         trainer.training_steps += 1
-        rates.append(trainer.optimizer.param_groups[0]["lr"])
         return True
 
     monkeypatch.setattr(base_trainer, "get_device_id", lambda: 0)
@@ -414,21 +442,26 @@ def test_standalone_entry_resumes_decay_plan(tmp_path, monkeypatch, stop):
     )
     completed = 5 if stop <= 0 else stop
     assert result["successful_steps"] == completed
-    assert rates == pytest.approx([1, 0.6, 0.2, 0.2, 0.2][:completed])
+    assert rates == pytest.approx([0, 1, 0.6, 0.2, 0.2][:completed])
     checkpoint = Path(result["last_save"]["path"])
     plan = json.loads((checkpoint / "metadata.json").read_text())["trainer_state"][
         "lr_schedule_plan"
     ]
-    assert plan == {"lr_decay_steps": 3, "lr_warmup_steps": 1, "min_lr_ratio": 0.2}
+    assert plan == {
+        "lr_decay_steps": 3,
+        "lr_warmup_steps": 1,
+        "min_lr_ratio": 0.2,
+        "num_cycles": 0.5,
+    }
 
     for explicit in (False, True):
-        overrides = ["training.lr_decay_steps=9"] if explicit else []
+        overrides = ["training.lr_decay_steps=9", "training.num_cycles=1.0"] if explicit else []
         result = run(f"resume-{explicit}", 7, f"model_path={checkpoint}", *overrides)
         assert result["initial_optimizer_step"] == completed
         expected = (
             [
-                0.6 + 0.4 * math.cos(math.pi * (s - 1) / 8)
-                for s in range(completed + 1, 8)
+                0.6 + 0.4 * math.cos(2 * math.pi * (s - 1) / 8)
+                for s in range(completed, 7)
             ]
             if explicit
             else [0.2] * (7 - completed)
@@ -451,3 +484,38 @@ def test_unbounded_run_without_decay_override_uses_finite_plan():
     assert plan["lr_decay_steps"] == 100
     scheduler = build_drafter_lr_scheduler(_optimizer(), {**config, **plan})
     assert scheduler.decay_steps == 100
+
+
+def test_online_cosine_allows_warmup_longer_than_step():
+    scheduler = build_drafter_lr_scheduler(
+        _optimizer(1.0),
+        {"lr_scheduler_type": "cosine", "lr_decay_steps": 100, "step": 10, "lr_warmup_steps": 100},
+    )
+    _step(scheduler.optimizer, scheduler, 10)
+    assert scheduler.get_last_lr() == pytest.approx([0.1])
+
+
+@pytest.mark.parametrize("saved", [None, {"num_cycles": None, "lr_decay_steps": None}])
+def test_cosine_plan_recovers_null_fields_from_state(saved, caplog):
+    cfg = {"lr_scheduler_type": "cosine", "_standalone_max_steps": 200}
+    state = ClampedGlobalCosineLR(_optimizer(), decay_steps=10, num_cycles=0.75).state_dict()
+    plan = resolve_standalone_lr_plan(cfg, saved, state)
+    assert plan["num_cycles"] == 0.75
+    assert plan["lr_decay_steps"] == 10
+    cfg["num_cycles"] = 1.0
+    assert resolve_standalone_lr_plan(cfg, saved, state)["num_cycles"] == 1.0
+    assert "Overriding checkpoint num_cycles" in caplog.text
+
+
+def test_legacy_lambda_cosine_requires_explicit_plan():
+    cfg = {"lr_scheduler_type": "cosine", "_standalone_max_steps": 1000}
+    state = torch.optim.lr_scheduler.LambdaLR(_optimizer(), lambda step: 1).state_dict()
+    with pytest.raises(ValueError, match="lr_decay_steps"):
+        resolve_standalone_lr_plan(cfg, None, state)
+    cfg.update(lr_decay_steps=10, lr_warmup_steps=0, min_lr_ratio=0.1, num_cycles=0.5)
+    assert resolve_standalone_lr_plan(cfg, None, state)["lr_decay_steps"] == 10
+
+
+def test_standalone_rejects_inconsistent_scheduler_progress():
+    with pytest.raises(ValueError, match="last_epoch"):
+        restore_drafter_scheduler(ClampedGlobalCosineLR(_optimizer()), {"last_epoch": 1}, standalone=True)

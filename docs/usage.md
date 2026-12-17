@@ -534,13 +534,14 @@ to choose the decay endpoint independently (default 100 steps when there is
 no finite budget or saved plan). The `cosine` scheduler holds `min_lr_ratio`
 from this endpoint onward. Older configurations can use the aliases
 `global_cosine` and `clamped_global_cosine`. A checkpoint records the
-resolved decay endpoint, warmup steps, and minimum LR ratio in
+resolved decay endpoint, warmup steps, minimum LR ratio and cosine cycle count in
 `metadata.json` under `trainer_state.lr_schedule_plan`. Increasing only
 `max_steps` continues the original curve. To change it, explicitly set
-`lr_decay_steps`, `lr_warmup_steps`, or `min_lr_ratio` under
+`lr_decay_steps`, `lr_warmup_steps`, `min_lr_ratio`, or `num_cycles` under
 `actor_rollout_ref.rollout.drafter.training`. A changed value can cause a
-jump at the next scheduler update. For older cosine checkpoints without a
-saved plan, supply the original values to reproduce the curve.
+jump at the first resumed optimizer update. For legacy cosine LambdaLR checkpoints
+without a saved plan, explicitly supply all four values. Use the original
+`training.step` as the decay endpoint and `0.5` for the default cycle count.
 
 If the target service uses a custom `--served-model-name`, pass its name as
 `speco.standalone_tq_producer.vllm_model` when launching training:

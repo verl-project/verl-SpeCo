@@ -2241,30 +2241,33 @@ class DrafterBaseTrainer:
             drafter_train_config["_resume_optimizer_steps"] = resume_optimizer_steps
 
         self.optimizer = self.backend.setup_optimizer(self.model, drafter_train_config)
+        standalone = "_standalone_max_steps" in drafter_train_config
         restored_trainer_state = None
         restored_optimizer_lrs = None
         if resume_enabled and resume_metadata.get("optimizer") is not None:
+            base_lrs = [group["lr"] for group in self.optimizer.param_groups]
             restored_trainer_state = self._load_optimizer_checkpoint(
                 spec_model_path, resume_metadata
             )
-            restored_optimizer_lrs = [
-                float(param_group["lr"]) for param_group in self.optimizer.param_groups
-            ]
+            if standalone:
+                # Distributed optimizer checkpoints may omit initial_lr and
+                # restore only the already-decayed LR.
+                for group, lr in zip(self.optimizer.param_groups, base_lrs, strict=True):
+                    group["initial_lr"] = lr
+            else:
+                restored_optimizer_lrs = [
+                    float(group["lr"]) for group in self.optimizer.param_groups
+                ]
         from verl_speco.backends.lr_scheduler import (
             resolve_standalone_lr_plan,
             restore_drafter_scheduler,
         )
 
-        standalone = "_standalone_max_steps" in drafter_train_config
         scheduler_state = (restored_trainer_state or {}).get("lr_scheduler")
         if standalone:
-            if resume_state and "lr_schedule_plan" not in resume_state and not (
-                scheduler_state and "decay_steps" in scheduler_state
-            ):
-                logger.warning(
-                    "Checkpoint has no recoverable LR plan; using current settings. "
-                    "Set the original schedule parameters to reproduce its learning rate."
-                )
+            saved_epoch = resume_state.get("lr_scheduler_last_epoch")
+            if saved_epoch is not None and int(saved_epoch) != resume_optimizer_steps:
+                raise ValueError("Checkpoint scheduler last_epoch disagrees with optimizer steps")
             self.lr_schedule_plan = resolve_standalone_lr_plan(
                 drafter_train_config,
                 resume_state.get("lr_schedule_plan", {}),
@@ -2280,9 +2283,8 @@ class DrafterBaseTrainer:
                 restore_drafter_scheduler(
                     self.lr_scheduler, scheduler_state, standalone=standalone
                 )
-                restored_optimizer_lrs = [
-                    float(lr) for lr in self.lr_scheduler.get_last_lr()
-                ]
+                if not standalone:
+                    restored_optimizer_lrs = self.lr_scheduler.get_last_lr()
             if restored_optimizer_lrs is not None:
                 if len(restored_optimizer_lrs) != len(self.optimizer.param_groups):
                     raise RuntimeError(
