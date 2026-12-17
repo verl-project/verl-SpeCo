@@ -40,6 +40,18 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_MAX_RETRIES = 3
 _RETRY_BACKOFF_BASE_SECONDS = 2
+# Requests with these statuses are configuration/permission errors, not
+# transient endpoint failures. Retrying them burns the remaining attempts and
+# hides the real cause behind a generic exhausted-retry error.
+_PERMANENT_HTTP_STATUS_CODES = frozenset({400, 401, 403, 422})
+# A missing route can be endpoint-specific (for example during a rolling
+# upgrade), so try the other configured endpoints before failing the request.
+_ENDPOINT_ROUTE_HTTP_STATUS_CODES = frozenset({404, 405})
+
+
+def _is_permanent_http_error(exc: Exception) -> bool:
+    status_code, _request_id, _body = _http_error_detail(exc)
+    return status_code in _PERMANENT_HTTP_STATUS_CODES
 
 
 @dataclass(frozen=True)
@@ -439,18 +451,25 @@ class VllmFeatureClientPool:
     ) -> RawVllmFeature | VllmResponse:
         total_attempts = _DEFAULT_MAX_RETRIES + 1
         failed_in_round: set[str] = set()
+        route_missing: set[str] = set()
         timings = {"endpoint_wait": 0.0, "http": 0.0, "retry_backoff": 0.0}
         route = getattr(request, "source_route", None)
         routed_states = self._states if route is None else [self._states[route]]
-        for attempt in range(1, total_attempts + 1):
-            candidates = [
+        attempt = 1
+        while attempt <= total_attempts:
+            available = [
                 state
                 for state in routed_states
+                if state.endpoint.base_url not in route_missing
+            ]
+            candidates = [
+                state
+                for state in available
                 if state.endpoint.base_url not in failed_in_round
             ]
             if not candidates:
                 failed_in_round.clear()
-                candidates = routed_states
+                candidates = available
             token_cost = max(1, len(request.prompt_token_ids))
             if generate:
                 token_cost += max(0, int(request.max_tokens))
@@ -564,9 +583,57 @@ class VllmFeatureClientPool:
                 # errors, equivalent to speculators' InvalidResponseError.
                 raise
             except Exception as exc:
+                status_code, request_id, response_body = _http_error_detail(exc)
+                if status_code in _ENDPOINT_ROUTE_HTTP_STATUS_CODES:
+                    route_missing.add(state.endpoint.base_url)
+                    remaining = [
+                        candidate
+                        for candidate in routed_states
+                        if candidate.endpoint.base_url not in route_missing
+                    ]
+                    if not remaining:
+                        logger.error(
+                            "vLLM feature route is unavailable on every endpoint "
+                            "last_endpoint=%s request_type=%s sample_id=%s "
+                            "status_code=%s request_id=%s response_body=%s "
+                            "elapsed=%.3fs error=%s",
+                            state.endpoint.base_url,
+                            "generate" if generate else "prefill",
+                            getattr(request, "sample_id", None),
+                            status_code,
+                            request_id,
+                            response_body,
+                            time.monotonic() - request_started,
+                            exc,
+                        )
+                        raise
+                    logger.warning(
+                        "vLLM endpoint missing feature route endpoint=%s "
+                        "request_type=%s sample_id=%s status_code=%s; trying next "
+                        "endpoint",
+                        state.endpoint.base_url,
+                        "generate" if generate else "prefill",
+                        getattr(request, "sample_id", None),
+                        status_code,
+                    )
+                    continue
                 failed_in_round.add(state.endpoint.base_url)
+                if _is_permanent_http_error(exc):
+                    logger.error(
+                        "vLLM request hit a permanent HTTP error endpoint=%s "
+                        "request_type=%s sample_id=%s status_code=%s request_id=%s "
+                        "response_body=%s elapsed=%.3fs error=%s; not retrying",
+                        state.endpoint.base_url,
+                        "generate" if generate else "prefill",
+                        getattr(request, "sample_id", None),
+                        status_code,
+                        request_id,
+                        response_body,
+                        time.monotonic() - request_started,
+                        exc,
+                    )
+                    raise
                 if attempt >= total_attempts:
-                    status_code, request_id, response_body = _http_error_detail(exc)
                     logger.error(
                         "vLLM request failed after %s attempts last_endpoint=%s "
                         "request_type=%s sample_id=%s status_code=%s request_id=%s "
@@ -600,6 +667,7 @@ class VllmFeatureClientPool:
                 backoff_started = time.monotonic()
                 await asyncio.sleep(backoff)
                 timings["retry_backoff"] += time.monotonic() - backoff_started
+                attempt += 1
             finally:
                 # The server has already published the hidden states, so a
                 # reference not handed to the caller must be released; otherwise

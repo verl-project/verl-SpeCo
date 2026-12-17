@@ -41,6 +41,7 @@ from verl_speco.integration.vllm_runtime import (
     _decode_vllm_request_stats_trace_header,
     _describe_vllm_draft_logits,
     _dspark_confidence_head_enabled,
+    _ensure_vllm_drafter_speculative_config_from_env,
     _ensure_vllm_server_drafter_env,
     _invoke_bucket_received_callback,
     _new_vllm_spec_decode_stats,
@@ -108,6 +109,116 @@ def _drafter(**overrides):
     }
     config.update(overrides)
     return config
+
+
+def _lilicorr_drafter(tmp_path: Path, **overrides):
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["LiLiCorrDraftModel"],
+                "block_size": 16,
+                "vocab_size": 128,
+                "dflash_config": {
+                    "block_size": 16,
+                    "lilicorr_candidate_topk": 8,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    config = _drafter(
+        speculative_algorithm="LILICORR",
+        model_path=str(tmp_path),
+        rollout={"spec_verify_tokens": 15},
+        training={},
+        vllm={},
+    )
+    config.update(overrides)
+    return config
+
+
+def test_vllm_lilicorr_final_config_is_eager_greedy_and_block_aligned(
+    tmp_path: Path,
+) -> None:
+    config = build_vllm_speculative_config_from_drafter(
+        _lilicorr_drafter(tmp_path)
+    )
+
+    assert config["num_speculative_tokens"] == 15
+    assert config["draft_sample_method"] == "greedy"
+    assert config["enforce_eager"] is True
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        (
+            {"speculative_config_overrides": {"num_speculative_tokens": 8}},
+            "num_speculative_tokens",
+        ),
+        (
+            {"speculative_config_overrides": {"draft_sample_method": "probabilistic"}},
+            "draft_sample_method",
+        ),
+        (
+            {"force_eager": False},
+            "enforce_eager",
+        ),
+        (
+            {"speculative_config_overrides": {"model": "other-checkpoint"}},
+            "replace model",
+        ),
+        (
+            {"speculative_config_overrides": {"method": "dspark"}},
+            "final speculative method",
+        ),
+    ],
+)
+def test_vllm_lilicorr_rejects_invalid_drafter_overrides(
+    tmp_path: Path, overrides: dict, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        build_vllm_speculative_config_from_drafter(
+            _lilicorr_drafter(tmp_path, vllm=overrides)
+        )
+
+
+@pytest.mark.parametrize(
+    ("engine_kwargs", "message"),
+    [
+        (
+            {"vllm": {"enforce_eager": False}},
+            "enforce_eager=false",
+        ),
+        (
+            {"vllm": {"speculative_config": {"num_speculative_tokens": 8}}},
+            "num_speculative_tokens",
+        ),
+        (
+            {"vllm": {"speculative_config": {"draft_sample_method": "probabilistic"}}},
+            "draft_sample_method",
+        ),
+        (
+            {"vllm": {"speculative_config": {"model": "other-checkpoint"}}},
+            "replace model",
+        ),
+        (
+            {"vllm": {"speculative_config": {"method": "dspark"}}},
+            "final speculative method",
+        ),
+    ],
+)
+def test_vllm_lilicorr_rejects_invalid_final_merge(
+    tmp_path: Path, monkeypatch, engine_kwargs: dict, message: str
+) -> None:
+    config = _lilicorr_drafter(tmp_path)
+    monkeypatch.setattr(
+        vllm_runtime, "_load_env_drafter_config", lambda: config
+    )
+    rollout = {"engine_kwargs": engine_kwargs}
+
+    with pytest.raises(ValueError, match=message):
+        _ensure_vllm_drafter_speculative_config_from_env(rollout)
 
 
 def test_vllm_speculative_config_maps_eagle3_contract() -> None:
@@ -1148,6 +1259,50 @@ def test_vllm_npu_memory_snapshot_tolerates_missing_apis() -> None:
 
     assert extension._speco_npu_memory_snapshot(SimpleNamespace()) == {}
     assert extension._speco_format_npu_memory_snapshot({}) == "unavailable"
+
+
+@pytest.mark.parametrize(
+    ("tags", "expected"),
+    [
+        (None, ["wake", "refresh", "restore"]),
+        (["kv_cache"], ["wake", "refresh"]),
+        (["weights"], ["wake", "restore"]),
+    ],
+)
+def test_vllm_wake_refreshes_block_tables_only_for_kv_cache(tags, expected):
+    events = []
+
+    class Worker(SpecoVLLMColocateWorkerExtension):
+        def wake_up(self, tags=None):
+            events.append("wake")
+            return "ready"
+
+        def _speco_restore_draft_for_wake(self, tags=None):
+            events.append("restore")
+            return None, 0
+
+    worker = Worker()
+    worker.model_runner = SimpleNamespace(
+        block_tables=SimpleNamespace(
+            init_block_table_layout_tensors=lambda: events.append("refresh")
+        )
+    )
+
+    assert worker.wake_up(tags=tags) == "ready"
+    assert events == expected
+
+
+def test_vllm_wake_rejects_incompatible_block_table_api():
+    class Worker(SpecoVLLMColocateWorkerExtension):
+        def wake_up(self, tags=None):
+            return "ready"
+
+    worker = Worker()
+    worker.model_runner = SimpleNamespace(
+        block_tables=SimpleNamespace(init_block_table_layout_tensors=lambda device: None)
+    )
+    with pytest.raises(RuntimeError, match="Incompatible vLLM KV-cache wake hook"):
+        worker.wake_up(tags=["kv_cache"])
 
 
 def test_vllm_level1_wake_keeps_online_draft_revision(monkeypatch) -> None:
@@ -3250,6 +3405,49 @@ def test_vllm_draft_update_pauses_flushes_and_resumes_after_commit(monkeypatch, 
     assert calls[0][2] == {"reset_prefix_cache": True}
     if method != "spec_opd":
         assert calls[-2][1] == (9,)
+
+
+def test_draft_shm_ack_surfaces_receiver_failure_and_times_out(monkeypatch) -> None:
+    from concurrent.futures import Future
+
+    zmq = pytest.importorskip("zmq")
+    from verl_speco.integration.vllm_runtime import _DraftShmAckSocket
+
+    class Socket:
+        attempts = 0
+
+        def poll(self, timeout, events):
+            assert 0 < timeout <= 1000 and events == zmq.POLLIN
+            return True
+
+        def recv(self, flags):
+            assert flags & zmq.NOBLOCK
+            self.attempts += 1
+            if self.attempts == 1:
+                raise zmq.Again()
+            return b"ack"
+
+    current_time = [0]
+    monkeypatch.setattr(vllm_runtime.time, "monotonic", lambda: current_time[0])
+    socket = _DraftShmAckSocket(Socket(), None, "draft", 180)
+    current_time[0] = 500
+    assert socket.recv() == b"ack"
+    receiver = Future()
+    receiver.set_exception(RuntimeError("receiver failed"))
+    with pytest.raises(RuntimeError, match="receiver failed"):
+        _DraftShmAckSocket(Socket(), receiver, "draft", 180).recv()
+
+    bounded = _DraftShmAckSocket(Socket(), None, "draft", 180, send_deadline=600)
+    assert bounded.recv() == b"ack"
+    current_time[0] = 601
+    with pytest.raises(TimeoutError, match="SHM ACK timed out for draft"):
+        bounded.recv()
+
+    waiting = _DraftShmAckSocket(Socket(), Future(), "draft", 180)
+    timestamps = iter((500, 680))
+    monkeypatch.setattr(vllm_runtime.time, "monotonic", lambda: next(timestamps))
+    with pytest.raises(TimeoutError, match="SHM ACK timed out for draft"):
+        waiting.recv()
 
 
 @pytest.mark.parametrize("registers_confidence_head", [True, False])
