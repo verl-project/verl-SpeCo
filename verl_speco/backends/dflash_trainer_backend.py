@@ -16,6 +16,7 @@ import glob
 import json
 import math
 import os
+from contextlib import nullcontext
 from copy import deepcopy
 
 import torch
@@ -57,6 +58,96 @@ from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
+# Top-k used for the drafter logits quality diagnostics (top1/topK accuracy).
+# Shared by the full-vocabulary path and the chunked replay path so their
+# diagnostics stay identical.
+_QUALITY_TOP_K = 5
+
+# Warn (not fail) when replay is enabled with a pathologically small chunk: one
+# replay chunk per few rows makes the backward recompute dominate step time.
+_REPLAY_CHUNK_WARN_BELOW = 32
+
+
+class _ReplayChunkProjection(torch.autograd.Function):
+    """Project one row chunk and replay only projection and CE in backward.
+
+    Forward projects the chunk once and keeps the per-row CE plus sparse
+    diagnostics/selector predictions. Backward recomputes only the linear
+    projection and cross-entropy, so argmax/top-k are not repeated during
+    recompute.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_chunk: torch.Tensor,
+        target_chunk: torch.Tensor,
+        head_weight: torch.Tensor,
+        quality_top_k: int,
+        selector_top_k: int,
+    ):
+        with torch.no_grad():
+            logits = F.linear(hidden_chunk, head_weight)
+            ce = F.cross_entropy(logits, target_chunk, reduction="none")
+            top1 = logits.argmax(dim=-1)
+            topk = logits.topk(quality_top_k, dim=-1).indices
+            if selector_top_k:
+                unary, candidates = logits.topk(selector_top_k, dim=-1, sorted=False)
+        ctx.save_for_backward(hidden_chunk, target_chunk, head_weight)
+        device_type = hidden_chunk.device.type
+        ctx.autocast_enabled = bool(torch.is_autocast_enabled(device_type))
+        ctx.autocast_dtype = (
+            torch.get_autocast_dtype(device_type) if ctx.autocast_enabled else None
+        )
+        if selector_top_k:
+            ctx.mark_non_differentiable(unary, candidates)
+            return ce, top1, topk, unary, candidates
+        return ce, top1, topk
+
+    @staticmethod
+    def backward(ctx, grad_ce, *acyclic_grads):
+        if grad_ce is None:
+            return (None, None, None, None, None)
+        hidden_chunk, target_chunk, head_weight = ctx.saved_tensors
+        hidden_needs_grad = hidden_chunk.requires_grad
+        head_needs_grad = head_weight.requires_grad
+        autocast_ctx = (
+            torch.autocast(
+                hidden_chunk.device.type,
+                dtype=ctx.autocast_dtype,
+            )
+            if ctx.autocast_enabled
+            else nullcontext()
+        )
+        with torch.enable_grad(), autocast_ctx:
+            hidden_replay = hidden_chunk.detach().requires_grad_(hidden_needs_grad)
+            head_replay = head_weight.detach().requires_grad_(head_needs_grad)
+            logits = F.linear(hidden_replay, head_replay)
+            ce = F.cross_entropy(logits, target_chunk, reduction="none")
+            replay_inputs: list[torch.Tensor] = []
+            if hidden_needs_grad:
+                replay_inputs.append(hidden_replay)
+            if head_needs_grad:
+                replay_inputs.append(head_replay)
+            grads = (
+                torch.autograd.grad(
+                    ce,
+                    replay_inputs,
+                    grad_outputs=grad_ce,
+                    allow_unused=True,
+                )
+                if replay_inputs
+                else ()
+            )
+        grad_hidden = None
+        grad_head = None
+        grad_index = 0
+        if hidden_needs_grad:
+            grad_hidden = grads[grad_index]
+            grad_index += 1
+        if head_needs_grad:
+            grad_head = grads[grad_index]
+        return grad_hidden, None, grad_head, None, None
 
 class _SyncedTargetHead(nn.Module):
     def __init__(self, hidden_size: int, vocab_size: int):
@@ -140,6 +231,11 @@ class DFlashTrainingModel(nn.Module):
         vat_config: dict | None = None,
         vat_layout: str = "dflash",
         drafter_opd_config: dict | None = None,
+        *,
+        loss_recompute: bool = False,
+        loss_chunk_size: int = 0,
+        loss_recompute_min_rows: int = 1792,
+        loss_recompute_min_bytes: int = 0,
     ):
         super().__init__()
         self.verifier_norm = (
@@ -182,6 +278,38 @@ class DFlashTrainingModel(nn.Module):
                 f"'neg_log_overlap', got {lk_loss_type!r}"
             )
         self.lk_chunk_size = max(int(lk_chunk_size or 0), 0)
+        self.loss_recompute = bool(loss_recompute)
+        self.loss_chunk_size = max(int(loss_chunk_size or 0), 0)
+        # A yaml ``null`` means "unset": fall back to the documented default
+        # rather than silently disabling the row threshold.
+        self.loss_recompute_min_rows = max(
+            int(1792 if loss_recompute_min_rows is None else loss_recompute_min_rows),
+            0,
+        )
+        # Optional byte floor on the retained logits footprint. Zero keeps the
+        # historical row-count-only behaviour.
+        self.loss_recompute_min_bytes = max(
+            int(loss_recompute_min_bytes or 0),
+            0,
+        )
+        if self.loss_recompute and not self.loss_chunk_size:
+            raise ValueError("loss_recompute requires a positive loss_chunk_size")
+        if self.loss_chunk_size and not self.loss_recompute:
+            self._warn_on_log_rank(
+                "loss_chunk_size=%d is set but loss_recompute is disabled; the "
+                "chunk size is ignored. Set loss_recompute=true to enable "
+                "chunk replay.",
+                self.loss_chunk_size,
+            )
+        if self.loss_recompute and self.loss_chunk_size < _REPLAY_CHUNK_WARN_BELOW:
+            self._warn_on_log_rank(
+                "loss_recompute is enabled with loss_chunk_size=%d (< %d); one "
+                "replay chunk per few rows makes backward recompute dominate "
+                "step time. Consider 64 or more.",
+                self.loss_chunk_size,
+                _REPLAY_CHUNK_WARN_BELOW,
+            )
+        self._replay_inactive_reasons_logged: set[str] = set()
         self.lk_hybrid_eta = float(lk_hybrid_eta)
         if not math.isfinite(self.lk_hybrid_eta) or self.lk_hybrid_eta < 0:
             raise ValueError(
@@ -211,6 +339,165 @@ class DFlashTrainingModel(nn.Module):
                 loss_mode=self.loss_mode,
             )
 
+    def _replay_selector_top_k(self) -> int:
+        return 0
+
+    @staticmethod
+    def _is_log_rank() -> bool:
+        """True on rank 0 (or single-process), where operator logs should fire."""
+        if (
+            not torch.distributed.is_available()
+            or not torch.distributed.is_initialized()
+        ):
+            return True
+        return torch.distributed.get_rank() == 0
+
+    @classmethod
+    def _warn_on_log_rank(cls, message: str, *args) -> None:
+        if cls._is_log_rank():
+            logger.warning(message, *args)
+
+    @staticmethod
+    def _linear_output_element_size(lm_head_weight) -> int:
+        """Bytes per logit as ``F.linear`` emits it, honoring autocast.
+
+        The LM head may be stored in FP32 while autocast lowers the matmul to
+        BF16/FP16, so the weight's storage dtype alone can overstate the logits
+        footprint. Prefer the active low-precision autocast dtype when present.
+        """
+        dtype = lm_head_weight.dtype
+        try:
+            device_type = lm_head_weight.device.type
+            if torch.is_autocast_enabled(device_type):
+                autocast_dtype = torch.get_autocast_dtype(device_type)
+                if autocast_dtype in (torch.float16, torch.bfloat16):
+                    dtype = autocast_dtype
+        except (RuntimeError, TypeError, AttributeError):
+            pass
+        return int(dtype.itemsize)
+
+    @staticmethod
+    def _estimate_logit_bytes(rows, lm_head_weight) -> int:
+        """Lower-bound bytes the full-vocabulary loss path retains for these rows.
+
+        The forward keeps the logits in the linear output dtype (the autocast
+        dtype under mixed precision, not necessarily the weight's storage dtype)
+        and promotes the CE log-softmax to FP32 for backward, so count both.
+        Top-k diagnostics and the backward workspace add more on top, so this
+        stays a conservative floor for a "replay only above N bytes" gate.
+        """
+        logit_bytes = DFlashTrainingModel._linear_output_element_size(lm_head_weight)
+        per_row = logit_bytes + 4  # logits + fp32 log-softmax
+        return int(rows) * int(lm_head_weight.size(0)) * per_row
+
+    def _replay_inactive_reason(self, *, rows, active_hidden, lm_head_weight):
+        """Why chunk replay will not run this step, or ``None`` if it will.
+
+        Returns ``None`` both when replay is active and when it was never
+        requested; the caller combines this with ``self.loss_recompute``. Kept
+        cheap because it runs on every training step while replay is enabled.
+        """
+        if not self.loss_recompute:
+            return None
+        if not self.training:
+            return "eval"
+        if not torch.is_grad_enabled():
+            return "no_grad"
+        if not (active_hidden.requires_grad or lm_head_weight.requires_grad):
+            return "no_requires_grad"
+        if rows < self.loss_recompute_min_rows:
+            return "below_min_rows"
+        if self.loss_recompute_min_bytes and (
+            self._estimate_logit_bytes(rows, lm_head_weight)
+            < self.loss_recompute_min_bytes
+        ):
+            return "below_min_bytes"
+        if not 0 < self.loss_chunk_size < rows:
+            return "single_chunk"
+        if self.loss_mode != "full_vocab":
+            return "loss_mode"
+        if self.vat_objective is not None:
+            return "vat"
+        if self.opd_objective is not None and self.opd_objective.loss_type == "e2e_tv":
+            return "opd_e2e_tv"
+        return None
+
+    def _log_replay_inactive_once(
+        self, reason: str, *, rows: int, retained_bytes: int = 0
+    ) -> None:
+        """Warn once per distinct reason that replay was requested but skipped."""
+        if reason in self._replay_inactive_reasons_logged:
+            return
+        self._replay_inactive_reasons_logged.add(reason)
+        if not self._is_log_rank():
+            return
+        detail = {
+            "eval": "model is in eval mode",
+            "no_grad": "gradient tracking is disabled",
+            "no_requires_grad": "neither hidden states nor the lm_head require grad",
+            "below_min_rows": (
+                f"{rows} supervised rows < loss_recompute_min_rows="
+                f"{self.loss_recompute_min_rows}"
+            ),
+            "below_min_bytes": (
+                f"~{retained_bytes} logit bytes < loss_recompute_min_bytes="
+                f"{self.loss_recompute_min_bytes}"
+            ),
+            "single_chunk": (
+                f"loss_chunk_size={self.loss_chunk_size} is not smaller than "
+                f"{rows} supervised rows"
+            ),
+            "loss_mode": (
+                f"loss_mode={self.loss_mode!r} (chunk replay covers full_vocab CE only)"
+            ),
+            "vat": "the VAT objective is active",
+            "opd_e2e_tv": "the draft OPD e2e_tv objective is active",
+        }.get(reason, reason)
+        logger.warning(
+            "loss_recompute is enabled but vocabulary loss replay is inactive "
+            "(%s); using the full-vocabulary loss path.",
+            detail,
+        )
+
+    @staticmethod
+    def _replay_ce_chunks(
+        hidden: torch.Tensor,
+        targets: torch.Tensor,
+        lm_head_weight: torch.Tensor,
+        chunk_size: int,
+        selector_top_k: int = 0,
+    ):
+        """Replay vocabulary projection and CE, retaining only sparse metrics."""
+        quality_top_k = min(_QUALITY_TOP_K, lm_head_weight.size(0))
+        selector_top_k = min(selector_top_k, lm_head_weight.size(0))
+
+        chunks = [
+            _ReplayChunkProjection.apply(
+                hidden_chunk,
+                target_chunk,
+                lm_head_weight,
+                quality_top_k,
+                selector_top_k,
+            )
+            for hidden_chunk, target_chunk in zip(
+                hidden.split(chunk_size), targets.split(chunk_size), strict=True
+            )
+        ]
+        ce_chunks, top1_chunks, topk_chunks, *selector_chunks = zip(
+            *chunks, strict=True
+        )
+        selector_inputs = (
+            tuple(torch.cat(parts).detach() for parts in selector_chunks)
+            if selector_chunks
+            else None
+        )
+        return (
+            torch.cat(ce_chunks),
+            torch.cat(top1_chunks),
+            torch.cat(topk_chunks),
+            selector_inputs,
+        )
+
     def _auxiliary_loss(
         self,
         *,
@@ -222,6 +509,7 @@ class DFlashTrainingModel(nn.Module):
         active_targets: torch.Tensor,
         active_weights: torch.Tensor,
         loss_scale: torch.Tensor | None,
+        replay_selector_inputs: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor | None, dict[str, torch.Tensor]]:
         """Extra loss term contributed by a DFlash variant's own head.
 
@@ -240,6 +528,10 @@ class DFlashTrainingModel(nn.Module):
             active_logits: ``[num_active, vocab]`` drafter logits of those rows.
             active_targets: ``[num_active]`` ground-truth token ids.
             active_weights: ``[num_active]`` per-row loss weights.
+            loss_scale: optional override for the auxiliary loss normalization.
+            replay_selector_inputs: detached ``(unary, candidates)`` top-k
+                predictions retained by the chunked replay path. When set,
+                variants must consume these instead of ``active_logits``.
 
         Returns:
             tuple: ``(loss_or_None, metrics)`` to add to the total loss and the
@@ -690,6 +982,9 @@ class DFlashTrainingModel(nn.Module):
         lk_tv_sum = torch.zeros((), dtype=torch.float32, device=device)
         finite_loss = torch.zeros(0, dtype=torch.bool, device=device)
         active_logits = None
+        replay_top1 = None
+        replay_topk = None
+        replay_selector_inputs = None
         active_loss_weights = active_weights
         vat_loss = flat_hidden[:0].sum()
         vat_metrics = {}
@@ -731,6 +1026,23 @@ class DFlashTrainingModel(nn.Module):
         if active_targets.numel() == 0:
             loss = flat_hidden[:0].sum()
         else:
+            rows = active_targets.numel()
+            replay_reason = self._replay_inactive_reason(
+                rows=rows,
+                active_hidden=active_hidden,
+                lm_head_weight=lm_head_weight,
+            )
+            replay = self.loss_recompute and replay_reason is None
+            if (
+                self.loss_recompute
+                and replay_reason is not None
+                and not torch.compiler.is_compiling()
+            ):
+                self._log_replay_inactive_once(
+                    replay_reason,
+                    rows=rows,
+                    retained_bytes=self._estimate_logit_bytes(rows, lm_head_weight),
+                )
             if self.loss_mode in {"restricted_ce", "sampled_ce"}:
                 vocab_size = int(lm_head_weight.shape[0])
                 restricted_vocab = self._build_restricted_vocab(
@@ -739,6 +1051,16 @@ class DFlashTrainingModel(nn.Module):
                 restricted_weight = lm_head_weight.index_select(0, restricted_vocab)
                 active_logits = F.linear(active_hidden, restricted_weight)
                 ce_targets = torch.searchsorted(restricted_vocab, active_targets)
+            elif replay:
+                active_loss, replay_top1, replay_topk, replay_selector_inputs = (
+                    self._replay_ce_chunks(
+                        active_hidden,
+                        active_targets,
+                        lm_head_weight,
+                        self.loss_chunk_size,
+                        self._replay_selector_top_k(),
+                    )
+                )
             else:
                 active_logits = (
                     vat_logits
@@ -746,7 +1068,10 @@ class DFlashTrainingModel(nn.Module):
                     else F.linear(active_hidden, lm_head_weight)
                 )
                 ce_targets = active_targets
-            active_loss = F.cross_entropy(active_logits, ce_targets, reduction="none")
+            if active_logits is not None:
+                active_loss = F.cross_entropy(
+                    active_logits, ce_targets, reduction="none"
+                )
             finite_loss = torch.isfinite(active_loss)
             sanitized_rows = (~finite_loss).sum().to(dtype=torch.float32)
             active_loss = torch.where(
@@ -917,6 +1242,7 @@ class DFlashTrainingModel(nn.Module):
                 active_targets=active_targets,
                 active_weights=active_weights,
                 loss_scale=preselected_selector_scale,
+                replay_selector_inputs=replay_selector_inputs,
             )
             if auxiliary_loss is not None:
                 loss = loss + auxiliary_loss
@@ -926,17 +1252,21 @@ class DFlashTrainingModel(nn.Module):
             top1_correct_count = torch.zeros((), dtype=torch.float32, device=device)
             top5_correct_count = torch.zeros((), dtype=torch.float32, device=device)
             quality_token_count = torch.zeros((), dtype=torch.float32, device=device)
-            quality_topk = 5
+            quality_topk = _QUALITY_TOP_K
             quality_step_stats = []
-            if active_logits is not None:
+            if active_logits is not None or replay_top1 is not None:
                 quality_mask = finite_loss
                 quality_token_count = quality_mask.float().sum()
-                if self.loss_mode in {"restricted_ce", "sampled_ce"}:
-                    active_top1_ids = restricted_vocab[
-                        torch.argmax(active_logits, dim=-1)
-                    ]
+                if replay_top1 is not None:
+                    assert replay_topk is not None
+                    active_top1_ids = replay_top1
+                    quality_topk = replay_topk.size(-1)
                 else:
+                    assert active_logits is not None
                     active_top1_ids = torch.argmax(active_logits, dim=-1)
+                    if self.loss_mode in {"restricted_ce", "sampled_ce"}:
+                        active_top1_ids = restricted_vocab[active_top1_ids]
+                    quality_topk = min(_QUALITY_TOP_K, int(active_logits.size(-1)))
                 active_pred_ids = active_top1_ids
                 correct[active_mask] = active_pred_ids == active_targets
                 if quality_mask.any():
@@ -945,11 +1275,16 @@ class DFlashTrainingModel(nn.Module):
                         .float()
                         .sum()
                     )
-                    quality_topk = min(5, int(active_logits.size(-1)))
                     if quality_topk > 1:
-                        active_topk = active_logits.topk(quality_topk, dim=-1).indices
-                        if self.loss_mode in {"restricted_ce", "sampled_ce"}:
-                            active_topk = restricted_vocab[active_topk]
+                        if replay_topk is not None:
+                            active_topk = replay_topk
+                        else:
+                            assert active_logits is not None
+                            active_topk = active_logits.topk(
+                                quality_topk, dim=-1
+                            ).indices
+                            if self.loss_mode in {"restricted_ce", "sampled_ce"}:
+                                active_topk = restricted_vocab[active_topk]
                         top5_correct_count = (
                             (
                                 active_topk[quality_mask]
@@ -1583,6 +1918,10 @@ class DFlashTrainerBackend:
         clip = training_cfg.get("hidden_state_clip_value", 1.0e4)
         return DFlashTrainingModel(
             draft_model=draft_model,
+            loss_recompute=bool(training_cfg.get("loss_recompute", False)),
+            loss_chunk_size=training_cfg.get("loss_chunk_size", 0),
+            loss_recompute_min_rows=training_cfg.get("loss_recompute_min_rows", 1792),
+            loss_recompute_min_bytes=training_cfg.get("loss_recompute_min_bytes", 0),
             verifier_norm=verifier_norm,
             target_hidden_clip_value=float(clip)
             if clip is not None and float(clip) > 0
