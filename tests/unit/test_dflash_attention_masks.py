@@ -366,3 +366,147 @@ def test_sliding_window_config_defaults_to_all_sliding() -> None:
     assert kwargs["sliding_window"] == 2048
     assert kwargs["use_sliding_window"] is True
     assert kwargs["layer_types"] == ["sliding_attention"] * 5
+
+
+def test_unused_out_of_range_anchor_with_documents_is_safe() -> None:
+    anchors = torch.tensor([[3, 8]])
+    keep = torch.tensor([[True, False]])
+    docs = torch.tensor([[0, 0, 0, 0]])
+    kwargs = dict(
+        anchor_positions=anchors,
+        block_keep_mask=keep,
+        document_ids=docs,
+        ctx_len=4,
+        block_size=2,
+    )
+    dense = _create_dflash_dense_attention_mask(**kwargs)
+    mask_mod = _create_dflash_mask_mod(**kwargs)
+    # Unused block queries must still safely attend only to their own draft key.
+    assert int(dense[0, 0, 2].sum()) == 1
+    assert bool(dense[0, 0, 2, 6]) is True
+    assert int(dense[0, 0, 3].sum()) == 1
+    assert bool(dense[0, 0, 3, 7]) is True
+    for query in range(4):
+        for key in range(8):
+            assert bool(mask_mod(0, 0, query, key)) == bool(dense[0, 0, query, key])
+
+
+def test_ctx_len_zero_with_documents_does_not_crash() -> None:
+    anchors = torch.tensor([[0]])
+    keep = torch.tensor([[True]])
+    docs = torch.zeros(1, 0, dtype=torch.long)
+    dense = _create_dflash_dense_attention_mask(
+        anchors,
+        keep,
+        ctx_len=0,
+        block_size=2,
+        document_ids=docs,
+    )
+    assert dense.shape == (1, 1, 2, 2)
+    mask_mod = _create_dflash_mask_mod(
+        anchors,
+        keep,
+        ctx_len=0,
+        block_size=2,
+        document_ids=docs,
+    )
+    for query in range(2):
+        for key in range(2):
+            assert bool(mask_mod(0, 0, query, key)) == bool(dense[0, 0, query, key])
+
+
+def test_mask_inputs_validate_shapes_and_sizes() -> None:
+    anchors = torch.tensor([[0]])
+    keep = torch.tensor([[True]])
+    docs = torch.tensor([[0, 0]])
+    with pytest.raises(ValueError, match="block_size"):
+        _create_dflash_dense_attention_mask(anchors, keep, ctx_len=2, block_size=0)
+    with pytest.raises(ValueError, match="ctx_len"):
+        _create_dflash_dense_attention_mask(anchors, keep, ctx_len=-1, block_size=2)
+    with pytest.raises(ValueError, match="same shape"):
+        _create_dflash_dense_attention_mask(
+            anchors, torch.ones(1, 2, dtype=torch.bool), ctx_len=2, block_size=2
+        )
+    with pytest.raises(ValueError, match="document_ids"):
+        _create_dflash_dense_attention_mask(
+            anchors, keep, ctx_len=4, block_size=2, document_ids=docs
+        )
+    with pytest.raises(TypeError, match="torch.device"):
+        build_dflash_attention_masks(
+            anchor_positions=anchors,
+            block_keep_mask=keep,
+            ctx_len=2,
+            block_size=2,
+            device="cpu",
+            windows=[None],
+        )
+
+
+def test_document_boundary_validity_rejects_invalid_indices_and_sizes() -> None:
+    docs = torch.zeros(1, 4, dtype=torch.long)
+    valid = torch.ones(1, 4, dtype=torch.bool)
+    indices = torch.tensor([[-1, 0, 4, 5]])
+    kept = _document_boundary_validity(
+        valid,
+        indices=indices,
+        document_ids=docs,
+        block_size=2,
+        seq_len=4,
+    )
+    assert kept.tolist() == [[False, True, False, False]]
+
+    with pytest.raises(ValueError, match="block_size"):
+        _document_boundary_validity(
+            valid, indices=indices, document_ids=docs, block_size=0, seq_len=4
+        )
+    with pytest.raises(ValueError, match="seq_len"):
+        _document_boundary_validity(
+            valid, indices=indices, document_ids=docs, block_size=2, seq_len=0
+        )
+    with pytest.raises(ValueError, match="document_ids"):
+        _document_boundary_validity(
+            valid,
+            indices=indices,
+            document_ids=torch.zeros(1, 2, dtype=torch.long),
+            block_size=2,
+            seq_len=4,
+        )
+
+
+def test_build_masks_cuda_branch_lazily_imports_flex_attention(monkeypatch) -> None:
+    import sys
+    import types
+
+    calls: list[dict] = []
+    sentinel = object()
+
+    def fake_compile(**kwargs):
+        calls.append(kwargs)
+        return sentinel
+
+    fake_module = types.ModuleType("verl_speco.models.dflash.flex_attention")
+    fake_module.compile_friendly_create_block_mask = fake_compile
+    fake_parent = types.ModuleType("verl_speco.models.dflash")
+    fake_parent.__path__ = []
+    fake_parent.flex_attention = fake_module
+    monkeypatch.setitem(sys.modules, "verl_speco.models.dflash", fake_parent)
+    monkeypatch.setitem(
+        sys.modules, "verl_speco.models.dflash.flex_attention", fake_module
+    )
+
+    block_mask, dense_mask = build_dflash_attention_masks(
+        anchor_positions=torch.tensor([[1]]),
+        block_keep_mask=torch.tensor([[True]]),
+        ctx_len=4,
+        block_size=2,
+        device=torch.device("cuda"),
+        windows=[None],
+    )
+    assert block_mask is sentinel
+    assert dense_mask is None
+    assert len(calls) == 1
+    assert calls[0]["B"] == 1
+    assert calls[0]["H"] is None
+    assert calls[0]["Q_LEN"] == 2
+    assert calls[0]["KV_LEN"] == 6
+    assert calls[0]["device"] == torch.device("cuda")

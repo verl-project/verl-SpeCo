@@ -35,6 +35,40 @@ __all__ = [
 ]
 
 
+def _validate_mask_inputs(
+    anchor_positions: torch.Tensor,
+    block_keep_mask: torch.Tensor,
+    ctx_len: int,
+    block_size: int,
+    document_ids: torch.Tensor | None,
+) -> None:
+    """Validate the shared mask-builder inputs before index/gather operations."""
+    if type(block_size) is not int or block_size <= 0:
+        raise ValueError(f"block_size must be a positive integer, got {block_size!r}")
+    if type(ctx_len) is not int or ctx_len < 0:
+        raise ValueError(f"ctx_len must be a non-negative integer, got {ctx_len!r}")
+    if anchor_positions.ndim != 2 or block_keep_mask.ndim != 2:
+        raise ValueError("anchor_positions and block_keep_mask must be 2D tensors")
+    if anchor_positions.shape != block_keep_mask.shape:
+        raise ValueError(
+            "anchor_positions and block_keep_mask must have the same shape, got "
+            f"{tuple(anchor_positions.shape)} vs {tuple(block_keep_mask.shape)}"
+        )
+    if document_ids is not None:
+        if document_ids.ndim != 2:
+            raise ValueError("document_ids must be a 2D tensor")
+        if document_ids.shape[0] != anchor_positions.shape[0]:
+            raise ValueError(
+                "document_ids batch size must match anchor_positions, got "
+                f"{document_ids.shape[0]} vs {anchor_positions.shape[0]}"
+            )
+        if document_ids.shape[1] < ctx_len:
+            raise ValueError(
+                f"document_ids has {document_ids.shape[1]} context positions, "
+                f"expected at least ctx_len={ctx_len}"
+            )
+
+
 def _create_dflash_mask_mod(
     anchor_positions: torch.Tensor,
     block_keep_mask: torch.Tensor,
@@ -51,6 +85,13 @@ def _create_dflash_mask_mod(
     before the anchor. ``document_ids`` additionally isolates packed documents.
     """
 
+    _validate_mask_inputs(
+        anchor_positions, block_keep_mask, ctx_len, block_size, document_ids
+    )
+    context_document_ids = (
+        document_ids[:, :ctx_len] if document_ids is not None else None
+    )
+
     def dflash_mask_mod(b, h, q_idx, kv_idx):
         q_block_id = q_idx // block_size
         anchor_pos = anchor_positions[b, q_block_id]
@@ -58,17 +99,22 @@ def _create_dflash_mask_mod(
         mask_context = is_context & (kv_idx < anchor_pos)
         if sliding_window is not None:
             mask_context = mask_context & (kv_idx >= anchor_pos - sliding_window)
-        if document_ids is not None:
+        if context_document_ids is not None and ctx_len > 0:
             # document_ids covers the context only; draft keys never read it, so
-            # clamp the lookup to keep the draft half of KV in range.
+            # clamp the lookup to keep the draft half of KV in range. Unused
+            # blocks may carry anchor positions >= ctx_len; clamp the document
+            # lookup too (their query rows are replaced by safe_self below).
             kv_ctx_idx = (
                 min(kv_idx, ctx_len - 1)
                 if isinstance(kv_idx, int)
                 else kv_idx.clamp(max=ctx_len - 1)
             )
-            doc = document_ids[b, kv_ctx_idx]
+            doc = context_document_ids[b, kv_ctx_idx]
+            safe_anchor_pos = anchor_pos.clamp(min=0, max=ctx_len - 1)
             mask_context = (
-                mask_context & (doc >= 0) & (doc == document_ids[b, anchor_pos])
+                mask_context
+                & (doc >= 0)
+                & (doc == context_document_ids[b, safe_anchor_pos])
             )
         is_draft = kv_idx >= ctx_len
         kv_block_id = (kv_idx - ctx_len) // block_size
@@ -102,6 +148,9 @@ def _create_dflash_dense_attention_mask(
     semantics.
     """
 
+    _validate_mask_inputs(
+        anchor_positions, block_keep_mask, ctx_len, block_size, document_ids
+    )
     bsz, num_blocks = anchor_positions.shape
     device = anchor_positions.device
     draft_len = num_blocks * block_size
@@ -118,12 +167,14 @@ def _create_dflash_dense_attention_mask(
             context_indices.view(1, 1, ctx_len)
             >= (query_anchors - sliding_window).unsqueeze(-1)
         )
-    if document_ids is not None:
-        query_docs = torch.gather(document_ids, 1, query_anchors)
+    if document_ids is not None and ctx_len > 0:
+        context_document_ids = document_ids[:, :ctx_len]
+        safe_query_anchors = query_anchors.clamp(min=0, max=ctx_len - 1)
+        query_docs = torch.gather(context_document_ids, 1, safe_query_anchors)
         context_allowed = (
             context_allowed
-            & (document_ids.unsqueeze(1) == query_docs.unsqueeze(-1))
-            & (document_ids.unsqueeze(1) >= 0)
+            & (context_document_ids.unsqueeze(1) == query_docs.unsqueeze(-1))
+            & (context_document_ids.unsqueeze(1) >= 0)
         )
 
     draft_block_ids = torch.arange(draft_len, device=device) // block_size
@@ -188,6 +239,11 @@ def build_dflash_attention_masks(
     window the two entries are single mask objects; mixed layer types yield
     per-layer lists so :meth:`DFlashDraftModel.forward` can index them.
     """
+    if not isinstance(device, torch.device):
+        raise TypeError(f"device must be a torch.device, got {type(device).__name__}")
+    _validate_mask_inputs(
+        anchor_positions, block_keep_mask, ctx_len, block_size, document_ids
+    )
     bsz, num_blocks = anchor_positions.shape
     draft_len = num_blocks * block_size
 
@@ -260,7 +316,26 @@ def _document_boundary_validity(
     block_size`` (``label_shift=1``).
     """
 
-    docs = document_ids[:, : indices.shape[1]]
-    window_tail = (indices + block_size - 1 + label_shift).clamp(max=seq_len - 1)
+    if type(block_size) is not int or block_size <= 0:
+        raise ValueError(f"block_size must be a positive integer, got {block_size!r}")
+    if type(seq_len) is not int or seq_len <= 0:
+        raise ValueError(f"seq_len must be a positive integer, got {seq_len!r}")
+    if valid.ndim != 2 or indices.ndim != 2 or valid.shape != indices.shape:
+        raise ValueError("valid and indices must be 2D tensors with the same shape")
+    if document_ids.ndim != 2 or document_ids.shape[0] != indices.shape[0]:
+        raise ValueError("document_ids must be 2D and match the batch size of indices")
+    if document_ids.shape[1] < seq_len:
+        raise ValueError(
+            f"document_ids has {document_ids.shape[1]} positions, expected at least "
+            f"seq_len={seq_len}"
+        )
+    if indices.shape[1] == 0:
+        return valid & torch.zeros_like(valid, dtype=torch.bool)
+    in_bounds = (indices >= 0) & (indices < seq_len)
+    safe_indices = indices.clamp(min=0, max=seq_len - 1)
+    docs = torch.gather(document_ids, 1, safe_indices)
+    window_tail = (safe_indices + block_size - 1 + label_shift).clamp(
+        min=0, max=seq_len - 1
+    )
     tail_docs = torch.gather(document_ids, 1, window_tail)
-    return valid & (docs >= 0) & (docs == tail_docs)
+    return valid & in_bounds & (docs >= 0) & (docs == tail_docs)

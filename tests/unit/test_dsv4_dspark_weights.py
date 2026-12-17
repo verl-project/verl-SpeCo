@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 
 import pytest
@@ -32,20 +33,38 @@ _dequant_fp8 = dsv4_weights._dequant_fp8
 load_released_draft = dsv4_weights.load_released_draft
 
 
-def _require_dsv4_model_stack() -> None:
-    """Skip model-building tests where the modeling chain is unusable.
+def _require_optional_modules(*module_names: str) -> None:
+    """Skip only when an optional external dependency cannot be imported.
 
-    The package lazy-imports the modeling (see ``dsv4_dspark/__init__``), so the
-    pure mapping/dequantization tests below run everywhere; these guards keep
-    sandboxes with a broken transformers/torch_npu stack clean instead of
-    erroring.
+    This deliberately does not wrap the project's own modeling/backend import:
+    an import bug in our modules must fail the test rather than silently skip
+    the entire model test group. Handles ``ImportError`` explicitly so behavior
+    is independent of pytest's version-dependent ``importorskip`` default.
     """
 
-    pytest.importorskip("verl_speco.models.dsv4_dspark.modeling_dsv4_dspark")
+    for module_name in module_names:
+        try:
+            importlib.import_module(module_name)
+        except (ImportError, OSError, RuntimeError) as exc:
+            pytest.skip(f"optional stack {module_name!r} is unavailable: {exc}")
+
+
+def _require_dsv4_model_stack() -> None:
+    """Skip model-building tests when optional external dependencies are broken.
+
+    The package lazy-imports the modeling (see ``dsv4_dspark/__init__``), so the
+    pure mapping/dequantization tests run everywhere; external stack availability
+    is checked first, then modeling imports are allowed to fail loudly so real
+    project import bugs are not hidden as skips.
+    """
+
+    _require_optional_modules("transformers", "verl.utils.device")
+    importlib.import_module("verl_speco.models.dsv4_dspark.modeling_dsv4_dspark")
 
 
 def _require_backend_stack() -> None:
-    pytest.importorskip("verl_speco.backends.dsv4_dspark_trainer_backend")
+    _require_dsv4_model_stack()
+    importlib.import_module("verl_speco.backends.dsv4_dspark_trainer_backend")
 
 
 def test_map_released_key_covers_every_namespace():
@@ -235,9 +254,13 @@ def test_load_released_draft_requires_essential_key(tmp_path):
         load_released_draft(model, str(tmp_path), n_draft_layers=2)
 
 
-def test_load_released_draft_routes_experts_to_owner_rank(tmp_path):
+def test_load_released_draft_routes_experts_to_owner_rank(tmp_path, monkeypatch):
+    _require_dsv4_model_stack()
     from verl_speco.models.dsv4_dspark.backbone import moe_ep
 
+    # Isolate and restore the process-global EP context so skipping this test
+    # or running it in a different order cannot affect later model tests.
+    monkeypatch.setattr(moe_ep, "_EP", None)
     # 4 global experts over 2 ranks -> rank 1 builds 2 local experts at slots 0,1.
     moe_ep.configure(group=None, rank=1, size=2, experts_per_rank=2)
     model = _tiny_dsv4_model()
@@ -862,3 +885,61 @@ def test_convert_checkpoint_inspect_ignores_malformed_config(
     convert_checkpoint.main()
 
     assert "Sample mtp.* keys" in capsys.readouterr().out
+
+
+def test_guard_skips_when_optional_dependency_missing(monkeypatch):
+    real_import = importlib.import_module
+
+    def fake_import(name, package=None):
+        if name == "transformers":
+            raise ModuleNotFoundError("No module named 'transformers'")
+        return real_import(name, package) if package is not None else real_import(name)
+
+    monkeypatch.setattr(importlib, "import_module", fake_import)
+    with pytest.raises(pytest.skip.Exception):
+        _require_dsv4_model_stack()
+
+
+def test_guard_does_not_hide_modeling_import_error(monkeypatch):
+    real_import = importlib.import_module
+
+    def fake_import(name, package=None):
+        if name in ("transformers", "verl.utils.device"):
+            return object()
+        if name == "verl_speco.models.dsv4_dspark.modeling_dsv4_dspark":
+            raise ImportError("modeling import regression")
+        return real_import(name, package) if package is not None else real_import(name)
+
+    monkeypatch.setattr(importlib, "import_module", fake_import)
+    with pytest.raises(ImportError, match="modeling import regression"):
+        _require_dsv4_model_stack()
+
+
+def test_guard_does_not_hide_backend_import_error(monkeypatch):
+    real_import = importlib.import_module
+
+    def fake_import(name, package=None):
+        if name in ("transformers", "verl.utils.device"):
+            return object()
+        if name == "verl_speco.models.dsv4_dspark.modeling_dsv4_dspark":
+            return object()
+        if name == "verl_speco.backends.dsv4_dspark_trainer_backend":
+            raise ImportError("backend import regression")
+        return real_import(name, package) if package is not None else real_import(name)
+
+    monkeypatch.setattr(importlib, "import_module", fake_import)
+    with pytest.raises(ImportError, match="backend import regression"):
+        _require_backend_stack()
+
+
+def test_guard_skips_when_optional_stack_raises_oserror(monkeypatch):
+    real_import = importlib.import_module
+
+    def fake_import(name, package=None):
+        if name == "verl.utils.device":
+            raise OSError("libtorch_npu.so: cannot open shared object file")
+        return real_import(name, package) if package is not None else real_import(name)
+
+    monkeypatch.setattr(importlib, "import_module", fake_import)
+    with pytest.raises(pytest.skip.Exception):
+        _require_dsv4_model_stack()

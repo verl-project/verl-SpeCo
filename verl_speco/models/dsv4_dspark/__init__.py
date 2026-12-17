@@ -41,24 +41,38 @@ if TYPE_CHECKING:  # pragma: no cover - static-analysis only
     from .weights import load_released_draft, map_released_key
 
 else:
+    _SUBMODULES = frozenset(
+        {"backbone", "configuration_dsv4_dspark", "modeling_dsv4_dspark", "weights"}
+    )
 
     def __getattr__(name: str):
+        if name in _SUBMODULES:
+            import importlib
+
+            value = importlib.import_module(f"{__name__}.{name}")
+            globals()[name] = value
+            return value
         if name == "DSV4DSparkConfig":
             from .configuration_dsv4_dspark import DSV4DSparkConfig
 
+            globals()[name] = DSV4DSparkConfig
             return DSV4DSparkConfig
         if name == "DSV4DSparkDraftModel":
             from .modeling_dsv4_dspark import DSV4DSparkDraftModel
 
+            globals()[name] = DSV4DSparkDraftModel
             return DSV4DSparkDraftModel
         if name == "_BackboneConfig":
             from .modeling_dsv4_dspark import _BackboneConfig
 
+            globals()[name] = _BackboneConfig
             return _BackboneConfig
         if name in ("load_released_draft", "map_released_key"):
             from . import weights
 
-            return getattr(weights, name)
+            value = getattr(weights, name)
+            globals()[name] = value
+            return value
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

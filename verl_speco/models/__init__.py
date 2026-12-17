@@ -60,11 +60,34 @@ _EXPORTS = {
 }
 
 
+_SUBMODULES = frozenset(
+    {
+        "auto",
+        "dflash",
+        "dflash2",
+        "domino",
+        "dspark",
+        "dsv4_dspark",
+        "eagle",
+        "eagle1",
+        "lilicorr",
+        "peagle",
+        "target",
+    }
+)
+
+
 def __getattr__(name: str):
-    if name not in _EXPORTS:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    module_name, attr = _EXPORTS[name]
-    return getattr(importlib.import_module(module_name), attr)
+    if name in _EXPORTS:
+        module_name, attr = _EXPORTS[name]
+        value = getattr(importlib.import_module(module_name), attr)
+        globals()[name] = value
+        return value
+    if name in _SUBMODULES:
+        value = importlib.import_module(f"{__name__}.{name}")
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:
