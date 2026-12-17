@@ -480,7 +480,7 @@ class TrainingOutcome:
         # historical synchronous-training reporting contract.
         block_drafter_quality_metric_keys = {
             f"{prefix}/{metric_name}"
-            for prefix in ("dflash", "dspark", "eagle3")
+            for prefix in ("dflash", "dspark", "eagle3", "lilicorr")
             for metric_name in (
                 "accuracy",
                 "ce_loss",
@@ -492,11 +492,17 @@ class TrainingOutcome:
                 "lk/kl_weight",
                 "lk/forward_kl",
                 "lk/tv",
+                "lilicorr_ce",
+                "lilicorr_penalty",
+                "lilicorr_eal",
+                "lilicorr_top1_eal",
+                "lilicorr_oracle_eal",
+                "lilicorr_supervised_tokens",
             )
         }
         block_drafter_position_metric_prefixes = tuple(
             f"{prefix}/{metric_name}/"
-            for prefix in ("dflash", "dspark", "eagle3")
+            for prefix in ("dflash", "dspark", "eagle3", "lilicorr")
             for metric_name in ("accuracy_per_position", "loss_per_position")
         )
         for result in normalized_results:

@@ -230,7 +230,7 @@ def test_prefixed_runtime_backend_rejects_retired_subprocess_path():
 def _training_args() -> list[str]:
     return [
         "data.train_files=/data/train.jsonl",
-        "actor_rollout_ref.model.path=/models/Qwen3-8B",
+        "actor_rollout_ref.model.path=Qwen/Qwen3-8B",
         "actor_rollout_ref.rollout.drafter.model_path=/models/dspark",
         "actor_rollout_ref.rollout.drafter.speculative_algorithm=DSPARK",
         "actor_rollout_ref.rollout.drafter.training.max_steps=10",
@@ -241,8 +241,8 @@ def test_pipeline_config_derives_transport_identity_from_training_args() -> None
     config = resolve_pipeline_config(_training_args(), environ={})
 
     assert config.input_path == "/data/train.jsonl"
-    assert config.model_path == "/models/Qwen3-8B"
-    assert config.tokenizer_path == "/models/Qwen3-8B"
+    assert config.model_path == "Qwen/Qwen3-8B"
+    assert config.tokenizer_path == "Qwen/Qwen3-8B"
     assert config.algorithm == "DSPARK"
     assert config.vllm_aux_hidden_state_layer_ids == (1, 9, 17, 25, 33)
     assert config.target_layer_ids == (0, 8, 16, 24, 32)
@@ -282,10 +282,10 @@ def test_pipeline_respects_served_model_name(model_name, transport):
     config = resolve_pipeline_config(args, environ={})
     commands = build_pipeline_commands(config, args, ray_address="ray://unit", env={})
     assert [item for item in commands.producer_overrides if item.startswith(f"{key}=")] == [
-        f"{key}={model_name or '/models/Qwen3-8B'}"
+        f"{key}={model_name or 'Qwen/Qwen3-8B'}"
     ]
-    assert config.model_path == "/models/Qwen3-8B"
-    assert "actor_rollout_ref.model.path=/models/Qwen3-8B" in commands.consumer_overrides
+    assert config.model_path == "Qwen/Qwen3-8B"
+    assert "actor_rollout_ref.model.path=Qwen/Qwen3-8B" in commands.consumer_overrides
 
 
 @pytest.mark.parametrize("prefix", ["", "++"])
@@ -548,7 +548,7 @@ def test_pipeline_config_allows_missing_drafter_path_for_fresh_training() -> Non
 
     config = resolve_pipeline_config(args, environ={})
 
-    assert config.model_path == "/models/Qwen3-8B"
+    assert config.model_path == "Qwen/Qwen3-8B"
 
 
 def test_pipeline_config_accepts_multiple_vllm_endpoints() -> None:
@@ -602,7 +602,7 @@ def test_pipeline_commands_do_not_request_selected_final_output_twice(tmp_path) 
         json.dumps({"num_hidden_layers": 36}), encoding="utf-8"
     )
     args = [
-        item.replace("/models/Qwen3-8B", str(tmp_path)) for item in _training_args()
+        item.replace("Qwen/Qwen3-8B", str(tmp_path)) for item in _training_args()
     ]
     args.append(
         "speco.standalone_tq_producer."
@@ -698,7 +698,7 @@ def test_pipeline_commands_hide_and_replace_tq_overrides() -> None:
 
     assert commands.owner == []
     assert commands.vllm is not None
-    assert commands.vllm[:3] == ["vllm", "serve", "/models/Qwen3-8B"]
+    assert commands.vllm[:3] == ["vllm", "serve", "Qwen/Qwen3-8B"]
     assert "ExampleHiddenStatesConnector" in " ".join(commands.vllm)
     assert commands.vllm_endpoints == ("http://127.0.0.1:8000/v1",)
     assert any(item.endswith("feature_store.type=ray_reference") for item in commands.consumer_overrides)
@@ -711,7 +711,7 @@ def test_pipeline_commands_hide_and_replace_tq_overrides() -> None:
     assert any(f"run_id={config.run_id}" in item for item in commands.consumer_overrides)
     expected_contract = " ".join(commands.consumer_overrides)
     assert "expected_feature.algorithm=DSPARK" in expected_contract
-    assert 'expected_feature.target_model_path="/models/Qwen3-8B"' in expected_contract
+    assert 'expected_feature.target_model_path="Qwen/Qwen3-8B"' in expected_contract
     assert "expected_feature.target_revision=target-path-sha256-" in expected_contract
     assert (
         "expected_feature.tokenizer_fingerprint=tokenizer-path-sha256-"
@@ -1413,6 +1413,10 @@ def test_local_cache_command_preserves_logical_model_identity(tmp_path):
     original, cache = tmp_path / "source", tmp_path / "cache"
     original.mkdir()
     cache.mkdir()
+    for path in (original, cache):
+        (path / "config.json").write_text(
+            json.dumps({"num_hidden_layers": 36}), encoding="utf-8"
+        )
     args = [*_training_args(), f"actor_rollout_ref.model.path={original.as_posix()}",
             f"speco.draft_training.local_target_cache_path={cache.as_posix()}"]
     config = resolve_pipeline_config(args, environ={})
@@ -1458,6 +1462,10 @@ def test_corrupted_model_cache_never_starts_service(monkeypatch, tmp_path):
     source, cache = tmp_path / "source", tmp_path / "cache"
     source.mkdir()
     cache.mkdir()
+    for path in (source, cache):
+        (path / "config.json").write_text(
+            json.dumps({"num_hidden_layers": 36}), encoding="utf-8"
+        )
     (source / "weights.bin").write_bytes(b"good")
     (cache / "weights.bin").write_bytes(b"evil")
     args = [*_training_args(), f"actor_rollout_ref.model.path={source.as_posix()}",
@@ -1480,6 +1488,10 @@ def test_ray_pipeline_starts_vllm_from_verified_local_cache(monkeypatch, tmp_pat
     source, cache = tmp_path / "source", tmp_path / "cache"
     source.mkdir()
     cache.mkdir()
+    for path in (source, cache):
+        (path / "config.json").write_text(
+            json.dumps({"num_hidden_layers": 36}), encoding="utf-8"
+        )
     (source / "weights.bin").write_bytes(b"weights")
     (cache / "weights.bin").write_bytes(b"weights")
     args = [*_training_args(), f"actor_rollout_ref.model.path={source.as_posix()}",

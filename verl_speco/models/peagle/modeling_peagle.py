@@ -31,7 +31,12 @@ from typing import cast
 
 import torch
 import torch.nn as nn
-from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+import torch.nn.functional as F
+from torch.nn.attention.flex_attention import (
+    create_block_mask,
+    create_mask,
+    flex_attention,
+)
 from transformers.activations import ACT2FN
 from transformers.models.llama.modeling_llama import (
     LlamaRMSNorm,
@@ -71,6 +76,36 @@ def _get_flex(q: torch.Tensor):
 
 def _run_flex_attention(q, k, v, *, block_mask, scale):
     return _get_flex(q)(q, k, v, block_mask=block_mask, scale=scale)
+
+
+def _resolve_attention_backend(config, device: torch.device) -> str:
+    requested = (
+        str(getattr(config, "attention_backend", "auto") or "auto").strip().lower()
+    )
+    if requested == "auto":
+        return "flex_attention" if device.type == "cuda" else "sdpa"
+    if requested not in {"flex_attention", "sdpa", "eager"}:
+        raise ValueError(f"Unsupported P-EAGLE attention backend {requested!r}")
+    return requested
+
+
+def _run_sdpa(q, k, v, *, mask, scale):
+    return F.scaled_dot_product_attention(
+        q,
+        k,
+        v,
+        attn_mask=mask,
+        is_causal=False,
+        dropout_p=0.0,
+        scale=scale,
+    )
+
+
+def _run_eager_attention(q, k, v, *, mask, scale):
+    scores = torch.matmul(q, k.transpose(-1, -2)) * scale
+    scores = scores.masked_fill(~mask, torch.finfo(scores.dtype).min)
+    weights = torch.softmax(scores.float(), dim=-1).to(scores.dtype)
+    return torch.matmul(weights, v)
 
 
 class PeagleAttention(nn.Module):
@@ -133,9 +168,31 @@ class PeagleAttention(nn.Module):
         cos, sin = self.rotary_emb(combined_states, position_ids)
         q, k = apply_rotary_pos_emb(q, k, cos, sin)
         k, v = self._repeat_kv(k, v)
-        attn_output = _run_flex_attention(
-            q, k, v, block_mask=block_mask, scale=self.scaling
-        )
+        backend = _resolve_attention_backend(self.config, q.device)
+        if backend == "flex_attention":
+            attn_output = _run_flex_attention(
+                q, k, v, block_mask=block_mask, scale=self.scaling
+            )
+        else:
+            if not isinstance(block_mask, torch.Tensor):
+                raise ValueError(
+                    f"{backend} P-EAGLE attention requires a dense boolean mask"
+                )
+            # create_peagle_mask_mod already keeps the diagonal unmasked, so
+            # padding rows stay finite without rebuilding a diagonal per layer.
+            dense_mask = block_mask
+            if dense_mask.dtype != torch.bool:
+                dense_mask = dense_mask.bool()
+            if dense_mask.ndim == 2:
+                dense_mask = dense_mask.unsqueeze(0).unsqueeze(0)
+            elif dense_mask.ndim == 3:
+                dense_mask = dense_mask.unsqueeze(1)
+            if backend == "sdpa":
+                attn_output = _run_sdpa(q, k, v, mask=dense_mask, scale=self.scaling)
+            else:
+                attn_output = _run_eager_attention(
+                    q, k, v, mask=dense_mask, scale=self.scaling
+                )
         attn_output = (
             attn_output.transpose(1, 2).contiguous().view(batch_size, seq_len, -1)
         )
@@ -305,7 +362,17 @@ class LlamaForCausalLMPeagle(DraftModel):
             lengths=lengths,
             total_seq_len=total_seq_len,
         )
-        return create_block_mask(
+        backend = _resolve_attention_backend(self.config, anchor_pos.device)
+        if backend == "flex_attention":
+            return create_block_mask(
+                mask_mod,
+                B=None,
+                H=None,
+                Q_LEN=anchor_pos.shape[0],
+                KV_LEN=anchor_pos.shape[0],
+                device=anchor_pos.device,
+            )
+        return create_mask(
             mask_mod,
             B=None,
             H=None,

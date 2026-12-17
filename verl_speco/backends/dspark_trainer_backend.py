@@ -127,6 +127,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
         fused_chunk_size: int = 1024,
         fused_chunked_overlap_streams: bool = True,
         response_window_sampling: bool = False,
+        rolling_rollout_windows: bool = False,
     ):
         super().__init__(
             draft_model=draft_model,
@@ -146,7 +147,10 @@ class DSparkTrainingModel(DFlashTrainingModel):
             lk_loss_type=lk_loss_type,
             lk_hybrid_eta=lk_hybrid_eta,
         )
-        self.response_window_sampling = response_window_sampling
+        self.response_window_sampling = (
+            response_window_sampling or rolling_rollout_windows
+        )
+        self.rolling_rollout_windows = rolling_rollout_windows
         self.min_anchor_gap = self.block_size
         self.ce_loss_alpha = float(ce_loss_alpha)
         self.verifier_norm = (
@@ -313,6 +317,26 @@ class DSparkTrainingModel(DFlashTrainingModel):
             torch.where(relax, short, normal)
             for short, normal in zip(right_limits(gap), latest, strict=True)
         ]
+        if self.rolling_rollout_windows:
+            # Preserve the reference rollout's uniform draws over feasible anchors.
+            selected, active = [], []
+            lower = torch.zeros_like(gap)
+            for upper in reversed(latest):
+                eligible = (
+                    valid
+                    & (positions >= lower[:, None])
+                    & (positions <= upper[:, None])
+                )
+                has_anchor = eligible.any(dim=1)
+                scores = torch.rand(valid.shape, device=device).masked_fill(
+                    ~eligible, 2.0
+                )
+                anchor = positions[scores.argmin(dim=1)]
+                selected.append(torch.where(has_anchor, anchor, 0))
+                active.append(has_anchor)
+                lower = torch.where(has_anchor, anchor + gap, lower)
+            return torch.stack(selected, dim=1), torch.stack(active, dim=1)
+
         # Draw one target per stratum of the candidate span. Choosing the
         # nearest feasible anchor keeps the gap and reserves space for later anchors.
         first = torch.where(valid, positions, last_anchor + 1).amin(dim=1)
@@ -1198,7 +1222,10 @@ class DSparkTrainingModel(DFlashTrainingModel):
         *,
         preselected_selector_scale: Optional[torch.Tensor] = None,
         validated_label_vocab_size: int | None = None,
+        separate_lattice_loss: bool = False,
     ):
+        if separate_lattice_loss:
+            raise ValueError("Separate lattice loss is only supported by LiLiCorr")
         if preselected_selector_scale is not None:
             raise ValueError("Selector loss scaling is only supported by DFlash2")
         if specopd_batch is not None:
@@ -2783,6 +2810,9 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             l1_chunk_size=int(training_cfg.get("dspark_l1_chunk_size", 0)),
             response_window_sampling=bool(
                 training_cfg.get("dspark_response_window_sampling", False)
+            ),
+            rolling_rollout_windows=bool(
+                training_cfg.get("collect_hidden_states_from_rollout", False)
             ),
             distribution_loss_impl=str(
                 training_cfg.get("dspark_distribution_loss_impl", "auto")
