@@ -152,7 +152,12 @@ if triton is not None:
                 block_label = tl.min(tl.where(mask & (x == block_max), offsets, n_cols))
                 label = tl.where(block_max > m, block_label, label)
             m_new = tl.maximum(m, block_max)
-            d = d * tl.exp(m - m_new) + tl.sum(tl.where(mask, tl.exp(x - m_new), 0.0))
+            # Avoid (-inf) - (-inf) = NaN when leading tiles are all -inf while
+            # still propagating any NaN element inside the tile.
+            safe_m_new = tl.where(m_new == float("-inf"), 0.0, m_new)
+            d = d * tl.exp(m - safe_m_new) + tl.sum(
+                tl.where(mask, tl.exp(x - safe_m_new), 0.0)
+            )
             m = m_new
         return m, d, label
 

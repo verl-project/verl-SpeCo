@@ -23,21 +23,26 @@ Why this exists:
 
 This module fuses all vocabulary-sized projections, losses, greedy/probabilistic
 confidence targets, top-1 predictions, and backward projections into one chunk loop:
-  1. Per chunk ``[C, V]`` (default ``C=512``, ~155 MiB in BF16):
+  1. Per chunk ``[C, V]`` (default ``C=1024``, ~297 MiB in BF16):
      - ``draft_logits_c = active_hidden_c @ lm_head.T``
      - In-place ``draft_logits_c.addmm_(markov_in_c, markov_w2.T)`` (zero bias buffer)
      - Optional ``target_logits_c = target_hidden_c @ lm_head.T`` (under ``no_grad``)
      - Optional chunked ``top5`` count (before in-place gradient overwrite)
-     - Single Triton kernel launch computes ``ce``, ``tv``, ``greedy_accept``,
-       ``top1_pred`` AND overwrites ``draft_logits_c`` **in-place** with the
-       combined unnormalized gradient ``w_ce * d_ce + w_tv * d_tv``.
-     - Immediately back-projects into tiny non-vocab tensors:
+     - The joint kernel merges the weighted CE and TV derivatives in FP32
+       and overwrites the draft logits. For FP16 with independent denominators,
+       reuse target storage to defer the merge to FP32 vocabulary slices.
+     - Back-project the combined gradient once:
        ``d_hidden[s:e] = d_logits_c @ lm_head``
        ``d_markov_in[s:e] = d_logits_c @ markov_w2``
        ``d_markov_w2 += d_logits_c.T @ markov_in_c``
      - Releases ``draft_logits_c`` / ``target_logits_c`` before the next chunk.
-  2. Peak vocabulary HBM stays O(C * V) (~310 MiB) regardless of ``num_anchors``,
-     and ``backward()`` simply scales the cached tiny gradients by ``grad_output``.
+  2. Vocabulary scratch stays O(C * V) regardless of ``num_anchors``,
+     and ``backward()`` simply scales the cached gradients by ``grad_output``.
+
+When every active target projection is known finite, CE and TV use the same
+valid rows, even if draft logits overflow. Otherwise mixed training first
+determines both denominators using the same native projections and row stats.
+No device scalar controls a host branch or a matrix multiplication.
 """
 
 # Triton kernels conventionally use uppercase constexpr names.
@@ -71,6 +76,16 @@ MAX_FUSED_SIZE_NPU_FP32 = (
     MAX_FUSED_SIZE_NPU // 2
 )  # 2048: avoid multi-buffer UB overflow for FP32 tiles
 DEFAULT_FUSED_CHUNK_SIZE = 1024
+
+
+def resolve_dspark_fused_chunked_loss_mode(
+    raw: Any, *, key_name: str = "dspark_fused_chunked_loss"
+) -> str:
+    """Normalize an explicit value. Callers supply the backend default for missing keys."""
+    mode = "false" if raw is None else str(raw).strip().lower()
+    if mode not in {"auto", "true", "false"}:
+        raise ValueError(f"{key_name} must be 'auto', 'true', or 'false', got {raw!r}")
+    return mode
 
 
 def resolve_dspark_fused_chunk_size(
@@ -116,7 +131,7 @@ if triton is not None:
     @triton.jit
     def _joint_ce_tv_conf_grad_kernel(
         draft_ptr,  # [C, V] - read as draft_logits, overwritten IN-PLACE with grad if COMPUTE_GRAD
-        target_ptr,  # [C, V] or dummy pointer when not HAS_TARGET
+        target_ptr,  # [C, V], reused for TV only with MERGE_IN_TILE
         labels_ptr,  # [C] int64
         w_ce_ptr,  # [C] fp32
         w_tv_ptr,  # [C] fp32
@@ -126,6 +141,8 @@ if triton is not None:
         top1_out_ptr,  # [C] int64
         target_valid_out_ptr,  # [C] int32 (1 if target logits softmax stats are finite)
         n_cols,
+        STATS_ONLY: tl.constexpr,
+        MERGE_IN_TILE: tl.constexpr,
         HAS_TARGET: tl.constexpr,
         COMPUTE_GREEDY: tl.constexpr,
         COMPUTE_GRAD: tl.constexpr,
@@ -136,13 +153,17 @@ if triton is not None:
         pid = tl.program_id(0).to(tl.int64)
         draft_row = draft_ptr + pid * n_cols
         label = tl.load(labels_ptr + pid).to(tl.int64)
+        label_in_bounds = (label >= 0) & (label < n_cols)
+        safe_label = tl.where(label_in_bounds, label, 0)
         n_cols_f = n_cols.to(tl.float32)
 
         # Pass 1a: draft online softmax stats.
         m_d, z_d, _ = _online_stats(draft_row, n_cols, BLOCK_SIZE, False)
-        lse_d = m_d + tl.log(z_d)
-        label_logit = tl.load(draft_row + label).cast(tl.float32)
-        ce_val = lse_d - label_logit
+        # Subtract the maximum first. Adding log(z) to a large common
+        # offset can round it away, turning a uniform row into all ones.
+        log_z_d = tl.log(z_d)
+        label_logit = tl.load(draft_row + safe_label).cast(tl.float32)
+        ce_val = tl.where(label_in_bounds, (m_d - label_logit) + log_z_d, float("nan"))
         tl.store(ce_out_ptr + pid, ce_val)
 
         # Finite check without relying on backend-specific isnan/isinf builtins.
@@ -167,103 +188,152 @@ if triton is not None:
             target_row = target_ptr + pid * n_cols
             # Pass 1b: target online softmax stats.
             m_t, z_t, _ = _online_stats(target_row, n_cols, BLOCK_SIZE, False)
-            lse_t = m_t + tl.log(z_t)
+            log_z_t = tl.log(z_t)
+            lse_t = m_t + log_z_t
             target_finite = (lse_t == lse_t) & ((lse_t - lse_t) == 0.0)
             tl.store(target_valid_out_ptr + pid, target_finite.to(tl.int32))
-            if COMPUTE_GRAD:
-                if HAS_TV_GRAD:
-                    w_tv = tl.where(target_finite, w_tv, 0.0)
+            if not STATS_ONLY:
+                if COMPUTE_GRAD:
+                    if HAS_TV_GRAD:
+                        w_tv = tl.where(target_finite, w_tv, 0.0)
 
-            # Pass 2: TV overlap, draft_small, AND exact first-occurrence argmax(draft).
-            # Reduce argmax index in float32 (exact for all integers <= 2^24 = 16.7M)
-            # so Ascend NPU lowers tl.min directly to hardware vcmin.
-            overlap = 0.0
-            draft_small = 0.0
-            best_idx_f = n_cols_f
-            for i in range(0, n_cols, BLOCK_SIZE):
-                offsets = i + tl.arange(0, BLOCK_SIZE)
-                mask = offsets < n_cols
-                x = tl.load(draft_row + offsets, mask=mask, other=float("-inf")).cast(
-                    tl.float32
-                )
-                y = tl.load(target_row + offsets, mask=mask, other=0.0).cast(tl.float32)
-                dp = tl.exp(x - lse_d)
-                tp = tl.exp(y - lse_t)
-                overlap += tl.sum(tl.where(mask, tl.minimum(dp, tp), 0.0))
-                draft_small += tl.sum(tl.where(mask & (dp <= tp), dp, 0.0))
-                is_max = mask & (x == m_d)
-                tile_idx_f = tl.min(tl.where(is_max, offsets.to(tl.float32), n_cols_f))
-                best_idx_f = tl.minimum(best_idx_f, tile_idx_f)
+                # Pass 2: TV overlap, draft_small, AND exact first-occurrence argmax(draft).
+                # Reduce argmax index in float32 (exact for all integers <= 2^24 = 16.7M)
+                # so Ascend NPU lowers tl.min directly to hardware vcmin.
+                overlap = 0.0
+                draft_small = 0.0
+                best_idx_f = n_cols_f
+                for i in range(0, n_cols, BLOCK_SIZE):
+                    offsets = i + tl.arange(0, BLOCK_SIZE)
+                    mask = offsets < n_cols
+                    x = tl.load(
+                        draft_row + offsets, mask=mask, other=float("-inf")
+                    ).cast(tl.float32)
+                    # Consume x for argmax and dp before loading y to cut peak UB live range.
+                    is_max = mask & (x == m_d)
+                    tile_idx_f = tl.min(
+                        tl.where(is_max, offsets.to(tl.float32), n_cols_f)
+                    )
+                    best_idx_f = tl.minimum(best_idx_f, tile_idx_f)
+                    dp = tl.exp((x - m_d) - log_z_d)
+                    y = tl.load(target_row + offsets, mask=mask, other=0.0).cast(
+                        tl.float32
+                    )
+                    tp = tl.exp((y - m_t) - log_z_t)
+                    overlap += tl.sum(tl.where(mask, tl.minimum(dp, tp), 0.0))
+                    draft_small += tl.sum(tl.where(mask & (dp <= tp), dp, 0.0))
 
-            best_idx = tl.where(best_idx_f < n_cols_f, best_idx_f.to(tl.int32), 0)
-            tl.store(top1_out_ptr + pid, best_idx.to(tl.int64))
-            tv_val = tl.where(ce_finite & target_finite, 1.0 - overlap, 0.0)
-            tl.store(tv_out_ptr + pid, tv_val)
+                best_idx = tl.where(best_idx_f < n_cols_f, best_idx_f.to(tl.int32), 0)
+                tl.store(top1_out_ptr + pid, best_idx.to(tl.int64))
+                tv_val = tl.where(ce_finite & target_finite, 1.0 - overlap, 0.0)
+                tl.store(tv_out_ptr + pid, tv_val)
 
-            if COMPUTE_GREEDY:
-                y_at_max = tl.load(target_row + best_idx.to(tl.int64)).cast(tl.float32)
-                greedy_val = tl.where(target_finite, tl.exp(y_at_max - lse_t), 0.0)
-                tl.store(greedy_out_ptr + pid, greedy_val)
+                if COMPUTE_GREEDY:
+                    y_at_max = tl.load(target_row + best_idx.to(tl.int64)).cast(
+                        tl.float32
+                    )
+                    greedy_val = tl.where(
+                        ce_finite & target_finite,
+                        tl.exp((y_at_max - m_t) - log_z_t),
+                        0.0,
+                    )
+                    tl.store(greedy_out_ptr + pid, greedy_val)
 
-            # Pass 3: fused combined gradient written IN-PLACE to draft_row.
-            if COMPUTE_GRAD:
-                target_idx = label.to(tl.int32)
-                has_ce_row = w_ce != 0.0
-                has_tv_row = w_tv != 0.0
-                if HAS_TV_GRAD:
-                    if (~has_ce_row) & (~has_tv_row):
-                        for i in range(0, n_cols, BLOCK_SIZE):
-                            offsets = i + tl.arange(0, BLOCK_SIZE)
-                            mask = offsets < n_cols
-                            tl.store(draft_row + offsets, 0.0, mask=mask)
+                # Pass 3: write gradients in place after consuming both logits.
+                if COMPUTE_GRAD:
+                    target_idx = label.to(tl.int32)
+                    if HAS_TV_GRAD:
+                        has_tv_row = w_tv != 0.0
+                        if HAS_CE_GRAD:
+                            has_ce_row = w_ce != 0.0
+                            no_grad_row = (w_ce == 0.0) & (w_tv == 0.0)
+                        else:
+                            no_grad_row = w_tv == 0.0
+                        if no_grad_row:
+                            for i in range(0, n_cols, BLOCK_SIZE):
+                                offsets = i + tl.arange(0, BLOCK_SIZE)
+                                mask = offsets < n_cols
+                                tl.store(draft_row + offsets, 0.0, mask=mask)
+                                if MERGE_IN_TILE:
+                                    tl.store(target_row + offsets, 0.0, mask=mask)
+                        else:
+                            for i in range(0, n_cols, BLOCK_SIZE):
+                                offsets = i + tl.arange(0, BLOCK_SIZE)
+                                mask = offsets < n_cols
+                                x = tl.load(
+                                    draft_row + offsets, mask=mask, other=0.0
+                                ).cast(tl.float32)
+                                dp = tl.exp((x - m_d) - log_z_d)
+                                if MERGE_IN_TILE:
+                                    # Store draft CE grad before loading target tile so
+                                    # ce_term and y/tp never overlap in Ascend UB.
+                                    if HAS_CE_GRAD:
+                                        g_ce = dp - (offsets == target_idx).to(
+                                            tl.float32
+                                        )
+                                        ce_term = tl.where(has_ce_row, w_ce * g_ce, 0.0)
+                                        tl.store(
+                                            draft_row + offsets, ce_term, mask=mask
+                                        )
+                                    else:
+                                        tl.store(draft_row + offsets, 0.0, mask=mask)
+                                    y = tl.load(
+                                        target_row + offsets, mask=mask, other=0.0
+                                    ).cast(tl.float32)
+                                    tp = tl.exp((y - m_t) - log_z_t)
+                                    g_tv = -dp * (
+                                        (dp <= tp).to(tl.float32) - draft_small
+                                    )
+                                    tv_term = tl.where(has_tv_row, w_tv * g_tv, 0.0)
+                                    tl.store(target_row + offsets, tv_term, mask=mask)
+                                else:
+                                    # Compute TV grad first so y/tp die before ce_term
+                                    # is materialized (saves 16 KiB peak UB at B=4096).
+                                    y = tl.load(
+                                        target_row + offsets, mask=mask, other=0.0
+                                    ).cast(tl.float32)
+                                    tp = tl.exp((y - m_t) - log_z_t)
+                                    g_tv = -dp * (
+                                        (dp <= tp).to(tl.float32) - draft_small
+                                    )
+                                    # Guard with tl.where so a non-finite target row (w_tv==0)
+                                    # never produces 0.0 * NaN = NaN and corrupts ce_term.
+                                    tv_term = tl.where(has_tv_row, w_tv * g_tv, 0.0)
+                                    if HAS_CE_GRAD:
+                                        g_ce = dp - (offsets == target_idx).to(
+                                            tl.float32
+                                        )
+                                        ce_term = tl.where(has_ce_row, w_ce * g_ce, 0.0)
+                                        tl.store(
+                                            draft_row + offsets,
+                                            ce_term + tv_term,
+                                            mask=mask,
+                                        )
+                                    else:
+                                        tl.store(
+                                            draft_row + offsets, tv_term, mask=mask
+                                        )
                     else:
-                        for i in range(0, n_cols, BLOCK_SIZE):
-                            offsets = i + tl.arange(0, BLOCK_SIZE)
-                            mask = offsets < n_cols
-                            x = tl.load(draft_row + offsets, mask=mask, other=0.0).cast(
-                                tl.float32
-                            )
-                            dp = tl.exp(x - lse_d)
-                            if HAS_CE_GRAD:
+                        if (not HAS_CE_GRAD) or (w_ce == 0.0):
+                            for i in range(0, n_cols, BLOCK_SIZE):
+                                offsets = i + tl.arange(0, BLOCK_SIZE)
+                                mask = offsets < n_cols
+                                tl.store(draft_row + offsets, 0.0, mask=mask)
+                        else:
+                            for i in range(0, n_cols, BLOCK_SIZE):
+                                offsets = i + tl.arange(0, BLOCK_SIZE)
+                                mask = offsets < n_cols
+                                x = tl.load(
+                                    draft_row + offsets, mask=mask, other=0.0
+                                ).cast(tl.float32)
+                                dp = tl.exp((x - m_d) - log_z_d)
                                 g_ce = dp - (offsets == target_idx).to(tl.float32)
-                                ce_term = tl.where(has_ce_row, w_ce * g_ce, 0.0)
-                            else:
-                                ce_term = 0.0
-                            y = tl.load(
-                                target_row + offsets, mask=mask, other=0.0
-                            ).cast(tl.float32)
-                            tp = tl.exp(y - lse_t)
-                            g_tv = -dp * ((dp <= tp).to(tl.float32) - draft_small)
-                            # Guard with tl.where so a non-finite target row (w_tv==0)
-                            # never produces 0.0 * NaN = NaN and corrupts ce_term.
-                            tv_term = tl.where(has_tv_row, w_tv * g_tv, 0.0)
-                            tl.store(
-                                draft_row + offsets,
-                                ce_term + tv_term,
-                                mask=mask,
-                            )
-                else:
-                    if ~has_ce_row:
-                        for i in range(0, n_cols, BLOCK_SIZE):
-                            offsets = i + tl.arange(0, BLOCK_SIZE)
-                            mask = offsets < n_cols
-                            tl.store(draft_row + offsets, 0.0, mask=mask)
-                    else:
-                        for i in range(0, n_cols, BLOCK_SIZE):
-                            offsets = i + tl.arange(0, BLOCK_SIZE)
-                            mask = offsets < n_cols
-                            x = tl.load(draft_row + offsets, mask=mask, other=0.0).cast(
-                                tl.float32
-                            )
-                            dp = tl.exp(x - lse_d)
-                            g_ce = dp - (offsets == target_idx).to(tl.float32)
-                            tl.store(draft_row + offsets, w_ce * g_ce, mask=mask)
+                                tl.store(draft_row + offsets, w_ce * g_ce, mask=mask)
         else:
             # CE-only path (no target logits).
             # Pass 2: find top1_pred AND write CE gradient in-place in ONE single pass!
             best_idx_f = n_cols_f
             target_idx = label.to(tl.int32)
-            has_ce_row = w_ce != 0.0
             for i in range(0, n_cols, BLOCK_SIZE):
                 offsets = i + tl.arange(0, BLOCK_SIZE)
                 mask = offsets < n_cols
@@ -274,10 +344,10 @@ if triton is not None:
                 tile_idx_f = tl.min(tl.where(is_max, offsets.to(tl.float32), n_cols_f))
                 best_idx_f = tl.minimum(best_idx_f, tile_idx_f)
                 if COMPUTE_GRAD:
-                    if ~has_ce_row:
+                    if (not HAS_CE_GRAD) or (w_ce == 0.0):
                         tl.store(draft_row + offsets, 0.0, mask=mask)
                     else:
-                        dp = tl.exp(x - lse_d)
+                        dp = tl.exp((x - m_d) - log_z_d)
                         g_ce = dp - (offsets == target_idx).to(tl.float32)
                         tl.store(draft_row + offsets, w_ce * g_ce, mask=mask)
             best_idx = tl.where(best_idx_f < n_cols_f, best_idx_f.to(tl.int32), 0)
@@ -296,23 +366,36 @@ def _eager_joint_ce_tv_conf_grad(
     compute_grad: bool,
     has_ce_grad: bool,
     has_tv_grad: bool,
+    stats_only: bool = False,
+    merge_in_tile: bool = False,
 ) -> tuple[
     torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
     torch.Tensor,
     Optional[torch.Tensor],
 ]:
     """Exact pure-PyTorch reference matching ``_joint_ce_tv_conf_grad_kernel``."""
     x = draft_logits_c.float()
     rows = x.size(0)
+    vocab = int(x.size(-1))
     log_dp = F.log_softmax(x, dim=-1)
-    ce_c = -log_dp.gather(-1, labels_c.unsqueeze(-1)).squeeze(-1)
+    label_ok = (labels_c >= 0) & (labels_c < vocab)
+    safe_labels = torch.where(label_ok, labels_c, torch.zeros_like(labels_c))
+    raw_ce = -log_dp.gather(-1, safe_labels.unsqueeze(-1)).squeeze(-1)
+    ce_c = torch.where(label_ok, raw_ce, torch.full_like(raw_ce, float("nan")))
+    if stats_only:
+        assert target_logits_c is not None
+        del log_dp
+        target_valid = torch.isfinite(
+            F.log_softmax(target_logits_c.float(), dim=-1).exp_()
+        ).all(dim=-1)
+        return ce_c, None, None, None, target_valid, None
     top1_c = x.argmax(dim=-1)
     ce_finite = torch.isfinite(ce_c)
 
-    dp = log_dp.exp() if (has_target or compute_grad) else None
+    dp = log_dp.exp_() if (has_target or compute_grad) else None
     tv_c = torch.zeros(rows, device=x.device, dtype=torch.float32)
     greedy_c = torch.zeros(rows, device=x.device, dtype=torch.float32)
     target_valid_c = torch.zeros(rows, device=x.device, dtype=torch.bool)
@@ -324,8 +407,8 @@ def _eager_joint_ce_tv_conf_grad(
         y = target_logits_c.float()
         # Use exp(log_softmax(y)) symmetrically with dp = exp(log_softmax(x)) so
         # identical distributions (x == y) produce identical dp == tp bit-for-bit
-        # and exact zero TV subgradient (matching the Triton kernel's exp(· - lse)).
-        tp = F.log_softmax(y, dim=-1).exp()
+        # and exact zero TV subgradient (matching the Triton kernel).
+        tp = F.log_softmax(y, dim=-1).exp_()
         target_valid_c = torch.isfinite(tp).all(dim=-1)
         assert dp is not None
         overlap = torch.minimum(dp, tp).sum(dim=-1)
@@ -334,43 +417,52 @@ def _eager_joint_ce_tv_conf_grad(
         )
         if compute_greedy:
             greedy_c = torch.where(
-                target_valid_c,
+                ce_finite & target_valid_c,
                 tp.gather(-1, top1_c.unsqueeze(-1)).squeeze(-1),
                 torch.zeros_like(tv_c),
             )
         if compute_grad and has_tv_grad:
-            draft_small = torch.where(dp <= tp, dp, torch.zeros_like(dp)).sum(
-                dim=-1, keepdim=True
-            )
+            below = dp <= tp
+            draft_small = torch.where(below, dp, 0.0).sum(dim=-1, keepdim=True)
 
     grad_c: Optional[torch.Tensor] = None
     if compute_grad:
         assert dp is not None
-        grad_fp32 = torch.zeros_like(x)
+        grad_fp32: Optional[torch.Tensor] = None
         if has_ce_grad:
             eff_w_ce = torch.where(ce_finite, w_ce_c.float(), torch.zeros_like(w_ce_c))
             g_ce = dp.clone()
             g_ce.scatter_add_(
                 -1,
-                labels_c.unsqueeze(-1),
+                safe_labels.unsqueeze(-1),
                 torch.full((rows, 1), -1.0, device=x.device, dtype=torch.float32),
             )
-            grad_fp32 = grad_fp32 + torch.where(
+            grad_fp32 = torch.where(
                 (eff_w_ce != 0.0).unsqueeze(-1),
-                eff_w_ce.unsqueeze(-1) * g_ce,
-                torch.zeros_like(g_ce),
+                g_ce.mul_(eff_w_ce.unsqueeze(-1)),
+                0.0,
             )
+            del g_ce
         if has_target and has_tv_grad:
             assert tp is not None and draft_small is not None
             eff_w_tv = torch.where(
                 ce_finite & target_valid_c, w_tv_c.float(), torch.zeros_like(w_tv_c)
             )
-            g_tv = -dp * ((dp <= tp).float() - draft_small)
-            grad_fp32 = grad_fp32 + torch.where(
+            g_tv = (draft_small - below.float()).mul_(dp)
+            tv_grad = torch.where(
                 (eff_w_tv != 0.0).unsqueeze(-1),
-                eff_w_tv.unsqueeze(-1) * g_tv,
-                torch.zeros_like(g_tv),
+                g_tv.mul_(eff_w_tv.unsqueeze(-1)),
+                0.0,
             )
+            if merge_in_tile:
+                assert target_logits_c is not None
+                target_logits_c.copy_(tv_grad)
+            elif grad_fp32 is not None:
+                grad_fp32.add_(tv_grad)
+            else:
+                grad_fp32 = tv_grad
+        if grad_fp32 is None:
+            grad_fp32 = torch.zeros_like(dp)
         grad_c = grad_fp32.to(dtype=draft_logits_c.dtype)
 
     return ce_c, tv_c, greedy_c, top1_c, target_valid_c, grad_c
@@ -389,17 +481,13 @@ def _run_chunk_joint_kernel(
     has_ce_grad: bool,
     has_tv_grad: bool,
     use_triton: bool,
-) -> tuple[
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    Optional[torch.Tensor],
-]:
-    """Run either the Ascend/CUDA Triton joint kernel (in-place grad) or eager fallback."""
+    stats_only: bool,
+    merge_in_tile: bool,
+    outputs: tuple[torch.Tensor, ...],
+) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """Write row statistics directly to the final vectors. Return (draft_grad, tv_grad)."""
     if not use_triton:
-        return _eager_joint_ce_tv_conf_grad(
+        *stats, grad = _eager_joint_ce_tv_conf_grad(
             draft_logits_c,
             target_logits_c,
             labels_c,
@@ -410,7 +498,14 @@ def _run_chunk_joint_kernel(
             compute_grad=compute_grad,
             has_ce_grad=has_ce_grad,
             has_tv_grad=has_tv_grad,
+            stats_only=stats_only,
+            merge_in_tile=merge_in_tile,
         )
+
+        for dst, src in zip(outputs, stats, strict=True):
+            if src is not None:
+                dst.copy_(src)
+        return grad, (target_logits_c if (compute_grad and merge_in_tile) else None)
 
     assert triton is not None
     rows, vocab = draft_logits_c.shape
@@ -425,24 +520,6 @@ def _run_chunk_joint_kernel(
     w_ce_flat = w_ce_c.float().contiguous()
     w_tv_flat = w_tv_c.float().contiguous()
 
-    ce_out = torch.empty(rows, device=device, dtype=torch.float32)
-    tv_out = (
-        torch.empty(rows, device=device, dtype=torch.float32)
-        if has_target
-        else torch.zeros(rows, device=device, dtype=torch.float32)
-    )
-    greedy_out = (
-        torch.empty(rows, device=device, dtype=torch.float32)
-        if (has_target and compute_greedy)
-        else torch.zeros(rows, device=device, dtype=torch.float32)
-    )
-    top1_out = torch.empty(rows, device=device, dtype=torch.long)
-    target_valid_out = (
-        torch.empty(rows, device=device, dtype=torch.int32)
-        if has_target
-        else torch.zeros(rows, device=device, dtype=torch.int32)
-    )
-
     tile_dtype = (
         draft_flat.dtype
         if draft_flat.element_size() >= target_flat.element_size()
@@ -455,12 +532,10 @@ def _run_chunk_joint_kernel(
         labels_flat,
         w_ce_flat,
         w_tv_flat,
-        ce_out,
-        tv_out,
-        greedy_out,
-        top1_out,
-        target_valid_out,
+        *outputs,
         vocab,
+        STATS_ONLY=stats_only,
+        MERGE_IN_TILE=merge_in_tile,
         HAS_TARGET=has_target,
         COMPUTE_GREEDY=compute_greedy,
         COMPUTE_GRAD=compute_grad,
@@ -469,18 +544,13 @@ def _run_chunk_joint_kernel(
         BLOCK_SIZE=block_size,
         num_warps=num_warps,
     )
-    # When compute_grad=True, draft_flat has been overwritten IN-PLACE with d_logits_c!
     return (
-        ce_out,
-        tv_out,
-        greedy_out,
-        top1_out,
-        target_valid_out.bool(),
-        (draft_flat if compute_grad else None),
+        draft_flat if compute_grad else None,
+        target_flat if (compute_grad and merge_in_tile) else None,
     )
 
 
-def _resolve_compute_dtype(
+def resolve_compute_dtype(
     device: torch.device, fallback_dtype: torch.dtype
 ) -> torch.dtype:
     """Resolve active autocast dtype safely across PyTorch / torch_npu versions."""
@@ -501,6 +571,14 @@ def _resolve_compute_dtype(
             except (AttributeError, TypeError, RuntimeError):
                 if device.type == "cpu" and hasattr(torch, "get_autocast_cpu_dtype"):
                     dt = torch.get_autocast_cpu_dtype()
+                elif device.type == "cuda" and hasattr(torch, "get_autocast_gpu_dtype"):
+                    dt = torch.get_autocast_gpu_dtype()
+                elif (
+                    device.type == "npu"
+                    and hasattr(torch, "npu")
+                    and hasattr(torch.npu, "get_autocast_dtype")
+                ):
+                    dt = torch.npu.get_autocast_dtype()
                 else:
                     dt = torch.bfloat16
             if dt in {torch.float16, torch.bfloat16, torch.float32}:
@@ -508,6 +586,9 @@ def _resolve_compute_dtype(
     if fallback_dtype in {torch.float16, torch.bfloat16, torch.float32}:
         return fallback_dtype
     return torch.bfloat16 if device.type in {"cuda", "npu"} else torch.float32
+
+
+_resolve_compute_dtype = resolve_compute_dtype
 
 
 class _ChunkedFusedVocabLossFn(torch.autograd.Function):
@@ -538,6 +619,7 @@ class _ChunkedFusedVocabLossFn(torch.autograd.Function):
         use_triton: bool,
         compute_dtype: torch.dtype,
         grad_enabled: bool,
+        check_overflow_ratio: bool,
     ):
         n_active = int(active_hidden.size(0))
         device = active_hidden.device
@@ -564,299 +646,262 @@ class _ChunkedFusedVocabLossFn(torch.autograd.Function):
             and (has_ce_grad or has_tv_grad)
         )
 
-        # Pre-check compact input finiteness so pre_ce_den / pre_l1_den already
-        # match the actual finite intersection for all NaN/Inf hidden inputs in
-        # one single pass (preserving full BF16/FP16 mantissa by dividing once at
-        # the end). Any rare post-projection logit overflow that alters the ratio
-        # is caught and re-normalized after the chunk loop.
-        weights_fp32 = active_weights.float()
-        pre_draft_valid = torch.isfinite(active_hidden).all(dim=-1)
-        if has_markov and markov_in is not None:
-            pre_draft_valid = pre_draft_valid & torch.isfinite(markov_in).all(dim=-1)
-        pre_ce_valid_f = pre_draft_valid.float()
-        pre_ce_den = (weights_fp32 * pre_ce_valid_f).sum().clamp(min=1e-6)
-        w_ce_all = float(ce_loss_alpha) * weights_fp32 * pre_ce_valid_f
-        if has_tv_grad:
-            assert finite_target_hidden is not None
-            pre_l1_valid_f = (pre_draft_valid & finite_target_hidden).float()
-            pre_l1_den = (weights_fp32 * pre_l1_valid_f).sum().clamp(min=1e-6)
-            tv_ratio: torch.Tensor | float = (
-                (pre_ce_den / pre_l1_den) if has_ce_grad else 1.0
-            )
-            w_tv_all = (
-                (2.0 * float(l1_loss_alpha)) * tv_ratio * weights_fp32 * pre_l1_valid_f
-            )
-        else:
-            pre_l1_den = pre_ce_den
-            w_tv_all = torch.zeros_like(weights_fp32)
-
-        # Cast projection weights once outside the chunk loop (zero-cost if already compute_dtype).
-        lm_w = lm_head_weight.detach().to(dtype=compute_dtype)
-        mw2 = (
-            markov_w2_weight.detach().to(dtype=compute_dtype)
-            if has_markov and markov_w2_weight is not None
-            else None
+        mixed = needs_any_grad and has_ce_grad and has_tv_grad
+        preflight = mixed and check_overflow_ratio and n_active > 0
+        weights = active_weights.float()
+        fp16 = compute_dtype == torch.float16
+        merge_in_tile = (
+            fp16 and mixed and (preflight or finite_target_hidden is not None)
         )
+        ce_alpha = float(ce_loss_alpha)
+        tv_alpha = 2.0 * float(l1_loss_alpha)
 
+        lm_w = lm_head_weight.detach().to(dtype=compute_dtype)
+        mw2 = markov_w2_weight.detach().to(dtype=compute_dtype) if has_markov else None
         ce_per_token = torch.empty(n_active, device=device, dtype=torch.float32)
-        tv_per_token = torch.zeros(n_active, device=device, dtype=torch.float32)
-        greedy_accept = torch.zeros(n_active, device=device, dtype=torch.float32)
+        tv_per_token = torch.zeros_like(ce_per_token)
+        greedy_accept = torch.zeros_like(ce_per_token)
         top1_preds = torch.empty(n_active, device=device, dtype=torch.long)
         top5_correct = torch.zeros((), device=device, dtype=torch.float32)
-        target_logits_valid = torch.zeros(n_active, device=device, dtype=torch.bool)
+        target_logits_valid = torch.zeros(
+            n_active, device=device, dtype=torch.int32 if use_triton else torch.bool
+        )
+        outputs = (
+            ce_per_token,
+            tv_per_token,
+            greedy_accept,
+            top1_preds,
+            target_logits_valid,
+        )
 
-        fp16_safe_backproj = compute_dtype == torch.float16
-        backproj_dtype = torch.float32 if fp16_safe_backproj else compute_dtype
+        # FP16 needs FP32 outputs before GradScaler. Avoid software BF16
+        # backward GEMMs in the CPU reference as well.
+        wide_backproj = fp16 or (
+            device.type == "cpu" and compute_dtype == torch.bfloat16
+        )
+        backproj_dtype = torch.float32 if wide_backproj else compute_dtype
 
-        d_hidden = (
-            torch.empty(
-                (n_active, active_hidden.size(-1)),
+        def row_buffer(source, needed):
+            if not (needed and needs_any_grad):
+                return None
+            return torch.empty(
+                (n_active, source.size(1)),
                 device=device,
                 dtype=backproj_dtype,
             )
-            if needs_hidden_grad and needs_any_grad
-            else None
-        )
-        d_markov_in = (
-            torch.empty(
-                (n_active, markov_in.size(-1)),
-                device=device,
-                dtype=backproj_dtype,
-            )
-            if needs_markov_in_grad and needs_any_grad and markov_in is not None
-            else None
-        )
-        d_markov_w2_fp32 = (
-            torch.zeros(
-                markov_w2_weight.shape,
-                device=device,
-                dtype=torch.float32,
-            )
-            if needs_markov_w2_grad and needs_any_grad and markov_w2_weight is not None
-            else None
-        )
 
+        d_hidden = row_buffer(active_hidden, needs_hidden_grad)
+        d_markov_in = row_buffer(markov_in, needs_markov_in_grad)
+        d_w2 = (
+            torch.zeros(mw2.shape, device=device, dtype=torch.float32)
+            if needs_markov_w2_grad and needs_any_grad
+            else None
+        )
         step_chunk = max(1, int(chunk_size))
-        vocab_size = int(lm_w.size(0))
-        fp16_vocab_slice = 16384
-        autocast_off: Any = (
+        vocab = lm_w.size(0)
+        autocast_off = (
             torch.autocast(device_type=device.type, enabled=False)
             if device.type in {"cuda", "npu", "cpu"}
             else nullcontext()
         )
 
-        def _run_chunks(
-            w_ce_vec: torch.Tensor,
-            w_tv_vec: torch.Tensor,
-            *,
-            record_forward: bool,
-        ) -> float | torch.Tensor:
+        def project(sl, *, count_top5):
             nonlocal top5_correct
-            # Keep in-place FP16 d_logits_c strictly inside FP16 range even when
-            # row weights or pre_ce_den / pre_l1_den ratios are very large.
-            logit_grad_scale: float | torch.Tensor = 1.0
-            w_ce_run = w_ce_vec
-            w_tv_run = w_tv_vec
-            if fp16_safe_backproj and needs_any_grad:
-                max_row_w = (w_ce_vec.abs() + w_tv_vec.abs()).max()
-                need_scale = torch.isfinite(max_row_w) & (max_row_w > 16384.0)
-                logit_grad_scale = torch.where(
-                    need_scale, max_row_w / 16384.0, max_row_w.new_ones(())
-                )
-                inv_logit_scale = 1.0 / logit_grad_scale
-                w_ce_run = w_ce_vec * inv_logit_scale
-                w_tv_run = w_tv_vec * inv_logit_scale
+            h = active_hidden[sl].detach().to(compute_dtype)
+            draft = torch.mm(h, lm_w.t())
+            mi = None
+            if has_markov:
+                mi = markov_in[sl].detach().to(compute_dtype)
+                draft.addmm_(mi, mw2.t())
+            if count_top5:
+                top_idx = draft.topk(min(5, vocab), dim=-1).indices
+                top5_correct += top_idx.eq(ce_targets[sl, None]).any(-1).float().sum()
+            target = None
+            if has_target:
+                th = active_target_hidden[sl].detach().to(compute_dtype)
+                target = torch.mm(th, lm_w.t())
+            return draft, target, mi
 
-            for start in range(0, n_active, step_chunk):
-                end = min(start + step_chunk, n_active)
-                h_c = active_hidden[start:end].detach().to(dtype=compute_dtype)
-                # 1) Draft base logits + in-place Markov bias GEMM (zero extra bias buffer).
-                draft_logits_c = F.linear(h_c, lm_w)
-                m_in_c: Optional[torch.Tensor] = None
-                if has_markov and markov_in is not None and mw2 is not None:
-                    m_in_c = markov_in[start:end].detach().to(dtype=compute_dtype)
-                    draft_logits_c.addmm_(m_in_c, mw2.t())
+        def joint(sl, draft, target, ce_w, tv_w, *, stats_only):
+            return _run_chunk_joint_kernel(
+                draft,
+                target,
+                ce_targets[sl],
+                ce_w[sl],
+                tv_w[sl],
+                has_target=has_target,
+                compute_greedy=compute_greedy and not stats_only,
+                compute_grad=needs_any_grad and not stats_only,
+                has_ce_grad=has_ce_grad,
+                has_tv_grad=has_tv_grad,
+                use_triton=use_triton,
+                stats_only=stats_only,
+                merge_in_tile=merge_in_tile and not stats_only,
+                outputs=tuple(out[sl] for out in outputs),
+            )
 
-                # 2) Optional chunked top-5 BEFORE in-place gradient overwrite.
-                labels_c = ce_targets[start:end]
-                if record_forward and compute_top5:
-                    topk = min(5, int(draft_logits_c.size(-1)))
-                    top_idx = draft_logits_c.topk(topk, dim=-1).indices
-                    top5_correct = top5_correct + (
-                        top_idx.eq(labels_c.unsqueeze(-1)).any(dim=-1).float().sum()
-                    )
-
-                # 3) Optional frozen target projection (never stored across chunks).
-                target_logits_c: Optional[torch.Tensor] = None
-                if has_target and active_target_hidden is not None:
-                    th_c = (
-                        active_target_hidden[start:end].detach().to(dtype=compute_dtype)
-                    )
-                    target_logits_c = F.linear(th_c, lm_w)
-
-                # 4) Single-pass joint CE + TV + Greedy-Accept + Top1 + IN-PLACE d_logits_c.
-                (
-                    ce_c,
-                    tv_c,
-                    greedy_c,
-                    top1_c,
-                    target_valid_c,
-                    d_logits_c,
-                ) = _run_chunk_joint_kernel(
-                    draft_logits_c,
-                    target_logits_c,
-                    labels_c,
-                    w_ce_run[start:end],
-                    w_tv_run[start:end],
-                    has_target=has_target,
-                    compute_greedy=(compute_greedy if record_forward else False),
-                    compute_grad=needs_any_grad,
-                    has_ce_grad=has_ce_grad,
-                    has_tv_grad=has_tv_grad,
-                    use_triton=use_triton,
-                )
-                if record_forward:
-                    ce_per_token[start:end] = ce_c
-                    if has_target:
-                        tv_per_token[start:end] = tv_c
-                        target_logits_valid[start:end] = target_valid_c
-                        if compute_greedy:
-                            greedy_accept[start:end] = greedy_c
-                    top1_preds[start:end] = top1_c
-
-                # Release target_logits_c before backward matmuls to minimize peak HBM.
-                del target_logits_c
-
-                # 5) Immediate backward projections into compact non-vocab tensors.
-                if needs_any_grad and d_logits_c is not None:
-                    if fp16_safe_backproj:
-                        # Accumulate unnormalized FP16 back-projections in FP32
-                        # (sliced along vocab to bound temp memory) so sums across
-                        # C or V never overflow FP16 (65504) before / final_den.
-                        if d_hidden is not None:
-                            d_hidden[start:end].zero_()
-                        safe_m_in_c_f32: Optional[torch.Tensor] = None
-                        if has_markov and mw2 is not None and m_in_c is not None:
-                            if d_markov_in is not None:
-                                d_markov_in[start:end].zero_()
-                            if d_markov_w2_fp32 is not None:
-                                safe_m_in_c_f32 = torch.where(
-                                    torch.isfinite(ce_c).unsqueeze(-1),
-                                    m_in_c,
-                                    torch.zeros_like(m_in_c),
-                                ).float()
-                        for vs in range(0, vocab_size, fp16_vocab_slice):
-                            ve = min(vs + fp16_vocab_slice, vocab_size)
-                            dl_v = d_logits_c[:, vs:ve].float()
-                            if d_hidden is not None:
-                                d_hidden[start:end].addmm_(dl_v, lm_w[vs:ve].float())
-                            if has_markov and mw2 is not None and m_in_c is not None:
-                                if d_markov_in is not None:
-                                    d_markov_in[start:end].addmm_(
-                                        dl_v, mw2[vs:ve].float()
-                                    )
-                                if (
-                                    d_markov_w2_fp32 is not None
-                                    and safe_m_in_c_f32 is not None
-                                ):
-                                    d_markov_w2_fp32[vs:ve].addmm_(
-                                        dl_v.t(), safe_m_in_c_f32
-                                    )
+        def backproject(dl, mi, sl, row_scale, tv):
+            dh = d_hidden[sl] if d_hidden is not None else None
+            dm = d_markov_in[sl] if d_markov_in is not None else None
+            if d_w2 is not None:
+                # 0 * NaN from an invalid draft row would poison the shared W2.
+                safe_m = torch.where(torch.isfinite(ce_per_token[sl])[:, None], mi, 0.0)
+            if not wide_backproj:
+                if dh is not None:
+                    torch.mm(dl, lm_w, out=dh)
+                if dm is not None:
+                    torch.mm(dl, mw2, out=dm)
+                if d_w2 is not None:
+                    if compute_dtype == torch.float32:
+                        d_w2.addmm_(dl.t(), safe_m)
                     else:
-                        if d_hidden is not None:
-                            torch.mm(d_logits_c, lm_w, out=d_hidden[start:end])
-                        if has_markov and mw2 is not None and m_in_c is not None:
-                            if d_markov_in is not None:
-                                torch.mm(d_logits_c, mw2, out=d_markov_in[start:end])
-                            if d_markov_w2_fp32 is not None:
-                                # Mask non-finite rows of m_in_c before matmul so 0.0 * NaN
-                                # from a gated Markov NaN row cannot taint d_markov_w2.
-                                safe_m_in_c = torch.where(
-                                    torch.isfinite(ce_c).unsqueeze(-1),
-                                    m_in_c,
-                                    torch.zeros_like(m_in_c),
-                                )
-                                d_markov_w2_fp32.add_(
-                                    torch.mm(d_logits_c.t(), safe_m_in_c).float()
-                                )
-                del draft_logits_c, d_logits_c
-            return logit_grad_scale
+                        d_w2.add_(torch.mm(dl.t(), safe_m))
+                return
+
+            if dh is not None:
+                dh.zero_()
+            if dm is not None:
+                dm.zero_()
+            if d_w2 is not None:
+                safe_m = safe_m.float()
+            # Limit both cast tiles together to the original slice budget.
+            width = 8192 if tv is not None else 16384
+            for vs in range(0, vocab, width):
+                ve = min(vs + width, vocab)
+                tile = dl[:, vs:ve].float()
+                if tv is not None:
+                    tile.mul_(ce_scale[sl, None])
+                    tile.addcmul_(tv[:, vs:ve].float(), tv_scale[sl, None])
+                elif row_scale is not None:
+                    tile.mul_(row_scale[sl, None])
+                if dh is not None:
+                    dh.addmm_(tile, lm_w[vs:ve].float())
+                if dm is not None:
+                    dm.addmm_(tile, mw2[vs:ve].float())
+                if d_w2 is not None:
+                    d_w2[vs:ve].addmm_(tile.t(), safe_m)
+                del tile
 
         with torch.no_grad(), autocast_off:
-            grad_scale = _run_chunks(w_ce_all, w_tv_all, record_forward=True)
+            starts = range(0, n_active, step_chunk)
+            if preflight:
+                # Only unbounded mixed inputs need both masks up front. Keep
+                # the first chunk live for the main pass, including N <= C.
+                for start in reversed(starts):
+                    sl = slice(start, start + step_chunk)
+                    draft, target, mi = project(
+                        sl, count_top5=compute_top5 and start == 0
+                    )
+                    joint(sl, draft, target, weights, weights, stats_only=True)
+                    if start:
+                        del draft, target, mi
+                valid = torch.isfinite(ce_per_token)
+                valid_tv = valid & target_logits_valid.bool()
+                if finite_target_hidden is not None:
+                    valid_tv &= finite_target_hidden
+                ce_rows = weights * valid
+                tv_rows = weights * valid_tv
+            elif mixed and finite_target_hidden is not None:
+                # Explicit finite-projection opt-out with a supplied mask.
+                # Preserve the independent denominators for masked targets,
+                # including inputs that overflow on downcast to compute_dtype.
+                valid = torch.isfinite(active_hidden.detach().to(compute_dtype)).all(-1)
+                valid &= (ce_targets >= 0) & (ce_targets < vocab)
+                if has_markov:
+                    valid &= torch.isfinite(markov_in.detach().to(compute_dtype)).all(
+                        -1
+                    )
+                ce_rows = weights * valid
+                tv_rows = ce_rows * finite_target_hidden
+            else:
+                # Certified targets share the CE mask even when draft rows
+                # overflow. Correct the common divisor after excluding them.
+                ce_rows = tv_rows = weights
+                if has_tv_grad and finite_target_hidden is not None:
+                    tv_rows = weights * finite_target_hidden
+
+            ce_norm = ce_rows.sum().clamp(min=1e-6)
+            tv_norm = ce_norm if tv_rows is ce_rows else tv_rows.sum().clamp(min=1e-6)
+            w_ce = (ce_rows / ce_norm) * ce_alpha
+            w_tv = (
+                (tv_rows / tv_norm) * tv_alpha
+                if has_tv_grad
+                else torch.zeros_like(weights)
+            )
+            row_scale = None
+            if merge_in_tile:
+                # With disjoint masks CE may be tiny compared with TV, even
+                # on rows with exactly zero TV derivative. Apply the two
+                # coefficients *after* the FP16 stores and before any GEMM.
+                ce_scale = w_ce / 4096.0
+                tv_scale = w_tv / 4096.0
+                w_ce = w_tv = torch.full_like(weights, 4096.0)
+            elif fp16 and needs_any_grad:
+                # Keep each row's mixture large enough for the FP16 store.
+                # Restore its magnitude in FP32 *before* all three GEMMs.
+                peak = w_ce.abs() + w_tv.abs()
+                row_scale = (peak / 4096.0).clamp(min=torch.finfo(torch.float32).tiny)
+                w_ce = w_ce / row_scale
+                w_tv = w_tv / row_scale
+
+            for start in starts:
+                sl = slice(start, start + step_chunk)
+                if not preflight or start:
+                    draft, target, mi = project(sl, count_top5=compute_top5)
+                grad, tv = joint(sl, draft, target, w_ce, w_tv, stats_only=False)
+                del draft, target
+                if grad is not None:
+                    backproject(grad, mi, sl, row_scale, tv)
+                del grad, tv, mi
 
             finite_ce = torch.isfinite(ce_per_token)
-            safe_ce = torch.where(
-                finite_ce, ce_per_token, torch.zeros_like(ce_per_token)
-            )
-            ce_weights = weights_fp32 * finite_ce.float()
-            actual_ce_den = ce_weights.sum().clamp(min=1e-6)
-            ce_loss_scalar = (safe_ce * ce_weights).sum() / actual_ce_den
+            ce_weights = weights * finite_ce
+            ce_weight_sum = ce_weights.sum()
+            ce_den = ce_weight_sum.clamp(min=1e-6)
+            safe_ce = torch.where(finite_ce, ce_per_token, 0.0)
+            ce_loss = (safe_ce * ce_weights).sum() / ce_den
+            effective_target_valid = target_logits_valid.bool()
+            if has_target and finite_target_hidden is not None:
+                effective_target_valid = effective_target_valid & finite_target_hidden
+            tv_weight_sum = ce_weight_sum
+            tv_den = ce_den
+            tv_loss = ce_loss.new_zeros(())
+            if has_tv_grad:
+                valid_tv = finite_ce & effective_target_valid
+                tv_weights = weights * valid_tv
+                tv_weight_sum = tv_weights.sum()
+                tv_den = tv_weight_sum.clamp(min=1e-6)
+                tv_loss = (
+                    2.0 * torch.where(valid_tv, tv_per_token, 0.0) * tv_weights
+                ).sum() / tv_den
+            combined_loss = ce_loss * ce_alpha + tv_loss * float(l1_loss_alpha)
 
-            if has_target:
-                effective_target_valid = (
-                    (finite_target_hidden & target_logits_valid)
-                    if finite_target_hidden is not None
-                    else target_logits_valid
-                )
-            else:
-                effective_target_valid = target_logits_valid
-
-            if has_target and l1_loss_alpha > 0.0:
-                dist_mask = finite_ce & effective_target_valid
-                safe_tv = torch.where(
-                    dist_mask, tv_per_token, torch.zeros_like(tv_per_token)
-                )
-                l1_weights = weights_fp32 * dist_mask.float()
-                l1_weight_sum = l1_weights.sum()
-                actual_l1_den = l1_weight_sum.clamp(min=1e-6)
-                l1_loss_scalar = (2.0 * safe_tv * l1_weights).sum() / actual_l1_den
-            else:
-                l1_weight_sum = actual_ce_den.new_zeros(())
-                actual_l1_den = actual_ce_den
-                l1_loss_scalar = ce_loss_scalar.new_zeros(())
-
-            # If a post-projection logit overflow altered actual_ce_den / actual_l1_den
-            # relative to the pre-pass ratio while both CE and TV grads are active,
-            # re-run the compact backward pass with the exact final ratio so gradients
-            # remain mathematically exact with respect to combined_loss.
-            if needs_any_grad and has_ce_grad and has_tv_grad:
-                ratio_delta = (
-                    actual_ce_den * pre_l1_den - actual_l1_den * pre_ce_den
-                ).abs()
-                ratio_tol = 1e-6 * (actual_ce_den * pre_l1_den).clamp(min=1e-6)
-                if bool((l1_weight_sum > 0.0) & (ratio_delta > ratio_tol)):
-                    if d_markov_w2_fp32 is not None:
-                        d_markov_w2_fp32.zero_()
-                    w_ce_exact = float(ce_loss_alpha) * weights_fp32 * finite_ce.float()
-                    w_tv_exact = (
-                        (2.0 * float(l1_loss_alpha))
-                        * (actual_ce_den / actual_l1_den)
-                        * weights_fp32
-                        * (finite_ce & effective_target_valid).float()
+            scale = None
+            if not preflight and needs_any_grad:
+                if has_ce_grad:
+                    scale = torch.where(
+                        ce_weight_sum > 0, ce_norm / ce_den, ce_den.new_zeros(())
                     )
-                    grad_scale = _run_chunks(
-                        w_ce_exact, w_tv_exact, record_forward=False
+                else:
+                    scale = torch.where(
+                        tv_weight_sum > 0, tv_norm / tv_den, tv_den.new_zeros(())
                     )
 
-            combined_loss = ce_loss_scalar * float(
-                ce_loss_alpha
-            ) + l1_loss_scalar * float(l1_loss_alpha)
+            def finalize(buf, source):
+                if buf is None:
+                    return None
+                if scale is not None:
+                    buf = buf.float().mul_(scale)
+                # Retain FP32 until GradScaler's upstream multiplier is applied.
+                return buf if source.dtype == torch.float16 else buf.to(source.dtype)
 
-            # Finalize compact cached gradients by dividing by the exact denominator once.
-            final_den = actual_ce_den if has_ce_grad else actual_l1_den
-            inv_den = grad_scale / final_den.float()
-            if d_hidden is not None:
-                d_hidden = (d_hidden.float() * inv_den).to(dtype=active_hidden.dtype)
-            if d_markov_in is not None and markov_in is not None:
-                d_markov_in = (d_markov_in.float() * inv_den).to(dtype=markov_in.dtype)
-            if d_markov_w2_fp32 is not None and markov_w2_weight is not None:
-                d_markov_w2 = (d_markov_w2_fp32 * inv_den).to(
-                    dtype=markov_w2_weight.dtype
-                )
-            else:
-                d_markov_w2 = None
+            d_hidden = finalize(d_hidden, active_hidden)
+            d_markov_in = finalize(d_markov_in, markov_in)
+            d_markov_w2 = finalize(d_w2, markov_w2_weight)
 
+        ctx.hidden_dtype = active_hidden.dtype
+        ctx.markov_in_dtype = markov_in.dtype if has_markov else None
+        ctx.markov_w2_dtype = markov_w2_weight.dtype if has_markov else None
         ctx.save_for_backward(d_hidden, d_markov_in, d_markov_w2)
         ctx.zero_hidden_meta = (
             (active_hidden.shape, active_hidden.dtype, active_hidden.device)
@@ -902,7 +947,7 @@ class _ChunkedFusedVocabLossFn(torch.autograd.Function):
         # never overflow to +inf prior to multiplying small cached gradients.
         scale_fp32 = grad_combined_loss.float()
         if d_hidden is not None:
-            g_hidden = (d_hidden.float() * scale_fp32).to(dtype=d_hidden.dtype)
+            g_hidden = (d_hidden.float() * scale_fp32).to(dtype=ctx.hidden_dtype)
         elif ctx.zero_hidden_meta is not None:
             shape, dtype, dev = ctx.zero_hidden_meta
             g_hidden = torch.zeros(shape, dtype=dtype, device=dev)
@@ -910,7 +955,9 @@ class _ChunkedFusedVocabLossFn(torch.autograd.Function):
             g_hidden = None
 
         if d_markov_in is not None:
-            g_markov_in = (d_markov_in.float() * scale_fp32).to(dtype=d_markov_in.dtype)
+            g_markov_in = (d_markov_in.float() * scale_fp32).to(
+                dtype=ctx.markov_in_dtype
+            )
         elif ctx.zero_markov_in_meta is not None:
             shape, dtype, dev = ctx.zero_markov_in_meta
             g_markov_in = torch.zeros(shape, dtype=dtype, device=dev)
@@ -918,7 +965,9 @@ class _ChunkedFusedVocabLossFn(torch.autograd.Function):
             g_markov_in = None
 
         if d_markov_w2 is not None:
-            g_markov_w2 = (d_markov_w2.float() * scale_fp32).to(dtype=d_markov_w2.dtype)
+            g_markov_w2 = (d_markov_w2.float() * scale_fp32).to(
+                dtype=ctx.markov_w2_dtype
+            )
         elif ctx.zero_markov_w2_meta is not None:
             shape, dtype, dev = ctx.zero_markov_w2_meta
             g_markov_w2 = torch.zeros(shape, dtype=dtype, device=dev)
@@ -942,6 +991,7 @@ class _ChunkedFusedVocabLossFn(torch.autograd.Function):
             None,  # use_triton
             None,  # compute_dtype
             None,  # grad_enabled
+            None,  # check_overflow_ratio
         )
 
 
@@ -962,6 +1012,8 @@ def fused_chunked_dspark_vocab_loss(
     compute_top5: bool = False,
     chunk_size: int = 1024,
     use_triton: Optional[bool] = None,
+    validate_labels: bool = True,
+    check_overflow_ratio: Optional[bool] = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -971,15 +1023,32 @@ def fused_chunked_dspark_vocab_loss(
     torch.Tensor,
     torch.Tensor,
 ]:
-    """Compute chunked fused CE + L1/TV + acceptance targets + compact gradients."""
+    """Compute chunked fused CE + L1/TV + acceptance targets + compact gradients.
+
+    Args:
+        validate_labels: When ``True`` (default for standalone calls), eagerly
+            checks that ``0 <= ce_targets < vocab`` and raises ``ValueError``
+            (causes a D2H sync on accelerator tensors). Trainers passing
+            already-validated token IDs should set ``validate_labels=False``
+            for a zero-D2H-sync hot path; both Triton and eager kernels still
+            clamp out-of-bounds indices safely without illegal memory access.
+        check_overflow_ratio: Mixed losses determine both denominators on
+            device before projecting gradients. False skips that preflight
+            for callers guaranteeing finite projections. With no target mask
+            all targets must be valid. Then draft overflow is safe because
+            both losses exclude exactly the same rows.
+    """
     device = active_hidden.device
     if use_triton is None:
         use_triton = fused_loss_capability(device).available
 
-    compute_dtype = _resolve_compute_dtype(device, active_hidden.dtype)
+    compute_dtype = resolve_compute_dtype(device, active_hidden.dtype)
     grad_enabled = bool(torch.is_grad_enabled())
+    effective_check_overflow_ratio = (
+        True if check_overflow_ratio is None else bool(check_overflow_ratio)
+    )
 
-    if use_triton and bool(
+    if validate_labels and bool(
         ((ce_targets < 0) | (ce_targets >= lm_head_weight.size(0))).any()
     ):
         raise ValueError("ce_targets contain an index outside the vocabulary")
@@ -1002,9 +1071,13 @@ def fused_chunked_dspark_vocab_loss(
         bool(use_triton),
         compute_dtype,
         grad_enabled,
+        effective_check_overflow_ratio,
     )
 
 
 __all__ = [
     "fused_chunked_dspark_vocab_loss",
+    "resolve_compute_dtype",
+    "resolve_dspark_fused_chunk_size",
+    "resolve_dspark_fused_chunked_loss_mode",
 ]

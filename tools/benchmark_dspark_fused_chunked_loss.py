@@ -39,6 +39,7 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from verl_speco.backends.target_hidden import select_chunked_targets  # noqa: E402
 from verl_speco.ops.dspark_fused_chunked_loss import (  # noqa: E402
     fused_chunked_dspark_vocab_loss,
 )
@@ -120,7 +121,7 @@ def _legacy_step(
         with torch.no_grad():
             top1 = active_logits.argmax(dim=-1)
             if compute_top5:
-                _ = active_logits.topk(5, dim=-1).indices
+                _ = active_logits.topk(min(5, active_logits.size(-1)), dim=-1).indices
     loss.backward()
     return (
         loss.detach(),
@@ -145,8 +146,11 @@ def _fused_step(
     chunk_size: int,
     use_triton: bool,
     compute_top5: bool,
+    check_overflow_ratio: bool = True,
 ):
-    finite_target = torch.isfinite(target_hidden).all(dim=-1)
+    finite_target = (
+        torch.isfinite(target_hidden).all(dim=-1) if check_overflow_ratio else None
+    )
     with torch.amp.autocast(
         device_type=active_hidden.device.type, dtype=torch.bfloat16
     ):
@@ -166,6 +170,9 @@ def _fused_step(
             compute_top5=compute_top5,
             chunk_size=chunk_size,
             use_triton=use_triton,
+            # Labels are generated in range. Match the trainer and skip the host check.
+            validate_labels=False,
+            check_overflow_ratio=check_overflow_ratio,
         )
     loss.backward()
     accept = greedy_acc if conf_mode == "greedy" else (1.0 - tv_raw).clamp(0.0, 1.0)
@@ -201,6 +208,11 @@ def main() -> None:
     parser.add_argument("--chunk-sizes", type=int, nargs="+", default=[512, 1024, 2048])
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--iters", type=int, default=6)
+    parser.add_argument(
+        "--compare-combined",
+        action="store_true",
+        help="Compare trainer target selection with the raw single-pass and unbounded loss paths.",
+    )
     args = parser.parse_args()
 
     device, device_mod = _detect_device()
@@ -242,11 +254,11 @@ def main() -> None:
             labels=labels,
             weights=weights,
             ce_alpha=0.1,
-            l1_alpha=0.45,
+            l1_alpha=0.9,
             conf_mode=conf_mode,
             l1_chunk_size=256,
             use_triton=cap.available,
-            compute_top5=False,
+            compute_top5=True,
         )
 
         h_fus = h0.clone().detach().requires_grad_(True)
@@ -261,11 +273,12 @@ def main() -> None:
             labels=labels,
             weights=weights,
             ce_alpha=0.1,
-            l1_alpha=0.45,
+            l1_alpha=0.9,
             conf_mode=conf_mode,
             chunk_size=256,
             use_triton=cap.available,
-            compute_top5=False,
+            compute_top5=True,
+            check_overflow_ratio=False,
         )
 
         loss_diff = (loss_leg - loss_fus).abs().item()
@@ -281,6 +294,31 @@ def main() -> None:
             f"[parity conf={conf_mode:13s}] loss_diff={loss_diff:.2e} accept_max_diff={acc_diff:.2e} "
             f"top1_match={top1_eq * 100:.2f}% max_grad_diff(h={dh_diff:.2e}, m={dm_diff:.2e}, w2={dw2_diff:.2e})"
         )
+
+    # Do not carry the parity model, gradients or last logits into peak HBM.
+    del (
+        lm_head,
+        h_leg,
+        m_leg,
+        w2_leg,
+        h_fus,
+        m_fus,
+        w2_fus,
+        h0,
+        m0,
+        w2_0,
+        th,
+        labels,
+        weights,
+        loss_leg,
+        ce_leg,
+        acc_leg,
+        top1_leg,
+        loss_fus,
+        ce_fus,
+        acc_fus,
+        top1_fus,
+    )
 
     # 2) Speed & peak HBM benchmark at production Qwen3-8B vocab size.
     lm_head = (
@@ -302,6 +340,9 @@ def main() -> None:
         labels = torch.randint(0, args.vocab, (n_act,), device=device)
         weights = torch.rand(n_act, device=device, dtype=torch.float32) + 0.1
 
+        active_mask = weights > 0
+        active_rows = torch.arange(n_act, device=device)
+
         for conf_mode in ("probabilistic", "greedy"):
 
             def run_legacy():
@@ -313,15 +354,15 @@ def main() -> None:
                     markov_in=m,
                     markov_w2=w2,
                     lm_head=lm_head,
-                    target_hidden=th,
+                    target_hidden=th[active_mask],
                     labels=labels,
                     weights=weights,
                     ce_alpha=0.1,
-                    l1_alpha=0.45,
+                    l1_alpha=0.9,
                     conf_mode=conf_mode,
                     l1_chunk_size=512,
                     use_triton=cap.available,
-                    compute_top5=False,
+                    compute_top5=True,
                 )
 
             leg_ms, leg_gb = _measure(run_legacy, device_mod, args.warmup, args.iters)
@@ -331,7 +372,16 @@ def main() -> None:
             )
             for csz in args.chunk_sizes:
 
-                def run_fused(chunk_sz=csz):
+                def run_fused(chunk_sz=csz, *, checked=None):
+                    # Include the same target gather as the trainer in all modes so
+                    # --compare-combined isolates select_chunked_targets overhead cleanly.
+                    if checked is None:
+                        target, bounded = select_chunked_targets(
+                            th, active_mask, active_rows, lm_head, torch.bfloat16
+                        )
+                        checked = not bounded
+                    else:
+                        target = th.index_select(0, active_rows)
                     h = h_base.detach().clone().requires_grad_(True)
                     m = m_base.detach().clone().requires_grad_(True)
                     w2 = w2_base.detach().clone().requires_grad_(True)
@@ -340,15 +390,16 @@ def main() -> None:
                         markov_in=m,
                         markov_w2=w2,
                         lm_head=lm_head,
-                        target_hidden=th,
+                        target_hidden=target,
                         labels=labels,
                         weights=weights,
                         ce_alpha=0.1,
-                        l1_alpha=0.45,
+                        l1_alpha=0.9,
                         conf_mode=conf_mode,
                         chunk_size=chunk_sz,
+                        check_overflow_ratio=checked,
                         use_triton=cap.available,
-                        compute_top5=False,
+                        compute_top5=True,
                     )
 
                 fus_ms, fus_gb = _measure(
@@ -360,6 +411,25 @@ def main() -> None:
                     f"[N={n_act:4d} conf={conf_mode:13s}] FUSED  (chunk={csz:4d})  : "
                     f"{fus_ms:7.2f} ms ({speedup:.2f}x) | peak={fus_gb:5.2f} GB (saved {mem_saved:+.2f} GB)"
                 )
+                if args.compare_combined:
+                    combined_ms, combined_gb = _measure(
+                        lambda: run_fused(checked=False),
+                        device_mod,
+                        args.warmup,
+                        args.iters,
+                    )
+                    unbounded_ms, unbounded_gb = _measure(
+                        lambda: run_fused(checked=True),
+                        device_mod,
+                        args.warmup,
+                        args.iters,
+                    )
+                    delta = 100.0 * (fus_ms / max(combined_ms, 1e-6) - 1.0)
+                    print(
+                        f"  combined={combined_ms:.2f} ms | peak={combined_gb:.2f} GB "
+                        f"| trainer delta={delta:+.1f}% / {fus_gb - combined_gb:+.2f} GB "
+                        f"| preflight={unbounded_ms:.2f} ms / {unbounded_gb:.2f} GB"
+                    )
 
 
 if __name__ == "__main__":

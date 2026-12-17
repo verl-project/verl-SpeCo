@@ -447,3 +447,579 @@ def test_fused_chunked_vocab_loss_triton_fp16_unnormalized_markov_grad_no_overfl
     torch.testing.assert_close(loss_tri, loss_ref, atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(w2_tri.grad, expected_w2_grad, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(w2_tri.grad, w2_ref.grad, atol=1e-2, rtol=1e-2)
+
+
+def test_fused_chunked_vocab_loss_triton_zero_sync_and_safe_oob_labels(
+    monkeypatch,
+) -> None:
+    """Verify real Triton BF16 hot path has zero host sync and safely sanitizes OOB labels."""
+    device = _require_triton_accelerator()
+    torch.manual_seed(131)
+    n_tokens, hidden_dim, vocab = 16, 64, 257
+    h = torch.randn(n_tokens, hidden_dim, device=device, dtype=torch.bfloat16)
+    th = torch.randn(n_tokens, hidden_dim, device=device, dtype=torch.bfloat16)
+    lm_head = torch.randn(vocab, hidden_dim, device=device, dtype=torch.bfloat16) * 0.1
+    labels = torch.randint(0, vocab, (n_tokens,), device=device, dtype=torch.long)
+    weights = torch.ones(n_tokens, device=device, dtype=torch.float32)
+    finite_th = torch.ones(n_tokens, device=device, dtype=torch.bool)
+
+    # 1) BF16 hot path with validate_labels=False performs zero Tensor.__bool__ / .item() syncs.
+    h_nosync = h.clone().requires_grad_(True)
+    orig_bool = torch.Tensor.__bool__
+    orig_item = torch.Tensor.item
+    monkeypatch.setattr(
+        torch.Tensor,
+        "__bool__",
+        lambda self: (_ for _ in ()).throw(
+            AssertionError("Unexpected Tensor.__bool__")
+        ),
+    )
+    monkeypatch.setattr(
+        torch.Tensor,
+        "item",
+        lambda self: (_ for _ in ()).throw(AssertionError("Unexpected Tensor.item")),
+    )
+    try:
+        loss_ns, *_ = fused_chunked_dspark_vocab_loss(
+            active_hidden=h_nosync,
+            markov_in=None,
+            markov_w2_weight=None,
+            lm_head_weight=lm_head,
+            active_target_hidden=th,
+            ce_targets=labels,
+            active_weights=weights,
+            finite_target_hidden=finite_th,
+            ce_loss_alpha=0.1,
+            l1_loss_alpha=0.9,
+            has_target=True,
+            compute_greedy=True,
+            compute_top5=True,
+            chunk_size=8,
+            use_triton=True,
+            validate_labels=False,
+        )
+        loss_ns.backward()
+    finally:
+        monkeypatch.setattr(torch.Tensor, "__bool__", orig_bool)
+        monkeypatch.setattr(torch.Tensor, "item", orig_item)
+
+    assert torch.isfinite(loss_ns)
+    assert h_nosync.grad is not None and torch.isfinite(h_nosync.grad).all()
+
+    # 2) OOB labels under validate_labels=False stay memory-safe and yield zero grad on bad rows.
+    bad_labels = labels.clone()
+    bad_labels[1] = -1
+    bad_labels[3] = vocab + 5
+    h_oob = h.clone().requires_grad_(True)
+    loss_oob, ce_oob, *_ = fused_chunked_dspark_vocab_loss(
+        active_hidden=h_oob,
+        markov_in=None,
+        markov_w2_weight=None,
+        lm_head_weight=lm_head,
+        active_target_hidden=th,
+        ce_targets=bad_labels,
+        active_weights=weights,
+        finite_target_hidden=finite_th,
+        ce_loss_alpha=0.1,
+        l1_loss_alpha=0.9,
+        has_target=True,
+        compute_greedy=True,
+        compute_top5=False,
+        chunk_size=8,
+        use_triton=True,
+        validate_labels=False,
+    )
+    loss_oob.backward()
+    assert torch.isfinite(loss_oob)
+    assert torch.isnan(ce_oob[[1, 3]]).all()
+    assert torch.isfinite(h_oob.grad).all()
+    assert torch.equal(h_oob.grad[[1, 3]], torch.zeros_like(h_oob.grad[[1, 3]]))
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float16])
+@pytest.mark.parametrize("last_weight", [35, 4096])
+def test_projection_overflow_corrects_earlier_chunks_without_host_read(
+    monkeypatch, dtype, last_weight
+):
+    """Verify the combined gradient with ragged tiles and Markov accumulation."""
+    device = _require_triton_accelerator()
+    n, hidden, rank, vocab = 35, 33, 17, 65
+    torch.manual_seed(37)
+    h = (torch.randn(n, hidden, device=device, dtype=dtype) * 0.1).requires_grad_()
+    mi = (torch.randn(n, rank, device=device, dtype=dtype) * 0.1).requires_grad_()
+    w2 = (torch.randn(vocab, rank, device=device) * 0.1).requires_grad_()
+    lm = torch.zeros(vocab, hidden, device=device, dtype=dtype)
+    lm[0, 0], lm[1, 0] = 2.0, -2.0
+    th = torch.randn_like(h)
+    th[-1, 0] = torch.finfo(dtype).max
+    weights = torch.ones(n, device=device)
+    # A large CE-only weight exposes cancellation in the shared W2 gradient.
+    weights[-1] = last_weight
+    kwargs = dict(
+        active_hidden=h,
+        markov_in=mi,
+        markov_w2_weight=w2,
+        lm_head_weight=lm,
+        active_target_hidden=th,
+        ce_targets=torch.arange(n, device=device),
+        active_weights=weights,
+        finite_target_hidden=torch.isfinite(th).all(-1),
+        ce_loss_alpha=0.1,
+        l1_loss_alpha=0.9,
+        compute_greedy=False,
+        compute_top5=False,
+    )
+    ref = _eager_reference(**kwargs)
+    assert not ref[-1][-1]
+    expected = torch.autograd.grad(ref[0], (h, mi, w2))
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Unexpected host read during mixed loss")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "__bool__", forbidden)
+        patch.setattr(torch.Tensor, "item", forbidden)
+        patch.setattr(torch, "equal", forbidden)
+        result = fused_chunked_dspark_vocab_loss(
+            **kwargs,
+            has_target=True,
+            use_triton=True,
+            validate_labels=False,
+            chunk_size=33,
+        )
+        actual = torch.autograd.grad(result[0], (h, mi, w2))
+
+    torch.testing.assert_close(result[-1], ref[-1])
+    tol = 2e-5 if dtype == torch.float32 else 2e-3
+    torch.testing.assert_close(result[0], ref[0], atol=tol, rtol=tol)
+    for grad, wanted in zip(actual, expected, strict=True):
+        torch.testing.assert_close(grad, wanted, atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize("use_triton", [True, False])
+def test_overflow_preserves_original_tv_decisions(use_triton):
+    """Compare with the same native projections given the final mask up front."""
+    device = _require_triton_accelerator()
+    generator = torch.Generator().manual_seed(409)
+    # A difference below one logit ULP can flip dp <= tp under a new reduction.
+    h = torch.randn(2, 64, generator=generator)
+    lm = torch.randn(2, 64, generator=generator) * 0.15
+    lm[:, 0] = torch.tensor([2.0, -2.0])
+    th = h.clone()
+    th[0, 4] += 5e-7
+    th[1, 0] = torch.finfo(h.dtype).max
+    h = h.to(device).requires_grad_()
+    th = th.to(device)
+    lm = lm.to(device)
+
+    def run(known_valid):
+        loss, _, tv, *_, valid = fused_chunked_dspark_vocab_loss(
+            active_hidden=h,
+            active_target_hidden=th,
+            lm_head_weight=lm,
+            markov_in=None,
+            markov_w2_weight=None,
+            ce_targets=torch.arange(2, device=device),
+            active_weights=torch.ones(2, device=device),
+            finite_target_hidden=known_valid,
+            ce_loss_alpha=0.1,
+            l1_loss_alpha=0.9,
+            has_target=True,
+            compute_greedy=False,
+            use_triton=use_triton,
+            chunk_size=2,
+            validate_labels=False,
+        )
+        return loss, tv, valid, torch.autograd.grad(loss, h)[0]
+
+    expected_mask = torch.tensor([True, False], device=device)
+    expected = run(expected_mask)
+    actual = run(torch.isfinite(th).all(-1))
+    torch.testing.assert_close(actual[2], expected_mask)
+    for a, b in zip(actual, expected, strict=True):
+        torch.testing.assert_close(a, b, atol=2e-5, rtol=2e-5)
+
+
+def test_all_invalid_targets_still_accumulate_ce_only_markov_weights():
+    """Every row must contribute to the CE channel of W2 even when TV is empty."""
+    device = _require_triton_accelerator()
+    torch.manual_seed(39)
+    h = torch.randn(5, 14, device=device)[:, ::2]
+    mi = torch.randn(5, 6, device=device)[:, ::2]
+    w2 = (torch.randn(17, 3, device=device) * 0.1).requires_grad_()
+    lm = torch.randn(17, 7, device=device) * 0.1
+    labels = torch.arange(10, device=device)[::2]
+    expected = 0.1 * F.cross_entropy(F.linear(h, lm) + F.linear(mi, w2), labels)
+    loss, *_, valid = fused_chunked_dspark_vocab_loss(
+        active_hidden=h,
+        markov_in=mi,
+        markov_w2_weight=w2,
+        lm_head_weight=lm,
+        active_target_hidden=torch.full_like(h, float("nan")),
+        ce_targets=labels,
+        active_weights=torch.ones(5, device=device),
+        finite_target_hidden=torch.zeros(5, dtype=torch.bool, device=device),
+        ce_loss_alpha=0.1,
+        l1_loss_alpha=0.9,
+        has_target=True,
+        compute_greedy=False,
+        chunk_size=2,
+        validate_labels=False,
+        use_triton=True,
+    )
+    assert not valid.any()
+    torch.testing.assert_close(loss, expected, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(
+        torch.autograd.grad(loss, w2)[0],
+        torch.autograd.grad(expected, w2)[0],
+        atol=2e-5,
+        rtol=2e-5,
+    )
+
+
+@pytest.mark.parametrize("case", ["rounding", "tiny_tv", "large_ce", "tiny_ce"])
+def test_mixed_projection_boundaries_on_device(case):
+    """Check native rounding and validity with a single chunk."""
+    device = _require_triton_accelerator()
+    dtype = torch.bfloat16 if case == "large_ce" else torch.float16
+    h = torch.zeros(2, 64, dtype=dtype)
+    lm = torch.zeros_like(h)
+    th = torch.zeros_like(h)
+    weights = torch.ones(2)
+    if case == "rounding":
+        h[0] = 1
+        lm[0, [8, 6, 2, 3]] = h.new_tensor([65504, 16, 0.007, -0.0092])
+        th[1, 8] = 2
+    else:
+        lm[0, 0], lm[1, 0] = 2.0, -2.0
+        th[1, 0] = torch.finfo(dtype).max
+        if case == "tiny_tv":
+            th[0, 0] = 1
+            weights[0] = 1e-8
+        elif case == "tiny_ce":
+            # Saturate the second prediction so scaling the first CE gradient
+            # into the normal FP16 range cannot overflow the second one.
+            h[1, 0] = 1.0
+            lm[0, 0], lm[1, 0] = 32000.0, -32000.0
+            weights[1] = 1e10
+        else:
+            # Identical distributions give zero TV gradient. The small CE
+            # gradient must not be recovered by subtracting large quantities.
+            lm[0, 0], lm[1, 0] = 1.5, -1.5
+            weights[1] = 4096
+
+    h = h.to(device).requires_grad_()
+    th, lm, weights = th.to(device), lm.to(device), weights.to(device)
+    loss, *_, valid = fused_chunked_dspark_vocab_loss(
+        active_hidden=h,
+        markov_in=None,
+        markov_w2_weight=None,
+        lm_head_weight=lm,
+        active_target_hidden=th,
+        ce_targets=torch.zeros(2, dtype=torch.long, device=device),
+        active_weights=weights,
+        finite_target_hidden=torch.isfinite(th).all(-1),
+        ce_loss_alpha=0.1,
+        l1_loss_alpha=0.9,
+        has_target=True,
+        compute_greedy=False,
+        chunk_size=2,
+        validate_labels=False,
+        use_triton=True,
+    )
+    grad = torch.autograd.grad(loss * (1024 if case == "tiny_ce" else 1), h)[0]
+    assert torch.isfinite(loss) and torch.isfinite(grad).all()
+    assert not valid[-1]
+    if case == "rounding":
+        # Even if the native GEMM itself rounds up, a masked draft row
+        # and a saturated correct prediction both have zero gradient.
+        torch.testing.assert_close(grad[0], torch.zeros_like(grad[0]))
+    elif case == "tiny_ce":
+        torch.testing.assert_close(
+            grad[0, 0].float(),
+            weights.new_tensor(-3200.0 * 1024 / 1e10),
+            atol=1e-7,
+            rtol=0.01,
+        )
+    else:
+        expected = -0.018 if case == "tiny_tv" else -0.15 / 4097
+        torch.testing.assert_close(
+            grad[0, 0].float(), weights.new_tensor(expected), atol=1e-7, rtol=0.01
+        )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("checked", [False, True])
+def test_mixed_backprojection_scales_before_markov_accumulation(dtype, checked):
+    device = _require_triton_accelerator()
+    h = torch.zeros(4, 1, device=device, dtype=dtype, requires_grad=True)
+    lm = torch.tensor([[2e38], [-2e38]], dtype=dtype, device=device)
+    mi = torch.full_like(h, 2e38)
+    w2 = torch.zeros(2, 1, device=device, requires_grad=True)
+    loss, *_ = fused_chunked_dspark_vocab_loss(
+        active_hidden=h,
+        markov_in=mi,
+        markov_w2_weight=w2,
+        lm_head_weight=lm,
+        active_target_hidden=h.detach(),
+        ce_targets=torch.zeros(4, device=device, dtype=torch.long),
+        active_weights=torch.ones(4, device=device),
+        finite_target_hidden=torch.ones(4, dtype=torch.bool, device=device)
+        if checked
+        else None,
+        ce_loss_alpha=0.1,
+        l1_loss_alpha=0.9,
+        has_target=True,
+        compute_greedy=False,
+        chunk_size=2,
+        use_triton=True,
+        validate_labels=False,
+        check_overflow_ratio=checked,
+    )
+    dh, dw = torch.autograd.grad(loss, (h, w2))
+    assert (
+        torch.isfinite(loss) and torch.isfinite(dh).all() and torch.isfinite(dw).all()
+    )
+    torch.testing.assert_close(
+        dh.float(), torch.full_like(h, -5e36, dtype=torch.float32), rtol=0.01, atol=0
+    )
+    torch.testing.assert_close(dw, w2.new_tensor([[-1e37], [1e37]]), rtol=0.01, atol=0)
+
+
+def test_mixed_uniform_logits_large_common_offset():
+    device = _require_triton_accelerator()
+    h = torch.full((3, 1), 2.0**26, device=device, requires_grad=True)
+    lm = torch.ones(2, 1, device=device)
+    loss, ce, tv, greedy, *_ = fused_chunked_dspark_vocab_loss(
+        active_hidden=h,
+        markov_in=None,
+        markov_w2_weight=None,
+        lm_head_weight=lm,
+        active_target_hidden=h.detach(),
+        ce_targets=torch.zeros(3, device=device, dtype=torch.long),
+        active_weights=torch.ones(3, device=device),
+        finite_target_hidden=None,
+        ce_loss_alpha=0.1,
+        l1_loss_alpha=0.9,
+        has_target=True,
+        compute_greedy=True,
+        chunk_size=2,
+        use_triton=True,
+        validate_labels=False,
+        check_overflow_ratio=False,
+    )
+    torch.testing.assert_close(ce, torch.full_like(ce, 0.69314718))
+    torch.testing.assert_close(tv, torch.zeros_like(tv))
+    torch.testing.assert_close(greedy, torch.full_like(greedy, 0.5))
+    torch.testing.assert_close(torch.autograd.grad(loss, h)[0], torch.zeros_like(h))
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_preflight_and_merge_in_tile_at_production_tile_width(dtype):
+    """Compile and verify STATS_ONLY + MERGE_IN_TILE at BLOCK_SIZE=4096/2048 (UB check)."""
+    device = _require_triton_accelerator()
+    n, hidden, rank, vocab = 6, 16, 8, 4097
+    torch.manual_seed(123)
+    h = (torch.randn(n, hidden, device=device, dtype=dtype) * 0.1).requires_grad_()
+    mi = (torch.randn(n, rank, device=device, dtype=dtype) * 0.1).requires_grad_()
+    w2 = (torch.randn(vocab, rank, device=device) * 0.05).requires_grad_()
+    lm = torch.randn(vocab, hidden, device=device, dtype=dtype) * 0.05
+    lm[0, 0], lm[1, 0] = 2.0, -2.0
+    th = torch.randn_like(h) * 0.1
+    # Force target projection overflow on the final row so preflight (STATS_ONLY)
+    # and FP16 MERGE_IN_TILE are both compiled and exercised at vocab=4097.
+    th[-1, 0] = torch.finfo(dtype).max
+    labels = torch.tensor([0, 1, 2, 4095, 4096, 17], device=device, dtype=torch.long)
+    weights = torch.tensor([1.0, 1.5, 0.5, 2.0, 1.0, 4.0], device=device)
+
+    kwargs = dict(
+        active_hidden=h,
+        markov_in=mi,
+        markov_w2_weight=w2,
+        lm_head_weight=lm,
+        active_target_hidden=th,
+        ce_targets=labels,
+        active_weights=weights,
+        finite_target_hidden=torch.isfinite(th).all(-1),
+        ce_loss_alpha=0.1,
+        l1_loss_alpha=0.9,
+        compute_greedy=True,
+        compute_top5=True,
+    )
+    ref = _eager_reference(**kwargs)
+    assert not ref[-1][-1]
+    expected_grads = torch.autograd.grad(ref[0], (h, mi, w2))
+
+    res = fused_chunked_dspark_vocab_loss(
+        **kwargs,
+        has_target=True,
+        chunk_size=4,
+        use_triton=True,
+        validate_labels=False,
+        check_overflow_ratio=True,
+    )
+    actual_grads = torch.autograd.grad(res[0], (h, mi, w2))
+
+    assert torch.equal(res[-1], ref[-1])
+    tol = 5e-5 if dtype == torch.float32 else 5e-3
+    torch.testing.assert_close(res[0], ref[0], atol=tol, rtol=tol)
+    torch.testing.assert_close(res[3][:-1], ref[3][:-1], atol=tol, rtol=tol)
+    for actual, wanted in zip(actual_grads, expected_grads, strict=True):
+        assert torch.isfinite(actual).all()
+        torch.testing.assert_close(actual, wanted, atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize(
+    "case", [None, "nan", "inf", "neg_inf", "target_ovf", "head_ovf", "head_nan"]
+)
+def test_select_chunked_targets_special_values_on_device(dtype, case):
+    """Verify device amax/amin NaN propagation and bound detection on NPU/CUDA."""
+    from verl_speco.backends.target_hidden import (
+        invalidate_target_head_bound,
+        select_chunked_targets,
+    )
+
+    device = _require_triton_accelerator()
+    target = torch.ones(4, 16, device=device, dtype=dtype)
+    target[1, 0] = float("nan")  # Inactive row must not disable fast path.
+    mask = torch.tensor([True, False, True, True], device=device)
+    rows = mask.nonzero(as_tuple=True)[0]
+    head = torch.ones(32, 16, device=device, dtype=dtype)
+    if case == "nan":
+        target[2, 3] = float("nan")
+    elif case == "inf":
+        target[2, 3] = float("inf")
+    elif case == "neg_inf":
+        target[2, 3] = float("-inf")
+    elif case == "target_ovf":
+        target[2, 3] = torch.finfo(dtype).max
+    elif case == "head_ovf":
+        head[5, 3] = -torch.finfo(dtype).max
+    elif case == "head_nan":
+        head[5, 3] = float("nan")
+
+    selected, bounded = select_chunked_targets(target, mask, rows, head, dtype)
+    assert bounded == (case is None)
+    torch.testing.assert_close(selected, target[mask], equal_nan=True)
+    invalidate_target_head_bound(head)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_tv_only_triton_matches_eager_on_device(dtype):
+    """Cover HAS_CE_GRAD=False, HAS_TV_GRAD=True on device without ~constexpr(False)."""
+    device = _require_triton_accelerator()
+    torch.manual_seed(211)
+    n, hidden, rank, vocab = 8, 16, 8, 4097
+    h = (torch.randn(n, hidden, device=device, dtype=dtype) * 0.1).requires_grad_()
+    mi = (torch.randn(n, rank, device=device, dtype=dtype) * 0.1).requires_grad_()
+    w2 = (torch.randn(vocab, rank, device=device) * 0.05).requires_grad_()
+    lm = torch.randn(vocab, hidden, device=device, dtype=dtype) * 0.05
+    th = torch.randn_like(h) * 0.1
+    labels = torch.randint(0, vocab, (n,), device=device)
+    weights = torch.rand(n, device=device) + 0.1
+
+    kwargs = dict(
+        active_hidden=h,
+        markov_in=mi,
+        markov_w2_weight=w2,
+        lm_head_weight=lm,
+        active_target_hidden=th,
+        ce_targets=labels,
+        active_weights=weights,
+        finite_target_hidden=None,
+        ce_loss_alpha=0.0,
+        l1_loss_alpha=0.9,
+        has_target=True,
+        compute_greedy=True,
+        compute_top5=True,
+        chunk_size=5,
+        validate_labels=False,
+        check_overflow_ratio=False,
+    )
+    l_ref, ce_ref, tv_ref, gr_ref, t1_ref, t5_ref, val_ref = (
+        fused_chunked_dspark_vocab_loss(**kwargs, use_triton=False)
+    )
+    g_ref = torch.autograd.grad(l_ref, (h, mi, w2))
+
+    l_tri, ce_tri, tv_tri, gr_tri, t1_tri, t5_tri, val_tri = (
+        fused_chunked_dspark_vocab_loss(**kwargs, use_triton=True)
+    )
+    g_tri = torch.autograd.grad(l_tri, (h, mi, w2))
+
+    tol = 5e-5 if dtype == torch.float32 else 3e-3
+    torch.testing.assert_close(l_tri, l_ref, atol=tol, rtol=tol)
+    torch.testing.assert_close(tv_tri, tv_ref, atol=tol, rtol=tol)
+    torch.testing.assert_close(gr_tri, gr_ref, atol=tol, rtol=tol)
+    assert torch.equal(val_tri, val_ref)
+    for a, b in zip(g_tri, g_ref, strict=True):
+        assert torch.isfinite(a).all()
+        torch.testing.assert_close(a, b, atol=tol, rtol=tol)
+
+
+def test_online_stats_leading_neg_inf_tile_and_nan_in_neg_inf_tile_on_device():
+    """Leading -inf tile must not poison later finite tiles, while NaN still propagates."""
+    from verl_speco.ops.dspark_fused_chunked_loss import _run_chunk_joint_kernel
+
+    device = _require_triton_accelerator()
+    vocab = 8192  # 2 tiles at BLOCK_SIZE=4096
+    # Row 0: tile 0 all -inf, tile 1 finite -> must be finite (matches log_softmax).
+    # Row 1: tile 0 all -inf EXCEPT one NaN, tile 1 finite -> must stay NaN/invalid.
+    # Row 2: entire row -inf -> must be invalid (ce=NaN, target_valid=False, greedy=0).
+    draft = torch.zeros(3, vocab, device=device, dtype=torch.bfloat16)
+    draft[0, :4096] = float("-inf")
+    draft[1, :4096] = float("-inf")
+    draft[1, 17] = float("nan")
+    draft[2, :] = float("-inf")
+    target = torch.zeros(3, vocab, device=device, dtype=torch.bfloat16)
+    target[0, :4096] = float("-inf")
+    target[1, :4096] = float("-inf")
+    target[1, 17] = float("nan")
+    target[2, :] = float("-inf")
+    labels = torch.tensor([4096, 4096, 4096], device=device, dtype=torch.long)
+    w = torch.ones(3, device=device, dtype=torch.float32)
+
+    def run(use_triton: bool):
+        d = draft.clone()
+        t = target.clone()
+        outs = (
+            torch.empty(3, device=device, dtype=torch.float32),
+            torch.zeros(3, device=device, dtype=torch.float32),
+            torch.zeros(3, device=device, dtype=torch.float32),
+            torch.empty(3, device=device, dtype=torch.long),
+            torch.zeros(
+                3, device=device, dtype=torch.int32 if use_triton else torch.bool
+            ),
+        )
+        grad, _ = _run_chunk_joint_kernel(
+            d,
+            t,
+            labels,
+            w,
+            w,
+            has_target=True,
+            compute_greedy=True,
+            compute_grad=True,
+            has_ce_grad=True,
+            has_tv_grad=True,
+            use_triton=use_triton,
+            stats_only=False,
+            merge_in_tile=False,
+            outputs=outs,
+        )
+        return outs, grad
+
+    (ce_e, tv_e, gr_e, t1_e, val_e), g_e = run(False)
+    (ce_t, tv_t, gr_t, t1_t, val_t), g_t = run(True)
+
+    assert torch.isfinite(ce_t[0]) and val_t[0].item() == 1
+    assert torch.isnan(ce_t[1]) and val_t[1].item() == 0 and gr_t[1].item() == 0.0
+    assert (
+        (not torch.isfinite(ce_t[2])) and val_t[2].item() == 0 and gr_t[2].item() == 0.0
+    )
+    torch.testing.assert_close(ce_t[0], ce_e[0], atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(tv_t, tv_e, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(gr_t, gr_e, atol=1e-4, rtol=1e-4)
+    assert torch.equal(val_t.bool(), val_e.bool())
+    assert g_t is not None and g_e is not None
+    torch.testing.assert_close(g_t.float(), g_e.float(), atol=2e-3, rtol=2e-3)

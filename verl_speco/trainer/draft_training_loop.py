@@ -395,7 +395,10 @@ def _acquire_checkpoint_directory_across_ranks(directory, enabled, *, rank, devi
 
 
 def _standalone_recipe(
-    training_cfg: Any, target_model_path: str | None
+    training_cfg: Any,
+    target_model_path: str | None,
+    *,
+    algorithm: str | None = None,
 ) -> dict[str, Any]:
     """Capture configuration that changes training data, numerics or optimizer state."""
     explicit = {
@@ -448,36 +451,47 @@ def _standalone_recipe(
         "domino_",
         "peagle_",
     )
+    excluded_fused_keys = frozenset(
+        {
+            "dspark_fused_chunked_loss",
+            "dspark_fused_chunk_size",
+        }
+    )
     selected = {
         str(key): training_cfg.get(key)
         for key in training_cfg.keys()
         if key in explicit
-        or (str(key).startswith(prefixes) and "debug" not in str(key))
+        or (
+            str(key).startswith(prefixes)
+            and "debug" not in str(key)
+            and str(key) not in excluded_fused_keys
+        )
     }
-    raw_dsv4_fused = training_cfg.get("dsv4_dspark_fused_chunked_loss", False)
-    if isinstance(raw_dsv4_fused, bool):
-        dsv4_fused_mode = "true" if raw_dsv4_fused else "false"
-    else:
-        dsv4_fused_mode = (
-            str(raw_dsv4_fused if raw_dsv4_fused is not None else "false")
-            .strip()
-            .lower()
-        )
-    if dsv4_fused_mode not in {"auto", "true", "false"}:
-        raise ValueError(
-            "dsv4_dspark_fused_chunked_loss must be 'auto', 'true', or 'false', "
-            f"got {raw_dsv4_fused!r}"
-        )
-    if dsv4_fused_mode != "false":
-        from verl_speco.ops.dspark_fused_chunked_loss import (
-            resolve_dspark_fused_chunk_size,
-        )
 
-        selected["dsv4_dspark_fused_chunked_loss"] = dsv4_fused_mode
-        selected["dsv4_dspark_fused_chunk_size"] = resolve_dspark_fused_chunk_size(
-            training_cfg.get("dsv4_dspark_fused_chunk_size", 1024),
-            training_cfg.get("dsv4_dspark_l1_chunk_size", 0),
+    from verl_speco.ops.dspark_fused_chunked_loss import (
+        resolve_dspark_fused_chunk_size,
+        resolve_dspark_fused_chunked_loss_mode,
+    )
+
+    normalized_algorithm = str(algorithm or "").strip().upper()
+    # Only an absent DSPARK key defaults to auto. Explicit null, like false,
+    # preserves the legacy recipe. Older callers without an algorithm only
+    # track explicitly supplied options.
+    for name in ("dspark", "dsv4_dspark"):
+        if normalized_algorithm and normalized_algorithm != name.upper():
+            continue
+        key = f"{name}_fused_chunked_loss"
+        default = "auto" if normalized_algorithm == "DSPARK" else "false"
+        mode = resolve_dspark_fused_chunked_loss_mode(
+            training_cfg.get(key, default), key_name=key
         )
+        if mode != "false":
+            selected[key] = mode
+            chunk_key = f"{name}_fused_chunk_size"
+            selected[chunk_key] = resolve_dspark_fused_chunk_size(
+                training_cfg.get(chunk_key, 1024),
+                training_cfg.get(f"{name}_l1_chunk_size", 0),
+            )
     scheduler = (
         str(
             training_cfg.get("warmup_style")
@@ -587,7 +601,9 @@ def _standalone_recipe(
     }
 
 
-def _standalone_recipe_across_ranks(training_cfg, target_model_path, world_size):
+def _standalone_recipe_across_ranks(
+    training_cfg, target_model_path, world_size, *, algorithm: str | None = None
+):
     """Reject local recipe failures or mismatches before ranks continue training."""
     recipe, error = None, None
     try:
@@ -608,7 +624,9 @@ def _standalone_recipe_across_ranks(training_cfg, target_model_path, world_size)
             raise ValueError(
                 "trainable_snapshot_initialization_path must be a nonempty path or null"
             )
-        recipe = _standalone_recipe(training_cfg, target_model_path)
+        recipe = _standalone_recipe(
+            training_cfg, target_model_path, algorithm=algorithm
+        )
     except Exception as exc:  # All ranks must reach the same startup collective.
         error = f"{type(exc).__name__}: {exc}"
     local = {
@@ -1188,7 +1206,10 @@ async def _run_standalone_draft_training_async(
         "balance_by_tokens": scheduler_cfg.get("balance_by_tokens", False),
         "tail_policy": scheduler_cfg.get("tail_policy", "drop"),
         "recipe": _standalone_recipe_across_ranks(
-            training_cfg, draft_config.model.get("path"), world_size
+            training_cfg,
+            draft_config.model.get("path"),
+            world_size,
+            algorithm=str(drafter_cfg.get("speculative_algorithm", "")),
         ),
     }
     retention_keep = training_cfg.get("checkpoint_retention_keep_last", 0)
