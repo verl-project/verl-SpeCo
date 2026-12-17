@@ -1043,7 +1043,10 @@ bash examples/run_qwen3-8b_drafter_dspark_separate_training.sh
 prepared dataset, seed, token budget, rank topology, and `IN_ORDER` setting
 consistent with the checkpoint. Resume uses consumed occurrence IDs, including
 noncontiguous IDs from out-of-order publication, to avoid repeating committed
-local batches. Online features not covered by the checkpoint may be requested
+local batches. Resume also checks each epoch's actual batch plan and NumPy
+version. Older checkpoints created before plan fingerprints were added cannot
+resume their data progress; their model weights can still be loaded for a fresh
+training run. Online features not covered by the checkpoint may be requested
 again. Training logs include `epoch` and `epoch_batch`; `local_batch` may move
 backward when `IN_ORDER=false`.
 

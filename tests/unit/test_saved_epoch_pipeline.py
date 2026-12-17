@@ -93,6 +93,59 @@ def test_saved_epoch_producer_shared_ready_path_and_resume(dataset, tmp_path):
     assert consumer.actor_rollout_ref.rollout.drafter.training.max_steps == 3
 
 
+def test_early_v2_truncated_samples_use_manifest_for_plan_and_producer(dataset, tmp_path):
+    import hashlib
+
+    from verl_speco.data.prepare import _SampleWriter
+    from verl_speco.data.prepared_dataset import PreparedDataset
+    from verl_speco.trainer.scheduler.epoch_pipeline import EpochReferencePipeline
+
+    root, _ = dataset
+    manifest = root / "manifest.jsonl"
+    rows = [json.loads(line) for line in manifest.read_text().splitlines()]
+    rows[0]["request"]["loss_mask"] = [0, 0, 1, 1]
+    rows[1]["request"]["loss_mask"] = [1, 1, 1, 1]
+    rows[2]["request"]["loss_mask"] = [1, 1, 1, 1]
+    for row in rows:
+        row["num_tokens"] = sum(row["request"]["loss_mask"])
+    manifest.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    producer, consumer, initial = configure(dataset, tmp_path, budget=8)
+    directory = initial.dataset.root
+    records = [initial.dataset[i] for i in range(len(initial.dataset))]
+    writer = _SampleWriter(directory)
+    for record in records:
+        record.pop("request")
+        writer.append(record)
+    writer.close()
+    metadata_path = directory / "metadata.json"
+    metadata = json.loads(metadata_path.read_text())
+    for name in ("samples.jsonl", "index.jsonl"):
+        content = (directory / name).read_bytes()
+        metadata["files"][name] = {"bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+    metadata_path.write_text(json.dumps(metadata))
+    assert "request" not in PreparedDataset(directory)[0]
+
+    consumer.actor_rollout_ref.rollout.drafter.training.max_packed_tokens = 2
+    with pytest.warns(UserWarning, match="Right-truncating"):
+        schedule = configure_epoch_pipeline(producer, consumer, [])
+    assert schedule.planner.valid_indices == (1, 2)
+    with pytest.warns(UserWarning, match="Right-truncating"):
+        _, wire = asyncio.run(collect(producer, batch_size=1))
+    assert {entry["tag"]["sample_id"] for entry in wire} == {"row-1", "row-2"}
+    assert all(entry["tag"]["request"]["loss_mask"][:2] == [1, 1] for entry in wire)
+    completed = set(range(schedule.offsets[1]))
+    checkpoint = {"training_plan": {"epoch_pipeline_identity": schedule.identity}, "optimizer_step": 1}
+    restarted = EpochReferencePipeline(schedule.recipe)
+    assert restarted.identity == schedule.identity
+    assert {sample["sample_id"] for _, sample in restarted.publications(completed, checkpoint)} == {"row-1", "row-2"}
+
+    rows[1]["request"]["input_ids"][0] = 99
+    manifest.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    with pytest.raises(ValueError, match="Saved manifest changed"):
+        EpochReferencePipeline(schedule.recipe)
+
+
 def test_saved_epoch_identity_and_duplicate_path_protection_unchanged(
     dataset, tmp_path
 ):
@@ -317,10 +370,31 @@ def test_saved_producer_publishes_truncation_for_consumer(dataset, tmp_path):
     from verl_speco.trainer.reference_feature_store import ReferenceFeatureStore
     from verl_speco.trainer.standalone_data import ReadyEntry
 
-    with pytest.warns(UserWarning, match="Right-truncating"), pytest.raises(
-        ValueError, match="after supervision filtering"
-    ):
-        configure(dataset, tmp_path, budget=2)
+    root, _ = dataset
+    manifest = root / "manifest.jsonl"
+    rows = [json.loads(line) for line in manifest.read_text().splitlines()]
+    for row in rows:
+        row["request"]["loss_mask"] = [1.0] * 4
+        row["num_tokens"] = 4
+    manifest.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    with pytest.warns(UserWarning, match="Right-truncating"):
+        producer, _, schedule = configure(dataset, tmp_path, budget=2)
+    with pytest.warns(UserWarning, match="Right-truncating"):
+        _, wire = asyncio.run(collect(producer, batch_size=1))
+    store = ReferenceFeatureStore(
+        {"run_id": wire[0]["tag"]["run_id"], "reference_lifetime": "persistent"}
+    )
+    store.connect()
+    assert wire and len(wire) == schedule.offsets[-1]
+    for item in wire:
+        assert item["tag"]["epoch_context_limit"] == 2
+        batch = store.prepare_batch(
+            [ReadyEntry(item["key"], item["tag"])],
+            max_window=None, packing=True, block_size=2, max_packed_len=2,
+            streaming=True, pin_memory=False,
+        )
+        assert batch["input_ids"].tolist() == [[10, 11]]
+        assert batch["loss_mask"].tolist() == [[1, 1]]
 
 
 def test_offline_manual_metadata_uses_prepared_window(dataset, tmp_path):
@@ -333,6 +407,27 @@ def test_offline_manual_metadata_uses_prepared_window(dataset, tmp_path):
     reused = configure_epoch_pipeline(producer, consumer, [])
     assert reused.dataset.lengths == schedule.dataset.lengths
     assert reused.dataset.fingerprint == schedule.dataset.fingerprint
+
+
+def test_offline_auto_cache_with_changed_source_and_missing_feature(dataset, tmp_path):
+    import shutil
+
+    producer, consumer, schedule = configure(dataset, tmp_path)
+    other = tmp_path / "other_hidden"
+    shutil.copytree(dataset[0], other)
+    manifest = other / "manifest.jsonl"
+    rows = [json.loads(line) for line in manifest.read_text().splitlines()]
+    old = rows[0]["path"]
+    new = "renamed.safetensors"
+    (other / old).rename(other / new)
+    rows[0]["path"] = new
+    manifest.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    producer.speco.standalone_tq_producer.input_path = str(other)
+    training = consumer.actor_rollout_ref.rollout.drafter.training
+    training.prepared_metadata = None
+    training.prepared_cache_dir = str(schedule.dataset.root)
+    with pytest.raises(ValueError, match="different data or settings"):
+        configure_epoch_pipeline(producer, consumer, [])
 
 
 @pytest.mark.parametrize("option,value", [

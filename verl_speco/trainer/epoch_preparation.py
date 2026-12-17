@@ -152,7 +152,10 @@ def _matches_source(dataset, source, mode, tokenizer, options, parser_strict_rol
         files = []
         for index in range(len(dataset)):
             name = dataset[index]["path"]
-            stat = (source / name).stat()
+            try:
+                stat = (source / name).stat()
+            except FileNotFoundError:
+                return False
             files.append([name, stat.st_size, stat.st_mtime_ns])
         expected = _digest(
             {

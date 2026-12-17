@@ -2155,7 +2155,7 @@ async def _run_standalone_draft_training_async(
                     epoch=epoch_progress["epoch"]
                     if save_interval_epochs
                     and epoch_progress is not None
-                    and epoch_checkpoint_due(1, epoch_progress)
+                    and epoch_checkpoint_due(save_interval_epochs, epoch_progress)
                     else None,
                 )
                 if rank == 0:
@@ -2217,7 +2217,7 @@ async def _run_standalone_draft_training_async(
                 epoch=epoch_progress["epoch"]
                 if save_interval_epochs
                 and epoch_progress is not None
-                and epoch_checkpoint_due(1, epoch_progress)
+                and epoch_checkpoint_due(save_interval_epochs, epoch_progress)
                 else None,
             )
             if rank == 0:

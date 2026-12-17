@@ -3,6 +3,12 @@
 """Canonical preparation options shared by CLI, online and saved features."""
 
 
+def resolve_dflash2_block_size(training, checkpoint_block_size=8):
+    """Match DFlash2's training wrapper and backbone block size."""
+    value = training.get("dflash2_block_size")
+    return int(checkpoint_block_size if value is None else value)
+
+
 def normalize_prepare_options(options=None, *, algorithm="DSPARK", block_size=None):
     algorithm = algorithm.upper()
     block = int(block_size or (8 if algorithm == "DFLASH2" else 16))

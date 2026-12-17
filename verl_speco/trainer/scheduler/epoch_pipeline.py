@@ -5,7 +5,7 @@
 import hashlib
 import json
 import logging
-from collections import Counter
+from collections import Counter, defaultdict, deque
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -14,7 +14,7 @@ from verl_speco.data.epoch_batching import (
     EpochBatchPlanner,
     epoch_context_limit,
 )
-from verl_speco.data.prepared_dataset import PreparedDataset
+from verl_speco.data.prepared_dataset import PreparedDataset, PreparedRequestReader
 
 logger = logging.getLogger(__name__)
 
@@ -39,9 +39,10 @@ class EpochReferencePipeline:
             int(options.get("min_response_feature_rows", 1)),
         )
         valid_indices = []
+        read_request = PreparedRequestReader(recipe.get("saved_hidden_root"))
         for index, entry in enumerate(self.dataset.entries):
             if entry["context_length"] > limit + label_offset:
-                request = self.dataset[index]["request"]
+                request = read_request(self.dataset[index])
                 mask = request["loss_mask"]
                 if (
                     sum(
@@ -71,11 +72,10 @@ class EpochReferencePipeline:
             valid_indices=valid_indices,
         )
         self.in_order = recipe.get("in_order", True)
-        self.batches = tuple(
-            batch
-            for epoch in range(config.num_epochs)
-            for batch in self.planner.plan_epoch(epoch).batches
+        epoch_plans = tuple(
+            self.planner.plan_epoch(epoch) for epoch in range(config.num_epochs)
         )
+        self.batches = tuple(batch for plan in epoch_plans for batch in plan.batches)
         base_identity = hashlib.sha256(
             json.dumps(
                 {
@@ -84,6 +84,9 @@ class EpochReferencePipeline:
                     "config": asdict(self.planner.config),
                     "replicas": self.planner.num_replicas,
                     "total_steps": len(self.batches),
+                    "epoch_plan_fingerprints": [
+                        plan.fingerprint for plan in epoch_plans
+                    ],
                     **({"valid_indices": valid_indices} if filtered else {}),
                 },
                 sort_keys=True,
@@ -123,6 +126,9 @@ class EpochReferencePipeline:
             )[: self.planner.num_replicas]
         )
         self.local_order = list(self.local_batches)
+        self.epoch_local_order = defaultdict(list)
+        for key in self.local_order:
+            self.epoch_local_order[key[0]].append(key)
         counts = Counter()
         self.local_ordinal = {}
         for key in self.local_order:
@@ -130,6 +136,8 @@ class EpochReferencePipeline:
             self.local_ordinal[key] = counts[key[0]]
         self.arrival_order = {}
         self._arrival = 0
+        self._ready_counts = Counter()
+        self._ready_batches = defaultdict(deque)
 
     def packed_tokens(self, assignments):
         return tuple(
@@ -148,16 +156,26 @@ class EpochReferencePipeline:
             if sequence not in self.arrival_order:
                 self.arrival_order[sequence] = self._arrival
                 self._arrival += 1
+                if not self.in_order:
+                    key = self.sequence_batch[sequence]
+                    self._ready_counts[key] += 1
+                    if self._ready_counts[key] == len(self.local_batches[key]):
+                        self._ready_batches[key[0]].append(key)
 
     def select_ready(self, step, entries):
         if step >= len(self.batches):
             return []
         epoch, ordinal = self.batches[step].epoch, self.batches[step].batch_index
         available = {int(e.tag["sequence_no"]): e for e in entries}
-        candidates = [key for key in self.local_order if key[0] == epoch]
         replicas = self.planner.num_replicas
         if self.in_order:
-            candidates = candidates[ordinal * replicas : (ordinal + 1) * replicas]
+            candidates = self.epoch_local_order[epoch][
+                ordinal * replicas : (ordinal + 1) * replicas
+            ]
+        else:
+            from itertools import islice
+
+            candidates = list(islice(self._ready_batches[epoch], replicas))
         ready = [
             key
             for key in candidates
@@ -165,12 +183,6 @@ class EpochReferencePipeline:
         ]
         if len(ready) < replicas:
             return []
-        if not self.in_order:
-            ready.sort(
-                key=lambda key: max(
-                    self.arrival_order.get(seq, seq) for seq in self.local_batches[key]
-                )
-            )
         return [
             available[seq]
             for key in ready[:replicas]
@@ -215,10 +227,19 @@ class EpochReferencePipeline:
             )
         if self.in_order:
             keys = [self.sequence_batch[int(g[0].tag["sequence_no"])] for g in groups]
-            order = [key for key in self.local_order if key[0] == epoch]
+            order = self.epoch_local_order[epoch]
             ordinal = self.batches[step].batch_index * self.planner.num_replicas
             if keys != order[ordinal : ordinal + self.planner.num_replicas]:
                 raise ValueError("Ordered local batches were dispatched out of order")
+        else:
+            for group in groups:
+                key = self.sequence_batch[int(group[0].tag["sequence_no"])]
+                if (
+                    not self._ready_batches[epoch]
+                    or self._ready_batches[epoch][0] != key
+                ):
+                    raise ValueError("Ready local batches were dispatched out of order")
+                self._ready_batches[epoch].popleft()
         # No rank affinity: rank r receives the r-th currently selected batch.
         return groups
 
@@ -318,8 +339,11 @@ def configure_epoch_pipeline(producer_config, consumer_config, overrides):
     config_path = Path(draft_path) / "config.json" if draft_path else None
     algorithm = str(drafter.get("speculative_algorithm", "DSPARK")).lower()
     defaults = {"dspark": 7, "dsv4_dspark": 6, "dflash": 16, "dflash2": 8, "eagle3": 16}
+    configured_block_size = training.get(f"{algorithm}_block_size")
     block_size = int(
-        training.get(f"{algorithm}_block_size", defaults.get(algorithm, 16))
+        defaults.get(algorithm, 16)
+        if configured_block_size is None
+        else configured_block_size
     )
     # Fresh drafters use the same training-config fallback as the backend.
     if config_path is not None and config_path.is_file():
@@ -328,6 +352,10 @@ def configure_epoch_pipeline(producer_config, consumer_config, overrides):
                 "block_size", block_size
             )
         )
+    if algorithm == "dflash2":
+        from verl_speco.data.prepare_policy import resolve_dflash2_block_size
+
+        block_size = resolve_dflash2_block_size(training, block_size)
     from verl_speco.data.prepare_policy import normalize_prepare_options
     from verl_speco.standalone_tq_producer import standalone_token_config
 
@@ -418,6 +446,7 @@ def configure_epoch_pipeline(producer_config, consumer_config, overrides):
         "num_replicas": replicas,
         **({"algorithm": "EAGLE3"} if str(algorithm_name).upper() == "EAGLE3" else {}),
         "source_mode": source_mode,
+        **({"saved_hidden_root": str(source)} if source_mode == "saved_hidden" else {}),
         "feature_recovery": {
             "retries": producer.get("generation_validation_retries", 2),
             "max_consecutive_failures": producer.get(

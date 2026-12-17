@@ -391,9 +391,12 @@ def _minimum_response_feature_rows(training_cfg: Mapping[str, Any]) -> int:
         return 2
     if algorithm in {"DFLASH", "DFLASH2"}:
         block_size_key = f"{algorithm.lower()}_block_size"
-        block_size = int(
-            training_cfg.get(block_size_key, 8 if algorithm == "DFLASH2" else 16)
-        )
+        if algorithm == "DFLASH2":
+            from verl_speco.data.prepare_policy import resolve_dflash2_block_size
+
+            block_size = resolve_dflash2_block_size(training_cfg)
+        else:
+            block_size = int(training_cfg.get(block_size_key, 16))
         if block_size < 2:
             raise ValueError(f"{block_size_key} must be at least 2 for training")
         return block_size
@@ -1745,6 +1748,7 @@ async def run_producer(
             stages.pop("input", None)
 
         consecutive_replacements = 0
+        consecutive_epoch_failures = 0
 
         async def next_replacement(
             *,
@@ -1827,10 +1831,10 @@ async def run_producer(
 
         async def request_worker() -> None:
             nonlocal peak_pending_bytes, peak_publish_queue, consecutive_replacements
+            nonlocal consecutive_epoch_failures
             current = asyncio.current_task()
             worker = current.get_name() if current is not None else "request-unknown"
             replacement_request = None
-            consecutive_epoch_failures = 0
             while True:
                 if replacement_request is None:
                     mark_stage(worker, "input_queue_get")

@@ -378,6 +378,42 @@ def test_ready_selection_can_pair_batches_from_the_same_packing_slot(
         schedule.validate_consumed({2, 3, 6}, 1)
 
 
+@pytest.mark.parametrize("in_order", [True, False])
+def test_ready_selection_uses_epoch_index_and_complete_batches(tmp_path, monkeypatch, in_order):
+    from types import SimpleNamespace
+
+    _, _, schedule = setup(tmp_path, monkeypatch, budget=12, in_order=in_order, count=8)
+    def entry(seq):
+        index = schedule.sequence_index[seq]
+        return SimpleNamespace(key=str(seq), tag={
+            "sequence_no": seq, "sample_id": schedule.dataset.entries[index]["sample_id"]
+        })
+
+    # A later epoch and a partial batch must not make the current epoch ready.
+    future = entry(schedule.offsets[schedule.epoch_batch_counts[0]])
+    first = [entry(seq) for seq in (0, 1)]
+    later = [entry(seq) for seq in (2, 3, 6, 7)]
+    schedule.note_ready([future, later[0]])
+    assert schedule.select_ready(0, [future, later[0]]) == []
+    schedule.note_ready(later[1:] + first)
+    schedule.note_ready(later)  # Duplicate notifications cannot enqueue twice.
+    available = [future, *later, *first]
+
+    class NoFullScan(list):
+        def __iter__(self):
+            raise AssertionError("selection scanned the full epoch plan")
+
+    schedule.local_order = NoFullScan(schedule.local_order)
+    selected = schedule.select_ready(0, available)
+    assert schedule.select_ready(0, available) == selected
+    expected = [0, 1, 2, 3] if in_order else [2, 3, 6, 7]
+    assert [e.tag["sequence_no"] for e in selected] == expected
+    schedule.assignments(0, selected)
+    if not in_order:
+        remaining = [e for e in available if e not in selected]
+        assert schedule.select_ready(1, remaining) == []
+
+
 def test_async_driver_dispatches_actual_ready_batches_not_canonical_pairs(
     tmp_path, monkeypatch
 ):
@@ -488,17 +524,19 @@ def test_async_driver_dispatches_actual_ready_batches_not_canonical_pairs(
 
 
 @pytest.mark.parametrize("in_order", [True, False])
+@pytest.mark.parametrize("workers", [1, 4])
 def test_epoch_failures_complete_batches_with_credits_and_breaker(
-    tmp_path, monkeypatch, in_order
+    tmp_path, monkeypatch, in_order, workers
 ):
     producer, _, schedule = setup(tmp_path, monkeypatch, in_order=in_order)
-    producer.speco.standalone_tq_producer.max_inflight_requests = 1
+    producer.speco.standalone_tq_producer.max_inflight_requests = workers
     producer.speco.standalone_tq_producer.max_consecutive_feature_drops = 3
     attempts = {}
 
     class Pool(_Pool):
         async def prefill_reference(self, request):
             attempts[request.sequence_no] = attempts.get(request.sequence_no, 0) + 1
+            await asyncio.sleep(0.01)
             raise RuntimeError("service down")
 
     wire = []
@@ -523,6 +561,7 @@ def test_epoch_failures_complete_batches_with_credits_and_breaker(
             )
         )
     assert acquired
+    assert 3 <= sum(attempts.values()) <= 3 + workers - 1
     assert all(count == 1 for count in attempts.values())
 
 
@@ -689,7 +728,37 @@ def test_fresh_dsv4_epoch_uses_backend_block_default(tmp_path, monkeypatch):
     assert schedule.planner.config.alignment == 6
 
 
-def test_epoch_pipeline_identity_stays_compatible_with_existing_checkpoints(tmp_path, monkeypatch):
+@pytest.mark.parametrize("training_size,expected", [(4, 4), (None, 8)])
+def test_dflash2_epoch_uses_backend_block_size(tmp_path, monkeypatch, training_size, expected):
+    producer, consumer, _ = setup(tmp_path, monkeypatch, budget=32, response="abcdefgh")
+    draft = tmp_path / "dflash2"
+    draft.mkdir()
+    (draft / "config.json").write_text(json.dumps({"block_size": 8}))
+    drafter = consumer.actor_rollout_ref.rollout.drafter
+    drafter.speculative_algorithm = "DFLASH2"
+    drafter.model_path = str(draft)
+    drafter.training.dflash2_block_size = training_size
+    drafter.training.prepared_metadata = None
+    drafter.training.prepared_cache_dir = str(tmp_path / "dflash2_prepared")
+    drafter.training.prepare_token_config = {}
+    schedule = configure_epoch_pipeline(producer, consumer, [])
+    assert schedule.planner.config.alignment == expected
+    assert schedule.recipe["context_limit"] == 32
+    assert producer.actor_rollout_ref.rollout.drafter.training._epoch_pipeline.batch_config.alignment == expected
+    options = schedule.dataset.metadata["preprocessing"]["token_config"]
+    assert options["response_block_size"] == expected
+    assert options["min_response_feature_rows"] == expected
+    from verl_speco.data.prepare_policy import resolve_dflash2_block_size
+
+    assert resolve_dflash2_block_size(drafter.training, 8) == expected
+    from verl_speco.standalone_tq_producer import _minimum_response_feature_rows
+
+    assert _minimum_response_feature_rows({
+        "speculative_algorithm": "DFLASH2", "dflash2_block_size": expected,
+    }) == expected
+
+
+def test_epoch_pipeline_identity_tracks_each_plan(tmp_path, monkeypatch):
     import hashlib
     from dataclasses import asdict
 
@@ -701,6 +770,10 @@ def test_epoch_pipeline_identity_stays_compatible_with_existing_checkpoints(tmp_
         "config": asdict(planner.config),
         "replicas": planner.num_replicas,
         "total_steps": planner.total_optimizer_steps(),
+        "epoch_plan_fingerprints": [
+            planner.plan_epoch(epoch).fingerprint
+            for epoch in range(planner.config.num_epochs)
+        ],
     }, sort_keys=True).encode()).hexdigest()
     expected = hashlib.sha256(json.dumps({
         "base": base, "local_batch_policy": 2, "in_order": pipeline.in_order,
@@ -710,6 +783,34 @@ def test_epoch_pipeline_identity_stays_compatible_with_existing_checkpoints(tmp_
     metadata = {"training_plan": {"epoch_pipeline_identity": expected}, "optimizer_step": 1}
     remaining = list(pipeline.publications(completed, metadata))
     assert {sequence for sequence, _ in remaining} == set(range(pipeline.offsets[1], pipeline.offsets[-1]))
+
+
+def test_resume_rejects_changed_batch_plan_with_same_steps(tmp_path, monkeypatch):
+    from verl_speco.data.epoch_batching import EpochBatchPlanner
+    from verl_speco.trainer.scheduler.epoch_pipeline import EpochReferencePipeline
+
+    _, _, original = setup(tmp_path, monkeypatch, budget=6, in_order=False, count=8)
+    completed = set(range(original.offsets[1]))
+    metadata = {
+        "training_plan": {"epoch_pipeline_identity": original.identity},
+        "optimizer_step": 1,
+    }
+    original_pack = EpochBatchPlanner._pack
+
+    def reordered(self, indices, rotation):
+        packed = original_pack(self, indices, rotation)
+        if packed is None:
+            return None
+        assignments, tokens = packed
+        return tuple(reversed(assignments)), tuple(reversed(tokens))
+
+    monkeypatch.setattr(EpochBatchPlanner, "_pack", reordered)
+    changed = EpochReferencePipeline(original.recipe)
+    assert len(changed.batches) == len(original.batches)
+    assert changed.batches[0].assignments != original.batches[0].assignments
+    assert changed.identity != original.identity
+    with pytest.raises(ValueError, match="different dataset or schedule"):
+        next(changed.publications(completed, metadata))
 
 
 def test_pipeline_constructs_each_epoch_plan_once(tmp_path, monkeypatch):

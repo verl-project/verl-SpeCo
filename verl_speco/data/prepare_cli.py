@@ -135,9 +135,6 @@ def main(argv=None):
             if value is not None:
                 config[key] = value
         config.setdefault("max_sequence_length", 8192)
-        # Match standalone epoch training's full-context feature window.
-        if config:
-            config.setdefault("preserve_prompt_context", True)
         index = run_preparation(
             args.dataset,
             args.output,

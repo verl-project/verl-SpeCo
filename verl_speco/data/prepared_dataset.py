@@ -7,6 +7,44 @@ import json
 from pathlib import Path
 
 
+class PreparedRequestReader:
+    """Read embedded requests or resolve early saved-data indices via the manifest."""
+
+    def __init__(self, saved_hidden_root=None):
+        self.root = Path(saved_hidden_root) if saved_hidden_root else None
+        self.offsets = None
+
+    def __call__(self, sample):
+        request = sample.get("request")
+        if request is not None:
+            return request
+        if self.root is None:
+            raise ValueError(
+                "Saved hidden source path is required for an older prepared record"
+            )
+        manifest = self.root / "manifest.jsonl"
+        if self.offsets is None:
+            self.offsets = []
+            with manifest.open("rb") as stream:
+                offset = 0
+                for line in stream:
+                    self.offsets.append(offset)
+                    offset += len(line)
+        with manifest.open("rb") as stream:
+            stream.seek(self.offsets[sample["manifest_line"] - 1])
+            row = json.loads(stream.readline())
+        request = row["request"]
+        digest = hashlib.sha256(
+            json.dumps(request, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        if (
+            row["sample_id"] != sample["sample_id"]
+            or digest != sample["request_sha256"]
+        ):
+            raise ValueError("Saved manifest changed after preparation")
+        return request
+
+
 def _sha(path):
     with path.open("rb") as stream:
         digest = hashlib.sha256()

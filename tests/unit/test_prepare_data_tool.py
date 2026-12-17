@@ -17,6 +17,25 @@ CLI = str(
 )
 
 
+@pytest.mark.parametrize("algorithm,flag,expected", [
+    ("EAGLE3", [], False),
+    ("EAGLE3", ["--preserve-prompt-context"], True),
+    ("DSPARK", [], True),
+])
+def test_cli_uses_algorithm_prompt_default(monkeypatch, tmp_path, algorithm, flag, expected):
+    from verl_speco.data import prepare_cli
+
+    seen = {}
+    def capture(*args, **kwargs):
+        seen.update(kwargs["token_config"])
+        return {"num_samples": 1, "context_tokens": 1}
+
+    monkeypatch.setattr(prepare_cli, "prepare_data", capture)
+    prepare_cli.main([str(tmp_path), "--output", str(tmp_path / "out"), "--mode",
+                      "saved_hidden", "--algorithm", algorithm, *flag])
+    assert seen["preserve_prompt_context"] is expected
+
+
 @pytest.fixture
 def dataset(tmp_path):
     marker = {"format": "standalone_raw_hidden", "schema_version": 1}

@@ -42,6 +42,31 @@ def test_shared_training_loop_uses_completed_epoch_progress_for_saving():
     assert eval(code, context)
 
 
+def test_step_checkpoint_at_unconfigured_epoch_boundary_keeps_step_name():
+    import ast
+    from pathlib import Path
+
+    from verl_speco.trainer.scheduler.epoch_scheduler import epoch_checkpoint_due
+
+    path = Path(__file__).resolve().parents[2] / "verl_speco/trainer/draft_training_loop.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    keywords = [
+        keyword.value for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_save_standalone_checkpoint_across_ranks"
+        for keyword in node.keywords if keyword.arg == "epoch"
+    ]
+    assert len(keywords) == 2
+    for value in keywords:
+        code = compile(ast.Expression(value), str(path), "eval")
+        context = {"save_interval_epochs": 2, "epoch_checkpoint_due": epoch_checkpoint_due,
+                   "epoch_progress": {"epoch": 1, "epoch_batch": 4, "epoch_batches": 4}}
+        assert eval(code, context) is None
+        context["epoch_progress"]["epoch"] = 2
+        assert eval(code, context) == 2
+
+
 @pytest.mark.parametrize("interval", [1, -1, True])
 def test_epoch_checkpoint_configuration_rejected_outside_epoch_mode(interval):
     from omegaconf import OmegaConf
