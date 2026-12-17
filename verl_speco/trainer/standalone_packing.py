@@ -799,46 +799,33 @@ class DraftPlanner:
             entry.key: self._packed_stats([docs[entry.key]]).work for entry in pool
         }
         max_age = 2 * self.lookahead
-        urgent = [e for e in pool if self._reservoir_ages.get(e.key, 0) >= max_age]
-        if urgent:
-            # Anchor around the oldest waiting sample and pair it with its
-            # closest work-mates in the reservoir.
-            urgent.sort(
-                key=lambda e: (-self._reservoir_ages.get(e.key, 0), single_work[e.key])
-            )
-            seed_work = single_work[urgent[0].key]
-            chosen = list(urgent[:global_batch])
-            chosen_keys = {e.key for e in chosen}
-            if len(chosen) < global_batch:
-                rest = [e for e in pool if e.key not in chosen_keys]
-                rest.sort(key=lambda e: abs(single_work[e.key] - seed_work))
-                chosen.extend(rest[: global_batch - len(chosen)])
-        else:
-            # Scan contiguous windows in work-sorted order to find the tightest
-            # length/work cluster that minimizes straggler variance and padding.
-            by_work = sorted(pool, key=lambda e: (single_work[e.key], docs[e.key].length))
-            best_score = None
-            best_slice = by_work[:global_batch]
-            for start in range(len(by_work) - global_batch + 1):
-                cand = by_work[start : start + global_batch]
-                spread = single_work[cand[-1].key] - single_work[cand[0].key]
-                # Mild age bonus breaks ties in favor of older ready samples.
-                age_sum = sum(self._reservoir_ages.get(e.key, 0) for e in cand)
-                score = (spread, -age_sum, start)
-                if best_score is None or score < best_score:
-                    best_score = score
-                    best_slice = cand
-            chosen = best_slice
+        # Scan contiguous windows in work-sorted order to find the tightest
+        # length/work cluster that minimizes straggler variance and padding.
+        by_work = sorted(pool, key=lambda e: (single_work[e.key], docs[e.key].length))
+        best_score = None
+        best_slice = by_work[:global_batch]
+        for start in range(len(by_work) - global_batch + 1):
+            cand = by_work[start : start + global_batch]
+            spread = single_work[cand[-1].key] - single_work[cand[0].key]
+            # Mild age bonus breaks ties in favor of older ready samples.
+            age_sum = sum(self._reservoir_ages.get(e.key, 0) for e in cand)
+            score = (spread, -age_sum, start)
+            if best_score is None or score < best_score:
+                best_score = score
+                best_slice = cand
+        chosen = best_slice
 
         # Compare selected batch against FIFO's first global_batch entries.
         fifo_batch = pool[:global_batch]
-        fifo_groups = [
-            fifo_batch[i : i + batch_size] for i in range(0, global_batch, batch_size)
-        ]
-        fifo_stats = [
-            self._packed_stats([docs[e.key] for e in g]) for g in fifo_groups
-        ]
-        fifo_summary = self._summarize(fifo_stats, world_size)
+
+        def fifo_rank_stats(entries):
+            return [
+                self._packed_stats([docs[e.key] for e in entries[i : i + batch_size]])
+                for i in range(0, len(entries), batch_size)
+            ]
+
+        fifo_stats = fifo_rank_stats(pool)
+        fifo_summary = self._summarize(fifo_stats[:world_size], world_size)
 
         step_metrics: dict[str, float | int] = {}
         planned_groups = self._plan_groups(
@@ -849,15 +836,66 @@ class DraftPlanner:
         ]
         chosen_summary = self._summarize(chosen_stats, world_size)
 
-        # Protect against empty/degraded supervision when picking out-of-order.
-        if chosen_summary.full == 0 and fifo_summary.full > 0:
-            planned_groups = self._plan_groups(
-                fifo_batch, world_size, batch_size, metrics=step_metrics
-            )
-            chosen_stats = [
-                self._packed_stats([docs[e.key] for e in g]) for g in planned_groups
+        # Removing the chosen batch also changes rank boundaries in the suffix.
+        selected = {entry.key for entry in chosen}
+        remaining = [e for e in pool if e.key not in selected]
+        before = self._summarize(fifo_stats, world_size)
+        after = self._summarize(chosen_stats + fifo_rank_stats(remaining), world_size)
+        # Reserve enough dispatches to drain every admitted sample in FIFO
+        # order. A single age threshold cannot handle simultaneous deadlines.
+        misses_deadline = any(
+            self._reservoir_ages.get(e.key, 0) + 1 + i // global_batch > max_age
+            for i, e in enumerate(remaining)
+        )
+        fallback = (
+            misses_deadline
+            or after.max_slots > before.max_slots
+            or after.full < before.full
+            or (chosen_summary.full == 0 and fifo_summary.full > 0)
+        )
+        if fallback or after.full < sum(doc.candidates for doc in docs.values()):
+            # Exchanging with the next batch leaves all later deadlines and
+            # rank boundaries intact. Score both batches, including the
+            # compacted FIFO remainder that reorder() will actually dispatch.
+            pair = pool[: 2 * global_batch]
+            pair_peak = max(s.slots for s in fifo_stats[: 2 * world_size])
+            best = before if fallback else after
+            replacement = None
+            # Rotate the partner index so the budget covers multiple ranks.
+            eligible = [
+                i for i, e in enumerate(fifo_batch)
+                if self._reservoir_ages.get(e.key, 0) < max_age
             ]
-            chosen_summary = self._summarize(chosen_stats, world_size)
+            for gap, i in islice(product(range(global_batch), eligible), 32):
+                j = global_batch + (i + gap) % global_batch
+                first = fifo_batch.copy()
+                first[i] = pair[j]
+                second = [pair[i], *pair[global_batch:j], *pair[j + 1 :]]
+                stats = fifo_rank_stats(first + second)
+                if fifo_summary.full and not any(s.full for s in stats[:world_size]):
+                    continue
+                if max(s.slots for s in stats) > pair_peak:
+                    continue
+                score = self._summarize(stats + fifo_stats[2 * world_size :], world_size)
+                if score.kept < best.kept:
+                    continue
+                if (-score.full, score.work, score.slots) < (
+                    -best.full, best.work, best.slots
+                ):
+                    best = score
+                    replacement = first
+            if replacement is not None or fallback:
+                chosen = replacement if replacement is not None else fifo_batch
+                planned_groups = self._plan_groups(
+                    chosen, world_size, batch_size, metrics=step_metrics
+                )
+                chosen_stats = [
+                    self._packed_stats([docs[e.key] for e in g]) for g in planned_groups
+                ]
+                chosen_summary = self._summarize(chosen_stats, world_size)
+                if replacement is not None:
+                    fallback = False
+                    step_metrics["swaps"] += 1
 
         chosen_keys = {e.key for group in planned_groups for e in group}
         for key in chosen_keys:
@@ -880,7 +918,7 @@ class DraftPlanner:
                     [e.key for group in planned_groups for e in group]
                     != [e.key for e in fifo_batch]
                 ),
-                fallback=0,
+                fallback=int(fallback or step_metrics["fallback"]),
                 anchor_overflow_before=sum(docs[e.key].candidates for e in fifo_batch)
                 - fifo_summary.full,
                 anchor_overflow=candidates - chosen_summary.full,
@@ -907,7 +945,7 @@ class DraftPlanner:
         if self.sliding_lookahead and available_steps > 1:
             # Inspect all currently ready batches up to a bounded pool so newly
             # arrived samples continuously mix without tumbling-window stalls.
-            pool_steps = min(available_steps, 4 * self.lookahead)
+            pool_steps = min(available_steps, 2 * self.lookahead)
             if remaining is not None:
                 pool_steps = min(pool_steps, remaining - len(queue.pending))
             if pool_steps > 1:
@@ -927,6 +965,7 @@ class DraftPlanner:
                     queue.ready.popleft()
                 queue.ready.extendleft(reversed([*ordered, *rest]))
                 queue.planned_samples = len(ordered)
+                queue.reservoir_samples = pool_size
                 if planned_assignments is not None:
                     planned_assignments.append(rank_groups)
                 return metrics
@@ -946,6 +985,10 @@ class DraftPlanner:
         for _ in window:
             queue.ready.popleft()
         queue.ready.extendleft(reversed(ordered))
+        if self.sliding_lookahead:
+            for entry in ordered:
+                self._reservoir_ages.pop(entry.key, None)
+            metrics["reservoir_max_age"] = max(self._reservoir_ages.values(), default=0)
         queue.planned_samples = size
         if planned_assignments is not None:
             planned_assignments.extend(step_groups)

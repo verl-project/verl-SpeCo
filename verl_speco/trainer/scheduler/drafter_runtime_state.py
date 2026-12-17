@@ -154,6 +154,7 @@ class StandaloneQueueState:
         self.batch_size = batch_size
         self.ready: deque[Any] = deque()
         self.planned_samples = 0
+        self.reservoir_samples = 0
         self.pending: deque[PendingStandalonePlan] = deque()
         self.reserved: set[str] = set()
         self.next_id = 0
@@ -173,7 +174,9 @@ class StandaloneQueueState:
             entry.key: entry for entry in entries if entry.key not in self.reserved
         }
         # Incoming references must not reorder a partially dispatched window.
-        prefix = [unique.pop(e.key) for e in islice(self.ready, self.planned_samples)]
+        # Late publications must not jump ahead of admitted sample deadlines.
+        protected = max(self.planned_samples, self.reservoir_samples)
+        prefix = [unique.pop(e.key) for e in islice(self.ready, protected)]
         self.ready = deque(prefix)
         self.ready.extend(
             sorted(
@@ -195,6 +198,7 @@ class StandaloneQueueState:
         entries = [self.ready.popleft() for _ in range(count)]
         if self.planned_samples:
             self.planned_samples -= count
+        self.reservoir_samples = max(0, self.reservoir_samples - count)
         keys = tuple(entry.key for entry in entries)
         pending = PendingStandalonePlan(
             self.next_id, keys, DrafterRuntimeState(), tuple(entries)

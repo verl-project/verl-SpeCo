@@ -590,8 +590,13 @@ to the existing FIFO, dynamic-width behavior.
 - `sliding_lookahead` defaults to `false` (requires `cost_aware=true` and
   `lookahead_steps > 1`). Instead of freezing a tumbling window of
   `lookahead_steps` batches, it selects one homogeneous global batch per
-  dispatch from the live ready reservoir with a bounded waiting age
-  (`2 * lookahead_steps`) to prevent starvation.
+  dispatch from a reservoir of at most `2 * lookahead_steps` full batches.
+  Once admitted, a sample can wait at most `2 * lookahead_steps` dispatches.
+  If the proposed batch fails a constraint or leaves complete anchors unused,
+  the planner tries up to 32 exchanges between the first two FIFO batches.
+  It keeps due samples in the first batch and checks the resulting peak slots
+  and anchor counts across both batches before accepting an exchange.
+  Time in the upstream queue before admission is excluded.
 - `balance_uneven_ranks` defaults to `false` (requires `cost_aware=true`).
   When enabled, ranks within the same full global batch may hold unequal
   nonempty sample counts (for example isolating one very long sample on one
@@ -609,6 +614,10 @@ to the existing FIFO, dynamic-width behavior.
   static-bucket preparation retains parallel `executor` loading, zeros only
   padding spans, and skips trailing zero-padded hidden-state slices over PCIe
   during device prefetch.
+
+The Qwen3-8B standalone DSpark example sets `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True`
+on Ascend unless the variable is already set. This reduces allocator fragmentation
+as packed shapes change. The planner's slot limit alone cannot bound reserved HBM.
 
 The driver logs one planning record per window. The first update in each
 window also reports these metrics to the training tracker under `planner/`.

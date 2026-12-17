@@ -367,3 +367,72 @@ def test_dsv4_dspark_and_precomputed_doc_stats_and_recipe_compat():
         balance_uneven_ranks=False,
     )
     assert _standalone_recipe(training, None) == _standalone_recipe(legacy, None)
+
+
+@pytest.mark.parametrize(
+    "lengths,buckets",
+    [
+        ([100, 10, 100, 12], []),  # Peak slots alone increase.
+        ([100, 3, 100, 4], [256]),  # Fixed width, fewer full anchors.
+        ([100, 3, 100, 4], []),
+    ],
+)
+def test_sliding_lookahead_protects_whole_window(lengths, buckets):
+    p = planner(lookahead_steps=2, sliding_lookahead=True, static_buckets=buckets)
+    queue = StandaloneQueueState(2, 2)
+    entries = [sample(i, n) for i, n in enumerate(lengths)]
+    queue.refresh(entries)
+    metrics = p.reorder(queue, world_size=1, remaining=None)
+    assert metrics["fallback"] == 1
+    assert list(queue.ready) == entries
+
+
+def test_sliding_lookahead_forgets_final_batch():
+    p = planner(lookahead_steps=2, sliding_lookahead=True)
+    queue = StandaloneQueueState(2, 2)
+    queue.refresh([sample(i, 8) for i in range(4)])
+    p.reorder(queue, world_size=1, remaining=None)
+    queue.reserve()
+    assert len(p._reservoir_ages) == 2
+    p.reorder(queue, world_size=1, remaining=None)
+    queue.reserve()
+    assert not p._reservoir_ages
+
+
+def test_sliding_deadlines_survive_bursts_and_out_of_order_refresh():
+    p = planner(lookahead_steps=2, sliding_lookahead=True)
+    queue = StandaloneQueueState(32, 2)
+    queue.refresh([sample(i, 8 + i) for i in range(20, 36)])
+    first_seen = {}
+    for step in range(16):
+        if 0 < step <= 8:
+            queue.refresh([*queue.ready, sample(2 * step, 8), sample(2 * step + 1, 8)])
+        metrics = p.reorder(queue, world_size=1, remaining=None)
+        for entry in list(queue.ready)[:2 * metrics["actual_lookahead_steps"]]:
+            first_seen.setdefault(entry.key, step)
+        _, selected = queue.reserve()
+        for entry in selected:
+            assert step - first_seen[entry.key] <= 2 * p.lookahead
+        assert metrics["reservoir_max_age"] <= 2 * p.lookahead
+    assert len(first_seen) == 32
+    assert not p._reservoir_ages
+
+
+@pytest.mark.parametrize("lengths", [[6, 6, 2, 2], [6, 7, 2, 2]])
+def test_sliding_recovers_anchors_without_delaying_due_sample(lengths):
+    p = planner(lookahead_steps=2, sliding_lookahead=True, static_buckets=[8, 16])
+    queue = StandaloneQueueState(2, 2)
+    entries = [sample(i, n) for i, n in enumerate(lengths)]
+    queue.refresh(entries)
+    p._reservoir_ages[entries[0].key] = 4
+    metrics = p.reorder(queue, world_size=1, remaining=None)
+    _, selected = queue.reserve()
+    assert entries[0] in selected
+    assert metrics["fallback"] == 0
+    assert metrics["reordered"] == 1
+    assert metrics["anchor_overflow"] == 0
+    assert metrics["reservoir_max_age"] <= 4
+    for group in (selected, queue.ready):
+        stats = p._packed_stats([p.describe(e) for e in group])
+        assert stats.full == 4
+        assert stats.slots <= 16

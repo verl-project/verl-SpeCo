@@ -772,10 +772,12 @@ def _stream_batch(tags, prepare, *, algorithm, packing, plan, executor=None):
     data_keys: tuple[str, ...] = ()
     supervised = 0
     occupied: list[list[tuple[int, int]]] = [[] for _ in range(rows)]
-    chunks = executor.map(prepare, tags) if executor is not None else map(prepare, tags)
-    for chunk, length, (row, offset, padded, document) in zip(
-        chunks, lengths, placements, strict=True
+    chunks = executor.map(prepare, tags) if executor is not None else None
+    for tag, length, (row, offset, padded, document) in zip(
+        tags, lengths, placements, strict=True
     ):
+        # Keep tensors out of zip's cached tuple so del releases each sample.
+        chunk = next(chunks) if chunks is not None else prepare(tag)
         if chunk["input_ids"].numel() != length:
             raise ValueError("Reference feature length differs from planned metadata")
         if batch is None:
