@@ -29,6 +29,7 @@ from verl_speco.trainer.standalone_prefetch import (
     _host_budget_depth,
     _prepared_host_bytes,
     _reference_device_transfer_bytes,
+    _reference_host_resident_keys,
 )
 from verl_speco.trainer.standalone_retry import retry_io
 
@@ -499,8 +500,12 @@ class ReferenceDevicePrefetchIterator:
                     raise RuntimeError(
                         "Device prefetch requires a prepared reference batch"
                     )
+                host_resident = _reference_host_resident_keys(batch.prepared_batch)
                 if (
-                    _reference_device_transfer_bytes(batch.prepared_batch)
+                    _reference_device_transfer_bytes(
+                        batch.prepared_batch,
+                        host_resident_keys=host_resident,
+                    )
                     > self.max_batch_bytes
                 ):
                     raise ValueError(
@@ -510,7 +515,7 @@ class ReferenceDevicePrefetchIterator:
                     with self.backend.stream(stream):
                         transferred = {
                             key: value.to(self.device, non_blocking=True)
-                            if torch.is_tensor(value)
+                            if torch.is_tensor(value) and key not in host_resident
                             else value
                             for key, value in batch.prepared_batch.items()
                         }

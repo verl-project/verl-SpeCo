@@ -480,6 +480,11 @@ actor_rollout_ref:
         dflash_num_hidden_layers: 1
         dflash_mask_token_id: null
         dflash_target_layer_ids: null
+        # Chunk the target-context linear projection. A positive value bounds
+        # the projection workspace; host context additionally streams the
+        # unprojected target feature from CPU and keeps it off HBM.
+        dflash_context_projection_chunk_size: 0
+        dflash_context_cpu_offload: false
         # Shared DFlash/DFlash2 preprocessing crop. Zero keeps the full sequence;
         # a positive value crops around the response boundary. Full sequences
         # can require more training memory.

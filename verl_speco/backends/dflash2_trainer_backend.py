@@ -347,6 +347,21 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
             raise TypeError(
                 f"DFlash2 config is not a DFlash2Config: {type(drafter_config)}"
             )
+        training_cfg = self.config.rollout.drafter.training
+        drafter_config.context_projection_chunk_size = int(
+            training_cfg.get("dflash_context_projection_chunk_size", 0) or 0
+        )
+        drafter_config.context_cpu_offload = bool(
+            training_cfg.get("dflash_context_cpu_offload", False)
+        )
+        if (
+            drafter_config.context_cpu_offload
+            and drafter_config.context_projection_chunk_size <= 0
+        ):
+            raise ValueError(
+                "dflash_context_cpu_offload requires a positive "
+                "dflash_context_projection_chunk_size"
+            )
         drafter_config = self._normalize_dflash_config(
             drafter_config, target_hf_config, normalized_state, spec_model_path
         )
@@ -370,7 +385,6 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
         self.target_lm_head = self._build_target_lm_head(
             target_model_path, target_hf_config
         )
-        training_cfg = self.config.rollout.drafter.training
         training_model = DFlash2TrainingModel(
             draft_model=draft_model,
             block_size=block_size,

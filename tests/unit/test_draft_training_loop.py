@@ -2077,6 +2077,21 @@ def test_device_prefetch_requires_two_batch_budgets_and_supported_backend():
             _reference_device_prefetch_budget(config, store, device, limit)
 
 
+def test_host_context_rejects_device_prefetch():
+    from verl_speco.trainer.draft_training_loop import (
+        _validate_host_context_transfer,
+    )
+
+    _validate_host_context_transfer({}, 0)
+    _validate_host_context_transfer(
+        {"dflash_context_cpu_offload": False}, 1024
+    )
+    with pytest.raises(ValueError, match="consumer_device_prefetch_bytes"):
+        _validate_host_context_transfer(
+            {"dflash_context_cpu_offload": True}, 1024
+        )
+
+
 def test_reference_device_budget_counts_each_aliased_tensor_copy():
     from verl_speco.trainer.draft_training_loop import _reference_device_transfer_bytes
     value = torch.arange(8, dtype=torch.float32)

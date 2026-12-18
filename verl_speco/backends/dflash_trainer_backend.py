@@ -1758,6 +1758,21 @@ class DFlashTrainerBackend:
             raise TypeError(
                 f"DFlash config is not a DFlashConfig: {type(drafter_config)}"
             )
+        training_cfg = self.config.rollout.drafter.training
+        drafter_config.context_projection_chunk_size = int(
+            training_cfg.get("dflash_context_projection_chunk_size", 0) or 0
+        )
+        drafter_config.context_cpu_offload = bool(
+            training_cfg.get("dflash_context_cpu_offload", False)
+        )
+        if (
+            drafter_config.context_cpu_offload
+            and drafter_config.context_projection_chunk_size <= 0
+        ):
+            raise ValueError(
+                "dflash_context_cpu_offload requires a positive "
+                "dflash_context_projection_chunk_size"
+            )
         drafter_config = self._normalize_dflash_config(
             drafter_config, target_hf_config, normalized_state, spec_model_path
         )
@@ -1779,7 +1794,6 @@ class DFlashTrainerBackend:
         self.target_lm_head = self._build_target_lm_head(
             target_model_path, target_hf_config
         )
-        training_cfg = self.config.rollout.drafter.training
         verifier_norm = None
         tq_expected = training_cfg.get("transfer_queue", {}).get("expected_feature", {})
         if (
@@ -1894,6 +1908,13 @@ class DFlashTrainerBackend:
         expected_hidden_dim = h_dim * num_context_layers
 
         opd_cfg = self.config.rollout.drafter.training.get("drafter_opd", {})
+        host_context = bool(
+            self.config.rollout.drafter.training.get(
+                "dflash_context_cpu_offload", False
+            )
+        )
+        if host_context:
+            res["_speco_host_context"] = True
         if opd_cfg.get("enable", False):
             res["opd_trace"] = []
         for item in items:
@@ -1909,7 +1930,6 @@ class DFlashTrainerBackend:
             full_h = (
                 torch.cat(raw_h, dim=-1) if isinstance(raw_h, (list, tuple)) else raw_h
             )
-            full_h = full_h.to(device, dtype=torch.bfloat16)
             if full_h.size(-1) < expected_hidden_dim:
                 raise ValueError(
                     f"DFlash expected at least {expected_hidden_dim} hidden dims "
@@ -1987,10 +2007,18 @@ class DFlashTrainerBackend:
             # token; the hidden context is one row shorter when it is present.
             hidden_end = max(start, min(end, int(full_h.size(0))))
             res["ids"].append(ids[start:end])
-            res["h_states"].append(full_h[start:hidden_end, :expected_hidden_dim])
+            window_h = full_h[start:hidden_end, :expected_hidden_dim]
+            if not host_context:
+                window_h = window_h.to(device, dtype=torch.bfloat16)
+            elif window_h.dtype != torch.bfloat16:
+                window_h = window_h.to(dtype=torch.bfloat16)
+            res["h_states"].append(window_h)
             res["masks"].append(item_loss_mask[start:end])
             if target_last_h is not None:
-                res["target_last_h_states"].append(target_last_h[start:end])
+                target_last_window = target_last_h[start:end]
+                if not host_context:
+                    target_last_window = target_last_window.to(device)
+                res["target_last_h_states"].append(target_last_window)
             else:
                 res["target_last_h_states"].append(None)
         return res

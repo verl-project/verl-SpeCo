@@ -837,6 +837,22 @@ def test_pack_block_drafter_chunks_rejects_partial_target_hidden() -> None:
     assert packed is None
 
 
+def test_pack_block_drafter_chunks_keeps_hidden_host_resident() -> None:
+    trainer = _packing_trainer(block_size=4)
+    packed = trainer._pack_block_drafter_chunks(
+        input_id_chunks=[torch.tensor([10, 11, 12])],
+        loss_mask_chunks=[torch.ones(3)],
+        hidden_state_chunks=[torch.zeros(3, 2)],
+        position_id_chunks=[torch.arange(3)],
+        target_last_hidden_state_chunks=[],
+    )
+
+    assert packed is not None
+    assert packed[0].device.type == "cpu"
+    assert packed[2].device.type == "cpu"
+    assert packed[2].shape == (1, 4, 2)
+
+
 @pytest.mark.parametrize(
     ("model_type", "expected"),
     [
@@ -1071,6 +1087,55 @@ def test_prepare_training_batch_carries_document_ids_to_final_batch() -> None:
 
     assert batch is not None
     assert batch["document_ids"][0].tolist() == [0] * seq_len
+
+
+def test_prepare_training_batch_preserves_host_context_marker() -> None:
+    ids = torch.arange(4, dtype=torch.long)
+    hidden_states = torch.randn(4, 8)
+
+    class _FakeBackend:
+        model_type = "dflash"
+
+        def preprocess_individual_items(self, items, dev, model_config):
+            return {
+                "ids": [ids],
+                "h_states": [hidden_states],
+                "masks": [torch.ones(4)],
+                "position_ids": [torch.arange(4)],
+                "_speco_host_context": True,
+            }
+
+    trainer = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
+    trainer.backend = _FakeBackend()
+    trainer._active_training_reservation_id = None
+    trainer._bubble_time_enabled = False
+    trainer.batch_size = 1
+    trainer.current_rl_step = 0
+    trainer.training_steps = 0
+    trainer.use_data_buffer = False
+    trainer.collected_data = [{"step": 0, "hidden_states": hidden_states}]
+    trainer.config = OmegaConf.create(
+        {
+            "rollout": {
+                "drafter": {
+                    "training": {
+                        "dflash_block_size": 4,
+                        "packing": {"enable": True, "max_packed_len": 0},
+                    }
+                }
+            }
+        }
+    )
+    trainer.use_ulysses_sp = False
+    trainer.rank = 0
+    trainer.model_config = None
+    trainer.model = nn.Linear(2, 2)
+
+    batch = trainer._prepare_training_batch()
+
+    assert batch is not None
+    assert batch["_speco_host_context"] is True
+    assert batch["hidden_states"].device.type == "cpu"
 
 
 def test_prepare_dspark_batch_keeps_trailing_label_out_of_context() -> None:

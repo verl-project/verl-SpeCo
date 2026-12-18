@@ -999,6 +999,7 @@ async def _run_standalone_draft_training_async(
         str(get_device_name()).lower(),
         device_batch_bytes,
     )
+    _validate_host_context_transfer(training_cfg, device_prefetch_bytes)
     owned_windows = training_cfg.get("reference_owned_windows", False)
     if type(owned_windows) is not bool:
         raise ValueError("reference_owned_windows must be a boolean")
@@ -4406,6 +4407,15 @@ def _reference_device_prefetch_budget(
                 "Device prefetch requires host budget for two maximum batches"
             )
     return value
+
+
+def _validate_host_context_transfer(training_cfg, device_prefetch_bytes):
+    """Reject transport settings that would move target context back to NPU."""
+    if device_prefetch_bytes and training_cfg.get("dflash_context_cpu_offload", False):
+        raise ValueError(
+            "dflash_context_cpu_offload requires disabling "
+            "consumer_device_prefetch_bytes so target context stays on host"
+        )
 
 
 async def _reference_training_step_across_ranks(
