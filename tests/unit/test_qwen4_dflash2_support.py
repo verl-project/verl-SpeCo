@@ -764,3 +764,109 @@ def test_qwen4_dflash2_warm_start_null_num_target_layers():
     assert draft_cfg.num_target_layers == 40
     assert draft_cfg.num_context_layers == 5
     assert draft_cfg.target_layer_ids == [19, 23, 27, 31, 35]
+
+
+def test_dflash2_cpu_lk_chunk_recomputation_keeps_checkpointing_active(
+    monkeypatch,
+) -> None:
+    """CPU LK chunk loss keeps activation checkpointing active and matches uncheckpointed grads."""
+    torch = pytest.importorskip("torch")
+    from verl_speco.backends import dflash_trainer_backend as dflash_mod
+    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainingModel
+    from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
+
+    torch.manual_seed(0)
+    vocab_size = 64
+    hidden_size = 32
+    cfg = DFlash2Config(
+        hidden_size=hidden_size,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        vocab_size=vocab_size,
+        rms_norm_eps=1e-6,
+        max_position_embeddings=64,
+        target_hidden_size=hidden_size,
+        target_num_hidden_layers=8,
+        num_context_layers=2,
+        target_layer_ids=[1, 5],
+        mask_token_id=vocab_size - 1,
+        block_size=4,
+        num_anchors=4,
+        conv_kernel_size=2,
+        conv_group_size=16,
+        selector_rank=8,
+        selector_top_k=8,
+    )
+    lm_head_weight = torch.randn(vocab_size, hidden_size)
+    input_ids = torch.randint(0, vocab_size - 1, (1, 16))
+    loss_mask = torch.ones(1, 16)
+    hidden_states_list = [torch.randn(1, 16, hidden_size) for _ in range(2)]
+    target_last_hidden = torch.randn(1, 16, hidden_size)
+
+    model_ckpt = DFlash2TrainingModel(
+        draft_model=DFlash2DraftModel(cfg),
+        verifier_norm=torch.nn.Identity(),
+        block_size=4,
+        num_anchors=4,
+        lk_loss_alpha=0.5,
+        lk_loss_type="adaptive_hybrid",
+        lk_chunk_size=2,
+        selector_loss_weight=0.0,
+    )
+    model_ref = DFlash2TrainingModel(
+        draft_model=DFlash2DraftModel(cfg),
+        verifier_norm=torch.nn.Identity(),
+        block_size=4,
+        num_anchors=4,
+        lk_loss_alpha=0.5,
+        lk_loss_type="adaptive_hybrid",
+        lk_chunk_size=2,
+        selector_loss_weight=0.0,
+    )
+    model_ref.load_state_dict(model_ckpt.state_dict())
+
+    orig_checkpoint = dflash_mod.checkpoint
+    calls = 0
+
+    def _counting_checkpoint(fn, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_checkpoint(fn, *args, **kwargs)
+
+    monkeypatch.setattr(dflash_mod, "checkpoint", _counting_checkpoint)
+    torch.manual_seed(123)
+    loss_ckpt, *_ = model_ckpt(
+        input_ids=input_ids,
+        hidden_states_list=hidden_states_list,
+        loss_mask=loss_mask,
+        lm_head_weight=lm_head_weight,
+        target_last_hidden_states=target_last_hidden,
+    )
+    loss_ckpt.backward()
+    assert calls >= 2
+
+    monkeypatch.setattr(
+        dflash_mod, "checkpoint", lambda fn, *args, **kwargs: fn(*args)
+    )
+    torch.manual_seed(123)
+    loss_ref, *_ = model_ref(
+        input_ids=input_ids,
+        hidden_states_list=hidden_states_list,
+        loss_mask=loss_mask,
+        lm_head_weight=lm_head_weight,
+        target_last_hidden_states=target_last_hidden,
+    )
+    loss_ref.backward()
+
+    torch.testing.assert_close(loss_ckpt, loss_ref, atol=1e-5, rtol=1e-5)
+    assert model_ckpt.draft_model.fc.weight.grad is not None
+    assert model_ref.draft_model.fc.weight.grad is not None
+    torch.testing.assert_close(
+        model_ckpt.draft_model.fc.weight.grad,
+        model_ref.draft_model.fc.weight.grad,
+        atol=1e-5,
+        rtol=1e-5,
+    )

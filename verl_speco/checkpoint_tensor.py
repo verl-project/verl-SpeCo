@@ -204,22 +204,25 @@ def resolve_checkpoint_key(key: str, available_keys: Iterable[str]) -> str | Non
     """Resolve ``key`` against ``available_keys`` with strict dot boundaries.
 
     Tries exact match and known language-backbone aliases first, then falls back
-    to dot-bounded suffix matching (``.<candidate>``) so partial segment names
-    such as ``hc_norm.weight`` or ``q_norm.weight`` never match ``norm.weight``.
-    For top-level language tensors (``embed_tokens.weight``, ``lm_head.weight``,
-    ``model.norm.weight``), keys inside auxiliary vision/audio/MTP/PLE/per-layer
-    modules are excluded so they cannot hijack a missing language-model tensor
-    (e.g. Qwen4's absent final norm). When multiple valid keys share a suffix,
-    the shortest key wins.
+    to unique dot-bounded suffix matching (``.<candidate>``) so partial segment
+    names such as ``hc_norm.weight`` or ``q_norm.weight`` never match
+    ``norm.weight``. For top-level language tensors (``embed_tokens.weight``,
+    ``lm_head.weight``, ``model.norm.weight``), keys inside auxiliary
+    vision/audio/MTP/PLE/per-layer modules are excluded so they cannot hijack a
+    missing language-model tensor (e.g. Qwen4's absent final norm). Ambiguous
+    suffix matches (more than one valid key) return ``None`` rather than
+    picking arbitrarily so callers fail closed.
     """
-    keys = list(available_keys)
+    keys = list(dict.fromkeys(available_keys))
     if not keys:
         return None
     available = set(keys)
     exclude_aux = _is_top_level_language_tensor(key)
-    for candidate in _candidate_keys(key):
+    candidates = _candidate_keys(key)
+    for candidate in candidates:
         if candidate in available:
             return candidate
+    for candidate in candidates:
         suffix = f".{candidate}"
         matches = [
             k
@@ -227,8 +230,10 @@ def resolve_checkpoint_key(key: str, available_keys: Iterable[str]) -> str | Non
             if k.endswith(suffix)
             and not (exclude_aux and _has_excluded_aux_segment(k[: -len(suffix)]))
         ]
-        if matches:
-            return min(matches, key=len)
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            return None
     return None
 
 
@@ -299,7 +304,9 @@ def _load_checkpoint_tensor(model_path: str, key: str) -> torch.Tensor:
                     return f.get_tensor(resolved_key)
             shard = torch.load(ckpt_file, map_location="cpu", weights_only=True)
             if resolved_key not in shard:
-                raise ValueError(f"Indexed tensor {resolved_key!r} missing from {ckpt_file}")
+                raise ValueError(
+                    f"Indexed tensor {resolved_key!r} missing from {ckpt_file}"
+                )
             return shard[resolved_key]
         raise KeyError(
             f"Tensor {key!r} is not present in any checkpoint index for {model_path}"

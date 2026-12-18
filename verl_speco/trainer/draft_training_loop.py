@@ -3468,6 +3468,8 @@ def _load_source_drafter_config(trainer: DrafterBaseTrainer) -> dict[str, Any] |
 
 def _trainer_target_model_path(trainer: DrafterBaseTrainer) -> str | None:
     cfg = getattr(trainer, "config", None)
+    if cfg is None:
+        return None
     model_cfg = cfg.get("model") if hasattr(cfg, "get") else getattr(cfg, "model", None)
     if model_cfg is None:
         return None
@@ -3477,6 +3479,21 @@ def _trainer_target_model_path(trainer: DrafterBaseTrainer) -> str | None:
         else getattr(model_cfg, "path", None)
     )
     return os.fspath(path) if path else None
+
+
+def _trainer_target_uses_final_norm(trainer: DrafterBaseTrainer) -> bool:
+    target_model_path = _trainer_target_model_path(trainer)
+    if target_model_path and not target_uses_final_norm(target_model_path):
+        return False
+    backend = getattr(trainer, "backend", None)
+    target_cfg = getattr(backend, "target_model_config", None)
+    if target_cfg is not None:
+        hf_cfg = getattr(target_cfg, "hf_config", None)
+        if hf_cfg is not None and not target_uses_final_norm(hf_cfg):
+            return False
+        if not target_uses_final_norm(target_cfg):
+            return False
+    return True
 
 
 def _fill_if_missing(
@@ -3924,6 +3941,27 @@ def _rewrite_standalone_block_runtime_config(
                     "layer id must be non-negative."
                 )
 
+    target_final_norm = _trainer_target_uses_final_norm(trainer)
+    training_aux_hidden_state = (
+        training_config.get("aux_hidden_state")
+        or (
+            training_dflash_config.get("aux_hidden_state")
+            if isinstance(training_dflash_config, dict)
+            else None
+        )
+        or (
+            training_variant_config.get("aux_hidden_state")
+            if isinstance(training_variant_config, dict)
+            else None
+        )
+    )
+    if not target_final_norm:
+        training_config["aux_hidden_state"] = "block_input"
+        if isinstance(training_dflash_config, dict):
+            training_dflash_config["aux_hidden_state"] = "block_input"
+        if isinstance(training_variant_config, dict):
+            training_variant_config["aux_hidden_state"] = "block_input"
+
     training_config_path = os.path.join(checkpoint_path, "speco_training_config.json")
     DrafterBaseTrainer._atomic_json_dump(training_config, training_config_path)
 
@@ -4082,16 +4120,32 @@ def _rewrite_standalone_block_runtime_config(
         if "norm_topk_prob" in variant_config:
             variant_config["norm_topk_prob"] = norm_topk_prob
 
-    aux_hidden_state = (
-        runtime_config.get("aux_hidden_state")
-        or dflash_config.get("aux_hidden_state")
-        or (variant_config.get("aux_hidden_state") if variant_child_key else None)
-        or training_config.get("aux_hidden_state")
-    )
-    if aux_hidden_state is None:
-        target_model_path = _trainer_target_model_path(trainer)
-        if target_model_path and not target_uses_final_norm(target_model_path):
-            aux_hidden_state = "block_input"
+    aux_candidates = [
+        value
+        for value in (
+            runtime_config.get("aux_hidden_state"),
+            dflash_config.get("aux_hidden_state"),
+            variant_config.get("aux_hidden_state") if variant_child_key else None,
+            training_aux_hidden_state,
+        )
+        if value is not None
+    ]
+    if not target_final_norm:
+        # Standalone extraction for no-final-norm targets (e.g. Qwen4) always
+        # captures ``block_input`` features, so exported checkpoints must record
+        # ``block_input`` even when initialized or resumed from a source config
+        # carrying another mode (such as ``block_output``).
+        conflicting_aux = [value for value in aux_candidates if value != "block_input"]
+        if conflicting_aux:
+            logger.warning(
+                "Standalone export for no-final-norm target overrides source "
+                "aux_hidden_state=%r with 'block_input' to match the active "
+                "capture contract.",
+                conflicting_aux[0],
+            )
+        aux_hidden_state: Any = "block_input"
+    else:
+        aux_hidden_state = aux_candidates[0] if aux_candidates else None
     if aux_hidden_state is not None:
         runtime_config["aux_hidden_state"] = aux_hidden_state
         dflash_config["aux_hidden_state"] = aux_hidden_state
