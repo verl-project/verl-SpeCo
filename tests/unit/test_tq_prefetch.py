@@ -254,6 +254,59 @@ def test_process_prefetch_pool_shutdown_respects_deadline(monkeypatch):
     assert not source.has_running_work
 
 
+def test_process_prefetch_close_drains_pending_before_pool_terminate(monkeypatch):
+    from collections import deque
+    from threading import Condition, Event
+    from verl_speco.trainer.reference_batch_prefetch import (
+        ReferenceBatchPrefetchIterator,
+    )
+    from verl_speco.trainer.tq_sample_source import TQPrefetchIterator
+
+    seen = {}
+
+    class Result:
+        def __init__(self):
+            self.consumed = False
+
+        def get(self, timeout=None):
+            self.consumed = True
+            return {}
+
+        def cancel(self):
+            return True
+
+    class Pool:
+        _pool = [SimpleNamespace(is_alive=lambda: False)]
+
+        def terminate(self):
+            # The pool cache must be empty before CPython broadcasts its
+            # termination sentinels; drain left-over results first.
+            seen["pending"] = list(source._pending)
+            seen["active"] = source._active_result
+            seen["consumed"] = (leftover.consumed, active_result.consumed)
+
+        def join(self):
+            pass
+
+    leftover, active_result = Result(), Result()
+    stopped = SimpleNamespace(is_alive=lambda: False, join=lambda **kwargs: None)
+    source = ReferenceBatchPrefetchIterator.__new__(ReferenceBatchPrefetchIterator)
+    source.close_timeout, source.stop, source._condition = 1.0, Event(), Condition()
+    source._thread, source._pin_thread, source._executor = stopped, None, None
+    source._collector = stopped
+    source._pool, source._pending = Pool(), deque([(object(), leftover)])
+    source._active_result = active_result
+    source._pool_shutdown_thread, source._pool_shutdown_error = None, None
+    monkeypatch.setattr(TQPrefetchIterator, "close", lambda self, **kwargs: None)
+
+    source.close()
+
+    assert seen["pending"] == []
+    assert seen["active"] is None
+    assert seen["consumed"] == (True, True)
+    assert not source.has_running_work
+
+
 def command(index):
     key = f"k{index}"
     return {"kind": "batch", "plan_id": index, "global_keys": [key],

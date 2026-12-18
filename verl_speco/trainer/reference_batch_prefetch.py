@@ -38,6 +38,9 @@ _ATTEMPTS = 1
 _CLEANUP_AFTER_LOAD = True
 _MAX_BATCH_HOST_BYTES = 0
 logger = logging.getLogger(__name__)
+# Upper bound for draining outstanding prefetch results before the worker
+# pool is terminated; keeps a stuck batch from delaying shutdown.
+_POOL_DRAIN_TIMEOUT_SECONDS = 5.0
 
 
 def _initialize_worker(
@@ -419,6 +422,31 @@ class ReferenceBatchPrefetchIterator(StandalonePrefetchIterator):
             super().close(timeout=max(1e-9, deadline - time.monotonic()))
         except Exception as exc:
             error = exc
+        # Drain batches the collector left behind (e.g. after a worker error)
+        # so the pool's result cache is empty before terminate() broadcasts its
+        # sentinels. Otherwise CPython's Pool.terminate can assert that the
+        # result handler already exited while its cache is still non-empty.
+        # Bound the wait so a genuinely stuck batch is still cancelled by
+        # terminate() well inside the close deadline.
+        with self._condition:
+            leftovers = [pending for _, pending in getattr(self, "_pending", ())]
+            self._pending.clear()
+            active = getattr(self, "_active_result", None)
+            if active is not None:
+                leftovers.append(active)
+                self._active_result = None
+        drain_deadline = min(
+            deadline,
+            time.monotonic() + min(_POOL_DRAIN_TIMEOUT_SECONDS, self.close_timeout),
+        )
+        for pending in leftovers:
+            try:
+                pending.get(timeout=max(0.0, drain_deadline - time.monotonic()))
+            except BaseException:
+                try:
+                    pending.cancel()
+                except BaseException:
+                    pass
         if self._pool_shutdown_thread is None:
 
             def shutdown_pool():
