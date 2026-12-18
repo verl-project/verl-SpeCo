@@ -152,3 +152,28 @@ def test_quality_diagnostics_do_not_sync_above_debug() -> None:
         return calls
 
     assert run_at(logging.INFO) < run_at(logging.DEBUG)
+
+
+def test_sparse_eagle3_loss_bypasses_dense_soft_cross_entropy(monkeypatch) -> None:
+    import torch
+
+    from verl_speco.backends import eagle3_trainer_backend
+
+    backend, model, batch = _backend_and_inputs()
+    backend.config.rollout.drafter.training.use_logits = True
+    batch["target_logprobs"] = (
+        torch.tensor([[[-0.4, 1], [-1.1, 2]]], dtype=torch.float32)
+        .expand(1, batch["input_ids"].size(1), 2, 2)
+        .clone()
+    )
+    batch.pop("last_hidden_states")
+
+    def unexpected_dense_loss(*args, **kwargs):
+        pytest.fail("sparse distillation reached the dense soft loss")
+
+    monkeypatch.setattr(
+        eagle3_trainer_backend, "_masked_soft_cross_entropy", unexpected_dense_loss
+    )
+    result = backend.compute_loss(model, batch, 0)
+    assert result["local_num_tokens"] > 0
+    assert torch.isfinite(result["total_local_ploss"])
