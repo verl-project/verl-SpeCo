@@ -40,22 +40,33 @@ def _lookup(source: Any, key: str):
     return getattr(source, key, None)
 
 
-def _warn_once_if_scaling_is_ignored(source: Any, rope_parameters: Any) -> None:
-    """Warn when the config asks for RoPE scaling the DFlash draft cannot apply.
+def resolve_rope_parameters(source: Any) -> dict[str, Any]:
+    """Read the current or legacy spelling of a draft's RoPE configuration."""
+    parameters = _lookup(source, "rope_parameters") or _lookup(source, "rope_scaling")
+    if isinstance(parameters, Mapping):
+        parameters = dict(parameters)
+    elif hasattr(parameters, "__dict__"):
+        parameters = vars(parameters).copy()
+    else:
+        return {}
+    if "rope_type" not in parameters and "type" in parameters:
+        parameters["rope_type"] = parameters["type"]
+    return parameters
 
-    ``DFlashRotaryEmbedding`` takes only a base, so a target using yarn, linear
-    or llama3 scaling gets a draft whose rotary phase diverges from it past the
-    original context length. That is invisible for the same reason a defaulted
-    base is, so say it once per distinct ``rope_type``.
-    """
-    rope_type = _lookup(rope_parameters, "rope_type")
-    if rope_type is None:
-        rope_scaling = _lookup(source, "rope_scaling")
-        rope_type = _lookup(rope_scaling, "rope_type") or _lookup(rope_scaling, "type")
+
+def _warn_once_if_scaling_is_ignored(
+    rope_parameters: dict[str, Any], *, supports_yarn: bool
+) -> None:
+    """Report scaling types that this draft path will not apply."""
+    rope_type = rope_parameters.get("rope_type")
     if rope_type is None:
         return
     rope_type = str(rope_type)
-    if rope_type in _UNSCALED_ROPE_TYPES or rope_type in _WARNED_ROPE_TYPES:
+    if (
+        rope_type in _UNSCALED_ROPE_TYPES
+        or rope_type in _WARNED_ROPE_TYPES
+        or (rope_type == "yarn" and supports_yarn)
+    ):
         return
     _WARNED_ROPE_TYPES.add(rope_type)
     logger.warning(
@@ -66,7 +77,9 @@ def _warn_once_if_scaling_is_ignored(source: Any, rope_parameters: Any) -> None:
     )
 
 
-def resolve_rope_theta(source: Any, default: float = DEFAULT_ROPE_THETA) -> float:
+def resolve_rope_theta(
+    source: Any, default: float = DEFAULT_ROPE_THETA, *, supports_yarn: bool = False
+) -> float:
     """Resolve the RoPE base from a config that may nest it under ``rope_parameters``.
 
     transformers 5 moved the RoPE base out of a top-level ``rope_theta`` and into
@@ -81,12 +94,13 @@ def resolve_rope_theta(source: Any, default: float = DEFAULT_ROPE_THETA) -> floa
     Args:
         source: A config object or a raw config mapping.
         default: RoPE base to use when neither spelling carries one.
+        supports_yarn: Whether the caller also applies the declared YaRN scaling.
 
     Returns:
         float: The resolved RoPE base.
     """
-    rope_parameters = _lookup(source, "rope_parameters")
-    _warn_once_if_scaling_is_ignored(source, rope_parameters)
+    rope_parameters = resolve_rope_parameters(source)
+    _warn_once_if_scaling_is_ignored(rope_parameters, supports_yarn=supports_yarn)
     top_level = _lookup(source, "rope_theta")
     if top_level is not None:
         return float(top_level)
@@ -131,9 +145,26 @@ class DFlashConfig(PretrainedConfig):
         tie_word_embeddings: bool = False,
         **kwargs,
     ):
-        # Transformers can validate YaRN settings during base initialization.
         self.max_position_embeddings = max_position_embeddings
+        # Keep the draft's RoPE payload for validation against its own head
+        # geometry. Transformers' config initialization also normalizes RoPE.
+        rope_parameters = resolve_rope_parameters(
+            {
+                "rope_parameters": kwargs.pop("rope_parameters", None),
+                "rope_scaling": kwargs.pop("rope_scaling", None),
+            }
+        )
+        if (
+            rope_parameters.get("rope_type") == "yarn"
+            and "original_max_position_embeddings" not in rope_parameters
+        ):
+            # Match Transformers' legacy scaling default so old configs still
+            # load and save instead of failing validation.
+            rope_parameters["original_max_position_embeddings"] = int(
+                max_position_embeddings
+            )
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
+        self.rope_parameters = rope_parameters
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
         self.num_hidden_layers = num_hidden_layers
@@ -147,7 +178,8 @@ class DFlashConfig(PretrainedConfig):
         # attribute, but accept the transformers-5 ``rope_parameters`` spelling
         # the released checkpoints use.
         self.rope_theta = resolve_rope_theta(
-            {"rope_theta": rope_theta, "rope_parameters": kwargs.get("rope_parameters")}
+            {"rope_theta": rope_theta, "rope_parameters": self.rope_parameters},
+            supports_yarn=True,
         )
         self.num_target_layers = num_target_layers
         self.num_context_layers = num_context_layers
