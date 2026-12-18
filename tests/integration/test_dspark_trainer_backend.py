@@ -212,6 +212,7 @@ def _small_dspark_training_model(
     confidence_head_alpha: float = 0.0,
     ce_target_source: str = "labels",
     confidence_target_mode: str = "greedy",
+    rar_config: dict | None = None,
 ):
     config = DSparkConfig(
         hidden_size=8,
@@ -251,6 +252,7 @@ def _small_dspark_training_model(
         confidence_head_alpha=confidence_head_alpha,
         ce_target_source=ce_target_source,
         confidence_target_mode=confidence_target_mode,
+        rar_config=rar_config,
     )
 
 
@@ -283,6 +285,85 @@ def test_dspark_default_loss_weights_match_deepspec():
 def test_dspark_rejects_unknown_distribution_loss_implementation():
     with pytest.raises(ValueError, match="auto, fused, eager"):
         _small_dspark_training_model(distribution_loss_impl="unknown")
+
+
+def test_rar_label_mask_accepts_prompt_boundary_and_drops_masked_label():
+    anchors = torch.tensor([[2, 3]])
+    seq_len = 6
+    # Prompt occupies [0, 3). Anchor 2 is the last prompt token; its first
+    # DSpark label (anchor + 1) is the first response token, so it is valid.
+    loss_mask = torch.tensor([[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]])
+    mask = DSparkTrainingModel._rar_anchor_first_label_mask(
+        None,
+        anchor_positions=anchors,
+        seq_len=seq_len,
+        label_mask=loss_mask,
+        next_token_loss_mask=None,
+    )
+    assert mask.tolist() == [[True, True]]
+    masked = loss_mask.clone()
+    masked[0, 3] = 0.0
+    mask = DSparkTrainingModel._rar_anchor_first_label_mask(
+        None,
+        anchor_positions=anchors,
+        seq_len=seq_len,
+        label_mask=masked,
+        next_token_loss_mask=None,
+    )
+    assert mask.tolist() == [[False, True]]
+    # Aligned next-token labels read the mask at the anchor itself.
+    next_mask = torch.tensor([[0.0, 0.0, 1.0, 1.0, 1.0, 1.0]])
+    mask = DSparkTrainingModel._rar_anchor_first_label_mask(
+        None,
+        anchor_positions=anchors,
+        seq_len=seq_len,
+        label_mask=loss_mask,
+        next_token_loss_mask=next_mask,
+    )
+    assert mask.tolist() == [[True, True]]
+    next_mask[0, 2] = 0.0
+    mask = DSparkTrainingModel._rar_anchor_first_label_mask(
+        None,
+        anchor_positions=anchors,
+        seq_len=seq_len,
+        label_mask=loss_mask,
+        next_token_loss_mask=next_mask,
+    )
+    assert mask.tolist() == [[False, True]]
+
+
+def test_rar_mixed_ignores_out_of_context_uniform_anchors(monkeypatch):
+    model = _small_dspark_training_model(
+        block_size=2,
+        l1_loss_alpha=0.0,
+        rar_config={
+            "enable": True,
+            "anchor_planner": "mixed",
+            "random_anchor_ratio": 0.5,
+        },
+    )
+    seq_len = 6
+    monkeypatch.setattr(
+        model,
+        "_sample_anchor_positions",
+        lambda *args, **kwargs: (
+            torch.tensor([[0, seq_len]]),
+            torch.tensor([[False, True]]),
+        ),
+    )
+    plan = torch.full((1, seq_len, 3), -1, dtype=torch.long)
+    plan[0, 2] = torch.tensor([1, 1, 0])
+    loss, *_, diagnostics = model(
+        input_ids=torch.arange(seq_len).unsqueeze(0) % 31,
+        hidden_states_list=[torch.randn(1, seq_len, 8) for _ in range(2)],
+        loss_mask=torch.ones(1, seq_len),
+        lm_head_weight=torch.randn(32, 8),
+        opd_trace=plan,
+    )
+    assert torch.isfinite(loss)
+    assert int(diagnostics["rar_anchor_total"]) == 1
+    assert int(diagnostics["rar_anchors_from_trace"]) == 1
+    assert int(diagnostics["rar_anchors_random"]) == 0
 
 
 def test_dspark_forced_fused_loss_fails_closed_on_cpu():
