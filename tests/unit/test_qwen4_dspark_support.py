@@ -727,3 +727,28 @@ def test_qwen4_standalone_launcher_sets_block_input_aux_hidden_state(tmp_path):
 
     q3_spec = _spec_cfg(qwen3_dir, (0, 8, 16, 24, 32), (1, 9, 17, 25, 33))
     assert "aux_hidden_state" not in q3_spec["draft_model_config"]["hf_config"]
+
+
+def test_target_head_falls_back_only_for_absent_keys(tmp_path):
+    import torch
+    from safetensors import SafetensorError
+    from safetensors.torch import save_file
+
+    from verl_speco.models.target.target_head import TargetHead
+
+    embedding = torch.arange(32, dtype=torch.float32).view(8, 4)
+    key = "model.embed_tokens.weight"
+    save_file({key: embedding}, tmp_path / "model.safetensors")
+    head = TargetHead.from_pretrained(str(tmp_path))
+    torch.testing.assert_close(head.fc.weight, embedding)
+
+    # Once an index names a head shard, an unreadable shard must fail closed.
+    weight_map = {"lm_head.weight": "head.safetensors", key: "model.safetensors"}
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": weight_map}), encoding="utf-8"
+    )
+    with pytest.raises(FileNotFoundError):
+        TargetHead.from_pretrained(str(tmp_path))
+    (tmp_path / "head.safetensors").write_bytes(b"corrupt")
+    with pytest.raises(SafetensorError):
+        TargetHead.from_pretrained(str(tmp_path))

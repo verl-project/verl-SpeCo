@@ -479,7 +479,9 @@ def test_separate_async_exports_head_from_same_snapshot_as_hidden_states(monkeyp
     trainer._first_non_null = SpecoRayPPOTrainer._first_non_null
     trainer._speco_rollout_idle_worker_enabled = lambda: False
 
-    def start(self, training_plan):
+    def start(self, training_plan, *, history_capture, capture_metrics):
+        assert not history_capture
+        assert capture_metrics is None
         assert self._speco_v1_opd_head_version == self.global_steps
         assert self._speco_v1_opd_head_payload == "head"
         return "head"
@@ -492,6 +494,39 @@ def test_separate_async_exports_head_from_same_snapshot_as_hidden_states(monkeyp
     assert trainer._speco_start_target_lm_head_weight_sync(None) == "head"
     assert trainer.actor_rollout_wg.policy == 1
     assert seen == [("save", 1), "export", ("clear", 1)]
+
+
+def test_v1_rollout_history_capture_forwards_teacher_head_options(monkeypatch):
+    trainer = SpecoV1Mixin()
+    trainer.config = config()
+    training = trainer.config.actor_rollout_ref.rollout.drafter.training
+    training.drafter_opd.enable = False
+    training.collect_hidden_states_from_rollout = True
+    trainer._speco_dspark_history_enabled = lambda: True
+    trainer._speco_drafter_training_config = lambda: training
+    pending = object()
+
+    def start(self, training_plan, *, history_capture, capture_metrics):
+        assert self is trainer
+        assert training_plan is None
+        assert history_capture
+        capture_metrics["drafter/history_head_rotated_versions"] = 1
+        return {}, pending
+
+    def finish(handle):
+        assert handle is pending
+        return {"drafter/target_lm_head_synced": 1}
+
+    monkeypatch.setattr(
+        SpecoRayPPOTrainer, "_speco_start_target_lm_head_weight_sync", start
+    )
+    monkeypatch.setattr(
+        trainer, "_speco_finish_target_lm_head_weight_sync", finish, raising=False
+    )
+    assert SpecoRayPPOTrainer._speco_capture_dspark_history_head(trainer) == {
+        "drafter/target_lm_head_synced": 1,
+        "drafter/history_head_rotated_versions": 1,
+    }
 
 
 @pytest.mark.parametrize("mode", ["sync", "colocate_async", "separate_async"])

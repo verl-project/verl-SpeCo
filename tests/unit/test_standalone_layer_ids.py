@@ -17,7 +17,9 @@ import pytest
 from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
 
 
-@pytest.mark.parametrize("algorithm", ["DSPARK", "DFLASH", "DFLASH2", "DOMINO"])
+@pytest.mark.parametrize(
+    "algorithm", ["DSPARK", "DFLASH", "DFLASH2", "DOMINO", "LILICORR"]
+)
 def test_dflash_family_maps_decoder_ids_to_vllm_output_ids(algorithm) -> None:
     assert normalize_standalone_layer_ids(algorithm, [0, 8, 16], None) == (
         (0, 8, 16),

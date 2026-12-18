@@ -297,9 +297,10 @@ def _load_checkpoint_tensor(model_path: str, key: str) -> torch.Tensor:
             if ckpt_file.endswith(".safetensors"):
                 with safe_open(ckpt_file, framework="pt", device="cpu") as f:
                     return f.get_tensor(resolved_key)
-            return torch.load(ckpt_file, map_location="cpu", weights_only=True)[
-                resolved_key
-            ]
+            shard = torch.load(ckpt_file, map_location="cpu", weights_only=True)
+            if resolved_key not in shard:
+                raise ValueError(f"Indexed tensor {resolved_key!r} missing from {ckpt_file}")
+            return shard[resolved_key]
         raise KeyError(
             f"Tensor {key!r} is not present in any checkpoint index for {model_path}"
         )
@@ -310,9 +311,7 @@ def _load_checkpoint_tensor(model_path: str, key: str) -> torch.Tensor:
             resolved_key = resolve_checkpoint_key(key, f.keys())
             if resolved_key is not None:
                 return f.get_tensor(resolved_key)
-            # Preserve the native safetensors error (and message) when neither
-            # the requested key nor a valid alias is present.
-            return f.get_tensor(key)
+            raise KeyError(f"Tensor {key!r} is not present in {safetensors_path}")
 
     pytorch_path = os.path.join(model_path, "pytorch_model.bin")
     if os.path.exists(pytorch_path):

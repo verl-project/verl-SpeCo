@@ -37,7 +37,10 @@ from verl_speco.models.auto import (
     AutoEagle3DraftModel,
     eagle3_draft_config_from_target,
 )
-from verl_speco.models.eagle.llama_eagle import resolve_eagle3_num_aux_hidden_states
+from verl_speco.models.eagle.llama_eagle import (
+    resolve_eagle3_num_aux_hidden_states,
+    validate_eagle3_attention_backend_ttt,
+)
 from verl_speco.models.target.target_head import TargetHead
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 
@@ -796,6 +799,12 @@ class Eagle3TrainerBackend:
             drafter_config.draft_vocab_size = drafter_config.vocab_size
         if not hasattr(drafter_config, "target_hidden_size"):
             drafter_config.target_hidden_size = target_hf_config.hidden_size
+        requested_attention_backend = str(
+            training_cfg.get("eagle3_attention_backend", "auto")
+        )
+        ttt_length = int(training_cfg.get("ttt_length", 1))
+        validate_eagle3_attention_backend_ttt(requested_attention_backend, ttt_length)
+        drafter_config.attention_backend = requested_attention_backend
 
         self.vocab_size = drafter_config.vocab_size
 

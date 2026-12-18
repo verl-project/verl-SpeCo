@@ -1003,3 +1003,22 @@ def test_default_rope_type_is_not_warned_about(caplog) -> None:
             {"rope_parameters": {"rope_theta": 1e7, "rope_type": "default"}}
         )
     assert caplog.text == ""
+
+
+def test_dflash2_pretrained_roundtrip_preserves_codebooks(tmp_path):
+    torch = pytest.importorskip("torch")
+    from verl_speco.models.dflash2 import DFlash2DraftModel
+
+    model = DFlash2DraftModel(_tiny_dflash2_config())
+    with torch.no_grad():
+        model.candidate_selector.predecessor_codebook.weight.fill_(0.375)
+        model.candidate_selector.successor_codebook.weight.fill_(-0.25)
+    model.save_pretrained(tmp_path)
+    loaded, info = DFlash2DraftModel.from_pretrained(tmp_path, output_loading_info=True)
+    assert not info["missing_keys"]
+    assert not info["unexpected_keys"]
+    for name in ("predecessor_codebook", "successor_codebook"):
+        torch.testing.assert_close(
+            getattr(loaded.candidate_selector, name).weight,
+            getattr(model.candidate_selector, name).weight,
+        )

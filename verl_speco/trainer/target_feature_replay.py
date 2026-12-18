@@ -492,7 +492,14 @@ def feature_from_vllm_payload(
         )
 
     algorithm = str(feature_config.algorithm).strip().upper()
-    if algorithm not in {"EAGLE3", "DFLASH", "DFLASH2", "DSPARK", "DSV4_DSPARK"}:
+    if algorithm not in {
+        "EAGLE3",
+        "DFLASH",
+        "DFLASH2",
+        "DSPARK",
+        "DSV4_DSPARK",
+        "LILICORR",
+    }:
         raise ValueError(f"Unsupported vLLM feature algorithm {algorithm!r}")
     configured_vllm_ids = (
         feature_config.vllm_aux_hidden_state_layer_ids
@@ -760,6 +767,7 @@ class TargetFeatureReplayer:
             "DFLASH2",
             "DSPARK",
             "DSV4_DSPARK",
+            "LILICORR",
         }:
             raise ValueError(
                 f"Token replay does not support drafter algorithm {self.algorithm!r}"

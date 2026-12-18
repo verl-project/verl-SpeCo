@@ -40,6 +40,9 @@ import torch.nn as nn
 from verl_speco.backends.eagle3_trainer_backend import Eagle3TrainerBackend
 from verl_speco.models.peagle import LlamaForCausalLMPeagle, PeagleConfig
 from verl_speco.models.peagle.cod_sampling import generate_cod_sample_indices
+from verl_speco.models.peagle.configuration_peagle import (
+    normalize_peagle_attention_backend,
+)
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 from verl.utils.device import get_device_name
 from verl.utils.fsdp_utils import get_device_id
@@ -56,6 +59,19 @@ _TARGET_CONFIG_DROP_KEYS = (
     "_name_or_path",
     "torch_dtype",
     "tie_word_embeddings",
+    # Passed explicitly by _build_draft_config; drop target-side copies so a
+    # target config carrying any of these fields cannot trigger duplicate kwargs.
+    "attention_backend",
+    "num_draft_layers",
+    "target_hidden_size",
+    "num_aux_hidden_states",
+    "draft_vocab_size",
+    "num_depths",
+    "down_sample_ratio",
+    "down_sample_ratio_min",
+    "mask_token_id",
+    "fc_norm",
+    "parallel_drafting",
 )
 
 
@@ -247,7 +263,11 @@ class PEagleTrainerBackend(Eagle3TrainerBackend):
             os.path.join(spec_model_path, "config.json") if spec_model_path else None
         )
         if config_path and os.path.exists(config_path):
-            return PeagleConfig.from_pretrained(spec_model_path)
+            config = PeagleConfig.from_pretrained(spec_model_path)
+            config.attention_backend = normalize_peagle_attention_backend(
+                self._training_cfg().get("peagle_attention_backend", "auto")
+            )
+            return config
 
         training_cfg = self._training_cfg()
         cfg_dict = target_hf_config.to_dict()
@@ -270,6 +290,7 @@ class PEagleTrainerBackend(Eagle3TrainerBackend):
             ),
             mask_token_id=training_cfg.get("peagle_mask_token_id", None),
             fc_norm=bool(training_cfg.get("peagle_fc_norm", False)),
+            attention_backend=str(training_cfg.get("peagle_attention_backend", "auto")),
             parallel_drafting=True,
             **cfg_dict,
         )

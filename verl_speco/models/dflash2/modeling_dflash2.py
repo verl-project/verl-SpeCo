@@ -13,6 +13,8 @@
 # limitations under the License.
 from __future__ import annotations
 
+import re
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -288,6 +290,17 @@ class DFlash2DraftModel(DFlashDraftModel):
         "candidate_selector.predecessor_codebook.weight",
         "candidate_selector.successor_codebook.weight",
     )
+
+    @classmethod
+    def from_pretrained(cls, *args, key_mapping=None, **kwargs):
+        """Map serving codebooks back to embedding weights on standard HF loads."""
+        mapping = {
+            rf"^{re.escape(key.removesuffix('.weight'))}$": key
+            for key in cls._EXPORT_CODEBOOK_WEIGHT_SUFFIXES
+        }
+        if key_mapping:
+            mapping.update(key_mapping)
+        return super().from_pretrained(*args, key_mapping=mapping, **kwargs)
 
     def save_pretrained(
         self,
