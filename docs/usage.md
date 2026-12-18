@@ -906,6 +906,8 @@ Keep unresolved journals for fencing/reconciliation before reusing their paths.
 
 ## Configuration
 
+See [decoder activation checkpointing](dflash_decoder_checkpointing.md) to control decoder activation memory for DFlash, DFlash2, DSpark, and Domino.
+
 SPECO-specific options live under:
 
 ```text

@@ -20,6 +20,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from huggingface_hub import snapshot_download
 from safetensors import safe_open
+from torch.utils.checkpoint import checkpoint
 from transformers import PretrainedConfig, PreTrainedModel
 
 from ..eagle.base import resolve_embedding_key
@@ -347,13 +348,49 @@ class DFlashDraftModel(PreTrainedModel):
     """DFlash draft model with target-context feature injection."""
 
     config_class = DFlashConfig
+    supports_gradient_checkpointing = True
     _no_split_modules = ["DFlashDecoderLayer"]
     _tied_weights_keys: list[str] = []
     all_tied_weights_keys: list[str] = []
 
+    def gradient_checkpointing_enable(
+        self,
+        gradient_checkpointing_kwargs: dict | None = None,
+        every_n_layers: int = 1,
+        offload: bool = False,
+    ) -> None:
+        """Recompute DFlash decoder layers during backward.
+
+        The ``every_n_layers``/``offload`` parameters mirror newer transformers
+        signatures so callers keep working across versions; only the plain
+        all-layers, on-device variant is implemented here.
+        """
+        if not self.supports_gradient_checkpointing:
+            raise ValueError(f"{type(self).__name__} has a separate decoder")
+        options = dict(gradient_checkpointing_kwargs or {})
+        if options.pop("use_reentrant", False) is not False:
+            raise ValueError(
+                "DFlashDraftModel decoder checkpointing requires use_reentrant=False"
+            )
+        if options:
+            raise ValueError(
+                "DFlashDraftModel decoder checkpointing does not accept extra "
+                f"checkpoint kwargs: {sorted(options)}"
+            )
+        if every_n_layers != 1 or offload:
+            raise ValueError(
+                "DFlashDraftModel decoder checkpointing does not support "
+                "every_n_layers or offload"
+            )
+        self.gradient_checkpointing = True
+
+    def gradient_checkpointing_disable(self) -> None:
+        self.gradient_checkpointing = False
+
     def __init__(self, config: PretrainedConfig):
         super().__init__(config)
         self.config = config
+        self.gradient_checkpointing = False
         self.hidden_size = config.hidden_size
         self.num_layers = config.num_hidden_layers
         target_num_hidden = int(
@@ -435,9 +472,11 @@ class DFlashDraftModel(PreTrainedModel):
         dense_masks = (
             dense_attention_mask if isinstance(dense_attention_mask, list) else None
         )
+        checkpoint_layers = (
+            self.gradient_checkpointing and self.training and torch.is_grad_enabled()
+        )
         for index, layer in enumerate(self.layers):
-            draft_hidden = layer(
-                draft_hidden=draft_hidden,
+            layer_kwargs = dict(
                 context_hidden=context_feature,
                 draft_position_ids=draft_position_ids,
                 context_position_ids=context_position_ids,
@@ -450,6 +489,15 @@ class DFlashDraftModel(PreTrainedModel):
                     else dense_attention_mask
                 ),
             )
+            if checkpoint_layers:
+                draft_hidden = checkpoint(
+                    layer,
+                    draft_hidden,
+                    use_reentrant=False,
+                    **layer_kwargs,
+                )
+            else:
+                draft_hidden = layer(draft_hidden=draft_hidden, **layer_kwargs)
         return self.norm(draft_hidden)
 
     def freeze_embedding(self) -> None:
