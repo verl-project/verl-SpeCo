@@ -48,6 +48,11 @@ _HASH_SAMPLE_COUNT = 6
 
 def producer_data_recipe(config: Mapping[str, Any]) -> dict[str, Any]:
     """Capture Producer settings that alter selected tokens or sample admission."""
+    epoch_identity = config.get("_prepared_epoch_identity")
+    if epoch_identity:
+        # Prepared requests own their tokens/masks. Their schedule identity
+        # includes the dataset, seed, epochs, budget, topology and in_order.
+        return {"version": 2, "epoch_pipeline_identity": str(epoch_identity)}
     defaults = {
         "max_sequence_length": 8192,
         "max_feature_length": 512,
@@ -724,6 +729,8 @@ def save_standalone_resume(
                 "epoch": epoch,
                 "batch_index": batch_index,
             }
+            if "epoch_plan" in data_progress:
+                progress_metadata["epoch_plan"] = data_progress["epoch_plan"]
             read_errors = data_progress.get("read_errors")
             if read_errors is not None:
                 progress_metadata["read_errors"] = int(read_errors)

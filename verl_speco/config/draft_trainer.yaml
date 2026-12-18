@@ -79,7 +79,19 @@ actor_rollout_ref:
         # Explicit feature/sequence/training-window limits still apply.
         preserve_prompt_hidden_states: true
         max_steps: 1000
+        # Opt-in standalone prepared-data mode; explicit max_steps is mutually exclusive.
+        num_epochs: null
+        max_packed_tokens: null
+        in_order: true
+        prepared_metadata: null
+        prepared_cache_dir: null
+        prepare_tokenizer_path: null
+        prepare_num_workers: 8
+        prepare_trust_remote_code: false
+        prepare_token_config: {}
         save_interval_steps: 100
+        # Save on the last global batch of every N epochs; 0 disables.
+        save_interval_epochs: 0
         # Separate trainable-parameter export; zero disables, never a resume checkpoint.
         trainable_snapshot_interval_steps: 0
         # Logical trainable tensor bytes per snapshot; zero disables this limit.
