@@ -674,3 +674,84 @@ def test_is_mrope_config_uses_selected_layer_type() -> None:
     )
     assert is_mrope_config(target) is True
     assert is_mrope_config(target.get_text_config()) is True
+
+
+def test_strip_mrope_config_preserves_selected_scaling_without_theta() -> None:
+    config = {
+        "rope_parameters": {
+            "full_attention": {"rope_type": "linear", "factor": 2.0},
+            "sliding_attention": {
+                "rope_type": "mrope",
+                "mrope_section": [1, 1, 1],
+            },
+        }
+    }
+    assert resolve_rope_config(config) == (
+        10000.0,
+        {"rope_type": "linear", "factor": 2.0},
+    )
+
+    stripped = strip_mrope_config(dict(config))
+
+    assert stripped == {
+        "rope_parameters": {"rope_type": "linear", "factor": 2.0}
+    }
+    assert resolve_rope_config(stripped) == (
+        10000.0,
+        {"rope_type": "linear", "factor": 2.0},
+    )
+
+
+def test_peagle_config_pre_resolves_rope_before_parent_init(monkeypatch) -> None:
+    from transformers import LlamaConfig
+
+    from verl_speco.models.peagle.configuration_peagle import PeagleConfig
+
+    original_init = LlamaConfig.__init__
+
+    def v4_like_init(self, *args, **kwargs):
+        rope_scaling = kwargs.get("rope_scaling")
+        if (
+            isinstance(rope_scaling, dict)
+            and "rope_type" not in rope_scaling
+            and "type" not in rope_scaling
+        ):
+            raise KeyError("rope_type")
+        original_init(self, *args, **kwargs)
+        # Simulate transformers 4.x injecting its default top-level rope_theta.
+        self.rope_theta = 10000.0
+
+    monkeypatch.setattr(LlamaConfig, "__init__", v4_like_init)
+    base_kwargs = {
+        "hidden_size": 8,
+        "intermediate_size": 16,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "num_hidden_layers": 1,
+        "vocab_size": 32,
+        "max_position_embeddings": 128,
+    }
+
+    from_parameters = PeagleConfig(
+        **base_kwargs,
+        rope_parameters={"rope_theta": 1_000_000.0},
+    )
+    assert from_parameters.rope_theta == pytest.approx(1_000_000.0)
+    assert from_parameters.rope_parameters == {
+        "rope_type": "default",
+        "rope_theta": 1_000_000.0,
+    }
+
+    from_nested_scaling = PeagleConfig(
+        **base_kwargs,
+        rope_scaling={
+            "full_attention": {
+                "rope_type": "linear",
+                "factor": 2.0,
+                "rope_theta": 2_000_000.0,
+            }
+        },
+    )
+    assert from_nested_scaling.rope_theta == pytest.approx(2_000_000.0)
+    assert from_nested_scaling.rope_parameters["rope_type"] == "linear"
+    assert from_nested_scaling.rope_parameters["factor"] == pytest.approx(2.0)

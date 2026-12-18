@@ -75,19 +75,22 @@ class PeagleConfig(LlamaConfig):
         }
         if rope_fields and is_mrope_config(rope_fields):
             strip_mrope_config(rope_fields)
-        kwargs.update(rope_fields)
-        super().__init__(**kwargs)
-        self.attention_backend = normalize_peagle_attention_backend(attention_backend)
-        rope_base, rope_scaling = resolve_rope_config(self)
-        self.rope_theta = rope_base
+        # Resolve raw fields before LlamaConfig.__init__: transformers 4.x
+        # injects a default top-level rope_theta and validates rope_scaling
+        # eagerly during parent initialization, which would either mask a v5
+        # rope_parameters base or reject nested layer-type blocks.
+        rope_base, rope_scaling = resolve_rope_config(rope_fields)
         scaling = dict(rope_scaling or {})
         scaling_type = scaling.get("rope_type") or scaling.get("type")
         if scaling_type is None or not str(scaling_type).strip():
             scaling["rope_type"] = "default"
         else:
             scaling.setdefault("rope_type", str(scaling_type))
-        # Flatten v5/nested/base-only RoPE into the schema consumed by
-        # transformers' LlamaRotaryEmbedding.
+        super().__init__(**kwargs)
+        self.attention_backend = normalize_peagle_attention_backend(attention_backend)
+        # Flatten v4/v5/nested/base-only RoPE into the schemas consumed by
+        # transformers 4.x and 5.x LlamaRotaryEmbedding.
+        self.rope_theta = rope_base
         self.rope_scaling = scaling
         self.rope_parameters = {**scaling, "rope_theta": rope_base}
         self.num_draft_layers = int(num_draft_layers)

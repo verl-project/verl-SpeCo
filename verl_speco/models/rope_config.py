@@ -268,19 +268,18 @@ def strip_mrope_config(config: dict[str, Any]) -> dict[str, Any]:
     config.pop("rope_scaling", None)
     for key in ("mrope_section", "mrope_interleaved"):
         config.pop(key, None)
-    if base is not None:
-        if config.get("rope_theta") is not None:
-            config["rope_theta"] = float(base)
-        if (
-            selected_scaling is not None
-            and selected_scaling.get("rope_type") != "mrope"
-        ):
-            flattened = dict(selected_scaling)
+    if base is not None and config.get("rope_theta") is not None:
+        config["rope_theta"] = float(base)
+    if selected_scaling is not None and selected_scaling.get("rope_type") != "mrope":
+        flattened = dict(selected_scaling)
+        for key in ("mrope_section", "mrope_interleaved"):
+            flattened.pop(key, None)
+        if base is not None:
             flattened["rope_theta"] = float(base)
-            config["rope_parameters"] = flattened
-        else:
-            config["rope_parameters"] = {
-                "rope_theta": float(base),
-                "rope_type": "default",
-            }
+        config["rope_parameters"] = flattened
+    elif base is not None:
+        config["rope_parameters"] = {
+            "rope_theta": float(base),
+            "rope_type": "default",
+        }
     return config
