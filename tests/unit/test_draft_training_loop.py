@@ -27,6 +27,8 @@ from omegaconf import OmegaConf  # noqa: E402
 
 from verl_speco.trainer.base_trainer import DrafterBaseTrainer  # noqa: E402
 from verl_speco.trainer.draft_training_loop import (  # noqa: E402
+    _active_loss_recipe,
+    _active_runtime_metadata,
     _assert_standalone_layer_migration,
     _build_backend,
     _build_standalone_tracking,
@@ -1103,6 +1105,823 @@ def test_standalone_dspark_checkpoint_preserves_source_runtime_config(tmp_path):
     assert saved_training_config == training_config
 
 
+_DSPARK_RECIPE = {
+    "l1_loss_alpha": 0.45,
+    "ce_loss_alpha": 0.0,
+    "loss_decay_gamma": 4.0,
+}
+_DSPARK_RECIPE_KEYS = tuple(_DSPARK_RECIPE)
+_GAMMA_RECIPE = {"loss_decay_gamma": 4.0}
+_GAMMA_RECIPE_KEYS = ("loss_decay_gamma",)
+
+
+@pytest.mark.parametrize(
+    "wrapper_attrs",
+    [
+        (),
+        ("module",),
+        ("draft_model",),
+        ("_orig_mod",),
+        ("module", "_orig_mod"),
+        ("_orig_mod", "draft_model"),
+        ("module", "draft_model"),
+    ],
+)
+def test_active_loss_recipe_unwraps_supported_training_containers(wrapper_attrs):
+    model = SimpleNamespace(**_DSPARK_RECIPE)
+    for attr in reversed(wrapper_attrs):
+        model = SimpleNamespace(**{attr: model})
+
+    assert _active_loss_recipe(model, _DSPARK_RECIPE_KEYS) == _DSPARK_RECIPE
+
+
+def test_active_loss_recipe_ignores_partial_and_cyclic_containers():
+    complete = SimpleNamespace(**_DSPARK_RECIPE)
+    partial = SimpleNamespace(ce_loss_alpha=0.25)
+    partial.draft_model = complete
+    partial.module = partial
+
+    assert _active_loss_recipe(partial, _DSPARK_RECIPE_KEYS) == _DSPARK_RECIPE
+
+
+def test_active_loss_recipe_rejects_conflicting_complete_recipes():
+    model = SimpleNamespace(
+        module=SimpleNamespace(**_DSPARK_RECIPE),
+        _orig_mod=SimpleNamespace(
+            **{**_DSPARK_RECIPE, "loss_decay_gamma": 5.0}
+        ),
+    )
+
+    with pytest.raises(ValueError, match="conflicting loss recipes"):
+        _active_loss_recipe(model, _DSPARK_RECIPE_KEYS)
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    [float("nan"), float("inf"), float("-inf"), True, "invalid", object()],
+)
+def test_active_loss_recipe_rejects_non_finite_or_non_numeric_values(invalid_value):
+    recipe = {**_DSPARK_RECIPE, "loss_decay_gamma": invalid_value}
+
+    with pytest.raises(ValueError, match="finite number"):
+        _active_loss_recipe(SimpleNamespace(**recipe), _DSPARK_RECIPE_KEYS)
+
+
+@pytest.mark.parametrize("key", ["ce_loss_alpha", "l1_loss_alpha"])
+def test_active_loss_recipe_rejects_negative_weight(key):
+    recipe = {**_DSPARK_RECIPE, key: -0.1}
+
+    with pytest.raises(ValueError, match="non-negative"):
+        _active_loss_recipe(SimpleNamespace(**recipe), _DSPARK_RECIPE_KEYS)
+
+
+def test_active_loss_recipe_preserves_negative_gamma_compatibility():
+    recipe = {**_DSPARK_RECIPE, "loss_decay_gamma": -1.0}
+
+    assert _active_loss_recipe(SimpleNamespace(**recipe), _DSPARK_RECIPE_KEYS) == recipe
+
+
+def test_active_loss_recipe_preserves_explicit_zero_values():
+    recipe = {"ce_loss_alpha": 0.0, "l1_loss_alpha": 0.0, "loss_decay_gamma": 0.0}
+
+    assert _active_loss_recipe(SimpleNamespace(**recipe), _DSPARK_RECIPE_KEYS) == recipe
+
+
+def test_active_loss_recipe_normalizes_numeric_strings():
+    recipe = {
+        "ce_loss_alpha": "0",
+        "l1_loss_alpha": "0.45",
+        "loss_decay_gamma": "-1.0",
+    }
+
+    assert _active_loss_recipe(SimpleNamespace(**recipe), _DSPARK_RECIPE_KEYS) == {
+        "ce_loss_alpha": 0.0,
+        "l1_loss_alpha": 0.45,
+        "loss_decay_gamma": -1.0,
+    }
+
+
+def test_active_runtime_metadata_unwraps_nested_containers():
+    model = SimpleNamespace(
+        module=SimpleNamespace(
+            block_size=7,
+            draft_model=SimpleNamespace(num_anchors=32),
+        )
+    )
+
+    assert _active_runtime_metadata(model, ("block_size", "num_anchors")) == {
+        "block_size": 7,
+        "num_anchors": 32,
+    }
+
+
+def test_active_runtime_metadata_rejects_conflicting_wrappers():
+    model = SimpleNamespace(
+        block_size=7,
+        module=SimpleNamespace(block_size=8, num_anchors=32),
+    )
+
+    with pytest.raises(ValueError, match="conflicting block_size"):
+        _active_runtime_metadata(model, ("block_size", "num_anchors"))
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    [7.5, True, "seven", object(), float("nan"), float("inf")],
+)
+def test_active_runtime_metadata_rejects_non_integer_values(invalid_value):
+    model = SimpleNamespace(block_size=invalid_value)
+
+    with pytest.raises(ValueError, match="block_size.*positive integer"):
+        _active_runtime_metadata(model, ("block_size",))
+
+
+@pytest.mark.parametrize("invalid_value", [0, -3, 0.0, -1.0])
+def test_active_runtime_metadata_rejects_non_positive_values(invalid_value):
+    model = SimpleNamespace(block_size=invalid_value)
+
+    with pytest.raises(ValueError, match="block_size.*positive integer"):
+        _active_runtime_metadata(model, ("block_size",))
+
+
+def test_active_runtime_metadata_accepts_integer_valued_float_and_string():
+    model = SimpleNamespace(block_size=7.0, num_anchors="32")
+
+    assert _active_runtime_metadata(model, ("block_size", "num_anchors")) == {
+        "block_size": 7,
+        "num_anchors": 32,
+    }
+
+
+def test_active_runtime_metadata_errors_include_export_context():
+    model = SimpleNamespace(
+        block_size=7,
+        module=SimpleNamespace(block_size=8, num_anchors=32),
+    )
+
+    with pytest.raises(ValueError, match="conflicting block_size") as exc_info:
+        _active_runtime_metadata(
+            model,
+            ("block_size",),
+            backend_type="dspark",
+            checkpoint_path="/tmp/ckpt",
+        )
+
+    message = str(exc_info.value)
+    assert "backend=dspark" in message
+    assert "checkpoint=/tmp/ckpt" in message
+    assert "SimpleNamespace" in message
+
+
+def test_active_runtime_metadata_invalid_value_includes_wrapper_context():
+    model = SimpleNamespace(draft_model=SimpleNamespace(block_size=True))
+
+    with pytest.raises(ValueError, match="positive integer") as exc_info:
+        _active_runtime_metadata(
+            model,
+            ("block_size",),
+            backend_type="dspark",
+            checkpoint_path="/tmp/ckpt",
+        )
+
+    message = str(exc_info.value)
+    assert "backend=dspark" in message
+    assert "checkpoint=/tmp/ckpt" in message
+    assert "wrapper=SimpleNamespace" in message
+
+
+def test_active_runtime_metadata_warns_when_a_key_is_unresolved(caplog):
+    caplog.set_level("WARNING")
+
+    resolved = _active_runtime_metadata(
+        SimpleNamespace(block_size=7), ("block_size", "num_anchors")
+    )
+
+    assert resolved == {"block_size": 7}
+    assert "num_anchors" in caplog.text
+
+
+def test_standalone_checkpoint_rejects_nonfinite_metadata_on_fallback(tmp_path):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        '{"model_type": "dspark", "loss_decay_gamma": NaN}', encoding="utf-8"
+    )
+    trainer = _export_trainer("dspark", None)
+
+    with pytest.raises(ValueError, match="Out of range float"):
+        _rewrite_standalone_block_runtime_config(trainer, str(tmp_path))
+
+    assert not (tmp_path / "speco_training_config.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("backend_type", "variant_key", "recipe_keys"),
+    [
+        ("dspark", "dspark_config", _DSPARK_RECIPE_KEYS),
+        ("dsv4_dspark", "dsv4_dspark_config", _DSPARK_RECIPE_KEYS),
+        ("domino", "dflash_config", _GAMMA_RECIPE_KEYS),
+        ("dflash2", "dflash_config", _GAMMA_RECIPE_KEYS),
+    ],
+)
+@pytest.mark.parametrize(
+    "wrapper_attrs",
+    [(), ("module",), ("draft_model",), ("_orig_mod",), ("module", "_orig_mod")],
+)
+def test_standalone_dspark_checkpoint_overwrites_stale_source_recipe(
+    tmp_path, backend_type, variant_key, recipe_keys, wrapper_attrs
+):
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    source_dir = tmp_path / "source_dspark"
+    source_dir.mkdir()
+    stale_recipe = {
+        "l1_loss_alpha": 0.9,
+        "ce_loss_alpha": 0.1,
+        "loss_decay_gamma": 7.0,
+    }
+    active_recipe = {
+        key: _DSPARK_RECIPE.get(key, _GAMMA_RECIPE.get(key)) for key in recipe_keys
+    }
+    source_config = {
+        "model_type": backend_type,
+        "target_layer_ids": [1, 9, 17],
+        **stale_recipe,
+        variant_key: {**stale_recipe, "markov_rank": 64},
+        "dflash_config": dict(stale_recipe),
+    }
+    for directory in (source_dir, checkpoint_dir):
+        (directory / "config.json").write_text(
+            json.dumps(source_config), encoding="utf-8"
+        )
+    trainer = _export_trainer(backend_type, str(source_dir))
+    training_model = SimpleNamespace(
+        **{
+            "l1_loss_alpha": 0.9,
+            "ce_loss_alpha": 0.1,
+            "loss_decay_gamma": 7.0,
+            **active_recipe,
+        }
+    )
+    # FSDP2 mutates the training model in place, so its recipe is exposed directly.
+    trainer.model = training_model
+    for attr in reversed(wrapper_attrs):
+        trainer.model = SimpleNamespace(**{attr: trainer.model})
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    for filename in ("config.json", "speco_training_config.json"):
+        exported = json.loads((checkpoint_dir / filename).read_text(encoding="utf-8"))
+        for config in (exported, exported[variant_key]):
+            assert {key: config[key] for key in active_recipe} == active_recipe
+        assert {
+            key: exported["dflash_config"][key] for key in active_recipe
+        } == active_recipe
+        if backend_type in {"dspark", "dsv4_dspark"}:
+            assert exported[variant_key]["markov_rank"] == 64
+
+
+@pytest.mark.parametrize(
+    ("backend_type", "variant_key"),
+    [
+        ("domino", "dflash_config"),
+        ("dflash2", "dflash_config"),
+        ("dspark", "dspark_config"),
+        ("dsv4_dspark", "dsv4_dspark_config"),
+    ],
+)
+def test_standalone_checkpoint_preserves_source_recipe_without_complete_live_recipe(
+    tmp_path, backend_type, variant_key, caplog
+):
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source_config = {
+        "model_type": backend_type,
+        "loss_decay_gamma": 7.0,
+        variant_key: {"loss_decay_gamma": 7.0},
+    }
+    training_config = {
+        "model_type": backend_type,
+        "l1_loss_alpha": 0.45,
+        "ce_loss_alpha": 0.1,
+        "loss_decay_gamma": 4.0,
+    }
+    (source_dir / "config.json").write_text(json.dumps(source_config), encoding="utf-8")
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config), encoding="utf-8"
+    )
+    trainer = _export_trainer(backend_type, str(source_dir))
+    trainer.model = SimpleNamespace(ce_loss_alpha=0.45)
+
+    caplog.set_level("WARNING")
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    runtime_config = json.loads(
+        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
+    )
+    training_sidecar = json.loads(
+        (checkpoint_dir / "speco_training_config.json").read_text(encoding="utf-8")
+    )
+    assert runtime_config["loss_decay_gamma"] == 7.0
+    assert runtime_config[variant_key]["loss_decay_gamma"] == 7.0
+    assert training_sidecar == training_config
+    assert f"Cannot read the complete live {backend_type} loss recipe" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("backend_type", "variant_key", "runtime_keys"),
+    [
+        ("dspark", "dspark_config", ("block_size", "num_anchors")),
+        ("dsv4_dspark", "dsv4_dspark_config", ("block_size", "num_anchors")),
+        ("domino", "dflash_config", ("block_size", "num_anchors")),
+        ("dflash2", "dflash_config", ("block_size", "num_anchors")),
+    ],
+)
+def test_standalone_checkpoint_syncs_live_runtime_metadata(
+    tmp_path, backend_type, variant_key, runtime_keys
+):
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    stale = {"block_size": 5, "num_anchors": 512}
+    active = {"block_size": 7, "num_anchors": 32}
+    source_config = {
+        "model_type": backend_type,
+        **stale,
+        "loss_decay_gamma": 7.0,
+        variant_key: dict(stale),
+    }
+    training_config = {
+        "model_type": backend_type,
+        **stale,
+        "loss_decay_gamma": 4.0,
+        variant_key: {**stale, "loss_decay_gamma": 4.0},
+    }
+    (source_dir / "config.json").write_text(
+        json.dumps(source_config), encoding="utf-8"
+    )
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config), encoding="utf-8"
+    )
+    trainer = _export_trainer(backend_type, str(source_dir))
+    # No complete loss recipe: only the training-only runtime knobs are live.
+    trainer.model = SimpleNamespace(**active)
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    for filename in ("config.json", "speco_training_config.json"):
+        exported = json.loads((checkpoint_dir / filename).read_text(encoding="utf-8"))
+        for key in runtime_keys:
+            assert exported[key] == active[key]
+            assert exported[variant_key][key] == active[key]
+
+
+def test_standalone_dspark_checkpoint_syncs_stale_dspark_block_size_alias(tmp_path):
+    from verl_speco.integration.sglang_runtime import _validate_sglang_dspark_config
+
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    stale = {"block_size": 5, "num_anchors": 512}
+    source_config = {
+        "model_type": "dspark",
+        "architectures": ["Qwen3DSparkModel"],
+        "target_layer_ids": [1, 9, 17],
+        # SGLang prefers dspark_block_size over the flat/variant block_size.
+        "dspark_block_size": 5,
+        "dspark_num_anchors": 512,
+        **stale,
+        "loss_decay_gamma": 7.0,
+        "dspark_config": {"target_layer_ids": [1, 9, 17], **stale},
+        "dflash_config": {"target_layer_ids": [1, 9, 17], **stale},
+    }
+    for directory in (source_dir, checkpoint_dir):
+        (directory / "config.json").write_text(
+            json.dumps(source_config), encoding="utf-8"
+        )
+    trainer = _export_trainer("dspark", str(source_dir))
+    trainer.model = SimpleNamespace(block_size=7, num_anchors=32)
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    for filename in ("config.json", "speco_training_config.json"):
+        exported = json.loads((checkpoint_dir / filename).read_text(encoding="utf-8"))
+        assert exported["block_size"] == 7
+        assert exported["num_anchors"] == 32
+        assert exported["dspark_block_size"] == 7
+        assert exported["dspark_num_anchors"] == 32
+
+    # SGLang prefers dspark_block_size, so the exported checkpoint must validate
+    # against the active spec_verify_tokens instead of the stale source value.
+    _validate_sglang_dspark_config(
+        {"model_path": str(checkpoint_dir), "rollout": {"spec_verify_tokens": 7}}
+    )
+
+
+def test_standalone_dspark_checkpoint_syncs_extended_top_level_aliases(tmp_path):
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source_config = {
+        "model_type": "dspark",
+        "architectures": ["Qwen3DSparkModel"],
+        "target_layer_ids": [1, 9, 17],
+        "dspark_block_size": 5,
+        "dspark_num_anchors": 512,
+        "dspark_markov_rank": 64,
+        "dspark_markov_head_type": "gated",
+        "dspark_target_layer_ids": [1, 9, 17],
+        "dspark_num_context_layers": 3,
+        "dspark_num_target_layers": 5,
+        "dspark_target_num_hidden_layers": 8,
+        "dspark_mask_token_id": 31,
+        "loss_decay_gamma": 7.0,
+    }
+    training_config = {
+        "model_type": "dspark",
+        "architectures": ["Qwen3DSparkModel"],
+        "target_layer_ids": [1, 3],
+        "block_size": 7,
+        "num_anchors": 32,
+        "markov_rank": 128,
+        "markov_head_type": "vanilla",
+        "num_context_layers": 2,
+        "num_target_layers": 4,
+        "target_num_hidden_layers": 4,
+        "mask_token_id": 99,
+        "dspark_block_size": 5,
+        "dspark_num_anchors": 512,
+        "dspark_markov_rank": 64,
+        "dspark_markov_head_type": "gated",
+        "dspark_target_layer_ids": [1, 9, 17],
+        "dspark_num_context_layers": 3,
+        "dspark_num_target_layers": 5,
+        "dspark_target_num_hidden_layers": 8,
+        "dspark_mask_token_id": 31,
+        **_DSPARK_RECIPE,
+    }
+    (source_dir / "config.json").write_text(
+        json.dumps(source_config), encoding="utf-8"
+    )
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config), encoding="utf-8"
+    )
+    trainer = _export_trainer("dspark", str(source_dir))
+    trainer.model = SimpleNamespace(**_DSPARK_RECIPE)
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    for filename in ("config.json", "speco_training_config.json"):
+        exported = json.loads((checkpoint_dir / filename).read_text(encoding="utf-8"))
+        assert exported["dspark_block_size"] == 7
+        assert exported["dspark_num_anchors"] == 32
+        assert exported["dspark_markov_rank"] == 128
+        assert exported["dspark_markov_head_type"] == "vanilla"
+        assert exported["dspark_target_layer_ids"] == [1, 3]
+        assert exported["dspark_num_context_layers"] == 2
+        assert exported["dspark_num_target_layers"] == 2
+        assert exported["dspark_target_num_hidden_layers"] == 4
+        assert exported["dspark_mask_token_id"] == 99
+        assert exported["num_context_layers"] == 2
+
+
+def test_dspark_direct_and_standalone_exports_agree_on_runtime_aliases(tmp_path):
+    from verl_speco.models.dspark import DSparkConfig
+
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source_config = {
+        "model_type": "dspark",
+        "architectures": ["Qwen3DSparkModel"],
+        "hidden_size": 8,
+        "intermediate_size": 16,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "vocab_size": 32,
+        "dspark_config": {"target_layer_ids": [2, 10, 18]},
+        "dflash_config": {
+            "target_layer_ids": [1, 3],
+            "block_size": 5,
+            "num_anchors": 512,
+        },
+    }
+    (source_dir / "config.json").write_text(
+        json.dumps(source_config), encoding="utf-8"
+    )
+
+    config = DSparkConfig.from_dspark_pretrained(str(source_dir))
+    config.block_size = 7
+    config.num_anchors = 32
+    direct = config.to_dict()
+
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(direct), encoding="utf-8"
+    )
+    trainer = _export_trainer("dspark", str(source_dir))
+    trainer.model = SimpleNamespace(block_size=7, num_anchors=32)
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+    standalone = json.loads(
+        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
+    )
+
+    for key in ("target_layer_ids", "block_size", "num_anchors"):
+        assert standalone["dflash_config"][key] == direct["dflash_config"][key]
+    assert standalone["target_layer_ids"] == direct["target_layer_ids"]
+
+
+@pytest.mark.parametrize(
+    ("backend_type", "variant_key"),
+    [
+        ("dspark", "dspark_config"),
+        ("dsv4_dspark", "dsv4_dspark_config"),
+    ],
+)
+def test_standalone_dspark_checkpoint_syncs_confidence_topology(
+    tmp_path, backend_type, variant_key
+):
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    stale_confidence = {
+        "enable_confidence_head": False,
+        "confidence_head_alpha": 0.0,
+        "confidence_head_with_markov": False,
+    }
+    active_confidence = {
+        "enable_confidence_head": True,
+        "confidence_head_alpha": 0.75,
+        "confidence_head_with_markov": True,
+    }
+    source_config = {
+        "model_type": backend_type,
+        "architectures": [f"{backend_type}_config"],
+        **stale_confidence,
+        variant_key: {
+            **stale_confidence,
+            **{key: 7.0 for key in _DSPARK_RECIPE_KEYS},
+        },
+    }
+    training_config = {
+        **source_config,
+        **active_confidence,
+        **{key: 7.0 for key in _DSPARK_RECIPE_KEYS},
+        variant_key: {
+            **source_config[variant_key],
+            **active_confidence,
+        },
+    }
+    (source_dir / "config.json").write_text(
+        json.dumps(source_config), encoding="utf-8"
+    )
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config), encoding="utf-8"
+    )
+    trainer = _export_trainer(backend_type, str(source_dir))
+    trainer.model = SimpleNamespace(**_DSPARK_RECIPE)
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    for filename in ("config.json", "speco_training_config.json"):
+        exported = json.loads((checkpoint_dir / filename).read_text(encoding="utf-8"))
+        for config in (exported, exported[variant_key]):
+            assert {
+                key: config[key] for key in active_confidence
+            } == active_confidence
+
+
+@pytest.mark.parametrize(
+    ("backend_type", "variant_key"),
+    [
+        ("dspark", "dspark_config"),
+        ("dsv4_dspark", "dsv4_dspark_config"),
+    ],
+)
+def test_standalone_dspark_checkpoint_keeps_explicit_false_confidence_values(
+    tmp_path, backend_type, variant_key
+):
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    enabled = {
+        "enable_confidence_head": True,
+        "confidence_head_alpha": 0.75,
+        "confidence_head_with_markov": True,
+    }
+    disabled = {
+        "enable_confidence_head": False,
+        "confidence_head_alpha": 0.0,
+        "confidence_head_with_markov": False,
+    }
+    source_config = {
+        "model_type": backend_type,
+        **enabled,
+        variant_key: dict(enabled),
+    }
+    training_config = {
+        "model_type": backend_type,
+        **disabled,
+        variant_key: dict(disabled),
+        **_DSPARK_RECIPE,
+    }
+    (source_dir / "config.json").write_text(
+        json.dumps(source_config), encoding="utf-8"
+    )
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config), encoding="utf-8"
+    )
+    trainer = _export_trainer(backend_type, str(source_dir))
+    trainer.model = SimpleNamespace(**_DSPARK_RECIPE)
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    for filename in ("config.json", "speco_training_config.json"):
+        exported = json.loads((checkpoint_dir / filename).read_text(encoding="utf-8"))
+        for config in (exported, exported[variant_key]):
+            assert config["enable_confidence_head"] is False
+            assert config["confidence_head_alpha"] == 0.0
+            assert config["confidence_head_with_markov"] is False
+
+
+def test_standalone_dspark_checkpoint_uses_live_recipe_without_source_config(tmp_path):
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    stale_recipe = {
+        "l1_loss_alpha": 0.9,
+        "ce_loss_alpha": 0.1,
+        "loss_decay_gamma": 7.0,
+    }
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "dspark",
+                "architectures": ["Qwen3DSparkModel"],
+                **stale_recipe,
+                "dspark_config": stale_recipe,
+            }
+        ),
+        encoding="utf-8",
+    )
+    trainer = _export_trainer("dspark", str(tmp_path / "missing-source"))
+    trainer.model = SimpleNamespace(**_DSPARK_RECIPE)
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    for filename in ("config.json", "speco_training_config.json"):
+        exported = json.loads((checkpoint_dir / filename).read_text(encoding="utf-8"))
+        assert {key: exported[key] for key in _DSPARK_RECIPE} == _DSPARK_RECIPE
+        assert {
+            key: exported["dspark_config"][key] for key in _DSPARK_RECIPE
+        } == _DSPARK_RECIPE
+
+
+@pytest.mark.parametrize(
+    ("backend_type", "variant_key"),
+    [
+        ("dspark", "dspark_config"),
+        ("dsv4_dspark", "dsv4_dspark_config"),
+    ],
+)
+@pytest.mark.parametrize("has_invalid_variant", [False, True])
+def test_standalone_dspark_checkpoint_creates_variant_without_valid_source_child(
+    tmp_path, backend_type, variant_key, has_invalid_variant
+):
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source_config = {
+        "model_type": backend_type,
+        "enable_confidence_head": False,
+        "confidence_head_alpha": 0.0,
+        "confidence_head_with_markov": False,
+    }
+    if has_invalid_variant:
+        source_config[variant_key] = False
+    training_config = {
+        **source_config,
+        "enable_confidence_head": True,
+        "confidence_head_alpha": 0.6,
+        "confidence_head_with_markov": True,
+        **_DSPARK_RECIPE,
+    }
+    (source_dir / "config.json").write_text(
+        json.dumps(source_config), encoding="utf-8"
+    )
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config), encoding="utf-8"
+    )
+    trainer = _export_trainer(backend_type, str(source_dir))
+    trainer.model = SimpleNamespace(**_DSPARK_RECIPE)
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    for filename in ("config.json", "speco_training_config.json"):
+        exported = json.loads((checkpoint_dir / filename).read_text(encoding="utf-8"))
+        variant = exported[variant_key]
+        assert {key: variant[key] for key in _DSPARK_RECIPE} == _DSPARK_RECIPE
+        assert variant["enable_confidence_head"] is True
+        assert variant["confidence_head_alpha"] == 0.6
+        assert variant["confidence_head_with_markov"] is True
+
+
+@pytest.mark.parametrize(
+    ("backend_type", "variant_key"),
+    [
+        ("dspark", "dspark_config"),
+        ("dsv4_dspark", "dsv4_dspark_config"),
+    ],
+)
+def test_standalone_created_variant_receives_layer_id_migration(
+    tmp_path, backend_type, variant_key
+):
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source_config = {
+        "model_type": backend_type,
+        "target_layer_ids": [2, 10, 18],
+        "eagle_aux_hidden_state_layer_ids": [3, 11, 19],
+        variant_key: False,
+    }
+    training_config = {
+        "model_type": backend_type,
+        "architectures": ["Qwen3DSparkModel"],
+        "target_layer_ids": [1, 9, 17],
+        **_DSPARK_RECIPE,
+    }
+    (source_dir / "config.json").write_text(
+        json.dumps(source_config), encoding="utf-8"
+    )
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config), encoding="utf-8"
+    )
+    trainer = _export_trainer(backend_type, str(source_dir))
+    trainer.model = SimpleNamespace(**_DSPARK_RECIPE)
+    trainer.config.rollout.drafter.training = {
+        f"{backend_type}_target_layer_ids": [2, 10, 18]
+    }
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    runtime_config = json.loads(
+        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
+    )
+    training_sidecar = json.loads(
+        (checkpoint_dir / "speco_training_config.json").read_text(encoding="utf-8")
+    )
+    assert runtime_config[variant_key]["target_layer_ids"] == [2, 10, 18]
+    assert training_sidecar[variant_key]["target_layer_ids"] == [2, 10, 18]
+
+
+def test_standalone_export_refreshes_aux_output_index_alias(tmp_path):
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source_config = {
+        "model_type": "dspark",
+        "architectures": ["Qwen3DSparkModel"],
+        "target_layer_ids": [2, 10, 18],
+        "aux_hidden_state_layer_ids": [3, 11, 19],
+        "eagle_aux_hidden_state_layer_ids": [3, 11, 19],
+    }
+    stale_training_config = {
+        "model_type": "dspark",
+        "architectures": ["Qwen3DSparkModel"],
+        "target_layer_ids": [1, 9, 17],
+        "aux_hidden_state_layer_ids": [2, 10, 18],
+        "eagle_aux_hidden_state_layer_ids": [2, 10, 18],
+    }
+    (source_dir / "config.json").write_text(
+        json.dumps(source_config), encoding="utf-8"
+    )
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(stale_training_config), encoding="utf-8"
+    )
+    trainer = _export_trainer("dspark", str(source_dir))
+    trainer.config.rollout.drafter.training = {
+        "dspark_target_layer_ids": [2, 10, 18]
+    }
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    for filename in ("config.json", "speco_training_config.json"):
+        exported = json.loads((checkpoint_dir / filename).read_text(encoding="utf-8"))
+        assert exported["target_layer_ids"] == [2, 10, 18]
+        assert exported["aux_hidden_state_layer_ids"] == [3, 11, 19]
+        assert exported["eagle_aux_hidden_state_layer_ids"] == [3, 11, 19]
+
+
 def test_standalone_dspark_checkpoint_rewrites_generic_qwen3_architecture(tmp_path):
     checkpoint_dir = tmp_path / "draft_step_5"
     checkpoint_dir.mkdir()
@@ -1546,6 +2365,55 @@ def test_standalone_layer_migration_accepts_consistent_source_config(tmp_path) -
     )
 
 
+def test_standalone_load_export_resume_preserves_aux_output_index_alias(
+    tmp_path,
+) -> None:
+    from verl_speco.models.dspark import DSparkConfig
+
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source_config = {
+        "model_type": "dspark",
+        "architectures": ["Qwen3DSparkModel"],
+        "hidden_size": 8,
+        "intermediate_size": 16,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "vocab_size": 32,
+        "aux_hidden_state_layer_ids": [2, 10, 20, 30, 37],
+        "dflash_config": {"aux_hidden_state_layer_ids": [2, 10, 20, 30, 37]},
+    }
+    (source_dir / "config.json").write_text(
+        json.dumps(source_config), encoding="utf-8"
+    )
+
+    loaded = DSparkConfig.from_dspark_pretrained(str(source_dir))
+    decoded_ids = [1, 9, 19, 29, 36]
+    assert loaded.target_layer_ids == decoded_ids
+
+    checkpoint_dir = tmp_path / "checkpoint"
+    checkpoint_dir.mkdir()
+    exported = loaded.to_dict()
+    assert exported["target_layer_ids"] == decoded_ids
+    # vLLM output-index aliases must not be overwritten with decoder IDs.
+    assert exported["aux_hidden_state_layer_ids"] == [2, 10, 20, 30, 37]
+    assert exported["dflash_config"]["aux_hidden_state_layer_ids"] == [
+        2,
+        10,
+        20,
+        30,
+        37,
+    ]
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(exported), encoding="utf-8"
+    )
+
+    _assert_standalone_layer_migration(
+        _migration_trainer("dspark", str(checkpoint_dir), decoded_ids), "dspark"
+    )
+
+
 def test_standalone_layer_migration_rejects_mismatched_vllm_ids(tmp_path) -> None:
     source = _write_drafter_config(
         tmp_path / "flipped", {"eagle_aux_hidden_state_layer_ids": [1, 9, 17]}
@@ -1688,8 +2556,8 @@ def test_standalone_runtime_config_write_error_propagates(monkeypatch, tmp_path)
     )
     trainer = _migration_trainer("dspark", None)
 
-    def fail_atomic_write(payload, output_path):
-        del payload, output_path
+    def fail_atomic_write(payload, output_path, **kwargs):
+        del payload, output_path, kwargs
         raise OSError("disk full")
 
     monkeypatch.setattr(
@@ -2370,3 +3238,38 @@ def test_resolve_input_fingerprint_without_dist(monkeypatch, tmp_path) -> None:
     fingerprint = _resolve_input_fingerprint(str(path), rank=0)
 
     assert fingerprint == build_input_fingerprint(path)
+
+
+@pytest.mark.parametrize(
+    ("backend_model_type", "ttt_length", "masked_positions"),
+    [
+        ("eagle3", 1, [1]),
+        ("eagle3", 2, [1, 2]),
+        ("eagle3", 3, [1, 2, 3]),
+        ("dspark", 2, [1]),
+    ],
+)
+def test_mask_loss_for_bad_inputs_honors_ttt_length(
+    backend_model_type, ttt_length, masked_positions
+) -> None:
+    trainer = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
+    trainer.backend = SimpleNamespace(model_type=backend_model_type)
+    trainer.config = SimpleNamespace(
+        rollout=SimpleNamespace(
+            drafter=SimpleNamespace(training={"ttt_length": ttt_length})
+        )
+    )
+    loss_mask = torch.ones(1, 4)
+    attention_mask = torch.ones(1, 4, dtype=torch.long)
+    bad_input_rows = torch.tensor([[False, True, False, False]])
+
+    masked_loss, masked_attention = DrafterBaseTrainer._mask_loss_for_bad_inputs(
+        trainer, loss_mask, bad_input_rows, attention_mask
+    )
+
+    expected_loss = loss_mask.clone()
+    expected_loss[:, masked_positions] = 0.0
+    expected_attention = attention_mask.clone()
+    expected_attention[:, 1] = 0
+    assert torch.equal(masked_loss, expected_loss)
+    assert torch.equal(masked_attention, expected_attention)

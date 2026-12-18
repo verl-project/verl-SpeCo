@@ -15,12 +15,48 @@ from __future__ import annotations
 
 import logging
 
+from verl_speco.checkpoint_metadata import (
+    DSPARK_CONFIDENCE_KEYS,
+    DSPARK_LOSS_RECIPE_KEYS,
+    DSPARK_RUNTIME_ALIAS_KEYS,
+    DSPARK_VARIANT_RUNTIME_KEYS,
+    lift_aux_hidden_state_layer_ids,
+    lift_runtime_alias_fields,
+    lift_variant_fields,
+    warn_conflicting_runtime_metadata,
+)
 from verl_speco.models.dspark import DSparkConfig
 
 logger = logging.getLogger(__name__)
 
 
 DSV4_SCORING_FUNCS = frozenset({"softmax", "sigmoid", "sqrtsoftplus"})
+
+DSV4_VARIANT_KEYS = (
+    "dsv4_num_heads",
+    "dsv4_head_dim",
+    "dsv4_rope_head_dim",
+    "dsv4_q_lora_rank",
+    "dsv4_o_lora_rank",
+    "dsv4_o_groups",
+    "dsv4_window_size",
+    "dsv4_rope_theta",
+    "dsv4_rope_factor",
+    "dsv4_original_seq_len",
+    "dsv4_beta_fast",
+    "dsv4_beta_slow",
+    "dsv4_n_routed_experts",
+    "dsv4_n_shared_experts",
+    "dsv4_n_activated_experts",
+    "dsv4_moe_inter_dim",
+    "dsv4_score_func",
+    "dsv4_route_scale",
+    "dsv4_swiglu_limit",
+    "dsv4_hc_mult",
+    "dsv4_hc_sinkhorn_iters",
+    "dsv4_hc_eps",
+    "norm_topk_prob",
+)
 
 
 def resolve_scoring_func(value: object) -> str | None:
@@ -113,32 +149,12 @@ class DSV4DSparkConfig(DSparkConfig):
 
     def to_dict(self) -> dict:
         config = super().to_dict()
-        for key in (
-            "dsv4_num_heads",
-            "dsv4_head_dim",
-            "dsv4_rope_head_dim",
-            "dsv4_q_lora_rank",
-            "dsv4_o_lora_rank",
-            "dsv4_o_groups",
-            "dsv4_window_size",
-            "dsv4_rope_theta",
-            "dsv4_rope_factor",
-            "dsv4_original_seq_len",
-            "dsv4_beta_fast",
-            "dsv4_beta_slow",
-            "dsv4_n_routed_experts",
-            "dsv4_n_shared_experts",
-            "dsv4_n_activated_experts",
-            "dsv4_moe_inter_dim",
-            "dsv4_score_func",
-            "dsv4_route_scale",
-            "dsv4_swiglu_limit",
-            "dsv4_hc_mult",
-            "dsv4_hc_sinkhorn_iters",
-            "dsv4_hc_eps",
-            "norm_topk_prob",
-        ):
-            config[key] = getattr(self, key)
+        variant = config.get("dsv4_dspark_config")
+        for key in DSV4_VARIANT_KEYS:
+            value = getattr(self, key)
+            config[key] = value
+            if isinstance(variant, dict):
+                variant[key] = value
         return config
 
     def to_diff_dict(self) -> dict:
@@ -166,14 +182,9 @@ class DSV4DSparkConfig(DSparkConfig):
                 "requires an explicit boolean when serving a raw checkpoint."
             )
         # The released checkpoint records the noise token as
-        # ``dspark_noise_token_id``; map it onto ``mask_token_id`` so the draft
-        # model uses the correct noise embedding (128799 for DeepSeek-V4-Flash).
-        if internal_config.get("mask_token_id") is None:
-            noise_token_id = internal_config.get("dspark_noise_token_id")
-            if noise_token_id is None:
-                noise_token_id = internal_config.get("dsv4_dspark_mask_token_id")
-            if noise_token_id is not None:
-                internal_config["mask_token_id"] = int(noise_token_id)
+        # ``dspark_noise_token_id``; the shared alias lift below maps it (and
+        # ``dspark_mask_token_id`` / ``dsv4_dspark_mask_token_id``) onto
+        # ``mask_token_id`` after canonical and variant fields are considered.
         # Serving reads the standard ``scoring_func`` field, while the DSV4
         # backbone reads the internal ``dsv4_score_func`` spelling. The standard
         # field is authoritative because it is what vLLM serves. Older SpeCo
@@ -197,15 +208,11 @@ class DSV4DSparkConfig(DSparkConfig):
                 )
                 internal_config["dsv4_score_func"] = str(scoring_func)
         # The released checkpoint is the target config plus a ``dspark_*``/``hc_*``
-        # draft section. Consume those draft keys (target_layer_ids must be
-        # explicit so a variant selection is not silently replaced by a default).
+        # draft section. Consume the DSV4 backbone keys here; the shared runtime
+        # alias lift handles ``dspark_target_layer_ids`` after the flat/variant
+        # sources, while output-indexed ``aux_hidden_state_layer_ids`` is lifted
+        # separately with its decoder-layer shift.
         draft_key_sources = {
-            "target_layer_ids": (
-                "dspark_target_layer_ids",
-                "aux_hidden_state_layer_ids",
-            ),
-            "block_size": ("dspark_block_size",),
-            "markov_rank": ("dspark_markov_rank",),
             "dsv4_hc_mult": ("hc_mult",),
             "dsv4_hc_sinkhorn_iters": ("hc_sinkhorn_iters",),
             "dsv4_hc_eps": ("hc_eps",),
@@ -218,6 +225,45 @@ class DSV4DSparkConfig(DSparkConfig):
                 if value is not None:
                     internal_config[target_key] = value
                     break
+        # Older/external checkpoints may only carry the variant block. Lift its
+        # fields before defaults are applied so a plain load/export round-trip
+        # preserves the checkpoint.
+        lift_variant_fields(
+            internal_config,
+            "dsv4_dspark_config",
+            (
+                *DSPARK_VARIANT_RUNTIME_KEYS,
+                *DSPARK_CONFIDENCE_KEYS,
+                *DSPARK_LOSS_RECIPE_KEYS,
+                *DSV4_VARIANT_KEYS,
+            ),
+        )
+        # Legacy checkpoints may only carry top-level compatibility aliases
+        # such as ``dspark_block_size`` / ``dsv4_dspark_num_anchors``. Lift them
+        # before the compatibility block: SGLang reads the top-level alias ahead
+        # of ``dflash_config``, and flat/dedicated-variant values still win.
+        lift_runtime_alias_fields(internal_config, DSPARK_RUNTIME_ALIAS_KEYS)
+        # Older exports may store the shared runtime/recipe/confidence metadata
+        # only in the compatibility ``dflash_config`` block. Lift it as the
+        # lowest-priority fallback so a plain load/export round-trip preserves
+        # the checkpoint instead of rewriting the active values with class
+        # defaults.
+        lift_variant_fields(
+            internal_config,
+            "dflash_config",
+            (
+                *DSPARK_VARIANT_RUNTIME_KEYS,
+                *DSPARK_CONFIDENCE_KEYS,
+                *DSPARK_LOSS_RECIPE_KEYS,
+            ),
+        )
+        lift_aux_hidden_state_layer_ids(internal_config)
+        warn_conflicting_runtime_metadata(
+            source_config,
+            "dsv4_dspark_config",
+            DSPARK_RUNTIME_ALIAS_KEYS,
+            internal_config,
+        )
         if "enable_confidence_head" not in internal_config:
             internal_config["enable_confidence_head"] = (
                 float(internal_config.get("confidence_head_alpha", 0.0)) > 0.0
