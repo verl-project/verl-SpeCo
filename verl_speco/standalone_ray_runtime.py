@@ -3197,10 +3197,13 @@ class StandaloneRayTrainer:
                     consumer_ready = True
                     finished = reconcile_and_schedule("consumer_ready")
                 elif kind == "samples_ready":
+
                     def _ingest_samples_ready(ready_event):
                         nonlocal ready_hint, last_reference_batch_id
                         if not hidden_references:
-                            raise RuntimeError("Unexpected file metadata on the TQ path")
+                            raise RuntimeError(
+                                "Unexpected file metadata on the TQ path"
+                            )
                         if (
                             not isinstance(ready_event.get("entries"), list)
                             or not 1 <= len(ready_event["entries"]) <= 100_000

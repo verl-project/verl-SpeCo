@@ -205,7 +205,14 @@ def _validate_reference_contracts(tags, feature_contract, store):
 
 
 def _stream_plan(
-    tags, *, algorithm, packing, block_size, max_packed_len, max_window, static_buckets=()
+    tags,
+    *,
+    algorithm,
+    packing,
+    block_size,
+    max_packed_len,
+    max_window,
+    static_buckets=(),
 ):
     """Plan all rows from metadata before materializing features."""
     lengths = [len(tag["request"]["feature_positions"]) for tag in tags]
@@ -217,12 +224,18 @@ def _stream_plan(
         raise ValueError("Reference training sample has no usable feature rows")
     if static_buckets:
         if not packing or algorithm not in {"DSPARK", "DSV4_DSPARK"}:
-            raise ValueError("static_buckets requires DSPARK/DSV4_DSPARK and packing.enable")
+            raise ValueError(
+                "static_buckets requires DSPARK/DSV4_DSPARK and packing.enable"
+            )
         validate_buckets(static_buckets, block_size, max_packed_len)
-        offsets, shape = packed_layout(lengths, block_size, static_buckets, max_packed_len)
+        offsets, shape = packed_layout(
+            lengths, block_size, static_buckets, max_packed_len
+        )
         placements = [
             (row, offset, n + (-n) % block_size, index)
-            for index, ((row, offset), n) in enumerate(zip(offsets, lengths, strict=True))
+            for index, ((row, offset), n) in enumerate(
+                zip(offsets, lengths, strict=True)
+            )
         ]
         return lengths, placements, shape
     placements = []

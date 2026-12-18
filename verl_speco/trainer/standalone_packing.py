@@ -437,7 +437,13 @@ class DraftPlanner:
                         candidate = packed(group + [key])
                         overflow = docs[key].candidates + prior - candidate.full
                         choices.append(
-                            (overflow, candidate.work, candidate.slots, len(group), rank)
+                            (
+                                overflow,
+                                candidate.work,
+                                candidate.slots,
+                                len(group),
+                                rank,
+                            )
                         )
                     greedy[min(choices)[-1]].append(key)
         else:
@@ -487,11 +493,13 @@ class DraftPlanner:
             if delta_full < 0:
                 return False
             new_full = current.full + delta_full
-            new_kept = current.kept + (new_i.kept + new_j.kept) - (
-                old_i.kept + old_j.kept
+            new_kept = (
+                current.kept + (new_i.kept + new_j.kept) - (old_i.kept + old_j.kept)
             )
-            new_slots = current.slots + (new_i.slots + new_j.slots) - (
-                old_i.slots + old_j.slots
+            new_slots = (
+                current.slots
+                + (new_i.slots + new_j.slots)
+                - (old_i.slots + old_j.slots)
             )
             # Incremental peak single-rank slots.
             pair_max_slots = max(new_i.slots, new_j.slots)
@@ -526,11 +534,7 @@ class DraftPlanner:
                     if r != j and stats[r].work > new_sj:
                         new_sj = stats[r].work
                 new_work = (
-                    current.work
-                    - step_works[si]
-                    - step_works[sj]
-                    + new_si
-                    + new_sj
+                    current.work - step_works[si] - step_works[sj] + new_si + new_sj
                 )
             # Incremental distinct shape count.
             delta_shapes = 0
@@ -786,9 +790,7 @@ class DraftPlanner:
     def plan_steps(self, entries, world_size, batch_size, *, metrics=None):
         """Return per-step rank assignments ``list[list[list[ReadyEntry]]]``."""
         grouped = self._plan_groups(entries, world_size, batch_size, metrics=metrics)
-        return [
-            grouped[i : i + world_size] for i in range(0, len(grouped), world_size)
-        ]
+        return [grouped[i : i + world_size] for i in range(0, len(grouped), world_size)]
 
     def _select_reservoir_batch(self, pool, world_size, batch_size, *, metrics=None):
         """Pick one homogeneous global batch from a live reservoir without starvation."""
@@ -863,7 +865,8 @@ class DraftPlanner:
             replacement = None
             # Rotate the partner index so the budget covers multiple ranks.
             eligible = [
-                i for i, e in enumerate(fifo_batch)
+                i
+                for i, e in enumerate(fifo_batch)
                 if self._reservoir_ages.get(e.key, 0) < max_age
             ]
             for gap, i in islice(product(range(global_batch), eligible), 32):
@@ -876,11 +879,15 @@ class DraftPlanner:
                     continue
                 if max(s.slots for s in stats) > pair_peak:
                     continue
-                score = self._summarize(stats + fifo_stats[2 * world_size :], world_size)
+                score = self._summarize(
+                    stats + fifo_stats[2 * world_size :], world_size
+                )
                 if score.kept < best.kept:
                     continue
                 if (-score.full, score.work, score.slots) < (
-                    -best.full, best.work, best.slots
+                    -best.full,
+                    best.work,
+                    best.slots,
                 ):
                     best = score
                     replacement = first
@@ -979,9 +986,7 @@ class DraftPlanner:
         step_groups = self.plan_steps(
             window, world_size, queue.batch_size // world_size, metrics=metrics
         )
-        ordered = [
-            entry for step in step_groups for group in step for entry in group
-        ]
+        ordered = [entry for step in step_groups for group in step for entry in group]
         for _ in window:
             queue.ready.popleft()
         queue.ready.extendleft(reversed(ordered))

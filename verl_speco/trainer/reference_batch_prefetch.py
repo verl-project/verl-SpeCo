@@ -455,7 +455,8 @@ def _packed_row_valid_lengths(
     """Return ``(width, per_row_valid_lengths)`` when trailing bucket padding exists."""
     doc_ids = batch.get("document_ids")
     if (
-        not torch.is_tensor(doc_ids)
+        doc_ids is None
+        or not torch.is_tensor(doc_ids)
         or doc_ids.ndim != 2
         or doc_ids.device.type != "cpu"
     ):
