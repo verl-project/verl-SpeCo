@@ -1323,7 +1323,9 @@ async def _run_standalone_draft_training_async(
                 )
         else:
             resume_input_fingerprint = _resolve_input_fingerprint(
-                resume_input_path, rank=rank
+                resume_input_path,
+                rank=rank,
+                feature_store_type=feature_store_type,
             )
         if (
             feature_store_type not in {"tq", "ray_reference"}
@@ -3221,7 +3223,12 @@ def _standalone_resume_enabled(training_cfg: Any) -> bool:
     return parse_bool_setting(resume_setting, default=True)
 
 
-def _resolve_input_fingerprint(path: str | None, *, rank: int) -> dict[str, Any] | None:
+def _resolve_input_fingerprint(
+    path: str | None,
+    *,
+    rank: int,
+    feature_store_type: str | None = None,
+) -> dict[str, Any] | None:
     """Build the resume input fingerprint once and share it across ranks.
 
     Content fingerprints can touch every JSONL/shard file. Computing them on
@@ -3231,14 +3238,20 @@ def _resolve_input_fingerprint(path: str | None, *, rank: int) -> dict[str, Any]
     """
 
     if not dist.is_initialized() or dist.get_world_size() <= 1:
-        return build_input_fingerprint(path) if path is not None else None
+        return (
+            build_input_fingerprint(path, feature_store_type=feature_store_type)
+            if path is not None
+            else None
+        )
 
     # All ranks call the broadcast even when path is None so a per-rank config
     # inconsistency cannot leave one rank waiting in a different collective.
     payload: list[Any] = [None, None]
     if rank == 0 and path is not None:
         try:
-            payload[0] = build_input_fingerprint(path)
+            payload[0] = build_input_fingerprint(
+                path, feature_store_type=feature_store_type
+            )
         except Exception as exc:  # noqa: BLE001 - broadcast to every rank
             payload[1] = f"{type(exc).__name__}: {exc}"
     dist.broadcast_object_list(payload, src=0)
@@ -3261,8 +3274,11 @@ def _standalone_resume_input_path(
 
     TQ/ray-reference producers consume ``data.train_files``; deterministic file
     stores with metadata and a manifest are identified by their directory so
-    metadata, manifest and shard sizes are all fingerprinted. Other file stores
-    fall back to the manifest file or the store path.
+    metadata, manifest and shard sizes are all fingerprinted. JSONL replay
+    stores always return the configured path so directory fingerprinting uses
+    the same JSONL shard discovery as the store, even when a manifest happens
+    to be present. Other file stores fall back to the manifest file or the
+    store path.
     """
     if feature_store_type in {"tq", "ray_reference"}:
         return _standalone_input_path(config)
@@ -3270,6 +3286,8 @@ def _standalone_resume_input_path(
     if not path:
         return None
     path = str(path)
+    if str(feature_store_type).strip().lower() in {"jsonl_token_replay", "jsonl"}:
+        return path
     metadata = os.path.join(path, "metadata.json")
     manifest = os.path.join(path, "manifest.jsonl")
     if os.path.isfile(metadata) and os.path.isfile(manifest):
