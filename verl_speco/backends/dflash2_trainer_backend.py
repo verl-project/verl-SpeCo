@@ -62,6 +62,10 @@ class DFlash2TrainingModel(DFlashTrainingModel):
                 "candidate ids meaningless."
             )
 
+    def _replay_selector_top_k(self) -> int:
+        selector = self.draft_model.candidate_selector
+        return int(getattr(selector, "top_k")) if self.selector_loss_weight > 0 else 0
+
     def _auxiliary_loss(
         self,
         *,
@@ -73,30 +77,34 @@ class DFlash2TrainingModel(DFlashTrainingModel):
         active_targets,
         active_weights,
         loss_scale=None,
+        replay_selector_inputs=None,
     ):
         selector = self.draft_model.candidate_selector
         if self.selector_loss_weight <= 0:
             return None, {}
 
         device = active_hidden.device
-        if active_logits is None:
-            # Keep the selector in the DDP graph on padding ranks and windows
-            # where all labels were masked.
-            active_logits = active_hidden.new_empty(
-                (0, selector.successor_codebook.num_embeddings)
+        if replay_selector_inputs is not None:
+            unary, candidates = replay_selector_inputs
+        else:
+            if active_logits is None:
+                # Keep selector parameters in the DDP graph on padding ranks.
+                active_logits = active_hidden.new_empty(
+                    (0, selector.successor_codebook.num_embeddings)
+                )
+            unary, candidates = torch.topk(
+                active_logits.detach(),
+                min(selector.top_k, active_logits.shape[-1]),
+                dim=-1,
+                sorted=False,
             )
-        top_k = min(selector.top_k, active_logits.shape[-1])
-        # Detach the backbone inputs. The selector is an auxiliary head that
-        # re-ranks whatever the drafter already produced, so its objective must
-        # not reshape the drafter itself: torch.topk passes gradient through the
-        # selected logits, and hidden_projection would otherwise push gradient
-        # back through the backbone as well. Leaving them attached also breaks
-        # any DFlash/DFlash2 comparison, because the two backbones would then be
-        # trained under different effective objectives rather than differing
-        # only by architecture.
-        unary, candidates = torch.topk(
-            active_logits.detach(), top_k, dim=-1, sorted=False
-        )
+        # Detach the backbone inputs. The selector re-ranks whatever the
+        # drafter already produced, so its objective must not reshape the
+        # drafter itself: torch.topk passes gradient through the selected
+        # logits, and hidden_projection would otherwise push gradient back
+        # through the backbone too. That would also break DFlash/DFlash2
+        # comparisons, which must differ only by architecture rather than by
+        # the effective backbone objective.
         selector_hidden = active_hidden.detach()
 
         # Teacher-forced predecessor: the token immediately before the slot this
@@ -373,6 +381,10 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
         training_cfg = self.config.rollout.drafter.training
         training_model = DFlash2TrainingModel(
             draft_model=draft_model,
+            loss_recompute=bool(training_cfg.get("loss_recompute", False)),
+            loss_chunk_size=training_cfg.get("loss_chunk_size", 0),
+            loss_recompute_min_rows=training_cfg.get("loss_recompute_min_rows", 1792),
+            loss_recompute_min_bytes=training_cfg.get("loss_recompute_min_bytes", 0),
             block_size=block_size,
             num_anchors=int(
                 training_cfg.get(
