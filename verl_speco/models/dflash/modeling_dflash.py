@@ -207,6 +207,7 @@ class DFlashAttention(nn.Module):
         context_position_ids: torch.Tensor,
         block_mask=None,
         dense_attention_mask: Optional[torch.Tensor] = None,
+        context_start: int = 0,
     ) -> torch.Tensor:
         bsz, draft_len, _ = draft_hidden.shape
         ctx_len = context_hidden.shape[1]
@@ -229,7 +230,8 @@ class DFlashAttention(nn.Module):
         v = v.view(bsz, total_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
 
         full_position_ids = torch.cat([context_position_ids, draft_position_ids], dim=1)
-        cos, sin = self.rotary_emb(q, seq_len=total_len)
+        # Preserve the original sequence length for the absolute RoPE cache.
+        cos, sin = self.rotary_emb(q, seq_len=total_len + context_start)
         cos = cos.to(q.device).squeeze(1).squeeze(0)
         sin = sin.to(q.device).squeeze(1).squeeze(0)
 
@@ -314,6 +316,7 @@ class DFlashDecoderLayer(nn.Module):
         context_position_ids: torch.Tensor,
         block_mask=None,
         dense_attention_mask: Optional[torch.Tensor] = None,
+        context_start: int = 0,
     ) -> torch.Tensor:
         residual = draft_hidden
         draft_hidden = self.input_layernorm(draft_hidden)
@@ -327,6 +330,7 @@ class DFlashDecoderLayer(nn.Module):
             context_position_ids=context_position_ids,
             block_mask=block_mask,
             dense_attention_mask=dense_attention_mask,
+            context_start=context_start,
         )
         if attention_kernel is not None:
             draft_hidden = self.attention_conv.finish(draft_hidden, attention_kernel)
@@ -425,6 +429,7 @@ class DFlashDraftModel(PreTrainedModel):
         block_mask=None,
         dense_attention_mask: Optional[torch.Tensor] = None,
         noise_embedding: Optional[torch.Tensor] = None,
+        context_start: int = 0,
     ) -> torch.Tensor:
         if noise_embedding is not None:
             draft_hidden = noise_embedding.to(context_feature.dtype)
@@ -449,6 +454,7 @@ class DFlashDraftModel(PreTrainedModel):
                     if dense_masks is not None
                     else dense_attention_mask
                 ),
+                context_start=context_start,
             )
         return self.norm(draft_hidden)
 

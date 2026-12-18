@@ -78,10 +78,12 @@ def test_forward_uses_available_prefix_and_full_response_block(
 ):
     model = training_model()
     masks = []
+    context_positions = []
     draft_forward = model.draft_model.forward
 
     def record_attention_mask(*args, **kwargs):
         masks.append(kwargs["dense_attention_mask"])
+        context_positions.append(kwargs["context_position_ids"][0])
         return draft_forward(*args, **kwargs)
 
     monkeypatch.setattr(model.draft_model, "forward", record_attention_mask)
@@ -97,8 +99,11 @@ def test_forward_uses_available_prefix_and_full_response_block(
     )
 
     assert torch.isfinite(loss)
-    visible_context = masks[0].reshape(-1, masks[0].shape[-1])[:, :rows].any(dim=0)
-    assert visible_context.nonzero().flatten().tolist() == list(
+    positions = context_positions[0]
+    visible_context = (
+        masks[0].reshape(-1, masks[0].shape[-1])[:, : positions.numel()].any(dim=0)
+    )
+    assert positions[visible_context].tolist() == list(
         range(max(0, prompt_length - 2048), prompt_length)
     )
 
@@ -161,10 +166,12 @@ def test_each_anchor_uses_its_own_prefix_and_layer_limit(monkeypatch):
         layer_types=["sliding_attention", "full_attention"],
     )
     masks = []
+    context_positions = []
     draft_forward = model.draft_model.forward
 
     def record_attention_mask(*args, **kwargs):
         masks.extend(kwargs["dense_attention_mask"])
+        context_positions.append(kwargs["context_position_ids"][0])
         return draft_forward(*args, **kwargs)
 
     monkeypatch.setattr(model.draft_model, "forward", record_attention_mask)
@@ -184,10 +191,9 @@ def test_each_anchor_uses_its_own_prefix_and_layer_limit(monkeypatch):
 
     assert torch.isfinite(loss)
     assert len(masks) == 2
+    context = context_positions[0]
     for mask, window in zip(masks, [512, 2048], strict=True):
-        visible_context = mask.reshape(-1, mask.shape[-1])[:, :rows]
+        visible_context = mask.reshape(-1, mask.shape[-1])[:, : context.numel()]
         for block, anchor in enumerate(positions):
             query = visible_context[block * model.block_size]
-            assert query.nonzero().flatten().tolist() == list(
-                range(anchor - window, anchor)
-            )
+            assert context[query].tolist() == list(range(anchor - window, anchor))
