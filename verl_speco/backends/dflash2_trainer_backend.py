@@ -23,9 +23,14 @@ import torch.nn.functional as F
 from verl_speco.backends.dflash_trainer_backend import (
     DFlashTrainerBackend,
     DFlashTrainingModel,
+    _sliding_window_config,
 )
 from verl_speco.models.dflash import resolve_rope_theta
 from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
+from verl_speco.producer.target_config import (
+    extract_target_text_config,
+    target_uses_final_norm,
+)
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 
 logger = logging.getLogger(__name__)
@@ -102,7 +107,9 @@ class DFlash2TrainingModel(DFlashTrainingModel):
         # Teacher-forced predecessor: the token immediately before the slot this
         # row predicts. Block-relative position 0 is the anchor and never carries
         # loss weight, so index - 1 stays inside the sequence for every active row.
-        predecessor_indices = (safe_label_indices - 1).clamp(min=0)
+        predecessor_indices = (safe_label_indices - 1).clamp(
+            min=0, max=max(input_ids.size(1) - 1, 0)
+        )
         flat_predecessor_indices = predecessor_indices.flatten(1)
         predecessor_ids = torch.gather(input_ids, 1, flat_predecessor_indices)
         predecessor_ids = predecessor_ids.reshape(-1)[active_mask]
@@ -242,7 +249,7 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
 
     def _build_fallback_config(self, target_hf_config):
         training_cfg = self.config.rollout.drafter.training
-        target_text_config = getattr(target_hf_config, "text_config", target_hf_config)
+        target_text_config = extract_target_text_config(target_hf_config)
         hidden_size_cfg = self._training_value(
             training_cfg, "dflash2_hidden_size", "dflash_hidden_size", None
         )
@@ -270,25 +277,49 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
         target_layer_ids = self._training_value(
             training_cfg, "dflash2_target_layer_ids", "dflash_target_layer_ids", None
         )
-        if target_layer_ids is None:
+        if target_layer_ids is not None:
+            target_layer_ids = [int(layer_id) for layer_id in target_layer_ids]
+            num_context_layers = len(target_layer_ids)
+        else:
             from verl_speco.models.dflash import build_target_layer_ids
 
             target_layer_ids = build_target_layer_ids(
                 num_context_layers, target_num_hidden_layers
             )
+        target_head_dim = getattr(target_text_config, "head_dim", None)
+        intermediate_size_cfg = self._training_value(
+            training_cfg,
+            "dflash2_intermediate_size",
+            "dflash_intermediate_size",
+            None,
+        )
+        target_intermediate_size = getattr(
+            target_text_config, "intermediate_size", None
+        )
+        intermediate_size = int(
+            intermediate_size_cfg
+            if intermediate_size_cfg is not None
+            else (
+                target_intermediate_size
+                if target_intermediate_size is not None
+                else hidden_size * 4
+            )
+        )
+        num_hidden_layers = int(
+            self._training_value(
+                training_cfg,
+                "dflash2_num_hidden_layers",
+                "dflash_num_hidden_layers",
+                5,
+            )
+        )
+        sliding_window = self._training_value(
+            training_cfg, "dflash2_sliding_window", "dflash_sliding_window", None
+        )
         return DFlash2Config(
             hidden_size=hidden_size,
-            intermediate_size=int(
-                getattr(target_text_config, "intermediate_size", hidden_size * 4)
-            ),
-            num_hidden_layers=int(
-                self._training_value(
-                    training_cfg,
-                    "dflash2_num_hidden_layers",
-                    "dflash_num_hidden_layers",
-                    5,
-                )
-            ),
+            intermediate_size=intermediate_size,
+            num_hidden_layers=num_hidden_layers,
             num_attention_heads=int(getattr(target_text_config, "num_attention_heads")),
             num_key_value_heads=int(
                 getattr(
@@ -297,6 +328,7 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
                     getattr(target_text_config, "num_attention_heads"),
                 )
             ),
+            head_dim=int(target_head_dim) if target_head_dim is not None else None,
             vocab_size=int(target_text_config.vocab_size),
             rms_norm_eps=float(getattr(target_text_config, "rms_norm_eps", 1e-6)),
             max_position_embeddings=int(
@@ -319,6 +351,7 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
             selector_loss_weight=float(
                 training_cfg.get("dflash2_selector_loss_weight", 1.0)
             ),
+            **_sliding_window_config(sliding_window, num_hidden_layers),
             architectures=["DFlash2DraftModel"],
         )
 
@@ -371,8 +404,40 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
             target_model_path, target_hf_config
         )
         training_cfg = self.config.rollout.drafter.training
+        verifier_norm = None
+        tq_expected = (
+            training_cfg.get("transfer_queue", {}).get("expected_feature", {}) or {}
+        )
+        if (
+            training_cfg.get("mode") == "offline"
+            and (training_cfg.get("feature_store") or {}).get("type")
+            in {"tq", "ray_reference"}
+            and not training_cfg.get("use_logits", False)
+            and tq_expected.get("payload_kind") == "vllm_reference"
+            and tq_expected.get("hidden_states_layout") == "dflash_aux_plus_last"
+        ):
+            from verl_speco.trainer.target_feature_replay import load_vllm_final_norm
+
+            trust_remote_code = bool(
+                self.config.model.get("trust_remote_code", False)
+                if hasattr(self.config.model, "get")
+                else getattr(self.config.model, "trust_remote_code", False)
+            )
+            verifier_norm = load_vllm_final_norm(
+                target_model_path,
+                dtype=torch.bfloat16,
+                trust_remote_code=trust_remote_code,
+                target_config=target_hf_config,
+            )
+        elif not target_uses_final_norm(target_hf_config):
+            verifier_norm = torch.nn.Identity().eval().requires_grad_(False)
+        clip = training_cfg.get("hidden_state_clip_value", 1.0e4)
         training_model = DFlash2TrainingModel(
             draft_model=draft_model,
+            verifier_norm=verifier_norm,
+            target_hidden_clip_value=float(clip)
+            if clip is not None and float(clip) > 0
+            else None,
             block_size=block_size,
             num_anchors=int(
                 training_cfg.get(

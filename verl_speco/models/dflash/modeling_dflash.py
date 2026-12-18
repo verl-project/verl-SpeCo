@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import json
+import contextlib
 import os
 from typing import Optional
 
@@ -19,7 +19,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from huggingface_hub import snapshot_download
-from safetensors import safe_open
 from transformers import PretrainedConfig, PreTrainedModel
 
 from ..eagle.base import resolve_embedding_key
@@ -42,6 +41,12 @@ class DFlashRMSNorm(nn.Module):
 
 
 class DFlashRotaryEmbedding(nn.Module):
+    # Cap eager cos/sin cache pre-allocation so 1M-context targets (e.g. Qwen4
+    # with max_position_embeddings=1048576 and head_dim=256) do not materialize
+    # multi-gigabyte unused buffers per draft layer at init; ``forward()``
+    # extends the cache dynamically whenever a longer sequence is requested.
+    _MAX_INITIAL_CACHE_LEN = 32768
+
     def __init__(
         self, dim: int, max_position_embeddings: int = 32768, base: float = 10000.0
     ):
@@ -49,33 +54,56 @@ class DFlashRotaryEmbedding(nn.Module):
         self.dim = dim
         self.max_position_embeddings = max_position_embeddings
         self.base = base
-        inv_freq = 1.0 / (
-            self.base ** (torch.arange(0, self.dim, 2).float() / self.dim)
-        )
+        inv_freq = self._compute_inv_freq()
         self.register_buffer("inv_freq", inv_freq, persistent=False)
-        self._set_cos_sin_cache(
-            max_position_embeddings + 20, self.inv_freq.device, torch.float32
+        initial_cache_len = min(
+            max(int(max_position_embeddings) + 20, 1),
+            self._MAX_INITIAL_CACHE_LEN,
+        )
+        self._set_cos_sin_cache(initial_cache_len, self.inv_freq.device, torch.float32)
+
+    def _compute_inv_freq(self, device: Optional[torch.device] = None) -> torch.Tensor:
+        return 1.0 / (
+            self.base
+            ** (
+                torch.arange(0, self.dim, 2, device=device, dtype=torch.float32)
+                / self.dim
+            )
         )
 
     def _set_cos_sin_cache(
         self, seq_len: int, device: torch.device, dtype: torch.dtype
     ):
         self.max_seq_len_cached = seq_len
-        t = torch.arange(
-            self.max_seq_len_cached, device=device, dtype=self.inv_freq.dtype
+        # Recompute inv_freq and position indices in FP32 with autocast disabled
+        # so casting the drafter to BF16/FP16 cannot quantize inv_freq or
+        # collapse positions > 32768 when extending the capped initial cache.
+        autocast_ctx = (
+            torch.autocast(device_type=device.type, enabled=False)
+            if device.type != "meta"
+            else contextlib.nullcontext()
         )
-        freqs = torch.einsum("i,j->ij", t, self.inv_freq)
-        emb = torch.cat((freqs, freqs), dim=-1)
-        self.register_buffer(
-            "cos_cached", emb.cos()[None, None, :, :].to(dtype), persistent=False
-        )
-        self.register_buffer(
-            "sin_cached", emb.sin()[None, None, :, :].to(dtype), persistent=False
-        )
+        with autocast_ctx:
+            inv_freq = (
+                self.inv_freq.to(device=device, dtype=torch.float32)
+                if self.inv_freq.dtype == torch.float32
+                else self._compute_inv_freq(device=device)
+            )
+            t = torch.arange(
+                self.max_seq_len_cached, device=device, dtype=torch.float32
+            )
+            freqs = torch.outer(t, inv_freq)
+            emb = torch.cat((freqs, freqs), dim=-1)
+            cos = emb.cos()[None, None, :, :].to(dtype)
+            sin = emb.sin()[None, None, :, :].to(dtype)
+        self.register_buffer("cos_cached", cos, persistent=False)
+        self.register_buffer("sin_cached", sin, persistent=False)
 
     def forward(self, x: torch.Tensor, seq_len: int):
         if seq_len > self.max_seq_len_cached:
-            self._set_cos_sin_cache(seq_len=seq_len, device=x.device, dtype=x.dtype)
+            self._set_cos_sin_cache(
+                seq_len=seq_len, device=x.device, dtype=torch.float32
+            )
         return (
             self.cos_cached[:, :, :seq_len, ...].to(dtype=x.dtype),
             self.sin_cached[:, :, :seq_len, ...].to(dtype=x.dtype),
@@ -176,7 +204,12 @@ class DFlashAttention(nn.Module):
         super().__init__()
         self.hidden_size = config.hidden_size
         self.num_heads = config.num_attention_heads
-        self.head_dim = getattr(config, "head_dim", self.hidden_size // self.num_heads)
+        head_dim = getattr(config, "head_dim", None)
+        self.head_dim = (
+            int(head_dim)
+            if head_dim is not None
+            else self.hidden_size // self.num_heads
+        )
         self.num_kv_heads = config.num_key_value_heads
         self.num_kv_groups = self.num_heads // self.num_kv_heads
         self.q_proj = nn.Linear(
@@ -348,8 +381,8 @@ class DFlashDraftModel(PreTrainedModel):
 
     config_class = DFlashConfig
     _no_split_modules = ["DFlashDecoderLayer"]
-    _tied_weights_keys: list[str] = []
-    all_tied_weights_keys: list[str] = []
+    _tied_weights_keys: dict[str, str] = {}
+    all_tied_weights_keys: dict[str, str] = {}
 
     def __init__(self, config: PretrainedConfig):
         super().__init__(config)
@@ -459,43 +492,12 @@ class DFlashDraftModel(PreTrainedModel):
     def load_embedding(
         self, model_path: str, embedding_key: str = "model.embed_tokens.weight"
     ) -> None:
+        from verl_speco.checkpoint_tensor import _load_checkpoint_tensor
+
         if not os.path.exists(model_path):
             model_path = snapshot_download(repo_id=model_path)
         # Multimodal / MoE targets nest the text embedding under a different key.
         embedding_key = resolve_embedding_key(model_path, embedding_key)
-
-        import glob as glob_mod
-
-        index_json_path = glob_mod.glob(os.path.join(model_path, "*.index.json"))
-        if len(index_json_path) == 0:
-            safetensors_path = os.path.join(model_path, "model.safetensors")
-            if os.path.exists(safetensors_path):
-                with safe_open(safetensors_path, framework="pt") as f:
-                    self.embed_tokens.weight.copy_(f.get_tensor(embedding_key))
-                return
-            pytorch_model_path = os.path.join(model_path, "pytorch_model.bin")
-            if os.path.exists(pytorch_model_path):
-                state_dict = torch.load(
-                    pytorch_model_path, map_location="cpu", weights_only=True
-                )
-                self.embed_tokens.weight.copy_(state_dict[embedding_key])
-                return
-            raise FileNotFoundError(
-                f"No index.json, model.safetensors or pytorch_model.bin found in {model_path}"
-            )
-        if len(index_json_path) > 1:
-            raise FileNotFoundError(f"Multiple index.json files found in {model_path}")
-
-        with open(index_json_path[0], "r") as f:
-            index_json = json.load(f)
-        ckpt_file = index_json["weight_map"][embedding_key]
-        if ckpt_file.endswith(".safetensors"):
-            with safe_open(os.path.join(model_path, ckpt_file), framework="pt") as f:
-                self.embed_tokens.weight.copy_(f.get_tensor(embedding_key))
-        else:
-            state_dict = torch.load(
-                os.path.join(model_path, ckpt_file),
-                map_location="cpu",
-                weights_only=True,
-            )
-            self.embed_tokens.weight.copy_(state_dict[embedding_key])
+        self.embed_tokens.weight.copy_(
+            _load_checkpoint_tensor(model_path, embedding_key)
+        )

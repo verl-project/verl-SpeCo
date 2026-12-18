@@ -43,6 +43,7 @@ from verl.utils.device import get_device_name, get_torch_device
 
 from verl_speco.backends.factory import build_trainer_backend
 from verl_speco.config import config_int, prefetch_depth, validate_timeout
+from verl_speco.producer.target_config import target_uses_final_norm
 from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
 from verl_speco.standalone_ray_runtime import put_queue
 from verl_speco.trainer.base_trainer import (
@@ -3465,6 +3466,36 @@ def _load_source_drafter_config(trainer: DrafterBaseTrainer) -> dict[str, Any] |
     return loaded if isinstance(loaded, dict) else None
 
 
+def _trainer_target_model_path(trainer: DrafterBaseTrainer) -> str | None:
+    cfg = getattr(trainer, "config", None)
+    if cfg is None:
+        return None
+    model_cfg = cfg.get("model") if hasattr(cfg, "get") else getattr(cfg, "model", None)
+    if model_cfg is None:
+        return None
+    path = (
+        model_cfg.get("path")
+        if hasattr(model_cfg, "get")
+        else getattr(model_cfg, "path", None)
+    )
+    return os.fspath(path) if path else None
+
+
+def _trainer_target_uses_final_norm(trainer: DrafterBaseTrainer) -> bool:
+    target_model_path = _trainer_target_model_path(trainer)
+    if target_model_path and not target_uses_final_norm(target_model_path):
+        return False
+    backend = getattr(trainer, "backend", None)
+    target_cfg = getattr(backend, "target_model_config", None)
+    if target_cfg is not None:
+        hf_cfg = getattr(target_cfg, "hf_config", None)
+        if hf_cfg is not None and not target_uses_final_norm(hf_cfg):
+            return False
+        if not target_uses_final_norm(target_cfg):
+            return False
+    return True
+
+
 def _fill_if_missing(
     dst: dict[str, Any], src: dict[str, Any], keys: tuple[str, ...]
 ) -> None:
@@ -3910,6 +3941,27 @@ def _rewrite_standalone_block_runtime_config(
                     "layer id must be non-negative."
                 )
 
+    target_final_norm = _trainer_target_uses_final_norm(trainer)
+    training_aux_hidden_state = (
+        training_config.get("aux_hidden_state")
+        or (
+            training_dflash_config.get("aux_hidden_state")
+            if isinstance(training_dflash_config, dict)
+            else None
+        )
+        or (
+            training_variant_config.get("aux_hidden_state")
+            if isinstance(training_variant_config, dict)
+            else None
+        )
+    )
+    if not target_final_norm:
+        training_config["aux_hidden_state"] = "block_input"
+        if isinstance(training_dflash_config, dict):
+            training_dflash_config["aux_hidden_state"] = "block_input"
+        if isinstance(training_variant_config, dict):
+            training_variant_config["aux_hidden_state"] = "block_input"
+
     training_config_path = os.path.join(checkpoint_path, "speco_training_config.json")
     DrafterBaseTrainer._atomic_json_dump(training_config, training_config_path)
 
@@ -3932,6 +3984,20 @@ def _rewrite_standalone_block_runtime_config(
         # name for DeepSeek-V4, so export the identity of this draft backbone.
         runtime_config["model_type"] = "qwen3"
         runtime_config["architectures"] = ["Qwen3DSparkModel"]
+    elif (
+        source_runtime_config is None
+        and backend_type == "dflash2"
+        and runtime_config.get("model_type") == "dflash2"
+        and runtime_config.get("architectures")
+        in (["DFlash2DraftModel"], ["Qwen3DFlash2Model"])
+        and runtime_config.get("speculators_config") is None
+    ):
+        # save_pretrained records SpeCo's training model_type ("dflash2"), which
+        # HF AutoConfig / vLLM get_config() does not register. Export the
+        # servable Qwen3 backbone identity and registered DFlash2DraftModel
+        # architecture expected by vLLM and SGLang.
+        runtime_config["model_type"] = "qwen3"
+        runtime_config["architectures"] = ["DFlash2DraftModel"]
 
     if backend_type == "lilicorr":
         # Match the released checkpoint layout: ``model_type`` stays a target
@@ -3952,7 +4018,12 @@ def _rewrite_standalone_block_runtime_config(
             "vocab_size", runtime_config.get("draft_vocab_size")
         )
     runtime_config["speco_training_model_type"] = backend_type
-    common_alias_keys = ("target_layer_ids", "mask_token_id", "num_context_layers")
+    common_alias_keys = (
+        "target_layer_ids",
+        "mask_token_id",
+        "num_context_layers",
+        "aux_hidden_state",
+    )
     _fill_if_missing(runtime_config, training_config, common_alias_keys)
 
     dflash_config = _ensure_dict_child(runtime_config, "dflash_config")
@@ -4048,6 +4119,38 @@ def _rewrite_standalone_block_runtime_config(
         runtime_config["norm_topk_prob"] = norm_topk_prob
         if "norm_topk_prob" in variant_config:
             variant_config["norm_topk_prob"] = norm_topk_prob
+
+    aux_candidates = [
+        value
+        for value in (
+            runtime_config.get("aux_hidden_state"),
+            dflash_config.get("aux_hidden_state"),
+            variant_config.get("aux_hidden_state") if variant_child_key else None,
+            training_aux_hidden_state,
+        )
+        if value is not None
+    ]
+    if not target_final_norm:
+        # Standalone extraction for no-final-norm targets (e.g. Qwen4) always
+        # captures ``block_input`` features, so exported checkpoints must record
+        # ``block_input`` even when initialized or resumed from a source config
+        # carrying another mode (such as ``block_output``).
+        conflicting_aux = [value for value in aux_candidates if value != "block_input"]
+        if conflicting_aux:
+            logger.warning(
+                "Standalone export for no-final-norm target overrides source "
+                "aux_hidden_state=%r with 'block_input' to match the active "
+                "capture contract.",
+                conflicting_aux[0],
+            )
+        aux_hidden_state: Any = "block_input"
+    else:
+        aux_hidden_state = aux_candidates[0] if aux_candidates else None
+    if aux_hidden_state is not None:
+        runtime_config["aux_hidden_state"] = aux_hidden_state
+        dflash_config["aux_hidden_state"] = aux_hidden_state
+        if variant_child_key:
+            variant_config["aux_hidden_state"] = aux_hidden_state
 
     if training_decoder_layer_ids is not None:
         # Training and runtime configs use zero-based decoder-layer indices.

@@ -50,7 +50,7 @@ class TargetHead(nn.Module):
         for key in (lm_head_key, tied_embedding_key, "head.weight", "embed.weight"):
             try:
                 return cls(_load_checkpoint_tensor(model_path, key))
-            except (KeyError, FileNotFoundError) as exc:
+            except KeyError as exc:
                 last_error = exc
         assert last_error is not None
         raise last_error
