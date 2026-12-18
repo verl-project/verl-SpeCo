@@ -512,6 +512,44 @@ def test_build_masks_cuda_branch_lazily_imports_flex_attention(monkeypatch) -> N
     assert calls[0]["device"] == torch.device("cuda")
 
 
+@pytest.mark.parametrize("sliding_window", [None, 3])
+def test_no_document_ids_preserves_anchor_at_context_end(sliding_window) -> None:
+    """Regression: document isolation must not change document_ids=None masks.
+
+    With anchors [5, 8] and ctx_len=8, block 1 sits exactly at the context end.
+    Its queries historically see the anchor-relative context prefix (all of it
+    when no window is set) plus every draft key in their own block.
+    """
+    ctx_len = 8
+    block_size = 3
+    anchors = torch.tensor([[5, 8]])
+    keep = torch.tensor([[True, True]])
+    kwargs = dict(
+        anchor_positions=anchors,
+        block_keep_mask=keep,
+        ctx_len=ctx_len,
+        block_size=block_size,
+        sliding_window=sliding_window,
+    )
+    dense = _create_dflash_dense_attention_mask(**kwargs)
+    mask_mod = _create_dflash_mask_mod(**kwargs)
+
+    expected_context = {
+        0: list(range(0 if sliding_window is None else 5 - sliding_window, 5)),
+        1: list(range(0 if sliding_window is None else 8 - sliding_window, 8)),
+    }
+    total_len = ctx_len + anchors.shape[1] * block_size
+    for block in range(anchors.shape[1]):
+        own_draft = list(
+            range(ctx_len + block * block_size, ctx_len + (block + 1) * block_size)
+        )
+        for query in range(block * block_size, (block + 1) * block_size):
+            visible = dense[0, 0, query].nonzero().flatten().tolist()
+            assert visible == expected_context[block] + own_draft
+            for key in range(total_len):
+                assert bool(mask_mod(0, 0, query, key)) == bool(dense[0, 0, query, key])
+
+
 @pytest.mark.parametrize("keep_value", [True, False])
 @pytest.mark.parametrize("anchor", [4, 9])
 def test_out_of_range_anchor_never_accesses_document_context(
