@@ -510,3 +510,65 @@ def test_build_masks_cuda_branch_lazily_imports_flex_attention(monkeypatch) -> N
     assert calls[0]["Q_LEN"] == 2
     assert calls[0]["KV_LEN"] == 6
     assert calls[0]["device"] == torch.device("cuda")
+
+
+@pytest.mark.parametrize("keep_value", [True, False])
+@pytest.mark.parametrize("anchor", [4, 9])
+def test_out_of_range_anchor_never_accesses_document_context(
+    anchor, keep_value
+) -> None:
+    anchors = torch.tensor([[anchor]])
+    keep = torch.tensor([[keep_value]])
+    docs = torch.tensor([[0, 0, 1, 1]])
+    kwargs = dict(
+        anchor_positions=anchors,
+        block_keep_mask=keep,
+        ctx_len=4,
+        block_size=2,
+        document_ids=docs,
+    )
+    dense = _create_dflash_dense_attention_mask(**kwargs)
+    mask_mod = _create_dflash_mask_mod(**kwargs)
+    for query in range(2):
+        assert int(dense[0, 0, query, :4].sum()) == 0
+        assert int(dense[0, 0, query].sum()) == 1
+        assert bool(dense[0, 0, query, 4 + query]) is True
+        for key in range(6):
+            assert bool(mask_mod(0, 0, query, key)) == bool(dense[0, 0, query, key])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA FlexAttention")
+@pytest.mark.parametrize("sliding_window", [None, 2])
+@pytest.mark.parametrize("block_size", [3, 4])
+def test_cuda_flex_block_mask_matches_dense_mask(sliding_window, block_size) -> None:
+    device = torch.device("cuda")
+    anchors = torch.tensor([[4, 9]], device=device)
+    keep = torch.tensor([[True, False]], device=device)
+    docs = torch.tensor([[0, 0, 0, 1, 1, 1, -1]], device=device)
+    ctx_len = 7
+    block_mask, _ = build_dflash_attention_masks(
+        anchor_positions=anchors,
+        block_keep_mask=keep,
+        ctx_len=ctx_len,
+        block_size=block_size,
+        device=device,
+        windows=[sliding_window],
+        document_ids=docs,
+    )
+    dense = _create_dflash_dense_attention_mask(
+        anchors.cpu(),
+        keep.cpu(),
+        ctx_len,
+        block_size,
+        sliding_window=sliding_window,
+        document_ids=docs.cpu(),
+    )
+    total_len = ctx_len + anchors.shape[1] * block_size
+    for query in range(anchors.shape[1] * block_size):
+        for key in range(total_len):
+            flex_value = block_mask.mask_mod(0, 0, query, key)
+            if torch.is_tensor(flex_value):
+                flex_value = bool(flex_value.item())
+            else:
+                flex_value = bool(flex_value)
+            assert flex_value == bool(dense[0, 0, query, key])

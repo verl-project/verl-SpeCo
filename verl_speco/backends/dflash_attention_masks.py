@@ -95,6 +95,7 @@ def _create_dflash_mask_mod(
     def dflash_mask_mod(b, h, q_idx, kv_idx):
         q_block_id = q_idx // block_size
         anchor_pos = anchor_positions[b, q_block_id]
+        anchor_in_range = (anchor_pos >= 0) & (anchor_pos < ctx_len)
         is_context = kv_idx < ctx_len
         mask_context = is_context & (kv_idx < anchor_pos)
         if sliding_window is not None:
@@ -120,6 +121,11 @@ def _create_dflash_mask_mod(
         kv_block_id = (kv_idx - ctx_len) // block_size
         mask_draft = is_draft & (q_block_id == kv_block_id)
         keep = block_keep_mask[b, q_block_id]
+        if ctx_len > 0:
+            # An out-of-range anchor must not silently borrow the last context
+            # document's access: fold the anchor range into the effective keep
+            # mask so it falls back to the safe self-only row below.
+            keep = keep & anchor_in_range
         # Match the dense path: an unused query sees only its own draft key.
         # Some attention kernels produce NaN for completely masked rows.
         return ((mask_context | mask_draft) & keep) | (
@@ -159,6 +165,10 @@ def _create_dflash_dense_attention_mask(
     query_block_ids = query_indices // block_size
     query_anchors = anchor_positions.index_select(1, query_block_ids)
     query_valid = block_keep_mask.index_select(1, query_block_ids)
+    if ctx_len > 0:
+        # Out-of-range anchors (including kept ones) must not inherit the last
+        # context document's visibility through the clamped document lookup.
+        query_valid = query_valid & (query_anchors >= 0) & (query_anchors < ctx_len)
 
     context_indices = torch.arange(ctx_len, device=device)
     context_allowed = context_indices.view(1, 1, ctx_len) < query_anchors.unsqueeze(-1)

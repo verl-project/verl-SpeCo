@@ -54,6 +54,7 @@ def test_weights_import_does_not_load_modeling_stack():
         "assert 'transformers' not in sys.modules\n"
         "assert weights.map_released_key('mtp.0.main_proj.weight') == 'fc.weight'\n"
         "assert pkg.weights is weights\n"
+        "assert 'weights' in dir(pkg) and 'DSV4DSparkConfig' in dir(pkg)\n"
         "print('OK')\n"
     )
     assert proc.returncode == 0, proc.stderr
@@ -115,6 +116,7 @@ def test_models_lazy_exports_still_importable():
 
     assert models.dflash is dflash_module
     assert set(models._EXPORTS) == set(models.__all__)
+    assert {"dflash", "auto", "lilicorr"} <= set(dir(models))
     assert all(
         obj is not None
         for obj in (

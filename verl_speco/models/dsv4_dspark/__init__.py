@@ -34,6 +34,9 @@ __all__ = [
     "map_released_key",
     "_BackboneConfig",
 ]
+_SUBMODULES = frozenset(
+    {"backbone", "configuration_dsv4_dspark", "modeling_dsv4_dspark", "weights"}
+)
 
 if TYPE_CHECKING:  # pragma: no cover - static-analysis only
     from .configuration_dsv4_dspark import DSV4DSparkConfig
@@ -41,9 +44,6 @@ if TYPE_CHECKING:  # pragma: no cover - static-analysis only
     from .weights import load_released_draft, map_released_key
 
 else:
-    _SUBMODULES = frozenset(
-        {"backbone", "configuration_dsv4_dspark", "modeling_dsv4_dspark", "weights"}
-    )
 
     def __getattr__(name: str):
         if name in _SUBMODULES:
@@ -77,4 +77,4 @@ else:
 
 
 def __dir__() -> list[str]:
-    return sorted(__all__)
+    return sorted(set(globals()) | set(__all__) | set(_SUBMODULES))
