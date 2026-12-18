@@ -122,6 +122,7 @@ Those runtime packages are intentionally not pinned by this repository.
 | DFlash2 | vLLM via DFlash, SGLang via DFLASH | FSDP | Available |
 | DSpark | vLLM, SGLang | FSDP | vLLM GPU and Ascend examples available; SGLang adapter tested, GPU rollout unverified on SGLang |
 | Domino | vLLM, SGLang via DFlash | FSDP | Available |
+| LiLiCorr | vLLM via DFlash | Standalone | Online hidden-state sampling |
 | P-EAGLE | Not wired in this overlay | FSDP | Training only |
 
 EAGLE-1 and EAGLE-2 share vLLM's native EAGLE draft method; EAGLE-2 adds the
@@ -188,6 +189,24 @@ DFlash2 draft). Note the block contract differs from vLLM: SGLang uses
 states from the old-logprob pass
 (`training.collect_hidden_states_from_old_logprob=true`) rather than
 `collect_hidden_states_from_sgl`.
+
+LiLiCorr supports standalone training with `speculative_algorithm=LILICORR`,
+`DATA_SOURCE=online`, and one optimizer step per scheduled batch. Serve the
+checkpoint exported by that training run through vLLM's DFlash proposer, which
+dispatches on the checkpoint's `LiLiCorrDraftModel` architecture. The
+checkpoint must keep the full verifier vocabulary, use
+`num_speculative_tokens = lilicorr_block_size - 1`, and run with eager mode
+(forced by the overlay). SGLang does not ship a LiLiCorr speculator; the
+overlay rejects that combination. For `saved_hidden`, use a
+DSpark/DFlash/DFlash2/EAGLE3 saved-hidden recipe.
+
+For a manually started Qwen3-8B capture service, pass
+`VLLM_HIDDEN_STATE_LAYER_IDS='[2,10,18,26,34,36]'` to
+`tools/run_qwen3-8b_drafter_hidden_state_vllm.sh`. The Producer checks the
+ordered layer IDs recorded by this script alongside the captures. For an
+external service that does not publish `speco_capture_layer_ids.json` beside
+its captures, configure the same layer IDs on the service and verify them
+before training.
 
 For vLLM DSpark on GPU, use vLLM main. The NPU example uses vLLM's V1 engine
 with the native vLLM-Ascend ModelRunnerV2 DSpark implementation. The pinned
@@ -440,6 +459,23 @@ actor_rollout_ref.rollout.drafter.enable_drafter_training=True
 actor_rollout_ref.rollout.drafter.model_path=/path/to/drafter
 actor_rollout_ref.rollout.drafter.speculative_algorithm=EAGLE3
 ```
+
+### DSpark response-window sampling
+
+Set `actor_rollout_ref.rollout.drafter.training.dspark_response_window_sampling=true`
+and `packing.enable=false` in the same training config. This option supports
+DSpark. Each anchor sees at most 2,048 context tokens during training, and each
+layer keeps any smaller window from its checkpoint. Serving follows the draft
+checkpoint's attention settings. Use a checkpoint with attention windows at or
+below 2,048 when training and serving must see the same context length. Short
+response windows can use overlapping target blocks when the requested number of
+anchors does not fit at the configured spacing.
+
+For old-logprob capture, enable `collect_hidden_states_from_old_logprob` and set
+`oldlogprob_prefix_context_rows` to 1–2,048. Set
+`hidden_state_window_tokens_per_sample` to at least the prefix rows plus one
+`dspark_block_size` response block. For example, a 2,144-token budget with a
+2,048-token prefix leaves 96 supervised-window rows.
 
 ### DSpark Hard Sampling and Drafter Freeze
 

@@ -269,6 +269,28 @@ def configure_drafter_runtime_env(config) -> dict[str, str]:
     return {SPECO_DRAFTER_CONFIG_ENV: payload}
 
 
+def configure_actor_presync_cache_runtime_env(config) -> dict[str, str]:
+    """Forward an explicit trim setting to Ray, including prestarted clusters."""
+    from omegaconf import OmegaConf
+
+    name = "SPECO_ACTOR_PRESYNC_CACHE_TRIM"
+    path = ("ray_kwargs", "ray_init", "runtime_env", "env_vars", name)
+    value = _config_get(config, *path, default=os.getenv(name))
+    if value is None:
+        return {}
+
+    value = str(value).strip().lower()
+    if value in {"1", "true", "yes"}:
+        value = "1"
+    elif value in {"0", "false", "no"}:
+        value = "0"
+    else:
+        raise ValueError(f"{name} expects 1/0, true/false, or yes/no")
+
+    OmegaConf.update(config, ".".join(path), value, force_add=True)
+    return {name: value}
+
+
 def configure_compile_cache_runtime_env(config) -> dict[str, str]:
     """Forward explicit compiler cache paths; never choose or create a directory."""
     from omegaconf import OmegaConf
@@ -467,6 +489,14 @@ def run(config) -> None:
             main_ppo.run_ppo(config)
         return
 
+    actor_trim_env = configure_actor_presync_cache_runtime_env(config)
+    if actor_trim_env.get("SPECO_ACTOR_PRESYNC_CACHE_TRIM") == "1":
+        strategy = _config_get(config, "actor_rollout_ref", "actor", "strategy")
+        if str(strategy).strip().lower() != "megatron":
+            raise ValueError(
+                "SPECO Actor presync cache trim requires actor_rollout_ref.actor.strategy=megatron"
+            )
+
     import ray
 
     from verl_speco.integration.task_runner import SpecoTaskRunner
@@ -478,6 +508,7 @@ def run(config) -> None:
     diagnostic_env = {
         **configure_drafter_runtime_env(config),
         **configure_compile_cache_runtime_env(config),
+        **actor_trim_env,
         **drafter_diagnostic_env(),
     }
     if diagnostic_env:

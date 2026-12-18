@@ -910,7 +910,12 @@ def _status_trainer(
     cls = _methods(
         "verl_speco/trainer/base_trainer.py",
         "DrafterBaseTrainer",
-        {"get_training_data_status", "_filter_training_data_by_step"},
+        {
+            "get_training_data_status",
+            "_filter_training_data_by_step",
+            "_sync_sgl_uses_single_head",
+            "_filter_opd_training_data",
+        },
         torch=SimpleNamespace(is_tensor=lambda value: False),
     )
     worker = cls()
@@ -969,7 +974,12 @@ def test_sync_batch_sampling_honors_the_same_status_bounds(use_buffer):
     cls = _methods(
         "verl_speco/trainer/base_trainer.py",
         "DrafterBaseTrainer",
-        {"_prepare_training_batch", "_filter_training_data_by_step"},
+        {
+            "_prepare_training_batch",
+            "_filter_training_data_by_step",
+            "_sync_sgl_uses_single_head",
+            "_filter_opd_training_data",
+        },
         random=random,
     )
     worker = cls()
@@ -1450,7 +1460,7 @@ def _head_lifecycle_worker():
             "sync_target_lm_head_weight",
             "select_target_lm_head_version",
             "get_training_data_status",
-            "_filter_training_data_by_step",
+            "_filter_training_data_by_step", "_filter_opd_training_data",
             "reserve_training_data",
             "finalize_training_data_reservation",
             "release_training_data_reservation",
@@ -2249,6 +2259,7 @@ def test_normal_sync_keeps_legacy_head_prepare_and_pending_semantics():
     plan = replace(_quota_topup_plan(), reason="training_ready")
     calls, pending = [], {"global_step": 2, "refs": "head-dispatch"}
     driver._speco_set_drafter_global_step = lambda: calls.append("set-step")
+    driver._speco_dspark_history_enabled = lambda: False
     driver._speco_start_target_lm_head_weight_sync = lambda received: (
         calls.append(received) or {"prepared": 1},
         pending,

@@ -106,6 +106,38 @@ def test_dflash2_model_builds_conv_and_selector() -> None:
     assert selector.hidden_projection.out_features == config.selector_rank
 
 
+@pytest.mark.parametrize(
+    "target_layer_ids",
+    ([1, 1], [1, 4], [-1, 3]),
+)
+def test_dflash2_rejects_invalid_target_layer_ids(target_layer_ids) -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.dflash2 import DFlash2DraftModel
+
+    config = _tiny_dflash2_config(
+        target_layer_ids=target_layer_ids,
+        num_context_layers=len(target_layer_ids),
+    )
+    with pytest.raises(ValueError, match="target_layer_ids"):
+        DFlash2DraftModel(config)
+
+
+def test_dflash2_accepts_the_final_decoder_layer() -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.dflash2 import DFlash2DraftModel
+
+    config = _tiny_dflash2_config(
+        target_layer_ids=[3],
+        num_context_layers=1,
+        target_num_hidden_layers=4,
+    )
+    model = DFlash2DraftModel(config)
+
+    assert model.target_layer_ids == [3]
+
+
 def test_plain_dflash_layers_keep_conv_hooks_inert() -> None:
     """The conv hooks live on the shared DFlash layer; DFlash must not use them."""
     pytest.importorskip("torch")

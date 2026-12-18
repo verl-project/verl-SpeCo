@@ -61,6 +61,12 @@ from verl_speco.integration.rollout_idle_events import (
     reserve_rollout_training_resources,
     request_rollout_training_reclaim,
 )
+from verl_speco.integration.oldlogprob_prefix_alignment import (
+    DSPARK_RESPONSE_WINDOW_CONTEXT_TOKENS,
+    PrefixWindow,
+    resolve_dspark_block_size,
+    unpack_response_mask,
+)
 from verl_speco.integration.oldlogprob_runtime import (
     OLD_LOGPROB_AUX_LAYER_ID_SPACE_KEY,
     OLD_LOGPROB_SOURCE_BATCH_INDICES_KEY,
@@ -105,6 +111,8 @@ from verl_speco.integration.vllm_runtime import (
 )
 from verl_speco.rl_insight_bridge import trace_state as _rl_insight_trace_state
 from verl_speco.trainer.bubble_profiler import inject_bubble_metrics
+from verl_speco.trainer.collection_config import resolve_oldlogprob_window_train_rows
+from verl_speco.trainer.data_buffer import dspark_history_window
 from verl_speco.trainer.hard_sample_selection import partition_hard_candidates
 from verl_speco.trainer.standalone_resume import parse_bool_setting
 from verl_speco.trainer.scheduler import (
@@ -1605,11 +1613,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         training_cfg = self._speco_drafter_training_config()
         source_enabled = bool(
             training_cfg.get(
-                "collect_hidden_states_from_vllm"
-                if source is DrafterCollectionSource.VLLM
-                else "collect_hidden_states_from_sgl"
-                if source is DrafterCollectionSource.SGLANG
-                else "collect_hidden_states_from_old_logprob",
+                {
+                    DrafterCollectionSource.VLLM: "collect_hidden_states_from_vllm",
+                    DrafterCollectionSource.SGLANG: "collect_hidden_states_from_sgl",
+                    DrafterCollectionSource.ROLLOUT: "collect_hidden_states_from_rollout",
+                }.get(source, "collect_hidden_states_from_old_logprob"),
                 False,
             )
         )
@@ -4554,9 +4562,86 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             # pending prefetch; the post-actor gate checks readiness separately.
             return {"drafter/target_lm_head_synced": 0}
         self._speco_set_drafter_global_step()
+        if self._speco_dspark_history_enabled():
+            # The collection step already exported its pre-update head.
+            return {}
         metrics, pending = self._speco_start_target_lm_head_weight_sync(training_plan)
         self._pending_target_lm_head_sync = pending
         return metrics
+
+    def _speco_dspark_history_enabled(self) -> bool:
+        return bool(dspark_history_window(self._speco_drafter_config()))
+
+    def _speco_capture_dspark_history_head(self) -> dict[str, Any]:
+        """Snapshot the same actor revision used by this step's old-logprob forward."""
+        if (
+            self._speco_dspark_history_enabled()
+            and not getattr(self, "_speco_drafter_frozen", False)
+            and (
+                self._speco_drafter_training_config().get(
+                    "collect_hidden_states_from_rollout", False
+                )
+                or (
+                    self._speco_has_collected_drafter_samples_this_step()
+                    and self._speco_last_collected_step == int(self.global_steps)
+                )
+            )
+        ):
+            # Export and acknowledge the immutable head before PPO can
+            # mutate the actor, including on collection-only steps.
+            capture_metrics: dict[str, Any] = {}
+            try:
+                head_metrics, pending_head = (
+                    self._speco_start_target_lm_head_weight_sync(
+                        history_capture=True, capture_metrics=capture_metrics
+                    )
+                )
+                if pending_head is not None:
+                    head_metrics.update(
+                        self._speco_finish_target_lm_head_weight_sync(pending_head)
+                    )
+            except Exception as exc:
+                capacity_errors = (
+                    ray.exceptions.ObjectStoreFullError,
+                    ray.exceptions.OutOfDiskError,
+                )
+                if not isinstance(exc, capacity_errors) and not (
+                    isinstance(exc, ray.exceptions.RayError)
+                    and isinstance(getattr(exc, "cause", None), capacity_errors)
+                ):
+                    if capture_metrics.get("drafter/history_head_rotated_versions"):
+                        logger.warning(
+                            "DSpark head publication failed after history rotation: %s",
+                            capture_metrics,
+                            exc_info=True,
+                        )
+                    raise
+                logger.warning(
+                    "Ray object store could not publish DSpark head", exc_info=True
+                )
+                head_metrics = {"drafter/history_head_capacity_skipped": 1}
+            head_metrics.update(capture_metrics)
+            if head_metrics.get("drafter/history_head_capacity_skipped"):
+                version = int(self.global_steps)
+                removed = self._ray_get_if_needed(
+                    self._require_speco_worker_group().discard_dspark_history_version(
+                        version
+                    )
+                )
+                logger.warning(
+                    "Skipping DSpark history version %s: head admission failed, "
+                    "discarded current samples=%s, rotated rank samples=%s",
+                    version,
+                    removed,
+                    head_metrics.get("drafter/history_head_rotated_rank_samples", 0),
+                )
+                return {**head_metrics, "drafter/target_lm_head_synced": 0}
+            if not head_metrics.get("drafter/target_lm_head_synced"):
+                raise RuntimeError(
+                    f"DSpark history: no teacher head exported for RL step {self.global_steps}"
+                )
+            return head_metrics
+        return {}
 
     def _speco_gate_bubble_quota_topup(
         self, plan: TrainingPlan
@@ -4823,10 +4908,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
 
     @staticmethod
     def _speco_oldlogprob_window_train_rows(training_cfg) -> int:
-        window_rows = training_cfg.get("hidden_state_window_tokens_per_sample")
-        if window_rows is None:
-            window_rows = training_cfg.get("hidden_state_window_min_rows", 64)
-        return int(window_rows or 0)
+        return resolve_oldlogprob_window_train_rows(training_cfg)
 
     @staticmethod
     def _speco_oldlogprob_window_mode(training_cfg) -> str:
@@ -5184,6 +5266,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
     def _speco_build_oldlogprob_collect_plan(
         self, batch: DataProto
     ) -> dict[str, Any] | None:
+        self._speco_last_oldlogprob_padding_skipped = 0
+        self._speco_last_opd_stale_samples_skipped = {
+            "stale_samples_skipped_policy": 0,
+            "stale_samples_skipped_drafter": 0,
+        }
         if not self._speco_oldlogprob_collection_enabled():
             return None
         collection_plan = self._speco_plan_drafter_collection(
@@ -5341,6 +5428,34 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             .strip()
             .upper()
         )
+        prefix_window = None
+        prefix_rows = int(training_cfg.get("oldlogprob_prefix_context_rows", 0))
+        if prefix_rows:
+            checkpoint_config = None
+            if "dspark_block_size" not in training_cfg:
+                draft_path = _get_nested(
+                    self._speco_drafter_config(), ("model_path",), None
+                )
+                checkpoint_config = self._speco_load_model_config(draft_path)
+            block_size = resolve_dspark_block_size(
+                training_cfg, (checkpoint_config or {}).get("block_size", 7)
+            )
+            response_rows = train_rows - prefix_rows
+            if (
+                algorithm != "DSPARK"
+                or not training_cfg.get("dspark_response_window_sampling", False)
+                or training_cfg.get("drafter_opd", {}).get("enable", False)
+                or training_cfg.get("use_logits", False)
+                or not 0 < prefix_rows <= DSPARK_RESPONSE_WINDOW_CONTEXT_TOKENS
+                or not 0 < block_size <= response_rows
+            ):
+                raise ValueError(
+                    "Old-logprob prefix capture requires DSpark response-window sampling, "
+                    f"1–{DSPARK_RESPONSE_WINDOW_CONTEXT_TOKENS} context rows, and "
+                    "hidden_state_window_tokens_per_sample large enough to fit the "
+                    "prefix and one full DSpark response block"
+                )
+            prefix_window = PrefixWindow(prefix_rows, response_rows)
         if algorithm == "DSPARK" or hard_enabled:
             collection_limit = int(
                 training_cfg.get("dspark_collect_samples_per_step", 80)
@@ -5363,13 +5478,40 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
 
         candidate_count = 0
         short_response_skipped = 0
+        padding_skipped = 0
+        non_tensor = getattr(batch, "non_tensor_batch", {}) or {}
+        padding_rows = non_tensor.get("_speco_v1_is_padding", [False] * batch_size)
+        opd = training_cfg.get("drafter_opd") or {}
+        lag_filters = [
+            (
+                axis,
+                non_tensor[f"_speco_opd_{axis}_lag"],
+                opd.get(f"max_{axis}_staleness", 0),
+            )
+            for axis in ("policy", "drafter")
+            if f"_speco_opd_{axis}_lag" in non_tensor
+        ]
+        if len(padding_rows) != batch_size:
+            raise ValueError("_speco_v1_is_padding must have one flag per batch row")
         selected_count = 0
         candidates: list[dict[str, Any]] = []
         for batch_idx in range(batch_size):
             prompt_len = int(
                 attention_mask[batch_idx, :prompt_width].detach().sum().item()
             )
-            if training_cfg.get("drafter_opd", {}).get("enable", False):
+            prefix_offsets = None
+            if prefix_window is not None:
+                assistant = unpack_response_mask(
+                    attention_mask[
+                        batch_idx,
+                        prompt_width : prompt_width
+                        + batch_tensors["responses"].size(1),
+                    ],
+                    None if response_mask is None else response_mask[batch_idx],
+                )
+                response_len = assistant.numel()
+                prefix_offsets = prefix_window.offsets(assistant, block_size)
+            elif training_cfg.get("drafter_opd", {}).get("enable", False):
                 response_len = int(
                     attention_mask[batch_idx, prompt_width:].detach().sum().item()
                 )
@@ -5381,10 +5523,26 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 )
             prompt_lens.append(prompt_len)
             response_lens.append(response_len)
+            if bool(padding_rows[batch_idx]):
+                padding_skipped += 1
+                continue
             if prompt_len <= 0:
                 continue
-            if response_len < hidden_rows:
+            if (
+                prefix_offsets.numel() == 0
+                if prefix_offsets is not None
+                else response_len < hidden_rows
+            ):
                 short_response_skipped += 1
+                continue
+            stale = False
+            for axis, lag, limit in lag_filters:
+                if lag[batch_idx] > limit:
+                    self._speco_last_opd_stale_samples_skipped[
+                        f"stale_samples_skipped_{axis}"
+                    ] += 1
+                    stale = True
+            if stale:
                 continue
             candidate_count += 1
             sample_key = f"{step_key}:{batch_idx}:{prompt_len}:{response_len}"
@@ -5399,6 +5557,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     "prompt_len": prompt_len,
                     "response_len": response_len,
                     "sample_key": sample_key,
+                    "prefix_offsets": prefix_offsets,
                     "request_id": request_ids[batch_idx],
                     "mean_accept_len": request_accept_lens[batch_idx],
                     "completion_index": request_completion_indices[batch_idx],
@@ -5440,18 +5599,30 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             if selected_count >= total_capacity or not owner_has_capacity(owner):
                 return False
             batch_idx = int(candidate["batch_idx"])
-            max_start_offset = max(int(candidate["response_len"]) - hidden_rows, 0)
-            if window_mode == "random":
-                random_offset = self._speco_hash_int(
+            offsets = candidate["prefix_offsets"]
+            max_start_offset = (
+                offsets.numel() - 1
+                if offsets is not None
+                else max(int(candidate["response_len"]) - hidden_rows, 0)
+            )
+            offset = (
+                self._speco_hash_int(
                     f"{candidate['sample_key']}:window", max_start_offset
                 )
+                if window_mode == "random"
+                else 0
+            )
+            if prefix_window is not None:
+                start, end = prefix_window.bounds(
+                    int(candidate["prompt_len"]) + int(offsets[offset])
+                )
             else:
-                random_offset = 0
-            start = max(int(candidate["prompt_len"]) - 1, 0) + random_offset
-            positions = torch.arange(start, start + hidden_rows, dtype=torch.long)
+                start = int(candidate["prompt_len"]) - 1 + offset
+                end = start + hidden_rows
+            positions = torch.arange(start, end, dtype=torch.long)
             collect_mask[batch_idx] = True
-            hidden_positions[batch_idx, :] = positions
-            hidden_position_mask[batch_idx, :] = True
+            hidden_positions[batch_idx, : positions.numel()] = positions
+            hidden_position_mask[batch_idx, : positions.numel()] = True
             owner_rank[batch_idx] = owner
             owner_counts[owner] += 1
             owner_token_counts[owner] += hidden_rows
@@ -5600,6 +5771,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         self._speco_last_raw_drafter_samples = candidate_count
         self._speco_last_oldlogprob_candidate_samples = candidate_count
         self._speco_last_oldlogprob_short_response_skipped = short_response_skipped
+        self._speco_last_oldlogprob_padding_skipped = padding_skipped
         self._speco_last_oldlogprob_planned_samples = selected_count
         if selected_count <= 0:
             return None
@@ -5612,6 +5784,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             "prompt_lens": prompt_lens,
             "response_lens": response_lens,
             "hidden_rows": hidden_rows,
+            "prefix_window": prefix_window,
             "owner_count": owner_count,
             "eligible_owner_ranks": eligible_owner_ranks,
             "selected_count": selected_count,
@@ -5793,6 +5966,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         owner_rank = collect_plan["owner_rank"]
         prompt_lens = collect_plan["prompt_lens"]
         response_lens = collect_plan["response_lens"]
+        prefix_window = collect_plan.get("prefix_window")
         samples: list[dict[str, Any]] = []
         owners: list[int] = []
         request_mean_accept_len = collect_plan.get("request_mean_accept_len")
@@ -5875,6 +6049,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             prompt_len = int(prompt_lens[batch_idx])
             response_len = int(response_lens[batch_idx])
             valid_positions = hidden_positions[batch_idx].reshape(-1)
+            if prefix_window is not None:
+                valid_positions = valid_positions[
+                    collect_plan["hidden_position_mask"][batch_idx].reshape(-1)
+                ]
             valid_rows = int(valid_positions.numel())
             if valid_rows <= 0:
                 skipped_empty_positions += 1
@@ -5940,10 +6118,41 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     batch_idx, prompts.size(1) : prompts.size(1) + responses.size(1)
                 ].bool()
             prompt_ids = prompts[batch_idx][prompt_mask].detach().cpu()
-            response_ids = responses[batch_idx][response_mask].detach().cpu()
-            prompt_ids = prompt_ids[:prompt_len]
-            response_ids = response_ids[:response_len]
-            sample_input_ids = torch.cat([prompt_ids, response_ids], dim=0)
+            sample_loss_mask = None
+            if prefix_window is not None:
+                response_attention = attention_mask[
+                    batch_idx, prompts.size(1) : prompts.size(1) + responses.size(1)
+                ].bool()
+                response_ids = responses[batch_idx][response_attention].detach().cpu()
+                actor_ids = batch.batch["input_ids"][batch_idx][
+                    attention_mask[batch_idx].bool()
+                ]
+                sample_input_ids = torch.cat([prompt_ids, response_ids])
+                if (
+                    prompt_ids.numel() != prompt_len
+                    or response_ids.numel() != response_len
+                    or not torch.equal(sample_input_ids, actor_ids.detach().cpu())
+                ):
+                    raise RuntimeError(
+                        "DSpark prefix sample tokens differ from the unpadded actor input"
+                    )
+                assistant = (
+                    unpack_response_mask(response_attention, response_mask)
+                    .detach()
+                    .cpu()
+                )
+                sample_loss_mask = prefix_window.loss_mask(
+                    torch.cat(
+                        (torch.zeros_like(prompt_ids, dtype=torch.bool), assistant)
+                    ),
+                    valid_positions.detach().cpu(),
+                )
+            else:
+                prompt_ids = prompt_ids[:prompt_len]
+                response_ids = (
+                    responses[batch_idx][response_mask].detach().cpu()[:response_len]
+                )
+                sample_input_ids = torch.cat([prompt_ids, response_ids], dim=0)
             sample = {
                 "input_ids": sample_input_ids.unsqueeze(0),
                 "prompts": prompt_ids.unsqueeze(0),
@@ -5960,6 +6169,8 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     f"{response_len}:{int(valid_positions[0].item())}"
                 ),
             }
+            if sample_loss_mask is not None:
+                sample["speco_window_loss_mask"] = sample_loss_mask.unsqueeze(0)
             if opd_enabled:
                 traces = batch.non_tensor_batch.get(TRACE_KEY)
                 if traces is None or traces[batch_idx] is None:
@@ -6375,7 +6586,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             _get_nested(drafter_cfg, ("speculative_algorithm",), "") or ""
         ).upper()
         if (
-            algorithm in {"DSPARK", "DFLASH"}
+            algorithm in {"DSPARK", "DFLASH", "LILICORR"}
             and resolve_drafter_hidden_states_layout(algorithm, training_cfg)
             == "dflash_aux_plus_last"
         ):
@@ -6474,9 +6685,250 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         global_step_buckets = [source_step for _ in range(target_sync_bucket_count)]
         return payload_buckets, global_step_buckets, target_sync_bucket_count
 
+    def _speco_can_publish_dspark_history_head(
+        self,
+        new_bytes: int,
+        *,
+        shared_snapshot: bool,
+        rotate: bool = False,
+        metrics: dict[str, Any] | None = None,
+    ) -> bool:
+        """Budget head snapshots per node and optionally retire idle versions."""
+        group = self._require_speco_worker_group()
+        records = self._ray_get_if_needed(group.get_dspark_history_head_usage())
+        workers = [record for record in (records or []) if record is not None]
+        if not workers:
+            return False
+        owner_node = ray.get_runtime_context().get_node_id()
+        shared_by_node: dict[str, dict[int, int]] = {owner_node: {}}
+        private_by_node: dict[str, dict[int, int]] = {}
+        ranks_by_node: dict[str, int] = {}
+        protected: set[int] = set()
+        for record in workers:
+            node_id = record["node_id"]
+            local = shared_by_node.setdefault(node_id, {})
+            private = private_by_node.setdefault(node_id, {})
+            ranks_by_node[node_id] = ranks_by_node.get(node_id, 0) + 1
+            protected.update(record.get("protected_versions", ()))
+            for version, size, shared in record["versions"]:
+                if shared:
+                    local[version] = max(local.get(version, 0), size)
+                    owner = shared_by_node[owner_node]
+                    owner[version] = max(owner.get(version, 0), size)
+                else:
+                    private[version] = private.get(version, 0) + size
+
+        capacities = {
+            node["NodeID"]: int(node["Resources"].get("object_store_memory", 0))
+            for node in ray.nodes()
+            if node["Alive"]
+        }
+
+        # Reserve half of each store for other Ray objects (rollout, etc.).
+        # This is a head budget, not an atomic reservation of live free space.
+        def fits(excluded: set[int]) -> bool:
+            return all(
+                sum(size for v, size in shared.items() if v not in excluded)
+                + sum(
+                    size
+                    for v, size in private_by_node.get(node_id, {}).items()
+                    if v not in excluded
+                )
+                + new_bytes * (1 if shared_snapshot else ranks_by_node.get(node_id, 0))
+                <= capacities.get(node_id, 0) // 2
+                for node_id, shared in shared_by_node.items()
+            )
+
+        if fits(set()):
+            return True
+        if not rotate:
+            return False
+        # Retirement removes the version on every worker. For a rank-local
+        # incoming head, preserve versions with any shared copy on any node.
+        shared_versions = shared_by_node[owner_node]
+        candidates = {
+            version
+            for record in workers
+            for version, _, _ in record["versions"]
+            if version < int(self.global_steps)
+            and version not in protected
+            and (shared_snapshot or version not in shared_versions)
+        }
+        # Do not discard useful samples if even all eligible versions cannot
+        # make the new one fit.
+        if not candidates or not fits(candidates):
+            parked = sorted(
+                {
+                    (record["node_id"], *source)
+                    for record in workers
+                    if (source := record.get("parked_head")) is not None
+                }
+            )
+            if parked:
+                logger.warning(
+                    "DSpark history budget rejected step=%s with parked restore "
+                    "sources (node, version, bytes)=%s",
+                    self.global_steps,
+                    parked,
+                )
+                if metrics is not None:
+                    metrics["drafter/history_head_stale_parked_node_versions"] = len(
+                        {
+                            (record["node_id"], source[0])
+                            for record in workers
+                            if record.get("parked_head_outside_buffer")
+                            and (source := record.get("parked_head")) is not None
+                        }
+                    )
+            return False
+        victims: set[int] = set()
+        for version in sorted(candidates):
+            victims.add(version)
+            if fits(victims):
+                break
+        versions = tuple(sorted(victims))
+        ready = (
+            self._ray_get_if_needed(
+                group.retire_dspark_history_versions(
+                    versions, check_only=True, rank_local_only=not shared_snapshot
+                )
+            )
+            or []
+        )
+        if sum(result is True for result in ready) != len(workers) or any(
+            result is False for result in ready
+        ):
+            if metrics is not None:
+                metrics["drafter/history_head_rotation_preflight_rejected"] = 1
+            return False
+        try:
+            results = (
+                self._ray_get_if_needed(
+                    group.retire_dspark_history_versions(
+                        versions, rank_local_only=not shared_snapshot
+                    )
+                )
+                or []
+            )
+        except ray.exceptions.RayError:
+            logger.exception(
+                "DSpark history retirement ACK failed for versions %s", versions
+            )
+            raise
+        retired = [result for result in results if isinstance(result, dict)]
+        retired_versions = {
+            version for result in retired for version in result["retired_versions"]
+        }
+        removed_samples = sum(result["removed_samples"] for result in retired)
+        partial = len(retired) != len(workers) or any(
+            result is False for result in results
+        )
+        if metrics is not None:
+            metrics["drafter/history_head_rotated_versions"] = len(retired_versions)
+            metrics["drafter/history_head_rotated_rank_samples"] = removed_samples
+            metrics["drafter/history_head_rotation_partial"] = int(partial)
+        log_rotation = logger.warning if partial else logger.info
+        log_rotation(
+            "DSpark history capacity rotation versions=%s rank_samples=%s acknowledgements=%s/%s",
+            versions,
+            removed_samples,
+            len(retired),
+            len(workers),
+        )
+        # Retirement reclaims storage before dispatch and cannot be rolled back.
+        # Recheck once without retiring any more history, even after a partial ACK.
+        fits_after_rotation = self._speco_can_publish_dspark_history_head(
+            new_bytes, shared_snapshot=shared_snapshot, metrics=metrics
+        )
+        if not fits_after_rotation:
+            if metrics is not None:
+                metrics["drafter/history_head_rotation_readmission_failed"] = 1
+            logger.warning(
+                "DSpark history rotation could not admit the new head: "
+                "retired_versions=%s discarded_rank_samples=%s",
+                sorted(retired_versions),
+                removed_samples,
+            )
+        return fits_after_rotation
+
+    def _speco_prepare_dspark_history_head(
+        self, payload: dict[str, Any], metrics: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        weight = payload.get("weight")
+        indices = payload.get("row_indices")
+        referenced = "target_head_ref" in payload
+        if not referenced and "head_wire" in payload:
+            from verl_speco.integration.tensor_wire import decode_cpu_tensors
+
+            weight = decode_cpu_tensors(payload["head_wire"])["weight"]
+        packable = (
+            not referenced
+            and isinstance(weight, torch.Tensor)
+            # pack_target_head_reference() calls .numpy(); a graph-tracked
+            # tensor would raise outside the capacity error handling.
+            and not weight.requires_grad
+            and weight.device.type == "cpu"
+            and weight.dtype == torch.bfloat16
+            and weight.ndim == 2
+            and weight.is_contiguous()
+            and indices is None
+        )
+        if referenced:
+            size = int(payload.get("head_payload_bytes") or 0)
+        elif isinstance(weight, torch.Tensor):
+            size = weight.nbytes
+            if weight.device.type == "cpu":
+                # Cover both direct CPU tensors and tensors decoded from
+                # head_wire: both are materialized in the driver process.
+                metrics["drafter/history_head_driver_tensor_bytes"] = size
+            if isinstance(indices, torch.Tensor):
+                size += indices.numel() * 8
+            elif isinstance(indices, (list, tuple)):
+                size += len(indices) * 8
+        else:
+            raise ValueError("Missing DSpark historical teacher head weight")
+        if size <= 0:
+            if not referenced:
+                raise ValueError("Missing byte size for DSpark historical teacher head")
+            metrics["drafter/history_head_reference_size_unavailable"] = 1
+            logger.warning(
+                "Skipping DSpark history reference without positive "
+                "head_payload_bytes at step=%s",
+                self.global_steps,
+            )
+            return None
+        shared_snapshot = referenced or packable
+        metrics["drafter/history_head_rank_local_transport"] = int(not shared_snapshot)
+        if not self._speco_can_publish_dspark_history_head(
+            size,
+            shared_snapshot=shared_snapshot,
+            rotate=True,
+            metrics=metrics,
+        ):
+            if not shared_snapshot:
+                metrics["drafter/history_head_rank_local_capacity_skipped"] = 1
+            return None
+        if packable:
+            from verl_speco.integration.rollout_publish import (
+                pack_target_head_reference,
+            )
+
+            payload = {**payload, "weight": weight}
+            payload.pop("head_wire", None)
+            payload = pack_target_head_reference(payload, int(self.global_steps))
+        elif not shared_snapshot:
+            logger.warning(
+                "DSpark history step=%s using rank-local target head transport",
+                self.global_steps,
+            )
+        return {**payload, "require_target_head_ack": True}
+
     def _speco_start_target_lm_head_weight_sync(
         self,
         training_plan: TrainingPlan | None = None,
+        *,
+        history_capture: bool = False,
+        capture_metrics: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         sync_started = time.perf_counter()
         required_version = getattr(training_plan, "required_target_version", None)
@@ -6726,11 +7178,23 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             if reference_transport
             else {}
         )
-        payload_refs = get_actor_lm_head_weight(
-            row_indices,
-            keep_model_on_device=keep_actor_model_on_device,
-            **reference_kwargs,
+        cached_head = (
+            self.__dict__.get("_speco_v1_opd_head_payload")
+            if self.__dict__.get("_speco_v1_opd_head_version") == int(self.global_steps)
+            else None
         )
+        if cached_head is not None:
+            if row_indices is not None or async_head_only:
+                raise ValueError(
+                    "Draft-OPD cached proximal head requires full synchronous export"
+                )
+            payload_refs = [cached_head]
+        else:
+            payload_refs = get_actor_lm_head_weight(
+                row_indices,
+                keep_model_on_device=keep_actor_model_on_device,
+                **reference_kwargs,
+            )
         fetch_submit_elapsed = time.perf_counter() - fetch_started
         bubble_prefetch = (
             training_plan is None
@@ -6803,7 +7267,18 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 )
             return metrics, None
 
-        if (
+        if history_capture:
+            if capture_metrics is None:
+                capture_metrics = {}
+            payload = self._speco_prepare_dspark_history_head(payload, capture_metrics)
+            if payload is None:
+                return {
+                    **capture_metrics,
+                    "drafter/history_head_capacity_skipped": 1,
+                }, None
+            # A packed payload no longer needs the driver-side export tensor.
+            del payloads, payload_refs
+        elif (
             training_cfg.get("collect_hidden_states_from_vllm", False)
             and not self._speco_rollout_idle_worker_enabled()
             and int(getattr(self, "parameter_sync_step", 1)) > 1
@@ -6825,7 +7300,6 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             source = getattr(self, "_speco_rollout_collected_target", None)
             if source is None or source[0] != int(self.global_steps):
                 return {"drafter/target_lm_head_snapshot_cached": 1}, None
-
         metrics, pending = self._speco_dispatch_target_lm_head_payload(
             payload,
             sync_started=sync_started,
@@ -6834,6 +7308,8 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             source_vocab_size=source_vocab_size,
             target_worker_ids=target_worker_ids,
         )
+        if capture_metrics is not None:
+            metrics.update(capture_metrics)
         if bubble_prefetch:
             metrics.update(
                 {
@@ -7269,15 +7745,21 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 else {"fallback_reason": "worker_metadata_missing"},
             )
         referenced = isinstance(payload, dict) and "target_head_ref" in payload
-        if referenced and not self._speco_rollout_idle_worker_enabled():
-            raise RuntimeError("Reference head dispatch is restricted to Bubble")
-        if referenced and (
-            target_version is None
-            or payload.get("target_version") != int(target_version)
-        ):
-            raise RuntimeError(
-                "Bubble target head reference does not match its quota version"
-            )
+        if referenced:
+            bubble = self._speco_rollout_idle_worker_enabled()
+            if not bubble and not self._speco_dspark_history_enabled():
+                raise RuntimeError(
+                    "Target head references require Bubble or DSpark history"
+                )
+            if target_version is None and not bubble:
+                target_version = int(self.global_steps)
+            if target_version is None or payload.get("target_version") != int(
+                target_version
+            ):
+                version_kind = "quota" if bubble else "history"
+                raise RuntimeError(
+                    f"Target head reference does not match its {version_kind} version"
+                )
         # Reconstructing supervision from last hidden states requires a fresh
         # target head for every drafter backend. Stage the payload on CPU while
         # the actor updates, then apply it when the drafter activates.
@@ -7337,7 +7819,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             payload_arg, global_step=global_step_arg
         )
         dispatch_elapsed = time.perf_counter() - dispatch_started
-        if referenced:
+        if referenced and self._speco_rollout_idle_worker_enabled():
             logger.warning(
                 "[BubbleTime] target_head_reference_dispatched: target_version=%s "
                 "workers=%s bytes=%s driver_tensor_materialized=0 submit_s=%.4f",
@@ -7379,6 +7861,8 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             "pre_dispatch_elapsed": dispatch_started - sync_started,
             "defer_device_apply": defer_device_apply,
             "target_worker_ids": target_worker_ids,
+            "require_target_head_ack": isinstance(payload, dict)
+            and bool(payload.get("require_target_head_ack", False)),
         }
         return metrics, pending
 
@@ -7441,7 +7925,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
 
         wait_started = time.perf_counter()
         acknowledgements = self._ray_get_if_needed(pending.get("refs"))
-        if self._speco_rollout_idle_worker_enabled():
+        if self._speco_rollout_idle_worker_enabled() or pending.get(
+            "require_target_head_ack"
+        ):
             self._speco_validate_target_lm_head_acks(
                 acknowledgements,
                 pending.get("target_version", pending.get("global_step")),
@@ -9226,6 +9712,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             collection_outcome = getattr(self, "_speco_last_collection_outcome", None)
             if isinstance(collection_outcome, CollectionOutcome):
                 metrics.update(collection_outcome.metrics())
+            metrics.update(self._speco_capture_dspark_history_head())
             if self._speco_rollout_idle_worker_enabled():
                 # Advance an already-finished previous prefetch before deciding
                 # whether the current collected version needs a new one. This
@@ -9251,6 +9738,12 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             if training_plan is None:
                 raise RuntimeError(
                     "Drafter before-actor-update event returned no training plan"
+                )
+            if training_plan.launch and self._speco_dspark_history_enabled():
+                # A collection interval can leave this step without new data.
+                # Historical groups verify their exact heads worker-side.
+                training_plan = dataclasses.replace(
+                    training_plan, required_target_version=None
                 )
             metrics.update(before_actor_event.metrics or {})
             self._speco_log_drafter_training_plan(training_plan, metrics)
