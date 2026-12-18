@@ -1301,7 +1301,7 @@ def test_zero_supervision_row_has_finite_zero_gradient(algorithm, markov, confid
                              and torch.count_nonzero(gradient) == 0 for gradient in gradients)
 
 
-def _zero_supervision_ddp_worker(rank, port, algorithm, confidence, strategy, results):
+def _zero_supervision_ddp_worker(rank, port, algorithm, confidence, strategy, results, crop_context=False):
     from copy import deepcopy
     import torch.distributed as dist
     torch.set_num_threads(1)
@@ -1312,6 +1312,9 @@ def _zero_supervision_ddp_worker(rank, port, algorithm, confidence, strategy, re
                       vocab_size=16, num_target_layers=4, num_context_layers=1,
                       target_hidden_size=8, target_num_hidden_layers=4,
                       target_layer_ids=[1], mask_token_id=15)
+        if crop_context:
+            common.update(use_sliding_window=True, sliding_window=4,
+                          layer_types=["sliding_attention"])
         if algorithm == "dspark":
             cfg = DSparkConfig(**common, markov_rank=4, markov_head_type="gated",
                                enable_confidence_head=confidence, confidence_head_with_markov=confidence)
@@ -1322,6 +1325,12 @@ def _zero_supervision_ddp_worker(rank, port, algorithm, confidence, strategy, re
             cfg = DFlashConfig(**common)
             raw = DFlashTrainingModel(draft_model=DFlashDraftModel(cfg), block_size=2, num_anchors=2)
         reference = deepcopy(raw)
+        crop_starts = []
+        if crop_context:
+            reference._context_crop_start = lambda *args: 0
+            def record_context(module, args, kwargs, output):
+                crop_starts.append(kwargs.get("context_start", 0))
+            raw.draft_model.register_forward_hook(record_context, with_kwargs=True)
         if strategy == "ddp":
             model = torch.nn.parallel.DistributedDataParallel(raw, broadcast_buffers=False)
             model_to_compare = model.module
@@ -1333,17 +1342,24 @@ def _zero_supervision_ddp_worker(rank, port, algorithm, confidence, strategy, re
                 fully_shard(layer, mesh=mesh)
             fully_shard(raw, mesh=mesh)
             model = model_to_compare = raw
-        inputs = dict(input_ids=torch.tensor([[1, 2, 3, 4, 5]]),
-                      hidden_states_list=[torch.randn(1, 5, 8)],
+        seq_len = 32 if crop_context else 5
+        inputs = dict(input_ids=(torch.arange(1, seq_len + 1) % 15).unsqueeze(0),
+                      hidden_states_list=[torch.randn(1, seq_len, 8)],
                       lm_head_weight=torch.randn(16, 8))
+        supervised = torch.ones(1, seq_len)
+        if crop_context:
+            supervised[:, :20] = 0
         if confidence:
-            inputs["target_last_hidden_states"] = torch.randn(1, 5, 8)
+            inputs["target_last_hidden_states"] = torch.randn(1, seq_len, 8)
         rng = torch.get_rng_state()
         if rank == 0:
-            ref_result = reference(**inputs, loss_mask=torch.ones(1, 5))
+            ref_result = reference(**inputs, loss_mask=supervised)
             ref_result[0].backward()
             torch.set_rng_state(rng)
-        result = model(**inputs, loss_mask=torch.ones(1, 5) if rank == 0 else torch.zeros(1, 5))
+        result = model(**inputs, loss_mask=supervised if rank == 0 else torch.zeros_like(supervised))
+        if crop_context:
+            assert len(crop_starts) == 1
+            assert (crop_starts[0] > 0) == (rank == 0)
         tokens = (result[5]["ce_weighted_token_count"] if algorithm == "dspark"
                   else result[4].sum()).detach().clone()
         global_tokens = tokens.clone()
@@ -1369,6 +1385,18 @@ def test_zero_supervision_rank_matches_real_model_reference(algorithm, confidenc
     rows = collect_gloo_workers(
         _zero_supervision_ddp_worker,
         lambda rank, port, results: (rank, port, algorithm, confidence, strategy, results),
+        timeout=60,
+    )
+    assert max(difference for _, difference in rows) < 1e-5
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="Gloo is unavailable")
+@pytest.mark.parametrize("algorithm,confidence", [("dspark", False), ("dspark", True), ("dflash", False)])
+@pytest.mark.parametrize("strategy", ["ddp", "fsdp2"])
+def test_context_crop_with_zero_supervision_rank(algorithm, confidence, strategy):
+    rows = collect_gloo_workers(
+        _zero_supervision_ddp_worker,
+        lambda rank, port, results: (rank, port, algorithm, confidence, strategy, results, True),
         timeout=60,
     )
     assert max(difference for _, difference in rows) < 1e-5
