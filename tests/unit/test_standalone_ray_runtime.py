@@ -3302,3 +3302,260 @@ def test_single_rank_pinned_topology_checks_live_ip(monkeypatch, live_ip):
     else:
         with pytest.raises(ValueError, match="differs from the plan"):
             loop._verify_live_trainer_topology(config, rank=0, world_size=1, scheduled=True)
+
+
+def test_cost_aware_reference_dispatch_and_fifo_completion(monkeypatch):
+    from verl_speco.transport.drafter_sample_protocol import (
+        PROTOCOL_SCHEMA_VERSION,
+        SampleMetadata,
+        make_reference_tag,
+        make_sample_key,
+    )
+
+    config = _runtime_config()
+    config.speco.draft_training.nproc_per_node = 2
+    config.speco.draft_training.scheduler = {"balance_by_tokens": True}
+    drafter = config.actor_rollout_ref.rollout.drafter
+    drafter.speculative_algorithm = "DSPARK"
+    training = drafter.training
+    training.feature_store = SimpleNamespace(type="ray_reference")
+    training.batch_size_per_gpu = 1
+    training.max_steps = 2
+    training.dspark_block_size = 2
+    training.dspark_num_anchors = 4
+    training.packing = {"enable": True, "cost_aware": True, "lookahead_steps": 2}
+    training.transfer_queue = {"consumer_prefetch_batches": 1}
+
+    entries = []
+    for i, length in enumerate([4, 16, 6, 14]):
+        meta = SampleMetadata(PROTOCOL_SCHEMA_VERSION, "run", str(i), i)
+        ids = list(range(length))
+        tag = make_reference_tag(
+            meta,
+            path=f"/sample-{i}",
+            request={
+                "input_ids": ids,
+                "loss_mask": [1] * length,
+                "position_ids": ids,
+                "feature_positions": ids,
+                "draft_position_ids": ids,
+                "vllm_prompt_token_ids": ids,
+                "source_metadata": {},
+            },
+            feature_contract={"algorithm": "DSPARK"},
+        )
+        entries.append({"key": make_sample_key(meta), "tag": tag})
+
+    tracked = []
+    monkeypatch.setattr(
+        "verl_speco.standalone_ray_runtime._log_standalone_tracking_metrics",
+        lambda trackers, metrics, **kwargs: tracked.append(metrics),
+    )
+    expected = [[1, 3], [2, 0]]
+    commands = _RecordingQueue()
+
+    def receive(event):
+        if event["kind"] in {
+            "training_materialized",
+            "training_applied",
+            "training_completed",
+        }:
+            event["receipt_token"] = commands.items[event["plan_id"]]["receipt_token"]
+
+    events = _RecordingQueue(
+        on_event=receive,
+        events=[
+            {"kind": "samples_ready", "batch_id": 0, "entries": entries},
+            {"kind": "consumer_ready", "initial_optimizer_step": 0},
+            {"kind": "training_metrics", "plan_id": 0, "step": 1, "metrics": {}},
+            {"kind": "training_metrics", "plan_id": 1, "step": 2, "metrics": {}},
+            {
+                "kind": "training_metrics",
+                "step": 2,
+                "metrics": {"tokens/run_source": 40},
+            },
+            *[
+                event
+                for step, indices in enumerate(expected)
+                for event in (
+                    {"kind": "training_materialized", "plan_id": step},
+                    {"kind": "training_applied", "plan_id": step},
+                    {
+                        "kind": "training_completed",
+                        "plan_id": step,
+                        "successful": True,
+                        "keys": [entries[i]["key"] for i in indices],
+                    },
+                )
+            ],
+        ],
+    )
+
+    class Ray(_FakeRay):
+        def wait(self, refs, **kwargs):
+            if events.items and refs[0].name != "stop":
+                return [], refs
+            return refs[:1], refs[1:]
+
+    monkeypatch.setattr(
+        "verl_speco.standalone_ray_runtime.compose_runtime_config", lambda _: config
+    )
+    store = _Store()
+    store.run_id = "run"
+    trainer = StandaloneRayTrainer(
+        _commands(),
+        ray_module=Ray(_ProducerHandle()),
+        feature_store_factory=lambda _: store,
+    )
+    trainer.producer = trainer.ray.producer
+    trainer.producer.register_dispatch = SimpleNamespace(
+        remote=lambda *args: _Ref("register")
+    )
+    trainer.producer.release_references = SimpleNamespace(
+        remote=lambda *args: _Ref("release")
+    )
+    trainer.consumer_wg = _WorkerGroup()
+    trainer.commands_queue, trainer.events_queue = commands, events
+    assert trainer.run() == 0
+    batches = [item for item in commands.items if item["kind"] == "batch"]
+    assert [b["global_sequence_nos"] for b in batches] == expected
+    for batch in batches:
+        assert [rank[0]["key"] for rank in batch["assignments"]] == batch["global_keys"]
+    assert tracked[0]["planner/reorder_rate"] == 1
+    assert tracked[0]["planner/fallback_rate"] == 0
+    assert tracked[0]["planner/actual_lookahead_steps"] == 2
+    assert "planner/reorder_rate" not in tracked[1]
+    assert tracked[-1]["tokens/pipeline_source_per_second"] > 0
+
+
+def test_cost_aware_burst_drain_and_uneven_rank_dispatch(monkeypatch):
+    from verl_speco.transport.drafter_sample_protocol import (
+        PROTOCOL_SCHEMA_VERSION,
+        SampleMetadata,
+        make_reference_tag,
+        make_sample_key,
+    )
+
+    config = _runtime_config()
+    config.speco.draft_training.nproc_per_node = 2
+    drafter = config.actor_rollout_ref.rollout.drafter
+    drafter.speculative_algorithm = "DSPARK"
+    training = drafter.training
+    training.feature_store = SimpleNamespace(type="ray_reference")
+    training.batch_size_per_gpu = 2
+    training.max_steps = 2
+    training.dspark_block_size = 8
+    training.dspark_num_anchors = 32
+    training.packing = {
+        "enable": True,
+        "cost_aware": True,
+        "lookahead_steps": 2,
+        "balance_uneven_ranks": True,
+        "static_buckets": [256, 512, 1024, 2048],
+    }
+    training.transfer_queue = {"consumer_prefetch_batches": 1}
+
+    lengths = [1024, 128, 128, 128, 1024, 128, 128, 128]
+    entries = []
+    for i, length in enumerate(lengths):
+        meta = SampleMetadata(PROTOCOL_SCHEMA_VERSION, "run", str(i), i)
+        ids = list(range(length))
+        tag = make_reference_tag(
+            meta,
+            path=f"/sample-{i}",
+            request={
+                "input_ids": ids,
+                "loss_mask": [1] * length,
+                "position_ids": ids,
+                "feature_positions": ids,
+                "draft_position_ids": ids,
+                "vllm_prompt_token_ids": ids,
+                "source_metadata": {},
+            },
+            feature_contract={"algorithm": "DSPARK"},
+        )
+        entries.append({"key": make_sample_key(meta), "tag": tag})
+
+    tracked = []
+    monkeypatch.setattr(
+        "verl_speco.standalone_ray_runtime._log_standalone_tracking_metrics",
+        lambda trackers, metrics, **kwargs: tracked.append(metrics),
+    )
+    commands = _RecordingQueue()
+
+    def receive(event):
+        if event["kind"] in {
+            "training_materialized",
+            "training_applied",
+            "training_completed",
+        }:
+            cmd = [c for c in commands.items if c["kind"] == "batch"][event["plan_id"]]
+            event["receipt_token"] = cmd["receipt_token"]
+            if event["kind"] == "training_completed":
+                event["keys"] = list(cmd["global_keys"])
+
+    # Deliver as two separate samples_ready events (1 batch each) with depth=1:
+    # burst-draining aggregates both into a 2-step lookahead window!
+    events = _RecordingQueue(
+        on_event=receive,
+        events=[
+            {"kind": "samples_ready", "batch_id": 0, "entries": entries[:4]},
+            {"kind": "samples_ready", "batch_id": 1, "entries": entries[4:]},
+            {"kind": "consumer_ready", "initial_optimizer_step": 0},
+            {"kind": "training_metrics", "plan_id": 0, "step": 1, "metrics": {}},
+            {"kind": "training_metrics", "plan_id": 1, "step": 2, "metrics": {}},
+            *[
+                event
+                for step in range(2)
+                for event in (
+                    {"kind": "training_materialized", "plan_id": step},
+                    {"kind": "training_applied", "plan_id": step},
+                    {"kind": "training_completed", "plan_id": step, "successful": True},
+                )
+            ],
+        ],
+    )
+
+    class Ray(_FakeRay):
+        def wait(self, refs, **kwargs):
+            if events.items and refs[0].name != "stop":
+                return [], refs
+            return refs[:1], refs[1:]
+
+    monkeypatch.setattr(
+        "verl_speco.standalone_ray_runtime.compose_runtime_config", lambda _: config
+    )
+    store = _Store()
+    store.run_id = "run"
+    trainer = StandaloneRayTrainer(
+        _commands(),
+        ray_module=Ray(_ProducerHandle()),
+        feature_store_factory=lambda _: store,
+    )
+    trainer.producer = trainer.ray.producer
+    trainer.producer.register_dispatch = SimpleNamespace(
+        remote=lambda *args: _Ref("register")
+    )
+    trainer.producer.release_references = SimpleNamespace(
+        remote=lambda *args: _Ref("release")
+    )
+    trainer.consumer_wg = _WorkerGroup()
+    trainer.commands_queue, trainer.events_queue = commands, events
+    assert trainer.run() == 0
+    batches = [item for item in commands.items if item["kind"] == "batch"]
+    assert len(batches) == 2
+    # Burst-drain saw both batches together -> actual_lookahead_steps == 2!
+    assert tracked[0]["planner/actual_lookahead_steps"] == 2
+    # Both 1024-token outliers clustered into step 0, while step 1 has four 128s!
+    step0_lens = sorted(
+        len(item["tag"]["request"]["loss_mask"])
+        for rank in batches[0]["assignments"]
+        for item in rank
+    )
+    step1_lens = sorted(
+        len(item["tag"]["request"]["loss_mask"])
+        for rank in batches[1]["assignments"]
+        for item in rank
+    )
+    assert step0_lens == [128, 128, 1024, 1024]
+    assert step1_lens == [128, 128, 128, 128]

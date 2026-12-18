@@ -19,6 +19,7 @@ from verl_speco.producer.hidden_states_store import (
     FileHiddenStatesStore,
     HiddenStatesStore,
 )
+from verl_speco.trainer.standalone_packing import packed_layout, validate_buckets
 from verl_speco.trainer.target_feature_replay import (
     FeatureContract,
     feature_from_vllm_payload,
@@ -35,6 +36,7 @@ def prepare_standalone_cpu_batch(
     packing: bool = False,
     block_size: int = 16,
     max_packed_len: int = 0,
+    static_buckets: Sequence[int] = (),
     pin_memory: bool = True,
     executor: Executor | None = None,
     hidden_states_store: HiddenStatesStore | None = None,
@@ -78,13 +80,14 @@ def prepare_standalone_cpu_batch(
         read_timeout=read_timeout,
         partial_file_reads=streaming,
     )
-    if streaming:
+    if streaming or static_buckets:
         plan = _stream_plan(
             tags,
             algorithm=algorithm,
             packing=packing,
             block_size=block_size,
             max_packed_len=max_packed_len,
+            static_buckets=static_buckets,
             max_window=max_window,
         )
         if max_output_bytes and type(store) is FileHiddenStatesStore:
@@ -112,6 +115,7 @@ def prepare_standalone_cpu_batch(
             algorithm=algorithm,
             packing=packing,
             plan=plan,
+            executor=None if streaming else executor,
         )
     else:
         chunks = (
@@ -207,7 +211,16 @@ def _validate_reference_contracts(tags, feature_contract, store):
     return algorithm
 
 
-def _stream_plan(tags, *, algorithm, packing, block_size, max_packed_len, max_window):
+def _stream_plan(
+    tags,
+    *,
+    algorithm,
+    packing,
+    block_size,
+    max_packed_len,
+    max_window,
+    static_buckets=(),
+):
     """Plan all rows from metadata before materializing features."""
     lengths = [len(tag["request"]["feature_positions"]) for tag in tags]
     if algorithm == "EAGLE3":
@@ -216,6 +229,22 @@ def _stream_plan(tags, *, algorithm, packing, block_size, max_packed_len, max_wi
         lengths = [min(length, max_window) for length in lengths]
     if any(length <= 0 for length in lengths):
         raise ValueError("Reference training sample has no usable feature rows")
+    if static_buckets:
+        if not packing or algorithm not in {"DSPARK", "DSV4_DSPARK"}:
+            raise ValueError(
+                "static_buckets requires DSPARK/DSV4_DSPARK and packing.enable"
+            )
+        validate_buckets(static_buckets, block_size, max_packed_len)
+        offsets, shape = packed_layout(
+            lengths, block_size, static_buckets, max_packed_len
+        )
+        placements = [
+            (row, offset, n + (-n) % block_size, index)
+            for index, ((row, offset), n) in enumerate(
+                zip(offsets, lengths, strict=True)
+            )
+        ]
+        return lengths, placements, shape
     placements = []
     row_sizes = [0]
     for index, length in enumerate(lengths):
@@ -571,6 +600,7 @@ def sample_owned_anchor_windows(
     packing=False,
     packing_block_size=None,
     max_packed_len=0,
+    static_buckets=(),
     vocabulary=None,
     hidden_states_store=None,
 ):
@@ -610,6 +640,7 @@ def sample_owned_anchor_windows(
         algorithm=algorithm,
         packing=packing,
         block_size=packing_block_size,
+        static_buckets=static_buckets,
         max_packed_len=max_packed_len,
         max_window=max_window,
     )
@@ -754,19 +785,25 @@ def prepare_empty_owned_window(
     return batch
 
 
-def _stream_batch(tags, prepare, *, algorithm, packing, plan):
-    """Materialize a planned batch while holding at most one sample."""
+def _stream_batch(tags, prepare, *, algorithm, packing, plan, executor=None):
+    """Materialize a planned batch while holding at most one sample when streaming."""
     lengths, placements, shape = plan
+    rows, width = shape
     batch = None
+    data_keys: tuple[str, ...] = ()
     supervised = 0
+    occupied: list[list[tuple[int, int]]] = [[] for _ in range(rows)]
+    chunks = executor.map(prepare, tags) if executor is not None else None
     for tag, length, (row, offset, padded, document) in zip(
         tags, lengths, placements, strict=True
     ):
-        chunk = prepare(tag)
+        # Keep tensors out of zip's cached tuple so del releases each sample.
+        chunk = next(chunks) if chunks is not None else prepare(tag)
         if chunk["input_ids"].numel() != length:
             raise ValueError("Reference feature length differs from planned metadata")
         if batch is None:
-            batch = _batch_buffers(chunk, shape)
+            data_keys = tuple(chunk.keys())
+            batch = _batch_buffers(chunk, shape, zero_init=False)
             if packing:
                 batch["document_ids"] = torch.full(
                     shape, -1, dtype=torch.long, device=chunk["input_ids"].device
@@ -775,11 +812,25 @@ def _stream_batch(tags, prepare, *, algorithm, packing, plan):
                 shape, dtype=torch.long, device=chunk["input_ids"].device
             )
         _copy_chunk(batch, chunk, row, offset)
+        occupied[row].append((offset, offset + length))
         supervised += int(torch.count_nonzero(chunk["loss_mask"]).item())
         if packing:
             batch["document_ids"][row, offset : offset + length] = document
         batch["attention_mask"][row, offset : offset + padded] = 1
         del chunk
+    # Zero only padding gaps and row tails instead of zero-filling overwritten slices.
+    if batch is not None:
+        for row, spans in enumerate(occupied):
+            spans.sort()
+            cursor = 0
+            for start, end in spans:
+                if start > cursor:
+                    for key in data_keys:
+                        batch[key][row, cursor:start].zero_()
+                cursor = max(cursor, end)
+            if cursor < width:
+                for key in data_keys:
+                    batch[key][row, cursor:width].zero_()
     if algorithm != "EAGLE3" and not packing:
         batch["label_ids"] = batch["input_ids"].clone()
         batch["label_mask"] = batch["loss_mask"].clone()
@@ -930,8 +981,10 @@ def _batch_buffers(
     *,
     cast_hidden_bfloat: bool = True,
     flatten_hidden: bool = True,
+    zero_init: bool = True,
 ) -> dict[str, torch.Tensor]:
     """Allocate final buffers once; hidden conversion happens during copy_."""
+    alloc = torch.zeros if zero_init else torch.empty
     buffers = {}
     for key, tensor in example.items():
         trailing = tuple(tensor.shape[1:])
@@ -942,9 +995,7 @@ def _batch_buffers(
             if cast_hidden_bfloat and "hidden_states" in key
             else tensor.dtype
         )
-        buffers[key] = torch.zeros(
-            (*rows, *trailing), dtype=dtype, device=tensor.device
-        )
+        buffers[key] = alloc((*rows, *trailing), dtype=dtype, device=tensor.device)
     return buffers
 
 

@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, replace
@@ -55,6 +56,7 @@ from verl_speco.trainer.scheduler import (
     QueueStatus,
     StandaloneQueueState,
 )
+from verl_speco.trainer.standalone_packing import DraftPlanner
 from verl_speco.trainer.standalone_retry import retry_io
 from verl_speco.trainer.standalone_sample_cleanup import cleanup_standalone_samples
 from verl_speco.trainer.standalone_tracking import (
@@ -2297,6 +2299,10 @@ class StandaloneRayTrainer:
         if job_started_at is None:
             job_started_at = time.monotonic()
         balance_by_tokens = _balance_assignments_by_tokens(self.consumer_config)
+        planner = DraftPlanner.from_config(
+            self.consumer_config.actor_rollout_ref.rollout.drafter,
+            references=_uses_ray_reference(self.consumer_config),
+        )
         scheduler_cfg = self.consumer_config.speco.draft_training.get("scheduler") or {}
         start_timeout = scheduler_cfg.get("producer_start_timeout_seconds", 1800)
         validate_timeout(start_timeout, "scheduler.producer_start_timeout_seconds")
@@ -2515,6 +2521,10 @@ class StandaloneRayTrainer:
         shutdown_entries: dict[str, ReadyEntry] = {}
         pipeline_failed = False
         trackers: list[Any] = []
+        window_metrics = {}
+        planned_assignments: deque[list[list[ReadyEntry]]] = deque()
+        deferred_events: deque[dict[str, Any]] = deque()
+        windows = reorders = fallbacks = 0
         final_run_metrics: dict[str, Any] = {}
         final_run_step: int | None = None
 
@@ -2522,6 +2532,7 @@ class StandaloneRayTrainer:
             nonlocal tq_list_count, tq_list_seconds, final_run_metrics, final_run_step
             if event.get("kind") == "training_metrics":
                 metrics = dict(event["metrics"])
+                metrics.update(window_metrics.pop(event.get("plan_id"), {}))
                 if "tokens/run_source" in metrics:
                     final_run_metrics = dict(metrics)
                     final_run_step = int(event["step"])
@@ -2645,14 +2656,38 @@ class StandaloneRayTrainer:
         }
 
         def submit_training_command(plan, selected_entries):
-            assignments = build_assignments(
-                selected_entries,
-                batch_size=config.global_batch_size // world_size,
-                world_size=world_size,
-                balance_by_tokens=balance_by_tokens,
-                allow_uneven=tail_policy == "partial",
-                allow_empty=tail_policy == "partial" and supports_empty_ranks,
-            )
+            if (
+                planned_assignments
+                and len(selected_entries) == config.global_batch_size
+            ):
+                candidate = planned_assignments.popleft()
+                if [e.key for group in candidate for e in group] == [
+                    e.key for e in selected_entries
+                ]:
+                    assignments = candidate
+                else:
+                    assignments = build_assignments(
+                        selected_entries,
+                        batch_size=config.global_batch_size // world_size,
+                        world_size=world_size,
+                        balance_by_tokens=False,
+                        allow_uneven=tail_policy == "partial",
+                        allow_empty=tail_policy == "partial" and supports_empty_ranks,
+                    )
+            else:
+                assignments = build_assignments(
+                    selected_entries,
+                    batch_size=config.global_batch_size // world_size,
+                    world_size=world_size,
+                    # Full windows already contain the planned rank assignments.
+                    balance_by_tokens=balance_by_tokens
+                    and (
+                        planner is None
+                        or len(selected_entries) < config.global_batch_size
+                    ),
+                    allow_uneven=tail_policy == "partial",
+                    allow_empty=tail_policy == "partial" and supports_empty_ranks,
+                )
             command = {
                 "kind": "batch",
                 "plan_id": plans.pending[-1].plan_id,
@@ -2823,6 +2858,7 @@ class StandaloneRayTrainer:
 
         def reconcile_and_schedule(trigger: str) -> bool:
             nonlocal producer_paused, consumer_stop_requested
+            nonlocal windows, reorders, fallbacks
             nonlocal tq_list_count, tq_list_seconds, producer_pause_count, tail_dropped
             refreshed = False
 
@@ -2876,6 +2912,62 @@ class StandaloneRayTrainer:
                 if not consumer_refs:
                     raise RuntimeError(
                         "Standalone Consumer exited before the Scheduler could submit the next TrainingPlan"
+                    )
+                if planner and not plans.planned_samples:
+                    # Build up lookahead behind in-flight work, never starve an
+                    # idle consumer or wait beyond producer backpressure/credits.
+                    remaining = context(len(plans.ready)).remaining_steps
+                    target = planner.lookahead
+                    if remaining is not None:
+                        target = min(target, remaining - len(plans.pending))
+                    supply_limits = [config.high_watermark_samples]
+                    for limit_name in (
+                        "max_published_references",
+                        "max_reference_execution_slots",
+                    ):
+                        limit_value = _config_member(source_settings, limit_name, 0)
+                        if type(limit_value) is int and limit_value > 0:
+                            supply_limits.append(limit_value)
+                    max_ready_steps = max(
+                        1,
+                        (min(supply_limits) - len(plans.reserved))
+                        // config.global_batch_size,
+                    )
+                    target = min(target, max_ready_steps)
+                    if (
+                        len(plans.pending) > 1
+                        and not producer_done
+                        and not producer_paused
+                        and len(plans.ready) < target * config.global_batch_size
+                    ):
+                        break
+                    planned_assignments.clear()
+                    metrics = planner.reorder(
+                        plans,
+                        world_size,
+                        remaining,
+                        planned_assignments=planned_assignments,
+                    )
+                    windows += 1
+                    reorders += metrics["reordered"]
+                    fallbacks += metrics["fallback"]
+                    metrics.update(
+                        configured_lookahead_steps=planner.lookahead,
+                        available_steps=len(plans.ready) // config.global_batch_size,
+                        reorder_rate=reorders / windows,
+                        fallback_rate=fallbacks / windows,
+                    )
+                    # Attach once, to the first plan of this window. Prefetch
+                    # can put the scheduler several updates ahead of training.
+                    window_metrics[plans.next_id] = {
+                        f"planner/{k}": v for k, v in metrics.items()
+                    }
+                    logger.info("Standalone planner plan=%s %s", plans.next_id, metrics)
+                    training = replace(
+                        training,
+                        selected_keys=tuple(
+                            e.key for e in islice(plans.ready, config.global_batch_size)
+                        ),
                     )
                 pending, selected = plans.reserve()
                 scheduler.execute_standalone_training_plan(
@@ -3069,15 +3161,18 @@ class StandaloneRayTrainer:
                             )
                     consumer_refs.remove(ref)
                     continue
-                try:
-                    event = get_queue(self.events_queue, timeout=1.0)
-                except Empty:
-                    if not wait_refs:
-                        raise RuntimeError(
-                            "Standalone pipeline has no live Producer or Consumer "
-                            "and did not receive the expected completion event"
-                        )
-                    continue
+                if deferred_events:
+                    event = deferred_events.popleft()
+                else:
+                    try:
+                        event = get_queue(self.events_queue, timeout=1.0)
+                    except Empty:
+                        if not wait_refs:
+                            raise RuntimeError(
+                                "Standalone pipeline has no live Producer or Consumer "
+                                "and did not receive the expected completion event"
+                            )
+                        continue
                 kind = event.get("kind")
                 if kind in {"training_metrics", "producer_metrics"}:
                     log_tracking_event(event)
@@ -3103,54 +3198,82 @@ class StandaloneRayTrainer:
                     consumer_ready = True
                     finished = reconcile_and_schedule("consumer_ready")
                 elif kind == "samples_ready":
-                    if not hidden_references:
-                        raise RuntimeError("Unexpected file metadata on the TQ path")
-                    if (
-                        not isinstance(event.get("entries"), list)
-                        or not 1 <= len(event["entries"]) <= 100_000
-                    ):
-                        raise ValueError(
-                            "Reference publication batch must contain 1 to 100000 entries"
-                        )
-                    bounded_metadata_size(event, reference_event_limit)
-                    validate_producer_incarnation(event)
-                    batch_id = int(event["batch_id"])
-                    if batch_id <= last_reference_batch_id:
-                        if seen_file_keys.record_batch(batch_id, event["entries"]):
+
+                    def _ingest_samples_ready(ready_event):
+                        nonlocal ready_hint, last_reference_batch_id
+                        if not hidden_references:
                             raise RuntimeError(
-                                "Unknown historical Producer metadata batch"
+                                "Unexpected file metadata on the TQ path"
                             )
-                        continue
-                    if batch_id != last_reference_batch_id + 1:
-                        raise RuntimeError("Missing Producer metadata batch")
-                    received_at = time.monotonic()
-                    # Different Ray nodes need not share a monotonic clock origin.
-                    event_age = (
-                        received_at - float(event["sent_at"])
-                        if clock_node_id is not None
-                        and event.get("clock_node_id") == clock_node_id
-                        and "sent_at" in event
-                        else None
-                    )
-                    incoming = _accept_reference_entries(
-                        event["entries"],
-                        run_id=store.run_id,
-                        seen_keys=seen_file_keys,
-                        seen_references=seen_file_references,
-                    )
-                    if len(incoming) != len(event["entries"]):
-                        raise ValueError(
-                            "A new metadata batch repeats a previously published sample"
+                        if (
+                            not isinstance(ready_event.get("entries"), list)
+                            or not 1 <= len(ready_event["entries"]) <= 100_000
+                        ):
+                            raise ValueError(
+                                "Reference publication batch must contain 1 to 100000 entries"
+                            )
+                        bounded_metadata_size(ready_event, reference_event_limit)
+                        validate_producer_incarnation(ready_event)
+                        batch_id = int(ready_event["batch_id"])
+                        if batch_id <= last_reference_batch_id:
+                            if seen_file_keys.record_batch(
+                                batch_id, ready_event["entries"]
+                            ):
+                                raise RuntimeError(
+                                    "Unknown historical Producer metadata batch"
+                                )
+                            return
+                        if batch_id != last_reference_batch_id + 1:
+                            raise RuntimeError("Missing Producer metadata batch")
+                        received_at = time.monotonic()
+                        # Different Ray nodes need not share a monotonic clock origin.
+                        event_age = (
+                            received_at - float(ready_event["sent_at"])
+                            if clock_node_id is not None
+                            and ready_event.get("clock_node_id") == clock_node_id
+                            and "sent_at" in ready_event
+                            else None
                         )
-                    if not seen_file_keys.record_batch(batch_id, event["entries"]):
-                        raise RuntimeError(
-                            "New Producer metadata batch was already recorded"
+                        incoming = _accept_reference_entries(
+                            ready_event["entries"],
+                            run_id=store.run_id,
+                            seen_keys=seen_file_keys,
+                            seen_references=seen_file_references,
                         )
-                    for entry in incoming:
-                        reference_received_times[entry.key] = (received_at, event_age)
-                    plans.refresh([*plans.ready, *incoming])
-                    ready_hint += len(incoming)
-                    last_reference_batch_id = batch_id
+                        if len(incoming) != len(ready_event["entries"]):
+                            raise ValueError(
+                                "A new metadata batch repeats a previously published sample"
+                            )
+                        if not seen_file_keys.record_batch(
+                            batch_id, ready_event["entries"]
+                        ):
+                            raise RuntimeError(
+                                "New Producer metadata batch was already recorded"
+                            )
+                        for entry in incoming:
+                            reference_received_times[entry.key] = (
+                                received_at,
+                                event_age,
+                            )
+                        plans.refresh([*plans.ready, *incoming])
+                        ready_hint += len(incoming)
+                        last_reference_batch_id = batch_id
+
+                    _ingest_samples_ready(event)
+                    # Burst-drain immediately queued sample batches before planning
+                    # so lookahead sees all already-published supply (even at depth=1).
+                    if planner is not None and planner.lookahead > 1:
+                        for _ in range(max(1, 4 * planner.lookahead - 1)):
+                            if deferred_events:
+                                break
+                            try:
+                                extra = get_queue(self.events_queue, timeout=0.0)
+                            except Empty:
+                                break
+                            if extra.get("kind") != "samples_ready":
+                                deferred_events.append(extra)
+                                break
+                            _ingest_samples_ready(extra)
                     finished = reconcile_and_schedule("samples_ready")
                 elif kind == "producer_done":
                     if not hidden_references:
@@ -3252,6 +3375,12 @@ class StandaloneRayTrainer:
                         successful=bool(event.get("successful", False)),
                     )
                     plans.release(pending)
+                    if window_metrics:
+                        cutoff = plans.completed_id - 64
+                        for stale_id in [
+                            pid for pid in window_metrics if pid <= cutoff
+                        ]:
+                            del window_metrics[stale_id]
                     if hidden_references:
                         _release_reference_entries(
                             pending.entries, seen_file_references
@@ -3284,10 +3413,13 @@ class StandaloneRayTrainer:
                     for ref in completed:
                         self.ray.get(ref)
                         consumer_refs.remove(ref)
-                    try:
-                        event = get_queue(self.events_queue, timeout=0.0)
-                    except Empty:
-                        continue
+                    if deferred_events:
+                        event = deferred_events.popleft()
+                    else:
+                        try:
+                            event = get_queue(self.events_queue, timeout=0.0)
+                        except Empty:
+                            continue
                     _raise_consumer_failure(event)
                     handle_shutdown_event(event)
             logger.info(
@@ -3364,10 +3496,13 @@ class StandaloneRayTrainer:
                         "Failed to stop standalone Producer safely; unresolved references were not cleaned"
                     ) from shutdown_stop_error
                 while True:
-                    try:
-                        event = get_queue(self.events_queue, timeout=0.0)
-                    except Empty:
-                        break
+                    if deferred_events:
+                        event = deferred_events.popleft()
+                    else:
+                        try:
+                            event = get_queue(self.events_queue, timeout=0.0)
+                        except Empty:
+                            break
                     handle_shutdown_event(event)
                 if hidden_references and completed_normally:
                     if plans.pending:

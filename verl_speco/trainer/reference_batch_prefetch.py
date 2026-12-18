@@ -446,6 +446,52 @@ class ReferenceBatchPrefetchIterator(StandalonePrefetchIterator):
             raise error
 
 
+_SPARSE_H2D_HIDDEN_KEYS = frozenset({"hidden_states", "target_last_hidden_states"})
+
+
+def _packed_row_valid_lengths(
+    batch: dict[str, Any],
+) -> tuple[int, tuple[int, ...]] | None:
+    """Return ``(width, per_row_valid_lengths)`` when trailing bucket padding exists."""
+    doc_ids = batch.get("document_ids")
+    if (
+        doc_ids is None
+        or not torch.is_tensor(doc_ids)
+        or doc_ids.ndim != 2
+        or doc_ids.device.type != "cpu"
+    ):
+        return None
+    rows, width = doc_ids.shape
+    if rows <= 0 or width <= 0:
+        return None
+    lengths: list[int] = []
+    total_valid = 0
+    for r in range(rows):
+        nz = torch.nonzero(doc_ids[r] >= 0)
+        used = int(nz[-1].item()) + 1 if nz.numel() else 0
+        lengths.append(used)
+        total_valid += used
+    if total_valid >= rows * width:
+        return None
+    return width, tuple(lengths)
+
+
+def _transfer_packed_valid_prefix(
+    tensor: torch.Tensor,
+    device: torch.device,
+    row_lengths: tuple[int, ...],
+) -> torch.Tensor:
+    """Skip trailing static-bucket zero padding over PCIe and zero-fill on device."""
+    width = tensor.size(1)
+    dst = torch.empty(tensor.shape, dtype=tensor.dtype, device=device)
+    for r, used in enumerate(row_lengths):
+        if used > 0:
+            dst[r, :used].copy_(tensor[r, :used], non_blocking=True)
+        if used < width:
+            dst[r, used:].zero_()
+    return dst
+
+
 class ReferenceDevicePrefetchIterator:
     """Copy at most one future reference batch on an independent device stream."""
 
@@ -506,14 +552,27 @@ class ReferenceDevicePrefetchIterator:
                     raise ValueError(
                         "Reference batch exceeds consumer_device_batch_bytes"
                     )
+                packed_valid = _packed_row_valid_lengths(batch.prepared_batch)
                 try:
                     with self.backend.stream(stream):
-                        transferred = {
-                            key: value.to(self.device, non_blocking=True)
-                            if torch.is_tensor(value)
-                            else value
-                            for key, value in batch.prepared_batch.items()
-                        }
+                        transferred = {}
+                        for key, value in batch.prepared_batch.items():
+                            if not torch.is_tensor(value):
+                                transferred[key] = value
+                            elif (
+                                packed_valid is not None
+                                and key in _SPARSE_H2D_HIDDEN_KEYS
+                                and value.ndim >= 2
+                                and value.size(0) == len(packed_valid[1])
+                                and value.size(1) == packed_valid[0]
+                            ):
+                                transferred[key] = _transfer_packed_valid_prefix(
+                                    value, self.device, packed_valid[1]
+                                )
+                            else:
+                                transferred[key] = value.to(
+                                    self.device, non_blocking=True
+                                )
                 finally:
                     # Also wait after a partial-copy failure: pinned input must
                     # remain alive until all already-issued copies finish.

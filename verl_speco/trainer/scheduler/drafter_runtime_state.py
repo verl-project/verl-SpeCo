@@ -20,6 +20,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
 import hashlib
+from itertools import islice
 from typing import Any
 
 from verl_speco.trainer.scheduler.schedule_types import TrainingPlan
@@ -152,6 +153,8 @@ class StandaloneQueueState:
         self.capacity = capacity
         self.batch_size = batch_size
         self.ready: deque[Any] = deque()
+        self.planned_samples = 0
+        self.reservoir_samples = 0
         self.pending: deque[PendingStandalonePlan] = deque()
         self.reserved: set[str] = set()
         self.next_id = 0
@@ -170,7 +173,12 @@ class StandaloneQueueState:
         unique = {
             entry.key: entry for entry in entries if entry.key not in self.reserved
         }
-        self.ready = deque(
+        # Incoming references must not reorder a partially dispatched window.
+        # Late publications must not jump ahead of admitted sample deadlines.
+        protected = max(self.planned_samples, self.reservoir_samples)
+        prefix = [unique.pop(e.key) for e in islice(self.ready, protected)]
+        self.ready = deque(prefix)
+        self.ready.extend(
             sorted(
                 unique.values(),
                 key=lambda entry: (int(entry.tag["sequence_no"]), entry.key),
@@ -188,6 +196,9 @@ class StandaloneQueueState:
                 "Cannot reserve an incomplete batch or exceed plan capacity"
             )
         entries = [self.ready.popleft() for _ in range(count)]
+        if self.planned_samples:
+            self.planned_samples -= count
+        self.reservoir_samples = max(0, self.reservoir_samples - count)
         keys = tuple(entry.key for entry in entries)
         pending = PendingStandalonePlan(
             self.next_id, keys, DrafterRuntimeState(), tuple(entries)
