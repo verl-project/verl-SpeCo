@@ -45,6 +45,7 @@ def _forward_residency_metrics(results: list[dict[str, object]]) -> dict[str, fl
                     "timing_s/drafter_cleanup_",
                     "timing_s/drafter_gpu_",
                     "drafter/gpu_",
+                    "drafter/embed_",
                 )
             ):
                 continue

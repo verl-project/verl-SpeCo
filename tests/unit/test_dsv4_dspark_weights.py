@@ -846,3 +846,245 @@ def test_convert_checkpoint_inspect_ignores_malformed_config(
     convert_checkpoint.main()
 
     assert "Sample mtp.* keys" in capsys.readouterr().out
+
+
+def _make_dsv4_backend_for_build(
+    tmp_path,
+    *,
+    spec_dir,
+    target_dir,
+    target_hf_cfg,
+    random_init: bool = False,
+    skip_loading: bool = False,
+):
+    from omegaconf import OmegaConf
+
+    from verl_speco.backends.dsv4_dspark_trainer_backend import (
+        DSV4DSparkTrainerBackend,
+    )
+
+    cfg = OmegaConf.create(
+        {
+            "model": {"path": str(target_dir)},
+            "rollout": {
+                "drafter": {
+                    "model_path": str(spec_dir),
+                    "training": {
+                        "dsv4_dspark_random_init": random_init,
+                        "dsv4_dspark_weight_dtype": "float32",
+                        "dsv4_dspark_num_hidden_layers": 2,
+                        "dsv4_dspark_block_size": 4,
+                        "dsv4_dspark_num_anchors": 2,
+                        "dsv4_dspark_backbone_n_routed_experts": 4,
+                        "dsv4_dspark_backbone_n_activated_experts": 2,
+                        "dsv4_dspark_backbone_moe_inter_dim": 32,
+                        "dsv4_dspark_backbone_hc_mult": 2,
+                        "dsv4_dspark_num_target_layers": 2,
+                        "dsv4_dspark_target_layer_ids": [5, 6],
+                        "dsv4_dspark_mask_token_id": 127,
+                    },
+                }
+            },
+        }
+    )
+    backend = DSV4DSparkTrainerBackend(cfg, target_hf_cfg)
+    if skip_loading:
+        backend._skip_weight_loading = True
+    return backend
+
+
+def test_dsv4_build_model_skip_loading_parity_and_mtp_missing_embed(
+    tmp_path, monkeypatch
+):
+    """Verify rank-0 vs skip_loading parity across released mtp.* and SpeCo checkpoints."""
+    from types import SimpleNamespace
+
+    from verl_speco.models.dsv4_dspark import DSV4DSparkDraftModel
+
+    template = _tiny_dsv4_model()
+    cfg_dict = template.config.to_dict()
+    target_dir = tmp_path / "target"
+    target_dir.mkdir()
+    target_hf_cfg = SimpleNamespace(
+        hidden_size=64,
+        vocab_size=128,
+        num_hidden_layers=8,
+        rms_norm_eps=1e-6,
+        max_position_embeddings=128,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        intermediate_size=128,
+    )
+
+    load_embed_calls: list[str] = []
+
+    def fake_load_embedding(self, path):
+        load_embed_calls.append(str(path))
+        with torch.no_grad():
+            self.embed_tokens.weight.fill_(7.0)
+
+    monkeypatch.setattr(DSV4DSparkDraftModel, "load_embedding", fake_load_embedding)
+
+    def patch_backend_helpers(backend):
+        backend._get_target_hf_config = lambda: target_hf_cfg
+        backend._build_target_lm_head = lambda _p, _c: SimpleNamespace(
+            weight=torch.zeros(128, 64)
+        )
+
+    # 1) Released mtp.* checkpoint WITHOUT embed.weight:
+    #    rank 0 MUST see loaded_embed_from_ckpt=False, preserve=False, AND call load_embedding!
+    #    rank != 0 (skip_loading=True) MUST match preserve=False.
+    mtp_no_embed = tmp_path / "mtp_no_embed"
+    mtp_no_embed.mkdir()
+    (mtp_no_embed / "config.json").write_text(json.dumps(cfg_dict), encoding="utf-8")
+    _write_index(
+        mtp_no_embed,
+        {"mtp.0.main_proj.weight": template.fc.weight.detach().clone() + 1.0},
+    )
+    load_embed_calls.clear()
+    b0 = _make_dsv4_backend_for_build(
+        tmp_path,
+        spec_dir=mtp_no_embed,
+        target_dir=target_dir,
+        target_hf_cfg=target_hf_cfg,
+        skip_loading=False,
+    )
+    patch_backend_helpers(b0)
+    m0, _ = b0.build_model()
+    assert b0._embedding_loaded_from_checkpoint_preserved is False
+    assert load_embed_calls == [str(target_dir)]
+    torch.testing.assert_close(
+        m0.draft_model.embed_tokens.weight, torch.full((128, 64), 7.0)
+    )
+
+    b1 = _make_dsv4_backend_for_build(
+        tmp_path,
+        spec_dir=mtp_no_embed,
+        target_dir=target_dir,
+        target_hf_cfg=target_hf_cfg,
+        skip_loading=True,
+    )
+    patch_backend_helpers(b1)
+    b1.build_model()
+    assert b1._embedding_loaded_from_checkpoint_preserved is False
+
+    # 2) Released mtp.* checkpoint WITH embed.weight:
+    #    rank 0 loads embed.weight -> preserve=True, does NOT call load_embedding!
+    #    rank != 0 (skip_loading=True) MUST match preserve=True.
+    #    With random_init=True + skip_loading=True -> MUST be preserve=False!
+    mtp_with_embed = tmp_path / "mtp_with_embed"
+    mtp_with_embed.mkdir()
+    (mtp_with_embed / "config.json").write_text(json.dumps(cfg_dict), encoding="utf-8")
+    ckpt_embed = torch.full((128, 64), 3.25)
+    _write_index(
+        mtp_with_embed,
+        {
+            "mtp.0.main_proj.weight": template.fc.weight.detach().clone() + 1.0,
+            "embed.weight": ckpt_embed,
+        },
+    )
+    load_embed_calls.clear()
+    b0_e = _make_dsv4_backend_for_build(
+        tmp_path,
+        spec_dir=mtp_with_embed,
+        target_dir=target_dir,
+        target_hf_cfg=target_hf_cfg,
+        skip_loading=False,
+    )
+    patch_backend_helpers(b0_e)
+    m0_e, _ = b0_e.build_model()
+    assert b0_e._embedding_loaded_from_checkpoint_preserved is True
+    assert load_embed_calls == []
+    torch.testing.assert_close(m0_e.draft_model.embed_tokens.weight, ckpt_embed)
+
+    b1_e = _make_dsv4_backend_for_build(
+        tmp_path,
+        spec_dir=mtp_with_embed,
+        target_dir=target_dir,
+        target_hf_cfg=target_hf_cfg,
+        skip_loading=True,
+    )
+    patch_backend_helpers(b1_e)
+    b1_e.build_model()
+    assert b1_e._embedding_loaded_from_checkpoint_preserved is True
+
+    b_rand = _make_dsv4_backend_for_build(
+        tmp_path,
+        spec_dir=mtp_with_embed,
+        target_dir=target_dir,
+        target_hf_cfg=target_hf_cfg,
+        random_init=True,
+        skip_loading=True,
+    )
+    patch_backend_helpers(b_rand)
+    b_rand.build_model()
+    assert b_rand._embedding_loaded_from_checkpoint_preserved is False
+
+    # 3) Sharded SpeCo non-mtp.* checkpoint with metadata.json + draft_model.embed_tokens.weight
+    #    and fc.weight in SEPARATE shards:
+    #    rank 0 MUST load ALL shards (including fc.weight) and preserve embed_tokens -> True.
+    #    rank != 0 (skip_loading=True) MUST also detect draft_model.embed_tokens.weight -> True!
+    speco_ckpt = tmp_path / "speco_non_mtp"
+    speco_ckpt.mkdir()
+    (speco_ckpt / "config.json").write_text(json.dumps(cfg_dict), encoding="utf-8")
+    (speco_ckpt / "metadata.json").write_text(
+        json.dumps({"step": 5, "drafter_model_type": "dsv4_dspark"}), encoding="utf-8"
+    )
+    state_all = {k: v.detach().clone() for k, v in template.state_dict().items()}
+    state_all["embed_tokens.weight"] = torch.full((128, 64), 4.5)
+    state_all["fc.weight"] = template.fc.weight.detach().clone() + 2.0
+    embed_shard = {
+        "draft_model.embed_tokens.weight": state_all.pop("embed_tokens.weight")
+    }
+    backbone_shard = state_all
+    safetensors_torch.save_file(embed_shard, str(speco_ckpt / "shard-embed.safetensors"))
+    safetensors_torch.save_file(
+        backbone_shard, str(speco_ckpt / "shard-backbone.safetensors")
+    )
+    weight_map = {k: "shard-embed.safetensors" for k in embed_shard}
+    weight_map.update({k: "shard-backbone.safetensors" for k in backbone_shard})
+    (speco_ckpt / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": weight_map}), encoding="utf-8"
+    )
+
+    load_embed_calls.clear()
+    b0_s = _make_dsv4_backend_for_build(
+        tmp_path,
+        spec_dir=speco_ckpt,
+        target_dir=target_dir,
+        target_hf_cfg=target_hf_cfg,
+        skip_loading=False,
+    )
+    patch_backend_helpers(b0_s)
+    m0_s, _ = b0_s.build_model()
+    assert b0_s._embedding_loaded_from_checkpoint_preserved is True
+    assert load_embed_calls == []
+    torch.testing.assert_close(
+        m0_s.draft_model.embed_tokens.weight, torch.full((128, 64), 4.5)
+    )
+    torch.testing.assert_close(
+        m0_s.draft_model.fc.weight, template.fc.weight.detach() + 2.0
+    )
+
+    b1_s = _make_dsv4_backend_for_build(
+        tmp_path,
+        spec_dir=speco_ckpt,
+        target_dir=target_dir,
+        target_hf_cfg=target_hf_cfg,
+        skip_loading=True,
+    )
+    patch_backend_helpers(b1_s)
+    b1_s.build_model()
+    assert b1_s._embedding_loaded_from_checkpoint_preserved is True
+
+    b_rand_s = _make_dsv4_backend_for_build(
+        tmp_path,
+        spec_dir=speco_ckpt,
+        target_dir=target_dir,
+        target_hf_cfg=target_hf_cfg,
+        random_init=True,
+        skip_loading=True,
+    )
+    patch_backend_helpers(b_rand_s)
+    b_rand_s.build_model()
+    assert b_rand_s._embedding_loaded_from_checkpoint_preserved is False

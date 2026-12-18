@@ -312,7 +312,67 @@ class NativeVLLMDraftWeightSyncClient:
             _maybe_call_vllm_server_method,
         )
 
-        training_cfg = (_load_env_drafter_config() or {}).get("training") or {}
+        drafter_cfg = _load_env_drafter_config() or {}
+        training_cfg = drafter_cfg.get("training") or {}
+        algo = str(drafter_cfg.get("speculative_algorithm", "")).strip().lower()
+        if algo != "peagle":
+            from verl_speco.utils.embedding_keys import is_embedding_param_name
+
+            if isinstance(weights, dict):
+                filtered = {
+                    k: v
+                    for k, v in weights.items()
+                    if not is_embedding_param_name(str(k))
+                }
+                if len(filtered) != len(weights):
+                    logger.warning(
+                        "[speco vllm native draft update] stripped %d Actor-owned "
+                        "embed_tokens entry(s) before native draft update",
+                        len(weights) - len(filtered),
+                    )
+                    weights = filtered
+            elif isinstance(weights, (list, tuple)):
+                filtered_seq = [
+                    item
+                    for item in weights
+                    if not (
+                        isinstance(item, (list, tuple))
+                        and len(item) >= 2
+                        and is_embedding_param_name(str(item[0]))
+                    )
+                ]
+                if len(filtered_seq) != len(weights):
+                    logger.warning(
+                        "[speco vllm native draft update] stripped %d Actor-owned "
+                        "embed_tokens entry(s) before native draft update",
+                        len(weights) - len(filtered_seq),
+                    )
+                    weights = filtered_seq
+                if not weights:
+                    return
+            elif hasattr(weights, "__iter__"):
+
+                def _filter_iter(src_iter):
+                    stripped = 0
+                    for item in src_iter:
+                        if (
+                            isinstance(item, (list, tuple))
+                            and len(item) >= 2
+                            and is_embedding_param_name(str(item[0]))
+                        ):
+                            stripped += 1
+                            continue
+                        yield item
+                    if stripped:
+                        logger.warning(
+                            "[speco vllm native draft update] stripped %d Actor-owned "
+                            "embed_tokens entry(s) from streaming draft update",
+                            stripped,
+                        )
+
+                weights = _filter_iter(weights)
+            if isinstance(weights, dict) and not weights:
+                return
         pause_generation = bool(training_cfg.get("draft_update_pause_generation", True))
         flush_before = bool(training_cfg.get("draft_update_flush_before", True))
         flush_after = bool(training_cfg.get("draft_update_flush_after", True))

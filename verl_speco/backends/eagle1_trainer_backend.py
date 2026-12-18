@@ -81,7 +81,9 @@ class Eagle1TrainerBackend(Eagle3TrainerBackend):
             os.path.join(spec_model_path, "config.json") if spec_model_path else None
         )
         if config_path and os.path.exists(config_path):
-            return Eagle1Config.from_pretrained(spec_model_path)
+            loaded_cfg = Eagle1Config.from_pretrained(spec_model_path)
+            loaded_cfg.tie_word_embeddings = False
+            return loaded_cfg
 
         training_cfg = self.config.rollout.drafter.training
         draft_layers = int(training_cfg.get("eagle1_num_hidden_layers", 1))
@@ -121,21 +123,50 @@ class Eagle1TrainerBackend(Eagle3TrainerBackend):
             draft_config.target_hidden_size = int(target_hf_config.hidden_size)
         self.vocab_size = draft_config.vocab_size
 
+        from verl_speco.utils.embedding_keys import (
+            is_embedding_param_name,
+            should_preserve_checkpoint_embedding,
+        )
+
+        loaded_embed_from_ckpt = False
         if spec_model_path and os.path.exists(
             os.path.join(spec_model_path, "config.json")
         ):
             log_drafter_checkpoint_step(
                 logger, spec_model_path, action="Loading EAGLE-1/2 drafter weights"
             )
-            drafter_module = LlamaForCausalLMEagle1.from_pretrained(
-                spec_model_path, config=draft_config
+            loaded = LlamaForCausalLMEagle1.from_pretrained(
+                spec_model_path, config=draft_config, output_loading_info=True
             )
+            if isinstance(loaded, tuple):
+                drafter_module, loading_info = loaded
+                missing_keys = set(loading_info.get("missing_keys", []))
+                mismatched_keys = {
+                    str(item[0] if isinstance(item, (tuple, list)) else item)
+                    for item in loading_info.get("mismatched_keys", [])
+                }
+                loaded_embed_from_ckpt = not any(
+                    is_embedding_param_name(str(k))
+                    for k in (missing_keys | mismatched_keys)
+                )
+            else:
+                drafter_module = loaded
         else:
             drafter_module = LlamaForCausalLMEagle1(draft_config)
 
-        # Seed and freeze the draft token embeddings from the target model.
+        # Seed and freeze the draft token embeddings from the target model
+        # unless resuming a SpeCo checkpoint that persisted synced embeddings.
         target_model_path = self.config.model.path
-        drafter_module.load_embedding(target_model_path)
+        preserve_ckpt_embed = should_preserve_checkpoint_embedding(
+            spec_model_path,
+            loaded_from_checkpoint=loaded_embed_from_ckpt,
+            trains_draft_embeddings=bool(
+                getattr(self, "trains_draft_embeddings", False)
+            ),
+        )
+        self._embedding_loaded_from_checkpoint_preserved = preserve_ckpt_embed
+        if not preserve_ckpt_embed:
+            drafter_module.load_embedding(target_model_path)
         drafter_module.freeze_embedding()
 
         # EAGLE-1/2 always distills against the frozen target head (weight tying):

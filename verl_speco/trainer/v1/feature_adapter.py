@@ -155,7 +155,7 @@ def validate_rollout_samples(
 
 
 def validate_async_rollout_versions(
-    samples, head_paths, current_step, *, allow_mixed=False
+    samples, head_paths, current_step, *, allow_mixed=False, snapshot_label="head"
 ):
     """Validate each source and snapshot. Dispatch requires one source version."""
     versions = set()
@@ -177,5 +177,7 @@ def validate_async_rollout_versions(
         if snapshot is None or (
             not isinstance(snapshot, dict) and not snapshot.is_file()
         ):
-            raise RuntimeError("Async rollout target head snapshot is missing")
+            raise RuntimeError(
+                f"Async rollout target {snapshot_label} snapshot is missing"
+            )
     return next(iter(versions)) if len(versions) == 1 else None

@@ -153,6 +153,8 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
         the directory has no ``*.index.json`` at all (callers fall back to
         their single-file logic).
         """
+        from verl_speco.utils.embedding_keys import is_embedding_param_name
+
         index_paths = sorted(glob.glob(os.path.join(model_path, "*.index.json")))
         if not index_paths:
             return None
@@ -164,9 +166,11 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             except (OSError, json.JSONDecodeError):
                 continue
             for key in weight_map:
-                if str(key).startswith("mtp.") or key in (
-                    "embed.weight",
-                    "head.weight",
+                key_str = str(key)
+                if (
+                    key_str.startswith("mtp.")
+                    or key_str in ("embed.weight", "head.weight")
+                    or is_embedding_param_name(key_str)
                 ):
                     key_to_shard[key] = weight_map[key]
         return key_to_shard, set(key_to_shard.values()), index_paths
@@ -186,11 +190,12 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             return super()._load_draft_state_dict(model_path)
         key_to_shard, drafter_shards, index_paths = scanned
 
-        if not key_to_shard:
+        has_mtp = any(str(key).startswith("mtp.") for key in key_to_shard)
+        if not has_mtp:
             if len(index_paths) == 1:
-                # Single index without drafter keys: defer to the base loader so
-                # non-mtp checkpoints keep working; build_model then falls back to
-                # the DFlash checkpoint path.
+                # Single index without mtp.* keys: defer to the base loader so
+                # non-mtp (SpeCo / DFlash) checkpoints load every shard rather
+                # than only embedding shards.
                 return super()._load_draft_state_dict(model_path)
             raise FileNotFoundError(
                 f"Multiple index.json files found in {model_path} and none "
@@ -210,9 +215,12 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
         Reads the safetensors headers instead of the tensors, so a combined
         checkpoint with ~100k target tensors does not get materialised just to
         infer the drafter topology. Returns ``{}`` when the checkpoint carries no
-        drafter (``mtp.*``) keys, letting the caller fall back to a full load.
+        drafter (``mtp.*``) or embedding keys, letting the caller fall back to a
+        full load.
         """
         from safetensors import safe_open
+
+        from verl_speco.utils.embedding_keys import is_embedding_param_name
 
         scanned = self._scan_drafter_index_shards(model_path)
         if scanned is None:
@@ -245,7 +253,9 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 use_slice = hasattr(f, "get_slice")
                 for key in keys:
                     if not (
-                        key.startswith("mtp.") or key in ("embed.weight", "head.weight")
+                        key.startswith("mtp.")
+                        or key in ("embed.weight", "head.weight")
+                        or is_embedding_param_name(key)
                     ):
                         continue
                     if use_slice:
@@ -605,10 +615,11 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                     experts_per_rank,
                 )
                 used_released_weights = True
+                loaded_embed_from_ckpt = "embed_tokens.weight" in load_result.loaded
             else:
                 # Non-mtp (DFlash-style) checkpoint: this path needs the actual
                 # tensors, so load them here rather than relying on the metadata.
-                self._load_draft_checkpoint(
+                loaded_embed_from_ckpt = self._load_draft_checkpoint(
                     draft_model,
                     spec_model_path,
                     normalized_state=self._normalize_draft_state_dict(
@@ -617,7 +628,49 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 )
         else:
             draft_model = DSV4DSparkDraftModel(deepcopy(drafter_config))
-        if not skip_loading and not used_released_weights:
+            loaded_embed_from_ckpt = False
+            random_init = bool(training_cfg.get("dsv4_dspark_random_init", False))
+            if (
+                skip_loading
+                and not random_init
+                and spec_model_path
+                and os.path.exists(spec_model_path)
+                and os.path.exists(config_path)
+            ):
+                # Mirror rank-0 preservation decision from lightweight header
+                # metadata so broadcast-receiving ranks agree on apply markers.
+                try:
+                    raw_meta = self._load_draft_state_metadata(spec_model_path)
+                    used_released_weights = any(
+                        str(k).startswith("mtp.") for k in raw_meta
+                    )
+                    model_embed = draft_model.state_dict().get("embed_tokens.weight")
+                    if used_released_weights:
+                        embed_meta = raw_meta.get("embed.weight")
+                    else:
+                        norm_meta = self._normalize_draft_state_dict(raw_meta)
+                        embed_meta = norm_meta.get("embed_tokens.weight")
+                    loaded_embed_from_ckpt = (
+                        embed_meta is not None
+                        and model_embed is not None
+                        and tuple(embed_meta.shape) == tuple(model_embed.shape)
+                    )
+                except Exception:  # noqa: BLE001
+                    loaded_embed_from_ckpt = False
+        from verl_speco.utils.embedding_keys import (
+            should_preserve_checkpoint_embedding,
+        )
+
+        preserve_ckpt_embed = should_preserve_checkpoint_embedding(
+            spec_model_path,
+            loaded_from_checkpoint=loaded_embed_from_ckpt,
+            trains_draft_embeddings=bool(
+                getattr(self, "trains_draft_embeddings", False)
+            ),
+            used_released_weights=used_released_weights,
+        )
+        self._embedding_loaded_from_checkpoint_preserved = preserve_ckpt_embed
+        if not skip_loading and not preserve_ckpt_embed:
             draft_model.load_embedding(target_model_path)
         draft_model.freeze_embedding()
 
