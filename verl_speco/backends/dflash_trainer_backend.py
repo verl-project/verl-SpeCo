@@ -447,6 +447,121 @@ class DFlashTrainingModel(nn.Module):
         draft_position_ids = anchor_positions.unsqueeze(-1) + offsets
         return context_position_ids, draft_position_ids.view(bsz, -1)
 
+    def _attention_windows(self) -> list[int | None]:
+        return _resolve_sliding_windows(self.draft_model.config)
+
+    def _context_crop_start(
+        self,
+        anchor_positions: torch.Tensor,
+        block_keep_mask: torch.Tensor,
+        seq_len: int,
+    ) -> int:
+        """Find a common prefix that no active draft block can attend to."""
+        # Other DFlash-family backbones or auxiliary objectives may consume
+        # context features by their original sequence indices.
+        if (
+            getattr(self.draft_model.config, "model_type", None)
+            not in {"dflash", "dspark"}
+            or self._block_lattice_loss is not None
+        ):
+            return 0
+        windows = self._attention_windows()
+        finite_windows = [window for window in windows if window is not None]
+        if (
+            not finite_windows
+            or len(finite_windows) != len(windows)
+            or min(finite_windows) <= 0
+        ):
+            return 0
+        max_window = max(finite_windows)
+        if (
+            seq_len <= max_window
+            or anchor_positions.numel() == 0
+            or torch.compiler.is_compiling()
+            or torch.jit.is_tracing()
+        ):
+            return 0
+        # One scalar read per eligible batch, independent of decoder depth.
+        # Empty rows do not constrain the crop; an entirely empty batch keeps
+        # the original context so every rank still executes the backbone.
+        earliest = int(
+            anchor_positions.masked_fill(~block_keep_mask, seq_len).amin().item()
+        )
+        return max(0, earliest - max_window) if earliest < seq_len else 0
+
+    def _extract_context_feature_for_anchors(
+        self,
+        hidden_states_list: torch.Tensor | list[torch.Tensor],
+        anchor_positions: torch.Tensor,
+        block_keep_mask: torch.Tensor,
+        seq_len: int,
+    ) -> tuple[torch.Tensor, int]:
+        context_start = self._context_crop_start(
+            anchor_positions, block_keep_mask, seq_len
+        )
+        if context_start:
+            # Slice the input features before concatenation, projection and
+            # normalization.
+            if isinstance(hidden_states_list, torch.Tensor):
+                hidden_states_list = hidden_states_list[:, context_start:]
+            else:
+                hidden_states_list = [
+                    hidden_states[:, context_start:]
+                    for hidden_states in hidden_states_list
+                ]
+        context_feature = self.draft_model.extract_context_feature(hidden_states_list)
+        return context_feature, context_start
+
+    def _forward_anchor_blocks(
+        self,
+        input_ids: torch.Tensor,
+        context_feature: torch.Tensor,
+        anchor_positions: torch.Tensor,
+        block_keep_mask: torch.Tensor,
+        *,
+        document_ids: torch.Tensor | None = None,
+        context_start: int = 0,
+    ) -> torch.Tensor:
+        seq_len = input_ids.shape[1]
+        noise_embedding = self._create_noise_embed(
+            input_ids, anchor_positions, block_keep_mask
+        )
+        context_position_ids, draft_position_ids = self._create_position_ids(
+            anchor_positions, seq_len
+        )
+        mask_anchors = anchor_positions
+        if context_start:
+            # Only mask indices are local to the cropped context. RoPE, label
+            # gathering, the anchor tokens and all loss indices remain absolute.
+            context_position_ids = context_position_ids[:, context_start:]
+            mask_anchors = torch.where(
+                block_keep_mask, anchor_positions - context_start, 0
+            )
+            if document_ids is not None:
+                document_ids = document_ids[:, context_start:]
+        block_mask, dense_attention_mask = build_dflash_attention_masks(
+            anchor_positions=mask_anchors,
+            block_keep_mask=block_keep_mask,
+            ctx_len=seq_len - context_start,
+            block_size=self.block_size,
+            device=input_ids.device,
+            windows=self._attention_windows(),
+            document_ids=document_ids,
+        )
+        # Alternate backbones retain their existing forward signature when no
+        # crop is applied.
+        crop_kwargs = {"context_start": context_start} if context_start else {}
+        return self.draft_model(
+            draft_input_ids=None,
+            context_feature=context_feature,
+            draft_position_ids=draft_position_ids,
+            context_position_ids=context_position_ids,
+            block_mask=block_mask,
+            dense_attention_mask=dense_attention_mask,
+            noise_embedding=noise_embedding,
+            **crop_kwargs,
+        )
+
     def _create_noise_embed(
         self,
         input_ids: torch.Tensor,
@@ -544,7 +659,6 @@ class DFlashTrainingModel(nn.Module):
         if label_mask is None:
             label_mask = loss_mask
         label_len = label_ids.shape[1]
-        context_feature = self.draft_model.extract_context_feature(hidden_states_list)
         if preselected_anchor_positions is None:
             anchor_positions, block_keep_mask = self._sample_anchor_positions(
                 label_len, label_mask, device, document_ids=document_ids
@@ -560,31 +674,16 @@ class DFlashTrainingModel(nn.Module):
         # row shorter than the label sequence when a trailing label token exists).
         block_keep_mask = block_keep_mask & (anchor_positions < seq_len)
         n_blocks = anchor_positions.shape[1]
-        noise_embedding = self._create_noise_embed(
-            input_ids, anchor_positions, block_keep_mask
+        context_feature, context_start = self._extract_context_feature_for_anchors(
+            hidden_states_list, anchor_positions, block_keep_mask, seq_len
         )
-        context_position_ids, draft_position_ids = self._create_position_ids(
-            anchor_positions, seq_len
-        )
-
-        block_mask, dense_attention_mask = build_dflash_attention_masks(
-            anchor_positions=anchor_positions,
-            block_keep_mask=block_keep_mask,
-            ctx_len=seq_len,
-            block_size=self.block_size,
-            device=device,
-            windows=_resolve_sliding_windows(self.draft_model.config),
+        draft_hidden = self._forward_anchor_blocks(
+            input_ids,
+            context_feature,
+            anchor_positions,
+            block_keep_mask,
             document_ids=document_ids,
-        )
-
-        draft_hidden = self.draft_model(
-            draft_input_ids=None,
-            context_feature=context_feature,
-            draft_position_ids=draft_position_ids,
-            context_position_ids=context_position_ids,
-            block_mask=block_mask,
-            dense_attention_mask=dense_attention_mask,
-            noise_embedding=noise_embedding,
+            context_start=context_start,
         )
         label_offsets = self._cached_arange(
             "label_offsets", self.block_size, device, view_shape=(1, 1, -1)
