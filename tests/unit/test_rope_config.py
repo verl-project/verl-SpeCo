@@ -27,7 +27,7 @@ from verl_speco.models.rope_config import (  # noqa: E402
 )
 
 
-def test_resolve_rope_config_prefers_v5_parameters() -> None:
+def test_resolve_rope_config_reads_v5_parameters() -> None:
     config = {
         "rope_parameters": {
             "rope_type": "linear",
@@ -44,6 +44,22 @@ def test_resolve_rope_config_prefers_v5_parameters() -> None:
         "factor": 4.0,
         "rope_theta": 1_000_000.0,
     }
+
+
+def test_resolve_rope_config_top_level_theta_wins_over_v5_parameters() -> None:
+    base, scaling = resolve_rope_config(
+        {
+            "rope_theta": 500_000.0,
+            "rope_parameters": {
+                "rope_type": "linear",
+                "factor": 4.0,
+                "rope_theta": 1_000_000.0,
+            },
+        }
+    )
+
+    assert base == pytest.approx(500_000.0)
+    assert scaling["rope_theta"] == pytest.approx(1_000_000.0)
 
 
 def test_resolve_rope_config_flattens_nested_layer_type_parameters() -> None:
@@ -135,3 +151,315 @@ def test_eagle3_draft_config_drops_vl_mrope() -> None:
 
     assert is_mrope_config(draft) is False
     assert base == pytest.approx(1_000_000.0)
+
+
+def test_strip_mrope_config_synchronizes_conflicting_top_level_theta() -> None:
+    config = {
+        "rope_theta": 10000.0,
+        "rope_parameters": {
+            "rope_type": "mrope",
+            "mrope_section": [16, 24, 24],
+            "rope_theta": 1_000_000.0,
+        },
+    }
+
+    stripped = strip_mrope_config(dict(config))
+
+    # Top-level rope_theta remains authoritative, but the strip must not leave
+    # stale nested mRoPE metadata that contradicts the resolver contract.
+    assert stripped["rope_theta"] == pytest.approx(10000.0)
+    assert stripped["rope_parameters"] == {
+        "rope_theta": 10000.0,
+        "rope_type": "default",
+    }
+    assert resolve_rope_config(stripped)[0] == pytest.approx(10000.0)
+
+
+def test_strip_mrope_config_preserves_nested_base_without_top_level_theta() -> None:
+    config = {
+        "rope_parameters": {
+            "full_attention": {
+                "rope_type": "mrope",
+                "mrope_section": [16, 24, 24],
+                "rope_theta": 1_000_000.0,
+            }
+        }
+    }
+
+    stripped = strip_mrope_config(dict(config))
+
+    assert stripped["rope_parameters"] == {
+        "rope_theta": 1_000_000.0,
+        "rope_type": "default",
+    }
+    assert resolve_rope_config(stripped)[0] == pytest.approx(1_000_000.0)
+
+
+def test_strip_mrope_config_reads_legacy_nested_rope_theta() -> None:
+    config = {
+        "rope_scaling": {
+            "full_attention": {
+                "rope_type": "mrope",
+                "mrope_section": [16, 24, 24],
+                "rope_theta": 2_000_000.0,
+            }
+        }
+    }
+
+    stripped = strip_mrope_config(dict(config))
+
+    assert stripped["rope_parameters"] == {
+        "rope_theta": 2_000_000.0,
+        "rope_type": "default",
+    }
+    assert resolve_rope_config(stripped)[0] == pytest.approx(2_000_000.0)
+
+
+def test_peagle_config_flattens_nested_base_only_rope_blocks() -> None:
+    from transformers.models.llama.modeling_llama import LlamaRotaryEmbedding
+
+    from verl_speco.models.peagle.configuration_peagle import PeagleConfig
+
+    config = PeagleConfig(
+        hidden_size=8,
+        intermediate_size=16,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        num_hidden_layers=1,
+        vocab_size=32,
+        max_position_embeddings=128,
+        rope_parameters={
+            "full_attention": {"rope_theta": 1_000_000.0},
+            "sliding_attention": {"rope_theta": 500_000.0},
+        },
+    )
+
+    assert config.rope_theta == pytest.approx(1_000_000.0)
+    assert config.rope_parameters == {
+        "rope_theta": 1_000_000.0,
+        "rope_type": "default",
+    }
+    rotary = LlamaRotaryEmbedding(config=config)
+    head_dim = getattr(config, "head_dim", None) or (
+        config.hidden_size // config.num_attention_heads
+    )
+    expected = 1.0 / (
+        1_000_000.0 ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim)
+    )
+    torch.testing.assert_close(rotary.inv_freq, expected)
+
+
+def test_peagle_config_strips_mrope_from_checkpoint_style_config() -> None:
+    from transformers.models.llama.modeling_llama import LlamaRotaryEmbedding
+
+    from verl_speco.models.peagle.configuration_peagle import PeagleConfig
+
+    config = PeagleConfig(
+        hidden_size=8,
+        intermediate_size=16,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        num_hidden_layers=1,
+        vocab_size=32,
+        max_position_embeddings=128,
+        rope_parameters={
+            "type": "mrope",
+            "rope_type": "default",
+            "mrope_section": [16, 24, 24],
+            "rope_theta": 1_000_000.0,
+        },
+    )
+
+    assert is_mrope_config(config) is False
+    assert config.rope_parameters == {
+        "rope_theta": 1_000_000.0,
+        "rope_type": "default",
+    }
+    LlamaRotaryEmbedding(config=config)
+
+
+def test_eagle3_draft_config_from_composite_vl_target() -> None:
+    try:
+        from transformers import Qwen2_5_VLConfig
+    except ImportError:
+        pytest.skip("transformers build has no Qwen2_5_VLConfig")
+
+    from verl_speco.models.auto import eagle3_draft_config_from_target
+
+    target = Qwen2_5_VLConfig(
+        hidden_size=8,
+        intermediate_size=16,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        num_hidden_layers=2,
+        vocab_size=32,
+        max_position_embeddings=128,
+        rope_theta=1_000_000.0,
+        rope_scaling={"type": "mrope", "mrope_section": [16, 24, 24]},
+    )
+
+    draft = eagle3_draft_config_from_target(target)
+
+    assert draft.target_hidden_size == 8
+    assert draft.num_hidden_layers == 1
+    assert is_mrope_config(draft) is False
+    assert resolve_rope_config(draft)[0] == pytest.approx(1_000_000.0)
+
+
+def test_peagle_backend_build_draft_config_strips_vl_mrope() -> None:
+    try:
+        from transformers import Qwen2_5_VLConfig
+    except ImportError:
+        pytest.skip("transformers build has no Qwen2_5_VLConfig")
+    OmegaConf = pytest.importorskip("omegaconf").OmegaConf
+
+    from verl_speco.backends.peagle_trainer_backend import PEagleTrainerBackend
+
+    target = Qwen2_5_VLConfig(
+        hidden_size=8,
+        intermediate_size=16,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        num_hidden_layers=2,
+        vocab_size=32,
+        max_position_embeddings=128,
+        rope_theta=1_000_000.0,
+        rope_scaling={"type": "mrope", "mrope_section": [16, 24, 24]},
+    )
+    backend = object.__new__(PEagleTrainerBackend)
+    backend.config = OmegaConf.create(
+        {
+            "rollout": {
+                "drafter": {
+                    "training": {
+                        "peagle_num_draft_layers": 1,
+                        "peagle_num_aux_hidden_states": 3,
+                        "peagle_num_depths": 2,
+                        "peagle_attention_backend": "sdpa",
+                    }
+                }
+            }
+        }
+    )
+
+    draft = backend._build_draft_config(None, target)
+
+    assert draft.hidden_size == 8
+    assert draft.vocab_size == 32
+    assert is_mrope_config(draft) is False
+    assert draft.rope_parameters == {
+        "rope_theta": 1_000_000.0,
+        "rope_type": "default",
+    }
+
+
+def test_llama_attention_detects_normalized_v5_mrope() -> None:
+    from verl_speco.models.eagle.llama_eagle import (
+        LlamaAttention,
+        LlamaMutiRotaryEmbedding,
+    )
+
+    config = LlamaConfig.from_dict(
+        {
+            "hidden_size": 8,
+            "intermediate_size": 16,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "num_hidden_layers": 1,
+            "vocab_size": 32,
+            "max_position_embeddings": 128,
+            "rope_parameters": {
+                "type": "mrope",
+                "rope_type": "default",
+                "mrope_section": [16, 24, 24],
+                "rope_theta": 1_000_000.0,
+            },
+        }
+    )
+
+    attention = LlamaAttention(config)
+
+    assert isinstance(attention.rotary_emb, LlamaMutiRotaryEmbedding)
+    assert attention.rotary_emb.base == pytest.approx(1_000_000.0)
+    assert attention.config.rope_scaling["mrope_section"] == [16, 24, 24]
+
+
+def test_resolve_rope_config_skips_empty_full_attention_block() -> None:
+    base, scaling = resolve_rope_config(
+        {
+            "rope_parameters": {
+                "full_attention": {},
+                "sliding_attention": {
+                    "rope_type": "linear",
+                    "factor": 2.0,
+                    "rope_theta": 2_000_000.0,
+                },
+            }
+        }
+    )
+
+    assert base == pytest.approx(2_000_000.0)
+    assert scaling == {
+        "rope_type": "linear",
+        "factor": 2.0,
+        "rope_theta": 2_000_000.0,
+    }
+
+
+def test_resolve_rope_config_normalizes_scaling_type() -> None:
+    base, scaling = resolve_rope_config(
+        {
+            "rope_parameters": {
+                "scaling_type": "linear",
+                "factor": 2.0,
+                "rope_theta": 1_000_000.0,
+            }
+        }
+    )
+
+    assert base == pytest.approx(1_000_000.0)
+    assert scaling == {
+        "scaling_type": "linear",
+        "factor": 2.0,
+        "rope_theta": 1_000_000.0,
+        "rope_type": "linear",
+    }
+
+
+def test_resolve_rope_config_reads_legacy_nested_theta() -> None:
+    base, scaling = resolve_rope_config(
+        {"rope_scaling": {"full_attention": {"rope_theta": 2_000_000.0}}}
+    )
+
+    assert base == pytest.approx(2_000_000.0)
+    assert scaling is None
+
+
+def test_nested_scaling_emits_dflash_warning(caplog) -> None:
+    import logging
+
+    from verl_speco.models.dflash import configuration_dflash
+
+    configuration_dflash._WARNED_ROPE_TYPES.clear()
+    try:
+        with caplog.at_level(logging.WARNING, logger=configuration_dflash.__name__):
+            theta = configuration_dflash.resolve_rope_theta(
+                {
+                    "rope_parameters": {
+                        "full_attention": {
+                            "rope_type": "default",
+                            "rope_theta": 1_000_000.0,
+                        },
+                        "sliding_attention": {
+                            "rope_type": "yarn",
+                            "factor": 4.0,
+                            "rope_theta": 500_000.0,
+                        },
+                    }
+                }
+            )
+    finally:
+        configuration_dflash._WARNED_ROPE_TYPES.clear()
+
+    assert theta == pytest.approx(1_000_000.0)
+    assert "rope_type='yarn'" in caplog.text

@@ -14,12 +14,14 @@
 import json
 import logging
 import os
-from collections.abc import Mapping
 from typing import Any, Optional
 
 from transformers import PretrainedConfig
 
-from verl_speco.models.rope_config import resolve_rope_config
+from verl_speco.models.rope_config import (
+    collect_rope_scaling_types,
+    resolve_rope_config,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -33,39 +35,26 @@ _UNSCALED_ROPE_TYPES = frozenset({"default", ""})
 _WARNED_ROPE_TYPES: set[str] = set()
 
 
-def _lookup(source: Any, key: str):
-    """Read ``key`` from either a mapping or a config object."""
-    if source is None:
-        return None
-    if isinstance(source, Mapping):
-        return source.get(key)
-    return getattr(source, key, None)
-
-
-def _warn_once_if_scaling_is_ignored(source: Any, rope_parameters: Any) -> None:
+def _warn_once_if_scaling_is_ignored(source: Any) -> None:
     """Warn when the config asks for RoPE scaling the DFlash draft cannot apply.
 
     ``DFlashRotaryEmbedding`` takes only a base, so a target using yarn, linear
     or llama3 scaling gets a draft whose rotary phase diverges from it past the
     original context length. That is invisible for the same reason a defaulted
-    base is, so say it once per distinct ``rope_type``.
+    base is, so say it once per distinct ``rope_type``. Nested layer-type blocks
+    are inspected too because the selected base block does not cover the
+    scaling configured on a sibling block.
     """
-    rope_type = _lookup(rope_parameters, "rope_type")
-    if rope_type is None:
-        rope_scaling = _lookup(source, "rope_scaling")
-        rope_type = _lookup(rope_scaling, "rope_type") or _lookup(rope_scaling, "type")
-    if rope_type is None:
-        return
-    rope_type = str(rope_type)
-    if rope_type in _UNSCALED_ROPE_TYPES or rope_type in _WARNED_ROPE_TYPES:
-        return
-    _WARNED_ROPE_TYPES.add(rope_type)
-    logger.warning(
-        "DFlash draft RoPE ignores rope_type=%r: the draft rotary applies the base only, "
-        "so its phase diverges from a target using scaled RoPE beyond the original "
-        "context length.",
-        rope_type,
-    )
+    for rope_type in collect_rope_scaling_types(source):
+        if rope_type in _UNSCALED_ROPE_TYPES or rope_type in _WARNED_ROPE_TYPES:
+            continue
+        _WARNED_ROPE_TYPES.add(rope_type)
+        logger.warning(
+            "DFlash draft RoPE ignores rope_type=%r: the draft rotary applies the base only, "
+            "so its phase diverges from a target using scaled RoPE beyond the original "
+            "context length.",
+            rope_type,
+        )
 
 
 def resolve_rope_theta(source: Any, default: float = DEFAULT_ROPE_THETA) -> float:
@@ -76,7 +65,7 @@ def resolve_rope_theta(source: Any, default: float = DEFAULT_ROPE_THETA) -> floa
     :func:`verl_speco.models.rope_config.resolve_rope_config`.
     """
 
-    _warn_once_if_scaling_is_ignored(source, _lookup(source, "rope_parameters"))
+    _warn_once_if_scaling_is_ignored(source)
     base, _scaling = resolve_rope_config(source, default)
     return base
 

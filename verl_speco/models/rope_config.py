@@ -18,10 +18,16 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-__all__ = ["is_mrope_config", "resolve_rope_config", "strip_mrope_config"]
+__all__ = [
+    "collect_rope_scaling_types",
+    "is_mrope_config",
+    "resolve_rope_config",
+    "strip_mrope_config",
+]
 
 DEFAULT_ROPE_THETA = 10000.0
 _LAYER_TYPE_KEYS = ("full_attention", "sliding_attention")
+_SCALING_TYPE_KEYS = ("rope_type", "type", "scaling_type")
 
 
 def _lookup(source: Any, key: str, default: Any = None) -> Any:
@@ -47,13 +53,36 @@ def _as_mapping(value: Any) -> Mapping[str, Any] | None:
     return None
 
 
+def _normalize_scaling_type(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if not text:
+        return None
+    compact = text.replace("_", "").replace("-", "")
+    if "mrope" in compact:
+        return "mrope"
+    return text
+
+
+def _canonical_scaling_type(mapping: Mapping[str, Any]) -> str | None:
+    values = [_normalize_scaling_type(mapping.get(key)) for key in _SCALING_TYPE_KEYS]
+    values = [value for value in values if value is not None]
+    if not values:
+        return None
+    if any(value == "mrope" for value in values):
+        return "mrope"
+    return values[0]
+
+
 def _select_layer_type(value: Any) -> Any:
     """Flatten a per-layer-type RoPE block to one usable config.
 
     Laguna-style configs nest separate full/sliding RoPE settings. A draft
     transformer has one RoPE module, so prefer the global ``full_attention``
     variant and fall back to ``sliding_attention`` when that is all the target
-    provides.
+    provides. Empty layer blocks are skipped so they cannot shadow a valid
+    sibling.
     """
 
     mapping = _as_mapping(value)
@@ -63,8 +92,12 @@ def _select_layer_type(value: Any) -> Any:
         return mapping
     for key in _LAYER_TYPE_KEYS:
         selected = mapping.get(key)
-        if selected is not None:
-            return _select_layer_type(selected)
+        if selected is None:
+            continue
+        selected_mapping = _as_mapping(selected)
+        if isinstance(selected_mapping, Mapping) and not selected_mapping:
+            continue
+        return _select_layer_type(selected)
     return None
 
 
@@ -74,9 +107,33 @@ def _scaling_from_parameters(parameters: Any) -> dict[str, Any] | None:
         return None
     # transformers v5 stores the scaling type alongside rope_theta. A block that
     # only carries rope_theta is a base-only config, not a scaling mode.
-    if not any(key in mapping for key in ("rope_type", "type", "scaling_type")):
+    canonical = _canonical_scaling_type(mapping)
+    if canonical is None and any(
+        key in mapping for key in ("mrope_section", "mrope_interleaved")
+    ):
+        canonical = "mrope"
+    if canonical is None:
         return None
-    return dict(mapping)
+    result = dict(mapping)
+    result["rope_type"] = canonical
+    return result
+
+
+def _resolve_base_value(source: Any) -> float | None:
+    base = _lookup(source, "rope_theta")
+    if base is not None:
+        return float(base)
+    for field in ("rope_parameters", "rope_scaling"):
+        selected = _as_mapping(_select_layer_type(_lookup(source, field)))
+        if selected is None:
+            continue
+        value = selected.get("rope_theta")
+        if value is not None:
+            return float(value)
+    text_config = _lookup(source, "text_config")
+    if text_config is not None and text_config is not source:
+        return _resolve_base_value(text_config)
+    return None
 
 
 def resolve_rope_config(
@@ -85,23 +142,27 @@ def resolve_rope_config(
     """Return ``(rope_theta, rope_scaling)`` for v4 and v5 configs.
 
     Priority: top-level ``rope_theta`` (an overlay-written config must round-trip
-    unchanged), then the selected v5 ``rope_parameters.rope_theta``. Scaling comes
-    from v5 ``rope_parameters`` or the legacy ``rope_scaling`` field.
+    unchanged), then the selected v5 ``rope_parameters.rope_theta``, then the
+    selected legacy ``rope_scaling.rope_theta``. Scaling comes from v5
+    ``rope_parameters`` or the legacy ``rope_scaling`` field.
     """
 
-    rope_parameters = _select_layer_type(_lookup(source, "rope_parameters"))
-    parameters_mapping = _as_mapping(rope_parameters)
-    base = _lookup(source, "rope_theta")
-    if base is None and parameters_mapping is not None:
-        base = parameters_mapping.get("rope_theta")
-    base = float(default_base if base is None else base)
+    raw_base = _resolve_base_value(source)
+    base = float(default_base if raw_base is None else raw_base)
 
+    parameters_mapping = _as_mapping(
+        _select_layer_type(_lookup(source, "rope_parameters"))
+    )
     scaling = _scaling_from_parameters(parameters_mapping)
     if scaling is None:
-        legacy = _select_layer_type(_lookup(source, "rope_scaling"))
-        legacy_mapping = _as_mapping(legacy)
-        if legacy_mapping is not None:
-            scaling = dict(legacy_mapping)
+        legacy_mapping = _as_mapping(
+            _select_layer_type(_lookup(source, "rope_scaling"))
+        )
+        scaling = _scaling_from_parameters(legacy_mapping)
+    if scaling is None:
+        text_config = _lookup(source, "text_config")
+        if text_config is not None and text_config is not source:
+            _, scaling = resolve_rope_config(text_config, default_base=base)
     return base, scaling
 
 
@@ -111,10 +172,10 @@ def _contains_mrope(value: Any) -> bool:
         return False
     if any(key in mapping for key in ("mrope_section", "mrope_interleaved")):
         return True
-    scaling_type = str(
-        mapping.get("rope_type", mapping.get("type", mapping.get("scaling_type", "")))
-    ).lower()
-    if "mrope" in scaling_type or "mrope" in scaling_type.replace("_", ""):
+    if any(
+        _normalize_scaling_type(mapping.get(key)) == "mrope"
+        for key in _SCALING_TYPE_KEYS
+    ):
         return True
     for key in _LAYER_TYPE_KEYS:
         if key in mapping and _contains_mrope(mapping[key]):
@@ -123,9 +184,47 @@ def _contains_mrope(value: Any) -> bool:
 
 
 def is_mrope_config(source: Any) -> bool:
-    return _contains_mrope(_lookup(source, "rope_parameters")) or _contains_mrope(
+    if _contains_mrope(_lookup(source, "rope_parameters")) or _contains_mrope(
         _lookup(source, "rope_scaling")
+    ):
+        return True
+    text_config = _lookup(source, "text_config")
+    return (
+        text_config is not None
+        and text_config is not source
+        and is_mrope_config(text_config)
     )
+
+
+def _collect_scaling_types(value: Any, result: list[str]) -> None:
+    mapping = _as_mapping(value)
+    if mapping is None:
+        return
+    for key in _SCALING_TYPE_KEYS:
+        normalized = _normalize_scaling_type(mapping.get(key))
+        if normalized is not None:
+            result.append(normalized)
+    for key in _LAYER_TYPE_KEYS:
+        if key in mapping:
+            _collect_scaling_types(mapping[key], result)
+
+
+def collect_rope_scaling_types(source: Any) -> list[str]:
+    """Return distinct normalized scaling types configured anywhere in source."""
+
+    collected: list[str] = []
+    for field in ("rope_parameters", "rope_scaling"):
+        _collect_scaling_types(_lookup(source, field), collected)
+    text_config = _lookup(source, "text_config")
+    if text_config is not None and text_config is not source:
+        collected.extend(collect_rope_scaling_types(text_config))
+    result: list[str] = []
+    seen: set[str] = set()
+    for scaling_type in collected:
+        if scaling_type not in seen:
+            seen.add(scaling_type)
+            result.append(scaling_type)
+    return result
 
 
 def strip_mrope_config(config: dict[str, Any]) -> dict[str, Any]:
@@ -138,20 +237,22 @@ def strip_mrope_config(config: dict[str, Any]) -> dict[str, Any]:
     not lost with the mRoPE block.
     """
 
+    text_config = config.get("text_config")
+    if isinstance(text_config, dict):
+        strip_mrope_config(text_config)
+
     rope_parameters = config.get("rope_parameters")
     rope_scaling = config.get("rope_scaling")
     if not (_contains_mrope(rope_parameters) or _contains_mrope(rope_scaling)):
         return config
-    selected = _select_layer_type(rope_parameters)
-    if selected is None:
-        selected = _select_layer_type(rope_scaling)
-    selected_mapping = _as_mapping(selected)
-    base = _lookup(selected_mapping, "rope_theta")
-    if base is None:
-        base = config.get("rope_theta")
+    base = _resolve_base_value(config)
     config.pop("rope_parameters", None)
     config.pop("rope_scaling", None)
+    for key in ("mrope_section", "mrope_interleaved"):
+        config.pop(key, None)
     if base is not None:
+        if config.get("rope_theta") is not None:
+            config["rope_theta"] = float(base)
         config["rope_parameters"] = {
             "rope_theta": float(base),
             "rope_type": "default",

@@ -15,7 +15,7 @@
 
 from transformers import LlamaConfig
 
-from ..rope_config import resolve_rope_config
+from ..rope_config import is_mrope_config, resolve_rope_config, strip_mrope_config
 
 
 PEAGLE_ATTENTION_BACKENDS = {"auto", "flex_attention", "sdpa", "eager"}
@@ -68,14 +68,28 @@ class PeagleConfig(LlamaConfig):
         parallel_drafting: bool = True,
         **kwargs,
     ):
+        rope_fields = {
+            key: kwargs.pop(key)
+            for key in ("rope_theta", "rope_parameters", "rope_scaling")
+            if key in kwargs
+        }
+        if rope_fields and is_mrope_config(rope_fields):
+            strip_mrope_config(rope_fields)
+        kwargs.update(rope_fields)
         super().__init__(**kwargs)
         self.attention_backend = normalize_peagle_attention_backend(attention_backend)
         rope_base, rope_scaling = resolve_rope_config(self)
         self.rope_theta = rope_base
-        if rope_scaling is not None:
-            # Flatten v5/nested RoPE into the old LlamaRotaryEmbedding schema.
-            self.rope_scaling = rope_scaling
-            self.rope_parameters = {**rope_scaling, "rope_theta": rope_base}
+        scaling = dict(rope_scaling or {})
+        scaling_type = scaling.get("rope_type") or scaling.get("type")
+        if scaling_type is None or not str(scaling_type).strip():
+            scaling["rope_type"] = "default"
+        else:
+            scaling.setdefault("rope_type", str(scaling_type))
+        # Flatten v5/nested/base-only RoPE into the schema consumed by
+        # transformers' LlamaRotaryEmbedding.
+        self.rope_scaling = scaling
+        self.rope_parameters = {**scaling, "rope_theta": rope_base}
         self.num_draft_layers = int(num_draft_layers)
         self.target_hidden_size = (
             int(target_hidden_size)

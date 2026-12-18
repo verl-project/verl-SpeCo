@@ -26,7 +26,7 @@ from transformers.cache_utils import Cache
 from transformers.models.llama.configuration_llama import LlamaConfig
 # from yunchang.comm import SeqAllToAll4D
 
-from verl_speco.models.rope_config import resolve_rope_config
+from verl_speco.models.rope_config import is_mrope_config, resolve_rope_config
 
 from .flex_attention import (
     compile_friendly_create_block_mask,
@@ -708,26 +708,29 @@ class LlamaAttention(nn.Module):
     def _init_rope(self):
         base, rope_scaling = resolve_rope_config(self.config)
         self.rope_theta = base
+        mrope = is_mrope_config(self.config)
         # Keep the resolved v5 block available to the multimodal branch below;
         # the rest of the attention code reads ``config.rope_scaling``.
-        if (
-            rope_scaling is not None
-            and str(rope_scaling.get("rope_type", rope_scaling.get("type", ""))).lower()
-            == "mrope"
-        ):
+        if mrope and rope_scaling is not None:
             self.config.rope_scaling = rope_scaling
-        if rope_scaling is None:
+        if rope_scaling is None and not mrope:
             self.rotary_emb = LlamaRotaryEmbedding(
                 self.head_dim,
                 max_position_embeddings=self.max_position_embeddings,
                 base=base,
             )
             return
+        if rope_scaling is None:
+            rope_scaling = {}
 
         def rope_get(key, default=None):
             return rope_scaling.get(key, default)
 
-        scaling_type = str(rope_get("rope_type", rope_get("type", "default"))).lower()
+        scaling_type = (
+            "mrope"
+            if mrope
+            else str(rope_get("rope_type", rope_get("type", "default"))).lower()
+        )
         scaling_factor = rope_get("factor")
 
         if scaling_type in {"default", ""}:
@@ -770,6 +773,8 @@ class LlamaAttention(nn.Module):
                 orig_max_position=rope_get("original_max_position_embeddings"),
             )
         elif scaling_type == "mrope":
+            if "mrope_section" not in rope_scaling:
+                raise ValueError("mRoPE config requires 'mrope_section'")
             self.rotary_emb = LlamaMutiRotaryEmbedding(
                 self.head_dim,
                 max_position_embeddings=self.max_position_embeddings,
