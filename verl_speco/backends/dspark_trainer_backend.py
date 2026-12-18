@@ -1151,6 +1151,16 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 self.opd_objective.plan(anchor_positions, block_keep_mask, opd_trace)
             )
         block_keep_mask = block_keep_mask & (anchor_positions < seq_len)
+        if self.opd_objective is not None:
+            anchor_positions, block_keep_mask, (observed, visible, rejected) = (
+                self._compact_active_anchors(
+                    anchor_positions, block_keep_mask, observed, visible, rejected
+                )
+            )
+        else:
+            anchor_positions, block_keep_mask, _ = self._compact_active_anchors(
+                anchor_positions, block_keep_mask
+            )
         n_blocks = anchor_positions.shape[1]
         draft_hidden = self._forward_anchor_blocks(
             input_ids,
