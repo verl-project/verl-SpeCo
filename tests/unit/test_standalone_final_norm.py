@@ -301,6 +301,7 @@ def test_dspark_forward_selects_target_positions_before_norm(apply_norm):
         l1_loss_alpha=0.0,
         lk_loss_alpha=0.0,
         _sample_anchor_positions=lambda *a, **kw: (torch.tensor([[0]]), torch.tensor([[True]])),
+        _compact_active_anchors=lambda ap, bm, *aux: (ap, bm, aux),
         _forward_anchor_blocks=lambda *a, **kw: torch.zeros(1, 1, 2, 2),
         _build_label_tensors=lambda **kw: (
             torch.zeros(1, 1, 2, dtype=torch.long), torch.zeros(1, 1, 2, dtype=torch.long),
