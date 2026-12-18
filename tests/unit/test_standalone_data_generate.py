@@ -50,6 +50,98 @@ def config(tmp_path):
 
 
 @pytest.mark.parametrize("task", ["responses", "hidden"])
+def test_cancelled_resume_holds_output_lock(tmp_path, monkeypatch, task):
+    import threading
+
+    cfg = config(tmp_path)
+    cfg.update(task=task, resume=True)
+    output = Path(cfg["output_path"])
+    original = generation._resume_state
+    release = threading.Event()
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+
+        def delayed(*args):
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(10)
+            return original(*args)
+
+        monkeypatch.setattr(generation, "_resume_state", delayed)
+        pending = asyncio.create_task(generation.generate(cfg))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            for _ in range(2):
+                pending.cancel()
+                await asyncio.sleep(0)
+            with pytest.raises(RuntimeError, match="already active"):
+                with generation._acquire_output_lock(output):
+                    pass
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+
+    asyncio.run(run())
+    with generation._acquire_output_lock(output):
+        assert Path(str(output) + ".generation.json").is_file()
+
+
+def test_loop_shutdown_drains_resume_before_unlock(tmp_path, monkeypatch):
+    import contextvars
+    import threading
+
+    cfg = config(tmp_path)
+    cfg.update(task="responses", resume=True)
+    output = Path(cfg["output_path"])
+    original = generation._resume_state
+    release = threading.Event()
+    marker = contextvars.ContextVar("marker")
+    events = []
+
+    async def start():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+
+        def delayed(*args):
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(10)
+            assert marker.get() == "resume"
+            result = original(*args)
+            events.append("written")
+            return result
+
+        async def generate():
+            marker.set("resume")
+            try:
+                await generation.generate(cfg)
+            finally:
+                events.append("exited")
+
+        async def release_on_shutdown():
+            try:
+                await asyncio.Future()
+            finally:
+                # Let all tasks receive cancellation before completing the write.
+                await asyncio.sleep(0)
+                release.set()
+
+        monkeypatch.setattr(generation, "_resume_state", delayed)
+        writer = asyncio.create_task(generate())
+        gate = asyncio.create_task(release_on_shutdown())
+        await asyncio.wait_for(started.wait(), 5)
+        # Returning makes asyncio.run cancel every task, including nested tasks.
+        return writer, gate
+
+    writer, gate = asyncio.run(start())
+    assert writer.cancelled() and gate.cancelled()
+    assert events == ["written", "exited"]
+    with generation._acquire_output_lock(output):
+        assert Path(str(output) + ".generation.json").is_file()
+
+
+@pytest.mark.parametrize("task", ["responses", "hidden"])
 def test_resume_repairs_only_an_uncommitted_tail(tmp_path, task):
     from verl_speco.producer.hidden_states_store import RawHiddenDatasetWriter, repair_jsonl_tail
 

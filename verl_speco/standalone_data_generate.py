@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import errno
 import hashlib
 import json
@@ -25,6 +26,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from time import perf_counter
 
@@ -167,6 +169,18 @@ async def _await_output_io(pending):
                 pass
         pending.result()
         raise
+
+
+async def _run_output_io(func, *args, **kwargs):
+    """Keep the output lock until state writes and tail repairs have finished.
+
+    If the worker fails during cancellation, its error takes precedence.
+    """
+    # Loop shutdown cancels all Tasks, including shielded to_thread Tasks.
+    # A shielded executor Future remains tied to the actual worker.
+    call = partial(contextvars.copy_context().run, func, *args, **kwargs)
+    pending = asyncio.get_running_loop().run_in_executor(None, call)
+    return await _await_output_io(pending)
 
 
 def response_messages(record):
@@ -775,8 +789,8 @@ async def _sglang_rollout_hidden_components(
     completed: set[str] = set()
     if state_existed:
         # Recover local state before any endpoint probes or metadata writes.
-        completed = await asyncio.to_thread(
-            load_torch_shard_committed_ids, target_output
+        completed = await _run_output_io(
+            load_torch_shard_committed_ids, target_output, require_counts=True
         )
     await asyncio.to_thread(_preflight_tokenizer_if_needed, completed)
 
@@ -804,7 +818,7 @@ async def _sglang_rollout_hidden_components(
     await pool.start()
 
     if not state_existed and fingerprint is not None:
-        await asyncio.to_thread(_write_state_file_atomic, state_path, fingerprint)
+        await _run_output_io(_write_state_file_atomic, state_path, fingerprint)
 
     writer = TorchShardResumeWriter(
         target_output,
@@ -1133,7 +1147,7 @@ def _resume_state(config, output):
             load_torch_shard_committed_ids,
         )
 
-        return load_torch_shard_committed_ids(output)
+        return load_torch_shard_committed_ids(output, require_counts=True)
     from verl_speco.producer.hidden_states_store import repair_jsonl_tail
 
     repair_jsonl_tail(output / "manifest.jsonl" if task == "hidden" else output)
@@ -1226,7 +1240,7 @@ async def generate(config):
         stack.enter_context(_acquire_output_lock(output))
         if task != "sglang_rollout_hidden":
             output.parent.mkdir(parents=True, exist_ok=True)
-            completed = await asyncio.to_thread(_resume_state, config, output)
+            completed = await _run_output_io(_resume_state, config, output)
         commit_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="generation-commit"
         )

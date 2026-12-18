@@ -942,7 +942,13 @@ Key configuration and operational notes:
   sample IDs for fast resume. If `.committed.jsonl` is absent on resume, the
   loader falls back to scanning committed `.pt` shards with
   `torch.load(..., weights_only=True)` (this recovery path requires a PyTorch
-  version supporting `weights_only=True`). A leftover sidecar blocks a new run
+  version supporting `weights_only=True`). Each scanned sample must have a
+  nonempty string `metadata.sample_id`. Generation requires a positive integer
+  `num_samples` on every manifest row because training uses it to enumerate
+  samples. For a path-only manifest, restore a verified manifest or use a
+  fresh output directory. Cancellation waits for pending fingerprint writes
+  and recovery repairs before releasing the output lock.
+  A leftover sidecar blocks a new run
   even when empty. On resume, a sidecar shard absent from the manifest aborts
   recovery before endpoint probes. The v2 fingerprint binds ordered layers,
   block size, target hidden size and layout. Use a fresh output directory for

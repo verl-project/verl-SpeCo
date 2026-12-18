@@ -2065,9 +2065,7 @@ def test_custom_probe_prompt_ids_and_resume_invariance(
     )
 
 
-def test_resume_aborts_when_manifest_missing_committed_sidecar_shard(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _mock_resume_capture(tmp_path, monkeypatch):
     cfg = _make_sglang_config(tmp_path, num_rows=2)
     cfg["sglang"]["max_samples_per_shard"] = 1
     cfg["sglang"]["probe_capture_on_start"] = False
@@ -2098,6 +2096,114 @@ def test_resume_aborts_when_manifest_missing_committed_sidecar_shard(
     )
 
     cfg["max_samples"] = 1
+    return cfg, run_phase
+
+
+@pytest.mark.parametrize("stage", ["fingerprint", "recovery"])
+@pytest.mark.parametrize("cancellations", [1, 2])
+def test_resume_cancellation_holds_output_lock(
+    tmp_path, monkeypatch, stage, cancellations
+):
+    import threading
+
+    cfg, _ = _mock_resume_capture(tmp_path, monkeypatch)
+    output = Path(cfg["output_path"])
+    owner, name = generation, "_write_state_file_atomic"
+    if stage == "recovery":
+        assert asyncio.run(generation.generate(cfg))["written"] == 1
+        owner, name = sglang_client, "load_torch_shard_committed_ids"
+    original = getattr(owner, name)
+    release = threading.Event()
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+
+        def delayed(*args, **kwargs):
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(10)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, delayed)
+        task = asyncio.create_task(generation.generate(cfg))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            for _ in range(cancellations):
+                task.cancel()
+                await asyncio.sleep(0)
+            # Allow async client shutdown to finish if cancellation escaped early.
+            done, _ = await asyncio.wait({task}, timeout=0.1)
+            assert not done
+            with pytest.raises(RuntimeError, match="already active"):
+                with generation._acquire_output_lock(output):
+                    pass
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(run())
+    monkeypatch.setattr(owner, name, original)
+    cfg["sglang"]["sampling"]["temperature"] = 0.6
+    with pytest.raises(ValueError, match="Resume input/config"):
+        asyncio.run(generation.generate(cfg))
+    cfg["sglang"]["sampling"]["temperature"] = 0.8
+    assert asyncio.run(generation.generate(cfg))["written"] == 1
+
+
+@pytest.mark.parametrize(
+    "damage", ["count", "missing", "empty", "numeric", "duplicate"]
+)
+def test_resume_unindexed_shard_identity(tmp_path, monkeypatch, damage):
+    cfg, _ = _mock_resume_capture(tmp_path, monkeypatch)
+    cfg["max_samples"] = 2
+    assert asyncio.run(generation.generate(cfg))["written"] == 2
+    output = Path(cfg["output_path"])
+    Path(str(output) + ".committed.jsonl").unlink()
+    result = asyncio.run(generation.generate(cfg))
+    store = TorchShardFeatureStore(output, read_only=True)
+    ids = [store.read(key).metadata["sample_id"] for key in store.iter_keys()]
+    assert result["written"] == 0
+    assert result["resumed"] == len(set(ids)) == len(ids) == 2
+
+    manifest = output / "manifest.jsonl"
+    rows = [json.loads(line) for line in manifest.read_text().splitlines()]
+    if damage == "count":
+        del rows[1]["num_samples"]
+        manifest.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        error = "num_samples.*manifest.jsonl:2"
+    else:
+        shard = output / rows[1]["path"]
+        payload = torch.load(shard, map_location="cpu", weights_only=True)
+        metadata = payload["samples"][0]["metadata"]
+        if damage == "missing":
+            del metadata["sample_id"]
+        else:
+            metadata["sample_id"] = {"empty": "", "numeric": 1, "duplicate": ids[0]}[
+                damage
+            ]
+        torch.save(payload, shard)
+        error = (
+            "Duplicate sample ID"
+            if damage == "duplicate"
+            else "sample_id.*shard_000001.pt:0"
+        )
+
+    before = {p: p.read_bytes() for p in output.iterdir()}
+    cfg["sglang"]["probe_capture_on_start"] = True
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kw: pytest.fail("unexpected network")
+    )
+    with pytest.raises(ValueError, match=error):
+        asyncio.run(generation.generate(cfg))
+    assert {p: p.read_bytes() for p in output.iterdir()} == before
+    assert not Path(str(output) + ".committed.jsonl").exists()
+
+
+def test_resume_aborts_when_manifest_missing_committed_sidecar_shard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, run_phase = _mock_resume_capture(tmp_path, monkeypatch)
     assert asyncio.run(generation.generate(cfg))["written"] == 1
     output_dir = Path(cfg["output_path"])
     shard0 = output_dir / "shard_000000.pt"

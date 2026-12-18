@@ -1128,7 +1128,9 @@ class TorchShardResumeWriter:
                 self._sidecar = None
 
 
-def load_torch_shard_committed_ids(output: Path) -> set[str]:
+def load_torch_shard_committed_ids(
+    output: Path, *, require_counts: bool = False
+) -> set[str]:
     """Recover committed sample IDs from a TorchShardFeatureStore directory."""
     import torch
 
@@ -1179,8 +1181,9 @@ def load_torch_shard_committed_ids(output: Path) -> set[str]:
                     )
                 count = entry.get("num_samples")
                 ids = sidecar_by_shard.get(name)
-                # A legacy path-only manifest can still recover from the shard.
-                if ids is not None or "num_samples" in entry:
+                # ID extraction can read legacy shards, but training enumerates
+                # zero keys for a path-only entry. Never resume generation on it.
+                if require_counts or ids is not None or "num_samples" in entry:
                     if not _is_nonneg_int(count) or count == 0:
                         raise ValueError(
                             f"Invalid num_samples at {manifest_path}:{number}"
@@ -1226,13 +1229,19 @@ def load_torch_shard_committed_ids(output: Path) -> set[str]:
                 "Safe torch_shard resume requires PyTorch with torch.load(..., weights_only=True); "
                 f"refusing unrestricted pickle deserialization for {shard_path}"
             ) from exc
-        samples = payload.get("samples") or []
+        samples = payload.get("samples") if isinstance(payload, dict) else None
+        if not isinstance(samples, list) or not samples:
+            raise ValueError(f"Invalid samples in {shard_name}")
         if count is not None and len(samples) != count:
             raise ValueError(f"Inconsistent sample count for {shard_name}")
-        for sample in samples:
-            sample_id = (sample.get("metadata") or {}).get("sample_id")
-            if sample_id:
-                if str(sample_id) in completed:
-                    raise ValueError(f"Duplicate sample ID in {shard_name}")
-                completed.add(str(sample_id))
+        for index, sample in enumerate(samples):
+            metadata = sample.get("metadata") if isinstance(sample, dict) else None
+            sample_id = (
+                metadata.get("sample_id") if isinstance(metadata, dict) else None
+            )
+            if not isinstance(sample_id, str) or not sample_id:
+                raise ValueError(f"Invalid sample_id in {shard_name}:{index}")
+            if sample_id in completed:
+                raise ValueError(f"Duplicate sample ID in {shard_name}")
+            completed.add(sample_id)
     return completed
