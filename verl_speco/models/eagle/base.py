@@ -64,49 +64,27 @@ def load_checkpoint(model_path: str, key: str) -> torch.Tensor:
         return state_dict[key]
 
 
-_EMBEDDING_KEY_CANDIDATES = (
-    "model.language_model.embed_tokens.weight",
-    "language_model.model.embed_tokens.weight",
-    "model.text_model.embed_tokens.weight",
-    "model.embed_tokens.weight",
-)
-
-
 def resolve_embedding_key(
     model_path: str, preferred: str = "model.embed_tokens.weight"
 ) -> str:
     """Return the embedding weight key that exists in ``model_path``.
 
-    Multimodal / MoE targets (e.g. Qwen3.5/3.6 MoE) nest the text embedding
-    under ``model.language_model`` instead of ``model.embed_tokens``. Fall back
-    to a unique ``*.embed_tokens.weight`` entry so the drafter can initialize
-    its frozen embedding from these checkpoints.
+    Multimodal / MoE targets (e.g. Qwen3.5/3.6/Qwen4 MoE) nest the text
+    embedding under ``model.language_model`` instead of ``model.embed_tokens``.
+    Resolve via strict dot-bounded matching while ignoring auxiliary towers
+    (vision/audio/MTP/per-layer blocks) so the drafter always binds the text
+    backbone embedding.
     """
-    if not os.path.exists(model_path):
-        model_path = snapshot_download(repo_id=model_path)
+    from verl_speco.checkpoint_tensor import (
+        list_checkpoint_keys,
+        resolve_checkpoint_key,
+    )
 
-    keys: list[str] = []
-    index_paths = glob.glob(os.path.join(model_path, "*.index.json"))
-    if len(index_paths) == 1:
-        with open(index_paths[0], "r") as handle:
-            keys = list(json.load(handle).get("weight_map", {}).keys())
-    else:
-        safetensors_path = os.path.join(model_path, "model.safetensors")
-        if os.path.exists(safetensors_path):
-            with safe_open(safetensors_path, framework="pt") as handle:
-                keys = list(handle.keys())
-
+    keys = list_checkpoint_keys(model_path)
     if not keys:
         return preferred
-    if preferred in keys:
-        return preferred
-    for candidate in _EMBEDDING_KEY_CANDIDATES:
-        if candidate in keys:
-            return candidate
-    matches = [key for key in keys if key.endswith(".embed_tokens.weight")]
-    if len(matches) == 1:
-        return matches[0]
-    return preferred
+    resolved = resolve_checkpoint_key(preferred, keys)
+    return resolved if resolved is not None else preferred
 
 
 class DraftModel(PreTrainedModel):
