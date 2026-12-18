@@ -55,6 +55,7 @@ from verl.utils.ulysses import (
 )
 from verl_speco.trainer.checkpoint import release_checkpoint_host_memory
 from verl_speco.utils.device import current_stream_sync, is_accelerator_device
+from verl_speco.utils.futures import result_with_timeout
 from verl_speco.trainer.feature_store import DraftFeatureSample
 from verl_speco.trainer.standalone_resume import parse_bool_setting
 from verl_speco.integration.oldlogprob_layer_ids import (
@@ -3237,8 +3238,11 @@ class DrafterBaseTrainer:
         previous_error = None
         if self._is_checkpoint_leader() and pending_full_checkpoint is not None:
             try:
-                pending_full_checkpoint.result(
-                    timeout=getattr(self, "_standalone_checkpoint_timeout", None)
+                result_with_timeout(
+                    pending_full_checkpoint,
+                    getattr(self, "_standalone_checkpoint_timeout", None),
+                    "Previous checkpoint save did not finish within the "
+                    "configured timeout",
                 )
             except Exception as exc:  # noqa: BLE001
                 previous_error = exc
@@ -3292,8 +3296,10 @@ class DrafterBaseTrainer:
             )
             if wait and future is not None:
                 try:
-                    write_result = future.result(
-                        timeout=getattr(self, "_standalone_checkpoint_timeout", None)
+                    write_result = result_with_timeout(
+                        future,
+                        getattr(self, "_standalone_checkpoint_timeout", None),
+                        "Checkpoint write did not finish within the configured timeout",
                     )
                 finally:
                     if future.done():

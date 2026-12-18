@@ -2,6 +2,7 @@
 # Licensed under the Apache License, Version 2.0
 import ast
 import logging
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from pathlib import Path
 from queue import Queue
 from threading import Event, Thread, get_ident
@@ -134,13 +135,33 @@ def test_finalization_timeout_retains_future_for_later_drain():
     finalizer.submit(slow)
     assert started.wait(5)
     try:
-        with pytest.raises(TimeoutError):
+        with pytest.raises(
+            TimeoutError,
+            match="Batch finalization timed out waiting for pending work",
+        ) as error:
             finalizer.drain(timeout=0.01)
+        assert isinstance(error.value.__cause__, FutureTimeoutError)
         assert len(finalizer._pending) == 1
     finally:
         release.set()
         finalizer.close()
     assert not finalizer._pending
+
+
+def test_finalizer_preserves_operation_timeout_error():
+    finalizer = AsyncBatchFinalizer(1, timeout=1)
+    original = TimeoutError("operation I/O timed out")
+    def fail():
+        raise original
+    finalizer.submit(fail)
+    try:
+        with pytest.raises(TimeoutError) as error:
+            finalizer.drain(timeout=5)
+        assert error.value is original
+        assert finalizer._stopped.is_set()
+    finally:
+        finalizer._executor.shutdown(wait=True)
+        finalizer._pending.clear()
 
 
 def test_backpressure_timeout_preserves_inflight_work():
