@@ -206,6 +206,12 @@ def resolve_drafter_strategy(config) -> str:
     return str(strategy or "").lower()
 
 
+def _module_has_mixed_requires_grad(module) -> bool:
+    # Whether FSDP1 would see both frozen and trainable parameters.
+    requires_grad = {bool(param.requires_grad) for param in module.parameters()}
+    return len(requires_grad) > 1
+
+
 @torch.no_grad()
 def _clip_dtensor_grad_norm_(
     parameters,
@@ -1944,8 +1950,9 @@ class DrafterBaseTrainer:
         sync training.  DFlash/DSpark-style drafters can contain a mixed set of
         frozen target/auxiliary parameters and trainable draft parameters.  FSDP
         with ``use_orig_params=False`` rejects such mixed ``requires_grad``
-        flatten groups before any training starts, so force original-parameter
-        mode only for this narrow replica-local Bubble wrap.
+        flatten groups before any training starts. This predicate identifies
+        the replica-local Bubble wrap; the FSDP1 call site also enables
+        original-parameter mode for any mixed ``requires_grad`` model.
         """
 
         return bool(
@@ -2165,6 +2172,20 @@ class DrafterBaseTrainer:
                     )
                     logger.warning(message)
                     print(message, flush=True)
+            elif not configured_use_orig_params and _module_has_mixed_requires_grad(
+                raw_model
+            ):
+                # FSDP1 cannot flatten a parameter group that mixes frozen and
+                # trainable tensors. EAGLE3-style drafters freeze the target
+                # head while training the draft backbone, so opt into original
+                # parameter mode for the normal sync FSDP1 path as well.
+                use_orig_params = True
+                message = (
+                    "[drafter-fsdp1] use_orig_params=False->True "
+                    f"rank={self.rank} reason=mixed_requires_grad"
+                )
+                logger.warning(message)
+                print(message, flush=True)
             self.model = FSDP(
                 raw_model,
                 auto_wrap_policy=auto_wrap_policy,
