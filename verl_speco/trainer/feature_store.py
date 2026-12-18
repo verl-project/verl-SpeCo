@@ -37,6 +37,22 @@ MANIFEST_NAME = "manifest.jsonl"
 METADATA_NAME = "metadata.json"
 
 
+def validate_dspine_dtypes(input_ids, hidden_states):
+    if not torch.is_tensor(input_ids) or input_ids.dtype not in (
+        torch.uint8,
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+    ):
+        raise ValueError("DSpine token IDs must have an integer dtype")
+    for tensor in hidden_states:
+        if tensor is not None and (
+            not torch.is_tensor(tensor) or not tensor.is_floating_point()
+        ):
+            raise ValueError("DSpine hidden states must have a floating point dtype")
+
+
 @dataclass
 class DraftFeatureSample:
     """A normalized draft-training sample.
@@ -101,6 +117,15 @@ class DraftFeatureSample:
         ):
             raise TypeError(
                 "DraftFeatureSample.hidden_states must be a tensor or tensor list"
+            )
+        if self.algorithm.upper() == "DSPINE":
+            hidden = (
+                self.hidden_states
+                if isinstance(self.hidden_states, (list, tuple))
+                else [self.hidden_states]
+            )
+            validate_dspine_dtypes(
+                self.input_ids, [*hidden, self.last_hidden_states, self.target]
             )
         if self.input_ids.dim() > 1:
             self.input_ids = self.input_ids.reshape(-1)
@@ -257,6 +282,7 @@ class DraftFeatureSample:
         payload = self.to_dict()
         metadata = dict(payload.pop("metadata", {}) or {})
         item = {
+            "algorithm": self.algorithm,
             "input_ids": payload.pop("input_ids"),
             "loss_mask": payload.pop("loss_mask"),
             "hidden_states": payload.pop("hidden_states"),

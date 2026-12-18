@@ -37,6 +37,7 @@ license_head_huawei_26 = (
 license_head_nvidia = "Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved."
 license_head_baai = "Copyright (c) 2026 BAAI. All rights reserved."
 license_headers = [
+    "Copyright 2026 The verl-SpeCo contributors",
     license_head_bytedance,
     license_head_bytedance_25,
     license_head_bytedance_26,

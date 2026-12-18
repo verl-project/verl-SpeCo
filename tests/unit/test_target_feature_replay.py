@@ -24,6 +24,7 @@ from verl_speco.trainer.feature_store import DraftFeatureSample, DraftReplaySamp
 from verl_speco.trainer.target_feature_replay import (  # noqa: E402
     BoundedReplayCache,
     FeatureContract,
+    HiddenStateAlignmentError,
     TargetFeatureReplayer,
     _VllmEndpointState,
     _normalize_vllm_endpoints,
@@ -508,3 +509,86 @@ def test_vllm_file_replay_routes_handles_through_the_store() -> None:
     payload = replayer._load_vllm_hidden_states(response.kv_transfer_params)
     assert "hidden_states" in payload
     assert store.loaded == [response.kv_transfer_params]
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "layout", "position_shift"),
+    [("DSPINE", "dflash_aux_plus_last", 0), ("DFLASH2", "dflash_aux", 1)],
+)
+def test_block_offline_features_roundtrip(tmp_path, algorithm, layout, position_shift):
+    from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
+    from verl_speco.trainer.feature_store import VllmSafetensorsFeatureStore
+
+    rows, width = 8, 4
+    taps = [0, 2, 4, 6, 8]
+    _, outputs = normalize_standalone_layer_ids(algorithm, taps, None)
+    assert outputs == (1, 3, 5, 7, 9)
+    ids = torch.arange(rows)
+    mask = (ids >= 2).float()
+    request = DraftReplaySample(
+        algorithm=algorithm,
+        input_ids=ids,
+        loss_mask=mask,
+        attention_mask=torch.ones_like(ids),
+        position_ids=ids,
+        feature_positions=ids,
+        draft_position_ids=ids + 1,
+        metadata={},
+    )
+    contract = FeatureContract(
+        algorithm=algorithm,
+        target_layer_ids=taps,
+        hidden_states_layout=layout,
+        dtype=torch.float32,
+        target_model_id="tiny",
+        target_model_revision=None,
+        tokenizer_fingerprint="tiny",
+        target_num_hidden_layers=10,
+        vllm_aux_hidden_state_layer_ids=list(outputs),
+        require_full_alignment=True,
+    )
+    layers = len(taps) + int(layout.endswith("_plus_last"))
+    hidden = (1 + torch.arange(rows * layers * width, dtype=torch.float32)).reshape(
+        rows, layers, width
+    )
+    norm = torch.nn.RMSNorm(width, eps=1e-6)
+    with torch.no_grad():
+        norm.weight.copy_(torch.tensor([0.4, 0.7, 1.3, 1.8]))
+    if algorithm == "DSPINE":
+        for tokens, states, error in (
+            (ids.float() + 0.25, hidden, "integer"),
+            (ids, hidden.long(), "floating"),
+        ):
+            with pytest.raises(HiddenStateAlignmentError, match=error):
+                feature_from_vllm_payload(
+                    {"token_ids": tokens, "hidden_states": states},
+                    request,
+                    contract,
+                    final_norm=norm,
+                )
+        wrong_layers = torch.cat([hidden, hidden[:, -1:]], dim=1)
+        with pytest.raises(HiddenStateAlignmentError, match="expected 6"):
+            feature_from_vllm_payload(
+                {"token_ids": ids, "hidden_states": wrong_layers}, request, contract, final_norm=norm
+            )
+    sample = feature_from_vllm_payload(
+        {"token_ids": ids, "hidden_states": hidden}, request, contract, final_norm=norm
+    )
+    store = VllmSafetensorsFeatureStore(tmp_path)
+    (key,) = store.write_many([sample])
+    store.close()
+    store = VllmSafetensorsFeatureStore(tmp_path, read_only=True)
+    try:
+        item = store.read(key).to_training_item()
+        assert item["algorithm"] == algorithm
+        assert item["target_layer_ids"] == taps
+        torch.testing.assert_close(item["input_ids"], ids)
+        torch.testing.assert_close(item["position_ids"], ids + position_shift)
+        torch.testing.assert_close(item["loss_mask"], mask)
+        expected = hidden[:, : len(taps)].flatten(1)
+        if layout.endswith("_plus_last"):
+            assert item["last_hidden_state_norm"] == "target_final_norm"
+            expected = torch.cat([expected, norm(hidden[:, -1])], dim=-1)
+        torch.testing.assert_close(item["hidden_states"], expected)
+    finally:
+        store.close()

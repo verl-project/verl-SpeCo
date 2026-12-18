@@ -32,6 +32,7 @@ from copy import deepcopy
 from dataclasses import fields, replace
 from datetime import timedelta
 from functools import partial
+from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, cast
 
@@ -185,6 +186,86 @@ def _zero_standalone_padding_batch(batch: dict[str, Any]) -> dict[str, Any]:
     result["_speco_sample_count"] = 0
     result["_speco_sample_ids"] = ()
     return result
+
+
+def _prepare_dspine_batch(trainer, samples, step):
+    # A bad capture on one rank must stop its peers before their model collectives.
+    batch, error = None, None
+    try:
+        batch = trainer.prepare_training_batch_from_samples(samples, step=step)
+    except Exception as exc:
+        error = exc
+    if not _all_ranks_true(error is None, trainer.runtime_device):
+        raise RuntimeError(
+            "DSpine feature preparation failed on a training rank"
+        ) from error
+    return batch
+
+
+async def _train_dspine_file_window(trainer, sample_batches, step):
+    """Replay the same crops, anchors and teacher replacements with a window-wide CE."""
+    device = trainer.runtime_device
+    trainer.model.train()
+    cpu_batches = []
+    statistics = torch.zeros(2, device=device, dtype=torch.float32)
+    for samples in sample_batches:
+        batch = _prepare_dspine_batch(trainer, samples, step)
+        if not _all_ranks_true(batch is not None, device):
+            return False
+        assert batch is not None
+        # Keep only one microbatch's activations and inputs on the accelerator.
+        # The saved seed is used exclusively for this model's two random draws.
+        seed = int(torch.randint(2**32, (), dtype=torch.int64).item())
+        with (
+            torch.no_grad(),
+            torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16),
+        ):
+            statistics += trainer.backend.compute_loss(
+                trainer.model,
+                {**batch, "optimizer_step": step},
+                0,
+                ce_only=True,
+                sample_seed=seed,
+            )
+        cpu_batches.append(
+            (
+                {
+                    key: value.cpu() if torch.is_tensor(value) else value
+                    for key, value in batch.items()
+                },
+                seed,
+            )
+        )
+        del batch
+    statistics, _ = trainer._reduce_loss_statistics(statistics)
+    if not statistics[1].item():
+        return False
+    for index, (cpu_batch, seed) in enumerate(cpu_batches):
+        batch = {
+            key: value.to(device) if torch.is_tensor(value) else value
+            for key, value in cpu_batch.items()
+        }
+        batch.update(
+            _speco_dspine_window_ce=statistics,
+            _speco_dspine_sample_seed=seed,
+            _speco_allow_zero_accumulation=True,
+        )
+        defer_sync = isinstance(
+            trainer.model, torch.nn.parallel.DistributedDataParallel
+        ) and index + 1 < len(cpu_batches)
+        with trainer.model.no_sync() if defer_sync else contextlib.nullcontext():
+            ok = await trainer.training_step_from_batch(
+                batch,
+                step,
+                accumulation_steps=len(cpu_batches),
+                accumulation_index=index,
+                raise_on_error=True,
+            )
+        del batch
+        if not _all_ranks_true(ok, device):
+            trainer.optimizer.zero_grad(set_to_none=True)
+            return False
+    return True
 
 
 def _seed_standalone_step(base_seed: int, optimizer_step: int, rank: int) -> None:
@@ -449,7 +530,11 @@ def _standalone_recipe(
         "peagle_",
     )
     # Shared defaults must leave recipes for existing algorithms compatible.
-    if algorithm.strip().upper() == "LILICORR":
+    algorithm = algorithm.strip().upper()
+    is_dspine = algorithm == "DSPINE"
+    if is_dspine:
+        prefixes += ("dspine_",)
+    elif algorithm == "LILICORR":
         prefixes += ("lilicorr_",)
     selected = {
         str(key): training_cfg.get(key)
@@ -457,6 +542,12 @@ def _standalone_recipe(
         if key in explicit
         or (str(key).startswith(prefixes) and "debug" not in str(key))
     }
+    if is_dspine:
+        # Keep the default recipe compatible with checkpoints predating this key.
+        if selected.get("dspine_anchor_chunk") == 0:
+            selected.pop("dspine_anchor_chunk")
+        # Window CE and microbatch-local refinement change the optimizer trajectory.
+        selected["dspine_objective_version"] = 2
     scheduler = (
         str(
             training_cfg.get("warmup_style")
@@ -651,13 +742,22 @@ def _validate_resume_training_plan(
 
 
 def _load_resume_across_ranks(
-    model_path, input_path, optimizer_step, training_plan, world_size
+    model_path,
+    input_path,
+    optimizer_step,
+    training_plan,
+    world_size,
+    *,
+    file_loader_config=None,
+    current_fingerprint=None,
 ):
     """Make local resume failures and differing progress visible on every rank."""
     consumed, metadata = set(), None
     try:
-        consumed, metadata = load_standalone_resume(model_path, input_path=input_path)
-        if optimizer_step > 0 and metadata is None:
+        consumed, metadata = load_standalone_resume(
+            model_path, input_path=input_path, current_fingerprint=current_fingerprint
+        )
+        if optimizer_step > 0 and metadata is None and file_loader_config is None:
             raise ValueError(
                 "Standalone TQ checkpoint restored optimizer state but has no standalone_resume.json"
             )
@@ -671,6 +771,18 @@ def _load_resume_across_ranks(
             "step": optimizer_step,
             "plan": training_plan,
         }
+        if file_loader_config is not None:
+            progress = (metadata or {}).get("data_progress")
+            local["data_progress"] = progress
+            local["has_sidecar"] = metadata is not None
+            if progress is not None:
+                validate_standalone_loader_config(
+                    metadata.get("data_loader"), file_loader_config
+                )
+                if progress.get("read_errors_exact") is False:
+                    raise ValueError(
+                        "Standalone file-store resume cursor is not exact: unreadable samples changed the batch composition"
+                    )
     except Exception as exc:  # noqa: BLE001 - all ranks must enter the collective
         local = {"error": f"{type(exc).__name__}: {exc}"}
     _require_matching_rank_records(
@@ -959,6 +1071,8 @@ async def _run_standalone_draft_training_async(
     )
     draft_config = config.actor_rollout_ref
     drafter_cfg = draft_config.rollout.drafter
+    algorithm = str(drafter_cfg.get("speculative_algorithm", ""))
+    is_dspine = algorithm.strip().upper() == "DSPINE"
     training_cfg = drafter_cfg.training
     resume_format = training_cfg.get("checkpoint_resume_format", "tensor")
     if not isinstance(resume_format, str) or resume_format not in {"tensor", "gzip"}:
@@ -1128,6 +1242,15 @@ async def _run_standalone_draft_training_async(
 
     _configure_device(local_rank)
     backend = _build_backend(draft_config)
+    dspine_accumulation = 1
+    if is_dspine:
+        dspine_accumulation = config_int(training_cfg, "gradient_accumulation_steps", 1)
+        if dspine_accumulation < 1:
+            raise ValueError("DSpine gradient_accumulation_steps must be positive")
+        if dspine_accumulation > 1 and feature_store_type in {"tq", "ray_reference"}:
+            raise ValueError(
+                "Scheduled DSpine streaming requires one optimizer update per delivery; use a file store for gradient accumulation"
+            )
     setattr(backend, "enable_standalone_training_metrics", True)
     training_device_mesh = _build_training_device_mesh(draft_config, world_size)
     trainer = DrafterBaseTrainer(
@@ -1153,7 +1276,6 @@ async def _run_standalone_draft_training_async(
     trainer._standalone_resume_format = resume_format
     trainer._standalone_preserve_packed_samples = True
     trainer._standalone_validate_grad_graph = True
-    algorithm = str(drafter_cfg.get("speculative_algorithm", ""))
     trainer._standalone_training_plan = {
         "world_size": world_size,
         "nnodes": int(config.speco.draft_training.get("nnodes", 1)),
@@ -1330,24 +1452,23 @@ async def _run_standalone_draft_training_async(
             and resume_enabled
             and resume_input_path is not None
         ):
-            consumed_sequence_nos, resume_metadata = load_standalone_resume(
+            consumed_sequence_nos, resume_metadata = _load_resume_across_ranks(
                 drafter_cfg.get("model_path"),
-                input_path=resume_input_path,
+                resume_input_path,
+                initial_optimizer_step,
+                trainer._standalone_training_plan,
+                world_size,
+                file_loader_config=file_loader_config,
                 current_fingerprint=resume_input_fingerprint,
             )
             if initial_optimizer_step > 0 and resume_metadata is None:
-                if feature_store_type in {"tq", "ray_reference"}:
-                    raise ValueError(
-                        "Standalone TQ checkpoint restored optimizer state but has no "
-                        "standalone_resume.json; exact data resume is unavailable"
-                    )
                 logger.warning(
                     "[standalone rank=%s] checkpoint restored optimizer state but has "
                     "no standalone_resume.json; file-store data cursor restarts at "
                     "batch 0 (functional, not exact resume)",
                     rank,
                 )
-            if feature_store_type not in {"tq", "ray_reference"} and resume_metadata:
+            if resume_metadata:
                 file_data_progress = resume_metadata.get("data_progress")
                 if file_data_progress is None:
                     logger.warning(
@@ -1358,7 +1479,6 @@ async def _run_standalone_draft_training_async(
                     )
                 elif file_loader_config is not None:
                     saved_loader = resume_metadata.get("data_loader")
-                    validate_standalone_loader_config(saved_loader, file_loader_config)
                     if saved_loader is None:
                         logger.warning(
                             "[standalone rank=%s] checkpoint has no data_loader "
@@ -1366,13 +1486,6 @@ async def _run_standalone_draft_training_async(
                             rank,
                         )
                     read_errors_exact = file_data_progress.get("read_errors_exact")
-                    if read_errors_exact is False:
-                        raise ValueError(
-                            "Standalone file-store resume cursor is not exact: the "
-                            "checkpoint was saved after unreadable samples changed the "
-                            "batch composition. Fix the feature store or start a fresh "
-                            "run."
-                        )
                     if read_errors_exact is None:
                         logger.warning(
                             "[standalone rank=%s] checkpoint has no read-error marker; "
@@ -1743,6 +1856,11 @@ async def _run_standalone_draft_training_async(
                 )
                 sample_source = device_prefetch
         sample_iterator = iter(sample_source)
+        if dspine_accumulation > 1:
+            file_batches = sample_iterator
+            sample_iterator = iter(
+                lambda: list(islice(file_batches, dspine_accumulation)), []
+            )
         while max_steps <= 0 or optimizer_step < max_steps:
             load_started = time.perf_counter()
             commit_gate_seconds = 0.0
@@ -1822,7 +1940,7 @@ async def _run_standalone_draft_training_async(
                 if tq_local_batch is not None
                 else 0.0
             )
-            attempted_batches += 1
+            attempted_batches += len(samples) if dspine_accumulation > 1 else 1
             # Computing the slowest-rank TQ fetch time requires a collective.
             # Keep per-step precision while debugging, but avoid paying for a
             # logging-only all-reduce on every normal training step.
@@ -1853,8 +1971,8 @@ async def _run_standalone_draft_training_async(
             current_stage = "prepare_training_batch"
             batch: dict[str, Any] | None
             batch_prepare_started = time.perf_counter()
-            if owned_windows:
-                batch = {}  # File parts are materialized during the training step.
+            if owned_windows or dspine_accumulation > 1:
+                batch = {}  # Window parts are materialized during the training step.
             elif (
                 tq_local_batch is not None and tq_local_batch.prepared_batch is not None
             ):
@@ -1862,10 +1980,13 @@ async def _run_standalone_draft_training_async(
                 # Background work is not part of this main-thread wall time.
                 batch_prepare_seconds = 0.0
             else:
-                batch = trainer.prepare_training_batch_from_samples(
-                    cast(list[Any], samples),
-                    step=optimizer_step,
-                )
+                if is_dspine:
+                    batch = _prepare_dspine_batch(trainer, samples, optimizer_step)
+                else:
+                    batch = trainer.prepare_training_batch_from_samples(
+                        cast(list[Any], samples),
+                        step=optimizer_step,
+                    )
                 batch_prepare_seconds = time.perf_counter() - batch_prepare_started
             has_batch = batch is not None
             current_stage = "synchronize_batch_readiness"
@@ -1899,7 +2020,9 @@ async def _run_standalone_draft_training_async(
                     trainer._standalone_training_plan["seed"], optimizer_step, rank
                 )
             train_started = time.perf_counter()
-            if owned_windows:
+            if dspine_accumulation > 1:
+                ok = await _train_dspine_file_window(trainer, samples, optimizer_step)
+            elif owned_windows:
                 token_counts: dict[str, int] = {}
                 assert prepare_batch is not None
                 ok = await _execute_owned_reference_batch(
@@ -1987,6 +2110,8 @@ async def _run_standalone_draft_training_async(
                         tq_local_batch.global_sequence_nos or []
                     )
             successful_steps += 1
+            if is_dspine:
+                trainer._log_training_memory("standalone_update")
             optimizer_step = int(trainer.optimizer_steps_total)
             if optimizer_step <= initial_optimizer_step:
                 optimizer_step = initial_optimizer_step + successful_steps
@@ -4110,6 +4235,7 @@ def _block_metric_prefix(trainer: DrafterBaseTrainer) -> str | None:
         "dflash2",
         "dsv4_dspark",
         "lilicorr",
+        "dspine",
     }:
         return model_type
     return None
@@ -4124,28 +4250,26 @@ def _current_learning_rate(trainer: DrafterBaseTrainer) -> float:
 
 
 def _position_metric_series(
-    metrics: dict[str, float], prefix: str, name: str
-) -> list[float]:
-    values: list[float] = []
-    pos = 0
-    while True:
-        key = f"{prefix}/{name}/{pos}"
-        if key not in metrics:
-            break
-        values.append(float(metrics[key]))
-        pos += 1
-    return values
+    metrics: dict[str, float], prefix: str, name: str, anchor_offset: int
+) -> dict[int, float]:
+    stem = f"{prefix}/{name}/"
+    return {
+        int(pos) - anchor_offset: float(value)
+        for key, value in metrics.items()
+        if key.startswith(stem)
+        and (pos := key[len(stem) :]).isdigit()
+        and int(pos) >= anchor_offset
+    }
 
 
-def _weighted_average(values: list[float], counts: list[float]) -> float | None:
-    if not values or not counts:
-        return None
-    total_count = sum(counts[: len(values)])
+def _weighted_average(
+    values: dict[int, float], counts: dict[int, float]
+) -> float | None:
+    total_count = sum(counts.get(pos, 0.0) for pos in values)
     if total_count <= 0:
         return None
     return (
-        sum(value * count for value, count in zip(values, counts, strict=False))
-        / total_count
+        sum(value * counts.get(pos, 0.0) for pos, value in values.items()) / total_count
     )
 
 
@@ -4171,15 +4295,18 @@ def _standalone_step_metrics(
     }
     prefix = _block_metric_prefix(trainer)
     if prefix is not None:
-        anchor_offset = 1 if prefix in {"dflash", "dflash2", "lilicorr"} else 0
-        losses = _position_metric_series(raw_metrics, prefix, "loss_per_position")
-        accuracies = _position_metric_series(
-            raw_metrics, prefix, "accuracy_per_position"
+        anchor_offset = (
+            1 if prefix in {"dflash", "dflash2", "lilicorr", "dspine"} else 0
         )
-        counts = _position_metric_series(raw_metrics, prefix, "count_per_position")
-        pred_losses = losses[anchor_offset:]
-        pred_accuracies = accuracies[anchor_offset:]
-        pred_counts = counts[anchor_offset:]
+        pred_losses = _position_metric_series(
+            raw_metrics, prefix, "loss_per_position", anchor_offset
+        )
+        pred_accuracies = _position_metric_series(
+            raw_metrics, prefix, "accuracy_per_position", anchor_offset
+        )
+        pred_counts = _position_metric_series(
+            raw_metrics, prefix, "count_per_position", anchor_offset
+        )
 
         avg_loss = _weighted_average(pred_losses, pred_counts)
         avg_acc = _weighted_average(pred_accuracies, pred_counts)
@@ -4195,10 +4322,12 @@ def _standalone_step_metrics(
             metrics["train/simulated_acc_len"] = float(
                 raw_metrics[f"{prefix}/simulated_acc_len"]
             )
-        elif pred_accuracies:
-            metrics["train/simulated_acc_len"] = _simulated_accept_length(
-                pred_accuracies
-            )
+        elif 0 in pred_accuracies:
+            # Only an uninterrupted prefix can contribute to an acceptance length.
+            prefix_acc: list[float] = []
+            while len(prefix_acc) in pred_accuracies:
+                prefix_acc.append(pred_accuracies[len(prefix_acc)])
+            metrics["train/simulated_acc_len"] = _simulated_accept_length(prefix_acc)
         if f"{prefix}/top1_acc" in raw_metrics:
             metrics["train/top1_acc"] = float(raw_metrics[f"{prefix}/top1_acc"])
         if f"{prefix}/top5_acc" in raw_metrics:
@@ -4214,9 +4343,9 @@ def _standalone_step_metrics(
             raw_key = f"{prefix}/{lilicorr_name}"
             if raw_key in raw_metrics:
                 metrics[f"train/{lilicorr_name}"] = float(raw_metrics[raw_key])
-        for idx, value in enumerate(pred_losses):
+        for idx, value in pred_losses.items():
             metrics[f"train/ploss_{idx}"] = float(value)
-        for idx, value in enumerate(pred_accuracies):
+        for idx, value in pred_accuracies.items():
             metrics[f"train/acc_{idx}"] = float(value)
     metrics["train/step"] = float(successful_steps)
     metrics["train/global_step"] = float(
@@ -4234,6 +4363,7 @@ def _log_standalone_step_metrics(metrics: dict[str, float], *, rank: int) -> Non
         return
     fields = [f"step={int(metrics.get('train/step', 0.0))}"]
     for key, label in (
+        ("dspine/loss", "loss"),
         ("train/avg_loss", "avg_loss"),
         ("train/avg_acc", "avg_acc"),
         ("train/top1_acc", "top1"),

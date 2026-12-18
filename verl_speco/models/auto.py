@@ -23,6 +23,7 @@ from transformers import (
 )
 
 from .dflash import DFlashConfig
+from .dflash.configuration_dflash import is_dspine_config
 from .eagle.llama_eagle import LlamaForCausalLMEagle3
 
 
@@ -241,6 +242,10 @@ class AutoDraftModelConfig:
             raise ValueError("Only one architecture is supported")
 
         architecture = architectures[0]
+        if is_dspine_config(config):
+            from .dspine import DSpineConfig
+
+            return DSpineConfig.from_dict(config)
 
         if (
             architecture not in cls._config_mapping
