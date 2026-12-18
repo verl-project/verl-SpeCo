@@ -786,6 +786,8 @@ def load_standalone_resume(
         return set(), None
     with regular_file(metadata_path) as stream:
         metadata = json.load(stream)
+    if not isinstance(metadata, dict):
+        raise ValueError(f"Invalid standalone resume metadata: {metadata_path}")
     if "reference_lease_snapshot_sha256" in metadata:
         _load_reference_lease_snapshot(
             checkpoint_dir, metadata["reference_lease_snapshot_sha256"]

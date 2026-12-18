@@ -61,8 +61,9 @@ class _FakeTrainer:
 
 
 def test_persistent_lease_checkpoint_provider_is_bound_after_trainer_construction(monkeypatch):
-    import asyncio
     import sys
+    from contextlib import closing
+
     from verl_speco.trainer import draft_training_loop as loop
 
     config = OmegaConf.create({
@@ -84,6 +85,7 @@ def test_persistent_lease_checkpoint_provider_is_bound_after_trainer_constructio
         pass
     class Trainer:
         def __init__(self, **kwargs):
+            assert kwargs["rebuild_lr_scheduler_on_resume"] is True
             self.constructed = True
         def __setattr__(self, name, value):
             if name == "_standalone_lease_snapshot_provider":
@@ -91,9 +93,12 @@ def test_persistent_lease_checkpoint_provider_is_bound_after_trainer_constructio
                 raise ProviderBound()
             object.__setattr__(self, name, value)
     monkeypatch.setattr(loop, "DrafterBaseTrainer", Trainer)
-    with pytest.raises(ProviderBound):
-        asyncio.run(loop._run_standalone_draft_training_async(
-            config, scheduled_commands=object(), training_events=object(), producer_handle=producer))
+    startup = loop._run_standalone_draft_training_async(
+        config, scheduled_commands=object(), training_events=object(), producer_handle=producer
+    )
+    # Binding happens during synchronous startup, before the first await.
+    with closing(startup), pytest.raises(ProviderBound):
+        startup.send(None)
 
 
 class _FakeTQLoader:
@@ -1833,12 +1838,45 @@ def test_resume_rank_consensus_reports_failed_or_different_progress(monkeypatch)
     monkeypatch.setattr(loop.dist, "all_gather_object", mismatch)
     with pytest.raises(ValueError, match="differs or failed across ranks"):
         loop._load_resume_across_ranks("path", None, 3, {"world_size": 2}, 2)
+    def different_recipe(out, local):
+        out[:] = [local, {**local, "metadata": None}]
+    monkeypatch.setattr(loop.dist, "all_gather_object", different_recipe)
+    with pytest.raises(ValueError, match="differs or failed across ranks"):
+        loop._load_resume_across_ranks("path", None, None, {"world_size": 2}, 2)
     def fail(*args, **kwargs):
         raise OSError("missing checkpoint")
     monkeypatch.setattr(loop, "load_standalone_resume", fail)
     monkeypatch.setattr(loop.dist, "all_gather_object", agree)
     with pytest.raises(ValueError, match="missing checkpoint"):
         loop._load_resume_across_ranks("path", None, 3, {"world_size": 2}, 2)
+
+
+@pytest.mark.parametrize("field,value", [("lr", 0.02), ("weight_decay", 0.05)])
+def test_file_store_resume_rejects_recipe_changes_before_activation(monkeypatch, field, value):
+    import verl_speco.trainer.draft_training_loop as loop
+
+    config = {"lr": 0.01, "weight_decay": 0.01, "feature_store": {"type": "torch_shard"}}
+    fingerprint = {"sha256": "fingerprint"}
+    metadata = {
+        "optimizer_step": 3,
+        "training_plan": {"recipe": loop._standalone_recipe(config, None)},
+    }
+
+    def load(path, *, input_path, current_fingerprint):
+        assert input_path == "features"
+        assert current_fingerprint == fingerprint
+        return set(), metadata
+
+    monkeypatch.setattr(loop, "load_standalone_resume", load)
+    with pytest.raises(ValueError, match="Standalone resume training plan changed"):
+        loop._load_resume_across_ranks(
+            "checkpoint",
+            "features",
+            None,
+            {"recipe": loop._standalone_recipe({**config, field: value}, None)},
+            1,
+            input_fingerprint=fingerprint,
+        )
 
 
 def test_new_save_waits_for_previous_finalizer_and_surfaces_error():

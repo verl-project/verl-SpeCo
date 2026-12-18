@@ -281,13 +281,46 @@ def _clip_dtensor_grad_norm_(
     return total_norm
 
 
+def _legacy_optimizer_load_planner():
+    from torch.distributed.checkpoint.default_planner import (
+        DefaultLoadPlanner,
+    )
+
+    class LegacyOptimizerLoadPlanner(DefaultLoadPlanner):
+        def create_local_plan(self):
+            def group_schema(mappings):
+                groups = {}
+                for path in mappings.values():
+                    if len(path) >= 4 and tuple(path[:2]) == (
+                        "optimizer",
+                        "param_groups",
+                    ):
+                        fields = groups.setdefault(path[2], set())
+                        if path[3] in {"betas", "use_muon", "ns_steps"}:
+                            fields.add(path[3])
+                return groups
+
+            if group_schema(self.metadata.planner_data or {}) != group_schema(
+                self.mappings
+            ):
+                raise ValueError(
+                    "Legacy drafter optimizer checkpoint algorithm or "
+                    "parameter-group schema does not match the current optimizer"
+                )
+            return super().create_local_plan()
+
+    return LegacyOptimizerLoadPlanner()
+
+
 class _DrafterOptimizerState:
     """DCP Stateful adapter for FSDP1/FSDP2 optimizer state dicts."""
 
-    def __init__(self, model, optimizer, process_group=None):
+    def __init__(self, model, optimizer, process_group=None, *, validate_groups=False):
         self.model = model
         self.optimizer = optimizer
         self.process_group = process_group
+        self.validate_groups = validate_groups
+        self._expected_groups = None
 
     def _is_ddp(self) -> bool:
         return is_ddp_wrapped(self.model)
@@ -299,6 +332,15 @@ class _DrafterOptimizerState:
         return StateDictOptions(full_state_dict=False, cpu_offload=True)
 
     def state_dict(self):
+        state = self._state_dict()
+        if self.validate_groups:
+            self._expected_groups = [
+                (tuple(group["params"]), group.get("use_muon"))
+                for group in state["param_groups"]
+            ]
+        return state
+
+    def _state_dict(self):
         if self._is_ddp():
             # DDP keeps a full optimizer replica on every rank; the DCP
             # optimizer API is only defined for FSDP-wrapped models, so save
@@ -327,6 +369,16 @@ class _DrafterOptimizerState:
         )
 
     def load_state_dict(self, state_dict):
+        if self.validate_groups:
+            saved_groups = [
+                (tuple(group["params"]), group.get("use_muon"))
+                for group in state_dict["param_groups"]
+            ]
+            if saved_groups != self._expected_groups:
+                raise ValueError(
+                    "Legacy drafter optimizer checkpoint parameter groups do not match "
+                    "the current optimizer"
+                )
         if self._is_ddp():
             self.optimizer.load_state_dict(state_dict)
             return
@@ -644,6 +696,9 @@ class DrafterBaseTrainer:
     _standalone_input_identity: dict[str, Any] | None
     _standalone_input_fingerprint_provider: Callable[[], dict[str, Any]]
 
+    _rebuild_lr_scheduler_on_resume = False
+    _legacy_standalone_optimizer_resume = False
+
     def __init__(
         self,
         config,
@@ -653,8 +708,13 @@ class DrafterBaseTrainer:
         backend,
         training_process_group=None,
         data_parallel_process_group=None,
+        *,
+        rebuild_lr_scheduler_on_resume: bool = False,
     ):
+        if type(rebuild_lr_scheduler_on_resume) is not bool:
+            raise TypeError("rebuild_lr_scheduler_on_resume must be a bool")
         self.config = config
+        self._rebuild_lr_scheduler_on_resume = rebuild_lr_scheduler_on_resume
         self.world_size = world_size
         self.rollout_dp_rank = rollout_dp_rank
         self.backend = backend
@@ -2239,26 +2299,137 @@ class DrafterBaseTrainer:
         with open_dict(drafter_train_config):
             drafter_train_config["_resume_optimizer_steps"] = resume_optimizer_steps
 
+        rebuild_scheduler = self._rebuild_lr_scheduler_on_resume
         self.optimizer = self.backend.setup_optimizer(self.model, drafter_train_config)
         restored_trainer_state = None
         restored_optimizer_lrs = None
+        checkpoint_optimizer_lrs = None
         if resume_enabled and resume_metadata.get("optimizer") is not None:
+            configured_options = None
+            if rebuild_scheduler and self._legacy_standalone_optimizer_resume:
+                overridable_keys = (
+                    "weight_decay",
+                    "betas",
+                    "eps",
+                    "momentum",
+                    "nesterov",
+                    "ns_steps",
+                    "adjust_lr_fn",
+                )
+                configured_options = [
+                    {key: group[key] for key in overridable_keys if key in group}
+                    for group in self.optimizer.param_groups
+                ]
+            configured_base_lrs = (
+                [param_group["lr"] for param_group in self.optimizer.param_groups]
+                if rebuild_scheduler
+                else None
+            )
             restored_trainer_state = self._load_optimizer_checkpoint(
                 spec_model_path, resume_metadata
             )
             restored_optimizer_lrs = [
                 float(param_group["lr"]) for param_group in self.optimizer.param_groups
             ]
-        self.lr_scheduler = self.backend.setup_scheduler(
-            self.optimizer, drafter_train_config
-        )
+            if configured_base_lrs is not None:
+                # Optimizer state also carries LR fields. Keep the configured base
+                # rates while retaining the checkpoint's optimizer accumulators.
+                if len(configured_base_lrs) != len(self.optimizer.param_groups):
+                    raise RuntimeError(
+                        "Drafter optimizer checkpoint parameter-group count does not match the current optimizer"
+                    )
+                for param_group, base_lr in zip(
+                    self.optimizer.param_groups, configured_base_lrs, strict=True
+                ):
+                    param_group["lr"] = base_lr
+                    param_group["initial_lr"] = base_lr
+                if configured_options is not None:
+                    checkpoint_optimizer_lrs = restored_optimizer_lrs
+                restored_optimizer_lrs = configured_base_lrs
+            if configured_options is not None:
+                differences = []
+                for index, (group, options) in enumerate(
+                    zip(self.optimizer.param_groups, configured_options, strict=True)
+                ):
+                    for key, value in options.items():
+                        if key not in group:
+                            differences.append(
+                                f"group {index} {key}: checkpoint=<missing>, current={value!r}"
+                            )
+                        elif (
+                            tuple(group[key]) != tuple(value)
+                            if isinstance(group[key], (tuple, list))
+                            and isinstance(value, (tuple, list))
+                            else group[key] != value
+                        ):
+                            differences.append(
+                                f"group {index} {key}: checkpoint={group[key]!r}, current={value!r}"
+                            )
+                    group.update(options)
+                if differences and self._is_checkpoint_leader():
+                    logger.warning(
+                        "[drafter resume] legacy checkpoint optimizer settings differ; "
+                        "using current values: %s",
+                        ", ".join(differences),
+                    )
         if restored_trainer_state is not None:
-            scheduler_state = restored_trainer_state.get("lr_scheduler")
+            for key, expected in (
+                ("optimizer_steps_total", resume_optimizer_steps),
+                ("training_steps", resume_training_steps),
+            ):
+                restored_value = int(restored_trainer_state.get(key, expected) or 0)
+                if restored_value != expected:
+                    raise RuntimeError(
+                        f"Drafter checkpoint trainer state mismatch for {key}: "
+                        f"metadata={expected} optimizer_checkpoint={restored_value}"
+                    )
+        scheduler_state = (
+            restored_trainer_state.get("lr_scheduler")
+            if restored_trainer_state is not None
+            else None
+        )
+        if rebuild_scheduler:
+            self.lr_scheduler = self._build_resumed_lr_scheduler(
+                drafter_train_config, scheduler_state
+            )
+        else:
+            self.lr_scheduler = self.backend.setup_scheduler(
+                self.optimizer, drafter_train_config
+            )
             if self.lr_scheduler is not None and isinstance(scheduler_state, dict):
                 self.lr_scheduler.load_state_dict(scheduler_state)
+        if restored_trainer_state is not None:
+            if self.lr_scheduler is not None and (
+                rebuild_scheduler or isinstance(scheduler_state, dict)
+            ):
                 restored_optimizer_lrs = [
                     float(lr) for lr in self.lr_scheduler.get_last_lr()
                 ]
+            if checkpoint_optimizer_lrs is not None and self._is_checkpoint_leader():
+                schedule_changes = {}
+                if self.lr_scheduler is not None and isinstance(scheduler_state, dict):
+                    for key in (
+                        "base_lrs",
+                        "decay_steps",
+                        "warmup_steps",
+                        "min_lr_ratio",
+                    ):
+                        if key in scheduler_state and hasattr(self.lr_scheduler, key):
+                            current = getattr(self.lr_scheduler, key)
+                            if scheduler_state[key] != current:
+                                schedule_changes[key] = (scheduler_state[key], current)
+                if (
+                    schedule_changes
+                    or checkpoint_optimizer_lrs != restored_optimizer_lrs
+                ):
+                    logger.warning(
+                        "[drafter resume] legacy checkpoint LR settings differ; "
+                        "schedule changes (checkpoint, current)=%s checkpoint LRs=%s "
+                        "first-step LRs=%s",
+                        schedule_changes,
+                        checkpoint_optimizer_lrs,
+                        restored_optimizer_lrs,
+                    )
             if restored_optimizer_lrs is not None:
                 if len(restored_optimizer_lrs) != len(self.optimizer.param_groups):
                     raise RuntimeError(
@@ -2270,16 +2441,6 @@ class DrafterBaseTrainer:
                     strict=True,
                 ):
                     param_group["lr"] = restored_lr
-            for key, expected in (
-                ("optimizer_steps_total", resume_optimizer_steps),
-                ("training_steps", resume_training_steps),
-            ):
-                restored_value = int(restored_trainer_state.get(key, expected) or 0)
-                if restored_value != expected:
-                    raise RuntimeError(
-                        f"Drafter checkpoint trainer state mismatch for {key}: "
-                        f"metadata={expected} optimizer_checkpoint={restored_value}"
-                    )
         self.optimizer_steps_total = resume_optimizer_steps
         self.training_steps = resume_training_steps
         buffer_state_file = (
@@ -2951,6 +3112,43 @@ class DrafterBaseTrainer:
                 )
         return manifest
 
+    def _build_resumed_lr_scheduler(self, training_config, scheduler_state):
+        """Build the effective LR schedule at the validated optimizer step."""
+        scheduler = self.backend.setup_scheduler(self.optimizer, training_config)
+        if scheduler is not None and isinstance(scheduler_state, dict):
+            restored_epoch = self._restore_lr_scheduler_epoch(scheduler_state)
+            if restored_epoch is not None and restored_epoch != scheduler.last_epoch:
+                raise RuntimeError(
+                    "Drafter checkpoint lr_scheduler.last_epoch does not match "
+                    f"optimizer_steps_total: scheduler={restored_epoch} "
+                    f"expected={scheduler.last_epoch}"
+                )
+        return scheduler
+
+    @staticmethod
+    def _restore_lr_scheduler_epoch(scheduler_state: dict[str, Any]) -> int | None:
+        """Restore only ``last_epoch`` from a checkpointed scheduler state.
+
+        Returns the restored epoch, or ``None`` when the state carries no usable
+        counter (legacy checkpoints). Every other attribute -- ``base_lrs``,
+        ``decay_steps``, ``warmup_steps``, ``min_lr_ratio`` -- stays at the value
+        the *current* run configured; torch's ``load_state_dict`` would overwrite
+        all of them via ``__dict__.update``.
+        """
+        raw_epoch = scheduler_state.get("last_epoch")
+        if raw_epoch is None:
+            return None
+        if type(raw_epoch) is not int:
+            raise RuntimeError(
+                "Drafter checkpoint lr_scheduler.last_epoch is not an integer: "
+                f"{raw_epoch!r}"
+            )
+        if raw_epoch < -1:
+            raise RuntimeError(
+                f"Drafter checkpoint lr_scheduler.last_epoch is out of range: {raw_epoch}"
+            )
+        return raw_epoch
+
     def _load_optimizer_checkpoint(
         self, checkpoint_path: str, metadata: dict[str, Any]
     ) -> dict[str, Any]:
@@ -2980,6 +3178,10 @@ class DrafterBaseTrainer:
                     process_group=self._checkpoint_process_group(),
                 )
 
+            optimizer_load_kwargs = {}
+            if self._legacy_standalone_optimizer_resume:
+                optimizer_load_kwargs["planner"] = _legacy_optimizer_load_planner()
+
             dcp.load(
                 {
                     "optimizer": _DrafterOptimizerState(
@@ -2988,10 +3190,12 @@ class DrafterBaseTrainer:
                         self._checkpoint_process_group()
                         if self._use_replica_local_bubble_group()
                         else None,
+                        validate_groups=self._legacy_standalone_optimizer_resume,
                     )
                 },
                 checkpoint_id=optimizer_path,
                 process_group=self._checkpoint_process_group(),
+                **optimizer_load_kwargs,
             )
             trainer_state_file = metadata["optimizer"]["trainer_state_file"]
             trainer_state_path = os.path.join(optimizer_path, trainer_state_file)
