@@ -60,7 +60,7 @@ def _normalize_scaling_type(value: Any) -> str | None:
     if not text:
         return None
     compact = text.replace("_", "").replace("-", "")
-    if "mrope" in compact:
+    if compact == "mrope":
         return "mrope"
     return text
 
@@ -72,6 +72,9 @@ def _canonical_scaling_type(mapping: Mapping[str, Any]) -> str | None:
         return None
     if any(value == "mrope" for value in values):
         return "mrope"
+    for value in values:
+        if value != "default":
+            return value
     return values[0]
 
 
@@ -136,6 +139,25 @@ def _resolve_base_value(source: Any) -> float | None:
     return None
 
 
+def _resolve_scaling(
+    source: Any, default_base: float = DEFAULT_ROPE_THETA
+) -> dict[str, Any] | None:
+    parameters_mapping = _as_mapping(
+        _select_layer_type(_lookup(source, "rope_parameters"))
+    )
+    scaling = _scaling_from_parameters(parameters_mapping)
+    if scaling is None:
+        legacy_mapping = _as_mapping(
+            _select_layer_type(_lookup(source, "rope_scaling"))
+        )
+        scaling = _scaling_from_parameters(legacy_mapping)
+    if scaling is None:
+        text_config = _lookup(source, "text_config")
+        if text_config is not None and text_config is not source:
+            _, scaling = resolve_rope_config(text_config, default_base=default_base)
+    return scaling
+
+
 def resolve_rope_config(
     source: Any, default_base: float = DEFAULT_ROPE_THETA
 ) -> tuple[float, dict[str, Any] | None]:
@@ -149,20 +171,7 @@ def resolve_rope_config(
 
     raw_base = _resolve_base_value(source)
     base = float(default_base if raw_base is None else raw_base)
-
-    parameters_mapping = _as_mapping(
-        _select_layer_type(_lookup(source, "rope_parameters"))
-    )
-    scaling = _scaling_from_parameters(parameters_mapping)
-    if scaling is None:
-        legacy_mapping = _as_mapping(
-            _select_layer_type(_lookup(source, "rope_scaling"))
-        )
-        scaling = _scaling_from_parameters(legacy_mapping)
-    if scaling is None:
-        text_config = _lookup(source, "text_config")
-        if text_config is not None and text_config is not source:
-            _, scaling = resolve_rope_config(text_config, default_base=base)
+    scaling = _resolve_scaling(source, default_base=base)
     return base, scaling
 
 
@@ -184,10 +193,16 @@ def _contains_mrope(value: Any) -> bool:
 
 
 def is_mrope_config(source: Any) -> bool:
-    if _contains_mrope(_lookup(source, "rope_parameters")) or _contains_mrope(
-        _lookup(source, "rope_scaling")
-    ):
-        return True
+    """Return whether the selected RoPE layer configuration is mRoPE.
+
+    Sibling layer blocks that are not selected by ``_select_layer_type`` do not
+    make a linear/default selected configuration mRoPE. Composite configs fall
+    back to their ``text_config``.
+    """
+
+    scaling = _resolve_scaling(source)
+    if scaling is not None:
+        return scaling.get("rope_type") == "mrope"
     text_config = _lookup(source, "text_config")
     return (
         text_config is not None
@@ -246,6 +261,9 @@ def strip_mrope_config(config: dict[str, Any]) -> dict[str, Any]:
     if not (_contains_mrope(rope_parameters) or _contains_mrope(rope_scaling)):
         return config
     base = _resolve_base_value(config)
+    selected_scaling = _resolve_scaling(
+        config, default_base=DEFAULT_ROPE_THETA if base is None else base
+    )
     config.pop("rope_parameters", None)
     config.pop("rope_scaling", None)
     for key in ("mrope_section", "mrope_interleaved"):
@@ -253,8 +271,16 @@ def strip_mrope_config(config: dict[str, Any]) -> dict[str, Any]:
     if base is not None:
         if config.get("rope_theta") is not None:
             config["rope_theta"] = float(base)
-        config["rope_parameters"] = {
-            "rope_theta": float(base),
-            "rope_type": "default",
-        }
+        if (
+            selected_scaling is not None
+            and selected_scaling.get("rope_type") != "mrope"
+        ):
+            flattened = dict(selected_scaling)
+            flattened["rope_theta"] = float(base)
+            config["rope_parameters"] = flattened
+        else:
+            config["rope_parameters"] = {
+                "rope_theta": float(base),
+                "rope_type": "default",
+            }
     return config

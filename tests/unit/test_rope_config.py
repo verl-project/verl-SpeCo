@@ -463,3 +463,214 @@ def test_nested_scaling_emits_dflash_warning(caplog) -> None:
 
     assert theta == pytest.approx(1_000_000.0)
     assert "rope_type='yarn'" in caplog.text
+
+
+def test_mixed_full_linear_sliding_mrope_preserves_selected_scaling() -> None:
+    from verl_speco.models.eagle.llama_eagle import (
+        LlamaAttention,
+        LlamaLinearScalingRotaryEmbedding,
+    )
+    from verl_speco.models.peagle.configuration_peagle import PeagleConfig
+
+    mixed = {
+        "rope_parameters": {
+            "full_attention": {
+                "rope_type": "linear",
+                "factor": 2.0,
+                "rope_theta": 1_000_000.0,
+            },
+            "sliding_attention": {
+                "rope_type": "mrope",
+                "mrope_section": [16, 24, 24],
+                "rope_theta": 1_000_000.0,
+            },
+        }
+    }
+
+    base, scaling = resolve_rope_config(mixed)
+    assert base == pytest.approx(1_000_000.0)
+    assert scaling == {
+        "rope_type": "linear",
+        "factor": 2.0,
+        "rope_theta": 1_000_000.0,
+    }
+
+    stripped = strip_mrope_config(dict(mixed))
+    assert stripped["rope_parameters"] == {
+        "rope_type": "linear",
+        "factor": 2.0,
+        "rope_theta": 1_000_000.0,
+    }
+
+    config = LlamaConfig.from_dict(
+        {
+            "hidden_size": 8,
+            "intermediate_size": 16,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "num_hidden_layers": 1,
+            "vocab_size": 32,
+            "max_position_embeddings": 128,
+            **mixed,
+        }
+    )
+    attention = LlamaAttention(config)
+    assert isinstance(attention.rotary_emb, LlamaLinearScalingRotaryEmbedding)
+    assert attention.rotary_emb.scaling_factor == pytest.approx(2.0)
+
+    peagle_config = PeagleConfig(
+        hidden_size=8,
+        intermediate_size=16,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        num_hidden_layers=1,
+        vocab_size=32,
+        max_position_embeddings=128,
+        **mixed,
+    )
+    assert peagle_config.rope_parameters == {
+        "rope_type": "linear",
+        "factor": 2.0,
+        "rope_theta": 1_000_000.0,
+    }
+
+
+def test_scaling_type_reaches_real_llama_and_peagle_configs() -> None:
+    from verl_speco.models.eagle.llama_eagle import (
+        LlamaAttention,
+        LlamaLinearScalingRotaryEmbedding,
+    )
+    from verl_speco.models.peagle.configuration_peagle import PeagleConfig
+
+    kwargs = {
+        "rope_parameters": {
+            "scaling_type": "linear",
+            "factor": 2.0,
+            "rope_theta": 1_000_000.0,
+        }
+    }
+    config = LlamaConfig.from_dict(
+        {
+            "hidden_size": 8,
+            "intermediate_size": 16,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "num_hidden_layers": 1,
+            "vocab_size": 32,
+            "max_position_embeddings": 128,
+            **kwargs,
+        }
+    )
+    attention = LlamaAttention(config)
+    assert isinstance(attention.rotary_emb, LlamaLinearScalingRotaryEmbedding)
+    assert attention.rotary_emb.scaling_factor == pytest.approx(2.0)
+
+    peagle_config = PeagleConfig(
+        hidden_size=8,
+        intermediate_size=16,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        num_hidden_layers=1,
+        vocab_size=32,
+        max_position_embeddings=128,
+        **kwargs,
+    )
+    assert peagle_config.rope_parameters["rope_type"] == "linear"
+    assert peagle_config.rope_parameters["factor"] == pytest.approx(2.0)
+
+
+def test_dflash_config_resolves_legacy_nested_rope_scaling(caplog) -> None:
+    import logging
+
+    from verl_speco.models.dflash import DFlashConfig
+    from verl_speco.models.dflash import configuration_dflash
+
+    configuration_dflash._WARNED_ROPE_TYPES.clear()
+    try:
+        with caplog.at_level(logging.WARNING, logger=configuration_dflash.__name__):
+            config = DFlashConfig(
+                rope_scaling={
+                    "full_attention": {
+                        "rope_type": "linear",
+                        "factor": 2.0,
+                        "rope_theta": 2_000_000.0,
+                    }
+                }
+            )
+            nested_base_config = DFlashConfig(
+                rope_scaling={
+                    "full_attention": {"rope_theta": 3_000_000.0},
+                }
+            )
+    finally:
+        configuration_dflash._WARNED_ROPE_TYPES.clear()
+
+    assert config.rope_theta == pytest.approx(2_000_000.0)
+    assert nested_base_config.rope_theta == pytest.approx(3_000_000.0)
+    assert "rope_type='linear'" in caplog.text
+
+
+def test_not_mrope_scaling_type_is_not_misclassified() -> None:
+    config = {
+        "rope_parameters": {
+            "type": "not_mrope",
+            "factor": 2.0,
+            "rope_theta": 1_000_000.0,
+        }
+    }
+    assert is_mrope_config(config) is False
+    assert resolve_rope_config(config)[1]["rope_type"] == "not_mrope"
+    assert strip_mrope_config(dict(config)) == config
+    assert is_mrope_config({"rope_parameters": {"type": "my_rope"}}) is False
+    assert is_mrope_config({"rope_parameters": {"type": "m_rope"}}) is True
+
+
+def test_is_mrope_config_uses_selected_layer_type() -> None:
+    full_linear = {
+        "rope_parameters": {
+            "full_attention": {
+                "rope_type": "linear",
+                "factor": 2.0,
+                "rope_theta": 1_000_000.0,
+            },
+            "sliding_attention": {
+                "rope_type": "mrope",
+                "mrope_section": [16, 24, 24],
+                "rope_theta": 1_000_000.0,
+            },
+        }
+    }
+    full_mrope = {
+        "rope_parameters": {
+            "full_attention": {
+                "rope_type": "mrope",
+                "mrope_section": [16, 24, 24],
+                "rope_theta": 1_000_000.0,
+            },
+            "sliding_attention": {
+                "rope_type": "linear",
+                "factor": 2.0,
+                "rope_theta": 1_000_000.0,
+            },
+        }
+    }
+    assert is_mrope_config(full_linear) is False
+    assert is_mrope_config(full_mrope) is True
+
+    try:
+        from transformers import Qwen2_5_VLConfig
+    except ImportError:
+        pytest.skip("transformers build has no Qwen2_5_VLConfig")
+    target = Qwen2_5_VLConfig(
+        hidden_size=8,
+        intermediate_size=16,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        num_hidden_layers=2,
+        vocab_size=32,
+        max_position_embeddings=128,
+        rope_theta=1_000_000.0,
+        rope_scaling={"type": "mrope", "mrope_section": [16, 24, 24]},
+    )
+    assert is_mrope_config(target) is True
+    assert is_mrope_config(target.get_text_config()) is True

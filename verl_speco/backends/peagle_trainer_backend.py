@@ -45,7 +45,6 @@ from verl_speco.models.peagle.cod_sampling import generate_cod_sample_indices
 from verl_speco.models.peagle.configuration_peagle import (
     normalize_peagle_attention_backend,
 )
-from verl_speco.models.rope_config import strip_mrope_config
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 from verl.utils.device import get_device_name
 from verl.utils.fsdp_utils import get_device_id
@@ -279,7 +278,6 @@ class PEagleTrainerBackend(Eagle3TrainerBackend):
             if hasattr(target_text_config, "to_dict")
             else dict(target_text_config)
         )
-        strip_mrope_config(cfg_dict)
         cfg_dict.pop("layer_types", None)
         for key in _TARGET_CONFIG_DROP_KEYS:
             cfg_dict.pop(key, None)

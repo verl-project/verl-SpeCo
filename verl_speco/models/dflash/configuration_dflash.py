@@ -120,9 +120,14 @@ class DFlashConfig(PretrainedConfig):
         # ``modeling_dflash`` reads ``rope_theta`` directly, so keep it a plain
         # attribute, but accept the transformers-5 ``rope_parameters`` spelling
         # the released checkpoints use.
-        self.rope_theta = resolve_rope_theta(
-            {"rope_theta": rope_theta, "rope_parameters": kwargs.get("rope_parameters")}
-        )
+        rope_source = {
+            "rope_theta": rope_theta,
+            "rope_parameters": kwargs.get("rope_parameters"),
+            "rope_scaling": kwargs.get("rope_scaling"),
+        }
+        if kwargs.get("text_config") is not None:
+            rope_source["text_config"] = kwargs["text_config"]
+        self.rope_theta = resolve_rope_theta(rope_source)
         self.num_target_layers = num_target_layers
         self.num_context_layers = num_context_layers
         self.target_hidden_size = target_hidden_size

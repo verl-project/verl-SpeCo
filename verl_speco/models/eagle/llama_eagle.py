@@ -26,7 +26,7 @@ from transformers.cache_utils import Cache
 from transformers.models.llama.configuration_llama import LlamaConfig
 # from yunchang.comm import SeqAllToAll4D
 
-from verl_speco.models.rope_config import is_mrope_config, resolve_rope_config
+from verl_speco.models.rope_config import resolve_rope_config
 
 from .flex_attention import (
     compile_friendly_create_block_mask,
@@ -708,29 +708,24 @@ class LlamaAttention(nn.Module):
     def _init_rope(self):
         base, rope_scaling = resolve_rope_config(self.config)
         self.rope_theta = base
-        mrope = is_mrope_config(self.config)
-        # Keep the resolved v5 block available to the multimodal branch below;
-        # the rest of the attention code reads ``config.rope_scaling``.
-        if mrope and rope_scaling is not None:
-            self.config.rope_scaling = rope_scaling
-        if rope_scaling is None and not mrope:
+        if rope_scaling is None:
             self.rotary_emb = LlamaRotaryEmbedding(
                 self.head_dim,
                 max_position_embeddings=self.max_position_embeddings,
                 base=base,
             )
             return
-        if rope_scaling is None:
-            rope_scaling = {}
 
         def rope_get(key, default=None):
             return rope_scaling.get(key, default)
 
-        scaling_type = (
-            "mrope"
-            if mrope
-            else str(rope_get("rope_type", rope_get("type", "default"))).lower()
-        )
+        scaling_type = str(
+            rope_get("rope_type", rope_get("type", "default")) or "default"
+        ).lower()
+        if scaling_type == "mrope":
+            # Keep the resolved v5 block available to the multimodal branch
+            # below; the rest of the attention code reads config.rope_scaling.
+            self.config.rope_scaling = rope_scaling
         scaling_factor = rope_get("factor")
 
         if scaling_type in {"default", ""}:
