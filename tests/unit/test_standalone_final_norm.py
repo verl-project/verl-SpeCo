@@ -288,12 +288,14 @@ def test_dspark_forward_selects_target_positions_before_norm(apply_norm):
     forward.body = forward.body[:end] + [ast.parse("return aligned_target_hidden, eval_mask").body[0]]
     namespace = {
         "torch": torch, "Optional": Optional,
+        "_CE_TARGET_SOURCE_TARGET_ARGMAX": "target_argmax",
         "gather_aligned_target_hidden": gather_aligned_target_hidden,
     }
     ast.fix_missing_locations(forward)
     exec(compile(ast.Module(body=[gather, forward], type_ignores=[]), str(source), "exec"), namespace)
 
     trainer = SimpleNamespace(
+        ce_target_source="labels",
         _debug_forward_count=0,
         draft_model=SimpleNamespace(extract_context_feature=lambda hidden: hidden[0]),
         block_size=2,
