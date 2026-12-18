@@ -204,6 +204,15 @@ def test_qwen4_checkpoint_key_resolution_and_dot_boundary_guards(tmp_path) -> No
     assert resolve_checkpoint_key("embed_tokens.weight", partial_only) is None
     assert resolve_checkpoint_key("lm_head.weight", partial_only) is None
 
+    # Ambiguous suffix matches must fail closed rather than picking arbitrarily.
+    assert (
+        resolve_checkpoint_key(
+            "model.embed_tokens.weight",
+            ["alpha.embed_tokens.weight", "beta.embed_tokens.weight", "embed.weight"],
+        )
+        is None
+    )
+
 
 def test_qwen3_5_and_gemma3_multimodal_final_norm_regression_guard() -> None:
     pytest.importorskip("torch")
@@ -742,6 +751,13 @@ def test_target_head_falls_back_only_for_absent_keys(tmp_path):
     head = TargetHead.from_pretrained(str(tmp_path))
     torch.testing.assert_close(head.fc.weight, embedding)
 
+    # Sharded checkpoint without lm_head.weight legitimately falls back to embedding.
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "model.safetensors"}}), encoding="utf-8"
+    )
+    sharded_head = TargetHead.from_pretrained(str(tmp_path))
+    torch.testing.assert_close(sharded_head.fc.weight, embedding)
+
     # Once an index names a head shard, an unreadable shard must fail closed.
     weight_map = {"lm_head.weight": "head.safetensors", key: "model.safetensors"}
     (tmp_path / "model.safetensors.index.json").write_text(
@@ -752,3 +768,139 @@ def test_target_head_falls_back_only_for_absent_keys(tmp_path):
     (tmp_path / "head.safetensors").write_bytes(b"corrupt")
     with pytest.raises(SafetensorError):
         TargetHead.from_pretrained(str(tmp_path))
+
+
+def test_qwen4_rotary_extension_preserves_fp32_precision_for_bf16_and_fp16() -> None:
+    """Extending the capped RoPE cache past 32768 must keep FP32 precision in BF16/FP16."""
+    torch = pytest.importorskip("torch")
+    from verl_speco.models.dflash.modeling_dflash import DFlashRotaryEmbedding
+
+    dim = 256
+    base = 10000000.0
+    seq_len = DFlashRotaryEmbedding._MAX_INITIAL_CACHE_LEN + 2
+    ref_inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
+    ref_t = torch.arange(seq_len - 2, seq_len, dtype=torch.float32)
+    ref_emb = torch.cat(
+        (torch.outer(ref_t, ref_inv_freq), torch.outer(ref_t, ref_inv_freq)), dim=-1
+    )
+    ref_cos_fp32 = ref_emb.cos()[None, None, :, :]
+    ref_sin_fp32 = ref_emb.sin()[None, None, :, :]
+
+    for dtype in (torch.bfloat16, torch.float16):
+        rotary = DFlashRotaryEmbedding(
+            dim=dim, max_position_embeddings=1048576, base=base
+        ).to(dtype)
+        assert rotary.max_seq_len_cached == DFlashRotaryEmbedding._MAX_INITIAL_CACHE_LEN
+
+        x = torch.zeros(1, 1, 1, dim, dtype=dtype)
+        if dtype == torch.bfloat16:
+            with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+                cos, sin = rotary(x, seq_len=seq_len)
+        else:
+            cos, sin = rotary(x, seq_len=seq_len)
+
+        assert cos.dtype == dtype
+        assert sin.dtype == dtype
+        assert rotary.max_seq_len_cached == seq_len
+        assert not torch.equal(cos[:, :, 32768], cos[:, :, 32769])
+        assert not torch.equal(sin[:, :, 32768], sin[:, :, 32769])
+        torch.testing.assert_close(
+            cos[:, :, 32768:32770], ref_cos_fp32.to(dtype), atol=0.0, rtol=0.0
+        )
+        torch.testing.assert_close(
+            sin[:, :, 32768:32770], ref_sin_fp32.to(dtype), atol=0.0, rtol=0.0
+        )
+
+
+def test_qwen4_export_overrides_conflicting_source_aux_hidden_state(
+    tmp_path, caplog
+) -> None:
+    """Qwen4 export aligns aux_hidden_state='block_input' even when source says block_output."""
+    pytest.importorskip("torch")
+    pytest.importorskip("omegaconf")
+    import logging
+
+    from verl_speco.trainer.draft_training_loop import (
+        _rewrite_standalone_block_runtime_config,
+    )
+
+    qwen4_dir = tmp_path / "qwen4"
+    qwen4_dir.mkdir()
+    (qwen4_dir / "config.json").write_text(
+        json.dumps(_qwen4_35b_config_dict()), encoding="utf-8"
+    )
+    qwen3_dir = tmp_path / "qwen3"
+    qwen3_dir.mkdir()
+    (qwen3_dir / "config.json").write_text(
+        json.dumps({"model_type": "qwen3", "num_hidden_layers": 36}), encoding="utf-8"
+    )
+
+    source_dir = tmp_path / "source_drafter"
+    source_dir.mkdir()
+    source_cfg = {
+        "model_type": "qwen3",
+        "architectures": ["Qwen3DSparkModel"],
+        "aux_hidden_state": "block_output",
+        "target_layer_ids": [1, 9, 19, 29, 36],
+        "eagle_aux_hidden_state_layer_ids": [2, 10, 20, 30, 37],
+        "dflash_config": {
+            "aux_hidden_state": "block_output",
+            "target_layer_ids": [1, 9, 19, 29, 36],
+        },
+        "dspark_config": {
+            "aux_hidden_state": "block_output",
+            "target_layer_ids": [1, 9, 19, 29, 36],
+        },
+    }
+    (source_dir / "config.json").write_text(json.dumps(source_cfg), encoding="utf-8")
+
+    def _run_export(target_dir, ckpt_name):
+        ckpt_dir = tmp_path / ckpt_name
+        ckpt_dir.mkdir()
+        (ckpt_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "dspark",
+                    "architectures": ["DSparkDraftModel"],
+                    "aux_hidden_state": "block_output",
+                    "target_layer_ids": [1, 9, 19, 29, 36],
+                    "dflash_config": {"aux_hidden_state": "block_output"},
+                    "dspark_config": {"aux_hidden_state": "block_output"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        trainer_stub = SimpleNamespace(
+            backend=SimpleNamespace(model_type="dspark"),
+            config=SimpleNamespace(
+                model=SimpleNamespace(path=str(target_dir)),
+                rollout=SimpleNamespace(
+                    drafter=SimpleNamespace(
+                        model_path=str(source_dir),
+                        training={"dspark_target_layer_ids": [1, 9, 19, 29, 36]},
+                    )
+                ),
+            ),
+        )
+        _rewrite_standalone_block_runtime_config(trainer_stub, str(ckpt_dir))
+        return (
+            json.loads((ckpt_dir / "config.json").read_text(encoding="utf-8")),
+            json.loads(
+                (ckpt_dir / "speco_training_config.json").read_text(encoding="utf-8")
+            ),
+        )
+
+    with caplog.at_level(logging.WARNING):
+        q4_runtime, q4_training = _run_export(qwen4_dir, "qwen4_ckpt")
+    assert q4_runtime["aux_hidden_state"] == "block_input"
+    assert q4_runtime["dflash_config"]["aux_hidden_state"] == "block_input"
+    assert q4_runtime["dspark_config"]["aux_hidden_state"] == "block_input"
+    assert q4_training["aux_hidden_state"] == "block_input"
+    assert q4_training["dflash_config"]["aux_hidden_state"] == "block_input"
+    assert q4_training["dspark_config"]["aux_hidden_state"] == "block_input"
+    assert "block_output" in caplog.text and "block_input" in caplog.text
+
+    q3_runtime, _ = _run_export(qwen3_dir, "qwen3_ckpt")
+    assert q3_runtime["aux_hidden_state"] == "block_output"
+    assert q3_runtime["dflash_config"]["aux_hidden_state"] == "block_output"
+    assert q3_runtime["dspark_config"]["aux_hidden_state"] == "block_output"

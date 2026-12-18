@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import contextlib
 import os
 from typing import Optional
 
@@ -53,9 +54,7 @@ class DFlashRotaryEmbedding(nn.Module):
         self.dim = dim
         self.max_position_embeddings = max_position_embeddings
         self.base = base
-        inv_freq = 1.0 / (
-            self.base ** (torch.arange(0, self.dim, 2).float() / self.dim)
-        )
+        inv_freq = self._compute_inv_freq()
         self.register_buffer("inv_freq", inv_freq, persistent=False)
         initial_cache_len = min(
             max(int(max_position_embeddings) + 20, 1),
@@ -63,21 +62,42 @@ class DFlashRotaryEmbedding(nn.Module):
         )
         self._set_cos_sin_cache(initial_cache_len, self.inv_freq.device, torch.float32)
 
+    def _compute_inv_freq(self, device: Optional[torch.device] = None) -> torch.Tensor:
+        return 1.0 / (
+            self.base
+            ** (
+                torch.arange(0, self.dim, 2, device=device, dtype=torch.float32)
+                / self.dim
+            )
+        )
+
     def _set_cos_sin_cache(
         self, seq_len: int, device: torch.device, dtype: torch.dtype
     ):
         self.max_seq_len_cached = seq_len
-        t = torch.arange(
-            self.max_seq_len_cached, device=device, dtype=self.inv_freq.dtype
+        # Recompute inv_freq and position indices in FP32 with autocast disabled
+        # so casting the drafter to BF16/FP16 cannot quantize inv_freq or
+        # collapse positions > 32768 when extending the capped initial cache.
+        autocast_ctx = (
+            torch.autocast(device_type=device.type, enabled=False)
+            if device.type != "meta"
+            else contextlib.nullcontext()
         )
-        freqs = torch.einsum("i,j->ij", t, self.inv_freq)
-        emb = torch.cat((freqs, freqs), dim=-1)
-        self.register_buffer(
-            "cos_cached", emb.cos()[None, None, :, :].to(dtype), persistent=False
-        )
-        self.register_buffer(
-            "sin_cached", emb.sin()[None, None, :, :].to(dtype), persistent=False
-        )
+        with autocast_ctx:
+            inv_freq = (
+                self.inv_freq.to(device=device, dtype=torch.float32)
+                if self.inv_freq.dtype == torch.float32
+                else self._compute_inv_freq(device=device)
+            )
+            t = torch.arange(
+                self.max_seq_len_cached, device=device, dtype=torch.float32
+            )
+            freqs = torch.outer(t, inv_freq)
+            emb = torch.cat((freqs, freqs), dim=-1)
+            cos = emb.cos()[None, None, :, :].to(dtype)
+            sin = emb.sin()[None, None, :, :].to(dtype)
+        self.register_buffer("cos_cached", cos, persistent=False)
+        self.register_buffer("sin_cached", sin, persistent=False)
 
     def forward(self, x: torch.Tensor, seq_len: int):
         if seq_len > self.max_seq_len_cached:
