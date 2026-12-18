@@ -1771,7 +1771,9 @@ class DSparkTrainingModel(DFlashTrainingModel):
                                 (active_ce_targets >= restricted_vocab.numel()).any()
                             )
                             or not bool(
-                                (restricted_vocab[active_ce_targets] == ce_targets).all()
+                                (
+                                    restricted_vocab[active_ce_targets] == ce_targets
+                                ).all()
                             )
                         ):
                             raise ValueError(
@@ -2185,11 +2187,11 @@ class DSparkTrainingModel(DFlashTrainingModel):
                     if restricted_vocab is not None
                     else active_targets
                 )
-                pred_local = (
-                    fused_draft_argmax
-                    if fused_draft_argmax is not None
-                    else active_logits.argmax(dim=-1)
-                )
+                if fused_draft_argmax is not None:
+                    pred_local = fused_draft_argmax
+                else:
+                    assert active_logits is not None
+                    pred_local = active_logits.argmax(dim=-1)
                 active_correct = pred_local.eq(metric_targets)
                 correct[active_mask] = active_correct
                 top1_correct = active_correct.float().sum()

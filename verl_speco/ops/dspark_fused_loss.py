@@ -321,9 +321,7 @@ if triton is not None:
                     tp = tl.exp(y - lse_t)
                     overlap += tl.sum(tl.where(mask, tl.minimum(dp, tp), 0.0))
                     if AVERAGE_TIES:
-                        selected = tl.where(
-                            dp < tp, 1.0, tl.where(dp == tp, 0.5, 0.0)
-                        )
+                        selected = tl.where(dp < tp, 1.0, tl.where(dp == tp, 0.5, 0.0))
                         draft_small += tl.sum(tl.where(mask, selected * dp, 0.0))
                     else:
                         draft_small += tl.sum(tl.where(mask & (dp <= tp), dp, 0.0))
@@ -361,7 +359,9 @@ if triton is not None:
         if IS_JOINT and HAS_CE_GRAD:
             ce_go = tl.load(ce_grad_out_ptr + pid).cast(tl.float32)
         # A tile only needs its row's saved statistics. No cross-tile reduction.
-        offsets = (tl.program_id(1) + tile_start) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        offsets = (tl.program_id(1) + tile_start) * BLOCK_SIZE + tl.arange(
+            0, BLOCK_SIZE
+        )
         mask = offsets < n_cols
         if go == 0.0 and ce_go == 0.0:
             if INPLACE:
@@ -394,9 +394,7 @@ if triton is not None:
                     )
                     tp = tl.exp(y - lse_t)
                     if AVERAGE_TIES:
-                        selected = tl.where(
-                            dp < tp, 1.0, tl.where(dp == tp, 0.5, 0.0)
-                        )
+                        selected = tl.where(dp < tp, 1.0, tl.where(dp == tp, 0.5, 0.0))
                     else:
                         selected = (dp <= tp).to(tl.float32)
                     result = go * (-dp * (selected - extra))
@@ -914,9 +912,7 @@ def _eager_chunk_vocab_step(
         assert dp is not None
         grad_fp32 = torch.zeros_like(x)
         if has_ce_grad:
-            eff_w_ce = torch.where(
-                ce_finite, w_ce_c.float(), torch.zeros_like(w_ce_c)
-            )
+            eff_w_ce = torch.where(ce_finite, w_ce_c.float(), torch.zeros_like(w_ce_c))
             g_ce = dp.clone()
             g_ce.scatter_add_(
                 -1,

@@ -72,7 +72,7 @@ def _run_logits_benchmark(args, device, runtime) -> None:
         return loss, grad, counts
 
     print(runtime.get_device_name(0), args, flush=True)
-    samples = {mode: [] for mode in modes}
+    samples: dict[str, list[float]] = {mode: [] for mode in modes}
     reference = step("split")
     for mode in modes:
         loss, grad, counts = step(mode)
@@ -134,7 +134,11 @@ def _run_chunked_benchmark(args, device, runtime) -> None:
                 e = min(s + chunk, n)
                 dl = logits[s:e]
                 with torch.no_grad():
-                    tl = t_full[s:e] if t_full is not None else F.linear(th[s:e], lm_head)
+                    tl = (
+                        t_full[s:e]
+                        if t_full is not None
+                        else F.linear(th[s:e], lm_head)
+                    )
                 tv = ops.fused_total_variation(dl, tl)
                 l1_sum = l1_sum + (2.0 * tv * weights[s:e]).sum()
                 if greedy:
@@ -221,7 +225,9 @@ def main():
     parser.add_argument("--hidden", type=int, default=4096)
     parser.add_argument("--markov-rank", type=int, default=256)
     parser.add_argument("--chunk-sizes", type=int, nargs="+", default=[512, 1024, 2048])
-    parser.add_argument("--conf-mode", choices=("greedy", "probabilistic"), default="greedy")
+    parser.add_argument(
+        "--conf-mode", choices=("greedy", "probabilistic"), default="greedy"
+    )
     parser.add_argument("--teacher-ce", action="store_true")
     parser.add_argument("--no-top5", action="store_true")
     parser.add_argument("--rounds", type=int, default=7)

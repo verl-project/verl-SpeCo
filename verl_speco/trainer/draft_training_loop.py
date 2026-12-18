@@ -1582,9 +1582,13 @@ async def _run_standalone_draft_training_async(
                     "dspark",
                     "dsv4_dspark",
                 } and trainer.runtime_device.type in {"cuda", "npu"}:
-                    lm_head = getattr(getattr(backend, "target_lm_head", None), "fc", None)
+                    lm_head = getattr(
+                        getattr(backend, "target_lm_head", None), "fc", None
+                    )
                     if lm_head is not None:
-                        prepare_batch.keywords["label_vocab_size"] = lm_head.weight.size(0)
+                        prepare_batch.keywords["label_vocab_size"] = (
+                            lm_head.weight.size(0)
+                        )
             if depth and scheduled_commands is None:
                 raise ValueError(
                     "consumer_prefetch_batches requires the scheduled Ray Consumer"
