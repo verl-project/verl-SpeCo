@@ -109,7 +109,33 @@ actor_rollout_ref:
         # Aggregate processed token counts across ranks once per N steps; 0 disables.
         token_metrics_interval_steps: 50
         save_final_checkpoint: true
+        # Periodic fixed-dataset validation; 0 disables all validation (including
+        # eval_on_final_step) with zero extra overhead.
         eval_interval_steps: 0
+        # Evaluate once on the final step when eval_interval_steps > 0 and the
+        # final step is not already a multiple of eval_interval_steps.
+        eval_on_final_step: true
+        # Cap validation batches per rank per eval pass; 0 evaluates the full store.
+        eval_max_batches: 0
+        # Validation batch size per rank; null reuses batch_size_per_gpu.
+        eval_batch_size_per_gpu: null
+        # Fixed offline feature store for periodic validation
+        # (torch_shard | vllm_safetensors | safetensors); must differ from feature_store.path.
+        val_feature_store:
+          type: null
+          path: null
+          strict_schema: true
+          min_sample_step: null
+          max_sample_step: null
+          on_error: skip
+          max_consecutive_errors: 20
+          min_supervised_tokens: 1
+          strict_token_alignment: warn
+        # Save inference-only <checkpoint_dir>/best via same-FS rename with backup
+        # when the tracked validation metric improves (not resumable; no optimizer state).
+        save_best_checkpoint: true
+        best_metric_name: val/loss
+        best_metric_mode: min
         gradient_accumulation_steps: 1
         seed: 0
         # Re-seed training randomness from seed, optimizer step and rank.
