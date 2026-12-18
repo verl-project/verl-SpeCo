@@ -68,10 +68,14 @@ def _trainer_types() -> dict[str, Type]:
     }
 
 
+def normalize_v1_trainer_mode(mode: str) -> str:
+    return str(mode or "sync").strip().lower()
+
+
 def get_speco_v1_trainer_cls(mode: str) -> Type:
     """Return the SPECO V1 adapter for ``trainer.v1.trainer_mode``."""
 
-    normalized = str(mode or "sync").strip().lower()
+    normalized = normalize_v1_trainer_mode(mode)
     trainers = _trainer_types()
     try:
         return trainers[normalized]
