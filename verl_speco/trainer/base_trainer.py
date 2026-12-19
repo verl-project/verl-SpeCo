@@ -206,6 +206,47 @@ def resolve_drafter_strategy(config) -> str:
     return str(strategy or "").lower()
 
 
+_DDP_COMM_DTYPE_ALIASES = {
+    "fp32": "fp32",
+    "float32": "fp32",
+    "bf16": "bf16",
+    "bfloat16": "bf16",
+}
+
+
+def normalize_ddp_comm_dtype(value: Any) -> str:
+    """Normalize ``ddp_comm_dtype`` to ``'fp32'`` or ``'bf16'``."""
+    if value is None:
+        return "fp32"
+    if not isinstance(value, str):
+        raise ValueError(f"ddp_comm_dtype must be 'fp32' or 'bf16', got {value!r}")
+    normalized = _DDP_COMM_DTYPE_ALIASES.get(value.strip().lower())
+    if normalized is None:
+        raise ValueError(
+            f"Unsupported ddp_comm_dtype={value!r}; expected 'fp32' or 'bf16'"
+        )
+    return normalized
+
+
+def ddp_bf16_allreduce_comm_hook(
+    process_group: dist.ProcessGroup,
+    bucket: dist.GradBucket,
+) -> torch.futures.Future[torch.Tensor]:
+    """DDP comm hook that all-reduces gradient buckets in BF16.
+
+    Delegates to :func:`torch.distributed.algorithms.ddp_comm_hooks.default_hooks.bf16_compress_hook`
+    so non-CUDA backends that natively support BF16 ``all_reduce`` (such as
+    Ascend NPU HCCL and CPU Gloo in tests) are not blocked by PyTorch's
+    ``DistributedDataParallel._check_comm_hook`` name check, which only
+    whitelists CUDA/NCCL and XPU/XCCL.
+    """
+    from torch.distributed.algorithms.ddp_comm_hooks import (
+        default_hooks as ddp_default_hooks,
+    )
+
+    return ddp_default_hooks.bf16_compress_hook(process_group, bucket)
+
+
 @torch.no_grad()
 def _clip_dtensor_grad_norm_(
     parameters,
@@ -1149,6 +1190,38 @@ class DrafterBaseTrainer:
             )
         )
 
+    def _drafter_ddp_gradient_as_bucket_view(self) -> bool:
+        value = self.config.rollout.drafter.training.get(
+            "ddp_gradient_as_bucket_view", True
+        )
+        if value is None:
+            return True
+        if not isinstance(value, bool):
+            raise ValueError(
+                f"ddp_gradient_as_bucket_view must be a boolean, got {value!r}"
+            )
+        return value
+
+    def _drafter_ddp_bucket_cap_mb(self) -> Optional[float]:
+        value = self.config.rollout.drafter.training.get("ddp_bucket_cap_mb", None)
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(
+                f"ddp_bucket_cap_mb must be a positive number or null, got {value!r}"
+            )
+        bucket_cap_mb = float(value)
+        if not math.isfinite(bucket_cap_mb) or bucket_cap_mb <= 0:
+            raise ValueError(
+                f"ddp_bucket_cap_mb must be positive and finite, got {value!r}"
+            )
+        return bucket_cap_mb
+
+    def _drafter_ddp_comm_dtype(self) -> str:
+        return normalize_ddp_comm_dtype(
+            self.config.rollout.drafter.training.get("ddp_comm_dtype", "fp32")
+        )
+
     def _is_ddp_wrapped(self) -> bool:
         return isinstance(self.model, torch.nn.parallel.DistributedDataParallel)
 
@@ -2063,22 +2136,60 @@ class DrafterBaseTrainer:
         # B. 获取全量状态用于 FSDP 初始化
 
         # C. 模型并行包装
+        if self._drafter_strategy() == "ddp":
+            ddp_gradient_as_bucket_view = self._drafter_ddp_gradient_as_bucket_view()
+            ddp_bucket_cap_mb = self._drafter_ddp_bucket_cap_mb()
+            ddp_comm_dtype = self._drafter_ddp_comm_dtype()
+        else:
+            ddp_gradient_as_bucket_view = True
+            ddp_bucket_cap_mb = None
+            ddp_comm_dtype = "fp32"
+
         if (
             self._drafter_strategy() == "ddp"
             and self._full_training_group() is not None
             and self._full_training_world_size() > 1
             and dist.is_initialized()
         ):
+            ddp_group = self._full_training_group()
+            ddp_kwargs: dict[str, Any] = {
+                "process_group": ddp_group,
+                "find_unused_parameters": self._drafter_ddp_find_unused_parameters(),
+                "broadcast_buffers": False,
+                "gradient_as_bucket_view": ddp_gradient_as_bucket_view,
+            }
+            if ddp_bucket_cap_mb is not None:
+                ddp_kwargs["bucket_cap_mb"] = ddp_bucket_cap_mb
             logger.info(
-                "[drafter-ddp] wrapping drafter in DDP over %s ranks",
+                "[drafter-ddp] wrapping drafter in DDP over %s ranks "
+                "(gradient_as_bucket_view=%s, bucket_cap_mb=%s, comm_dtype=%s)",
                 self._full_training_world_size(),
+                ddp_gradient_as_bucket_view,
+                ddp_bucket_cap_mb if ddp_bucket_cap_mb is not None else "default",
+                "native(fp32)" if ddp_comm_dtype == "fp32" else ddp_comm_dtype,
             )
             self.model = torch.nn.parallel.DistributedDataParallel(
                 raw_model,
-                process_group=self._full_training_group(),
-                find_unused_parameters=self._drafter_ddp_find_unused_parameters(),
-                broadcast_buffers=False,
+                **ddp_kwargs,
             )
+            if ddp_comm_dtype == "bf16":
+                non_fp32_params = [
+                    name
+                    for name, param in raw_model.named_parameters()
+                    if param.requires_grad and param.dtype != torch.float32
+                ]
+                if non_fp32_params:
+                    logger.warning(
+                        "[drafter-ddp] ddp_comm_dtype='bf16' registered on model "
+                        "with %s non-fp32 trainable param(s) (first=%s); "
+                        "bf16_compress_hook is primarily intended for fp32 GradBuckets",
+                        len(non_fp32_params),
+                        non_fp32_params[0],
+                    )
+                self.model.register_comm_hook(
+                    state=ddp_group,
+                    hook=ddp_bf16_allreduce_comm_hook,
+                )
         elif use_fsdp2:
             fsdp_config = self._resolve_fsdp_config()
             mp_policy = MixedPrecisionPolicy(
@@ -8734,206 +8845,227 @@ class DrafterBaseTrainer:
                 self._history_optimizer_metric_start = self._training_metric_sums.copy()
         sample_count = int(batch.get("_speco_sample_count", 0) or 0)
 
+        # Skip intermediate DDP gradient synchronization on non-final
+        # accumulation micro-batches so micro-batch gradients accumulate locally
+        # in full parameter precision (critical for BF16 comm hooks to avoid
+        # repeatedly rounding accumulated gradients) and all-reduce once on the
+        # final micro-batch. DDP.no_sync() must wrap both forward and backward.
+        from contextlib import nullcontext as _ddp_nullcontext
+
+        use_ddp_no_sync = (
+            accumulation_index + 1 < accumulation_steps
+            and bool(getattr(self, "_is_ddp_wrapped", lambda: False)())
+            and callable(getattr(self.model, "no_sync", None))
+        )
+        grad_sync_context = (
+            self.model.no_sync() if use_ddp_no_sync else _ddp_nullcontext()
+        )
+
         # Forward pass.
         from verl_speco.trainer.performance_diagnostics import training_stage_clock
 
-        forward_ts = training_stage_clock(self)
-        loss_dict = None
-        error = None
-        try:
-            with self._ulysses_group_context():
-                with torch.amp.autocast(device_type=device_name, dtype=torch.bfloat16):
-                    pad_size = int(
-                        batch.get(
-                            "_speco_pad_size", getattr(self, "_current_pad_size", 0)
+        with grad_sync_context:
+            forward_ts = training_stage_clock(self)
+            loss_dict = None
+            error = None
+            try:
+                with self._ulysses_group_context():
+                    with torch.amp.autocast(
+                        device_type=device_name, dtype=torch.bfloat16
+                    ):
+                        pad_size = int(
+                            batch.get(
+                                "_speco_pad_size", getattr(self, "_current_pad_size", 0)
+                            )
+                            or 0
                         )
-                        or 0
-                    )
-                    loss_batch = {
-                        key: value
-                        for key, value in batch.items()
-                        if not key.startswith("_speco_")
+                        loss_batch = {
+                            key: value
+                            for key, value in batch.items()
+                            if not key.startswith("_speco_")
+                        }
+                        if history and not padding_batch:
+                            loss_batch["capture_sample_coverage"] = True
+                        loss_dict = self.backend.compute_loss(
+                            self.model, loss_batch, pad_size
+                        )
+                l_v = loss_dict["total_local_vloss"]
+                l_p = loss_dict["total_local_ploss"]
+                l_n = loss_dict["local_num_tokens"]
+                if padding_batch:
+                    # Keep the backward graph on ranks with fewer teacher revisions.
+                    l_v, l_p, l_n = l_v * 0, l_p * 0, l_n * 0
+                elif history_sample_ids is not None and float(l_n.detach().item()) > 0:
+                    ids = batch.get("_speco_sample_ids", ())
+                    indices = loss_dict["active_sample_indices"].tolist()
+                    if any(index < 0 or index >= len(ids) for index in indices):
+                        raise IndexError(
+                            "DSpark history sample coverage index out of range"
+                        )
+                    history_sample_ids.extend(ids[index] for index in indices)
+                if history:
+                    # Use a fixed schema so padding and real ranks reduce the same
+                    # tensors. Padding contributes neither hits nor denominators.
+                    diagnostics = loss_dict.get("diagnostics", {})
+                    zero = l_n.detach().new_zeros(())
+                    history_accuracy = {
+                        "diagnostics": {
+                            name: zero if padding_batch else diagnostics.get(name, zero)
+                            for name in (
+                                "correct_count",
+                                "eval_token_count",
+                                "top1_correct_count",
+                                "top5_correct_count",
+                                "quality_token_count",
+                            )
+                        }
                     }
-                    if history and not padding_batch:
-                        loss_batch["capture_sample_coverage"] = True
-                    loss_dict = self.backend.compute_loss(
-                        self.model, loss_batch, pad_size
-                    )
-            l_v = loss_dict["total_local_vloss"]
-            l_p = loss_dict["total_local_ploss"]
-            l_n = loss_dict["local_num_tokens"]
-            if padding_batch:
-                # Keep the backward graph on ranks with fewer teacher revisions.
-                l_v, l_p, l_n = l_v * 0, l_p * 0, l_n * 0
-            elif history_sample_ids is not None and float(l_n.detach().item()) > 0:
-                ids = batch.get("_speco_sample_ids", ())
-                indices = loss_dict["active_sample_indices"].tolist()
-                if any(index < 0 or index >= len(ids) for index in indices):
-                    raise IndexError(
-                        "DSpark history sample coverage index out of range"
-                    )
-                history_sample_ids.extend(ids[index] for index in indices)
+            except Exception as exc:
+                if not history:
+                    raise
+                error = exc
             if history:
-                # Use a fixed schema so padding and real ranks reduce the same
-                # tensors. Padding contributes neither hits nor denominators.
-                diagnostics = loss_dict.get("diagnostics", {})
-                zero = l_n.detach().new_zeros(())
-                history_accuracy = {
-                    "diagnostics": {
-                        name: zero if padding_batch else diagnostics.get(name, zero)
-                        for name in (
-                            "correct_count",
-                            "eval_token_count",
-                            "top1_correct_count",
-                            "top5_correct_count",
-                            "quality_token_count",
-                        )
-                    }
+                self._require_dspark_history_ready(error, "forward")
+            assert loss_dict is not None
+            step_accuracy: dict[str, Any] = {}
+            if history:
+                step_accuracy = (
+                    self._record_dflash_training_metrics(history_accuracy) or {}
+                )
+            elif not getattr(self, "combine_standalone_metrics", False):
+                step_accuracy = self._record_dflash_training_metrics(loss_dict) or {}
+            self.record_training_timing(
+                "timing_s/drafter_forward_loss", training_stage_clock(self) - forward_ts
+            )
+
+            # Reduce scalar loss statistics once across SP/DP groups.
+            reduce_ts = training_stage_clock(self)
+            graph_options = (
+                {"check_grad_graph": True}
+                if getattr(self, "_standalone_validate_grad_graph", False)
+                else {}
+            )
+            if getattr(self, "combine_standalone_metrics", False):
+                statistics = self._reduce_standalone_step_statistics(
+                    loss_dict, **graph_options
+                )
+                step_accuracy = getattr(self, "_last_step_metrics", None) or {}
+            else:
+                statistics = self._reduce_loss_metrics(l_v, l_p, l_n, **graph_options)
+            global_vloss, global_ploss, global_tokens, reduce_world_size = statistics
+            self.record_training_timing(
+                "timing_s/drafter_reduce_loss", training_stage_clock(self) - reduce_ts
+            )
+
+            if (
+                getattr(self, "_standalone_validate_grad_graph", False)
+                and getattr(self, "_standalone_missing_grad_graph", False)
+                and (
+                    float(global_tokens.detach().float().item()) > 0
+                    or (accumulation_steps > 1 and allow_zero_accumulation)
+                )
+            ):
+                raise RuntimeError(
+                    "A standalone rank has no loss gradient graph while the distributed "
+                    "batch requires backward; refusing distributed backward"
+                )
+            token_weight = float(global_tokens.detach().float().item())
+            if (
+                not history
+                and token_weight <= 0
+                and (accumulation_steps == 1 or not allow_zero_accumulation)
+            ):
+                logger.warning(
+                    f"[DrafterTrainer rank {self.rank}] Step {self.training_steps + 1}: "
+                    "no finite drafter target tokens, skipping optimizer step "
+                    f"(local_num_tokens={float(l_n.detach().float().item()) if torch.is_tensor(l_n) else l_n}, "
+                    f"local_vloss={float(l_v.detach().float().item()) if torch.is_tensor(l_v) else l_v}, "
+                    f"local_ploss={float(l_p.detach().float().item()) if torch.is_tensor(l_p) else l_p})"
+                )
+                return False
+            self._current_accumulation_valid_tokens += token_weight
+            self._current_accumulation_vloss_sum += float(
+                global_vloss.detach().float().item()
+            )
+            self._current_accumulation_ploss_sum += float(
+                global_ploss.detach().float().item()
+            )
+
+            denom = global_tokens.clamp(min=1e-6 if history else 1.0)
+            vloss = global_vloss / denom
+            ploss = global_ploss / denom
+
+            # Global token-mean loss, identical on every rank; used for guards and logging.
+            loss = loss_dict["v_weight"] * vloss + loss_dict["p_weight"] * ploss
+            local_lattice_loss = None
+            if "lattice_loss_sum" in loss_dict:
+                local_lattice_loss, global_lattice_loss = self._normalize_lattice_loss(
+                    loss_dict["lattice_loss_sum"], loss_dict["lattice_token_count"]
+                )
+                loss = loss + global_lattice_loss
+            if not torch.isfinite(loss):
+                logger.error(
+                    f"Step {self.training_steps + 1}: non-finite drafter loss, "
+                    f"loss={float(loss.detach().float().item())}, "
+                    f"vloss={float(vloss.detach().float().item())}, "
+                    f"ploss={float(ploss.detach().float().item())}, "
+                    f"tokens={float(global_tokens.detach().float().item())}"
+                )
+                if history:
+                    raise FloatingPointError("DSpark history loss is non-finite")
+                return False
+
+            if (
+                not history
+                and self.backend.model_type
+                in {
+                    "eagle3",
+                    "dflash",
+                    "dspark",
+                    "dsv4_dspark",
+                    "dflash2",
+                    "lilicorr",
                 }
-        except Exception as exc:
-            if not history:
-                raise
-            error = exc
-        if history:
-            self._require_dspark_history_ready(error, "forward")
-        assert loss_dict is not None
-        step_accuracy: dict[str, Any] = {}
-        if history:
-            step_accuracy = self._record_dflash_training_metrics(history_accuracy) or {}
-        elif not getattr(self, "combine_standalone_metrics", False):
-            step_accuracy = self._record_dflash_training_metrics(loss_dict) or {}
-        self.record_training_timing(
-            "timing_s/drafter_forward_loss", training_stage_clock(self) - forward_ts
-        )
+                and getattr(self.backend, "enable_standalone_training_metrics", False)
+            ):
+                # Log the actual globally reduced optimization objective, including
+                # the backend's CE/L1 weights and token normalization.
+                loss_key = f"{self.backend.model_type}/loss"
+                self._training_metric_sums[loss_key] = self._training_metric_sums.get(
+                    loss_key, 0.0
+                ) + float(loss.detach().float().item())
 
-        # Reduce scalar loss statistics once across SP/DP groups.
-        reduce_ts = training_stage_clock(self)
-        graph_options = (
-            {"check_grad_graph": True}
-            if getattr(self, "_standalone_validate_grad_graph", False)
-            else {}
-        )
-        if getattr(self, "combine_standalone_metrics", False):
-            statistics = self._reduce_standalone_step_statistics(
-                loss_dict, **graph_options
+            # Backward on this rank's local loss sums: the metric all-reduce above is
+            # outside the autograd graph, so each rank's backward carries only its own
+            # contribution, and FSDP then averages gradients across the same
+            # `reduce_world_size` ranks. Scaling by `reduce_world_size` cancels that
+            # mean. A single
+            # micro-batch divides here; accumulated loss-sum gradients divide once
+            # by the combined valid-token count immediately before optimizer.step.
+            local_loss_sum = loss_dict["v_weight"] * l_v + loss_dict["p_weight"] * l_p
+            # DSpark already normalizes its component losses before producing the
+            # rank-local objective. Preserve that objective and weight it by the
+            # same CE token mass used by its ordinary single-version reduction.
+            local_loss = local_loss_sum * float(reduce_world_size)
+            if accumulation_steps == 1:
+                local_loss = local_loss / denom
+            if local_lattice_loss is not None:
+                local_loss = local_loss + local_lattice_loss * float(reduce_world_size)
+            backward_ts = training_stage_clock(self)
+            local_loss.backward()
+            if self._is_ep_active():
+                # EP keeps each rank's experts local; non-expert params are
+                # replicated and need a manual gradient all-reduce.
+                self._sync_non_expert_grads()
+                # Rank-local expert grads are never averaged, so they still carry
+                # the ``reduce_world_size`` loss-scaling factor that replicated
+                # params cancel through their gradient mean. Rescale them before
+                # clipping so expert and shared gradients follow the same global
+                # objective.
+                self._scale_ep_expert_grads(1.0 / float(reduce_world_size))
+            self.record_training_timing(
+                "timing_s/drafter_backward", training_stage_clock(self) - backward_ts
             )
-            step_accuracy = getattr(self, "_last_step_metrics", None) or {}
-        else:
-            statistics = self._reduce_loss_metrics(l_v, l_p, l_n, **graph_options)
-        global_vloss, global_ploss, global_tokens, reduce_world_size = statistics
-        self.record_training_timing(
-            "timing_s/drafter_reduce_loss", training_stage_clock(self) - reduce_ts
-        )
-
-        if (
-            getattr(self, "_standalone_validate_grad_graph", False)
-            and getattr(self, "_standalone_missing_grad_graph", False)
-            and (
-                float(global_tokens.detach().float().item()) > 0
-                or (accumulation_steps > 1 and allow_zero_accumulation)
-            )
-        ):
-            raise RuntimeError(
-                "A standalone rank has no loss gradient graph while the distributed "
-                "batch requires backward; refusing distributed backward"
-            )
-        token_weight = float(global_tokens.detach().float().item())
-        if (
-            not history
-            and token_weight <= 0
-            and (accumulation_steps == 1 or not allow_zero_accumulation)
-        ):
-            logger.warning(
-                f"[DrafterTrainer rank {self.rank}] Step {self.training_steps + 1}: "
-                "no finite drafter target tokens, skipping optimizer step "
-                f"(local_num_tokens={float(l_n.detach().float().item()) if torch.is_tensor(l_n) else l_n}, "
-                f"local_vloss={float(l_v.detach().float().item()) if torch.is_tensor(l_v) else l_v}, "
-                f"local_ploss={float(l_p.detach().float().item()) if torch.is_tensor(l_p) else l_p})"
-            )
-            return False
-        self._current_accumulation_valid_tokens += token_weight
-        self._current_accumulation_vloss_sum += float(
-            global_vloss.detach().float().item()
-        )
-        self._current_accumulation_ploss_sum += float(
-            global_ploss.detach().float().item()
-        )
-
-        denom = global_tokens.clamp(min=1e-6 if history else 1.0)
-        vloss = global_vloss / denom
-        ploss = global_ploss / denom
-
-        # Global token-mean loss, identical on every rank; used for guards and logging.
-        loss = loss_dict["v_weight"] * vloss + loss_dict["p_weight"] * ploss
-        local_lattice_loss = None
-        if "lattice_loss_sum" in loss_dict:
-            local_lattice_loss, global_lattice_loss = self._normalize_lattice_loss(
-                loss_dict["lattice_loss_sum"], loss_dict["lattice_token_count"]
-            )
-            loss = loss + global_lattice_loss
-        if not torch.isfinite(loss):
-            logger.error(
-                f"Step {self.training_steps + 1}: non-finite drafter loss, "
-                f"loss={float(loss.detach().float().item())}, "
-                f"vloss={float(vloss.detach().float().item())}, "
-                f"ploss={float(ploss.detach().float().item())}, "
-                f"tokens={float(global_tokens.detach().float().item())}"
-            )
-            if history:
-                raise FloatingPointError("DSpark history loss is non-finite")
-            return False
-
-        if (
-            not history
-            and self.backend.model_type
-            in {
-                "eagle3",
-                "dflash",
-                "dspark",
-                "dsv4_dspark",
-                "dflash2",
-                "lilicorr",
-            }
-            and getattr(self.backend, "enable_standalone_training_metrics", False)
-        ):
-            # Log the actual globally reduced optimization objective, including
-            # the backend's CE/L1 weights and token normalization.
-            loss_key = f"{self.backend.model_type}/loss"
-            self._training_metric_sums[loss_key] = self._training_metric_sums.get(
-                loss_key, 0.0
-            ) + float(loss.detach().float().item())
-
-        # Backward on this rank's local loss sums: the metric all-reduce above is
-        # outside the autograd graph, so each rank's backward carries only its own
-        # contribution, and FSDP then averages gradients across the same
-        # `reduce_world_size` ranks. Scaling by `reduce_world_size` cancels that
-        # mean. A single
-        # micro-batch divides here; accumulated loss-sum gradients divide once
-        # by the combined valid-token count immediately before optimizer.step.
-        local_loss_sum = loss_dict["v_weight"] * l_v + loss_dict["p_weight"] * l_p
-        # DSpark already normalizes its component losses before producing the
-        # rank-local objective. Preserve that objective and weight it by the
-        # same CE token mass used by its ordinary single-version reduction.
-        local_loss = local_loss_sum * float(reduce_world_size)
-        if accumulation_steps == 1:
-            local_loss = local_loss / denom
-        if local_lattice_loss is not None:
-            local_loss = local_loss + local_lattice_loss * float(reduce_world_size)
-        backward_ts = training_stage_clock(self)
-        local_loss.backward()
-        if self._is_ep_active():
-            # EP keeps each rank's experts local; non-expert params are
-            # replicated and need a manual gradient all-reduce.
-            self._sync_non_expert_grads()
-            # Rank-local expert grads are never averaged, so they still carry
-            # the ``reduce_world_size`` loss-scaling factor that replicated
-            # params cancel through their gradient mean. Rescale them before
-            # clipping so expert and shared gradients follow the same global
-            # objective.
-            self._scale_ep_expert_grads(1.0 / float(reduce_world_size))
-        self.record_training_timing(
-            "timing_s/drafter_backward", training_stage_clock(self) - backward_ts
-        )
 
         # 更新权重
         if accumulation_index + 1 < accumulation_steps:
