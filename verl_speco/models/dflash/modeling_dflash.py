@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+import math
 import os
 from typing import Optional
 
@@ -25,6 +26,47 @@ from transformers import PretrainedConfig, PreTrainedModel
 from ..eagle.base import resolve_embedding_key
 from .configuration_dflash import DFlashConfig, resolve_rope_theta
 from .flex_attention import compile_friendly_flex_attention
+from .npu_attention import (
+    DFlashSplitAttentionSpec,
+    apply_dflash_rms_norm,
+    apply_dflash_rotary_emb,
+    dflash_fuse_kv_input_enabled,
+    dflash_split_attention,
+)
+
+
+def _autocast_fp32_dtype(device: torch.device) -> torch.dtype:
+    try:
+        if torch.is_autocast_enabled(device.type):
+            dtype = torch.get_autocast_dtype(device.type)
+            if dtype in (torch.bfloat16, torch.float16):
+                return dtype
+    except (TypeError, RuntimeError):
+        pass
+    return torch.float32
+
+
+def _resolve_linear_input_dtype(
+    device: torch.device,
+    weight_dtype: torch.dtype,
+    input_dtype: Optional[torch.dtype] = None,
+) -> torch.dtype:
+    # Only bypass a lossless intermediate FP32 cast on NPU.
+    if (
+        device.type == "npu"
+        and weight_dtype == torch.float32
+        and input_dtype in (None, torch.bfloat16, torch.float16, torch.float32)
+    ):
+        return _autocast_fp32_dtype(device)
+    return weight_dtype
+
+
+def _resolve_split_attention_dtype(
+    device: torch.device, promoted_dtype: torch.dtype
+) -> torch.dtype:
+    if promoted_dtype == torch.float32:
+        return _autocast_fp32_dtype(device)
+    return promoted_dtype
 
 
 class DFlashRMSNorm(nn.Module):
@@ -34,11 +76,7 @@ class DFlashRMSNorm(nn.Module):
         self.variance_epsilon = eps
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        input_dtype = hidden_states.dtype
-        hidden_states = hidden_states.to(torch.float32)
-        variance = hidden_states.pow(2).mean(-1, keepdim=True)
-        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
-        return self.weight * hidden_states.to(input_dtype)
+        return apply_dflash_rms_norm(hidden_states, self.weight, self.variance_epsilon)
 
 
 class DFlashRotaryEmbedding(nn.Module):
@@ -207,28 +245,92 @@ class DFlashAttention(nn.Module):
         context_position_ids: torch.Tensor,
         block_mask=None,
         dense_attention_mask: Optional[torch.Tensor] = None,
+        split_attention_spec: Optional[DFlashSplitAttentionSpec] = None,
     ) -> torch.Tensor:
+        provided_masks = sum(
+            m is not None
+            for m in (block_mask, dense_attention_mask, split_attention_spec)
+        )
+        if provided_masks > 1:
+            raise ValueError(
+                "DFlash attention received conflicting attention mask inputs "
+                "(block_mask, dense_attention_mask, split_attention_spec)"
+            )
+
         bsz, draft_len, _ = draft_hidden.shape
         ctx_len = context_hidden.shape[1]
+        total_len = ctx_len + draft_len
 
         q = self.q_proj(draft_hidden).view(
             bsz, draft_len, self.num_heads, self.head_dim
         )
-        q = self.q_norm(q).transpose(1, 2)
+        q = self.q_norm(q)
 
-        k_ctx = self.k_proj(context_hidden)
-        v_ctx = self.v_proj(context_hidden)
-        k_draft = self.k_proj(draft_hidden)
-        v_draft = self.v_proj(draft_hidden)
-        k = torch.cat([k_ctx, k_draft], dim=1)
-        v = torch.cat([v_ctx, v_draft], dim=1)
+        if dflash_fuse_kv_input_enabled(context_hidden.device):
+            kv_input = torch.cat([context_hidden, draft_hidden], dim=1)
+            k = self.k_proj(kv_input)
+            v = self.v_proj(kv_input)
+        else:
+            k_ctx = self.k_proj(context_hidden)
+            v_ctx = self.v_proj(context_hidden)
+            k_draft = self.k_proj(draft_hidden)
+            v_draft = self.v_proj(draft_hidden)
+            k = torch.cat([k_ctx, k_draft], dim=1)
+            v = torch.cat([v_ctx, v_draft], dim=1)
 
-        total_len = ctx_len + draft_len
-        k = k.view(bsz, total_len, self.num_kv_heads, self.head_dim)
-        k = self.k_norm(k).transpose(1, 2)
-        v = v.view(bsz, total_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        k = self.k_norm(k.view(bsz, total_len, self.num_kv_heads, self.head_dim))
+        v = v.view(bsz, total_len, self.num_kv_heads, self.head_dim)
 
         full_position_ids = torch.cat([context_position_ids, draft_position_ids], dim=1)
+
+        if split_attention_spec is not None:
+            if q.dtype != v.dtype or k.dtype != v.dtype:
+                attn_dtype = _resolve_split_attention_dtype(
+                    q.device,
+                    torch.promote_types(torch.promote_types(q.dtype, k.dtype), v.dtype),
+                )
+                if q.dtype != attn_dtype:
+                    q = q.to(attn_dtype)
+                if k.dtype != attn_dtype:
+                    k = k.to(attn_dtype)
+                if v.dtype != attn_dtype:
+                    v = v.to(attn_dtype)
+
+            cos, sin = self.rotary_emb(q, seq_len=total_len)
+            cos = cos.to(q.device).squeeze(1).squeeze(0)
+            sin = sin.to(q.device).squeeze(1).squeeze(0)
+
+            cos_k = cos[full_position_ids].unsqueeze(2)
+            sin_k = sin[full_position_ids].unsqueeze(2)
+            cos_q = cos_k[:, ctx_len:]
+            sin_q = sin_k[:, ctx_len:]
+            if not cos_q.is_contiguous():
+                cos_q = cos_q.contiguous()
+                sin_q = sin_q.contiguous()
+
+            q = apply_dflash_rotary_emb(q, cos_q, sin_q)
+            k = apply_dflash_rotary_emb(k, cos_k, sin_k)
+
+            k_ctx_t, k_draft_t = k.split([ctx_len, draft_len], dim=1)
+            v_ctx_t, v_draft_t = v.split([ctx_len, draft_len], dim=1)
+            attn_output = dflash_split_attention(
+                q,
+                k_ctx_t,
+                v_ctx_t,
+                k_draft_t,
+                v_draft_t,
+                spec=split_attention_spec,
+                scale=1.0 / math.sqrt(self.head_dim),
+            )
+            attn_output = attn_output.reshape(
+                bsz, draft_len, self.num_heads * self.head_dim
+            )
+            return self.o_proj(attn_output)
+
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+
         cos, sin = self.rotary_emb(q, seq_len=total_len)
         cos = cos.to(q.device).squeeze(1).squeeze(0)
         sin = sin.to(q.device).squeeze(1).squeeze(0)
@@ -242,10 +344,6 @@ class DFlashAttention(nn.Module):
         k = (k * cos_k) + (rotate_half(k) * sin_k)
 
         if block_mask is not None:
-            if dense_attention_mask is not None:
-                raise ValueError(
-                    "DFlash attention received both block_mask and dense_attention_mask"
-                )
             attn_output = compile_friendly_flex_attention(
                 q,
                 k.contiguous(),
@@ -314,12 +412,16 @@ class DFlashDecoderLayer(nn.Module):
         context_position_ids: torch.Tensor,
         block_mask=None,
         dense_attention_mask: Optional[torch.Tensor] = None,
+        split_attention_spec: Optional[DFlashSplitAttentionSpec] = None,
     ) -> torch.Tensor:
         residual = draft_hidden
         draft_hidden = self.input_layernorm(draft_hidden)
         attention_kernel = None
         if self.attention_conv is not None:
             draft_hidden, attention_kernel = self.attention_conv.prepare(draft_hidden)
+        attn_kwargs = {}
+        if split_attention_spec is not None:
+            attn_kwargs["split_attention_spec"] = split_attention_spec
         draft_hidden = self.self_attn(
             draft_hidden=draft_hidden,
             context_hidden=context_hidden,
@@ -327,6 +429,7 @@ class DFlashDecoderLayer(nn.Module):
             context_position_ids=context_position_ids,
             block_mask=block_mask,
             dense_attention_mask=dense_attention_mask,
+            **attn_kwargs,
         )
         if attention_kernel is not None:
             draft_hidden = self.attention_conv.finish(draft_hidden, attention_kernel)
@@ -348,6 +451,7 @@ class DFlashDraftModel(PreTrainedModel):
 
     config_class = DFlashConfig
     _no_split_modules = ["DFlashDecoderLayer"]
+    _supports_dflash_split_attention = True
     _tied_weights_keys: list[str] = []
     all_tied_weights_keys: list[str] = []
 
@@ -413,7 +517,12 @@ class DFlashDraftModel(PreTrainedModel):
             raise ValueError(
                 f"DFlash expected {self.num_context_layers} hidden-state tensors, got {len(all_hidden_states)}"
             )
-        concatenated = torch.cat(all_hidden_states, dim=-1).to(self.fc.weight.dtype)
+        concatenated = torch.cat(all_hidden_states, dim=-1)
+        target_dtype = _resolve_linear_input_dtype(
+            concatenated.device, self.fc.weight.dtype, input_dtype=concatenated.dtype
+        )
+        if concatenated.dtype != target_dtype:
+            concatenated = concatenated.to(target_dtype)
         return self.hidden_norm(self.fc(concatenated))
 
     def forward(
@@ -425,17 +534,59 @@ class DFlashDraftModel(PreTrainedModel):
         block_mask=None,
         dense_attention_mask: Optional[torch.Tensor] = None,
         noise_embedding: Optional[torch.Tensor] = None,
+        split_attention_spec: Optional[
+            DFlashSplitAttentionSpec | list[DFlashSplitAttentionSpec]
+        ] = None,
     ) -> torch.Tensor:
         if noise_embedding is not None:
             draft_hidden = noise_embedding.to(context_feature.dtype)
         else:
             draft_hidden = self.embed_tokens(draft_input_ids).to(context_feature.dtype)
 
+        def _has_mask(mask_arg) -> bool:
+            if mask_arg is None:
+                return False
+            if isinstance(mask_arg, list):
+                return any(item is not None for item in mask_arg)
+            return True
+
+        provided_masks = (
+            int(_has_mask(block_mask))
+            + int(_has_mask(dense_attention_mask))
+            + int(split_attention_spec is not None)
+        )
+        if provided_masks > 1:
+            raise ValueError(
+                "DFlashDraftModel received conflicting attention mask inputs "
+                "(block_mask, dense_attention_mask, split_attention_spec)"
+            )
+
         block_masks = block_mask if isinstance(block_mask, list) else None
         dense_masks = (
             dense_attention_mask if isinstance(dense_attention_mask, list) else None
         )
+        split_specs = (
+            split_attention_spec if isinstance(split_attention_spec, list) else None
+        )
+        if split_specs is not None and len(split_specs) != len(self.layers):
+            raise ValueError(
+                "split_attention_spec list length must match num_hidden_layers "
+                f"({len(self.layers)}), got {len(split_specs)}"
+            )
         for index, layer in enumerate(self.layers):
+            layer_kwargs = {}
+            if split_attention_spec is not None:
+                layer_spec = (
+                    split_specs[index]
+                    if split_specs is not None
+                    else split_attention_spec
+                )
+                if not isinstance(layer_spec, DFlashSplitAttentionSpec):
+                    raise TypeError(
+                        "split_attention_spec entries must be DFlashSplitAttentionSpec, "
+                        f"got {type(layer_spec).__name__}"
+                    )
+                layer_kwargs["split_attention_spec"] = layer_spec
             draft_hidden = layer(
                 draft_hidden=draft_hidden,
                 context_hidden=context_feature,
@@ -449,6 +600,7 @@ class DFlashDraftModel(PreTrainedModel):
                     if dense_masks is not None
                     else dense_attention_mask
                 ),
+                **layer_kwargs,
             )
         return self.norm(draft_hidden)
 

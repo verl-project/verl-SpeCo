@@ -30,6 +30,9 @@ from .configuration_dsv4_dspark import DSV4DSparkConfig, resolve_norm_topk_prob
 class DSV4DSparkDraftModel(DSparkDraftModel):
     config_class = DSV4DSparkConfig
     _no_split_modules = ["MhcDecoderBlock"]
+    # DSV4 overrides ``forward`` with its own latent/sink attention backbone
+    # that accepts ``dense_attention_mask`` only, not ``split_attention_spec``.
+    _supports_dflash_split_attention = False
     # Registered in __init__ as a non-persistent buffer; annotated so mypy can
     # type _rebuild_freqs' device read.
     freqs_cis: torch.Tensor
@@ -301,7 +304,7 @@ class DSV4DSparkDraftModel(DSparkDraftModel):
         neg_inf = torch.finfo(mask.float().dtype).min
         return torch.where(mask.bool(), 0.0, neg_inf).to(torch.float32)
 
-    def forward(
+    def forward(  # type: ignore[override]  # Dense sink attention omits split_attention_spec.
         self,
         draft_input_ids: torch.Tensor | None,
         context_feature: torch.Tensor,
@@ -313,9 +316,7 @@ class DSV4DSparkDraftModel(DSparkDraftModel):
     ) -> torch.Tensor:
         """Run the sparse backbone over the draft block.
 
-        The signature matches :meth:`DFlashDraftModel.forward` so the shared
-        ``DSparkTrainingModel`` can drive it unchanged. Returns the final
-        draft hidden states ``[bsz, block_len, hidden_size]``.
+        Returns the final draft hidden states ``[bsz, block_len, hidden_size]``.
         """
         if noise_embedding is not None:
             draft_hidden = noise_embedding.to(context_feature.dtype)
