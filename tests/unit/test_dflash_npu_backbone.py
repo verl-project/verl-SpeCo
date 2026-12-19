@@ -35,6 +35,7 @@ from verl_speco.models.dflash import (
     dflash_split_attention,
     should_use_dflash_split_attention,
 )
+from verl_speco.models.dflash import modeling_dflash
 from verl_speco.models.dflash import npu_attention as npu_attn_mod
 from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
 from verl_speco.models.domino import DominoConfig, DominoDraftModel
@@ -518,7 +519,36 @@ def test_split_attention_and_conflicting_masks_rejected() -> None:
         )
 
 
-def test_extract_context_feature_avoids_fp32_upcast_under_autocast() -> None:
+@pytest.mark.parametrize(
+    "device_type,input_dtype,weight_dtype,autocast_dtype",
+    [
+        (device, ac, torch.float32, ac)
+        for device in ("cpu", "cuda")
+        for ac in (torch.bfloat16, torch.float16)
+    ]
+    + [
+        ("npu", input_dtype, torch.float32, ac)
+        for input_dtype in (torch.bfloat16, torch.float16, torch.float32)
+        for ac in (torch.bfloat16, torch.float16)
+    ]
+    + [
+        (device, torch.float32, weight, torch.bfloat16)
+        for device in ("cpu", "cuda", "npu")
+        for weight in (torch.float16, torch.bfloat16)
+    ]
+    + [
+        ("npu", torch.float64, torch.float32, torch.bfloat16),
+        ("npu", torch.float32, torch.bfloat16, torch.float16),
+    ],
+)
+def test_extract_context_feature_avoids_fp32_upcast_under_autocast(
+    monkeypatch: pytest.MonkeyPatch,
+    device_type: str,
+    input_dtype: torch.dtype,
+    weight_dtype: torch.dtype,
+    autocast_dtype: torch.dtype,
+) -> None:
+    torch.manual_seed(42)
     cfg = DFlashConfig(
         hidden_size=16,
         intermediate_size=32,
@@ -533,21 +563,91 @@ def test_extract_context_feature_avoids_fp32_upcast_under_autocast() -> None:
         target_num_hidden_layers=4,
         target_layer_ids=[1, 3],
     )
-    model = DFlashDraftModel(cfg)  # FP32 weights (DDP layout)
-    seen_fc_input_dtypes: list[torch.dtype] = []
+    model = DFlashDraftModel(cfg)
+    model.fc.to(weight_dtype)
+    hiddens = [torch.randn(1, 8, 16, dtype=input_dtype) for _ in range(2)]
+    hiddens[0][0, 0, 0] = 1.00395
+    for hidden in hiddens:
+        hidden.requires_grad_()
 
-    def _hook(_mod, inputs):
-        seen_fc_input_dtypes.append(inputs[0].dtype)
+    if device_type != "cpu":
+        resolve = modeling_dflash._resolve_linear_input_dtype
+        device = SimpleNamespace(type=device_type)
+        monkeypatch.setattr(
+            modeling_dflash,
+            "_resolve_linear_input_dtype",
+            lambda _, weight_dtype, input_dtype=None: resolve(
+                device, weight_dtype, input_dtype
+            ),
+        )
+        monkeypatch.setattr(
+            torch, "is_autocast_enabled", lambda kind: kind == device_type
+        )
+        monkeypatch.setattr(torch, "get_autocast_dtype", lambda kind: autocast_dtype)
+        # CPU autocast rejects cat of FP16 inputs under BF16 (and vice versa).
+        # Emulate accelerator autocast on the linear operation alone.
+        monkeypatch.setattr(
+            model.fc,
+            "forward",
+            torch.autocast("cpu", dtype=autocast_dtype)(model.fc.forward),
+        )
 
-    handle = model.fc.register_forward_pre_hook(_hook)
-    try:
-        hiddens = [torch.randn(1, 8, 16, dtype=torch.bfloat16) for _ in range(2)]
-        with torch.autocast("cpu", dtype=torch.bfloat16):
-            ctx = model.extract_context_feature(hiddens)
-        assert seen_fc_input_dtypes == [torch.bfloat16]
-        assert torch.isfinite(ctx).all()
-    finally:
-        handle.remove()
+    seen: list[torch.Tensor] = []
+    with torch.autocast("cpu", dtype=autocast_dtype, enabled=device_type == "cpu"):
+        with model.fc.register_forward_pre_hook(lambda _, args: seen.append(args[0])):
+            actual = model.extract_context_feature(hiddens)
+        eager_input = torch.cat(hiddens, dim=-1).to(weight_dtype)
+        expected = model.hidden_norm(model.fc(eager_input))
+
+    skip_fp32 = (
+        device_type == "npu"
+        and weight_dtype == torch.float32
+        and input_dtype != torch.float64
+    )
+    expected_input = eager_input.to(autocast_dtype) if skip_fp32 else eager_input
+    torch.testing.assert_close(seen[0], expected_input, rtol=0, atol=0)
+    if weight_dtype == torch.float16:
+        assert seen[0][0, 0, 0].bfloat16().item() == 1.0
+        assert hiddens[0][0, 0, 0].bfloat16().item() == 1.0078125
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    inputs = [*hiddens, model.fc.weight, model.hidden_norm.weight]
+    grad = torch.randn_like(expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, inputs, grad),
+        torch.autograd.grad(expected, inputs, grad),
+        rtol=0,
+        atol=0,
+    )
+
+
+def test_linear_and_split_attention_dtype_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    npu = SimpleNamespace(type="npu")
+    resolve = modeling_dflash._resolve_linear_input_dtype
+    split = modeling_dflash._resolve_split_attention_dtype
+    cpu = torch.device("cpu")
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        assert split(cpu, torch.float32) == torch.bfloat16
+        assert split(cpu, torch.float16) == torch.float16
+    assert split(cpu, torch.float32) == torch.float32
+
+    def unsupported_device(kind: str) -> bool:
+        raise RuntimeError(f"Unsupported device type: {kind}")
+
+    monkeypatch.setattr(torch, "is_autocast_enabled", unsupported_device)
+    assert resolve(npu, torch.float32) == torch.float32
+    assert split(npu, torch.float32) == torch.float32
+
+    monkeypatch.setattr(torch, "is_autocast_enabled", lambda kind: False)
+    monkeypatch.setattr(torch, "get_autocast_dtype", lambda kind: torch.bfloat16)
+    assert resolve(npu, torch.float32) == torch.float32
+    monkeypatch.setattr(torch, "is_autocast_enabled", lambda kind: kind == "npu")
+    assert resolve(npu, torch.float32) == torch.bfloat16
+    monkeypatch.setattr(torch, "get_autocast_dtype", lambda kind: torch.float64)
+    assert resolve(npu, torch.float32) == torch.float32
+    assert split(npu, torch.float32) == torch.float32
 
 
 def test_bf16_split_attention_handles_fp32_grad_output() -> None:
@@ -2032,6 +2132,13 @@ def test_benchmark_ablation_modes_are_consistent() -> None:
         "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "1",
         "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT": "0",
     }
+    for mode in ("npu_split", "npu_split_per_doc", "npu_split_per_doc_no_rope"):
+        assert envs[mode]["VERL_SPECO_DFLASH_FUSE_KV_INPUT"] == "0"
+    assert envs["npu_split_per_doc_kv_fuse"] == {
+        **envs["npu_split_per_doc"],
+        "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "1",
+    }
+
     # npu_split_per_doc_no_rope isolates fused RoPE on the split path where it runs.
     diff_keys = {
         k
@@ -2091,14 +2198,15 @@ def test_rms_norm_and_rotary_mul_npu_guards(monkeypatch) -> None:
 
 
 def test_kv_input_fusion_is_gated_to_npu_only(monkeypatch) -> None:
-    """Review P3: fused KV input concat must only activate on NPU, leaving CPU/CUDA unchanged."""
+    """KV input fusion requires both NPU and explicit opt-in."""
+    npu = SimpleNamespace(type="npu")
+    monkeypatch.delenv("VERL_SPECO_DFLASH_FUSE_KV_INPUT", raising=False)
+    assert npu_attn_mod.dflash_fuse_kv_input_enabled(npu) is False
     monkeypatch.setenv("VERL_SPECO_DFLASH_FUSE_KV_INPUT", "1")
     with pytest.raises(TypeError):
         npu_attn_mod.dflash_fuse_kv_input_enabled()  # type: ignore[call-arg]
     assert npu_attn_mod.dflash_fuse_kv_input_enabled(None) is False  # type: ignore[arg-type]
-    assert (
-        npu_attn_mod.dflash_fuse_kv_input_enabled(SimpleNamespace(type="npu")) is True
-    )
+    assert npu_attn_mod.dflash_fuse_kv_input_enabled(npu) is True
     assert (
         npu_attn_mod.dflash_fuse_kv_input_enabled(SimpleNamespace(type="cpu")) is False
     )
@@ -2107,9 +2215,7 @@ def test_kv_input_fusion_is_gated_to_npu_only(monkeypatch) -> None:
     )
 
     monkeypatch.setenv("VERL_SPECO_DFLASH_FUSE_KV_INPUT", "0")
-    assert (
-        npu_attn_mod.dflash_fuse_kv_input_enabled(SimpleNamespace(type="npu")) is False
-    )
+    assert npu_attn_mod.dflash_fuse_kv_input_enabled(npu) is False
 
     # Verify DFlashAttention.forward on CPU invokes k_proj/v_proj separately
     # on context_hidden and draft_hidden even when the env flag is enabled.

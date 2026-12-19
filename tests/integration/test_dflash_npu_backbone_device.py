@@ -31,6 +31,7 @@ from verl_speco.models.dflash import (  # noqa: E402
 )
 from verl_speco.models.dflash.npu_attention import (  # noqa: E402
     apply_dflash_rotary_emb,
+    dflash_fuse_kv_input_enabled,
     npu_split_attention_available,
 )
 
@@ -265,16 +266,8 @@ def test_npu_rms_norm_and_rotary_mul_match_eager_forward_and_backward(
         assert cos_dx >= 0.9999 and rel_dx <= 2e-2
 
 
-@pytest.mark.parametrize("precision_mode", ["fp32_autocast_bf16", "bf16"])
-@pytest.mark.parametrize("per_doc", [False, True])
-def test_npu_full_dflash_draft_model_split_matches_eager(
-    monkeypatch, precision_mode: str, per_doc: bool
-) -> None:
-    """Verify full multi-layer DFlashDraftModel on Ascend NPU matches eager dense SDPA."""
-    device = _require_npu_device()
-    torch.manual_seed(37)
-
-    cfg = DFlashConfig(
+def _draft_config() -> DFlashConfig:
+    return DFlashConfig(
         hidden_size=512,
         intermediate_size=1024,
         num_hidden_layers=2,
@@ -288,6 +281,63 @@ def test_npu_full_dflash_draft_model_split_matches_eager(
         target_num_hidden_layers=12,
         target_layer_ids=[2, 8],
     )
+
+
+@pytest.mark.parametrize("weight_dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_npu_extract_context_feature_autocast(weight_dtype: torch.dtype) -> None:
+    device = _require_npu_device()
+    torch.manual_seed(41)
+    cfg = _draft_config()
+    model = DFlashDraftModel(cfg).to(device)
+    model.fc.to(weight_dtype)
+    input_dtype = torch.bfloat16 if weight_dtype == torch.float32 else torch.float32
+    hiddens = [
+        torch.randn(1, 8, cfg.hidden_size, dtype=input_dtype, device=device)
+        for _ in range(cfg.num_context_layers)
+    ]
+    hiddens[0][0, 0, 0] = 1.00395
+    for hidden in hiddens:
+        hidden.requires_grad_()
+
+    seen: list[torch.Tensor] = []
+    with torch.amp.autocast(device.type, dtype=torch.bfloat16):
+        with model.fc.register_forward_pre_hook(lambda _, args: seen.append(args[0])):
+            actual = model.extract_context_feature(hiddens)
+    with torch.amp.autocast(device.type, dtype=torch.bfloat16):
+        eager_input = torch.cat(hiddens, dim=-1).to(weight_dtype)
+        expected = model.hidden_norm(model.fc(eager_input))
+
+    if weight_dtype == torch.float16:
+        assert seen[0].dtype == torch.float16
+        assert seen[0][0, 0, 0].bfloat16().item() == 1.0
+        assert hiddens[0][0, 0, 0].bfloat16().item() == 1.0078125
+    else:
+        assert seen[0].dtype == torch.bfloat16
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    inputs = [*hiddens, model.fc.weight, model.hidden_norm.weight]
+    grad = torch.randn_like(expected)
+    actual_grads = torch.autograd.grad(actual, inputs, grad)
+    expected_grads = torch.autograd.grad(expected, inputs, grad)
+    torch.testing.assert_close(actual_grads[:-1], expected_grads[:-1], rtol=0, atol=0)
+    # Ascend aclnnRmsNormGrad uses a nondeterministic atomic FP32 reduction for dgamma.
+    torch.testing.assert_close(
+        actual_grads[-1], expected_grads[-1], rtol=1e-4, atol=1e-5
+    )
+
+
+@pytest.mark.parametrize("fuse_kv", [False, True])
+@pytest.mark.parametrize("precision_mode", ["fp32_autocast_bf16", "bf16"])
+@pytest.mark.parametrize("per_doc", [False, True])
+def test_npu_full_dflash_draft_model_split_matches_eager(
+    monkeypatch: pytest.MonkeyPatch, precision_mode: str, per_doc: bool, fuse_kv: bool
+) -> None:
+    """Verify full multi-layer DFlashDraftModel on Ascend NPU matches eager dense SDPA."""
+    device = _require_npu_device()
+    torch.manual_seed(37)
+
+    monkeypatch.delenv("VERL_SPECO_DFLASH_FUSE_KV_INPUT", raising=False)
+    assert not dflash_fuse_kv_input_enabled(device)
+    cfg = _draft_config()
     base_model = DFlashDraftModel(cfg)
     use_autocast = precision_mode == "fp32_autocast_bf16"
     if precision_mode == "bf16":
@@ -326,7 +376,11 @@ def test_npu_full_dflash_draft_model_split_matches_eager(
         monkeypatch.setenv("VERL_SPECO_DFLASH_NPU_ATTENTION", val)
         monkeypatch.setenv("VERL_SPECO_DFLASH_NPU_RMS_NORM", val)
         monkeypatch.setenv("VERL_SPECO_DFLASH_NPU_ROPE", val)
-        monkeypatch.setenv("VERL_SPECO_DFLASH_FUSE_KV_INPUT", val)
+        enable_fusion = use_npu_fast and fuse_kv
+        monkeypatch.setenv(
+            "VERL_SPECO_DFLASH_FUSE_KV_INPUT", "1" if enable_fusion else "0"
+        )
+        assert dflash_fuse_kv_input_enabled(device) == enable_fusion
         monkeypatch.setenv(
             "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT",
             "1" if (use_npu_fast and per_doc) else "0",

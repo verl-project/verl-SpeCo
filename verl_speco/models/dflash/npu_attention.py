@@ -141,11 +141,14 @@ def npu_per_doc_context_enabled() -> bool:
 def dflash_fuse_kv_input_enabled(device: torch.device) -> bool:
     """Return True when context/draft hidden states should be concatenated before KV proj.
 
-    Strictly gated to Ascend NPU so CUDA/CPU execution and peak memory remain unchanged.
+    On Ascend NPU, set VERL_SPECO_DFLASH_FUSE_KV_INPUT=1 to opt in or 0 to
+    disable (default). Without activation checkpointing, each layer saves its
+    own [B, ctx+draft, H] input for backward instead of sharing context_hidden,
+    increasing peak HBM usage during long-context training.
     """
     if device is None or device.type != "npu":
         return False
-    return _env_flag_enabled("VERL_SPECO_DFLASH_FUSE_KV_INPUT", default=True)
+    return _env_flag_enabled("VERL_SPECO_DFLASH_FUSE_KV_INPUT", default=False)
 
 
 def _unwrap_draft_model(draft_model):

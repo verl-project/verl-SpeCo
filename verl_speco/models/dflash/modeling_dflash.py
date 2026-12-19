@@ -35,15 +35,38 @@ from .npu_attention import (
 )
 
 
-def _resolve_linear_input_dtype(
-    device: torch.device, weight_dtype: torch.dtype
-) -> torch.dtype:
+def _autocast_fp32_dtype(device: torch.device) -> torch.dtype:
     try:
         if torch.is_autocast_enabled(device.type):
-            return torch.get_autocast_dtype(device.type)
-    except TypeError:
+            dtype = torch.get_autocast_dtype(device.type)
+            if dtype in (torch.bfloat16, torch.float16):
+                return dtype
+    except (TypeError, RuntimeError):
         pass
+    return torch.float32
+
+
+def _resolve_linear_input_dtype(
+    device: torch.device,
+    weight_dtype: torch.dtype,
+    input_dtype: Optional[torch.dtype] = None,
+) -> torch.dtype:
+    # Only bypass a lossless intermediate FP32 cast on NPU.
+    if (
+        device.type == "npu"
+        and weight_dtype == torch.float32
+        and input_dtype in (None, torch.bfloat16, torch.float16, torch.float32)
+    ):
+        return _autocast_fp32_dtype(device)
     return weight_dtype
+
+
+def _resolve_split_attention_dtype(
+    device: torch.device, promoted_dtype: torch.dtype
+) -> torch.dtype:
+    if promoted_dtype == torch.float32:
+        return _autocast_fp32_dtype(device)
+    return promoted_dtype
 
 
 class DFlashRMSNorm(nn.Module):
@@ -262,7 +285,7 @@ class DFlashAttention(nn.Module):
 
         if split_attention_spec is not None:
             if q.dtype != v.dtype or k.dtype != v.dtype:
-                attn_dtype = _resolve_linear_input_dtype(
+                attn_dtype = _resolve_split_attention_dtype(
                     q.device,
                     torch.promote_types(torch.promote_types(q.dtype, k.dtype), v.dtype),
                 )
@@ -496,7 +519,7 @@ class DFlashDraftModel(PreTrainedModel):
             )
         concatenated = torch.cat(all_hidden_states, dim=-1)
         target_dtype = _resolve_linear_input_dtype(
-            concatenated.device, self.fc.weight.dtype
+            concatenated.device, self.fc.weight.dtype, input_dtype=concatenated.dtype
         )
         if concatenated.dtype != target_dtype:
             concatenated = concatenated.to(target_dtype)

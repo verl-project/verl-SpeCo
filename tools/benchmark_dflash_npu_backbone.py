@@ -35,6 +35,7 @@ import time
 from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
+from typing import TypedDict
 
 import torch
 
@@ -166,28 +167,28 @@ _MODE_ENVS: dict[str, dict[str, str]] = {
         "VERL_SPECO_DFLASH_NPU_ATTENTION": "1",
         "VERL_SPECO_DFLASH_NPU_RMS_NORM": "1",
         "VERL_SPECO_DFLASH_NPU_ROPE": "1",
-        "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "1",
+        "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "0",
         "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT": "0",
     },
     "npu_split_per_doc": {
         "VERL_SPECO_DFLASH_NPU_ATTENTION": "1",
         "VERL_SPECO_DFLASH_NPU_RMS_NORM": "1",
         "VERL_SPECO_DFLASH_NPU_ROPE": "1",
-        "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "1",
+        "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "0",
         "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT": "1",
     },
     "npu_split_per_doc_no_rope": {
         "VERL_SPECO_DFLASH_NPU_ATTENTION": "1",
         "VERL_SPECO_DFLASH_NPU_RMS_NORM": "1",
         "VERL_SPECO_DFLASH_NPU_ROPE": "0",
-        "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "1",
+        "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "0",
         "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT": "1",
     },
-    "npu_split_per_doc_no_kv_fuse": {
+    "npu_split_per_doc_kv_fuse": {
         "VERL_SPECO_DFLASH_NPU_ATTENTION": "1",
         "VERL_SPECO_DFLASH_NPU_RMS_NORM": "1",
         "VERL_SPECO_DFLASH_NPU_ROPE": "1",
-        "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "0",
+        "VERL_SPECO_DFLASH_FUSE_KV_INPUT": "1",
         "VERL_SPECO_DFLASH_NPU_PER_DOC_CONTEXT": "1",
     },
 }
@@ -482,6 +483,22 @@ def _cosine_and_rel_err(
     return cos, rel
 
 
+class _ParityStats(TypedDict):
+    out_max: float
+    out_rel: float
+    out_cos: float
+    out_finite: bool
+    max_grad_rel: float
+    min_grad_cos: float
+    worst_param: str
+    missing_grads: list[str]
+    extra_grads: list[str]
+    nonfinite_grads: list[str]
+    tol_failures: list[str]
+    finite: bool
+    passed: bool
+
+
 def _compare_parity(
     out: torch.Tensor,
     ref_out: torch.Tensor,
@@ -492,7 +509,7 @@ def _compare_parity(
     max_out_rel: float = 0.05,
     min_grad_cos: float = 0.995,
     max_grad_rel: float = 0.10,
-) -> dict[str, object]:
+) -> _ParityStats:
     out_finite = bool(torch.isfinite(out).all().item())
     ref_out_finite = bool(torch.isfinite(ref_out).all().item())
     if out_finite and ref_out_finite:
@@ -680,7 +697,10 @@ def main() -> None:
     parser.add_argument(
         "--ablation",
         action="store_true",
-        help="Include intermediate ablation modes (npu_rms_only, npu_rms_kv_fuse, no_rope, no_kv_fuse).",
+        help=(
+            "Include intermediate ablation modes (npu_rms_only, npu_rms_kv_fuse, "
+            "npu_split_per_doc_no_rope, npu_split_per_doc_kv_fuse)."
+        ),
     )
     parser.add_argument("--ctx-lens", type=int, nargs="+", default=[2048, 3736])
     parser.add_argument("--num-anchors", type=int, default=512)
@@ -721,7 +741,7 @@ def main() -> None:
                 "npu_rms_kv_fuse",
                 "npu_split",
                 "npu_split_per_doc_no_rope",
-                "npu_split_per_doc_no_kv_fuse",
+                "npu_split_per_doc_kv_fuse",
                 "npu_split_per_doc",
             ]
     else:
