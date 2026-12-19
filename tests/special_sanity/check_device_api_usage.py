@@ -52,6 +52,9 @@ CUDA_KEYWORD_CHECK_WHITELIST = [
     # FlexAttention kernel dispatch distinguishes CUDA training from inference
     # and non-CUDA backends; no tensor placement/device allocation occurs here.
     "verl_speco/models/dflash/flex_attention.py",
+    # P-EAGLE selects FlexAttention on CUDA and portable SDPA elsewhere; this is
+    # backend dispatch only, with no tensor placement or device API calls.
+    "verl_speco/models/peagle/modeling_peagle.py",
     "verl_speco/trainer/base_trainer.py",
     # Maps pinned Ray worker resources to the upstream worker device type.
     "verl_speco/standalone_ray_runtime.py",

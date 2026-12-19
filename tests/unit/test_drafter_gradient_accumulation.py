@@ -161,17 +161,18 @@ def test_quota_cycle_reuses_full_snapshot_across_bubble_plans() -> None:
 
 
 @pytest.mark.parametrize(
-    ("model_type", "expected_input_rows"),
+    ("model_type", "expected_input_rows", "window_loss"),
     [
-        ("dflash", 6),
-        ("dflash2", 6),
-        ("dspark", 5),
-        ("domino", 6),
-        ("eagle3", 6),
+        ("dflash", 6, None),
+        ("dflash2", 6, None),
+        ("dspark", 5, None),
+        ("dspark", 5, [0, 0, 1, 0, 1, 1]),
+        ("domino", 6, None),
+        ("eagle3", 6, None),
     ],
 )
 def test_online_collection_uses_backend_specific_input_alignment(
-    monkeypatch, model_type: str, expected_input_rows: int
+    monkeypatch, model_type: str, expected_input_rows: int, window_loss
 ) -> None:
     torch = pytest.importorskip("torch")
     base_trainer = pytest.importorskip(
@@ -202,15 +203,17 @@ def test_online_collection_uses_backend_specific_input_alignment(
     trainer.collected_data = []
     trainer.buffer_version = 0
 
-    assert trainer.collect_online_data(
-        {"input_ids": torch.arange(6).unsqueeze(0)},
-        torch.zeros(1, 5, 4),
-    )
+    batch = {"input_ids": torch.arange(6).unsqueeze(0)}
+    if window_loss is not None:
+        batch["speco_window_loss_mask"] = torch.tensor([window_loss], dtype=torch.bool)
+    assert trainer.collect_online_data(batch, torch.zeros(1, 5, 4))
 
     item = trainer.collected_data[0]
     assert item["input_ids"].size(0) == expected_input_rows
     assert item["hidden_states"].size(0) == 5
     assert item["loss_mask"].size(0) == expected_input_rows
+    if window_loss is not None:
+        assert item["loss_mask"].tolist() == window_loss[:expected_input_rows]
     if model_type == "dspark":
         assert item["input_ids"].tolist() == [0, 1, 2, 3, 4]
 

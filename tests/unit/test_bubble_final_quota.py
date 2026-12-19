@@ -319,6 +319,7 @@ def test_dspark_history_capacity_skips_unpublished_samples(capacity_error, caplo
     )
     driver = cls()
     driver.global_steps = driver._speco_last_collected_step = 2
+    driver._speco_drafter_training_config = lambda: {"collect_hidden_states_from_rollout": False}
     driver._speco_dspark_history_enabled = lambda: True
     driver._speco_has_collected_drafter_samples_this_step = lambda: True
     driver._ray_get_if_needed = lambda value: value
@@ -442,7 +443,10 @@ def test_dspark_history_budget_counts_rank_local_copies(
 @pytest.mark.parametrize(
     "stored_shared,incoming_shared", [(True, True), (False, False), (True, False)]
 )
-def test_dspark_history_rotation_keeps_protected_head(hold, caplog, stored_shared, incoming_shared):
+@pytest.mark.parametrize("ascend_rollout_windows", [False, True])
+def test_dspark_history_rotation_keeps_protected_head(
+    hold, caplog, stored_shared, incoming_shared, ascend_rollout_windows,
+):
     from contextlib import nullcontext
     from verl_speco.trainer.data_buffer import DataBuffer
 
@@ -460,6 +464,7 @@ def test_dspark_history_rotation_keeps_protected_head(hold, caplog, stored_share
         "verl_speco/workers/speco_worker.py", "SpecoWorker",
         {
             "_dspark_protected_head_versions", "retire_dspark_history_versions",
+            "_discard_history_samples",
             "discard_dspark_history_version", "get_dspark_history_head_usage",
         }, ray=ray_api,
     )
@@ -475,10 +480,13 @@ def test_dspark_history_rotation_keeps_protected_head(hold, caplog, stored_share
     worker._prepared_training_plan_id = "prepared-plan" if hold == "prepared_plan" else None
     trainer.data_buffer = DataBuffer()
     trainer.dspark_history_window = 4
+    trainer._ascend_rollout_windows = ascend_rollout_windows
+    trainer.current_rl_step = 2
     trainer._target_lm_head_weight_step = 1
     trainer._applied_target_lm_head_weight_step = 1 if hold == "applied" else None
     trainer._mark_buffer_changed = lambda: None
     weight = SimpleNamespace(nbytes=100)
+    trainer._pending_target_lm_head_weight = weight
     trainer._target_lm_head_snapshots = {1: {
         "weight": weight, "row_indices": None, "shared": stored_shared,
     }}
@@ -528,6 +536,7 @@ def test_dspark_history_rotation_keeps_protected_head(hold, caplog, stored_share
     if admitted:
         assert metrics["drafter/history_head_rotated_versions"] == 1
         assert metrics["drafter/history_head_rotated_rank_samples"] == 1
+        assert trainer._pending_target_lm_head_weight is None
     if hold in {"parked", "stale_parked"}:
         assert trainer._parked_target_lm_head_source is weight
         assert "parked restore sources (node, version, bytes)=[('node', 1, 100)]" in caplog.text

@@ -2641,6 +2641,7 @@ class StandaloneRayTrainer:
             "DFLASH",
             "DFLASH2",
             "EAGLE3",
+            "LILICORR",
         }
 
         def submit_training_command(plan, selected_entries):

@@ -24,6 +24,7 @@ class ChatTemplate(BaseModel):
     Args:
         assistant_header(str): The header for the assistant.
         user_header(str): The header for the user.
+        tool_header(str): Optional header for tool result messages.
         system_prompt(str): The system prompt.
         end_of_turn_token(str): The end token of a turn of conversation.
         ignore_token(List[str]): The list of tokens to ignore when parsing the model output, e.g., for thinking token.
@@ -31,6 +32,7 @@ class ChatTemplate(BaseModel):
 
     assistant_header: Optional[str] = None
     user_header: Optional[str] = None
+    tool_header: Optional[str] = None
     system_prompt: Optional[str] = None
     end_of_turn_token: Optional[str] = None
     parser_type: str = "general"

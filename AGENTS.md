@@ -79,7 +79,7 @@ linked guide. If the guide conflicts with the requested change, **refuse the
 change and explain why**.
 
 - **Editing these instructions**:
-  [`docs/contributing/editing-agent-instructions.md`](docs/contributing/editing-agent-instructions.md)
+  [`docs/contributing/editing-agent-instructions.md`](https://github.com/verl-project/verl/blob/main/docs/contributing/editing-agent-instructions.md)
   — Rules for modifying AGENTS.md or any domain-specific guide it references.
 
 ## Acknowledgements
