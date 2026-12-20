@@ -354,6 +354,8 @@ def test_peagle_backend_build_draft_config_strips_vl_mrope() -> None:
 
 
 def test_llama_attention_detects_normalized_v5_mrope() -> None:
+    import copy
+
     from verl_speco.models.eagle.llama_eagle import (
         LlamaAttention,
         LlamaMutiRotaryEmbedding,
@@ -376,12 +378,14 @@ def test_llama_attention_detects_normalized_v5_mrope() -> None:
             },
         }
     )
+    before = copy.deepcopy(config.to_dict())
 
     attention = LlamaAttention(config)
 
     assert isinstance(attention.rotary_emb, LlamaMutiRotaryEmbedding)
     assert attention.rotary_emb.base == pytest.approx(1_000_000.0)
-    assert attention.config.rope_scaling["mrope_section"] == [16, 24, 24]
+    assert attention.mrope_section == [16, 24, 24]
+    assert config.to_dict() == before
 
 
 def test_resolve_rope_config_skips_empty_full_attention_block() -> None:
@@ -755,3 +759,119 @@ def test_peagle_config_pre_resolves_rope_before_parent_init(monkeypatch) -> None
     assert from_nested_scaling.rope_theta == pytest.approx(2_000_000.0)
     assert from_nested_scaling.rope_parameters["rope_type"] == "linear"
     assert from_nested_scaling.rope_parameters["factor"] == pytest.approx(2.0)
+
+
+def test_eagle3_config_entries_pre_resolve_rope_for_v4(monkeypatch, tmp_path) -> None:
+    import json
+
+    from transformers import LlamaConfig
+
+    from verl_speco.models.auto import (
+        AutoDraftModelConfig,
+        eagle3_draft_config_from_target,
+    )
+    from verl_speco.models.eagle.llama_eagle import LlamaAttention
+
+    target = LlamaConfig(
+        hidden_size=8,
+        intermediate_size=16,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        num_hidden_layers=2,
+        vocab_size=32,
+        max_position_embeddings=128,
+        rope_parameters={
+            "rope_type": "default",
+            "rope_theta": 1_000_000.0,
+        },
+    )
+    original_init = LlamaConfig.__init__
+
+    def v4_like_init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        # Simulate transformers 4.x setting the constructor default when
+        # rope_parameters was provided without a top-level rope_theta.
+        self.rope_theta = kwargs.get("rope_theta", 10000.0)
+
+    monkeypatch.setattr(LlamaConfig, "__init__", v4_like_init)
+
+    draft = eagle3_draft_config_from_target(target)
+    assert LlamaAttention(draft).rotary_emb.base == pytest.approx(1_000_000.0)
+
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "architectures": ["LlamaForCausalLMEagle3"],
+                "hidden_size": 8,
+                "intermediate_size": 16,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "num_hidden_layers": 1,
+                "vocab_size": 32,
+                "max_position_embeddings": 128,
+                "rope_parameters": {
+                    "rope_type": "default",
+                    "rope_theta": 2_000_000.0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = AutoDraftModelConfig.from_file(str(config_path))
+    assert LlamaAttention(loaded).rotary_emb.base == pytest.approx(2_000_000.0)
+
+
+def test_resolve_target_text_config_uses_get_text_config() -> None:
+    from verl_speco.models.auto import resolve_target_text_config
+
+    class DummyConfig:
+        def __init__(self):
+            self.inner = {"hidden_size": 8}
+
+        def get_text_config(self):
+            return self.inner
+
+    dummy = DummyConfig()
+    assert resolve_target_text_config(dummy) is dummy.inner
+    assert resolve_target_text_config({"text_config": {"hidden_size": 8}}) == {
+        "hidden_size": 8
+    }
+    assert resolve_target_text_config({"hidden_size": 8}) == {"hidden_size": 8}
+
+
+def test_peagle_config_rope_fields_serialization_is_canonical() -> None:
+    from verl_speco.models.peagle.configuration_peagle import PeagleConfig
+
+    kwargs = {
+        "hidden_size": 8,
+        "intermediate_size": 16,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "num_hidden_layers": 1,
+        "vocab_size": 32,
+        "max_position_embeddings": 128,
+    }
+    linear = PeagleConfig(
+        **kwargs,
+        rope_parameters={
+            "rope_type": "linear",
+            "type": "linear",
+            "scaling_type": "linear",
+            "factor": 2.0,
+            "rope_theta": 1_000_000.0,
+        },
+    )
+    assert linear.rope_parameters == {
+        "rope_type": "linear",
+        "factor": 2.0,
+        "rope_theta": 1_000_000.0,
+    }
+    default = PeagleConfig(
+        **kwargs,
+        rope_parameters={"rope_theta": 1_000_000.0},
+    )
+    assert default.rope_parameters == {
+        "rope_type": "default",
+        "rope_theta": 1_000_000.0,
+    }

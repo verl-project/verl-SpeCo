@@ -708,6 +708,7 @@ class LlamaAttention(nn.Module):
     def _init_rope(self):
         base, rope_scaling = resolve_rope_config(self.config)
         self.rope_theta = base
+        self.mrope_section = None
         if rope_scaling is None:
             self.rotary_emb = LlamaRotaryEmbedding(
                 self.head_dim,
@@ -722,10 +723,6 @@ class LlamaAttention(nn.Module):
         scaling_type = str(
             rope_get("rope_type", rope_get("type", "default")) or "default"
         ).lower()
-        if scaling_type == "mrope":
-            # Keep the resolved v5 block available to the multimodal branch
-            # below; the rest of the attention code reads config.rope_scaling.
-            self.config.rope_scaling = rope_scaling
         scaling_factor = rope_get("factor")
 
         if scaling_type in {"default", ""}:
@@ -770,6 +767,7 @@ class LlamaAttention(nn.Module):
         elif scaling_type == "mrope":
             if "mrope_section" not in rope_scaling:
                 raise ValueError("mRoPE config requires 'mrope_section'")
+            self.mrope_section = rope_scaling["mrope_section"]
             self.rotary_emb = LlamaMutiRotaryEmbedding(
                 self.head_dim,
                 max_position_embeddings=self.max_position_embeddings,
@@ -837,7 +835,7 @@ class LlamaAttention(nn.Module):
                     key_states,
                     cos,
                     sin,
-                    self.config.rope_scaling["mrope_section"],
+                    self.mrope_section,
                 )
             else:
                 rotary_seq_len = _rotary_seq_len_for_position_ids(q_len, position_ids)
@@ -898,7 +896,7 @@ class LlamaAttention(nn.Module):
                     key_states,
                     cos,
                     sin,
-                    self.config.rope_scaling["mrope_section"],
+                    self.mrope_section,
                 )
             else:
                 shifted_position_ids = position_ids + lck
@@ -1016,7 +1014,7 @@ class LlamaFlexAttention(LlamaAttention):
                 key_states,
                 cos,
                 sin,
-                self.config.rope_scaling["mrope_section"],
+                self.mrope_section,
             )
         else:
             shifted_position_ids = position_ids + lck
@@ -1148,7 +1146,7 @@ class LlamaFlashAttention(LlamaAttention):
                 key_states,
                 cos,
                 sin,
-                self.config.rope_scaling["mrope_section"],
+                self.mrope_section,
                 unsqueeze_dim=2,
             )
         else:

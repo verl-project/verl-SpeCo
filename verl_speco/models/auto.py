@@ -25,7 +25,7 @@ from transformers import (
 
 from .dflash import DFlashConfig
 from .eagle.llama_eagle import LlamaForCausalLMEagle3
-from .rope_config import strip_mrope_config
+from .rope_config import resolve_rope_config, strip_mrope_config
 
 
 _EAGLE3_ARCHITECTURE_ALIASES = {
@@ -183,6 +183,11 @@ def resolve_target_text_config(config):
         if isinstance(text_config, Mapping):
             return text_config
         return config
+    get_text_config = getattr(config, "get_text_config", None)
+    if callable(get_text_config):
+        text_config = get_text_config()
+        if text_config is not None and text_config is not config:
+            return text_config
     text_config = getattr(config, "text_config", None)
     if text_config is not None and (
         isinstance(text_config, Mapping) or hasattr(text_config, "to_dict")
@@ -204,6 +209,44 @@ def _config_value(config, key: str, default=None):
     if isinstance(config, Mapping):
         return config.get(key, default)
     return getattr(config, key, default)
+
+
+def _normalize_eagle3_rope_fields(config: dict) -> dict:
+    """Pre-resolve raw RoPE fields for LlamaConfig across transformers v4/v5.
+
+    Transformers 4.x injects a default top-level ``rope_theta=10000`` when only
+    v5 ``rope_parameters`` are present, and validates nested ``rope_scaling``
+    eagerly. Resolve the raw dict first and write a flat representation both
+    versions accept.
+    """
+
+    base, scaling = resolve_rope_config(config)
+    base = float(base)
+    scaling = dict(scaling or {})
+    scaling_type = (
+        scaling.get("rope_type") or scaling.get("type") or scaling.get("scaling_type")
+    )
+    scaling_type = (
+        str(scaling_type).strip().lower()
+        if scaling_type is not None and str(scaling_type).strip()
+        else "default"
+    )
+    for key in ("rope_theta", "rope_parameters", "rope_scaling"):
+        config.pop(key, None)
+    config["rope_theta"] = base
+    if scaling_type == "default":
+        config["rope_parameters"] = {
+            "rope_type": "default",
+            "rope_theta": base,
+        }
+    else:
+        scaling["rope_type"] = scaling_type
+        scaling.pop("type", None)
+        scaling.pop("scaling_type", None)
+        scaling.pop("rope_theta", None)
+        config["rope_scaling"] = dict(scaling)
+        config["rope_parameters"] = {**scaling, "rope_theta": base}
+    return config
 
 
 def eagle3_draft_config_from_target(
@@ -248,6 +291,7 @@ def eagle3_draft_config_from_target(
         config["target_hidden_layer_ids"] = layer_ids
         config["eagle_aux_hidden_state_layer_ids"] = layer_ids
 
+    _normalize_eagle3_rope_fields(config)
     return LlamaConfig.from_dict(_normalize_eagle3_config_dict(config))
 
 
@@ -330,6 +374,7 @@ class AutoDraftModelConfig:
             config["architectures"] = ["DFlash2DraftModel"]
         elif architecture in _EAGLE3_ARCHITECTURE_ALIASES:
             config = _normalize_eagle3_config_dict(config)
+            config = _normalize_eagle3_rope_fields(config)
         elif architecture in _LILICORR_ARCHITECTURE_ALIASES:
             from .lilicorr import LiLiCorrConfig
 
