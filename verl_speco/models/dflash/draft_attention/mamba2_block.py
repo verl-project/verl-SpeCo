@@ -222,7 +222,10 @@ class MambaBlockAttention(nn.Module):
             raise ValueError(
                 "mamba2_block requires explicit anchors and no attention mask"
             )
-        anchors, keep = block_layout
+        if len(block_layout) not in (2, 3):
+            raise ValueError("Invalid mamba2_block layout")
+        anchors, keep = block_layout[:2]
+        document_ids = block_layout[2] if len(block_layout) == 3 else None
         batch, length, hidden = draft_hidden.shape
         if (
             anchors.shape != keep.shape
@@ -235,8 +238,68 @@ class MambaBlockAttention(nn.Module):
         if ((anchors[keep] < 0) | (anchors[keep] >= context_hidden.size(1))).any():
             raise ValueError("Anchor outside the context")
         blocks = draft_hidden.reshape(batch, -1, self.k, hidden)
+        if document_ids is not None:
+            if (
+                document_ids.shape != context_hidden.shape[:2]
+                or document_ids.dtype != torch.long
+                or document_ids.device != anchors.device
+                or (document_ids < -1).any()
+            ):
+                raise ValueError("Invalid mamba2_block document IDs")
+            selected_docs = document_ids.gather(
+                1, anchors.clamp(0, context_hidden.size(1) - 1)
+            )
+            if (keep & (selected_docs < 0)).any():
+                raise ValueError("Mamba anchor points to packing padding")
+            return torch.stack(
+                [
+                    self._packed_sequence(context, queries, positions, active, docs)
+                    for context, queries, positions, active, docs in zip(
+                        context_hidden, blocks, anchors, keep, document_ids, strict=True
+                    )
+                ]
+            ).reshape_as(draft_hidden)
         outputs = [
             self._sequence(*args)
             for args in zip(context_hidden, blocks, anchors, keep, strict=True)
         ]
         return torch.stack(outputs).reshape_as(draft_hidden)
+
+    def _packed_sequence(self, context, blocks, anchors, keep, document_ids):
+        """Reset both the SSM and convolution history at each document boundary."""
+        ids, counts = torch.unique_consecutive(document_ids, return_counts=True)
+        output = None
+        seen = set()
+        start = 0
+        has_reads = False
+        for doc, count in zip(ids.tolist(), counts.tolist(), strict=True):
+            end = start + count
+            if doc >= 0:
+                if doc in seen:
+                    raise ValueError("Packed Mamba documents must be contiguous")
+                seen.add(doc)
+                slots = (
+                    (keep & (anchors >= start) & (anchors < end)).nonzero().flatten()
+                )
+                if slots.numel():
+                    # Do not scan another document or its alignment padding.
+                    read = self._sequence(
+                        context[start:end],
+                        blocks[slots],
+                        anchors[slots] - start,
+                        torch.ones_like(slots, dtype=torch.bool),
+                    )
+                    if output is None:
+                        # Autocast projections can return BF16 from FP32 inputs.
+                        # Preserve the read dtype, including inactive block slots.
+                        output = read.new_zeros(blocks.shape)
+                    output = output.index_copy(0, slots, read)
+                    has_reads = True
+            start = end
+        if not has_reads:
+            # Keep zero gradients for every parameter on an empty DDP rank.
+            dummy = self._sequence(
+                context[:1], blocks[:1], anchors.new_zeros(1), keep.new_zeros(1)
+            )
+            output = dummy.new_zeros(blocks.shape) + dummy.sum() * 0
+        return output

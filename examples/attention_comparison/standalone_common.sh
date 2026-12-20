@@ -26,7 +26,6 @@ export DSPARK_DRAFT_ATTN=null
 export DSPARK_MLA_PRESET=null
 export DSPARK_MLA_Q_LORA_RANK=null
 export DSPARK_MLA_KV_LORA_RANK=null
-extra=()
 if [[ "$kind" == mla ]]; then
     export DSPARK_DRAFT_ATTN=mla
     export DSPARK_MLA_PRESET=${MLA_PRESET:-default}
@@ -34,7 +33,5 @@ if [[ "$kind" == mla ]]; then
     export DSPARK_MLA_KV_LORA_RANK=${MLA_KV_LORA_RANK:-null}
 elif [[ "$kind" == mamba2_block ]]; then
     export DSPARK_DRAFT_ATTN=mamba2_block
-    echo 'Mamba currently requires packing=false; baseline/MLA keep original packing=true. This is a comparison limitation.' >&2
-    extra+=(actor_rollout_ref.rollout.drafter.training.packing.enable=false)
 fi
-exec bash examples/run_qwen3-8b_drafter_dspark_separate_training.sh "$@" "${extra[@]}"
+exec bash examples/run_qwen3-8b_drafter_dspark_separate_training.sh "$@"

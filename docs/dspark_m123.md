@@ -79,7 +79,7 @@ done
 
 accuracy 是对数据标签的命中率。position_accuracy 是各位置边际命中率。offline_prefix 是从首位置起连续命中标签的平均长度，包含零命中块，使用真实前一 token 条件。它不能代替主模型在线验证的接受长度。train_seconds 包含前反向和优化器更新，不含特征采集、磁盘读写和数据传输。logical_cache_bytes 按两字节 KV/卷积历史和 FP32 状态估算所有层每请求的理论字节，没有测量引擎分配。
 
-原生配置开关为 `actor_rollout_ref.rollout.drafter.training.dspark_target_aware_attn=mamba2_block`，仅从零构建时生效。旧 checkpoint 按自身配置加载。首版限 DSpark、无窗口、单文档，禁止 packed documents、response window 和 co-train。C 默认 I=H、P=64、N=64、W=4，每段最多 64 个历史位置，按锚点排序读取后还原顺序，段间保留梯度。只写入锚点之前的主模型特征。块内 GQA 使用相对块首的 0 到 K−1 位置，重复 mask 用可学习的偏移区分。
+原生显式配置开关为 `actor_rollout_ref.rollout.drafter.training.dspark_draft_attn=mamba2_block`，仅从零构建时生效。旧 checkpoint 按自身配置加载。限 DSpark、无窗口，禁止 response window 和 co-train。现已支持 packed documents：按文档分别初始化 SSM 和卷积历史，并排除 padding；见 [packed 训练与显存修复](mamba_packed_memory.md)。C 默认 I=H、P=64、N=64、W=4，每段最多 64 个历史位置，按锚点排序读取后还原顺序，段间保留梯度。只写入同文档锚点之前的主模型特征。块内 GQA 使用相对块首的 0 到 K−1 位置，重复 mask 用可学习的偏移区分。
 
 当前脚本直接使用训练后端的配置构建和训练模型，绕开 Ray、生产者和服务导出环节。P0/P1 已将缺少运行时绑定的 standalone checkpoint 标记为 training_only 并保留训练产物，不再因缺少绑定中断训练；完整 Ray 流程仍待设备验收。请用本页或新增的独立对比脚本做 M3。M4/M5 的调度、引擎状态管理、真实接受长度、吞吐和在线换权都未覆盖。
 

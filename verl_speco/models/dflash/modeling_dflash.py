@@ -21,6 +21,7 @@ import torch.nn.functional as F
 from huggingface_hub import snapshot_download
 from safetensors import safe_open
 from transformers import PretrainedConfig, PreTrainedModel
+from torch.utils.checkpoint import checkpoint
 
 from ..eagle.base import resolve_embedding_key
 from .configuration_dflash import DFlashConfig, resolve_rope_theta
@@ -363,6 +364,9 @@ class DFlashDraftModel(PreTrainedModel):
             [DFlashDecoderLayer(config, layer_idx=i) for i in range(self.num_layers)]
         )
         self.norm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        # Recompute whole Mamba decoder layers, including projections and MLP;
+        # checkpointing the recurrence alone does not bound their activations.
+        self.mamba_gradient_checkpointing = True
 
     def extract_context_feature(
         self, all_hidden_states: list[torch.Tensor]
@@ -395,7 +399,7 @@ class DFlashDraftModel(PreTrainedModel):
             dense_attention_mask if isinstance(dense_attention_mask, list) else None
         )
         for index, layer in enumerate(self.layers):
-            draft_hidden = layer(
+            layer_inputs = dict(
                 draft_hidden=draft_hidden,
                 context_hidden=context_feature,
                 draft_position_ids=draft_position_ids,
@@ -410,6 +414,15 @@ class DFlashDraftModel(PreTrainedModel):
                 ),
                 **({"block_layout": block_layout} if block_layout is not None else {}),
             )
+            if (
+                block_layout is not None
+                and self.mamba_gradient_checkpointing
+                and self.training
+                and torch.is_grad_enabled()
+            ):
+                draft_hidden = checkpoint(layer, **layer_inputs, use_reentrant=False)
+            else:
+                draft_hidden = layer(**layer_inputs)
         return self.norm(draft_hidden)
 
     def freeze_embedding(self) -> None:

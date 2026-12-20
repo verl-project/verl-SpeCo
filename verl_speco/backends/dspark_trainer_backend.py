@@ -20,6 +20,7 @@ from typing import Any, Optional, cast
 
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from verl_speco.backends.dflash_trainer_backend import (
     DFlashTrainerBackend,
@@ -104,6 +105,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
         lk_hybrid_eta: float = 3.0,
         confidence_head_alpha: float = 0.0,
         l1_chunk_size: int = 0,
+        loss_chunk_size: int = 0,
         distribution_loss_impl: str = "auto",
         ce_target_source: str = _CE_TARGET_SOURCE_LABELS,
         confidence_target_mode: str = "greedy",
@@ -153,6 +155,9 @@ class DSparkTrainingModel(DFlashTrainingModel):
         self.lk_loss_alpha = float(lk_loss_alpha)
         self.confidence_head_alpha = float(confidence_head_alpha)
         self.l1_chunk_size = int(l1_chunk_size or 0)
+        self.loss_chunk_size = int(loss_chunk_size)
+        if self.loss_chunk_size < 0:
+            raise ValueError("DSpark loss_chunk_size must be nonnegative")
         self.distribution_loss_impl = str(distribution_loss_impl).lower()
         if self.distribution_loss_impl not in {"auto", "fused", "eager"}:
             raise ValueError(
@@ -589,6 +594,45 @@ class DSparkTrainingModel(DFlashTrainingModel):
             target_last_hidden_states, label_indices, block_keep_mask
         )
 
+    def _full_vocab_ce_chunk(self, hidden, prev, targets, weight, use_fused):
+        logits = F.linear(hidden, weight)
+        bias = self._markov_bias_for_active(
+            active_hidden=hidden, active_prev_tokens=prev, restricted_vocab=None
+        )
+        if bias is not None:
+            logits = logits + bias
+        losses = (
+            fused_label_cross_entropy(logits, targets)
+            if use_fused
+            else F.nll_loss(
+                F.log_softmax(logits.float(), dim=-1), targets, reduction="none"
+            )
+        )
+        with torch.no_grad():
+            predicted = logits.argmax(-1)
+            top = logits.topk(min(5, logits.size(-1)), dim=-1).indices
+        return losses, predicted, top
+
+    def _chunked_full_vocab_ce(self, hidden, prev, targets, weight, use_fused):
+        outputs = []
+        for start in range(0, hidden.size(0), self.loss_chunk_size):
+            end = start + self.loss_chunk_size
+            args = (
+                hidden[start:end],
+                prev[start:end],
+                targets[start:end],
+                weight,
+                use_fused,
+            )
+            if self.training and torch.is_grad_enabled():
+                output = checkpoint(
+                    self._full_vocab_ce_chunk, *args, use_reentrant=False
+                )
+            else:
+                output = self._full_vocab_ce_chunk(*args)
+            outputs.append(output)
+        return tuple(torch.cat(parts) for parts in zip(*outputs, strict=True))
+
     def _compute_distribution_losses_for_active(
         self,
         *,
@@ -602,6 +646,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
         active_draft_log_probs: Optional[torch.Tensor] = None,
         active_target_logits: Optional[torch.Tensor] = None,
         preselected_lk_weight: Optional[torch.Tensor] = None,
+        _checkpoint_chunks: bool = True,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -687,7 +732,72 @@ class DSparkTrainingModel(DFlashTrainingModel):
                     f"{expected_shape}, got {tuple(tensor.shape)}"
                 )
 
+        if self.loss_chunk_size > 0 and _checkpoint_chunks:
+            common = dict(
+                lm_head_weight=lm_head_weight,
+                use_fused=use_fused,
+                preselected_lk_weight=preselected_lk_weight,
+                _checkpoint_chunks=False,
+            )
+            tensors = dict(
+                active_hidden=active_hidden,
+                active_prev_tokens=active_prev_tokens,
+                active_target_hidden=active_target_hidden,
+                active_weights=active_weights,
+                active_draft_logits=active_draft_logits,
+                active_draft_log_probs=active_draft_log_probs,
+                active_target_logits=active_target_logits,
+            )
+            if (
+                self.lk_loss_alpha > 0
+                and self.lk_loss_type == "adaptive_hybrid"
+                and preselected_lk_weight is None
+            ):
+                # The adaptive weight belongs to the whole batch, never a chunk.
+                with torch.no_grad():
+                    stats = self._compute_distribution_losses_for_active(
+                        **tensors, **common
+                    )[-1]
+                    common["preselected_lk_weight"] = stats["kl_weight_sum"] / stats[
+                        "count"
+                    ].clamp_min(1.0)
+            sums = None
+            diagnostics = None
+            for start in range(0, active_count, self.loss_chunk_size):
+                end = start + self.loss_chunk_size
+                kwargs = {
+                    key: value[start:end] if value is not None else None
+                    for key, value in tensors.items()
+                }
+                if self.training and torch.is_grad_enabled():
+                    result = checkpoint(
+                        self._compute_distribution_losses_for_active,
+                        **kwargs,
+                        **common,
+                        use_reentrant=False,
+                    )
+                else:
+                    result = self._compute_distribution_losses_for_active(
+                        **kwargs, **common
+                    )
+                sums = (
+                    list(result[:-1])
+                    if sums is None
+                    else [a + b for a, b in zip(sums, result[:-1], strict=True)]
+                )
+                diagnostics = (
+                    result[-1]
+                    if diagnostics is None
+                    else {
+                        key: diagnostics[key] + value
+                        for key, value in result[-1].items()
+                    }
+                )
+            return (*sums, diagnostics)
+
         chunk_size = self.l1_chunk_size if self.l1_chunk_size > 0 else active_count
+        if self.loss_chunk_size > 0:
+            chunk_size = min(chunk_size, self.loss_chunk_size)
         for start in range(0, active_count, chunk_size):
             end = min(start + chunk_size, active_count)
             hidden_chunk = active_hidden[start:end]
@@ -977,12 +1087,8 @@ class DSparkTrainingModel(DFlashTrainingModel):
             anchor_positions, seq_len
         )
         if getattr(self.draft_model.config, "draft_attn", None) == "mamba2_block":
-            if document_ids is not None or getattr(
-                self, "response_window_sampling", False
-            ):
-                raise ValueError(
-                    "mamba2_block requires unpacked data without response windows"
-                )
+            if getattr(self, "response_window_sampling", False):
+                raise ValueError("mamba2_block does not support response windows")
             if self.block_size != self.draft_model.config.block_size:
                 raise ValueError("mamba2_block block_size must match checkpoint")
             return self.draft_model(
@@ -991,7 +1097,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 draft_position_ids=draft_position_ids,
                 context_position_ids=context_position_ids,
                 noise_embedding=noise_embedding,
-                block_layout=(anchor_positions, block_keep_mask),
+                block_layout=(anchor_positions, block_keep_mask, document_ids),
             )
         windows = _resolve_sliding_windows(self.draft_model.config)
         if getattr(self, "response_window_sampling", False):
@@ -1288,6 +1394,14 @@ class DSparkTrainingModel(DFlashTrainingModel):
         confidence_pred_sum = torch.zeros((), dtype=torch.float32, device=device)
         active_logits = None
         active_log_probs = None
+        chunked_predictions = None
+        chunked_top_tokens = None
+        chunked_full_vocab = (
+            self.loss_chunk_size > 0
+            and self.loss_mode == "full_vocab"
+            and self.vat_objective is None
+            and self.opd_objective is None
+        )
         restricted_vocab = None
         use_fused_loss = self._use_fused_distribution_loss(device)
         vat_loss = flat_hidden[:0].sum()
@@ -1384,10 +1498,20 @@ class DSparkTrainingModel(DFlashTrainingModel):
                         "DSpark target_argmax CE requires target_last_hidden_states"
                     )
                 with torch.no_grad():
-                    active_target_logits = F.linear(
-                        active_target_hidden, lm_head_weight
-                    )
-                    ce_targets = active_target_logits.argmax(dim=-1)
+                    if chunked_full_vocab:
+                        ce_targets = torch.cat(
+                            [
+                                F.linear(chunk, lm_head_weight).argmax(dim=-1)
+                                for chunk in active_target_hidden.split(
+                                    self.loss_chunk_size
+                                )
+                            ]
+                        )
+                    else:
+                        active_target_logits = F.linear(
+                            active_target_hidden, lm_head_weight
+                        )
+                        ce_targets = active_target_logits.argmax(dim=-1)
                     # Align the accuracy/acceptance diagnostics with the training
                     # objective: measure draft argmax against the TARGET model's
                     # argmax (the real speculative acceptance reference) rather
@@ -1427,6 +1551,16 @@ class DSparkTrainingModel(DFlashTrainingModel):
                     if use_fused_loss
                     else F.cross_entropy(
                         active_logits, active_ce_targets, reduction="none"
+                    )
+                )
+            elif chunked_full_vocab:
+                active_loss, chunked_predictions, chunked_top_tokens = (
+                    self._chunked_full_vocab_ce(
+                        active_hidden,
+                        active_prev_tokens,
+                        ce_targets,
+                        lm_head_weight,
+                        use_fused_loss,
                     )
                 )
             else:
@@ -1519,7 +1653,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
                     # Full-vocab CE already normalizes the complete LM head and Markov
                     # bias. Restricted/sampled CE must rebuild full-vocab probabilities
                     # for the L1 and confidence targets inside the loss helper.
-                    if restricted_vocab is None:
+                    if restricted_vocab is None and not chunked_full_vocab:
                         if use_fused_loss:
                             reusable_draft_logits = (
                                 active_logits
@@ -1680,8 +1814,13 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 dtype=torch.float32,
                 device=device,
             )
-            if active_logits is not None and active_targets.numel() > 0:
-                if restricted_vocab is not None:
+            if (
+                active_logits is not None or chunked_predictions is not None
+            ) and active_targets.numel() > 0:
+                if chunked_predictions is not None:
+                    pred_tokens = chunked_predictions
+                    top_tokens = chunked_top_tokens
+                elif restricted_vocab is not None:
                     pred_local = active_logits.argmax(dim=-1)
                     pred_tokens = restricted_vocab[pred_local]
                     topk = min(5, int(restricted_vocab.numel()))
@@ -2293,6 +2432,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
                 training_cfg.get("dspark_confidence_loss_alpha", 0.0)
             ),
             l1_chunk_size=int(training_cfg.get("dspark_l1_chunk_size", 0)),
+            loss_chunk_size=int(training_cfg.get("dspark_loss_chunk_size", 256)),
             response_window_sampling=bool(
                 training_cfg.get("dspark_response_window_sampling", False)
             ),

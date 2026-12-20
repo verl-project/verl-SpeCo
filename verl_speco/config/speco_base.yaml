@@ -579,6 +579,9 @@ actor_rollout_ref:
         dspark_lk_loss_type: alpha
         dspark_lk_hybrid_eta: 3.0
         dspark_l1_chunk_size: 0
+        # Execution-only row limit for full-vocabulary CE/Markov/distribution
+        # losses. Recompute chunks in backward; zero selects the reference path.
+        dspark_loss_chunk_size: 256
         dspark_debug_log: false
         dspark_debug_log_first_n: 2
         dspark_debug_log_interval: 100

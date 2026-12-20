@@ -125,8 +125,7 @@ def test_training_reload(tmp_path):
     torch.manual_seed(4)
     model = wrap_mla_draft(DSparkDraftModel(config()))
     data = mla_training_inputs()
-    with pytest.raises(ValueError, match="unpacked"):
-        model(**data, document_ids=torch.zeros_like(data["input_ids"]))
+    model(**data, document_ids=torch.zeros_like(data["input_ids"]))
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.001)
     model(**data)[0].backward()
     optimizer.step()
@@ -191,12 +190,15 @@ def test_bfloat16_long_gap():
     )
 
 
-def _worker(rank, port, results):
+def _worker(rank, port, results, packed=False):
     torch.set_num_threads(1)
     with gloo_process_group(rank, f"tcp://127.0.0.1:{port}", timeout=90):
         torch.manual_seed(23)
         raw = wrap_mla_draft(DSparkDraftModel(config()))
         ref = deepcopy(raw)
+        if packed:
+            raw.loss_chunk_size = 3
+            ref.draft_model.mamba_gradient_checkpointing = False
         ddp = torch.nn.parallel.DistributedDataParallel(raw, broadcast_buffers=False)
         optimizers = [torch.optim.SGD(m.parameters(), lr=0.01) for m in (ddp, ref)]
         for step in range(2):
@@ -211,6 +213,9 @@ def _worker(rank, port, results):
             for key in ["input_ids", "loss_mask", "target_last_hidden_states"]:
                 data[key] = data[key].repeat_interleave(2, 0)
             data["hidden_states_list"] = [torch.randn(2, 9, 8)]
+            if packed:
+                data["document_ids"] = torch.tensor([[0] * 4 + [1] * 5] * 2)
+                data["preselected_anchor_positions"] = torch.tensor([[1, 5]] * 2)
             ref(**data)[0].backward()
             local = {
                 k: v[rank : rank + 1]
@@ -235,7 +240,8 @@ def _worker(rank, port, results):
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="Gloo unavailable")
-def test_two_rank_dspark():
+@pytest.mark.parametrize("packed", [False, True])
+def test_two_rank_dspark(packed):
     assert sorted(
-        collect_gloo_workers(_worker, lambda r, p, q: (r, p, q), timeout=160)
+        collect_gloo_workers(_worker, lambda r, p, q: (r, p, q, packed), timeout=160)
     ) == [(0, 2), (1, 2)]
