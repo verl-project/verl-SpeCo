@@ -2894,6 +2894,19 @@ class DrafterBaseTrainer:
             import torch.distributed.checkpoint as dcp
             from verl_speco.trainer.auxiliary_state import DrafterAuxiliaryState
 
+            if is_ddp_wrapped(self.model) and not self.optimizer.state:
+                from torch.distributed.checkpoint.state_dict import (
+                    get_optimizer_state_dict,
+                )
+
+                # DCP needs tensors in its template to restore lazy moments.
+                # Initialize slots through the public API on the plain module.
+                get_optimizer_state_dict(
+                    self.model.module,
+                    self.optimizer,
+                    options=_DrafterOptimizerState._options(),
+                )
+
             auxiliary = DrafterAuxiliaryState(self.model)
             if auxiliary.state_dict():
                 if not metadata["optimizer"].get("auxiliary_model", False):
