@@ -1,6 +1,6 @@
 # verl-SpeCo Usage Guide
 
-Last updated: 11/28/2026
+Last updated: 12/19/2026
 
 Use the version and runtime guidance below to install SpeCo and run online co-training or standalone drafter training. For the project overview and architecture, see the [README](../README.md).
 
@@ -286,6 +286,50 @@ assistant layouts, and sliding-window-aware training are Phase 2 work; do not
 enable those options with this overlay yet. Online drafter training requires
 actor old-logprob inference, so it rejects
 `algorithm.rollout_correction.bypass_mode=true`.
+
+#### V1 async modes and partial rollout
+
+V1 `colocate_async` and `separate_async` use verl's
+`FullyAsyncLLMServerClient` and therefore partial rollout: when a weight
+synchronization or async switch aborts an in-flight request, completed tokens
+are retained and the unfinished trajectory is retried from the accumulated
+prefix. A resumed trajectory can span multiple model versions. `sync` has no
+partial rollout.
+
+The legacy `verl.experimental.one_step_off_policy` trainer is not supported.
+It has moved to `verl-recipe` (pinned to verl v0.9.1 with the V0 trainer), uses
+the non-resuming `LLMServerClient`, and SpeCo provides no entrypoint or trainer
+adapter for `OneStepOffRayTrainer`. Do not expect `--config-name=speco_trainer`
+or a V1 `trainer_mode` to select it.
+
+Draft-OPD supports both V1 async modes:
+
+- Each abort/resume segment is treated as an additional turn. Empty aborts
+  contribute no trace; nonempty turns must match the returned tokens and final
+  trajectory prefix digest.
+- Samples whose oldest token-producing segment exceeds
+  `drafter_opd.max_policy_staleness` or `drafter_opd.max_drafter_staleness`
+  (both default `0`) are excluded from collection and counted; replay checks
+  both limits again against current versions. With a zero drafter limit,
+  configure publication on every training cycle. The async Draft-OPD examples
+  set `MAX_POLICY_STALENESS=1` by default.
+- Track `opd/stale_samples_skipped_policy`, `opd/stale_samples_skipped_drafter`,
+  `opd/policy_lag_max`, `opd/drafter_lag_max`, and `opd/mixed_revision_turns`.
+- Draft-OPD async rejects
+  `trainer.v1.separate_async.hybrid_rollout.enable_switch=true`, Bubble Time,
+  `drafter_convergence_freeze`, multi-output agent loops, non-vLLM backends, and
+  `packing.enable=true`. SpecOPD and V1 Bubble Time remain sync-only.
+- CPU contract tests cover segment merging, abort/resume traces, staleness
+  gating, and revision publication. Distributed GPU smoke validation of async
+  sample retention and revision boundaries is still required.
+
+For V1 vLLM rollout hidden-state capture, partial rollout must not be expected
+to stitch a pre-abort prefix: an aborted segment is skipped, and a resumed
+segment captures only the suffix relative to its augmented prompt. Misaligned
+samples are rejected and counted as `drafter/rejected_response_mismatch` rather
+than trained on; only a zero-token abort aligns naturally. See
+[drafter_opd_gpu_implementation.md](drafter_opd_gpu_implementation.md) for the
+Draft-OPD async implementation contract.
 
 #### vLLM rollout hidden-state collection
 
