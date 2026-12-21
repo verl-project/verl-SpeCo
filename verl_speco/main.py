@@ -27,6 +27,8 @@ import os
 
 import hydra
 
+logger = logging.getLogger(__name__)
+
 
 def drafter_diagnostic_env() -> dict[str, str]:
     """Explicitly propagate opt-in diagnostics to the Ray actor tree."""
@@ -420,12 +422,16 @@ def _forward_rl_insight_worker_env(config) -> None:
 def run(config) -> None:
     """Resolve SPECO/verl compatibility, device and the task-runner dispatch."""
 
+    from omegaconf import OmegaConf
     from verl.trainer import main_ppo
     from verl.utils.device import auto_set_device
 
-    from verl_speco.integration.compat import check_compatible_verl, has_only_v1_runner
+    from verl_speco.integration.compat import (
+        check_compatible_verl,
+        resolve_task_runner_api,
+        validate_v1_sync_trainer_api,
+    )
 
-    check_compatible_verl()
     auto_set_device(config)
     migrate_legacy_reward_impl = getattr(main_ppo, "migrate_legacy_reward_impl", None)
     if migrate_legacy_reward_impl is not None:
@@ -434,23 +440,26 @@ def run(config) -> None:
         config = migrate_legacy_reward_impl(config)
 
     bypass = should_bypass_speco(config)
-    if has_only_v1_runner(main_ppo):
-        from omegaconf import OmegaConf
+    # An explicit native V1 recipe does not need an importable V0 shim.
+    use_v1 = _config_get(config, "trainer", "use_v1", default=False)
+    native_v1 = (
+        bypass and use_v1 and getattr(main_ppo, "TaskRunnerV1", None) is not None
+    )
+    if not bypass:
+        check_compatible_verl()
+    runner_api = None if native_v1 else resolve_task_runner_api(main_ppo)
+    v1_only = runner_api == "v1-only"
+    runs_v1 = native_v1 or v1_only or (runner_api == "0.9" and use_v1)
+    if not bypass:
+        from verl_speco.specopd_config import validate_specopd_runner
 
+        validate_specopd_runner(config, runner_api)
+    if native_v1 or v1_only:
         if not bypass:
-            from verl_speco.specopd_config import (
-                spec_opd_enabled,
-                specopd_training_config,
-            )
             from verl_speco.trainer.v1.training_config import (
                 validate_v1_training_config,
             )
 
-            if spec_opd_enabled(specopd_training_config(config)):
-                raise ValueError(
-                    "SpecOPD on V1-only verl is unsupported; use release/v0.9.0 "
-                    "with trainer.use_v1=true and trainer.v1.trainer_mode=sync"
-                )
             validate_v1_training_config(config)
 
         # Older recipes explicitly disable both. run_ppo reads the queue flag
@@ -458,11 +467,21 @@ def run(config) -> None:
         if _config_get(config, "trainer", "use_v1") is False or (
             _config_get(config, "transfer_queue", "enable") is False
         ):
-            logging.getLogger(__name__).warning(
-                "Detected V1-only verl; enabling trainer.use_v1 and transfer_queue.enable before Ray initialization"
+            logger.warning(
+                "Enabling trainer.use_v1 and transfer_queue.enable before Ray initialization for the V1 runner"
             )
         OmegaConf.update(config, "trainer.use_v1", True, force_add=True)
         OmegaConf.update(config, "transfer_queue.enable", True, force_add=True)
+
+    if runs_v1 and _config_get(config, "transfer_queue", "enable"):
+        # verl 0.9 writes this key directly into the Ray runtime environment.
+        # Declare it before run_ppo so the write is valid under OmegaConf struct mode.
+        env_path = "ray_kwargs.ray_init.runtime_env.env_vars"
+        env_vars = OmegaConf.select(config, env_path) or {}
+        if "TRANSFER_QUEUE_ENABLE" not in env_vars:
+            OmegaConf.update(
+                config, f"{env_path}.TRANSFER_QUEUE_ENABLE", "1", force_add=True
+            )
 
     if bypass:
         # Native verl path: keep SPECO runtime/compat patches unloaded so the
@@ -489,6 +508,15 @@ def run(config) -> None:
             main_ppo.run_ppo(config)
         return
 
+    if runs_v1:
+        from verl_speco.trainer.v1.factory import normalize_v1_trainer_mode
+
+        trainer_mode = str(
+            _config_get(config, "trainer", "v1", "trainer_mode", default="sync")
+        )
+        if normalize_v1_trainer_mode(trainer_mode) == "sync":
+            validate_v1_sync_trainer_api()
+
     actor_trim_env = configure_actor_presync_cache_runtime_env(config)
     if actor_trim_env.get("SPECO_ACTOR_PRESYNC_CACHE_TRIM") == "1":
         strategy = _config_get(config, "actor_rollout_ref", "actor", "strategy")
@@ -499,8 +527,13 @@ def run(config) -> None:
 
     import ray
 
-    from verl_speco.integration.task_runner import SpecoTaskRunner
+    from verl_speco.integration.task_runner import (
+        SpecoTaskRunner,
+        validate_legacy_task_runner_api,
+    )
 
+    if not runs_v1:
+        validate_legacy_task_runner_api()
     _forward_rl_insight_worker_env(config)
     configure_reference_run(config)
     configure_phase_diagnostic_runtime_env(config)
