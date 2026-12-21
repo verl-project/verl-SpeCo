@@ -698,7 +698,7 @@ class _ChunkedFusedVocabLossFn(torch.autograd.Function):
         d_markov_in = row_buffer(markov_in, needs_markov_in_grad)
         d_w2 = (
             torch.zeros(mw2.shape, device=device, dtype=torch.float32)
-            if needs_markov_w2_grad and needs_any_grad
+            if (needs_markov_w2_grad and needs_any_grad and mw2 is not None)
             else None
         )
         step_chunk = max(1, int(chunk_size))

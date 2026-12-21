@@ -1251,11 +1251,17 @@ class DSparkTrainingModel(DFlashTrainingModel):
         anchor_ids = torch.gather(
             input_ids, 1, anchor_positions.clamp(0, max(seq_len - 1, 0))
         )
+        config = getattr(self, "config", None)
+        anchor_vocab_size = (
+            int(config.vocab_size)
+            if config is not None and getattr(config, "vocab_size", None) is not None
+            else lm_head_weight.size(0)
+        )
         block_keep_mask = (
             block_keep_mask
             & (anchor_positions < seq_len)
             & (anchor_ids >= 0)
-            & (anchor_ids < self.config.vocab_size)
+            & (anchor_ids < anchor_vocab_size)
         )
         n_blocks = anchor_positions.shape[1]
         draft_hidden = self._forward_anchor_blocks(
