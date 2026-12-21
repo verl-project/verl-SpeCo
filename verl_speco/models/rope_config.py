@@ -70,11 +70,12 @@ def _canonical_scaling_type(mapping: Mapping[str, Any]) -> str | None:
     values = [value for value in values if value is not None]
     if not values:
         return None
-    if any(value == "mrope" for value in values):
+    non_default = [value for value in values if value != "default"]
+    non_mrope = [value for value in non_default if value != "mrope"]
+    if non_mrope:
+        return non_mrope[0]
+    if "mrope" in non_default:
         return "mrope"
-    for value in values:
-        if value != "default":
-            return value
     return values[0]
 
 
@@ -110,11 +111,13 @@ def _scaling_from_parameters(parameters: Any) -> dict[str, Any] | None:
         return None
     # transformers v5 stores the scaling type alongside rope_theta. A block that
     # only carries rope_theta is a base-only config, not a scaling mode.
-    canonical: str | None
-    if any(key in mapping for key in ("mrope_section", "mrope_interleaved")):
+    canonical = _canonical_scaling_type(mapping)
+    if any(
+        key in mapping for key in ("mrope_section", "mrope_interleaved")
+    ) and canonical in (None, "default"):
+        # mRoPE markers identify the positional scheme, but must not discard an
+        # explicit non-default scaling type (for example YaRN + mRoPE).
         canonical = "mrope"
-    else:
-        canonical = _canonical_scaling_type(mapping)
     if canonical is None:
         return None
     result = dict(mapping)
@@ -192,6 +195,18 @@ def _contains_mrope(value: Any) -> bool:
     return False
 
 
+def _selected_rope_mapping(source: Any) -> Mapping[str, Any] | None:
+    for field in ("rope_parameters", "rope_scaling"):
+        candidate = _as_mapping(_select_layer_type(_lookup(source, field)))
+        if candidate is None or not candidate:
+            continue
+        if _scaling_from_parameters(candidate) is not None or _contains_mrope(
+            candidate
+        ):
+            return candidate
+    return None
+
+
 def is_mrope_config(source: Any) -> bool:
     """Return whether the selected RoPE layer configuration is mRoPE.
 
@@ -200,9 +215,9 @@ def is_mrope_config(source: Any) -> bool:
     back to their ``text_config``.
     """
 
-    scaling = _resolve_scaling(source)
-    if scaling is not None:
-        return scaling.get("rope_type") == "mrope"
+    selected = _selected_rope_mapping(source)
+    if selected is not None:
+        return _contains_mrope(selected)
     text_config = _lookup(source, "text_config")
     return (
         text_config is not None
@@ -274,6 +289,9 @@ def strip_mrope_config(config: dict[str, Any]) -> dict[str, Any]:
         flattened = dict(selected_scaling)
         for key in ("mrope_section", "mrope_interleaved"):
             flattened.pop(key, None)
+        for key in ("type", "scaling_type"):
+            if _normalize_scaling_type(flattened.get(key)) == "mrope":
+                flattened.pop(key, None)
         if base is not None:
             flattened["rope_theta"] = float(base)
         config["rope_parameters"] = flattened

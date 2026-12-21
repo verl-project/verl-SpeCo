@@ -220,6 +220,7 @@ def _normalize_eagle3_rope_fields(config: dict) -> dict:
     versions accept.
     """
 
+    strip_mrope_config(config)
     base, scaling = resolve_rope_config(config)
     base = float(base)
     scaling = dict(scaling or {})

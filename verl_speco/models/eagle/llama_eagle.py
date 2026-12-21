@@ -772,7 +772,6 @@ class LlamaAttention(nn.Module):
                 self.head_dim,
                 max_position_embeddings=self.max_position_embeddings,
                 base=base,
-                scaling_factor=scaling_factor or 1.0,
             )
         elif scaling_type == "yarn":
             if scaling_factor is None:

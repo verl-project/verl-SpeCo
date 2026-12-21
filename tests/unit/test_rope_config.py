@@ -683,6 +683,132 @@ def test_dflash_mrope_scaling_is_not_warned(caplog) -> None:
     assert caplog.text == ""
 
 
+def test_yarn_with_mrope_section_preserves_yarn_scaling() -> None:
+    from verl_speco.models.peagle.configuration_peagle import PeagleConfig
+
+    config = {
+        "rope_parameters": {
+            "rope_type": "yarn",
+            "factor": 4.0,
+            "original_max_position_embeddings": 32768,
+            "mrope_section": [16, 24, 24],
+            "rope_theta": 5_000_000.0,
+        }
+    }
+
+    assert is_mrope_config(config) is True
+    base, scaling = resolve_rope_config(config)
+    assert base == pytest.approx(5_000_000.0)
+    assert scaling["rope_type"] == "yarn"
+    assert scaling["factor"] == pytest.approx(4.0)
+
+    stripped = strip_mrope_config(dict(config))
+    rope_parameters = stripped["rope_parameters"]
+    assert rope_parameters["rope_type"] == "yarn"
+    assert rope_parameters["factor"] == pytest.approx(4.0)
+    assert rope_parameters["original_max_position_embeddings"] == 32768
+    assert rope_parameters["rope_theta"] == pytest.approx(5_000_000.0)
+    assert "mrope_section" not in rope_parameters
+    assert is_mrope_config(stripped) is False
+
+    peagle = PeagleConfig(
+        hidden_size=8,
+        intermediate_size=16,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        num_hidden_layers=1,
+        vocab_size=32,
+        max_position_embeddings=128,
+        **config,
+    )
+    assert peagle.rope_parameters["rope_type"] == "yarn"
+    assert peagle.rope_parameters["factor"] == pytest.approx(4.0)
+    assert "mrope_section" not in peagle.rope_parameters
+
+
+def test_eagle3_from_file_strips_mrope_and_forwards_2d_positions(tmp_path) -> None:
+    import json
+
+    import torch
+
+    from verl_speco.models.auto import AutoDraftModelConfig
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "architectures": ["LlamaForCausalLMEagle3"],
+                "attention_bias": False,
+                "hidden_act": "silu",
+                "hidden_size": 8,
+                "intermediate_size": 16,
+                "max_position_embeddings": 128,
+                "model_type": "llama",
+                "num_attention_heads": 2,
+                "num_hidden_layers": 1,
+                "num_key_value_heads": 2,
+                "pad_token_id": 0,
+                "pretraining_tp": 1,
+                "rms_norm_eps": 1e-6,
+                "tie_word_embeddings": False,
+                "target_hidden_size": 4,
+                "vocab_size": 32,
+                "rope_parameters": {
+                    "rope_type": "default",
+                    "mrope_section": [16, 24, 24],
+                    "rope_theta": 1_000_000.0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = AutoDraftModelConfig.from_file(str(config_path))
+    assert is_mrope_config(loaded) is False
+    assert "mrope_section" not in loaded.rope_parameters
+
+    model = LlamaForCausalLMEagle3(loaded, attention_backend="sdpa").eval()
+    with torch.no_grad():
+        output = model(
+            input_ids=torch.tensor([[1, 2, 3, 4]]),
+            hidden_states=torch.randn(1, 4, 12),
+            loss_mask=torch.ones(1, 4),
+            attention_mask=torch.ones(1, 4, dtype=torch.long),
+            position_ids=torch.arange(4).unsqueeze(0),
+        )
+    assert torch.isfinite(output["logits"][0]).all()
+
+
+def test_llama_attention_mrope_ignores_rope_factor_scaling() -> None:
+    from verl_speco.models.eagle.llama_eagle import (
+        LlamaAttention,
+        LlamaMutiRotaryEmbedding,
+    )
+
+    config = LlamaConfig.from_dict(
+        {
+            "hidden_size": 8,
+            "intermediate_size": 16,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "num_hidden_layers": 1,
+            "vocab_size": 32,
+            "max_position_embeddings": 128,
+            "rope_parameters": {
+                "rope_type": "mrope",
+                "mrope_section": [16, 24, 24],
+                "factor": 4.0,
+                "rope_theta": 1_000_000.0,
+            },
+        }
+    )
+
+    attention = LlamaAttention(config)
+
+    assert isinstance(attention.rotary_emb, LlamaMutiRotaryEmbedding)
+    assert attention.rotary_emb.scaling_factor == pytest.approx(1.0)
+
+
 def test_is_mrope_config_uses_selected_layer_type() -> None:
     full_linear = {
         "rope_parameters": {
