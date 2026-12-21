@@ -840,6 +840,78 @@ def test_resolve_target_text_config_uses_get_text_config() -> None:
     assert resolve_target_text_config({"hidden_size": 8}) == {"hidden_size": 8}
 
 
+def test_eagle_yarn_rope_uses_constructor_defaults_for_missing_optional_params() -> None:
+    from verl_speco.models.eagle.llama_eagle import (
+        LlamaAttention,
+        LlamaYarnRotaryEmbedding,
+    )
+
+    config = LlamaConfig.from_dict(
+        {
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "num_hidden_layers": 1,
+            "vocab_size": 64,
+            "max_position_embeddings": 131072,
+            "rope_parameters": {
+                "rope_type": "yarn",
+                "rope_theta": 1_000_000.0,
+                "factor": 4.0,
+                "original_max_position_embeddings": 32768,
+            },
+        }
+    )
+
+    attention = LlamaAttention(config)
+    rotary = attention.rotary_emb
+
+    assert isinstance(rotary, LlamaYarnRotaryEmbedding)
+    assert rotary.scaling_factor == pytest.approx(4.0)
+    assert rotary.original_max_position_embeddings == 32768
+    assert rotary.beta_fast == 32
+    assert rotary.beta_slow == 1
+    assert rotary.mscale == 1
+    assert rotary.mscale_all_dim == 0
+    assert torch.isfinite(rotary.inv_freq).all()
+    assert torch.isfinite(rotary.cos_cached).all()
+    assert torch.isfinite(rotary.sin_cached).all()
+
+
+def test_eagle_yarn_rope_preserves_explicit_optional_params_including_zero() -> None:
+    from verl_speco.models.eagle.llama_eagle import LlamaAttention
+
+    config = LlamaConfig.from_dict(
+        {
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "num_hidden_layers": 1,
+            "vocab_size": 64,
+            "max_position_embeddings": 1024,
+            "rope_parameters": {
+                "rope_type": "yarn",
+                "rope_theta": 1_000_000.0,
+                "factor": 2.0,
+                "original_max_position_embeddings": 512,
+                "beta_fast": 16.0,
+                "beta_slow": 2.0,
+                "mscale": 1.5,
+                "mscale_all_dim": 0.0,
+            },
+        }
+    )
+
+    rotary = LlamaAttention(config).rotary_emb
+
+    assert rotary.beta_fast == pytest.approx(16.0)
+    assert rotary.beta_slow == pytest.approx(2.0)
+    assert rotary.mscale == pytest.approx(1.5)
+    assert rotary.mscale_all_dim == pytest.approx(0.0)
+
+
 def test_peagle_config_rope_fields_serialization_is_canonical() -> None:
     from verl_speco.models.peagle.configuration_peagle import PeagleConfig
 

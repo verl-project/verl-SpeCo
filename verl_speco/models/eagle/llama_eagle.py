@@ -775,18 +775,27 @@ class LlamaAttention(nn.Module):
                 scaling_factor=scaling_factor or 1.0,
             )
         elif scaling_type == "yarn":
+            if scaling_factor is None:
+                raise ValueError(
+                    "YaRN RoPE scaling requires 'factor' in rope_scaling config."
+                )
+            yarn_kwargs = {}
+            for key in (
+                "original_max_position_embeddings",
+                "beta_fast",
+                "beta_slow",
+                "mscale",
+                "mscale_all_dim",
+            ):
+                value = rope_get(key)
+                if value is not None:
+                    yarn_kwargs[key] = value
             self.rotary_emb = LlamaYarnRotaryEmbedding(
                 self.head_dim,
                 max_position_embeddings=self.max_position_embeddings,
                 base=base,
-                original_max_position_embeddings=rope_get(
-                    "original_max_position_embeddings"
-                ),
                 scaling_factor=scaling_factor,
-                beta_fast=rope_get("beta_fast"),
-                beta_slow=rope_get("beta_slow"),
-                mscale=rope_get("mscale"),
-                mscale_all_dim=rope_get("mscale_all_dim"),
+                **yarn_kwargs,
             )
         else:
             raise ValueError(f"Unknown RoPE scaling type {scaling_type}")
