@@ -295,9 +295,12 @@ def _legacy_optimizer_load_planner():
                             fields.add(path[3])
                 return groups
 
-            if group_schema(self.metadata.planner_data or {}) != group_schema(
-                self.mappings
-            ):
+            if not self.metadata.planner_data:
+                raise ValueError(
+                    "Legacy drafter optimizer checkpoint is missing DCP planner_data; "
+                    "cannot verify optimizer parameter-group compatibility"
+                )
+            if group_schema(self.metadata.planner_data) != group_schema(self.mappings):
                 raise ValueError(
                     "Legacy drafter optimizer checkpoint algorithm or "
                     "parameter-group schema does not match the current optimizer"

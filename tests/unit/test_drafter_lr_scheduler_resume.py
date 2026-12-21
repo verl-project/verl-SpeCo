@@ -298,6 +298,28 @@ def test_legacy_dcp_rejects_different_optimizer_group_schema(tmp_path):
         )
 
 
+def test_legacy_dcp_reports_missing_planner_data(tmp_path, monkeypatch):
+    import torch.distributed.checkpoint as dcp
+
+    from verl_speco.trainer.base_trainer import _legacy_optimizer_load_planner
+
+    parameter = torch.nn.Parameter(torch.ones(2))
+    optimizer = torch.optim.AdamW([parameter], foreach=False, fused=False)
+    checkpoint = tmp_path / "optimizer"
+    dcp.save({"optimizer": optimizer.state_dict()}, checkpoint_id=checkpoint)
+    reader = dcp.FileSystemReader(checkpoint)
+    metadata = reader.read_metadata()
+    metadata.planner_data = None
+    monkeypatch.setattr(reader, "read_metadata", lambda: metadata)
+
+    with pytest.raises(dcp.CheckpointException, match="missing DCP planner_data"):
+        dcp.load(
+            {"optimizer": optimizer.state_dict()},
+            storage_reader=reader,
+            planner=_legacy_optimizer_load_planner(),
+        )
+
+
 def test_standalone_resume_without_scheduler_keeps_configured_base_lr(monkeypatch):
     def restore(trainer):
         trainer.optimizer.param_groups[0]["lr"] = 0.08

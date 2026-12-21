@@ -600,16 +600,27 @@ def _standalone_recipe_across_ranks(training_cfg, target_model_path, world_size)
     return recipe
 
 
-def _validate_resume_training_plan(
-    metadata, optimizer_step: int | None, training_plan: dict[str, Any]
+def _validate_resume_optimizer_step(
+    metadata, optimizer_step: int, *, require_sidecar: bool
 ) -> None:
-    if metadata is None:
-        return
-    saved_step = int(metadata.get("optimizer_step", -1))
-    if optimizer_step is not None and saved_step != optimizer_step:
+    if (
+        metadata is not None
+        and int(metadata.get("optimizer_step", -1)) != optimizer_step
+    ):
         raise ValueError(
             "Standalone resume progress does not match restored optimizer step"
         )
+    if require_sidecar and optimizer_step > 0 and metadata is None:
+        raise ValueError(
+            "Standalone TQ checkpoint restored optimizer state but has no standalone_resume.json"
+        )
+
+
+def _validate_resume_training_plan(metadata, training_plan: dict[str, Any]) -> None:
+    if metadata is None:
+        return
+    # Validate the saved step format before activation, when the actual step is unknown.
+    int(metadata.get("optimizer_step", -1))
     saved_plan = metadata.get("training_plan")
     if (
         isinstance(saved_plan, dict)
@@ -647,7 +658,6 @@ def _validate_resume_training_plan(
 def _load_resume_across_ranks(
     model_path,
     input_path,
-    optimizer_step,
     training_plan,
     world_size,
     *,
@@ -660,18 +670,13 @@ def _load_resume_across_ranks(
         if input_fingerprint is not None:
             load_kwargs["current_fingerprint"] = input_fingerprint
         consumed, metadata = load_standalone_resume(model_path, **load_kwargs)
-        if optimizer_step is not None and optimizer_step > 0 and metadata is None:
-            raise ValueError(
-                "Standalone TQ checkpoint restored optimizer state but has no standalone_resume.json"
-            )
-        _validate_resume_training_plan(metadata, optimizer_step, training_plan)
+        _validate_resume_training_plan(metadata, training_plan)
         digest = hashlib.sha256()
         for sequence_no in sorted(consumed):
             digest.update(f"{sequence_no},".encode("ascii"))
         local = {
             "error": None,
             "progress": digest.hexdigest(),
-            "step": optimizer_step,
             "metadata": hashlib.sha256(
                 json.dumps(metadata, sort_keys=True).encode("utf-8")
             ).hexdigest(),
@@ -1303,7 +1308,6 @@ async def _run_standalone_draft_training_async(
             consumed_sequence_nos, resume_metadata = _load_resume_across_ranks(
                 drafter_cfg.get("model_path"),
                 resume_input_path,
-                None,
                 trainer._standalone_training_plan,
                 world_size,
                 input_fingerprint=resume_input_fingerprint,
@@ -1331,20 +1335,14 @@ async def _run_standalone_draft_training_async(
         last_saved_step = optimizer_step
         if resume_enabled:
             error = None
-            if (
-                resume_metadata is not None
-                and int(resume_metadata.get("optimizer_step", -1))
-                != initial_optimizer_step
-            ):
-                error = (
-                    "Standalone resume progress does not match restored optimizer step"
+            try:
+                _validate_resume_optimizer_step(
+                    resume_metadata,
+                    initial_optimizer_step,
+                    require_sidecar=feature_store_type in {"tq", "ray_reference"},
                 )
-            elif (
-                initial_optimizer_step > 0
-                and resume_metadata is None
-                and feature_store_type in {"tq", "ray_reference"}
-            ):
-                error = "Standalone TQ checkpoint restored optimizer state but has no standalone_resume.json"
+            except ValueError as exc:
+                error = str(exc)
             _require_matching_rank_records(
                 {"error": error, "step": initial_optimizer_step},
                 world_size,

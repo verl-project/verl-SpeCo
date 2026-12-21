@@ -1764,11 +1764,11 @@ def test_deterministic_rng_resume_binds_device_type(caplog):
         _standalone_rng_identity(True, SimpleNamespace(type="meta"))
     saved = {"world_size": 2, "deterministic_step_rng": True, "rng_device_type": "cpu"}
     metadata = {"optimizer_step": 4, "training_plan": saved}
-    _validate_resume_training_plan(metadata, 4, dict(saved))
+    _validate_resume_training_plan(metadata, dict(saved))
     with pytest.raises(ValueError, match="training plan changed"):
-        _validate_resume_training_plan(metadata, 4, {**saved, "rng_device_type": "cuda"})
+        _validate_resume_training_plan(metadata, {**saved, "rng_device_type": "cuda"})
     legacy = {key: value for key, value in saved.items() if key != "rng_device_type"}
-    _validate_resume_training_plan({"optimizer_step": 4, "training_plan": legacy}, 4, saved)
+    _validate_resume_training_plan({"optimizer_step": 4, "training_plan": legacy}, saved)
     assert "cannot be verified" in caplog.text
 
 
@@ -1789,51 +1789,98 @@ def test_resume_rank_consensus_reports_failed_or_different_progress(monkeypatch)
     def agree(out, local):
         out[:] = [local, local]
     monkeypatch.setattr(loop.dist, "all_gather_object", agree)
-    assert loop._load_resume_across_ranks("path", None, 3, {"world_size": 2}, 2)[0] == {1, 2}
+    assert loop._load_resume_across_ranks("path", None, {"world_size": 2}, 2)[0] == {1, 2}
     def mismatch(out, local):
         out[:] = [local, {**local, "progress": "different"}]
     monkeypatch.setattr(loop.dist, "all_gather_object", mismatch)
     with pytest.raises(ValueError, match="differs or failed across ranks"):
-        loop._load_resume_across_ranks("path", None, 3, {"world_size": 2}, 2)
+        loop._load_resume_across_ranks("path", None, {"world_size": 2}, 2)
     def different_recipe(out, local):
         out[:] = [local, {**local, "metadata": None}]
     monkeypatch.setattr(loop.dist, "all_gather_object", different_recipe)
     with pytest.raises(ValueError, match="differs or failed across ranks"):
-        loop._load_resume_across_ranks("path", None, None, {"world_size": 2}, 2)
+        loop._load_resume_across_ranks("path", None, {"world_size": 2}, 2)
     def fail(*args, **kwargs):
         raise OSError("missing checkpoint")
     monkeypatch.setattr(loop, "load_standalone_resume", fail)
     monkeypatch.setattr(loop.dist, "all_gather_object", agree)
     with pytest.raises(ValueError, match="missing checkpoint"):
-        loop._load_resume_across_ranks("path", None, 3, {"world_size": 2}, 2)
+        loop._load_resume_across_ranks("path", None, {"world_size": 2}, 2)
 
 
 @pytest.mark.parametrize("field,value", [("lr", 0.02), ("weight_decay", 0.05)])
 def test_file_store_resume_rejects_recipe_changes_before_activation(monkeypatch, field, value):
+    from contextlib import closing
+
     import verl_speco.trainer.draft_training_loop as loop
 
-    config = {"lr": 0.01, "weight_decay": 0.01, "feature_store": {"type": "torch_shard"}}
-    fingerprint = {"sha256": "fingerprint"}
-    metadata = {
-        "optimizer_step": 3,
-        "training_plan": {"recipe": loop._standalone_recipe(config, None)},
+    initial_training = {
+        "lr": 0.01,
+        "weight_decay": 0.01,
+        "feature_store": {"type": "torch_shard", "path": "features"},
+        "mode": "offline",
     }
+    config = OmegaConf.create({
+        "speco": {"draft_training": {}},
+        "actor_rollout_ref": {
+            "model": {"path": "target"},
+            "rollout": {"drafter": {
+                "model_path": "checkpoint",
+                "speculative_algorithm": "EAGLE3",
+                "training": {**initial_training, field: value},
+            }},
+        },
+    })
+    trainer = None
+    fingerprint = {"sha256": "fingerprint"}
+
+    class Trainer:
+        runtime_device = torch.device("cpu")
+
+        def __init__(self, **kwargs):
+            nonlocal trainer
+            trainer = self
+
+        async def activate_training_model(self):
+            pytest.fail("Recipe mismatch must be rejected before activation")
+
+        async def cleanup_training(self, *, clear_data):
+            assert clear_data
 
     def load(path, *, input_path, current_fingerprint):
+        assert path == "checkpoint"
         assert input_path == "features"
         assert current_fingerprint == fingerprint
-        return set(), metadata
+        saved_plan = {
+            **trainer._standalone_training_plan,
+            "recipe": loop._standalone_recipe(initial_training, "target"),
+        }
+        return set(), {"optimizer_step": 3, "training_plan": saved_plan}
 
+    monkeypatch.setattr(loop, "_init_distributed", lambda: (0, 0, 1))
+    monkeypatch.setattr(loop.dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(loop, "get_device_name", lambda: "cpu")
+    for name in (
+        "_verify_live_trainer_topology",
+        "_verify_rollback_checkpoint_across_ranks",
+        "_disable_standalone_sequence_parallel",
+        "_apply_standalone_fsdp_shard_default",
+        "_configure_device",
+        "_build_training_device_mesh",
+        "_assert_standalone_layer_migration",
+        "_acquire_checkpoint_directory_across_ranks",
+    ):
+        monkeypatch.setattr(loop, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(loop, "_build_backend", lambda _: SimpleNamespace())
+    monkeypatch.setattr(loop, "_build_standalone_tracking", lambda *args, **kwargs: [])
+    monkeypatch.setattr(loop, "_sync_standalone_export_error", lambda *args, **kwargs: False)
+    monkeypatch.setattr(loop, "_resolve_input_fingerprint", lambda *args, **kwargs: fingerprint)
+    monkeypatch.setattr(loop, "DrafterBaseTrainer", Trainer)
     monkeypatch.setattr(loop, "load_standalone_resume", load)
-    with pytest.raises(ValueError, match="Standalone resume training plan changed"):
-        loop._load_resume_across_ranks(
-            "checkpoint",
-            "features",
-            None,
-            {"recipe": loop._standalone_recipe({**config, field: value}, None)},
-            1,
-            input_fingerprint=fingerprint,
-        )
+
+    startup = loop._run_standalone_draft_training_async(config)
+    with closing(startup), pytest.raises(ValueError, match="Standalone resume training plan changed"):
+        startup.send(None)
 
 
 def test_new_save_waits_for_previous_finalizer_and_surfaces_error():
