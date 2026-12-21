@@ -157,9 +157,17 @@ def test_unsupported_optimizer_raises() -> None:
 
 
 def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+    import secrets
+
+    for _ in range(100):
+        port = 20000 + secrets.randbelow(10000)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        return int(port)
+    raise RuntimeError("no free non-ephemeral local TCP port available")
 
 
 @contextlib.contextmanager
@@ -203,10 +211,22 @@ def _wrap_fsdp1(use_orig_params: bool):
 
 
 def _fsdp1_supported() -> bool:
-    """Whether this host can construct an FSDP1 module at all."""
+    """Whether this host can construct a multi-rank FSDP1 module at all."""
     import torch.distributed as dist
 
     if not dist.is_available() or not dist.is_gloo_available():
+        return False
+    accelerator_available = bool(torch.cuda.is_available())
+    npu = getattr(torch, "npu", None)
+    if not accelerator_available and npu is not None:
+        try:
+            accelerator_available = bool(npu.is_available())
+        except Exception:  # noqa: BLE001 - mirror _wrap_fsdp1 skip behaviour
+            accelerator_available = False
+    if not accelerator_available:
+        # A single-rank CPU FSDP1 module can be constructed with NO_SHARD, but
+        # the two-rank child always requires a real accelerator. Do not let the
+        # world-size-1 probe disagree with the spawned test.
         return False
     initialized = dist.is_initialized()
     if not initialized:

@@ -35,9 +35,17 @@ WORLD_SIZE = 2
 
 
 def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+    import secrets
+
+    for _ in range(100):
+        port = 20000 + secrets.randbelow(10000)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        return int(port)
+    raise RuntimeError("no free non-ephemeral local TCP port available")
 
 
 def test_save_checkpoint_propagates_slice_failure(tmp_path) -> None:

@@ -27,16 +27,37 @@ def gloo_process_group(rank, rendezvous, *, timeout, world_size=2):
         dist.destroy_process_group()
 
 
+def free_local_port() -> int:
+    """Pick a free local TCP port outside the Linux ephemeral range.
+
+    Binding port 0 and closing the socket before spawning a worker leaves a
+    window where the OS can hand the same port to another process (or an
+    outbound connection), causing intermittent TCPStore ``EADDRINUSE``
+    failures. Randomizing in the non-ephemeral range and verifying each bind
+    removes the collision with ephemeral client sockets while still failing
+    over when a port is occupied.
+    """
+    import secrets
+    import socket
+
+    for _ in range(100):
+        port = 20000 + secrets.randbelow(10000)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        return int(port)
+    raise RuntimeError("no free non-ephemeral local TCP port available")
+
+
 @contextmanager
 def gloo_workers(context, target, arguments, *, count=2, release=None):
-    import socket
     import torch.distributed as dist
 
     if not dist.is_gloo_available():
         pytest.skip("Gloo is unavailable")
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+    port = free_local_port()
     started = []
     try:
         for rank in range(count):

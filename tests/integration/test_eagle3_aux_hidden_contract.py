@@ -570,6 +570,7 @@ def _eagle_empty_rank_worker(rank, port, strategy, ttt_length, results):
 @pytest.mark.parametrize("ttt_length", [1, 2])
 def test_eagle3_empty_supervision_rank_matches_reference(strategy, ttt_length):
     import multiprocessing
+    import secrets
     import socket
 
     torch = pytest.importorskip("torch")
@@ -577,9 +578,16 @@ def test_eagle3_empty_supervision_rank_matches_reference(strategy, ttt_length):
         pytest.skip("Gloo is unavailable")
     context = multiprocessing.get_context("spawn")
     results = context.Queue()
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+    for _ in range(100):
+        port = 20000 + secrets.randbelow(10000)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        break
+    else:
+        raise RuntimeError("no free non-ephemeral local TCP port available")
     processes = [context.Process(target=_eagle_empty_rank_worker,
                                  args=(rank, port, strategy, ttt_length, results)) for rank in range(2)]
     for process in processes:
