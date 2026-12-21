@@ -8,6 +8,7 @@ import array
 import hashlib
 import json
 import math
+import mmap
 import os
 import select
 import socket
@@ -258,7 +259,45 @@ def send_local_frame(connection, fd, descriptor):
         raise RuntimeError("Incomplete local frame send")
 
 
-def receive_local_frame(connection, *, binding, max_bytes, deadline=None):
+def _send_cp_shard(connection, batch, binding, max_bytes):
+    """Copy tensors directly into one sealed mapping, without a bytes payload."""
+    import fcntl
+
+    metadata, layout = {}, {}
+    size = 0
+    for key, value in batch.items():
+        if not torch.is_tensor(value):
+            metadata[key] = value
+            continue
+        size = (size + 63) // 64 * 64
+        layout[key] = (size, str(value.dtype).removeprefix("torch."), list(value.shape))
+        size += value.nbytes
+    if size > max_bytes:
+        raise ValueError("CP shard exceeds host batch budget")
+    descriptor = json.dumps([binding, metadata, layout]).encode()
+    fd = os.memfd_create("speco-cp", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    try:
+        os.ftruncate(fd, size)
+        with mmap.mmap(fd, size) as buffer:
+            for key, (offset, _, _) in layout.items():
+                tensor = batch[key]
+                buffer[offset : offset + tensor.nbytes] = memoryview(
+                    tensor.contiguous().view(torch.uint8).numpy()
+                ).cast("B")
+        fcntl.fcntl(
+            fd,
+            fcntl.F_ADD_SEALS,
+            fcntl.F_SEAL_WRITE
+            | fcntl.F_SEAL_GROW
+            | fcntl.F_SEAL_SHRINK
+            | fcntl.F_SEAL_SEAL,
+        )
+        send_local_frame(connection, fd, descriptor)
+    finally:
+        os.close(fd)
+
+
+def receive_local_frame(connection, *, binding, max_bytes, deadline=None, cp=False):
     """Verify one sealed FD and close every received handle, including on error."""
     _verify_local_socket(connection)
     import fcntl
@@ -296,6 +335,17 @@ def receive_local_frame(connection, *, binding, max_bytes, deadline=None):
             or fcntl.fcntl(fd, fcntl.F_GET_SEALS) & seals != seals
         ):
             raise ValueError("Local frame is not sealed or exceeds its byte limit")
+        if cp:
+            identity, batch, layout = json.loads(data)
+            if identity != binding:
+                raise ValueError("CP shard belongs to another assignment")
+            storage = mmap.mmap(fd, size, access=mmap.ACCESS_COPY)
+            for key, (offset, name, shape) in layout.items():
+                dtype = getattr(torch, name)
+                batch[key] = torch.frombuffer(
+                    storage, dtype=dtype, count=math.prod(shape), offset=offset
+                ).view(shape)
+            return batch
         return _read_mapped_frame(
             fd, data, binding=binding, max_bytes=max_bytes, deadline=deadline
         )
@@ -387,9 +437,9 @@ def _node_process_watch(processes):
 
 
 def serve_node_batches(
-    groups, *, binding, prepare, max_bytes, timeout, peer_processes=None
+    groups, *, binding, prepare, max_bytes, timeout, peer_processes=None, cp=False
 ):
-    """One owner prepares each local assignment and sends only its rank's frame."""
+    """Serve per-rank assignments or the already prepared shards of one CP pack."""
     identity = _binding(binding)
     owner = identity["rank"]
     if (
@@ -400,7 +450,7 @@ def serve_node_batches(
             type(rank) is not int or rank < 0 or not entries
             for rank, entries in groups.items()
         )
-        or not callable(prepare)
+        or (not cp and not callable(prepare))
         or type(max_bytes) is not int
         or max_bytes <= 0
         or isinstance(timeout, bool)
@@ -471,6 +521,9 @@ def serve_node_batches(
                     if failure is not None:
                         connection.send(_NODE_BATCH_ERROR)
                         continue
+                    if cp:
+                        _send_cp_shard(connection, groups[rank], requested, max_bytes)
+                        continue
                     batch, _ = prepare(groups[rank])
                     _remaining_time(deadline)
                     batch.pop("_speco_worker_finished_at", None)
@@ -493,12 +546,16 @@ def serve_node_batches(
         if failure is not None:
             raise failure
         _remaining_time(deadline)
+        if cp:
+            return groups[owner], time.perf_counter() - started
         batch, _ = prepare(groups[owner])
         _remaining_time(deadline)
         return batch, time.perf_counter() - started
 
 
-def receive_node_batch(*, binding, owner_rank, max_bytes, timeout, peer_processes=None):
+def receive_node_batch(
+    *, binding, owner_rank, max_bytes, timeout, peer_processes=None, cp=False
+):
     identity = _binding(binding)
     if (
         type(owner_rank) is not int
@@ -519,11 +576,13 @@ def receive_node_batch(*, binding, owner_rank, max_bytes, timeout, peer_processe
     # Keep the watcher open through connection establishment and frame receipt.
     with _node_process_watch(peer_processes) as wait:
         return _receive_node_batch(
-            identity, owner_rank, max_bytes, deadline, address, wait
+            identity, owner_rank, max_bytes, deadline, address, wait, cp
         )
 
 
-def _receive_node_batch(identity, owner_rank, max_bytes, deadline, address, wait):
+def _receive_node_batch(
+    identity, owner_rank, max_bytes, deadline, address, wait, cp=False
+):
     while True:
         remaining = _remaining_time(deadline)
         connection = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -547,7 +606,7 @@ def _receive_node_batch(identity, owner_rank, max_bytes, deadline, address, wait
         connection.settimeout(_remaining_time(deadline))
         wait(connection, deadline, {owner_rank})
         batch = receive_local_frame(
-            connection, binding=identity, max_bytes=max_bytes, deadline=deadline
+            connection, binding=identity, max_bytes=max_bytes, deadline=deadline, cp=cp
         )
         _remaining_time(deadline)
         return batch, time.perf_counter() - started

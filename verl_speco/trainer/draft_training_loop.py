@@ -955,6 +955,7 @@ async def _run_standalone_draft_training_async(
     draft_config = config.actor_rollout_ref
     drafter_cfg = draft_config.rollout.drafter
     training_cfg = drafter_cfg.training
+    cp_size = training_cfg.get("context_parallel_size", 1)
     if not training_cfg.get("_epoch_pipeline") and (
         training_cfg.get("num_epochs") is not None
         or training_cfg.get("max_packed_tokens") is not None
@@ -1129,6 +1130,9 @@ async def _run_standalone_draft_training_async(
     _apply_standalone_fsdp_shard_default(draft_config)
 
     _configure_device(local_rank)
+    from verl_speco.trainer.context_parallel_group import build_context_parallel_group
+
+    cp_group = build_context_parallel_group(cp_size, rank, world_size)
     backend = _build_backend(draft_config)
     setattr(backend, "enable_standalone_training_metrics", True)
     training_device_mesh = _build_training_device_mesh(draft_config, world_size)
@@ -1150,6 +1154,8 @@ async def _run_standalone_draft_training_async(
         data_parallel_process_group=None,
         backend=backend,
     )
+    trainer.context_parallel_group = cp_group
+    trainer.backend.context_parallel_group = cp_group
     if lease_snapshot_provider is not None:
         trainer._standalone_lease_snapshot_provider = lease_snapshot_provider
     trainer._standalone_resume_format = resume_format
@@ -1614,6 +1620,34 @@ async def _run_standalone_draft_training_async(
                 from verl_speco.trainer.tq_sample_source import TQFeatureDataLoader
 
                 loader_cls = TQFeatureDataLoader
+            cp_options = None
+            if cp_size > 1:
+                from verl_speco.backends.dflash_trainer_backend import (
+                    _resolve_sliding_windows,
+                )
+
+                if (
+                    feature_store_type != "ray_reference"
+                    or not depth
+                    or not tq_cfg.get("consumer_batch_workers", 2)
+                    or node_reference_owner
+                    or owned_windows
+                ):
+                    raise ValueError(
+                        "CP requires process prefetch without node owner or owned windows"
+                    )
+                model = getattr(trainer.model, "module", trainer.model)
+                from verl_speco.trainer.context_parallel_loss import validate_cp_loss_model
+
+                validate_cp_loss_model(model)
+                cp_options = {
+                    "size": cp_size,
+                    "method": training_cfg.get("context_parallel_method", "ulysses"),
+                    "num_anchors": model.num_anchors,
+                    "seed": epoch_pipeline.planner.config.seed,
+                    "windows": _resolve_sliding_windows(model.draft_model.config),
+                    "clip_value": trainer._get_hidden_state_clip_value(),
+                }
             loader = loader_cls(
                 store,
                 batch_size=int(training_cfg.get("batch_size_per_gpu", 4)),
@@ -1635,6 +1669,7 @@ async def _run_standalone_draft_training_async(
                     "reference_command_frame_bytes", 4 * 1024 * 1024
                 ),
                 node_ranks_per_host=node_ranks_per_host,
+                **({"cp_size": cp_size} if cp_options else {}),
                 # References are released only after materialization ACK and
                 # all-rank optimizer success, never in background readers.
                 cleanup_after_load=False,
@@ -1734,6 +1769,7 @@ async def _run_standalone_draft_training_async(
                 tq_prefetch = ReferenceBatchPrefetchIterator(
                     loader,
                     depth,
+                    cp_options=cp_options,
                     workers=batch_workers,
                     prepare_options=prepare_batch.keywords,
                     **prefetch_options,

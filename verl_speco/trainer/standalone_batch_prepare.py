@@ -81,6 +81,129 @@ def prepare_standalone_cpu_batch(
             tags = [failed if tag is exc.tag else tag for tag in tags]
 
 
+def _sample_packed_anchors(batch, block_size, num_anchors, shift, seed):
+    """Match the packed backend's top-k sampling, using a batch-local CPU RNG."""
+    docs = batch["document_ids"][0]
+    mask = batch["loss_mask"][0] > 0
+    length = docs.numel()
+    # DSpark predicts the next token. DFlash scores same-position labels.
+    if not shift and length <= block_size:
+        return docs.new_empty(0)
+    count = length - 1 if shift else length - block_size + 1
+    positions = torch.arange(count)
+    tail = (positions + block_size - 1 + shift).clamp_max(length - 1)
+    valid = mask[:count] & (docs[:count] >= 0) & (docs[:count] == docs[tail])
+    if shift:
+        valid &= mask[1:]
+    scores = torch.rand(count, generator=torch.Generator().manual_seed(seed))
+    scores.masked_fill_(~valid, 2.0)
+    selected = scores.topk(min(count, num_anchors), largest=False).indices
+    return selected[valid[selected]].sort().values
+
+
+@torch.no_grad()
+def prepare_cp_batches(
+    tags,
+    feature_contract,
+    *,
+    size,
+    method,
+    block_size,
+    num_anchors,
+    seed,
+    windows=(None,),
+    clip_value=1.0e4,
+    **options,
+):
+    """Prepare one packed epoch assignment once, returning shards in CP rank order.
+
+    Token metadata and the global anchor table are shared read-only. Hidden rows
+    and aligned teacher targets are owned by each shard. Pin only after splitting.
+    """
+    from verl_speco.backends.target_hidden import gather_aligned_target_hidden
+    from verl_speco.trainer.scheduler.context_parallel import (
+        plan_block_ranges,
+        plan_split_kv_chunks,
+        plan_ulysses_chunks,
+    )
+
+    algorithm = feature_contract.algorithm.upper()
+    if algorithm not in {"DSPARK", "DFLASH", "DFLASH2"}:
+        raise ValueError("CP preparation requires DSpark, DFlash or DFlash2")
+    options.update(packing=True, pin_memory=False, block_size=block_size)
+    batch = prepare_standalone_cpu_batch(tags, feature_contract, **options)
+    hidden = batch.pop("hidden_states")
+    target = batch.pop("target_last_hidden_states", None)
+    if hidden.size(0) != 1:
+        raise ValueError("One CP group requires one packed row")
+    length = hidden.size(1)
+    # Raw files were checked during capture loading. Reduce the packed values
+    # once for clipping and conversion overflow, touching only bad rows again.
+    low, high = torch.aminmax(hidden, dim=-1)
+    peak = torch.maximum(low.abs(), high.abs()).float()
+    bad = ~torch.isfinite(peak)
+    if clip_value is not None and clip_value > 0:
+        bad |= peak > clip_value
+    if bad.any():
+        rows = hidden[bad].nan_to_num_(nan=0, posinf=0, neginf=0)
+        if clip_value is not None and clip_value > 0:
+            rows.clamp_(-clip_value, clip_value)
+        hidden[bad] = rows
+        batch["loss_mask"][bad] = 0
+        batch["attention_mask"][bad] = 0
+
+    shift = int(algorithm == "DSPARK")
+    selected = _sample_packed_anchors(batch, block_size, num_anchors, shift, seed)
+    blocks = plan_block_ranges(num_anchors, size)
+    slots = blocks[-1][1]
+    anchors = torch.zeros(1, slots, dtype=torch.long)
+    anchors[0, : selected.numel()] = selected
+    keep = torch.arange(slots).unsqueeze(0) < selected.numel()
+    if method == "split_kv":
+        docs = batch["document_ids"][0]
+        changes = torch.cat((docs.new_ones(1), docs[1:] != docs[:-1]))
+        starts = changes.nonzero().flatten()
+        doc_starts = starts[torch.searchsorted(starts, anchors, right=True) - 1]
+        chunks = plan_split_kv_chunks(
+            length,
+            size,
+            anchors=anchors,
+            document_starts=doc_starts,
+            keep=keep,
+            block_size=block_size,
+            windows=windows,
+        )
+    else:
+        chunks = [(span,) for span in plan_ulysses_chunks(length, size)]
+
+    shards = []
+    for ranges, (start, end) in zip(chunks, blocks, strict=True):
+        indices = torch.cat([torch.arange(lo, hi) for lo, hi in ranges])
+        padding = indices >= length
+        indices[padding] = -1
+        local = hidden.index_select(1, indices.clamp_min(0))
+        local[:, padding] = 0
+        owned = anchors[:, start:end]
+        active = keep[:, start:end]
+        shard = dict(
+            batch,
+            hidden_states=local,
+            context_indices=indices.unsqueeze(0),
+            global_anchor_positions=anchors,
+            global_anchor_keep_mask=keep,
+            preselected_anchor_positions=owned,
+            preselected_anchor_keep_mask=active,
+            block_start=start,
+        )
+        if target is not None:
+            labels = owned.unsqueeze(-1) + torch.arange(block_size) + shift
+            shard["aligned_target_hidden"] = gather_aligned_target_hidden(
+                target, labels, active
+            )
+        shards.append(shard)
+    return shards
+
+
 @torch.no_grad()
 def _prepare_standalone_cpu_batch(
     tags: Sequence[Mapping[str, Any]],

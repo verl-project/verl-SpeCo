@@ -942,6 +942,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
         block_keep_mask,
         *,
         document_ids=None,
+        cp_layout=None,
     ):
         seq_len = input_ids.shape[1]
         device = input_ids.device
@@ -960,15 +961,37 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 else min(window, DSPARK_RESPONSE_WINDOW_CONTEXT_TOKENS)
                 for window in windows
             ]
-        block_mask, dense_attention_mask = build_dflash_attention_masks(
-            anchor_positions=anchor_positions,
-            block_keep_mask=block_keep_mask,
-            ctx_len=seq_len,
-            block_size=self.block_size,
-            device=device,
-            windows=windows,
-            document_ids=document_ids,
-        )
+        if cp_layout is not None:
+            context_position_ids = cp_layout["context_indices"].clamp_min(0)
+            cp_layout["block_size"] = self.block_size
+            cp_layout["windows"] = windows
+        if cp_layout is not None and cp_layout["method"] == "split_kv":
+            block_mask, dense_attention_mask = None, None
+        elif cp_layout is not None:
+            cp_size = torch.distributed.get_world_size(cp_layout["group"])
+            ctx_len = context_feature.shape[1] * cp_size
+            docs = document_ids
+            if docs is not None and docs.shape[1] < ctx_len:
+                docs = F.pad(docs, (0, ctx_len - docs.shape[1]), value=-1)
+            block_mask, dense_attention_mask = build_dflash_attention_masks(
+                anchor_positions=cp_layout["global_anchor_positions"],
+                block_keep_mask=cp_layout["global_anchor_keep_mask"],
+                ctx_len=ctx_len,
+                block_size=self.block_size,
+                device=device,
+                windows=windows,
+                document_ids=docs,
+            )
+        else:
+            block_mask, dense_attention_mask = build_dflash_attention_masks(
+                anchor_positions=anchor_positions,
+                block_keep_mask=block_keep_mask,
+                ctx_len=seq_len,
+                block_size=self.block_size,
+                device=device,
+                windows=windows,
+                document_ids=document_ids,
+            )
 
         return self.draft_model(
             draft_input_ids=None,
@@ -978,6 +1001,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
             block_mask=block_mask,
             dense_attention_mask=dense_attention_mask,
             noise_embedding=noise_embedding,
+            **({"cp_layout": cp_layout} if cp_layout is not None else {}),
         )
 
     def forward(
@@ -1008,6 +1032,10 @@ class DSparkTrainingModel(DFlashTrainingModel):
         dpace_anchor_count: Optional[torch.Tensor] = None,
         *,
         preselected_selector_scale: Optional[torch.Tensor] = None,
+        cp_aligned_target_hidden: Optional[torch.Tensor] = None,
+        cp_prepared: bool = False,
+        cp_group=None,
+        cp_layout=None,
     ):
         if preselected_selector_scale is not None:
             raise ValueError("Selector loss scaling is only supported by DFlash2")
@@ -1108,6 +1136,9 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 next_token_loss_mask=next_token_loss_mask,
                 context_len=seq_len,
             )
+        elif cp_prepared:
+            anchor_positions = preselected_anchor_positions
+            block_keep_mask = preselected_anchor_keep_mask
         else:
             anchor_positions, block_keep_mask = self._validate_preselected_anchors(
                 preselected_anchor_positions,
@@ -1131,6 +1162,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
             anchor_positions,
             block_keep_mask,
             document_ids=document_ids,
+            **({"cp_layout": cp_layout} if cp_layout is not None else {}),
         ).view(bsz, n_blocks, self.block_size, -1)
 
         label_source_ids = input_ids if uses_aligned_next_tokens else label_ids
@@ -1145,10 +1177,14 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 next_token_loss_mask=next_token_loss_mask,
             )
         )
-        aligned_target_hidden = self._gather_aligned_target_hidden(
-            target_last_hidden_states=target_last_hidden_states,
-            label_indices=label_indices,
-            block_keep_mask=block_keep_mask,
+        aligned_target_hidden = (
+            cp_aligned_target_hidden
+            if cp_prepared
+            else self._gather_aligned_target_hidden(
+                target_last_hidden_states=target_last_hidden_states,
+                label_indices=label_indices,
+                block_keep_mask=block_keep_mask,
+            )
         )
         if target_hidden_is_raw:
             if (
@@ -1622,6 +1658,20 @@ class DSparkTrainingModel(DFlashTrainingModel):
             if self.opd_objective is not None
             else {}
         )
+        if cp_prepared:
+            from verl_speco.trainer.context_parallel_loss import cp_loss_sum
+
+            loss = loss * 0 + cp_loss_sum(
+                (local_ploss_sum, local_l1_sum, local_lk_sum, local_conf_sum),
+                (local_ce_den, local_l1_den, local_lk_den, local_conf_den),
+                (
+                    self.ce_loss_alpha,
+                    self.l1_loss_alpha,
+                    self.lk_loss_alpha,
+                    self.confidence_head_alpha,
+                ),
+                cp_group,
+            )
         loss = loss + vat_loss
         with torch.no_grad():
             flat_eval_mask = eval_mask.reshape(-1)
@@ -2556,6 +2606,28 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
                 anchor_kwargs[key] = batch[key]
         if batch.get("capture_sample_coverage"):
             target_norm_kwargs["capture_sample_coverage"] = True
+        if "context_indices" in batch:
+            anchor_kwargs["cp_prepared"] = True
+            anchor_kwargs["cp_aligned_target_hidden"] = batch.get(
+                "aligned_target_hidden"
+            )
+            anchor_kwargs["cp_group"] = getattr(self, "context_parallel_group", None)
+            anchor_kwargs["cp_layout"] = {
+                key: batch[key]
+                for key in (
+                    "context_indices",
+                    "global_anchor_positions",
+                    "global_anchor_keep_mask",
+                    "block_start",
+                    "document_ids",
+                )
+            }
+            anchor_kwargs["cp_layout"]["group"] = anchor_kwargs["cp_group"]
+            anchor_kwargs["cp_layout"]["method"] = (
+                self.config.rollout.drafter.training.get(
+                    "context_parallel_method", "ulysses"
+                )
+            )
         loss, accuracy, loss_pp, acc_pp, count_pp, diagnostics = model(
             input_ids=batch["input_ids"],
             hidden_states_list=hidden_states_list,
@@ -2578,7 +2650,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
         return {
             "total_local_vloss": torch.tensor(0.0, device=batch["input_ids"].device),
             "total_local_ploss": loss
-            if "preselected_ce_scale" in batch
+            if "preselected_ce_scale" in batch or "context_indices" in batch
             else loss * local_num_tokens,
             "local_num_tokens": local_num_tokens,
             "active_sample_indices": diagnostics.get("active_sample_indices"),

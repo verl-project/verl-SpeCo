@@ -8141,7 +8141,8 @@ class DrafterBaseTrainer:
             for key in ("last_hidden_states", "target_last_hidden_states"):
                 if key in result:
                     targets[key] = result.pop(key)
-        result = self._sanitize_training_batch(result)
+        if "context_indices" not in result:
+            result = self._sanitize_training_batch(result)
         result.update(targets)
         return result
 
@@ -8673,7 +8674,8 @@ class DrafterBaseTrainer:
             global_ploss.detach().float().item()
         )
 
-        denom = global_tokens.clamp(min=1e-6 if history else 1.0)
+        cp_training = getattr(self, "context_parallel_group", None) is not None
+        denom = global_tokens.clamp(min=1e-6 if history or cp_training else 1.0)
         vloss = global_vloss / denom
         ploss = global_ploss / denom
 
@@ -8754,7 +8756,7 @@ class DrafterBaseTrainer:
         if accumulation_steps > 1:
             accumulation_denom = float(
                 self._current_accumulation_valid_tokens
-                if history
+                if history or cp_training
                 else max(self._current_accumulation_valid_tokens, 1)
             )
             for parameter in self.model.parameters():
