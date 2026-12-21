@@ -629,6 +629,60 @@ def test_not_mrope_scaling_type_is_not_misclassified() -> None:
     assert is_mrope_config({"rope_parameters": {"type": "m_rope"}}) is True
 
 
+def test_is_mrope_config_detects_qwen36_mrope_section_without_type() -> None:
+    config = {
+        "rope_parameters": {
+            "rope_type": "default",
+            "mrope_section": [16, 24, 24],
+            "rope_theta": 1_000_000.0,
+        }
+    }
+    assert is_mrope_config(config) is True
+    base, scaling = resolve_rope_config(config)
+    assert base == pytest.approx(1_000_000.0)
+    assert scaling["rope_type"] == "mrope"
+    stripped = strip_mrope_config(dict(config))
+    assert stripped["rope_parameters"] == {
+        "rope_type": "default",
+        "rope_theta": 1_000_000.0,
+    }
+
+
+def test_dflash_mrope_scaling_is_not_warned(caplog) -> None:
+    import logging
+
+    from verl_speco.models.dflash import configuration_dflash
+
+    configs = [
+        {
+            "rope_parameters": {
+                "type": "mrope",
+                "rope_type": "default",
+                "mrope_section": [16, 24, 24],
+                "rope_theta": 1_000_000.0,
+            }
+        },
+        {
+            "rope_parameters": {
+                "rope_type": "default",
+                "mrope_section": [16, 24, 24],
+                "rope_theta": 1_000_000.0,
+            }
+        },
+    ]
+    configuration_dflash._WARNED_ROPE_TYPES.clear()
+    try:
+        with caplog.at_level(logging.WARNING, logger=configuration_dflash.__name__):
+            for config in configs:
+                assert configuration_dflash.resolve_rope_theta(config) == pytest.approx(
+                    1_000_000.0
+                )
+    finally:
+        configuration_dflash._WARNED_ROPE_TYPES.clear()
+
+    assert caplog.text == ""
+
+
 def test_is_mrope_config_uses_selected_layer_type() -> None:
     full_linear = {
         "rope_parameters": {

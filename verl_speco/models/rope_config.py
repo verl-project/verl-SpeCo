@@ -110,11 +110,11 @@ def _scaling_from_parameters(parameters: Any) -> dict[str, Any] | None:
         return None
     # transformers v5 stores the scaling type alongside rope_theta. A block that
     # only carries rope_theta is a base-only config, not a scaling mode.
-    canonical = _canonical_scaling_type(mapping)
-    if canonical is None and any(
-        key in mapping for key in ("mrope_section", "mrope_interleaved")
-    ):
+    canonical: str | None
+    if any(key in mapping for key in ("mrope_section", "mrope_interleaved")):
         canonical = "mrope"
+    else:
+        canonical = _canonical_scaling_type(mapping)
     if canonical is None:
         return None
     result = dict(mapping)

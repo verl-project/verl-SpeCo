@@ -27,8 +27,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_ROPE_THETA = 10000.0
 
-# rope_type values that need no scaling beyond the base.
-_UNSCALED_ROPE_TYPES = frozenset({"default", ""})
+# rope_type values that need no long-context scaling beyond the base. mrope is
+# a multimodal position-encoding structure, not a context-length scaling mode.
+_UNSCALED_ROPE_TYPES = frozenset({"default", "", "mrope"})
 
 # rope_type values already warned about, so a per-layer rotary build does not
 # repeat the same line once per decoder layer.
