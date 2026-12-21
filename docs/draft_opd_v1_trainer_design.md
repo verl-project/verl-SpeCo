@@ -80,7 +80,7 @@ P1 不支持的组合一律在 `_setup` 早期报错，报错信息写明要改�
 
 ### 5.1 配置校验（G1）
 
-在 `_speco_validate_v1_training_config` 中新增 `_speco_validate_v1_drafter_opd_config(config)`，仅当 `training.drafter_opd.enable=true` 时执行。它在 worker 和 rollout server 创建前运行，与已有 Bubble 校验同一位置：
+在 `_speco_validate_v1_training_config` 中新增 `_speco_validate_v1_drafter_opd_config(config)`，仅当 `training.verify_trace.mode` 不为 `off` 时执行（旧写法 `drafter_opd.enable=true` 映射为 `mode=opd`）。它在 worker 和 rollout server 创建前运行，与已有 Bubble 校验同一位置：
 
 | 规则 | 理由 |
 | --- | --- |
@@ -170,7 +170,7 @@ GPU 冒烟：两个新示例各跑 3–5 步，成功标准是 `<算法>/opd/tra
 - **target 滞后** `policy_lag = (global_steps - 1) - min_global_steps`。`min_global_steps` 是上游 tag（`agent_loop_tq.py:216`），表示生成该轨迹最早使用的权重版本。old-logprob 在 sync/colocate_async 使用 step 开始时的 actor，在 separate_async 使用快照槽 0，三者都对应版本 `global_steps - 1`。实现时要用测试固定这个对应关系：V1 sync 下 `policy_lag` 恒为 0。
 - **drafter 滞后** `drafter_lag = 当前 drafter 版本 - min(各段 drafter_revision_min)`。需要先让 serving revision 在普通训练中也有意义：drafter_opd 开启时，在 `_speco_finalize_v1_drafter_publish` 成功发布后调用已有的 `speco_set_serving_drafter_revision`（freeze 路径已经这样做，`speco_mixin.py:304-313`）。某段 `min != max` 时，说明请求中途换了 drafter，按最老 revision（各段 `lo` 的最小值）计算最大滞后，并计入 `opd/mixed_revision_turns`。
 
-新增配置（`training.drafter_opd`）：
+新增配置（现位于 `training.verify_trace`，原 `training.drafter_opd` 为兼容别名）：
 
 ```yaml
 max_policy_staleness: 0     # 允许的 target 滞后；sync 下恒为 0

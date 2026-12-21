@@ -35,6 +35,15 @@ DFlashConfig = dflash_models.DFlashConfig
 DFlashDraftModel = dflash_models.DFlashDraftModel
 
 
+def opd_config(**options):
+    from verl_speco.verify_trace_config import resolve_verify_trace_config
+
+    opd = {key: options.pop(key) for key in ("loss", "first_reject_weight", "chunk_size") if key in options}
+    return resolve_verify_trace_config(
+        {"verify_trace": {"mode": "opd", "capture": True, **options, "opd": opd}}
+    )
+
+
 def _load_saved_state(output_dir):
     """Load a saved drafter state dict from either serialization backend."""
 
@@ -2388,7 +2397,7 @@ def test_drafter_opd_backends_forward_backward(model_type, loss_type, vat, empty
                         mask_token_id=31, markov_rank=4, enable_confidence_head=True)
     model = training_cls(draft_cls(config), block_size=3, num_anchors=2,
                          per_position_loss_weight="vat" if vat else "fixed_exp_decay",
-                         drafter_opd_config={"enable": True, "anchor_planner": "trace", "loss": loss_type})
+                         verify_trace_config=opd_config(anchor_planner="trace", loss=loss_type))
     ids = torch.tensor([[1, 2, 3, 4, 5]])
     plan = torch.full((1, 5, 3), -1)
     if not empty:
@@ -2427,7 +2436,7 @@ def test_drafter_opd_e2e_backends_apply_first_rejection_weight(model_type, vat):
     model = training_cls(
         draft_cls(config), block_size=3, num_anchors=2,
         per_position_loss_weight="vat" if vat else "fixed_exp_decay",
-        drafter_opd_config={"enable": True, "anchor_planner": "trace", "loss": "e2e_tv"},
+        verify_trace_config=opd_config(anchor_planner="trace", loss="e2e_tv"),
     )
     plan = torch.full((1, 5, 3), -1)
     plan[0, 1] = torch.tensor([0, 1, 1])
@@ -2468,7 +2477,7 @@ def test_dflash_opd_zero_weight_prefix_matches_dense_loss_and_gradient(vat, fron
         DFlashDraftModel(config), block_size=4, num_anchors=1,
         front_position_weight=0, front_position_count=front_count,
         per_position_loss_weight="vat" if vat else "fixed_exp_decay",
-        drafter_opd_config={"enable": True, "anchor_planner": "trace", "loss": "e2e_tv"},
+        verify_trace_config=opd_config(anchor_planner="trace", loss="e2e_tv"),
     )
     outputs, tv_losses = [], []
     model.draft_model.register_forward_hook(lambda module, args, output: outputs.append(output))
@@ -2506,7 +2515,7 @@ def test_dflash_opd_zero_weight_prefix_matches_dense_loss_and_gradient(vat, fron
 def test_drafter_opd_trace_survives_feature_store_preprocess_and_batch_padding():
     trainer = _label_packing_trainer()
     training = trainer.config.rollout.drafter.training
-    training["drafter_opd"] = {"enable": True, "capture_verify_trace": True}
+    training["verify_trace"] = {"mode": "opd", "capture": True}
     trainer.model_config.block_size = 7
     training["dspark_block_size"] = 2
     sample = _feature_sample(5, 5)
@@ -2526,7 +2535,7 @@ def test_drafter_opd_trace_survives_feature_store_preprocess_and_batch_padding()
 def test_drafter_opd_requires_full_vocabulary(model_type):
     from verl_speco.backends.drafter_opd import DraftOPDObjective
     with pytest.raises(ValueError, match="requires full_vocab"):
-        DraftOPDObjective({}, layout=model_type, loss_mode="restricted_ce",
+        DraftOPDObjective(opd_config(), layout=model_type, loss_mode="restricted_ce",
                           per_position_loss_weight="fixed_exp_decay")
 
 
@@ -2541,7 +2550,7 @@ def test_dflash_vat_zero_weight_prefix_still_accepts_matches(mixed, front_count)
         DFlashDraftModel(config), block_size=4, num_anchors=1,
         front_position_weight=0., front_position_count=front_count,
         per_position_loss_weight="vat",
-        drafter_opd_config={"enable": mixed, "anchor_planner": "mixed", "loss": "ce"})
+        verify_trace_config=opd_config(anchor_planner="mixed", loss="ce") if mixed else None)
     model._sample_anchor_positions = lambda *args, **kwargs: (
         torch.tensor([[1]]), torch.ones(1, 1, dtype=torch.bool))
     loss, *_rest, metrics = model(

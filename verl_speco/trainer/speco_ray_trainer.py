@@ -5428,6 +5428,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             .strip()
             .upper()
         )
+        from verl_speco.verify_trace_config import resolve_verify_trace_config
+
+        vtc = resolve_verify_trace_config(training_cfg)
         prefix_window = None
         prefix_rows = int(training_cfg.get("oldlogprob_prefix_context_rows", 0))
         if prefix_rows:
@@ -5444,7 +5447,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             if (
                 algorithm != "DSPARK"
                 or not training_cfg.get("dspark_response_window_sampling", False)
-                or training_cfg.get("drafter_opd", {}).get("enable", False)
+                or vtc.needs_trace
                 or training_cfg.get("use_logits", False)
                 or not 0 < prefix_rows <= DSPARK_RESPONSE_WINDOW_CONTEXT_TOKENS
                 or not 0 < block_size <= response_rows
@@ -5481,12 +5484,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         padding_skipped = 0
         non_tensor = getattr(batch, "non_tensor_batch", {}) or {}
         padding_rows = non_tensor.get("_speco_v1_is_padding", [False] * batch_size)
-        opd = training_cfg.get("drafter_opd") or {}
         lag_filters = [
             (
                 axis,
                 non_tensor[f"_speco_opd_{axis}_lag"],
-                opd.get(f"max_{axis}_staleness", 0),
+                getattr(vtc, f"max_{axis}_staleness"),
             )
             for axis in ("policy", "drafter")
             if f"_speco_opd_{axis}_lag" in non_tensor
@@ -5511,7 +5513,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 )
                 response_len = assistant.numel()
                 prefix_offsets = prefix_window.offsets(assistant, block_size)
-            elif training_cfg.get("drafter_opd", {}).get("enable", False):
+            elif vtc.overrides_loss_mask:
                 response_len = int(
                     attention_mask[batch_idx, prompt_width:].detach().sum().item()
                 )
@@ -6102,12 +6104,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 payload_bytes += _speco_ref_meta_nbytes(ref_meta)
             owner = int(owner_rank[batch_idx].item())
             prompt_mask = attention_mask[batch_idx, : prompts.size(1)].bool()
-            opd_enabled = (
-                self._speco_drafter_training_config()
-                .get("drafter_opd", {})
-                .get("enable", False)
-            )
-            if opd_enabled:
+            from verl_speco.verify_trace_config import resolve_verify_trace_config
+
+            vtc = resolve_verify_trace_config(self._speco_drafter_training_config())
+            if vtc.overrides_loss_mask:
                 response_mask = attention_mask[
                     batch_idx, prompts.size(1) : prompts.size(1) + responses.size(1)
                 ].bool()
@@ -6171,20 +6171,21 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             }
             if sample_loss_mask is not None:
                 sample["speco_window_loss_mask"] = sample_loss_mask.unsqueeze(0)
-            if opd_enabled:
+            if vtc.needs_trace:
                 traces = batch.non_tensor_batch.get(TRACE_KEY)
                 if traces is None or traces[batch_idx] is None:
                     request_id = (
                         request_ids[batch_idx] if request_ids is not None else None
                     )
                     raise ValueError(
-                        "Draft-OPD verification trace missing at old-logprob collection "
+                        f"{vtc.label} verification trace missing at old-logprob collection "
                         f"before worker dispatch: step={self.global_steps}, "
                         f"batch_idx={batch_idx}, request_id={request_id}, "
                         f"trace_column_present={traces is not None}. "
                         "Check vLLM scheduler capture and agent-loop trace transport."
                     )
                 sample[TRACE_KEY] = traces[batch_idx]
+            if vtc.overrides_loss_mask:
                 sample["response_mask"] = (
                     response_mask_tensor[batch_idx][response_mask][:response_len]
                     .detach()

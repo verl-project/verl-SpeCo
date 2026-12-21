@@ -91,7 +91,7 @@ def capture(script, extra=()):
 def test_new_v1_launch_composes(backend):
     cfg = capture(ROOT / f"examples/run_qwen3-8b-opd_v1_drafter_{backend}_vllm.sh")
     assert cfg.trainer.use_v1 and cfg.transfer_queue.enable
-    assert cfg.actor_rollout_ref.rollout.drafter.training.drafter_opd.enable
+    assert cfg.actor_rollout_ref.rollout.drafter.training.verify_trace.mode == "opd"
     assert cfg.trainer.v1.sync.parameter_sync_step == 1
 
 
@@ -122,8 +122,8 @@ def test_comparison_reuses_examples_and_composes_both_arms(tmp_path, backend, ma
     first, second = configs.values()
     assert first.data == second.data
     assert first.actor_rollout_ref.actor == second.actor_rollout_ref.actor
-    assert not first.actor_rollout_ref.rollout.drafter.training.drafter_opd.enable
-    assert second.actor_rollout_ref.rollout.drafter.training.drafter_opd.enable
+    assert first.actor_rollout_ref.rollout.drafter.training.verify_trace.mode == "off"
+    assert second.actor_rollout_ref.rollout.drafter.training.verify_trace.mode == "opd"
     assert first.trainer.default_local_dir != second.trainer.default_local_dir
 
 
@@ -186,7 +186,7 @@ def test_new_v1_config_without_shell(backend):
         ROOT / f"examples/run_qwen3-8b-opd_v1_drafter_{backend}_vllm.sh"
     )
     assert cfg.trainer.use_v1 and cfg.transfer_queue.enable
-    assert cfg.actor_rollout_ref.rollout.drafter.training.drafter_opd.enable
+    assert cfg.actor_rollout_ref.rollout.drafter.training.verify_trace.mode == "opd"
 
 
 @pytest.mark.parametrize("backend", ["dflash", "dspark"])
@@ -215,8 +215,8 @@ def test_comparison_configs_without_shell(tmp_path, backend, matched):
     assert first.data == second.data
     assert first.actor_rollout_ref.actor == second.actor_rollout_ref.actor
     assert first.actor_rollout_ref.model.path == args.model
-    assert not first.actor_rollout_ref.rollout.drafter.training.drafter_opd.enable
-    assert second.actor_rollout_ref.rollout.drafter.training.drafter_opd.enable
+    assert first.actor_rollout_ref.rollout.drafter.training.verify_trace.mode == "off"
+    assert second.actor_rollout_ref.rollout.drafter.training.verify_trace.mode == "opd"
 
 
 @pytest.mark.parametrize(
@@ -265,10 +265,10 @@ def test_async_comparison_composes_native_v1_recipe(
     baseline = first.actor_rollout_ref.rollout.drafter.training
     treatment = second.actor_rollout_ref.rollout.drafter.training
     assert first.actor_rollout_ref.rollout.drafter.enable_drafter_training
-    assert not baseline.drafter_opd.enable
+    assert baseline.verify_trace.mode == "off"
     assert baseline[f"{backend}_loss_mode"] == ("full_vocab" if matched or backend == "dflash" else "restricted_ce")
-    assert treatment.drafter_opd.enable and treatment.drafter_opd.capture_verify_trace
-    assert treatment.drafter_opd.max_policy_staleness == 1
+    assert treatment.verify_trace.mode == "opd" and treatment.verify_trace.capture
+    assert treatment.verify_trace.max_policy_staleness == 1
     assert treatment[f"{backend}_loss_mode"] == "full_vocab"
     assert first.trainer.default_local_dir != second.trainer.default_local_dir
 
@@ -280,7 +280,7 @@ def test_new_async_opd_examples_compose_directly(mode, backend):
     assert cfg.trainer.v1.trainer_mode == mode
     assert cfg.transfer_queue.enable and cfg.trainer.use_v1
     training = cfg.actor_rollout_ref.rollout.drafter.training
-    assert training.drafter_opd.enable and training[f"{backend}_loss_mode"] == "full_vocab"
+    assert training.verify_trace.mode == "opd" and training[f"{backend}_loss_mode"] == "full_vocab"
     if mode == "separate_async":
         assert cfg.trainer.n_gpus_per_node == 2
         assert cfg.actor_rollout_ref.rollout.n_gpus_per_node == 2

@@ -430,17 +430,15 @@ async def _speco_worker_run_agent_loop(
 def _speco_merge_agent_loop_traces(worker, output):
     from verl_speco.integration.verify_trace import merge_turn_traces_for_outputs
 
-    from verl_speco.integration.oldlogprob_layer_ids import _get_nested
-
-    opd = (
-        _get_nested(
-            getattr(worker, "config", {}),
-            ("actor_rollout_ref", "rollout", "drafter", "training", "drafter_opd"),
-            {},
-        )
-        or {}
+    from verl_speco.verify_trace_config import (
+        resolve_verify_trace_config,
+        verify_trace_training_config,
     )
-    merge_turn_traces_for_outputs(output, opd_enabled=bool(opd.get("enable", False)))
+
+    vtc = resolve_verify_trace_config(
+        verify_trace_training_config(getattr(worker, "config", {}))
+    )
+    merge_turn_traces_for_outputs(output, opd_enabled=vtc.needs_trace)
 
 
 async def _speco_worker_agent_loop_postprocess(self, output, validate, **kwargs):
@@ -667,7 +665,10 @@ def _configure_speco_agent_loop_manager_instance(manager: Any, worker_cls: Any) 
     if not is_sglang and (
         name != "vllm"
         or not (
-            capture_enabled or has_native_worker or (training or {}).get("drafter_opd")
+            capture_enabled
+            or has_native_worker
+            or (training or {}).get("verify_trace")
+            or (training or {}).get("drafter_opd")
         )
     ):
         return

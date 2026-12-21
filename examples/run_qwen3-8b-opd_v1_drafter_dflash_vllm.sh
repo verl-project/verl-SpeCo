@@ -112,11 +112,11 @@ PYTHONUNBUFFERED=1 python3 -m verl_speco.main --config-name=speco_v1_trainer \
     trainer.save_freq=-1 \
     trainer.test_freq=-1 \
     actor_rollout_ref.rollout.drafter.training.dflash_per_position_loss_weight=fixed_exp_decay \
-    actor_rollout_ref.rollout.drafter.training.drafter_opd.enable=true \
-    actor_rollout_ref.rollout.drafter.training.drafter_opd.capture_verify_trace=true \
-    actor_rollout_ref.rollout.drafter.training.drafter_opd.anchor_planner=mixed \
-    actor_rollout_ref.rollout.drafter.training.drafter_opd.random_anchor_ratio=0.25 \
-    actor_rollout_ref.rollout.drafter.training.drafter_opd.loss=e2e_tv \
+    actor_rollout_ref.rollout.drafter.training.verify_trace.mode=opd \
+    actor_rollout_ref.rollout.drafter.training.verify_trace.capture=true \
+    actor_rollout_ref.rollout.drafter.training.verify_trace.anchor_planner=mixed \
+    actor_rollout_ref.rollout.drafter.training.verify_trace.random_anchor_ratio=0.25 \
+    actor_rollout_ref.rollout.drafter.training.verify_trace.opd.loss=e2e_tv \
     actor_rollout_ref.rollout.drafter.training.lk_temperature=0.6 \
     actor_rollout_ref.rollout.drafter.training.packing.enable=false \
     actor_rollout_ref.rollout.drafter.training.use_data_buffer=false \

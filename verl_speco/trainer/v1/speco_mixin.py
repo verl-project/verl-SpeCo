@@ -39,6 +39,10 @@ from verl_speco.rl_insight_bridge import trace_state as _rl_insight_trace_state
 
 from verl_speco.integration.specopd_protocol import PROPOSAL_KEY
 from verl_speco.integration.verify_trace import TRACE_KEY
+from verl_speco.verify_trace_config import (
+    resolve_verify_trace_config,
+    verify_trace_training_config,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -879,26 +883,19 @@ class SpecoV1Mixin(V1BubbleMixin):
         )
 
     def _speco_v1_opd_config(self):
+        """Resolved ``verify_trace`` config when a trace objective is on, else None."""
         config = getattr(self, "config", None)
         if config is None:
-            return {}
-        from verl_speco.trainer.speco_ray_trainer import _get_nested
-
-        opd = (
-            _get_nested(
-                config,
-                ("actor_rollout_ref", "rollout", "drafter", "training", "drafter_opd"),
-            )
-            or {}
-        )
-        return opd if opd.get("enable", False) else {}
+            return None
+        vtc = resolve_verify_trace_config(verify_trace_training_config(config))
+        return vtc if vtc.enabled else None
 
     @staticmethod
     def _speco_validate_v1_drafter_opd_config(config) -> None:
         drafter = config.actor_rollout_ref.rollout.get("drafter", {}) or {}
         training = drafter.get("training", {}) or {}
-        opd = training.get("drafter_opd", {}) or {}
-        if not opd.get("enable", False):
+        vtc = resolve_verify_trace_config(training)
+        if not vtc.enabled:
             return
         import math
 
@@ -906,11 +903,11 @@ class SpecoV1Mixin(V1BubbleMixin):
 
         def require(condition, setting):
             if not condition:
-                raise ValueError(f"V1 Draft-OPD requires {setting}")
+                raise ValueError(f"V1 {vtc.label} requires {setting}")
 
         require(
             not (training.get("specopd") or {}).get("enable", False),
-            "specopd.enable=false (enable only one of SpecOPD and Draft-OPD)",
+            "specopd.enable=false (enable only one of SpecOPD and verify_trace)",
         )
         require(not training.get("use_logits", False), "use_logits=false")
         require(
@@ -927,50 +924,31 @@ class SpecoV1Mixin(V1BubbleMixin):
             drafter.get("enable_drafter_training", False),
             "enable_drafter_training=true",
         )
-        require(
-            opd.get("capture_verify_trace", False),
-            "drafter_opd.capture_verify_trace=true",
-        )
+        require(vtc.capture, "verify_trace.capture=true")
         algorithm = str(drafter.get("speculative_algorithm", "")).upper()
         require(
             algorithm in {"DFLASH", "DSPARK"}, "speculative_algorithm=DFLASH or DSPARK"
         )
-        require(
-            str(training.get(f"{algorithm.lower()}_loss_mode", "full_vocab"))
-            == "full_vocab",
-            f"{algorithm.lower()}_loss_mode=full_vocab",
-        )
-        require(
-            training.get(
-                f"{algorithm.lower()}_per_position_loss_weight", "fixed_exp_decay"
-            )
-            in ("fixed_exp_decay", "vat"),
-            f"{algorithm.lower()}_per_position_loss_weight=fixed_exp_decay or vat",
-        )
-        require(
-            opd.get("anchor_planner", "mixed") in ("random", "trace", "mixed"),
-            "drafter_opd.anchor_planner=random, trace or mixed",
-        )
-        require(
-            opd.get("loss", "e2e_tv") in ("ce", "e2e_tv"),
-            "drafter_opd.loss=ce or e2e_tv",
-        )
-        for key, value, allow_zero in (
-            ("random_anchor_ratio", opd.get("random_anchor_ratio", 0.25), True),
-            ("first_reject_weight", opd.get("first_reject_weight", 2.0), False),
-            ("lk_temperature", training.get("lk_temperature", 1.0), False),
-        ):
+        if vtc.mode == "opd":
             require(
-                type(value) in {int, float}
-                and math.isfinite(value)
-                and (0 <= value <= 1 if allow_zero else value > 0),
-                f"{key} to be finite and "
-                + ("in [0, 1]" if allow_zero else "positive"),
+                str(training.get(f"{algorithm.lower()}_loss_mode", "full_vocab"))
+                == "full_vocab",
+                f"{algorithm.lower()}_loss_mode=full_vocab",
             )
+            require(
+                training.get(
+                    f"{algorithm.lower()}_per_position_loss_weight", "fixed_exp_decay"
+                )
+                in ("fixed_exp_decay", "vat"),
+                f"{algorithm.lower()}_per_position_loss_weight=fixed_exp_decay or vat",
+            )
+        # anchor_planner, ratios, opd.* and staleness were checked on resolution.
+        lk_temperature = training.get("lk_temperature", 1.0)
         require(
-            type(opd.get("chunk_size", 1024)) is int
-            and opd.get("chunk_size", 1024) > 0,
-            "drafter_opd.chunk_size to be a positive integer",
+            type(lk_temperature) in {int, float}
+            and math.isfinite(lk_temperature)
+            and lk_temperature > 0,
+            "lk_temperature to be finite and positive",
         )
         require(
             not (training.get("packing", {}) or {}).get("enable", False),
@@ -1000,13 +978,7 @@ class SpecoV1Mixin(V1BubbleMixin):
         require(local_updates > 0, f"trainer.v1.{mode}.parameter_sync_step >= 1")
         if mode != "separate_async":
             require(local_updates == 1, f"trainer.v1.{mode}.parameter_sync_step=1")
-        for key in ("max_policy_staleness", "max_drafter_staleness"):
-            value = opd.get(key, 0)
-            require(
-                type(value) is int and value >= 0,
-                f"drafter_opd.{key} to be a nonnegative integer",
-            )
-        if opd.get("max_drafter_staleness", 0) == 0:
+        if vtc.max_drafter_staleness == 0:
             publish_period = int(cast(Any, schedule.publish_interval_steps or 0))
             train_period = schedule.training_interval_steps
             train_period = 1 if train_period is None else int(cast(Any, train_period))

@@ -16,6 +16,8 @@
 import math
 from dataclasses import dataclass, fields
 
+from verl_speco.verify_trace_config import resolve_verify_trace_config
+
 
 @dataclass(frozen=True)
 class SpecOPDConfig:
@@ -117,9 +119,9 @@ class SpecOPDConfig:
                     or cls.window_response_tokens
                 ),
                 "random_max_offset": training.get("hidden_state_random_max_offset"),
-                "first_reject_weight": (training.get("drafter_opd") or {}).get(
-                    "first_reject_weight", cls.first_reject_weight
-                ),
+                "first_reject_weight": resolve_verify_trace_config(
+                    training
+                ).first_reject_weight,
                 "random_anchor_count": trunk_slots,
                 "random_position_decay_gamma": training.get(
                     f"{algorithm}_loss_decay_gamma"
@@ -253,8 +255,8 @@ def validate_specopd_config(config):
     spec = SpecOPDConfig.from_drafter(drafter, rollout_temperature=temperature)
     if not spec.enable:
         return spec
-    if (training.get("drafter_opd") or {}).get("enable", False):
-        raise ValueError("Enable only one of SpecOPD and Draft-OPD")
+    if resolve_verify_trace_config(training).enabled:
+        raise ValueError("Enable only one of SpecOPD and verify_trace (Draft-OPD/RAR)")
     if (
         str(training.get("dspark_per_position_loss_weight", "")).strip().lower()
         == "vat"

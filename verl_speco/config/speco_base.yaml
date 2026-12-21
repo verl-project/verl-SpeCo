@@ -240,7 +240,7 @@ actor_rollout_ref:
           random_max_offset: null # Defaults to training.hidden_state_random_max_offset, then 512.
           anchor_count: 0 # 0 uses only proposals. null uses the backend's existing num_anchors.
           random_anchor_count: null # Derived from anchor_count for mixed anchors.
-          first_reject_weight: null # Defaults to training.drafter_opd.first_reject_weight.
+          first_reject_weight: null # Defaults to training.verify_trace.opd.first_reject_weight.
           random_position_decay_gamma: null # Defaults to the backend's loss_decay_gamma.
           max_branches_per_request: null # Derived from anchor_count, or 8 for legacy anchors.
           proposal_width: null # Defaults to drafter.rollout.spec_verify_tokens.
@@ -425,17 +425,34 @@ actor_rollout_ref:
         # Temperature used for both target and draft distributions in LK losses.
         # Set this to actor_rollout_ref.rollout.temperature for probabilistic drafts.
         # VAT KD defaults: DFlash=1, DSpark=0; acceptance is a greedy proxy.
-        drafter_opd:
-          enable: false
-          capture_verify_trace: false
+        # Drafter objectives driven by L1 verification traces.
+        verify_trace:
+          mode: "off" # off | opd (Draft-OPD) | rar (rollout anchor replay)
+          # Record vLLM verify traces; required by mode=opd/rar, allowed with off.
+          capture: false
+          anchor_planner: null # trace | mixed | random. null: opd=mixed, rar=trace.
+          random_anchor_ratio: null # [0, 1]. null: opd=0.25, rar=0.0.
+          missing_trace_policy: null # error | uniform | skip_sample (rar only). null: error.
           # V1 only. Maximum age of the oldest token-producing rollout version.
           max_policy_staleness: 0
           max_drafter_staleness: 0
-          anchor_planner: mixed
-          random_anchor_ratio: 0.25
-          loss: e2e_tv
-          first_reject_weight: 2.0
-          chunk_size: 1024
+          opd: # Read only by mode=opd.
+            loss: e2e_tv
+            first_reject_weight: 2.0
+            chunk_size: 1024
+        # DEPRECATED alias of verify_trace, kept so old overrides still parse.
+        # enable=true -> verify_trace.mode=opd; capture_verify_trace -> capture;
+        # loss/first_reject_weight/chunk_size -> verify_trace.opd.*.
+        drafter_opd:
+          enable: null
+          capture_verify_trace: null
+          max_policy_staleness: null
+          max_drafter_staleness: null
+          anchor_planner: null
+          random_anchor_ratio: null
+          loss: null
+          first_reject_weight: null
+          chunk_size: null
         vat:
           kd_weight: null
           kd_temperature: 2.0

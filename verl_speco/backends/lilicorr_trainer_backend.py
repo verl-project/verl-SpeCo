@@ -453,10 +453,12 @@ class LiLiCorrTrainerBackend(DFlashTrainerBackend):
                 "ground-truth argmax and the distractor penalty."
             )
         # Fail-closed: LiLiCorr does not support Draft-OPD or VAT objectives.
-        if (training_cfg.get("drafter_opd", {}) or {}).get("enable", False):
+        from verl_speco.verify_trace_config import resolve_verify_trace_config
+
+        if resolve_verify_trace_config(training_cfg).enabled:
             raise ValueError(
-                "LiLiCorr does not support Draft-OPD; disable "
-                "drafter.training.drafter_opd.enable."
+                "LiLiCorr does not support Draft-OPD or rollout anchor replay; set "
+                "drafter.training.verify_trace.mode=off."
             )
         if (
             str(training_cfg.get("dflash_per_position_loss_weight", "")).lower()

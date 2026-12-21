@@ -13,12 +13,30 @@ from verl_speco.integration.verify_trace import TRACE_KEY, validate_verify_trace
 
 
 def preprocess_trace(
-    item, *, start, end, layout, capacity, device, aligned_next_tokens=False
+    item,
+    *,
+    start,
+    end,
+    layout,
+    capacity,
+    device,
+    aligned_next_tokens=False,
+    allow_missing=False,
 ):
+    """Map an item's verification trace to ``[end - start, 3]`` window rows.
+
+    Rows hold ``[accepted, visible, rejected]`` at verified anchors and ``-1``
+    elsewhere. With ``allow_missing`` an absent trace yields an all ``-1`` plan;
+    a malformed trace always fails.
+    """
     trace = item.get(TRACE_KEY)
-    if trace is None:
-        raise ValueError("Draft-OPD requires a captured verification trace")
     plan = torch.full((end - start, 3), -1, dtype=torch.long, device=device)
+    if trace is None:
+        if allow_missing:
+            return plan
+        raise ValueError(
+            "Trace-consuming objective requires a captured verification trace"
+        )
     origin = (
         int(item.get("_verl_feature_start", item.get("feature_start", 0)))
         + start
@@ -29,7 +47,7 @@ def preprocess_trace(
     for turn in turns:
         validate_verify_trace(turn, layout=layout, capacity=capacity)
         if turn["prompt_length"] < last_end:
-            raise ValueError("Draft-OPD turn traces overlap")
+            raise ValueError("Verification turn traces overlap")
         last_end = turn["prompt_length"] + turn["response_length"]
         for step in turn["steps"]:
             anchor = step["anchor"] - origin
@@ -46,18 +64,82 @@ def preprocess_trace(
     return plan
 
 
+def plan_trace_anchors(anchors, keep, trace, *, planner, random_ratio, rows=None):
+    """Fill a fixed ``[B, N]`` anchor budget from the sampler and the trace.
+
+    ``mixed`` keeps ``ceil(N * random_ratio)`` uniformly chosen sampler anchors;
+    ``trace`` and the rest of ``mixed`` sample verified anchors (``visible > 0``)
+    without replacement and never repeat a random anchor. ``random`` returns
+    the sampler output. Missing trace slots stay unused rather than backfilled.
+    Rows where ``rows`` is False are returned unchanged and draw no randomness.
+
+    Returns ``(anchors, keep, accepted, visible, reject)``; ``accepted`` and
+    ``visible`` are ``-1`` outside trace slots.
+    """
+    bsz, budget = anchors.shape
+    random_count = (
+        budget
+        if planner == "random"
+        else 0
+        if planner == "trace"
+        else min(budget, math.ceil(budget * random_ratio))
+    )
+    result = anchors.clone()
+    result_keep = keep.clone()
+    accepted = torch.full_like(anchors, -1)
+    visible = torch.full_like(anchors, -1)
+    reject = torch.zeros_like(keep)
+    if planner == "random":
+        return result, result_keep, accepted, visible, reject
+    selected_rows = (
+        range(bsz) if rows is None else torch.nonzero(rows).flatten().tolist()
+    )
+    for row in selected_rows:
+        # Upstream samplers sort coordinates; choose the random quota
+        # uniformly from valid slots before packing the trace slots.
+        valid_slots = torch.nonzero(keep[row], as_tuple=True)[0]
+        count = min(random_count, valid_slots.numel())
+        result_keep[row] = False
+        if count:
+            random_slots = valid_slots[
+                torch.randperm(valid_slots.numel(), device=anchors.device)[:count]
+            ]
+            result[row, :count] = anchors[row, random_slots]
+            result_keep[row, :count] = True
+        candidates = torch.nonzero(trace[row, :, 1] > 0, as_tuple=True)[0]
+        if count and candidates.numel():
+            used = torch.zeros(trace.size(1), dtype=torch.bool, device=anchors.device)
+            taken = result[row, :count]
+            used[taken[(taken >= 0) & (taken < used.numel())]] = True
+            candidates = candidates[~used[candidates]]
+        if budget > random_count and candidates.numel():
+            selected = candidates[
+                torch.randperm(candidates.numel(), device=anchors.device)[
+                    : budget - random_count
+                ]
+            ]
+            slots = slice(count, count + selected.numel())
+            result[row, slots] = selected
+            result_keep[row, slots] = True
+            accepted[row, slots] = trace[row, selected, 0]
+            visible[row, slots] = trace[row, selected, 1]
+            reject[row, slots] = trace[row, selected, 2].bool()
+    return result, result_keep, accepted, visible, reject
+
+
 class DraftOPDObjective(nn.Module):
     def __init__(
         self, config, *, layout, loss_mode, per_position_loss_weight, temperature=1.0
     ):
+        """``config`` is a resolved ``VerifyTraceConfig`` with ``mode=opd``."""
         super().__init__()
         self.layout = layout
         self.temperature = float(temperature)
-        self.planner = config.get("anchor_planner", "mixed")
-        self.random_ratio = float(config.get("random_anchor_ratio", 0.25))
-        self.loss_type = config.get("loss", "e2e_tv")
-        self.reject_weight = float(config.get("first_reject_weight", 2.0))
-        self.chunk_size = int(config.get("chunk_size", 1024))
+        self.planner = config.anchor_planner
+        self.random_ratio = float(config.random_anchor_ratio)
+        self.loss_type = config.opd_loss
+        self.reject_weight = float(config.first_reject_weight)
+        self.chunk_size = int(config.chunk_size)
         if self.planner not in {"random", "trace", "mixed"} or self.loss_type not in {
             "ce",
             "e2e_tv",
@@ -81,46 +163,15 @@ class DraftOPDObjective(nn.Module):
     def plan(self, anchors, keep, trace):
         if trace is None:
             raise ValueError("Draft-OPD requires preprocessed trace coordinates")
-        bsz, budget = anchors.shape
-        random_count = (
-            budget
-            if self.planner == "random"
-            else 0
-            if self.planner == "trace"
-            else math.ceil(budget * self.random_ratio)
+        result, result_keep, accepted, visible, reject = plan_trace_anchors(
+            anchors,
+            keep,
+            trace,
+            planner=self.planner,
+            random_ratio=self.random_ratio,
         )
-        accepted = torch.full_like(anchors, -1)
-        visible = torch.full_like(anchors, torch.iinfo(torch.long).max)
-        reject = torch.zeros_like(keep)
-        result = anchors.clone()
-        result_keep = keep.clone()
-        for row in range(bsz):
-            if self.planner == "mixed":
-                # Upstream samplers sort coordinates; choose the random quota
-                # uniformly from valid slots before packing the trace slots.
-                valid_slots = torch.nonzero(keep[row], as_tuple=True)[0]
-                random_slots = valid_slots[
-                    torch.randperm(valid_slots.numel(), device=anchors.device)[
-                        :random_count
-                    ]
-                ]
-                result_keep[row, :random_count] = False
-                result[row, : random_slots.numel()] = anchors[row, random_slots]
-                result_keep[row, : random_slots.numel()] = True
-            candidates = torch.nonzero(trace[row, :, 1] > 0, as_tuple=True)[0]
-            selected = candidates[
-                torch.randperm(candidates.numel(), device=anchors.device)[
-                    : budget - random_count
-                ]
-            ]
-            result_keep[row, random_count:] = False
-            count = selected.numel()
-            slots = slice(random_count, random_count + count)
-            result[row, slots] = selected
-            result_keep[row, slots] = True
-            accepted[row, slots] = trace[row, selected, 0]
-            visible[row, slots] = trace[row, selected, 1]
-            reject[row, slots] = trace[row, selected, 2].bool()
+        # mask() leaves random blocks untruncated.
+        visible = torch.where(accepted >= 0, visible, torch.iinfo(torch.long).max)
         return result, result_keep, accepted, visible, reject
 
     def mask(self, base_mask, visible):

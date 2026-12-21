@@ -61,8 +61,8 @@ def test_dflash_async_cli_produces_paired_commands(tmp_path, mode):
     assert Path(baseline[1]).is_file()
     assert baseline[1] == treatment[1]
     assert "dflash" in baseline[1] and mode in baseline[1]
-    assert any(arg.endswith("drafter_opd.enable=false") for arg in baseline)
-    assert any(arg.endswith("drafter_opd.enable=true") for arg in treatment)
+    assert any(arg.endswith("verify_trace.mode=off") for arg in baseline)
+    assert any(arg.endswith("verify_trace.mode=opd") for arg in treatment)
     assert not list(tmp_path.iterdir())
 
 

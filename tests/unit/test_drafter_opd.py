@@ -6,7 +6,12 @@ import pytest
 torch = pytest.importorskip("torch")
 from torch.nn import functional as F
 
-from verl_speco.backends.drafter_opd import DraftOPDObjective, preprocess_trace
+from verl_speco.backends.drafter_opd import (
+    DraftOPDObjective,
+    plan_trace_anchors,
+    preprocess_trace,
+)
+from verl_speco.verify_trace_config import resolve_verify_trace_config
 from verl_speco.integration.verify_trace import (
     TRACE_KEY,
     TURN_TRACES,
@@ -18,6 +23,13 @@ from verl_speco.integration.verify_trace import (
     validate_verify_trace,
     align_trace_to_prompt,
 )
+
+
+def opd_config(**options):
+    opd = {key: options.pop(key) for key in ("loss", "first_reject_weight", "chunk_size") if key in options}
+    return resolve_verify_trace_config(
+        {"verify_trace": {"mode": "opd", "capture": True, **options, "opd": opd}}
+    )
 
 
 def trace(layout="dspark", capacity=3):
@@ -99,6 +111,65 @@ def test_trace_crop_retains_first_response_anchor_and_does_not_invent_rejection(
     assert (plan[1] == -1).all()
 
 
+def test_missing_trace_fails_unless_allowed():
+    kwargs = dict(start=0, end=4, layout="dspark", capacity=3, device="cpu")
+    with pytest.raises(ValueError, match="captured verification trace"):
+        preprocess_trace({}, **kwargs)
+    plan = preprocess_trace({}, allow_missing=True, **kwargs)
+    assert plan.shape == (4, 3) and (plan == -1).all()
+    # A malformed trace still fails when missing traces are allowed.
+    source = trace()
+    source["steps"][1]["accepted"] = 4
+    with pytest.raises(ValueError):
+        preprocess_trace({TRACE_KEY: source}, allow_missing=True, **kwargs)
+
+
+def test_mixed_plan_never_repeats_a_random_anchor_as_trace_anchor():
+    anchors = torch.tensor([[2, 5]]).expand(256, -1)
+    keep = torch.ones_like(anchors, dtype=torch.bool)
+    coords = torch.full((256, 8, 3), -1)
+    coords[:, 2] = torch.tensor([1, 2, 1])
+    coords[:, 5] = torch.tensor([0, 1, 1])
+    torch.manual_seed(3)
+    result, valid, accepted, visible, _ = plan_trace_anchors(
+        anchors, keep, coords, planner="mixed", random_ratio=0.5
+    )
+    assert valid.all()
+    assert (result[:, 0] != result[:, 1]).all()
+    assert ((accepted[:, 0] == -1) & (visible[:, 0] == -1)).all()
+    assert (visible[:, 1] > 0).all()
+
+
+def test_plan_rows_mask_leaves_rows_untouched_without_drawing_randomness():
+    anchors = torch.tensor([[1, 3], [1, 3]])
+    keep = torch.ones_like(anchors, dtype=torch.bool)
+    coords = torch.full((2, 6, 3), -1)
+    coords[:, 4] = torch.tensor([0, 2, 1])
+    torch.manual_seed(5)
+    full = plan_trace_anchors(anchors, keep, coords, planner="mixed", random_ratio=0.5)
+    torch.manual_seed(5)
+    masked = plan_trace_anchors(
+        anchors, keep, coords, planner="mixed", random_ratio=0.5,
+        rows=torch.tensor([True, False]),
+    )
+    assert torch.equal(masked[0][0], full[0][0]) and torch.equal(masked[1][0], full[1][0])
+    assert masked[0][1].tolist() == [1, 3] and masked[1][1].all()
+    assert (masked[2][1] == -1).all()
+
+
+def test_opd_plan_keeps_random_blocks_untruncated():
+    objective = DraftOPDObjective(opd_config(), layout="dspark", loss_mode="full_vocab",
+                                  per_position_loss_weight="fixed_exp_decay")
+    coords = torch.full((1, 6, 3), -1)
+    coords[0, 4] = torch.tensor([0, 2, 1])
+    _, keep, accepted, visible, _ = objective.plan(
+        torch.tensor([[1, 3, 5, 0]]), torch.ones(1, 4, dtype=torch.bool), coords
+    )
+    trace_slots = accepted >= 0
+    assert (visible[~trace_slots] == torch.iinfo(torch.long).max).all()
+    assert visible[trace_slots].tolist() == [2]
+
+
 @pytest.mark.parametrize(
     "field,value", [("accepted", 4), ("anchor", 4), ("truncated", True), ("commit", 0)]
 )
@@ -128,7 +199,7 @@ def test_e2e_tv_matches_dense_reference_and_gradient(layout):
     hidden = torch.randn(5, 4)
     weight = torch.randn(7, 4)
     objective = DraftOPDObjective(
-        {"chunk_size": 2},
+        opd_config(chunk_size=2),
         layout=layout,
         loss_mode="full_vocab",
         per_position_loss_weight="fixed_exp_decay",
@@ -147,7 +218,7 @@ def test_e2e_tv_matches_dense_reference_and_gradient(layout):
 
 def test_empty_tv_keeps_gradient_graph():
     objective = DraftOPDObjective(
-        {},
+        opd_config(),
         layout="dspark",
         loss_mode="full_vocab",
         per_position_loss_weight="fixed_exp_decay",
@@ -178,7 +249,7 @@ def test_e2e_tv_position_weights_match_dense_loss_and_gradient(layout, gamma):
     logits = torch.randn(5, 7, requires_grad=True)
     hidden, head = torch.randn(5, 4), torch.randn(7, 4)
     objective = DraftOPDObjective(
-        {"first_reject_weight": 2.0, "chunk_size": 2}, layout=layout,
+        opd_config(first_reject_weight=2.0, chunk_size=2), layout=layout,
         loss_mode="full_vocab", per_position_loss_weight="fixed_exp_decay",
     )
     weights = objective.weights(
@@ -213,7 +284,7 @@ def test_e2e_tv_single_first_rejection_scales_loss_and_gradient(layout):
     results = []
     for multiplier in (1.0, 2.0):
         objective = DraftOPDObjective(
-            {"first_reject_weight": multiplier}, layout=layout,
+            opd_config(first_reject_weight=multiplier), layout=layout,
             loss_mode="full_vocab", per_position_loss_weight="fixed_exp_decay",
         )
         weights = objective.weights(base, torch.tensor([[0]]), torch.tensor([[True]]))
@@ -231,7 +302,7 @@ def test_e2e_tv_single_first_rejection_scales_loss_and_gradient(layout):
 )
 def test_planner_has_fixed_budget_and_explicit_random_quota(planner, expected_random):
     objective = DraftOPDObjective(
-        {"anchor_planner": planner},
+        opd_config(anchor_planner=planner),
         layout="dspark",
         loss_mode="full_vocab",
         per_position_loss_weight="fixed_exp_decay",
@@ -251,7 +322,7 @@ def test_planner_has_fixed_budget_and_explicit_random_quota(planner, expected_ra
 
 def test_truncated_step_does_not_receive_false_first_reject_weight():
     objective = DraftOPDObjective(
-        {},
+        opd_config(),
         layout="dspark",
         loss_mode="full_vocab",
         per_position_loss_weight="fixed_exp_decay",
@@ -329,7 +400,7 @@ def test_left_padding_offset_is_removed_after_feature_and_window_crop():
 
 def test_tv_uses_configured_temperature():
     objective = DraftOPDObjective(
-        {},
+        opd_config(),
         layout="dspark",
         loss_mode="full_vocab",
         per_position_loss_weight="fixed_exp_decay",
@@ -402,7 +473,7 @@ def test_vat_uses_observed_acceptance_only_on_the_visible_prefix(
 
 @pytest.mark.parametrize("layout", ["dflash", "dspark"])
 def test_uniform_fp16_tv_is_finite_zero(layout):
-    objective = DraftOPDObjective({}, layout=layout, loss_mode="full_vocab",
+    objective = DraftOPDObjective(opd_config(), layout=layout, loss_mode="full_vocab",
                                   per_position_loss_weight="fixed_exp_decay")
     logits = torch.full((1, 1024), -100., dtype=torch.float16, requires_grad=True)
     base = torch.ones(1, 1, 1 + int(layout == "dflash"))
@@ -417,7 +488,7 @@ def test_uniform_fp16_tv_is_finite_zero(layout):
 
 
 def test_mixed_random_quota_samples_all_valid_sorted_slots():
-    objective = DraftOPDObjective({"anchor_planner": "mixed"}, layout="dspark",
+    objective = DraftOPDObjective(opd_config(anchor_planner="mixed"), layout="dspark",
                                  loss_mode="full_vocab", per_position_loss_weight="fixed_exp_decay")
     anchors = torch.arange(8).expand(1024, -1)
     keep = torch.ones_like(anchors, dtype=torch.bool)
