@@ -536,6 +536,32 @@ def test_uneven_rank_tail_uses_global_token_weighted_gradient(empty_rank, combin
         assert values == pytest.approx({0: 0.2, 1: 0.2}, abs=0.002)
 
 
+@pytest.mark.usefixtures("cpu_training_only")
+def test_single_step_keeps_unit_denominator_for_small_weight(monkeypatch):
+    import asyncio
+    import verl_speco.trainer.base_trainer as trainer_module
+
+    monkeypatch.setattr(trainer_module, "device_name", "cpu")
+    model = torch.nn.Linear(1, 1, bias=False)
+    with torch.no_grad():
+        model.weight.zero_()
+    trainer = make_cpu_trainer(model, lr=0.1, distributed=False)
+
+    def compute_loss(module, batch, pad):
+        loss = (module.weight - 2.0).square().sum() * 0.75
+        return {
+            "total_local_vloss": torch.tensor(0.0),
+            "total_local_ploss": loss,
+            "local_num_tokens": torch.tensor(0.75),
+            "v_weight": 0.0,
+            "p_weight": 1.0,
+        }
+
+    trainer.backend = SimpleNamespace(model_type="test", compute_loss=compute_loss)
+    assert asyncio.run(trainer.training_step_from_batch({}, 0, raise_on_error=True))
+    assert model.weight.item() == pytest.approx(0.3)
+
+
 def _gloo_reference_parts_worker(rank, port, results, mode):
     import asyncio
     import verl_speco.trainer.base_trainer as trainer_module
@@ -709,10 +735,9 @@ def _gloo_real_reference_parts_worker(rank, port, results, mode, strategy):
             from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
             model = FSDP(raw, use_orig_params=True, device_id=torch.device("cpu"))
         elif strategy == "fsdp2":
-            from torch.distributed.device_mesh import init_device_mesh
-            from torch.distributed.fsdp import fully_shard
+            from standalone_test_utils import shard_cpu_model
             model = raw
-            fully_shard(model, mesh=init_device_mesh("cpu", (2,)))
+            shard_cpu_model(model)
         else:
             model = torch.nn.parallel.DistributedDataParallel(raw, find_unused_parameters=True)
         trainer = make_cpu_trainer(model, lr=0.1, distributed=True)

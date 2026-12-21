@@ -51,8 +51,28 @@ def _reset_ep_context():
         kernels_module._ACTIVE_BACKEND = saved_backend
 
 
+@pytest.fixture
+def cpu_training_only(monkeypatch):
+    """Keep CPU optimizer and Gloo child initialization off the NPU runtime."""
+    torch = pytest.importorskip("torch")
+    from torch.utils.checkpoint import DefaultDeviceType
+
+    monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+    npu = getattr(torch, "npu", None)
+    if npu is not None:
+        monkeypatch.setattr(npu, "is_available", lambda: False)
+        monkeypatch.setattr(npu, "device_count", lambda: 0)
+        monkeypatch.setattr(npu, "is_initialized", lambda: False)
+    previous = DefaultDeviceType.get_device_type()
+    DefaultDeviceType.set_device_type("cpu")
+    try:
+        yield
+    finally:
+        DefaultDeviceType.set_device_type(previous)
+
+
 @pytest.fixture(autouse=True)
-def _cpu_checkpoint_default_device():
+def _cpu_checkpoint_default_device(request):
     """Keep CPU unit tests off an unusable ``torch_npu`` accelerator.
 
     When ``torch_npu`` is installed without an available NPU, autocast/checkpoint
@@ -60,6 +80,9 @@ def _cpu_checkpoint_default_device():
     CPU backward. Pin the checkpoint default device to CPU for the test and
     restore the previous value afterwards.
     """
+    if "cpu_training_only" in request.fixturenames:
+        yield
+        return
     try:
         import importlib.util
 

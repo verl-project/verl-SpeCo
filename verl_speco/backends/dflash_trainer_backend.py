@@ -17,6 +17,7 @@ import json
 import math
 import os
 from copy import deepcopy
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -41,6 +42,7 @@ from verl_speco.backends.lk_loss import (
     negative_log_overlap_loss,
 )
 from verl_speco.backends.lr_scheduler import build_drafter_lr_scheduler
+from verl_speco.backends.opd_distribution import token_total_variation
 from verl_speco.backends.optimizers import build_drafter_optimizer
 from verl_speco.backends.target_hidden import (
     gather_aligned_target_hidden,
@@ -133,6 +135,11 @@ class DFlashTrainingModel(nn.Module):
         sampled_ce_negatives: int = 0,
         ce_loss_alpha: float = 1.0,
         lk_loss_alpha: float = 0.0,
+        tv_loss_alpha: float = 0.0,
+        tv_loss_type: str = "e2e_tv",
+        tv_temperature: float = 1.0,
+        tv_chunk_size: int = 1024,
+        distribution_loss_impl: str = "auto",
         per_position_loss_weight: str = "fixed_exp_decay",
         dpace_alpha: float = 0.5,
         lk_temperature: float = 1.0,
@@ -163,6 +170,30 @@ class DFlashTrainingModel(nn.Module):
         self.sampled_ce_negatives = max(int(sampled_ce_negatives), 0)
         self.ce_loss_alpha = float(ce_loss_alpha)
         self.lk_loss_alpha = float(lk_loss_alpha)
+        self.tv_loss_alpha = float(tv_loss_alpha)
+        if not math.isfinite(self.tv_loss_alpha) or self.tv_loss_alpha < 0:
+            raise ValueError(
+                f"tv_loss_alpha must be finite and non-negative, got {tv_loss_alpha!r}"
+            )
+        self.tv_loss_type = str(tv_loss_type or "e2e_tv").strip().lower()
+        if self.tv_loss_type not in {"tv", "e2e_tv"}:
+            raise ValueError(
+                f"tv_loss_type must be 'tv' or 'e2e_tv', got {tv_loss_type!r}"
+            )
+        self.tv_temperature = float(tv_temperature)
+        if not math.isfinite(self.tv_temperature) or self.tv_temperature <= 0:
+            raise ValueError(
+                f"tv_temperature must be finite and positive, got {tv_temperature!r}"
+            )
+        self.tv_chunk_size = max(int(tv_chunk_size or 0), 0)
+        self.distribution_loss_impl = (
+            str(distribution_loss_impl or "auto").strip().lower()
+        )
+        if self.distribution_loss_impl not in {"auto", "fused", "eager"}:
+            raise ValueError(
+                "distribution_loss_impl must be 'auto', 'fused', or 'eager', "
+                f"got {distribution_loss_impl!r}"
+            )
         self.per_position_loss_weight = (
             str(per_position_loss_weight or "fixed_exp_decay").strip().lower()
         )
@@ -203,6 +234,11 @@ class DFlashTrainingModel(nn.Module):
                 per_position_loss_weight=self.per_position_loss_weight,
                 temperature=lk_temperature,
             )
+            if self.opd_objective.loss_type == "e2e_tv" and self.tv_loss_alpha > 0:
+                raise ValueError(
+                    "Standalone tv_loss_alpha > 0 cannot be combined with "
+                    "drafter_opd e2e_tv (mutually exclusive objectives)"
+                )
         self.vat_objective = None
         if self.per_position_loss_weight == "vat":
             from verl_speco.backends.verification_aware import VATObjective
@@ -215,6 +251,18 @@ class DFlashTrainingModel(nn.Module):
                 loss_mode=self.loss_mode,
             )
 
+    @property
+    def mixed_tv(self) -> bool:
+        selector = getattr(self, "selector_loss_weight", 0.0) > 0
+        if selector and getattr(self, "selector_loss_type", "ce") == "tv":
+            return True
+        return self.tv_loss_alpha > 0 and (
+            selector
+            or self.ce_loss_alpha > 0
+            or self.lk_loss_alpha > 0
+            or self.vat_objective is not None
+        )
+
     def _auxiliary_loss(
         self,
         *,
@@ -225,7 +273,9 @@ class DFlashTrainingModel(nn.Module):
         active_logits: torch.Tensor | None,
         active_targets: torch.Tensor,
         active_weights: torch.Tensor,
-        loss_scale: torch.Tensor | None,
+        loss_scale: torch.Tensor | None = None,
+        active_target_hidden: torch.Tensor | None = None,
+        lm_head_weight: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | None, dict[str, torch.Tensor]]:
         """Extra loss term contributed by a DFlash variant's own head.
 
@@ -327,6 +377,33 @@ class DFlashTrainingModel(nn.Module):
             )
         lk_loss = negative_log_acceptance_loss(draft_probs, target_probs)
         return zero, zero, zero, (lk_loss * weights).sum(), zero
+
+    def _tv_chunk_from_logits(
+        self,
+        draft_logits: torch.Tensor,
+        target_hidden: torch.Tensor,
+        lm_head_weight: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute per-token full-vocab TV distance from materialized draft logits."""
+        with torch.no_grad():
+            target_logits = F.linear(target_hidden, lm_head_weight)
+        return token_total_variation(
+            draft_logits,
+            target_logits,
+            proposal_temperature=self.tv_temperature,
+            target_temperature=self.tv_temperature,
+            implementation=self.distribution_loss_impl,
+        )
+
+    def _tv_chunk_from_hidden(
+        self,
+        draft_hidden: torch.Tensor,
+        target_hidden: torch.Tensor,
+        lm_head_weight: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute per-token full-vocabulary TV distance from draft hidden states."""
+        draft_logits = F.linear(draft_hidden, lm_head_weight)
+        return self._tv_chunk_from_logits(draft_logits, target_hidden, lm_head_weight)
 
     @staticmethod
     def _dpace_document_anchor_counts(
@@ -538,6 +615,7 @@ class DFlashTrainingModel(nn.Module):
         preselected_anchor_keep_mask: torch.Tensor | None = None,
         preselected_ce_scale: torch.Tensor | None = None,
         preselected_selector_scale: torch.Tensor | None = None,
+        preselected_tv_scale: torch.Tensor | None = None,
         dpace_anchor_count: torch.Tensor | None = None,
         separate_lattice_loss: bool = False,
     ):
@@ -692,10 +770,15 @@ class DFlashTrainingModel(nn.Module):
         lk_kl_weight_sum = torch.zeros((), dtype=torch.float32, device=device)
         lk_forward_kl_sum = torch.zeros((), dtype=torch.float32, device=device)
         lk_tv_sum = torch.zeros((), dtype=torch.float32, device=device)
+        local_tv_sum = local_tv_den = tv_overlap_sum = tv_token_count = (
+            tv_e2e_accept_len_sum
+        ) = tv_e2e_block_count = local_ploss_sum
         finite_loss = torch.zeros(0, dtype=torch.bool, device=device)
         active_logits = None
         active_loss_weights = active_weights
         vat_loss = flat_hidden[:0].sum()
+        vat_components: list[tuple[torch.Tensor, torch.Tensor]] = []
+        lk_a = lk_b = local_lk_sum
         vat_metrics = {}
         if self.vat_objective is not None:
             # Acceptance depends on every visible token, including positions
@@ -718,6 +801,7 @@ class DFlashTrainingModel(nn.Module):
                 base_loss_mask,
                 vat_active_mask,
                 flat_targets[vat_active_mask],
+                component_sums=vat_components if self.tv_loss_alpha > 0 else None,
                 observed_accepted=observed if self.opd_objective is not None else None,
                 position_weights=front_weights
                 if self.front_position_count > 0 and self.front_position_weight != 1.0
@@ -750,7 +834,15 @@ class DFlashTrainingModel(nn.Module):
                     else F.linear(active_hidden, lm_head_weight)
                 )
                 ce_targets = active_targets
-            active_loss = F.cross_entropy(active_logits, ce_targets, reduction="none")
+            if self.tv_loss_alpha == 0 or self.ce_loss_alpha > 0:
+                active_loss = F.cross_entropy(
+                    active_logits, ce_targets, reduction="none"
+                )
+            else:
+                with torch.no_grad():
+                    active_loss = F.cross_entropy(
+                        active_logits, ce_targets, reduction="none"
+                    )
             finite_loss = torch.isfinite(active_loss)
             sanitized_rows = (~finite_loss).sum().to(dtype=torch.float32)
             active_loss = torch.where(
@@ -845,6 +937,7 @@ class DFlashTrainingModel(nn.Module):
                     kl_weight = torch.exp(
                         -self.lk_hybrid_eta * (acc_sum / count).detach()
                     )
+                    lk_a, lk_b = weighted_a, weighted_b
                     local_lk_sum = (
                         kl_weight * weighted_a + (1.0 - kl_weight) * weighted_b
                     )
@@ -856,7 +949,164 @@ class DFlashTrainingModel(nn.Module):
                 else:
                     local_lk_sum = weighted_a
                 lk_loss = local_lk_sum / local_lk_den.clamp(min=1e-6)
-        loss = (ce_loss * self.ce_loss_alpha) + (lk_loss * self.lk_loss_alpha)
+
+        tv_loss = local_tv_sum
+        if (
+            self.tv_loss_alpha > 0
+            and active_targets.numel() > 0
+            and not (
+                self.opd_objective is not None
+                and self.opd_objective.loss_type == "e2e_tv"
+            )
+        ):
+            if active_target_hidden is None or aligned_target_hidden is None:
+                raise ValueError(
+                    "DFlash TV loss requires target_last_hidden_states. "
+                    "Enable dflash_aux_plus_last hidden-state collection."
+                )
+            score_full_visible_prefix = (
+                self.tv_loss_type == "e2e_tv"
+                and self.front_position_count > 0
+                and self.front_position_weight <= 0
+            )
+            if score_full_visible_prefix:
+                # Zeroing front-position loss weights must not break prefix survival
+                # for later draft slots: compute TV across the full visible prefix
+                # and weight the e2e objective on positively weighted slots.
+                tv_source_mask = base_loss_mask.reshape(-1) > 0
+                tv_source_hidden = flat_hidden[tv_source_mask]
+                tv_source_target = aligned_target_hidden.reshape(
+                    -1, aligned_target_hidden.size(-1)
+                )[tv_source_mask]
+                tv_idx = (
+                    torch.isfinite(tv_source_hidden).all(dim=-1)
+                    & torch.isfinite(tv_source_target).all(dim=-1)
+                ).nonzero(as_tuple=True)[0]
+                use_logits_input = False
+                tv_draft_input = tv_source_hidden[tv_idx]
+                tv_target_hidden = tv_source_target[tv_idx]
+            else:
+                tv_source_mask = active_mask
+                tv_idx = (
+                    finite_loss & torch.isfinite(active_target_hidden).all(dim=-1)
+                ).nonzero(as_tuple=True)[0]
+                use_logits_input = (
+                    self.loss_mode == "full_vocab" and active_logits is not None
+                )
+                tv_draft_input = (
+                    active_logits[tv_idx]
+                    if use_logits_input and active_logits is not None
+                    else active_hidden[tv_idx]
+                )
+                tv_target_hidden = active_target_hidden[tv_idx]
+            tv_count = int(tv_idx.numel())
+            if tv_count > 0:
+                chunk = self.tv_chunk_size if self.tv_chunk_size > 0 else tv_count
+                tv_chunks = []
+                tv_fn = (
+                    self._tv_chunk_from_logits
+                    if use_logits_input
+                    else self._tv_chunk_from_hidden
+                )
+                for start in range(0, tv_count, chunk):
+                    end = min(start + chunk, tv_count)
+                    tv_args = (
+                        tv_draft_input[start:end],
+                        tv_target_hidden[start:end],
+                        lm_head_weight,
+                    )
+                    tv_chunk = (
+                        checkpoint(tv_fn, *tv_args, use_reentrant=False)
+                        if torch.is_grad_enabled()
+                        else tv_fn(*tv_args)
+                    )
+                    tv_chunks.append(tv_chunk.float())
+                tv_values = torch.cat(tv_chunks, dim=0)
+                tv_finite = torch.isfinite(tv_values)
+                tv_values_safe = torch.where(
+                    tv_finite, tv_values, torch.zeros_like(tv_values)
+                )
+                tv_token_count = tv_finite.float().sum().detach()
+                tv_overlap_sum = (
+                    ((1.0 - tv_values_safe).clamp(0.0, 1.0) * tv_finite.float())
+                    .sum()
+                    .detach()
+                )
+
+                source_flat_indices = tv_source_mask.nonzero(as_tuple=True)[0]
+                tv_flat_indices = source_flat_indices[tv_idx]
+                tv_grid = (
+                    torch.zeros(
+                        base_loss_mask.numel(), dtype=torch.float32, device=device
+                    )
+                    .scatter(0, tv_flat_indices, tv_values_safe)
+                    .view_as(base_loss_mask)
+                )
+                tv_valid_flat = torch.zeros(
+                    base_loss_mask.numel(), dtype=torch.bool, device=device
+                )
+                tv_valid_flat[tv_flat_indices] = tv_finite
+                tv_valid_grid = tv_valid_flat.view_as(base_loss_mask)
+                valid_prefix = tv_valid_grid[..., 1:].long().cumprod(dim=-1)
+                valid_prefix_bool = valid_prefix.bool()
+                alpha = (1.0 - tv_grid[..., 1:]).clamp(0.0, 1.0)
+                safe_alpha = torch.where(
+                    valid_prefix_bool, alpha, torch.ones_like(alpha)
+                )
+                survival = safe_alpha.cumprod(dim=-1) * valid_prefix.float()
+                prefix_counts = valid_prefix.float().sum(dim=-1)
+                valid_blocks = prefix_counts > 0
+                expected_accept_len = survival.sum(dim=-1)
+                tv_e2e_accept_len_sum = (
+                    (expected_accept_len * valid_blocks.float()).sum().detach()
+                )
+                tv_e2e_block_count = valid_blocks.float().sum().detach()
+
+                if self.tv_loss_type == "e2e_tv":
+                    # Bebop Eq. 13 optimizes equal-weight expected survival
+                    # length across valid block slots (the survival product
+                    # already upweights earlier slots; positive decay/front
+                    # weight magnitudes are not multiplied in here).
+                    if score_full_visible_prefix:
+                        loss_pos_mask = valid_prefix_bool & (weight_mask[..., 1:] > 0)
+                        loss_pos_float = loss_pos_mask.float()
+                        loss_counts = loss_pos_float.sum(dim=-1)
+                        loss_blocks = loss_counts > 0
+                        per_block_e2e = 1.0 - (survival * loss_pos_float).sum(
+                            dim=-1
+                        ) / loss_counts.clamp_min(1.0)
+                        local_tv_den = loss_blocks.float().sum()
+                        local_tv_sum = (per_block_e2e * loss_blocks.float()).sum()
+                    else:
+                        per_block_e2e = 1.0 - (
+                            expected_accept_len / prefix_counts.clamp_min(1.0)
+                        )
+                        local_tv_den = valid_blocks.float().sum()
+                        local_tv_sum = (per_block_e2e * valid_blocks.float()).sum()
+                    tv_loss = (
+                        local_tv_sum * preselected_tv_scale
+                        if preselected_tv_scale is not None
+                        else local_tv_sum / local_tv_den.clamp_min(1.0)
+                    )
+                else:
+                    tv_weights = active_loss_weights[tv_idx].float() * tv_finite.float()
+                    local_tv_den = tv_weights.sum()
+                    local_tv_sum = (tv_values_safe * tv_weights).sum()
+                    tv_loss = (
+                        local_tv_sum * preselected_tv_scale
+                        if preselected_tv_scale is not None
+                        else local_tv_sum / local_tv_den.clamp_min(1e-6)
+                    )
+
+        if self.tv_loss_alpha == 0:
+            loss = (ce_loss * self.ce_loss_alpha) + (lk_loss * self.lk_loss_alpha)
+        else:
+            loss = flat_hidden[:0].sum()
+            if self.ce_loss_alpha > 0:
+                loss = loss + (ce_loss * self.ce_loss_alpha)
+            if self.lk_loss_alpha > 0:
+                loss = loss + (lk_loss * self.lk_loss_alpha)
+            loss = loss + (tv_loss * self.tv_loss_alpha)
 
         lattice_metrics: dict[str, torch.Tensor] = {}
         if self._block_lattice_loss is not None:
@@ -910,6 +1160,8 @@ class DFlashTrainingModel(nn.Module):
             else {}
         )
         loss = loss + vat_loss
+        backbone_loss = loss
+        auxiliary_loss: torch.Tensor | None = None
         auxiliary_metrics: dict[str, torch.Tensor] = {}
         if active_logits is not None or self._auxiliary_on_empty:
             auxiliary_loss, auxiliary_metrics = self._auxiliary_loss(
@@ -921,6 +1173,8 @@ class DFlashTrainingModel(nn.Module):
                 active_targets=active_targets,
                 active_weights=active_weights,
                 loss_scale=preselected_selector_scale,
+                active_target_hidden=active_target_hidden,
+                lm_head_weight=lm_head_weight,
             )
             if auxiliary_loss is not None:
                 loss = loss + auxiliary_loss
@@ -1110,12 +1364,47 @@ class DFlashTrainingModel(nn.Module):
                     device=device,
                 ),
             }
+            if self.tv_loss_alpha > 0 or self.mixed_tv:
+                diagnostics.update(
+                    {
+                        "tv_loss_sum": local_tv_sum.detach(),
+                        "tv_loss_weight_sum": local_tv_den.detach(),
+                        "tv_overlap_sum": tv_overlap_sum,
+                        "tv_token_count": tv_token_count,
+                        "tv_e2e_accept_len_sum": tv_e2e_accept_len_sum,
+                        "tv_e2e_block_count": tv_e2e_block_count,
+                    }
+                )
             diagnostics.update(auxiliary_metrics)
             diagnostics.update(vat_metrics)
             diagnostics.update(opd_metrics)
             diagnostics.update(lattice_metrics)
             if self.vat_objective is not None:
                 diagnostics["vat/ce_loss"] = ce_loss.detach()
+
+        # Keep differentiable sums for the one distributed TV batch.
+        if (
+            self.mixed_tv
+            and preselected_ce_scale is None
+            and preselected_tv_scale is None
+            and preselected_selector_scale is None
+        ):
+            components = []
+            if self.tv_loss_alpha > 0:
+                components = [
+                    (self.ce_loss_alpha * local_ploss_sum, local_ce_den),
+                    (self.tv_loss_alpha * local_tv_sum, local_tv_den),
+                    *vat_components,
+                ]
+                if self.lk_loss_alpha > 0:
+                    if self.lk_loss_type == "adaptive_hybrid":
+                        diagnostics["_adaptive_lk"] = (lk_a, lk_b, self.lk_hybrid_eta)
+                    components.append((self.lk_loss_alpha * local_lk_sum, local_lk_den))
+            if auxiliary_loss is not None:
+                mass = auxiliary_metrics["selector_weight_count"]
+                components.append((auxiliary_loss * mass.clamp_min(1e-6), mass))
+                diagnostics["_backbone_loss_tensor"] = backbone_loss
+            diagnostics["_components"] = components
 
         return (
             loss,
@@ -1203,7 +1492,7 @@ class DFlashTrainerBackend:
             if hidden_size_cfg is not None
             else target_text_config.hidden_size
         )
-        num_context_layers = int(training_cfg.get("dflash_num_target_layers", 5))
+        num_context_layers = self._cfg_int(training_cfg, "dflash_num_target_layers", 5)
         target_num_hidden_layers = int(
             getattr(target_text_config, "num_hidden_layers", 36)
         )
@@ -1219,7 +1508,7 @@ class DFlashTrainerBackend:
             target_layer_ids = build_target_layer_ids(
                 num_context_layers, target_num_hidden_layers
             )
-        num_hidden_layers = int(training_cfg.get("dflash_num_hidden_layers", 1))
+        num_hidden_layers = self._cfg_int(training_cfg, "dflash_num_hidden_layers", 1)
         return DFlashConfig(
             hidden_size=hidden_size,
             intermediate_size=int(
@@ -1563,7 +1852,62 @@ class DFlashTrainerBackend:
             target_model_path, target_hf_config
         )
         training_cfg = self.config.rollout.drafter.training
-        verifier_norm = None
+        verifier_norm = self._resolve_verifier_norm(training_cfg, target_model_path)
+        clip = training_cfg.get("hidden_state_clip_value", 1.0e4)
+        return DFlashTrainingModel(
+            draft_model=draft_model,
+            verifier_norm=verifier_norm,
+            target_hidden_clip_value=float(clip)
+            if clip is not None and float(clip) > 0
+            else None,
+            block_size=self._cfg_int(training_cfg, "dflash_block_size", 16),
+            num_anchors=self._cfg_int(training_cfg, "dflash_num_anchors", 512),
+            loss_decay_gamma=self._cfg_float(
+                training_cfg, "dflash_loss_decay_gamma", 7.0
+            ),
+            front_position_weight=self._cfg_float(
+                training_cfg, "dflash_front_position_weight", 1.0
+            ),
+            front_position_count=self._cfg_int(
+                training_cfg, "dflash_front_position_count", 0
+            ),
+            loss_mode=str(training_cfg.get("dflash_loss_mode") or "full_vocab"),
+            sampled_ce_negatives=self._cfg_int(
+                training_cfg, "dflash_sampled_ce_negatives", 0
+            ),
+            ce_loss_alpha=self._cfg_float(training_cfg, "dflash_ce_loss_alpha", 1.0),
+            lk_loss_alpha=self._cfg_float(training_cfg, "dflash_lk_loss_alpha", 0.0),
+            tv_loss_alpha=self._cfg_float(training_cfg, "dflash_tv_loss_alpha", 0.0),
+            tv_loss_type=str(training_cfg.get("dflash_tv_loss_type") or "e2e_tv"),
+            tv_temperature=self._cfg_float(training_cfg, "dflash_tv_temperature", 1.0),
+            tv_chunk_size=self._cfg_int(training_cfg, "dflash_tv_chunk_size", 1024),
+            distribution_loss_impl=str(
+                training_cfg.get("dflash_distribution_loss_impl") or "auto"
+            ),
+            per_position_loss_weight=str(
+                training_cfg.get("dflash_per_position_loss_weight") or "fixed_exp_decay"
+            ),
+            vat_config=training_cfg.get("vat") or {},
+            drafter_opd_config=training_cfg.get("drafter_opd") or {},
+            dpace_alpha=self._cfg_float(training_cfg, "dflash_dpace_alpha", 0.5),
+            lk_temperature=self._cfg_float(training_cfg, "lk_temperature", 1.0),
+            lk_loss_type=str(training_cfg.get("dflash_lk_loss_type") or "alpha"),
+            lk_hybrid_eta=self._cfg_float(training_cfg, "dflash_lk_hybrid_eta", 3.0),
+            lk_chunk_size=self._cfg_int(training_cfg, "lk_chunk_size", 1024),
+        ), drafter_config
+
+    @staticmethod
+    def _cfg_float(cfg, key: str, default: float) -> float:
+        value = cfg.get(key, default)
+        return float(default if value is None else value)
+
+    @staticmethod
+    def _cfg_int(cfg, key: str, default: int) -> int:
+        value = cfg.get(key, default)
+        return int(default if value is None else value)
+
+    def _resolve_verifier_norm(self, training_cfg, target_model_path: str):
+        """Load target final RMSNorm when consuming raw vLLM reference hidden states."""
         tq_expected = training_cfg.get("transfer_queue", {}).get("expected_feature", {})
         if (
             training_cfg.get("mode") == "offline"
@@ -1575,46 +1919,14 @@ class DFlashTrainerBackend:
         ):
             from verl_speco.trainer.target_feature_replay import load_vllm_final_norm
 
-            verifier_norm = load_vllm_final_norm(
+            return load_vllm_final_norm(
                 target_model_path,
                 dtype=torch.bfloat16,
                 trust_remote_code=bool(
                     self.config.model.get("trust_remote_code", False)
                 ),
             )
-        clip = training_cfg.get("hidden_state_clip_value", 1.0e4)
-        return DFlashTrainingModel(
-            draft_model=draft_model,
-            verifier_norm=verifier_norm,
-            target_hidden_clip_value=float(clip)
-            if clip is not None and float(clip) > 0
-            else None,
-            block_size=int(training_cfg.get("dflash_block_size", 16)),
-            num_anchors=int(training_cfg.get("dflash_num_anchors", 512)),
-            loss_decay_gamma=float(training_cfg.get("dflash_loss_decay_gamma", 7.0)),
-            front_position_weight=float(
-                training_cfg.get("dflash_front_position_weight", 1.0)
-            ),
-            front_position_count=int(
-                training_cfg.get("dflash_front_position_count", 0)
-            ),
-            loss_mode=str(training_cfg.get("dflash_loss_mode", "full_vocab")),
-            sampled_ce_negatives=int(
-                training_cfg.get("dflash_sampled_ce_negatives", 0)
-            ),
-            ce_loss_alpha=float(training_cfg.get("dflash_ce_loss_alpha", 1.0)),
-            lk_loss_alpha=float(training_cfg.get("dflash_lk_loss_alpha", 0.0)),
-            per_position_loss_weight=str(
-                training_cfg.get("dflash_per_position_loss_weight", "fixed_exp_decay")
-            ),
-            vat_config=training_cfg.get("vat", {}),
-            drafter_opd_config=training_cfg.get("drafter_opd", {}),
-            dpace_alpha=float(training_cfg.get("dflash_dpace_alpha", 0.5)),
-            lk_temperature=float(training_cfg.get("lk_temperature", 1.0)),
-            lk_loss_type=str(training_cfg.get("dflash_lk_loss_type", "alpha")),
-            lk_hybrid_eta=float(training_cfg.get("dflash_lk_hybrid_eta", 3.0)),
-            lk_chunk_size=int(training_cfg.get("lk_chunk_size", 1024)),
-        ), drafter_config
+        return None
 
     def _build_target_lm_head(self, target_model_path: str, target_hf_config=None):
         target_device = (
@@ -1778,6 +2090,22 @@ class DFlashTrainerBackend:
                 res["target_last_h_states"].append(None)
         return res
 
+    def validate_tv_batch(self, model, batch):
+        """Owned reference windows provide their own whole-window scales."""
+        if self.model_type not in {"dflash", "dflash2"}:
+            return
+        inner = getattr(model, "module", model)
+        inner = getattr(inner, "_orig_mod", inner)
+        if getattr(inner, "mixed_tv", False) and not (
+            batch.get("_speco_allow_zero_accumulation") is True
+            and "preselected_ce_scale" in batch
+            and "preselected_tv_scale" in batch
+            and "preselected_selector_scale" in batch
+        ):
+            raise ValueError(
+                "Mixed TV objectives require gradient_accumulation_steps=1"
+            )
+
     def compute_loss(self, model, batch, _current_pad_size):
         if getattr(self, "use_ulysses_sp", False):
             raise NotImplementedError(
@@ -1828,12 +2156,51 @@ class DFlashTrainerBackend:
                 "preselected_anchor_keep_mask",
                 "preselected_ce_scale",
                 "preselected_selector_scale",
+                "preselected_tv_scale",
                 "dpace_anchor_count",
             )
             if name in batch
         }
         if self.model_type == "lilicorr":
             part_kwargs["separate_lattice_loss"] = True
+        preselected_scale_keys = (
+            "preselected_ce_scale",
+            "preselected_selector_scale",
+            "preselected_tv_scale",
+        )
+        inner = model
+        seen_ids: set[int] = set()
+        while id(inner) not in seen_ids:
+            seen_ids.add(id(inner))
+            nxt = getattr(inner, "module", None)
+            if nxt is None:
+                nxt = getattr(inner, "_orig_mod", None)
+            if nxt is None:
+                break
+            inner = nxt
+        preselected_scaled = any(key in part_kwargs for key in preselected_scale_keys)
+        if preselected_scaled:
+            missing_scales: list[str] = []
+            if (
+                getattr(inner, "ce_loss_alpha", 0.0) > 0
+                and "preselected_ce_scale" not in part_kwargs
+            ):
+                missing_scales.append("preselected_ce_scale")
+            if (
+                getattr(inner, "tv_loss_alpha", 0.0) > 0
+                and "preselected_tv_scale" not in part_kwargs
+            ):
+                missing_scales.append("preselected_tv_scale")
+            if (
+                getattr(inner, "selector_loss_weight", 0.0) > 0
+                and "preselected_selector_scale" not in part_kwargs
+            ):
+                missing_scales.append("preselected_selector_scale")
+            if missing_scales:
+                raise ValueError(
+                    "Partial preselected loss scales cannot be mixed with unscaled "
+                    f"active objectives; missing={missing_scales}"
+                )
         loss, accuracy, loss_pp, acc_pp, count_pp, diagnostics = model(
             input_ids=batch["input_ids"],
             hidden_states_list=hidden_states_list,
@@ -1853,18 +2220,46 @@ class DFlashTrainerBackend:
                 "lattice_loss_sum": diagnostics.pop("lattice_loss_sum"),
                 "lattice_token_count": diagnostics["lilicorr_supervised_token_count"],
             }
+        components = diagnostics.pop("_components", None)
+        backbone = diagnostics.pop("_backbone_loss_tensor", None)
+        adaptive = diagnostics.pop("_adaptive_lk", None)
+        tv_alpha = getattr(inner, "tv_loss_alpha", 0.0)
+        selector_weight = getattr(inner, "selector_loss_weight", 0.0)
+        selector_tv = (
+            selector_weight > 0 and getattr(inner, "selector_loss_type", "ce") == "tv"
+        )
         local_num_tokens = diagnostics.get("ce_weighted_token_count")
         if not torch.is_tensor(local_num_tokens):
             local_num_tokens = count_pp.sum()
-        local_num_tokens = local_num_tokens.to(loss.device, dtype=loss.dtype)
-        return {
+        local_num_tokens = local_num_tokens.to(loss)
+        backbone_mass = local_num_tokens
+        if tv_alpha > 0 or selector_tv:
+            if not getattr(inner, "ce_loss_alpha", 1.0):
+                if getattr(inner, "lk_loss_alpha", 0.0):
+                    backbone_mass = diagnostics["lk_weighted_token_count"].to(loss)
+                elif getattr(inner, "vat_objective", None) is not None:
+                    backbone_mass = count_pp.sum().to(loss)
+                else:
+                    backbone_mass = torch.zeros_like(local_num_tokens)
+            # An empty prefix may still have valid selector supervision.
+            local_num_tokens = diagnostics["tv_loss_weight_sum"].to(loss)
+            if selector_weight > 0:
+                selector_mass = diagnostics["selector_weight_count"].to(loss)
+                local_num_tokens = torch.where(
+                    local_num_tokens > 0, local_num_tokens, selector_mass
+                )
+            local_num_tokens = torch.where(
+                backbone_mass > 0, backbone_mass, local_num_tokens
+            )
+        result: dict[str, Any] = {
             "total_local_vloss": torch.tensor(0.0, device=batch["input_ids"].device),
             "total_local_ploss": (
-                loss
-                if "preselected_ce_scale" in part_kwargs
-                else loss * local_num_tokens
+                loss if preselected_scaled else loss * local_num_tokens
             ),
             "local_num_tokens": local_num_tokens,
+            "normalize_by_exact_mass": (
+                tv_alpha > 0 or (preselected_scaled and selector_tv)
+            ),
             "v_weight": 0.0,
             "p_weight": 1.0,
             "accuracy": accuracy.detach(),
@@ -1877,3 +2272,22 @@ class DFlashTrainerBackend:
                 for key, value in diagnostics.items()
             },
         }
+        if tv_alpha > 0 or selector_tv:
+            result["supervised_tokens"] = diagnostics["quality_token_count"]
+        if components is not None:
+            if tv_alpha <= 0:
+                # Keep the existing CE/LK/OPD objective and its unit floor.
+                mass = backbone_mass
+                components.insert(0, (backbone * mass, mass))
+            numerators, masses = zip(*components, strict=True)
+            result["component_sums"] = torch.stack(numerators)
+            result["component_masses"] = torch.stack(masses).detach().float()
+            if adaptive is not None:
+                a, b, eta = adaptive
+                result["adaptive_lk"] = (
+                    a * inner.lk_loss_alpha,
+                    b * inner.lk_loss_alpha,
+                    eta,
+                    -2 if backbone is not None else -1,
+                )
+        return result

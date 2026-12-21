@@ -76,6 +76,48 @@ def _is_dspark_config(config: Any) -> bool:
     )
 
 
+def is_single_accumulation(raw: Any) -> bool:
+    """An unset count defaults to one. Never round a fractional override."""
+    from decimal import Decimal, InvalidOperation
+
+    if raw is None:
+        return True
+    try:
+        count = Decimal(str(raw).strip())
+    except InvalidOperation:
+        return False
+    return count.is_finite() and count == 1
+
+
+def validate_tv_accumulation(algorithm, training):
+    """Reject ordinary accumulation when TV needs multiple objective masses."""
+    prefix = str(algorithm).strip().lower()
+    if prefix not in {"dflash", "dflash2"}:
+        return
+
+    def value(name, default):
+        raw = training.get(f"{prefix}_{name}")
+        return default if raw is None else raw
+
+    tv = float(value("tv_loss_alpha", 0)) > 0
+    selector = prefix == "dflash2" and float(value("selector_loss_weight", 1)) > 0
+    selector_tv = (
+        selector and str(value("selector_loss_type", "ce")).strip().lower() == "tv"
+    )
+    if not (tv or selector_tv):
+        return
+    mixed = (
+        selector
+        or float(value("ce_loss_alpha", 1)) > 0
+        or float(value("lk_loss_alpha", 0)) > 0
+        or str(value("per_position_loss_weight", "")).lower() == "vat"
+    )
+    if mixed and not is_single_accumulation(
+        training.get("gradient_accumulation_steps")
+    ):
+        raise ValueError("Mixed TV objectives require gradient_accumulation_steps=1")
+
+
 def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> str:
     """Return the hidden-state layout a drafter algorithm expects at training time.
 
@@ -98,7 +140,7 @@ def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> s
     if algorithm not in DFLASH_FAMILY_ALGORITHMS:
         return "eagle3_aux_plus_last"
     if (
-        algorithm in {"DFLASH", "DSPARK"}
+        algorithm in {"DFLASH", "DFLASH2", "DSPARK"}
         and str(
             _get_nested(
                 training_cfg,
@@ -109,7 +151,7 @@ def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> s
         == "vat"
     ):
         return "dflash_aux_plus_last"
-    if algorithm in {"DFLASH", "DSPARK"} and _get_nested(
+    if algorithm in {"DFLASH", "DFLASH2", "DSPARK"} and _get_nested(
         training_cfg, ("drafter_opd", "enable"), False
     ):
         return "dflash_aux_plus_last"
@@ -143,15 +185,34 @@ def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> s
             == "target_argmax"
         ):
             return "dflash_aux_plus_last"
-    if (
-        algorithm == "DFLASH"
-        and float(_get_nested(training_cfg, ("dflash_lk_loss_alpha",), 0.0) or 0.0) > 0
+    if algorithm == "DFLASH" and (
+        float(_get_nested(training_cfg, ("dflash_lk_loss_alpha",), 0.0) or 0.0) > 0
+        or float(_get_nested(training_cfg, ("dflash_tv_loss_alpha",), 0.0) or 0.0) > 0
     ):
         return "dflash_aux_plus_last"
     if algorithm == "LILICORR":
         # The lattice head reads the target logits' argmax for the ground truth
         # and the distractor cost, so it always needs the final hidden layer.
         return "dflash_aux_plus_last"
+    if algorithm == "DFLASH2":
+        dflash2_tv_alpha = _get_nested(training_cfg, ("dflash2_tv_loss_alpha",), 0.0)
+        dflash2_lk_alpha = _get_nested(training_cfg, ("dflash2_lk_loss_alpha",), 0.0)
+        sel_weight = _get_nested(training_cfg, ("dflash2_selector_loss_weight",), 1.0)
+        if (
+            float(dflash2_tv_alpha or 0.0) > 0
+            or float(dflash2_lk_alpha or 0.0) > 0
+            or (
+                float(1.0 if sel_weight is None else sel_weight) > 0
+                and str(
+                    _get_nested(training_cfg, ("dflash2_selector_loss_type",), "ce")
+                    or "ce"
+                )
+                .strip()
+                .lower()
+                == "tv"
+            )
+        ):
+            return "dflash_aux_plus_last"
     return "dflash_aux"
 
 

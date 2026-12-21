@@ -35,6 +35,7 @@ import torch
 from verl_speco.config import config_int
 from verl_speco.data.render_boundary import RenderRequestError, RenderRouteError
 from verl_speco.integration.oldlogprob_layer_ids import (
+    is_single_accumulation,
     resolve_drafter_hidden_states_layout,
 )
 from verl_speco.producer.hidden_states_store import (
@@ -784,7 +785,7 @@ async def _publish_saved_hidden(
         raise ValueError(
             "saved_hidden reference training does not support use_logits=true"
         )
-    if int(training_cfg.get("gradient_accumulation_steps", 1)) != 1:
+    if not is_single_accumulation(training_cfg.get("gradient_accumulation_steps")):
         raise ValueError(
             "saved_hidden reference training requires gradient_accumulation_steps=1"
         )

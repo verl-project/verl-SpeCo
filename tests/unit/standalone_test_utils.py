@@ -79,6 +79,17 @@ def collect_gloo_workers(target, arguments, *, count=2, timeout=45, join_timeout
         results.close()
 
 
+def shard_cpu_model(model):
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+
+    fully_shard(model, mesh=init_device_mesh("cpu", (2,)))
+    # Gloo reduce_scatter_tensor may perform SUM for AVG. Let FSDP divide
+    # explicitly so the CPU reference uses the same gradient averaging.
+    if hasattr(model, "set_force_sum_reduction_for_comms"):
+        model.set_force_sum_reduction_for_comms(True)
+
+
 def make_cpu_trainer(model, *, lr, distributed):
     import torch
     from verl_speco.trainer.base_trainer import DrafterBaseTrainer
@@ -91,7 +102,7 @@ def make_cpu_trainer(model, *, lr, distributed):
 
     trainer = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
     trainer.model, trainer.runtime_device = model, torch.device("cpu")
-    trainer.optimizer = torch.optim.SGD(model.parameters(), lr=lr)
+    trainer.optimizer = torch.optim.SGD(model.parameters(), lr=lr, foreach=False)
     trainer.lr_scheduler = None
     trainer.optimizer_steps_total = trainer.training_steps = 0
     trainer._standalone_validate_grad_graph = True

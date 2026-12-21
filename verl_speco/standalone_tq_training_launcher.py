@@ -1543,7 +1543,10 @@ def build_pipeline_commands(
             )
             or "1"
         )
-        if int(_strip_quotes(accumulation)) != 1:
+        from verl_speco.integration.oldlogprob_layer_ids import is_single_accumulation
+
+        raw_steps = _strip_quotes(accumulation)
+        if raw_steps.lower() != "null" and not is_single_accumulation(raw_steps):
             raise ValueError(
                 "saved_hidden reference training requires gradient_accumulation_steps=1"
             )
@@ -1620,6 +1623,37 @@ def build_pipeline_commands(
     cache_path = _strip_quotes(cache_override) if cache_override else ""
     if cache_path.lower() in {"null", "none"}:
         cache_path = ""
+    # Use the same explicit DFlash overrides for capture, Producer and Consumer.
+    dflash_layout = {}
+    layout_forward = []
+    if config.algorithm in {"DFLASH", "DFLASH2"}:
+        from verl_speco.integration.oldlogprob_layer_ids import validate_tv_accumulation
+
+        prefix = "actor_rollout_ref.rollout.drafter.training"
+        family = config.algorithm.lower()
+        names = [
+            f"{family}_{suffix}"
+            for suffix in (
+                "tv_loss_alpha",
+                "lk_loss_alpha",
+                "ce_loss_alpha",
+                "per_position_loss_weight",
+            )
+        ]
+        if family == "dflash2":
+            names.extend(("dflash2_selector_loss_weight", "dflash2_selector_loss_type"))
+        for name in (*names, "gradient_accumulation_steps"):
+            raw = _find_override(training_args, f"{prefix}.{name}", normalize_key=True)
+            if raw is not None and _strip_quotes(raw).lower() not in {"none", "null"}:
+                dflash_layout[name] = _strip_quotes(raw)
+        validate_tv_accumulation(config.algorithm, dflash_layout)
+        for name, value in dflash_layout.items():
+            if name not in {
+                "gradient_accumulation_steps",
+                "dflash_lk_loss_alpha",
+                f"{family}_ce_loss_alpha",
+            }:
+                layout_forward.append(f"{prefix}.{name}={value}")
     vllm = None
     if config.data_source == "online":
         parsed_endpoint = urlparse(config.vllm_endpoints[0])
@@ -1629,7 +1663,11 @@ def build_pipeline_commands(
         # extract_hidden_states uses the model's layer-output convention. Qwen3-4B/8B
         # have 36 transformer layers; the default DSpark auxiliary selection ends at
         # 33 and requests the final layer output as 36.
-        if config.algorithm == "DFLASH2":
+        if (
+            config.algorithm == "DFLASH2"
+            and resolve_drafter_hidden_states_layout(config.algorithm, dflash_layout)
+            == "dflash_aux"
+        ):
             capture_layer_ids = list(config.vllm_aux_hidden_state_layer_ids)
         else:
             final_layer_id = _target_final_layer_id(
@@ -1889,6 +1927,7 @@ def build_pipeline_commands(
             f"{_DSPARK_CE_TARGET_SOURCE_KEY}={ce_target_source}",
         ]
     )
+    producer_overrides.extend(layout_forward)
     hidden_layout = resolve_drafter_hidden_states_layout(
         config.algorithm,
         {
@@ -1897,6 +1936,7 @@ def build_pipeline_commands(
             "dflash_lk_loss_alpha": float(dflash_lk_loss_alpha),
             "dspark_confidence_loss_alpha": float(dspark_confidence_loss_alpha),
             "ce_target_source": ce_target_source,
+            **dflash_layout,
         },
     )
     if capture is not None:
