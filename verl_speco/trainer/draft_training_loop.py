@@ -449,8 +449,11 @@ def _standalone_recipe(
         "peagle_",
     )
     # Shared defaults must leave recipes for existing algorithms compatible.
-    if algorithm.strip().upper() == "LILICORR":
+    normalized_algo = algorithm.strip().upper()
+    if normalized_algo == "LILICORR":
         prefixes += ("lilicorr_",)
+    elif normalized_algo == "DFLARE":
+        prefixes += ("dflare_",)
     selected = {
         str(key): training_cfg.get(key)
         for key in training_cfg.keys()
@@ -1007,7 +1010,7 @@ async def _run_standalone_draft_training_async(
         or scheduled_commands is None
         or training_events is None
         or str(drafter_cfg.get("speculative_algorithm", "")).lower()
-        not in {"dspark", "dflash2"}
+        not in {"dspark", "dflash2", "dflare"}
         or str(
             (
                 (training_cfg.get("target_feature_replay") or {}).get(
@@ -1538,7 +1541,7 @@ async def _run_standalone_draft_training_async(
                         "dflash_max_window"
                         if algorithm == "dflash2"
                         else f"{algorithm}_max_window",
-                        512 if algorithm in {"dflash", "dflash2"} else None,
+                        512 if algorithm in {"dflash", "dflash2", "dflare"} else None,
                     ),
                     packing=bool(packing_cfg.get("enable", False)),
                     block_size=int(
@@ -3531,6 +3534,23 @@ _VARIANT_RUNTIME_ALIASES: dict[str, tuple[str, tuple[str, ...]]] = {
             "mask_token_id",
         ),
     ),
+    "dflare": (
+        "dflash_config",
+        (
+            "block_size",
+            "num_anchors",
+            "loss_decay_gamma",
+            "target_layer_ids",
+            "num_context_layers",
+            "num_target_layers",
+            "target_num_hidden_layers",
+            "mask_token_id",
+            "use_heterogeneous_kv",
+            "use_fusion_softmax",
+            "fusion_init_mode",
+            "fusion_init_alpha",
+        ),
+    ),
     "dspark": (
         "dspark_config",
         (
@@ -3596,6 +3616,7 @@ _VARIANT_RUNTIME_ALIASES: dict[str, tuple[str, tuple[str, ...]]] = {
 _STANDALONE_TRAINING_LAYER_KEYS = {
     "dflash": "dflash_target_layer_ids",
     "dflash2": "dflash2_target_layer_ids",
+    "dflare": "dflare_target_layer_ids",
     "dspark": "dspark_target_layer_ids",
     "dsv4_dspark": "dsv4_dspark_target_layer_ids",
     "domino": "domino_target_layer_ids",
@@ -3802,6 +3823,7 @@ def _rewrite_standalone_block_runtime_config(
     if backend_type not in {
         "dflash",
         "dflash2",
+        "dflare",
         "dspark",
         "dsv4_dspark",
         "domino",
@@ -3932,6 +3954,17 @@ def _rewrite_standalone_block_runtime_config(
         # name for DeepSeek-V4, so export the identity of this draft backbone.
         runtime_config["model_type"] = "qwen3"
         runtime_config["architectures"] = ["Qwen3DSparkModel"]
+    elif (
+        source_runtime_config is None
+        and backend_type == "dflare"
+        and runtime_config.get("model_type") == "dflare"
+        and runtime_config.get("speculators_config") is None
+    ):
+        # Export a vLLM-consumable AutoConfig model_type while keeping
+        # DFlareDraftModel so vLLM dispatches to DFlareQwen3ForCausalLM and
+        # verl-SpeCo reloads it as DFlareConfig.
+        runtime_config["model_type"] = "qwen3"
+        runtime_config["architectures"] = ["DFlareDraftModel"]
 
     if backend_type == "lilicorr":
         # Match the released checkpoint layout: ``model_type`` stays a target
@@ -4108,6 +4141,7 @@ def _block_metric_prefix(trainer: DrafterBaseTrainer) -> str | None:
         "dspark",
         "eagle3",
         "dflash2",
+        "dflare",
         "dsv4_dspark",
         "lilicorr",
     }:
@@ -4171,7 +4205,9 @@ def _standalone_step_metrics(
     }
     prefix = _block_metric_prefix(trainer)
     if prefix is not None:
-        anchor_offset = 1 if prefix in {"dflash", "dflash2", "lilicorr"} else 0
+        anchor_offset = (
+            1 if prefix in {"dflash", "dflash2", "dflare", "lilicorr"} else 0
+        )
         losses = _position_metric_series(raw_metrics, prefix, "loss_per_position")
         accuracies = _position_metric_series(
             raw_metrics, prefix, "accuracy_per_position"
@@ -4461,13 +4497,19 @@ def _validate_reference_part_loss_recipe(trainer):
     """Refuse known non-additive model recipes until their reduction is implemented."""
     backend = getattr(trainer, "backend", None)
     model_type = getattr(backend, "model_type", None)
-    if model_type not in {"dspark", "dflash2", "lilicorr"}:
+    if model_type not in {"dspark", "dflash2", "dflare", "lilicorr"}:
         if getattr(backend, "reference_parts_additive", False) is True:
             return
         raise ValueError("Reference part loss recipe is not validated for this backend")
     model = trainer.model
     seen = set()
-    loss_field = "selector_loss_weight" if model_type == "dflash2" else "l1_loss_alpha"
+    loss_field = (
+        "selector_loss_weight"
+        if model_type == "dflash2"
+        else "gamma_schedule"
+        if model_type == "dflare"
+        else "l1_loss_alpha"
+    )
     while not hasattr(model, loss_field):
         if id(model) in seen:
             raise ValueError("Cannot inspect the reference part loss recipe")
@@ -4478,6 +4520,19 @@ def _validate_reference_part_loss_recipe(trainer):
         if inner is None:
             raise ValueError("Cannot inspect the reference part loss recipe")
         model = inner
+    if model_type == "dflare":
+        if (
+            model.loss_mode not in {"full_vocab", "restricted_ce", "sampled_ce"}
+            or model.per_position_loss_weight not in {"fixed_exp_decay", "dpace"}
+            or model.lk_loss_alpha
+            or model.opd_objective is not None
+            or model.vat_objective is not None
+            or getattr(model.draft_model.config, "attention_dropout", 0.0)
+        ):
+            raise ValueError(
+                "DFlare reference parts require deterministic CE or D-PACE CE without LK/OPD/VAT"
+            )
+        return model
     if model_type == "dflash2":
         if (
             model.loss_mode != "full_vocab"

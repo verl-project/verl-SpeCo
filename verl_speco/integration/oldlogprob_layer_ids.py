@@ -21,7 +21,7 @@ from typing import Any
 # aux-plus-final layout. Domino and DFlash2 are DFlash variants, so they share
 # the layout.
 DFLASH_FAMILY_ALGORITHMS = frozenset(
-    {"DFLASH", "DFLASH2", "DSPARK", "DSV4_DSPARK", "DOMINO", "LILICORR"}
+    {"DFLASH", "DFLASH2", "DFLARE", "DSPARK", "DSV4_DSPARK", "DOMINO", "LILICORR"}
 )
 
 
@@ -98,7 +98,7 @@ def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> s
     if algorithm not in DFLASH_FAMILY_ALGORITHMS:
         return "eagle3_aux_plus_last"
     if (
-        algorithm in {"DFLASH", "DSPARK"}
+        algorithm in {"DFLASH", "DFLARE", "DSPARK"}
         and str(
             _get_nested(
                 training_cfg,
@@ -109,7 +109,7 @@ def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> s
         == "vat"
     ):
         return "dflash_aux_plus_last"
-    if algorithm in {"DFLASH", "DSPARK"} and _get_nested(
+    if algorithm in {"DFLASH", "DFLARE", "DSPARK"} and _get_nested(
         training_cfg, ("drafter_opd", "enable"), False
     ):
         return "dflash_aux_plus_last"
@@ -152,6 +152,11 @@ def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> s
         # The lattice head reads the target logits' argmax for the ground truth
         # and the distractor cost, so it always needs the final hidden layer.
         return "dflash_aux_plus_last"
+    if (
+        algorithm == "DFLARE"
+        and float(_get_nested(training_cfg, ("dflare_lk_loss_alpha",), 0.0) or 0.0) > 0
+    ):
+        return "dflash_aux_plus_last"
     return "dflash_aux"
 
 
@@ -165,6 +170,8 @@ def _is_dflash_config(drafter_cfg: Any, model_configs: tuple[Any, ...]) -> bool:
             "DFlashDraftModel",
             "DFlash2DraftModel",
             "Qwen3DFlash2Model",
+            "DFlareDraftModel",
+            "DFlashDFlareDraftModel",
             "DSparkDraftModel",
             "Qwen3DSparkModel",
             "DSV4DSparkDraftModel",
@@ -208,6 +215,11 @@ def _dflash_target_layer_ids_from_config(
         lilicorr_nested = _normalize_layer_ids(
             _get_nested(config, ("training", "lilicorr_target_layer_ids"), None)
         )
+    dflare_nested = None
+    if algorithm == "DFLARE":
+        dflare_nested = _normalize_layer_ids(
+            _get_nested(config, ("training", "dflare_target_layer_ids"), None)
+        )
     top_level = _normalize_layer_ids(_get_nested(config, ("target_layer_ids",), None))
     nested = _normalize_layer_ids(
         _get_nested(config, ("dflash_config", "target_layer_ids"), None)
@@ -243,6 +255,18 @@ def _dflash_target_layer_ids_from_config(
                     f"{label}: {lilicorr_nested} != {other}"
                 )
         return lilicorr_nested
+    if dflare_nested is not None:
+        for label, other in (
+            ("top-level target_layer_ids", top_level),
+            ("dflash_config.target_layer_ids", nested),
+            ("dspark_config.target_layer_ids", dspark_nested),
+        ):
+            if other is not None and other != dflare_nested:
+                raise ValueError(
+                    "training.dflare_target_layer_ids conflicts with "
+                    f"{label}: {dflare_nested} != {other}"
+                )
+        return dflare_nested
     if top_level is not None:
         return top_level
     return nested if nested is not None else dspark_nested
@@ -271,6 +295,8 @@ def _dflash_num_context_layers(
     is_dspark: bool = False,
     is_dflash2: bool = False,
     is_lilicorr: bool = False,
+    is_dflare: bool = False,
+    is_domino: bool = False,
 ) -> int:
     training_cfg = _get_nested(drafter_cfg, ("training",), {}) or {}
     candidates = []
@@ -289,7 +315,14 @@ def _dflash_num_context_layers(
         candidates.append(
             _get_nested(training_cfg, ("dflash2_num_target_layers",), None)
         )
-    candidates.append(_get_nested(training_cfg, ("domino_num_target_layers",), None))
+    if is_dflare:
+        candidates.append(
+            _get_nested(training_cfg, ("dflare_num_target_layers",), None)
+        )
+    if is_domino:
+        candidates.append(
+            _get_nested(training_cfg, ("domino_num_target_layers",), None)
+        )
     candidates.extend(
         (
             _get_nested(training_cfg, ("dflash_num_target_layers",), None),
@@ -311,7 +344,7 @@ def _dflash_num_context_layers(
     for value in candidates:
         if value is not None:
             return int(value)
-    return 5
+    return 9 if is_dflare else 5
 
 
 def _default_eagle3_aux_layer_ids(num_hidden_layers: int) -> list[int]:
@@ -398,6 +431,18 @@ def resolve_oldlogprob_aux_layer_ids(
                 is_dspark=is_dspark,
                 is_dflash2=algorithm == "DFLASH2",
                 is_lilicorr=algorithm == "LILICORR",
+                is_dflare=algorithm == "DFLARE"
+                or any(
+                    arch in {"DFlareDraftModel", "DFlashDFlareDraftModel"}
+                    for config in model_configs
+                    for arch in _config_architectures(config)
+                ),
+                is_domino=algorithm == "DOMINO"
+                or any(
+                    arch in {"DominoDraftModel", "Qwen3DominoModel"}
+                    for config in model_configs
+                    for arch in _config_architectures(config)
+                ),
             ),
             int(target_num_hidden_layers),
         )

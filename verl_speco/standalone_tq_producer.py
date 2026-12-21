@@ -382,7 +382,7 @@ def _minimum_response_feature_rows(training_cfg: Mapping[str, Any]) -> int:
     algorithm = str(training_cfg.get("speculative_algorithm", "")).strip().upper()
     if algorithm in ("DSPARK", "DSV4_DSPARK"):
         return 2
-    if algorithm in {"DFLASH", "DFLASH2", "LILICORR"}:
+    if algorithm in {"DFLASH", "DFLASH2", "DFLARE", "LILICORR"}:
         block_size_key = f"{algorithm.lower()}_block_size"
         block_size = int(
             training_cfg.get(block_size_key, 8 if algorithm == "DFLASH2" else 16)
@@ -400,6 +400,7 @@ def standalone_token_config(producer_cfg, training_cfg):
     config["response_feature_budget"] = algorithm in {
         "DFLASH",
         "DFLASH2",
+        "DFLARE",
         "LILICORR",
         "DSPARK",
         "DSV4_DSPARK",
@@ -408,7 +409,7 @@ def standalone_token_config(producer_cfg, training_cfg):
     config["min_response_feature_rows"] = _minimum_response_feature_rows(training_cfg)
     config["response_block_size"] = (
         config["min_response_feature_rows"]
-        if algorithm in {"DFLASH", "DFLASH2", "LILICORR"}
+        if algorithm in {"DFLASH", "DFLASH2", "DFLARE", "LILICORR"}
         else 0
     )
     config["preserve_prompt_context"] = config["response_feature_budget"] and bool(
@@ -772,9 +773,9 @@ async def _publish_saved_hidden(
             "saved_hidden requires scheduler reference publication with a positive batch size"
         )
     algorithm = str(training_cfg["speculative_algorithm"]).upper()
-    if algorithm not in {"DSPARK", "DFLASH", "DFLASH2", "EAGLE3"}:
+    if algorithm not in {"DSPARK", "DFLASH", "DFLASH2", "DFLARE", "EAGLE3"}:
         raise ValueError(
-            "saved_hidden supports DSPARK, DFLASH, DFLASH2 and EAGLE3 "
+            "saved_hidden supports DSPARK, DFLASH, DFLASH2, DFLARE and EAGLE3 "
             "reference training; "
             f"{algorithm} does not support saved_hidden. Set "
             "speco.draft_training.data_source=online, or use one of the "
@@ -856,7 +857,7 @@ async def _publish_saved_hidden(
             supervised < minimum
             or len(positions) < (3 if algorithm == "EAGLE3" else 1)
             or (
-                algorithm in {"DFLASH", "DFLASH2", "LILICORR"}
+                algorithm in {"DFLASH", "DFLASH2", "DFLARE", "LILICORR"}
                 and len(positions) <= minimum
             )
         ):

@@ -32,6 +32,7 @@ SUPPORTED_DRAFTER_ALGORITHMS = (
     "EAGLE3",
     "DFLASH",
     "DFLASH2",
+    "DFLARE",
     "DSPARK",
     "DSV4_DSPARK",
     "DOMINO",
@@ -68,6 +69,10 @@ def build_trainer_backend(config, model_config) -> Any:
         from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainerBackend
 
         return DFlash2TrainerBackend(config, model_config)
+    if algorithm == "DFLARE":
+        from verl_speco.backends.dflare_trainer_backend import DFlareTrainerBackend
+
+        return DFlareTrainerBackend(config, model_config)
     if algorithm == "DSPARK":
         from verl_speco.backends.dspark_trainer_backend import DSparkTrainerBackend
 

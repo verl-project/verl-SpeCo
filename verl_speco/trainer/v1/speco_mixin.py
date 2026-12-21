@@ -933,7 +933,8 @@ class SpecoV1Mixin(V1BubbleMixin):
         )
         algorithm = str(drafter.get("speculative_algorithm", "")).upper()
         require(
-            algorithm in {"DFLASH", "DSPARK"}, "speculative_algorithm=DFLASH or DSPARK"
+            algorithm in {"DFLASH", "DFLARE", "DSPARK"},
+            "speculative_algorithm=DFLASH, DFLARE, or DSPARK",
         )
         require(
             str(training.get(f"{algorithm.lower()}_loss_mode", "full_vocab"))

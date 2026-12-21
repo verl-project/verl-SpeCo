@@ -290,9 +290,12 @@ class DFlashMLP(nn.Module):
 
 
 class DFlashDecoderLayer(nn.Module):
+    def _build_attention(self, config: PretrainedConfig) -> nn.Module:
+        return DFlashAttention(config)
+
     def __init__(self, config: PretrainedConfig):
         super().__init__()
-        self.self_attn = DFlashAttention(config)
+        self.self_attn = self._build_attention(config)
         self.mlp = DFlashMLP(config)
         self.input_layernorm = DFlashRMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
@@ -394,17 +397,23 @@ class DFlashDraftModel(PreTrainedModel):
                 f"DFlash expected {self.num_context_layers} target layer ids, got {len(self.target_layer_ids)}"
             )
         validate_target_layer_ids(self.target_layer_ids, target_num_hidden)
+        self._build_context_projector(config)
+        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+        self.layers = self._build_layers(config)
+        self.norm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
+    def _build_context_projector(self, config: PretrainedConfig) -> None:
         self.fc = nn.Linear(
             self.num_context_layers * self.target_hidden_size,
             self.hidden_size,
             bias=False,
         )
         self.hidden_norm = DFlashRMSNorm(self.hidden_size, eps=config.rms_norm_eps)
-        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
-        self.layers = nn.ModuleList(
+
+    def _build_layers(self, config: PretrainedConfig) -> nn.ModuleList:
+        return nn.ModuleList(
             [DFlashDecoderLayer(config) for _ in range(self.num_layers)]
         )
-        self.norm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def extract_context_feature(
         self, all_hidden_states: list[torch.Tensor]

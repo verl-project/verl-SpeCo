@@ -155,12 +155,13 @@ def _validate_reference_contracts(tags, feature_contract, store):
         "DSV4_DSPARK",
         "DFLASH",
         "DFLASH2",
+        "DFLARE",
         "LILICORR",
         "EAGLE3",
     } or (feature_contract.use_logits):
         raise ValueError(
             "Reference prefetch supports DSPARK/DSV4_DSPARK/DFLASH/DFLASH2/"
-            "LILICORR/EAGLE3 hidden supervision only"
+            "DFLARE/LILICORR/EAGLE3 hidden supervision only"
         )
     if not feature_contract.require_full_alignment:
         raise ValueError("Reference prefetch requires full feature alignment")
@@ -172,6 +173,7 @@ def _validate_reference_contracts(tags, feature_contract, store):
         "DFLASH2": {"dflash_aux"},
         # LiLiCorr uses the same aux(+final) supervision as DFlash.
         "LILICORR": {"dflash_aux", "dflash_aux_plus_last"},
+        "DFLARE": {"dflash_aux", "dflash_aux_plus_last"},
         "EAGLE3": {"eagle3_aux_plus_last"},
     }
     if feature_contract.hidden_states_layout not in valid_layouts[algorithm]:
@@ -350,7 +352,7 @@ def prepare_owned_anchor_window(
         else FileHiddenStatesStore()
     )
     algorithm = _validate_reference_contracts([tag], feature_contract, store)
-    if algorithm not in {"DSPARK", "DFLASH2", "LILICORR"}:
+    if algorithm not in {"DSPARK", "DFLASH2", "DFLARE", "LILICORR"}:
         raise ValueError(
             "Owned anchor windows currently require the block training backend"
         )
@@ -471,6 +473,7 @@ def scan_owned_anchor_inputs(
     if _validate_reference_contracts([tag], feature_contract, store) not in {
         "DSPARK",
         "DFLASH2",
+        "DFLARE",
         "LILICORR",
     }:
         raise ValueError(

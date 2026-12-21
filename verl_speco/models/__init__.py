@@ -17,6 +17,7 @@ Modeling components and configuration helpers for supported drafter families.
 
 # Import specific implementations for direct access
 from .auto import AutoDraftModelConfig, AutoEagle3DraftModel
+from .dflare import DFlareConfig, DFlareDraftModel
 from .dflash import DFlashConfig, DFlashDraftModel
 from .eagle.llama_eagle import LlamaForCausalLMEagle3
 from .lilicorr import LiLiCorrConfig, LiLiCorrDraftModel
@@ -26,6 +27,8 @@ from .target import TargetHead
 __all__ = [
     "AutoDraftModelConfig",
     "AutoEagle3DraftModel",
+    "DFlareConfig",
+    "DFlareDraftModel",
     "DFlashConfig",
     "DFlashDraftModel",
     "LiLiCorrConfig",

@@ -485,8 +485,11 @@ class DFlashTrainingModel(nn.Module):
             self._tensor_template_cache[key] = cached
         return cached
 
+    def _effective_loss_decay_gamma(self) -> float | None:
+        return self.loss_decay_gamma
+
     def _cached_decay_weights(self, device: torch.device):
-        gamma = float(self.loss_decay_gamma or 0.0)
+        gamma = float(self._effective_loss_decay_gamma() or 0.0)
         key = ("decay_weights", self.block_size, gamma, device.type, device.index)
         cached = self._tensor_template_cache.get(key)
         if cached is None or cached.device != device:
@@ -853,11 +856,12 @@ class DFlashTrainingModel(nn.Module):
         binary_eval_mask = weight_mask.view(-1)
         base_loss_mask = weight_mask.clone()
 
+        effective_gamma = self._effective_loss_decay_gamma()
         if (
             self.opd_objective is None
             and self.vat_objective is None
-            and self.loss_decay_gamma is not None
-            and self.loss_decay_gamma > 0
+            and effective_gamma is not None
+            and effective_gamma > 0
         ):
             decay_weights = self._cached_decay_weights(device)
             weight_mask = weight_mask * decay_weights
@@ -881,7 +885,7 @@ class DFlashTrainingModel(nn.Module):
                 weight_mask,
                 observed,
                 rejected,
-                gamma=self.loss_decay_gamma if self.vat_objective is None else None,
+                gamma=effective_gamma if self.vat_objective is None else None,
             )
         flat_targets = target_ids.view(-1)
         flat_weights = weight_mask.view(-1)
@@ -1875,11 +1879,15 @@ class DFlashTrainerBackend:
             param.requires_grad_(False)
         return target_lm_head
 
+    def _max_window(self) -> int:
+        return int(self.config.rollout.drafter.training.get("dflash_max_window", 512))
+
+    def _opd_block_size(self) -> int:
+        return int(self.config.rollout.drafter.training.get("dflash_block_size", 16))
+
     def preprocess_individual_items(self, items, device, model_config):
         res = {"ids": [], "h_states": [], "masks": [], "target_last_h_states": []}
-        max_window = int(
-            self.config.rollout.drafter.training.get("dflash_max_window", 512)
-        )
+        max_window = self._max_window()
         pad_id = int(getattr(model_config, "pad_token_id", 0) or 0)
         h_dim = int(
             getattr(model_config, "target_hidden_size", model_config.hidden_size)
@@ -1974,12 +1982,7 @@ class DFlashTrainerBackend:
                         start=start,
                         end=end,
                         layout="dflash",
-                        capacity=int(
-                            self.config.rollout.drafter.training.get(
-                                "dflash_block_size", 16
-                            )
-                        )
-                        - 1,
+                        capacity=self._opd_block_size() - 1,
                         device=device,
                     )
                 )
