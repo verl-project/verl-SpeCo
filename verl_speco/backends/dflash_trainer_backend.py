@@ -49,8 +49,10 @@ from verl_speco.backends.target_hidden import (
 from verl_speco.models.dflash import (
     DFlashConfig,
     DFlashDraftModel,
+    build_dflash_split_attention_specs,
     build_target_layer_ids,
     resolve_rope_theta,
+    should_use_dflash_split_attention,
 )
 from verl_speco.models.target.target_head import TargetHead
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
@@ -520,6 +522,43 @@ class DFlashTrainingModel(nn.Module):
             target_last_hidden_states, label_indices, block_keep_mask
         )
 
+    def _build_draft_attention_inputs(
+        self,
+        *,
+        anchor_positions: torch.Tensor,
+        block_keep_mask: torch.Tensor,
+        ctx_len: int,
+        device: torch.device,
+        windows: list[int | None],
+        document_ids: torch.Tensor | None,
+    ) -> tuple[object, torch.Tensor | None, dict[str, object]]:
+        """Build either NPU split-attention specs or flex/dense masks for ``draft_model``."""
+        if should_use_dflash_split_attention(self.draft_model, device):
+            return (
+                None,
+                None,
+                {
+                    "split_attention_spec": build_dflash_split_attention_specs(
+                        anchor_positions=anchor_positions,
+                        block_keep_mask=block_keep_mask,
+                        ctx_len=ctx_len,
+                        block_size=self.block_size,
+                        windows=windows,
+                        document_ids=document_ids,
+                    )
+                },
+            )
+        block_mask, dense_attention_mask = build_dflash_attention_masks(
+            anchor_positions=anchor_positions,
+            block_keep_mask=block_keep_mask,
+            ctx_len=ctx_len,
+            block_size=self.block_size,
+            device=device,
+            windows=windows,
+            document_ids=document_ids,
+        )
+        return block_mask, dense_attention_mask, {}
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -571,14 +610,15 @@ class DFlashTrainingModel(nn.Module):
             anchor_positions, seq_len
         )
 
-        block_mask, dense_attention_mask = build_dflash_attention_masks(
-            anchor_positions=anchor_positions,
-            block_keep_mask=block_keep_mask,
-            ctx_len=seq_len,
-            block_size=self.block_size,
-            device=device,
-            windows=_resolve_sliding_windows(self.draft_model.config),
-            document_ids=document_ids,
+        block_mask, dense_attention_mask, extra_model_kwargs = (
+            self._build_draft_attention_inputs(
+                anchor_positions=anchor_positions,
+                block_keep_mask=block_keep_mask,
+                ctx_len=seq_len,
+                device=device,
+                windows=_resolve_sliding_windows(self.draft_model.config),
+                document_ids=document_ids,
+            )
         )
 
         draft_hidden = self.draft_model(
@@ -589,6 +629,7 @@ class DFlashTrainingModel(nn.Module):
             block_mask=block_mask,
             dense_attention_mask=dense_attention_mask,
             noise_embedding=noise_embedding,
+            **extra_model_kwargs,
         )
         label_offsets = self._cached_arange(
             "label_offsets", self.block_size, device, view_shape=(1, 1, -1)

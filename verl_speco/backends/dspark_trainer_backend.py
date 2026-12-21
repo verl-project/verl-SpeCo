@@ -28,7 +28,6 @@ from verl_speco.backends.dflash_trainer_backend import (
     _check_block_drafter_rows,
     _resolve_sliding_windows,
     _sliding_window_config,
-    build_dflash_attention_masks,
     _document_boundary_validity,
 )
 from verl_speco.backends.lk_loss import (
@@ -984,14 +983,15 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 else min(window, DSPARK_RESPONSE_WINDOW_CONTEXT_TOKENS)
                 for window in windows
             ]
-        block_mask, dense_attention_mask = build_dflash_attention_masks(
-            anchor_positions=anchor_positions,
-            block_keep_mask=block_keep_mask,
-            ctx_len=seq_len,
-            block_size=self.block_size,
-            device=device,
-            windows=windows,
-            document_ids=document_ids,
+        block_mask, dense_attention_mask, extra_model_kwargs = (
+            self._build_draft_attention_inputs(
+                anchor_positions=anchor_positions,
+                block_keep_mask=block_keep_mask,
+                ctx_len=seq_len,
+                device=device,
+                windows=windows,
+                document_ids=document_ids,
+            )
         )
 
         return self.draft_model(
@@ -1002,6 +1002,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
             block_mask=block_mask,
             dense_attention_mask=dense_attention_mask,
             noise_embedding=noise_embedding,
+            **extra_model_kwargs,
         )
 
     def forward(
