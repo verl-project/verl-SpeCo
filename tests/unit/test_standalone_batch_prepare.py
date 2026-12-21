@@ -876,7 +876,7 @@ def test_sampled_owned_windows_match_padded_batch_gradients(tmp_path):
         seen.append((result["local_num_tokens"].item(), kwargs["accumulation_index"], kwargs["accumulation_steps"]))
         result["total_local_ploss"].backward()
         return True
-    trainer = SimpleNamespace(model=local, backend=SimpleNamespace(model_type="dspark"),
+    trainer = SimpleNamespace(model=local, model_config=config, backend=SimpleNamespace(model_type="dspark"),
                               optimizer=torch.optim.SGD(local.parameters(), lr=0.01),
                               _stage_standalone_cpu_batch=lambda batch: batch, training_step_from_batch=train)
     torch.manual_seed(29)
