@@ -657,7 +657,11 @@ class _ChunkedFusedVocabLossFn(torch.autograd.Function):
         tv_alpha = 2.0 * float(l1_loss_alpha)
 
         lm_w = lm_head_weight.detach().to(dtype=compute_dtype)
-        mw2 = markov_w2_weight.detach().to(dtype=compute_dtype) if has_markov else None
+        mw2 = (
+            markov_w2_weight.detach().to(dtype=compute_dtype)
+            if (has_markov and markov_w2_weight is not None)
+            else None
+        )
         ce_per_token = torch.empty(n_active, device=device, dtype=torch.float32)
         tv_per_token = torch.zeros_like(ce_per_token)
         greedy_accept = torch.zeros_like(ce_per_token)
@@ -807,7 +811,7 @@ class _ChunkedFusedVocabLossFn(torch.autograd.Function):
                 # including inputs that overflow on downcast to compute_dtype.
                 valid = torch.isfinite(active_hidden.detach().to(compute_dtype)).all(-1)
                 valid &= (ce_targets >= 0) & (ce_targets < vocab)
-                if has_markov:
+                if has_markov and markov_in is not None:
                     valid &= torch.isfinite(markov_in.detach().to(compute_dtype)).all(
                         -1
                     )
@@ -900,8 +904,14 @@ class _ChunkedFusedVocabLossFn(torch.autograd.Function):
             d_markov_w2 = finalize(d_w2, markov_w2_weight)
 
         ctx.hidden_dtype = active_hidden.dtype
-        ctx.markov_in_dtype = markov_in.dtype if has_markov else None
-        ctx.markov_w2_dtype = markov_w2_weight.dtype if has_markov else None
+        ctx.markov_in_dtype = (
+            markov_in.dtype if (has_markov and markov_in is not None) else None
+        )
+        ctx.markov_w2_dtype = (
+            markov_w2_weight.dtype
+            if (has_markov and markov_w2_weight is not None)
+            else None
+        )
         ctx.save_for_backward(d_hidden, d_markov_in, d_markov_w2)
         ctx.zero_hidden_meta = (
             (active_hidden.shape, active_hidden.dtype, active_hidden.device)

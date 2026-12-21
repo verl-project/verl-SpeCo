@@ -1482,6 +1482,44 @@ def test_dspark_target_argmax_ce_requires_target_hidden_states():
         )
 
 
+def test_from_dspark_dict_loads_yarn_checkpoint_with_context_length() -> None:
+    pytest.importorskip("transformers")
+    from verl_speco.models.dspark.configuration_dspark import DSparkConfig
+
+    config = DSparkConfig.from_dspark_dict(
+        {
+            "max_position_embeddings": 262144,
+            "rope_parameters": {
+                "rope_type": "yarn",
+                "rope_theta": 10000000.0,
+                "factor": 32.0,
+                "original_max_position_embeddings": 8192,
+                "beta_fast": 32.0,
+                "beta_slow": 1.0,
+            },
+        }
+    )
+
+    assert config.max_position_embeddings == 262144
+    assert config.rope_theta == 10000000.0
+
+
+def test_dflash_yarn_config_preserves_context_length() -> None:
+    config = DFlashConfig(
+        max_position_embeddings=262144,
+        rope_parameters={
+            "rope_type": "yarn",
+            "rope_theta": 10000000.0,
+            "factor": 32.0,
+            "original_max_position_embeddings": 8192,
+            "beta_fast": 32.0,
+            "beta_slow": 1.0,
+        },
+    )
+    assert config.max_position_embeddings == 262144
+    assert config.rope_theta == 10000000.0
+
+
 def test_from_dspark_dict_normalizes_transformer_layer_config() -> None:
     config = DSparkConfig.from_dspark_dict(
         {
@@ -1675,8 +1713,11 @@ def test_from_dspark_dict_lifts_released_aux_layer_ids_into_serving_config(
     assert saved_training_config["target_layer_ids"] == [1, 9, 19, 29, 36]
 
 
-def test_dspark_lk_loss_matches_negative_log_probability_overlap():
-    model = _small_dspark_training_model(block_size=2, lk_loss_alpha=1.0)
+@pytest.mark.parametrize("lk_loss_type", ["alpha", "neg_log_overlap"])
+def test_dspark_lk_loss_matches_negative_log_probability_overlap(lk_loss_type):
+    model = _small_dspark_training_model(
+        block_size=2, lk_loss_alpha=1.0, lk_loss_type=lk_loss_type
+    )
     draft_probs = torch.tensor([[0.6, 0.1, 0.3]], dtype=torch.float32)
     target_probs = torch.tensor([[0.45, 0.4, 0.15]], dtype=torch.float32)
     lm_head_weight = torch.eye(3, dtype=torch.float32)
@@ -2043,7 +2084,7 @@ def test_dspark_dpace_weights_only_ce_and_keeps_fixed_distribution_weights(
 
 
 @pytest.mark.parametrize("use_fused", [False, True])
-@pytest.mark.parametrize("lk_loss_type", ["alpha", "adaptive_hybrid"])
+@pytest.mark.parametrize("lk_loss_type", ["alpha", "adaptive_hybrid", "neg_log_overlap"])
 def test_dspark_lk_confidence_and_dpace_train_together(
     monkeypatch, use_fused, lk_loss_type
 ):

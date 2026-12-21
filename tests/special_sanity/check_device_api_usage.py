@@ -36,6 +36,8 @@ CUDA_KEYWORD_CHECK_WHITELIST = [
     "verl_speco/backends/dspark_trainer_backend.py",
     "verl_speco/integration/sglang_patch.py",
     "verl_speco/integration/sglang_runtime.py",
+    # Version-gated CUDA runner capture is an explicit engine boundary.
+    "verl_speco/integration/vllm_rollout_capture.py",
     # GPU-only transfer dispatch at the actor/drafter publication boundary.
     "verl_speco/integration/rollout_publish.py",
     # Host residency and snapshot copy implementations own device dispatch.
@@ -51,6 +53,9 @@ CUDA_KEYWORD_CHECK_WHITELIST = [
     # FlexAttention kernel dispatch distinguishes CUDA training from inference
     # and non-CUDA backends; no tensor placement/device allocation occurs here.
     "verl_speco/models/dflash/flex_attention.py",
+    # P-EAGLE selects FlexAttention on CUDA and portable SDPA elsewhere; this is
+    # backend dispatch only, with no tensor placement or device API calls.
+    "verl_speco/models/peagle/modeling_peagle.py",
     "verl_speco/trainer/base_trainer.py",
     # Maps pinned Ray worker resources to the upstream worker device type.
     "verl_speco/standalone_ray_runtime.py",
