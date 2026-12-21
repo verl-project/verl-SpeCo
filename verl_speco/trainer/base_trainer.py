@@ -1570,7 +1570,9 @@ class DrafterBaseTrainer:
                 )
         metrics["drafter/optimizer_steps_total"] = float(self.optimizer_steps_total)
         if self.optimizer is not None and self.optimizer.param_groups:
-            metrics["drafter/current_lr"] = float(self.optimizer.param_groups[0]["lr"])
+            from verl_speco.backends.optimizers import drafter_learning_rate_metrics
+
+            metrics.update(drafter_learning_rate_metrics(self.optimizer))
 
         count_prefix = f"{prefix}/count_per_position/"
         positions = sorted(
@@ -3024,6 +3026,10 @@ class DrafterBaseTrainer:
                 float(self.optimizer.param_groups[0]["lr"])
                 if self.optimizer is not None and self.optimizer.param_groups
                 else None
+            ),
+            "optimizer_lrs": (
+                [float(group["lr"]) for group in self.optimizer.param_groups]
+                if self.optimizer is not None else []
             ),
         }
 

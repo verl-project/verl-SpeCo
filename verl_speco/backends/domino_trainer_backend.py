@@ -587,7 +587,7 @@ class DominoTrainerBackend(DFlashTrainerBackend):
             architectures=["DominoDraftModel"],
         )
 
-    def build_model(self):
+    def build_draft_model(self):
         target_model_path = self.config.model.path
         spec_model_path = self.config.rollout.drafter.model_path
         config_path = (
@@ -630,6 +630,13 @@ class DominoTrainerBackend(DFlashTrainerBackend):
         draft_model.load_embedding(target_model_path)
         draft_model.freeze_embedding()
 
+        return draft_model
+
+    def build_model(self):
+        target_model_path = self.config.model.path
+        target_hf_config = self._get_target_hf_config()
+        draft_model = self.build_draft_model()
+        drafter_config = draft_model.config
         self.target_lm_head = self._build_target_lm_head(
             target_model_path, target_hf_config
         )

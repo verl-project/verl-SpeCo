@@ -1195,6 +1195,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         )
         if online_drafter_enabled:
             self._speco_prepare_drafter_checkpoint_for_worker_init()
+            from verl_speco.trainer.drafter_initialization import prepare_initial_drafter
+
+            prepare_initial_drafter(self.config)
         if drafter_rollout_enabled:
             if online_drafter_enabled:
                 self._speco_configure_rollout_idle_event_bus()
@@ -1482,6 +1485,12 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             model_path, checkpoint_path, resume_step
         )
         if resolved_path is None:
+            from verl_speco.trainer.drafter_initialization import is_missing_drafter_path
+
+            if is_missing_drafter_path(model_path):
+                raise RuntimeError(
+                    f"Cannot resume drafter at global_step={resume_step}: no complete checkpoint"
+                )
             return
         if os.path.normpath(resolved_path) == os.path.normpath(
             os.fspath(model_path or "")

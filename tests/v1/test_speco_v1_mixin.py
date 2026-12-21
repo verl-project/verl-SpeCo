@@ -37,6 +37,8 @@ def _config(*, mode="sync", bypass=False, rollout_name="vllm"):
                 drafter=AttrDict(
                     enable=True,
                     enable_drafter_training=True,
+                    model_path="/base-model",
+                    speculative_algorithm="DSPARK",
                     training=AttrDict(
                         collect_hidden_states_from_sgl=False,
                         collect_hidden_states_from_old_logprob=True,
@@ -1430,6 +1432,12 @@ def test_setup_resolves_drafter_before_upstream_and_creates_worker_after(
     monkeypatch, bubble
 ):
     events = []
+    from verl_speco.trainer import drafter_initialization
+
+    monkeypatch.setattr(
+        drafter_initialization, "prepare_initial_drafter",
+        lambda config: events.append("initialize"),
+    )
     runtime = types.ModuleType("verl_speco.integration.vllm_runtime")
     runtime.configure_vllm_runtime_from_config = lambda config: events.append(
         "configure"
@@ -1479,6 +1487,7 @@ def test_setup_resolves_drafter_before_upstream_and_creates_worker_after(
         "state",
         *(["bus"] if bubble else []),
         "resume",
+        "initialize",
         "configure",
         "upstream",
         "workers",

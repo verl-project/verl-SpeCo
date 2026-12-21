@@ -1,6 +1,8 @@
 # Co-train 无草稿权重启动与 Attention 选型
 
-状态为设计稿。基于当前 [verl-SpeCo](verl-SpeCo/) 工作区，沿用[草稿 Attention 总体设计](draft_attention_adaptation_concise.md)。
+基于当前仓库工作区，沿用[草稿 Attention 总体设计](../../draft_attention_adaptation_concise.md)。
+
+已接入四种后端的共用原生建模接口、SFT 空路径放行，以及传统和 V1 在线入口的初始模型导出。在线初始化在恢复之后执行，导出后通过训练加载器逐参数核对，再回填运行时路径。多节点部署需要共享输出目录。设备端引擎加载、采样和热更新仍待实际环境验收。
 
 ## 1. 用户行为
 
@@ -71,7 +73,7 @@ SFT 从训练前向采集特征，无需为此启动推理引擎。移除支持�
 
 ## 5. 支持范围与验收
 
-首批以 DSpark、DFlash 的 GQA 在线闭环为验收基线。DFlash2、Domino 复用已有 GQA 建模，按各引擎现有能力开放。DSpark、DFlash 的 MLA 复用独立训练选型，在线必须通过加载与更新检查。当前 [MLA 更新记录](verl-SpeCo/docs/p22_mla_weight_updates.md) 不能证明设备端已可用。`training_only` 仅适用于无需部署的训练流程。DSpark 的 `mamba2_block` 保持独立训练限定。EAGLE 系列和 DSV4 专用初始化沿用各自逻辑。
+首批以 DSpark、DFlash 的 GQA 在线闭环为验收基线。DFlash2、Domino 复用已有 GQA 建模，按各引擎现有能力开放。DSpark、DFlash 的 MLA 复用独立训练选型，在线必须通过加载与更新检查。当前 [MLA 更新记录](p22_mla_weight_updates.md) 不能证明设备端已可用。`training_only` 仅适用于无需部署的训练流程。DSpark 的 `mamba2_block` 保持独立训练限定。EAGLE 系列和 DSV4 专用初始化沿用各自逻辑。
 
 | 验证层次 | 用例与通过条件 |
 | --- | --- |
@@ -83,3 +85,15 @@ SFT 从训练前向采集特征，无需为此启动推理引擎。移除支持�
 | 真机在线 | 从空目录完成首次投机采样、草稿反向、发布、第二次采样、保存与重启。核对首轮参数一致，发布后引擎版本推进，恢复后结构与步数不变。按引擎和 attention 分别记录结果 |
 
 实施顺序建议先抽取建模和导出函数，用独立训练回归锁定行为，再接入 SFT、传统及 V1 入口，最后验证设备端加载和热更新。无需改动独立训练的数据生产、调度和断点格式。
+
+## 6. 本地验证记录
+
+后续补充了真实三进程 CPU/Gloo 训练、发布和恢复闭环，并修复了全新 DDP 优化器恢复时缺失动量的问题，见 [CPU / Gloo 验证记录](cotrain_cpu_gloo_validation.md)。
+
+CPU 环境采用 Python 3.11、PyTorch 2.12.0+cpu，使用本机上游 verl 源码。以下回归共 335 项通过、2 项跳过，修改文件的 Ruff 检查和 git diff 空白检查通过。
+
+```bash
+python -m pytest tests/unit/test_cotrain_drafter_initialization.py tests/unit/draft_attention tests/unit/test_p01_attention_training.py tests/v1/test_speco_v1_mixin.py tests/unit/test_speco_sft_ordering.py -q
+```
+
+新增用例实际构造四种 GQA 草稿模块，加载本地目标 embedding、保存并重载，覆盖固定种子、KV 头数、空路径、别名、导出失败清理和缺失恢复权重。构造测试替换了需要设备及推理引擎的能力探测。V1 顺序用例检查恢复、初始化、引擎配置和 worker 创建的先后关系。CPU 结果不能替代多机共享路径、设备端引擎加载和热更新验收。

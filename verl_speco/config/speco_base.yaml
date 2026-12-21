@@ -205,7 +205,9 @@ actor_rollout_ref:
       enable: false
       enable_drafter_training: false
       speculative_algorithm: EAGLE3
-      model_path: /path/to/drafter/model
+      # null initializes a draft for DFlash/DSpark/DFlash2/Domino co-training.
+      # Online rollout requires default_local_dir to be shared across nodes.
+      model_path: null
       checkpoint_path: null
       world_size: 16
 
@@ -374,6 +376,13 @@ actor_rollout_ref:
         # default: it is only needed when a trainable param can miss a gradient.
         ddp_find_unused_parameters: false
         lr: 1e-5
+        # One-time Qwen3 -> GQA backbone initialization, only when model_path=null.
+        # Existing draft checkpoints always take precedence.
+        target_init:
+          enabled: false
+          modules: [attention] # attention, qo, kv, layer_norm, mlp
+          layer_map: top # Or one ascending target layer index per draft layer.
+          lr_scale: 1.0 # Copied parameters use lr * lr_scale (AdamW, DDP/FSDP2).
         # Optimizer for drafter training. "adamw" keeps the historical single
         # AdamW over all trainable params. "muon" applies Muon to 2D hidden
         # weight matrices and AdamW to the rest (norms, biases, embeddings,

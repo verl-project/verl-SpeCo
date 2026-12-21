@@ -1904,7 +1904,26 @@ class DFlashTrainerBackend:
                 mismatched,
             )
 
-    def build_model(self):
+    def _initialize_draft_from_target(self, draft_model, target_hf_config, checkpoint_loaded):
+        from verl_speco.backends.target_init import initialize_from_target
+
+        options = self.config.rollout.drafter.training.get("target_init")
+        if not options or not options.get("enabled", False):
+            return
+        path = self.config.rollout.drafter.model_path
+        if path and not checkpoint_loaded:
+            raise ValueError(
+                "target_init requires model_path=null for cold start or a valid draft checkpoint"
+            )
+        initialize_from_target(
+            draft_model,
+            target_hf_config,
+            self.config.model.path,
+            options,
+            checkpoint_loaded=checkpoint_loaded or getattr(self, "_skip_weight_loading", False),
+        )
+
+    def build_draft_model(self):
         target_model_path = self.config.model.path
         spec_model_path = self.config.rollout.drafter.model_path
         config_path = (
@@ -1946,9 +1965,19 @@ class DFlashTrainerBackend:
             )
         else:
             draft_model = DFlashDraftModel(deepcopy(drafter_config))
+        self._initialize_draft_from_target(
+            draft_model, target_hf_config, normalized_state is not None
+        )
         draft_model.load_embedding(target_model_path)
         draft_model.freeze_embedding()
 
+        return draft_model
+
+    def build_model(self):
+        target_model_path = self.config.model.path
+        target_hf_config = self._get_target_hf_config()
+        draft_model = self.build_draft_model()
+        drafter_config = draft_model.config
         self.target_lm_head = self._build_target_lm_head(
             target_model_path, target_hf_config
         )

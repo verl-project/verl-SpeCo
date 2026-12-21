@@ -1092,6 +1092,11 @@ class SpecoV1Mixin(V1BubbleMixin):
                     resume_checkpoint_dir=resume_directory
                 )
 
+        if self._speco_online_enabled_from_config(self.config):
+            from verl_speco.trainer.drafter_initialization import prepare_initial_drafter
+
+            prepare_initial_drafter(self.config)
+
         configure_vllm_runtime_from_config(self.config)
         self._speco_drafter_config_for_worker_wrap = (
             self.config.actor_rollout_ref.rollout.get("drafter", None)
