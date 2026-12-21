@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -40,6 +41,400 @@ def _minimal_eagle3_config(**overrides) -> dict:
     }
     config.update(overrides)
     return config
+
+
+def _install_fake_flash_attn(monkeypatch, calls=None) -> None:
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+
+    from verl_speco.models.eagle import llama_eagle
+
+    def fake_flash_attn(
+        q, k, v, *, dropout_p=0.0, softmax_scale=None, causal=False, **kwargs
+    ):
+        if calls is not None:
+            calls.append(q.shape)
+        bsz, _seqlen_q, num_heads, _head_dim = q.shape
+        num_kv_heads = k.shape[2]
+        q_t = q.transpose(1, 2)
+        k_t = k.transpose(1, 2)
+        v_t = v.transpose(1, 2)
+        if num_heads != num_kv_heads:
+            repeats = num_heads // num_kv_heads
+            k_t = k_t.repeat_interleave(repeats, dim=1)
+            v_t = v_t.repeat_interleave(repeats, dim=1)
+        out = F.scaled_dot_product_attention(
+            q_t,
+            k_t,
+            v_t,
+            is_causal=causal,
+            dropout_p=dropout_p,
+            scale=softmax_scale,
+        )
+        return out.transpose(1, 2)
+
+    monkeypatch.setattr(llama_eagle, "flash_attn_func", fake_flash_attn)
+
+
+def test_eagle3_attention_backend_accepts_eager_fallback() -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.auto import AutoDraftModelConfig
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    config = AutoDraftModelConfig._config_mapping[
+        "LlamaForCausalLMEagle3"
+    ].from_dict(_minimal_eagle3_config())
+    model = LlamaForCausalLMEagle3(config, attention_backend="eager")
+
+    assert model.attention_backend == "eager"
+    assert model.midlayer.self_attn.eager_attention is True
+
+
+def test_eagle3_eager_backend_matches_sdpa_forward() -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.auto import AutoDraftModelConfig
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    config = AutoDraftModelConfig._config_mapping[
+        "LlamaForCausalLMEagle3"
+    ].from_dict(_minimal_eagle3_config())
+    torch.manual_seed(0)
+    sdpa = LlamaForCausalLMEagle3(config, attention_backend="sdpa").eval()
+    eager = LlamaForCausalLMEagle3(config, attention_backend="eager").eval()
+    eager.load_state_dict(sdpa.state_dict())
+
+    input_ids = torch.tensor([[1, 2, 3, 4], [5, 6, 0, 0]])
+    hidden_states = torch.randn(2, 4, 12)
+    loss_mask = torch.ones(2, 4)
+    attention_mask = torch.tensor([[1, 1, 1, 1], [1, 1, 0, 0]])
+    position_ids = torch.arange(4).unsqueeze(0).expand(2, -1)
+
+    with torch.no_grad():
+        sdpa_out = sdpa(
+            input_ids=input_ids,
+            hidden_states=hidden_states,
+            loss_mask=loss_mask,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+        )
+        eager_out = eager(
+            input_ids=input_ids,
+            hidden_states=hidden_states,
+            loss_mask=loss_mask,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+        )
+
+    assert len(sdpa_out["logits"]) == len(eager_out["logits"])
+    for sdpa_logits, eager_logits in zip(
+        sdpa_out["logits"], eager_out["logits"], strict=True
+    ):
+        torch.testing.assert_close(eager_logits, sdpa_logits, rtol=1e-4, atol=1e-4)
+
+
+def test_eagle3_rejects_flex_attention_backend() -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.auto import AutoDraftModelConfig
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    config = AutoDraftModelConfig._config_mapping[
+        "LlamaForCausalLMEagle3"
+    ].from_dict(_minimal_eagle3_config())
+    with pytest.raises(ValueError, match="flex_attention"):
+        LlamaForCausalLMEagle3(config, attention_backend="flex_attention")
+
+
+def test_eagle3_decoder_layer_rejects_flex_attention_backend() -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.auto import AutoDraftModelConfig
+    from verl_speco.models.eagle.llama_eagle import LlamaDecoderLayer
+
+    config = AutoDraftModelConfig._config_mapping[
+        "LlamaForCausalLMEagle3"
+    ].from_dict(_minimal_eagle3_config())
+    with pytest.raises(ValueError, match="flex_attention"):
+        LlamaDecoderLayer(config, attention_backend="flex_attention")
+
+
+def test_eagle3_pure_causal_mask_probe() -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.eagle.llama_eagle import _is_pure_causal_attention_mask
+
+    q_len = 4
+    bool_causal = torch.ones((2, 1, q_len, q_len), dtype=torch.bool).tril()
+    assert _is_pure_causal_attention_mask(bool_causal, q_len)
+
+    additive = torch.full((2, 1, q_len, q_len), torch.finfo(torch.float32).min)
+    additive = additive.masked_fill(
+        torch.ones(q_len, q_len, dtype=torch.bool).tril(), 0.0
+    )
+    assert _is_pure_causal_attention_mask(additive, q_len)
+
+    padded = additive.clone()
+    padded[:, :, :, 2:] = torch.finfo(torch.float32).min
+    assert not _is_pure_causal_attention_mask(padded, q_len)
+
+    neg_inf = torch.zeros((q_len, q_len), dtype=torch.float32)
+    upper = torch.triu(torch.ones(q_len, q_len, dtype=torch.bool), diagonal=1)
+    neg_inf = neg_inf.masked_fill(upper, float("-inf"))
+    assert _is_pure_causal_attention_mask(neg_inf, q_len)
+
+    finite_bias = torch.zeros((q_len, q_len), dtype=torch.float32)
+    finite_bias = finite_bias.masked_fill(upper, -1.0)
+    assert not _is_pure_causal_attention_mask(finite_bias, q_len)
+
+    for non_standard in (
+        torch.zeros((2, 1, 1, q_len), dtype=torch.float32),
+        torch.zeros((1, q_len), dtype=torch.float32),
+        torch.zeros((q_len, q_len), dtype=torch.int64),
+    ):
+        assert not _is_pure_causal_attention_mask(non_standard, q_len)
+
+
+@pytest.mark.parametrize("mask_value", [None, "ones"])
+def test_eagle3_fa_pure_causal_path_skips_mask_probe(
+    monkeypatch, mask_value
+) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.auto import AutoDraftModelConfig
+    from verl_speco.models.eagle import llama_eagle
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    _install_fake_flash_attn(monkeypatch)
+
+    def fail_probe(*_args, **_kwargs):
+        raise AssertionError("pure causal forward should use the precomputed flag")
+
+    monkeypatch.setattr(llama_eagle, "_is_pure_causal_attention_mask", fail_probe)
+    config = AutoDraftModelConfig._config_mapping[
+        "LlamaForCausalLMEagle3"
+    ].from_dict(_minimal_eagle3_config())
+    model = LlamaForCausalLMEagle3(config, attention_backend="fa").eval()
+    attention_mask = (
+        None if mask_value is None else torch.ones(1, 4, dtype=torch.long)
+    )
+    with torch.no_grad():
+        out = model(
+            input_ids=torch.tensor([[1, 2, 3, 4]]),
+            hidden_states=torch.randn(1, 4, 12),
+            loss_mask=torch.ones(1, 4),
+            attention_mask=attention_mask,
+            position_ids=torch.arange(4).unsqueeze(0),
+        )
+    assert torch.isfinite(out["logits"][0]).all()
+
+
+@pytest.mark.parametrize("mask_value", [None, "ones"])
+def test_eagle3_fa_pure_causal_skips_dense_mask(
+    monkeypatch, mask_value
+) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.auto import AutoDraftModelConfig
+    from verl_speco.models.eagle import llama_eagle
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    _install_fake_flash_attn(monkeypatch)
+
+    def fail_prepare(*_args, **_kwargs):
+        raise AssertionError("pure causal fa forward must not allocate a dense mask")
+
+    monkeypatch.setattr(
+        llama_eagle, "prepare_decoder_attention_mask", fail_prepare
+    )
+    config = AutoDraftModelConfig._config_mapping[
+        "LlamaForCausalLMEagle3"
+    ].from_dict(_minimal_eagle3_config())
+    model = LlamaForCausalLMEagle3(config, attention_backend="fa").eval()
+    attention_mask = (
+        None if mask_value is None else torch.ones(1, 4, dtype=torch.long)
+    )
+    with torch.no_grad():
+        out = model(
+            input_ids=torch.tensor([[1, 2, 3, 4]]),
+            hidden_states=torch.randn(1, 4, 12),
+            loss_mask=torch.ones(1, 4),
+            attention_mask=attention_mask,
+            position_ids=torch.arange(4).unsqueeze(0),
+        )
+    assert torch.isfinite(out["logits"][0]).all()
+
+
+def test_eagle3_fa_backend_requires_flash_attn(monkeypatch) -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.auto import AutoDraftModelConfig
+    from verl_speco.models.eagle import llama_eagle
+
+    monkeypatch.setattr(llama_eagle, "flash_attn_func", None)
+    config = AutoDraftModelConfig._config_mapping[
+        "LlamaForCausalLMEagle3"
+    ].from_dict(_minimal_eagle3_config())
+    with pytest.raises(ImportError, match="flash_attn"):
+        llama_eagle.LlamaForCausalLMEagle3(config, attention_backend="fa")
+
+
+def test_eagle3_fa_backend_matches_sdpa_forward_and_gradients(monkeypatch) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.auto import AutoDraftModelConfig
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    calls = []
+    _install_fake_flash_attn(monkeypatch, calls)
+    config = AutoDraftModelConfig._config_mapping[
+        "LlamaForCausalLMEagle3"
+    ].from_dict(_minimal_eagle3_config())
+    torch.manual_seed(0)
+    sdpa = LlamaForCausalLMEagle3(config, attention_backend="sdpa").train()
+    fa = LlamaForCausalLMEagle3(config, attention_backend="fa").train()
+    fa.load_state_dict(sdpa.state_dict())
+
+    input_ids = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]])
+    base_hidden = torch.randn(2, 4, 12)
+    loss_mask = torch.ones(2, 4)
+    attention_mask = torch.ones(2, 4, dtype=torch.long)
+    position_ids = torch.arange(4).unsqueeze(0).expand(2, -1)
+
+    def run(model):
+        model.zero_grad(set_to_none=True)
+        hidden = base_hidden.clone().requires_grad_(True)
+        out = model(
+            input_ids=input_ids,
+            hidden_states=hidden,
+            loss_mask=loss_mask,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+        )
+        logits = out["logits"][0]
+        logits.float().square().mean().backward()
+        grads = {
+            name: parameter.grad.detach().clone()
+            for name, parameter in model.named_parameters()
+            if parameter.grad is not None
+        }
+        return logits.detach(), hidden.grad.detach().clone(), grads
+
+    sdpa_logits, sdpa_hidden_grad, sdpa_grads = run(sdpa)
+    fa_logits, fa_hidden_grad, fa_grads = run(fa)
+
+    assert len(calls) == 1
+    torch.testing.assert_close(fa_logits, sdpa_logits, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(
+        fa_hidden_grad, sdpa_hidden_grad, rtol=1e-4, atol=1e-4
+    )
+    assert set(fa_grads) == set(sdpa_grads)
+    for name in sdpa_grads:
+        torch.testing.assert_close(fa_grads[name], sdpa_grads[name], rtol=1e-4, atol=1e-4)
+
+
+def test_eagle3_fa_backend_rejects_multi_step_ttt(monkeypatch) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.auto import AutoDraftModelConfig
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    _install_fake_flash_attn(monkeypatch)
+    config = AutoDraftModelConfig._config_mapping[
+        "LlamaForCausalLMEagle3"
+    ].from_dict(_minimal_eagle3_config())
+    model = LlamaForCausalLMEagle3(config, attention_backend="fa")
+    with pytest.raises(ValueError, match="ttt_length=1"):
+        model(
+            input_ids=torch.tensor([[1, 2, 3, 4]]),
+            hidden_states=torch.randn(1, 4, 12),
+            loss_mask=torch.ones(1, 4),
+            attention_mask=torch.ones(1, 4, dtype=torch.long),
+            position_ids=torch.arange(4).unsqueeze(0),
+            ttt_length=2,
+        )
+
+
+def test_eagle3_fa_backend_falls_back_to_sdpa_for_padding_mask(monkeypatch) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.auto import AutoDraftModelConfig
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    calls = []
+    _install_fake_flash_attn(monkeypatch, calls)
+    from verl_speco.models.eagle import llama_eagle
+
+    prepare_calls = []
+    original_prepare = llama_eagle.prepare_decoder_attention_mask
+
+    def spy_prepare(*args, **kwargs):
+        prepare_calls.append(1)
+        return original_prepare(*args, **kwargs)
+
+    monkeypatch.setattr(
+        llama_eagle, "prepare_decoder_attention_mask", spy_prepare
+    )
+    config = AutoDraftModelConfig._config_mapping[
+        "LlamaForCausalLMEagle3"
+    ].from_dict(_minimal_eagle3_config())
+    torch.manual_seed(1)
+    sdpa = LlamaForCausalLMEagle3(config, attention_backend="sdpa").eval()
+    fa = LlamaForCausalLMEagle3(config, attention_backend="fa").eval()
+    fa.load_state_dict(sdpa.state_dict())
+
+    input_ids = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]])
+    hidden_states = torch.randn(2, 4, 12)
+    hidden_states[1, 2:] = 100.0
+    loss_mask = torch.ones(2, 4)
+    attention_mask = torch.tensor([[1, 1, 1, 1], [1, 1, 0, 0]])
+    position_ids = torch.arange(4).unsqueeze(0).expand(2, -1)
+
+    with torch.no_grad():
+        sdpa_out = sdpa(
+            input_ids=input_ids,
+            hidden_states=hidden_states,
+            loss_mask=loss_mask,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+        )
+        prepare_calls.clear()
+        fa_out = fa(
+            input_ids=input_ids,
+            hidden_states=hidden_states,
+            loss_mask=loss_mask,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+        )
+
+    assert calls == []
+    assert len(prepare_calls) == 1
+    for sdpa_logits, fa_logits in zip(
+        sdpa_out["logits"], fa_out["logits"], strict=True
+    ):
+        torch.testing.assert_close(fa_logits, sdpa_logits, rtol=1e-4, atol=1e-4)
+
+
+def test_eagle3_auto_backend_stays_sdpa(monkeypatch) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.auto import AutoDraftModelConfig
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    # Even when CUDA is the current accelerator, auto must not select the flex
+    # path before the training forward supplies its KV cache and dense mask.
+    monkeypatch.setattr(
+        torch,
+        "accelerator",
+        SimpleNamespace(current_accelerator=lambda: torch.device("cuda")),
+    )
+    config = AutoDraftModelConfig._config_mapping[
+        "LlamaForCausalLMEagle3"
+    ].from_dict(_minimal_eagle3_config(attention_backend="auto"))
+    model = LlamaForCausalLMEagle3(config)
+
+    assert model.attention_backend == "sdpa"
 
 
 def test_qwen3_eagle3_config_alias_preserves_five_target_layers(tmp_path) -> None:

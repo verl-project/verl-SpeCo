@@ -260,8 +260,21 @@ actor_rollout_ref:
         # Consumed by the standalone DFlash/DSpark producer only.
         # Cotrain collection keeps its existing behavior.
         preserve_prompt_hidden_states: false
+        # vLLM ModelRunnerV1/V2 with a compatible sampler. The DSpark GPU example
+        # uses TP=2. Capture requires PP=1, sync scheduling and no prefix cache.
+        collect_hidden_states_from_vllm: false
+        # Opt-in fixed-window handles; ordinary actor/standalone paths ignore these.
+        vllm_capture_reference: false
+        # Experimental CUDA V2 DSpark GPU window staging. Zero keeps batch D2H.
+        vllm_capture_gpu_window_max_bytes: 0
+        # defer overlaps preparation through ref/advantage work, then drains
+        # before the same batch can update actor parameters.
+        vllm_capture_pending_policy: wait
         collect_hidden_states_from_sgl: false
         collect_hidden_states_from_old_logprob: false
+        # Ascend MRV2 rolling windows via the Uni-Agent rollout capture hook.
+        collect_hidden_states_from_rollout: false
+        rollout_hidden_node_local: false
         # SGLang does not apply the target final norm to captured aux states.
         # Keep this false unless training and serving consistently use pre-norm.
         allow_sglang_prenorm_last_layer: false
@@ -273,6 +286,10 @@ actor_rollout_ref:
         request_accept_len_variance_interval_steps: 0
         collection_sample_rate: 1.0
         max_collect_samples_per_step_per_replica: 16
+        # Bound cumulative sample and token attempts including replacements.
+        vllm_capture_attempt_multiplier: 2
+        # Per replica and collection step. Zero uses the sample/token limits.
+        vllm_capture_max_active_per_replica: 0
         max_collect_tokens_per_step_per_replica: 16384
         hidden_state_window_mode: front
         hidden_state_window_tokens_per_sample: 512
@@ -326,6 +343,8 @@ actor_rollout_ref:
         gpu_offload_pool_max_gib: 8
         publish_param_name_patterns: null
         draft_update_use_shm: null
+        npu_publish_numpy_transport: false
+        draft_update_shm_ack_timeout_s: null
         draft_update_weights_bucket_megabytes: null
         draft_update_pause_generation: true
         draft_update_flush_before: true
@@ -413,6 +432,9 @@ actor_rollout_ref:
         drafter_opd:
           enable: false
           capture_verify_trace: false
+          # V1 only. Maximum age of the oldest token-producing rollout version.
+          max_policy_staleness: 0
+          max_drafter_staleness: 0
           anchor_planner: mixed
           random_anchor_ratio: 0.25
           loss: e2e_tv
@@ -462,6 +484,9 @@ actor_rollout_ref:
         dflash_num_hidden_layers: 1
         dflash_mask_token_id: null
         dflash_target_layer_ids: null
+        # Shared DFlash/DFlash2 preprocessing crop. Zero keeps the full sequence;
+        # a positive value crops around the response boundary. Full sequences
+        # can require more training memory.
         dflash_max_window: 512
         dflash_loss_mode: full_vocab
         dflash_sampled_ce_negatives: 0
@@ -476,6 +501,10 @@ actor_rollout_ref:
         dflash_dpace_alpha: 0.5
         dspark_block_size: 7
         dspark_num_anchors: 32
+        # Sample full response blocks with up to 2048 available prefix tokens.
+        dspark_response_window_sampling: false
+        # Reserve these rows from the old-logprob window budget for real context.
+        oldlogprob_prefix_context_rows: 0
         dspark_loss_decay_gamma: 7.0
         # Hard pool: lowest request acceptance lengths among eligible scored rows.
         dspark_hard_candidate_ratio: 0.0
@@ -598,6 +627,13 @@ actor_rollout_ref:
         dsv4_dspark_random_init: false
         # EAGLE3 target layers whose hidden states are concatenated as drafter input.
         eagle3_target_layer_ids: null
+        # Draft attention backend: auto (SDPA on every device), sdpa, eager, or
+        # fa (EAGLE3 only; fa is limited to ttt_length=1 because multi-step TTT
+        # needs softmax_lse gradients that flash_attn does not provide). auto
+        # stays on SDPA and flex_attention is rejected because the training
+        # forward does not yet supply the KV cache and 2D padding mask required
+        # by LlamaFlexAttention.
+        eagle3_attention_backend: auto
         # P-EAGLE (parallel drafting: COD-subsampled multi-depth forward + KL loss).
         peagle_num_draft_layers: 4
         peagle_num_aux_hidden_states: 3
@@ -607,6 +643,9 @@ actor_rollout_ref:
         peagle_down_sample_ratio_min: 0.2
         peagle_mask_token_id: null
         peagle_fc_norm: false
+        # auto -> flex_attention on CUDA, SDPA elsewhere; explicit overrides:
+        # flex_attention | sdpa | eager (NPU should use auto/sdpa).
+        peagle_attention_backend: auto
         # Domino (DFlash variant: causal GRU correction head + dual-logit curriculum).
         # Unset keys fall back to the matching dflash_* value.
         domino_block_size: 16
@@ -641,6 +680,32 @@ actor_rollout_ref:
         dflash2_selector_rank: 256
         dflash2_selector_top_k: 16
         dflash2_selector_loss_weight: 1.0
+        # LiLiCorr (arXiv:2608.20530): DFlash backbone + candidate-lattice head
+        # that rescores the backbone's per-slot top-k. Geometry is config-driven;
+        # defaults follow the paper's main model (block 16, K=8, width 1024).
+        # The head geometry is not a user knob beyond these; keep the surface
+        # minimal. Serving requires enforce_eager + full vocab + greedy drafts.
+        lilicorr_block_size: 16
+        lilicorr_num_anchors: 128
+        lilicorr_loss_decay_gamma: 7.0
+        lilicorr_max_window: 3072
+        lilicorr_sliding_window: null
+        lilicorr_num_hidden_layers: 5
+        lilicorr_num_target_layers: 5
+        lilicorr_backbone_hidden_size: null
+        lilicorr_mask_token_id: null
+        lilicorr_target_layer_ids: null
+        lilicorr_candidate_topk: 8
+        lilicorr_hidden_size: 1024
+        lilicorr_factor_dim: 1024
+        lilicorr_num_layers: 2
+        lilicorr_num_heads: 8
+        lilicorr_mlp_ratio: 2.0
+        lilicorr_logit_scale: 8.0
+        lilicorr_vector_eps: 1.0e-4
+        lilicorr_w_ce: 0.25
+        lilicorr_w_pen: 0.25
+        lilicorr_loss_chunk_anchors: 128
         # EAGLE-1 / EAGLE-2 draft training (single-step feature regression +
         # full-vocab soft-CE distillation against the frozen target head).
         eagle1_num_hidden_layers: 1
@@ -792,6 +857,7 @@ actor_rollout_ref:
             admission_timeout_seconds: 300
             # Experimental: enable only after validating an equal-topology
             # subgroup state handoff and its end-to-end cost on the target host.
+            # null and false both disable writer migration.
             writer_migration_enable: false
             writer_migration_history_steps: 4
             writer_migration_min_idle_gain_sec: 1.0

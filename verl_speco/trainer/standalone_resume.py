@@ -803,11 +803,16 @@ def load_standalone_resume(
     saved_identity = None
     if "input_content_identity" in metadata:
         saved_identity = validate_input_identity(metadata["input_content_identity"])
-        if input_content_identity(saved_fingerprint) != saved_identity:
+        if (
+            not isinstance(saved_fingerprint, dict)
+            or input_content_identity(saved_fingerprint) != saved_identity
+        ):
             raise ValueError(
                 "Standalone saved input identity conflicts with its fingerprint"
             )
     tensor_name = metadata.get("consumed_sequence_file")
+    if not isinstance(tensor_name, str):
+        raise ValueError(f"Invalid consumed sequence file in {metadata_path}")
     compressed = version == _COMPRESSED_SCHEMA_VERSION
     if version == _IMMUTABLE_SCHEMA_VERSION:
         storage_format = metadata.get("storage_format")
@@ -818,8 +823,11 @@ def load_standalone_resume(
             raise ValueError(f"Invalid resume storage format in {metadata_path}")
         compressed = storage_format == "gzip"
         suffix = r"i64\.gz" if compressed else "pt"
-        valid_name = isinstance(tensor_name, str) and re.fullmatch(
-            rf"consumed_sequence_nos\.[0-9a-f]{{32}}\.{suffix}", tensor_name
+        valid_name = (
+            re.fullmatch(
+                rf"consumed_sequence_nos\.[0-9a-f]{{32}}\.{suffix}", tensor_name
+            )
+            is not None
         )
     else:
         expected_name = CONSUMED_GZIP_NAME if compressed else CONSUMED_SEQUENCE_NAME

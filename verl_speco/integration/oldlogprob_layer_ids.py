@@ -21,7 +21,7 @@ from typing import Any
 # aux-plus-final layout. Domino and DFlash2 are DFlash variants, so they share
 # the layout.
 DFLASH_FAMILY_ALGORITHMS = frozenset(
-    {"DFLASH", "DFLASH2", "DSPARK", "DSV4_DSPARK", "DOMINO"}
+    {"DFLASH", "DFLASH2", "DSPARK", "DSV4_DSPARK", "DOMINO", "LILICORR"}
 )
 
 
@@ -148,6 +148,10 @@ def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> s
         and float(_get_nested(training_cfg, ("dflash_lk_loss_alpha",), 0.0) or 0.0) > 0
     ):
         return "dflash_aux_plus_last"
+    if algorithm == "LILICORR":
+        # The lattice head reads the target logits' argmax for the ground truth
+        # and the distractor cost, so it always needs the final hidden layer.
+        return "dflash_aux_plus_last"
     return "dflash_aux"
 
 
@@ -166,6 +170,8 @@ def _is_dflash_config(drafter_cfg: Any, model_configs: tuple[Any, ...]) -> bool:
             "DSV4DSparkDraftModel",
             "DominoDraftModel",
             "Qwen3DominoModel",
+            "LiLiCorrDraftModel",
+            "LiLiCorrSpeculator",
         }
         for config in model_configs
         for architecture in _config_architectures(config)
@@ -194,7 +200,14 @@ def eagle3_num_aux_hidden_states_from_config(config: Any) -> int | None:
     return len(layer_ids) if layer_ids is not None else None
 
 
-def _dflash_target_layer_ids_from_config(config: Any) -> list[int] | None:
+def _dflash_target_layer_ids_from_config(
+    config: Any, *, algorithm: str = ""
+) -> list[int] | None:
+    lilicorr_nested = None
+    if algorithm == "LILICORR":
+        lilicorr_nested = _normalize_layer_ids(
+            _get_nested(config, ("training", "lilicorr_target_layer_ids"), None)
+        )
     top_level = _normalize_layer_ids(_get_nested(config, ("target_layer_ids",), None))
     nested = _normalize_layer_ids(
         _get_nested(config, ("dflash_config", "target_layer_ids"), None)
@@ -218,6 +231,18 @@ def _dflash_target_layer_ids_from_config(config: Any) -> list[int] | None:
         raise ValueError(
             f"DFlash target_layer_ids conflict with dspark_config.target_layer_ids: {nested} != {dspark_nested}"
         )
+    if lilicorr_nested is not None:
+        for label, other in (
+            ("top-level target_layer_ids", top_level),
+            ("dflash_config.target_layer_ids", nested),
+            ("dspark_config.target_layer_ids", dspark_nested),
+        ):
+            if other is not None and other != lilicorr_nested:
+                raise ValueError(
+                    "training.lilicorr_target_layer_ids conflicts with "
+                    f"{label}: {lilicorr_nested} != {other}"
+                )
+        return lilicorr_nested
     if top_level is not None:
         return top_level
     return nested if nested is not None else dspark_nested
@@ -245,9 +270,14 @@ def _dflash_num_context_layers(
     *,
     is_dspark: bool = False,
     is_dflash2: bool = False,
+    is_lilicorr: bool = False,
 ) -> int:
     training_cfg = _get_nested(drafter_cfg, ("training",), {}) or {}
     candidates = []
+    if is_lilicorr:
+        candidates.append(
+            _get_nested(training_cfg, ("lilicorr_num_target_layers",), None)
+        )
     if is_dspark:
         candidates.append(
             _get_nested(training_cfg, ("dspark_num_target_layers",), None)
@@ -354,7 +384,9 @@ def resolve_oldlogprob_aux_layer_ids(
             and any(_is_dspark_config(config) for config in model_configs)
         )
         for config in (drafter_cfg, *model_configs):
-            layer_ids = _dflash_target_layer_ids_from_config(config)
+            layer_ids = _dflash_target_layer_ids_from_config(
+                config, algorithm=algorithm
+            )
             if layer_ids is not None:
                 return layer_ids
         if target_num_hidden_layers is None:
@@ -365,6 +397,7 @@ def resolve_oldlogprob_aux_layer_ids(
                 model_configs,
                 is_dspark=is_dspark,
                 is_dflash2=algorithm == "DFLASH2",
+                is_lilicorr=algorithm == "LILICORR",
             ),
             int(target_num_hidden_layers),
         )

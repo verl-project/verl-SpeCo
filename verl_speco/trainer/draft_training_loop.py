@@ -395,7 +395,7 @@ def _acquire_checkpoint_directory_across_ranks(directory, enabled, *, rank, devi
 
 
 def _standalone_recipe(
-    training_cfg: Any, target_model_path: str | None
+    training_cfg: Any, target_model_path: str | None, *, algorithm: str = ""
 ) -> dict[str, Any]:
     """Capture configuration that changes training data, numerics or optimizer state."""
     explicit = {
@@ -439,7 +439,7 @@ def _standalone_recipe(
         "logits_coverage_mask_min_ratio",
         "logits_coverage_mask_require_top1",
     }
-    prefixes = (
+    prefixes: tuple[str, ...] = (
         "dspark_",
         "dflash_",
         "dflash2_",
@@ -448,6 +448,9 @@ def _standalone_recipe(
         "domino_",
         "peagle_",
     )
+    # Shared defaults must leave recipes for existing algorithms compatible.
+    if algorithm.strip().upper() == "LILICORR":
+        prefixes += ("lilicorr_",)
     selected = {
         str(key): training_cfg.get(key)
         for key in training_cfg.keys()
@@ -563,7 +566,9 @@ def _standalone_recipe(
     }
 
 
-def _standalone_recipe_across_ranks(training_cfg, target_model_path, world_size):
+def _standalone_recipe_across_ranks(
+    training_cfg, target_model_path, world_size, *, algorithm: str = ""
+):
     """Reject local recipe failures or mismatches before ranks continue training."""
     recipe, error = None, None
     try:
@@ -584,7 +589,9 @@ def _standalone_recipe_across_ranks(training_cfg, target_model_path, world_size)
             raise ValueError(
                 "trainable_snapshot_initialization_path must be a nonempty path or null"
             )
-        recipe = _standalone_recipe(training_cfg, target_model_path)
+        recipe = _standalone_recipe(
+            training_cfg, target_model_path, algorithm=algorithm
+        )
     except Exception as exc:  # All ranks must reach the same startup collective.
         error = f"{type(exc).__name__}: {exc}"
     local = {
@@ -1016,7 +1023,8 @@ async def _run_standalone_draft_training_async(
         feature_store_type != "ray_reference"
         or scheduled_commands is None
         or training_events is None
-        or str(drafter_cfg.get("speculative_algorithm", "")).lower() != "dspark"
+        or str(drafter_cfg.get("speculative_algorithm", "")).lower()
+        not in {"dspark", "dflash2"}
         or str(
             (
                 (training_cfg.get("target_feature_replay") or {}).get(
@@ -1163,13 +1171,14 @@ async def _run_standalone_draft_training_async(
     trainer._standalone_resume_format = resume_format
     trainer._standalone_preserve_packed_samples = True
     trainer._standalone_validate_grad_graph = True
+    algorithm = str(drafter_cfg.get("speculative_algorithm", ""))
     trainer._standalone_training_plan = {
         "world_size": world_size,
         "nnodes": int(config.speco.draft_training.get("nnodes", 1)),
         "nproc_per_node": int(
             config.speco.draft_training.get("nproc_per_node", world_size)
         ),
-        "algorithm": str(drafter_cfg.get("speculative_algorithm", "")),
+        "algorithm": algorithm,
         "batch_size_per_gpu": int(training_cfg.get("batch_size_per_gpu", 1)),
         "gradient_accumulation_steps": int(
             training_cfg.get("gradient_accumulation_steps", 1)
@@ -1182,7 +1191,10 @@ async def _run_standalone_draft_training_async(
         "balance_by_tokens": scheduler_cfg.get("balance_by_tokens", False),
         "tail_policy": scheduler_cfg.get("tail_policy", "drop"),
         "recipe": _standalone_recipe_across_ranks(
-            training_cfg, draft_config.model.get("path"), world_size
+            training_cfg,
+            draft_config.model.get("path"),
+            world_size,
+            algorithm=algorithm,
         ),
     }
     retention_keep = training_cfg.get("checkpoint_retention_keep_last", 0)
@@ -1548,8 +1560,10 @@ async def _run_standalone_draft_training_async(
                 prepare_batch = partial(
                     store.prepare_batch,
                     max_window=training_cfg.get(
-                        f"{algorithm}_max_window",
-                        512 if algorithm == "dflash" else None,
+                        "dflash_max_window"
+                        if algorithm == "dflash2"
+                        else f"{algorithm}_max_window",
+                        512 if algorithm in {"dflash", "dflash2"} else None,
                     ),
                     packing=bool(packing_cfg.get("enable", False)),
                     block_size=int(
@@ -1925,7 +1939,7 @@ async def _run_standalone_draft_training_async(
                     per_rank=per_rank_ack,
                     **({"source_payload_safe": True} if early_payload_release else {}),
                     producer_handle=producer_handle,
-                    max_window=training_cfg.get("dspark_max_window"),
+                    max_window=prepare_batch.keywords["max_window"],
                     max_host_bytes=prefetch_batch_bytes,
                     max_device_bytes=device_batch_bytes,
                     token_counts=token_counts,
@@ -3502,6 +3516,27 @@ _VARIANT_RUNTIME_ALIASES: dict[str, tuple[str, tuple[str, ...]]] = {
             "target_num_hidden_layers",
         ),
     ),
+    # LiLiCorr is served by vLLM's native lilicorr method; the head geometry
+    # travels in dflash_config so the released checkpoint layout matches.
+    "lilicorr": (
+        "dflash_config",
+        (
+            "block_size",
+            "num_anchors",
+            "loss_decay_gamma",
+            "mask_token_id",
+            "lilicorr_candidate_topk",
+            "lilicorr_hidden_size",
+            "lilicorr_factor_dim",
+            "lilicorr_num_layers",
+            "lilicorr_num_heads",
+            "lilicorr_mlp_ratio",
+            "lilicorr_logit_scale",
+            "lilicorr_vector_eps",
+            "sample_from_anchor",
+            "causal",
+        ),
+    ),
     # DFlash2 is served as a DFlash checkpoint whose dflash_config carries the
     # selector/conv hyperparameters, matching the released z-lab layout.
     "dflash2": (
@@ -3589,6 +3624,7 @@ _STANDALONE_TRAINING_LAYER_KEYS = {
     "dspark": "dspark_target_layer_ids",
     "dsv4_dspark": "dsv4_dspark_target_layer_ids",
     "domino": "domino_target_layer_ids",
+    "lilicorr": "lilicorr_target_layer_ids",
 }
 
 
@@ -3729,6 +3765,53 @@ def _sync_standalone_export_error(
     return failed
 
 
+_QWEN_TARGET_MODEL_TYPES = frozenset({"qwen2", "qwen3", "qwen2_moe", "qwen3_moe"})
+
+
+def _resolve_target_model_type(
+    trainer: DrafterBaseTrainer,
+    runtime_config: dict[str, Any],
+    training_config: dict[str, Any],
+) -> str:
+    """Resolve the target family written into a LiLiCorr runtime config.
+
+    A LiLiCorr checkpoint keeps the target-family ``model_type`` so
+    transformers AutoConfig can parse it; vLLM dispatches on the architecture.
+    Fail closed instead of hardcoding ``qwen3`` when the target is unknown.
+    """
+    for source in (runtime_config, training_config):
+        value = source.get("target_model_type")
+        if value:
+            return str(value).strip().lower()
+
+    backend = getattr(trainer, "backend", None)
+    getter = getattr(backend, "_get_target_hf_config", None)
+    if callable(getter):
+        try:
+            target_hf_config = getter()
+        except Exception:  # noqa: BLE001
+            target_hf_config = None
+        if target_hf_config is not None:
+            for config in (
+                target_hf_config,
+                getattr(target_hf_config, "text_config", None),
+            ):
+                model_type = (
+                    getattr(config, "model_type", None) if config is not None else None
+                )
+                if model_type:
+                    return str(model_type).strip().lower()
+
+    current = runtime_config.get("model_type")
+    if current in _QWEN_TARGET_MODEL_TYPES:
+        return str(current).strip().lower()
+
+    raise ValueError(
+        "Cannot determine the target model family for LiLiCorr export; "
+        "set a Qwen-family target_model_type or keep a Qwen target config."
+    )
+
+
 def _rewrite_standalone_block_runtime_config(
     trainer: DrafterBaseTrainer,
     checkpoint_path: str,
@@ -3741,7 +3824,14 @@ def _rewrite_standalone_block_runtime_config(
     contract and only merge the alias fields needed by vLLM/SGLang.
     """
     backend_type = getattr(getattr(trainer, "backend", None), "model_type", None)
-    if backend_type not in {"dflash", "dflash2", "dspark", "dsv4_dspark", "domino"}:
+    if backend_type not in {
+        "dflash",
+        "dflash2",
+        "dspark",
+        "dsv4_dspark",
+        "domino",
+        "lilicorr",
+    }:
         return
 
     if completed_future is not None:
@@ -3868,6 +3958,24 @@ def _rewrite_standalone_block_runtime_config(
         runtime_config["model_type"] = "qwen3"
         runtime_config["architectures"] = ["Qwen3DSparkModel"]
 
+    if backend_type == "lilicorr":
+        # Match the released checkpoint layout: ``model_type`` stays a target
+        # family so transformers AutoConfig can parse it, and vLLM dispatches
+        # to the lattice head from the architecture name. Keep the full
+        # verifier vocabulary (lilicorr cannot d2t).
+        target_model_type = _resolve_target_model_type(
+            trainer, runtime_config, training_config
+        )
+        if target_model_type not in _QWEN_TARGET_MODEL_TYPES:
+            raise ValueError(
+                "LiLiCorr export requires a Qwen-family target; got "
+                f"target_model_type={target_model_type!r}."
+            )
+        runtime_config["model_type"] = target_model_type
+        runtime_config["architectures"] = ["LiLiCorrDraftModel"]
+        runtime_config["draft_vocab_size"] = runtime_config.get(
+            "vocab_size", runtime_config.get("draft_vocab_size")
+        )
     runtime_config["speco_training_model_type"] = backend_type
     common_alias_keys = ("target_layer_ids", "mask_token_id", "num_context_layers")
     _fill_if_missing(runtime_config, training_config, common_alias_keys)
@@ -3880,11 +3988,91 @@ def _rewrite_standalone_block_runtime_config(
         if variant_child_key
         else {}
     )
-    _fill_if_missing(variant_config, training_config, variant_alias_keys)
+    if backend_type == "lilicorr":
+        # The saved weights match the effective training configuration.
+        # Source checkpoint fields can still describe an older lattice head.
+        effective_config = {
+            **(
+                training_variant_config
+                if isinstance(training_variant_config, dict)
+                else {}
+            ),
+            **training_config,
+        }
+        for key in variant_alias_keys:
+            if key in effective_config:
+                runtime_config[key] = deepcopy(effective_config[key])
+                variant_config[key] = deepcopy(effective_config[key])
+    else:
+        _fill_if_missing(variant_config, training_config, variant_alias_keys)
     if backend_type == "domino":
         variant_config["projector_type"] = str(
             training_config.get("projector_type", "domino") or "domino"
         )
+
+    if backend_type == "dsv4_dspark":
+        # The saved weights were trained with the effective training model
+        # config, so its routing fields are authoritative for serving. The
+        # source runtime config is only a fallback for older configs; warn when
+        # both are valid but disagree. Keep the internal alias in sync so a
+        # reload cannot select a different scoring function.
+        from verl_speco.models.dsv4_dspark.configuration_dsv4_dspark import (
+            resolve_norm_topk_prob,
+            resolve_scoring_func,
+        )
+
+        training_scoring_func = resolve_scoring_func(
+            training_config.get("dsv4_score_func")
+        )
+        source_scoring_func = resolve_scoring_func(runtime_config.get("scoring_func"))
+        if training_scoring_func is None:
+            serving_scoring_func = source_scoring_func or "sqrtsoftplus"
+        else:
+            serving_scoring_func = training_scoring_func
+            if (
+                source_scoring_func is not None
+                and source_scoring_func != training_scoring_func
+            ):
+                logger.warning(
+                    "DSV4 export: source scoring_func=%r differs from training "
+                    "dsv4_score_func=%r; exporting the training value.",
+                    source_scoring_func,
+                    training_scoring_func,
+                )
+        runtime_config["scoring_func"] = serving_scoring_func
+        runtime_config["dsv4_score_func"] = serving_scoring_func
+        variant_config["dsv4_score_func"] = serving_scoring_func
+
+        training_norm_topk_prob = (
+            resolve_norm_topk_prob(training_config["norm_topk_prob"])
+            if "norm_topk_prob" in training_config
+            else None
+        )
+        source_norm_value = runtime_config.get("norm_topk_prob")
+        source_norm_topk_prob = (
+            resolve_norm_topk_prob(source_norm_value)
+            if source_norm_value is not None
+            else None
+        )
+        if training_norm_topk_prob is None:
+            norm_topk_prob = (
+                source_norm_topk_prob if source_norm_topk_prob is not None else True
+            )
+        else:
+            norm_topk_prob = training_norm_topk_prob
+            if (
+                source_norm_topk_prob is not None
+                and source_norm_topk_prob != training_norm_topk_prob
+            ):
+                logger.warning(
+                    "DSV4 export: source norm_topk_prob=%r differs from "
+                    "training norm_topk_prob=%r; exporting the training value.",
+                    source_norm_topk_prob,
+                    training_norm_topk_prob,
+                )
+        runtime_config["norm_topk_prob"] = norm_topk_prob
+        if "norm_topk_prob" in variant_config:
+            variant_config["norm_topk_prob"] = norm_topk_prob
 
     if training_decoder_layer_ids is not None:
         # Training and runtime configs use zero-based decoder-layer indices.
@@ -3940,7 +4128,14 @@ def _build_training_device_mesh(draft_config, world_size: int) -> DeviceMesh | N
 
 def _block_metric_prefix(trainer: DrafterBaseTrainer) -> str | None:
     model_type = str(getattr(getattr(trainer, "backend", None), "model_type", "") or "")
-    if model_type in {"dflash", "dspark", "eagle3", "dflash2", "dsv4_dspark"}:
+    if model_type in {
+        "dflash",
+        "dspark",
+        "eagle3",
+        "dflash2",
+        "dsv4_dspark",
+        "lilicorr",
+    }:
         return model_type
     return None
 
@@ -4001,7 +4196,7 @@ def _standalone_step_metrics(
     }
     prefix = _block_metric_prefix(trainer)
     if prefix is not None:
-        anchor_offset = 1 if prefix in {"dflash", "dflash2"} else 0
+        anchor_offset = 1 if prefix in {"dflash", "dflash2", "lilicorr"} else 0
         losses = _position_metric_series(raw_metrics, prefix, "loss_per_position")
         accuracies = _position_metric_series(
             raw_metrics, prefix, "accuracy_per_position"
@@ -4033,6 +4228,17 @@ def _standalone_step_metrics(
             metrics["train/top1_acc"] = float(raw_metrics[f"{prefix}/top1_acc"])
         if f"{prefix}/top5_acc" in raw_metrics:
             metrics["train/top5_acc"] = float(raw_metrics[f"{prefix}/top5_acc"])
+        for lilicorr_name in (
+            "lilicorr_ce",
+            "lilicorr_penalty",
+            "lilicorr_eal",
+            "lilicorr_top1_eal",
+            "lilicorr_oracle_eal",
+            "lilicorr_supervised_tokens",
+        ):
+            raw_key = f"{prefix}/{lilicorr_name}"
+            if raw_key in raw_metrics:
+                metrics[f"train/{lilicorr_name}"] = float(raw_metrics[raw_key])
         for idx, value in enumerate(pred_losses):
             metrics[f"train/ploss_{idx}"] = float(value)
         for idx, value in enumerate(pred_accuracies):
@@ -4058,6 +4264,12 @@ def _log_standalone_step_metrics(metrics: dict[str, float], *, rank: int) -> Non
         ("train/top1_acc", "top1"),
         ("train/top5_acc", "top5"),
         ("train/mean_accept_length", "mean_accept_length"),
+        ("train/lilicorr_ce", "lilicorr_ce"),
+        ("train/lilicorr_penalty", "lilicorr_penalty"),
+        ("train/lilicorr_eal", "lilicorr_eal"),
+        ("train/lilicorr_top1_eal", "lilicorr_top1_eal"),
+        ("train/lilicorr_oracle_eal", "lilicorr_oracle_eal"),
+        ("train/lilicorr_supervised_tokens", "lilicorr_sup_tokens"),
         ("train/lr", "lr"),
         ("perf/step_time", "step_time"),
         ("perf/loader_plan_wait_time", "loader_plan_wait_time"),
@@ -4273,13 +4485,17 @@ async def _reference_training_step_across_ranks(
 def _validate_reference_part_loss_recipe(trainer):
     """Refuse known non-additive model recipes until their reduction is implemented."""
     backend = getattr(trainer, "backend", None)
-    if getattr(backend, "model_type", None) != "dspark":
+    model_type = getattr(backend, "model_type", None)
+    if model_type not in {"dspark", "dflash2", "lilicorr"}:
         if getattr(backend, "reference_parts_additive", False) is True:
             return
         raise ValueError("Reference part loss recipe is not validated for this backend")
     model = trainer.model
     seen = set()
-    while not hasattr(model, "l1_loss_alpha") and id(model) not in seen:
+    loss_field = "selector_loss_weight" if model_type == "dflash2" else "l1_loss_alpha"
+    while not hasattr(model, loss_field):
+        if id(model) in seen:
+            raise ValueError("Cannot inspect the reference part loss recipe")
         seen.add(id(model))
         inner = getattr(model, "module", None)
         if inner is None:
@@ -4287,6 +4503,21 @@ def _validate_reference_part_loss_recipe(trainer):
         if inner is None:
             raise ValueError("Cannot inspect the reference part loss recipe")
         model = inner
+    if model_type == "dflash2":
+        if (
+            model.loss_mode != "full_vocab"
+            or model.per_position_loss_weight != "fixed_exp_decay"
+            or model.lk_loss_alpha
+            or model.opd_objective is not None
+            or model.vat_objective is not None
+            or not math.isfinite(model.selector_loss_weight)
+            or model.selector_loss_weight < 0
+            or getattr(model.draft_model.config, "attention_dropout", 0.0)
+        ):
+            raise ValueError(
+                "DFlash2 reference parts require deterministic CE and selector losses"
+            )
+        return model
     if (
         getattr(model, "loss_mode", None)
         not in {"full_vocab", "restricted_ce", "sampled_ce"}
@@ -4319,6 +4550,7 @@ def _validate_reference_part_loss_recipe(trainer):
     if model.lk_loss_alpha > 0 and getattr(model, "lk_loss_type", None) not in {
         "alpha",
         "adaptive_hybrid",
+        "neg_log_overlap",
     }:
         raise ValueError("Reference parts do not support this LK loss type")
     adaptive = (
@@ -4596,6 +4828,7 @@ async def _owned_reference_training_step(
             read_timeout=read_timeout,
             max_output_bytes=max_host_bytes,
             hidden_states_store=hidden_states_store,
+            dpace_anchor_count=plan.get("dpace_anchor_count"),
         )
         for plan in plans
     ]
@@ -4867,6 +5100,7 @@ def _node_owned_window_parts(
                     read_timeout=read_timeout,
                     max_output_bytes=max_host_bytes,
                     hidden_states_store=hidden_states_store,
+                    dpace_anchor_count=plan.get("dpace_anchor_count"),
                 )
             return batch, 0.0
 
@@ -4954,6 +5188,9 @@ async def _reference_training_parts_across_ranks(
         part_model is not None
         and getattr(part_model, "per_position_loss_weight", None) == "dpace"
     )
+    dflash2 = (
+        getattr(getattr(trainer, "backend", None), "model_type", None) == "dflash2"
+    )
     counts = torch.tensor(
         [
             count if valid else 0,
@@ -4964,6 +5201,8 @@ async def _reference_training_parts_across_ranks(
             -int(confidence),
             int(dpace),
             -int(dpace),
+            int(dflash2),
+            -int(dflash2),
         ],
         dtype=torch.int32,
         device=device,
@@ -4974,20 +5213,23 @@ async def _reference_training_parts_across_ranks(
         if getattr(trainer, "optimizer", None) is not None:
             trainer.optimizer.zero_grad(set_to_none=True)
         raise RuntimeError("Reference part count or device budget differs across ranks")
-    if any(int(counts[i]) != -int(counts[i + 1]) for i in (2, 4, 6)):
+    if any(int(counts[i]) != -int(counts[i + 1]) for i in (2, 4, 6, 8)):
         if getattr(trainer, "optimizer", None) is not None:
             trainer.optimizer.zero_grad(set_to_none=True)
         raise RuntimeError("Reference loss statistics prepass differs across ranks")
     lk_weight = confidence_scale = l1_scale = lk_scale = ce_scale = None
+    selector_scale = None
     fingerprints = None
     vocabulary_fingerprint = None
     if work_counts is not None and _loss_statistics is None:
         work_counts.update(
             window_train_input_positions=0, window_statistics_input_positions=0
         )
-    if (adaptive or confidence or dpace) and _loss_statistics is None:
+    if (adaptive or confidence or dpace or dflash2) and _loss_statistics is None:
         statistics = {
-            "values": torch.zeros(7, dtype=torch.float32, device=device),
+            "values": torch.zeros(
+                3 if dflash2 else 7, dtype=torch.float32, device=device
+            ),
             "fingerprints": [],
         }
         await _reference_training_parts_across_ranks(
@@ -5002,6 +5244,12 @@ async def _reference_training_parts_across_ranks(
         )
         assert part_model is not None
         values, fingerprints = statistics["values"], statistics["fingerprints"]
+        if dflash2:
+            # Match the unsplit rank-local objective before the trainer reduces
+            # token-weighted sums across ranks. Selector coverage provides its
+            # own denominator independently of the main CE.
+            ce_scale = values[0] / values[1].clamp_min(1e-6)
+            selector_scale = values[0] / values[2].clamp_min(1e-6)
         if adaptive:
             lk_weight = torch.exp(
                 -part_model.lk_hybrid_eta * (values[0] / values[1].clamp_min(1.0))
@@ -5047,6 +5295,11 @@ async def _reference_training_parts_across_ranks(
                     + (
                         ce_scale.numel() * ce_scale.element_size()
                         if ce_scale is not None
+                        else 0
+                    )
+                    + (
+                        selector_scale.numel() * selector_scale.element_size()
+                        if selector_scale is not None
                         else 0
                     )
                     > max_device_bytes
@@ -5165,15 +5418,31 @@ async def _reference_training_parts_across_ranks(
                         raise ValueError(
                             "Reference part label tensors are incompatible"
                         )
-                    next_mask = staged.get("next_token_loss_mask")
-                    part_model._validate_preselected_anchors(
-                        staged.get("preselected_anchor_positions"),
-                        staged.get("preselected_anchor_keep_mask"),
-                        seq_len=ids.size(1),
-                        label_mask=mask if next_mask is not None else label_mask,
-                        document_ids=staged.get("document_ids"),
-                        next_token_loss_mask=next_mask,
-                    )
+                    if dflash2:
+                        anchors = staged.get("preselected_anchor_positions")
+                        keep = staged.get("preselected_anchor_keep_mask")
+                        if (
+                            not isinstance(anchors, torch.Tensor)
+                            or anchors.dtype != torch.long
+                            or anchors.shape != (ids.size(0), 1)
+                            or anchors.device != ids.device
+                            or not isinstance(keep, torch.Tensor)
+                            or keep.dtype != torch.bool
+                            or keep.shape != anchors.shape
+                            or keep.device != ids.device
+                            or bool(((anchors < 0) | (anchors >= ids.size(1))).any())
+                        ):
+                            raise ValueError("Invalid DFlash2 reference part anchor")
+                    else:
+                        next_mask = staged.get("next_token_loss_mask")
+                        part_model._validate_preselected_anchors(
+                            staged.get("preselected_anchor_positions"),
+                            staged.get("preselected_anchor_keep_mask"),
+                            seq_len=ids.size(1),
+                            label_mask=mask if next_mask is not None else label_mask,
+                            document_ids=staged.get("document_ids"),
+                            next_token_loss_mask=next_mask,
+                        )
                 if _input_fingerprints is not None or (
                     _loss_statistics is not None
                     and "input_fingerprints" in _loss_statistics
@@ -5229,23 +5498,35 @@ async def _reference_training_parts_across_ranks(
                             device_type=device.type, dtype=torch.bfloat16
                         ),
                     ):
-                        diagnostic = trainer.backend.compute_loss(
+                        result = trainer.backend.compute_loss(
                             trainer.model,
                             inputs,
                             int(staged.get("_speco_pad_size", 0) or 0),
-                        )["diagnostics"]
-                    values = [
-                        diagnostic[name].detach().float()
-                        for name in (
-                            "lk_acceptance_sum",
-                            "lk_diagnostic_token_count",
-                            "ce_weighted_token_count",
-                            "confidence_weighted_token_count",
-                            "l1_weighted_token_count",
-                            "lk_weighted_token_count",
-                            "active_target_count",
                         )
-                    ]
+                    diagnostic = result["diagnostics"]
+                    if dflash2:
+                        values = [
+                            result["local_num_tokens"].detach().float(),
+                            diagnostic["ce_weighted_token_count"].float(),
+                            diagnostic.get(
+                                "selector_weight_count",
+                                diagnostic["ce_weighted_token_count"].new_zeros(()),
+                            ).float(),
+                        ]
+                    else:
+                        values = [
+                            diagnostic[name].detach().float()
+                            for name in (
+                                "lk_acceptance_sum",
+                                "lk_diagnostic_token_count",
+                                "ce_weighted_token_count",
+                                "confidence_weighted_token_count",
+                                "l1_weighted_token_count",
+                                "lk_weighted_token_count",
+                                "active_target_count",
+                            )
+                        ]
+                    del result, diagnostic
                     if any(
                         value.numel() != 1
                         or not bool(torch.isfinite(value).all())
@@ -5278,6 +5559,8 @@ async def _reference_training_parts_across_ranks(
                 staged["preselected_lk_scale"] = lk_scale
             if ce_scale is not None:
                 staged["preselected_ce_scale"] = ce_scale
+            if selector_scale is not None:
+                staged["preselected_selector_scale"] = selector_scale
             staged["_speco_allow_zero_accumulation"] = True
             error, ok = None, False
             try:

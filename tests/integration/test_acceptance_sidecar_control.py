@@ -15,6 +15,7 @@
 
 import ast
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,6 +26,7 @@ from verl_speco.integration import vllm_runtime as runtime
 
 @pytest.fixture(autouse=True)
 def isolate_environment(monkeypatch):
+    monkeypatch.delenv("SPECO_VLLM_ACCEPTANCE_SHM_DIR", raising=False)
     monkeypatch.setenv(runtime.SPECO_DRAFTER_CONFIG_ENV, "")
     monkeypatch.setenv("VERL_SPECO_SGLANG_DRAFTER_CONFIG", "")
 
@@ -182,7 +184,7 @@ def test_v1_disabled_sidecar_never_reads_stale_files(monkeypatch):
     )
     module = ast.parse("from __future__ import annotations")
     module.body.append(method)
-    namespace = {}
+    namespace = {"os": os}
     exec(compile(module, str(path), "exec"), namespace)  # noqa: S102 - actual repository method under test
 
     def forbidden(*args, **kwargs):
