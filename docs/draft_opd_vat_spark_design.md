@@ -387,7 +387,7 @@ drafter_opd:
 - accept/confidence head 在 trace block 上使用**真实**接受标签；
 - 在 trace block 上额外计算 `a_sim` 并输出 `vat/sim_vs_obs_accept_gap`，用来量化 VAT 的模拟偏差（尤其是 RL 采样场景下）。
 
-实验矩阵（DFlash、DSpark 各做一组；成对比较，沿用 `docs/experiments/opd-cotrain` 的审计规范）：
+实验矩阵（DFlash、DSpark 各做一组；成对比较，记录原始日志、启动配置和随机种子）：
 
 | # | anchor | 权重 / loss | 目的 |
 | --- | --- | --- | --- |
@@ -465,4 +465,4 @@ drafter_opd:
 - 是否需要 bonus-anchor（speculators 格式）的 DSpark checkpoint？如果不需要，`SlotLayout` 只实现两种即可。
 - P1 是否需要覆盖 NPU？只用 L1 的话可以复用；L2 需要额外排期。
 
-Last updated: 11/19/2026
+Last updated: 12/22/2026
