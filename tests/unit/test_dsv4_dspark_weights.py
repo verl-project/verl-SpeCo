@@ -1075,7 +1075,12 @@ def test_dsv4_build_model_skip_loading_parity_and_mtp_missing_embed(
     assert b0_e._embedding_loaded_from_checkpoint_preserved is True
     assert load_embed_calls == []
     torch.testing.assert_close(m0_e.draft_model.embed_tokens.weight, ckpt_embed)
-    assert build(mtp_with_embed, skip_loading=True)[0]._embedding_loaded_from_checkpoint_preserved is True
+    assert (
+        build(mtp_with_embed, skip_loading=True)[
+            0
+        ]._embedding_loaded_from_checkpoint_preserved
+        is True
+    )
     assert (
         build(mtp_with_embed, skip_loading=True, random_init=True)[
             0
@@ -1096,7 +1101,9 @@ def test_dsv4_build_model_skip_loading_parity_and_mtp_missing_embed(
     embed_shard = {
         "draft_model.embed_tokens.weight": state_all.pop("embed_tokens.weight")
     }
-    safetensors_torch.save_file(embed_shard, str(speco_ckpt / "shard-embed.safetensors"))
+    safetensors_torch.save_file(
+        embed_shard, str(speco_ckpt / "shard-embed.safetensors")
+    )
     safetensors_torch.save_file(
         state_all, str(speco_ckpt / "shard-backbone.safetensors")
     )
@@ -1115,7 +1122,12 @@ def test_dsv4_build_model_skip_loading_parity_and_mtp_missing_embed(
     torch.testing.assert_close(
         m0_s.draft_model.fc.weight, template.fc.weight.detach() + 2.0
     )
-    assert build(speco_ckpt, skip_loading=True)[0]._embedding_loaded_from_checkpoint_preserved is True
+    assert (
+        build(speco_ckpt, skip_loading=True)[
+            0
+        ]._embedding_loaded_from_checkpoint_preserved
+        is True
+    )
     assert (
         build(speco_ckpt, skip_loading=True, random_init=True)[
             0

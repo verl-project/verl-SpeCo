@@ -181,3 +181,8 @@ def validate_v1_training_config(config) -> None:
         raise ValueError(
             "V1 marginal-utility freeze requires sync or colocate_async for fixed-target paired probes"
         )
+    from verl_speco.trainer.target_embedding_sync import (
+        validate_target_embedding_sync_actor_compatibility,
+    )
+
+    validate_target_embedding_sync_actor_compatibility(config)

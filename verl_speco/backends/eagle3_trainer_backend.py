@@ -765,6 +765,28 @@ class Eagle3TrainerBackend:
             ),
         )
 
+    def _init_draft_embeddings(
+        self,
+        drafter_module,
+        target_model_path: str,
+        spec_model_path: str | None,
+        *,
+        loaded_from_checkpoint: bool,
+        trains_draft_embeddings: bool | None = None,
+        freeze: bool | None = None,
+    ) -> bool:
+        from verl_speco.utils.embedding_keys import initialize_draft_embeddings
+
+        return initialize_draft_embeddings(
+            self,
+            drafter_module,
+            target_model_path=target_model_path,
+            spec_model_path=spec_model_path,
+            loaded_from_checkpoint=loaded_from_checkpoint,
+            trains_draft_embeddings=trains_draft_embeddings,
+            freeze=freeze,
+        )
+
     def build_model(self):
         """build eagle3 draft model"""
         logger.debug(
@@ -802,10 +824,7 @@ class Eagle3TrainerBackend:
 
         factory_cls = AutoEagle3DraftModel
 
-        from verl_speco.utils.embedding_keys import (
-            is_embedding_param_name,
-            should_preserve_checkpoint_embedding,
-        )
+        from verl_speco.utils.embedding_keys import loaded_embedding_from_loading_info
 
         drafter_module = factory_cls.from_config(drafter_config)
         checkpoint_has_vocab_mapping = False
@@ -827,13 +846,8 @@ class Eagle3TrainerBackend:
                 checkpoint_has_vocab_mapping = not {"t2d", "d2t"}.intersection(
                     missing_keys
                 )
-                mismatched_keys = {
-                    str(item[0] if isinstance(item, (tuple, list)) else item)
-                    for item in loading_info.get("mismatched_keys", [])
-                }
-                loaded_embed_from_ckpt = not any(
-                    is_embedding_param_name(str(k))
-                    for k in (missing_keys | mismatched_keys)
+                loaded_embed_from_ckpt = loaded_embedding_from_loading_info(
+                    loading_info
                 )
             else:
                 drafter_module = loaded
@@ -852,17 +866,12 @@ class Eagle3TrainerBackend:
                 )
 
         target_model_path = self.config.model.path
-        preserve_ckpt_embed = should_preserve_checkpoint_embedding(
+        self._init_draft_embeddings(
+            drafter_module,
+            target_model_path,
             spec_model_path,
             loaded_from_checkpoint=loaded_embed_from_ckpt,
-            trains_draft_embeddings=bool(
-                getattr(self, "trains_draft_embeddings", False)
-            ),
         )
-        self._embedding_loaded_from_checkpoint_preserved = preserve_ckpt_embed
-        if not preserve_ckpt_embed:
-            drafter_module.load_embedding(target_model_path)
-        drafter_module.freeze_embedding()
 
         if drafter_module.draft_vocab_size != drafter_module.vocab_size:
             if checkpoint_has_vocab_mapping and self._has_valid_vocab_mapping(

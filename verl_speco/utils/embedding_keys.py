@@ -11,9 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Canonical input embedding parameter keys shared across models and trainers."""
+"""Canonical input embedding parameter keys and backend initialization helpers."""
 
 from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
 
 CANONICAL_EMBEDDING_PARAM_NAMES: tuple[str, ...] = (
     "model.language_model.embed_tokens.weight",
@@ -23,10 +26,37 @@ CANONICAL_EMBEDDING_PARAM_NAMES: tuple[str, ...] = (
     "embed_tokens.weight",
 )
 
+CANONICAL_EMBEDDING_MODULE_NAMES: tuple[str, ...] = tuple(
+    name.removesuffix(".weight") for name in CANONICAL_EMBEDDING_PARAM_NAMES
+)
+
 
 def is_embedding_param_name(name: str) -> bool:
     """Return whether ``name`` refers to an input ``embed_tokens.weight`` tensor."""
     return name == "embed_tokens.weight" or name.endswith(".embed_tokens.weight")
+
+
+def is_embedding_module_name(name: str) -> bool:
+    """Return whether ``name`` refers to an input ``embed_tokens`` module path."""
+    return name == "embed_tokens" or name.endswith(".embed_tokens")
+
+
+def loaded_embedding_from_loading_info(
+    loading_info: Mapping[str, Any] | None,
+) -> bool:
+    """Return whether HuggingFace ``output_loading_info`` loaded ``embed_tokens``."""
+    if not isinstance(loading_info, Mapping) or (
+        "missing_keys" not in loading_info and "mismatched_keys" not in loading_info
+    ):
+        return False
+    missing_keys = {str(k) for k in loading_info.get("missing_keys", ())}
+    mismatched_keys = {
+        str(item[0] if isinstance(item, (tuple, list)) else item)
+        for item in loading_info.get("mismatched_keys", ())
+    }
+    return not any(
+        is_embedding_param_name(key) for key in (missing_keys | mismatched_keys)
+    )
 
 
 def should_preserve_checkpoint_embedding(
@@ -54,3 +84,36 @@ def should_preserve_checkpoint_embedding(
     from verl_speco.trainer.checkpoint import get_drafter_checkpoint_metadata
 
     return bool(get_drafter_checkpoint_metadata(spec_model_path))
+
+
+def initialize_draft_embeddings(
+    backend: Any,
+    draft_model: Any,
+    *,
+    target_model_path: str,
+    spec_model_path: str | None,
+    loaded_from_checkpoint: bool,
+    trains_draft_embeddings: bool | None = None,
+    used_released_weights: bool = False,
+    skip_loading: bool = False,
+    freeze: bool | None = None,
+) -> bool:
+    """Seed/preserve and optionally freeze draft embeddings uniformly across backends."""
+    trains = (
+        bool(getattr(backend, "trains_draft_embeddings", False))
+        if trains_draft_embeddings is None
+        else bool(trains_draft_embeddings)
+    )
+    preserve = should_preserve_checkpoint_embedding(
+        spec_model_path,
+        loaded_from_checkpoint=loaded_from_checkpoint,
+        trains_draft_embeddings=trains,
+        used_released_weights=used_released_weights,
+    )
+    backend._embedding_loaded_from_checkpoint_preserved = preserve
+    if not skip_loading and not preserve:
+        draft_model.load_embedding(target_model_path)
+    should_freeze = (not trains) if freeze is None else bool(freeze)
+    if should_freeze:
+        draft_model.freeze_embedding()
+    return preserve

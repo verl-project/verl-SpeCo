@@ -2200,21 +2200,12 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             )
         else:
             draft_model = DSparkDraftModel(deepcopy(drafter_config))
-        from verl_speco.utils.embedding_keys import (
-            should_preserve_checkpoint_embedding,
-        )
-
-        preserve_ckpt_embed = should_preserve_checkpoint_embedding(
+        self._init_draft_embeddings(
+            draft_model,
+            target_model_path,
             spec_model_path,
             loaded_from_checkpoint=loaded_embed_from_ckpt,
-            trains_draft_embeddings=bool(
-                getattr(self, "trains_draft_embeddings", False)
-            ),
         )
-        self._embedding_loaded_from_checkpoint_preserved = preserve_ckpt_embed
-        if not preserve_ckpt_embed:
-            draft_model.load_embedding(target_model_path)
-        draft_model.freeze_embedding()
 
         self.target_lm_head = self._build_target_lm_head(
             target_model_path, target_hf_config

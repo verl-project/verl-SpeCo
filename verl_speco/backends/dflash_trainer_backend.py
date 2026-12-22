@@ -1519,6 +1519,28 @@ class DFlashTrainerBackend:
             )
         return "embed_tokens.weight" in filtered_state
 
+    def _init_draft_embeddings(
+        self,
+        draft_model,
+        target_model_path: str,
+        spec_model_path: str | None,
+        *,
+        loaded_from_checkpoint: bool,
+        used_released_weights: bool = False,
+        skip_loading: bool = False,
+    ) -> bool:
+        from verl_speco.utils.embedding_keys import initialize_draft_embeddings
+
+        return initialize_draft_embeddings(
+            self,
+            draft_model,
+            target_model_path=target_model_path,
+            spec_model_path=spec_model_path,
+            loaded_from_checkpoint=loaded_from_checkpoint,
+            used_released_weights=used_released_weights,
+            skip_loading=skip_loading,
+        )
+
     def build_model(self):
         target_model_path = self.config.model.path
         spec_model_path = self.config.rollout.drafter.model_path
@@ -1558,21 +1580,12 @@ class DFlashTrainerBackend:
             )
         else:
             draft_model = DFlashDraftModel(deepcopy(drafter_config))
-        from verl_speco.utils.embedding_keys import (
-            should_preserve_checkpoint_embedding,
-        )
-
-        preserve_ckpt_embed = should_preserve_checkpoint_embedding(
+        self._init_draft_embeddings(
+            draft_model,
+            target_model_path,
             spec_model_path,
             loaded_from_checkpoint=loaded_embed_from_ckpt,
-            trains_draft_embeddings=bool(
-                getattr(self, "trains_draft_embeddings", False)
-            ),
         )
-        self._embedding_loaded_from_checkpoint_preserved = preserve_ckpt_embed
-        if not preserve_ckpt_embed:
-            draft_model.load_embedding(target_model_path)
-        draft_model.freeze_embedding()
 
         self.target_lm_head = self._build_target_lm_head(
             target_model_path, target_hf_config
