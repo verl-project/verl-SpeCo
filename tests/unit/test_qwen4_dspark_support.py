@@ -2993,8 +2993,8 @@ def test_r3_closure_snapshot_depth_precedence_missing_weight_map_and_chained_key
     from verl_speco.trainer.target_feature_replay import load_vllm_final_norm
 
     # 1. P1-1: Cached depth=0 fails closed for DFLASH2 launcher and standard replay;
-    # _target_final_layer_id defaults allow_heuristic=False; explicit False is not
-    # bypassed for remote endpoints.
+    # explicit allow_heuristic=False fails closed (preserving documented True default
+    # for upstream contract tests) and is not bypassed for remote endpoints.
     zero_q4_cache = tmp_path / "cached_qwen4_depth0" / "config.json"
     zero_q4_cache.parent.mkdir()
     zero_q4_cache.write_text(
@@ -3161,6 +3161,84 @@ def test_r3_closure_snapshot_depth_precedence_missing_weight_map_and_chained_key
         training_config={"target_model_type": "qwen3"},
     )
     assert resolved_family == "qwen4_moe"
+
+    # Two-export LiLiCorr round-trip: authoritative qwen3_moe snapshot overrides
+    # stale target_model_type="qwen3" in BOTH config.json and speco_training_config.json,
+    # so a subsequent export without any snapshot or loaded config preserves qwen3_moe.
+    q3_moe_dir = tmp_path / "qwen3_moe_snap"
+    q3_moe_dir.mkdir()
+    (q3_moe_dir / "config.json").write_text(
+        json.dumps({"model_type": "qwen3_moe", "num_hidden_layers": 36}),
+        encoding="utf-8",
+    )
+    lilicorr_ckpt1 = tmp_path / "lilicorr_export_1"
+    lilicorr_ckpt1.mkdir()
+    base_lilicorr_cfg = {
+        "model_type": "lilicorr",
+        "architectures": ["LiLiCorrDraftModel"],
+        "vocab_size": 64,
+        "target_layer_ids": [0, 8, 16, 24, 32],
+        "target_model_type": "qwen3",
+        "dflash_config": {"block_size": 8},
+    }
+    (lilicorr_ckpt1 / "config.json").write_text(
+        json.dumps(base_lilicorr_cfg), encoding="utf-8"
+    )
+    lilicorr_trainer_1 = SimpleNamespace(
+        backend=SimpleNamespace(model_type="lilicorr"),
+        config=SimpleNamespace(
+            model=SimpleNamespace(path=str(q3_moe_dir)),
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(
+                    model_path=None,
+                    training={"lilicorr_target_layer_ids": [0, 8, 16, 24, 32]},
+                )
+            ),
+        ),
+    )
+    _rewrite_standalone_block_runtime_config(lilicorr_trainer_1, str(lilicorr_ckpt1))
+    rt1 = json.loads((lilicorr_ckpt1 / "config.json").read_text(encoding="utf-8"))
+    tr1 = json.loads(
+        (lilicorr_ckpt1 / "speco_training_config.json").read_text(encoding="utf-8")
+    )
+    assert rt1["model_type"] == "qwen3_moe"
+    assert rt1["target_model_type"] == "qwen3_moe"
+    assert tr1["target_model_type"] == "qwen3_moe"
+
+    lilicorr_ckpt2 = tmp_path / "lilicorr_export_2"
+    lilicorr_ckpt2.mkdir()
+    (lilicorr_ckpt2 / "config.json").write_text(json.dumps(tr1), encoding="utf-8")
+    lilicorr_trainer_2 = SimpleNamespace(
+        backend=SimpleNamespace(model_type="lilicorr"),
+        config=SimpleNamespace(
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(
+                    model_path=str(lilicorr_ckpt1),
+                    training={"lilicorr_target_layer_ids": [0, 8, 16, 24, 32]},
+                )
+            ),
+        ),
+    )
+    _rewrite_standalone_block_runtime_config(lilicorr_trainer_2, str(lilicorr_ckpt2))
+    rt2 = json.loads((lilicorr_ckpt2 / "config.json").read_text(encoding="utf-8"))
+    tr2 = json.loads(
+        (lilicorr_ckpt2 / "speco_training_config.json").read_text(encoding="utf-8")
+    )
+    assert rt2["model_type"] == "qwen3_moe"
+    assert rt2["target_model_type"] == "qwen3_moe"
+    assert tr2["target_model_type"] == "qwen3_moe"
+
+    # P2-1 check: cache_path depth takes precedence over stale in-memory target_config.
+    assert (
+        _target_final_layer_id(
+            "Qwen/Uncached-CachePrecedence",
+            (20, 24, 28, 32, 36),
+            cache_path=str(valid_hf_dir),
+            target_config=in_mem_q3,
+            allow_heuristic=False,
+        )
+        == 40
+    )
 
     # 3. P1-5: DSV4 load_embedding rejects index files missing "weight_map".
     for idx_name, payload in (
