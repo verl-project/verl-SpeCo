@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 # Drafters that consume the DFlash aux context layers instead of the EAGLE
@@ -99,23 +100,39 @@ def validate_tv_accumulation(algorithm, training):
         raw = training.get(f"{prefix}_{name}")
         return default if raw is None else raw
 
-    tv = float(value("tv_loss_alpha", 0)) > 0
-    selector = prefix == "dflash2" and float(value("selector_loss_weight", 1)) > 0
+    def enabled(name, default):
+        coefficient = float(value(name, default))
+        if not math.isfinite(coefficient) or coefficient < 0:
+            raise ValueError(f"{prefix}_{name} must be finite and non-negative")
+        return coefficient > 0
+
+    tv = enabled("tv_loss_alpha", 0)
     selector_tv = (
-        selector and str(value("selector_loss_type", "ce")).strip().lower() == "tv"
+        prefix == "dflash2"
+        and str(value("selector_loss_type", "ce")).strip().lower() == "tv"
     )
     if not (tv or selector_tv):
         return
+    selector = prefix == "dflash2" and enabled("selector_loss_weight", 1)
+    if not (tv or selector):
+        return
+    if _get_nested(training, ("drafter_opd", "enable"), False):
+        raise ValueError("Standalone TV cannot be combined with drafter_opd")
+    ce = enabled("ce_loss_alpha", 1)
+    lk = enabled("lk_loss_alpha", 0)
     mixed = (
         selector
-        or float(value("ce_loss_alpha", 1)) > 0
-        or float(value("lk_loss_alpha", 0)) > 0
-        or str(value("per_position_loss_weight", "")).lower() == "vat"
+        or ce
+        or lk
+        or str(value("per_position_loss_weight", "")).strip().lower() == "vat"
     )
-    if mixed and not is_single_accumulation(
-        training.get("gradient_accumulation_steps")
-    ):
+    steps = training.get("gradient_accumulation_steps")
+    if is_single_accumulation(steps):
+        return
+    if mixed:
         raise ValueError("Mixed TV objectives require gradient_accumulation_steps=1")
+    if not str(steps).strip().isdecimal() or int(steps) < 1:
+        raise ValueError("TV requires a positive integer gradient_accumulation_steps")
 
 
 def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> str:
@@ -147,11 +164,13 @@ def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> s
                 (f"{algorithm.lower()}_per_position_loss_weight",),
                 "fixed_exp_decay",
             )
-        ).lower()
+        )
+        .strip()
+        .lower()
         == "vat"
     ):
         return "dflash_aux_plus_last"
-    if algorithm in {"DFLASH", "DFLASH2", "DSPARK"} and _get_nested(
+    if algorithm in {"DFLASH", "DSPARK"} and _get_nested(
         training_cfg, ("drafter_opd", "enable"), False
     ):
         return "dflash_aux_plus_last"

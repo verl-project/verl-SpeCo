@@ -8771,8 +8771,8 @@ class DrafterBaseTrainer:
             sums = sums.clone()
             sums[index] = weight * a + (1 - weight) * b
         masses = totals[3:].clamp_min(1e-6)
-        if not result["normalize_by_exact_mass"]:
-            masses[0] = masses[0].clamp_min(1)
+        # CE keeps its unit floor independently of the outer TV normalization.
+        masses[0] = masses[0].clamp_min(1)
         # Cancel the common outer division in the trainer. The component
         # coefficients apply before backward, including for flattened params.
         result["total_local_ploss"] = (

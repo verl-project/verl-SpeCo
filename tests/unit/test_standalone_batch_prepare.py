@@ -2529,6 +2529,7 @@ def test_dflash2_reference_contract_accepts_plus_last(tmp_path):
         (0.0, 1.0, "tv", 0.0, "ce", 0, 1.0),
         (0.0, 1.0, "e2e_tv", 0.0, "ce", 0, 1.0),
         (0.5, 1.0, "e2e_tv", 1.0, "tv", 0, 1.0),
+        (1.0, 1e-3, "tv", 1.0, "tv", 4, 0.0625),
         (0.0, 1.0, "e2e_tv", 0.0, "ce", 1, 0.0),
     ],
 )

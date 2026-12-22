@@ -5262,9 +5262,7 @@ async def _reference_training_parts_across_ranks(
             if tv_window:
                 totals, _ = trainer._reduce_loss_statistics(values)
                 outer, ce, selector, tv = totals.unbind()
-                ce_scale = outer / ce.clamp_min(
-                    1e-6 if part_model.tv_loss_alpha > 0 else 1.0
-                )
+                ce_scale = outer / ce.clamp_min(1.0)
                 tv_scale = outer / tv.clamp_min(1e-6)
                 selector_scale = outer / selector.clamp_min(1e-6)
             else:

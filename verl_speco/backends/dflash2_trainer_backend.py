@@ -67,6 +67,8 @@ class DFlash2TrainingModel(DFlashTrainingModel):
             raise ValueError(
                 f"selector_loss_type must be 'ce' or 'tv', got {selector_loss_type!r}"
             )
+        if self.opd_objective is not None:
+            raise ValueError("DFLASH2 does not support drafter_opd")
         resolved_sel_temp = (
             self.tv_temperature
             if selector_tv_temperature is None
@@ -395,6 +397,9 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
         )
 
     def build_model(self):
+        training_cfg = self.config.rollout.drafter.training
+        if (training_cfg.get("drafter_opd") or {}).get("enable"):
+            raise ValueError("DFLASH2 does not support drafter_opd")
         target_model_path = self.config.model.path
         spec_model_path = self.config.rollout.drafter.model_path
         config_path = (
@@ -442,7 +447,6 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
         self.target_lm_head = self._build_target_lm_head(
             target_model_path, target_hf_config
         )
-        training_cfg = self.config.rollout.drafter.training
         verifier_norm = self._resolve_verifier_norm(training_cfg, target_model_path)
         clip = training_cfg.get("hidden_state_clip_value", 1.0e4)
         selector_tv_temp_cfg = training_cfg.get("dflash2_selector_tv_temperature", None)
@@ -488,7 +492,6 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
             ),
             dpace_alpha=self._cfg_float(training_cfg, "dflash2_dpace_alpha", 0.5),
             vat_config=training_cfg.get("vat") or {},
-            drafter_opd_config=training_cfg.get("drafter_opd") or {},
             selector_loss_weight=self._cfg_float(
                 training_cfg,
                 "dflash2_selector_loss_weight",

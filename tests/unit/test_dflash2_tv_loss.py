@@ -1332,16 +1332,17 @@ def _mixed_rank_worker(rank, port, output, strategy):
     from copy import deepcopy
     from types import SimpleNamespace
 
-    import torch
     from standalone_test_utils import gloo_process_group, make_cpu_trainer
-    import verl_speco.trainer.base_trainer as trainer_module
-    from verl_speco.backends.dflash2_trainer_backend import (
-        DFlash2TrainerBackend,
-        DFlash2TrainingModel,
-    )
-    from verl_speco.models.dflash2 import DFlash2DraftModel
 
     with gloo_process_group(rank, f"tcp://127.0.0.1:{port}", timeout=50):
+        import torch
+        import verl_speco.trainer.base_trainer as trainer_module
+        from verl_speco.backends.dflash2_trainer_backend import (
+            DFlash2TrainerBackend,
+            DFlash2TrainingModel,
+        )
+        from verl_speco.models.dflash2 import DFlash2DraftModel
+
         trainer_module.device_name = "cpu"
         torch.amp.autocast = lambda *a, **kw: nullcontext()
         torch.manual_seed(89)
@@ -1609,11 +1610,12 @@ def test_dflash2_builder_selector_contract(tv, weight, mode, trainable, layout):
 def _ddp_pure_tv_builder_worker(rank, port, steps):
     import asyncio
 
-    import torch
     from standalone_test_utils import gloo_process_group, make_cpu_trainer
-    from verl_speco.trainer import base_trainer as bt
 
     with gloo_process_group(rank, f"tcp://127.0.0.1:{port}", timeout=50):
+        import torch
+        from verl_speco.trainer import base_trainer as bt
+
         bt.device_name = "cpu"
         torch.manual_seed(89)
         backend, model = _build_selector_model(
@@ -1663,6 +1665,7 @@ def _ddp_pure_tv_builder_worker(rank, port, steps):
             before = after
 
 
+@pytest.mark.usefixtures("cpu_training_only")
 @pytest.mark.parametrize("steps", [1, 2])
 def test_ddp_pure_tv_torch_shard_builder(steps):
     import multiprocessing
@@ -1674,3 +1677,230 @@ def test_ddp_pure_tv_torch_shard_builder(steps):
         lambda rank, port: (rank, port, steps),
     ) as workers:
         join_workers(workers, 90)
+
+
+@pytest.mark.usefixtures("cpu_training_only")
+@pytest.mark.parametrize(
+    "recipe",
+    [
+        "tv",
+        "e2e_tv",
+        "vat",
+        "adaptive_hybrid",
+        "alpha",
+        "empty",
+        "coverage",
+        "masked",
+        "invalid_teacher",
+    ],
+)
+def test_tv_component_gradients(recipe):
+    """Check the CE unit floor and per-objective global means before clipping."""
+    from types import SimpleNamespace
+
+    import torch
+    from standalone_test_utils import make_cpu_trainer
+    from verl_speco.backends.dflash2_trainer_backend import (
+        DFlash2TrainerBackend,
+        DFlash2TrainingModel,
+    )
+    from verl_speco.models.dflash2 import DFlash2DraftModel
+
+    torch.manual_seed(89)
+    small = recipe in {"tv", "e2e_tv"}
+    model = DFlash2TrainingModel(
+        draft_model=DFlash2DraftModel(_tiny_dflash2_config(selector_top_k=24)),
+        block_size=4,
+        num_anchors=2,
+        distribution_loss_impl="eager",
+        selector_loss_type="tv",
+        selector_loss_weight=1,
+        tv_loss_type=recipe if small else "tv",
+        tv_loss_alpha=1e-6 if small else 0,
+        front_position_count=3 if small or recipe in {"coverage", "masked"} else 0,
+        front_position_weight=0.01 if small else 0,
+        lk_loss_alpha=0.5 if recipe in {"alpha", "adaptive_hybrid"} else 0,
+        lk_loss_type="adaptive_hybrid" if recipe == "adaptive_hybrid" else "alpha",
+        per_position_loss_weight="vat"
+        if recipe in {"vat", "empty", "coverage", "masked", "invalid_teacher"}
+        else "fixed_exp_decay",
+        vat_config={"self_cov_weight": 0 if recipe == "masked" else 0.2},
+    )
+    backend = DFlash2TrainerBackend.__new__(DFlash2TrainerBackend)
+    backend.config = SimpleNamespace(
+        rollout=SimpleNamespace(drafter=SimpleNamespace(training={}))
+    )
+    backend.target_lm_head = SimpleNamespace(fc=torch.nn.Linear(8, 24, bias=False))
+    trainer = make_cpu_trainer(model, lr=0.1, distributed=False)
+    batch = dict(
+        input_ids=torch.randint(0, 24, (4, 10)),
+        hidden_states=torch.randn(4, 10, 16),
+        target_last_hidden_states=torch.randn(4, 10, 8),
+        loss_mask=torch.ones(4, 10),
+        preselected_anchor_positions=torch.tensor([[1, 5]] * 4),
+        preselected_anchor_keep_mask=torch.ones(4, 2, dtype=torch.bool),
+    )
+    batch["loss_mask"][2:, [4, 8]] = 0
+    batch["loss_mask"][3, 2] = 0
+    if recipe == "empty":
+        batch["loss_mask"][2:] = 0
+    if recipe in {"masked", "invalid_teacher"}:
+        import asyncio
+
+        if recipe == "invalid_teacher":
+            batch["target_last_hidden_states"][0, 1] = float("nan")
+        trainer.backend, trainer.config, trainer.rank = backend, backend.config, 0
+        assert not asyncio.run(
+            trainer.training_step_from_batch(batch, 0, raise_on_error=True)
+        )
+        assert trainer.optimizer_steps_total == 0
+        return
+    if recipe == "alpha":
+        batch["target_last_hidden_states"][0, 1] = float("nan")
+    params = [p for p in model.parameters() if p.requires_grad]
+    # Full-batch model means bypass the trainer's distributed component path.
+    full = backend.compute_loss(model, batch, 0)
+    mass = full["local_num_tokens"]
+    expected = full["total_local_ploss"] / mass
+    if small:
+        assert 0 < mass < 1
+        ce = full["component_sums"][0]
+        expected = expected - ce / mass + ce
+    reference = torch.autograd.grad(expected, params, allow_unused=True)
+    parts = [
+        backend.compute_loss(model, {k: v[i : i + 2] for k, v in batch.items()}, 0)
+        for i in (0, 2)
+    ]
+    stats = []
+
+    def collect(values):
+        stats.append(values)
+        return values, 1
+
+    trainer._reduce_loss_statistics = collect
+    for part in parts:
+        trainer._scale_tv_loss(dict(part))
+    trainer._reduce_loss_statistics = lambda _: (sum(stats), 2)
+    for part in parts:
+        trainer._scale_tv_loss(part)
+    actual = sum(p["total_local_ploss"] for p in parts) / sum(
+        p["local_num_tokens"] for p in parts
+    )
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, params, allow_unused=True),
+        reference,
+        atol=1e-6,
+        rtol=1e-5,
+    )
+
+
+@pytest.mark.parametrize("objective", ["selector", "backbone", "ce"])
+def test_tv_rejects_draft_opd(objective):
+    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainingModel
+    from verl_speco.models.dflash2 import DFlash2DraftModel
+
+    with pytest.raises(ValueError, match="drafter_opd"):
+        DFlash2TrainingModel(
+            draft_model=DFlash2DraftModel(_tiny_dflash2_config(selector_top_k=24)),
+            block_size=4,
+            num_anchors=2,
+            tv_loss_alpha=float(objective == "backbone"),
+            selector_loss_type="tv" if objective == "selector" else "ce",
+            selector_loss_weight=1,
+            drafter_opd_config={"enable": True, "anchor_planner": "random"},
+        )
+
+
+def test_dflash2_opd_rejected_before_builder_reads_assets():
+    from types import SimpleNamespace
+    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainerBackend
+    from verl_speco.integration.oldlogprob_layer_ids import (
+        resolve_drafter_hidden_states_layout,
+    )
+
+    training = {"drafter_opd": {"enable": True}}
+    backend = DFlash2TrainerBackend.__new__(DFlash2TrainerBackend)
+    backend.config = SimpleNamespace(
+        rollout=SimpleNamespace(drafter=SimpleNamespace(training=training))
+    )
+    with pytest.raises(ValueError, match="drafter_opd"):
+        backend.build_model()
+    assert resolve_drafter_hidden_states_layout("DFLASH2", training) == "dflash_aux"
+    assert (
+        resolve_drafter_hidden_states_layout("DFLASH", training)
+        == "dflash_aux_plus_last"
+    )
+
+
+@pytest.mark.parametrize("steps", [None, 1, 1.0, "1.0", "2", 2])
+def test_pure_tv_accumulation_contract(steps):
+    from verl_speco.integration.oldlogprob_layer_ids import validate_tv_accumulation
+
+    validate_tv_accumulation(
+        "DFLASH",
+        {
+            "dflash_tv_loss_alpha": 1,
+            "dflash_ce_loss_alpha": 0,
+            "gradient_accumulation_steps": steps,
+        },
+    )
+
+
+@pytest.mark.parametrize("scope", ["fixture", "gloo"])
+def test_cpu_isolation_preloads_lazy_npu(monkeypatch, tmp_path, scope):
+    import importlib
+    import os
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import torch
+    from torch.utils.checkpoint import DefaultDeviceType
+    from standalone_test_utils import gloo_process_group
+
+    # Simulate a lazy extension registering an accelerator during import.
+    fake = SimpleNamespace(
+        is_available=Mock(side_effect=AssertionError("unexpected device probe")),
+        device_count=lambda: 1,
+        is_initialized=lambda: True,
+    )
+    probe = fake.is_available
+    monkeypatch.setattr(torch, "_test_npu", fake, raising=False)
+    monkeypatch.setattr(torch, "npu", None, raising=False)
+    monkeypatch.delitem(sys.modules, "torch_npu", raising=False)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    (tmp_path / "torch_npu.py").write_text(
+        "import torch\n"
+        "from torch.utils.checkpoint import DefaultDeviceType\n"
+        "torch.npu = torch._test_npu\n"
+        "DefaultDeviceType.set_device_type('npu')\n"
+    )
+    monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "1")
+    previous = DefaultDeviceType.get_device_type()
+    if scope == "gloo":
+        monkeypatch.setattr(
+            torch.distributed, "init_process_group", lambda *a, **k: None
+        )
+        monkeypatch.setattr(torch.distributed, "destroy_process_group", lambda: None)
+        context = gloo_process_group(0, "unused", timeout=1)
+    else:
+        from contextlib import contextmanager
+        from tests.unit.conftest import cpu_training_only
+
+        context = contextmanager(cpu_training_only.__wrapped__)()
+    try:
+        with context:
+            importlib.import_module("torch_npu")
+            assert DefaultDeviceType.get_device_type() == "cpu"
+            assert os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] == "0"
+            assert torch.npu.is_available is not probe
+            assert not torch.npu.is_initialized()
+            assert torch.npu.device_count() == 0
+        probe.assert_not_called()
+        assert fake.is_available is probe
+        assert DefaultDeviceType.get_device_type() == previous
+        assert os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] == "1"
+    finally:
+        sys.modules.pop("torch_npu", None)
+        DefaultDeviceType.set_device_type(previous)

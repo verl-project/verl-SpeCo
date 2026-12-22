@@ -163,7 +163,8 @@ class VATObjective(nn.Module):
                 (accept_loss, hw.sum(), self.accept_weight),
                 (cov_loss, valid[..., 0].float().sum(), self.cov_weight),
             ):
-                component_sums.append((value * weight * mass.clamp_min(1e-6), mass))
+                if weight > 0:
+                    component_sums.append((value * weight * mass.clamp_min(1e-6), mass))
         loss = (
             self.kd_weight * kd_loss
             + self.accept_weight * accept_loss

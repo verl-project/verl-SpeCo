@@ -1807,3 +1807,126 @@ def test_tv_config_guard(fields, allowed):
     else:
         with pytest.raises(ValueError, match="gradient_accumulation_steps=1"):
             validate_tv_accumulation("DFLASH2", cfg)
+
+
+@pytest.mark.parametrize(
+    "extra, error",
+    [
+        (["drafter_opd.enable=true"], "drafter_opd"),
+        (["--config-path=/tmp/custom"], "config"),
+        (["-cn", "custom"], "config"),
+        (
+            [
+                "dflash2_tv_loss_alpha=1",
+                "dflash2_ce_loss_alpha=0",
+                "dflash2_selector_loss_weight=0",
+                "dflash2_per_position_loss_weight=' VAT '",
+                "gradient_accumulation_steps=2",
+            ],
+            "gradient_accumulation",
+        ),
+        (
+            [
+                "dflash2_tv_loss_alpha=1",
+                "dflash2_ce_loss_alpha=0",
+                "dflash2_selector_loss_weight=0",
+                "gradient_accumulation_steps=1.5",
+            ],
+            "gradient_accumulation",
+        ),
+    ],
+)
+def test_dflash2_launch_contract_rejects_unsafe_overrides(extra, error):
+    prefix = "actor_rollout_ref.rollout.drafter"
+    args = [x for x in _training_args() if "speculative_algorithm" not in x]
+    args.append(f"{prefix}.speculative_algorithm=DFLASH2")
+    args.extend(
+        f"{prefix}.training.{x}" if "=" in x and not x.startswith("-") else x
+        for x in extra
+    )
+    with pytest.raises(ValueError, match=error):
+        build_pipeline_commands(
+            resolve_pipeline_config(args, environ={}),
+            args,
+            ray_address="10.0.0.1:6379",
+            python_executable="python",
+            env={},
+        )
+
+
+@pytest.mark.parametrize("setting", ["dflash2_tv_loss_alpha", "dflash2_lk_loss_alpha", "dflash2_selector_loss_type", "drafter_opd.enable"])
+def test_dflash2_packaged_layout_defaults(monkeypatch, tmp_path, setting):
+    import verl_speco.standalone_tq_training_launcher as launcher
+
+    prefix = "actor_rollout_ref.rollout.drafter.training"
+    path = tmp_path / "draft_trainer.yaml"
+    defaults = OmegaConf.load(launcher._DRAFT_TRAINER_CONFIG_PATH)
+    value = {"drafter_opd.enable": True, "dflash2_selector_loss_type": "tv"}.get(setting, 1)
+    OmegaConf.update(defaults, f"{prefix}.{setting}", value)
+    OmegaConf.save(defaults, path)
+    monkeypatch.setattr(launcher, "_DRAFT_TRAINER_CONFIG_PATH", path)
+    args = [x for x in _training_args() if "speculative_algorithm" not in x]
+    args.append("actor_rollout_ref.rollout.drafter.speculative_algorithm=DFLASH2")
+
+    def build():
+        return build_pipeline_commands(resolve_pipeline_config(args, environ={}), args,
+                                       ray_address="10.0.0.1:6379", python_executable="python", env={})
+
+    if setting == "drafter_opd.enable":
+        with pytest.raises(ValueError, match="drafter_opd"):
+            build()
+        args.append(f"{prefix}.drafter_opd.enable=false")
+        assert f"{prefix}.transfer_queue.expected_feature.hidden_states_layout=dflash_aux" in build().consumer_overrides
+    else:
+        commands = build()
+        assert f"{prefix}.transfer_queue.expected_feature.hidden_states_layout=dflash_aux_plus_last" in commands.consumer_overrides
+        assert f"{prefix}.{setting}={value}" in commands.producer_overrides
+        if setting != "dflash2_lk_loss_alpha":
+            args.append(f"{prefix}.gradient_accumulation_steps=2")
+            with pytest.raises(ValueError, match="gradient_accumulation_steps=1"):
+                build()
+
+
+@pytest.mark.parametrize("algorithm", ["DFLASH", "DFLASH2"])
+@pytest.mark.parametrize(
+    "flag", [["--config-name=draft_trainer"], ["-cn", "draft_trainer"]]
+)
+def test_dflash_default_config_and_unrelated_deletion(algorithm, flag):
+    prefix = "actor_rollout_ref.rollout.drafter"
+    args = [x for x in _training_args() if "speculative_algorithm" not in x]
+    args.append(f"{prefix}.speculative_algorithm={algorithm}")
+    deletion = f"~{prefix}.training.eval_interval_steps"
+    args.extend([*flag, deletion])
+    commands = build_pipeline_commands(
+        resolve_pipeline_config(args, environ={}),
+        args,
+        ray_address="10.0.0.1:6379",
+        python_executable="python",
+        env={},
+    )
+    assert deletion in commands.consumer_overrides
+    assert not set(flag).intersection(commands.consumer_overrides)
+    assert not set(flag).intersection(commands.producer_overrides)
+
+
+@pytest.mark.parametrize(
+    "arg",
+    [
+        "~actor_rollout_ref.rollout.drafter.training.dflash2_tv_loss_alpha",
+        "~actor_rollout_ref.rollout.drafter.training.drafter_opd.enable",
+        "~actor_rollout_ref.rollout.drafter.training.gradient_accumulation_steps",
+        "~actor_rollout_ref.rollout.drafter.training.dflash2_target_layer_ids",
+        "--config-name=custom",
+        "--config-name",
+    ],
+)
+def test_dflash_unsafe_config_still_rejected(arg):
+    args = [x.replace("=DSPARK", "=DFLASH2") for x in _training_args()] + [arg]
+    with pytest.raises(ValueError, match="config"):
+        build_pipeline_commands(
+            resolve_pipeline_config(args, environ={}),
+            args,
+            ray_address="10.0.0.1:6379",
+            python_executable="python",
+            env={},
+        )

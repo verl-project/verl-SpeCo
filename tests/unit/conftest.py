@@ -52,23 +52,12 @@ def _reset_ep_context():
 
 
 @pytest.fixture
-def cpu_training_only(monkeypatch):
-    """Keep CPU optimizer and Gloo child initialization off the NPU runtime."""
-    torch = pytest.importorskip("torch")
-    from torch.utils.checkpoint import DefaultDeviceType
+def cpu_training_only():
+    """Keep CPU optimizer and checkpoint work off the NPU runtime."""
+    from standalone_test_utils import cpu_training_device
 
-    monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
-    npu = getattr(torch, "npu", None)
-    if npu is not None:
-        monkeypatch.setattr(npu, "is_available", lambda: False)
-        monkeypatch.setattr(npu, "device_count", lambda: 0)
-        monkeypatch.setattr(npu, "is_initialized", lambda: False)
-    previous = DefaultDeviceType.get_device_type()
-    DefaultDeviceType.set_device_type("cpu")
-    try:
+    with cpu_training_device():
         yield
-    finally:
-        DefaultDeviceType.set_device_type(previous)
 
 
 @pytest.fixture(autouse=True)

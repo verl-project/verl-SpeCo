@@ -234,10 +234,10 @@ class DFlashTrainingModel(nn.Module):
                 per_position_loss_weight=self.per_position_loss_weight,
                 temperature=lk_temperature,
             )
-            if self.opd_objective.loss_type == "e2e_tv" and self.tv_loss_alpha > 0:
+            if self.tv_loss_alpha > 0:
                 raise ValueError(
                     "Standalone tv_loss_alpha > 0 cannot be combined with "
-                    "drafter_opd e2e_tv (mutually exclusive objectives)"
+                    "drafter_opd (mutually exclusive objectives)"
                 )
         self.vat_objective = None
         if self.per_position_loss_weight == "vat":
@@ -801,7 +801,7 @@ class DFlashTrainingModel(nn.Module):
                 base_loss_mask,
                 vat_active_mask,
                 flat_targets[vat_active_mask],
-                component_sums=vat_components if self.tv_loss_alpha > 0 else None,
+                component_sums=vat_components if self.mixed_tv else None,
                 observed_accepted=observed if self.opd_objective is not None else None,
                 position_weights=front_weights
                 if self.front_position_count > 0 and self.front_position_weight != 1.0
@@ -1160,7 +1160,6 @@ class DFlashTrainingModel(nn.Module):
             else {}
         )
         loss = loss + vat_loss
-        backbone_loss = loss
         auxiliary_loss: torch.Tensor | None = None
         auxiliary_metrics: dict[str, torch.Tensor] = {}
         if active_logits is not None or self._auxiliary_on_empty:
@@ -1389,21 +1388,26 @@ class DFlashTrainingModel(nn.Module):
             and preselected_tv_scale is None
             and preselected_selector_scale is None
         ):
-            components = []
+            # Slot zero always carries CE, including selector-only TV.
+            components = [(self.ce_loss_alpha * local_ploss_sum, local_ce_den)]
             if self.tv_loss_alpha > 0:
-                components = [
-                    (self.ce_loss_alpha * local_ploss_sum, local_ce_den),
-                    (self.tv_loss_alpha * local_tv_sum, local_tv_den),
-                    *vat_components,
-                ]
-                if self.lk_loss_alpha > 0:
-                    if self.lk_loss_type == "adaptive_hybrid":
-                        diagnostics["_adaptive_lk"] = (lk_a, lk_b, self.lk_hybrid_eta)
-                    components.append((self.lk_loss_alpha * local_lk_sum, local_lk_den))
+                components.append((self.tv_loss_alpha * local_tv_sum, local_tv_den))
+            if vat_components:
+                # KD, acceptance and coverage can remain active independently.
+                diagnostics["_vat_mass"] = sum(mass for _, mass in vat_components)
+                components.extend(vat_components)
+            if self.lk_loss_alpha > 0:
+                if self.lk_loss_type == "adaptive_hybrid":
+                    diagnostics["_adaptive_lk"] = (
+                        lk_a,
+                        lk_b,
+                        self.lk_hybrid_eta,
+                        len(components),
+                    )
+                components.append((self.lk_loss_alpha * local_lk_sum, local_lk_den))
             if auxiliary_loss is not None:
                 mass = auxiliary_metrics["selector_weight_count"]
                 components.append((auxiliary_loss * mass.clamp_min(1e-6), mass))
-                diagnostics["_backbone_loss_tensor"] = backbone_loss
             diagnostics["_components"] = components
 
         return (
@@ -2221,7 +2225,6 @@ class DFlashTrainerBackend:
                 "lattice_token_count": diagnostics["lilicorr_supervised_token_count"],
             }
         components = diagnostics.pop("_components", None)
-        backbone = diagnostics.pop("_backbone_loss_tensor", None)
         adaptive = diagnostics.pop("_adaptive_lk", None)
         tv_alpha = getattr(inner, "tv_loss_alpha", 0.0)
         selector_weight = getattr(inner, "selector_loss_weight", 0.0)
@@ -2237,8 +2240,6 @@ class DFlashTrainerBackend:
             if not getattr(inner, "ce_loss_alpha", 1.0):
                 if getattr(inner, "lk_loss_alpha", 0.0):
                     backbone_mass = diagnostics["lk_weighted_token_count"].to(loss)
-                elif getattr(inner, "vat_objective", None) is not None:
-                    backbone_mass = count_pp.sum().to(loss)
                 else:
                     backbone_mass = torch.zeros_like(local_num_tokens)
             # An empty prefix may still have valid selector supervision.
@@ -2251,6 +2252,11 @@ class DFlashTrainerBackend:
             local_num_tokens = torch.where(
                 backbone_mass > 0, backbone_mass, local_num_tokens
             )
+            vat_mass = diagnostics.pop("_vat_mass", None)
+            if torch.is_tensor(vat_mass):
+                local_num_tokens = torch.where(
+                    local_num_tokens > 0, local_num_tokens, vat_mass.to(loss)
+                )
         result: dict[str, Any] = {
             "total_local_vloss": torch.tensor(0.0, device=batch["input_ids"].device),
             "total_local_ploss": (
@@ -2275,19 +2281,15 @@ class DFlashTrainerBackend:
         if tv_alpha > 0 or selector_tv:
             result["supervised_tokens"] = diagnostics["quality_token_count"]
         if components is not None:
-            if tv_alpha <= 0:
-                # Keep the existing CE/LK/OPD objective and its unit floor.
-                mass = backbone_mass
-                components.insert(0, (backbone * mass, mass))
             numerators, masses = zip(*components, strict=True)
             result["component_sums"] = torch.stack(numerators)
             result["component_masses"] = torch.stack(masses).detach().float()
             if adaptive is not None:
-                a, b, eta = adaptive
+                a, b, eta, index = adaptive
                 result["adaptive_lk"] = (
                     a * inner.lk_loss_alpha,
                     b * inner.lk_loss_alpha,
                     eta,
-                    -2 if backbone is not None else -1,
+                    index,
                 )
         return result

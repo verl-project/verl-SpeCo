@@ -725,9 +725,7 @@ actor_rollout_ref:
         # Note: e2e_tv optimizes Bebop Eq. 13 equal-weight survival length and
         # ignores positive position-weight magnitudes (only zero-weight masking applies).
         # Note: dflash2_lk_loss_alpha, dpace, and VAT are supported on non-split
-        # reference / saved_hidden and torch_shard paths; Draft-OPD additionally
-        # requires opd_trace supervision (not plain saved_hidden or
-        # reference_owned_windows).
+        # reference / saved_hidden and torch_shard paths. DFlash2 does not support Draft-OPD.
         dflash2_ce_loss_alpha: 1.0
         # Original Ascend experiments used gradient_accumulation_steps=1.
         # Mixed TV (including the default CE selector) requires one logical batch.
