@@ -1460,7 +1460,11 @@ def export_actor_lm_head_weight(
     )
 
 
-def export_actor_embedding_weight(worker: Any) -> Optional[dict]:
+def export_actor_embedding_weight(
+    worker: Any,
+    *,
+    keep_model_on_device: bool = False,
+) -> Optional[dict]:
     """Export the actor's full input embedding weight (``embed_tokens.weight``)."""
     from verl_speco.trainer.target_embedding_sync import (
         actor_uses_lora,
@@ -1493,9 +1497,22 @@ def export_actor_embedding_weight(worker: Any) -> Optional[dict]:
         module = getattr(engine, "module", None) if engine is not None else None
         if engine is None or module is None:
             raise RuntimeError("VeOmni embedding export requires an initialized engine")
-        restore_cpu = bool(getattr(engine, "_is_offload_param", False))
+        first_param = next(module.parameters(), None)
+        local_param = (
+            first_param.to_local()
+            if first_param is not None
+            and callable(getattr(first_param, "to_local", None))
+            else first_param
+        )
+        currently_on_cpu = bool(
+            local_param is not None and local_param.device.type == "cpu"
+        )
+        need_load = bool(
+            getattr(engine, "_is_offload_param", False) and currently_on_cpu
+        )
+        restore_cpu = bool(need_load and not keep_model_on_device)
         offload_fn = None
-        if restore_cpu:
+        if need_load:
             from verl.workers.engine.veomni.utils import (
                 load_veomni_model_to_gpu,
                 offload_veomni_model_to_cpu,
@@ -1751,8 +1768,10 @@ class DraftWeightPublishMixin:
         return payload
 
     @register(dispatch_mode=getattr(Dispatch, "ONE_TO_ALL", None))
-    def get_actor_embedding_weight(self):
-        return export_actor_embedding_weight(self)
+    def get_actor_embedding_weight(self, keep_model_on_device: bool = False):
+        return export_actor_embedding_weight(
+            self, keep_model_on_device=keep_model_on_device
+        )
 
     @register(dispatch_mode=getattr(Dispatch, "ONE_TO_ALL", None))
     def get_actor_lm_head_export_capability(self):

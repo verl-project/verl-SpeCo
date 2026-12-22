@@ -21,6 +21,7 @@ frozen drafter embeddings and offline checkpoints stay aligned with
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -113,15 +114,54 @@ def parse_target_embedding_sync_config(
     return TargetEmbeddingSyncConfig(enabled=raw_enabled, interval=raw_interval)
 
 
+def _parse_strict_int(raw: Any, *, field_name: str, default: int = 0) -> int:
+    """Parse an integer config value without silently coercing floats or garbage."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"{field_name} must be an integer, got bool {raw!r}")
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            raise ValueError(f"{field_name} must be an integer, got {raw!r}")
+        return int(raw)
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return default
+        try:
+            return int(stripped)
+        except ValueError:
+            try:
+                parsed = float(stripped)
+            except ValueError as exc:
+                raise ValueError(
+                    f"{field_name} must be an integer, got {raw!r}"
+                ) from exc
+            if not math.isfinite(parsed) or not parsed.is_integer():
+                raise ValueError(f"{field_name} must be an integer, got {raw!r}")
+            return int(parsed)
+    raise ValueError(f"{field_name} must be an integer, got {raw!r}")
+
+
 def _parse_non_bool_int(raw: Any, default: int = 0) -> int:
     if isinstance(raw, bool) or raw is None:
         return default
     if isinstance(raw, int):
         return raw
+    if isinstance(raw, float) and math.isfinite(raw) and raw.is_integer():
+        return int(raw)
     if isinstance(raw, str) and raw.strip():
         try:
             return int(raw.strip())
         except ValueError:
+            try:
+                parsed = float(raw.strip())
+            except ValueError:
+                return default
+            if math.isfinite(parsed) and parsed.is_integer():
+                return int(parsed)
             return default
     return default
 
@@ -139,10 +179,30 @@ def actor_uses_lora(config: Any) -> bool:
     return False
 
 
+def validate_sft_target_embedding_sync_config(config: Any) -> None:
+    """Reject ``sync_target_embeddings=true`` on the unsupported SFT co-training path."""
+    if config is None:
+        return
+    for path in (
+        ("actor_rollout_ref", "rollout", "drafter", "training"),
+        ("rollout", "drafter", "training"),
+    ):
+        training = _cfg_get_nested(config, path, None)
+        if (
+            training is not None
+            and parse_target_embedding_sync_config(training).enabled
+        ):
+            raise ValueError(
+                "sync_target_embeddings=true is not yet supported in SFT co-training; "
+                "set sync_target_embeddings=false."
+            )
+
+
 def validate_target_embedding_sync_actor_compatibility(
     config: Any,
     *,
     sync_config: TargetEmbeddingSyncConfig | None = None,
+    v1_local_updates: Any = None,
 ) -> None:
     """Fail-fast on actor or trainer modes unsupported by basic embedding sync."""
     drafter = _cfg_get_nested(
@@ -152,6 +212,14 @@ def validate_target_embedding_sync_actor_compatibility(
     cfg = sync_config or parse_target_embedding_sync_config(training)
     if not cfg.enabled:
         return
+    speco_mode = (
+        str(_cfg_get_nested(config, ("speco", "mode"), "ppo") or "ppo").strip().lower()
+    )
+    if speco_mode == "sft":
+        raise ValueError(
+            "sync_target_embeddings=true is not yet supported in SFT co-training; "
+            "set sync_target_embeddings=false."
+        )
     mode = (
         str(_cfg_get_nested(training, ("mode",), "online") or "online").strip().lower()
     )
@@ -164,17 +232,39 @@ def validate_target_embedding_sync_actor_compatibility(
             "sync_target_embeddings is incompatible with DSpark history replay: "
             "set sample_last_n_steps=0 or disable sync_target_embeddings."
         )
+    use_data_buffer = bool(_cfg_get_nested(training, ("use_data_buffer",), False))
+    raw_last_n = _cfg_get_nested(training, ("sample_last_n_steps",), None)
+    parsed_last_n = (
+        _parse_strict_int(raw_last_n, field_name="sample_last_n_steps", default=0)
+        if raw_last_n is not None
+        else None
+    )
     if bool(
         _cfg_get_nested(training, ("collect_hidden_states_from_vllm",), False)
-    ) and (
-        bool(_cfg_get_nested(training, ("use_data_buffer",), False))
-        or _parse_non_bool_int(_cfg_get_nested(training, ("sample_last_n_steps",), 0))
-        > 0
-    ):
+    ) and (use_data_buffer or (parsed_last_n is not None and parsed_last_n > 0)):
         raise ValueError(
             "sync_target_embeddings is not yet supported with multi-version vLLM "
             "rollout replay (collect_hidden_states_from_vllm with buffering/history)"
         )
+    if bool(_cfg_get_nested(training, ("collect_hidden_states_from_rollout",), False)):
+        raise ValueError(
+            "sync_target_embeddings is not yet supported with "
+            "collect_hidden_states_from_rollout (multi-version rolling windows)"
+        )
+    if bool(_cfg_get_nested(training, ("allow_cross_step_hidden",), False)):
+        raise ValueError(
+            "sync_target_embeddings is incompatible with allow_cross_step_hidden=True "
+            "(cross-step replay mixes multiple actor revisions)"
+        )
+    if use_data_buffer:
+        # DrafterBaseTrainer defaults sample_last_n_steps to 2 when omitted.
+        effective_last_n = 2 if parsed_last_n is None else parsed_last_n
+        if effective_last_n != 0:
+            raise ValueError(
+                "sync_target_embeddings is incompatible with multi-step buffered "
+                f"replay (use_data_buffer=True with sample_last_n_steps={effective_last_n}): "
+                "set sample_last_n_steps=0 or use_data_buffer=false."
+            )
     if actor_uses_lora(config):
         raise ValueError(
             "sync_target_embeddings is incompatible with LoRA actors "
@@ -193,7 +283,10 @@ def validate_target_embedding_sync_actor_compatibility(
             "sync_target_embeddings is not yet supported with "
             "scheduler.execution.strategy='rollout_idle_worker' (Bubble async mode)"
         )
-    if bool(_cfg_get_nested(config, ("trainer", "use_v1"), False)):
+    if (
+        bool(_cfg_get_nested(config, ("trainer", "use_v1"), False))
+        or v1_local_updates is not None
+    ):
         v1_mode = (
             str(
                 _cfg_get_nested(config, ("trainer", "v1", "trainer_mode"), "sync")
@@ -206,16 +299,32 @@ def validate_target_embedding_sync_actor_compatibility(
             raise ValueError(
                 f"sync_target_embeddings is not yet supported with V1 async trainer_mode={v1_mode!r}"
             )
-        param_sync = _parse_non_bool_int(
-            _cfg_get_nested(
-                config, ("trainer", "v1", "sync", "parameter_sync_step"), 1
-            ),
+        if v1_mode != "sync":
+            raise ValueError(
+                f"sync_target_embeddings requires V1 trainer_mode='sync', got {v1_mode!r}"
+            )
+        raw_param_sync = _cfg_get_nested(
+            config, ("trainer", "v1", v1_mode, "parameter_sync_step"), None
+        )
+        param_sync = _parse_strict_int(
+            raw_param_sync,
+            field_name=f"trainer.v1.{v1_mode}.parameter_sync_step",
             default=1,
         )
-        if param_sync > 1:
+        if param_sync != 1:
             raise ValueError(
-                f"sync_target_embeddings is not yet supported with V1 parameter_sync_step={param_sync} > 1"
+                f"sync_target_embeddings requires V1 parameter_sync_step=1, got {param_sync}"
             )
+        if v1_local_updates is not None:
+            resolved_updates = _parse_strict_int(
+                v1_local_updates,
+                field_name="trainer.v1.parameter_sync_step",
+                default=1,
+            )
+            if resolved_updates != 1:
+                raise ValueError(
+                    f"sync_target_embeddings requires V1 parameter_sync_step=1, got {resolved_updates}"
+                )
 
 
 def ensure_frozen_draft_embeddings(trains_draft_embeddings: bool) -> None:
@@ -324,49 +433,67 @@ def is_fsdp1_module(module: Any) -> bool:
     return isinstance(module, FSDP)
 
 
-def is_distributed_model_offloaded(
+def requires_coordinated_embedding_apply(
     model: Any,
     *,
-    device_resident: bool = True,
-    has_training_mesh: bool = False,
+    has_distributed_group: bool = False,
 ) -> bool:
-    """Return whether an FSDP1/FSDP2 model's shards are currently offloaded to CPU."""
+    """Return whether embedding application must be deferred to coordinated activation.
+
+    Uses strictly rank-invariant structural checks (never local parameter device
+    residency) so peers can never diverge between eager collective execution and
+    staging after an asymmetric offload failure.
+    """
+    if has_distributed_group:
+        return True
     if model is None:
-        return False
-    first_param = next(model.parameters(), None)
-    if first_param is None:
-        return False
-    is_dtensor = callable(getattr(first_param, "to_local", None))
-    if is_dtensor:
-        local = first_param.to_local()
-        on_cpu = first_param.device.type == "cpu" or (
-            isinstance(local, torch.Tensor) and local.device.type == "cpu"
-        )
-        mesh_dev = getattr(
-            getattr(first_param, "device_mesh", None), "device_type", None
-        )
-        return bool(on_cpu and (mesh_dev not in (None, "cpu") or not device_resident))
-    if first_param.device.type != "cpu":
         return False
     if is_fsdp1_module(model):
         return True
-    return bool(
-        not device_resident
-        and has_training_mesh
-        and dist.is_available()
-        and dist.is_initialized()
-    )
+    ddp_cls = getattr(torch.nn.parallel, "DistributedDataParallel", None)
+    if ddp_cls is not None and isinstance(model, ddp_cls):
+        return True
+    parameters = getattr(model, "parameters", None)
+    if callable(parameters):
+        return any(_is_dtensor(param) for param in parameters())
+    return False
 
 
-def _locate_input_embedding_module(module: Any) -> torch.nn.Module | None:
-    """Locate the text input embedding module (never an arbitrary ``nn.Embedding``).
+def _locate_input_embedding_module_with_name(
+    module: Any,
+) -> tuple[torch.nn.Module | None, str | None]:
+    """Locate the exact text input embedding module and its normalized param name.
 
     Checks ``get_input_embeddings()`` first, then canonical ``embed_tokens``
-    module paths (or a unique ``*.embed_tokens`` path).
+    module paths (or a unique ``*.embed_tokens`` path)—never an arbitrary
+    ``nn.Embedding`` such as a vision position embedding.
     """
     if not isinstance(module, torch.nn.Module):
-        return None
-    all_module_ids = {id(sub) for sub in module.modules()}
+        return None, None
+    try:
+        named_mods = list(module.named_modules(remove_duplicate=False))
+    except TypeError:
+        named_mods = list(module.named_modules())
+
+    mod_name_by_id: dict[int, str] = {}
+    canonical_hits: dict[str, tuple[torch.nn.Module, str]] = {}
+    suffix_hits: list[tuple[torch.nn.Module, str]] = []
+    seen_suffix_ids: set[int] = set()
+    for raw_name, sub_mod in named_mods:
+        norm = _normalize_module_path(raw_name) if raw_name else ""
+        unwrapped = _unwrap_module_wrappers(sub_mod)
+        if not isinstance(unwrapped, torch.nn.Module):
+            continue
+        mod_name_by_id.setdefault(id(sub_mod), norm)
+        mod_name_by_id.setdefault(id(unwrapped), norm)
+        if not norm:
+            continue
+        if norm in CANONICAL_EMBEDDING_MODULE_NAMES:
+            canonical_hits.setdefault(norm, (unwrapped, f"{norm}.weight"))
+        elif is_embedding_module_name(norm) and id(unwrapped) not in seen_suffix_ids:
+            seen_suffix_ids.add(id(unwrapped))
+            suffix_hits.append((unwrapped, f"{norm}.weight"))
+
     for root in _iter_candidate_modules(module):
         getter = getattr(root, "get_input_embeddings", None)
         if not callable(getter):
@@ -375,53 +502,55 @@ def _locate_input_embedding_module(module: Any) -> torch.nn.Module | None:
             emb_mod = getter()
         except Exception:  # noqa: BLE001
             continue
-        if isinstance(emb_mod, torch.nn.Module) and id(emb_mod) in all_module_ids:
-            return emb_mod
+        if not isinstance(emb_mod, torch.nn.Module):
+            continue
+        unwrapped_emb = _unwrap_module_wrappers(emb_mod)
+        if id(emb_mod) in mod_name_by_id or id(unwrapped_emb) in mod_name_by_id:
+            norm_path = (
+                mod_name_by_id.get(id(emb_mod))
+                or mod_name_by_id.get(id(unwrapped_emb))
+                or ""
+            )
+            param_name = f"{norm_path}.weight" if norm_path else "embed_tokens.weight"
+            return emb_mod, param_name
 
-    canonical_hits: dict[str, torch.nn.Module] = {}
-    suffix_hits: list[torch.nn.Module] = []
-    seen_ids: set[int] = set()
-    try:
-        named_mods = list(module.named_modules(remove_duplicate=False))
-    except TypeError:
-        named_mods = list(module.named_modules())
-    for raw_name, sub_mod in named_mods:
-        if not raw_name:
-            continue
-        norm = _normalize_module_path(raw_name)
-        unwrapped = _unwrap_module_wrappers(sub_mod)
-        if not isinstance(unwrapped, torch.nn.Module):
-            continue
-        if norm in CANONICAL_EMBEDDING_MODULE_NAMES:
-            canonical_hits.setdefault(norm, unwrapped)
-        elif is_embedding_module_name(norm) and id(unwrapped) not in seen_ids:
-            seen_ids.add(id(unwrapped))
-            suffix_hits.append(unwrapped)
     for canonical in CANONICAL_EMBEDDING_MODULE_NAMES:
         if canonical in canonical_hits:
             return canonical_hits[canonical]
-    return suffix_hits[0] if len(suffix_hits) == 1 else None
+    if len(suffix_hits) == 1:
+        return suffix_hits[0]
+    return None, None
 
 
-def _find_embedding_fsdp1_wrapper(module: Any) -> tuple[Any, bool]:
-    """Return ``(fsdp_unit, recurse)`` scoped as tightly as possible to text embeddings.
+def _ensure_fsdp1_root_initialized(module: Any) -> None:
+    """Initialize FSDP1 wrapper ownership lazily so scoped summon avoids recurse=True."""
+    if getattr(module, "_is_root", None) is not None:
+        return
+    try:
+        from torch.distributed.fsdp import _runtime_utils
 
-    Locates the exact text input embedding module via ``get_input_embeddings()``
-    or canonical ``embed_tokens`` paths—never selecting an unrelated
-    ``nn.Embedding`` such as a vision position embedding—then returns the
-    innermost enclosing ``FSDP`` unit (dedicated child unit or root unit itself
-    with ``recurse=False`` so sibling/child FSDP layers are not materialized).
-    """
+        lazy_init = getattr(_runtime_utils, "_lazy_init", None)
+        if callable(lazy_init):
+            lazy_init(module, module)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _locate_embedding_fsdp1_target(
+    module: Any,
+) -> tuple[Any, bool, torch.nn.Module | None, str | None]:
+    """Return ``(fsdp_unit, recurse, target_mod, target_param_name)`` for FSDP1."""
     try:
         from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
     except ImportError:
-        return module, True
-    if not isinstance(module, FSDP) or not getattr(module, "_is_root", False):
-        return module, True
+        return module, True, None, None
+    if not isinstance(module, FSDP):
+        return module, True, None, None
+    _ensure_fsdp1_root_initialized(module)
+    target_mod, target_name = _locate_input_embedding_module_with_name(module)
+    if not getattr(module, "_is_root", False) or target_mod is None:
+        return module, True, target_mod, target_name
 
-    target_mod = _locate_input_embedding_module(module)
-    if target_mod is None:
-        return module, True
     unwrapped_target = _unwrap_module_wrappers(target_mod)
     target_ids = {id(target_mod), id(unwrapped_target)}
 
@@ -450,8 +579,26 @@ def _find_embedding_fsdp1_wrapper(module: Any) -> tuple[Any, bool]:
                 isinstance(sub, FSDP) and sub is not target_mod and sub is not enclosing
                 for sub in unwrapped_target.modules()
             )
-            return enclosing, has_nested_fsdp
-    return module, True
+            return enclosing, has_nested_fsdp, target_mod, target_name
+    return module, True, target_mod, target_name
+
+
+def _find_embedding_fsdp1_wrapper(module: Any) -> tuple[Any, bool]:
+    """Return ``(fsdp_unit, recurse)`` scoped as tightly as possible to text embeddings."""
+    target_unit, recurse, _, _ = _locate_embedding_fsdp1_target(module)
+    return target_unit, recurse
+
+
+def _resolve_exact_embedding_module_weight(
+    target_mod: torch.nn.Module, target_name: str | None
+) -> tuple[str, torch.Tensor]:
+    """Read the exact weight tensor from a previously selected embedding module."""
+    unwrapped = _unwrap_module_wrappers(target_mod)
+    resolved_name = target_name or "embed_tokens.weight"
+    emb_weight = getattr(unwrapped, "weight", None)
+    if isinstance(emb_weight, torch.Tensor):
+        return resolved_name, validate_embedding_weight(emb_weight, label=resolved_name)
+    return resolve_embedding_parameter(unwrapped)
 
 
 def validate_embedding_weight(weight: Any, *, label: str = "embedding") -> torch.Tensor:
@@ -547,63 +694,6 @@ def resolve_embedding_parameter(module: Any) -> tuple[str, torch.Tensor]:
     )
 
 
-def _resize_embedding_module(
-    root: Any, target_weight: torch.Tensor, new_num_embeddings: int
-) -> tuple[torch.Tensor, bool]:
-    """Resize an unsharded frozen ``nn.Embedding`` in-place to ``new_num_embeddings``."""
-    if not isinstance(root, torch.nn.Module):
-        return target_weight, False
-    located = next(
-        (
-            (mod_name or "embed_tokens", mod)
-            for mod_name, mod in root.named_modules()
-            if isinstance(mod, torch.nn.Embedding) and mod.weight is target_weight
-        ),
-        None,
-    )
-    if located is None:
-        return target_weight, False
-    mod_name, emb = located
-    tied_sharers = [
-        f"{sub_name or '<root>'}.{pname}"
-        for sub_name, sub_mod in root.named_modules()
-        if sub_mod is not emb
-        for pname, param in sub_mod.named_parameters(recurse=False)
-        if param is emb.weight
-    ]
-    if tied_sharers:
-        raise RuntimeError(
-            f"Cannot resize tied embedding weight on {mod_name!r} in-place: "
-            f"parameter is shared with {tied_sharers}"
-        )
-    ddp_cls = getattr(torch.nn.parallel, "DistributedDataParallel", None)
-    if (
-        bool(emb.weight.requires_grad)
-        and ddp_cls is not None
-        and (
-            isinstance(root, ddp_cls)
-            or any(isinstance(sub, ddp_cls) for sub in root.modules())
-        )
-    ):
-        raise RuntimeError(
-            "Cannot resize a trainable (requires_grad=True) nn.Embedding wrapped "
-            "in DistributedDataParallel: DDP reducer buckets bind parameter storage"
-        )
-    old_num, target_num = int(emb.num_embeddings), int(new_num_embeddings)
-    new_weight = torch.zeros(
-        (target_num, int(emb.embedding_dim)),
-        device=emb.weight.device,
-        dtype=emb.weight.dtype,
-    )
-    with torch.no_grad():
-        keep = min(old_num, target_num)
-        if keep > 0:
-            new_weight[:keep].copy_(emb.weight[:keep])
-    emb.num_embeddings = target_num
-    emb.weight = torch.nn.Parameter(new_weight, requires_grad=False)
-    return emb.weight, True
-
-
 def _find_vocab_mapping_buffers(
     module: Any,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
@@ -665,12 +755,12 @@ def _resolve_d2t_target_ids(
     return target_ids.contiguous()
 
 
-def extract_actor_embedding_snapshot(
+def _extract_actor_embedding_snapshot_with_name(
     module: Any,
     *,
     rank: int | None = 0,
-) -> dict[str, Any] | None:
-    """Gather a detached full-vocab CPU snapshot of actor input embeddings."""
+) -> tuple[str, dict[str, Any] | None]:
+    """Gather a detached full-vocab CPU snapshot while retaining the resolved name."""
 
     def _finalize(name: str, full_weight: torch.Tensor) -> dict[str, Any] | None:
         if rank not in (None, 0):
@@ -684,17 +774,17 @@ def extract_actor_embedding_snapshot(
     if is_fsdp1_module(module):
         from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
-        target_unit, recurse = _find_embedding_fsdp1_wrapper(module)
+        target_unit, recurse, target_mod, target_name = _locate_embedding_fsdp1_target(
+            module
+        )
         with FSDP.summon_full_params(target_unit, writeback=False, recurse=recurse):
-            try:
-                name, weight = resolve_embedding_parameter(
-                    target_unit if not recurse else module
+            if target_mod is not None:
+                name, weight = _resolve_exact_embedding_module_weight(
+                    target_mod, target_name
                 )
-            except ValueError as exc:
-                if recurse or "Ambiguous" in str(exc):
-                    raise
+            else:
                 name, weight = resolve_embedding_parameter(module)
-            return _finalize(name, weight)
+            return name, _finalize(name, weight)
 
     name, weight = resolve_embedding_parameter(module)
     if callable(getattr(weight, "full_tensor", None)):
@@ -706,8 +796,18 @@ def extract_actor_embedding_snapshot(
             and tensor.to_local().device.type != mesh_dev
         ):
             tensor = tensor.to(device=torch.device(mesh_dev))
-        return _finalize(name, tensor.full_tensor())
-    return _finalize(name, weight)
+        return name, _finalize(name, tensor.full_tensor())
+    return name, _finalize(name, weight)
+
+
+def extract_actor_embedding_snapshot(
+    module: Any,
+    *,
+    rank: int | None = 0,
+) -> dict[str, Any] | None:
+    """Gather a detached full-vocab CPU snapshot of actor input embeddings."""
+    _, snap = _extract_actor_embedding_snapshot_with_name(module, rank=rank)
+    return snap
 
 
 def extract_actor_embedding_weight(
@@ -716,11 +816,8 @@ def extract_actor_embedding_weight(
     rank: int | None = 0,
 ) -> tuple[str, torch.Tensor | None]:
     """Gather a detached CPU tensor of the actor's input embedding weight."""
-    snap = extract_actor_embedding_snapshot(module, rank=rank)
-    if snap is None:
-        name, _ = resolve_embedding_parameter(module)
-        return name, None
-    return str(snap["name"]), snap["weight"]
+    name, snap = _extract_actor_embedding_snapshot_with_name(module, rank=rank)
+    return name, (None if snap is None else snap["weight"])
 
 
 def _is_dtensor(tensor: Any) -> bool:
@@ -896,19 +993,24 @@ def apply_target_embedding_weight(
     if is_fsdp1_module(drafter_model):
         from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
-        target_unit, recurse = _find_embedding_fsdp1_wrapper(drafter_model)
+        target_unit, recurse, target_mod, target_name = _locate_embedding_fsdp1_target(
+            drafter_model
+        )
         with FSDP.summon_full_params(target_unit, writeback=True, recurse=recurse):
+            resolved = (
+                _resolve_exact_embedding_module_weight(target_mod, target_name)
+                if target_mod is not None
+                else resolve_embedding_parameter(drafter_model)
+            )
             return _apply_resolved_embedding(
-                target_unit if not recurse else drafter_model,
+                drafter_model,
                 source,
                 global_step,
                 chunk_bytes=chunk_bytes,
-                allow_resize=False,
-                vocab_mapping_source=drafter_model,
-                fallback_module=drafter_model if not recurse else None,
+                resolved_target=resolved,
             )
     return _apply_resolved_embedding(
-        drafter_model, source, global_step, chunk_bytes=chunk_bytes, allow_resize=True
+        drafter_model, source, global_step, chunk_bytes=chunk_bytes
     )
 
 
@@ -918,16 +1020,13 @@ def _apply_resolved_embedding(
     global_step: int | None,
     *,
     chunk_bytes: int = DEFAULT_EMBEDDING_APPLY_CHUNK_BYTES,
-    allow_resize: bool = True,
-    vocab_mapping_source: Any = None,
-    fallback_module: Any = None,
+    resolved_target: tuple[str, torch.Tensor] | None = None,
 ) -> dict[str, Any]:
-    try:
-        target_name, target_weight = resolve_embedding_parameter(drafter_model)
-    except ValueError as exc:
-        if fallback_module is None or "Ambiguous" in str(exc):
-            raise
-        target_name, target_weight = resolve_embedding_parameter(fallback_module)
+    target_name, target_weight = (
+        resolved_target
+        if resolved_target is not None
+        else resolve_embedding_parameter(drafter_model)
+    )
     src_rows, src_cols = int(source_weight.shape[0]), int(source_weight.shape[1])
     tgt_rows, tgt_cols = int(target_weight.shape[0]), int(target_weight.shape[1])
     if src_cols != tgt_cols:
@@ -936,16 +1035,12 @@ def _apply_resolved_embedding(
         )
 
     padded_rows = 0
-    resized_from_rows: int | None = None
     effective_source = source_weight.detach()
-    mapping_owner = (
-        vocab_mapping_source if vocab_mapping_source is not None else drafter_model
-    )
 
     if src_rows < tgt_rows:
         padded_rows = tgt_rows - src_rows
     elif src_rows > tgt_rows:
-        d2t, t2d = _find_vocab_mapping_buffers(mapping_owner)
+        d2t, t2d = _find_vocab_mapping_buffers(drafter_model)
         if d2t is not None:
             target_ids = _resolve_d2t_target_ids(
                 d2t, t2d, src_rows=src_rows, tgt_rows=tgt_rows
@@ -959,20 +1054,11 @@ def _apply_resolved_embedding(
                 "Reduced draft vocabulary exposes t2d mask without d2t mapping buffer: "
                 "requires d2t (target_id = draft_id + d2t[draft_id])"
             )
-        elif allow_resize and not _is_dtensor(target_weight):
-            new_weight, did_resize = _resize_embedding_module(
-                drafter_model, target_weight, src_rows
-            )
-            if not did_resize:
-                raise ValueError(
-                    f"Target-to-drafter embedding shape mismatch: source={tuple(source_weight.shape)}, target={tuple(target_weight.shape)}"
-                )
-            resized_from_rows, target_weight = tgt_rows, new_weight
-            tgt_rows = int(target_weight.shape[0])
         else:
             raise ValueError(
-                f"Target-to-drafter embedding shape mismatch (cannot resize sharded parameter): "
-                f"source={tuple(source_weight.shape)}, target={tuple(target_weight.shape)}"
+                "Target-to-drafter embedding vocabulary expansion is unsupported "
+                f"without a d2t mapping buffer: source={tuple(source_weight.shape)}, "
+                f"target={tuple(target_weight.shape)}"
             )
 
     with torch.no_grad():
@@ -997,7 +1083,6 @@ def _apply_resolved_embedding(
         "name": target_name,
         "shape": tuple(int(d) for d in target_weight.shape),
         "padded_rows": padded_rows,
-        "resized_from_rows": resized_from_rows,
         "l2_diff": l2_diff,
         "max_abs_diff": max_abs_diff,
     }

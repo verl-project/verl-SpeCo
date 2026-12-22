@@ -158,7 +158,16 @@ def test_end_to_end_sync_checkpoint_reload_and_hot_publish_exclusion(tmp_path: P
 
     ckpt_dir = tmp_path / "ckpt_step_1"
     ckpt_dir.mkdir()
-    (ckpt_dir / "metadata.json").write_text(json.dumps({"step": 1}), encoding="utf-8")
+    (ckpt_dir / "metadata.json").write_text(
+        json.dumps(
+            {
+                "step": 1,
+                "format": "pretrained_drafter_checkpoint",
+                "complete": True,
+            }
+        ),
+        encoding="utf-8",
+    )
     torch.save(drafter.state_dict(), ckpt_dir / "weights.pt")
 
     # Reload into fresh drafter: SpeCo checkpoint preserves synced embeddings

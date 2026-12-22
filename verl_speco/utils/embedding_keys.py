@@ -59,6 +59,63 @@ def loaded_embedding_from_loading_info(
     )
 
 
+_SPECO_TRAINER_STATE_KEYS = frozenset(
+    {
+        "optimizer_steps_total",
+        "training_steps",
+        "applied_target_embedding_weight_step",
+        "has_ever_applied_target_embedding",
+    }
+)
+_LEGACY_SPECO_METADATA_KEYS = frozenset(
+    {"step", "complete", "serialization", "buffer_state_file"}
+)
+
+
+def is_speco_drafter_checkpoint_metadata(
+    spec_model_path: str | None,
+    metadata: Mapping[str, Any] | None,
+) -> bool:
+    """Return whether ``metadata`` proves SpeCo drafter checkpoint provenance.
+
+    Recognizes current SpeCo checkpoints (``format='pretrained_drafter_checkpoint'``,
+    validated ``trainer_state`` fields, or DCP ``optimizer`` manifest) as well as
+    legacy SpeCo managed checkpoints (``draft_step_<N>/metadata.json`` containing
+    a matching integer ``step`` without third-party keys). Unrelated third-party
+    ``metadata.json`` files return ``False``.
+    """
+    if not isinstance(metadata, Mapping) or not metadata:
+        return False
+    if metadata.get("complete", True) is not True:
+        return False
+    if metadata.get("format") == "pretrained_drafter_checkpoint":
+        return True
+    trainer_state = metadata.get("trainer_state")
+    if isinstance(trainer_state, Mapping) and any(
+        key in trainer_state for key in _SPECO_TRAINER_STATE_KEYS
+    ):
+        return True
+    optimizer = metadata.get("optimizer")
+    if (
+        isinstance(optimizer, Mapping)
+        and optimizer.get("format") == "torch_distributed_checkpoint"
+    ):
+        return True
+    if spec_model_path:
+        from verl_speco.trainer.checkpoint import _managed_checkpoint_step
+
+        managed_step = _managed_checkpoint_step(str(spec_model_path))
+        raw_step = metadata.get("step")
+        if (
+            managed_step is not None
+            and type(raw_step) is int
+            and raw_step == managed_step
+            and set(metadata.keys()).issubset(_LEGACY_SPECO_METADATA_KEYS)
+        ):
+            return True
+    return False
+
+
 def should_preserve_checkpoint_embedding(
     spec_model_path: str | None,
     *,
@@ -68,12 +125,11 @@ def should_preserve_checkpoint_embedding(
 ) -> bool:
     """Return whether a checkpoint's loaded ``embed_tokens`` should be kept.
 
-    External initial checkpoints without SpeCo trainer metadata still seed frozen
-    draft embeddings from ``target_model_path``.  SpeCo-managed checkpoints
-    (which persist synced embeddings alongside ``metadata.json``), released
-    weights with embedded tables, and backends that fine-tune draft embeddings
-    (P-EAGLE) must keep the loaded checkpoint tensor instead of overwriting it
-    back to the step-0 target checkpoint.
+    External initial checkpoints without verified SpeCo checkpoint metadata still
+    seed frozen draft embeddings from ``target_model_path``.  SpeCo-managed
+    checkpoints (which persist synced embeddings alongside recognized
+    ``metadata.json``), released weights with embedded tables, and backends that
+    fine-tune draft embeddings (P-EAGLE) keep the loaded checkpoint tensor.
     """
     if not loaded_from_checkpoint:
         return False
@@ -83,7 +139,8 @@ def should_preserve_checkpoint_embedding(
         return False
     from verl_speco.trainer.checkpoint import get_drafter_checkpoint_metadata
 
-    return bool(get_drafter_checkpoint_metadata(spec_model_path))
+    metadata = get_drafter_checkpoint_metadata(spec_model_path)
+    return is_speco_drafter_checkpoint_metadata(spec_model_path, metadata)
 
 
 def initialize_draft_embeddings(

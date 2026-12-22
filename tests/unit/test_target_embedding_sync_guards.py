@@ -15,9 +15,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -39,10 +41,13 @@ from verl_speco.trainer.target_embedding_sync import (
     extract_actor_embedding_weight,
     parse_target_embedding_sync_config,
     plan_embedding_sync,
+    requires_coordinated_embedding_apply,
+    validate_sft_target_embedding_sync_config,
     validate_target_embedding_sync_actor_compatibility,
 )
 from verl_speco.utils.embedding_keys import (
     initialize_draft_embeddings,
+    is_speco_drafter_checkpoint_metadata,
     loaded_embedding_from_loading_info,
     should_preserve_checkpoint_embedding,
 )
@@ -200,53 +205,140 @@ def test_config_planning_and_compatibility_guards():
                 }
             )
         )
+    # P1-03: SGLang / old-logprob / rollout / allow_cross_step_hidden multi-version replay
+    for bad_training in (
+        {
+            "collect_hidden_states_from_sgl": True,
+            "use_data_buffer": True,
+            "sample_last_n_steps": 2,
+        },
+        {
+            "collect_hidden_states_from_sgl": True,
+            "use_data_buffer": True,
+            "sample_last_n_steps": 2.0,
+        },
+        {
+            "collect_hidden_states_from_old_logprob": True,
+            "use_data_buffer": True,
+            "sample_last_n_steps": 1,
+        },
+        {"allow_cross_step_hidden": True},
+        {"collect_hidden_states_from_rollout": True},
+    ):
+        with pytest.raises(ValueError, match="sync_target_embeddings"):
+            validate_target_embedding_sync_actor_compatibility(
+                _base_cfg(
+                    actor_rollout_ref={
+                        "rollout": {
+                            "drafter": {
+                                "speculative_algorithm": "DFLASH",
+                                "training": bad_training,
+                            }
+                        }
+                    }
+                )
+            )
+    # Omitting sample_last_n_steps with use_data_buffer=True defaults to 2 -> rejected
+    omitted_last_n_cfg = OmegaConf.create(
+        {
+            "actor_rollout_ref": {
+                "rollout": {
+                    "drafter": {
+                        "speculative_algorithm": "DFLASH",
+                        "training": {
+                            "sync_target_embeddings": True,
+                            "collect_hidden_states_from_sgl": True,
+                            "use_data_buffer": True,
+                        },
+                    }
+                }
+            }
+        }
+    )
+    with pytest.raises(ValueError, match="multi-step buffered replay"):
+        validate_target_embedding_sync_actor_compatibility(omitted_last_n_cfg)
+    # Explicit sample_last_n_steps=0 with SGLang buffer (single-step sync) is allowed
+    validate_target_embedding_sync_actor_compatibility(
+        _base_cfg(
+            actor_rollout_ref={
+                "rollout": {
+                    "drafter": {
+                        "speculative_algorithm": "DFLASH",
+                        "training": {
+                            "collect_hidden_states_from_sgl": True,
+                            "use_data_buffer": True,
+                            "sample_last_n_steps": 0,
+                        },
+                    }
+                }
+            }
+        )
+    )
+    # P1-09: SFT co-training rejects sync_target_embeddings=True across all entry points
+    with pytest.raises(ValueError, match="SFT"):
+        validate_target_embedding_sync_actor_compatibility(
+            _base_cfg(speco={"mode": "sft"})
+        )
+    with pytest.raises(ValueError, match="SFT"):
+        validate_sft_target_embedding_sync_config(_base_cfg())
+    from verl_speco.trainer.speco_sft_trainer import SpecoRaySFTRayTrainer
+
+    with pytest.raises(ValueError, match="SFT"):
+        SpecoRaySFTRayTrainer(config=_base_cfg())
+
+    # P1-10: V1 async modes and float/string/invalid parameter_sync_step rejected
     with pytest.raises(ValueError, match="V1 async"):
         validate_target_embedding_sync_actor_compatibility(
             _base_cfg(
                 trainer={"use_v1": True, "v1": {"trainer_mode": "separate_async"}}
             )
         )
-    with pytest.raises(ValueError, match="parameter_sync_step"):
-        validate_target_embedding_sync_actor_compatibility(
-            _base_cfg(
-                trainer={
+    for bad_sync_step in ("2", 2.0, "2.0", 1.5, True, "bad"):
+        with pytest.raises(ValueError, match="parameter_sync_step"):
+            validate_target_embedding_sync_actor_compatibility(
+                _base_cfg(
+                    trainer={
+                        "use_v1": True,
+                        "v1": {
+                            "trainer_mode": "sync",
+                            "sync": {"parameter_sync_step": bad_sync_step},
+                        },
+                    }
+                )
+            )
+    # V1 entry-point validator rejects both int 2 and float 2.0 fail-fast
+    from verl_speco.trainer.v1.training_config import validate_v1_training_config
+
+    for bad_v1_step in (2, 2.0):
+        v1_bad_cfg = OmegaConf.create(
+            {
+                "trainer": {
                     "use_v1": True,
                     "v1": {
                         "trainer_mode": "sync",
-                        "sync": {"parameter_sync_step": "2"},
+                        "sync": {"parameter_sync_step": bad_v1_step},
                     },
-                }
-            )
-        )
-    # V1 entry-point validator rejects unsupported embedding-sync combos fail-fast
-    from verl_speco.trainer.v1.training_config import validate_v1_training_config
-
-    v1_bad_cfg = OmegaConf.create(
-        {
-            "trainer": {
-                "use_v1": True,
-                "v1": {"trainer_mode": "sync", "sync": {"parameter_sync_step": 2}},
-            },
-            "algorithm": {"rollout_correction": {"bypass_mode": False}},
-            "actor_rollout_ref": {
-                "model": {"lora_rank": 0, "lora_adapter_path": None},
-                "rollout": {
-                    "name": "vllm",
-                    "drafter": {
-                        "enable": True,
-                        "enable_drafter_training": True,
-                        "training": {
-                            "sync_target_embeddings": True,
-                            "collect_hidden_states_from_old_logprob": True,
-                            "collect_hidden_states_from_sgl": False,
+                },
+                "algorithm": {"rollout_correction": {"bypass_mode": False}},
+                "actor_rollout_ref": {
+                    "model": {"lora_rank": 0, "lora_adapter_path": None},
+                    "rollout": {
+                        "name": "vllm",
+                        "drafter": {
+                            "enable": True,
+                            "enable_drafter_training": True,
+                            "training": {
+                                "sync_target_embeddings": True,
+                                "collect_hidden_states_from_old_logprob": True,
+                                "collect_hidden_states_from_sgl": False,
+                            },
                         },
                     },
                 },
-            },
-        }
-    )
-    with pytest.raises(ValueError, match="parameter_sync_step"):
-        validate_v1_training_config(v1_bad_cfg)
+            }
+        )
+        with pytest.raises(ValueError, match="parameter_sync_step"):
+            validate_v1_training_config(v1_bad_cfg)
     # SpecOPD rejects sync_target_embeddings=True
     specopd_cfg = OmegaConf.create(
         {
@@ -445,9 +537,100 @@ def test_fsdp1_multimodal_never_selects_non_text_embedding(monkeypatch):
     with pytest.raises(ValueError, match="embed_tokens.weight"):
         extract_actor_embedding_weight(root_vision, rank=0)
 
-    # 6) Uninitialized root (_is_root=False): must return (root, True)
-    uninit_root = _FakeFSDP(vlm_getter, is_root=False)
-    assert _find_embedding_fsdp1_wrapper(uninit_root) == (uninit_root, True)
+    # 6) Explicitly non-root child wrapper (_is_root=False): falls back to (wrapper, True)
+    non_root = _FakeFSDP(vlm_getter, is_root=False)
+    assert _find_embedding_fsdp1_wrapper(non_root) == (non_root, True)
+
+    # 7) P1-02: Nested FSDP child wrapper containing BOTH root-selected wte (1.0) and
+    #    auxiliary embed_tokens (9.0) must NEVER re-resolve onto aux.embed_tokens.
+    class _NestedInner(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.wte = nn.Embedding(8, 4)
+            self.aux = nn.Module()
+            self.aux.embed_tokens = nn.Embedding(8, 4)
+            with torch.no_grad():
+                self.wte.weight.fill_(1.0)
+                self.aux.embed_tokens.weight.fill_(9.0)
+
+    class _NestedOuter(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.inner = _FakeFSDP(_NestedInner(), is_root=False)
+
+        def get_input_embeddings(self):
+            return self.inner._fsdp_wrapped_module.wte
+
+    nested_outer = _NestedOuter()
+    nested_root = _FakeFSDP(nested_outer, is_root=True)
+    summoned.clear()
+    ext_name, ext_w = extract_actor_embedding_weight(nested_root, rank=0)
+    assert summoned == [(nested_outer.inner, False)]
+    assert ext_name == "inner.wte.weight"
+    assert ext_w is not None and float(ext_w.mean().item()) == pytest.approx(1.0)
+
+    summoned.clear()
+    apply_res = apply_target_embedding_weight(
+        nested_root, torch.full((8, 4), 5.0), global_step=1
+    )
+    assert apply_res["applied"] is True and apply_res["name"] == "inner.wte.weight"
+    assert summoned == [(nested_outer.inner, False)]
+    assert float(
+        nested_outer.inner._fsdp_wrapped_module.wte.weight.mean().item()
+    ) == pytest.approx(5.0)
+    assert float(
+        nested_outer.inner._fsdp_wrapped_module.aux.embed_tokens.weight.mean().item()
+    ) == pytest.approx(9.0)
+
+    # 8) P2-03: Uninitialized FSDP1 root (_is_root=None) initializes root ownership lazily
+    #    and discovers the scoped child unit (recurse=False) instead of full-model recurse=True.
+    lazy_init_calls: list[object] = []
+
+    def fake_lazy_init(state, root_mod):
+        lazy_init_calls.append((state, root_mod))
+        state._is_root = True
+        for sub in root_mod.modules():
+            if isinstance(sub, _FakeFSDP) and sub is not root_mod:
+                sub._is_root = False
+
+    monkeypatch.setattr(
+        "torch.distributed.fsdp._runtime_utils._lazy_init", fake_lazy_init
+    )
+    vlm_uninit = _MultimodalModel(expose_getter=True, wrap_text_embed=True)
+    vlm_uninit.model.embed_tokens._is_root = None
+    uninit_fsdp_root = _FakeFSDP(vlm_uninit, is_root=None)
+    unit_lazy, recurse_lazy = _find_embedding_fsdp1_wrapper(uninit_fsdp_root)
+    assert len(lazy_init_calls) == 1
+    assert unit_lazy is vlm_uninit.model.embed_tokens and recurse_lazy is False
+
+    # 9) P2-04: Nonzero-rank extract_actor_embedding_weight retains resolved name inside
+    #    summon_full_params and never re-resolves a 1D sharded parameter after exit.
+    class _ShardingFakeFSDP(_FakeFSDP):
+        @classmethod
+        @contextmanager
+        def summon_full_params(cls, module, writeback=False, recurse=True):
+            emb = module._fsdp_wrapped_module
+            orig = emb.weight
+            emb.weight = nn.Parameter(orig.detach().view(8, 4), requires_grad=False)
+            try:
+                yield
+            finally:
+                emb.weight = orig
+
+    monkeypatch.setattr(
+        torch.distributed.fsdp, "FullyShardedDataParallel", _ShardingFakeFSDP
+    )
+
+    class _ShardedEmb(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.ones(32), requires_grad=False)
+
+    sharded_holder = _TextBackbone(_ShardingFakeFSDP(_ShardedEmb(), is_root=False))
+    sharded_root = _ShardingFakeFSDP(sharded_holder, is_root=True)
+    r1_name, r1_w = extract_actor_embedding_weight(sharded_root, rank=1)
+    assert r1_name == "embed_tokens.weight" and r1_w is None
+    assert sharded_holder.embed_tokens._fsdp_wrapped_module.weight.dim() == 1
 
 
 def test_full_vocab_padded_d2t_reduced_vocab_and_resize_contracts():
@@ -496,19 +679,18 @@ def test_full_vocab_padded_d2t_reduced_vocab_and_resize_contracts():
     with pytest.raises(ValueError, match="duplicate"):
         apply_target_embedding_weight(bad_d2t, src_full)
 
-    # 7) Unsharded in-place resize (no d2t/t2d) preserves nn.Embedding identity & rejects tied weight
+    # 7) P1-08: Unsupported vocabulary expansion (no d2t) fails fast without mutating weights
     small = _ToyDrafter(vocab=4, dim=4)
-    emb_obj = small.embed_tokens
-    res_resize = apply_target_embedding_weight(small, src_full, global_step=4)
-    assert small.embed_tokens is emb_obj
-    assert res_resize["resized_from_rows"] == 4
-    torch.testing.assert_close(small.embed_tokens.weight, src_full)
+    orig_small_w = small.embed_tokens.weight.detach().clone()
+    with pytest.raises(ValueError, match="vocabulary expansion is unsupported"):
+        apply_target_embedding_weight(small, src_full, global_step=4)
+    assert tuple(small.embed_tokens.weight.shape) == (4, 4)
+    torch.testing.assert_close(small.embed_tokens.weight, orig_small_w)
 
-    tied = _ToyDrafter(vocab=4, dim=4)
-    tied.lm_head = nn.Linear(4, 4, bias=False)
-    tied.lm_head.weight = tied.embed_tokens.weight
-    with pytest.raises(RuntimeError, match="tied embedding"):
-        apply_target_embedding_weight(tied, src_full)
+    small_6 = _ToyDrafter(vocab=6, dim=4)
+    with pytest.raises(ValueError, match="vocabulary expansion is unsupported"):
+        apply_target_embedding_weight(small_6, src_full, global_step=4)
+    assert tuple(small_6.embed_tokens.weight.shape) == (6, 4)
 
 
 def test_unified_backend_embedding_helper_and_checkpoint_preservation(tmp_path: Path):
@@ -526,16 +708,70 @@ def test_unified_backend_embedding_helper_and_checkpoint_preservation(tmp_path: 
 
     ext_dir = tmp_path / "external_ckpt"
     ext_dir.mkdir()
+    third_party_dir = tmp_path / "third_party_ckpt"
+    third_party_dir.mkdir()
+    (third_party_dir / "metadata.json").write_text(
+        json.dumps({"producer": "third_party"}), encoding="utf-8"
+    )
+    incomplete_dir = tmp_path / "incomplete_speco"
+    incomplete_dir.mkdir()
+    (incomplete_dir / "metadata.json").write_text(
+        json.dumps(
+            {
+                "step": 3,
+                "format": "pretrained_drafter_checkpoint",
+                "complete": False,
+            }
+        ),
+        encoding="utf-8",
+    )
     speco_dir = tmp_path / "speco_ckpt"
     speco_dir.mkdir()
-    (speco_dir / "metadata.json").write_text(json.dumps({"step": 3}), encoding="utf-8")
+    (speco_dir / "metadata.json").write_text(
+        json.dumps(
+            {
+                "step": 3,
+                "format": "pretrained_drafter_checkpoint",
+                "complete": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    legacy_dir = tmp_path / "draft_step_12"
+    legacy_dir.mkdir()
+    (legacy_dir / "metadata.json").write_text(
+        json.dumps({"step": 12}), encoding="utf-8"
+    )
+    mismatched_legacy = tmp_path / "draft_step_15"
+    mismatched_legacy.mkdir()
+    (mismatched_legacy / "metadata.json").write_text(
+        json.dumps({"step": 14}), encoding="utf-8"
+    )
 
-    # External checkpoint without metadata.json re-seeds from target and freezes
+    # P1-07: Only verified SpeCo checkpoint provenance preserves frozen embeddings
     assert not should_preserve_checkpoint_embedding(
         str(ext_dir), loaded_from_checkpoint=True
     )
+    assert not should_preserve_checkpoint_embedding(
+        str(third_party_dir), loaded_from_checkpoint=True
+    )
+    assert not should_preserve_checkpoint_embedding(
+        str(incomplete_dir), loaded_from_checkpoint=True
+    )
+    assert not should_preserve_checkpoint_embedding(
+        str(mismatched_legacy), loaded_from_checkpoint=True
+    )
     assert should_preserve_checkpoint_embedding(
         str(speco_dir), loaded_from_checkpoint=True
+    )
+    assert should_preserve_checkpoint_embedding(
+        str(legacy_dir), loaded_from_checkpoint=True
+    )
+    assert is_speco_drafter_checkpoint_metadata(
+        str(ext_dir), {"trainer_state": {"applied_target_embedding_weight_step": 4}}
+    )
+    assert not is_speco_drafter_checkpoint_metadata(
+        str(legacy_dir), {"step": 12, "producer": "third_party"}
     )
 
     class _MockDraft:
@@ -595,7 +831,7 @@ def test_unified_backend_embedding_helper_and_checkpoint_preservation(tmp_path: 
     )
     assert m_peagle.loaded_paths == [] and m_peagle.frozen is False
 
-    # _is_frozen_publish_param excludes embed_tokens for frozen drafters, allows P-EAGLE
+    # P2-01: _is_frozen_publish_param preserves origin/main behavior for frozen & P-EAGLE
     tr_frozen = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
     tr_frozen.backend = SimpleNamespace(
         trains_draft_embeddings=False, model_type="dflash"
@@ -609,8 +845,9 @@ def test_unified_backend_embedding_helper_and_checkpoint_preservation(tmp_path: 
     tr_peagle.backend = SimpleNamespace(
         trains_draft_embeddings=True, model_type="peagle"
     )
-    tr_peagle._frozen_param_names = set()
-    assert tr_peagle._is_frozen_publish_param("model.embed_tokens.weight") is False
+    tr_peagle._frozen_param_names = {"model.embed_tokens.weight"}
+    assert tr_peagle._is_frozen_publish_param("embed_tokens.weight") is False
+    assert tr_peagle._is_frozen_publish_param("model.embed_tokens.weight") is True
 
 
 def test_worker_rpc_driver_sync_dedup_cold_start_and_metrics():
@@ -749,11 +986,363 @@ def test_worker_rpc_driver_sync_dedup_cold_start_and_metrics():
     )
     with pytest.raises(ValueError, match="replaying older target versions"):
         driver._speco_sync_target_embeddings_weight(old_plan)
-    # Empty actor export records failure (not silent skip)
+    # P1-04: Empty actor export and partial worker ACK fail closed (raise RuntimeError)
     driver._speco_actor_rollout_method = lambda _name: lambda: [None]
-    empty_res = driver._speco_sync_target_embeddings_weight()
-    assert empty_res["drafter/embed_sync_n_failed"] == 1
-    assert empty_res["drafter/embed_skipped"] == 0
+    with pytest.raises(RuntimeError, match="empty payload"):
+        driver._speco_sync_target_embeddings_weight()
+
+    driver._speco_actor_rollout_method = lambda _name: fake_export
+    partial_plan = SimpleNamespace(
+        launch=True, target_worker_ids=("0", "1"), required_target_version=None
+    )
+    with pytest.raises(RuntimeError, match="incomplete worker acknowledgements"):
+        driver._speco_sync_target_embeddings_weight(partial_plan)
+
+    # P1-01: Distributed trainers ALWAYS stage uniformly regardless of local residency
+    dist_trainer = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
+    dist_trainer.backend = SimpleNamespace(trains_draft_embeddings=False)
+    dist_trainer.model = _ToyDrafter(vocab=6, dim=4)
+    dist_trainer.training_device_mesh = object()
+    dist_trainer._training_device_resident = True
+    dist_trainer._pending_target_embedding_weight = None
+    dist_trainer._pending_target_embedding_weight_step = None
+    dist_trainer._applied_target_embedding_weight_step = None
+    dist_trainer._has_ever_applied_target_embedding = False
+    assert (
+        requires_coordinated_embedding_apply(
+            dist_trainer.model, has_distributed_group=True
+        )
+        is True
+    )
+    dist_stage = dist_trainer.sync_target_embeddings_weight(w1 * 5.0, global_step=4)
+    assert dist_stage["accepted"] is True and dist_stage["applied"] is False
+    assert dist_stage["pending"] is True and dist_stage["deferred"] is True
+    # Model weight is untouched until coordinated activation applies it
+    assert not torch.allclose(dist_trainer.model.embed_tokens.weight, w1 * 5.0)
+    dist_trainer._apply_pending_target_embedding_weight(record_for_training_rpc=True)
+    torch.testing.assert_close(dist_trainer.model.embed_tokens.weight, w1 * 5.0)
+
+
+def test_preflight_enforces_embedding_version_and_deferred_apply_failure():
+    """P1-04: Worker preflight blocks training on missing embedding version or apply failure."""
+
+    async def _run():
+        def _make_worker(trainer):
+            worker = SpecoWorker.__new__(SpecoWorker)
+            worker._rank = 0
+            worker.replica_rank = 0
+            worker.enable_drafter = True
+            worker.in_drafter_train_group = True
+            worker.is_drafter_group_leader = True
+            worker.worker_incarnation = "inc-1"
+            worker.last_global_step = 2
+            worker._active_drafter_training_plan_id = None
+            worker._prepared_training_plan_id = None
+            worker.device_name = "cpu"
+            worker._reclaim_control_lock = lambda: _NullCtx()
+            worker._bubble_cost_clock = SimpleNamespace(now=lambda: 0.0)
+            worker.trainer = trainer
+            return worker
+
+        class _NullCtx:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        plan = {
+            "launch": True,
+            "plan_id": "p-1",
+            "execution_strategy": "sync",
+            "source_global_step": 2,
+            "required_target_version": 2,
+            "data_version": 2,
+            "min_batches": 1,
+            "worker_snapshots": {
+                "0": {
+                    "worker_incarnation": "inc-1",
+                    "buffer_version": 1,
+                    "data_version": 2,
+                }
+            },
+        }
+
+        def _make_trainer():
+            tr = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
+            tr.backend = SimpleNamespace(trains_draft_embeddings=False)
+            tr.model = _ToyDrafter(vocab=6, dim=4)
+            tr.buffer_version = 1
+            tr._target_lm_head_weight_step = 2
+            tr._target_embedding_sync_config = TargetEmbeddingSyncConfig(
+                enabled=True, interval=1
+            )
+            tr._pending_target_embedding_weight = None
+            tr._pending_target_embedding_weight_step = None
+            tr._applied_target_embedding_weight_step = None
+            tr._training_active = False
+            tr._training_device_resident = False
+            tr.get_training_data_status = lambda **_kw: {
+                "data_version": 2,
+                "trainable_batches": 1,
+                "trainable_samples": 1,
+            }
+            tr.release_training_data_reservation = lambda _pid: None
+
+            async def _noop_cleanup(**_kw):
+                return None
+
+            tr.cleanup_training = _noop_cleanup
+            return tr
+
+        # 1) Missing staged/applied embedding for due step 2 -> preflight rejects before activation
+        tr_missing = _make_trainer()
+        w_missing = _make_worker(tr_missing)
+        res_missing = await w_missing.preflight_drafter_training(plan)
+        assert res_missing["ready"] is False
+        assert res_missing["reason"] == "target_embedding_version_mismatch"
+
+        # 2) Staged embedding with incompatible shape -> deferred apply fails activation & clears plan
+        tr_bad = _make_trainer()
+        tr_bad._pending_target_embedding_weight = torch.ones((10, 4))
+        tr_bad._pending_target_embedding_weight_step = 2
+
+        async def fail_activate():
+            try:
+                tr_bad._apply_pending_target_embedding_weight(
+                    record_for_training_rpc=True
+                )
+            except Exception as exc:  # noqa: BLE001
+                tr_bad.last_activation_error = {
+                    "type": type(exc).__name__,
+                    "message": str(exc),
+                }
+                return False
+            return True
+
+        tr_bad.activate_training_model = fail_activate
+        w_bad = _make_worker(tr_bad)
+        res_bad = await w_bad.preflight_drafter_training(plan)
+        assert res_bad["ready"] is False and res_bad["activated"] is False
+        assert res_bad["reason"] == "activation_failed"
+
+        # 3) Activation returning True without applying pending -> target_embedding_not_applied
+        tr_noop = _make_trainer()
+        tr_noop._pending_target_embedding_weight = torch.full((6, 4), 6.0)
+        tr_noop._pending_target_embedding_weight_step = 2
+
+        async def noop_activate():
+            return True
+
+        tr_noop.activate_training_model = noop_activate
+        w_noop = _make_worker(tr_noop)
+        res_noop = await w_noop.preflight_drafter_training(plan)
+        assert res_noop["ready"] is False and res_noop["activated"] is False
+        assert res_noop["reason"] == "target_embedding_not_applied"
+        assert w_noop._prepared_training_plan_id is None
+
+        # 4) Valid staged embedding -> activation applies it and preflight succeeds
+        tr_ok = _make_trainer()
+        expected_w = torch.full((6, 4), 6.0)
+        tr_ok._pending_target_embedding_weight = expected_w
+        tr_ok._pending_target_embedding_weight_step = 2
+
+        async def ok_activate():
+            tr_ok._apply_pending_target_embedding_weight(record_for_training_rpc=True)
+            return True
+
+        tr_ok.activate_training_model = ok_activate
+        w_ok = _make_worker(tr_ok)
+        res_ok = await w_ok.preflight_drafter_training(plan)
+        assert res_ok["ready"] is True and res_ok["activated"] is True
+        torch.testing.assert_close(tr_ok.model.embed_tokens.weight, expected_w)
+
+        # 5) P1-01 / NEW-01: Distributed preflight NEVER enters embedding collectives;
+        #    coordinated apply runs inside train_drafter only after all ranks pass preflight.
+        tr_dist = _make_trainer()
+        tr_dist.training_device_mesh = object()
+        tr_dist.optimizer_steps_total = 0
+        tr_dist._last_activation_stage_timings = {}
+        tr_dist._last_cleanup_stage_timings = {}
+        tr_dist._gpu_transfer_metrics = {}
+        tr_dist._last_target_embedding_sync_metrics = {}
+        tr_dist.clear_pending_publish_state_dict = lambda: None
+        tr_dist.reset_training_metrics = lambda: None
+        tr_dist.get_training_metrics = lambda: {}
+        tr_dist.get_training_data_stats = lambda: None
+        tr_dist.finalize_training_data_reservation = lambda _pid, consume=False: 0
+        cleanup_calls: list[bool] = []
+
+        async def fake_cleanup(**_kw):
+            cleanup_calls.append(True)
+
+        tr_dist.cleanup_training = fake_cleanup
+        dist_w = torch.full((6, 4), 8.0)
+        stage_ack = tr_dist.sync_target_embeddings_weight(dist_w, global_step=2)
+        assert stage_ack["pending"] is True and stage_ack["applied"] is False
+
+        activate_flags: list[bool] = []
+
+        async def dist_activate(*, apply_pending_embeddings: bool = True):
+            activate_flags.append(apply_pending_embeddings)
+            if apply_pending_embeddings:
+                tr_dist._apply_pending_target_embedding_weight(
+                    record_for_training_rpc=True
+                )
+            return True
+
+        tr_dist.activate_training_model = dist_activate
+        w_dist = _make_worker(tr_dist)
+        w_dist.is_global_publish_leader = True
+        w_dist._speco_rl_insight_labels = lambda: {}
+        w_dist._speco_emit_rl_insight_worker_metrics = lambda _r, _l: None
+        w_dist._should_keep_drafter_training_hot = lambda *_a, **_kw: False
+        dist_plan = {
+            **plan,
+            "max_batches": 0,
+            "worker_snapshots": {
+                "0": {
+                    "worker_incarnation": "inc-1",
+                    "buffer_version": 1,
+                    "data_version": 2,
+                    "trainable_samples": 1,
+                }
+            },
+        }
+        res_dist_pre = await w_dist.preflight_drafter_training(dist_plan)
+        assert res_dist_pre["ready"] is True
+        assert activate_flags == [False]
+        assert tr_dist._pending_target_embedding_weight is not None
+        assert not torch.allclose(tr_dist.model.embed_tokens.weight, dist_w)
+
+        train_res = await w_dist.train_drafter(dist_plan)
+        assert tr_dist._pending_target_embedding_weight is None
+        assert tr_dist._applied_target_embedding_weight_step == 2
+        torch.testing.assert_close(tr_dist.model.embed_tokens.weight, dist_w)
+        assert train_res["drafter/embed_applied"] == 1
+        assert cleanup_calls == [True]
+
+        # Incompatible staged embedding inside distributed train_drafter aborts before any step
+        tr_dist._pending_target_embedding_weight = torch.ones((10, 4))
+        tr_dist._pending_target_embedding_weight_step = 2
+        tr_dist._applied_target_embedding_weight_step = None
+        w_dist._prepared_training_plan_id = "p-1"
+        w_dist._prepared_training_data_version = 2
+        w_dist._prepared_training_target_version = 2
+        w_dist._prepared_training_activation_elapsed_sec = 0.0
+        w_dist._prepared_training_preflight_elapsed_sec = 0.0
+        w_dist._prepared_training_ready_ts = 0.0
+        step_called = False
+
+        async def fail_if_trained(*_a, **_kw):
+            nonlocal step_called
+            step_called = True
+            return True
+
+        tr_dist.training_step = fail_if_trained
+        with pytest.raises(ValueError, match="vocabulary expansion is unsupported"):
+            await w_dist.train_drafter({**dist_plan, "max_batches": 1})
+        assert step_called is False
+
+    asyncio.run(_run())
+
+
+def test_checkpoint_resume_equivalence_and_no_preadmission_stage(tmp_path: Path):
+    """P1-05: No pre-admission embedding staging; pending embeddings materialize on checkpoint."""
+    # 1) _speco_on_before_actor_update does not sync embeddings before scheduler admission
+    driver = SpecoRayPPOTrainer.__new__(SpecoRayPPOTrainer)
+    driver.config = OmegaConf.create(
+        {
+            "trainer": {
+                "v1": {"trainer_mode": "sync", "sync": {"parameter_sync_step": 1}}
+            },
+            "actor_rollout_ref": {
+                "rollout": {
+                    "drafter": {
+                        "training": {
+                            "sync_target_embeddings": True,
+                            "sync_target_embeddings_interval": 2,
+                            "collect_hidden_states_from_vllm": True,
+                        }
+                    }
+                }
+            },
+        }
+    )
+    driver.global_steps = 2
+    driver._speco_rollout_collected_target = (2, 2)
+    driver._speco_rollout_idle_worker_enabled = lambda: False
+    driver._speco_drafter_training_config = (
+        lambda: driver.config.actor_rollout_ref.rollout.drafter.training
+    )
+    driver._speco_drafter_schedule_config = lambda: SimpleNamespace()
+    driver._speco_drafter_schedule_context = lambda: SimpleNamespace()
+    driver._speco_start_target_lm_head_weight_sync = lambda _plan: (
+        {"drafter/target_lm_head_synced": 1},
+        None,
+    )
+    embed_sync_calls = 0
+
+    def fail_preadmission_sync(_plan=None):
+        nonlocal embed_sync_calls
+        embed_sync_calls += 1
+        raise AssertionError("embedding sync must not run before scheduler admission")
+
+    @dataclass(frozen=True)
+    class _FakeEvent:
+        training_plan: object
+        metrics: dict
+
+    driver._speco_sync_target_embeddings_weight = fail_preadmission_sync
+    fake_scheduler = SimpleNamespace(
+        on_before_actor_update=lambda _ctx: _FakeEvent(
+            training_plan=SimpleNamespace(launch=False), metrics={}
+        )
+    )
+    driver._speco_get_drafter_scheduler = lambda: fake_scheduler
+    driver._speco_on_before_actor_update()
+    assert embed_sync_calls == 0
+
+    # 2) save_checkpoint materializes any pending embedding so uninterrupted == resumed
+    tr = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
+    tr.backend = SimpleNamespace(trains_draft_embeddings=False)
+    tr.model = _ToyDrafter(vocab=6, dim=4)
+    with torch.no_grad():
+        tr.model.embed_tokens.weight.fill_(1.0)
+    tr.checkpoint_dir = str(tmp_path)
+    tr.rollout_dp_rank = 0
+    tr.training_device_mesh = None
+    tr._training_device_resident = True
+    tr._pending_target_embedding_weight = torch.full((6, 4), 4.0)
+    tr._pending_target_embedding_weight_step = 2
+    tr._applied_target_embedding_weight_step = None
+    tr._has_ever_applied_target_embedding = False
+    tr._pending_full_checkpoint_future = None
+    tr._dump_ep_expert_slices_or_fail = lambda _p: None
+    tr._use_flattened_drafter_fsdp_mesh = lambda: False
+    tr._use_replica_local_bubble_group = lambda: False
+    tr._is_checkpoint_leader = lambda: False
+    tr._sync_checkpoint_phase_error = lambda _err, _phase: None
+    tr._save_optimizer_checkpoint = lambda _p: {}
+    saved_snapshots: list[tuple[torch.Tensor, int | None]] = []
+
+    def fake_save_async(_step, _opt, defer_completion=False):
+        saved_snapshots.append(
+            (
+                tr.model.embed_tokens.weight.detach().clone(),
+                tr._applied_target_embedding_weight_step,
+            )
+        )
+        return None
+
+    tr._save_checkpoint_async = fake_save_async
+    tr.save_checkpoint(step=2, wait=True)
+    assert len(saved_snapshots) == 1
+    saved_w, saved_step = saved_snapshots[0]
+    assert float(saved_w.mean().item()) == pytest.approx(4.0)
+    assert saved_step == 2
+    assert tr._pending_target_embedding_weight is None
+    assert float(tr.model.embed_tokens.weight.mean().item()) == pytest.approx(4.0)
 
 
 def test_export_actor_embedding_weight_strategies(monkeypatch):
@@ -798,6 +1387,64 @@ def test_export_actor_embedding_weight_strategies(monkeypatch):
     )
     assert export_actor_embedding_weight(worker_r1) is None
     assert drained is True
+
+    # 3) P2-02: VeOmni embedding export preserves existing residency and keep_model_on_device
+    veomni_events: list[str] = []
+    fake_veomni_utils = SimpleNamespace(
+        load_veomni_model_to_gpu=lambda _m: veomni_events.append("load"),
+        offload_veomni_model_to_cpu=lambda _m: veomni_events.append("offload"),
+    )
+    monkeypatch.setitem(
+        sys.modules, "verl.workers.engine.veomni.utils", fake_veomni_utils
+    )
+    veomni_cfg = OmegaConf.create({"actor": {"strategy": "veomni"}})
+
+    class _ResidentEmbed(nn.Module):
+        def __init__(self, device_type: str):
+            super().__init__()
+            self.embed_tokens = nn.Embedding(6, 4)
+            with torch.no_grad():
+                self.embed_tokens.weight.fill_(2.5)
+            self._fake_dev_type = device_type
+
+        def parameters(self, recurse=True):
+            if self._fake_dev_type != "cpu":
+                return iter(
+                    [SimpleNamespace(device=SimpleNamespace(type=self._fake_dev_type))]
+                )
+            return super().parameters(recurse=recurse)
+
+    # Already resident on accelerator -> 0 loads, 0 offloads (preserves LM-head keep-on-device)
+    veomni_events.clear()
+    resident_worker = SimpleNamespace(
+        _is_actor=True,
+        rank=0,
+        config=veomni_cfg,
+        actor=SimpleNamespace(
+            engine=SimpleNamespace(_is_offload_param=True, module=_ResidentEmbed("npu"))
+        ),
+    )
+    snap_res = export_actor_embedding_weight(resident_worker)
+    assert snap_res is not None and snap_res["export_strategy"] == "veomni_direct"
+    assert veomni_events == []
+
+    # Offloaded on CPU with keep_model_on_device=True -> 1 load, 0 offloads
+    veomni_events.clear()
+    cpu_worker = SimpleNamespace(
+        _is_actor=True,
+        rank=0,
+        config=veomni_cfg,
+        actor=SimpleNamespace(
+            engine=SimpleNamespace(_is_offload_param=True, module=_ResidentEmbed("cpu"))
+        ),
+    )
+    export_actor_embedding_weight(cpu_worker, keep_model_on_device=True)
+    assert veomni_events == ["load"]
+
+    # Offloaded on CPU with keep_model_on_device=False -> 1 load, 1 offload
+    veomni_events.clear()
+    export_actor_embedding_weight(cpu_worker, keep_model_on_device=False)
+    assert veomni_events == ["load", "offload"]
 
     # 3) VeOmni direct path restores CPU offload in finally
     events: list[str] = []

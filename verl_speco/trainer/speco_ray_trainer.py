@@ -4422,11 +4422,6 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                         "Rollout target head must be ready before scheduler admission"
                     )
                 self._speco_rollout_prepared_head_step = int(self.global_steps)
-                emb_enabled = getattr(
-                    self, "_speco_target_embedding_sync_enabled", None
-                )
-                if callable(emb_enabled) and emb_enabled():
-                    head_metrics.update(self._speco_sync_target_embeddings_weight(None))
         started = time.perf_counter()
         event = scheduler.on_before_actor_update(
             BeforeActorUpdateContext(
@@ -8075,26 +8070,41 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         get_actor_embedding = self._speco_actor_rollout_method(
             "get_actor_embedding_weight"
         )
-        payloads = self._ray_get_if_needed(get_actor_embedding()) or []
+        keep_actor_model_on_device = bool(
+            str(
+                _get_nested(
+                    getattr(self, "config", None),
+                    ("actor_rollout_ref", "actor", "strategy"),
+                    "",
+                )
+                or ""
+            )
+            .strip()
+            .lower()
+            == "veomni"
+            and str(getattr(self, "device_name", "")).lower() == "npu"
+            and bool(
+                _get_nested(
+                    getattr(self, "config", None),
+                    ("actor_rollout_ref", "actor", "veomni", "param_offload"),
+                    False,
+                )
+            )
+        )
+        payloads = (
+            self._ray_get_if_needed(
+                get_actor_embedding(keep_model_on_device=True)
+                if keep_actor_model_on_device
+                else get_actor_embedding()
+            )
+            or []
+        )
         payload = self._first_non_null(payloads)
         if payload is None:
-            logger.warning(
-                "[drafter target embedding sync] actor export returned empty payload "
-                "at global_step=%s",
-                global_step,
+            raise RuntimeError(
+                "Target-to-drafter embedding sync failed: actor export returned an "
+                f"empty payload at global_step={global_step}"
             )
-            return {
-                "drafter/embed_staged": 0,
-                "drafter/embed_applied": 0,
-                "drafter/embed_skipped": 0,
-                "drafter/embed_synced": 0,
-                "drafter/embed_sync_n_acked": 0,
-                "drafter/embed_sync_n_expected": 0,
-                "drafter/embed_sync_n_failed": 1,
-                "timing_s/drafter_sync_target_embeddings": (
-                    time.perf_counter() - sync_started
-                ),
-            }
         dispatch_payload = dict(payload)
         if target_worker_ids:
             dispatch_payload["target_worker_ids"] = target_worker_ids
@@ -8109,11 +8119,17 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             expected_workers=target_worker_ids,
         )
         if (
-            metrics.get("drafter/embed_sync_n_failed", 0) == 0
-            and metrics.get("drafter/embed_staged", 0) == 1
-            and global_step is not None
-            and not isinstance(global_step, bool)
+            metrics.get("drafter/embed_sync_n_failed", 0) != 0
+            or metrics.get("drafter/embed_staged", 0) != 1
         ):
+            raise RuntimeError(
+                "Target-to-drafter embedding sync failed: incomplete worker "
+                f"acknowledgements at global_step={global_step} "
+                f"(acked={metrics.get('drafter/embed_sync_n_acked')}, "
+                f"expected={metrics.get('drafter/embed_sync_n_expected')}, "
+                f"failed={metrics.get('drafter/embed_sync_n_failed')})"
+            )
+        if global_step is not None and not isinstance(global_step, bool):
             self._speco_last_embedding_sync_step = int(global_step)
         return metrics
 

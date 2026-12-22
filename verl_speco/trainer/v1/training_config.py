@@ -185,4 +185,6 @@ def validate_v1_training_config(config) -> None:
         validate_target_embedding_sync_actor_compatibility,
     )
 
-    validate_target_embedding_sync_actor_compatibility(config)
+    validate_target_embedding_sync_actor_compatibility(
+        config, v1_local_updates=local_updates
+    )

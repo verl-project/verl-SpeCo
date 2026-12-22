@@ -212,11 +212,11 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
     def _load_draft_state_metadata(self, model_path: str) -> dict:
         """Return ``{key: _TensorMeta}`` for the drafter keys (keys + shapes only).
 
-        Reads the safetensors headers instead of the tensors, so a combined
-        checkpoint with ~100k target tensors does not get materialised just to
-        infer the drafter topology. Returns ``{}`` when the checkpoint carries no
-        drafter (``mtp.*``) or embedding keys, letting the caller fall back to a
-        full load.
+        Reads safetensors headers directly so a combined checkpoint with ~100k
+        target tensors does not get materialised just to infer topology. Non-
+        safetensors shards (e.g. PyTorch ``.bin`` checkpoints written with
+        ``safe_serialization=False``) use the backend's format-aware state
+        loader instead of ``safe_open``.
         """
         from safetensors import safe_open
 
@@ -224,10 +224,17 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
 
         scanned = self._scan_drafter_index_shards(model_path)
         if scanned is None:
-            candidate = os.path.join(model_path, "model.safetensors")
-            if not os.path.exists(candidate):
-                candidate = os.path.join(model_path, "quant_model_weights.safetensors")
-            if not os.path.exists(candidate):
+            candidate = None
+            for filename in (
+                "model.safetensors",
+                "quant_model_weights.safetensors",
+                "pytorch_model.bin",
+            ):
+                probe = os.path.join(model_path, filename)
+                if os.path.exists(probe):
+                    candidate = probe
+                    break
+            if candidate is None:
                 return {}
             shards = {os.path.basename(candidate)}
             base_dir = model_path
@@ -236,6 +243,13 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             if not shards:
                 return {}
             base_dir = model_path
+
+        def _want_key(key: str) -> bool:
+            return (
+                key.startswith("mtp.")
+                or key in ("embed.weight", "head.weight")
+                or is_embedding_param_name(key)
+            )
 
         metadata: dict = {}
         for shard in sorted(shards):
@@ -248,23 +262,36 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                     shard_path,
                 )
                 continue
-            with safe_open(shard_path, framework="pt") as f:
-                keys = list(f.keys())
-                use_slice = hasattr(f, "get_slice")
-                for key in keys:
-                    if not (
-                        key.startswith("mtp.")
-                        or key in ("embed.weight", "head.weight")
-                        or is_embedding_param_name(key)
-                    ):
-                        continue
-                    if use_slice:
-                        sl = f.get_slice(key)
-                        shape, dtype = sl.get_shape(), sl.get_dtype()
-                    else:
-                        tensor = f.get_tensor(key)
-                        shape, dtype = tuple(tensor.shape), tensor.dtype
-                    metadata[key] = _TensorMeta(shape, _to_torch_dtype(dtype))
+            if shard_path.endswith(".safetensors"):
+                with safe_open(shard_path, framework="pt") as f:
+                    keys = list(f.keys())
+                    use_slice = hasattr(f, "get_slice")
+                    for key in keys:
+                        if not _want_key(key):
+                            continue
+                        if use_slice:
+                            sl = f.get_slice(key)
+                            shape, dtype = sl.get_shape(), sl.get_dtype()
+                        else:
+                            tensor = f.get_tensor(key)
+                            shape, dtype = tuple(tensor.shape), tensor.dtype
+                        metadata[key] = _TensorMeta(shape, _to_torch_dtype(dtype))
+            else:
+                # Use meta-device deserialization to inspect PyTorch .bin shapes
+                # without allocating tensor storage on skip_loading ranks.
+                try:
+                    state = torch.load(
+                        shard_path, map_location="meta", weights_only=True
+                    )
+                except Exception:  # noqa: BLE001
+                    state = self._load_state_file(shard_path)
+                for key, tensor in state.items():
+                    key_str = str(key)
+                    if _want_key(key_str) and isinstance(tensor, torch.Tensor):
+                        metadata[key_str] = _TensorMeta(
+                            tuple(tensor.shape), tensor.dtype
+                        )
+                del state
         return metadata
 
     def _normalize_dspark_confidence_config(

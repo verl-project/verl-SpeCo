@@ -873,11 +873,7 @@ class DrafterBaseTrainer:
         self._current_accumulation_vloss_sum = 0.0
         self._current_accumulation_ploss_sum = 0.0
         self._last_optimizer_valid_tokens = 0
-        self._frozen_param_names = (
-            set()
-            if getattr(self.backend, "trains_draft_embeddings", False)
-            else {"model.embed_tokens.weight"}
-        )
+        self._frozen_param_names = {"model.embed_tokens.weight"}
 
         # Ulysses Sequence Parallelism configuration. EAGLE3 can slice
         # token-wise training tensors by the rollout TP size, but DFlash anchor
@@ -2437,16 +2433,8 @@ class DrafterBaseTrainer:
 
     def _is_frozen_publish_param(self, name: str) -> bool:
         """Return whether a drafter state entry should be excluded from hot publish."""
-        from verl_speco.utils.embedding_keys import is_embedding_param_name
-
         if "vat_objective.accept_head." in name:
             return True
-        if is_embedding_param_name(name):
-            # Only backends that actively fine-tune draft embeddings (P-EAGLE)
-            # publish embed_tokens on rollout hot-publish; frozen-embedding
-            # drafters keep rollout embeddings Actor-owned while persisting
-            # synced embeddings in offline checkpoints.
-            return not getattr(self.backend, "trains_draft_embeddings", False)
         if any(frozen_name in name for frozen_name in self._frozen_param_names):
             return True
         if (
@@ -2459,6 +2447,11 @@ class DrafterBaseTrainer:
                 param.requires_grad
                 for param in draft_model.confidence_head.parameters()
             )
+        if name == "embed_tokens.weight" or name.endswith(".embed_tokens.weight"):
+            # Most backends seed the draft embedding from the target and freeze it,
+            # so the engine already holds the same rows. Backends that fine-tune it
+            # (P-EAGLE) must publish it or the engine keeps the seed forever.
+            return not getattr(self.backend, "trains_draft_embeddings", False)
         return False
 
     def _get_full_model_state_dict(self) -> dict[str, torch.Tensor]:
@@ -3348,6 +3341,10 @@ class DrafterBaseTrainer:
         offload_elapsed = 0.0
         reclaim_elapsed = 0.0
         try:
+            if getattr(self, "_pending_target_embedding_weight", None) is not None:
+                self._apply_pending_target_embedding_weight(
+                    record_for_training_rpc=False
+                )
             optimizer_started = time.perf_counter()
             optimizer_manifest = self._save_optimizer_checkpoint(checkpoint_path)
             optimizer_elapsed = time.perf_counter() - optimizer_started
@@ -3487,7 +3484,9 @@ class DrafterBaseTrainer:
                 json.dumps(stats, sort_keys=True),
             )
 
-    async def activate_training_model(self) -> bool:
+    async def activate_training_model(
+        self, *, apply_pending_embeddings: bool = True
+    ) -> bool:
         # 将模型和优化器状态从CPU加载到GPU，激活草稿模型进入训练状态
         start_ts = time.time()
         self.last_activation_error = None
@@ -3524,7 +3523,11 @@ class DrafterBaseTrainer:
 
             if self._training_active and self.model is not None:
                 timed("apply_active_head", self._apply_pending_target_lm_head_weight)
-                if getattr(self, "_pending_target_embedding_weight", None) is not None:
+                if (
+                    apply_pending_embeddings
+                    and getattr(self, "_pending_target_embedding_weight", None)
+                    is not None
+                ):
                     timed(
                         "apply_active_embeddings",
                         lambda: self._apply_pending_target_embedding_weight(
@@ -3633,7 +3636,10 @@ class DrafterBaseTrainer:
             )
             activation_stage = "apply_pending_target_head_on_device"
             timed("apply_device_head", self._apply_pending_target_lm_head_weight)
-            if getattr(self, "_pending_target_embedding_weight", None) is not None:
+            if (
+                apply_pending_embeddings
+                and getattr(self, "_pending_target_embedding_weight", None) is not None
+            ):
                 activation_stage = "apply_pending_target_embeddings"
                 timed(
                     "apply_device_embeddings",
@@ -3860,6 +3866,22 @@ class DrafterBaseTrainer:
                 checkpoint_trainer_state["has_ever_applied_target_embedding"]
             )
 
+    def _requires_coordinated_embedding_apply(self) -> bool:
+        """Return whether embedding apply must wait for a guaranteed all-rank boundary."""
+        from verl_speco.trainer.target_embedding_sync import (
+            requires_coordinated_embedding_apply,
+        )
+
+        return requires_coordinated_embedding_apply(
+            self.model,
+            has_distributed_group=(
+                getattr(self, "training_device_mesh", None) is not None
+                or getattr(self, "fsdp_device_mesh", None) is not None
+                or getattr(self, "training_process_group", None) is not None
+                or int(getattr(self, "training_group_world_size", 1) or 1) > 1
+            ),
+        )
+
     def sync_target_embeddings_weight(
         self,
         weight: torch.Tensor,
@@ -3869,7 +3891,6 @@ class DrafterBaseTrainer:
         """Sync full-vocab Actor input embeddings into the frozen drafter."""
         from verl_speco.trainer.target_embedding_sync import (
             ensure_frozen_draft_embeddings,
-            is_distributed_model_offloaded,
             validate_embedding_weight,
         )
 
@@ -3890,20 +3911,13 @@ class DrafterBaseTrainer:
         ):
             self._applied_target_embedding_weight_step = None
 
-        distributed_offloaded = is_distributed_model_offloaded(
-            self.model,
-            device_resident=bool(getattr(self, "_training_device_resident", True)),
-            has_training_mesh=(
-                getattr(self, "training_device_mesh", None) is not None
-                or getattr(self, "fsdp_device_mesh", None) is not None
-            ),
-        )
-        if defer_device_apply or self.model is None or distributed_offloaded:
+        coordinated_apply = self._requires_coordinated_embedding_apply()
+        if defer_device_apply or self.model is None or coordinated_apply:
             return {
                 "accepted": True,
                 "applied": False,
                 "pending": True,
-                "deferred": bool(defer_device_apply or distributed_offloaded),
+                "deferred": bool(defer_device_apply or coordinated_apply),
                 "global_step": global_step,
                 "shape": tuple(int(d) for d in source.shape),
             }

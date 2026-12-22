@@ -1093,7 +1093,14 @@ def test_dsv4_build_model_skip_loading_parity_and_mtp_missing_embed(
     speco_ckpt.mkdir()
     (speco_ckpt / "config.json").write_text(json.dumps(cfg_dict), encoding="utf-8")
     (speco_ckpt / "metadata.json").write_text(
-        json.dumps({"step": 5, "drafter_model_type": "dsv4_dspark"}), encoding="utf-8"
+        json.dumps(
+            {
+                "step": 5,
+                "format": "pretrained_drafter_checkpoint",
+                "complete": True,
+            }
+        ),
+        encoding="utf-8",
     )
     state_all = {k: v.detach().clone() for k, v in template.state_dict().items()}
     state_all["embed_tokens.weight"] = torch.full((128, 64), 4.5)
@@ -1133,4 +1140,81 @@ def test_dsv4_build_model_skip_loading_parity_and_mtp_missing_embed(
             0
         ]._embedding_loaded_from_checkpoint_preserved
         is False
+    )
+
+    # 4) P1-06: Sharded PyTorch .bin checkpoint (safe_serialization=False) and single
+    #    pytorch_model.bin reload without triggering SafetensorError on rank 0 or skip_loading.
+    sharded_bin_ckpt = tmp_path / "speco_sharded_bin"
+    sharded_bin_ckpt.mkdir()
+    (sharded_bin_ckpt / "config.json").write_text(
+        json.dumps(cfg_dict), encoding="utf-8"
+    )
+    (sharded_bin_ckpt / "metadata.json").write_text(
+        json.dumps(
+            {
+                "step": 6,
+                "format": "pretrained_drafter_checkpoint",
+                "complete": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    bin_state_all = {k: v.detach().clone() for k, v in template.state_dict().items()}
+    bin_state_all["embed_tokens.weight"] = torch.full((128, 64), 5.25)
+    bin_state_all["fc.weight"] = template.fc.weight.detach().clone() + 3.0
+    bin_embed_shard = {
+        "draft_model.embed_tokens.weight": bin_state_all.pop("embed_tokens.weight")
+    }
+    torch.save(bin_embed_shard, sharded_bin_ckpt / "pytorch_model-00001-of-00002.bin")
+    torch.save(bin_state_all, sharded_bin_ckpt / "pytorch_model-00002-of-00002.bin")
+    bin_weight_map = {k: "pytorch_model-00001-of-00002.bin" for k in bin_embed_shard}
+    bin_weight_map.update(
+        {k: "pytorch_model-00002-of-00002.bin" for k in bin_state_all}
+    )
+    (sharded_bin_ckpt / "pytorch_model.bin.index.json").write_text(
+        json.dumps({"weight_map": bin_weight_map}), encoding="utf-8"
+    )
+    load_embed_calls.clear()
+    b0_bin, m0_bin = build(sharded_bin_ckpt, skip_loading=False)
+    assert b0_bin._embedding_loaded_from_checkpoint_preserved is True
+    assert load_embed_calls == []
+    torch.testing.assert_close(
+        m0_bin.draft_model.embed_tokens.weight, torch.full((128, 64), 5.25)
+    )
+    torch.testing.assert_close(
+        m0_bin.draft_model.fc.weight, template.fc.weight.detach() + 3.0
+    )
+    assert (
+        build(sharded_bin_ckpt, skip_loading=True)[
+            0
+        ]._embedding_loaded_from_checkpoint_preserved
+        is True
+    )
+
+    single_bin_ckpt = tmp_path / "speco_single_bin"
+    single_bin_ckpt.mkdir()
+    (single_bin_ckpt / "config.json").write_text(json.dumps(cfg_dict), encoding="utf-8")
+    (single_bin_ckpt / "metadata.json").write_text(
+        json.dumps(
+            {
+                "step": 7,
+                "format": "pretrained_drafter_checkpoint",
+                "complete": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    single_bin_state = {k: v.detach().clone() for k, v in template.state_dict().items()}
+    single_bin_state["embed_tokens.weight"] = torch.full((128, 64), 6.5)
+    torch.save(single_bin_state, single_bin_ckpt / "pytorch_model.bin")
+    b0_single, m0_single = build(single_bin_ckpt, skip_loading=False)
+    assert b0_single._embedding_loaded_from_checkpoint_preserved is True
+    torch.testing.assert_close(
+        m0_single.draft_model.embed_tokens.weight, torch.full((128, 64), 6.5)
+    )
+    assert (
+        build(single_bin_ckpt, skip_loading=True)[
+            0
+        ]._embedding_loaded_from_checkpoint_preserved
+        is True
     )
