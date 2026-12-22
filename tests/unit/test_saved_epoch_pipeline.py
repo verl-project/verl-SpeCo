@@ -130,7 +130,7 @@ def test_saved_epoch_producer_shared_ready_path_and_resume(dataset, tmp_path):
 def test_early_v2_truncated_samples_use_manifest_for_plan_and_producer(dataset, tmp_path):
     import hashlib
 
-    from verl_speco.data.prepare import _SampleWriter
+    from verl_speco.data.prepare import _digest, _SampleWriter
     from verl_speco.data.prepared_dataset import PreparedDataset
     from verl_speco.trainer.scheduler.epoch_pipeline import EpochReferencePipeline
 
@@ -149,6 +149,7 @@ def test_early_v2_truncated_samples_use_manifest_for_plan_and_producer(dataset, 
     records = [initial.dataset[i] for i in range(len(initial.dataset))]
     writer = _SampleWriter(directory)
     for record in records:
+        record["request_sha256"] = _digest(record["request"])
         record.pop("request")
         writer.append(record)
     writer.close()
@@ -396,8 +397,48 @@ def test_epoch_fresh_drafter_uses_training_block_size(dataset, tmp_path, draft_p
     consumer.actor_rollout_ref.rollout.drafter.speculative_algorithm = "DSPARK"
     consumer.actor_rollout_ref.rollout.drafter.training.dspark_block_size = 8
     consumer.actor_rollout_ref.rollout.drafter.training.max_packed_tokens = 16
+    consumer.actor_rollout_ref.rollout.drafter.training.prepared_cache_dir = str(tmp_path / "fresh_prepared")
+    consumer.actor_rollout_ref.rollout.drafter.training.prepared_metadata = None
     schedule = configure_epoch_pipeline(producer, consumer, [])
     assert schedule.planner.config.alignment == 8
+
+
+@pytest.mark.parametrize("algorithm,field", [("DSPARK", "dspark_block_size"), ("DSV4_DSPARK", "dsv4_dspark_block_size")])
+def test_epoch_training_block_size_takes_precedence_over_checkpoint(dataset, tmp_path, algorithm, field):
+    producer, consumer, _ = configure(dataset, tmp_path)
+    drafter = consumer.actor_rollout_ref.rollout.drafter
+    drafter.speculative_algorithm = algorithm
+    drafter.training[field] = 4
+    drafter.training.prepared_cache_dir = str(tmp_path / "override_prepared")
+    drafter.training.prepared_metadata = None
+    assert configure_epoch_pipeline(producer, consumer, []).planner.config.alignment == 4
+
+
+@pytest.mark.parametrize("algorithm", ["DSPARK", "DSV4_DSPARK"])
+def test_offline_auto_cache_reuses_data_when_block_size_changes(dataset, tmp_path, monkeypatch, algorithm):
+    producer, consumer, initial = configure(dataset, tmp_path)
+    drafter = consumer.actor_rollout_ref.rollout.drafter
+    drafter.speculative_algorithm = algorithm
+    field = f"{algorithm.lower()}_block_size"
+    drafter.training[field] = 2
+    drafter.training.prepared_metadata = None
+    drafter.training.prepared_cache_dir = str(initial.dataset.root)
+    original = configure_epoch_pipeline(producer, consumer, [])
+    drafter.training.prepared_metadata = None
+    drafter.training[field] = 3
+    monkeypatch.setattr("verl_speco.trainer.epoch_preparation.prepare_data", lambda *a, **kw: pytest.fail("reprepared"))
+    changed = configure_epoch_pipeline(producer, consumer, [])
+    assert changed.dataset.root == original.dataset.root
+    assert changed.planner.config.alignment == 3
+    assert changed.identity != original.identity
+
+
+@pytest.mark.parametrize("algorithm,expected", [("DSPARK", 7), ("DSV4_DSPARK", 6), ("DFLASH2", 8)])
+def test_prepare_block_size_defaults_and_overrides(algorithm, expected):
+    from verl_speco.data.prepare_policy import resolve_prepare_block_size
+
+    assert resolve_prepare_block_size(algorithm) == expected
+    assert resolve_prepare_block_size(algorithm, 11) == 11
 
 
 def test_saved_producer_publishes_truncation_for_consumer(dataset, tmp_path):
@@ -476,3 +517,62 @@ def test_offline_auto_cache_rejects_changed_preprocessing(dataset, tmp_path, opt
     producer.speco.standalone_tq_producer[option] = value
     with pytest.raises(ValueError, match="different data or settings"):
         configure_epoch_pipeline(producer, consumer, [])
+
+
+def test_offline_prepared_cache_survives_data_move_and_mtime_change(dataset, tmp_path, monkeypatch):
+    import os
+    import shutil
+
+    producer, consumer, schedule = configure(dataset, tmp_path)
+    old_root, _ = dataset
+    moved_root = tmp_path / "moved_hidden"
+    shutil.copytree(old_root, moved_root)
+    for path in moved_root.glob("*.safetensors"):
+        stat = path.stat()
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    producer.speco.standalone_tq_producer.input_path = str(moved_root)
+    training = consumer.actor_rollout_ref.rollout.drafter.training
+    training.prepared_metadata = None
+    training.prepared_cache_dir = str(schedule.dataset.root)
+    monkeypatch.setattr("verl_speco.trainer.epoch_preparation.prepare_data", lambda *a, **kw: pytest.fail("reprepared"))
+    moved = configure_epoch_pipeline(producer, consumer, [])
+    assert moved.identity == schedule.identity
+    _, wire = asyncio.run(collect(producer, batch_size=1))
+    assert wire and all(str(moved_root) in entry["tag"]["hidden_states_path"] for entry in wire)
+    from verl_speco.trainer.standalone_resume import save_standalone_resume
+    checkpoint = tmp_path / "moved_checkpoint"
+    checkpoint.mkdir()
+    consumed = set(range(schedule.offsets[1]))
+    save_standalone_resume(checkpoint, consumed_sequence_nos=consumed, optimizer_step=1,
+                           input_path=old_root, training_plan={"epoch_pipeline_identity": schedule.identity})
+    producer.speco.standalone_tq_producer.resume_checkpoint_path = str(checkpoint)
+    _, resumed = asyncio.run(collect(producer, batch_size=1))
+    assert resumed == wire[schedule.offsets[1]:]
+
+
+def test_legacy_prepared_fingerprint_uses_recorded_file_stats_after_move(dataset, tmp_path):
+    import os
+    import shutil
+    from verl_speco.data.prepare import _digest, _file_digest
+    from verl_speco.trainer.epoch_preparation import _matches_source
+
+    root, _ = dataset
+    samples = []
+    for path in sorted(root.glob("*.safetensors")):
+        stat = path.stat()
+        samples.append({"path": path.name, "feature_size": stat.st_size, "feature_mtime_ns": stat.st_mtime_ns})
+    options = {"min_supervised_tokens": 1}
+    fingerprint = _digest({"metadata": _file_digest(root / "metadata.json"),
+                           "manifest": _file_digest(root / "manifest.jsonl"),
+                           "token_config": options,
+                           "files": [[s["path"], s["feature_size"], s["feature_mtime_ns"]] for s in samples]})
+    class LegacyDataset:
+        metadata = {"source_mode": "saved_hidden", "preprocessing": {"token_config": options}, "source_fingerprint": fingerprint}
+        def __len__(self): return len(samples)
+        def __getitem__(self, index): return samples[index]
+    moved = tmp_path / "legacy_moved"
+    shutil.copytree(root, moved)
+    for path in moved.glob("*.safetensors"):
+        stat = path.stat()
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    assert _matches_source(LegacyDataset(), moved, "saved_hidden", None, options, False)

@@ -33,13 +33,18 @@ from the EAGLE-3 backend; preprocess/optimizer/target-head are inherited.
 
 import logging
 import os
+from collections.abc import Mapping
 
 import torch
 import torch.nn as nn
 
 from verl_speco.backends.eagle3_trainer_backend import Eagle3TrainerBackend
+from verl_speco.models.auto import resolve_target_text_config
 from verl_speco.models.peagle import LlamaForCausalLMPeagle, PeagleConfig
 from verl_speco.models.peagle.cod_sampling import generate_cod_sample_indices
+from verl_speco.models.peagle.configuration_peagle import (
+    normalize_peagle_attention_backend,
+)
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 from verl.utils.device import get_device_name
 from verl.utils.fsdp_utils import get_device_id
@@ -56,6 +61,19 @@ _TARGET_CONFIG_DROP_KEYS = (
     "_name_or_path",
     "torch_dtype",
     "tie_word_embeddings",
+    # Passed explicitly by _build_draft_config; drop target-side copies so a
+    # target config carrying any of these fields cannot trigger duplicate kwargs.
+    "attention_backend",
+    "num_draft_layers",
+    "target_hidden_size",
+    "num_aux_hidden_states",
+    "draft_vocab_size",
+    "num_depths",
+    "down_sample_ratio",
+    "down_sample_ratio_min",
+    "mask_token_id",
+    "fc_norm",
+    "parallel_drafting",
 )
 
 
@@ -247,22 +265,44 @@ class PEagleTrainerBackend(Eagle3TrainerBackend):
             os.path.join(spec_model_path, "config.json") if spec_model_path else None
         )
         if config_path and os.path.exists(config_path):
-            return PeagleConfig.from_pretrained(spec_model_path)
+            config = PeagleConfig.from_pretrained(spec_model_path)
+            config.attention_backend = normalize_peagle_attention_backend(
+                self._training_cfg().get("peagle_attention_backend", "auto")
+            )
+            return config
 
         training_cfg = self._training_cfg()
-        cfg_dict = target_hf_config.to_dict()
+        target_text_config = resolve_target_text_config(target_hf_config)
+        cfg_dict = (
+            target_text_config.to_dict()
+            if hasattr(target_text_config, "to_dict")
+            else dict(target_text_config)
+        )
+        cfg_dict.pop("layer_types", None)
         for key in _TARGET_CONFIG_DROP_KEYS:
             cfg_dict.pop(key, None)
+        if isinstance(target_text_config, Mapping):
+            target_hidden_size = target_text_config.get("hidden_size")
+            target_vocab_size = target_text_config.get("vocab_size")
+        else:
+            target_hidden_size = getattr(target_text_config, "hidden_size", None)
+            target_vocab_size = getattr(target_text_config, "vocab_size", None)
+        if target_hidden_size is None:
+            target_hidden_size = getattr(target_hf_config, "hidden_size", None)
+        if target_vocab_size is None:
+            target_vocab_size = getattr(target_hf_config, "vocab_size", None)
+        if target_hidden_size is None or target_vocab_size is None:
+            raise ValueError("Cannot resolve target hidden_size/vocab_size for P-EAGLE")
         draft_vocab_size = training_cfg.get("peagle_draft_vocab_size", None)
         draft_config = PeagleConfig(
             num_draft_layers=int(training_cfg.get("peagle_num_draft_layers", 4)),
-            target_hidden_size=int(target_hf_config.hidden_size),
+            target_hidden_size=int(target_hidden_size),
             num_aux_hidden_states=int(
                 training_cfg.get("peagle_num_aux_hidden_states", 3)
             ),
             draft_vocab_size=int(draft_vocab_size)
             if draft_vocab_size is not None
-            else int(target_hf_config.vocab_size),
+            else int(target_vocab_size),
             num_depths=int(training_cfg.get("peagle_num_depths", 8)),
             down_sample_ratio=float(training_cfg.get("peagle_down_sample_ratio", 0.7)),
             down_sample_ratio_min=float(
@@ -270,6 +310,7 @@ class PEagleTrainerBackend(Eagle3TrainerBackend):
             ),
             mask_token_id=training_cfg.get("peagle_mask_token_id", None),
             fc_norm=bool(training_cfg.get("peagle_fc_norm", False)),
+            attention_backend=str(training_cfg.get("peagle_attention_backend", "auto")),
             parallel_drafting=True,
             **cfg_dict,
         )

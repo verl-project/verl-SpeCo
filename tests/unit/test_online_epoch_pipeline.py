@@ -334,6 +334,103 @@ def test_whole_local_batches_can_publish_without_rank_affinity(
     assert len(remaining) == len(wire)
 
 
+def test_unordered_publication_preserves_epoch_and_completion_order_on_resume():
+    from types import SimpleNamespace
+
+    from verl_speco.trainer.scheduler.epoch_pipeline import LocalBatchPublication
+
+    batches = {(0, 0): (0,), (0, 1): (1,), (0, 2): (2,), (1, 0): (3,), (1, 1): (4,)}
+    pipeline = SimpleNamespace(
+        local_batches=batches,
+        local_order=list(batches),
+        sequence_batch={sequence: key for key, (sequence,) in batches.items()},
+        in_order=False,
+    )
+    publication = LocalBatchPublication(pipeline, {0})
+    for sequence in (4, 2, 3):
+        publication.add(sequence, sequence)
+    assert publication.pop() == [2]
+    assert publication.pop() is None
+    publication.add(1, 1)
+    assert [publication.pop(), publication.pop(), publication.pop()] == [[1], [4], [3]]
+    assert publication.pop() is None
+    publication.finish()
+
+
+def test_epoch_configuration_reuses_prepared_dataset(tmp_path, monkeypatch):
+    from verl_speco.trainer.scheduler import epoch_pipeline
+
+    original = epoch_pipeline.PreparedDataset
+    opened = []
+    def load(*args, **kwargs):
+        opened.append(args[0])
+        return original(*args, **kwargs)
+    monkeypatch.setattr(epoch_pipeline, "PreparedDataset", load)
+    _, _, schedule = setup(tmp_path, monkeypatch)
+    assert opened == [schedule.recipe["prepared_metadata"]]
+
+
+@pytest.mark.parametrize("algorithm,block_size", [("DSPARK", 2), ("DSV4_DSPARK", 2)])
+def test_manual_preparation_reuses_block_independent_data(tmp_path, monkeypatch, algorithm, block_size):
+    from verl_speco.data.prepare_cli import run_preparation
+
+    producer, consumer, _ = setup(tmp_path, monkeypatch)
+    drafter = consumer.actor_rollout_ref.rollout.drafter
+    drafter.speculative_algorithm = algorithm
+    drafter.training[f"{algorithm.lower()}_block_size"] = block_size
+    prepared = tmp_path / "manual_prepared"
+    run_preparation(
+        producer.speco.standalone_tq_producer.input_path, prepared,
+        mode="online", tokenizer=CharacterTokenizer(), algorithm=algorithm,
+        block_size=block_size, num_workers=1,
+    )
+    drafter.training.prepared_metadata = str(prepared)
+    schedule = configure_epoch_pipeline(producer, consumer, [])
+    assert schedule.planner.config.alignment == block_size
+    assert schedule.dataset.metadata["preprocessing"]["block_size"] == block_size
+    drafter.training[f"{algorithm.lower()}_block_size"] = block_size + 1
+    changed = configure_epoch_pipeline(producer, consumer, [])
+    assert changed.planner.config.alignment == block_size + 1
+    assert changed.dataset.root == schedule.dataset.root
+    assert changed.identity != schedule.identity
+
+
+@pytest.mark.parametrize("algorithm", ["DSPARK", "DSV4_DSPARK"])
+def test_online_auto_cache_reuses_data_when_block_size_changes(tmp_path, monkeypatch, algorithm):
+    producer, consumer, initial = setup(tmp_path, monkeypatch)
+    drafter = consumer.actor_rollout_ref.rollout.drafter
+    drafter.speculative_algorithm = algorithm
+    field = f"{algorithm.lower()}_block_size"
+    drafter.training[field] = 2
+    drafter.training.prepared_metadata = None
+    drafter.training.prepared_cache_dir = str(initial.dataset.root)
+    original = configure_epoch_pipeline(producer, consumer, [])
+    drafter.training.prepared_metadata = None
+    drafter.training[field] = 3
+    monkeypatch.setattr("verl_speco.trainer.epoch_preparation.prepare_data", lambda *a, **kw: pytest.fail("reprepared"))
+    changed = configure_epoch_pipeline(producer, consumer, [])
+    assert changed.dataset.root == original.dataset.root
+    assert changed.planner.config.alignment == 3
+    assert changed.identity != original.identity
+
+
+def test_manual_dflash2_preparation_rejects_block_size_change(tmp_path, monkeypatch):
+    from verl_speco.data.prepare_cli import run_preparation
+
+    producer, consumer, _ = setup(tmp_path, monkeypatch, budget=32, response="abcdefgh")
+    drafter = consumer.actor_rollout_ref.rollout.drafter
+    drafter.speculative_algorithm = "DFLASH2"
+    drafter.training.dflash2_block_size = 4
+    prepared = tmp_path / "dflash2_manual"
+    run_preparation(producer.speco.standalone_tq_producer.input_path, prepared,
+                    mode="online", tokenizer=CharacterTokenizer(), algorithm="DFLASH2", block_size=4, num_workers=1)
+    drafter.training.prepared_metadata = str(prepared)
+    assert configure_epoch_pipeline(producer, consumer, []).planner.config.alignment == 4
+    drafter.training.dflash2_block_size = 8
+    with pytest.raises(ValueError, match="Prepared block_size differs"):
+        configure_epoch_pipeline(producer, consumer, [])
+
+
 def test_ready_selection_can_pair_batches_from_the_same_packing_slot(
     tmp_path, monkeypatch
 ):
@@ -591,6 +688,8 @@ def test_manual_cli_output_is_accepted_by_training_and_auto_cache(
             "0",
             "--min-supervised-tokens",
             "1",
+            "--block-size",
+            "2",
         ]
     )
     training = consumer.actor_rollout_ref.rollout.drafter.training
@@ -667,6 +766,21 @@ def test_online_auto_cache_rejects_changed_preprocessing(tmp_path, monkeypatch, 
         configure_epoch_pipeline(producer, consumer, [])
 
 
+def test_online_prepared_cache_survives_source_move(tmp_path, monkeypatch):
+    import shutil
+
+    producer, consumer, schedule = setup(tmp_path, monkeypatch)
+    source = producer.speco.standalone_tq_producer.input_path
+    moved = tmp_path / "moved.jsonl"
+    shutil.copyfile(source, moved)
+    producer.speco.standalone_tq_producer.input_path = str(moved)
+    training = consumer.actor_rollout_ref.rollout.drafter.training
+    training.prepared_metadata = None
+    training.prepared_cache_dir = str(schedule.dataset.root)
+    monkeypatch.setattr("verl_speco.trainer.epoch_preparation.prepare_data", lambda *a, **kw: pytest.fail("retokenized"))
+    assert configure_epoch_pipeline(producer, consumer, []).identity == schedule.identity
+
+
 def test_truncated_supervision_filters_before_planning_and_resume(monkeypatch, caplog):
     from verl_speco.trainer.scheduler.epoch_pipeline import EpochReferencePipeline
 
@@ -724,6 +838,8 @@ def test_fresh_dsv4_epoch_uses_backend_block_default(tmp_path, monkeypatch):
     producer, consumer, _ = setup(tmp_path, monkeypatch, budget=96)
     for config in (producer, consumer):
         config.actor_rollout_ref.rollout.drafter.speculative_algorithm = "DSV4_DSPARK"
+    consumer.actor_rollout_ref.rollout.drafter.training.prepared_cache_dir = str(tmp_path / "dsv4_prepared")
+    consumer.actor_rollout_ref.rollout.drafter.training.prepared_metadata = None
     schedule = configure_epoch_pipeline(producer, consumer, [])
     assert schedule.planner.config.alignment == 6
 

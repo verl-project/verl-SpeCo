@@ -174,14 +174,16 @@ class PreparedDataset:
                 raise ValueError(f"Prepared record/index mismatch: {key}")
         if "request" in sample:
             request = sample["request"]
-            digest = hashlib.sha256(
-                json.dumps(request, sort_keys=True, separators=(",", ":")).encode()
-            ).hexdigest()
             positions = request["feature_positions"]
             if (
-                digest != sample["request_sha256"]
-                or len(positions) != entry["context_length"]
+                "record_sha256" not in entry
+                and hashlib.sha256(
+                    json.dumps(request, sort_keys=True, separators=(",", ":")).encode()
+                ).hexdigest()
+                != sample["request_sha256"]
             ):
+                raise ValueError("Prepared request integrity/length mismatch")
+            if len(positions) != entry["context_length"]:
                 raise ValueError("Prepared request integrity/length mismatch")
             if (
                 sum(request["loss_mask"][p] for p in positions)

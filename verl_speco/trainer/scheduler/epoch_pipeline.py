@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 
 class EpochReferencePipeline:
-    def __init__(self, recipe):
+    def __init__(self, recipe, dataset=None):
         self.recipe = dict(recipe)
         cp = dict(recipe.get("context_parallel", {}))
         self.rank_groups = (
@@ -29,7 +29,11 @@ class EpochReferencePipeline:
             if cp
             else tuple((rank,) for rank in range(recipe["num_replicas"]))
         )
-        self.dataset = PreparedDataset(recipe["prepared_metadata"])
+        self.dataset = (
+            dataset
+            if dataset is not None
+            else PreparedDataset(recipe["prepared_metadata"])
+        )
         config = EpochBatchConfig(**dict(recipe["batch_config"]))
         limit = epoch_context_limit(config)
         options = self.dataset.metadata["preprocessing"].get("token_config") or {}
@@ -313,6 +317,10 @@ def configure_epoch_pipeline(producer_config, consumer_config, overrides):
         raise ValueError("save_interval_epochs must be a non-negative integer")
     if epoch_save_interval and get("num_epochs") is None:
         raise ValueError("save_interval_epochs requires num_epochs")
+    if epoch_save_interval and int(training.get("save_interval_steps", 0) or 0) > 0:
+        raise ValueError(
+            "save_interval_epochs and save_interval_steps cannot both be enabled"
+        )
     size = training.get("context_parallel_size", 1)
     if get("num_epochs") is None and get("max_packed_tokens") is None:
         if type(size) is not int or size != 1:
@@ -359,13 +367,10 @@ def configure_epoch_pipeline(producer_config, consumer_config, overrides):
     draft_path = str(drafter.get("model_path") or "").strip()
     config_path = Path(draft_path) / "config.json" if draft_path else None
     algorithm = str(drafter.get("speculative_algorithm", "DSPARK")).lower()
-    defaults = {"dspark": 7, "dsv4_dspark": 6, "dflash": 16, "dflash2": 8, "eagle3": 16}
+    from verl_speco.data.prepare_policy import resolve_prepare_block_size
+
     configured_block_size = training.get(f"{algorithm}_block_size")
-    block_size = int(
-        defaults.get(algorithm, 16)
-        if configured_block_size is None
-        else configured_block_size
-    )
+    block_size = resolve_prepare_block_size(algorithm, configured_block_size)
     # Fresh drafters use the same training-config fallback as the backend.
     if config_path is not None and config_path.is_file():
         block_size = int(
@@ -373,10 +378,11 @@ def configure_epoch_pipeline(producer_config, consumer_config, overrides):
                 "block_size", block_size
             )
         )
-    if algorithm == "dflash2":
-        from verl_speco.data.prepare_policy import resolve_dflash2_block_size
-
-        block_size = resolve_dflash2_block_size(training, block_size)
+    if (
+        algorithm in {"dspark", "dsv4_dspark", "dflash2"}
+        and configured_block_size is not None
+    ):
+        block_size = int(configured_block_size)
     from verl_speco.data.prepare_policy import normalize_prepare_options
     from verl_speco.standalone_tq_producer import standalone_token_config
 
@@ -440,6 +446,14 @@ def configure_epoch_pipeline(producer_config, consumer_config, overrides):
     dataset = PreparedDataset(prepared)
     if dataset.metadata.get("source_mode", "saved_hidden") != source_mode:
         raise ValueError("Prepared data mode differs from the Producer source")
+    prepared_block_size = dataset.metadata["preprocessing"].get("block_size")
+    # DSpark preparation does not depend on block size; the plan still does.
+    if (
+        algorithm not in {"dspark", "dsv4_dspark"}
+        and prepared_block_size is not None
+        and int(prepared_block_size) != block_size
+    ):
+        raise ValueError("Prepared block_size differs from the training block_size")
     if source_mode == "online":
         from transformers import AutoTokenizer
 
@@ -475,7 +489,7 @@ def configure_epoch_pipeline(producer_config, consumer_config, overrides):
     }
     if type(recipe["in_order"]) is not bool:
         raise ValueError("in_order must be a boolean")
-    pipeline = EpochReferencePipeline(recipe)
+    pipeline = EpochReferencePipeline(recipe, dataset=dataset)
     for runtime in (producer_config, consumer_config):
         with open_dict(runtime):
             if "standalone_tq_producer" not in runtime.speco:
@@ -537,8 +551,10 @@ class LocalBatchPublication:
         }
         if any(set(values) & consumed for values in self.expected.values()):
             raise ValueError("Cannot publish a partially consumed local batch")
-        self.pending, self.complete, self.ready = {}, {}, []
-        self.completion_order = []
+        self.pending, self.complete, self.ready = {}, {}, deque()
+        self.completion_order = defaultdict(deque)
+        self.remaining_epochs = Counter(key[0] for key in self.expected)
+        self.epochs = deque(sorted(self.remaining_epochs))
         self.order = [key for key in pipeline.local_order if key in self.expected]
         self.ordinal = 0
 
@@ -552,7 +568,7 @@ class LocalBatchPublication:
             self.complete[key] = [values[seq] for seq in self.expected[key]]
             del self.pending[key]
             if not self.pipeline.in_order:
-                self.completion_order.append(key)
+                self.completion_order[key[0]].append(key)
             else:
                 while (
                     self.ordinal < len(self.order)
@@ -565,17 +581,19 @@ class LocalBatchPublication:
 
     def pop(self):
         if self.pipeline.in_order:
-            return self.ready.pop(0) if self.ready else None
-        if not self.expected:
+            return self.ready.popleft() if self.ready else None
+        if not self.epochs:
             return None
         # Prefetch may cross epochs; publication/updates do not mix epochs.
-        epoch = min(key[0] for key in self.expected)
-        for index, key in enumerate(self.completion_order):
-            if key[0] == epoch:
-                self.completion_order.pop(index)
-                del self.expected[key]
-                return self.complete.pop(key)
-        return None
+        epoch = self.epochs[0]
+        if not self.completion_order[epoch]:
+            return None
+        key = self.completion_order[epoch].popleft()
+        del self.expected[key]
+        self.remaining_epochs[epoch] -= 1
+        if not self.remaining_epochs[epoch]:
+            self.epochs.popleft()
+        return self.complete.pop(key)
 
     def finish(self):
         if self.expected or self.pending or self.complete:

@@ -63,16 +63,46 @@ def dataset(tmp_path):
     return tmp_path, row
 
 
-def test_lengths_reuse_and_payload_change(dataset):
+def test_lengths_reuse_does_not_depend_on_hidden_file_mtime(dataset):
+    import os
+
     root, _ = dataset
     output = root / "prepared"
     index = tool.prepare_data(root, output)
     assert index["context_tokens"] == 3
     assert index["supervised_tokens"] == 2
     assert tool.prepare_data(root, output, check=True) == index
-    (root / "hs_000000.safetensors").write_bytes(b"changed")
-    with pytest.raises(ValueError, match="stale"):
-        tool.prepare_data(root, output, check=True)
+    hidden = root / "hs_000000.safetensors"
+    stat = hidden.stat()
+    os.utime(hidden, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    assert tool.prepare_data(root, output, check=True) == index
+
+
+def test_check_legacy_prepared_data_after_mtime_change(dataset):
+    import os
+
+    root, _ = dataset
+    output = root / "prepared"
+    metadata = tool.prepare_data(root, output)
+    sample = json.loads((output / "samples.jsonl").read_text(encoding="utf-8"))
+    sample["request_sha256"] = tool._digest(sample["request"])
+    hidden = root / sample["path"]
+    stat = hidden.stat()
+    sample.update(feature_size=stat.st_size, feature_mtime_ns=stat.st_mtime_ns)
+    writer = tool._SampleWriter(output)
+    writer.append(sample)
+    writer.close()
+    for name in ("samples.jsonl", "index.jsonl"):
+        metadata["files"][name] = {"sha256": writer.hashes[name].hexdigest(), "bytes": (output / name).stat().st_size}
+    metadata["source_fingerprint"] = tool._digest({
+        "metadata": tool._file_digest(root / "metadata.json"),
+        "manifest": tool._file_digest(root / "manifest.jsonl"),
+        "files": [[sample["path"], stat.st_size, stat.st_mtime_ns]],
+        "token_config": metadata["preprocessing"]["token_config"],
+    })
+    (output / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+    os.utime(hidden, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    assert tool.prepare_data(root, output, check=True) == metadata
 
 
 @pytest.mark.parametrize("change", ["duplicate", "positions", "path", "counts"])
@@ -126,6 +156,7 @@ def test_online_prepare_and_config_identity(tmp_path):
     sample = json.loads(
         (output / "samples.jsonl").read_text(encoding="utf-8").splitlines()[0]
     )
+    assert "request_sha256" not in sample
     assert sample["request"]["input_ids"] == list(map(ord, "abcdefgh"))
     assert (
         tool.prepare_data(
@@ -142,6 +173,23 @@ def test_online_prepare_and_config_identity(tmp_path):
             check=True,
             token_config={"max_feature_length": 4},
         )
+
+
+def test_check_legacy_online_prepared_data_with_request_hash(tmp_path):
+    source = tmp_path / "responses.jsonl"
+    source.write_text(json.dumps({"sample_id": "a", "prompt": "abc", "response": "defgh"}) + "\n")
+    output = tmp_path / "prepared"
+    tokenizer = CharacterTokenizer()
+    metadata = tool.prepare_data(source, output, mode="online", tokenizer=tokenizer)
+    sample = json.loads((output / "samples.jsonl").read_text(encoding="utf-8"))
+    sample["request_sha256"] = tool._digest(sample["request"])
+    writer = tool._SampleWriter(output)
+    writer.append(sample)
+    writer.close()
+    for name in ("samples.jsonl", "index.jsonl"):
+        metadata["files"][name] = {"sha256": writer.hashes[name].hexdigest(), "bytes": (output / name).stat().st_size}
+    (output / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+    assert tool.prepare_data(source, output, mode="online", tokenizer=tokenizer, check=True) == metadata
 
 
 def test_online_prompt_only_is_not_an_exact_length(tmp_path):
@@ -293,16 +341,31 @@ def test_directory_offsets_and_corruption_detection(dataset):
         "index.jsonl",
     }
     assert metadata["schema_version"] == 2
+    import hashlib
+    for name in ("samples.jsonl", "index.jsonl"):
+        assert metadata["files"][name]["sha256"] == hashlib.sha256((output / name).read_bytes()).hexdigest()
     assert "samples" not in metadata
     entry = json.loads((output / "index.jsonl").read_text(encoding="utf-8"))
     with (output / "samples.jsonl").open("rb") as stream:
         stream.seek(entry["offset"])
         sample = json.loads(stream.read(entry["size"]))
     assert sample["sample_id"] == "样本一"
+    assert "request_sha256" not in sample
     assert entry["context_length"] == sample["context_length"]
     (output / "index.jsonl").write_text("corrupt")
     with pytest.raises(ValueError, match="stale"):
         tool.prepare_data(root, output, check=True)
+
+
+def test_online_source_scan_counts_and_hashes_in_one_pass(tmp_path):
+    import hashlib
+
+    path = tmp_path / "samples.jsonl"
+    payload = '{"text":"中文"}\n\n{"text":"last"}'.encode()
+    path.write_bytes(payload)
+    digest, count = tool._scan_online_source(path)
+    assert digest == hashlib.sha256(payload).hexdigest()
+    assert count == 2
 
 
 def test_reader_detects_same_size_payload_change_before_decoding(dataset):

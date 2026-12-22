@@ -403,6 +403,11 @@ also supports multiple local updates. Each local update and the drafter's
 target LM head use the same proximal actor snapshot. Draft training and
 publication run synchronously at the global-step boundary.
 
+V1 async support covers mainline `colocate_async` and `separate_async` only.
+The legacy `verl.experimental.one_step_off_policy` trainer uses the
+non-resuming `LLMServerClient` and has no partial-rollout adapter, so SpeCo
+does not support it.
+
 Abort/resume retains the verification steps for the delivered prefix, including
 when vLLM emits a terminal abort without a scheduler trace. An empty abort
 contributes no trace turn. A nonempty turn must match the returned tokens in

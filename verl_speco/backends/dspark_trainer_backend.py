@@ -116,6 +116,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
         verifier_norm: Optional[torch.nn.Module] = None,
         target_hidden_clip_value: Optional[float] = None,
         response_window_sampling: bool = False,
+        rolling_rollout_windows: bool = False,
     ):
         super().__init__(
             draft_model=draft_model,
@@ -135,7 +136,10 @@ class DSparkTrainingModel(DFlashTrainingModel):
             lk_loss_type=lk_loss_type,
             lk_hybrid_eta=lk_hybrid_eta,
         )
-        self.response_window_sampling = response_window_sampling
+        self.response_window_sampling = (
+            response_window_sampling or rolling_rollout_windows
+        )
+        self.rolling_rollout_windows = rolling_rollout_windows
         self.min_anchor_gap = self.block_size
         self.ce_loss_alpha = float(ce_loss_alpha)
         self.verifier_norm = (
@@ -281,6 +285,26 @@ class DSparkTrainingModel(DFlashTrainingModel):
             torch.where(relax, short, normal)
             for short, normal in zip(right_limits(gap), latest, strict=True)
         ]
+        if self.rolling_rollout_windows:
+            # Preserve the reference rollout's uniform draws over feasible anchors.
+            selected, active = [], []
+            lower = torch.zeros_like(gap)
+            for upper in reversed(latest):
+                eligible = (
+                    valid
+                    & (positions >= lower[:, None])
+                    & (positions <= upper[:, None])
+                )
+                has_anchor = eligible.any(dim=1)
+                scores = torch.rand(valid.shape, device=device).masked_fill(
+                    ~eligible, 2.0
+                )
+                anchor = positions[scores.argmin(dim=1)]
+                selected.append(torch.where(has_anchor, anchor, 0))
+                active.append(has_anchor)
+                lower = torch.where(has_anchor, anchor + gap, lower)
+            return torch.stack(selected, dim=1), torch.stack(active, dim=1)
+
         # Draw one target per stratum of the candidate span. Choosing the
         # nearest feasible anchor keeps the gap and reserves space for later anchors.
         first = torch.where(valid, positions, last_anchor + 1).amin(dim=1)
@@ -1007,7 +1031,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
     def forward(
         self,
         input_ids: torch.Tensor,
-        hidden_states_list: list[torch.Tensor],
+        hidden_states_list: torch.Tensor | list[torch.Tensor],
         loss_mask: torch.Tensor,
         lm_head_weight: torch.Tensor,
         target_last_hidden_states: Optional[torch.Tensor] = None,
@@ -1036,7 +1060,10 @@ class DSparkTrainingModel(DFlashTrainingModel):
         cp_prepared: bool = False,
         cp_group=None,
         cp_layout=None,
+        separate_lattice_loss: bool = False,
     ):
+        if separate_lattice_loss:
+            raise ValueError("Separate lattice loss is only supported by LiLiCorr")
         if preselected_selector_scale is not None:
             raise ValueError("Selector loss scaling is only supported by DFlash2")
         if specopd_batch is not None:
@@ -2304,6 +2331,9 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             response_window_sampling=bool(
                 training_cfg.get("dspark_response_window_sampling", False)
             ),
+            rolling_rollout_windows=bool(
+                training_cfg.get("collect_hidden_states_from_rollout", False)
+            ),
             distribution_loss_impl=str(
                 training_cfg.get("dspark_distribution_loss_impl", "auto")
             ),
@@ -2534,11 +2564,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
         if self.target_lm_head is None:
             raise ValueError("DSpark target_lm_head is not initialized")
 
-        draft_model = model.module if hasattr(model, "module") else model
         hidden_states = batch["hidden_states"]
-        num_context_layers = draft_model.draft_model.num_context_layers
-        per_layer_dim = hidden_states.shape[-1] // num_context_layers
-        hidden_states_list = list(hidden_states.split(per_layer_dim, dim=-1))
 
         target_norm_kwargs = {}
         if batch.get("last_hidden_state_norm") not in {
@@ -2630,7 +2656,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             )
         loss, accuracy, loss_pp, acc_pp, count_pp, diagnostics = model(
             input_ids=batch["input_ids"],
-            hidden_states_list=hidden_states_list,
+            hidden_states_list=hidden_states,
             loss_mask=batch["loss_mask"],
             lm_head_weight=self.target_lm_head.fc.weight,
             target_last_hidden_states=batch.get("target_last_hidden_states"),

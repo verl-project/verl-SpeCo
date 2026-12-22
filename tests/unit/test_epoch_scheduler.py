@@ -42,7 +42,7 @@ def test_shared_training_loop_uses_completed_epoch_progress_for_saving():
     assert eval(code, context)
 
 
-def test_step_checkpoint_at_unconfigured_epoch_boundary_keeps_step_name():
+def test_final_checkpoint_uses_completed_epoch_name_even_between_intervals():
     import ast
     from pathlib import Path
 
@@ -58,11 +58,12 @@ def test_step_checkpoint_at_unconfigured_epoch_boundary_keeps_step_name():
         for keyword in node.keywords if keyword.arg == "epoch"
     ]
     assert len(keywords) == 2
-    for value in keywords:
+    keywords.sort(key=lambda value: value.lineno)
+    for index, value in enumerate(keywords):
         code = compile(ast.Expression(value), str(path), "eval")
         context = {"save_interval_epochs": 2, "epoch_checkpoint_due": epoch_checkpoint_due,
                    "epoch_progress": {"epoch": 1, "epoch_batch": 4, "epoch_batches": 4}}
-        assert eval(code, context) is None
+        assert eval(code, context) == (None if index == 0 else 1)
         context["epoch_progress"]["epoch"] = 2
         assert eval(code, context) == 2
 
@@ -81,4 +82,15 @@ def test_epoch_checkpoint_configuration_rejected_outside_epoch_mode(interval):
         }
     )
     with pytest.raises(ValueError, match="save_interval_epochs"):
+        configure_epoch_pipeline(None, config, [])
+
+
+def test_step_and_epoch_checkpoint_intervals_cannot_both_be_enabled():
+    from omegaconf import OmegaConf
+    from verl_speco.trainer.scheduler.epoch_pipeline import configure_epoch_pipeline
+
+    config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"drafter": {"training": {
+        "num_epochs": 2, "save_interval_epochs": 1, "save_interval_steps": 100,
+    }}}}})
+    with pytest.raises(ValueError, match="save_interval_epochs and save_interval_steps"):
         configure_epoch_pipeline(None, config, [])

@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 import math
 import time
+import errno
 from concurrent.futures import Executor
 from dataclasses import asdict
 from functools import partial
@@ -363,12 +364,17 @@ def _prepare_standalone_cpu_batch(
 
 def _validate_reference_contracts(tags, feature_contract, store):
     algorithm = feature_contract.algorithm.upper()
-    if algorithm not in {"DSPARK", "DSV4_DSPARK", "DFLASH", "DFLASH2", "EAGLE3"} or (
-        feature_contract.use_logits
-    ):
+    if algorithm not in {
+        "DSPARK",
+        "DSV4_DSPARK",
+        "DFLASH",
+        "DFLASH2",
+        "LILICORR",
+        "EAGLE3",
+    } or (feature_contract.use_logits):
         raise ValueError(
-            "Reference prefetch supports DSPARK/DSV4_DSPARK/DFLASH/DFLASH2/EAGLE3 hidden "
-            "supervision only"
+            "Reference prefetch supports DSPARK/DSV4_DSPARK/DFLASH/DFLASH2/"
+            "LILICORR/EAGLE3 hidden supervision only"
         )
     if not feature_contract.require_full_alignment:
         raise ValueError("Reference prefetch requires full feature alignment")
@@ -378,6 +384,8 @@ def _validate_reference_contracts(tags, feature_contract, store):
         "DSV4_DSPARK": {"dflash_aux", "dflash_aux_plus_last"},
         "DFLASH": {"dflash_aux", "dflash_aux_plus_last"},
         "DFLASH2": {"dflash_aux"},
+        # LiLiCorr uses the same aux(+final) supervision as DFlash.
+        "LILICORR": {"dflash_aux", "dflash_aux_plus_last"},
         "EAGLE3": {"eagle3_aux_plus_last"},
     }
     if feature_contract.hidden_states_layout not in valid_layouts[algorithm]:
@@ -570,7 +578,7 @@ def prepare_owned_anchor_window(
         else FileHiddenStatesStore()
     )
     algorithm = _validate_reference_contracts([tag], feature_contract, store)
-    if algorithm not in {"DSPARK", "DFLASH2"}:
+    if algorithm not in {"DSPARK", "DFLASH2", "LILICORR"}:
         raise ValueError(
             "Owned anchor windows currently require the block training backend"
         )
@@ -691,6 +699,7 @@ def scan_owned_anchor_inputs(
     if _validate_reference_contracts([tag], feature_contract, store) not in {
         "DSPARK",
         "DFLASH2",
+        "LILICORR",
     }:
         raise ValueError(
             "Owned anchor scanning currently requires the block training backend"
@@ -1310,13 +1319,23 @@ def _prepare_chunk(tag, **options):
 def _recover_epoch_read(tag, operation):
     if "epoch_context_limit" not in tag or tag.get("sample_unavailable"):
         return operation()
-    from safetensors import SafetensorError
-
     retries = int(tag.get("epoch_feature_recovery", {}).get("retries", 2))
     for attempt in range(retries + 1):
         try:
             return operation()
-        except (OSError, ValueError, RuntimeError, SafetensorError) as exc:
+        except OSError as exc:
+            if not isinstance(
+                exc, (TimeoutError, ConnectionError, InterruptedError, BlockingIOError)
+            ) and exc.errno not in {
+                errno.EAGAIN,
+                errno.EINTR,
+                errno.ETIMEDOUT,
+                errno.ESTALE,
+                errno.ECONNRESET,
+                errno.ECONNABORTED,
+                errno.ECONNREFUSED,
+            }:
+                raise
             logger.warning(
                 "Epoch capture read failed sample_id=%s sequence_no=%s attempt=%s/%s error=%s",
                 tag.get("sample_id"),

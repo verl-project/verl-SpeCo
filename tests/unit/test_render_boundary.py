@@ -27,6 +27,8 @@ import pytest
 
 from verl_speco.data.render_boundary import (
     BoundaryUnstableError,
+    RenderRequestError,
+    RenderRouteError,
     boundary_from_renders,
     common_prefix_len,
     render_conversation,
@@ -131,6 +133,134 @@ def test_render_conversation_client_missing_token_ids(monkeypatch) -> None:
         lambda url, body, timeout: {"error": "bad"},
     )
     with pytest.raises(ValueError, match="missing 'token_ids'"):
+        render_conversation(
+            "http://localhost:8000",
+            [{"role": "user", "content": "hi"}],
+            add_generation_prompt=False,
+        )
+
+
+@pytest.mark.parametrize("status_code", [401, 403, 404, 405])
+def test_render_route_errors_are_not_silently_rewritten(
+    monkeypatch, status_code
+) -> None:
+    import urllib.error
+
+    def fake_urlopen(request, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url,
+            status_code,
+            "route missing",
+            hdrs=None,
+            fp=BytesIO(b"no such route"),
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    with pytest.raises(RenderRouteError, match="route is unusable"):
+        render_conversation(
+            "http://localhost:8000",
+            [{"role": "user", "content": "hi"}],
+            add_generation_prompt=False,
+        )
+
+
+def test_render_bad_request_max_tokens_is_a_route_error(monkeypatch) -> None:
+    import urllib.error
+
+    def fake_urlopen(request, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url,
+            400,
+            "bad request",
+            hdrs=None,
+            fp=BytesIO(b"max_tokens must be at least 1"),
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    with pytest.raises(RenderRouteError, match="route is unusable"):
+        render_conversation(
+            "http://localhost:8000",
+            [{"role": "user", "content": "hi"}],
+            add_generation_prompt=False,
+        )
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        b"max_tokens must be at least 1",
+        b"max_tokens must be >= 1",
+        b"max_tokens must be >=1",
+        b"MAX_TOKENS   must be positive",
+        b"max_tokens must be greater than 0",
+        b'{"error":{"message":"max_tokens must be at least 1"}}',
+    ],
+)
+def test_render_max_tokens_error_variants_are_route_errors(monkeypatch, detail) -> None:
+    import urllib.error
+
+    def fake_urlopen(request, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url,
+            400,
+            "bad request",
+            hdrs=None,
+            fp=BytesIO(detail),
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    with pytest.raises(RenderRouteError, match="route is unusable"):
+        render_conversation(
+            "http://localhost:8000",
+            [{"role": "user", "content": "hi"}],
+            add_generation_prompt=False,
+        )
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        b"temperature must be at least 1; max_tokens is valid",
+        b"max_tokens is valid; temperature must be at least 1",
+        b"max_tokens must be at least 10",
+    ],
+)
+def test_unrelated_max_tokens_text_is_a_request_error(monkeypatch, detail) -> None:
+    import urllib.error
+
+    def fake_urlopen(request, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url,
+            400,
+            "bad request",
+            hdrs=None,
+            fp=BytesIO(detail),
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    with pytest.raises(RenderRequestError, match="rejected request"):
+        render_conversation(
+            "http://localhost:8000",
+            [{"role": "user", "content": "hi"}],
+            add_generation_prompt=False,
+        )
+
+
+@pytest.mark.parametrize("status_code", [400, 422])
+def test_render_request_errors_are_not_route_errors(monkeypatch, status_code) -> None:
+    import urllib.error
+
+    def fake_urlopen(request, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url,
+            status_code,
+            "bad request",
+            hdrs=None,
+            fp=BytesIO(b"invalid message or tool schema"),
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    with pytest.raises(RenderRequestError, match="rejected request"):
         render_conversation(
             "http://localhost:8000",
             [{"role": "user", "content": "hi"}],
