@@ -29,7 +29,7 @@ def test_task_runner_rejects_reserved_rar_before_backend_setup(backend, planner)
                     "name": backend,
                     "drafter": {
                         "training": {
-                            "verify_trace": {"mode": "rar", "anchor_planner": planner}
+                            "rollout_feedback": {"mode": "rar", "anchor_planner": planner}
                         }
                     },
                 }

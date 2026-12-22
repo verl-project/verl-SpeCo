@@ -153,7 +153,7 @@ def test_standalone_objective_examples_launch_experiment_settings(
     assert assignments[prefix + "collect_interval_steps"] == "2"
     assert assignments[prefix + "training_interval_steps"] == "2"
     assert assignments[prefix + "step"] == "10"
-    assert assignments[prefix + "verify_trace.mode"] == ("opd" if method == "opd" else "off")
+    assert assignments[prefix + "rollout_feedback.mode"] == ("opd" if method == "opd" else "off")
     if method == "vat":
         assert assignments[prefix + f"{backend}_per_position_loss_weight"] == "vat"
         assert assignments[prefix + "vat.accept_mode"] == "greedy"

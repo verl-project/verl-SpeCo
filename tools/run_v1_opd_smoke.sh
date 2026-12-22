@@ -15,19 +15,18 @@ extra=()
 if [[ $mode == draft-opd ]]; then
   extra+=(
     actor_rollout_ref.model.use_remove_padding=true
-    actor_rollout_ref.rollout.drafter.training.verify_trace.mode=opd
-    actor_rollout_ref.rollout.drafter.training.verify_trace.capture=true
-    actor_rollout_ref.rollout.drafter.training.verify_trace.opd.loss=e2e_tv
+    actor_rollout_ref.rollout.drafter.training.rollout_feedback.mode=opd
+    actor_rollout_ref.rollout.drafter.training.rollout_feedback.capture=true
+    actor_rollout_ref.rollout.drafter.training.rollout_feedback.opd.loss=e2e_tv
   )
 elif [[ $mode == specopd ]]; then
   extra+=(
-    actor_rollout_ref.rollout.drafter.training.verify_trace.mode=off
-    actor_rollout_ref.rollout.drafter.training.specopd.enable=true
-    actor_rollout_ref.rollout.drafter.training.specopd.objective=tv
-    actor_rollout_ref.rollout.drafter.training.specopd.anchor_count=32
-    actor_rollout_ref.rollout.drafter.training.specopd.microbatch_trajectories=1
-    actor_rollout_ref.rollout.drafter.training.specopd.training_microbatch_trajectories=1
-    actor_rollout_ref.rollout.drafter.training.specopd.max_collect_samples_per_step=4
+    actor_rollout_ref.rollout.drafter.training.rollout_feedback.mode=specopd
+    actor_rollout_ref.rollout.drafter.training.rollout_feedback.specopd.objective=tv
+    actor_rollout_ref.rollout.drafter.training.rollout_feedback.specopd.anchor_count=32
+    actor_rollout_ref.rollout.drafter.training.rollout_feedback.specopd.microbatch_trajectories=1
+    actor_rollout_ref.rollout.drafter.training.rollout_feedback.specopd.training_microbatch_trajectories=1
+    actor_rollout_ref.rollout.drafter.training.rollout_feedback.specopd.max_collect_samples_per_step=4
   )
 else exit 2; fi
 bash "$BASE_SCRIPT" \

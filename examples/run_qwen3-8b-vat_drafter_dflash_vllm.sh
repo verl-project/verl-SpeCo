@@ -110,6 +110,6 @@ PYTHONUNBUFFERED=1 python3 -m verl_speco.main \
     actor_rollout_ref.rollout.drafter.training.dflash_per_position_loss_weight=vat \
     actor_rollout_ref.rollout.drafter.training.vat.accept_mode=greedy \
     actor_rollout_ref.rollout.drafter.training.vat.self_cov_weight=0.0 \
-    actor_rollout_ref.rollout.drafter.training.verify_trace.mode=off \
-    actor_rollout_ref.rollout.drafter.training.verify_trace.capture=false \
+    actor_rollout_ref.rollout.drafter.training.rollout_feedback.mode=off \
+    actor_rollout_ref.rollout.drafter.training.rollout_feedback.capture=false \
     "$@"

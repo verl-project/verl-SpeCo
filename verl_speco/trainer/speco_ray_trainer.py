@@ -5428,9 +5428,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             .strip()
             .upper()
         )
-        from verl_speco.verify_trace_config import resolve_verify_trace_config
+        from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
 
-        vtc = resolve_verify_trace_config(training_cfg)
+        feedback = resolve_rollout_feedback_config(training_cfg)
         prefix_window = None
         prefix_rows = int(training_cfg.get("oldlogprob_prefix_context_rows", 0))
         if prefix_rows:
@@ -5447,7 +5447,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             if (
                 algorithm != "DSPARK"
                 or not training_cfg.get("dspark_response_window_sampling", False)
-                or vtc.needs_trace
+                or feedback.needs_trace
                 or training_cfg.get("use_logits", False)
                 or not 0 < prefix_rows <= DSPARK_RESPONSE_WINDOW_CONTEXT_TOKENS
                 or not 0 < block_size <= response_rows
@@ -5488,7 +5488,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             (
                 axis,
                 non_tensor[f"_speco_opd_{axis}_lag"],
-                getattr(vtc, f"max_{axis}_staleness"),
+                getattr(feedback, f"max_{axis}_staleness"),
             )
             for axis in ("policy", "drafter")
             if f"_speco_opd_{axis}_lag" in non_tensor
@@ -5513,7 +5513,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 )
                 response_len = assistant.numel()
                 prefix_offsets = prefix_window.offsets(assistant, block_size)
-            elif vtc.overrides_loss_mask:
+            elif feedback.overrides_loss_mask:
                 response_len = int(
                     attention_mask[batch_idx, prompt_width:].detach().sum().item()
                 )
@@ -6104,10 +6104,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 payload_bytes += _speco_ref_meta_nbytes(ref_meta)
             owner = int(owner_rank[batch_idx].item())
             prompt_mask = attention_mask[batch_idx, : prompts.size(1)].bool()
-            from verl_speco.verify_trace_config import resolve_verify_trace_config
+            from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
 
-            vtc = resolve_verify_trace_config(self._speco_drafter_training_config())
-            if vtc.overrides_loss_mask:
+            feedback = resolve_rollout_feedback_config(self._speco_drafter_training_config())
+            if feedback.overrides_loss_mask:
                 response_mask = attention_mask[
                     batch_idx, prompts.size(1) : prompts.size(1) + responses.size(1)
                 ].bool()
@@ -6171,21 +6171,21 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             }
             if sample_loss_mask is not None:
                 sample["speco_window_loss_mask"] = sample_loss_mask.unsqueeze(0)
-            if vtc.needs_trace:
+            if feedback.needs_trace:
                 traces = batch.non_tensor_batch.get(TRACE_KEY)
                 if traces is None or traces[batch_idx] is None:
                     request_id = (
                         request_ids[batch_idx] if request_ids is not None else None
                     )
                     raise ValueError(
-                        f"{vtc.label} verification trace missing at old-logprob collection "
+                        f"{feedback.label} verification trace missing at old-logprob collection "
                         f"before worker dispatch: step={self.global_steps}, "
                         f"batch_idx={batch_idx}, request_id={request_id}, "
                         f"trace_column_present={traces is not None}. "
                         "Check vLLM scheduler capture and agent-loop trace transport."
                     )
                 sample[TRACE_KEY] = traces[batch_idx]
-            if vtc.overrides_loss_mask:
+            if feedback.overrides_loss_mask:
                 sample["response_mask"] = (
                     response_mask_tensor[batch_idx][response_mask][:response_len]
                     .detach()

@@ -33,9 +33,9 @@ from verl_speco.integration.specopd_protocol import (
     TRACE_KEY as SPECOPD_TRACE_KEY,
 )
 from verl_speco.specopd_config import spec_opd_enabled
-from verl_speco.verify_trace_config import (
-    resolve_verify_trace_config,
-    validate_verify_trace_config,
+from verl_speco.rollout_feedback_config import (
+    resolve_rollout_feedback_config,
+    validate_rollout_feedback_config,
 )
 import os
 import sys
@@ -1422,7 +1422,7 @@ def _env_verify_trace_capture() -> bool:
     drafter = _load_env_drafter_config()
     cached, capture = _ENV_VERIFY_TRACE_CAPTURE
     if cached is not drafter:
-        capture = resolve_verify_trace_config(drafter.get("training", {})).capture
+        capture = resolve_rollout_feedback_config(drafter.get("training", {})).capture
         _ENV_VERIFY_TRACE_CAPTURE = (drafter, capture)
     return capture
 
@@ -1476,7 +1476,7 @@ def _ensure_vllm_server_drafter_env(
             candidate_scheduler = (candidate.get("training") or {}).get("scheduler")
             if candidate_scheduler:
                 resolved["training"]["scheduler"] = candidate_scheduler
-        for key in ("verify_trace", "drafter_opd"):
+        for key in ("rollout_feedback", "drafter_opd", "specopd"):
             if key in embedded_training:
                 resolved = dict(resolved)
                 resolved["training"] = dict(resolved.get("training", {}))
@@ -5641,7 +5641,7 @@ def configure_vllm_runtime_from_config(config: Any) -> dict[str, Any]:
         return {}
     drafter_cfg = _drafter_config_from_config(config)
     enabled = bool(drafter_cfg.get("enable"))
-    validate_verify_trace_config(
+    validate_rollout_feedback_config(
         {
             "actor_rollout_ref": {"rollout": {"drafter": drafter_cfg}},
             "trainer": {"device": _get_nested(config, ("trainer", "device"), "cuda")},

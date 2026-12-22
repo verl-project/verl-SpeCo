@@ -430,15 +430,15 @@ async def _speco_worker_run_agent_loop(
 def _speco_merge_agent_loop_traces(worker, output):
     from verl_speco.integration.verify_trace import merge_turn_traces_for_outputs
 
-    from verl_speco.verify_trace_config import (
-        resolve_verify_trace_config,
-        verify_trace_training_config,
+    from verl_speco.rollout_feedback_config import (
+        resolve_rollout_feedback_config,
+        rollout_feedback_training_config,
     )
 
-    vtc = resolve_verify_trace_config(
-        verify_trace_training_config(getattr(worker, "config", {}))
+    feedback = resolve_rollout_feedback_config(
+        rollout_feedback_training_config(getattr(worker, "config", {}))
     )
-    merge_turn_traces_for_outputs(output, opd_enabled=vtc.needs_trace)
+    merge_turn_traces_for_outputs(output, opd_enabled=feedback.needs_trace)
 
 
 async def _speco_worker_agent_loop_postprocess(self, output, validate, **kwargs):
@@ -667,7 +667,7 @@ def _configure_speco_agent_loop_manager_instance(manager: Any, worker_cls: Any) 
         or not (
             capture_enabled
             or has_native_worker
-            or (training or {}).get("verify_trace")
+            or (training or {}).get("rollout_feedback")
             or (training or {}).get("drafter_opd")
         )
     ):

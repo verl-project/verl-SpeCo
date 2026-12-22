@@ -16,7 +16,7 @@
 import math
 from dataclasses import dataclass, fields
 
-from verl_speco.verify_trace_config import resolve_verify_trace_config
+from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
 
 
 @dataclass(frozen=True)
@@ -70,13 +70,14 @@ class SpecOPDConfig:
     def from_training(
         cls, training, *, algorithm="", verify_tokens=None, rollout_temperature=None
     ):
-        options = dict(training.get("specopd", {}) or {})
+        feedback = resolve_rollout_feedback_config(training)
+        options = dict(feedback.specopd)
         aliases = ("actor_temperature", "proposal_temperature", "target_temperature")
         temperatures = [options.pop(name, None) for name in aliases]
         unknown = options.keys() - ({f.name for f in fields(cls)} - {"temperature"})
         if unknown:
             raise ValueError(f"unknown SpecOPD options: {sorted(unknown)}")
-        enabled = spec_opd_enabled(training)
+        enabled = feedback.mode == "specopd"
         if enabled:
             algorithm = algorithm.lower()
             temperature = (
@@ -92,14 +93,15 @@ class SpecOPDConfig:
                 )
             options["temperature"] = temperature
             anchors = options.get("anchor_count", cls.anchor_count)
-            if anchors is None:
+            if anchors == "auto":
                 anchors = training.get(f"{algorithm}_num_anchors")
                 if anchors not in (32, 64):
                     raise ValueError(
-                        f"SpecOPD anchor_count=null requires {algorithm}_num_anchors=32 or 64"
+                        f"SpecOPD anchor_count=auto requires {algorithm}_num_anchors=32 or 64"
                     )
             if type(anchors) is not int or anchors not in (0, 32, 64):
                 raise ValueError("SpecOPD anchor_count must be 0 (legacy), 32 or 64")
+            options["anchor_count"] = anchors
             trunk_slots = anchors // 4 if anchors else cls.random_anchor_count
             branches = options.get("max_branches_per_request")
             if branches is None:
@@ -119,9 +121,7 @@ class SpecOPDConfig:
                     or cls.window_response_tokens
                 ),
                 "random_max_offset": training.get("hidden_state_random_max_offset"),
-                "first_reject_weight": resolve_verify_trace_config(
-                    training
-                ).first_reject_weight,
+                "first_reject_weight": feedback.first_reject_weight,
                 "random_anchor_count": trunk_slots,
                 "random_position_decay_gamma": training.get(
                     f"{algorithm}_loss_decay_gamma"
@@ -228,7 +228,7 @@ def specopd_training_config(config):
 
 
 def spec_opd_enabled(training):
-    return (training.get("specopd") or {}).get("enable", False)
+    return resolve_rollout_feedback_config(training).mode == "specopd"
 
 
 def specopd_loss_weights(training, algorithm):
@@ -255,8 +255,6 @@ def validate_specopd_config(config):
     spec = SpecOPDConfig.from_drafter(drafter, rollout_temperature=temperature)
     if not spec.enable:
         return spec
-    if resolve_verify_trace_config(training).enabled:
-        raise ValueError("Enable only one of SpecOPD and verify_trace (Draft-OPD/RAR)")
     if (
         str(training.get("dspark_per_position_loss_weight", "")).strip().lower()
         == "vat"

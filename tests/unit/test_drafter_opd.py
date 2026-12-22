@@ -11,7 +11,7 @@ from verl_speco.backends.drafter_opd import (
     plan_trace_anchors,
     preprocess_trace,
 )
-from verl_speco.verify_trace_config import resolve_verify_trace_config
+from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
 from verl_speco.integration.verify_trace import (
     TRACE_KEY,
     TURN_TRACES,
@@ -26,9 +26,9 @@ from verl_speco.integration.verify_trace import (
 
 
 def opd_config(**options):
-    opd = {key: options.pop(key) for key in ("loss", "first_reject_weight", "chunk_size") if key in options}
-    return resolve_verify_trace_config(
-        {"verify_trace": {"mode": "opd", "capture": True, **options, "opd": opd}}
+    opd = {key: options.pop(key) for key in ("loss", "chunk_size") if key in options}
+    return resolve_rollout_feedback_config(
+        {"rollout_feedback": {"mode": "opd", "capture": True, **options, "opd": opd}}
     )
 
 

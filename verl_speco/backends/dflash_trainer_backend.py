@@ -47,7 +47,7 @@ from verl_speco.models.dflash import (
 from verl_speco.models.dflash.flex_attention import compile_friendly_create_block_mask
 from verl_speco.models.target.target_head import TargetHead
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
-from verl_speco.verify_trace_config import resolve_verify_trace_config
+from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
 
 
 logger = logging.getLogger(__name__)
@@ -361,7 +361,7 @@ class DFlashTrainingModel(nn.Module):
         target_hidden_clip_value: float | None = None,
         vat_config: dict | None = None,
         vat_layout: str = "dflash",
-        verify_trace_config=None,
+        rollout_feedback_config=None,
     ):
         super().__init__()
         self.verifier_norm = (
@@ -411,11 +411,11 @@ class DFlashTrainingModel(nn.Module):
             )
         self._tensor_template_cache: dict[tuple, torch.Tensor] = {}
         self.opd_objective = None
-        if verify_trace_config is not None and verify_trace_config.mode == "opd":
+        if rollout_feedback_config is not None and rollout_feedback_config.mode == "opd":
             from verl_speco.backends.drafter_opd import DraftOPDObjective
 
             self.opd_objective = DraftOPDObjective(
-                verify_trace_config,
+                rollout_feedback_config,
                 layout=vat_layout,
                 loss_mode=self.loss_mode,
                 per_position_loss_weight=self.per_position_loss_weight,
@@ -1826,7 +1826,7 @@ class DFlashTrainerBackend:
                 training_cfg.get("dflash_per_position_loss_weight", "fixed_exp_decay")
             ),
             vat_config=training_cfg.get("vat", {}),
-            verify_trace_config=resolve_verify_trace_config(training_cfg),
+            rollout_feedback_config=resolve_rollout_feedback_config(training_cfg),
             dpace_alpha=float(training_cfg.get("dflash_dpace_alpha", 0.5)),
             lk_temperature=float(training_cfg.get("lk_temperature", 1.0)),
             lk_loss_type=str(training_cfg.get("dflash_lk_loss_type", "alpha")),
@@ -1894,8 +1894,8 @@ class DFlashTrainerBackend:
         )
         expected_hidden_dim = h_dim * num_context_layers
 
-        vtc = resolve_verify_trace_config(self.config.rollout.drafter.training)
-        if vtc.needs_trace:
+        feedback = resolve_rollout_feedback_config(self.config.rollout.drafter.training)
+        if feedback.needs_trace:
             res["opd_trace"] = []
         for item in items:
             layout = item.get("hidden_states_layout")
@@ -1966,7 +1966,7 @@ class DFlashTrainerBackend:
             else:
                 start, end = max(0, ids.size(0) - max_window), ids.size(0)
 
-            if vtc.needs_trace:
+            if feedback.needs_trace:
                 from verl_speco.backends.drafter_opd import preprocess_trace
 
                 res["opd_trace"].append(
@@ -1982,7 +1982,7 @@ class DFlashTrainerBackend:
                         )
                         - 1,
                         device=device,
-                        allow_missing=vtc.trace_optional,
+                        allow_missing=feedback.trace_optional,
                     )
                 )
             # ``ids`` / ``item_loss_mask`` carry the (optional) trailing label

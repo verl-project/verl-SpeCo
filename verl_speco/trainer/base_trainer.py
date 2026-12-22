@@ -62,7 +62,7 @@ from verl_speco.integration.oldlogprob_layer_ids import (
 )
 
 from verl_speco.integration.verify_trace import TRACE_KEY
-from verl_speco.verify_trace_config import resolve_verify_trace_config
+from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -894,10 +894,10 @@ class DrafterBaseTrainer:
             self.training_group_world_size > 1
             and self.ulysses_sequence_parallel_size > 1
         )
-        vtc = resolve_verify_trace_config(training_cfg)
-        if self.use_ulysses_sp and vtc.enabled:
+        feedback = resolve_rollout_feedback_config(training_cfg)
+        if self.use_ulysses_sp and feedback.uses_verify_trace:
             raise ValueError(
-                f"{vtc.label} does not support Ulysses sequence parallelism > 1"
+                f"{feedback.label} does not support Ulysses sequence parallelism > 1"
             )
         setattr(self.backend, "use_ulysses_sp", self.use_ulysses_sp)
         self.use_native_dp_sp = (
@@ -7507,10 +7507,10 @@ class DrafterBaseTrainer:
         from verl_speco.integration.verify_trace import TRACE_KEY, trace_staleness
 
         from verl_speco.trainer.speco_ray_trainer import _get_nested
-        from verl_speco.verify_trace_config import resolve_verify_trace_config
+        from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
 
         target = max(0, int(self.current_rl_step) - 1)
-        vtc = resolve_verify_trace_config(
+        feedback = resolve_rollout_feedback_config(
             _get_nested(self.config, ("rollout", "drafter", "training"), {})
         )
         eligible = []
@@ -7551,8 +7551,8 @@ class DrafterBaseTrainer:
                     f"request_id={item.get('request_id', item.get('_speco_vllm_request_id'))}: {exc}"
                 ) from exc
             if (
-                policy_lag <= vtc.max_policy_staleness
-                and drafter_lag <= vtc.max_drafter_staleness
+                policy_lag <= feedback.max_policy_staleness
+                and drafter_lag <= feedback.max_drafter_staleness
             ):
                 eligible.append(item)
                 count("replay_eligible")

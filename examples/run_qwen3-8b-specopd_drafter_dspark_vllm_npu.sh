@@ -152,15 +152,15 @@ PYTHONUNBUFFERED=1 python3 -m verl_speco.main --config-name=speco_v1_trainer \
     actor_rollout_ref.actor.use_torch_compile=true \
     actor_rollout_ref.rollout.drafter.training.packing.enable=false \
     actor_rollout_ref.rollout.drafter.training.scheduler.execution.strategy=sync \
-    actor_rollout_ref.rollout.drafter.training.specopd.enable=true \
-    actor_rollout_ref.rollout.drafter.training.specopd.objective=tv \
-    actor_rollout_ref.rollout.drafter.training.specopd.anchor_count=null \
-    actor_rollout_ref.rollout.drafter.training.specopd.max_collect_samples_per_step=80 \
-    actor_rollout_ref.rollout.drafter.training.specopd.microbatch_trajectories=1 \
-    actor_rollout_ref.rollout.drafter.training.specopd.training_microbatch_trajectories=10 \
-    actor_rollout_ref.rollout.drafter.training.specopd.training_input_cache_mib=320 \
-    actor_rollout_ref.rollout.drafter.training.specopd.scoring_token_budget=9216 \
-    actor_rollout_ref.rollout.drafter.training.specopd.max_dense_mask_elements=84934656 \
+    actor_rollout_ref.rollout.drafter.training.rollout_feedback.mode=specopd \
+    actor_rollout_ref.rollout.drafter.training.rollout_feedback.specopd.objective=tv \
+    actor_rollout_ref.rollout.drafter.training.rollout_feedback.specopd.anchor_count=auto \
+    actor_rollout_ref.rollout.drafter.training.rollout_feedback.specopd.max_collect_samples_per_step=80 \
+    actor_rollout_ref.rollout.drafter.training.rollout_feedback.specopd.microbatch_trajectories=1 \
+    actor_rollout_ref.rollout.drafter.training.rollout_feedback.specopd.training_microbatch_trajectories=10 \
+    actor_rollout_ref.rollout.drafter.training.rollout_feedback.specopd.training_input_cache_mib=320 \
+    actor_rollout_ref.rollout.drafter.training.rollout_feedback.specopd.scoring_token_budget=9216 \
+    actor_rollout_ref.rollout.drafter.training.rollout_feedback.specopd.max_dense_mask_elements=84934656 \
     actor_rollout_ref.rollout.drafter.vllm.acceptance_sidecar_enabled=false \
     "++ray_kwargs.ray_init.runtime_env.env_vars.VERL_SPECO_REQUEST_ACCEPT_LEN_HIST_LOG_PATH=''" \
     "$@"

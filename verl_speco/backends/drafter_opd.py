@@ -131,7 +131,7 @@ class DraftOPDObjective(nn.Module):
     def __init__(
         self, config, *, layout, loss_mode, per_position_loss_weight, temperature=1.0
     ):
-        """``config`` is a resolved ``VerifyTraceConfig`` with ``mode=opd``."""
+        """``config`` is a resolved ``RolloutFeedbackConfig`` with ``mode=opd``."""
         super().__init__()
         self.layout = layout
         self.temperature = float(temperature)

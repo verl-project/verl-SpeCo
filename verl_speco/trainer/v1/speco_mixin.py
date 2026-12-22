@@ -39,9 +39,9 @@ from verl_speco.rl_insight_bridge import trace_state as _rl_insight_trace_state
 
 from verl_speco.integration.specopd_protocol import PROPOSAL_KEY
 from verl_speco.integration.verify_trace import TRACE_KEY
-from verl_speco.verify_trace_config import (
-    resolve_verify_trace_config,
-    verify_trace_training_config,
+from verl_speco.rollout_feedback_config import (
+    resolve_rollout_feedback_config,
+    rollout_feedback_training_config,
 )
 
 logger = logging.getLogger(__name__)
@@ -883,19 +883,19 @@ class SpecoV1Mixin(V1BubbleMixin):
         )
 
     def _speco_v1_opd_config(self):
-        """Resolved ``verify_trace`` config when a trace objective is on, else None."""
+        """Resolved ``rollout_feedback`` config when a trace objective is on, else None."""
         config = getattr(self, "config", None)
         if config is None:
             return None
-        vtc = resolve_verify_trace_config(verify_trace_training_config(config))
-        return vtc if vtc.enabled else None
+        feedback = resolve_rollout_feedback_config(rollout_feedback_training_config(config))
+        return feedback if feedback.uses_verify_trace else None
 
     @staticmethod
     def _speco_validate_v1_drafter_opd_config(config) -> None:
         drafter = config.actor_rollout_ref.rollout.get("drafter", {}) or {}
         training = drafter.get("training", {}) or {}
-        vtc = resolve_verify_trace_config(training)
-        if not vtc.enabled:
+        feedback = resolve_rollout_feedback_config(training)
+        if not feedback.uses_verify_trace:
             return
         import math
 
@@ -903,12 +903,8 @@ class SpecoV1Mixin(V1BubbleMixin):
 
         def require(condition, setting):
             if not condition:
-                raise ValueError(f"V1 {vtc.label} requires {setting}")
+                raise ValueError(f"V1 {feedback.label} requires {setting}")
 
-        require(
-            not (training.get("specopd") or {}).get("enable", False),
-            "specopd.enable=false (enable only one of SpecOPD and verify_trace)",
-        )
         require(not training.get("use_logits", False), "use_logits=false")
         require(
             resolve_oldlogprob_window_train_rows(training) > 0,
@@ -924,12 +920,12 @@ class SpecoV1Mixin(V1BubbleMixin):
             drafter.get("enable_drafter_training", False),
             "enable_drafter_training=true",
         )
-        require(vtc.capture, "verify_trace.capture=true")
+        require(feedback.capture, "rollout_feedback.capture=true")
         algorithm = str(drafter.get("speculative_algorithm", "")).upper()
         require(
             algorithm in {"DFLASH", "DSPARK"}, "speculative_algorithm=DFLASH or DSPARK"
         )
-        if vtc.mode == "opd":
+        if feedback.mode == "opd":
             require(
                 str(training.get(f"{algorithm.lower()}_loss_mode", "full_vocab"))
                 == "full_vocab",
@@ -978,7 +974,7 @@ class SpecoV1Mixin(V1BubbleMixin):
         require(local_updates > 0, f"trainer.v1.{mode}.parameter_sync_step >= 1")
         if mode != "separate_async":
             require(local_updates == 1, f"trainer.v1.{mode}.parameter_sync_step=1")
-        if vtc.max_drafter_staleness == 0:
+        if feedback.max_drafter_staleness == 0:
             publish_period = int(cast(Any, schedule.publish_interval_steps or 0))
             train_period = schedule.training_interval_steps
             train_period = 1 if train_period is None else int(cast(Any, train_period))

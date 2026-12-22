@@ -107,23 +107,23 @@ def commands(args):
             ]
         if arm == "draft_opd":
             overrides += [
-                TRAINING + "verify_trace.mode=opd",
-                TRAINING + "verify_trace.capture=true",
-                TRAINING + "verify_trace.anchor_planner=mixed",
-                TRAINING + "verify_trace.random_anchor_ratio=0.25",
-                TRAINING + "verify_trace.opd.loss=e2e_tv",
+                TRAINING + "rollout_feedback.mode=opd",
+                TRAINING + "rollout_feedback.capture=true",
+                TRAINING + "rollout_feedback.anchor_planner=mixed",
+                TRAINING + "rollout_feedback.random_anchor_ratio=0.25",
+                TRAINING + "rollout_feedback.opd.loss=e2e_tv",
             ]
             if mode != "sync":
                 overrides += [
                     TRAINING
-                    + f"verify_trace.max_policy_staleness={args.max_policy_staleness}",
+                    + f"rollout_feedback.max_policy_staleness={args.max_policy_staleness}",
                     TRAINING
-                    + f"verify_trace.max_drafter_staleness={args.max_drafter_staleness}",
+                    + f"rollout_feedback.max_drafter_staleness={args.max_drafter_staleness}",
                 ]
         else:
             overrides += [
-                TRAINING + "verify_trace.mode=off",
-                TRAINING + "verify_trace.capture=false",
+                TRAINING + "rollout_feedback.mode=off",
+                TRAINING + "rollout_feedback.capture=false",
             ]
         overrides += [
             f"trainer.experiment_name=v1_{mode}_{args.backend}_{arm}",
@@ -147,10 +147,10 @@ def configuration_summary(config, backend):
     training = rollout["drafter"]["training"]
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
-    from verl_speco.verify_trace_config import resolve_verify_trace_config
+    from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
 
-    vtc = resolve_verify_trace_config(training)
-    opd = vtc.mode == "opd"
+    feedback = resolve_rollout_feedback_config(training)
+    opd = feedback.mode == "opd"
     return {
         "model": actor["model"]["path"],
         "drafter": rollout["drafter"]["model_path"],
@@ -161,10 +161,10 @@ def configuration_summary(config, backend):
             for key, value in training.items()
             if key.startswith(backend + "_") and key.endswith("_loss_alpha")
         },
-        "verify_trace": dataclasses.asdict(vtc),
+        "rollout_feedback": dataclasses.asdict(feedback),
         "anchors": {
-            "planner": vtc.anchor_planner if opd else "random",
-            "random_ratio": vtc.random_anchor_ratio if opd else 1.0,
+            "planner": feedback.anchor_planner if opd else "random",
+            "random_ratio": feedback.random_anchor_ratio if opd else 1.0,
             "count": training.get(f"{backend}_num_anchors"),
         },
         "resources": {

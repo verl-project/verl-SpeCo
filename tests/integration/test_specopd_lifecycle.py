@@ -14,6 +14,7 @@
 """Lifecycle/transport contracts without a live Ray/vLLM cluster."""
 
 import asyncio
+import json
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -118,12 +119,14 @@ def test_vllm_scheduler_to_final_output_channel(monkeypatch, async_scheduling, c
     assert not getattr(scheduler, "_specopd_schedules", {})
 
 
+@pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("enabled,async_scheduling,v2", [
     (True, True, False), (True, True, True), (True, False, False), (False, True, False),
 ])
-def test_startup_checks_effective_runner_before_scheduling(monkeypatch, enabled, async_scheduling, v2):
-    monkeypatch.setenv(vllm_runtime.SPECO_DRAFTER_CONFIG_ENV,
-                       '{"training":{"specopd":{"enable":' + str(enabled).lower() + '}}}')
+def test_startup_checks_effective_runner_before_scheduling(monkeypatch, enabled, async_scheduling, v2, legacy):
+    training = ({"specopd": {"enable": enabled}} if legacy else
+                {"rollout_feedback": {"mode": "specopd" if enabled else "off"}})
+    monkeypatch.setenv(vllm_runtime.SPECO_DRAFTER_CONFIG_ENV, json.dumps({"training": training}))
     calls = []
 
     class Scheduler:

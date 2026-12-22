@@ -91,7 +91,7 @@ def capture(script, extra=()):
 def test_new_v1_launch_composes(backend):
     cfg = capture(ROOT / f"examples/run_qwen3-8b-opd_v1_drafter_{backend}_vllm.sh")
     assert cfg.trainer.use_v1 and cfg.transfer_queue.enable
-    assert cfg.actor_rollout_ref.rollout.drafter.training.verify_trace.mode == "opd"
+    assert cfg.actor_rollout_ref.rollout.drafter.training.rollout_feedback.mode == "opd"
     assert cfg.trainer.v1.sync.parameter_sync_step == 1
 
 
@@ -122,8 +122,8 @@ def test_comparison_reuses_examples_and_composes_both_arms(tmp_path, backend, ma
     first, second = configs.values()
     assert first.data == second.data
     assert first.actor_rollout_ref.actor == second.actor_rollout_ref.actor
-    assert first.actor_rollout_ref.rollout.drafter.training.verify_trace.mode == "off"
-    assert second.actor_rollout_ref.rollout.drafter.training.verify_trace.mode == "opd"
+    assert first.actor_rollout_ref.rollout.drafter.training.rollout_feedback.mode == "off"
+    assert second.actor_rollout_ref.rollout.drafter.training.rollout_feedback.mode == "opd"
     assert first.trainer.default_local_dir != second.trainer.default_local_dir
 
 
@@ -186,7 +186,7 @@ def test_new_v1_config_without_shell(backend):
         ROOT / f"examples/run_qwen3-8b-opd_v1_drafter_{backend}_vllm.sh"
     )
     assert cfg.trainer.use_v1 and cfg.transfer_queue.enable
-    assert cfg.actor_rollout_ref.rollout.drafter.training.verify_trace.mode == "opd"
+    assert cfg.actor_rollout_ref.rollout.drafter.training.rollout_feedback.mode == "opd"
 
 
 @pytest.mark.parametrize("backend", ["dflash", "dspark"])
@@ -215,8 +215,8 @@ def test_comparison_configs_without_shell(tmp_path, backend, matched):
     assert first.data == second.data
     assert first.actor_rollout_ref.actor == second.actor_rollout_ref.actor
     assert first.actor_rollout_ref.model.path == args.model
-    assert first.actor_rollout_ref.rollout.drafter.training.verify_trace.mode == "off"
-    assert second.actor_rollout_ref.rollout.drafter.training.verify_trace.mode == "opd"
+    assert first.actor_rollout_ref.rollout.drafter.training.rollout_feedback.mode == "off"
+    assert second.actor_rollout_ref.rollout.drafter.training.rollout_feedback.mode == "opd"
 
 
 @pytest.mark.parametrize(
@@ -265,10 +265,10 @@ def test_async_comparison_composes_native_v1_recipe(
     baseline = first.actor_rollout_ref.rollout.drafter.training
     treatment = second.actor_rollout_ref.rollout.drafter.training
     assert first.actor_rollout_ref.rollout.drafter.enable_drafter_training
-    assert baseline.verify_trace.mode == "off"
+    assert baseline.rollout_feedback.mode == "off"
     assert baseline[f"{backend}_loss_mode"] == ("full_vocab" if matched or backend == "dflash" else "restricted_ce")
-    assert treatment.verify_trace.mode == "opd" and treatment.verify_trace.capture
-    assert treatment.verify_trace.max_policy_staleness == 1
+    assert treatment.rollout_feedback.mode == "opd" and treatment.rollout_feedback.capture
+    assert treatment.rollout_feedback.max_policy_staleness == 1
     assert treatment[f"{backend}_loss_mode"] == "full_vocab"
     assert first.trainer.default_local_dir != second.trainer.default_local_dir
 
@@ -280,7 +280,7 @@ def test_new_async_opd_examples_compose_directly(mode, backend):
     assert cfg.trainer.v1.trainer_mode == mode
     assert cfg.transfer_queue.enable and cfg.trainer.use_v1
     training = cfg.actor_rollout_ref.rollout.drafter.training
-    assert training.verify_trace.mode == "opd" and training[f"{backend}_loss_mode"] == "full_vocab"
+    assert training.rollout_feedback.mode == "opd" and training[f"{backend}_loss_mode"] == "full_vocab"
     if mode == "separate_async":
         assert cfg.trainer.n_gpus_per_node == 2
         assert cfg.actor_rollout_ref.rollout.n_gpus_per_node == 2
@@ -382,3 +382,33 @@ def test_opd_window_validation_without_training_runtime(monkeypatch, window, fal
             compose_source(script, overrides)
     else:
         compose_source(script, overrides)
+
+
+@pytest.mark.parametrize("mode", ["draft-opd", "specopd"])
+def test_smoke_wrapper_uses_rollout_feedback_and_preserves_overrides(tmp_path, mode):
+    from omegaconf import OmegaConf
+    from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
+    from verl_speco.specopd_config import SpecOPDConfig
+
+    bash = _require_working_bash()
+    base = tmp_path / "base.sh"
+    base.write_text('printf "%s\\0" "$@"\n', encoding="utf-8")
+    result = subprocess.run(
+        [bash, (ROOT / "tools/run_v1_opd_smoke.sh").as_posix(), mode,
+         "trainer.total_training_steps=1"],
+        env={**os.environ, "BASE_SCRIPT": base.as_posix(), "DRAFTER_MODEL_PATH": "/models/draft"},
+        check=True, capture_output=True,
+    )
+    args = result.stdout.decode().rstrip("\0").split("\0")
+    assert args[-1] == "trainer.total_training_steps=1"
+    config = OmegaConf.merge(
+        OmegaConf.load(ROOT / "verl_speco/config/speco_base.yaml"),
+        OmegaConf.from_dotlist([arg.lstrip("+") for arg in args]),
+    )
+    training = config.actor_rollout_ref.rollout.drafter.training
+    feedback = resolve_rollout_feedback_config(training)
+    assert feedback.mode == ("opd" if mode == "draft-opd" else "specopd")
+    assert feedback.uses_verify_trace == (mode == "draft-opd")
+    if mode == "specopd":
+        spec = SpecOPDConfig.from_training(training, algorithm="dspark", verify_tokens=7)
+        assert spec.enable and spec.objective == "tv" and spec.anchor_count == 32
