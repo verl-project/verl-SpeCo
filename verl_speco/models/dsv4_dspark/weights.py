@@ -34,12 +34,33 @@ _MISSING_KEY_ALLOWLIST = frozenset({"lm_head.weight"})
 # omits it). Missing these is logged, not fatal; core modules still fail closed.
 _OPTIONAL_MISSING_PREFIXES = ("confidence_head.",)
 
+# Top-level released embedding aliases. ``embed.weight`` is the canonical
+# released spelling; ``embed_tokens.weight`` is accepted as a top-level alias.
+# Never match nested keys by suffix here (e.g. ``mtp.*.embed.weight``).
+_TOP_LEVEL_EMBEDDING_KEYS = ("embed.weight", "embed_tokens.weight")
+_RELEASED_TOP_LEVEL_KEYS = (*_TOP_LEVEL_EMBEDDING_KEYS, "head.weight")
+
 # Keys whose absence means the checkpoint is not a usable DSV4 DSpark drafter.
 # ``embed_tokens.weight`` is essential because the released-load path never
 # calls ``load_embedding`` — the noise/anchor pathway reads ``embed_tokens``
-# (``_create_noise_embed``), so a package without ``embed.weight`` must fail
-# loudly instead of silently training (and exporting) a random embedding.
+# (``_create_noise_embed``), so a package without a top-level embedding must
+# fail loudly instead of silently training (and exporting) a random embedding.
 _ESSENTIAL_LOADED_KEYS = ("fc.weight", "embed_tokens.weight")
+
+
+def is_released_drafter_key(key: str) -> bool:
+    """Return whether *key* is a released drafter key handled by this loader."""
+    return key.startswith("mtp.") or key in _RELEASED_TOP_LEVEL_KEYS
+
+
+def check_embedding_alias_conflict(keys) -> None:
+    """Fail closed when a checkpoint carries both top-level embedding aliases."""
+    present = set(keys)
+    if all(alias in present for alias in _TOP_LEVEL_EMBEDDING_KEYS):
+        raise ValueError(
+            "DSV4 DSpark checkpoint contains both top-level 'embed.weight' and "
+            "'embed_tokens.weight'; refusing to guess which embedding to load."
+        )
 
 
 @dataclass
@@ -65,7 +86,7 @@ def map_released_key(key: str, n_draft_layers: int = 3) -> str | None:
         return None
     if key.startswith("layers."):
         return None
-    if key == "embed.weight":
+    if key in _TOP_LEVEL_EMBEDDING_KEYS:
         return "embed_tokens.weight"
     if key == "head.weight":
         return "lm_head.weight"
@@ -87,7 +108,7 @@ def map_released_key(key: str, n_draft_layers: int = 3) -> str | None:
         return "fc.weight" if rest == "main_proj.weight" else "hidden_norm.weight"
     if rest == "norm.weight":
         return "norm.weight"
-    if rest in ("embed.weight", "head.weight"):
+    if rest in ("embed.weight", "embed_tokens.weight", "head.weight"):
         return None
     if rest.startswith("markov_head."):
         return rest
@@ -318,11 +339,7 @@ def load_released_draft(
         with open(index_path) as f:
             index = json.load(f)
         weight_map = index.get("weight_map", {})
-        mtp_keys = [
-            k
-            for k in weight_map
-            if k.startswith("mtp.") or k in ("embed.weight", "head.weight")
-        ]
+        mtp_keys = [k for k in weight_map if is_released_drafter_key(k)]
         shards_needed = sorted({weight_map[k] for k in mtp_keys})
         if not shards_needed:
             raise ValueError(
@@ -362,9 +379,7 @@ def load_released_draft(
         with safe_open(shard_path, framework="pt") as f:
             shard_keys = list(f.keys())
             for key in shard_keys:
-                if not (
-                    key.startswith("mtp.") or key in ("embed.weight", "head.weight")
-                ):
+                if not is_released_drafter_key(key):
                     continue
                 # No blanket ``_scale``/``.scale`` skip here: ``map_released_key``
                 # drops quantization scales while keeping the mHC scale params.
@@ -436,6 +451,8 @@ def load_released_draft(
         all_results = {}
         for future in as_completed(future_to_shard):
             all_results.update(future.result())
+
+    check_embedding_alias_conflict(all_results)
 
     # Model-level params (fc/hidden_norm/norm/markov_head/confidence_head)
     # receive keys from any ``mtp.{i}`` stage. If a package carries several

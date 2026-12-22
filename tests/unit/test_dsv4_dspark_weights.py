@@ -69,6 +69,7 @@ def _require_backend_stack() -> None:
 
 def test_map_released_key_covers_every_namespace():
     assert map_released_key("embed.weight") == "embed_tokens.weight"
+    assert map_released_key("embed_tokens.weight") == "embed_tokens.weight"
     assert map_released_key("head.weight") == "lm_head.weight"
     assert map_released_key("mtp.0.main_proj.weight") == "fc.weight"
     assert map_released_key("mtp.0.main_norm.weight") == "hidden_norm.weight"
@@ -85,9 +86,11 @@ def test_map_released_key_covers_every_namespace():
     assert map_released_key("mtp.2.ffn.experts.3.w2.weight") == (
         "layers.2.ffn.experts.w2_idx_3"
     )
-    # Non-draft keys are skipped.
+    # Non-draft keys are skipped, including nested embedding decoys.
     assert map_released_key("layers.0.foo.weight") is None
     assert map_released_key("mtp.0.ffn.experts.0.w1.scale") is None
+    assert map_released_key("mtp.0.embed.weight") is None
+    assert map_released_key("mtp.0.embed_tokens.weight") is None
 
 
 def test_map_released_key_accepts_single_instance_from_any_stage():
@@ -1006,7 +1009,7 @@ def test_guard_skips_when_optional_stack_raises_oserror(monkeypatch):
 
 def test_load_released_draft_requires_embedding(tmp_path):
     # The released-load path never calls load_embedding, so a package without
-    # top-level ``embed.weight`` must fail loudly instead of silently training
+    # a top-level embedding alias must fail loudly instead of silently training
     # (and exporting) a random embedding.
     model = _tiny_dsv4_model()
     _write_index(
@@ -1017,6 +1020,45 @@ def test_load_released_draft_requires_embedding(tmp_path):
         },
     )
     with pytest.raises(ValueError, match="embed_tokens.weight"):
+        load_released_draft(model, str(tmp_path), n_draft_layers=2)
+
+
+def test_load_released_draft_accepts_top_level_embed_tokens_alias(tmp_path):
+    model = _tiny_dsv4_model()
+    embed = model.embed_tokens.weight.detach().clone().add_(1.0)
+    _write_index(
+        tmp_path,
+        {
+            "embed_tokens.weight": embed,
+            "mtp.0.main_proj.weight": model.fc.weight.detach().clone(),
+        },
+    )
+
+    result = load_released_draft(
+        model, str(tmp_path), n_draft_layers=2, target_dtype=torch.float32
+    )
+
+    assert result.loaded["embed_tokens.weight"] == "embed_tokens.weight"
+    torch.testing.assert_close(
+        model.embed_tokens.weight,
+        embed.to(model.embed_tokens.weight.dtype),
+    )
+    assert result.missing == []
+
+
+def test_load_released_draft_rejects_both_top_level_embedding_aliases(tmp_path):
+    model = _tiny_dsv4_model()
+    embed = model.embed_tokens.weight.detach().clone()
+    _write_index(
+        tmp_path,
+        {
+            "embed.weight": embed,
+            "embed_tokens.weight": embed.clone().add_(1.0),
+            "mtp.0.main_proj.weight": model.fc.weight.detach().clone(),
+        },
+    )
+
+    with pytest.raises(ValueError, match="both top-level"):
         load_released_draft(model, str(tmp_path), n_draft_layers=2)
 
 
@@ -1069,3 +1111,50 @@ def test_load_draft_state_dict_accepts_equivalent_index_shard_spellings(tmp_path
 
     state = backend._load_draft_state_dict(str(tmp_path))
     torch.testing.assert_close(state["mtp.0.ffn.gate.weight"], tensor)
+
+
+def test_backend_scan_and_metadata_accept_top_level_embed_tokens_alias(tmp_path):
+    _require_backend_stack()
+    from verl_speco.backends.dsv4_dspark_trainer_backend import (
+        DSV4DSparkTrainerBackend,
+    )
+
+    backend = DSV4DSparkTrainerBackend.__new__(DSV4DSparkTrainerBackend)
+    tensor = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    embed = torch.ones(8, 4)
+    _write_index(
+        tmp_path,
+        {"mtp.0.ffn.gate.weight": tensor, "embed_tokens.weight": embed},
+    )
+
+    scanned = backend._scan_drafter_index_shards(str(tmp_path))
+    assert scanned is not None
+    assert "embed_tokens.weight" in scanned[0]
+
+    metadata = backend._load_draft_state_metadata(str(tmp_path))
+    assert set(metadata) == {"mtp.0.ffn.gate.weight", "embed_tokens.weight"}
+    assert metadata["embed_tokens.weight"].shape == (8, 4)
+
+    state = backend._load_draft_state_dict(str(tmp_path))
+    assert set(state) == {"mtp.0.ffn.gate.weight", "embed_tokens.weight"}
+    torch.testing.assert_close(state["embed_tokens.weight"], embed)
+
+
+def test_backend_scan_rejects_both_top_level_embedding_aliases(tmp_path):
+    _require_backend_stack()
+    from verl_speco.backends.dsv4_dspark_trainer_backend import (
+        DSV4DSparkTrainerBackend,
+    )
+
+    backend = DSV4DSparkTrainerBackend.__new__(DSV4DSparkTrainerBackend)
+    _write_index(
+        tmp_path,
+        {
+            "mtp.0.ffn.gate.weight": torch.zeros(4, 64),
+            "embed.weight": torch.zeros(8, 4),
+            "embed_tokens.weight": torch.ones(8, 4),
+        },
+    )
+
+    with pytest.raises(ValueError, match="both top-level"):
+        backend._scan_drafter_index_shards(str(tmp_path))

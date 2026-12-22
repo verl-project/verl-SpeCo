@@ -28,6 +28,10 @@ from verl_speco.backends.dspark_trainer_backend import (
     DSparkTrainingModel,
 )
 from verl_speco.models.dsv4_dspark import DSV4DSparkConfig, DSV4DSparkDraftModel
+from verl_speco.models.dsv4_dspark.weights import (
+    check_embedding_alias_conflict,
+    is_released_drafter_key,
+)
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 
 logger = logging.getLogger(__name__)
@@ -164,10 +168,7 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             except (OSError, json.JSONDecodeError):
                 continue
             for key in weight_map:
-                if str(key).startswith("mtp.") or key in (
-                    "embed.weight",
-                    "head.weight",
-                ):
+                if isinstance(key, str) and is_released_drafter_key(key):
                     shard = os.path.normpath(weight_map[key])
                     previous = key_to_shard.get(key)
                     if previous is not None and previous != shard:
@@ -181,6 +182,7 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                             f"({path}); remove the stale index or merge them."
                         )
                     key_to_shard[key] = shard
+        check_embedding_alias_conflict(key_to_shard)
         return key_to_shard, set(key_to_shard.values()), index_paths
 
     def _load_draft_state_dict(self, model_path: str) -> dict:
@@ -256,9 +258,7 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 keys = list(f.keys())
                 use_slice = hasattr(f, "get_slice")
                 for key in keys:
-                    if not (
-                        key.startswith("mtp.") or key in ("embed.weight", "head.weight")
-                    ):
+                    if not is_released_drafter_key(key):
                         continue
                     if use_slice:
                         sl = f.get_slice(key)
@@ -267,6 +267,7 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                         tensor = f.get_tensor(key)
                         shape, dtype = tuple(tensor.shape), tensor.dtype
                     metadata[key] = _TensorMeta(shape, _to_torch_dtype(dtype))
+        check_embedding_alias_conflict(metadata)
         return metadata
 
     def _normalize_dspark_confidence_config(
