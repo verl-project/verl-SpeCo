@@ -8822,6 +8822,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         ):
             data = dict(data)
             data.update(latest_rollout_metrics)
+            from verl_speco.integration.speculation_feedback import collect_feedback
+
+            data.update(collect_feedback(self, self.global_steps))
         if (
             getattr(self, "_speco_ci_result", None) is not None
             and isinstance(data, dict)

@@ -215,6 +215,37 @@ actor_rollout_ref:
         spec_verify_tokens: 3
         cuda_graph_max_bs: null
 
+      # vLLM startup policy. Explicit vLLM overrides take precedence.
+      workload_aware:
+        enabled: false
+        # Automatic K schedule requires vLLM >= 0.30.0, synchronous single-engine GPU DSpark.
+        dynamic_k: true
+        # Prepare K=1..Kmax for GPU MRV2 DSpark. False uses native schedule tiers.
+        capture_all_k: true
+        # For AV alone, enable this and set dynamic_k to false.
+        adaptive_verification: false
+        # DSpark MRV2 worker log interval in draft batches. Zero disables metrics.
+        metrics_interval: 128
+        # Sample one GPU round every N batches. Zero disables timing only.
+        profile_interval: 16
+        # Set publication to online to trial K changes on a synchronous TP engine.
+        optimizer:
+          enabled: false
+          mode: auto
+          publication: recommend
+          save_json: false
+          allow_probes: true
+          trial_steps: 3
+          cooldown_steps: 5
+          max_regression: 0.05
+          history_windows: 32
+          min_samples: 256
+          min_timed_rounds: 8
+          verification_quantile: 0.95
+          output_retention: 0.98
+          cap_hit_threshold: 0.8
+          min_improvement: 0.03
+
       vllm:
         # File-based fallback for acceptance metrics. False disables sidecar
         # directory creation/read/write; request and engine stats stay enabled.

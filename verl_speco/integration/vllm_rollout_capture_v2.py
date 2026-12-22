@@ -10,6 +10,52 @@ from collections import Counter
 from types import SimpleNamespace as NS
 
 
+def verification_rows(batch, index, count):
+    """Gather a static upper bound without reading a device scalar on the host.
+
+    AV keeps the original schedule as an upper bound. Repeat the last real
+    row for padding and include that padding in the invalid suffix length.
+    Even a zero draft budget retains the request's base query.
+    """
+    import torch
+
+    starts = batch.query_start_loc
+    begin, end = starts[index], starts[index + 1]
+    offsets = torch.arange(count, device=starts.device)
+    return torch.minimum(begin + offsets, end - 1), count - (end - begin)
+
+
+def _pack_verification_rows(batch, selected, final, aux, rejected):
+    """Build host-addressable slices for the selected requests only."""
+    import torch
+
+    starts = [0] * (len(batch.req_ids) + 1)
+    indices = []
+    invalid = rejected.clone()
+    for i, _, _ in selected:
+        count = int(batch.num_scheduled_tokens[i])
+        rows, padding = verification_rows(batch, i, count)
+        starts[i + 1] = count
+        indices.append(rows)
+        invalid[i].add_(padding)
+    for i in range(len(batch.req_ids)):
+        starts[i + 1] += starts[i]
+    rows = torch.cat(indices)
+
+    def gather(tensor):
+        if tensor.shape[0] < batch.num_tokens:
+            raise RuntimeError("AV capture requires unsharded query rows")
+        return tensor.index_select(0, rows)
+
+    return (
+        starts,
+        gather(batch.input_ids),
+        gather(final),
+        [gather(x) for x in aux],
+        invalid,
+    )
+
+
 def capture_v2_rows(runner, state, result):
     from verl_speco.integration.vllm_rollout_capture import (
         _fail_capture,
@@ -68,6 +114,16 @@ def capture_v2_rows(runner, state, result):
         len(batch.req_ids),
         len(state.aux_hidden_states or []),
     )
+    sampler, num_sampled, num_rejected = result
+    starts, tokens = batch.query_start_loc_np, batch.input_ids
+    final, aux = state.hidden_states, state.aux_hidden_states
+    if (
+        getattr(runner, "adaptive_verification", None) is not None
+        and sum(batch.num_scheduled_tokens) > batch.num_tokens
+    ):
+        starts, tokens, final, aux, num_rejected = _pack_verification_rows(
+            batch, selected, final, aux or (), num_rejected
+        )
     adapter = NS(
         vllm_config=runner.vllm_config,
         input_batch=NS(
@@ -75,8 +131,8 @@ def capture_v2_rows(runner, state, result):
             vocab_size=runner.vocab_size,
             num_computed_tokens_cpu=batch.num_computed_tokens_np,
         ),
-        query_start_loc=NS(np=batch.query_start_loc_np),
-        input_ids=NS(gpu=batch.input_ids),
+        query_start_loc=NS(np=starts),
+        input_ids=NS(gpu=tokens),
         use_async_scheduling=runner.vllm_config.scheduler_config.async_scheduling,
         model_config=runner.model_config,
         _speco_capture_plans=plans,
@@ -120,10 +176,9 @@ def capture_v2_rows(runner, state, result):
             },
             scheduled_spec_decode_tokens={},  # V2 supplies native rejection counts.
         ),
-        hidden_states=state.hidden_states,
-        aux_hidden_states=state.aux_hidden_states,
+        hidden_states=final,
+        aux_hidden_states=aux,
     )
-    sampler, num_sampled, num_rejected = result
     capture_sampled_rows(
         adapter,
         captured,

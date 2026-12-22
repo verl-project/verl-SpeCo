@@ -32,6 +32,20 @@ class RolloutAdmission:
         self._idle = asyncio.Event()
         self._idle.set()
         self._active = 0
+        self._policy_idle = asyncio.Event()
+        self._policy_idle.set()
+
+    @asynccontextmanager
+    async def policy_boundary(self):
+        # Independent of the weight-sync gate. Never reopen someone else's gate.
+        if self._active or not self._policy_idle.is_set():
+            yield False
+            return
+        self._policy_idle.clear()
+        try:
+            yield True
+        finally:
+            self._policy_idle.set()
 
     @property
     def active_requests(self):
@@ -49,8 +63,9 @@ class RolloutAdmission:
 
     @asynccontextmanager
     async def request(self):
-        while not self._open.is_set():
+        while not self._open.is_set() or not self._policy_idle.is_set():
             await self._open.wait()
+            await self._policy_idle.wait()
         self._active += 1
         self._idle.clear()
         try:

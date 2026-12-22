@@ -2222,6 +2222,106 @@ def test_vllm_ascend_dspark_runtime_detector_rejects_old_full_block_layout(
     assert _vllm_ascend_has_dspark_pr11153_k_query_runtime() is False
 
 
+@pytest.mark.parametrize(
+    "requests,capacity,k,expected",
+    [
+        (160, 256, 4, [[1, 16, 4], [17, 64, 3], [65, 256, 2]]),
+        (160, 32, 4, [[1, 3, 4], [4, 12, 3], [13, 32, 2]]),
+        (1, 8, 2, [[1, 1, 2], [2, 8, 1]]),
+        (1, 1, 4, [[1, 1, 4]]),
+        (160, 256, 1, [[1, 256, 1]]),
+    ],
+)
+def test_dynamic_k_ranges(requests, capacity, k, expected):
+    assert vllm_runtime._dynamic_k_schedule(requests, capacity, k) == expected
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "auto", "disabled", "manual", "async", "dp", "replicas", "old", "missing",
+        "av", "both", "legacy", "override", "engine_override",
+        "newer", "invalid", "prerelease", "uninstalled",
+    ],
+)
+def test_dynamic_k_driver_config(monkeypatch, tmp_path, case):
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    monkeypatch.setattr(vllm_runtime, "_is_vllm_ascend_runtime_hint", lambda: False)
+    monkeypatch.setattr(
+        vllm_runtime, "install_upstream_vllm_runtime_bridge", lambda: True
+    )
+
+    def vllm_version(name):
+        if case == "uninstalled":
+            from importlib.metadata import PackageNotFoundError
+
+            raise PackageNotFoundError(name)
+        return {
+            "old": "0.29.0",
+            "prerelease": "0.30.0rc1",
+            "newer": "0.31.0",
+            "both": "0.35.0+cu130",
+            "invalid": "unknown",
+        }.get(case, "0.30.0+cu130")
+
+    monkeypatch.setattr("importlib.metadata.version", vllm_version)
+    (tmp_path / "config.json").write_text(
+        '{"architectures": ["Qwen3DSparkModel"], "markov_head_type": "vanilla"}',
+        encoding="utf-8",
+    )
+    key = "num_speculative_tokens_per_batch_size"
+    manual = [[1, 8, 4], [9, 256, 2]]
+    engine = {"speculative_config": {key: manual}} if case == "manual" else {}
+    av_key = "enable_adaptive_verification"
+    if case == "engine_override":
+        engine["speculative_config"] = {av_key: False}
+    overrides = {av_key: case == "legacy"} if case in ("legacy", "override") else {}
+    rollout = {
+        "name": "vllm",
+        "n": 5,
+        "max_num_seqs": 256,
+        "tensor_model_parallel_size": 2,
+        "data_parallel_size": 2 if case == "dp" else 1,
+        "engine_kwargs": {"vllm": engine},
+        "drafter": _drafter(
+            speculative_algorithm="DSPARK",
+            model_path=str(tmp_path),
+            rollout={"spec_verify_tokens": 4},
+            workload_aware={
+                "enabled": case not in ("disabled", "legacy"),
+                "dynamic_k": case not in ("av", "override", "engine_override"),
+                "adaptive_verification": case in ("disabled", "av", "both", "override", "engine_override"),
+            },
+            vllm={"speculative_config_overrides": overrides},
+        ),
+    }
+    config = {
+        "actor_rollout_ref": {"rollout": rollout},
+        "data": {} if case == "missing" else {"train_batch_size": 32},
+        "trainer": {
+            "default_local_dir": str(tmp_path),
+            "n_gpus_per_node": 4 if case == "replicas" else 2,
+            "v1": {"trainer_mode": "colocate_async" if case == "async" else "sync"},
+        },
+    }
+    configure_vllm_runtime_from_config(config)
+    vllm_runtime._ensure_vllm_drafter_speculative_config_from_env(rollout)
+    spec = engine["speculative_config"]
+    assert spec["num_speculative_tokens"] == 4
+    if case in ("av", "both", "legacy"):
+        assert spec[av_key] is True
+    elif case in ("override", "engine_override"):
+        assert spec[av_key] is False
+    else:
+        assert av_key not in spec
+    if case in ("auto", "both", "newer"):
+        assert spec[key] == [[1, 16, 4], [17, 64, 3], [65, 256, 2]]
+    elif case == "manual":
+        assert spec[key] == manual
+    else:
+        assert key not in spec
+
+
 def test_vllm_runtime_injects_native_config_and_worker_extension(
     monkeypatch, tmp_path
 ) -> None:

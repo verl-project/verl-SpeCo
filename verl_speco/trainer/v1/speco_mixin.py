@@ -3352,6 +3352,9 @@ class SpecoV1Mixin(V1BubbleMixin):
             batch, metrics, timing_raw, global_steps, epoch
         )
         metrics.update(self._speco_v1_spec_decode_metrics(batch))
+        from verl_speco.integration.speculation_feedback import collect_feedback
+
+        metrics.update(collect_feedback(self, global_steps))
         if self.__dict__.get("_speco_v1_opd_counts_step") == global_steps:
             metrics.update(self._speco_v1_opd_counts)
         if self.__dict__.get("_speco_v1_timing_step") == global_steps:
