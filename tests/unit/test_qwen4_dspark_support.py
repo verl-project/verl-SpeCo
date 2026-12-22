@@ -2961,3 +2961,273 @@ def test_standard_target_export_overrides_conflicting_block_input_source_mode(
     )
     assert unknown_runtime["aux_hidden_state"] == "block_input"
     assert "could not identify target architecture" in caplog.text.lower()
+
+
+def test_r3_closure_snapshot_depth_precedence_missing_weight_map_and_chained_key_error(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression coverage for strict cached depth, snapshot-first precedence,
+    missing index weight_map rejection, and chained non-dispatch KeyError."""
+    torch = pytest.importorskip("torch")
+    import huggingface_hub
+    from safetensors.torch import save_file
+    from transformers import AutoConfig, Qwen3Config
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+    from verl_speco.models.dsv4_dspark.configuration_dsv4_dspark import (
+        DSV4DSparkConfig,
+    )
+    from verl_speco.models.dsv4_dspark.modeling_dsv4_dspark import (
+        DSV4DSparkDraftModel,
+    )
+    from verl_speco.producer.target_config import is_unregistered_model_type_error
+    from verl_speco.standalone_tq_training_launcher import (
+        PipelineConfig,
+        _target_final_layer_id,
+        build_pipeline_commands,
+    )
+    from verl_speco.trainer.draft_training_loop import (
+        _resolve_target_model_type,
+        _rewrite_standalone_block_runtime_config,
+    )
+    from verl_speco.trainer.target_feature_replay import load_vllm_final_norm
+
+    # 1. P1-1: Cached depth=0 fails closed for DFLASH2 launcher and standard replay;
+    # _target_final_layer_id defaults allow_heuristic=False; explicit False is not
+    # bypassed for remote endpoints.
+    zero_q4_cache = tmp_path / "cached_qwen4_depth0" / "config.json"
+    zero_q4_cache.parent.mkdir()
+    zero_q4_cache.write_text(
+        json.dumps({"model_type": "qwen4_moe", "num_hidden_layers": 0}),
+        encoding="utf-8",
+    )
+    zero_q3_cache = tmp_path / "cached_qwen3_depth0" / "config.json"
+    zero_q3_cache.parent.mkdir()
+    zero_q3_cache.write_text(
+        json.dumps({"model_type": "qwen3", "num_hidden_layers": 0}),
+        encoding="utf-8",
+    )
+    cache_map = {
+        "Qwen/Cached-Qwen4-ZeroDepth": str(zero_q4_cache),
+        "Qwen/Cached-Qwen3-ZeroDepth": str(zero_q3_cache),
+    }
+    monkeypatch.setattr(
+        huggingface_hub,
+        "try_to_load_from_cache",
+        lambda repo_id, filename, **kwargs: cache_map.get(repo_id)
+        if filename == "config.json"
+        else None,
+    )
+
+    dflash2_cfg = PipelineConfig(
+        input_path="/data/train.jsonl",
+        model_path="Qwen/Cached-Qwen4-ZeroDepth",
+        tokenizer_path="Qwen/Cached-Qwen4-ZeroDepth",
+        algorithm="DFLASH2",
+        vllm_aux_hidden_state_layer_ids=(20, 24, 28, 32, 36),
+        target_layer_ids=(19, 23, 27, 31, 35),
+        vllm_endpoints=("http://127.0.0.1:8000/v1",),
+        run_id="r3_dflash2_zero_depth",
+    )
+    with pytest.raises(ValueError, match="num_hidden_layers"):
+        build_pipeline_commands(
+            dflash2_cfg,
+            ["actor_rollout_ref.rollout.drafter.speculative_algorithm=DFLASH2"],
+            ray_address="127.0.0.1:6379",
+            env={},
+            allow_unresolved_depth_heuristic=False,
+        )
+
+    in_mem_q3 = Qwen3Config(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=36,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        vocab_size=64,
+        rms_norm_eps=1e-3,
+    )
+    with pytest.raises(ValueError, match="num_hidden_layers"):
+        load_vllm_final_norm(
+            "Qwen/Cached-Qwen3-ZeroDepth",
+            dtype=torch.float32,
+            target_config=in_mem_q3,
+        )
+
+    with pytest.raises(ValueError, match="Cannot determine target num_hidden_layers"):
+        _target_final_layer_id(
+            "Qwen/Uncached-ExplicitStrict",
+            (1, 9, 17, 25, 33),
+            allow_heuristic=False,
+        )
+
+    remote_dspark_cfg = PipelineConfig(
+        input_path="/data/train.jsonl",
+        model_path="Qwen/Uncached-RemoteEndpoint",
+        tokenizer_path="Qwen/Uncached-RemoteEndpoint",
+        algorithm="DSPARK",
+        vllm_aux_hidden_state_layer_ids=(1, 9, 17, 25, 33),
+        target_layer_ids=(0, 8, 16, 24, 32),
+        vllm_endpoints=("http://10.0.0.2:8000/v1",),
+        run_id="r3_remote_strict",
+    )
+    with pytest.raises(ValueError, match="Cannot determine target num_hidden_layers"):
+        build_pipeline_commands(
+            remote_dspark_cfg,
+            ["actor_rollout_ref.rollout.drafter.speculative_algorithm=DSPARK"],
+            ray_address="127.0.0.1:6379",
+            env={},
+            allow_unresolved_depth_heuristic=False,
+        )
+
+    # 2. P1-3: Snapshot-first precedence for rms_norm_eps, typeless snapshot,
+    # corrupt trainer path alongside valid hf_config_path, and LiLiCorr family override.
+    q3_snap = tmp_path / "qwen3_eps_snap"
+    q3_snap.mkdir()
+    snap_q3_cfg = Qwen3Config(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=36,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        vocab_size=64,
+        rms_norm_eps=1e-6,
+    )
+    snap_q3_cfg.save_pretrained(q3_snap)
+    norm_w = torch.ones(16, dtype=torch.float32) * 1.5
+    save_file({"model.norm.weight": norm_w}, str(q3_snap / "model.safetensors"))
+    loaded_norm = load_vllm_final_norm(
+        str(q3_snap), dtype=torch.float32, target_config=in_mem_q3
+    )
+    assert getattr(loaded_norm, "variance_epsilon", None) == pytest.approx(1e-6)
+
+    typeless_snap = tmp_path / "typeless_depth40"
+    typeless_snap.mkdir()
+    (typeless_snap / "config.json").write_text(
+        json.dumps({"num_hidden_layers": 40}), encoding="utf-8"
+    )
+    in_mem_q4_36 = SimpleNamespace(model_type="qwen4_moe", num_hidden_layers=36)
+    with pytest.raises(ValueError):
+        load_vllm_final_norm(
+            str(typeless_snap), dtype=torch.float32, target_config=in_mem_q4_36
+        )
+
+    valid_hf_dir = tmp_path / "valid_hf_qwen4"
+    valid_hf_dir.mkdir()
+    (valid_hf_dir / "config.json").write_text(
+        json.dumps({"model_type": "qwen4_moe", "num_hidden_layers": 40}),
+        encoding="utf-8",
+    )
+    broken_trainer_dir = tmp_path / "broken_trainer_model"
+    broken_trainer_dir.mkdir()
+    (broken_trainer_dir / "config.json").write_text("{corrupt", encoding="utf-8")
+    ckpt_dir = tmp_path / "export_ckpt"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "dspark",
+                "architectures": ["DSparkDraftModel"],
+                "target_layer_ids": [19, 23, 27, 31, 35],
+            }
+        ),
+        encoding="utf-8",
+    )
+    mixed_trainer = SimpleNamespace(
+        backend=SimpleNamespace(
+            model_type="dspark",
+            target_model_config=SimpleNamespace(hf_config_path=str(valid_hf_dir)),
+        ),
+        config=SimpleNamespace(
+            model=SimpleNamespace(path=str(broken_trainer_dir)),
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(
+                    model_path=None,
+                    training={"dspark_target_layer_ids": [19, 23, 27, 31, 35]},
+                )
+            ),
+        ),
+    )
+    with pytest.raises(ValueError, match="not a valid JSON object"):
+        _rewrite_standalone_block_runtime_config(mixed_trainer, str(ckpt_dir))
+
+    lilicorr_trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type="lilicorr"),
+        config=SimpleNamespace(model=SimpleNamespace(path=str(valid_hf_dir))),
+    )
+    resolved_family = _resolve_target_model_type(
+        lilicorr_trainer,
+        runtime_config={"target_model_type": "qwen3"},
+        training_config={"target_model_type": "qwen3"},
+    )
+    assert resolved_family == "qwen4_moe"
+
+    # 3. P1-5: DSV4 load_embedding rejects index files missing "weight_map".
+    for idx_name, payload in (
+        ("empty_obj", {}),
+        ("metadata_only", {"metadata": {"total_size": 128}}),
+    ):
+        dsv4_dir = tmp_path / f"dsv4_missing_wm_{idx_name}"
+        dsv4_dir.mkdir()
+        shard_path = dsv4_dir / "model-00001.safetensors"
+        save_file({"embed.weight": torch.ones((64, 16))}, str(shard_path))
+        (dsv4_dir / "01_missing.safetensors.index.json").write_text(
+            json.dumps(payload), encoding="utf-8"
+        )
+        (dsv4_dir / "02_valid.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"embed.weight": shard_path.name}}),
+            encoding="utf-8",
+        )
+        dsv4_cfg = DSV4DSparkConfig(
+            vocab_size=64,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            dsv4_num_heads=2,
+            dsv4_head_dim=8,
+            dsv4_rope_head_dim=4,
+            dsv4_q_lora_rank=8,
+            dsv4_o_lora_rank=8,
+            dsv4_o_groups=1,
+            dsv4_n_routed_experts=2,
+            dsv4_n_shared_experts=1,
+            dsv4_n_activated_experts=1,
+            dsv4_moe_inter_dim=16,
+            dsv4_hc_mult=2,
+        )
+        dsv4_model = DSV4DSparkDraftModel(dsv4_cfg)
+        with pytest.raises(ValueError, match="weight_map"):
+            dsv4_model.load_embedding(str(dsv4_dir))
+
+    # 4. P2-2: Chained unrelated dispatch __context__/__cause__ must NOT bless
+    # a non-dispatch KeyError raised outside configuration_auto.
+    raw_unreg = {"model_type": "unreg_arch_xyz"}
+    try:
+        try:
+            _ = CONFIG_MAPPING["other_missing_arch_abc"]
+        except KeyError:
+            raise KeyError("unreg_arch_xyz")
+    except KeyError as chained_ctx_err:
+        assert not is_unregistered_model_type_error(
+            chained_ctx_err, raw_unreg, CONFIG_MAPPING
+        )
+
+    try:
+        try:
+            _ = CONFIG_MAPPING["other_missing_arch_abc"]
+        except KeyError as cause_err:
+            raise KeyError("unreg_arch_xyz") from cause_err
+    except KeyError as chained_cause_err:
+        assert not is_unregistered_model_type_error(
+            chained_cause_err, raw_unreg, CONFIG_MAPPING
+        )
+
+    # Confirm real AutoConfig dispatch failure for unregistered type still qualifies.
+    real_unreg_dir = tmp_path / "real_unreg_arch"
+    real_unreg_dir.mkdir()
+    (real_unreg_dir / "config.json").write_text(json.dumps(raw_unreg), encoding="utf-8")
+    with pytest.raises(ValueError) as real_exc:
+        AutoConfig.from_pretrained(str(real_unreg_dir), local_files_only=True)
+    assert is_unregistered_model_type_error(real_exc.value, raw_unreg, CONFIG_MAPPING)

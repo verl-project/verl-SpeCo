@@ -41,13 +41,12 @@ from verl_speco.producer.hidden_states_store import (
     build_hidden_states_store,
 )
 from verl_speco.producer.target_config import (
-    extract_target_model_types,
     extract_target_text_config,
     find_broken_cached_hub_target_config,
     find_broken_local_target_config,
+    has_local_or_cached_target_config,
     load_target_config,
     resolve_cached_hub_num_hidden_layers,
-    resolve_local_or_cached_num_hidden_layers,
     resolve_num_hidden_layers_from_config,
     resolve_strict_local_num_hidden_layers,
     target_uses_final_norm,
@@ -250,36 +249,25 @@ def load_vllm_final_norm(
             f"{broken_reason}; refusing to load vLLM final norm for {model_path!r}"
         )
 
-    # Apply the same snapshot-first precedence as the launcher and export: a
-    # validated local or cached Hub snapshot is authoritative over a conflicting
-    # in-memory target_config, while uncached Hub IDs retain the in-memory fast path.
-    snapshot_uses_final_norm = target_uses_final_norm(model_path)
-    if snapshot_uses_final_norm is not None:
+    # Apply strict snapshot-first precedence: whenever a local or cached Hub
+    # snapshot exists for ``model_path``, validate its depth/config and use it
+    # authoritatively (discarding any potentially stale in-memory
+    # ``target_config`` whose rms_norm_eps/depth/architecture could conflict).
+    # Only genuinely uncached Hub IDs retain the in-memory fast path.
+    has_snapshot = has_local_or_cached_target_config(model_path)
+    if has_snapshot:
+        snapshot_depth = resolve_strict_local_num_hidden_layers(model_path)
+        if snapshot_depth is None:
+            snapshot_depth = resolve_cached_hub_num_hidden_layers(model_path)
+        snapshot_uses_final_norm = target_uses_final_norm(model_path)
         uses_final_norm: bool | None = snapshot_uses_final_norm
         if uses_final_norm is False:
-            depth = resolve_strict_local_num_hidden_layers(model_path)
-            if depth is None:
-                depth = resolve_cached_hub_num_hidden_layers(model_path)
             logger.info(
                 "Target %s has no final norm; using Identity for vLLM final hidden states",
                 model_path,
             )
-            return _identity_final_norm(depth)
-        if target_config is not None:
-            snapshot_types = extract_target_model_types(model_path)
-            cfg_types = extract_target_model_types(target_config)
-            snapshot_depth = resolve_local_or_cached_num_hidden_layers(model_path)
-            cfg_depth = resolve_num_hidden_layers_from_config(target_config)
-            if (
-                target_uses_final_norm(target_config) is not True
-                or (cfg_types and cfg_types != snapshot_types)
-                or (
-                    snapshot_depth is not None
-                    and cfg_depth is not None
-                    and cfg_depth != snapshot_depth
-                )
-            ):
-                target_config = None
+            return _identity_final_norm(snapshot_depth)
+        target_config = None
     else:
         uses_final_norm = (
             target_uses_final_norm(target_config) if target_config is not None else None

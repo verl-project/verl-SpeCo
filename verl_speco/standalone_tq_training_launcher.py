@@ -722,34 +722,27 @@ def _resolve_launcher_target_aux_extraction_spec(
     preserving the in-memory fast path for non-local Hub IDs. Returns ``None``
     when target architecture metadata cannot be resolved.
     """
-    broken_reason = find_broken_local_target_config(
-        model_path
-    ) or find_broken_cached_hub_target_config(model_path)
-    if broken_reason is not None:
-        raise ValueError(
-            f"{broken_reason}; cannot determine auxiliary hidden-state extraction mode"
-        )
+    for candidate_path in (model_path, cache_path):
+        if not candidate_path:
+            continue
+        broken_reason = find_broken_local_target_config(
+            candidate_path
+        ) or find_broken_cached_hub_target_config(candidate_path)
+        if broken_reason is not None:
+            raise ValueError(
+                f"{broken_reason}; cannot determine auxiliary hidden-state extraction mode"
+            )
 
-    spec = target_aux_extraction_spec(model_path)
-    if spec is not None:
-        return spec
-
-    if target_config is not None:
-        spec = target_aux_extraction_spec(target_config)
+    for candidate_path in (model_path, cache_path):
+        if not candidate_path:
+            continue
+        spec = target_aux_extraction_spec(candidate_path)
         if spec is not None:
             return spec
 
-    if cache_path:
-        broken_cache_reason = find_broken_local_target_config(
-            cache_path
-        ) or find_broken_cached_hub_target_config(cache_path)
-        if broken_cache_reason is not None:
-            raise ValueError(
-                f"{broken_cache_reason}; cannot determine auxiliary hidden-state "
-                "extraction mode"
-            )
-        spec = target_aux_extraction_spec(cache_path)
-    return spec
+    if target_config is not None:
+        return target_aux_extraction_spec(target_config)
+    return None
 
 
 def _vllm_capture_layer_ids(
@@ -1715,6 +1708,15 @@ def build_pipeline_commands(
             "localhost",
             "0.0.0.0",
         }
+        # Validate snapshot depth/integrity up front for all algorithms (including
+        # DFLASH2) so malformed or zero-depth local/cached configs always fail closed
+        # before constructing vLLM commands.
+        _resolve_strict_local_depth(config.model_path)
+        resolve_cached_hub_num_hidden_layers(config.model_path)
+        if cache_path:
+            _resolve_strict_local_depth(cache_path)
+            resolve_cached_hub_num_hidden_layers(cache_path)
+
         # extract_hidden_states uses the model's layer-output convention. Qwen3-4B/8B
         # have 36 transformer layers; the default DSpark auxiliary selection ends at
         # 33 and requests the final layer output as 36.
@@ -1726,9 +1728,7 @@ def build_pipeline_commands(
                 config.vllm_aux_hidden_state_layer_ids,
                 cache_path=cache_path,
                 target_config=target_config,
-                allow_heuristic=(
-                    allow_unresolved_depth_heuristic or not launches_local_vllm
-                ),
+                allow_heuristic=allow_unresolved_depth_heuristic,
             )
             capture_layer_ids = _vllm_capture_layer_ids(
                 config.vllm_aux_hidden_state_layer_ids, final_layer_id

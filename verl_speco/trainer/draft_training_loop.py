@@ -3555,6 +3555,7 @@ def _trainer_target_aux_extraction_spec(
                 f"{broken_reason}; cannot determine target auxiliary hidden-state "
                 "extraction mode for export"
             )
+    for candidate_path in candidate_paths:
         spec = target_aux_extraction_spec(candidate_path)
         if spec is not None:
             return spec
@@ -3885,11 +3886,6 @@ def _resolve_target_model_type(
     transformers AutoConfig can parse it; vLLM dispatches on the architecture.
     Fail closed instead of hardcoding ``qwen3`` when the target is unknown.
     """
-    for source in (runtime_config, training_config):
-        value = source.get("target_model_type")
-        if value:
-            return str(value).strip().lower()
-
     backend = getattr(trainer, "backend", None)
     candidate_paths = tuple(
         p
@@ -3907,19 +3903,63 @@ def _resolve_target_model_type(
             raise ValueError(
                 f"{broken_reason}; cannot determine target model family for export"
             )
-        snapshot_types = extract_target_model_types(candidate_path)
-        if snapshot_types:
+    snapshot_types: tuple[str, ...] = ()
+    for candidate_path in candidate_paths:
+        resolved_types = extract_target_model_types(candidate_path)
+        if resolved_types:
+            snapshot_types = resolved_types
+            break
+
+    explicit_model_type: str | None = None
+    for source in (runtime_config, training_config):
+        value = source.get("target_model_type")
+        if value:
+            explicit_model_type = str(value).strip().lower()
+            break
+
+    if snapshot_types:
+        if (
+            explicit_model_type is not None
+            and explicit_model_type not in snapshot_types
+        ):
+            logger.warning(
+                "Source config target_model_type=%r conflicts with authoritative "
+                "target snapshot model types %s; using %r for export.",
+                explicit_model_type,
+                snapshot_types,
+                snapshot_types[0],
+            )
             return snapshot_types[0]
+        return explicit_model_type or snapshot_types[0]
 
     target_hf_config = getattr(backend, "_loaded_target_hf_config", None)
     target_cfg = getattr(backend, "target_model_config", None)
     if target_hf_config is None:
         target_hf_config = getattr(target_cfg, "hf_config", None)
+    in_memory_types = (
+        extract_target_model_types(target_hf_config)
+        if target_hf_config is not None
+        else (extract_target_model_types(target_cfg) if target_cfg is not None else ())
+    )
+    if in_memory_types:
+        if (
+            explicit_model_type is not None
+            and explicit_model_type not in in_memory_types
+        ):
+            logger.warning(
+                "Source config target_model_type=%r conflicts with loaded target "
+                "config model types %s; using %r for export.",
+                explicit_model_type,
+                in_memory_types,
+                in_memory_types[0],
+            )
+            return in_memory_types[0]
+        return explicit_model_type or in_memory_types[0]
+
+    if explicit_model_type is not None:
+        return explicit_model_type
+
     if target_hf_config is None:
-        if target_cfg is not None:
-            model_types = extract_target_model_types(target_cfg)
-            if model_types:
-                return model_types[0]
         getter = getattr(backend, "_get_target_hf_config", None)
         if callable(getter) and _can_invoke_backend_target_hf_config_offline(
             trainer, allow_pathless_stub=True
