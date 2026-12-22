@@ -36,6 +36,7 @@ def test_factory_lists_every_supported_algorithm() -> None:
         "DFLASH",
         "DFLASH2",
         "DSPARK",
+        "DSPINE2",
         "DSV4_DSPARK",
         "DOMINO",
         "PEAGLE",

@@ -4,6 +4,7 @@
   "npu-glm53-dspark-separate": "examples/glm53-train/run_glm53_drafter_dspark_separate_training.sh",
   "gpu-dspark-bubble": "examples/bubble_time/run_qwen3-8b_drafter_dspark_vllm.sh",
   "gpu-dspine2-sglang": "examples/dspine2/run_qwen4-35b-a3b_drafter_dspine2_sglang.sh",
+  "gpu-dspine2-tail": "examples/dspine2/run_qwen4-35b-a3b_drafter_dspine2_separate_training.sh",
   "npu-dspine2-vllm": "examples/dspine2/run_qwen4-35b-a3b_drafter_dspine2_vllm_npu.sh",
   "gpu-dspark-mrv2": "examples/dspark_mrv2/run_qwen3-4b_drafter_dspark_vllm.sh",
   "gpu-dspark-colocate-async": "examples/dspark_mrv2/run_qwen3-4b_drafter_dspark_colocate_async_vllm.sh",

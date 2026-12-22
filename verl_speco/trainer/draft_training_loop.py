@@ -910,6 +910,16 @@ def _verify_live_trainer_topology(
 
 def run_standalone_draft_training(config) -> dict[str, Any]:
     """Run independent draft training from a feature store."""
+    draft = config.actor_rollout_ref
+    if str(draft.rollout.drafter.speculative_algorithm).strip().upper() == "DSPINE2":
+        # Prefix traces carry shortlists and committed lengths, not a DFlash
+        # hidden-state layout. Never collate them as ordinary token sequences.
+        backend = _build_backend(draft)
+        rank, local_rank, world_size = _init_distributed()
+        _configure_device(local_rank)
+        return backend.run(
+            device=torch.device(get_device_name()), rank=rank, world_size=world_size
+        )
     return asyncio.run(_run_standalone_draft_training_async(config))
 
 
