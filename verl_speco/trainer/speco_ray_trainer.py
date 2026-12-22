@@ -6104,9 +6104,13 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 payload_bytes += _speco_ref_meta_nbytes(ref_meta)
             owner = int(owner_rank[batch_idx].item())
             prompt_mask = attention_mask[batch_idx, : prompts.size(1)].bool()
-            from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
+            from verl_speco.rollout_feedback_config import (
+                resolve_rollout_feedback_config,
+            )
 
-            feedback = resolve_rollout_feedback_config(self._speco_drafter_training_config())
+            feedback = resolve_rollout_feedback_config(
+                self._speco_drafter_training_config()
+            )
             if feedback.overrides_loss_mask:
                 response_mask = attention_mask[
                     batch_idx, prompts.size(1) : prompts.size(1) + responses.size(1)

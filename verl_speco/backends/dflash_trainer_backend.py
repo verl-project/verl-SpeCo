@@ -411,7 +411,10 @@ class DFlashTrainingModel(nn.Module):
             )
         self._tensor_template_cache: dict[tuple, torch.Tensor] = {}
         self.opd_objective = None
-        if rollout_feedback_config is not None and rollout_feedback_config.mode == "opd":
+        if (
+            rollout_feedback_config is not None
+            and rollout_feedback_config.mode == "opd"
+        ):
             from verl_speco.backends.drafter_opd import DraftOPDObjective
 
             self.opd_objective = DraftOPDObjective(

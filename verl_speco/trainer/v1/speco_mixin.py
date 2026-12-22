@@ -887,7 +887,9 @@ class SpecoV1Mixin(V1BubbleMixin):
         config = getattr(self, "config", None)
         if config is None:
             return None
-        feedback = resolve_rollout_feedback_config(rollout_feedback_training_config(config))
+        feedback = resolve_rollout_feedback_config(
+            rollout_feedback_training_config(config)
+        )
         return feedback if feedback.uses_verify_trace else None
 
     @staticmethod
