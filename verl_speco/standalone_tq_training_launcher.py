@@ -56,6 +56,7 @@ from verl_speco.integration.oldlogprob_layer_ids import (
 from verl_speco.producer.target_config import (
     DEFAULT_AUX_HIDDEN_STATE,
     TargetAuxExtractionSpec,
+    find_broken_cached_hub_target_config,
     find_broken_local_target_config,
     resolve_cached_hub_num_hidden_layers,
     resolve_local_or_cached_num_hidden_layers,
@@ -662,16 +663,23 @@ def _target_final_layer_id(
     *,
     cache_path: str = "",
     target_config: Any = None,
+    allow_heuristic: bool = True,
 ) -> int:
     """Resolve the final transformer-layer output ID from local/cached snapshot or config.
 
-    Explicitly local snapshots are validated fail-closed first (RFC #169 §5.4,
-    §10) even when an in-memory ``target_config`` is supplied. For non-local
-    Hub IDs, an already-loaded ``target_config`` and the local HF cache are
-    consulted before falling back to ``max(target_layer_ids) + 3`` for
-    genuinely uncached dry-run IDs.
+    Explicitly local snapshots and cached Hub snapshots are validated
+    fail-closed first (RFC #169 §5.4, §10) so malformed or depthless snapshots
+    never collapse into a heuristic guess. For genuinely uncached Hub IDs, an
+    already-loaded ``target_config`` and ``cache_path`` are consulted; the
+    ``max(target_layer_ids) + 3`` heuristic is restricted to ``allow_heuristic=True``
+    (dry-run / command-planning paths) and fails closed before launching a real
+    local vLLM service.
     """
     depth = _resolve_strict_local_depth(model_path)
+    if depth is not None:
+        return depth
+
+    depth = resolve_cached_hub_num_hidden_layers(model_path)
     if depth is not None:
         return depth
 
@@ -680,14 +688,19 @@ def _target_final_layer_id(
         if depth is not None:
             return depth
 
-    depth = resolve_cached_hub_num_hidden_layers(model_path)
-    if depth is not None:
-        return depth
-
     if cache_path:
-        depth = resolve_local_or_cached_num_hidden_layers(cache_path)
+        depth = _resolve_strict_local_depth(cache_path)
+        if depth is None:
+            depth = resolve_cached_hub_num_hidden_layers(cache_path)
         if depth is not None:
             return depth
+
+    if not allow_heuristic:
+        raise ValueError(
+            f"Cannot determine target num_hidden_layers for {model_path!r} before "
+            "launching local vLLM; pass a local snapshot path, warm the local HF "
+            "cache, or provide target_config."
+        )
 
     # Keep uncached dry-run and model-registry IDs usable. The configured
     # Qwen3-4B/8B vLLM outputs end at 33 and use transformer output 36 as the
@@ -703,26 +716,38 @@ def _resolve_launcher_target_aux_extraction_spec(
 ) -> TargetAuxExtractionSpec | None:
     """Resolve the auxiliary hidden-state extraction spec for vLLM capture.
 
-    Validates broken local snapshot paths fail-closed even when ``target_config``
-    is supplied, while preserving the in-memory fast path for Hub IDs. Then
-    reuses ``target_config`` before inspecting local ``config.json`` or local
-    HF cache. Returns ``None`` when target architecture metadata cannot be
-    resolved (for example an uncached Hub repo ID or a local config without
-    ``model_type``).
+    Applies the same local-first validation and precedence policy as depth and
+    replay: local snapshots (and cached Hub snapshots) are validated fail-closed
+    and take precedence over conflicting in-memory ``target_config``, while
+    preserving the in-memory fast path for non-local Hub IDs. Returns ``None``
+    when target architecture metadata cannot be resolved.
     """
-    broken_reason = find_broken_local_target_config(model_path)
+    broken_reason = find_broken_local_target_config(
+        model_path
+    ) or find_broken_cached_hub_target_config(model_path)
     if broken_reason is not None:
         raise ValueError(
             f"{broken_reason}; cannot determine auxiliary hidden-state extraction mode"
         )
+
+    spec = target_aux_extraction_spec(model_path)
+    if spec is not None:
+        return spec
 
     if target_config is not None:
         spec = target_aux_extraction_spec(target_config)
         if spec is not None:
             return spec
 
-    spec = target_aux_extraction_spec(model_path)
-    if spec is None and cache_path:
+    if cache_path:
+        broken_cache_reason = find_broken_local_target_config(
+            cache_path
+        ) or find_broken_cached_hub_target_config(cache_path)
+        if broken_cache_reason is not None:
+            raise ValueError(
+                f"{broken_cache_reason}; cannot determine auxiliary hidden-state "
+                "extraction mode"
+            )
         spec = target_aux_extraction_spec(cache_path)
     return spec
 
@@ -1547,6 +1572,7 @@ def build_pipeline_commands(
     python_executable: str = sys.executable,
     env: Mapping[str, str] | None = None,
     target_config: Any = None,
+    allow_unresolved_depth_heuristic: bool = True,
 ) -> PipelineCommands:
     """Build the internal commands without exposing transport options.
 
@@ -1682,6 +1708,13 @@ def build_pipeline_commands(
         vllm_port = parsed_endpoint.port or (
             443 if parsed_endpoint.scheme == "https" else 80
         )
+        launches_local_vllm = len(
+            config.vllm_endpoints
+        ) == 1 and parsed_endpoint.hostname in {
+            "127.0.0.1",
+            "localhost",
+            "0.0.0.0",
+        }
         # extract_hidden_states uses the model's layer-output convention. Qwen3-4B/8B
         # have 36 transformer layers; the default DSpark auxiliary selection ends at
         # 33 and requests the final layer output as 36.
@@ -1693,6 +1726,9 @@ def build_pipeline_commands(
                 config.vllm_aux_hidden_state_layer_ids,
                 cache_path=cache_path,
                 target_config=target_config,
+                allow_heuristic=(
+                    allow_unresolved_depth_heuristic or not launches_local_vllm
+                ),
             )
             capture_layer_ids = _vllm_capture_layer_ids(
                 config.vllm_aux_hidden_state_layer_ids, final_layer_id
@@ -1723,11 +1759,7 @@ def build_pipeline_commands(
         }
         kv_transfer_config = _vllm_kv_transfer_config(backend_env)
         vllm = None
-        if len(config.vllm_endpoints) == 1 and parsed_endpoint.hostname in {
-            "127.0.0.1",
-            "localhost",
-            "0.0.0.0",
-        }:
+        if launches_local_vllm:
             vllm = [
                 "vllm",
                 "serve",
@@ -2356,6 +2388,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 training_args,
                 ray_address=_external_ray_address(os.environ) or "127.0.0.1:6379",
                 python_executable=args.python_executable,
+                allow_unresolved_depth_heuristic=True,
             )
             if config.data_source == "saved_hidden":
                 print(f"saved hidden directory: {config.input_path}")
@@ -2411,6 +2444,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 training_args,
                 ray_address=ray_session.address,
                 python_executable=args.python_executable,
+                allow_unresolved_depth_heuristic=False,
             )
             logger.info("Using Ray control plane at %s", ray_session.address)
             from verl_speco.standalone_ray_runtime import run_ray_pipeline

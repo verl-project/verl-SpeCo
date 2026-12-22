@@ -130,10 +130,19 @@ class DSV4DSparkDraftModel(DSparkDraftModel):
         weight_maps = []
         for ip in index_json_path:
             try:
-                with open(ip, "r") as f:
-                    weight_maps.append(json.load(f).get("weight_map", {}))
-            except (OSError, json.JSONDecodeError):
-                weight_maps.append({})
+                with open(ip, "r", encoding="utf-8") as f:
+                    raw_index = json.load(f)
+            except json.JSONDecodeError as exc:
+                raise json.JSONDecodeError(
+                    f"{ip}: {exc.msg}", exc.doc, exc.pos
+                ) from exc
+            if not isinstance(raw_index, dict) or not isinstance(
+                raw_index.get("weight_map", {}), dict
+            ):
+                raise ValueError(
+                    f"Checkpoint index {ip} does not contain a valid weight_map object"
+                )
+            weight_maps.append(raw_index.get("weight_map", {}))
 
         all_keys = list(
             dict.fromkeys(key for weight_map in weight_maps for key in weight_map)

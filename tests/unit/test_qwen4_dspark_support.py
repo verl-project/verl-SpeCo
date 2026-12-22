@@ -1372,16 +1372,24 @@ def test_autoconfig_fallback_only_for_unregistered_model_type(
     )
     assert isinstance(eagle_backend._get_target_hf_config(), LocalTargetConfig)
 
-    # KeyError naming the unregistered model_type also falls back.
-    class _KeyErrorUnregisteredLoader:
+    # A non-dispatch synthetic KeyError matching the unregistered model_type
+    # must propagate (never fall back without CONFIG_MAPPING dispatch provenance),
+    # whereas a genuine CONFIG_MAPPING[unregistered_type] KeyError falls back.
+    class _NonDispatchKeyErrorLoader:
         @staticmethod
         def from_pretrained(*args, **kwargs):
             raise KeyError(unregistered_type)
 
+    with pytest.raises(KeyError):
+        load_target_config(str(unknown_dir), auto_config_cls=_NonDispatchKeyErrorLoader)
+
+    class _DispatchKeyErrorLoader:
+        @staticmethod
+        def from_pretrained(*args, **kwargs):
+            return CONFIG_MAPPING[unregistered_type]
+
     assert isinstance(
-        load_target_config(
-            str(unknown_dir), auto_config_cls=_KeyErrorUnregisteredLoader
-        ),
+        load_target_config(str(unknown_dir), auto_config_cls=_DispatchKeyErrorLoader),
         LocalTargetConfig,
     )
 
@@ -1708,18 +1716,34 @@ def test_checkpoint_key_resolver_rejects_unrecognized_module_prefixes(tmp_path) 
         == "model.language_model.model.embed_tokens.weight"
     )
 
-    # Ambiguity between two allowed language-model prefixes still fails closed.
-    assert (
+    # Ambiguity between two allowed language-model prefixes fails closed by
+    # default with AmbiguousCheckpointKeyError (and returns None only when
+    # raise_on_ambiguity=False is explicitly requested).
+    from verl_speco.checkpoint_tensor import AmbiguousCheckpointKeyError
+
+    with pytest.raises(AmbiguousCheckpointKeyError):
         resolve_checkpoint_key(
             "model.embed_tokens.weight",
             ["transformer.embed_tokens.weight", "backbone.embed_tokens.weight"],
         )
+    assert (
+        resolve_checkpoint_key(
+            "model.embed_tokens.weight",
+            ["transformer.embed_tokens.weight", "backbone.embed_tokens.weight"],
+            raise_on_ambiguity=False,
+        )
         is None
     )
+    with pytest.raises(AmbiguousCheckpointKeyError):
+        resolve_checkpoint_key(
+            "model.norm.weight",
+            ["base_model.model.norm.weight", "decoder.norm.weight"],
+        )
     assert (
         resolve_checkpoint_key(
             "model.norm.weight",
             ["base_model.model.norm.weight", "decoder.norm.weight"],
+            raise_on_ambiguity=False,
         )
         is None
     )
@@ -2158,6 +2182,68 @@ def test_cached_hub_target_resolves_true_depth_in_launcher_and_producer(
         "eagle_aux_hidden_state_layer_ids"
     ] == [1, 9, 17, 25, 33, 36]
 
+    # Real (non-dry-run) local vLLM launches must fail closed on uncached Hub
+    # IDs rather than silently guessing max(ids) + 3.
+    with pytest.raises(ValueError, match="Cannot determine target num_hidden_layers"):
+        build_pipeline_commands(
+            dry_cfg,
+            [],
+            ray_address="127.0.0.1:6379",
+            env={},
+            allow_unresolved_depth_heuristic=False,
+        )
+
+    # Cached Hub snapshots with invalid depth (<=0) or malformed JSON must fail
+    # closed everywhere instead of collapsing into a cache miss + heuristic.
+    zero_depth_dir = tmp_path / "cached_zero_depth"
+    zero_depth_dir.mkdir()
+    bad_depth_cfg = _qwen4_35b_config_dict()
+    bad_depth_cfg["text_config"]["num_hidden_layers"] = 0
+    bad_depth_cfg["num_hidden_layers"] = 0
+    (zero_depth_dir / "config.json").write_text(
+        json.dumps(bad_depth_cfg), encoding="utf-8"
+    )
+    malformed_cache_dir = tmp_path / "cached_malformed_json"
+    malformed_cache_dir.mkdir()
+    (malformed_cache_dir / "config.json").write_text("{corrupt-json", encoding="utf-8")
+
+    zero_repo = "Qwen/Qwen4-CachedZeroDepth"
+    malformed_repo = "Qwen/Qwen4-CachedMalformed"
+    monkeypatch.setattr(
+        huggingface_hub,
+        "try_to_load_from_cache",
+        lambda repo_id, filename, **kw: (
+            str(zero_depth_dir / "config.json")
+            if repo_id == zero_repo and filename == "config.json"
+            else str(malformed_cache_dir / "config.json")
+            if repo_id == malformed_repo and filename == "config.json"
+            else str(cached_dir / "config.json")
+            if repo_id == cached_repo and filename == "config.json"
+            else None
+        ),
+    )
+
+    torch = pytest.importorskip("torch")
+    from verl_speco.trainer.target_feature_replay import load_vllm_final_norm
+
+    for bad_repo in (zero_repo, malformed_repo):
+        with pytest.raises(ValueError):
+            _load_target_depth(bad_repo, False)
+        bad_pipe = PipelineConfig(
+            input_path=str(prompts),
+            model_path=bad_repo,
+            tokenizer_path=bad_repo,
+            algorithm="DSPARK",
+            target_layer_ids=(1, 9, 19, 29, 36),
+            vllm_aux_hidden_state_layer_ids=(2, 10, 20, 30, 37),
+            vllm_endpoints=("http://127.0.0.1:8000/v1",),
+            run_id="bad-cached-hub",
+        )
+        with pytest.raises(ValueError):
+            build_pipeline_commands(bad_pipe, [], ray_address="127.0.0.1:6379", env={})
+        with pytest.raises(ValueError):
+            load_vllm_final_norm(bad_repo, dtype=torch.float32)
+
 
 def test_offline_target_resolution_never_calls_network_autoconfig_and_reuses_backend_cache(
     tmp_path, monkeypatch
@@ -2269,6 +2355,71 @@ def test_offline_target_resolution_never_calls_network_autoconfig_and_reuses_bac
     )
     assert calls == []
 
+    # 5. First-call Hub-ID loading on both DFlash and Eagle3 backends propagates
+    # training.mode="offline" -> local_files_only=True while preserving online.
+    offline_cfg = SimpleNamespace(
+        rollout=SimpleNamespace(drafter=SimpleNamespace(training={"mode": "offline"}))
+    )
+    online_cfg = SimpleNamespace(
+        rollout=SimpleNamespace(drafter=SimpleNamespace(training={"mode": "online"}))
+    )
+    cached_qwen3_repo = "Qwen/Qwen3-CachedOfflineFirstCall"
+    monkeypatch.setattr(
+        huggingface_hub,
+        "try_to_load_from_cache",
+        lambda repo_id, filename, **kw: (
+            str(cached_qwen4_dir / "config.json")
+            if repo_id == cached_repo and filename == "config.json"
+            else str(qwen3_dir / "config.json")
+            if repo_id == cached_qwen3_repo and filename == "config.json"
+            else None
+        ),
+    )
+    for backend_cls in (DFlashTrainerBackend, Eagle3TrainerBackend):
+        # Offline + uncached Hub ID: raises explicitly with ZERO AutoConfig calls.
+        calls.clear()
+        offline_uncached = backend_cls(
+            offline_cfg,
+            SimpleNamespace(path=uncached_repo, trust_remote_code=False),
+        )
+        with pytest.raises(ValueError, match="Cannot resolve target config offline"):
+            offline_uncached._get_target_hf_config()
+        assert calls == []
+
+        # Offline + cached Hub ID: passes local_files_only=True on first call
+        # and caches subsequent calls.
+        calls.clear()
+        offline_cached = backend_cls(
+            offline_cfg,
+            SimpleNamespace(path=cached_qwen3_repo, trust_remote_code=False),
+        )
+
+        def _fake_cached_loader(path, **kwargs):
+            calls.append(((path,), kwargs))
+            return real_from_pretrained(str(qwen3_dir), trust_remote_code=False)
+
+        monkeypatch.setattr(
+            transformers.AutoConfig, "from_pretrained", _fake_cached_loader
+        )
+        cfg1 = offline_cached._get_target_hf_config()
+        cfg2 = offline_cached._get_target_hf_config()
+        assert cfg1 is cfg2
+        assert len(calls) == 1
+        assert calls[0][1].get("local_files_only") is True
+
+        # Online mode preserves online initialization (no local_files_only=True).
+        calls.clear()
+        online_backend = backend_cls(
+            online_cfg,
+            SimpleNamespace(path=uncached_repo, trust_remote_code=False),
+        )
+        _ = online_backend._get_target_hf_config()
+        assert len(calls) == 1
+        assert "local_files_only" not in calls[0][1]
+        monkeypatch.setattr(
+            transformers.AutoConfig, "from_pretrained", _spy_from_pretrained
+        )
+
 
 def test_loaded_target_config_does_not_bypass_broken_local_snapshot_validation(
     tmp_path,
@@ -2330,9 +2481,150 @@ def test_loaded_target_config_does_not_bypass_broken_local_snapshot_validation(
             target_config=loaded_qwen4_cfg,
         )
 
+    # Export must also fail closed on malformed local config.json even when an
+    # in-memory _loaded_target_hf_config is already present on the backend.
+    from verl_speco.trainer.draft_training_loop import (
+        _rewrite_standalone_block_runtime_config,
+    )
+
+    corrupt_export_ckpt = tmp_path / "corrupt_export_ckpt"
+    corrupt_export_ckpt.mkdir()
+    (corrupt_export_ckpt / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "dspark",
+                "architectures": ["DSparkDraftModel"],
+                "hidden_size": 16,
+                "vocab_size": 32,
+                "target_layer_ids": [1, 9, 19, 29, 36],
+                "dflash_config": {"target_layer_ids": [1, 9, 19, 29, 36]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    corrupt_export_trainer = SimpleNamespace(
+        backend=SimpleNamespace(
+            model_type="dspark",
+            _loaded_target_hf_config=loaded_qwen4_cfg,
+            target_model_config=SimpleNamespace(path=str(corrupt_dir)),
+        ),
+        config=SimpleNamespace(
+            model=SimpleNamespace(path=str(corrupt_dir)),
+            rollout=SimpleNamespace(drafter=SimpleNamespace(model_path=None)),
+        ),
+    )
+    with pytest.raises(ValueError):
+        _rewrite_standalone_block_runtime_config(
+            corrupt_export_trainer, str(corrupt_export_ckpt)
+        )
+
+    # Local-first precedence across launcher, replay, and export: a valid local
+    # Qwen3 (36-layer, final-norm) snapshot must consistently win over a
+    # conflicting in-memory Qwen4 (40-layer, no-final-norm) config.
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    qwen3_local = tmp_path / "local_qwen3_36"
+    qwen3_local.mkdir()
+    (qwen3_local / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3",
+                "architectures": ["Qwen3ForCausalLM"],
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "num_hidden_layers": 36,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "vocab_size": 64,
+                "rms_norm_eps": 1e-6,
+            }
+        ),
+        encoding="utf-8",
+    )
+    norm_weight = torch.full((16,), 2.5, dtype=torch.float32)
+    safetensors_torch.save_file(
+        {"model.norm.weight": norm_weight}, str(qwen3_local / "model.safetensors")
+    )
+
+    assert (
+        _target_final_layer_id(
+            str(qwen3_local), (1, 9, 17, 25, 33), target_config=loaded_qwen4_cfg
+        )
+        == 36
+    )
+    qwen3_pipe = PipelineConfig(
+        input_path=str(prompts),
+        model_path=str(qwen3_local),
+        tokenizer_path=str(qwen3_local),
+        algorithm="DSPARK",
+        target_layer_ids=(0, 8, 16, 24, 32),
+        vllm_aux_hidden_state_layer_ids=(1, 9, 17, 25, 33),
+        vllm_endpoints=("http://127.0.0.1:8000/v1",),
+        run_id="local-qwen3-wins",
+    )
+    qwen3_cmds = build_pipeline_commands(
+        qwen3_pipe,
+        [],
+        ray_address="127.0.0.1:6379",
+        env={},
+        target_config=loaded_qwen4_cfg,
+    )
+    assert qwen3_cmds.vllm is not None
+    qwen3_spec = json.loads(
+        qwen3_cmds.vllm[qwen3_cmds.vllm.index("--speculative-config") + 1]
+    )
+    assert qwen3_spec["draft_model_config"]["hf_config"][
+        "eagle_aux_hidden_state_layer_ids"
+    ] == [1, 9, 17, 25, 33, 36]
+    assert "aux_hidden_state" not in qwen3_spec["draft_model_config"]["hf_config"]
+
+    loaded_norm = load_vllm_final_norm(
+        str(qwen3_local), dtype=torch.float32, target_config=loaded_qwen4_cfg
+    )
+    assert type(loaded_norm) is not torch.nn.Identity
+    torch.testing.assert_close(loaded_norm.weight, norm_weight)
+
+    conflict_export_ckpt = tmp_path / "conflict_export_ckpt"
+    conflict_export_ckpt.mkdir()
+    (conflict_export_ckpt / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "dspark",
+                "architectures": ["DSparkDraftModel"],
+                "hidden_size": 16,
+                "vocab_size": 64,
+                "target_layer_ids": [0, 8, 16, 24, 32],
+                "aux_hidden_state": "block_input",
+                "dflash_config": {
+                    "target_layer_ids": [0, 8, 16, 24, 32],
+                    "aux_hidden_state": "block_input",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    conflict_trainer = SimpleNamespace(
+        backend=SimpleNamespace(
+            model_type="dspark",
+            _loaded_target_hf_config=loaded_qwen4_cfg,
+            target_model_config=SimpleNamespace(path=str(qwen3_local)),
+        ),
+        config=SimpleNamespace(
+            model=SimpleNamespace(path=str(qwen3_local)),
+            rollout=SimpleNamespace(drafter=SimpleNamespace(model_path=None)),
+        ),
+    )
+    _rewrite_standalone_block_runtime_config(
+        conflict_trainer, str(conflict_export_ckpt)
+    )
+    exported_conflict = json.loads(
+        (conflict_export_ckpt / "config.json").read_text(encoding="utf-8")
+    )
+    assert exported_conflict["aux_hidden_state"] == "block_output"
+    assert exported_conflict["dflash_config"]["aux_hidden_state"] == "block_output"
+
 
 def test_checkpoint_ambiguity_multi_index_priority_and_untied_target_head(
-    tmp_path,
+    tmp_path, monkeypatch
 ) -> None:
     """Ambiguous aliases/suffixes fail closed, canonical wins across indexes, untied skips embed."""
     torch = pytest.importorskip("torch")
@@ -2346,16 +2638,20 @@ def test_checkpoint_ambiguity_multi_index_priority_and_untied_target_head(
     )
     from verl_speco.models.target.target_head import TargetHead
 
-    # 1. Two explicit norm aliases without the canonical key are ambiguous.
+    # 1. Two explicit norm aliases without the canonical key are ambiguous
+    # (default raise_on_ambiguity=True raises; False returns None).
     two_aliases = [
         "model.language_model.norm.weight",
         "language_model.model.norm.weight",
     ]
-    assert resolve_checkpoint_key("model.norm.weight", two_aliases) is None
     with pytest.raises(AmbiguousCheckpointKeyError):
+        resolve_checkpoint_key("model.norm.weight", two_aliases)
+    assert (
         resolve_checkpoint_key(
-            "model.norm.weight", two_aliases, raise_on_ambiguity=True
+            "model.norm.weight", two_aliases, raise_on_ambiguity=False
         )
+        is None
+    )
 
     alias_dir = tmp_path / "two_aliases_ckpt"
     alias_dir.mkdir()
@@ -2434,6 +2730,25 @@ def test_checkpoint_ambiguity_multi_index_priority_and_untied_target_head(
             target_config=SimpleNamespace(tie_word_embeddings=False),
         )
 
+    # 5. Cold-cache Hub ID for an explicitly untied checkpoint must resolve the
+    # snapshot first and refuse embedding fallback (never loading embed_tokens).
+    huggingface_hub = pytest.importorskip("huggingface_hub")
+    import verl_speco.checkpoint_tensor as ckpt_mod
+
+    download_calls: list[str] = []
+    monkeypatch.setattr(
+        huggingface_hub, "try_to_load_from_cache", lambda *args, **kwargs: None
+    )
+
+    def _fake_snapshot_download(repo_id: str, **kwargs) -> str:
+        download_calls.append(repo_id)
+        return str(untied_dir)
+
+    monkeypatch.setattr(ckpt_mod, "snapshot_download", _fake_snapshot_download)
+    with pytest.raises(KeyError, match="tie_word_embeddings=False"):
+        TargetHead.from_pretrained("Qwen/ColdCache-Untied-Qwen4")
+    assert download_calls == ["Qwen/ColdCache-Untied-Qwen4"]
+
 
 def test_dsv4_load_embedding_enforces_prefix_allowlist_and_rejects_auxiliary_modules(
     tmp_path,
@@ -2507,6 +2822,25 @@ def test_dsv4_load_embedding_enforces_prefix_allowlist_and_rejects_auxiliary_mod
         ok_model.embed_tokens.weight,
         real_embed.to(ok_model.embed_tokens.weight.dtype),
     )
+
+    # One malformed index alongside a valid index containing embed.weight must
+    # propagate JSONDecodeError (with the affected filename), never silently
+    # discarding the unreadable index and loading embed.weight.
+    broken_idx_dir = tmp_path / "dsv4_one_bad_one_good_index"
+    broken_idx_dir.mkdir()
+    safetensors_torch.save_file(
+        {"embed.weight": real_embed}, str(broken_idx_dir / "valid.safetensors")
+    )
+    (broken_idx_dir / "01_corrupt.safetensors.index.json").write_text(
+        "{not-valid-json", encoding="utf-8"
+    )
+    (broken_idx_dir / "02_valid.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"embed.weight": "valid.safetensors"}}),
+        encoding="utf-8",
+    )
+    broken_model = DSV4DSparkDraftModel(cfg)
+    with pytest.raises(json.JSONDecodeError, match="01_corrupt.safetensors.index.json"):
+        broken_model.load_embedding(str(broken_idx_dir))
 
 
 def test_standard_target_export_overrides_conflicting_block_input_source_mode(
