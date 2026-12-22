@@ -287,6 +287,28 @@ def _read_cached_hub_config_dict(
     return dict(raw)
 
 
+def _find_invalid_depth_in_raw_config(
+    raw: Mapping[str, Any], source_desc: str
+) -> str | None:
+    """Return an error reason when ``num_hidden_layers`` is explicitly invalid."""
+    nested = raw.get(_NESTED_CONFIG_KEY)
+    if isinstance(nested, Mapping) and "num_hidden_layers" in nested:
+        if _as_positive_int(nested.get("num_hidden_layers")) is None:
+            return (
+                f"{source_desc} declares an invalid text_config.num_hidden_layers="
+                f"{nested.get('num_hidden_layers')!r}"
+            )
+    if (
+        "num_hidden_layers" in raw
+        and resolve_num_hidden_layers_from_config(raw) is None
+    ):
+        return (
+            f"{source_desc} declares an invalid num_hidden_layers="
+            f"{raw.get('num_hidden_layers')!r}"
+        )
+    return None
+
+
 def find_broken_cached_hub_target_config(
     model_path: str | os.PathLike[str] | None,
 ) -> str | None:
@@ -299,11 +321,35 @@ def find_broken_cached_hub_target_config(
         return None
     if not isinstance(path_str, str) or not path_str.strip():
         return None
+    cached_path = _cached_hub_config_path(path_str)
+    if cached_path is None:
+        return None
     try:
-        _read_cached_hub_config_dict(path_str, strict=True)
+        raw = _read_cached_hub_config_dict(path_str, strict=True)
     except ValueError as exc:
         return str(exc)
+    if raw is not None:
+        return _find_invalid_depth_in_raw_config(
+            raw, f"Cached target config {cached_path} for {path_str!r}"
+        )
     return None
+
+
+def has_local_or_cached_target_config(
+    model_path: str | os.PathLike[str] | None,
+) -> bool:
+    """Return ``True`` when ``model_path`` has a local or cached Hub ``config.json``."""
+    if not model_path:
+        return False
+    try:
+        path_str = os.fspath(model_path)
+    except TypeError:
+        return False
+    if not isinstance(path_str, str) or not path_str.strip():
+        return False
+    if (Path(path_str) / "config.json").is_file():
+        return True
+    return _cached_hub_config_path(path_str) is not None
 
 
 def _read_target_config_dict(
@@ -411,11 +457,18 @@ def find_broken_local_target_config(
 
     model_dir = Path(path_str)
     config_path = model_dir / "config.json"
-    if config_path.is_file() and _read_local_config_dict(model_path) is None:
-        return (
-            f"Target model config {config_path} exists but is unreadable or not a "
-            "valid JSON object"
+    if config_path.is_file():
+        raw_local = _read_local_config_dict(model_path)
+        if raw_local is None:
+            return (
+                f"Target model config {config_path} exists but is unreadable or not a "
+                "valid JSON object"
+            )
+        invalid_depth = _find_invalid_depth_in_raw_config(
+            raw_local, f"Target model config {config_path}"
         )
+        if invalid_depth is not None:
+            return invalid_depth
     if model_dir.is_dir() and not config_path.is_file():
         return f"Target model directory {model_dir} has no config.json"
     if model_dir.is_absolute() and not model_dir.exists():
@@ -709,6 +762,27 @@ def is_unregistered_model_type_error(
         and nested_clean.lower() not in registered_model_types
     )
 
+    if isinstance(exc, KeyError):
+        # Require the matching KeyError itself (not an unrelated chained
+        # __context__/__cause__) to originate from Transformers AutoConfig
+        # dispatch and reference one of the unregistered model_types.
+        if _innermost_traceback_module(exc) != _AUTO_CONFIG_DISPATCH_MODULE:
+            return False
+        if top_level_registered:
+            if not nested_unregistered:
+                return False
+            assert nested_clean is not None
+            key_targets = {nested_clean.lower()}
+        else:
+            key_targets = {top_level_clean.lower()}
+            if nested_unregistered and nested_clean is not None:
+                key_targets.add(nested_clean.lower())
+        return (
+            len(exc.args) == 1
+            and isinstance(exc.args[0], str)
+            and exc.args[0].strip().lower() in key_targets
+        )
+
     from_auto_dispatch = _originated_in_auto_config_dispatch(exc)
     if top_level_registered:
         # When the outer architecture IS registered in Transformers, only a
@@ -724,14 +798,6 @@ def is_unregistered_model_type_error(
         target_unregistered = {top_level_clean.lower()}
         if nested_unregistered and nested_clean is not None and from_auto_dispatch:
             target_unregistered.add(nested_clean.lower())
-
-    if isinstance(exc, KeyError):
-        return (
-            from_auto_dispatch
-            and len(exc.args) == 1
-            and isinstance(exc.args[0], str)
-            and exc.args[0].strip().lower() in target_unregistered
-        )
 
     message = str(exc).lower()
     return any(
