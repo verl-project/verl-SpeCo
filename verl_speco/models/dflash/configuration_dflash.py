@@ -15,7 +15,7 @@ import json
 import logging
 import os
 from collections.abc import Mapping
-from typing import Any, Optional, Union
+from typing import Any, Optional
 
 from transformers import PretrainedConfig
 
@@ -127,7 +127,7 @@ class DFlashConfig(PretrainedConfig):
         max_position_embeddings: int = 32768,
         rope_theta: Optional[float] = None,
         num_target_layers: Optional[int] = 36,
-        num_context_layers: Union[int, None, _UnsetType] = _UNSET,
+        num_context_layers: int | None | _UnsetType = _UNSET,
         target_hidden_size: Optional[int] = None,
         target_num_hidden_layers: Optional[int] = None,
         target_layer_ids: Optional[list[int]] = None,

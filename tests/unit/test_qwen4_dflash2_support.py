@@ -1606,3 +1606,124 @@ def test_dflash2_from_pretrained_rejects_unsupported_key_layouts(
 
     with pytest.raises(ValueError, match=error_match):
         DFlash2DraftModel.from_pretrained(ckpt_dir)
+
+
+def test_dflash2_build_model_three_state_verifier_norm_and_snapshot_precedence(
+    tmp_path, monkeypatch
+) -> None:
+    """DFlash2 build_model must honor three-state target_uses_final_norm and snapshot precedence."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    pytest.importorskip("omegaconf")
+
+    from verl_speco.backends import dflash_trainer_backend
+    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainerBackend
+    from verl_speco.models.dflash2 import DFlash2DraftModel
+
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "empty_hf_cache"))
+    monkeypatch.setattr(dflash_trainer_backend, "device_name", "cpu")
+    monkeypatch.setattr(DFlash2DraftModel, "load_embedding", lambda self, path: None)
+    monkeypatch.setattr(
+        DFlash2TrainerBackend,
+        "_build_target_lm_head",
+        lambda self, path, cfg=None: torch.nn.Linear(32, 64, bias=False),
+    )
+
+    def _geometry_cfg(model_type: str | None) -> SimpleNamespace:
+        ns = SimpleNamespace(
+            hidden_size=32,
+            intermediate_size=64,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            num_hidden_layers=8,
+            vocab_size=64,
+            rms_norm_eps=1e-6,
+            max_position_embeddings=64,
+            rope_theta=10000.0,
+        )
+        if model_type is not None:
+            ns.model_type = model_type
+        return ns
+
+    def _build(target_path: str, hf_config: SimpleNamespace):
+        training_cfg = {
+            "mode": "offline",
+            "use_logits": False,
+            "feature_store": {"type": "ray_reference"},
+            "transfer_queue": {
+                "expected_feature": {
+                    "payload_kind": "vllm_reference",
+                    "hidden_states_layout": "dflash_aux",
+                }
+            },
+            "dflash2_block_size": 4,
+            "dflash2_num_anchors": 8,
+            "dflash2_num_hidden_layers": 1,
+            "dflash2_num_target_layers": 2,
+            "dflash2_target_layer_ids": [1, 5],
+            "dflash2_mask_token_id": 63,
+            "dflash2_conv_kernel_size": 2,
+            "dflash2_conv_group_size": 16,
+            "dflash2_selector_rank": 8,
+            "dflash2_selector_top_k": 4,
+            "dflash2_selector_loss_weight": 0.0,
+        }
+        model_ns = SimpleNamespace(
+            path=target_path,
+            trust_remote_code=False,
+            hf_config=hf_config,
+            get=lambda k, default=None: {
+                "path": target_path,
+                "trust_remote_code": False,
+            }.get(k, default),
+        )
+        cfg = SimpleNamespace(
+            model=model_ns,
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(model_path="", training=training_cfg)
+            ),
+        )
+        backend = DFlash2TrainerBackend(cfg, model_ns)
+        return backend.build_model()
+
+    # 1. Local snapshot missing model_type (unresolved -> None): must NOT bind Identity.
+    unknown_dir = tmp_path / "unknown_local"
+    unknown_dir.mkdir()
+    (unknown_dir / "config.json").write_text(
+        json.dumps({"hidden_size": 32, "num_hidden_layers": 8, "vocab_size": 64}),
+        encoding="utf-8",
+    )
+    model_unknown, _ = _build(str(unknown_dir), _geometry_cfg(None))
+    assert model_unknown.verifier_norm is None
+
+    # 2. Local qwen3 snapshot wins over stale in-memory qwen4_moe hf_config.
+    qwen3_dir = tmp_path / "qwen3_local"
+    qwen3_dir.mkdir()
+    (qwen3_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3",
+                "hidden_size": 32,
+                "num_hidden_layers": 8,
+                "vocab_size": 64,
+            }
+        ),
+        encoding="utf-8",
+    )
+    model_qwen3, _ = _build(str(qwen3_dir), _geometry_cfg("qwen4_moe"))
+    assert model_qwen3.verifier_norm is None
+
+    # 3. Corrupt local snapshot config.json must fail closed with ValueError.
+    corrupt_dir = tmp_path / "corrupt_local"
+    corrupt_dir.mkdir()
+    (corrupt_dir / "config.json").write_text("{not-valid-json", encoding="utf-8")
+    with pytest.raises(ValueError, match="unreadable or not a valid JSON object"):
+        _build(str(corrupt_dir), _geometry_cfg("qwen4_moe"))
+
+    # 4. Uncached Hub ID uses in-memory hf_config: qwen4_moe -> Identity; unresolved -> None.
+    model_hub_qwen4, _ = _build("org/uncached-qwen4-target", _geometry_cfg("qwen4_moe"))
+    assert type(model_hub_qwen4.verifier_norm) is torch.nn.Identity
+
+    model_hub_unknown, _ = _build("org/uncached-unknown-target", _geometry_cfg(None))
+    assert model_hub_unknown.verifier_norm is None

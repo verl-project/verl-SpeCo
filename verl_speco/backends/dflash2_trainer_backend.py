@@ -29,6 +29,9 @@ from verl_speco.models.dflash import resolve_rope_theta
 from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
 from verl_speco.producer.target_config import (
     extract_target_text_config,
+    find_broken_cached_hub_target_config,
+    find_broken_local_target_config,
+    has_local_or_cached_target_config,
     target_uses_final_norm,
 )
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
@@ -429,8 +432,22 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
                 trust_remote_code=trust_remote_code,
                 target_config=target_hf_config,
             )
-        elif not target_uses_final_norm(target_hf_config):
-            verifier_norm = torch.nn.Identity().eval().requires_grad_(False)
+        else:
+            broken_reason = find_broken_local_target_config(
+                target_model_path
+            ) or find_broken_cached_hub_target_config(target_model_path)
+            if broken_reason is not None:
+                raise ValueError(
+                    f"{broken_reason}; refusing to resolve DFlash2 verifier norm for "
+                    f"{target_model_path!r}"
+                )
+            uses_final_norm = (
+                target_uses_final_norm(target_model_path)
+                if has_local_or_cached_target_config(target_model_path)
+                else target_uses_final_norm(target_hf_config)
+            )
+            if uses_final_norm is False:
+                verifier_norm = torch.nn.Identity().eval().requires_grad_(False)
         clip = training_cfg.get("hidden_state_clip_value", 1.0e4)
         training_model = DFlash2TrainingModel(
             draft_model=draft_model,
