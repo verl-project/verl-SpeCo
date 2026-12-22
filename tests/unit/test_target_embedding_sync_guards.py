@@ -31,6 +31,17 @@ from omegaconf import OmegaConf
 from verl_speco.integration.rollout_publish import export_actor_embedding_weight
 from verl_speco.specopd_config import validate_specopd_config
 from verl_speco.trainer.base_trainer import DrafterBaseTrainer
+from verl_speco.trainer.scheduler.drafter_runtime_state import DrafterRuntimeState
+from verl_speco.trainer.scheduler.execution_strategy import (
+    RolloutIdleWorkerExecutionStrategy,
+    SyncExecutionStrategy,
+)
+from verl_speco.trainer.scheduler.schedule_types import (
+    DrafterExecutionStrategy,
+    TrainingPlan,
+)
+from verl_speco.trainer.scheduler.training_outcome import TrainingOutcome
+from verl_speco.trainer.scheduler.worker_executor import CallbackDrafterWorkerExecutor
 from verl_speco.trainer.speco_ray_trainer import SpecoRayPPOTrainer
 from verl_speco.trainer.target_embedding_sync import (
     TargetEmbeddingSyncConfig,
@@ -809,6 +820,13 @@ def test_unified_backend_embedding_helper_and_checkpoint_preservation(tmp_path: 
             "ext_other_format_true_flag",
             {
                 "format": "other",
+                "trainer_state": {"has_ever_applied_target_embedding": True},
+            },
+        ),
+        (
+            "ext_null_format_true_flag",
+            {
+                "format": None,
                 "trainer_state": {"has_ever_applied_target_embedding": True},
             },
         ),
@@ -1745,3 +1763,363 @@ def test_export_actor_embedding_weight_strategies(monkeypatch):
     veomni_snap = export_actor_embedding_weight(veomni_worker)
     assert veomni_snap is not None and veomni_snap["export_strategy"] == "veomni_direct"
     assert events == ["load", "offload"]
+
+
+def test_r3_partial_ack_cleanup_preflight_rollback_and_asymmetric_pending_rejection():
+    """R3-P1-01 & R3-P1-02: Partial ACK/dispatch cleanup, abort rollback, mixed pending guard."""
+
+    def _make_distributed_pair(
+        *, step: int = 4, applied_step: int = 2
+    ) -> tuple[list[DrafterBaseTrainer], list[SpecoWorker]]:
+        trainers: list[DrafterBaseTrainer] = []
+        workers: list[SpecoWorker] = []
+        for rank in (0, 1):
+            tr = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
+            tr.backend = SimpleNamespace(trains_draft_embeddings=False)
+            tr.model = _ToyDrafter(vocab=6, dim=4)
+            with torch.no_grad():
+                tr.model.embed_tokens.weight.fill_(1.0)
+            tr.training_device_mesh = object()
+            tr._target_embedding_sync_config = TargetEmbeddingSyncConfig(
+                enabled=True, interval=2
+            )
+            tr._pending_target_embedding_weight = None
+            tr._pending_target_embedding_weight_step = None
+            tr._applied_target_embedding_weight_step = applied_step
+            tr._has_ever_applied_target_embedding = True
+            tr._last_target_embedding_sync_metrics = {}
+            tr._target_lm_head_weight_step = step
+            tr._training_device_resident = False
+            tr.buffer_version = 1
+            tr.optimizer_steps_total = 0
+            tr._last_activation_stage_timings = {}
+            tr._last_cleanup_stage_timings = {}
+            tr._gpu_transfer_metrics = {}
+            tr.get_training_data_status = lambda **_kw: {
+                "data_version": step,
+                "trainable_batches": 1,
+                "trainable_samples": 1,
+            }
+            tr.release_training_data_reservation = lambda _pid: None
+            tr.clear_pending_publish_state_dict = lambda: None
+            tr.reset_training_metrics = lambda: None
+            tr.get_training_metrics = lambda: {}
+            tr.get_training_data_stats = lambda: None
+            tr.finalize_training_data_reservation = lambda _pid, consume=False: 0
+
+            async def _act(*, apply_pending_embeddings: bool = True):
+                assert apply_pending_embeddings is False
+                return True
+
+            async def _cleanup(**_kw):
+                return None
+
+            tr.activate_training_model = _act
+            tr.cleanup_training = _cleanup
+
+            w = SpecoWorker.__new__(SpecoWorker)
+            w._rank = rank
+            w.worker_incarnation = f"inc-{rank}"
+            w.device_name = "cpu"
+            w.enable_drafter = True
+            w.enable_drafter_training = True
+            w.in_drafter_train_group = True
+            w.is_drafter_group_leader = rank == 0
+            w.trainer = tr
+            w.is_global_publish_leader = rank == 0
+            w.last_global_step = step
+            w._active_drafter_training_plan_id = None
+            w._prepared_training_plan_id = None
+            w._prepared_training_data_version = None
+            w._prepared_training_target_version = None
+            w._prepared_training_activation_elapsed_sec = 0.0
+            w._prepared_training_preflight_elapsed_sec = 0.0
+            w._prepared_training_ready_ts = None
+            w._prepared_activation_started_resident = False
+            w._prepared_activation_stage_timings = {}
+            w._prepared_cost_interval = None
+            w._drafter_reclaim_requested = False
+            w._drafter_reclaim_received_perf = None
+            w._drafter_reclaim_received_ts = None
+            w._drafter_reclaim_source = None
+            w._reclaim_control_lock = contextmanager(lambda: (yield))
+            w._use_replica_local_idle_training = lambda: False
+            w._use_versioned_target_lm_head = lambda: False
+            w._bubble_cost_clock = SimpleNamespace(now=lambda: 0.0)
+            w._speco_rl_insight_labels = lambda: {}
+            w._speco_emit_rl_insight_worker_metrics = lambda _r, _l: None
+            w._should_keep_drafter_training_hot = lambda *_a, **_kw: False
+            w.training_group_ranks = (0, 1)
+            w.sync_collective_ranks = (0, 1)
+            w.full_collective_ranks = (0, 1)
+            w.replica_rank = 0
+            trainers.append(tr)
+            workers.append(w)
+        return trainers, workers
+
+    def _make_driver(
+        workers: list[SpecoWorker],
+        *,
+        sync_fn,
+        export_counter: list[int],
+        weight_value: float = 9.0,
+    ) -> SpecoRayPPOTrainer:
+        driver = SpecoRayPPOTrainer.__new__(SpecoRayPPOTrainer)
+        driver.global_steps = 4
+        driver.device_name = "cpu"
+        driver.config = OmegaConf.create(
+            {"actor_rollout_ref": {"actor": {"strategy": "fsdp"}}}
+        )
+        driver._target_embedding_sync_config = TargetEmbeddingSyncConfig(
+            enabled=True, interval=2
+        )
+        driver._speco_last_embedding_sync_step = 2
+        driver._speco_prev_embedding_sync_step = None
+        driver._speco_pending_embedding_sync_step = None
+        driver._speco_drafter_frozen = False
+        driver._speco_target_embedding_sync_enabled = lambda: True
+        driver._speco_set_drafter_global_step = lambda: None
+        driver._speco_dspark_history_enabled = lambda: False
+        driver._speco_start_target_lm_head_weight_sync = lambda _plan: ({}, None)
+        driver._speco_rollout_idle_worker_enabled = lambda: False
+        driver._speco_invalidate_v1_drafter_park = lambda: None
+        driver._ray_get_if_needed = lambda x: x
+        driver._first_non_null = lambda seq: next(
+            (x for x in seq if x is not None), None
+        )
+
+        def _get_actor_emb(**_kw):
+            export_counter[0] += 1
+            return [
+                {
+                    "weight": torch.full((6, 4), weight_value),
+                    "name": "model.embed_tokens.weight",
+                }
+            ]
+
+        driver._speco_actor_rollout_method = lambda _name: _get_actor_emb
+        driver.speco_sync_target_embeddings_weight = sync_fn
+        driver.drafter_wg = SimpleNamespace(
+            preflight_drafter_training=lambda payload: [
+                asyncio.run(w.preflight_drafter_training(payload)) for w in workers
+            ],
+            abort_drafter_training_preflight=lambda plan_id: [
+                asyncio.run(w.abort_drafter_training_preflight(plan_id))
+                for w in workers
+            ],
+            train_drafter=lambda payload: [
+                asyncio.run(w.train_drafter(payload)) for w in workers
+            ],
+        )
+        return driver
+
+    def _make_plan(
+        *,
+        plan_id: str,
+        buf_v0: int = 1,
+        buf_v1: int = 1,
+        step: int = 4,
+    ) -> TrainingPlan:
+        return TrainingPlan(
+            launch=True,
+            reason="training_ready",
+            interval_matched=True,
+            execution_strategy=DrafterExecutionStrategy.SYNC,
+            source_global_step=step,
+            max_batches=0,
+            publish_after_success=False,
+            min_batches=1,
+            data_version=step,
+            required_target_version=step,
+            plan_id=plan_id,
+            worker_snapshots={
+                "0": {
+                    "worker_incarnation": "inc-0",
+                    "buffer_version": buf_v0,
+                    "data_version": step,
+                    "trainable_samples": 1,
+                },
+                "1": {
+                    "worker_incarnation": "inc-1",
+                    "buffer_version": buf_v1,
+                    "data_version": step,
+                    "trainable_samples": 1,
+                },
+            },
+            target_worker_ids=(),
+        )
+
+    # 1) R3-P1-01: Partial ACK (2 workers, 1 ACK, empty target_worker_ids) AND dispatch
+    #    exception both clear staged pending weights across ALL workers to [None, None]
+    #    and never advance driver._speco_last_embedding_sync_step.
+    trainers_1, workers_1 = _make_distributed_pair(step=4, applied_step=2)
+    exports_1 = [0]
+
+    def partial_ack_sync(payload, global_step=None):
+        ack0 = workers_1[0].sync_target_embeddings_weight(
+            payload, global_step=global_step
+        )
+        # Rank 1 never received / did not ACK -> only 1 result returned
+        return [ack0]
+
+    driver_1 = _make_driver(
+        workers_1, sync_fn=partial_ack_sync, export_counter=exports_1
+    )
+    plan_1 = _make_plan(plan_id="p-partial-ack")
+    with pytest.raises(RuntimeError, match="incomplete worker acknowledgements"):
+        driver_1._speco_sync_target_embeddings_weight(plan_1)
+    assert [tr._pending_target_embedding_weight for tr in trainers_1] == [None, None]
+    assert [tr._pending_target_embedding_weight_step for tr in trainers_1] == [
+        None,
+        None,
+    ]
+    assert driver_1._speco_last_embedding_sync_step == 2
+
+    def dispatch_fail_sync(payload, global_step=None):
+        trainers_1[0].sync_target_embeddings_weight(
+            payload["weight"], global_step=global_step
+        )
+        raise RuntimeError("simulated worker rpc drop")
+
+    driver_1.speco_sync_target_embeddings_weight = dispatch_fail_sync
+    with pytest.raises(RuntimeError, match="simulated worker rpc drop"):
+        driver_1._speco_sync_target_embeddings_weight(plan_1)
+    assert [tr._pending_target_embedding_weight for tr in trainers_1] == [None, None]
+    assert driver_1._speco_last_embedding_sync_step == 2
+
+    # 2) R3-P1-02A: Full ACK step 4 -> rank 1 rejects buffer_version_changed -> abort
+    #    clears all worker pending AND rolls back driver._speco_last_embedding_sync_step
+    #    -> retrying step 4 re-exports and succeeds cleanly.
+    trainers_2, workers_2 = _make_distributed_pair(step=4, applied_step=2)
+    exports_2 = [0]
+
+    def full_sync_2(payload, global_step=None):
+        return [
+            w.sync_target_embeddings_weight(payload, global_step=global_step)
+            for w in workers_2
+        ]
+
+    driver_2 = _make_driver(
+        workers_2, sync_fn=full_sync_2, export_counter=exports_2, weight_value=9.0
+    )
+    submit_count_2 = [0]
+
+    def tracked_submit_2(payload):
+        submit_count_2[0] += 1
+        return driver_2.speco_train_drafter(payload)
+
+    executor_2 = CallbackDrafterWorkerExecutor(
+        submit=tracked_submit_2,
+        resolve=driver_2._ray_get_if_needed,
+        inspect_data=lambda *_a, **_kw: [],
+        prepare=driver_2._speco_prepare_drafter_training_rpc,
+        activate=lambda: [],
+        preflight=driver_2.speco_preflight_drafter_training,
+        abort_preflight=driver_2.speco_abort_drafter_training_preflight,
+    )
+    plan_4a = _make_plan(plan_id="p-step4-attempt1", buf_v0=1, buf_v1=1, step=4)
+    driver_2._speco_prepare_drafter_training_rpc(plan_4a)
+    assert exports_2[0] == 1
+    assert driver_2._speco_last_embedding_sync_step == 4
+    assert [tr._pending_target_embedding_weight_step for tr in trainers_2] == [4, 4]
+
+    # Rank 1 buffer version drifts before preflight
+    trainers_2[1].buffer_version = 2
+    rt_state_2 = DrafterRuntimeState()
+    out_4a = SyncExecutionStrategy().execute(
+        plan_4a, executor=executor_2, runtime_state=rt_state_2
+    )
+    assert out_4a.launched is False
+    assert out_4a.reason == "worker_preflight_failed"
+    assert submit_count_2[0] == 0
+    assert [tr._pending_target_embedding_weight for tr in trainers_2] == [None, None]
+    assert driver_2._speco_last_embedding_sync_step == 2
+    assert driver_2._speco_pending_embedding_sync_step is None
+    train_out_4a = TrainingOutcome.from_execution(
+        out_4a, runtime_state=rt_state_2, plan=plan_4a
+    )
+    assert train_out_4a.trained is False
+    assert train_out_4a.reason == "worker_preflight_failed"
+
+    # Retry step 4 with updated buffer snapshot -> re-exports and applies on both ranks
+    plan_4b = _make_plan(plan_id="p-step4-attempt2", buf_v0=1, buf_v1=2, step=4)
+    driver_2._speco_prepare_drafter_training_rpc(plan_4b)
+    assert exports_2[0] == 2
+    assert driver_2._speco_last_embedding_sync_step == 4
+    assert [tr._pending_target_embedding_weight_step for tr in trainers_2] == [4, 4]
+
+    out_4b = SyncExecutionStrategy().execute(
+        plan_4b, executor=executor_2, runtime_state=rt_state_2
+    )
+    assert out_4b.launched is True
+    assert out_4b.reason == "completed"
+    assert submit_count_2[0] == 1
+    assert driver_2._speco_last_embedding_sync_step == 4
+    assert driver_2._speco_pending_embedding_sync_step is None
+    assert [tr._pending_target_embedding_weight for tr in trainers_2] == [None, None]
+    assert [tr._applied_target_embedding_weight_step for tr in trainers_2] == [4, 4]
+    for tr in trainers_2:
+        assert float(tr.model.embed_tokens.weight.mean().item()) == pytest.approx(9.0)
+
+    # 3) R3-P1-02B: Mixed staged (rank 0 pending=4) + already-applied (rank 1 pending=None,
+    #    applied=4) on the same due version must be rejected as asymmetric at preflight,
+    #    calling abort + rolling back driver dedup and NEVER submitting training.
+    trainers_3, workers_3 = _make_distributed_pair(step=4, applied_step=2)
+    trainers_3[0]._pending_target_embedding_weight = torch.full((6, 4), 11.0)
+    trainers_3[0]._pending_target_embedding_weight_step = 4
+    trainers_3[1]._pending_target_embedding_weight = None
+    trainers_3[1]._pending_target_embedding_weight_step = None
+    trainers_3[1]._applied_target_embedding_weight_step = 4
+
+    driver_3 = _make_driver(
+        workers_3, sync_fn=lambda *_a, **_kw: [], export_counter=[0]
+    )
+    driver_3._speco_prev_embedding_sync_step = 2
+    driver_3._speco_last_embedding_sync_step = 4
+    driver_3._speco_pending_embedding_sync_step = 4
+    submit_count_3 = [0]
+
+    def fail_if_submitted(payload):
+        submit_count_3[0] += 1
+        raise AssertionError("submit_training must not run on asymmetric pending state")
+
+    executor_3 = CallbackDrafterWorkerExecutor(
+        submit=fail_if_submitted,
+        resolve=driver_3._ray_get_if_needed,
+        inspect_data=lambda *_a, **_kw: [],
+        prepare=driver_3._speco_prepare_drafter_training_rpc,
+        activate=lambda: [],
+        preflight=driver_3.speco_preflight_drafter_training,
+        abort_preflight=driver_3.speco_abort_drafter_training_preflight,
+    )
+    plan_mixed = _make_plan(plan_id="p-step4-mixed", step=4)
+    rt_state_mixed = DrafterRuntimeState()
+    out_mixed = SyncExecutionStrategy().execute(
+        plan_mixed, executor=executor_3, runtime_state=rt_state_mixed
+    )
+    assert out_mixed.launched is False
+    assert out_mixed.reason == "asymmetric_pending_target_embedding"
+    train_out_mixed = TrainingOutcome.from_execution(
+        out_mixed, runtime_state=rt_state_mixed, plan=plan_mixed
+    )
+    assert train_out_mixed.trained is False
+    assert train_out_mixed.reason == "asymmetric_pending_target_embedding"
+    assert submit_count_3[0] == 0
+    assert [tr._pending_target_embedding_weight for tr in trainers_3] == [None, None]
+    assert driver_3._speco_last_embedding_sync_step == 2
+    assert driver_3._speco_pending_embedding_sync_step is None
+
+    # Same guard also holds for RolloutIdleWorkerExecutionStrategy
+    trainers_3[0]._pending_target_embedding_weight = torch.full((6, 4), 11.0)
+    trainers_3[0]._pending_target_embedding_weight_step = 4
+    driver_3._speco_prev_embedding_sync_step = 2
+    driver_3._speco_last_embedding_sync_step = 4
+    driver_3._speco_pending_embedding_sync_step = 4
+    out_idle_mixed = RolloutIdleWorkerExecutionStrategy().execute(
+        plan_mixed, executor=executor_3, runtime_state=DrafterRuntimeState()
+    )
+    assert out_idle_mixed.launched is False
+    assert out_idle_mixed.reason == "asymmetric_pending_target_embedding"
+    assert submit_count_3[0] == 0
+    assert [tr._pending_target_embedding_weight for tr in trainers_3] == [None, None]
+    assert driver_3._speco_last_embedding_sync_step == 2

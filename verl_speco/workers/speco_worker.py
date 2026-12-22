@@ -3018,6 +3018,11 @@ class SpecoWorker(Worker):
                 "data_version": actual_data_version,
                 "target_version": current_target_version,
                 "preflight_elapsed_sec": preflight_elapsed_sec,
+                "has_pending_target_embedding": bool(
+                    getattr(self.trainer, "_pending_target_embedding_weight", None)
+                    is not None
+                ),
+                "requires_coordinated_embedding_apply": bool(coordinated_embed_apply),
             }
         )
         logger.info(
@@ -3033,17 +3038,23 @@ class SpecoWorker(Worker):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     async def abort_drafter_training_preflight(self, plan_id: str):
-        was_prepared = self._prepared_training_plan_id == str(plan_id)
-        self._prepared_training_plan_id = None
-        self._prepared_training_data_version = None
-        self._prepared_training_target_version = None
-        self._prepared_training_activation_elapsed_sec = 0.0
-        self._prepared_training_preflight_elapsed_sec = 0.0
-        self._prepared_training_ready_ts = None
+        is_sync_cleanup = str(plan_id) == "__embedding_sync_abort__"
+        was_prepared = (
+            False
+            if is_sync_cleanup
+            else self._prepared_training_plan_id == str(plan_id)
+        )
+        if not is_sync_cleanup:
+            self._prepared_training_plan_id = None
+            self._prepared_training_data_version = None
+            self._prepared_training_target_version = None
+            self._prepared_training_activation_elapsed_sec = 0.0
+            self._prepared_training_preflight_elapsed_sec = 0.0
+            self._prepared_training_ready_ts = None
         if self.trainer is not None:
             # Discard unapplied pending embeddings symmetrically across all
-            # workers so an aborted plan can never leave asymmetric pending
-            # state that diverges at a later non-due step's collective apply.
+            # workers so an aborted plan or failed sync can never leave
+            # asymmetric pending state that diverges at a later collective apply.
             self.trainer._pending_target_embedding_weight = None
             self.trainer._pending_target_embedding_weight_step = None
         if was_prepared and self.trainer is not None:

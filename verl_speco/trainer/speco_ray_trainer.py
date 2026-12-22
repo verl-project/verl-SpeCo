@@ -846,6 +846,8 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         self._pending_drafter_checkpoint_refs = []
         self._pending_target_lm_head_sync = None
         self._speco_last_embedding_sync_step: int | None = None
+        self._speco_prev_embedding_sync_step: int | None = None
+        self._speco_pending_embedding_sync_step: int | None = None
         from verl_speco.trainer.target_embedding_sync import (
             parse_target_embedding_sync_config,
             validate_target_embedding_sync_actor_compatibility,
@@ -1082,6 +1084,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             session.memory_parked = False
 
     def speco_train_drafter(self, training_plan: dict[str, object]):
+        self._speco_pending_embedding_sync_step = None
         if self._speco_rollout_idle_worker_enabled() and training_plan.get(
             "reason"
         ) not in {
@@ -1136,7 +1139,33 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             training_plan
         )
 
+    def _speco_rollback_pending_embedding_sync_step(self, plan_id: str) -> None:
+        if str(plan_id) == "__embedding_sync_abort__":
+            return
+        pending_step = self.__dict__.get("_speco_pending_embedding_sync_step")
+        if (
+            pending_step is not None
+            and self.__dict__.get("_speco_last_embedding_sync_step") == pending_step
+        ):
+            self._speco_last_embedding_sync_step = self.__dict__.get(
+                "_speco_prev_embedding_sync_step"
+            )
+            self._speco_pending_embedding_sync_step = None
+
+    def _speco_clear_pending_target_embeddings(self) -> None:
+        abort_fn = getattr(self, "speco_abort_drafter_training_preflight", None)
+        if not callable(abort_fn):
+            return
+        try:
+            self._ray_get_if_needed(abort_fn("__embedding_sync_abort__"))
+        except Exception:
+            logger.warning(
+                "Best-effort pending target embedding cleanup failed after sync error",
+                exc_info=True,
+            )
+
     def speco_abort_drafter_training_preflight(self, plan_id: str):
+        self._speco_rollback_pending_embedding_sync_step(plan_id)
         return self._require_speco_worker_group().abort_drafter_training_preflight(
             plan_id
         )
@@ -8123,20 +8152,25 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         dispatch_payload = dict(payload)
         if target_worker_ids:
             dispatch_payload["target_worker_ids"] = target_worker_ids
-        results = self._ray_get_if_needed(
-            self.speco_sync_target_embeddings_weight(
-                dispatch_payload, global_step=global_step
+        try:
+            results = self._ray_get_if_needed(
+                self.speco_sync_target_embeddings_weight(
+                    dispatch_payload, global_step=global_step
+                )
             )
-        )
-        metrics = aggregate_embedding_sync_metrics(
-            results,
-            elapsed_sec=time.perf_counter() - sync_started,
-            expected_workers=expected_workers,
-        )
+            metrics = aggregate_embedding_sync_metrics(
+                results,
+                elapsed_sec=time.perf_counter() - sync_started,
+                expected_workers=expected_workers,
+            )
+        except Exception:
+            self._speco_clear_pending_target_embeddings()
+            raise
         if (
             metrics.get("drafter/embed_sync_n_failed", 0) != 0
             or metrics.get("drafter/embed_staged", 0) != 1
         ):
+            self._speco_clear_pending_target_embeddings()
             raise RuntimeError(
                 "Target-to-drafter embedding sync failed: incomplete worker "
                 f"acknowledgements at global_step={global_step} "
@@ -8145,7 +8179,12 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 f"failed={metrics.get('drafter/embed_sync_n_failed')})"
             )
         if global_step is not None and not isinstance(global_step, bool):
-            self._speco_last_embedding_sync_step = int(global_step)
+            step_int = int(global_step)
+            prev_step = self.__dict__.get("_speco_last_embedding_sync_step")
+            if prev_step != step_int:
+                self._speco_prev_embedding_sync_step = prev_step
+            self._speco_last_embedding_sync_step = step_int
+            self._speco_pending_embedding_sync_step = step_int
         return metrics
 
     def _speco_train_drafter(

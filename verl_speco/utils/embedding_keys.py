@@ -75,16 +75,16 @@ def is_speco_drafter_checkpoint_metadata(
     (``has_ever_applied_target_embedding is True`` or a non-negative integer
     ``applied_target_embedding_weight_step`` without ``has_ever_applied_target_embedding=False``),
     and legacy SpeCo managed checkpoints (``draft_step_<N>/metadata.json`` containing
-    a matching integer ``step`` without third-party keys). Explicit unrelated formats,
-    generic training counters, and generic DCP optimizer manifests return ``False``.
+    a matching integer ``step`` without third-party keys). Explicit unrelated or null
+    formats, generic training counters, and generic DCP optimizer manifests return
+    ``False``.
     """
     if not isinstance(metadata, Mapping) or not metadata:
         return False
     if metadata.get("complete", True) is not True:
         return False
-    raw_format = metadata.get("format")
-    if raw_format is not None:
-        return raw_format == "pretrained_drafter_checkpoint"
+    if "format" in metadata:
+        return metadata["format"] == "pretrained_drafter_checkpoint"
     trainer_state = metadata.get("trainer_state")
     if isinstance(trainer_state, Mapping):
         has_applied = trainer_state.get("has_ever_applied_target_embedding")
