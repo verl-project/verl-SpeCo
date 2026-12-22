@@ -853,9 +853,8 @@ class DrafterBaseTrainer:
         self._last_optimizer_valid_tokens = 0
         self._frozen_param_names = {"model.embed_tokens.weight"}
 
-        # Ulysses Sequence Parallelism configuration. EAGLE3 can slice
-        # token-wise training tensors by the rollout TP size, but DFlash anchor
-        # sampling needs full local sequences and does not implement SP loss yet.
+        # Slicing by rollout TP is only valid for backends that can exchange
+        # context during attention and align supervision across shard boundaries.
         rollout_tp_size = int(self.config.rollout.get("tensor_model_parallel_size", 1))
         if self._is_block_drafter_backend():
             self.ulysses_sequence_parallel_size = 1
