@@ -13,10 +13,13 @@
 # limitations under the License.
 """Minimal target lm-head loader for SPECO drafter training."""
 
+from typing import Any
+
 import torch
 from torch import nn
 
 from verl_speco.checkpoint_tensor import _load_checkpoint_tensor
+from verl_speco.producer.target_config import target_tie_word_embeddings
 
 
 class TargetHead(nn.Module):
@@ -42,15 +45,37 @@ class TargetHead(nn.Module):
         model_path: str,
         lm_head_key: str = "lm_head.weight",
         tied_embedding_key: str = "model.embed_tokens.weight",
+        *,
+        target_config: Any = None,
     ) -> "TargetHead":
         # DeepSeek-V4 packs the target head/embedding as top-level
         # ``head.weight``/``embed.weight`` rather than the Llama-style keys, so
-        # try those too before failing.
+        # try those too before failing. When the target explicitly declares
+        # ``tie_word_embeddings=False``, refuse to fall back to embeddings so a
+        # missing LM head fails closed instead of silently loading wrong weights.
+        tied_embeddings = (
+            target_tie_word_embeddings(target_config)
+            if target_config is not None
+            else None
+        )
+        if tied_embeddings is None:
+            tied_embeddings = target_tie_word_embeddings(model_path)
+
+        if tied_embeddings is False:
+            keys: tuple[str, ...] = (lm_head_key, "head.weight")
+        else:
+            keys = (lm_head_key, tied_embedding_key, "head.weight", "embed.weight")
+
         last_error: Exception | None = None
-        for key in (lm_head_key, tied_embedding_key, "head.weight", "embed.weight"):
+        for key in keys:
             try:
                 return cls(_load_checkpoint_tensor(model_path, key))
             except KeyError as exc:
                 last_error = exc
         assert last_error is not None
+        if tied_embeddings is False:
+            raise KeyError(
+                f"Target {model_path!r} declares tie_word_embeddings=False; "
+                f"missing {lm_head_key!r} and refusing embedding fallback"
+            ) from last_error
         raise last_error

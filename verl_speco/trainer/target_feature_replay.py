@@ -42,8 +42,9 @@ from verl_speco.producer.hidden_states_store import (
 )
 from verl_speco.producer.target_config import (
     extract_target_text_config,
-    load_local_target_config,
-    resolve_local_num_hidden_layers,
+    find_broken_local_target_config,
+    load_target_config,
+    resolve_local_or_cached_num_hidden_layers,
     resolve_num_hidden_layers_from_config,
     target_uses_final_norm,
 )
@@ -191,19 +192,18 @@ def _find_layers_and_final_norm(model: nn.Module) -> tuple[list[nn.Module], nn.M
     )
 
 
-def _load_target_config(model_path: str, *, trust_remote_code: bool = False) -> Any:
-    """Load target config via Transformers, falling back to local JSON on unknown types."""
-    from transformers import AutoConfig
-
-    try:
-        return AutoConfig.from_pretrained(
-            model_path, trust_remote_code=trust_remote_code
-        )
-    except (ValueError, KeyError):
-        local_config = load_local_target_config(model_path)
-        if local_config is not None:
-            return local_config
-        raise
+def _load_target_config(
+    model_path: str,
+    *,
+    trust_remote_code: bool = False,
+    local_files_only: bool = False,
+) -> Any:
+    """Load target config via Transformers, falling back only on unregistered types."""
+    return load_target_config(
+        model_path,
+        trust_remote_code=trust_remote_code,
+        local_files_only=local_files_only,
+    )
 
 
 def _identity_final_norm(target_num_hidden_layers: int | None) -> nn.Module:
@@ -229,24 +229,38 @@ def load_vllm_final_norm(
 
     Targets in :data:`NO_FINAL_NORM_MODEL_TYPES` (such as Qwen4, which ends in
     ``hyper_connection_mixer`` without a trailing RMSNorm) return a frozen
-    ``nn.Identity`` module without reading ``model.norm.weight``.
+    ``nn.Identity`` module without reading ``model.norm.weight``. Explicitly
+    local snapshots are validated fail-closed even when ``target_config`` is
+    provided, and offline metadata resolution uses local/cached configs only
+    without triggering network ``AutoConfig`` downloads.
     """
     from transformers import AutoModelForCausalLM
 
     from verl_speco.checkpoint_tensor import _load_checkpoint_tensor
 
-    probe = target_config if target_config is not None else model_path
-    if not target_uses_final_norm(probe):
+    broken_reason = find_broken_local_target_config(model_path)
+    if broken_reason is not None:
+        raise ValueError(
+            f"{broken_reason}; refusing to load vLLM final norm for {model_path!r}"
+        )
+
+    # Prefer the already-loaded target HF config before touching disk/cache.
+    uses_final_norm = (
+        target_uses_final_norm(target_config)
+        if target_config is not None
+        else target_uses_final_norm(model_path)
+    )
+    if uses_final_norm is None and target_config is not None:
+        uses_final_norm = target_uses_final_norm(model_path)
+
+    if uses_final_norm is False:
         depth = (
             resolve_num_hidden_layers_from_config(target_config)
             if target_config is not None
-            else resolve_local_num_hidden_layers(model_path)
+            else None
         )
-        if depth is None and target_config is None:
-            loaded = _load_target_config(
-                model_path, trust_remote_code=trust_remote_code
-            )
-            depth = resolve_num_hidden_layers_from_config(loaded)
+        if depth is None:
+            depth = resolve_local_or_cached_num_hidden_layers(model_path)
         logger.info(
             "Target %s has no final norm; using Identity for vLLM final hidden states",
             model_path,
@@ -255,16 +269,27 @@ def load_vllm_final_norm(
 
     if target_config is None:
         target_config = _load_target_config(
-            model_path, trust_remote_code=trust_remote_code
+            model_path,
+            trust_remote_code=trust_remote_code,
+            local_files_only=True,
         )
-        if not target_uses_final_norm(target_config):
-            logger.info(
-                "Target %s has no final norm; using Identity for vLLM final hidden states",
-                model_path,
-            )
-            return _identity_final_norm(
-                resolve_num_hidden_layers_from_config(target_config)
-            )
+        if uses_final_norm is None:
+            uses_final_norm = target_uses_final_norm(target_config)
+            if uses_final_norm is False:
+                logger.info(
+                    "Target %s has no final norm; using Identity for vLLM final hidden states",
+                    model_path,
+                )
+                return _identity_final_norm(
+                    resolve_num_hidden_layers_from_config(target_config)
+                )
+
+    if uses_final_norm is None:
+        logger.warning(
+            "Could not identify target architecture (model_type) for %s; "
+            "attempting to discover final norm from target config.",
+            model_path,
+        )
     # Multimodal / MoE targets (for example Qwen3.6) nest the text backbone under
     # ``text_config``, while the top-level config only describes the wrapper and
     # has no ``vocab_size``/``hidden_size``. Flat text configs have no nested
@@ -805,6 +830,7 @@ class TargetFeatureReplayer:
         self.target_config = _load_target_config(
             self.model_path,
             trust_remote_code=self.trust_remote_code,
+            local_files_only=True,
         )
         depth = resolve_num_hidden_layers_from_config(self.target_config)
         if depth is None:

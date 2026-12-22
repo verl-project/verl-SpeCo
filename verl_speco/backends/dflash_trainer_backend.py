@@ -48,7 +48,7 @@ from verl_speco.models.dflash.flex_attention import compile_friendly_create_bloc
 from verl_speco.models.target.target_head import TargetHead
 from verl_speco.producer.target_config import (
     extract_target_text_config,
-    load_local_target_config,
+    load_target_config,
 )
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 
@@ -1396,31 +1396,38 @@ class DFlashTrainerBackend:
     def _get_target_hf_config(self):
         target_hf_config = getattr(self.target_model_config, "hf_config", None)
         if target_hf_config is not None:
+            self._loaded_target_hf_config = target_hf_config
+            self._loaded_target_hf_config_key = None
             return target_hf_config
         if (
             hasattr(self.target_model_config, "hidden_size")
             and hasattr(self.target_model_config, "vocab_size")
         ) or getattr(self.target_model_config, "text_config", None) is not None:
+            self._loaded_target_hf_config = self.target_model_config
+            self._loaded_target_hf_config_key = None
             return self.target_model_config
         config_path = (
             getattr(self.target_model_config, "local_hf_config_path", None)
             or getattr(self.target_model_config, "hf_config_path", None)
             or getattr(self.target_model_config, "path", None)
         )
+        cache_key = (id(self.target_model_config), config_path)
+        cached = getattr(self, "_loaded_target_hf_config", None)
+        cached_key = getattr(self, "_loaded_target_hf_config_key", None)
+        if cached is not None and (cached_key is None or cached_key == cache_key):
+            return cached
         if config_path is None:
             raise ValueError("Cannot resolve target HF config for DFlash drafter")
-        try:
-            return AutoConfig.from_pretrained(
-                config_path,
-                trust_remote_code=bool(
-                    getattr(self.target_model_config, "trust_remote_code", False)
-                ),
-            )
-        except (ValueError, KeyError):
-            local_config = load_local_target_config(config_path)
-            if local_config is not None:
-                return local_config
-            raise
+        loaded = load_target_config(
+            config_path,
+            trust_remote_code=bool(
+                getattr(self.target_model_config, "trust_remote_code", False)
+            ),
+            auto_config_cls=AutoConfig,
+        )
+        self._loaded_target_hf_config = loaded
+        self._loaded_target_hf_config_key = cache_key
+        return loaded
 
     def _build_fallback_config(self, target_hf_config):
         training_cfg = self.config.rollout.drafter.training
@@ -1887,7 +1894,10 @@ class DFlashTrainerBackend:
             return target_lm_head
 
         target_lm_head = (
-            TargetHead.from_pretrained(model_path=target_model_path)
+            TargetHead.from_pretrained(
+                model_path=target_model_path,
+                target_config=target_hf_config,
+            )
             .to(target_device)
             .eval()
         )

@@ -43,7 +43,12 @@ from verl.utils.device import get_device_name, get_torch_device
 
 from verl_speco.backends.factory import build_trainer_backend
 from verl_speco.config import config_int, prefetch_depth, validate_timeout
-from verl_speco.producer.target_config import target_uses_final_norm
+from verl_speco.producer.target_config import (
+    DEFAULT_AUX_HIDDEN_STATE,
+    TargetAuxExtractionSpec,
+    extract_target_model_types,
+    target_aux_extraction_spec,
+)
 from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
 from verl_speco.standalone_ray_runtime import put_queue
 from verl_speco.trainer.base_trainer import (
@@ -3481,19 +3486,98 @@ def _trainer_target_model_path(trainer: DrafterBaseTrainer) -> str | None:
     return os.fspath(path) if path else None
 
 
-def _trainer_target_uses_final_norm(trainer: DrafterBaseTrainer) -> bool:
-    target_model_path = _trainer_target_model_path(trainer)
-    if target_model_path and not target_uses_final_norm(target_model_path):
-        return False
+def _backend_target_config_path(backend: Any) -> str | None:
+    target_cfg = getattr(backend, "target_model_config", None)
+    if target_cfg is None:
+        return None
+    for attr in ("local_hf_config_path", "hf_config_path", "path"):
+        value = (
+            target_cfg.get(attr)
+            if hasattr(target_cfg, "get")
+            else getattr(target_cfg, attr, None)
+        )
+        if value:
+            return os.fspath(value)
+    return None
+
+
+def _can_invoke_backend_target_hf_config_offline(
+    trainer: DrafterBaseTrainer,
+    *,
+    allow_pathless_stub: bool = False,
+) -> bool:
+    """Return True only when ``backend._get_target_hf_config()`` stays offline."""
     backend = getattr(trainer, "backend", None)
+    target_cfg = getattr(backend, "target_model_config", None)
+    has_in_memory_target_cfg = target_cfg is not None and (
+        getattr(target_cfg, "hf_config", None) is not None
+        or getattr(target_cfg, "text_config", None) is not None
+        or (hasattr(target_cfg, "hidden_size") and hasattr(target_cfg, "vocab_size"))
+    )
+    if has_in_memory_target_cfg:
+        return True
+    effective_path = _backend_target_config_path(backend) or _trainer_target_model_path(
+        trainer
+    )
+    if effective_path:
+        return os.path.exists(effective_path)
+    return allow_pathless_stub and target_cfg is None
+
+
+def _trainer_target_aux_extraction_spec(
+    trainer: DrafterBaseTrainer,
+) -> TargetAuxExtractionSpec | None:
+    """Resolve the target's auxiliary hidden-state extraction spec for export.
+
+    Prefers already-loaded target HF configs on ``trainer.backend`` before
+    reading local snapshots, local HF cache, or invoking ``_get_target_hf_config``.
+    Returns ``None`` when the target architecture cannot be identified.
+    """
+    backend = getattr(trainer, "backend", None)
+    loaded_hf_cfg = getattr(backend, "_loaded_target_hf_config", None)
+    if loaded_hf_cfg is not None:
+        spec = target_aux_extraction_spec(loaded_hf_cfg)
+        if spec is not None:
+            return spec
+
     target_cfg = getattr(backend, "target_model_config", None)
     if target_cfg is not None:
         hf_cfg = getattr(target_cfg, "hf_config", None)
-        if hf_cfg is not None and not target_uses_final_norm(hf_cfg):
-            return False
-        if not target_uses_final_norm(target_cfg):
-            return False
-    return True
+        if hf_cfg is not None:
+            spec = target_aux_extraction_spec(hf_cfg)
+            if spec is not None:
+                return spec
+        spec = target_aux_extraction_spec(target_cfg)
+        if spec is not None:
+            return spec
+
+    for candidate_path in (
+        _backend_target_config_path(backend),
+        _trainer_target_model_path(trainer),
+    ):
+        if candidate_path:
+            spec = target_aux_extraction_spec(candidate_path)
+            if spec is not None:
+                return spec
+
+    # Avoid triggering remote Hub downloads during offline checkpoint export;
+    # only invoke ``_get_target_hf_config`` when a local path or in-memory
+    # config attributes are already available.
+    getter = getattr(backend, "_get_target_hf_config", None)
+    if callable(getter) and _can_invoke_backend_target_hf_config_offline(trainer):
+        try:
+            target_hf_config = getter()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(
+                "Standalone export could not resolve target HF config via backend: %s",
+                exc,
+            )
+            target_hf_config = None
+        if target_hf_config is not None:
+            spec = target_aux_extraction_spec(target_hf_config)
+            if spec is not None:
+                return spec
+    return None
 
 
 def _fill_if_missing(
@@ -3791,22 +3875,42 @@ def _resolve_target_model_type(
             return str(value).strip().lower()
 
     backend = getattr(trainer, "backend", None)
-    getter = getattr(backend, "_get_target_hf_config", None)
-    if callable(getter):
-        try:
-            target_hf_config = getter()
-        except Exception:  # noqa: BLE001
-            target_hf_config = None
-        if target_hf_config is not None:
-            for config in (
-                target_hf_config,
-                getattr(target_hf_config, "text_config", None),
-            ):
-                model_type = (
-                    getattr(config, "model_type", None) if config is not None else None
-                )
-                if model_type:
-                    return str(model_type).strip().lower()
+    target_hf_config = getattr(backend, "_loaded_target_hf_config", None)
+    target_cfg = getattr(backend, "target_model_config", None)
+    if target_hf_config is None:
+        target_hf_config = getattr(target_cfg, "hf_config", None)
+    if target_hf_config is None:
+        # Resolve from in-memory config, local snapshot, or local HF cache
+        # before considering ``_get_target_hf_config`` so offline export never
+        # touches network-capable loaders for uncached Hub repo IDs.
+        for candidate in (
+            target_cfg,
+            _backend_target_config_path(backend),
+            _trainer_target_model_path(trainer),
+        ):
+            if not candidate:
+                continue
+            model_types = extract_target_model_types(candidate)
+            if model_types:
+                return model_types[0]
+        getter = getattr(backend, "_get_target_hf_config", None)
+        if callable(getter) and _can_invoke_backend_target_hf_config_offline(
+            trainer, allow_pathless_stub=True
+        ):
+            try:
+                target_hf_config = getter()
+            except Exception:  # noqa: BLE001
+                target_hf_config = None
+    if target_hf_config is not None:
+        for config in (
+            target_hf_config,
+            getattr(target_hf_config, "text_config", None),
+        ):
+            model_type = (
+                getattr(config, "model_type", None) if config is not None else None
+            )
+            if model_type:
+                return str(model_type).strip().lower()
 
     current = runtime_config.get("model_type")
     if current in _QWEN_TARGET_MODEL_TYPES:
@@ -3941,26 +4045,79 @@ def _rewrite_standalone_block_runtime_config(
                     "layer id must be non-negative."
                 )
 
-    target_final_norm = _trainer_target_uses_final_norm(trainer)
-    training_aux_hidden_state = (
-        training_config.get("aux_hidden_state")
-        or (
+    target_aux_spec = _trainer_target_aux_extraction_spec(trainer)
+    authoritative_aux_mode = (
+        target_aux_spec.aux_hidden_state if target_aux_spec is not None else None
+    )
+    if target_aux_spec is None:
+        logger.warning(
+            "Standalone export could not identify target architecture for %r; "
+            "preserving source/training aux_hidden_state without target-specific override.",
+            _trainer_target_model_path(trainer),
+        )
+    source_dflash_cfg = (
+        source_runtime_config.get("dflash_config")
+        if isinstance(source_runtime_config, dict)
+        else None
+    )
+    source_variant_cfg = (
+        source_runtime_config.get(variant_child_key)
+        if isinstance(source_runtime_config, dict) and variant_child_key
+        else None
+    )
+    raw_aux_candidates = [
+        value
+        for value in (
+            source_runtime_config.get("aux_hidden_state")
+            if isinstance(source_runtime_config, dict)
+            else None,
+            source_dflash_cfg.get("aux_hidden_state")
+            if isinstance(source_dflash_cfg, dict)
+            else None,
+            source_variant_cfg.get("aux_hidden_state")
+            if isinstance(source_variant_cfg, dict)
+            else None,
+            training_config.get("aux_hidden_state"),
             training_dflash_config.get("aux_hidden_state")
             if isinstance(training_dflash_config, dict)
-            else None
-        )
-        or (
+            else None,
             training_variant_config.get("aux_hidden_state")
             if isinstance(training_variant_config, dict)
-            else None
+            else None,
         )
-    )
-    if not target_final_norm:
-        training_config["aux_hidden_state"] = "block_input"
+        if value is not None
+    ]
+    if authoritative_aux_mode is not None:
+        # Every resolved target extraction spec (both non-default modes such as
+        # Qwen4's ``block_input`` and confirmed standard ``block_output``) is
+        # authoritative when source metadata conflicts, while clean standard
+        # checkpoints still omit redundant default fields.
+        conflicting_aux = [
+            value for value in raw_aux_candidates if value != authoritative_aux_mode
+        ]
+        should_write_aux = authoritative_aux_mode != DEFAULT_AUX_HIDDEN_STATE or bool(
+            raw_aux_candidates
+        )
+        if conflicting_aux:
+            logger.warning(
+                "Standalone export overrides source aux_hidden_state=%r with %r "
+                "to match the active target capture contract.",
+                conflicting_aux[0],
+                authoritative_aux_mode,
+            )
+        resolved_aux_hidden_state: Any = (
+            authoritative_aux_mode if should_write_aux else None
+        )
+    else:
+        resolved_aux_hidden_state = (
+            raw_aux_candidates[0] if raw_aux_candidates else None
+        )
+    if resolved_aux_hidden_state is not None:
+        training_config["aux_hidden_state"] = resolved_aux_hidden_state
         if isinstance(training_dflash_config, dict):
-            training_dflash_config["aux_hidden_state"] = "block_input"
+            training_dflash_config["aux_hidden_state"] = resolved_aux_hidden_state
         if isinstance(training_variant_config, dict):
-            training_variant_config["aux_hidden_state"] = "block_input"
+            training_variant_config["aux_hidden_state"] = resolved_aux_hidden_state
 
     training_config_path = os.path.join(checkpoint_path, "speco_training_config.json")
     DrafterBaseTrainer._atomic_json_dump(training_config, training_config_path)
@@ -4106,42 +4263,16 @@ def _rewrite_standalone_block_runtime_config(
         if "norm_topk_prob" in variant_config:
             variant_config["norm_topk_prob"] = norm_topk_prob
 
-    aux_candidates = [
-        value
-        for value in (
-            runtime_config.get("aux_hidden_state"),
-            dflash_config.get("aux_hidden_state"),
-            variant_config.get("aux_hidden_state") if variant_child_key else None,
-            training_aux_hidden_state,
-        )
-        if value is not None
-    ]
-    if not target_final_norm:
-        # Standalone extraction for no-final-norm targets (e.g. Qwen4) always
-        # captures ``block_input`` features, so exported checkpoints must record
-        # ``block_input`` even when initialized or resumed from a source config
-        # carrying another mode (such as ``block_output``).
-        conflicting_aux = [value for value in aux_candidates if value != "block_input"]
-        if conflicting_aux:
-            logger.warning(
-                "Standalone export for no-final-norm target overrides source "
-                "aux_hidden_state=%r with 'block_input' to match the active "
-                "capture contract.",
-                conflicting_aux[0],
-            )
-        aux_hidden_state: Any = "block_input"
-    else:
-        aux_hidden_state = aux_candidates[0] if aux_candidates else None
-    if aux_hidden_state is not None:
-        runtime_config["aux_hidden_state"] = aux_hidden_state
-        dflash_config["aux_hidden_state"] = aux_hidden_state
+    if resolved_aux_hidden_state is not None:
+        runtime_config["aux_hidden_state"] = resolved_aux_hidden_state
+        dflash_config["aux_hidden_state"] = resolved_aux_hidden_state
         if variant_child_key:
-            variant_config["aux_hidden_state"] = aux_hidden_state
+            variant_config["aux_hidden_state"] = resolved_aux_hidden_state
 
     if training_decoder_layer_ids is not None:
         # Training and runtime configs use zero-based decoder-layer indices.
         # vLLM's EAGLE auxiliary alias addresses layer outputs, so it is the
-        # same capture plan shifted by one.
+        # same capture plan shifted by one (matching standalone_layer_ids).
         runtime_target_layer_ids = list(training_decoder_layer_ids)
         runtime_config["eagle_aux_hidden_state_layer_ids"] = [
             layer_id + 1 for layer_id in training_decoder_layer_ids

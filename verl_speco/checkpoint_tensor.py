@@ -34,6 +34,10 @@ from verl_speco.producer.target_config import (
 CHECKPOINT_FINGERPRINT_PREFIX = "target-checkpoint-v1-sha256-"
 
 
+class AmbiguousCheckpointKeyError(ValueError):
+    """Raised when a checkpoint key matches multiple competing tensor candidates."""
+
+
 def resolve_checkpoint_path(model_path: str) -> Path:
     """Use an existing directory or resolve a Hub model to a single snapshot."""
     path = Path(model_path)
@@ -123,65 +127,53 @@ _EXPLICIT_KEY_ALIASES: dict[str, tuple[str, ...]] = {
     ),
 }
 
-# Module-path segments belonging to auxiliary towers, per-layer blocks, PLE
-# modules, or MTP heads rather than the language model's top-level weights.
-_EXCLUDED_AUX_SEGMENTS: frozenset[str] = frozenset(
+# Known language-model wrapper root prefixes permitted for dot-bounded suffix
+# resolution. Using an explicit allowlist instead of an open-ended denylist
+# ensures unrecognized auxiliary modules (e.g. ``audio_tower.``, ``projector.``,
+# ``unknown_module.``, ``model.custom_head.``) can never hijack a missing
+# language-model tensor even when they are the sole candidate with a matching
+# suffix.
+ALLOWED_LANGUAGE_MODEL_ROOT_PREFIXES: frozenset[str] = frozenset(
     {
-        "audio",
-        "blocks",
-        "layers",
-        "merger",
-        "mm_projector",
-        "mtp",
-        "multi_modal_projector",
-        "ple",
-        "vision",
-        "visual",
+        "model",
+        "model.language_model",
+        "model.language_model.model",
+        "language_model",
+        "language_model.model",
+        "model.text_model",
+        "text_model",
+        "text_model.model",
+        "model.llm",
+        "llm",
+        "llm.model",
+        "transformer",
+        "model.transformer",
+        "language_model.transformer",
+        "backbone",
+        "model.backbone",
+        "language_model.backbone",
+        "decoder",
+        "model.decoder",
+        "language_model.decoder",
+        "base_model",
+        "base_model.model",
+        "base_model.model.model",
+        "base_model.model.language_model",
+        "base_model.model.language_model.model",
+        "module",
+        "module.model",
+        "module.language_model",
+        "module.model.language_model",
+        "_fsdp_wrapped_module",
+        "_fsdp_wrapped_module.model",
+        "_fsdp_wrapped_module.language_model",
+        "_fsdp_wrapped_module.model.language_model",
+        "_orig_mod",
+        "_orig_mod.model",
+        "_orig_mod.language_model",
+        "_orig_mod.model.language_model",
     }
 )
-_EXCLUDED_AUX_SEGMENT_PREFIXES: tuple[str, ...] = (
-    "audio_",
-    "mtp_",
-    "vision_",
-    "visual_",
-)
-
-_TOP_LEVEL_LANGUAGE_KEYS: frozenset[str] = frozenset(
-    {
-        "embed_tokens.weight",
-        "model.embed_tokens.weight",
-        "lm_head.weight",
-        "model.norm.weight",
-        "norm.weight",
-    }
-)
-_TOP_LEVEL_LANGUAGE_SUFFIXES: tuple[str, ...] = (
-    ".embed_tokens.weight",
-    ".lm_head.weight",
-    ".norm.weight",
-    ".final_layer_norm.weight",
-    ".ln_f.weight",
-)
-
-
-def _has_excluded_aux_segment(prefix: str) -> bool:
-    if not prefix:
-        return False
-    return any(
-        seg in _EXCLUDED_AUX_SEGMENTS or seg.startswith(_EXCLUDED_AUX_SEGMENT_PREFIXES)
-        for seg in prefix.split(".")
-        if seg
-    )
-
-
-def _is_top_level_language_tensor(key: str) -> bool:
-    if key in _TOP_LEVEL_LANGUAGE_KEYS:
-        return True
-    for suffix in _TOP_LEVEL_LANGUAGE_SUFFIXES:
-        if key.endswith(suffix):
-            prefix = key[: -len(suffix)]
-            return not _has_excluded_aux_segment(prefix)
-    return False
 
 
 def _candidate_keys(key: str) -> list[str]:
@@ -200,40 +192,65 @@ def _candidate_keys(key: str) -> list[str]:
     return candidates
 
 
-def resolve_checkpoint_key(key: str, available_keys: Iterable[str]) -> str | None:
+def resolve_checkpoint_key(
+    key: str,
+    available_keys: Iterable[str],
+    *,
+    raise_on_ambiguity: bool = False,
+) -> str | None:
     """Resolve ``key`` against ``available_keys`` with strict dot boundaries.
 
-    Tries exact match and known language-backbone aliases first, then falls back
-    to unique dot-bounded suffix matching (``.<candidate>``) so partial segment
-    names such as ``hc_norm.weight`` or ``q_norm.weight`` never match
-    ``norm.weight``. For top-level language tensors (``embed_tokens.weight``,
-    ``lm_head.weight``, ``model.norm.weight``), keys inside auxiliary
-    vision/audio/MTP/PLE/per-layer modules are excluded so they cannot hijack a
-    missing language-model tensor (e.g. Qwen4's absent final norm). Ambiguous
-    suffix matches (more than one valid key) return ``None`` rather than
-    picking arbitrarily so callers fail closed.
+    Resolution order:
+    1. Exact canonical ``key`` match (always wins if present).
+    2. Unique match among known language-backbone aliases (``_candidate_keys``
+       excluding ``key``); multiple matching aliases fail closed as ambiguous.
+    3. Unique dot-bounded suffix match (``<prefix>.<candidate>``) restricted
+       strictly to :data:`ALLOWED_LANGUAGE_MODEL_ROOT_PREFIXES`.
+
+    When ``raise_on_ambiguity=True``, ambiguous alias or suffix matches raise
+    :class:`AmbiguousCheckpointKeyError` (a :class:`ValueError` subclass, never
+    a ``KeyError``) so callers such as ``TargetHead`` distinguish ambiguity
+    from genuine absence and fail closed.
     """
     keys = list(dict.fromkeys(available_keys))
     if not keys:
         return None
     available = set(keys)
-    exclude_aux = _is_top_level_language_tensor(key)
+    if key in available:
+        return key
+
     candidates = _candidate_keys(key)
-    for candidate in candidates:
-        if candidate in available:
-            return candidate
+    alias_matches = [
+        candidate for candidate in candidates[1:] if candidate in available
+    ]
+    if len(alias_matches) == 1:
+        return alias_matches[0]
+    if len(alias_matches) > 1:
+        if raise_on_ambiguity:
+            raise AmbiguousCheckpointKeyError(
+                f"Ambiguous checkpoint key {key!r}: multiple aliases matched "
+                f"{alias_matches!r}"
+            )
+        return None
+
+    matched: list[str] = []
+    matched_seen: set[str] = set()
     for candidate in candidates:
         suffix = f".{candidate}"
-        matches = [
-            k
-            for k in keys
-            if k.endswith(suffix)
-            and not (exclude_aux and _has_excluded_aux_segment(k[: -len(suffix)]))
-        ]
-        if len(matches) == 1:
-            return matches[0]
-        if len(matches) > 1:
-            return None
+        for existing in keys:
+            if existing in matched_seen or not existing.endswith(suffix):
+                continue
+            prefix = existing[: -len(suffix)]
+            if prefix in ALLOWED_LANGUAGE_MODEL_ROOT_PREFIXES:
+                matched.append(existing)
+                matched_seen.add(existing)
+    if len(matched) == 1:
+        return matched[0]
+    if len(matched) > 1 and raise_on_ambiguity:
+        raise AmbiguousCheckpointKeyError(
+            f"Ambiguous checkpoint key {key!r}: multiple allowed-prefix suffix "
+            f"candidates matched {matched!r}"
+        )
     return None
 
 
@@ -269,17 +286,31 @@ def list_checkpoint_keys(model_path: str) -> list[str]:
 
 
 def resolve_lm_head_key(
-    model_path: str, preferred: str = "lm_head.weight"
+    model_path: str,
+    preferred: str = "lm_head.weight",
+    *,
+    raise_on_ambiguity: bool = True,
 ) -> str | None:
     """Resolve the language-model ``lm_head`` weight key in ``model_path``."""
-    return resolve_checkpoint_key(preferred, list_checkpoint_keys(model_path))
+    return resolve_checkpoint_key(
+        preferred,
+        list_checkpoint_keys(model_path),
+        raise_on_ambiguity=raise_on_ambiguity,
+    )
 
 
 def resolve_final_norm_key(
-    model_path: str, preferred: str = "model.norm.weight"
+    model_path: str,
+    preferred: str = "model.norm.weight",
+    *,
+    raise_on_ambiguity: bool = True,
 ) -> str | None:
     """Resolve the language-model final norm key in ``model_path``, or ``None``."""
-    return resolve_checkpoint_key(preferred, list_checkpoint_keys(model_path))
+    return resolve_checkpoint_key(
+        preferred,
+        list_checkpoint_keys(model_path),
+        raise_on_ambiguity=raise_on_ambiguity,
+    )
 
 
 def _load_checkpoint_tensor(model_path: str, key: str) -> torch.Tensor:
@@ -289,33 +320,58 @@ def _load_checkpoint_tensor(model_path: str, key: str) -> torch.Tensor:
     index_paths = sorted(glob.glob(os.path.join(model_path, "*.index.json")))
     if index_paths:
         # Quantized DeepSeek-V4 packages ship multiple indices (a drafter/model
-        # index plus a quantized-weights index); search each for the key instead
-        # of rejecting the checkpoint.
+        # index plus a quantized-weights index). Resolve against the union of
+        # all index maps so an exact canonical key in a later index always wins
+        # over a suffix match in an earlier index and cross-index ambiguities
+        # or conflicting shard mappings fail closed.
+        all_keys: list[str] = []
+        seen_keys: set[str] = set()
+        key_to_shards: dict[str, dict[str, list[str]]] = {}
         for index_path in index_paths:
             with open(index_path, encoding="utf-8") as f:
                 index_json = json.load(f)
             weight_map = index_json.get("weight_map", {})
-            resolved_key = resolve_checkpoint_key(key, weight_map.keys())
-            if resolved_key is None:
-                continue
-            ckpt_file = os.path.join(model_path, weight_map[resolved_key])
-            if ckpt_file.endswith(".safetensors"):
-                with safe_open(ckpt_file, framework="pt", device="cpu") as f:
-                    return f.get_tensor(resolved_key)
-            shard = torch.load(ckpt_file, map_location="cpu", weights_only=True)
-            if resolved_key not in shard:
-                raise ValueError(
-                    f"Indexed tensor {resolved_key!r} missing from {ckpt_file}"
-                )
-            return shard[resolved_key]
-        raise KeyError(
-            f"Tensor {key!r} is not present in any checkpoint index for {model_path}"
-        )
+            index_name = os.path.basename(index_path)
+            for tensor_key, shard_rel in weight_map.items():
+                if tensor_key not in seen_keys:
+                    all_keys.append(tensor_key)
+                    seen_keys.add(tensor_key)
+                norm_shard = os.path.normpath(shard_rel)
+                key_to_shards.setdefault(tensor_key, {}).setdefault(
+                    norm_shard, []
+                ).append(index_name)
+        resolved_key = resolve_checkpoint_key(key, all_keys, raise_on_ambiguity=True)
+        if resolved_key is None:
+            raise KeyError(
+                f"Tensor {key!r} is not present in any checkpoint index for {model_path}"
+            )
+        shard_map = key_to_shards[resolved_key]
+        if len(shard_map) > 1:
+            conflicts = "; ".join(
+                f"{shard} <- {', '.join(indexes)}"
+                for shard, indexes in sorted(shard_map.items())
+            )
+            raise AmbiguousCheckpointKeyError(
+                f"Checkpoint key {resolved_key!r} maps to multiple distinct shards "
+                f"under {model_path}: {conflicts}"
+            )
+        ckpt_file = os.path.join(model_path, next(iter(shard_map)))
+        if ckpt_file.endswith(".safetensors"):
+            with safe_open(ckpt_file, framework="pt", device="cpu") as f:
+                return f.get_tensor(resolved_key)
+        shard = torch.load(ckpt_file, map_location="cpu", weights_only=True)
+        if resolved_key not in shard:
+            raise ValueError(
+                f"Indexed tensor {resolved_key!r} missing from {ckpt_file}"
+            )
+        return shard[resolved_key]
 
     safetensors_path = os.path.join(model_path, "model.safetensors")
     if os.path.exists(safetensors_path):
         with safe_open(safetensors_path, framework="pt", device="cpu") as f:
-            resolved_key = resolve_checkpoint_key(key, f.keys())
+            resolved_key = resolve_checkpoint_key(
+                key, f.keys(), raise_on_ambiguity=True
+            )
             if resolved_key is not None:
                 return f.get_tensor(resolved_key)
             raise KeyError(f"Tensor {key!r} is not present in {safetensors_path}")
@@ -323,7 +379,9 @@ def _load_checkpoint_tensor(model_path: str, key: str) -> torch.Tensor:
     pytorch_path = os.path.join(model_path, "pytorch_model.bin")
     if os.path.exists(pytorch_path):
         state_dict = torch.load(pytorch_path, map_location="cpu", weights_only=True)
-        resolved_key = resolve_checkpoint_key(key, state_dict.keys())
+        resolved_key = resolve_checkpoint_key(
+            key, state_dict.keys(), raise_on_ambiguity=True
+        )
         if resolved_key is not None:
             return state_dict[resolved_key]
         raise KeyError(f"Tensor {key!r} is not present in {pytorch_path}")
@@ -334,8 +392,10 @@ def _load_checkpoint_tensor(model_path: str, key: str) -> torch.Tensor:
 
 
 __all__ = [
+    "ALLOWED_LANGUAGE_MODEL_ROOT_PREFIXES",
     "CHECKPOINT_FINGERPRINT_PREFIX",
     "NO_FINAL_NORM_MODEL_TYPES",
+    "AmbiguousCheckpointKeyError",
     "_candidate_keys",
     "_load_checkpoint_tensor",
     "checkpoint_fingerprint",
