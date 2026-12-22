@@ -427,19 +427,19 @@ actor_rollout_ref:
         # VAT KD defaults: DFlash=1, DSpark=0; acceptance is a greedy proxy.
         # Drafter objectives driven by L1 verification traces.
         verify_trace:
-          mode: "off" # off | opd (Draft-OPD) | rar (rollout anchor replay)
+          mode: null # null: off. off | opd (Draft-OPD) | rar (reserved)
           # Record vLLM verify traces; required by mode=opd/rar, allowed with off.
-          capture: false
+          capture: null # null: false; preserves explicit false during alias merging.
           anchor_planner: null # trace | mixed | random. null: opd=mixed, rar=trace.
           random_anchor_ratio: null # [0, 1]. null: opd=0.25, rar=0.0.
           missing_trace_policy: null # error | uniform | skip_sample (rar only). null: error.
           # V1 only. Maximum age of the oldest token-producing rollout version.
-          max_policy_staleness: 0
-          max_drafter_staleness: 0
+          max_policy_staleness: null # null: 0.
+          max_drafter_staleness: null # null: 0.
           opd: # Read only by mode=opd.
-            loss: e2e_tv
-            first_reject_weight: 2.0
-            chunk_size: 1024
+            loss: null # null: e2e_tv.
+            first_reject_weight: null # null: 2.0.
+            chunk_size: null # null: 1024.
         # DEPRECATED alias of verify_trace, kept so old overrides still parse.
         # enable=true -> verify_trace.mode=opd; capture_verify_trace -> capture;
         # loss/first_reject_weight/chunk_size -> verify_trace.opd.*.

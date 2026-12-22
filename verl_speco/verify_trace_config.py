@@ -130,9 +130,9 @@ def _merge_legacy(options, legacy):
         if legacy[key] == _LEGACY_DEFAULTS[key]:
             continue
         current = _lookup(options, path)
-        if key == "enable":
+        if key == "enable" and current is not None:
             current = _normalize_mode(current)
-        if current is None or current == _DEFAULTS[path]:
+        if current is None:
             _assign(options, path, value)
         elif current != value:
             raise ValueError(

@@ -205,6 +205,10 @@ class SpecoTaskRunner(_TaskRunnerBase):
 
     def run(self, config):
         from verl_speco.specopd_config import validate_specopd_config
+        from verl_speco.verify_trace_config import validate_verify_trace_config
+
+        # Validate before selecting a rollout backend or creating workers.
+        validate_verify_trace_config(config)
 
         if _VERL_TASK_RUNNER_API == "v1-only":
             import torch

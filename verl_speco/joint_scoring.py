@@ -462,7 +462,9 @@ def score_joint_batch(
         n = len(request.trunk_ids)
         # CPU-offloaded FSDP parameters can be back on CPU after forward,
         # while the readouts remain on the accelerator.
-        rows = torch.arange(request.response_start - 1, n - 1, device=output.logits.device)
+        rows = torch.arange(
+            request.response_start - 1, n - 1, device=output.logits.device
+        )
         owned = (rows >= start) & (rows < start + width)
         labels = torch.tensor(
             request.trunk_ids[request.response_start :],

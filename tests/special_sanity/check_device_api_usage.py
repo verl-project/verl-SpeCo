@@ -21,6 +21,8 @@ from pathlib import Path
 # Files that are allowed to mention CUDA because they select backend/runtime
 # behavior at the verl/SpeCo integration boundary.
 CUDA_KEYWORD_CHECK_WHITELIST = [
+    # Validates configured device names only; does not invoke device APIs.
+    "verl_speco/verify_trace_config.py",
     # Entry point forwards opt-in diagnostics for the configured CUDA runtime;
     # it does not allocate tensors or invoke accelerator APIs.
     "verl_speco/main.py",

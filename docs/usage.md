@@ -513,9 +513,22 @@ Draft-OPD and SpecOPD cannot be enabled together. The
 [Draft-OPD examples](../examples/run_qwen3-8b-opd_drafter_dspark_vllm.sh) use
 `verify_trace.mode=opd verify_trace.capture=true`.
 
+RAR remains reserved on all rollout backends. Before enabling it, its missing
+trace policies must also be supported by legacy collection, V1 trace validation,
+and replay filtering; declaring `uniform` or `skip_sample` in this block does
+not yet provide those behaviors end to end. Startup validation currently uses
+the configured training block size, with fallback values of 7 for DSpark and
+16 for DFlash; it does not infer the size from the checkpoint. Agent-loop bridge
+installation still considers the presence of the configuration blocks, rather
+than only the resolved `capture` flag.
+
 The former `training.drafter_opd` block is deprecated but still accepted. Its
 keys map to `verify_trace` and a `FutureWarning` is emitted once. Setting an
-old key and its new key to different values fails at startup.
+non-default old key and its new key to different values fails at startup,
+including when the new value equals its default. Deprecated values equal to
+the former defaults are ignored for compatibility with older full configs.
+New YAML defaults are `null` and resolve in the config parser, preserving the
+difference between an omitted value and an explicit default.
 
 | Deprecated key | Replacement |
 | --- | --- |

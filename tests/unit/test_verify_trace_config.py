@@ -58,7 +58,9 @@ def test_shipped_yaml_resolves_to_off_without_deprecation_warning():
     "mode, planner, ratio", [("opd", "mixed", 0.25), ("rar", "trace", 0.0)]
 )
 def test_null_planner_and_ratio_follow_mode(mode, planner, ratio):
-    config = resolve(mode=mode, capture=True, anchor_planner=None, random_anchor_ratio=None)
+    config = resolve(
+        mode=mode, capture=True, anchor_planner=None, random_anchor_ratio=None
+    )
     assert (config.anchor_planner, config.random_anchor_ratio) == (planner, ratio)
     assert config.missing_trace_policy == "error"
 
@@ -133,7 +135,9 @@ def test_legacy_alias_matches_new_keys_on_composed_yaml():
         ),
     )
     with pytest.warns(FutureWarning):
-        old_config = resolve_verify_trace_config(old.actor_rollout_ref.rollout.drafter.training)
+        old_config = resolve_verify_trace_config(
+            old.actor_rollout_ref.rollout.drafter.training
+        )
     assert old_config == resolve_verify_trace_config(
         new.actor_rollout_ref.rollout.drafter.training
     )
@@ -176,6 +180,33 @@ def test_unknown_keys_are_rejected():
 
 
 @pytest.mark.parametrize(
+    "new_key, explicit, legacy_key, legacy_value",
+    [
+        ("mode", "off", "enable", True),
+        ("mode", False, "enable", True),
+        ("capture", False, "capture_verify_trace", True),
+        ("max_policy_staleness", 0, "max_policy_staleness", 1),
+        ("max_drafter_staleness", 0, "max_drafter_staleness", 1),
+        ("opd.loss", "e2e_tv", "loss", "ce"),
+        ("opd.first_reject_weight", 2.0, "first_reject_weight", 3.0),
+        ("opd.chunk_size", 1024, "chunk_size", 64),
+    ],
+)
+def test_composed_yaml_preserves_explicit_defaults(
+    new_key, explicit, legacy_key, legacy_value
+):
+    training = OmegaConf.load(BASE).actor_rollout_ref.rollout.drafter.training
+    OmegaConf.update(training, f"drafter_opd.{legacy_key}", legacy_value)
+    # An omitted new key accepts the legacy value.
+    with pytest.warns(FutureWarning):
+        resolve_verify_trace_config(training)
+    vtc_module._legacy_warned = False
+    OmegaConf.update(training, f"verify_trace.{new_key}", explicit)
+    with pytest.warns(FutureWarning), pytest.raises(ValueError, match="Conflicting"):
+        resolve_verify_trace_config(training)
+
+
+@pytest.mark.parametrize(
     "options, message",
     [
         ({"mode": "fast"}, "verify_trace.mode"),
@@ -184,9 +215,15 @@ def test_unknown_keys_are_rejected():
         ({"mode": "opd", "random_anchor_ratio": True}, "random_anchor_ratio"),
         ({"mode": "opd", "max_policy_staleness": -1}, "max_policy_staleness"),
         ({"mode": "opd", "opd": {"loss": "invalid"}}, "loss=ce"),
-        ({"mode": "opd", "opd": {"first_reject_weight": float("nan")}}, "first_reject_weight"),
+        (
+            {"mode": "opd", "opd": {"first_reject_weight": float("nan")}},
+            "first_reject_weight",
+        ),
         ({"mode": "opd", "opd": {"chunk_size": 0}}, "chunk_size"),
-        ({"mode": "opd", "missing_trace_policy": "uniform"}, "missing_trace_policy=error"),
+        (
+            {"mode": "opd", "missing_trace_policy": "uniform"},
+            "missing_trace_policy=error",
+        ),
         ({"mode": "rar", "missing_trace_policy": "drop"}, "missing_trace_policy"),
     ],
 )
@@ -200,7 +237,9 @@ def test_disabled_mode_skips_objective_value_checks():
 
 
 def test_startup_validation_accepts_opd_and_capture_only():
-    validate_verify_trace_config(full_config({"verify_trace": {"mode": "opd", "capture": True}}))
+    validate_verify_trace_config(
+        full_config({"verify_trace": {"mode": "opd", "capture": True}})
+    )
     validate_verify_trace_config(full_config({"verify_trace": {"capture": True}}))
 
 
@@ -208,7 +247,11 @@ def test_startup_validation_accepts_opd_and_capture_only():
     "training, drafter, message",
     [
         ({"verify_trace": {"mode": "opd"}}, {}, "capture=true"),
-        ({"verify_trace": {"mode": "opd", "capture": True}}, {"enable": False}, "drafter.enable"),
+        (
+            {"verify_trace": {"mode": "opd", "capture": True}},
+            {"enable": False},
+            "drafter.enable",
+        ),
         (
             {"verify_trace": {"mode": "opd", "capture": True}},
             {"speculative_algorithm": "EAGLE3"},
@@ -220,12 +263,18 @@ def test_startup_validation_accepts_opd_and_capture_only():
             "spec_verify_tokens",
         ),
         (
-            {"verify_trace": {"mode": "opd", "capture": True}, "packing": {"enable": True}},
+            {
+                "verify_trace": {"mode": "opd", "capture": True},
+                "packing": {"enable": True},
+            },
             {},
             "packing.enable=false",
         ),
         (
-            {"verify_trace": {"mode": "opd", "capture": True}, "specopd": {"enable": True}},
+            {
+                "verify_trace": {"mode": "opd", "capture": True},
+                "specopd": {"enable": True},
+            },
             {},
             "only one of SpecOPD",
         ),
@@ -245,7 +294,10 @@ def test_startup_validation_rejects_unsupported_device():
 
 
 def test_specopd_uses_shared_reject_weight_and_exclusion():
-    training = {"verify_trace": {"opd": {"first_reject_weight": 3.0}}, "specopd": {"enable": True}}
+    training = {
+        "verify_trace": {"opd": {"first_reject_weight": 3.0}},
+        "specopd": {"enable": True},
+    }
     spec = SpecOPDConfig.from_training(training, algorithm="dspark", verify_tokens=7)
     assert spec.first_reject_weight == 3.0
     config = full_config(

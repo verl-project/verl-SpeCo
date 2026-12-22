@@ -4,10 +4,13 @@ set -euo pipefail
 # Keep the original server launch recipe; trailing overrides remain supported.
 # The 16-row training window needs 17 response tokens for next-token alignment.
 mode=${1:?draft-opd or specopd}; shift
-export PATH=${CONDA_BIN:-/root/miniconda3/bin}:$PATH
+if [[ -n ${CONDA_BIN:-} ]]; then export PATH="$CONDA_BIN:$PATH"; fi
+: "${BASE_SCRIPT:?Set BASE_SCRIPT to your base training launch script}"
+: "${DRAFTER_MODEL_PATH:?Set DRAFTER_MODEL_PATH to the DSpark block-7 checkpoint}"
+[[ -f $BASE_SCRIPT ]] || { echo "Base script not found: $BASE_SCRIPT" >&2; exit 2; }
 export SPECO_RAY_NUM_CPUS=16 SPECO_RAY_WORKER_SOFT_LIMIT=4 OMP_NUM_THREADS=2 TOKENIZERS_PARALLELISM=false
-export CKPTS_DIR=/root/autodl-tmp/rar-smoke/${mode}/checkpoints
-export ROLLOUT_DIR=/root/autodl-tmp/rar-smoke/${mode}/rollouts
+export CKPTS_DIR=${CKPTS_DIR:-${SMOKE_OUTPUT_DIR:-./outputs/rar-smoke}/${mode}/checkpoints}
+export ROLLOUT_DIR=${ROLLOUT_DIR:-${SMOKE_OUTPUT_DIR:-./outputs/rar-smoke}/${mode}/rollouts}
 extra=()
 if [[ $mode == draft-opd ]]; then
   extra+=(
@@ -27,7 +30,7 @@ elif [[ $mode == specopd ]]; then
     actor_rollout_ref.rollout.drafter.training.specopd.max_collect_samples_per_step=4
   )
 else exit 2; fi
-bash "${BASE_SCRIPT:-/root/co-train-test.sh}" \
+bash "$BASE_SCRIPT" \
     actor_rollout_ref.actor.use_kl_loss=false \
     actor_rollout_ref.rollout.agent.num_workers=2 \
     actor_rollout_ref.rollout.gpu_memory_utilization=0.25 \
@@ -54,7 +57,7 @@ bash "${BASE_SCRIPT:-/root/co-train-test.sh}" \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1 \
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1 \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=1 \
-    actor_rollout_ref.rollout.drafter.model_path=/root/model/dspark_qwen3_4b_block7 \
+    "actor_rollout_ref.rollout.drafter.model_path=$DRAFTER_MODEL_PATH" \
     actor_rollout_ref.rollout.drafter.training.dspark_num_hidden_layers=5 \
     actor_rollout_ref.rollout.drafter.training.dspark_num_anchors=4 \
     actor_rollout_ref.rollout.drafter.training.hidden_state_window_tokens_per_sample=16 \

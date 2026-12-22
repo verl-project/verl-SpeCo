@@ -18,17 +18,24 @@ or convergence.
 
 ## Reproduction
 
-The wrapper preserves `/root/co-train-test.sh` and overrides its settings:
+The original run used a server-local `/root/co-train-test.sh`, which is not
+included in this repository. The wrapper requires an equivalent base training
+recipe that supplies the actor model, dataset, and GPU topology; it is not a
+standalone reproduction script. To use it with your environment:
 
 ```bash
-cd /root/verl-SpeCo
+export BASE_SCRIPT=/path/to/base-training-script.sh
+export DRAFTER_MODEL_PATH=/path/to/dspark-block7-checkpoint
+export SMOKE_OUTPUT_DIR=./outputs/rar-smoke
 bash tools/run_v1_opd_smoke.sh draft-opd
 # Wait for completion before starting the other run.
 bash tools/run_v1_opd_smoke.sh specopd
 ```
 
-`BASE_SCRIPT` and `CONDA_BIN` can override the base recipe and Python binary
-directory. Additional Hydra overrides can be appended to either command.
+`BASE_SCRIPT` and `DRAFTER_MODEL_PATH` are required. `CONDA_BIN` optionally
+selects a Python binary directory. `SMOKE_OUTPUT_DIR` defaults to
+`./outputs/rar-smoke`; `CKPTS_DIR` and `ROLLOUT_DIR` override individual output
+directories. Additional Hydra overrides can be appended to either command.
 The original server entry point `/root/rar-smoke.sh` retains the exact launch
 settings used for the successful runs.
 
