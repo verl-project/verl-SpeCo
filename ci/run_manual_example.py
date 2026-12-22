@@ -116,6 +116,9 @@ def prepare(example, settings, hydra_args, output):
         )
         variables = json.loads(env.get("SPECO_CI_VARIABLES_JSON", "{}"))
         defaults = []
+        if example.startswith("examples/dspine2/"):
+            # The fixed draft has no optimizer steps or weight publications.
+            defaults.append("actor_rollout_ref.rollout.drafter.enable_drafter_training=False")
         for key, spec in profile.items():
             value = env.get(key) or variables.get(key) or spec["default"]
             env[key] = value

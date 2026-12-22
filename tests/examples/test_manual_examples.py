@@ -82,6 +82,14 @@ def test_manual_online_paths_and_strict_result(tmp_path, example):
         assert env["SPECO_ACCELERATOR_COUNT"] == "8"
 
 
+@pytest.mark.parametrize("backend", ["sglang", "vllm_npu"])
+def test_manual_dspine2_checks_generation(tmp_path, backend):
+    example = f"examples/dspine2/run_qwen4-35b-a3b_drafter_dspine2_{backend}.sh"
+    _, args, online = prepare(example, {}, "", tmp_path)
+    assert online
+    assert "actor_rollout_ref.rollout.drafter.enable_drafter_training=False" in args
+
+
 @pytest.mark.parametrize("complete", [False, True])
 def test_manual_lilicorr_checks_the_standalone_checkpoint(tmp_path, monkeypatch, complete):
     from ci import run_manual_example
