@@ -787,6 +787,93 @@ chat-message prompt; string prompts with `tools` are rejected. Non-Parquet files
 with other extensions, including files without
 an extension, retain line-by-line JSONL parsing and its per-record error policy.
 
+For standalone DSpark (and DSV4-DSpark) with `ray_reference` and `packing.enable=true`,
+append these optional overrides to the example command above. All options default
+to the existing FIFO, dynamic-width behavior.
+
+```bash
+  actor_rollout_ref.rollout.drafter.training.packing.cost_aware=true \
+  actor_rollout_ref.rollout.drafter.training.packing.lookahead_steps=4 \
+  actor_rollout_ref.rollout.drafter.training.packing.sliding_lookahead=true \
+  actor_rollout_ref.rollout.drafter.training.packing.balance_uneven_ranks=true \
+  'actor_rollout_ref.rollout.drafter.training.packing.static_buckets=[4096,6144,8192,12288,16384,24576,32768]'
+```
+
+- Start with `cost_aware=true` alone to rebalance ranks within each global
+  batch. The scheduler estimates packed work with a roofline-weighted model
+  covering aligned context, draft query slots, active LM-head/distribution-loss
+  label tokens, and monotonic document-local attention history (respecting
+  `dspark_sliding_window`). Starting from the better feasible assignment
+  between FIFO and greedy LPT, it runs straggler- and overflow-guided
+  incremental local search across ranks and steps. Accepted moves never drop
+  complete anchors or increase peak per-rank memory (`max_slots`), prefer fewer
+  distinct `(rows, width)` shapes on ties, and allow non-bottleneck slot shifts
+  when critical-path work drops meaningfully.
+- `lookahead_steps` defaults to 1. Larger values require cost-aware scheduling
+  and permit regrouping across ready updates while clamping wait targets to
+  producer watermark and reference-credit headroom. The driver burst-drains
+  immediately queued `samples_ready` events before planning.
+- `sliding_lookahead` defaults to `false` (requires `cost_aware=true` and
+  `lookahead_steps > 1`). Instead of freezing a tumbling window of
+  `lookahead_steps` batches, it selects one homogeneous global batch per
+  dispatch from a reservoir of at most `2 * lookahead_steps` full batches.
+  Once admitted, a sample can wait at most `2 * lookahead_steps` dispatches.
+  If the proposed batch fails a constraint or leaves complete anchors unused,
+  the planner tries up to 32 exchanges between the first two FIFO batches.
+  It keeps due samples in the first batch and checks the resulting peak slots
+  and anchor counts across both batches before accepting an exchange.
+  Time in the upstream queue before admission is excluded.
+- `balance_uneven_ranks` defaults to `false` (requires `cost_aware=true`).
+  When enabled, ranks within the same full global batch may hold unequal
+  nonempty sample counts (for example isolating one very long sample on one
+  rank while packing multiple short samples on peer ranks), preserving the
+  global batch size and token-weighted distributed loss semantics.
+- `static_buckets` defaults to an empty list. Widths must increase strictly
+  and be positive multiples of the DSpark block size. Prefer denser geometric
+  ladders (roughly 1.25x-1.5x steps) to cut bucket padding waste while keeping
+  distinct `(rows, width)` shapes well below the compile cache limit. A positive
+  `max_packed_len` must name a bucket when static widths are enabled.
+  With static widths and no explicit cap, the largest bucket caps each row.
+  Dynamic packing retains the existing ordered multi-row behavior. Whole documents spill into
+  extra rows of the same width using Best-Fit Decreasing. A single oversized document raises an error.
+  Budget memory for the row count times the width, including padding. Non-streaming
+  static-bucket preparation retains parallel `executor` loading, zeros only
+  padding spans, and skips trailing zero-padded hidden-state slices over PCIe
+  during device prefetch.
+
+The Qwen3-8B standalone DSpark example sets `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True`
+on Ascend unless the variable is already set. This reduces allocator fragmentation
+as packed shapes change. The planner's slot limit alone cannot bound reserved HBM.
+
+The driver logs one planning record per window. The first update in each
+window also reports these metrics to the training tracker under `planner/`.
+
+- `configured_lookahead_steps`, `available_steps` and `actual_lookahead_steps`
+  distinguish the requested depth, ready batches and selected window size.
+- `reorder_rate` and `fallback_rate` are cumulative fractions of windows.
+  A fallback means a rejected greedy proposal with no improving swap.
+  Equal-score proposals left in FIFO order count as neither. `swaps` counts
+  accepted exchanges in this window.
+- `anchor_coverage` measures the fraction of complete candidate anchors
+  retained after row caps. `anchor_overflow` counts the rest. `valid_anchors`
+  includes partial blocks. `padding_ratio` measures extra bucket padding
+  as a fraction of physical slots after block alignment. Compare these
+  counts and padding with their `_before` values for FIFO.
+- `shape_count` counts distinct (rows, width) pairs. `cost_before` and
+  `cost_after` use estimated work units. `plan_time_ms` measures CPU planning
+  time for the whole window.
+
+For complete batches, cost-aware placement takes precedence over
+`speco.draft_training.scheduler.balance_by_tokens`. Partial tails keep
+the configured tail policy and rank assignment. Static widths also apply
+to streaming preparation and owned-window sampling. The driver reports
+`tokens/pipeline_source_per_second` separately at normal completion.
+
+Regrouping changes which documents share each row's anchor budget. Extra rows
+also increase physical anchor slots. Compare supervised tokens per second,
+loss and acceptance alongside step latency. These options do not freeze
+random anchors or guarantee identical optimizer trajectories.
+
 Streaming standalone training runs the Producer as a Ray actor and the Consumer
 as a Ray WorkerGroup. `speco.draft_training.data_transport=ray_reference` is the
 default: the scheduler assigns hidden-state references to Consumers. Set

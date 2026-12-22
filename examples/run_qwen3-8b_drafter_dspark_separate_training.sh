@@ -126,6 +126,10 @@ DSPARK_DEBUG_LOG_FIRST_N=${DSPARK_DEBUG_LOG_FIRST_N:-2}
 DSPARK_DEBUG_LOG_INTERVAL=${DSPARK_DEBUG_LOG_INTERVAL:-100}
 
 export "${DEVICE_ENV}=${TRAIN_DEVICES}"
+if [[ "${DEVICE_ENV}" == "ASCEND_RT_VISIBLE_DEVICES" ]]; then
+    # Reuse NPU allocator segments across changing packed batch shapes.
+    export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF-expandable_segments:True}"
+fi
 export SPECO_VLLM_ENDPOINTS
 
 # Fail before entering the unified launcher when the separately managed vLLM
