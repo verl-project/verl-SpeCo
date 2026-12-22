@@ -50,7 +50,7 @@ def regular_parent(path, *, root=None, identity=None):
 
 
 @contextmanager
-def regular_file(path, *, root=None, identity=None):
+def regular_file(path, *, root=None, identity=None, writable=False):
     with regular_parent(path, root=root, identity=identity) as (path, parent):
         kwargs = {"dir_fd": parent} if parent is not None else {}
         before = os.stat(
@@ -58,12 +58,13 @@ def regular_file(path, *, root=None, identity=None):
         )
         if not stat.S_ISREG(before.st_mode):
             raise ValueError("Expected a regular file")
+        access = os.O_RDWR if writable else os.O_RDONLY
         fd = os.open(
             path.name if parent is not None else path,
-            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+            access | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
             **kwargs,
         )
-        with os.fdopen(fd, "rb") as stream:
+        with os.fdopen(fd, "r+b" if writable else "rb") as stream:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (
                 before.st_dev,

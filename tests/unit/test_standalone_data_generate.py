@@ -204,6 +204,46 @@ def test_hidden_single_writer_and_manifest_resume(tmp_path, monkeypatch):
     assert asyncio.run(generation.generate(cfg))["written"] == 0
 
 
+def test_hidden_capture_rejects_missing_local_config(tmp_path, monkeypatch):
+    import contextlib
+    import sys
+    import types
+
+    from verl_speco import checkpoint_tensor
+
+    cfg = config(tmp_path)
+    cfg["task"] = "hidden"
+    cfg["hidden"]["target_model_path"] = str(tmp_path / "missing-target")
+    cfg["hidden"]["tokenizer_path"] = str(tmp_path / "missing-target")
+
+    monkeypatch.setattr(
+        checkpoint_tensor, "resolve_checkpoint_path", lambda path: Path(path)
+    )
+    fake = types.ModuleType("transformers")
+    fake.AutoTokenizer = types.SimpleNamespace(
+        from_pretrained=lambda *args, **kwargs: object()
+    )
+    fake.AutoConfig = types.SimpleNamespace(
+        from_pretrained=lambda *args, **kwargs: pytest.fail(
+            "AutoConfig must not run for a missing absolute local path"
+        )
+    )
+    previous = sys.modules.get("transformers")
+    sys.modules["transformers"] = fake
+    try:
+        with pytest.raises(ValueError, match="does not exist"):
+            asyncio.run(
+                generation._hidden_components(
+                    cfg, contextlib.ExitStack()
+                )
+            )
+    finally:
+        if previous is None:
+            sys.modules.pop("transformers", None)
+        else:
+            sys.modules["transformers"] = previous
+
+
 def test_fatal_error_cancels_bounded_pipeline(tmp_path, monkeypatch):
     cfg = config(tmp_path)
 
@@ -223,6 +263,134 @@ def test_fatal_error_cancels_bounded_pipeline(tmp_path, monkeypatch):
             await asyncio.wait_for(generation.generate(cfg), timeout=5)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("task", ["responses", "hidden"])
+def test_render_route_error_aborts_even_with_on_error_skip(tmp_path, monkeypatch, task):
+    from types import SimpleNamespace
+
+    from verl_speco.data.render_boundary import RenderRouteError
+
+    cfg = config(tmp_path)
+    cfg.update(task=task, on_error="skip", max_samples=1)
+
+    if task == "responses":
+        async def fail_generate(self, record, sampling):
+            raise RenderRouteError("render route is unusable")
+
+        async def start_without_http_clients(self):
+            pass
+
+        monkeypatch.setattr(generation.ResponseClient, "generate", fail_generate)
+        monkeypatch.setattr(
+            generation.ResponseClient, "start", start_without_http_clients
+        )
+    else:
+        async def components(config, stack):
+            del config, stack
+
+            async def process(record):
+                raise RenderRouteError("render route is unusable")
+
+            return process, SimpleNamespace()
+
+        monkeypatch.setattr(generation, "_hidden_components", components)
+
+    with pytest.raises(RenderRouteError, match="route is unusable"):
+        asyncio.run(generation.generate(cfg))
+
+
+@pytest.mark.parametrize("task", ["responses", "hidden"])
+@pytest.mark.parametrize("on_error", ["skip", "raise"])
+def test_render_request_error_follows_on_error_policy(
+    tmp_path, monkeypatch, task, on_error
+):
+    from types import SimpleNamespace
+
+    from verl_speco.data.render_boundary import RenderRequestError
+
+    cfg = config(tmp_path)
+    cfg.update(task=task, on_error=on_error, max_samples=1)
+
+    if task == "responses":
+        async def fail_generate(self, record, sampling):
+            raise RenderRequestError("sample-level render error")
+
+        async def start_without_http_clients(self):
+            pass
+
+        monkeypatch.setattr(generation.ResponseClient, "generate", fail_generate)
+        monkeypatch.setattr(
+            generation.ResponseClient, "start", start_without_http_clients
+        )
+    else:
+        async def components(config, stack):
+            del config, stack
+
+            async def process(record):
+                raise RenderRequestError("sample-level render error")
+
+            return process, SimpleNamespace()
+
+        monkeypatch.setattr(generation, "_hidden_components", components)
+
+    if on_error == "raise":
+        with pytest.raises(RenderRequestError, match="sample-level render error"):
+            asyncio.run(generation.generate(cfg))
+    else:
+        stats = asyncio.run(generation.generate(cfg))
+        assert stats["written"] == 0
+        assert stats["failed"] == 1
+        assert "sample-level render error" in (
+            Path(str(cfg["output_path"]) + ".errors.jsonl").read_text()
+        )
+
+
+def test_hidden_tokenizer_does_not_fallback_for_render_errors(monkeypatch):
+    from verl_speco.data.render_boundary import RenderRequestError, RenderRouteError
+    from verl_speco.producer.input_reader import InputRecord
+
+    record = InputRecord(
+        sequence_no=0,
+        sample_id="sample-a",
+        prompt=({"role": "user", "content": "hi"},),
+        response="yo",
+        source_metadata={},
+    )
+
+    def fail_local_tokenize(*args, **kwargs):
+        raise AssertionError("local tokenizer fallback must not run")
+
+    monkeypatch.setattr(
+        "verl_speco.producer.input_reader.tokenize_record",
+        fail_local_tokenize,
+    )
+
+    for error in (
+        RenderRequestError("sample render error"),
+        RenderRouteError("render route error"),
+    ):
+        def fail_render(*args, _error=error, **kwargs):
+            raise _error
+
+        with pytest.raises(type(error), match="render"):
+            generation._tokenize_hidden_record(record, object(), {}, fail_render)
+
+    sentinel = object()
+    monkeypatch.setattr(
+        "verl_speco.producer.input_reader.tokenize_record",
+        lambda *args, **kwargs: sentinel,
+    )
+
+    def transient_render_failure(*args, **kwargs):
+        raise RuntimeError("transient render failure")
+
+    assert (
+        generation._tokenize_hidden_record(
+            record, object(), {}, transient_render_failure
+        )
+        is sentinel
+    )
 
 
 @pytest.mark.parametrize("response", ["a", "answer" * 100])

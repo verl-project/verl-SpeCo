@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import os
@@ -25,12 +26,14 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
 
 from verl_speco.config import config_int
+from verl_speco.data.render_boundary import RenderRequestError, RenderRouteError
 from verl_speco.integration.oldlogprob_layer_ids import (
     resolve_drafter_hidden_states_layout,
 )
@@ -56,6 +59,7 @@ from verl_speco.producer.metrics import ProducerDiagnostics, producer_window_met
 from verl_speco.producer.target_config import (
     resolve_local_num_hidden_layers,
     resolve_num_hidden_layers_from_config,
+    resolve_strict_local_num_hidden_layers,
 )
 from verl_speco.producer.vllm_feature_client import (
     RawVllmFeature,
@@ -389,7 +393,7 @@ def _minimum_response_feature_rows(training_cfg: Mapping[str, Any]) -> int:
     algorithm = str(training_cfg.get("speculative_algorithm", "")).strip().upper()
     if algorithm in ("DSPARK", "DSV4_DSPARK"):
         return 2
-    if algorithm in {"DFLASH", "DFLASH2"}:
+    if algorithm in {"DFLASH", "DFLASH2", "LILICORR"}:
         block_size_key = f"{algorithm.lower()}_block_size"
         if algorithm == "DFLASH2":
             from verl_speco.data.prepare_policy import resolve_dflash2_block_size
@@ -410,13 +414,16 @@ def standalone_token_config(producer_cfg, training_cfg):
     config["response_feature_budget"] = algorithm in {
         "DFLASH",
         "DFLASH2",
+        "LILICORR",
         "DSPARK",
         "DSV4_DSPARK",
     }
     config["min_feature_rows"] = 3 if algorithm == "EAGLE3" else 1
     config["min_response_feature_rows"] = _minimum_response_feature_rows(training_cfg)
     config["response_block_size"] = (
-        config["min_response_feature_rows"] if algorithm in {"DFLASH", "DFLASH2"} else 0
+        config["min_response_feature_rows"]
+        if algorithm in {"DFLASH", "DFLASH2", "LILICORR"}
+        else 0
     )
     config["preserve_prompt_context"] = config["response_feature_budget"] and bool(
         training_cfg.get("preserve_prompt_hidden_states", True)
@@ -780,8 +787,6 @@ async def _publish_saved_hidden(
     on_metrics=None,
 ) -> ProducerStats:
     """Index permanent files once; publish the existing reference protocol only."""
-    from pathlib import Path
-
     from verl_speco.producer.hidden_states_store import (
         bind_raw_hidden_contract,
         load_raw_hidden_manifest,
@@ -807,7 +812,11 @@ async def _publish_saved_hidden(
     algorithm = str(training_cfg["speculative_algorithm"]).upper()
     if algorithm not in {"DSPARK", "DFLASH", "DFLASH2", "EAGLE3"}:
         raise ValueError(
-            "saved_hidden supports DSPARK, DFLASH, DFLASH2 and EAGLE3 reference training"
+            "saved_hidden supports DSPARK, DFLASH, DFLASH2 and EAGLE3 "
+            "reference training; "
+            f"{algorithm} does not support saved_hidden. Set "
+            "speco.draft_training.data_source=online, or use one of the "
+            "supported algorithms."
         )
     if training_cfg.get("use_logits", False):
         raise ValueError(
@@ -899,7 +908,10 @@ async def _publish_saved_hidden(
         if (
             supervised < minimum
             or len(positions) < (3 if algorithm == "EAGLE3" else 1)
-            or (algorithm in {"DFLASH", "DFLASH2"} and len(positions) <= minimum)
+            or (
+                algorithm in {"DFLASH", "DFLASH2", "LILICORR"}
+                and len(positions) <= minimum
+            )
         ):
             if epoch_recipe:
                 raise ValueError(
@@ -1162,7 +1174,11 @@ async def run_producer(
         )
         if on_references is None:
             if transport is None:
-                from verl_speco.integration import transferqueue_bridge as transport
+                from verl_speco.integration import (
+                    transferqueue_bridge as transport_module,
+                )
+
+                transport = transport_module
 
             if not transport.configure_transfer_queue(tq_cfg):
                 raise RuntimeError("Standalone Producer requires TransferQueue==0.1.10")
@@ -1596,6 +1612,20 @@ async def run_producer(
                                 )
                             except SampleFilteredError:
                                 raise
+                            except RenderRouteError:
+                                # A missing/misconfigured render route cannot be
+                                # fixed per row; falling back would silently
+                                # change tokenization semantics.
+                                raise
+                            except RenderRequestError as exc:
+                                # Do not fall back to the local tokenizer; let
+                                # the configured row policy decide whether to skip.
+                                if (
+                                    str(producer_cfg.get("on_error", "skip") or "skip")
+                                    == "raise"
+                                ):
+                                    raise
+                                raise SampleFilteredError(str(exc)) from exc
                             except Exception as exc:  # noqa: BLE001 - fall back locally
                                 logger.warning(
                                     "Render-boundary tokenization failed for %s (%s); "
@@ -2045,6 +2075,22 @@ async def run_producer(
                     (f"prefill_{key}", value) for key, value in raw.timings.items()
                 )
                 timing["reference_ready_at"] = reference_ready_at
+                if algorithm == "LILICORR" and not raw.is_handle:
+                    path = (
+                        raw.hidden_states_path
+                        if isinstance(raw, VllmResponse)
+                        else raw.temporary_path
+                    )
+                    if path:
+                        try:
+                            await asyncio.to_thread(
+                                _validate_lilicorr_capture_layers,
+                                path,
+                                feature_contract,
+                            )
+                        except (OSError, ValueError):
+                            await _delete_result_best_effort(raw)
+                            raise
                 if hidden_references:
                     reference = _as_vllm_reference(raw)
                     unsubmitted_references[reference.reference] = reference
@@ -2791,8 +2837,8 @@ def _load_target_depth(model_path: str, trust_remote_code: bool) -> int:
     # DeepSeek-V4.1 ships a custom ``deepseek_v41`` config that public
     # Transformers does not know yet. The depth rule lives in one shared
     # resolver (issue #169) so the launcher and hidden-feature capture agree;
-    # AutoConfig remains the fallback for hub ids / remote-code checkpoints.
-    depth = resolve_local_num_hidden_layers(model_path)
+    # AutoConfig remains the fallback only for hub ids / non-local checkpoints.
+    depth = resolve_strict_local_num_hidden_layers(model_path)
     if depth is not None:
         return depth
 
@@ -2805,6 +2851,33 @@ def _load_target_depth(model_path: str, trust_remote_code: bool) -> int:
             f"Target model config exposes no positive num_hidden_layers: {model_path}"
         )
     return depth
+
+
+def _validate_lilicorr_capture_layers(path: str, contract: FeatureContract) -> None:
+    """Check the capture plan published beside files by the vLLM service script."""
+    try:
+        with (
+            Path(path)
+            .with_name("speco_capture_layer_ids.json")
+            .open(encoding="utf-8") as stream
+        ):
+            actual = json.load(stream)
+    except FileNotFoundError:
+        # External services may use the stock connector without a capture plan.
+        return
+    expected = [
+        *(contract.vllm_aux_hidden_state_layer_ids or []),
+        contract.target_num_hidden_layers,
+    ]
+    if (
+        not isinstance(actual, list)
+        or any(type(layer_id) is not int for layer_id in actual)
+        or actual != expected
+    ):
+        raise ValueError(
+            f"LiLiCorr vLLM capture layer IDs {actual!r} do not match "
+            f"the Producer's expected IDs {expected!r} for {path}"
+        )
 
 
 def _reference_tag(request, response, contract, run_id, tq_cfg):
