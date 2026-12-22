@@ -283,6 +283,54 @@ class DFlash2Config(DFlashConfig):
         else:
             merged = cls._lift_nested_dflash_config(config_dict)
 
+        prev_target_depth = merged.get("target_num_hidden_layers")
+        prev_num_target = merged.get("num_target_layers")
+        were_equal_depth_mirrors = (
+            prev_target_depth is not None
+            and prev_num_target is not None
+            and not isinstance(prev_target_depth, bool)
+            and not isinstance(prev_num_target, bool)
+            and int(prev_target_depth) == int(prev_num_target)
+        )
+        if has_dflash_config_override:
+            # Capture pre-override depth values from the original config_dict
+            # before override_dflash_config overwrote one side in ``merged``.
+            orig_target_depth = config_dict.get("target_num_hidden_layers")
+            orig_num_target = config_dict.get("num_target_layers")
+            were_equal_depth_mirrors = (
+                orig_target_depth is not None
+                and orig_num_target is not None
+                and not isinstance(orig_target_depth, bool)
+                and not isinstance(orig_num_target, bool)
+                and int(orig_target_depth) == int(orig_num_target)
+            )
+        override_nested_map = (
+            override_dflash_config
+            if has_dflash_config_override
+            and isinstance(override_dflash_config, Mapping)
+            else None
+        )
+        has_target_depth_override = remaining_kwargs.get(
+            "target_num_hidden_layers"
+        ) is not None or (
+            override_nested_map is not None
+            and override_nested_map.get("target_num_hidden_layers") is not None
+        )
+        has_num_target_override = remaining_kwargs.get(
+            "num_target_layers"
+        ) is not None or (
+            override_nested_map is not None
+            and override_nested_map.get("num_target_layers") is not None
+        )
+        touched_target_depth = "target_num_hidden_layers" in remaining_kwargs or (
+            override_nested_map is not None
+            and "target_num_hidden_layers" in override_nested_map
+        )
+        touched_num_target = "num_target_layers" in remaining_kwargs or (
+            override_nested_map is not None
+            and "num_target_layers" in override_nested_map
+        )
+
         nested = merged.get("dflash_config")
         nested_keys = set(nested.keys()) if isinstance(nested, Mapping) else set()
         # Apply config overrides before ``cls(**merged)`` so dependent geometry
@@ -290,17 +338,15 @@ class DFlash2Config(DFlashConfig):
         # computed from the final overridden values while preserving HuggingFace
         # ``return_unused_kwargs`` semantics for non-config kwargs.
         override_nested_ids = (
-            has_dflash_config_override
-            and isinstance(override_dflash_config, Mapping)
-            and "target_layer_ids" in override_dflash_config
+            override_nested_map is not None
+            and "target_layer_ids" in override_nested_map
         )
         overridden_target_ids = (
             "target_layer_ids" in remaining_kwargs or override_nested_ids
         )
         explicit_context_layers = "num_context_layers" in remaining_kwargs or (
-            has_dflash_config_override
-            and isinstance(override_dflash_config, Mapping)
-            and override_dflash_config.get("num_context_layers") is not None
+            override_nested_map is not None
+            and override_nested_map.get("num_context_layers") is not None
         )
         for key in list(remaining_kwargs):
             if key == "return_unused_kwargs":
@@ -309,6 +355,15 @@ class DFlash2Config(DFlashConfig):
                 key in nested_keys and key not in _RESERVED_NESTED_KEYS
             ):
                 merged[key] = remaining_kwargs.pop(key)
+        if were_equal_depth_mirrors:
+            if has_num_target_override and not touched_target_depth:
+                new_num_target = merged.get("num_target_layers")
+                if new_num_target is not None:
+                    merged["target_num_hidden_layers"] = int(new_num_target)
+            elif has_target_depth_override and not touched_num_target:
+                new_target_depth = merged.get("target_num_hidden_layers")
+                if new_target_depth is not None:
+                    merged["num_target_layers"] = int(new_target_depth)
         if overridden_target_ids and not explicit_context_layers:
             override_ids = merged.get("target_layer_ids")
             if override_ids is not None:

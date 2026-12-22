@@ -2909,6 +2909,69 @@ def test_dflash2_direct_constructor_geometry_and_nested_replacement_overrides(
         assert nested_shrunk.num_target_layers == 40
         assert DFlash2DraftModel(nested_shrunk).target_layer_ids == [1, 20]
 
+        # R6 P1: explicitly overriding only num_target_layers=48 (nested or kwarg)
+        # reconciles its previously equal target_num_hidden_layers=40 counterpart.
+        for single_override in (
+            DFlash2Config.from_dict(
+                src,
+                dflash_config={"target_layer_ids": [1, 40], "num_target_layers": 48},
+            ),
+            DFlash2Config.from_dict(
+                src,
+                dflash_config={"target_layer_ids": [1, 40]},
+                num_target_layers=48,
+            ),
+            DFlash2Config.from_dict(
+                src,
+                target_layer_ids=[1, 40],
+                num_target_layers=48,
+            ),
+        ):
+            assert single_override.target_num_hidden_layers == 48
+            assert single_override.num_target_layers == 48
+            assert DFlash2DraftModel(single_override).target_layer_ids == [1, 40]
+
+    # R6 P1: overriding only target_num_hidden_layers=48 on mirrored 40/40 without IDs
+    # keeps default 5 context layers (fc.in_features=160), NOT legacy 40 (1280), while
+    # genuinely distinct legacy 40/7 preserves 7 context layers (fc.in_features=224).
+    no_ids_mirrored = DFlash2Config(
+        **base_geom,
+        target_num_hidden_layers=40,
+        dflash_config={"target_num_hidden_layers": None, "num_target_layers": None},
+    ).to_dict()
+    no_ids_mirrored_null_ctx = {**no_ids_mirrored, "num_context_layers": None}
+    for base_src in (no_ids_mirrored, no_ids_mirrored_null_ctx):
+        for upgraded in (
+            DFlash2Config.from_dict(base_src, target_num_hidden_layers=48),
+            DFlash2Config.from_dict(
+                base_src, dflash_config={"target_num_hidden_layers": 48}
+            ),
+        ):
+            assert upgraded.target_num_hidden_layers == 48
+            assert upgraded.num_target_layers == 48
+            built_upgraded = DFlash2DraftModel(upgraded)
+            assert len(built_upgraded.target_layer_ids) == 5
+            assert built_upgraded.fc.in_features == 5 * 32
+
+    legacy_distinct = {
+        **base_geom,
+        "target_num_hidden_layers": 40,
+        "num_target_layers": 7,
+        "dflash_config": {"target_num_hidden_layers": 40, "num_target_layers": 7},
+    }
+    for legacy_upgraded in (
+        DFlash2Config.from_dict(legacy_distinct, target_num_hidden_layers=48),
+        DFlash2Config.from_dict(
+            legacy_distinct, dflash_config={"target_num_hidden_layers": 48}
+        ),
+    ):
+        assert legacy_upgraded.target_num_hidden_layers == 48
+        assert legacy_upgraded.num_target_layers == 7
+        assert legacy_upgraded.num_context_layers == 7
+        built_legacy = DFlash2DraftModel(legacy_upgraded)
+        assert len(built_legacy.target_layer_ids) == 7
+        assert built_legacy.fc.in_features == 7 * 32
+
     # Explicit top-level kwarg alongside replacement dflash_config still wins.
     both_override = DFlash2Config.from_dict(
         raw,
