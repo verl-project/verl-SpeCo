@@ -251,6 +251,55 @@ def _dtensor_worker(rank: int, world_size: int, port: int) -> None:
         torch.testing.assert_close(
             red_mod.embed_tokens.weight.full_tensor(), src_full[target_ids]
         )
+
+        # R2-P1-02 live 2-rank collective proof: Shard(0) spanning rollout_dp_rank=0 and
+        # rollout_dp_rank=1 (cross-replica fsdp_shard_size=2) calling save_checkpoint
+        # with pending embeddings completes collective all_reduce on BOTH ranks before
+        # rank 1 returns not_checkpoint_replica (would hang if applied after filtering).
+        import verl_speco.trainer.base_trainer as base_trainer_mod
+
+        orig_dev_name = base_trainer_mod.device_name
+        base_trainer_mod.device_name = "cpu"
+        try:
+            ckpt_param = nn.Parameter(
+                distribute_tensor(
+                    torch.ones((8, 4), dtype=torch.float32), mesh, [Shard(0)]
+                ),
+                requires_grad=False,
+            )
+            ckpt_mod = _DTensorDrafter(ckpt_param)
+            tr = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
+            tr.backend = SimpleNamespace(trains_draft_embeddings=False)
+            tr.model = ckpt_mod
+            tr.checkpoint_dir = "/tmp/unused_ckpt_dir"
+            tr.rollout_dp_rank = rank
+            tr.training_device_mesh = mesh
+            tr.fsdp_device_mesh = mesh
+            tr._pending_target_embedding_weight = src_full.clone()
+            tr._pending_target_embedding_weight_step = 3
+            tr._applied_target_embedding_weight_step = None
+            tr._has_ever_applied_target_embedding = False
+            tr._pending_full_checkpoint_future = None
+            tr._dump_ep_expert_slices_or_fail = lambda _p: None
+            tr._use_flattened_drafter_fsdp_mesh = lambda: False
+            tr._use_replica_local_bubble_group = lambda: False
+            tr._is_checkpoint_leader = lambda: False
+            tr._sync_checkpoint_phase_error = lambda _err, _phase: None
+            tr._save_optimizer_checkpoint = lambda _p: {}
+            tr._save_checkpoint_async = lambda _step, _opt, defer_completion=False: None
+
+            ckpt_res = tr.save_checkpoint(step=3, wait=True)
+            if rank == 1:
+                assert ckpt_res["reason"] == "not_checkpoint_replica"
+            else:
+                assert ckpt_res["saved"] is True
+            assert tr._pending_target_embedding_weight is None
+            assert tr._applied_target_embedding_weight_step == 3
+            torch.testing.assert_close(
+                ckpt_mod.embed_tokens.weight.full_tensor(), src_full
+            )
+        finally:
+            base_trainer_mod.device_name = orig_dev_name
     finally:
         dist.destroy_process_group()
 

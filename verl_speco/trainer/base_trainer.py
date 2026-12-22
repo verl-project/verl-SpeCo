@@ -3267,6 +3267,46 @@ class DrafterBaseTrainer:
         validate_checkpoint_buffer_ownership(state)
         return state
 
+    def _materialize_pending_target_embedding_for_checkpoint(self) -> None:
+        """Apply pending target embeddings across all ranks before replica filtering.
+
+        ``fsdp_shard_size`` can reshape FSDP2 shard groups across rollout DP
+        replicas, so every participating rank must enter collective embedding
+        application together before non-checkpoint replicas return early.
+        """
+        if getattr(self, "_pending_target_embedding_weight", None) is None:
+            return
+        if self.model is None:
+            self._build_draft_model()
+        first_param = next(self.model.parameters(), None)
+        local_param = (
+            first_param.to_local()
+            if first_param is not None
+            and callable(getattr(first_param, "to_local", None))
+            else first_param
+        )
+        target_dev = (
+            getattr(getattr(first_param, "device_mesh", None), "device_type", None)
+            or device_name
+        )
+        was_on_device = (
+            local_param is not None and local_param.device.type == target_dev
+        )
+        is_fsdp_wrapped = (
+            isinstance(self.model, FSDP)
+            or getattr(self, "training_device_mesh", None) is not None
+            or getattr(self, "fsdp_device_mesh", None) is not None
+        )
+        loaded_for_apply = False
+        if is_fsdp_wrapped and not was_on_device and target_dev != "cpu":
+            load_fsdp_model_to_gpu(self.model)
+            loaded_for_apply = True
+        try:
+            self._apply_pending_target_embedding_weight(record_for_training_rpc=False)
+        finally:
+            if loaded_for_apply:
+                offload_fsdp_model_to_cpu(self.model)
+
     def save_checkpoint(
         self,
         step: int,
@@ -3279,6 +3319,10 @@ class DrafterBaseTrainer:
 
         checkpoint_started = time.perf_counter()
         checkpoint_path = os.path.join(self.checkpoint_dir, f"draft_step_{int(step)}")
+        # Materialize any staged target embeddings across ALL participating
+        # ranks before non-checkpoint DP replicas exit, since fsdp_shard_size
+        # may group ranks across rollout DP replicas.
+        self._materialize_pending_target_embedding_for_checkpoint()
         # Expert-parallel ranks each hold a disjoint expert slice; dump every
         # rank's slice before the leader-only export so the drafter can be
         # reconstructed completely offline. A slice failure fails the checkpoint
@@ -3341,10 +3385,6 @@ class DrafterBaseTrainer:
         offload_elapsed = 0.0
         reclaim_elapsed = 0.0
         try:
-            if getattr(self, "_pending_target_embedding_weight", None) is not None:
-                self._apply_pending_target_embedding_weight(
-                    record_for_training_rpc=False
-                )
             optimizer_started = time.perf_counter()
             optimizer_manifest = self._save_optimizer_checkpoint(checkpoint_path)
             optimizer_elapsed = time.perf_counter() - optimizer_started

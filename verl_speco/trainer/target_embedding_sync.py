@@ -528,12 +528,16 @@ def _ensure_fsdp1_root_initialized(module: Any) -> None:
         return
     try:
         from torch.distributed.fsdp import _runtime_utils
-
-        lazy_init = getattr(_runtime_utils, "_lazy_init", None)
-        if callable(lazy_init):
-            lazy_init(module, module)
-    except Exception:  # noqa: BLE001
-        pass
+    except ImportError:
+        return
+    lazy_init = getattr(_runtime_utils, "_lazy_init", None)
+    if not callable(lazy_init):
+        return
+    try:
+        lazy_init(module, module)
+    except (ImportError, AttributeError):
+        # Compatibility fallback when FSDP1 internal runtime attributes are absent.
+        return
 
 
 def _locate_embedding_fsdp1_target(

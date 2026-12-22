@@ -59,14 +59,6 @@ def loaded_embedding_from_loading_info(
     )
 
 
-_SPECO_TRAINER_STATE_KEYS = frozenset(
-    {
-        "optimizer_steps_total",
-        "training_steps",
-        "applied_target_embedding_weight_step",
-        "has_ever_applied_target_embedding",
-    }
-)
 _LEGACY_SPECO_METADATA_KEYS = frozenset(
     {"step", "complete", "serialization", "buffer_state_file"}
 )
@@ -78,29 +70,30 @@ def is_speco_drafter_checkpoint_metadata(
 ) -> bool:
     """Return whether ``metadata`` proves SpeCo drafter checkpoint provenance.
 
-    Recognizes current SpeCo checkpoints (``format='pretrained_drafter_checkpoint'``,
-    validated ``trainer_state`` fields, or DCP ``optimizer`` manifest) as well as
-    legacy SpeCo managed checkpoints (``draft_step_<N>/metadata.json`` containing
-    a matching integer ``step`` without third-party keys). Unrelated third-party
-    ``metadata.json`` files return ``False``.
+    Recognizes current SpeCo checkpoints (``format='pretrained_drafter_checkpoint'``),
+    format-less metadata carrying positive SpeCo-specific embedding-sync markers
+    (``has_ever_applied_target_embedding is True`` or a non-negative integer
+    ``applied_target_embedding_weight_step`` without ``has_ever_applied_target_embedding=False``),
+    and legacy SpeCo managed checkpoints (``draft_step_<N>/metadata.json`` containing
+    a matching integer ``step`` without third-party keys). Explicit unrelated formats,
+    generic training counters, and generic DCP optimizer manifests return ``False``.
     """
     if not isinstance(metadata, Mapping) or not metadata:
         return False
     if metadata.get("complete", True) is not True:
         return False
-    if metadata.get("format") == "pretrained_drafter_checkpoint":
-        return True
+    raw_format = metadata.get("format")
+    if raw_format is not None:
+        return raw_format == "pretrained_drafter_checkpoint"
     trainer_state = metadata.get("trainer_state")
-    if isinstance(trainer_state, Mapping) and any(
-        key in trainer_state for key in _SPECO_TRAINER_STATE_KEYS
-    ):
-        return True
-    optimizer = metadata.get("optimizer")
-    if (
-        isinstance(optimizer, Mapping)
-        and optimizer.get("format") == "torch_distributed_checkpoint"
-    ):
-        return True
+    if isinstance(trainer_state, Mapping):
+        has_applied = trainer_state.get("has_ever_applied_target_embedding")
+        if has_applied is True:
+            return True
+        if has_applied is None:
+            applied_step = trainer_state.get("applied_target_embedding_weight_step")
+            if type(applied_step) is int and applied_step >= 0:
+                return True
     if spec_model_path:
         from verl_speco.trainer.checkpoint import _managed_checkpoint_step
 

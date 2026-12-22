@@ -603,6 +603,26 @@ def test_fsdp1_multimodal_never_selects_non_text_embedding(monkeypatch):
     assert len(lazy_init_calls) == 1
     assert unit_lazy is vlm_uninit.model.embed_tokens and recurse_lazy is False
 
+    # R2-P2-01: Genuine _lazy_init failures propagate instead of being swallowed;
+    # only unavailable compatibility APIs (AttributeError/ImportError) fall back.
+    def fail_lazy_init(_state, _root_mod):
+        raise RuntimeError("fsdp lazy init failure")
+
+    monkeypatch.setattr(
+        "torch.distributed.fsdp._runtime_utils._lazy_init", fail_lazy_init
+    )
+    broken_uninit = _FakeFSDP(vlm_uninit, is_root=None)
+    with pytest.raises(RuntimeError, match="fsdp lazy init failure"):
+        _find_embedding_fsdp1_wrapper(broken_uninit)
+
+    def compat_missing_lazy_init(_state, _root_mod):
+        raise AttributeError("legacy fsdp attribute absent")
+
+    monkeypatch.setattr(
+        "torch.distributed.fsdp._runtime_utils._lazy_init", compat_missing_lazy_init
+    )
+    assert _find_embedding_fsdp1_wrapper(broken_uninit) == (broken_uninit, True)
+
     # 9) P2-04: Nonzero-rank extract_actor_embedding_weight retains resolved name inside
     #    summon_full_params and never re-resolves a 1D sharded parameter after exit.
     class _ShardingFakeFSDP(_FakeFSDP):
@@ -770,8 +790,46 @@ def test_unified_backend_embedding_helper_and_checkpoint_preservation(tmp_path: 
     assert is_speco_drafter_checkpoint_metadata(
         str(ext_dir), {"trainer_state": {"applied_target_embedding_weight_step": 4}}
     )
+    assert is_speco_drafter_checkpoint_metadata(
+        str(ext_dir), {"trainer_state": {"has_ever_applied_target_embedding": True}}
+    )
     assert not is_speco_drafter_checkpoint_metadata(
         str(legacy_dir), {"step": 12, "producer": "third_party"}
+    )
+
+    # R2-P1-03: All four external metadata counterexamples must NOT preserve embeddings
+    # and must seed frozen draft embeddings from target_model_path.
+    external_counterexamples = (
+        ("ext_producer", {"producer": "external"}),
+        (
+            "ext_other_format",
+            {"format": "other", "trainer_state": {"training_steps": 100}},
+        ),
+        (
+            "ext_other_format_true_flag",
+            {
+                "format": "other",
+                "trainer_state": {"has_ever_applied_target_embedding": True},
+            },
+        ),
+        (
+            "ext_false_flag",
+            {"trainer_state": {"has_ever_applied_target_embedding": False}},
+        ),
+        (
+            "ext_false_flag_with_step",
+            {
+                "trainer_state": {
+                    "has_ever_applied_target_embedding": False,
+                    "applied_target_embedding_weight_step": 4,
+                }
+            },
+        ),
+        (
+            "ext_generic_dcp_opt",
+            {"optimizer": {"format": "torch_distributed_checkpoint"}},
+        ),
+        ("ext_generic_steps", {"trainer_state": {"training_steps": 100}}),
     )
 
     class _MockDraft:
@@ -784,6 +842,27 @@ def test_unified_backend_embedding_helper_and_checkpoint_preservation(tmp_path: 
 
         def freeze_embedding(self):
             self.frozen = True
+
+    for dirname, meta_payload in external_counterexamples:
+        cdir = tmp_path / dirname
+        cdir.mkdir()
+        (cdir / "metadata.json").write_text(json.dumps(meta_payload), encoding="utf-8")
+        assert not should_preserve_checkpoint_embedding(
+            str(cdir), loaded_from_checkpoint=True
+        ), dirname
+        b_cnt = SimpleNamespace(trains_draft_embeddings=False)
+        m_cnt = _MockDraft()
+        assert (
+            initialize_draft_embeddings(
+                b_cnt,
+                m_cnt,
+                target_model_path="/target",
+                spec_model_path=str(cdir),
+                loaded_from_checkpoint=True,
+            )
+            is False
+        ), dirname
+        assert m_cnt.loaded_paths == ["/target"] and m_cnt.frozen is True
 
     # Frozen backend resuming SpeCo checkpoint preserves synced embedding & freezes
     b_speco = SimpleNamespace(trains_draft_embeddings=False)
@@ -997,6 +1076,21 @@ def test_worker_rpc_driver_sync_dedup_cold_start_and_metrics():
     )
     with pytest.raises(RuntimeError, match="incomplete worker acknowledgements"):
         driver._speco_sync_target_embeddings_weight(partial_plan)
+
+    # R2-P1-01: Ordinary synchronous plan with EMPTY target_worker_ids must still
+    # derive expected ACK membership from worker_snapshots and fail closed before
+    # advancing _speco_last_embedding_sync_step.
+    driver._speco_last_embedding_sync_step = 2
+    driver.global_steps = 4
+    sync_snapshot_plan = SimpleNamespace(
+        launch=True,
+        target_worker_ids=(),
+        worker_snapshots={"0": {"data_version": 4}, "1": {"data_version": 4}},
+        required_target_version=None,
+    )
+    with pytest.raises(RuntimeError, match="incomplete worker acknowledgements"):
+        driver._speco_sync_target_embeddings_weight(sync_snapshot_plan)
+    assert driver._speco_last_embedding_sync_step == 2
 
     # P1-01: Distributed trainers ALWAYS stage uniformly regardless of local residency
     dist_trainer = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
@@ -1244,6 +1338,141 @@ def test_preflight_enforces_embedding_version_and_deferred_apply_failure():
             await w_dist.train_drafter({**dist_plan, "max_batches": 1})
         assert step_called is False
 
+        # 6) R2-P1-01 two-step asymmetric regression (interval=2):
+        #    Step 2 rejects rank 1 on preflight -> abort clears pending symmetrically to
+        #    [False, False] -> Step 3 runs cleanly with symmetric [False, False].
+        #    Even without abort, non-due Step 3 rejects leftover pending fail-closed.
+        tr_r0 = _make_trainer()
+        tr_r1 = _make_trainer()
+        for tr_r in (tr_r0, tr_r1):
+            tr_r.training_device_mesh = object()
+            tr_r._target_embedding_sync_config = TargetEmbeddingSyncConfig(
+                enabled=True, interval=2
+            )
+            tr_r.optimizer_steps_total = 0
+            tr_r._last_activation_stage_timings = {}
+            tr_r._last_cleanup_stage_timings = {}
+            tr_r._gpu_transfer_metrics = {}
+            tr_r._last_target_embedding_sync_metrics = {}
+            tr_r.clear_pending_publish_state_dict = lambda: None
+            tr_r.reset_training_metrics = lambda: None
+            tr_r.get_training_metrics = lambda: {}
+            tr_r.get_training_data_stats = lambda: None
+            tr_r.finalize_training_data_reservation = lambda _pid, consume=False: 0
+
+            async def _act(*, apply_pending_embeddings: bool = True):
+                assert apply_pending_embeddings is False
+                return True
+
+            tr_r.activate_training_model = _act
+
+        # Inject asymmetric pending state at step 2: [True, False]
+        tr_r0._pending_target_embedding_weight = torch.full((6, 4), 7.0)
+        tr_r0._pending_target_embedding_weight_step = 2
+        tr_r1._pending_target_embedding_weight = None
+        tr_r1._pending_target_embedding_weight_step = None
+
+        w_r0 = _make_worker(tr_r0)
+        w_r0._rank = 0
+        w_r0.is_global_publish_leader = True
+        w_r0._speco_rl_insight_labels = lambda: {}
+        w_r0._speco_emit_rl_insight_worker_metrics = lambda _r, _l: None
+        w_r0._should_keep_drafter_training_hot = lambda *_a, **_kw: False
+        w_r1 = _make_worker(tr_r1)
+        w_r1._rank = 1
+        w_r1.is_global_publish_leader = False
+        w_r1._speco_rl_insight_labels = lambda: {}
+        w_r1._speco_emit_rl_insight_worker_metrics = lambda _r, _l: None
+        w_r1._should_keep_drafter_training_hot = lambda *_a, **_kw: False
+
+        plan_s2 = {
+            "launch": True,
+            "plan_id": "p-step2",
+            "execution_strategy": "sync",
+            "source_global_step": 2,
+            "required_target_version": 2,
+            "data_version": 2,
+            "min_batches": 1,
+            "max_batches": 0,
+            "worker_snapshots": {
+                "0": {
+                    "worker_incarnation": "inc-1",
+                    "buffer_version": 1,
+                    "data_version": 2,
+                    "trainable_samples": 1,
+                },
+                "1": {
+                    "worker_incarnation": "inc-1",
+                    "buffer_version": 1,
+                    "data_version": 2,
+                    "trainable_samples": 1,
+                },
+            },
+        }
+        pre2_r0 = await w_r0.preflight_drafter_training(plan_s2)
+        pre2_r1 = await w_r1.preflight_drafter_training(plan_s2)
+        assert pre2_r0["ready"] is True
+        assert (
+            pre2_r1["ready"] is False
+            and pre2_r1["reason"] == "target_embedding_version_mismatch"
+        )
+
+        # Defensive check: BEFORE abort, non-due Step 3 still rejects rank 0 fail-closed
+        w_r0.last_global_step = 3
+        w_r1.last_global_step = 3
+        tr_r0._target_lm_head_weight_step = 3
+        tr_r1._target_lm_head_weight_step = 3
+        tr_r0.get_training_data_status = lambda **_kw: {
+            "data_version": 3,
+            "trainable_batches": 1,
+            "trainable_samples": 1,
+        }
+        tr_r1.get_training_data_status = lambda **_kw: {
+            "data_version": 3,
+            "trainable_batches": 1,
+            "trainable_samples": 1,
+        }
+        plan_s3 = {
+            **plan_s2,
+            "plan_id": "p-step3",
+            "source_global_step": 3,
+            "required_target_version": 3,
+            "data_version": 3,
+            "worker_snapshots": {
+                "0": {
+                    "worker_incarnation": "inc-1",
+                    "buffer_version": 1,
+                    "data_version": 3,
+                    "trainable_samples": 1,
+                },
+                "1": {
+                    "worker_incarnation": "inc-1",
+                    "buffer_version": 1,
+                    "data_version": 3,
+                    "trainable_samples": 1,
+                },
+            },
+        }
+        pre3_unaborted = await w_r0.preflight_drafter_training(plan_s3)
+        assert (
+            pre3_unaborted["ready"] is False
+            and pre3_unaborted["reason"] == "unexpected_pending_target_embedding"
+        )
+
+        # Normal path: aborting step 2 clears pending symmetrically to [False, False]
+        await w_r0.abort_drafter_training_preflight("p-step2")
+        await w_r1.abort_drafter_training_preflight("p-step2")
+        assert [
+            tr_r0._pending_target_embedding_weight is not None,
+            tr_r1._pending_target_embedding_weight is not None,
+        ] == [False, False]
+
+        # Step 3 now passes preflight and enters train_drafter symmetrically ([False, False])
+        assert (await w_r0.preflight_drafter_training(plan_s3))["ready"] is True
+        assert (await w_r1.preflight_drafter_training(plan_s3))["ready"] is True
+        await w_r0.train_drafter(plan_s3)
+        await w_r1.train_drafter(plan_s3)
+
     asyncio.run(_run())
 
 
@@ -1343,6 +1572,57 @@ def test_checkpoint_resume_equivalence_and_no_preadmission_stage(tmp_path: Path)
     assert saved_step == 2
     assert tr._pending_target_embedding_weight is None
     assert float(tr.model.embed_tokens.weight.mean().item()) == pytest.approx(4.0)
+
+    # 3) R2-P1-02: 4-rank reshaped FSDP2 (world_size=4, fsdp_shard_size=2, shard
+    #    groups [[0,1], [2,3]], rollout_dp_rank=0..3) — ALL 4 ranks materialize
+    #    pending embeddings BEFORE not_checkpoint_replica early return.
+    materialized_ranks: list[int] = []
+    checkpoint_returns: list[dict[str, object]] = []
+    trainers_4: list[DrafterBaseTrainer] = []
+    for rank in range(4):
+        tr_r = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
+        tr_r.backend = SimpleNamespace(trains_draft_embeddings=False)
+        tr_r.model = _ToyDrafter(vocab=6, dim=4)
+        with torch.no_grad():
+            tr_r.model.embed_tokens.weight.fill_(1.0)
+        tr_r.checkpoint_dir = str(tmp_path / "ckpt_4rank")
+        tr_r.rollout_dp_rank = rank
+        tr_r.training_device_mesh = None
+        tr_r.fsdp_device_mesh = None
+        tr_r._pending_target_embedding_weight = torch.full((6, 4), 4.0)
+        tr_r._pending_target_embedding_weight_step = 2
+        tr_r._applied_target_embedding_weight_step = None
+        tr_r._has_ever_applied_target_embedding = False
+        tr_r._pending_full_checkpoint_future = None
+        tr_r._dump_ep_expert_slices_or_fail = lambda _p: None
+        tr_r._use_flattened_drafter_fsdp_mesh = lambda: False
+        tr_r._use_replica_local_bubble_group = lambda: False
+        tr_r._is_checkpoint_leader = lambda r=rank: r == 0
+        tr_r._sync_checkpoint_phase_error = lambda _err, _phase: None
+        tr_r._save_optimizer_checkpoint = lambda _p: {}
+        tr_r._save_checkpoint_async = lambda _step, _opt, defer_completion=False: None
+
+        orig_apply = tr_r._apply_pending_target_embedding_weight
+
+        def tracked_apply(*, record_for_training_rpc=True, _orig=orig_apply, _r=rank):
+            materialized_ranks.append(_r)
+            return _orig(record_for_training_rpc=record_for_training_rpc)
+
+        tr_r._apply_pending_target_embedding_weight = tracked_apply
+        trainers_4.append(tr_r)
+
+    for tr_r in trainers_4:
+        checkpoint_returns.append(tr_r.save_checkpoint(step=2, wait=True))
+
+    # All 4 ranks (including shard-group peers rank 1, 2, 3) materialized before return
+    assert materialized_ranks == [0, 1, 2, 3]
+    assert checkpoint_returns[0]["saved"] is True
+    for r in (1, 2, 3):
+        assert checkpoint_returns[r]["reason"] == "not_checkpoint_replica"
+    for tr_r in trainers_4:
+        assert tr_r._pending_target_embedding_weight is None
+        assert tr_r._applied_target_embedding_weight_step == 2
+        assert float(tr_r.model.embed_tokens.weight.mean().item()) == pytest.approx(4.0)
 
 
 def test_export_actor_embedding_weight_strategies(monkeypatch):

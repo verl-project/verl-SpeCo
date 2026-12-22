@@ -23,6 +23,7 @@ import os
 import time
 import threading
 import uuid
+from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from dataclasses import replace
@@ -8056,6 +8057,20 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             if training_plan is not None and training_plan.target_worker_ids
             else None
         )
+        worker_snapshots = (
+            getattr(training_plan, "worker_snapshots", None)
+            if training_plan is not None
+            else None
+        )
+        expected_workers = (
+            target_worker_ids
+            if target_worker_ids
+            else (
+                tuple(str(w) for w in worker_snapshots.keys())
+                if isinstance(worker_snapshots, Mapping) and worker_snapshots
+                else None
+            )
+        )
         plan = plan_embedding_sync(
             sync_cfg,
             global_step=global_step,
@@ -8116,7 +8131,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         metrics = aggregate_embedding_sync_metrics(
             results,
             elapsed_sec=time.perf_counter() - sync_started,
-            expected_workers=target_worker_ids,
+            expected_workers=expected_workers,
         )
         if (
             metrics.get("drafter/embed_sync_n_failed", 0) != 0
