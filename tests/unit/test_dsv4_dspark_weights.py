@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 
 import pytest
@@ -30,6 +31,40 @@ _expand_scale = dsv4_weights._expand_scale
 _dequant_weight = dsv4_weights._dequant_weight
 _dequant_fp8 = dsv4_weights._dequant_fp8
 load_released_draft = dsv4_weights.load_released_draft
+
+
+def _require_optional_modules(*module_names: str) -> None:
+    """Skip only when an optional external dependency cannot be imported.
+
+    This deliberately does not wrap the project's own modeling/backend import:
+    an import bug in our modules must fail the test rather than silently skip
+    the entire model test group. Handles ``ImportError`` explicitly so behavior
+    is independent of pytest's version-dependent ``importorskip`` default.
+    """
+
+    for module_name in module_names:
+        try:
+            importlib.import_module(module_name)
+        except (ImportError, OSError, RuntimeError) as exc:
+            pytest.skip(f"optional stack {module_name!r} is unavailable: {exc}")
+
+
+def _require_dsv4_model_stack() -> None:
+    """Skip model-building tests when optional external dependencies are broken.
+
+    The package lazy-imports the modeling (see ``dsv4_dspark/__init__``), so the
+    pure mapping/dequantization tests run everywhere; external stack availability
+    is checked first, then modeling imports are allowed to fail loudly so real
+    project import bugs are not hidden as skips.
+    """
+
+    _require_optional_modules("transformers", "verl.utils.device")
+    importlib.import_module("verl_speco.models.dsv4_dspark.modeling_dsv4_dspark")
+
+
+def _require_backend_stack() -> None:
+    _require_dsv4_model_stack()
+    importlib.import_module("verl_speco.backends.dsv4_dspark_trainer_backend")
 
 
 def test_map_released_key_covers_every_namespace():
@@ -84,6 +119,7 @@ def test_dequant_fp8_block_scale():
 
 
 def _tiny_dsv4_model():
+    _require_dsv4_model_stack()
     from verl_speco.models.dsv4_dspark import DSV4DSparkConfig, DSV4DSparkDraftModel
 
     config = DSV4DSparkConfig(
@@ -122,9 +158,9 @@ def test_load_released_draft_bf16(tmp_path):
     released = {
         "mtp.0.main_proj.weight": model.fc.weight.detach().clone(),
         "mtp.0.ffn.gate.weight": model.layers[0].ffn.router.weight.detach().clone(),
-        "mtp.0.ffn.experts.0.w1.weight": model.layers[
-            0
-        ].ffn.experts.w1.detach()[0].clone(),
+        "mtp.0.ffn.experts.0.w1.weight": model.layers[0]
+        .ffn.experts.w1.detach()[0]
+        .clone(),
     }
     # Perturb so a successful load is observable.
     for value in released.values():
@@ -132,17 +168,17 @@ def test_load_released_draft_bf16(tmp_path):
     safetensors_torch.save_file(released, str(tmp_path / "model-00001.safetensors"))
     (tmp_path / "model.safetensors.index.json").write_text(
         json.dumps(
-            {
-                "weight_map": {
-                    key: "model-00001.safetensors" for key in released
-                }
-            }
+            {"weight_map": {key: "model-00001.safetensors" for key in released}}
         ),
         encoding="utf-8",
     )
 
     loaded = load_released_draft(
-        model, str(tmp_path), n_draft_layers=2, verbose=False, target_dtype=torch.float32
+        model,
+        str(tmp_path),
+        n_draft_layers=2,
+        verbose=False,
+        target_dtype=torch.float32,
     )
 
     assert loaded
@@ -218,9 +254,13 @@ def test_load_released_draft_requires_essential_key(tmp_path):
         load_released_draft(model, str(tmp_path), n_draft_layers=2)
 
 
-def test_load_released_draft_routes_experts_to_owner_rank(tmp_path):
+def test_load_released_draft_routes_experts_to_owner_rank(tmp_path, monkeypatch):
+    _require_dsv4_model_stack()
     from verl_speco.models.dsv4_dspark.backbone import moe_ep
 
+    # Isolate and restore the process-global EP context so skipping this test
+    # or running it in a different order cannot affect later model tests.
+    monkeypatch.setattr(moe_ep, "_EP", None)
     # 4 global experts over 2 ranks -> rank 1 builds 2 local experts at slots 0,1.
     moe_ep.configure(group=None, rank=1, size=2, experts_per_rank=2)
     model = _tiny_dsv4_model()
@@ -234,7 +274,9 @@ def test_load_released_draft_routes_experts_to_owner_rank(tmp_path):
         )
     _write_index(tmp_path, tensors)
 
-    load_released_draft(model, str(tmp_path), n_draft_layers=2, target_dtype=torch.float32)
+    load_released_draft(
+        model, str(tmp_path), n_draft_layers=2, target_dtype=torch.float32
+    )
 
     # Rank 1 owns global experts 2 and 3; they land in local slots 0 and 1.
     torch.testing.assert_close(
@@ -246,6 +288,7 @@ def test_load_released_draft_routes_experts_to_owner_rank(tmp_path):
 
 
 def test_dsv4_load_draft_state_dict_selects_mtp_index(tmp_path):
+    _require_backend_stack()
     from verl_speco.backends.dsv4_dspark_trainer_backend import (
         DSV4DSparkTrainerBackend,
     )
@@ -264,9 +307,7 @@ def test_dsv4_load_draft_state_dict_selects_mtp_index(tmp_path):
         str(tmp_path / "main.safetensors"),
     )
     (tmp_path / "quant_model_weights.safetensors.index.json").write_text(
-        json.dumps(
-            {"weight_map": {"layers.0.attn.wq_a.weight": "main.safetensors"}}
-        ),
+        json.dumps({"weight_map": {"layers.0.attn.wq_a.weight": "main.safetensors"}}),
         encoding="utf-8",
     )
 
@@ -298,6 +339,7 @@ def test_load_released_draft_rejects_mismatched_ep_context(tmp_path):
 
 
 def test_dsv4_load_draft_state_dict_merges_split_mtp_indices(tmp_path):
+    _require_backend_stack()
     from verl_speco.backends.dsv4_dspark_trainer_backend import (
         DSV4DSparkTrainerBackend,
     )
@@ -408,6 +450,7 @@ def test_load_released_draft_loads_mhc_scale_params(tmp_path):
 
 
 def test_dsv4_key_mapping_roundtrip_exhaustive():
+    _require_dsv4_model_stack()
     from verl_speco.models.dsv4_dspark import DSV4DSparkConfig, DSV4DSparkDraftModel
     from verl_speco.tools.convert_checkpoint import _map_key
 
@@ -481,6 +524,7 @@ def test_convert_checkpoint_end_to_end():
 
 
 def _tiny_dsv4_model_with_confidence():
+    _require_dsv4_model_stack()
     from verl_speco.models.dsv4_dspark import DSV4DSparkConfig, DSV4DSparkDraftModel
 
     config = DSV4DSparkConfig(
@@ -536,6 +580,7 @@ def test_load_released_draft_zeroes_bias_for_biasless_confidence_head(tmp_path):
 
 
 def test_dsv4_load_draft_state_dict_filters_shards_in_single_combined_index(tmp_path):
+    _require_backend_stack()
     from verl_speco.backends.dsv4_dspark_trainer_backend import (
         DSV4DSparkTrainerBackend,
     )
@@ -567,6 +612,7 @@ def test_dsv4_load_draft_state_dict_filters_shards_in_single_combined_index(tmp_
 
 
 def test_dsv4_load_draft_state_metadata_reads_only_drafter_keys(tmp_path):
+    _require_backend_stack()
     from verl_speco.backends.dsv4_dspark_trainer_backend import (
         DSV4DSparkTrainerBackend,
         _TensorMeta,
@@ -603,6 +649,7 @@ def test_dsv4_load_draft_state_metadata_reads_only_drafter_keys(tmp_path):
 
 
 def test_dsv4_load_draft_state_metadata_tolerates_missing_shard(tmp_path):
+    _require_backend_stack()
     from verl_speco.backends.dsv4_dspark_trainer_backend import (
         DSV4DSparkTrainerBackend,
     )
@@ -745,9 +792,7 @@ def test_convert_checkpoint_merges_ep_expert_slices(tmp_path):
     assert merged["layers.0.ffn.experts.w1"].shape == (4, 3, 2)
     # Rank r owns experts [r*local, (r+1)*local): rank0 rows 0-1, rank1 rows 2-3.
     torch.testing.assert_close(merged["layers.0.ffn.experts.w1"][0], torch.zeros(3, 2))
-    torch.testing.assert_close(
-        merged["layers.0.ffn.experts.w1"][1], torch.ones(3, 2)
-    )
+    torch.testing.assert_close(merged["layers.0.ffn.experts.w1"][1], torch.ones(3, 2))
     torch.testing.assert_close(
         merged["layers.0.ffn.experts.w1"][2], torch.full((3, 2), 10.0)
     )
@@ -780,18 +825,14 @@ def test_convert_checkpoint_merge_rejects_wrong_expert_count(tmp_path):
     ep_dir = tmp_path / "ep_experts"
     ep_dir.mkdir()
     # ...but only one 2-expert slice is present -> merged rows 2 != 4.
-    torch.save(
-        {"layers.0.ffn.experts.w1": torch.zeros(2, 3, 2)}, ep_dir / "rank_0.pt"
-    )
+    torch.save({"layers.0.ffn.experts.w1": torch.zeros(2, 3, 2)}, ep_dir / "rank_0.pt")
     sd = _load_state_dict(tmp_path)
 
     with pytest.raises(SystemExit, match="n_routed_experts"):
         _merge_ep_expert_slices(sd, ep_dir)
 
 
-def test_convert_checkpoint_merge_validates_against_config_rows(
-    tmp_path, capsys
-):
+def test_convert_checkpoint_merge_validates_against_config_rows(tmp_path, capsys):
     from verl_speco.tools.convert_checkpoint import (
         _load_state_dict,
         _merge_ep_expert_slices,
@@ -805,9 +846,7 @@ def test_convert_checkpoint_merge_validates_against_config_rows(
     )
     ep_dir = tmp_path / "ep_experts"
     ep_dir.mkdir()
-    torch.save(
-        {"layers.0.ffn.experts.w1": torch.zeros(2, 3, 2)}, ep_dir / "rank_0.pt"
-    )
+    torch.save({"layers.0.ffn.experts.w1": torch.zeros(2, 3, 2)}, ep_dir / "rank_0.pt")
     sd = _load_state_dict(tmp_path)
 
     merged = _merge_ep_expert_slices(sd, ep_dir, expected_expert_rows=2)
@@ -848,8 +887,65 @@ def test_convert_checkpoint_inspect_ignores_malformed_config(
     assert "Sample mtp.* keys" in capsys.readouterr().out
 
 
+def test_guard_skips_when_optional_dependency_missing(monkeypatch):
+    real_import = importlib.import_module
+
+    def fake_import(name, package=None):
+        if name == "transformers":
+            raise ModuleNotFoundError("No module named 'transformers'")
+        return real_import(name, package) if package is not None else real_import(name)
+
+    monkeypatch.setattr(importlib, "import_module", fake_import)
+    with pytest.raises(pytest.skip.Exception):
+        _require_dsv4_model_stack()
+
+
+def test_guard_does_not_hide_modeling_import_error(monkeypatch):
+    real_import = importlib.import_module
+
+    def fake_import(name, package=None):
+        if name in ("transformers", "verl.utils.device"):
+            return object()
+        if name == "verl_speco.models.dsv4_dspark.modeling_dsv4_dspark":
+            raise ImportError("modeling import regression")
+        return real_import(name, package) if package is not None else real_import(name)
+
+    monkeypatch.setattr(importlib, "import_module", fake_import)
+    with pytest.raises(ImportError, match="modeling import regression"):
+        _require_dsv4_model_stack()
+
+
+def test_guard_does_not_hide_backend_import_error(monkeypatch):
+    real_import = importlib.import_module
+
+    def fake_import(name, package=None):
+        if name in ("transformers", "verl.utils.device"):
+            return object()
+        if name == "verl_speco.models.dsv4_dspark.modeling_dsv4_dspark":
+            return object()
+        if name == "verl_speco.backends.dsv4_dspark_trainer_backend":
+            raise ImportError("backend import regression")
+        return real_import(name, package) if package is not None else real_import(name)
+
+    monkeypatch.setattr(importlib, "import_module", fake_import)
+    with pytest.raises(ImportError, match="backend import regression"):
+        _require_backend_stack()
+
+
+def test_guard_skips_when_optional_stack_raises_oserror(monkeypatch):
+    real_import = importlib.import_module
+
+    def fake_import(name, package=None):
+        if name == "verl.utils.device":
+            raise OSError("libtorch_npu.so: cannot open shared object file")
+        return real_import(name, package) if package is not None else real_import(name)
+
+    monkeypatch.setattr(importlib, "import_module", fake_import)
+    with pytest.raises(pytest.skip.Exception):
+        _require_dsv4_model_stack()
+
+
 def _make_dsv4_backend_for_build(
-    tmp_path,
     *,
     spec_dir,
     target_dir,
@@ -857,6 +953,7 @@ def _make_dsv4_backend_for_build(
     random_init: bool = False,
     skip_loading: bool = False,
 ):
+    _require_backend_stack()
     from omegaconf import OmegaConf
 
     from verl_speco.backends.dsv4_dspark_trainer_backend import (
@@ -897,6 +994,7 @@ def test_dsv4_build_model_skip_loading_parity_and_mtp_missing_embed(
     tmp_path, monkeypatch
 ):
     """Verify rank-0 vs skip_loading parity across released mtp.* and SpeCo checkpoints."""
+    _require_backend_stack()
     from types import SimpleNamespace
 
     from verl_speco.models.dsv4_dspark import DSV4DSparkDraftModel
@@ -925,15 +1023,23 @@ def test_dsv4_build_model_skip_loading_parity_and_mtp_missing_embed(
 
     monkeypatch.setattr(DSV4DSparkDraftModel, "load_embedding", fake_load_embedding)
 
-    def patch_backend_helpers(backend):
+    def build(spec_dir, *, skip_loading=False, random_init=False):
+        backend = _make_dsv4_backend_for_build(
+            spec_dir=spec_dir,
+            target_dir=target_dir,
+            target_hf_cfg=target_hf_cfg,
+            skip_loading=skip_loading,
+            random_init=random_init,
+        )
         backend._get_target_hf_config = lambda: target_hf_cfg
         backend._build_target_lm_head = lambda _p, _c: SimpleNamespace(
             weight=torch.zeros(128, 64)
         )
+        model, _ = backend.build_model()
+        return backend, model
 
-    # 1) Released mtp.* checkpoint WITHOUT embed.weight:
-    #    rank 0 MUST see loaded_embed_from_ckpt=False, preserve=False, AND call load_embedding!
-    #    rank != 0 (skip_loading=True) MUST match preserve=False.
+    # 1) Released mtp.* checkpoint WITHOUT embed.weight: re-seed from target on rank 0
+    #    and mirror preserve=False on skip_loading ranks.
     mtp_no_embed = tmp_path / "mtp_no_embed"
     mtp_no_embed.mkdir()
     (mtp_no_embed / "config.json").write_text(json.dumps(cfg_dict), encoding="utf-8")
@@ -942,36 +1048,17 @@ def test_dsv4_build_model_skip_loading_parity_and_mtp_missing_embed(
         {"mtp.0.main_proj.weight": template.fc.weight.detach().clone() + 1.0},
     )
     load_embed_calls.clear()
-    b0 = _make_dsv4_backend_for_build(
-        tmp_path,
-        spec_dir=mtp_no_embed,
-        target_dir=target_dir,
-        target_hf_cfg=target_hf_cfg,
-        skip_loading=False,
-    )
-    patch_backend_helpers(b0)
-    m0, _ = b0.build_model()
+    b0, m0 = build(mtp_no_embed, skip_loading=False)
     assert b0._embedding_loaded_from_checkpoint_preserved is False
     assert load_embed_calls == [str(target_dir)]
     torch.testing.assert_close(
         m0.draft_model.embed_tokens.weight, torch.full((128, 64), 7.0)
     )
-
-    b1 = _make_dsv4_backend_for_build(
-        tmp_path,
-        spec_dir=mtp_no_embed,
-        target_dir=target_dir,
-        target_hf_cfg=target_hf_cfg,
-        skip_loading=True,
-    )
-    patch_backend_helpers(b1)
-    b1.build_model()
+    b1, _ = build(mtp_no_embed, skip_loading=True)
     assert b1._embedding_loaded_from_checkpoint_preserved is False
 
-    # 2) Released mtp.* checkpoint WITH embed.weight:
-    #    rank 0 loads embed.weight -> preserve=True, does NOT call load_embedding!
-    #    rank != 0 (skip_loading=True) MUST match preserve=True.
-    #    With random_init=True + skip_loading=True -> MUST be preserve=False!
+    # 2) Released mtp.* checkpoint WITH embed.weight: preserve on rank 0 & skip_loading ranks;
+    #    random_init=True overrides preservation back to False.
     mtp_with_embed = tmp_path / "mtp_with_embed"
     mtp_with_embed.mkdir()
     (mtp_with_embed / "config.json").write_text(json.dumps(cfg_dict), encoding="utf-8")
@@ -984,46 +1071,19 @@ def test_dsv4_build_model_skip_loading_parity_and_mtp_missing_embed(
         },
     )
     load_embed_calls.clear()
-    b0_e = _make_dsv4_backend_for_build(
-        tmp_path,
-        spec_dir=mtp_with_embed,
-        target_dir=target_dir,
-        target_hf_cfg=target_hf_cfg,
-        skip_loading=False,
-    )
-    patch_backend_helpers(b0_e)
-    m0_e, _ = b0_e.build_model()
+    b0_e, m0_e = build(mtp_with_embed, skip_loading=False)
     assert b0_e._embedding_loaded_from_checkpoint_preserved is True
     assert load_embed_calls == []
     torch.testing.assert_close(m0_e.draft_model.embed_tokens.weight, ckpt_embed)
-
-    b1_e = _make_dsv4_backend_for_build(
-        tmp_path,
-        spec_dir=mtp_with_embed,
-        target_dir=target_dir,
-        target_hf_cfg=target_hf_cfg,
-        skip_loading=True,
+    assert build(mtp_with_embed, skip_loading=True)[0]._embedding_loaded_from_checkpoint_preserved is True
+    assert (
+        build(mtp_with_embed, skip_loading=True, random_init=True)[
+            0
+        ]._embedding_loaded_from_checkpoint_preserved
+        is False
     )
-    patch_backend_helpers(b1_e)
-    b1_e.build_model()
-    assert b1_e._embedding_loaded_from_checkpoint_preserved is True
 
-    b_rand = _make_dsv4_backend_for_build(
-        tmp_path,
-        spec_dir=mtp_with_embed,
-        target_dir=target_dir,
-        target_hf_cfg=target_hf_cfg,
-        random_init=True,
-        skip_loading=True,
-    )
-    patch_backend_helpers(b_rand)
-    b_rand.build_model()
-    assert b_rand._embedding_loaded_from_checkpoint_preserved is False
-
-    # 3) Sharded SpeCo non-mtp.* checkpoint with metadata.json + draft_model.embed_tokens.weight
-    #    and fc.weight in SEPARATE shards:
-    #    rank 0 MUST load ALL shards (including fc.weight) and preserve embed_tokens -> True.
-    #    rank != 0 (skip_loading=True) MUST also detect draft_model.embed_tokens.weight -> True!
+    # 3) Sharded SpeCo non-mtp.* checkpoint with metadata.json + separate embed/backbone shards:
     speco_ckpt = tmp_path / "speco_non_mtp"
     speco_ckpt.mkdir()
     (speco_ckpt / "config.json").write_text(json.dumps(cfg_dict), encoding="utf-8")
@@ -1036,27 +1096,17 @@ def test_dsv4_build_model_skip_loading_parity_and_mtp_missing_embed(
     embed_shard = {
         "draft_model.embed_tokens.weight": state_all.pop("embed_tokens.weight")
     }
-    backbone_shard = state_all
     safetensors_torch.save_file(embed_shard, str(speco_ckpt / "shard-embed.safetensors"))
     safetensors_torch.save_file(
-        backbone_shard, str(speco_ckpt / "shard-backbone.safetensors")
+        state_all, str(speco_ckpt / "shard-backbone.safetensors")
     )
     weight_map = {k: "shard-embed.safetensors" for k in embed_shard}
-    weight_map.update({k: "shard-backbone.safetensors" for k in backbone_shard})
+    weight_map.update({k: "shard-backbone.safetensors" for k in state_all})
     (speco_ckpt / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": weight_map}), encoding="utf-8"
     )
-
     load_embed_calls.clear()
-    b0_s = _make_dsv4_backend_for_build(
-        tmp_path,
-        spec_dir=speco_ckpt,
-        target_dir=target_dir,
-        target_hf_cfg=target_hf_cfg,
-        skip_loading=False,
-    )
-    patch_backend_helpers(b0_s)
-    m0_s, _ = b0_s.build_model()
+    b0_s, m0_s = build(speco_ckpt, skip_loading=False)
     assert b0_s._embedding_loaded_from_checkpoint_preserved is True
     assert load_embed_calls == []
     torch.testing.assert_close(
@@ -1065,26 +1115,10 @@ def test_dsv4_build_model_skip_loading_parity_and_mtp_missing_embed(
     torch.testing.assert_close(
         m0_s.draft_model.fc.weight, template.fc.weight.detach() + 2.0
     )
-
-    b1_s = _make_dsv4_backend_for_build(
-        tmp_path,
-        spec_dir=speco_ckpt,
-        target_dir=target_dir,
-        target_hf_cfg=target_hf_cfg,
-        skip_loading=True,
+    assert build(speco_ckpt, skip_loading=True)[0]._embedding_loaded_from_checkpoint_preserved is True
+    assert (
+        build(speco_ckpt, skip_loading=True, random_init=True)[
+            0
+        ]._embedding_loaded_from_checkpoint_preserved
+        is False
     )
-    patch_backend_helpers(b1_s)
-    b1_s.build_model()
-    assert b1_s._embedding_loaded_from_checkpoint_preserved is True
-
-    b_rand_s = _make_dsv4_backend_for_build(
-        tmp_path,
-        spec_dir=speco_ckpt,
-        target_dir=target_dir,
-        target_hf_cfg=target_hf_cfg,
-        random_init=True,
-        skip_loading=True,
-    )
-    patch_backend_helpers(b_rand_s)
-    b_rand_s.build_model()
-    assert b_rand_s._embedding_loaded_from_checkpoint_preserved is False
