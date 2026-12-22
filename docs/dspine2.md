@@ -1,12 +1,12 @@
-# Qwen4-35B-A3B DSpine2 b8 rollout and offline tail training
+# Qwen4-35B-A3B DSpine2 b8 rollout and offline training
 
-Last updated: 12/22/2026
+Last updated: 12/23/2026
 
 [Tencent DSpine](https://github.com/tencent/dspine/) uses the Qwen4 target's
 sparse attention KV cache and Gated DeltaNet states. SpeCo configures the
 rollout engine and routes actor updates to the target. Keep
 `drafter.enable_drafter_training=False` during rollout. The standalone trainer
-can fine-tune the causal tail on verified traces from a fixed target. Online
+can fine-tune the full draft or its causal tail on verified traces from a fixed target. Online
 draft training, hot publication and refreshing the draft's packed vocabulary
 after actor updates are outside this integration.
 
@@ -61,11 +61,50 @@ bash examples/dspine2/run_qwen4-35b-a3b_drafter_dspine2_vllm_npu.sh
 
 ## Experimental offline training
 
-The input is a verified DSpine2 block. It carries the frozen draft states,
-predicted embeddings, recurrent spine, anchor, per-slot candidate IDs and
-the target's committed prefix. A generic Qwen4 hidden-state dump lacks
-these inputs. The target uses `hc_mix` taps at 20, 24, 28, 32, 34, 36 and 38,
-with QSA sources at 23, 27, 31, 35 and 39 (zero-based).
+Choose the same `DSPINE2_MODE` for capture and training. Each record describes
+one verified block per request. Both modes freeze the target, its embedding
+and LM head. Training starts from the released local draft checkpoint.
+
+| Mode | Trace format | Trainable tensors on the b8 release |
+| --- | --- | --- |
+| `full` | 2, verifier prefix state and logits | 238, including all five draft layers, four QSP hops and the causal tail |
+| `tail` (default) | 1, frozen draft features and pass-1 shortlists | 15, covering the innovation projections and causal tail |
+
+Full capture reads the worker's staged hidden state, five auxiliary taps,
+anchor position, selected QSA keys and values (layers 23, 27, 31, 35, 39),
+Gated DeltaNet states and three preceding inputs (layers 34, 38) **before**
+verification. It then records raw verifier logits before sampling adjustments
+and the committed prefix. A tail trace or generic hidden-state dump lacks
+these inputs. Recapture to change modes.
+
+The full trainer recomputes the draft from the anchor and frozen prefix.
+The read-only GDN layer and the first updating layer independently read
+layer 34. Both updating layers apply the seven-step delta rule to private
+state. Four QSP hops route through the core vocabulary and selected clusters,
+shift predicted embeddings by one slot and steer the next layer's queries.
+Six immutable cluster tensors are copied unchanged on export.
+
+### Training objective and reuse
+
+The [DSpine training PR](https://github.com/verl-project/verl-SpeCo/pull/220)
+and [speculators DSpine](https://github.com/vllm-project/speculators/tree/a72eda3825f0be9e865b681cb409f95202e9710b/src/speculators/models/dspine)
+inform the full-mode objective. SpeCo's `token_total_variation` provides half
+the L1 distance. The trainer uses twice that value and follows the chunked
+projection and separate masks in #220. This implementation is independent
+of the unmerged branch and uses DSpine2's own QSA/GDN decoder and QSP bridge.
+
+* For each committed token, the current draft scores the full vocabulary.
+  The base loss combines 0.1 hard-label CE and 0.9 L1 to the verifier.
+* The tail rescores the current draft's top K using the true predecessor.
+  The same mixture applies within the shortlist. CE requires label membership.
+  L1 requires more than 1e-4 teacher probability mass and uses renormalized
+  probabilities. Each term has its own global denominator.
+* On sender slots 0 through 5, average cosine distance to the committed
+  token's input embedding across the four hops. Scale by half the detached
+  mean base CE. Add 0.1 times the mean gold-cluster CE to train the discrete
+  routers. These weights are experimental choices. All valid slots are
+  equally weighted. This is an offline adaptation of the public inference
+  model, with no claim to reproduce Tencent's original training recipe.
 
 ### Capture a fixed target
 
@@ -74,10 +113,16 @@ Run from the SpeCo repository with both packages installed in the server's
 environment. Use local target and draft paths as above. Keep the trace
 directory private and choose a fresh path. It contains token IDs, hidden
 states and about 1.9 GiB of BF16 target embedding and output weights.
+For full capture use TP=1 and an unpacked BF16, FP16, FP32 or E4M3FN KV
+cache. Packed FP4 is unsupported. Budget roughly 30 MiB per request per
+verification step with 2,048 selected BF16 slots and FP32 logits. Start with
+a short run. Full replay also keeps about 3.8 GiB of frozen FP32 vocabulary
+weights per rank, in addition to the model, gradients and AdamW states.
 
 ```bash
 export DSPINE_ROOT=/path/to/DSpine
 export TRACE_DIR=/data/private/dspine2-run-1
+export DSPINE2_MODE=full
 git -C "$DSPINE_ROOT" apply --check "$PWD/tools/dspine2_sglang_capture.patch"
 git -C "$DSPINE_ROOT" apply "$PWD/tools/dspine2_sglang_capture.patch"
 uv pip install -e "$DSPINE_ROOT"
@@ -106,16 +151,16 @@ and end-to-end replay still need validation on hardware.
 ### Train, resume and reload
 
 Keep `DRAFTER_PATH` pointed at the original checkpoint throughout training.
-The trainer updates four bridge tensors and eleven tail tensors in FP32.
-It teacher-forces the anchor and previous committed tokens, scoring each
-valid slot against its actual pass-1 shortlist. Cross-entropy includes the
-first rejected slot's target bonus if present in the shortlist. An eighth
+The tail-only mode uses CE on captured shortlists. Both modes teacher-force
+the anchor and previous committed tokens. The first rejected slot's target
+bonus is a label when it falls within the seven proposal positions. An eighth
 bonus after seven accepted tokens is discarded. Coverage is the fraction
 of eligible slots with a matching candidate. Top-1 accuracy is conditional
 on coverage. These metrics do not measure speculative acceptance.
 
 ```bash
 export CKPTS_DIR=/checkpoints/dspine2-run-1
+export DSPINE2_MODE=full
 script=examples/dspine2/run_qwen4-35b-a3b_drafter_dspine2_separate_training.sh
 DEVICES=1 BATCH_SIZE=2 CHUNK_ROWS=2 MAX_STEPS=10 bash "$script"
 DEVICES=1 BATCH_SIZE=2 CHUNK_ROWS=2 MAX_STEPS=20 bash "$script" \
@@ -144,8 +189,14 @@ token counts without loading weights. When `drafter/model.safetensors` is
 present, the optional training test runs a CPU update on the real draft
 using synthetic features and vocabulary rows, then exports and reloads it.
 Allow about 1.8 GB of temporary disk space for this test.
+The separate full-backbone test needs about 7 GiB of free CPU memory.
+It uses the released draft, synthetic three-slot prefixes, synthetic
+vocabulary rows, a 2,048-class loss probe and a single SGD update. Tiny
+fixtures exercise full-vocabulary AdamW, checkpoint resume and reload.
 
 ```bash
 DSPINE2_REFERENCE_ROOT=/path/to/reference python -m pytest -q \
     tests/integration/test_dspine2_runtime.py tests/unit/test_dspine2_training.py
+DSPINE2_BACKBONE_ROOT=/path/to/reference OMP_NUM_THREADS=2 python -m pytest -q \
+    tests/unit/test_dspine2_backbone.py
 ```

@@ -75,7 +75,8 @@ actor_rollout_ref:
       enable_drafter_training: true
       training:
         mode: offline
-        # DSpine2 trace replay keeps the frozen target vocabulary on CPU.
+        # Tail uses format 1. Full trains all five draft layers from format 2.
+        dspine2_mode: tail
         dspine2_chunk_rows: 4
         dspine2_resume_from: null
         # Retain prompt context in standalone DFlash/DSpark feature samples.

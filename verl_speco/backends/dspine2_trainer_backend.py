@@ -26,12 +26,14 @@ from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 from torch.nn.parallel import DistributedDataParallel
 
+from verl_speco.backends.dspine2_objective import full_loss
 from verl_speco.backends.optimizers import build_drafter_optimizer
 from verl_speco.integration.dspine2 import (
     NUM_PROPOSALS,
     read_config,
     validate_draft_config,
 )
+from verl_speco.models.dspine2.backbone import DSpine2Full
 from verl_speco.models.dspine2.modeling_dspine2 import DSpine2Tail, shortlist_loss
 from verl_speco.producer.dspine2_trace import TraceDataset, digest, draft_identity
 
@@ -44,13 +46,17 @@ def _ddp_loss(local_sum, global_count, world_size):
 
 
 class DSpine2TrainerBackend:
-    """Train only the innovation projections and the causal tail on frozen traces."""
+    """Replay either the full five-layer draft or just its causal tail."""
 
     model_type = "dspine2"
 
     def __init__(self, config, target_model_config):
         self.drafter = config.rollout.drafter
         self.training = self.drafter.training
+        mode = self.training.get("dspine2_mode", "tail")
+        if mode not in ("full", "tail"):
+            raise ValueError("DSPINE2 mode must be full or tail")
+        self.full = mode == "full"
         if (
             self.training.get("mode") != "offline"
             or self.training.feature_store.type != "dspine2_trace"
@@ -64,21 +70,39 @@ class DSpine2TrainerBackend:
         self.source_identity = draft_identity(self.source)
 
     def build_model(self):
-        model = DSpine2Tail(self.config).float()
+        model = DSpine2Full(self.config) if self.full else DSpine2Tail(self.config)
         with safe_open(self.source / "model.safetensors", framework="pt") as source:
             keys = set(source.keys())
             required = set(model.state_dict())
             missing = required - keys
-            extra = {k for k in keys - required if k.startswith("tail_corrector.")}
+            if self.full:
+                tables = (
+                    "cluster_token_ids",
+                    "cluster_valid_mask",
+                    "cluster_is_novel",
+                    "core_ids",
+                )
+                frozen = {
+                    "bridge." + k for k in (*tables, "centroids_raw", "centroids_unit")
+                }
+                missing |= frozen - keys
+                extra = keys - required - frozen
+                if not missing:
+                    model.bridge.install_tables(
+                        {k: source.get_tensor("bridge." + k) for k in tables},
+                        self.config,
+                    )
+            else:
+                extra = {k for k in keys - required if k.startswith("tail_corrector.")}
             if missing or extra:
                 raise ValueError(
-                    f"DSPINE2 tail mismatch: missing={sorted(missing)}, extra={sorted(extra)}"
+                    f"DSPINE2 {'full' if self.full else 'tail'} mismatch: missing={sorted(missing)}, extra={sorted(extra)}"
                 )
             state = {key: source.get_tensor(key) for key in required}
         for name, tensor in state.items():
             if not tensor.is_floating_point() or not torch.isfinite(tensor).all():
                 raise ValueError(f"Invalid DSPINE2 weight {name}")
-        model.load_state_dict(state, strict=True)
+        model.float().load_state_dict(state, strict=True)
         return model, self.config
 
     def compute_loss(self, model, batch, vocab, device):
@@ -88,6 +112,27 @@ class DSpine2TrainerBackend:
 
         def feature(x):
             return x.detach().to(device=device, dtype=torch.float32)
+
+        if self.full:
+            trace = {
+                key: feature(x) if x.is_floating_point() else x.to(device)
+                for key, x in batch.items()
+            }
+            outputs = model(trace, vocab, previous.to(device))
+            distributed = isinstance(model, DistributedDataParallel)
+            draft = model.module if distributed else model
+            loss, covered, hits = full_loss(
+                outputs,
+                trace["teacher"],
+                labels.to(device),
+                valid.to(device),
+                vocab,
+                draft.bridge.target_cluster,
+                self.config["dspine2_config"]["pass1_topk_cand"],
+                self.training.dspine2_chunk_rows,
+                distributed=distributed,
+            )
+            return loss, covered, hits, int(valid.sum())
 
         states = model(
             feature(batch["hidden"]),
@@ -183,14 +228,21 @@ class DSpine2TrainerBackend:
             or not math.isfinite(cfg.weight_decay)
         ):
             raise ValueError("Invalid DSPINE2 optimizer settings")
-        data = TraceDataset(cfg.feature_store.path, self.source, self.config)
+        data = TraceDataset(
+            cfg.feature_store.path, self.source, self.config, full=self.full
+        )
+        if self.full:
+            data.vocab = {
+                k: v.to(device=device, dtype=torch.float32)
+                for k, v in data.vocab.items()
+            }
         model, _ = self.build_model()
         model.to(device)
         optimizer = build_drafter_optimizer(model, cfg)
         size = cfg.batch_size_per_gpu
         stride = size * world_size
         recipe = {
-            "version": 1,
+            "version": 2 if self.full else 1,
             "trace": data.identity,
             "world_size": world_size,
             "batch": size,
@@ -227,7 +279,11 @@ class DSpine2TrainerBackend:
                 raise ValueError(
                     "Inconsistent DSPINE2 trace or resume plan across ranks"
                 )
-        train_model = DistributedDataParallel(model) if world_size > 1 else model
+        train_model = (
+            DistributedDataParallel(model, broadcast_buffers=False)
+            if world_size > 1
+            else model
+        )
         n = len(data.rows)
         epoch, skipped = -1, 0
         order: list[int] = []
@@ -261,8 +317,9 @@ class DSpine2TrainerBackend:
             if world_size > 1:
                 dist.all_reduce(stats)
             consumed += stride
-            _ddp_loss(loss, stats[1], world_size).backward()
-            if not stats[1].item():
+            denominator = stats[3] if self.full else stats[1]
+            _ddp_loss(loss, denominator, world_size).backward()
+            if not denominator.item():
                 skipped += stride
                 if skipped >= 2 * n:
                     raise ValueError("No verified tokens in DSPINE2 candidate sets")
@@ -277,9 +334,9 @@ class DSpine2TrainerBackend:
                 logger.info(
                     "DSPINE2 step=%d loss=%.6f coverage=%.4f top1=%.4f",
                     step,
-                    stats[0] / stats[1],
+                    stats[0] / denominator,
                     stats[1] / stats[3],
-                    stats[2] / stats[1],
+                    stats[2] / stats[1].clamp_min(1),
                 )
             if (cfg.save_interval_steps and step % cfg.save_interval_steps == 0) or (
                 step == cfg.max_steps and cfg.save_final_checkpoint

@@ -15,7 +15,7 @@
 
 Reference: Tencent/DSpine, sglang_dspine/qwen4/tail_and_commit.py (Apache-2.0).
 This implementation uses FP32 teacher forcing and a causal mask in place of
-the quantized seven-step sampling loop. The frozen backbone supplies the
+the quantized seven-step sampling loop. The backbone or a trace supplies the
 normalized draft state, last predicted embedding and recurrent spine.
 """
 
@@ -29,8 +29,17 @@ from torch.utils.checkpoint import checkpoint
 from verl_speco.integration.dspine2 import NUM_PROPOSALS, validate_draft_config
 
 
-class DSpine2Tail(nn.Module):
-    def __init__(self, config):
+def causal_bias(heads):
+    positions = torch.arange(NUM_PROPOSALS)
+    distance = positions[:, None] - positions[None, :]
+    slopes = -0.25 * 2 ** (torch.arange(heads) / max(heads - 1, 1))
+    return (slopes[:, None, None] * distance).masked_fill(distance < 0, -torch.inf)
+
+
+class DSpine2Base(nn.Module):
+    """Common correction path with the original serving checkpoint key layout."""
+
+    def __init__(self, config, bridge=None):
         super().__init__()
         validate_draft_config(config)
         spec = config["dspine2_config"]
@@ -40,7 +49,7 @@ class DSpine2Tail(nn.Module):
         eps = config["rms_norm_eps"]
         if not math.isfinite(eps) or eps <= 0 or self.heads <= 0 or h % self.heads:
             raise ValueError("Invalid DSPINE2 tail geometry or RMSNorm epsilon")
-        self.bridge = nn.Module()
+        self.bridge = nn.Module() if bridge is None else bridge
         self.bridge.innov_norm = nn.RMSNorm(h, eps=eps)
         self.bridge.spine_norm = nn.RMSNorm(spine, eps=eps)
         self.bridge.innov_down = nn.Linear(h + spine, rank, bias=False)
@@ -54,13 +63,9 @@ class DSpine2Tail(nn.Module):
         for name in ("pfx_q", "pfx_k", "pfx_v", "pfx_o"):
             setattr(tail, name, nn.Linear(h, h, bias=False))
 
-        positions = torch.arange(NUM_PROPOSALS)
-        distance = positions[:, None] - positions[None, :]
-        slopes = -0.25 * 2 ** (torch.arange(self.heads) / max(self.heads - 1, 1))
-        bias = (slopes[:, None, None] * distance).masked_fill(distance < 0, -torch.inf)
-        self.register_buffer("bias", bias, persistent=False)
+        self.register_buffer("bias", causal_bias(self.heads), persistent=False)
 
-    def forward(self, hidden, predicted, spine, previous_embed, previous_head):
+    def correct(self, hidden, predicted, spine, previous_embed, previous_head):
         bridge, tail = self.bridge, self.tail_corrector
         innovation = torch.cat(
             (
@@ -91,6 +96,11 @@ class DSpine2Tail(nn.Module):
         scores = q @ k.transpose(-1, -2) / math.sqrt(q.shape[-1]) + self.bias
         context = (scores.softmax(-1) @ v).transpose(1, 2).reshape_as(state)
         return state + tail.pfx_o(context)
+
+
+class DSpine2Tail(DSpine2Base):
+    def forward(self, hidden, predicted, spine, previous_embed, previous_head):
+        return self.correct(hidden, predicted, spine, previous_embed, previous_head)
 
 
 def shortlist_loss(states, candidate_ids, labels, valid, head, chunk_rows):
