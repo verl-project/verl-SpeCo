@@ -45,24 +45,23 @@ feature store 已逐项保留 metadata，TQ 使用同一 feature payload，因�
 
 ## Anchor 和 loss 定义
 
-配置位于 `actor_rollout_ref.rollout.drafter.training.verify_trace`（旧的 `drafter_opd` 块仍可用作别名，见 [usage](usage.md#verification-trace-objectives-draft-opd)）：
+配置位于 `actor_rollout_ref.rollout.drafter.training.drafter_opd`：
 
 ```yaml
-mode: opd                # off | opd | rar
-capture: true
-anchor_planner: null     # mode=opd 时解析为 mixed
-random_anchor_ratio: null  # mode=opd 时解析为 0.25
-opd:
-  loss: e2e_tv
-  first_reject_weight: 2.0
-  chunk_size: 1024
+enable: false
+capture_verify_trace: false
+anchor_planner: mixed
+random_anchor_ratio: 0.25
+loss: e2e_tv
+first_reject_weight: 2.0
+chunk_size: 1024
 ```
 
 每个样本的 block 预算仍由对应算法的 `num_anchors` 决定：
 
 - `random`：全部使用现有随机 sampler；保留轨迹采集，便于相同采集条件下消融。
 - `trace`：从当前窗口的有效验证起点随机无放回选择。
-- `mixed`：随机配额为 `ceil(num_anchors * random_anchor_ratio)`，其余配额用于 trace。trace 不足时对应 block 保持无效，不补随机 block；trace 配额排除已被随机配额选中的位置，同一 anchor 不会训练两次（`plan_trace_anchors`，与 RAR 共用）。
+- `mixed`：随机配额为 `ceil(num_anchors * random_anchor_ratio)`，其余配额用于 trace。trace 不足时对应 block 保持无效，不补随机 block；两类 anchor 允许重合。
 
 trace block 只监督实际可见的已接受前缀及首拒位置。全接受块只监督有效 draft，不把额外 bonus 当作 draft；EOS 截断只监督已提交位置，不捏造拒绝标签。slot 映射为 DFlash 的 `j+1` 和 DSpark 的 `j`。
 
@@ -108,8 +107,8 @@ bash examples/run_qwen3-8b-opd_drafter_dspark_vllm.sh
 ```bash
 # Trace-only CE + 首拒倍权
 bash examples/run_qwen3-8b-opd_drafter_dflash_vllm.sh \
-  actor_rollout_ref.rollout.drafter.training.verify_trace.anchor_planner=trace \
-  actor_rollout_ref.rollout.drafter.training.verify_trace.opd.loss=ce
+  actor_rollout_ref.rollout.drafter.training.drafter_opd.anchor_planner=trace \
+  actor_rollout_ref.rollout.drafter.training.drafter_opd.loss=ce
 
 # DSpark Draft-OPD + VAT
 bash examples/run_qwen3-8b-opd_drafter_dspark_vllm.sh \
@@ -411,8 +410,8 @@ length and the final agent trajectory in prefix digest. Rollout admission
 stays closed during async target synchronization and drafter publication,
 including the rollout revision update.
 
-`training.verify_trace.max_policy_staleness` and
-`training.verify_trace.max_drafter_staleness` both default to `0`. The policy
+`training.drafter_opd.max_policy_staleness` and
+`training.drafter_opd.max_drafter_staleness` both default to `0`. The policy
 lag compares the oldest token-producing segment with the proximal actor
 (`global_steps - 1`). Drafter lag compares the oldest segment with the current
 training revision. A successful training cycle advances the training revision,

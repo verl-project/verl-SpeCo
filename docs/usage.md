@@ -494,50 +494,6 @@ before enabling `active`. The [V1 NPU example](../examples/run_qwen3-8b_v1_hard_
 exercises both options. Its thresholds are intended to trigger the smoke test.
 For Bubble Time, keep `drafter_convergence_freeze.economics.enabled=false`.
 
-### Verification-trace objectives (Draft-OPD)
-
-Drafter objectives that consume the vLLM L1 verification trace share one block,
-`actor_rollout_ref.rollout.drafter.training.verify_trace`:
-
-| Option | Behavior |
-| --- | --- |
-| `mode` | `off` (default), `opd` (Draft-OPD), or `rar` (rollout anchor replay; reserved, rejected at startup until it lands). |
-| `capture` | Record verification traces in vLLM. Required by `opd`/`rar`; may also be set with `mode=off` to collect traces only. |
-| `anchor_planner` | `trace`, `mixed` or `random`. `null` resolves from `mode`: `opd` uses `mixed`, `rar` uses `trace`. |
-| `random_anchor_ratio` | Random share of the anchor budget for `mixed`. `null`: `opd` uses `0.25`, `rar` uses `0.0`. |
-| `missing_trace_policy` | `error` (default). `rar` will also accept `uniform` and `skip_sample`. |
-| `max_policy_staleness`, `max_drafter_staleness` | V1 only. Maximum trace age in policy/drafter versions. Default `0`. |
-| `opd.loss`, `opd.first_reject_weight`, `opd.chunk_size` | Draft-OPD objective settings, read only by `mode=opd`. |
-
-Draft-OPD and SpecOPD cannot be enabled together. The
-[Draft-OPD examples](../examples/run_qwen3-8b-opd_drafter_dspark_vllm.sh) use
-`verify_trace.mode=opd verify_trace.capture=true`.
-
-RAR remains reserved on all rollout backends. Before enabling it, its missing
-trace policies must also be supported by legacy collection, V1 trace validation,
-and replay filtering; declaring `uniform` or `skip_sample` in this block does
-not yet provide those behaviors end to end. Startup validation currently uses
-the configured training block size, with fallback values of 7 for DSpark and
-16 for DFlash; it does not infer the size from the checkpoint. Agent-loop bridge
-installation still considers the presence of the configuration blocks, rather
-than only the resolved `capture` flag.
-
-The former `training.drafter_opd` block is deprecated but still accepted. Its
-keys map to `verify_trace` and a `FutureWarning` is emitted once. Setting an
-non-default old key and its new key to different values fails at startup,
-including when the new value equals its default. Deprecated values equal to
-the former defaults are ignored for compatibility with older full configs.
-New YAML defaults are `null` and resolve in the config parser, preserving the
-difference between an omitted value and an explicit default.
-
-| Deprecated key | Replacement |
-| --- | --- |
-| `drafter_opd.enable=true` | `verify_trace.mode=opd` |
-| `drafter_opd.capture_verify_trace` | `verify_trace.capture` |
-| `drafter_opd.anchor_planner`, `random_anchor_ratio` | `verify_trace.anchor_planner`, `random_anchor_ratio` |
-| `drafter_opd.max_policy_staleness`, `max_drafter_staleness` | `verify_trace.max_policy_staleness`, `max_drafter_staleness` |
-| `drafter_opd.loss`, `first_reject_weight`, `chunk_size` | `verify_trace.opd.loss`, `first_reject_weight`, `chunk_size` |
-
 ### Bubble Time
 
 Bubble Time runs drafter optimizer steps during idle rollout windows on the
