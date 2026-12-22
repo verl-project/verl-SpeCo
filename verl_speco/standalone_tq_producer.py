@@ -2631,17 +2631,24 @@ async def _drain_pending_samples(
 
 
 def _load_target_depth(model_path: str, trust_remote_code: bool) -> int:
-    # DeepSeek-V4.1 ships a custom ``deepseek_v41`` config that public
-    # Transformers does not know yet. The depth rule lives in one shared
+    # DeepSeek-V4.1 and Qwen4 ship custom ``model_type`` configs that public
+    # Transformers may not register yet. The depth rule lives in one shared
     # resolver (issue #169) so the launcher and hidden-feature capture agree;
-    # AutoConfig remains the fallback only for hub ids / non-local checkpoints.
+    # cached Hub configs are also consulted before AutoConfig fallback.
     depth = resolve_strict_local_num_hidden_layers(model_path)
     if depth is not None:
         return depth
 
-    from transformers import AutoConfig
+    from verl_speco.producer.target_config import (
+        load_target_config,
+        resolve_cached_hub_num_hidden_layers,
+    )
 
-    config = AutoConfig.from_pretrained(model_path, trust_remote_code=trust_remote_code)
+    cached_depth = resolve_cached_hub_num_hidden_layers(model_path)
+    if cached_depth is not None:
+        return cached_depth
+
+    config = load_target_config(model_path, trust_remote_code=trust_remote_code)
     depth = resolve_num_hidden_layers_from_config(config)
     if depth is None:
         raise ValueError(

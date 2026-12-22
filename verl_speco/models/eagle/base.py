@@ -83,7 +83,7 @@ def resolve_embedding_key(
     keys = list_checkpoint_keys(model_path)
     if not keys:
         return preferred
-    resolved = resolve_checkpoint_key(preferred, keys)
+    resolved = resolve_checkpoint_key(preferred, keys, raise_on_ambiguity=True)
     return resolved if resolved is not None else preferred
 
 
