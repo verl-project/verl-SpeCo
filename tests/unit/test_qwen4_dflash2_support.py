@@ -2863,6 +2863,52 @@ def test_dflash2_direct_constructor_geometry_and_nested_replacement_overrides(
     assert explicit_shrunk.block_size == 12
     assert DFlash2DraftModel(explicit_shrunk).target_layer_ids == [1, 20]
 
+    # R5 P1: explicit depth mirrored into nested dflash_config by to_dict() / JSON
+    # (or raw mirrored input) must stay preserved when replacing dflash_config.
+    mirrored_cfg = DFlash2Config(
+        **base_geom,
+        target_num_hidden_layers=40,
+        dflash_config={
+            "target_layer_ids": [1, 39],
+            "target_num_hidden_layers": None,
+            "num_target_layers": None,
+        },
+    )
+    mirrored_sources = (
+        mirrored_cfg.to_dict(),
+        json.loads(mirrored_cfg.to_json_string()),
+        {
+            **base_geom,
+            "target_num_hidden_layers": 40,
+            "num_target_layers": 40,
+            "dflash_config": {
+                "target_layer_ids": [1, 39],
+                "target_num_hidden_layers": 40,
+                "num_target_layers": 40,
+            },
+        },
+    )
+    for src in mirrored_sources:
+        nested_expanded = DFlash2Config.from_dict(
+            src, dflash_config={"target_layer_ids": [1, 40]}
+        )
+        assert nested_expanded.target_num_hidden_layers == 40
+        assert nested_expanded.num_target_layers == 40
+        with pytest.raises(ValueError, match="target_layer_ids"):
+            validate_target_layer_ids(
+                nested_expanded.target_layer_ids,
+                nested_expanded.target_num_hidden_layers,
+            )
+        with pytest.raises(ValueError, match="target_layer_ids"):
+            DFlash2DraftModel(nested_expanded)
+
+        nested_shrunk = DFlash2Config.from_dict(
+            src, dflash_config={"target_layer_ids": [1, 20]}
+        )
+        assert nested_shrunk.target_num_hidden_layers == 40
+        assert nested_shrunk.num_target_layers == 40
+        assert DFlash2DraftModel(nested_shrunk).target_layer_ids == [1, 20]
+
     # Explicit top-level kwarg alongside replacement dflash_config still wins.
     both_override = DFlash2Config.from_dict(
         raw,

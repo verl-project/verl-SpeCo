@@ -44,6 +44,15 @@ _RESERVED_NESTED_KEYS = frozenset(
         "transformers_version",
     }
 )
+# Authoritative target-model depth fields mirrored into ``dflash_config`` by
+# ``to_dict()`` must stay preserved on top-level when replacing ``dflash_config``
+# unless explicitly overridden by the replacement config or kwargs.
+_PRESERVED_TARGET_DEPTH_KEYS = frozenset(
+    {
+        "target_num_hidden_layers",
+        "num_target_layers",
+    }
+)
 
 
 class _UnsetType:
@@ -256,6 +265,7 @@ class DFlash2Config(DFlashConfig):
                 for old_key, old_val in old_nested.items():
                     if (
                         old_key not in _RESERVED_NESTED_KEYS
+                        and old_key not in _PRESERVED_TARGET_DEPTH_KEYS
                         and merged.get(old_key) == old_val
                     ):
                         merged.pop(old_key, None)
