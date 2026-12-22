@@ -683,15 +683,15 @@ def _target_final_layer_id(
     if depth is not None:
         return depth
 
-    if target_config is not None:
-        depth = resolve_num_hidden_layers_from_config(target_config)
-        if depth is not None:
-            return depth
-
     if cache_path:
         depth = _resolve_strict_local_depth(cache_path)
         if depth is None:
             depth = resolve_cached_hub_num_hidden_layers(cache_path)
+        if depth is not None:
+            return depth
+
+    if target_config is not None:
+        depth = resolve_num_hidden_layers_from_config(target_config)
         if depth is not None:
             return depth
 

@@ -4186,15 +4186,31 @@ def _rewrite_standalone_block_runtime_config(
         if isinstance(training_variant_config, dict):
             training_variant_config["aux_hidden_state"] = resolved_aux_hidden_state
 
-    training_config_path = os.path.join(checkpoint_path, "speco_training_config.json")
-    DrafterBaseTrainer._atomic_json_dump(training_config, training_config_path)
-
     runtime_config = source_runtime_config
     if runtime_config is None:
         runtime_config = deepcopy(training_config)
         logger.warning(
             "Source drafter config is unavailable; deriving runtime config from SpeCo training config"
         )
+
+    lilicorr_target_model_type: str | None = None
+    if backend_type == "lilicorr":
+        # Resolve and validate the authoritative target family before writing
+        # either config so stale ``target_model_type`` never survives into a
+        # subsequent offline export without a snapshot or loaded target config.
+        lilicorr_target_model_type = _resolve_target_model_type(
+            trainer, runtime_config, training_config
+        )
+        if lilicorr_target_model_type not in _QWEN_TARGET_MODEL_TYPES:
+            raise ValueError(
+                "LiLiCorr export requires a Qwen-family target; got "
+                f"target_model_type={lilicorr_target_model_type!r}."
+            )
+        training_config["target_model_type"] = lilicorr_target_model_type
+        runtime_config["target_model_type"] = lilicorr_target_model_type
+
+    training_config_path = os.path.join(checkpoint_path, "speco_training_config.json")
+    DrafterBaseTrainer._atomic_json_dump(training_config, training_config_path)
 
     if (
         source_runtime_config is None
@@ -4228,15 +4244,8 @@ def _rewrite_standalone_block_runtime_config(
         # family so transformers AutoConfig can parse it, and vLLM dispatches
         # to the lattice head from the architecture name. Keep the full
         # verifier vocabulary (lilicorr cannot d2t).
-        target_model_type = _resolve_target_model_type(
-            trainer, runtime_config, training_config
-        )
-        if target_model_type not in _QWEN_TARGET_MODEL_TYPES:
-            raise ValueError(
-                "LiLiCorr export requires a Qwen-family target; got "
-                f"target_model_type={target_model_type!r}."
-            )
-        runtime_config["model_type"] = target_model_type
+        assert lilicorr_target_model_type is not None
+        runtime_config["model_type"] = lilicorr_target_model_type
         runtime_config["architectures"] = ["LiLiCorrDraftModel"]
         runtime_config["draft_vocab_size"] = runtime_config.get(
             "vocab_size", runtime_config.get("draft_vocab_size")
