@@ -4243,18 +4243,18 @@ def _rewrite_standalone_block_runtime_config(
         norm_model_type = (
             str(raw_model_type).strip().lower() if raw_model_type is not None else None
         )
-        if (
+        known_dflash_archs = {
+            "DFlashDraftModel",
+            "DFlashForCausalLM",
+            "Qwen3DFlashModel",
+            "Qwen3DFlashForCausalLM",
+            "DFlash2DraftModel",
+            "Qwen3DFlash2Model",
+        }
+        is_native_dflash2_without_arch = not arch_list and norm_model_type == "dflash2"
+        if is_native_dflash2_without_arch or (
             arch_list
-            and set(arch_list).issubset(
-                {
-                    "DFlashDraftModel",
-                    "DFlashForCausalLM",
-                    "Qwen3DFlashModel",
-                    "Qwen3DFlashForCausalLM",
-                    "DFlash2DraftModel",
-                    "Qwen3DFlash2Model",
-                }
-            )
+            and set(arch_list).issubset(known_dflash_archs)
             and (
                 norm_model_type is None
                 or norm_model_type in {"dflash", "dflash2"}

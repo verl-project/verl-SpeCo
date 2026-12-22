@@ -1483,7 +1483,10 @@ class DFlashTrainerBackend:
             target_text_config, "intermediate_size", None
         )
         target_layer_ids = training_cfg.get("dflash_target_layer_ids", None)
-        if target_layer_ids is None:
+        if target_layer_ids is not None:
+            target_layer_ids = [int(layer_id) for layer_id in target_layer_ids]
+            num_context_layers = len(target_layer_ids)
+        else:
             target_layer_ids = build_target_layer_ids(
                 num_context_layers, target_num_hidden_layers
             )

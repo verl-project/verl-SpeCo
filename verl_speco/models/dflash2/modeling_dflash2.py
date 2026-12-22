@@ -450,9 +450,16 @@ class DFlash2DraftModel(DFlashDraftModel):
                     for weight_key in cls._EXPORT_CODEBOOK_WEIGHT_SUFFIXES:
                         bare_key = weight_key.removesuffix(".weight")
                         mapping.setdefault(
+                            rf"^(?:{prefix_body})model\.{re.escape(bare_key)}$",
+                            weight_key,
+                        )
+                    for weight_key in cls._EXPORT_CODEBOOK_WEIGHT_SUFFIXES:
+                        bare_key = weight_key.removesuffix(".weight")
+                        mapping.setdefault(
                             rf"^(?:{prefix_body}){re.escape(bare_key)}$",
                             weight_key,
                         )
+                    mapping.setdefault(rf"^(?:{prefix_body})model\.", "")
                 mapping[pattern] = replacement
         for weight_key in cls._EXPORT_CODEBOOK_WEIGHT_SUFFIXES:
             bare_key = weight_key.removesuffix(".weight")
@@ -472,7 +479,8 @@ class DFlash2DraftModel(DFlashDraftModel):
         source: Any,
     ) -> None:
         """Fail closed on mixed ``model.`` prefixes or colliding keys in ``state_dict``."""
-        seen_targets: dict[str, str] = {}
+        seen_first_match: dict[str, str] = {}
+        seen_sequential: dict[str, str] = {}
         model_prefixed: list[str] = []
         unprefixed: list[str] = []
         for raw_key in state_dict:
@@ -480,19 +488,29 @@ class DFlash2DraftModel(DFlashDraftModel):
                 model_prefixed.append(raw_key)
             else:
                 unprefixed.append(raw_key)
-            target_key = raw_key
+            first_target = raw_key
             for pattern, replacement in effective_mapping.items():
-                rewritten, count = re.subn(pattern, replacement, target_key)
+                rewritten, count = re.subn(pattern, replacement, first_target)
                 if count > 0:
-                    target_key = rewritten
+                    first_target = rewritten
                     break
-            if target_key in seen_targets:
+            seq_target = raw_key
+            for pattern, replacement in effective_mapping.items():
+                seq_target = re.sub(pattern, replacement, seq_target)
+            if first_target in seen_first_match:
                 raise ValueError(
-                    f"Conflicting DFlash2 checkpoint keys {seen_targets[target_key]!r} "
-                    f"and {raw_key!r} both map to {target_key!r} in {source!r}. "
+                    f"Conflicting DFlash2 checkpoint keys {seen_first_match[first_target]!r} "
+                    f"and {raw_key!r} both map to {first_target!r} in {source!r}. "
                     f"{cls._supported_layout_summary()}"
                 )
-            seen_targets[target_key] = raw_key
+            if seq_target in seen_sequential:
+                raise ValueError(
+                    f"Conflicting DFlash2 checkpoint keys {seen_sequential[seq_target]!r} "
+                    f"and {raw_key!r} both map to {seq_target!r} in {source!r}. "
+                    f"{cls._supported_layout_summary()}"
+                )
+            seen_first_match[first_target] = raw_key
+            seen_sequential[seq_target] = raw_key
         if model_prefixed and unprefixed:
             raise ValueError(
                 f"Mixed DFlash2 checkpoint key prefixes in {source!r}: "
@@ -508,6 +526,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         loading_info: Mapping[str, Any],
         *,
         source: Any,
+        device_map: Any = None,
     ) -> None:
         mismatched = list(loading_info.get("mismatched_keys") or [])
         if mismatched:
@@ -564,6 +583,26 @@ class DFlash2DraftModel(DFlashDraftModel):
         else:
             model._has_loaded_embed_tokens = True
 
+        if device_map is None:
+            meta_tensors = sorted(
+                [
+                    name
+                    for name, param in model.named_parameters()
+                    if param.device.type == "meta"
+                ]
+                + [
+                    name
+                    for name, buf in model.named_buffers()
+                    if buf.device.type == "meta"
+                ]
+            )
+            if meta_tensors:
+                raise ValueError(
+                    f"DFlash2 checkpoint {source!r} left unmaterialized meta tensors "
+                    f"after load: meta={meta_tensors[:8]}"
+                    f"{'...' if len(meta_tensors) > 8 else ''}."
+                )
+
     @classmethod
     def from_pretrained(
         cls,
@@ -607,7 +646,10 @@ class DFlash2DraftModel(DFlashDraftModel):
             **kwargs,
         )
         cls._validate_post_load_info(
-            model, loading_info, source=pretrained_model_name_or_path
+            model,
+            loading_info,
+            source=pretrained_model_name_or_path,
+            device_map=kwargs.get("device_map"),
         )
         if caller_wants_info:
             return model, loading_info
@@ -631,25 +673,22 @@ class DFlash2DraftModel(DFlashDraftModel):
         while ``DFlash2TrainerBackend._CHECKPOINT_KEY_ALIASES`` transparently
         maps the bare names back onto ``nn.Embedding`` on reload.
         """
-        exported_state = state_dict
-        if is_main_process or state_dict is not None:
-            omit_embed = not getattr(self, "_has_loaded_embed_tokens", True)
-            source_state = self.state_dict() if state_dict is None else state_dict
-            exported_state = {
-                (
-                    key[: -len(".weight")]
-                    if key.endswith(self._EXPORT_CODEBOOK_WEIGHT_SUFFIXES)
-                    else key
-                ): value
-                for key, value in source_state.items()
-                if not (
-                    omit_embed
-                    and (
-                        key == "embed_tokens.weight"
-                        or key.endswith(".embed_tokens.weight")
-                    )
+        omit_embed = not getattr(self, "_has_loaded_embed_tokens", True)
+        source_state = self.state_dict() if state_dict is None else state_dict
+        exported_state = {
+            (
+                key[: -len(".weight")]
+                if key.endswith(self._EXPORT_CODEBOOK_WEIGHT_SUFFIXES)
+                else key
+            ): value
+            for key, value in source_state.items()
+            if not (
+                omit_embed
+                and (
+                    key == "embed_tokens.weight" or key.endswith(".embed_tokens.weight")
                 )
-            }
+            )
+        }
         save_kwargs = dict(kwargs)
         if _save_pretrained_supports_save_original_format():
             # Prevent transformers 5.19+ from reversing key_mapping back onto

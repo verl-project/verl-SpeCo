@@ -2087,7 +2087,10 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             training_cfg, "dspark_target_layer_ids", "dflash_target_layer_ids", None
         )
         target_head_dim = getattr(target_text_config, "head_dim", None)
-        if target_layer_ids is None:
+        if target_layer_ids is not None:
+            target_layer_ids = [int(layer_id) for layer_id in target_layer_ids]
+            num_context_layers = len(target_layer_ids)
+        else:
             from verl_speco.models.dflash import build_target_layer_ids
 
             target_layer_ids = build_target_layer_ids(

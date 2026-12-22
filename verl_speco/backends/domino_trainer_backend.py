@@ -556,7 +556,10 @@ class DominoTrainerBackend(DFlashTrainerBackend):
         target_layer_ids = self._training_value(
             training_cfg, "domino_target_layer_ids", "dflash_target_layer_ids", None
         )
-        if target_layer_ids is None:
+        if target_layer_ids is not None:
+            target_layer_ids = [int(layer_id) for layer_id in target_layer_ids]
+            num_context_layers = len(target_layer_ids)
+        else:
             from verl_speco.models.dflash import build_target_layer_ids
 
             target_layer_ids = build_target_layer_ids(

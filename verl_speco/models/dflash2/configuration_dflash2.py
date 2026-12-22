@@ -232,6 +232,16 @@ class DFlash2Config(DFlashConfig):
 
     @classmethod
     def from_dict(cls, config_dict: dict[str, Any], **kwargs):
+        raw_old_ids = config_dict.get("target_layer_ids")
+        if raw_old_ids is None and isinstance(
+            config_dict.get("dflash_config"), Mapping
+        ):
+            raw_old_ids = config_dict["dflash_config"].get("target_layer_ids")
+        inferred_old_depth = (
+            max(int(layer_id) for layer_id in raw_old_ids) + 1
+            if isinstance(raw_old_ids, (list, tuple)) and raw_old_ids
+            else None
+        )
         remaining_kwargs = dict(kwargs)
         has_dflash_config_override = "dflash_config" in remaining_kwargs
         override_dflash_config = (
@@ -321,10 +331,39 @@ class DFlash2Config(DFlashConfig):
             overridden_target_ids
             and not explicit_target_depth
             and merged.get("target_layer_ids")
-            and merged.get("num_target_layers") is None
-            and "target_num_hidden_layers" not in config_dict
         ):
-            merged.pop("target_num_hidden_layers", None)
+            old_target_depth = merged.get("target_num_hidden_layers")
+            old_num_target = merged.get("num_target_layers")
+            is_inferred_old_depth = (
+                inferred_old_depth is not None
+                and (
+                    old_target_depth is None
+                    or int(old_target_depth) == inferred_old_depth
+                )
+                and (
+                    old_num_target is None or int(old_num_target) == inferred_old_depth
+                )
+            )
+            if (
+                old_num_target is None and "target_num_hidden_layers" not in config_dict
+            ) or is_inferred_old_depth:
+                merged.pop("target_num_hidden_layers", None)
+                if (
+                    is_inferred_old_depth
+                    and old_num_target is not None
+                    and int(old_num_target) == inferred_old_depth
+                ):
+                    merged.pop("num_target_layers", None)
+                if is_inferred_old_depth and isinstance(
+                    merged.get("dflash_config"), dict
+                ):
+                    for depth_key in ("target_num_hidden_layers", "num_target_layers"):
+                        nested_depth = merged["dflash_config"].get(depth_key)
+                        if (
+                            nested_depth is not None
+                            and int(nested_depth) == inferred_old_depth
+                        ):
+                            merged["dflash_config"].pop(depth_key, None)
         if merged.get("dflash_config") is not None:
             merged = cls._lift_nested_dflash_config(merged)
         return super().from_dict(merged, **remaining_kwargs)

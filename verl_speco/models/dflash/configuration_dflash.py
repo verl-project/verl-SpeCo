@@ -187,7 +187,6 @@ class DFlashConfig(PretrainedConfig):
                 and 0 < int(explicit_num_target_layers) < self.target_num_hidden_layers
             ):
                 self.num_context_layers = int(explicit_num_target_layers)
-                num_context_layers_explicit = True
             else:
                 self.num_context_layers = 5
         else:
