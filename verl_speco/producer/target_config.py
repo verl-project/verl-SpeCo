@@ -245,8 +245,8 @@ def _read_local_config_dict(
     return dict(raw) if isinstance(raw, Mapping) else None
 
 
-def _read_cached_hub_config_dict(model_id: str) -> dict[str, Any] | None:
-    """Read ``config.json`` from the local HuggingFace cache without network I/O."""
+def _cached_hub_config_path(model_id: str) -> Path | None:
+    """Return the cached Hub ``config.json`` path, or ``None`` on cache miss."""
     if not model_id or not model_id.strip() or _is_explicit_local_path(model_id):
         return None
     try:
@@ -255,13 +255,55 @@ def _read_cached_hub_config_dict(model_id: str) -> dict[str, Any] | None:
         cached = try_to_load_from_cache(repo_id=model_id, filename="config.json")
     except Exception:  # noqa: BLE001
         return None
-    if not isinstance(cached, str):
+    if not isinstance(cached, str) or not cached:
+        return None
+    return Path(cached)
+
+
+def _read_cached_hub_config_dict(
+    model_id: str,
+    *,
+    strict: bool = False,
+) -> dict[str, Any] | None:
+    """Read ``config.json`` from the local HuggingFace cache without network I/O."""
+    cached_path = _cached_hub_config_path(model_id)
+    if cached_path is None:
         return None
     try:
-        raw = json.loads(Path(cached).read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
+        raw = json.loads(cached_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        if strict:
+            raise ValueError(
+                f"Cached target config {cached_path} for {model_id!r} is unreadable "
+                f"or not a valid JSON object: {exc}"
+            ) from exc
         return None
-    return dict(raw) if isinstance(raw, Mapping) else None
+    if not isinstance(raw, Mapping):
+        if strict:
+            raise ValueError(
+                f"Cached target config {cached_path} for {model_id!r} is not a JSON object"
+            )
+        return None
+    return dict(raw)
+
+
+def find_broken_cached_hub_target_config(
+    model_path: str | os.PathLike[str] | None,
+) -> str | None:
+    """Return an error reason when a cached Hub ``config.json`` is unreadable/malformed."""
+    if not model_path:
+        return None
+    try:
+        path_str = os.fspath(model_path)
+    except TypeError:
+        return None
+    if not isinstance(path_str, str) or not path_str.strip():
+        return None
+    try:
+        _read_cached_hub_config_dict(path_str, strict=True)
+    except ValueError as exc:
+        return str(exc)
+    return None
 
 
 def _read_target_config_dict(
@@ -283,8 +325,16 @@ def _read_target_config_dict(
 
 def resolve_cached_hub_num_hidden_layers(
     model_path: str | os.PathLike[str] | None,
+    *,
+    strict: bool = True,
 ) -> int | None:
-    """Resolve target depth from a cached Hub ``config.json`` without network I/O."""
+    """Resolve target depth from a cached Hub ``config.json`` without network I/O.
+
+    Returns ``None`` on a genuine cache miss. When ``strict=True`` (default),
+    malformed cached JSON or a cached config lacking a positive
+    ``num_hidden_layers`` fails closed with ``ValueError`` instead of collapsing
+    into a cache miss.
+    """
     if not model_path:
         return None
     try:
@@ -293,10 +343,19 @@ def resolve_cached_hub_num_hidden_layers(
         return None
     if not isinstance(path_str, str) or not path_str.strip():
         return None
-    cached = _read_cached_hub_config_dict(path_str)
+    cached_path = _cached_hub_config_path(path_str)
+    if cached_path is None:
+        return None
+    cached = _read_cached_hub_config_dict(path_str, strict=strict)
     if cached is None:
         return None
-    return resolve_num_hidden_layers_from_config(cached)
+    depth = resolve_num_hidden_layers_from_config(cached)
+    if depth is None and strict:
+        raise ValueError(
+            f"Cached target config {cached_path} for {path_str!r} exists but exposes "
+            "no usable positive num_hidden_layers"
+        )
+    return depth
 
 
 def resolve_local_or_cached_num_hidden_layers(
@@ -590,7 +649,7 @@ def _matches_unregistered_architecture_value_error(
     message: str, model_type: str
 ) -> bool:
     escaped = re.escape(model_type)
-    if "does not recognize this architecture" in message:
+    if "transformers does not recognize this architecture" in message:
         return _message_mentions_model_type(message, model_type)
     if re.fullmatch(
         rf"\s*unrecognized\s+model[_ ]type(?:\s*[:=]\s*|\s+)['\"`]?{escaped}['\"`]?\s*\.?\s*",
@@ -668,7 +727,8 @@ def is_unregistered_model_type_error(
 
     if isinstance(exc, KeyError):
         return (
-            len(exc.args) == 1
+            from_auto_dispatch
+            and len(exc.args) == 1
             and isinstance(exc.args[0], str)
             and exc.args[0].strip().lower() in target_unregistered
         )
@@ -678,6 +738,39 @@ def is_unregistered_model_type_error(
         _matches_unregistered_architecture_value_error(message, model_type)
         for model_type in target_unregistered
     )
+
+
+def resolve_target_local_files_only(
+    config: Any,
+    target_model_config: Any = None,
+) -> bool:
+    """Return whether backend target-config loading must stay strictly offline.
+
+    Respects an explicit ``local_files_only`` flag on ``target_model_config`` or
+    ``rollout.drafter.training`` first, then enables offline cache-only loading
+    whenever ``rollout.drafter.training.mode == "offline"`` or standard HF
+    offline environment flags are active.
+    """
+    explicit = _get_field(target_model_config, "local_files_only")
+    if explicit is not None:
+        return bool(explicit)
+
+    root = _get_field(config, "actor_rollout_ref") or config
+    rollout = _get_field(root, "rollout")
+    drafter = _get_field(rollout, "drafter")
+    training = _get_field(drafter, "training")
+    explicit_training = _get_field(training, "local_files_only")
+    if explicit_training is not None:
+        return bool(explicit_training)
+    mode = _get_field(training, "mode")
+    if isinstance(mode, str) and mode.strip().lower() == "offline":
+        return True
+
+    for env_key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
+        raw = os.environ.get(env_key, "").strip().lower()
+        if raw in {"1", "true", "yes"}:
+            return True
+    return False
 
 
 def load_target_config(
@@ -696,7 +789,14 @@ def load_target_config(
     registered architecture is re-raised unmodified.
     """
     if local_files_only:
-        raw_offline = _read_target_config_dict(model_path, allow_hf_cache=True)
+        raw_offline = _read_local_config_dict(model_path)
+        if raw_offline is None:
+            try:
+                path_str = os.fspath(model_path)
+            except TypeError:
+                path_str = ""
+            if isinstance(path_str, str) and path_str.strip():
+                raw_offline = _read_cached_hub_config_dict(path_str, strict=True)
         if raw_offline is None and find_broken_local_target_config(model_path) is None:
             raise ValueError(
                 f"Cannot resolve target config offline for {model_path!r}: "
@@ -806,6 +906,7 @@ __all__ = [
     "TargetFeatureSpec",
     "extract_target_model_types",
     "extract_target_text_config",
+    "find_broken_cached_hub_target_config",
     "find_broken_local_target_config",
     "is_unregistered_model_type_error",
     "load_local_target_config",
@@ -816,6 +917,7 @@ __all__ = [
     "resolve_num_hidden_layers_from_config",
     "resolve_strict_local_num_hidden_layers",
     "resolve_target_feature_spec",
+    "resolve_target_local_files_only",
     "target_aux_extraction_spec",
     "target_aux_hidden_state_mode",
     "target_tie_word_embeddings",

@@ -13,13 +13,20 @@
 # limitations under the License.
 """Minimal target lm-head loader for SPECO drafter training."""
 
+from pathlib import Path
 from typing import Any
 
 import torch
 from torch import nn
 
-from verl_speco.checkpoint_tensor import _load_checkpoint_tensor
-from verl_speco.producer.target_config import target_tie_word_embeddings
+from verl_speco.checkpoint_tensor import (
+    _load_checkpoint_tensor,
+    resolve_checkpoint_path,
+)
+from verl_speco.producer.target_config import (
+    find_broken_local_target_config,
+    target_tie_word_embeddings,
+)
 
 
 class TargetHead(nn.Module):
@@ -48,19 +55,27 @@ class TargetHead(nn.Module):
         *,
         target_config: Any = None,
     ) -> "TargetHead":
+        # Resolve the checkpoint snapshot once before inspecting tying metadata
+        # so cold-cache Hub IDs never evaluate tie_word_embeddings=None before
+        # download and fall back to embeddings on explicitly untied targets.
+        resolved_model_path = str(resolve_checkpoint_path(model_path))
+        if (Path(resolved_model_path) / "config.json").is_file():
+            broken_reason = find_broken_local_target_config(resolved_model_path)
+            if broken_reason is not None:
+                raise ValueError(broken_reason)
+
+        # Prefer the validated snapshot config before any in-memory fallback.
+        tied_embeddings = target_tie_word_embeddings(
+            resolved_model_path, allow_hf_cache=False
+        )
+        if tied_embeddings is None and target_config is not None:
+            tied_embeddings = target_tie_word_embeddings(target_config)
+
         # DeepSeek-V4 packs the target head/embedding as top-level
         # ``head.weight``/``embed.weight`` rather than the Llama-style keys, so
         # try those too before failing. When the target explicitly declares
         # ``tie_word_embeddings=False``, refuse to fall back to embeddings so a
         # missing LM head fails closed instead of silently loading wrong weights.
-        tied_embeddings = (
-            target_tie_word_embeddings(target_config)
-            if target_config is not None
-            else None
-        )
-        if tied_embeddings is None:
-            tied_embeddings = target_tie_word_embeddings(model_path)
-
         if tied_embeddings is False:
             keys: tuple[str, ...] = (lm_head_key, "head.weight")
         else:
@@ -69,7 +84,7 @@ class TargetHead(nn.Module):
         last_error: Exception | None = None
         for key in keys:
             try:
-                return cls(_load_checkpoint_tensor(model_path, key))
+                return cls(_load_checkpoint_tensor(resolved_model_path, key))
             except KeyError as exc:
                 last_error = exc
         assert last_error is not None

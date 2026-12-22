@@ -47,6 +47,8 @@ from verl_speco.producer.target_config import (
     DEFAULT_AUX_HIDDEN_STATE,
     TargetAuxExtractionSpec,
     extract_target_model_types,
+    find_broken_cached_hub_target_config,
+    find_broken_local_target_config,
     target_aux_extraction_spec,
 )
 from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
@@ -3529,11 +3531,34 @@ def _trainer_target_aux_extraction_spec(
 ) -> TargetAuxExtractionSpec | None:
     """Resolve the target's auxiliary hidden-state extraction spec for export.
 
-    Prefers already-loaded target HF configs on ``trainer.backend`` before
-    reading local snapshots, local HF cache, or invoking ``_get_target_hf_config``.
-    Returns ``None`` when the target architecture cannot be identified.
+    Applies the same local-first validation and precedence policy as the
+    launcher and replay: validated local snapshots fail closed on corruption
+    and take precedence over conflicting in-memory configs, while non-local
+    Hub IDs keep the in-memory fast path before consulting local HF cache or
+    offline-guarded ``_get_target_hf_config``.
     """
     backend = getattr(trainer, "backend", None)
+    candidate_paths = tuple(
+        p
+        for p in (
+            _backend_target_config_path(backend),
+            _trainer_target_model_path(trainer),
+        )
+        if p
+    )
+    for candidate_path in candidate_paths:
+        broken_reason = find_broken_local_target_config(
+            candidate_path
+        ) or find_broken_cached_hub_target_config(candidate_path)
+        if broken_reason is not None:
+            raise ValueError(
+                f"{broken_reason}; cannot determine target auxiliary hidden-state "
+                "extraction mode for export"
+            )
+        spec = target_aux_extraction_spec(candidate_path)
+        if spec is not None:
+            return spec
+
     loaded_hf_cfg = getattr(backend, "_loaded_target_hf_config", None)
     if loaded_hf_cfg is not None:
         spec = target_aux_extraction_spec(loaded_hf_cfg)
@@ -3550,15 +3575,6 @@ def _trainer_target_aux_extraction_spec(
         spec = target_aux_extraction_spec(target_cfg)
         if spec is not None:
             return spec
-
-    for candidate_path in (
-        _backend_target_config_path(backend),
-        _trainer_target_model_path(trainer),
-    ):
-        if candidate_path:
-            spec = target_aux_extraction_spec(candidate_path)
-            if spec is not None:
-                return spec
 
     # Avoid triggering remote Hub downloads during offline checkpoint export;
     # only invoke ``_get_target_hf_config`` when a local path or in-memory
@@ -3875,22 +3891,33 @@ def _resolve_target_model_type(
             return str(value).strip().lower()
 
     backend = getattr(trainer, "backend", None)
+    candidate_paths = tuple(
+        p
+        for p in (
+            _backend_target_config_path(backend),
+            _trainer_target_model_path(trainer),
+        )
+        if p
+    )
+    for candidate_path in candidate_paths:
+        broken_reason = find_broken_local_target_config(
+            candidate_path
+        ) or find_broken_cached_hub_target_config(candidate_path)
+        if broken_reason is not None:
+            raise ValueError(
+                f"{broken_reason}; cannot determine target model family for export"
+            )
+        snapshot_types = extract_target_model_types(candidate_path)
+        if snapshot_types:
+            return snapshot_types[0]
+
     target_hf_config = getattr(backend, "_loaded_target_hf_config", None)
     target_cfg = getattr(backend, "target_model_config", None)
     if target_hf_config is None:
         target_hf_config = getattr(target_cfg, "hf_config", None)
     if target_hf_config is None:
-        # Resolve from in-memory config, local snapshot, or local HF cache
-        # before considering ``_get_target_hf_config`` so offline export never
-        # touches network-capable loaders for uncached Hub repo IDs.
-        for candidate in (
-            target_cfg,
-            _backend_target_config_path(backend),
-            _trainer_target_model_path(trainer),
-        ):
-            if not candidate:
-                continue
-            model_types = extract_target_model_types(candidate)
+        if target_cfg is not None:
+            model_types = extract_target_model_types(target_cfg)
             if model_types:
                 return model_types[0]
         getter = getattr(backend, "_get_target_hf_config", None)

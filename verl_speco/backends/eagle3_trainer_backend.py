@@ -760,20 +760,27 @@ class Eagle3TrainerBackend:
             or getattr(self.target_model_config, "hf_config_path", None)
             or getattr(self.target_model_config, "path", None)
         )
-        cache_key = (id(self.target_model_config), config_path)
+        from verl_speco.producer.target_config import (
+            load_target_config,
+            resolve_target_local_files_only,
+        )
+
+        local_files_only = resolve_target_local_files_only(
+            self.config, self.target_model_config
+        )
+        cache_key = (id(self.target_model_config), config_path, local_files_only)
         cached = getattr(self, "_loaded_target_hf_config", None)
         cached_key = getattr(self, "_loaded_target_hf_config_key", None)
         if cached is not None and (cached_key is None or cached_key == cache_key):
             return cached
         if config_path is None:
             raise ValueError("Cannot resolve target HF config for EAGLE3 drafter")
-        from verl_speco.producer.target_config import load_target_config
-
         loaded = load_target_config(
             config_path,
             trust_remote_code=bool(
                 getattr(self.target_model_config, "trust_remote_code", False)
             ),
+            local_files_only=local_files_only,
             auto_config_cls=AutoConfig,
         )
         self._loaded_target_hf_config = loaded

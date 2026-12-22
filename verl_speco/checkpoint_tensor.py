@@ -196,7 +196,7 @@ def resolve_checkpoint_key(
     key: str,
     available_keys: Iterable[str],
     *,
-    raise_on_ambiguity: bool = False,
+    raise_on_ambiguity: bool = True,
 ) -> str | None:
     """Resolve ``key`` against ``available_keys`` with strict dot boundaries.
 
@@ -207,10 +207,10 @@ def resolve_checkpoint_key(
     3. Unique dot-bounded suffix match (``<prefix>.<candidate>``) restricted
        strictly to :data:`ALLOWED_LANGUAGE_MODEL_ROOT_PREFIXES`.
 
-    When ``raise_on_ambiguity=True``, ambiguous alias or suffix matches raise
-    :class:`AmbiguousCheckpointKeyError` (a :class:`ValueError` subclass, never
-    a ``KeyError``) so callers such as ``TargetHead`` distinguish ambiguity
-    from genuine absence and fail closed.
+    When ``raise_on_ambiguity=True`` (the default), ambiguous alias or suffix
+    matches raise :class:`AmbiguousCheckpointKeyError` (a :class:`ValueError`
+    subclass, never a ``KeyError``) so callers such as ``TargetHead``
+    distinguish ambiguity from genuine absence and fail closed.
     """
     keys = list(dict.fromkeys(available_keys))
     if not keys:
