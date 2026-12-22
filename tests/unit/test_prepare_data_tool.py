@@ -85,6 +85,7 @@ def test_check_legacy_prepared_data_after_mtime_change(dataset):
     output = root / "prepared"
     metadata = tool.prepare_data(root, output)
     sample = json.loads((output / "samples.jsonl").read_text(encoding="utf-8"))
+    sample["request_sha256"] = tool._digest(sample["request"])
     hidden = root / sample["path"]
     stat = hidden.stat()
     sample.update(feature_size=stat.st_size, feature_mtime_ns=stat.st_mtime_ns)
@@ -155,6 +156,7 @@ def test_online_prepare_and_config_identity(tmp_path):
     sample = json.loads(
         (output / "samples.jsonl").read_text(encoding="utf-8").splitlines()[0]
     )
+    assert "request_sha256" not in sample
     assert sample["request"]["input_ids"] == list(map(ord, "abcdefgh"))
     assert (
         tool.prepare_data(
@@ -171,6 +173,23 @@ def test_online_prepare_and_config_identity(tmp_path):
             check=True,
             token_config={"max_feature_length": 4},
         )
+
+
+def test_check_legacy_online_prepared_data_with_request_hash(tmp_path):
+    source = tmp_path / "responses.jsonl"
+    source.write_text(json.dumps({"sample_id": "a", "prompt": "abc", "response": "defgh"}) + "\n")
+    output = tmp_path / "prepared"
+    tokenizer = CharacterTokenizer()
+    metadata = tool.prepare_data(source, output, mode="online", tokenizer=tokenizer)
+    sample = json.loads((output / "samples.jsonl").read_text(encoding="utf-8"))
+    sample["request_sha256"] = tool._digest(sample["request"])
+    writer = tool._SampleWriter(output)
+    writer.append(sample)
+    writer.close()
+    for name in ("samples.jsonl", "index.jsonl"):
+        metadata["files"][name] = {"sha256": writer.hashes[name].hexdigest(), "bytes": (output / name).stat().st_size}
+    (output / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+    assert tool.prepare_data(source, output, mode="online", tokenizer=tokenizer, check=True) == metadata
 
 
 def test_online_prompt_only_is_not_an_exact_length(tmp_path):
@@ -331,6 +350,7 @@ def test_directory_offsets_and_corruption_detection(dataset):
         stream.seek(entry["offset"])
         sample = json.loads(stream.read(entry["size"]))
     assert sample["sample_id"] == "样本一"
+    assert "request_sha256" not in sample
     assert entry["context_length"] == sample["context_length"]
     (output / "index.jsonl").write_text("corrupt")
     with pytest.raises(ValueError, match="stale"):

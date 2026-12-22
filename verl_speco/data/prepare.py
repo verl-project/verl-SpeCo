@@ -194,7 +194,6 @@ def _prepare_record(record, tokenizer, config):
         "supervised_tokens": sum(
             values["loss_mask"][p] for p in values["feature_positions"]
         ),
-        "request_sha256": _digest(values),
         "request": values,
     }
 
@@ -504,7 +503,6 @@ def build_index(dataset, *, sample_writer=None, token_config=None):
                     "path": name,
                     "context_length": len(positions),
                     "supervised_tokens": supervised,
-                    "request_sha256": _digest(request),
                     "request": request,
                 }
             )
@@ -626,7 +624,6 @@ def prepare_data(
             ):
                 if (
                     check
-                    and mode == "saved_hidden"
                     and {p.name for p in output.iterdir()} == names
                     and not any((output / name).is_symlink() for name in names)
                 ):
@@ -648,9 +645,9 @@ def prepare_data(
                         existing,
                         root,
                         mode,
-                        None,
+                        tokenizer,
                         metadata["preprocessing"]["token_config"],
-                        False,
+                        parser_strict_roles,
                     ):
                         return existing.metadata
                 raise ValueError(

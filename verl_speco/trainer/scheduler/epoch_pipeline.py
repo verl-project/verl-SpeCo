@@ -426,7 +426,12 @@ def configure_epoch_pipeline(producer_config, consumer_config, overrides):
     if dataset.metadata.get("source_mode", "saved_hidden") != source_mode:
         raise ValueError("Prepared data mode differs from the Producer source")
     prepared_block_size = dataset.metadata["preprocessing"].get("block_size")
-    if prepared_block_size is not None and int(prepared_block_size) != block_size:
+    # DSpark preparation does not depend on block size; the plan still does.
+    if (
+        algorithm not in {"dspark", "dsv4_dspark"}
+        and prepared_block_size is not None
+        and int(prepared_block_size) != block_size
+    ):
         raise ValueError("Prepared block_size differs from the training block_size")
     if source_mode == "online":
         from transformers import AutoTokenizer

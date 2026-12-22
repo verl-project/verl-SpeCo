@@ -371,7 +371,7 @@ def test_epoch_configuration_reuses_prepared_dataset(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("algorithm,block_size", [("DSPARK", 2), ("DSV4_DSPARK", 2)])
-def test_manual_preparation_validates_training_block_size(tmp_path, monkeypatch, algorithm, block_size):
+def test_manual_preparation_reuses_block_independent_data(tmp_path, monkeypatch, algorithm, block_size):
     from verl_speco.data.prepare_cli import run_preparation
 
     producer, consumer, _ = setup(tmp_path, monkeypatch)
@@ -389,6 +389,44 @@ def test_manual_preparation_validates_training_block_size(tmp_path, monkeypatch,
     assert schedule.planner.config.alignment == block_size
     assert schedule.dataset.metadata["preprocessing"]["block_size"] == block_size
     drafter.training[f"{algorithm.lower()}_block_size"] = block_size + 1
+    changed = configure_epoch_pipeline(producer, consumer, [])
+    assert changed.planner.config.alignment == block_size + 1
+    assert changed.dataset.root == schedule.dataset.root
+    assert changed.identity != schedule.identity
+
+
+@pytest.mark.parametrize("algorithm", ["DSPARK", "DSV4_DSPARK"])
+def test_online_auto_cache_reuses_data_when_block_size_changes(tmp_path, monkeypatch, algorithm):
+    producer, consumer, initial = setup(tmp_path, monkeypatch)
+    drafter = consumer.actor_rollout_ref.rollout.drafter
+    drafter.speculative_algorithm = algorithm
+    field = f"{algorithm.lower()}_block_size"
+    drafter.training[field] = 2
+    drafter.training.prepared_metadata = None
+    drafter.training.prepared_cache_dir = str(initial.dataset.root)
+    original = configure_epoch_pipeline(producer, consumer, [])
+    drafter.training.prepared_metadata = None
+    drafter.training[field] = 3
+    monkeypatch.setattr("verl_speco.trainer.epoch_preparation.prepare_data", lambda *a, **kw: pytest.fail("reprepared"))
+    changed = configure_epoch_pipeline(producer, consumer, [])
+    assert changed.dataset.root == original.dataset.root
+    assert changed.planner.config.alignment == 3
+    assert changed.identity != original.identity
+
+
+def test_manual_dflash2_preparation_rejects_block_size_change(tmp_path, monkeypatch):
+    from verl_speco.data.prepare_cli import run_preparation
+
+    producer, consumer, _ = setup(tmp_path, monkeypatch, budget=32, response="abcdefgh")
+    drafter = consumer.actor_rollout_ref.rollout.drafter
+    drafter.speculative_algorithm = "DFLASH2"
+    drafter.training.dflash2_block_size = 4
+    prepared = tmp_path / "dflash2_manual"
+    run_preparation(producer.speco.standalone_tq_producer.input_path, prepared,
+                    mode="online", tokenizer=CharacterTokenizer(), algorithm="DFLASH2", block_size=4, num_workers=1)
+    drafter.training.prepared_metadata = str(prepared)
+    assert configure_epoch_pipeline(producer, consumer, []).planner.config.alignment == 4
+    drafter.training.dflash2_block_size = 8
     with pytest.raises(ValueError, match="Prepared block_size differs"):
         configure_epoch_pipeline(producer, consumer, [])
 

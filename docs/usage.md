@@ -1003,7 +1003,8 @@ python tools/prepare_data.py /data/saved_hidden \
   --block-size 8
 ```
 
-Set `--block-size` to the actual drafter training block size. Run
+For DFlash-family models, set `--block-size` to the drafter training block size;
+DSpark and DSV4 DSpark prepared data can be reused with a different block size. Run
 `python tools/prepare_data.py --help` for all options. Preparation writes
 `metadata.json`, `samples.jsonl`, and `index.jsonl` into the output directory.
 It stores token requests and lengths, not a second copy of hidden-state tensors;

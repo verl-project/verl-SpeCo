@@ -96,7 +96,7 @@ def test_saved_epoch_producer_shared_ready_path_and_resume(dataset, tmp_path):
 def test_early_v2_truncated_samples_use_manifest_for_plan_and_producer(dataset, tmp_path):
     import hashlib
 
-    from verl_speco.data.prepare import _SampleWriter
+    from verl_speco.data.prepare import _digest, _SampleWriter
     from verl_speco.data.prepared_dataset import PreparedDataset
     from verl_speco.trainer.scheduler.epoch_pipeline import EpochReferencePipeline
 
@@ -115,6 +115,7 @@ def test_early_v2_truncated_samples_use_manifest_for_plan_and_producer(dataset, 
     records = [initial.dataset[i] for i in range(len(initial.dataset))]
     writer = _SampleWriter(directory)
     for record in records:
+        record["request_sha256"] = _digest(record["request"])
         record.pop("request")
         writer.append(record)
     writer.close()
@@ -377,6 +378,25 @@ def test_epoch_training_block_size_takes_precedence_over_checkpoint(dataset, tmp
     drafter.training.prepared_cache_dir = str(tmp_path / "override_prepared")
     drafter.training.prepared_metadata = None
     assert configure_epoch_pipeline(producer, consumer, []).planner.config.alignment == 4
+
+
+@pytest.mark.parametrize("algorithm", ["DSPARK", "DSV4_DSPARK"])
+def test_offline_auto_cache_reuses_data_when_block_size_changes(dataset, tmp_path, monkeypatch, algorithm):
+    producer, consumer, initial = configure(dataset, tmp_path)
+    drafter = consumer.actor_rollout_ref.rollout.drafter
+    drafter.speculative_algorithm = algorithm
+    field = f"{algorithm.lower()}_block_size"
+    drafter.training[field] = 2
+    drafter.training.prepared_metadata = None
+    drafter.training.prepared_cache_dir = str(initial.dataset.root)
+    original = configure_epoch_pipeline(producer, consumer, [])
+    drafter.training.prepared_metadata = None
+    drafter.training[field] = 3
+    monkeypatch.setattr("verl_speco.trainer.epoch_preparation.prepare_data", lambda *a, **kw: pytest.fail("reprepared"))
+    changed = configure_epoch_pipeline(producer, consumer, [])
+    assert changed.dataset.root == original.dataset.root
+    assert changed.planner.config.alignment == 3
+    assert changed.identity != original.identity
 
 
 @pytest.mark.parametrize("algorithm,expected", [("DSPARK", 7), ("DSV4_DSPARK", 6), ("DFLASH2", 8)])
