@@ -161,13 +161,6 @@ class DFlashConfig(PretrainedConfig):
         explicit_num_target_layers: Optional[int] = (
             None if isinstance(num_target_layers, _UnsetType) else num_target_layers
         )
-        self.num_context_layers: Optional[int]
-        if isinstance(num_context_layers, _UnsetType):
-            self.num_context_layers = (
-                len(target_layer_ids) if target_layer_ids is not None else 5
-            )
-        else:
-            self.num_context_layers = num_context_layers
         self.target_hidden_size = (
             hidden_size if target_hidden_size is None else target_hidden_size
         )
@@ -176,11 +169,30 @@ class DFlashConfig(PretrainedConfig):
         elif explicit_num_target_layers is not None:
             self.target_num_hidden_layers = int(explicit_num_target_layers)
         elif target_layer_ids:
-            self.target_num_hidden_layers = max(
-                36, max(int(layer_id) for layer_id in target_layer_ids) + 1
+            self.target_num_hidden_layers = (
+                max(int(layer_id) for layer_id in target_layer_ids) + 1
             )
         else:
             self.target_num_hidden_layers = 36
+        num_context_layers_explicit = (
+            not isinstance(num_context_layers, _UnsetType)
+            and num_context_layers is not None
+        )
+        self.num_context_layers: Optional[int]
+        if isinstance(num_context_layers, _UnsetType):
+            if target_layer_ids is not None:
+                self.num_context_layers = len(target_layer_ids)
+            elif (
+                explicit_num_target_layers is not None
+                and 0 < int(explicit_num_target_layers) < self.target_num_hidden_layers
+            ):
+                self.num_context_layers = int(explicit_num_target_layers)
+                num_context_layers_explicit = True
+            else:
+                self.num_context_layers = 5
+        else:
+            self.num_context_layers = num_context_layers
+        super().__setattr__("_num_context_layers_explicit", num_context_layers_explicit)
         if num_target_layers_explicit:
             self.num_target_layers = (
                 int(explicit_num_target_layers)
@@ -209,6 +221,16 @@ class DFlashConfig(PretrainedConfig):
                     f"num_hidden_layers={num_hidden_layers}"
                 )
         self.layer_types = layer_types
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        if name == "num_context_layers" and value is not None:
+            super().__setattr__("_num_context_layers_explicit", True)
+
+    def to_dict(self):
+        output = super().to_dict()
+        output.pop("_num_context_layers_explicit", None)
+        return output
 
     @classmethod
     def from_dflash_pretrained(cls, model_path: str):

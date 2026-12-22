@@ -438,8 +438,8 @@ class DFlashDraftModel(PreTrainedModel):
         elif raw_num_target_layers is not None:
             target_num_hidden = int(raw_num_target_layers)
         elif raw_target_layer_ids:
-            target_num_hidden = max(
-                36, max(int(layer_id) for layer_id in raw_target_layer_ids) + 1
+            target_num_hidden = (
+                max(int(layer_id) for layer_id in raw_target_layer_ids) + 1
             )
         else:
             target_num_hidden = 36
@@ -623,7 +623,13 @@ class DFlashDraftModel(PreTrainedModel):
             model_path = snapshot_download(repo_id=model_path)
         # Multimodal / MoE targets nest the text embedding under a different key.
         embedding_key = resolve_embedding_key(model_path, embedding_key)
-        self.embed_tokens.weight.copy_(
-            _load_checkpoint_tensor(model_path, embedding_key)
-        )
+        source_weight = _load_checkpoint_tensor(model_path, embedding_key)
+        expected_shape = tuple(self.embed_tokens.weight.shape)
+        actual_shape = tuple(source_weight.shape)
+        if actual_shape != expected_shape:
+            raise ValueError(
+                f"External embedding tensor {embedding_key!r} from {model_path!r} "
+                f"has shape {actual_shape}, expected {expected_shape}"
+            )
+        self.embed_tokens.weight.copy_(source_weight)
         self._has_loaded_embed_tokens = True

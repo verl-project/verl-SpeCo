@@ -3455,22 +3455,28 @@ def _ensure_dict_child(config: dict[str, Any], key: str) -> dict[str, Any]:
 
 
 def _load_source_drafter_config(trainer: DrafterBaseTrainer) -> dict[str, Any] | None:
-    model_path = getattr(
+    backend = getattr(trainer, "backend", None)
+    resolved_path = getattr(backend, "resolved_spec_model_path", None)
+    drafter_cfg = getattr(
         getattr(getattr(trainer, "config", None), "rollout", None), "drafter", None
     )
-    model_path = getattr(model_path, "model_path", None)
-    if not model_path:
-        return None
-    config_path = os.path.join(os.fspath(model_path), "config.json")
-    if not os.path.exists(config_path):
-        return None
-    try:
-        with open(config_path, encoding="utf-8") as f:
-            loaded = json.load(f)
-    except (OSError, json.JSONDecodeError) as exc:
-        logger.warning("Failed to load source drafter config %s: %s", config_path, exc)
-        return None
-    return loaded if isinstance(loaded, dict) else None
+    raw_model_path = getattr(drafter_cfg, "model_path", None)
+    for candidate in (resolved_path, raw_model_path):
+        if not candidate:
+            continue
+        config_path = os.path.join(os.fspath(candidate), "config.json")
+        if not os.path.exists(config_path):
+            continue
+        try:
+            with open(config_path, encoding="utf-8") as f:
+                loaded = json.load(f)
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning(
+                "Failed to load source drafter config %s: %s", config_path, exc
+            )
+            return None
+        return loaded if isinstance(loaded, dict) else None
+    return None
 
 
 def _trainer_target_model_path(trainer: DrafterBaseTrainer) -> str | None:
@@ -3660,6 +3666,7 @@ _VARIANT_RUNTIME_ALIASES: dict[str, tuple[str, tuple[str, ...]]] = {
             "num_context_layers",
             "num_target_layers",
             "target_num_hidden_layers",
+            "target_hidden_size",
             "mask_token_id",
         ),
     ),
@@ -4224,30 +4231,12 @@ def _rewrite_standalone_block_runtime_config(
         # name for DeepSeek-V4, so export the identity of this draft backbone.
         runtime_config["model_type"] = "qwen3"
         runtime_config["architectures"] = ["Qwen3DSparkModel"]
-    elif (
-        source_runtime_config is None
-        and backend_type == "dflash2"
-        and runtime_config.get("model_type") == "dflash2"
-        and runtime_config.get("architectures")
-        in (["DFlash2DraftModel"], ["Qwen3DFlash2Model"])
-        and runtime_config.get("speculators_config") is None
-    ):
-        # save_pretrained records SpeCo's training model_type ("dflash2"), which
-        # HF AutoConfig / vLLM get_config() does not register. Export the
-        # servable Qwen3 backbone identity and registered DFlash2DraftModel
-        # architecture expected by vLLM and SGLang.
-        runtime_config["model_type"] = "qwen3"
-        runtime_config["architectures"] = ["DFlash2DraftModel"]
-    elif (
-        source_runtime_config is not None
-        and backend_type == "dflash2"
-        and runtime_config.get("speculators_config") is None
-    ):
-        # When warm-starting DFlash2 from a recognized plain Qwen DFlash
-        # checkpoint, upgrade the exported architecture to DFlash2DraftModel so
-        # vLLM/SGLang dispatch to the DFlash2 conv+selector draft class instead
-        # of rejecting or silently dropping the new modules, while preserving
-        # unrelated source-family identities and metadata untouched.
+    elif backend_type == "dflash2" and runtime_config.get("speculators_config") is None:
+        # Normalize SpeCo-native/alias Qwen DFlash(2) runtime identities to the
+        # registered model_type and DFlash2DraftModel architecture expected by
+        # vLLM/SGLang (covering cold start, plain-DFlash warm start, SpeCo-native
+        # model_type="dflash2", and Qwen3DFlash2Model aliases), while preserving
+        # unrelated non-Qwen source-family identities and metadata untouched.
         raw_archs = runtime_config.get("architectures") or []
         arch_list = [raw_archs] if isinstance(raw_archs, str) else list(raw_archs)
         raw_model_type = runtime_config.get("model_type")
@@ -4262,6 +4251,8 @@ def _rewrite_standalone_block_runtime_config(
                     "DFlashForCausalLM",
                     "Qwen3DFlashModel",
                     "Qwen3DFlashForCausalLM",
+                    "DFlash2DraftModel",
+                    "Qwen3DFlash2Model",
                 }
             )
             and (
@@ -4271,7 +4262,7 @@ def _rewrite_standalone_block_runtime_config(
             )
         ):
             runtime_config["architectures"] = ["DFlash2DraftModel"]
-            if norm_model_type in {"dflash", "dflash2"}:
+            if norm_model_type in {None, "dflash", "dflash2"}:
                 runtime_config["model_type"] = "qwen3"
 
     if backend_type == "lilicorr":

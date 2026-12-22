@@ -13,19 +13,15 @@
 # limitations under the License.
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 import inspect
-import json
 import math
-import os
 import re
 from typing import Any
 
-from huggingface_hub import snapshot_download
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from safetensors import safe_open
 from transformers import PreTrainedModel
 
 from verl_speco.models.dflash import DFlashDraftModel
@@ -39,58 +35,12 @@ def _is_dflash2_module_key(key: str) -> bool:
     return any(marker in key for marker in _DFLASH2_MODULE_KEY_MARKERS)
 
 
-def _add_variant(weights_name: str, variant: str | None = None) -> str:
-    """Match HuggingFace ``transformers.modeling_utils._add_variant`` naming."""
-    if variant:
-        path, ext = weights_name.rsplit(".", 1)
-        return f"{path}.{variant}.{ext}"
-    return weights_name
-
-
-# Kwargs consumed by ``PreTrainedModel.from_pretrained`` rather than
-# ``PretrainedConfig.from_pretrained`` during the legacy 4.x fallback.
-_MODEL_LOADING_KWARGS = frozenset(
-    {
-        "_fast_init",
-        "attn_implementation",
-        "device_map",
-        "dtype",
-        "from_flax",
-        "from_tf",
-        "gguf_file",
-        "ignore_mismatched_sizes",
-        "low_cpu_mem_usage",
-        "max_memory",
-        "mirror",
-        "offload_buffers",
-        "offload_folder",
-        "offload_state_dict",
-        "quantization_config",
-        "resume_download",
-        "torch_dtype",
-        "weights_only",
-    }
-)
-_HUB_RESOLVE_KWARGS = (
-    "cache_dir",
-    "force_download",
-    "local_files_only",
-    "proxies",
-    "revision",
-    "token",
-)
-_CONFIG_LOADING_KWARGS = (*_HUB_RESOLVE_KWARGS, "subfolder", "trust_remote_code")
-
-
 def _from_pretrained_supports_key_mapping() -> bool:
-    """Return True when installed ``transformers`` consumes ``key_mapping``.
+    """Return True when installed ``transformers`` natively consumes ``key_mapping``.
 
-    ``transformers`` 5.x (and late 4.53+ builds) accept ``key_mapping`` in
-    ``PreTrainedModel.from_pretrained``; older ``transformers`` 4.x builds forward
-    unknown kwargs to ``__init__`` or ignore them silently. Probing once at load
-    time lets ``DFlash2DraftModel.from_pretrained`` use native ``key_mapping`` on
-    supporting versions and cleanly fall back to local state-dict remapping on
-    older 4.x builds.
+    ``transformers`` >= 4.51 (and 5.x, which project CI pins at >= 5.5.3)
+    consumes ``key_mapping`` inside ``PreTrainedModel.from_pretrained``; older
+    4.x builds forward unknown kwargs to ``__init__`` or ignore them silently.
     """
     from_pretrained_fn = getattr(
         PreTrainedModel.from_pretrained, "__func__", PreTrainedModel.from_pretrained
@@ -117,6 +67,26 @@ def _from_pretrained_supports_key_mapping() -> bool:
         except (TypeError, ValueError):
             return False
     return False
+
+
+def _save_pretrained_supports_save_original_format() -> bool:
+    """Return True when ``PreTrainedModel.save_pretrained`` accepts ``save_original_format``."""
+    try:
+        if (
+            "save_original_format"
+            in inspect.signature(PreTrainedModel.save_pretrained).parameters
+        ):
+            return True
+    except (TypeError, ValueError):
+        pass
+    try:
+        source = inspect.getsource(PreTrainedModel.save_pretrained)
+    except (OSError, TypeError):
+        return False
+    return (
+        'kwargs.pop("save_original_format"' in source
+        or "kwargs.pop('save_original_format'" in source
+    )
 
 
 def _autocast_enabled(device_type: str) -> bool:
@@ -438,34 +408,12 @@ class DFlash2DraftModel(DFlashDraftModel):
         "candidate_selector.predecessor_codebook.weight",
         "candidate_selector.successor_codebook.weight",
     )
-    # Supported checkpoint key prefixes for ``DFlash2DraftModel.from_pretrained``.
-    # Both canonical unprefixed checkpoints (z-lab / RadixArk / save_pretrained)
-    # and ``model.``-prefixed checkpoints (vLLM/SGLang wrapper layout) are
-    # accepted, with either bare ``candidate_selector.*_codebook`` or
-    # ``nn.Embedding`` ``..._codebook.weight`` spellings. Any other prefix,
-    # mixed prefixes, duplicate bare+weight codebooks, or partial/renamed
-    # selector keys fail fast with ``ValueError``.
-    _SUPPORTED_CHECKPOINT_PREFIXES = ("", "model.")
-    _CANONICAL_BACKBONE_MARKERS = (
-        "fc.weight",
-        "hidden_norm.weight",
-        "norm.weight",
-        "embed_tokens.weight",
-    )
     _CANONICAL_SELECTOR_KEYS = frozenset(
         {
             "candidate_selector.hidden_projection.weight",
             *_EXPORT_CODEBOOK_WEIGHT_SUFFIXES,
         }
     )
-
-    @staticmethod
-    def _apply_key_mapping_to_name(key: str, mapping: Mapping[str, str] | None) -> str:
-        renamed = key
-        if mapping:
-            for pattern, replacement in mapping.items():
-                renamed = re.sub(pattern, replacement, renamed)
-        return renamed
 
     @classmethod
     def _supported_layout_summary(cls) -> str:
@@ -479,503 +427,79 @@ class DFlash2DraftModel(DFlashDraftModel):
         )
 
     @classmethod
-    def _parse_sharded_index(
-        cls,
-        index_path: str,
-        base_dir: str,
-    ) -> tuple[list[str], dict[str, str]]:
-        """Validate a sharded checkpoint index and return ``(shards, key_to_shard)``."""
-        try:
-            with open(index_path, "r", encoding="utf-8") as f:
-                index_data = json.load(f)
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ValueError(
-                f"Failed to read DFlash2 checkpoint index {index_path!r}: {exc}"
-            ) from exc
-        if not isinstance(index_data, Mapping):
-            raise ValueError(
-                f"DFlash2 checkpoint index {index_path!r} must be a JSON object, "
-                f"got {type(index_data).__name__}"
-            )
-        weight_map = index_data.get("weight_map")
-        if not isinstance(weight_map, Mapping) or not weight_map:
-            raise ValueError(
-                f"DFlash2 checkpoint index {index_path!r} must contain a non-empty "
-                "'weight_map' mapping"
-            )
-        key_to_shard: dict[str, str] = {}
-        shard_paths: set[str] = set()
-        for tensor_key, shard_rel in weight_map.items():
-            if (
-                not isinstance(tensor_key, str)
-                or not tensor_key
-                or not isinstance(shard_rel, str)
-                or not shard_rel
-            ):
-                raise ValueError(
-                    f"DFlash2 checkpoint index {index_path!r} contains invalid "
-                    f"weight_map entry ({tensor_key!r}: {shard_rel!r})"
-                )
-            shard_path = os.path.normpath(os.path.join(base_dir, shard_rel))
-            if not os.path.isfile(shard_path):
-                raise FileNotFoundError(
-                    f"DFlash2 checkpoint index {index_path!r} references missing "
-                    f"shard {shard_path!r} for key {tensor_key!r}"
-                )
-            key_to_shard[tensor_key] = shard_path
-            shard_paths.add(shard_path)
-        return sorted(shard_paths), key_to_shard
-
-    @classmethod
-    def _resolve_local_weight_paths(
-        cls,
-        pretrained_model_name_or_path: Any,
-        kwargs: Mapping[str, Any],
-    ) -> tuple[list[str], dict[str, str] | None] | None:
-        """Return ``(shard_paths, key_to_shard_or_None)`` for local checkpoints.
-
-        Matches HuggingFace ``transformers`` artifact filenames and precedence:
-        single safetensors -> sharded safetensors -> single PyTorch ``.bin`` ->
-        sharded PyTorch ``.bin``. When ``variant`` is requested, only
-        variant-qualified artifacts (via ``_add_variant``) are considered and an
-        absent variant fails closed with ``FileNotFoundError``.
-        """
-        if pretrained_model_name_or_path is None:
-            return None
-        path = os.fspath(pretrained_model_name_or_path)
-        if os.path.isfile(path):
-            return [os.path.normpath(path)], None
-        if not os.path.isdir(path):
-            return None
-        subfolder = kwargs.get("subfolder")
-        if subfolder:
-            path = os.path.join(path, str(subfolder))
-            if not os.path.isdir(path):
-                raise FileNotFoundError(
-                    f"DFlash2 checkpoint subfolder {path!r} does not exist"
-                )
-
-        variant = kwargs.get("variant")
-        use_safetensors = kwargs.get("use_safetensors")
-        candidates: list[tuple[str, bool]] = []
-        if use_safetensors is not False:
-            candidates.append((_add_variant("model.safetensors", variant), False))
-            candidates.append(
-                (_add_variant("model.safetensors.index.json", variant), True)
-            )
-        if use_safetensors is not True:
-            candidates.append((_add_variant("pytorch_model.bin", variant), False))
-            candidates.append(
-                (_add_variant("pytorch_model.bin.index.json", variant), True)
-            )
-
-        for filename, is_index in candidates:
-            candidate_path = os.path.join(path, filename)
-            if not os.path.isfile(candidate_path):
-                continue
-            if is_index:
-                return cls._parse_sharded_index(candidate_path, path)
-            return [os.path.normpath(candidate_path)], None
-
-        checked = [name for name, _ in candidates]
-        variant_note = f" for variant={variant!r}" if variant else ""
-        raise FileNotFoundError(
-            f"No matching DFlash2 checkpoint weights found in {path!r}{variant_note}; "
-            f"checked {checked}"
-        )
-
-    @classmethod
-    def _read_weight_file_keys(cls, file_path: str) -> list[str]:
-        if file_path.endswith(".safetensors"):
-            with safe_open(file_path, framework="pt", device="cpu") as f:
-                return list(f.keys())
-        loaded = torch.load(file_path, map_location="cpu", weights_only=True)
-        if not isinstance(loaded, Mapping):
-            raise ValueError(
-                f"Expected checkpoint mapping in {file_path}, got {type(loaded).__name__}"
-            )
-        return list(loaded.keys())
-
-    @classmethod
-    def _validate_sharded_keys(
-        cls,
-        shard_keys_by_path: Mapping[str, Iterable[str]],
-        expected_shard_by_key: Mapping[str, str] | None,
-        *,
-        source: Any,
-    ) -> list[str]:
-        seen_origin: dict[str, str] = {}
-        ordered_keys: list[str] = []
-        for shard_path, shard_keys in shard_keys_by_path.items():
-            norm_shard = os.path.normpath(shard_path)
-            for key in shard_keys:
-                if key in seen_origin:
-                    raise ValueError(
-                        f"Duplicate tensor key {key!r} across shards "
-                        f"{seen_origin[key]!r} and {norm_shard!r} in {source!r}"
-                    )
-                seen_origin[key] = norm_shard
-                ordered_keys.append(key)
-
-        if expected_shard_by_key is not None:
-            mismatched_location = sorted(
-                key
-                for key, actual_shard in seen_origin.items()
-                if key in expected_shard_by_key
-                and os.path.normpath(expected_shard_by_key[key]) != actual_shard
-            )
-            extra_in_shards = sorted(
-                key for key in seen_origin if key not in expected_shard_by_key
-            )
-            missing_in_shards = sorted(
-                key for key in expected_shard_by_key if key not in seen_origin
-            )
-            if mismatched_location or extra_in_shards or missing_in_shards:
-                raise ValueError(
-                    f"DFlash2 sharded checkpoint index/shard mismatch in {source!r}: "
-                    f"missing_in_shards={missing_in_shards[:8]} "
-                    f"extra_in_shards={extra_in_shards[:8]} "
-                    f"wrong_shard={mismatched_location[:8]}"
-                )
-        return ordered_keys
-
-    @classmethod
-    def _inspect_local_checkpoint_keys(
-        cls,
-        pretrained_model_name_or_path: Any,
-        kwargs: Mapping[str, Any],
-    ) -> list[str] | None:
-        resolved = cls._resolve_local_weight_paths(
-            pretrained_model_name_or_path, kwargs
-        )
-        if resolved is None:
-            return None
-        shard_paths, expected_shard_by_key = resolved
-        shard_keys_by_path = {
-            shard_path: cls._read_weight_file_keys(shard_path)
-            for shard_path in shard_paths
-        }
-        return cls._validate_sharded_keys(
-            shard_keys_by_path,
-            expected_shard_by_key,
-            source=pretrained_model_name_or_path,
-        )
-
-    @classmethod
-    def _load_local_checkpoint_state_dict(
-        cls,
-        pretrained_model_name_or_path: Any,
-        kwargs: Mapping[str, Any],
-    ) -> dict[str, torch.Tensor] | None:
-        resolved = cls._resolve_local_weight_paths(
-            pretrained_model_name_or_path, kwargs
-        )
-        if resolved is None:
-            return None
-        shard_paths, expected_shard_by_key = resolved
-        state_dict: dict[str, torch.Tensor] = {}
-        shard_keys_by_path: dict[str, list[str]] = {}
-        for shard_path in shard_paths:
-            if shard_path.endswith(".safetensors"):
-                with safe_open(shard_path, framework="pt", device="cpu") as f:
-                    shard_keys = list(f.keys())
-                    shard_keys_by_path[shard_path] = shard_keys
-                    for key in shard_keys:
-                        if key in state_dict:
-                            raise ValueError(
-                                f"Duplicate tensor key {key!r} across shards in "
-                                f"{pretrained_model_name_or_path!r}"
-                            )
-                        state_dict[key] = f.get_tensor(key)
-            else:
-                loaded = torch.load(shard_path, map_location="cpu", weights_only=True)
-                if not isinstance(loaded, Mapping):
-                    raise ValueError(
-                        f"Expected checkpoint mapping in {shard_path}, "
-                        f"got {type(loaded).__name__}"
-                    )
-                shard_keys = list(loaded.keys())
-                shard_keys_by_path[shard_path] = shard_keys
-                for key, tensor in loaded.items():
-                    if key in state_dict:
-                        raise ValueError(
-                            f"Duplicate tensor key {key!r} across shards in "
-                            f"{pretrained_model_name_or_path!r}"
-                        )
-                    state_dict[key] = tensor
-        cls._validate_sharded_keys(
-            shard_keys_by_path,
-            expected_shard_by_key,
-            source=pretrained_model_name_or_path,
-        )
-        return state_dict
-
-    @classmethod
-    def _resolve_checkpoint_source(
-        cls,
-        pretrained_model_name_or_path: Any,
-        kwargs: Mapping[str, Any],
-    ) -> tuple[str | None, bool]:
-        """Resolve local paths or Hub repo IDs to a local path before inspection."""
-        if pretrained_model_name_or_path is None:
-            return None, False
-        path = os.fspath(pretrained_model_name_or_path)
-        if os.path.isfile(path) or os.path.isdir(path):
-            return path, False
-        if not _from_pretrained_supports_key_mapping():
-            raise RuntimeError(
-                "DFlash2DraftModel.from_pretrained requires a transformers "
-                "version with key_mapping support (transformers >= 5.x or "
-                "4.53+) when loading non-local checkpoints: "
-                f"{pretrained_model_name_or_path!r}. Download the checkpoint "
-                "locally or upgrade transformers."
-            )
-        download_kwargs = {
-            key: kwargs[key] for key in _HUB_RESOLVE_KWARGS if key in kwargs
-        }
-        snapshot_dir = snapshot_download(repo_id=path, **download_kwargs)
-        return snapshot_dir, True
-
-    @classmethod
-    def _validate_checkpoint_key_layout(
-        cls,
-        raw_keys: Iterable[str],
-        *,
-        key_mapping: Mapping[str, str] | None,
-        source: Any,
-    ) -> tuple[str, dict[str, str]]:
-        """Validate checkpoint keys against supported DFlash2 layouts.
-
-        Returns ``(detected_prefix, raw_to_canonical)`` where ``detected_prefix``
-        is ``""`` or ``"model."`` and ``raw_to_canonical`` maps each raw key to
-        its single-step canonical parameter name.
-        """
-        raw_key_list = list(raw_keys)
-        mapped_pairs: list[tuple[str, str]] = [
-            (raw_key, cls._apply_key_mapping_to_name(raw_key, key_mapping))
-            for raw_key in raw_key_list
-        ]
-        # Catch duplicate raw keys or caller key_mapping collisions before loading.
-        seen_mapped: set[str] = set()
-        duplicate_mapped: list[str] = []
-        for _, mapped_key in mapped_pairs:
-            if mapped_key in seen_mapped:
-                duplicate_mapped.append(mapped_key)
-            seen_mapped.add(mapped_key)
-        if duplicate_mapped:
-            reason = (
-                "colliding keys after applying key_mapping"
-                if key_mapping
-                else "duplicate checkpoint keys"
-            )
-            raise ValueError(
-                f"DFlash2 checkpoint {source!r} has {reason}: "
-                f"duplicates={sorted(set(duplicate_mapped))}. "
-                f"{cls._supported_layout_summary()}"
-            )
-
-        mapped_keys = [mapped for _, mapped in mapped_pairs]
-        backbone_prefixes: set[str] = set()
-        for key in mapped_keys:
-            if key.startswith("layers."):
-                backbone_prefixes.add("")
-                continue
-            layers_idx = key.find(".layers.")
-            if layers_idx != -1:
-                backbone_prefixes.add(key[: layers_idx + 1])
-                continue
-            for marker in cls._CANONICAL_BACKBONE_MARKERS:
-                if key == marker:
-                    backbone_prefixes.add("")
-                elif key.endswith(f".{marker}"):
-                    backbone_prefixes.add(key[: -len(marker)])
-        unsupported_backbone_prefixes = sorted(
-            prefix
-            for prefix in backbone_prefixes
-            if prefix not in cls._SUPPORTED_CHECKPOINT_PREFIXES
-        )
-        if unsupported_backbone_prefixes:
-            raise ValueError(
-                f"Unsupported DFlash2 checkpoint key prefix(es) "
-                f"{unsupported_backbone_prefixes} in {source!r}. "
-                f"{cls._supported_layout_summary()}"
-            )
-        if len(backbone_prefixes) > 1:
-            raise ValueError(
-                f"Mixed DFlash2 checkpoint backbone prefixes "
-                f"{sorted(backbone_prefixes)} in {source!r}. "
-                f"{cls._supported_layout_summary()}"
-            )
-
-        selector_related = [
-            key
-            for key in mapped_keys
-            if "candidate_selector" in key
-            or "predecessor_codebook" in key
-            or "successor_codebook" in key
-            or "codebook" in key
-        ]
-        valid_hidden = {
-            f"{prefix}candidate_selector.hidden_projection.weight": prefix
-            for prefix in cls._SUPPORTED_CHECKPOINT_PREFIXES
-        }
-        valid_codebook: dict[str, tuple[str, str, str]] = {}
-        for prefix in cls._SUPPORTED_CHECKPOINT_PREFIXES:
-            for weight_suffix in cls._EXPORT_CODEBOOK_WEIGHT_SUFFIXES:
-                bare_suffix = weight_suffix.removesuffix(".weight")
-                valid_codebook[f"{prefix}{bare_suffix}"] = (
-                    prefix,
-                    weight_suffix,
-                    "bare",
-                )
-                valid_codebook[f"{prefix}{weight_suffix}"] = (
-                    prefix,
-                    weight_suffix,
-                    "weight",
-                )
-
-        if selector_related:
-            selector_prefixes: set[str] = set()
-            unsupported_selector_keys: list[str] = []
-            found_hidden = False
-            codebook_spellings: dict[str, set[str]] = {}
-            for key in selector_related:
-                if key in valid_hidden:
-                    selector_prefixes.add(valid_hidden[key])
-                    found_hidden = True
-                elif key in valid_codebook:
-                    prefix, canonical_weight, spelling = valid_codebook[key]
-                    selector_prefixes.add(prefix)
-                    codebook_spellings.setdefault(canonical_weight, set()).add(spelling)
-                else:
-                    unsupported_selector_keys.append(key)
-
-            if unsupported_selector_keys:
-                raise ValueError(
-                    f"Unsupported DFlash2 selector/codebook checkpoint key layout in "
-                    f"{source!r}: unrecognized={sorted(unsupported_selector_keys)}. "
-                    f"{cls._supported_layout_summary()}"
-                )
-            if len(selector_prefixes) > 1 or (
-                backbone_prefixes and selector_prefixes != backbone_prefixes
-            ):
-                raise ValueError(
-                    f"Mixed DFlash2 checkpoint key prefixes in {source!r}: "
-                    f"backbone={sorted(backbone_prefixes)} "
-                    f"selector={sorted(selector_prefixes)}. "
-                    f"{cls._supported_layout_summary()}"
-                )
-
-            conflicting = sorted(
-                canonical
-                for canonical, spellings in codebook_spellings.items()
-                if len(spellings) > 1
-            )
-            if conflicting:
-                raise ValueError(
-                    f"Conflicting DFlash2 codebook keys in {source!r}: checkpoint "
-                    f"contains both bare and '.weight' entries for {conflicting}. "
-                    f"{cls._supported_layout_summary()}"
-                )
-
-            missing_selector: list[str] = []
-            if not found_hidden:
-                missing_selector.append("candidate_selector.hidden_projection.weight")
-            for canonical_weight in cls._EXPORT_CODEBOOK_WEIGHT_SUFFIXES:
-                if canonical_weight not in codebook_spellings:
-                    missing_selector.append(canonical_weight)
-            if missing_selector:
-                raise ValueError(
-                    f"Incomplete DFlash2 candidate_selector checkpoint layout in "
-                    f"{source!r}: missing={sorted(missing_selector)}; refusing to "
-                    f"silently randomly initialize missing selector weights. "
-                    f"{cls._supported_layout_summary()}"
-                )
-            detected_prefix = next(iter(selector_prefixes))
-        else:
-            detected_prefix = next(iter(backbone_prefixes), "")
-
-        bare_to_weight = {
-            weight_key.removesuffix(".weight"): weight_key
-            for weight_key in cls._EXPORT_CODEBOOK_WEIGHT_SUFFIXES
-        }
-        raw_to_canonical: dict[str, str] = {}
-        seen_canonical: dict[str, str] = {}
-        for raw_key, mapped_key in mapped_pairs:
-            canonical = mapped_key
-            if detected_prefix and canonical.startswith(detected_prefix):
-                canonical = canonical[len(detected_prefix) :]
-            if canonical in bare_to_weight:
-                canonical = bare_to_weight[canonical]
-            if canonical in seen_canonical:
-                raise ValueError(
-                    f"Conflicting DFlash2 checkpoint keys {seen_canonical[canonical]!r} "
-                    f"and {raw_key!r} both map to {canonical!r} in {source!r}. "
-                    f"{cls._supported_layout_summary()}"
-                )
-            seen_canonical[canonical] = raw_key
-            raw_to_canonical[raw_key] = canonical
-
-        return detected_prefix, raw_to_canonical
-
-    @classmethod
-    def _build_single_step_key_mapping(
-        cls,
-        raw_to_canonical: Mapping[str, str] | None,
-        *,
-        detected_prefix: str = "",
-        caller_key_mapping: Mapping[str, str] | None = None,
+    def _build_effective_key_mapping(
+        cls, caller_key_mapping: Mapping[str, str] | None = None
     ) -> dict[str, str]:
-        """Build a single-step ``key_mapping`` compatible with 4.57.x and 5.x.
+        """Build single-step ``key_mapping`` rules for 4.51+/4.57.x and 5.x.
 
-        Transformers 4.57.x stops after the first matching ``key_mapping`` entry,
-        whereas 5.x applies matching entries sequentially. Emitting exact
-        full-key rules ``^raw_key$ -> canonical_key`` for every transformed key
-        guarantees one-step canonicalization (combining custom prefixes,
-        ``model.``, and bare codebook ``.weight`` renames) identically across
-        both engines without double-rewriting.
+        Transformers 4.51/4.57 stops after the first matching ``key_mapping``
+        entry, whereas 5.x applies matching entries in order. Placing anchored
+        prefix+codebook rules ahead of generic prefix-stripping rules makes both
+        engines canonicalize ``model.`` (or caller-stripped) bare codebooks in a
+        single step.
         """
-        if raw_to_canonical is not None:
-            return {
-                rf"^{re.escape(raw_key)}$": canonical_key
-                for raw_key, canonical_key in raw_to_canonical.items()
-                if canonical_key != raw_key
-            }
-
         mapping: dict[str, str] = {}
         if caller_key_mapping:
-            mapping.update(caller_key_mapping)
-        # Put combined prefix + bare-codebook rules before the generic prefix strip
-        # so first-match engines (4.57.x) complete both steps in a single match.
-        if detected_prefix:
-            for weight_key in cls._EXPORT_CODEBOOK_WEIGHT_SUFFIXES:
-                bare_key = weight_key.removesuffix(".weight")
-                mapping.setdefault(
-                    rf"^{re.escape(detected_prefix)}{re.escape(bare_key)}$",
-                    weight_key,
-                )
-            mapping.setdefault(rf"^{re.escape(detected_prefix)}", "")
+            for pattern, replacement in caller_key_mapping.items():
+                if (
+                    replacement == ""
+                    and pattern.startswith("^")
+                    and not pattern.endswith("$")
+                ):
+                    prefix_body = pattern[1:]
+                    for weight_key in cls._EXPORT_CODEBOOK_WEIGHT_SUFFIXES:
+                        bare_key = weight_key.removesuffix(".weight")
+                        mapping.setdefault(
+                            rf"^(?:{prefix_body}){re.escape(bare_key)}$",
+                            weight_key,
+                        )
+                mapping[pattern] = replacement
+        for weight_key in cls._EXPORT_CODEBOOK_WEIGHT_SUFFIXES:
+            bare_key = weight_key.removesuffix(".weight")
+            mapping.setdefault(rf"^model\.{re.escape(bare_key)}$", weight_key)
         for weight_key in cls._EXPORT_CODEBOOK_WEIGHT_SUFFIXES:
             bare_key = weight_key.removesuffix(".weight")
             mapping.setdefault(rf"^{re.escape(bare_key)}$", weight_key)
+        mapping.setdefault(r"^model\.", "")
         return mapping
 
     @classmethod
-    def _remap_state_dict_keys(
+    def _validate_in_memory_state_dict_keys(
         cls,
         state_dict: Mapping[str, torch.Tensor],
-        mapping: Mapping[str, str],
-    ) -> dict[str, torch.Tensor]:
-        remapped: dict[str, torch.Tensor] = {}
-        for key, value in state_dict.items():
-            target_key = cls._apply_key_mapping_to_name(key, mapping)
-            if target_key in remapped:
+        *,
+        effective_mapping: Mapping[str, str],
+        source: Any,
+    ) -> None:
+        """Fail closed on mixed ``model.`` prefixes or colliding keys in ``state_dict``."""
+        seen_targets: dict[str, str] = {}
+        model_prefixed: list[str] = []
+        unprefixed: list[str] = []
+        for raw_key in state_dict:
+            if raw_key.startswith("model."):
+                model_prefixed.append(raw_key)
+            else:
+                unprefixed.append(raw_key)
+            target_key = raw_key
+            for pattern, replacement in effective_mapping.items():
+                rewritten, count = re.subn(pattern, replacement, target_key)
+                if count > 0:
+                    target_key = rewritten
+                    break
+            if target_key in seen_targets:
                 raise ValueError(
-                    f"Conflicting DFlash2 checkpoint keys remap to {target_key!r}. "
+                    f"Conflicting DFlash2 checkpoint keys {seen_targets[target_key]!r} "
+                    f"and {raw_key!r} both map to {target_key!r} in {source!r}. "
                     f"{cls._supported_layout_summary()}"
                 )
-            remapped[target_key] = value
-        return remapped
+            seen_targets[target_key] = raw_key
+        if model_prefixed and unprefixed:
+            raise ValueError(
+                f"Mixed DFlash2 checkpoint key prefixes in {source!r}: "
+                f"prefixed={sorted(model_prefixed)[:4]} "
+                f"unprefixed={sorted(unprefixed)[:4]}. "
+                f"{cls._supported_layout_summary()}"
+            )
 
     @classmethod
     def _validate_post_load_info(
@@ -1049,119 +573,39 @@ class DFlash2DraftModel(DFlashDraftModel):
         key_mapping=None,
         **kwargs,
     ):
-        """Load DFlash2 weights across supported layouts and ``transformers`` versions.
+        """Load DFlash2 weights through HuggingFace's native ``key_mapping`` loader.
 
-        Explicitly supports unprefixed (``candidate_selector.*_codebook[.weight]``)
-        and ``model.``-prefixed (``model.candidate_selector.*_codebook[.weight]``)
-        layouts for both local directories and resolved Hub repositories. Uses
-        single-step ``PreTrainedModel.from_pretrained(..., key_mapping=...)`` on
-        ``transformers`` builds that support it (5.x / late 4.53+) and falls back
-        to local state-dict remapping on older ``transformers`` 4.x builds.
-        Unsupported prefixes, mixed prefixes, duplicate bare+weight codebooks,
-        incomplete/renamed backbone or DFlash2 modules, missing variants, or
-        corrupt sharded indexes fail closed with ``ValueError``/``FileNotFoundError``.
+        Supports unprefixed (``candidate_selector.*_codebook[.weight]``) and
+        ``model.``-prefixed (``model.candidate_selector.*_codebook[.weight]``)
+        layouts for local directories, sharded/variant artifacts, Hub repos, and
+        explicit ``state_dict`` loads on ``transformers >= 4.51`` (project CI
+        pins ``>= 5.5.3``). Older builds without native ``key_mapping`` fail
+        closed with ``RuntimeError``. Unsupported prefixes, unexpected keys,
+        incomplete backbone or DFlash2 modules, and uncontracted missing
+        embeddings fail closed with ``ValueError`` (native shape/file errors
+        propagate as ``RuntimeError``/``OSError``).
         """
+        if not _from_pretrained_supports_key_mapping():
+            raise RuntimeError(
+                "DFlash2DraftModel.from_pretrained requires transformers >= 4.51 "
+                "(project CI pins >= 5.5.3) with native key_mapping support."
+            )
         caller_wants_info = bool(kwargs.pop("output_loading_info", False))
-        resolved_path: str | None = None
-        resolved_from_hub = False
+        effective_mapping = cls._build_effective_key_mapping(key_mapping)
         if state_dict is not None:
-            raw_keys: list[str] | None = list(state_dict.keys())
-        else:
-            resolved_path, resolved_from_hub = cls._resolve_checkpoint_source(
-                pretrained_model_name_or_path, kwargs
-            )
-            raw_keys = (
-                cls._inspect_local_checkpoint_keys(resolved_path, kwargs)
-                if resolved_path is not None
-                else None
-            )
-
-        if raw_keys is not None:
-            detected_prefix, raw_to_canonical = cls._validate_checkpoint_key_layout(
-                raw_keys,
-                key_mapping=key_mapping,
+            cls._validate_in_memory_state_dict_keys(
+                state_dict,
+                effective_mapping=effective_mapping,
                 source=pretrained_model_name_or_path,
             )
-            effective_mapping = cls._build_single_step_key_mapping(
-                raw_to_canonical,
-                detected_prefix=detected_prefix,
-                caller_key_mapping=key_mapping,
-            )
-        else:
-            effective_mapping = cls._build_single_step_key_mapping(
-                None,
-                detected_prefix="",
-                caller_key_mapping=key_mapping,
-            )
-
-        if _from_pretrained_supports_key_mapping():
-            load_source = (
-                resolved_path if resolved_from_hub else pretrained_model_name_or_path
-            )
-            load_kwargs = dict(kwargs)
-            if resolved_from_hub:
-                for hub_key in _HUB_RESOLVE_KWARGS:
-                    load_kwargs.pop(hub_key, None)
-            model, loading_info = super().from_pretrained(
-                load_source,
-                *model_args,
-                state_dict=state_dict,
-                key_mapping=effective_mapping,
-                output_loading_info=True,
-                **load_kwargs,
-            )
-        else:
-            loaded_state = (
-                state_dict
-                if state_dict is not None
-                else cls._load_local_checkpoint_state_dict(
-                    resolved_path
-                    if resolved_path is not None
-                    else pretrained_model_name_or_path,
-                    kwargs,
-                )
-            )
-            if loaded_state is None:
-                raise RuntimeError(
-                    "DFlash2DraftModel.from_pretrained requires a transformers "
-                    "version with key_mapping support (transformers >= 5.x or "
-                    "4.53+) when loading non-local checkpoints: "
-                    f"{pretrained_model_name_or_path!r}. Download the checkpoint "
-                    "locally or upgrade transformers."
-                )
-            remapped_state = cls._remap_state_dict_keys(loaded_state, effective_mapping)
-            config = kwargs.pop("config", None)
-            kwargs.pop("variant", None)
-            kwargs.pop("use_safetensors", None)
-            model_load_kwargs = {
-                key: kwargs.pop(key)
-                for key in list(kwargs)
-                if key in _MODEL_LOADING_KWARGS
-            }
-            config_kwargs = {
-                key: kwargs.pop(key) for key in _CONFIG_LOADING_KWARGS if key in kwargs
-            }
-            if config is None:
-                config, remaining_kwargs = cls.config_class.from_pretrained(
-                    resolved_path
-                    if resolved_path is not None
-                    else pretrained_model_name_or_path,
-                    return_unused_kwargs=True,
-                    **config_kwargs,
-                    **kwargs,
-                )
-            else:
-                remaining_kwargs = kwargs
-            model, loading_info = super().from_pretrained(
-                None,
-                *model_args,
-                config=config,
-                state_dict=remapped_state,
-                output_loading_info=True,
-                **model_load_kwargs,
-                **remaining_kwargs,
-            )
-
+        model, loading_info = super().from_pretrained(
+            pretrained_model_name_or_path,
+            *model_args,
+            state_dict=state_dict,
+            key_mapping=effective_mapping,
+            output_loading_info=True,
+            **kwargs,
+        )
         cls._validate_post_load_info(
             model, loading_info, source=pretrained_model_name_or_path
         )
@@ -1189,9 +633,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         """
         exported_state = state_dict
         if is_main_process or state_dict is not None:
-            omit_embed = state_dict is None and not getattr(
-                self, "_has_loaded_embed_tokens", True
-            )
+            omit_embed = not getattr(self, "_has_loaded_embed_tokens", True)
             source_state = self.state_dict() if state_dict is None else state_dict
             exported_state = {
                 (
@@ -1200,14 +642,25 @@ class DFlash2DraftModel(DFlashDraftModel):
                     else key
                 ): value
                 for key, value in source_state.items()
-                if not (omit_embed and key == "embed_tokens.weight")
+                if not (
+                    omit_embed
+                    and (
+                        key == "embed_tokens.weight"
+                        or key.endswith(".embed_tokens.weight")
+                    )
+                )
             }
+        save_kwargs = dict(kwargs)
+        if _save_pretrained_supports_save_original_format():
+            # Prevent transformers 5.19+ from reversing key_mapping back onto
+            # non-codebook weights (which would emit mixed model./unprefixed keys).
+            save_kwargs.setdefault("save_original_format", False)
         return super().save_pretrained(
             save_directory,
             *args,
             is_main_process=is_main_process,
             state_dict=exported_state,
-            **kwargs,
+            **save_kwargs,
         )
 
 

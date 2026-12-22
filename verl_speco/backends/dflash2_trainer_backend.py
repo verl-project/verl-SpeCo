@@ -286,11 +286,21 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
                 f"mismatched={mismatched_backbone[:8]} model_path={model_path}"
             )
 
-        stray = {
-            key
-            for key in normalized_state
-            if _is_dflash2_module_key(key) and key not in expected_dflash2
-        }
+        if "embed_tokens.weight" in normalized_state:
+            actual_embed_shape = tuple(normalized_state["embed_tokens.weight"].shape)
+            expected_embed_shape = tuple(model_state["embed_tokens.weight"].shape)
+            if actual_embed_shape != expected_embed_shape:
+                raise ValueError(
+                    "DFlash2 checkpoint has shape-mismatched embed_tokens.weight: "
+                    f"checkpoint={actual_embed_shape} model={expected_embed_shape} "
+                    f"model_path={model_path}"
+                )
+        elif getattr(draft_model.config, "has_embed_tokens", True) is not False:
+            raise ValueError(
+                f"DFlash2 checkpoint {model_path!r} is missing 'embed_tokens.weight' "
+                "and config does not declare has_embed_tokens=False."
+            )
+
         mismatched_dflash2 = [
             (key, tuple(normalized_state[key].shape), tuple(model_state[key].shape))
             for key in sorted(expected_dflash2.intersection(normalized_state))
@@ -303,21 +313,33 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
                 f"initialized): mismatched={mismatched_dflash2[:8]} "
                 f"model_path={model_path}"
             )
+
+        allowed_keys = expected_backbone | expected_dflash2 | {"embed_tokens.weight"}
+        unexpected = sorted(set(normalized_state) - allowed_keys)
         valid_present = {
             key
             for key in expected_dflash2
             if key in normalized_state
             and tuple(normalized_state[key].shape) == tuple(model_state[key].shape)
         }
-        if not stray and (not valid_present or valid_present == expected_dflash2):
-            return
-        raise ValueError(
-            "DFlash2 checkpoint carries only part of the DFlash2 modules under the "
-            "expected parameter names, so the rest would silently stay at their "
-            f"cold-start values: missing={sorted(expected_dflash2 - valid_present)} "
-            f"unrecognized={sorted(stray)} model_path={model_path}. Add the "
-            "renamed keys to DFlash2TrainerBackend._CHECKPOINT_KEY_ALIASES."
-        )
+        if valid_present and valid_present != expected_dflash2:
+            raise ValueError(
+                "DFlash2 checkpoint carries only part of the DFlash2 modules under the "
+                "expected parameter names, so the rest would silently stay at their "
+                f"cold-start values: missing={sorted(expected_dflash2 - valid_present)} "
+                f"unrecognized={unexpected[:8]} model_path={model_path}. Add the "
+                "renamed keys to DFlash2TrainerBackend._CHECKPOINT_KEY_ALIASES."
+            )
+        if unexpected:
+            raise ValueError(
+                "DFlash2 checkpoint contains unrecognized or renamed keys "
+                "(refusing to silently drop tensors): "
+                f"unrecognized={unexpected[:8]}"
+                f"{'...' if len(unexpected) > 8 else ''} "
+                f"model_path={model_path}. Add valid renamed keys to "
+                "DFlash2TrainerBackend._CHECKPOINT_KEY_ALIASES."
+            )
+        draft_model._has_loaded_embed_tokens = "embed_tokens.weight" in normalized_state
 
     def _resolve_spec_model_path(self, spec_model_path) -> str | None:
         """Distinguish intentional cold start from an explicitly requested checkpoint."""
@@ -486,6 +508,7 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
         target_model_path = self.config.model.path
         spec_model_path = self.config.rollout.drafter.model_path
         resolved_spec_path = self._resolve_spec_model_path(spec_model_path)
+        self.resolved_spec_model_path = resolved_spec_path
         target_hf_config = self._get_target_hf_config()
         normalized_state = None
 

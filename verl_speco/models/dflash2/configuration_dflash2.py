@@ -232,19 +232,77 @@ class DFlash2Config(DFlashConfig):
 
     @classmethod
     def from_dict(cls, config_dict: dict[str, Any], **kwargs):
-        merged = cls._lift_nested_dflash_config(config_dict)
         remaining_kwargs = dict(kwargs)
+        has_dflash_config_override = "dflash_config" in remaining_kwargs
+        override_dflash_config = (
+            remaining_kwargs.pop("dflash_config")
+            if has_dflash_config_override
+            else None
+        )
+        if has_dflash_config_override:
+            if override_dflash_config is not None and not isinstance(
+                override_dflash_config, Mapping
+            ):
+                raise TypeError(
+                    "DFlash2 dflash_config must be a mapping when provided, "
+                    f"got {type(override_dflash_config).__name__}"
+                )
+            # Start from raw top-level keys without lifting the replaced nested
+            # block, drop flat mirrors of the replaced block, and apply the
+            # replacement dflash_config unless explicitly overridden in kwargs.
+            merged: dict[str, Any] = dict(config_dict)
+            old_nested = config_dict.get("dflash_config")
+            if isinstance(old_nested, Mapping):
+                for old_key, old_val in old_nested.items():
+                    if (
+                        old_key not in _RESERVED_NESTED_KEYS
+                        and merged.get(old_key) == old_val
+                    ):
+                        merged.pop(old_key, None)
+            merged["dflash_config"] = (
+                deepcopy(dict(override_dflash_config))
+                if override_dflash_config is not None
+                else None
+            )
+            if isinstance(override_dflash_config, Mapping):
+                for new_key, new_val in override_dflash_config.items():
+                    if new_key in _RESERVED_NESTED_KEYS or new_val is None:
+                        continue
+                    if new_key not in remaining_kwargs:
+                        merged[new_key] = deepcopy(new_val)
+        else:
+            merged = cls._lift_nested_dflash_config(config_dict)
+
         nested = merged.get("dflash_config")
         nested_keys = set(nested.keys()) if isinstance(nested, Mapping) else set()
         # Apply config overrides before ``cls(**merged)`` so dependent geometry
         # (such as ``num_context_layers`` derived from ``target_layer_ids``) is
         # computed from the final overridden values while preserving HuggingFace
         # ``return_unused_kwargs`` semantics for non-config kwargs.
-        overridden_target_ids = "target_layer_ids" in remaining_kwargs
-        explicit_context_layers = "num_context_layers" in remaining_kwargs
+        override_nested_ids = (
+            has_dflash_config_override
+            and isinstance(override_dflash_config, Mapping)
+            and "target_layer_ids" in override_dflash_config
+        )
+        overridden_target_ids = (
+            "target_layer_ids" in remaining_kwargs or override_nested_ids
+        )
+        explicit_context_layers = "num_context_layers" in remaining_kwargs or (
+            has_dflash_config_override
+            and isinstance(override_dflash_config, Mapping)
+            and override_dflash_config.get("num_context_layers") is not None
+        )
         explicit_target_depth = (
             "target_num_hidden_layers" in remaining_kwargs
             or "num_target_layers" in remaining_kwargs
+            or (
+                has_dflash_config_override
+                and isinstance(override_dflash_config, Mapping)
+                and (
+                    override_dflash_config.get("target_num_hidden_layers") is not None
+                    or override_dflash_config.get("num_target_layers") is not None
+                )
+            )
         )
         for key in list(remaining_kwargs):
             if key == "return_unused_kwargs":

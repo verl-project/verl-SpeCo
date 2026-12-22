@@ -1550,9 +1550,21 @@ class DFlashTrainerBackend:
     def _load_sharded_state_dict(
         self, model_path: str, index_path: str
     ) -> dict[str, torch.Tensor]:
+        def _reject_duplicate_json_keys(
+            pairs: list[tuple[str, object]],
+        ) -> dict[str, object]:
+            obj: dict[str, object] = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError(
+                        f"Duplicate JSON key {key!r} in checkpoint index {index_path}"
+                    )
+                obj[key] = value
+            return obj
+
         try:
             with open(index_path, "r", encoding="utf-8") as f:
-                index_json = json.load(f)
+                index_json = json.load(f, object_pairs_hook=_reject_duplicate_json_keys)
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError(
                 f"Failed to read checkpoint index {index_path}: {exc}"
@@ -1779,6 +1791,33 @@ class DFlashTrainerBackend:
             raise ValueError(
                 f"DFlash checkpoint/config mismatch in {spec_model_path}: fc.weight implies "
                 f"{state_num_context_layers} context layers, but target_layer_ids has {ids_num_context_layers} entries"
+            )
+        explicit_num_context_layers = getattr(
+            drafter_config,
+            "_num_context_layers_explicit",
+            configured_num_context_layers is not None,
+        )
+        if (
+            state_num_context_layers is not None
+            and explicit_num_context_layers
+            and configured_num_context_layers is not None
+            and state_num_context_layers != configured_num_context_layers
+        ):
+            raise ValueError(
+                f"DFlash checkpoint/config mismatch in {spec_model_path}: fc.weight implies "
+                f"{state_num_context_layers} context layers, but config declares "
+                f"num_context_layers={configured_num_context_layers}"
+            )
+        if (
+            ids_num_context_layers is not None
+            and explicit_num_context_layers
+            and configured_num_context_layers is not None
+            and ids_num_context_layers != configured_num_context_layers
+        ):
+            raise ValueError(
+                f"DFlash config mismatch in {spec_model_path}: target_layer_ids has "
+                f"{ids_num_context_layers} entries, but config declares "
+                f"num_context_layers={configured_num_context_layers}"
             )
 
         num_context_layers = (
