@@ -988,10 +988,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
         if cp_layout is not None:
             context_position_ids = cp_layout["context_indices"].clamp_min(0)
             cp_layout["block_size"] = self.block_size
-            cp_layout["windows"] = windows
-        if cp_layout is not None and cp_layout["method"] == "split_kv":
-            block_mask, dense_attention_mask = None, None
-        elif cp_layout is not None:
+        if cp_layout is not None:
             cp_size = torch.distributed.get_world_size(cp_layout["group"])
             ctx_len = context_feature.shape[1] * cp_size
             docs = document_ids

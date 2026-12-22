@@ -124,7 +124,6 @@ def prepare_cp_batches(
     from verl_speco.backends.target_hidden import gather_aligned_target_hidden
     from verl_speco.trainer.scheduler.context_parallel import (
         plan_block_ranges,
-        plan_split_kv_chunks,
         plan_ulysses_chunks,
     )
 
@@ -160,22 +159,9 @@ def prepare_cp_batches(
     anchors = torch.zeros(1, slots, dtype=torch.long)
     anchors[0, : selected.numel()] = selected
     keep = torch.arange(slots).unsqueeze(0) < selected.numel()
-    if method == "split_kv":
-        docs = batch["document_ids"][0]
-        changes = torch.cat((docs.new_ones(1), docs[1:] != docs[:-1]))
-        starts = changes.nonzero().flatten()
-        doc_starts = starts[torch.searchsorted(starts, anchors, right=True) - 1]
-        chunks = plan_split_kv_chunks(
-            length,
-            size,
-            anchors=anchors,
-            document_starts=doc_starts,
-            keep=keep,
-            block_size=block_size,
-            windows=windows,
-        )
-    else:
-        chunks = [(span,) for span in plan_ulysses_chunks(length, size)]
+    if method != "ulysses":
+        raise ValueError("context_parallel_method must be ulysses")
+    chunks = [(span,) for span in plan_ulysses_chunks(length, size)]
 
     shards = []
     for ranges, (start, end) in zip(chunks, blocks, strict=True):

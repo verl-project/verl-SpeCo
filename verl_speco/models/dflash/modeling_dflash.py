@@ -210,8 +210,6 @@ class DFlashAttention(nn.Module):
         cp_layout=None,
     ) -> torch.Tensor:
         if cp_layout is not None:
-            if cp_layout["method"] == "split_kv":
-                return self._forward_split_kv(draft_hidden, context_hidden, cp_layout)
             return self._forward_ulysses(
                 draft_hidden,
                 context_hidden,
@@ -281,91 +279,6 @@ class DFlashAttention(nn.Module):
             bsz, draft_len, self.num_heads * self.head_dim
         )
         return self.o_proj(attn_output)
-
-    def _forward_split_kv(self, draft_hidden, context_hidden, layout):
-        import torch.distributed as dist
-        import torch.distributed.nn.functional as dist_nn
-
-        from .split_kv import split_kv_attention
-
-        group = layout["group"]
-        bsz, local_q, _ = draft_hidden.shape
-        local_c = context_hidden.shape[1]
-        q = self.q_norm(
-            self.q_proj(draft_hidden).view(bsz, local_q, self.num_heads, self.head_dim)
-        ).transpose(1, 2)
-        kc = self.k_proj(context_hidden).view(
-            bsz, local_c, self.num_kv_heads, self.head_dim
-        )
-        kd = self.k_proj(draft_hidden).view(
-            bsz, local_q, self.num_kv_heads, self.head_dim
-        )
-        vc = self.v_proj(context_hidden).view(
-            bsz, local_c, self.num_kv_heads, self.head_dim
-        )
-        vd = self.v_proj(draft_hidden).view(
-            bsz, local_q, self.num_kv_heads, self.head_dim
-        )
-        k = self.k_norm(torch.cat((kc, kd), dim=1)).transpose(1, 2)
-        v = torch.cat((vc, vd), dim=1).transpose(1, 2)
-        anchors = layout["global_anchor_positions"]
-        block_size = layout["block_size"]
-        positions = (
-            anchors.unsqueeze(-1) + torch.arange(block_size, device=q.device)
-        ).flatten(1)
-        start = layout["block_start"] * block_size
-        local_positions = positions[:, start : start + local_q]
-        ctx_indices = layout["context_indices"]
-        key_positions = torch.cat((ctx_indices.clamp_min(0), local_positions), dim=1)
-        rope_len = max(int(positions.max().item()), int(key_positions.max().item())) + 1
-        cos, sin = self.rotary_emb(q, seq_len=rope_len)
-        cos, sin = cos.to(q.device)[0, 0], sin.to(q.device)[0, 0]
-        q = q * cos[local_positions].unsqueeze(1) + rotate_half(q) * sin[
-            local_positions
-        ].unsqueeze(1)
-        k = k * cos[key_positions].unsqueeze(1) + rotate_half(k) * sin[
-            key_positions
-        ].unsqueeze(1)
-        q = torch.cat(dist_nn.all_gather(q, group=group), dim=2)
-        k, v = repeat_kv(k, self.num_kv_groups), repeat_kv(v, self.num_kv_groups)
-        q_blocks = torch.arange(positions.shape[1], device=q.device) // block_size
-        query_anchor = anchors.index_select(1, q_blocks)
-        keep = layout["global_anchor_keep_mask"].index_select(1, q_blocks)
-        context_allowed = (ctx_indices.unsqueeze(1) >= 0) & (
-            ctx_indices.unsqueeze(1) < query_anchor.unsqueeze(-1)
-        )
-        window = layout.get("window")
-        if window is not None:
-            context_allowed &= ctx_indices.unsqueeze(1) >= (
-                query_anchor - window
-            ).unsqueeze(-1)
-        docs = layout["document_ids"]
-        context_doc = docs.gather(1, ctx_indices.clamp(min=0, max=docs.shape[1] - 1))
-        query_doc = docs.gather(1, query_anchor)
-        context_allowed &= (context_doc.unsqueeze(1) == query_doc.unsqueeze(-1)) & (
-            context_doc.unsqueeze(1) >= 0
-        )
-        local_blocks = (
-            torch.arange(local_q, device=q.device) // block_size + layout["block_start"]
-        )
-        draft_allowed = q_blocks.view(1, -1, 1) == local_blocks.view(1, 1, -1)
-        allowed = torch.cat(
-            (context_allowed, draft_allowed.expand(bsz, -1, -1)), dim=-1
-        )
-        allowed = allowed & keep.unsqueeze(-1)
-        # Dummy queries retain their own draft key on the owning rank.
-        local_rows = torch.arange(local_q, device=q.device) + start
-        safe = torch.arange(positions.shape[1], device=q.device).view(
-            -1, 1
-        ) == local_rows.view(1, -1)
-        allowed[:, :, local_c:] |= (~keep).unsqueeze(-1) & safe.unsqueeze(0)
-        output = split_kv_attention(q, k, v, allowed.unsqueeze(1), group)
-        local_output = (
-            output[:, :, start : start + local_q].transpose(1, 2).contiguous()
-        )
-        return self.o_proj(
-            local_output.reshape(bsz, local_q, self.num_heads * self.head_dim)
-        )
 
     def _forward_ulysses(
         self, draft_hidden, context_hidden, layout, block_mask, dense_attention_mask
@@ -637,11 +550,6 @@ class DFlashDraftModel(PreTrainedModel):
             dense_attention_mask if isinstance(dense_attention_mask, list) else None
         )
         for index, layer in enumerate(self.layers):
-            layer_cp_layout = (
-                {**cp_layout, "window": cp_layout["windows"][index]}
-                if cp_layout is not None and cp_layout.get("method") == "split_kv"
-                else cp_layout
-            )
             draft_hidden = layer(
                 draft_hidden=draft_hidden,
                 context_hidden=context_feature,
@@ -656,8 +564,8 @@ class DFlashDraftModel(PreTrainedModel):
                     else dense_attention_mask
                 ),
                 **(
-                    {"cp_layout": layer_cp_layout}
-                    if layer_cp_layout is not None
+                    {"cp_layout": cp_layout}
+                    if cp_layout is not None
                     else {}
                 ),
             )

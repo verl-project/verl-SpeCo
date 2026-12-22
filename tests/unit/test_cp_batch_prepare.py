@@ -11,8 +11,7 @@ from verl_speco.trainer.standalone_batch_prepare import (
 
 
 @pytest.mark.parametrize("algorithm", ["DSPARK", "DFLASH", "DFLASH2"])
-@pytest.mark.parametrize("method", ["ulysses", "split_kv"])
-def test_packed_shards_preserve_rows_and_labels(tmp_path, algorithm, method):
+def test_packed_shards_preserve_rows_and_labels(tmp_path, algorithm):
     contract = _contract(algorithm)
     tags = []
     for i, length in enumerate((11, 17)):
@@ -26,7 +25,7 @@ def test_packed_shards_preserve_rows_and_labels(tmp_path, algorithm, method):
         tags,
         contract,
         size=3,
-        method=method,
+        method="ulysses",
         block_size=4,
         num_anchors=22,
         seed=42,
@@ -63,7 +62,7 @@ def test_clipping_precedes_sampling_and_preserves_raw_targets(tmp_path):
         [tag],
         contract,
         size=2,
-        method="split_kv",
+        method="ulysses",
         block_size=2,
         num_anchors=1,
         seed=1,

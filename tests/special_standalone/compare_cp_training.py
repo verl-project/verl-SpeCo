@@ -37,7 +37,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", choices=("cuda", "npu"), default="cuda")
     parser.add_argument("--backend", default=None)
-    parser.add_argument("--method", choices=("ulysses", "split_kv"), default="ulysses")
+    parser.add_argument("--method", choices=("ulysses",), default="ulysses")
     parser.add_argument("--dtype", choices=("fp32", "bf16"), default="fp32")
     parser.add_argument("--atol", type=float, default=None)
     parser.add_argument("--rtol", type=float, default=None)

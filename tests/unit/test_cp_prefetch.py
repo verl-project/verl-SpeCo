@@ -44,7 +44,7 @@ def _run_rank(rank, port, results, commands):
                 prepare_options={"block_size": 2},
                 cp_options={
                     "size": 2,
-                    "method": "split_kv",
+                    "method": "ulysses",
                     "num_anchors": 3,
                     "seed": 42,
                 },

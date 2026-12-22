@@ -80,7 +80,7 @@ def test_cp_epoch_groups_and_resume_identity(dataset, tmp_path):
     legacy = EpochReferencePipeline(recipe)
     assert legacy.batches == schedule.batches
     assert legacy.identity != schedule.identity
-    recipe["context_parallel"] = dict(cp, method="split_kv")
+    recipe["context_parallel"] = dict(cp, size=1)
     assert EpochReferencePipeline(recipe).identity != schedule.identity
 
 
