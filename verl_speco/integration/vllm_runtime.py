@@ -2188,6 +2188,7 @@ def build_vllm_speculative_config_from_drafter(
         )
 
     rollout_drafter_cfg = drafter_cfg.get("rollout") or {}
+    num_speculative_tokens: int | None
     if method == "dspine2":
         from verl_speco.integration.dspine2 import validate_dspine2
 
