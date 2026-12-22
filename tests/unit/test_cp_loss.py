@@ -20,7 +20,6 @@ from verl_speco.trainer import context_parallel_loss as cp
         ("lk_loss_type", "adaptive_hybrid"),
         ("opd_objective", object()),
         ("vat_objective", object()),
-        ("confidence_loss_enabled", True),
         ("selector_loss_weight", 1.0),
     ],
 )
@@ -33,6 +32,14 @@ def test_unsupported_cp_loss_modes_are_rejected(field, value):
     setattr(model, field, value)
     with pytest.raises(ValueError, match="CP"):
         cp.validate_cp_loss_model(model)
+
+
+def test_cp_accepts_confidence_loss():
+    model = SimpleNamespace(
+        loss_mode="full_vocab", per_position_loss_weight="fixed_exp_decay",
+        lk_loss_alpha=0, confidence_loss_enabled=True,
+    )
+    cp.validate_cp_loss_model(model)
 
 
 def test_cp_loss_uses_each_global_denominator_and_keeps_gradients(monkeypatch):

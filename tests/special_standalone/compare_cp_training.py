@@ -65,7 +65,15 @@ def main():
         if args.rtol is not None
         else (3e-4 if dtype == torch.float32 else 5e-2)
     )
-    for case, l1, lk in (("CE", 0.0, 0.0), ("CE+L1", 0.7, 0.0), ("CE+LK", 0.0, 0.7)):
+    cases = (
+        ("CE", 0.0, 0.0, None, False),
+        ("CE+L1", 0.7, 0.0, None, False),
+        ("CE+LK", 0.0, 0.7, None, False),
+        ("CE+confidence-greedy", 0.0, 0.0, "greedy", False),
+        ("CE+L1+confidence-probabilistic", 0.7, 0.0, "probabilistic", False),
+        ("CE+confidence-empty-rank", 0.0, 0.0, "greedy", True),
+    )
+    for case, l1, lk, confidence_mode, empty_rank in cases:
         torch.manual_seed(712)
         config = DSparkConfig(
             hidden_size=32,
@@ -81,6 +89,8 @@ def main():
             target_num_hidden_layers=4,
             target_layer_ids=[1],
             mask_token_id=31,
+            enable_confidence_head=confidence_mode is not None,
+            confidence_head_with_markov=True,
         )
         model = DSparkTrainingModel(
             DSparkDraftModel(config),
@@ -89,6 +99,8 @@ def main():
             ce_loss_alpha=1.0,
             l1_loss_alpha=l1,
             lk_loss_alpha=lk,
+            confidence_head_alpha=0.5 if confidence_mode else 0.0,
+            confidence_target_mode=confidence_mode or "greedy",
             distribution_loss_impl="eager",
         ).to(device=device, dtype=dtype)
         reference = copy.deepcopy(model)
@@ -118,6 +130,8 @@ def main():
         docs = torch.zeros((1, length), device=device, dtype=torch.long)
         anchors = torch.arange(2, 2 + block_count, device=device).unsqueeze(0)
         keep = torch.ones_like(anchors, dtype=torch.bool)
+        if empty_rank:
+            keep[:, :2] = False
         b0, b1 = rank * 2, (rank + 1) * 2
         c0, c1 = rank * length // size, (rank + 1) * length // size
         common = {

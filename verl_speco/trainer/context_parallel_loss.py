@@ -18,8 +18,6 @@ def validate_cp_loss_model(model):
         raise ValueError("CP does not yet support OPD")
     if getattr(model, "vat_objective", None) is not None:
         raise ValueError("CP does not yet support VAT")
-    if getattr(model, "confidence_loss_enabled", False):
-        raise ValueError("CP does not yet support confidence loss")
     if getattr(model, "selector_loss_weight", 0) > 0:
         raise ValueError("CP does not yet support DFlash2 selector loss")
 
