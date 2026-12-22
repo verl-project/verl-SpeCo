@@ -35,7 +35,68 @@ _NESTED_DFLASH_KEYS = (
     "mask_token_id",
     "target_layer_ids",
 )
-_RESERVED_NESTED_KEYS = frozenset({"model_type", "architectures", "dflash_config"})
+_RESERVED_NESTED_KEYS = frozenset(
+    {
+        "model_type",
+        "architectures",
+        "dflash_config",
+        "auto_map",
+        "transformers_version",
+    }
+)
+
+
+class _UnsetType:
+    pass
+
+
+_UNSET = _UnsetType()
+
+_DFLASH2_DEFAULTS: dict[str, Any] = {
+    "block_size": 8,
+    "num_anchors": 512,
+    "loss_decay_gamma": 7.0,
+    "conv_kernel_size": 2,
+    "conv_group_size": 16,
+    "selector_rank": 256,
+    "selector_top_k": 16,
+    "selector_loss_weight": 1.0,
+}
+
+# Config override keys merged before construction in ``DFlash2Config.from_dict``
+# so dependent geometry (e.g. ``num_context_layers``, ``target_num_hidden_layers``)
+# and ``dflash_config`` overrides are computed consistently across all entry points.
+_DFLASH2_PRE_INIT_OVERRIDE_KEYS = frozenset(
+    {
+        "hidden_size",
+        "intermediate_size",
+        "num_hidden_layers",
+        "num_attention_heads",
+        "num_key_value_heads",
+        "head_dim",
+        "vocab_size",
+        "rms_norm_eps",
+        "max_position_embeddings",
+        "rope_theta",
+        "rope_parameters",
+        "rope_scaling",
+        "num_target_layers",
+        "num_context_layers",
+        "target_hidden_size",
+        "target_num_hidden_layers",
+        "target_layer_ids",
+        "mask_token_id",
+        "sliding_window",
+        "use_sliding_window",
+        "layer_types",
+        "tie_word_embeddings",
+        "architectures",
+        "model_type",
+        "dflash_config",
+        "has_embed_tokens",
+        *_DFLASH2_DEFAULTS.keys(),
+    }
+)
 
 
 class DFlash2Config(DFlashConfig):
@@ -59,28 +120,50 @@ class DFlash2Config(DFlashConfig):
     def __init__(
         self,
         *args,
-        block_size: int = 8,
-        num_anchors: int = 512,
-        loss_decay_gamma: float = 7.0,
-        conv_kernel_size: int = 2,
-        conv_group_size: int = 16,
-        selector_rank: int = 256,
-        selector_top_k: int = 16,
-        selector_loss_weight: float = 1.0,
+        block_size: int | None | _UnsetType = _UNSET,
+        num_anchors: int | None | _UnsetType = _UNSET,
+        loss_decay_gamma: float | None | _UnsetType = _UNSET,
+        conv_kernel_size: int | None | _UnsetType = _UNSET,
+        conv_group_size: int | None | _UnsetType = _UNSET,
+        selector_rank: int | None | _UnsetType = _UNSET,
+        selector_top_k: int | None | _UnsetType = _UNSET,
+        selector_loss_weight: float | None | _UnsetType = _UNSET,
         **kwargs,
     ):
-        architectures = kwargs.pop("architectures", None)
-        kwargs.pop("model_type", None)
-        super().__init__(*args, **kwargs)
+        explicit_dflash2_args: dict[str, Any] = {
+            "block_size": block_size,
+            "num_anchors": num_anchors,
+            "loss_decay_gamma": loss_decay_gamma,
+            "conv_kernel_size": conv_kernel_size,
+            "conv_group_size": conv_group_size,
+            "selector_rank": selector_rank,
+            "selector_top_k": selector_top_k,
+            "selector_loss_weight": selector_loss_weight,
+        }
+        init_kwargs = dict(kwargs)
+        for key, value in explicit_dflash2_args.items():
+            if not isinstance(value, _UnsetType):
+                init_kwargs[key] = value
+        if init_kwargs.get("dflash_config") is not None:
+            init_kwargs = self._lift_nested_dflash_config(init_kwargs)
+
+        resolved_dflash2: dict[str, Any] = {}
+        for key, default in _DFLASH2_DEFAULTS.items():
+            raw_value = init_kwargs.pop(key, None)
+            resolved_dflash2[key] = default if raw_value is None else raw_value
+
+        architectures = init_kwargs.pop("architectures", None)
+        init_kwargs.pop("model_type", None)
+        super().__init__(*args, **init_kwargs)
         self.architectures = architectures or ["DFlash2DraftModel"]
-        self.block_size = int(block_size)
-        self.num_anchors = int(num_anchors)
-        self.loss_decay_gamma = float(loss_decay_gamma)
-        self.conv_kernel_size = int(conv_kernel_size)
-        self.conv_group_size = int(conv_group_size)
-        self.selector_rank = int(selector_rank)
-        self.selector_top_k = int(selector_top_k)
-        self.selector_loss_weight = float(selector_loss_weight)
+        self.block_size = int(resolved_dflash2["block_size"])
+        self.num_anchors = int(resolved_dflash2["num_anchors"])
+        self.loss_decay_gamma = float(resolved_dflash2["loss_decay_gamma"])
+        self.conv_kernel_size = int(resolved_dflash2["conv_kernel_size"])
+        self.conv_group_size = int(resolved_dflash2["conv_group_size"])
+        self.selector_rank = int(resolved_dflash2["selector_rank"])
+        self.selector_top_k = int(resolved_dflash2["selector_top_k"])
+        self.selector_loss_weight = float(resolved_dflash2["selector_loss_weight"])
 
     def to_dict(self):
         """Serialize with the z-lab ``dflash_config`` block alongside the flat keys.
@@ -149,7 +232,44 @@ class DFlash2Config(DFlashConfig):
 
     @classmethod
     def from_dict(cls, config_dict: dict[str, Any], **kwargs):
-        return super().from_dict(cls._lift_nested_dflash_config(config_dict), **kwargs)
+        merged = cls._lift_nested_dflash_config(config_dict)
+        remaining_kwargs = dict(kwargs)
+        nested = merged.get("dflash_config")
+        nested_keys = set(nested.keys()) if isinstance(nested, Mapping) else set()
+        # Apply config overrides before ``cls(**merged)`` so dependent geometry
+        # (such as ``num_context_layers`` derived from ``target_layer_ids``) is
+        # computed from the final overridden values while preserving HuggingFace
+        # ``return_unused_kwargs`` semantics for non-config kwargs.
+        overridden_target_ids = "target_layer_ids" in remaining_kwargs
+        explicit_context_layers = "num_context_layers" in remaining_kwargs
+        explicit_target_depth = (
+            "target_num_hidden_layers" in remaining_kwargs
+            or "num_target_layers" in remaining_kwargs
+        )
+        for key in list(remaining_kwargs):
+            if key == "return_unused_kwargs":
+                continue
+            if key in _DFLASH2_PRE_INIT_OVERRIDE_KEYS or (
+                key in nested_keys and key not in _RESERVED_NESTED_KEYS
+            ):
+                merged[key] = remaining_kwargs.pop(key)
+        if overridden_target_ids and not explicit_context_layers:
+            override_ids = merged.get("target_layer_ids")
+            if override_ids is not None:
+                merged["num_context_layers"] = len(override_ids)
+            else:
+                merged.pop("num_context_layers", None)
+        if (
+            overridden_target_ids
+            and not explicit_target_depth
+            and merged.get("target_layer_ids")
+            and merged.get("num_target_layers") is None
+            and "target_num_hidden_layers" not in config_dict
+        ):
+            merged.pop("target_num_hidden_layers", None)
+        if merged.get("dflash_config") is not None:
+            merged = cls._lift_nested_dflash_config(merged)
+        return super().from_dict(merged, **remaining_kwargs)
 
     @classmethod
     def from_dflash2_dict(cls, config: Mapping[str, Any]) -> "DFlash2Config":

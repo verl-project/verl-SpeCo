@@ -257,8 +257,15 @@ class LiLiCorrTrainerBackend(DFlashTrainerBackend):
         # strip it before the base aliasing/validation so every head weight
         # reaches the model.
         stripped = {}
+        source_keys = {}
         for key, value in state_dict.items():
             normalized_key = key[len("model.") :] if key.startswith("model.") else key
+            if normalized_key in stripped:
+                raise ValueError(
+                    f"Conflicting LiLiCorr checkpoint keys {source_keys[normalized_key]!r} "
+                    f"and {key!r} both normalize to {normalized_key!r}"
+                )
+            source_keys[normalized_key] = key
             stripped[normalized_key] = value
         return super()._normalize_draft_state_dict(stripped)
 

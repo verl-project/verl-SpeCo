@@ -126,7 +126,7 @@ class DFlashConfig(PretrainedConfig):
         rms_norm_eps: float = 1e-6,
         max_position_embeddings: int = 32768,
         rope_theta: Optional[float] = None,
-        num_target_layers: Optional[int] = 36,
+        num_target_layers: int | None | _UnsetType = _UNSET,
         num_context_layers: int | None | _UnsetType = _UNSET,
         target_hidden_size: Optional[int] = None,
         target_num_hidden_layers: Optional[int] = None,
@@ -157,6 +157,10 @@ class DFlashConfig(PretrainedConfig):
             {"rope_theta": rope_theta, "rope_parameters": kwargs.get("rope_parameters")}
         )
         self.num_target_layers = num_target_layers
+        num_target_layers_explicit = not isinstance(num_target_layers, _UnsetType)
+        explicit_num_target_layers: Optional[int] = (
+            None if isinstance(num_target_layers, _UnsetType) else num_target_layers
+        )
         self.num_context_layers: Optional[int]
         if isinstance(num_context_layers, _UnsetType):
             self.num_context_layers = (
@@ -168,15 +172,23 @@ class DFlashConfig(PretrainedConfig):
             hidden_size if target_hidden_size is None else target_hidden_size
         )
         if target_num_hidden_layers is not None:
-            self.target_num_hidden_layers = target_num_hidden_layers
-        elif num_target_layers is not None:
-            self.target_num_hidden_layers = num_target_layers
+            self.target_num_hidden_layers = int(target_num_hidden_layers)
+        elif explicit_num_target_layers is not None:
+            self.target_num_hidden_layers = int(explicit_num_target_layers)
         elif target_layer_ids:
             self.target_num_hidden_layers = max(
                 36, max(int(layer_id) for layer_id in target_layer_ids) + 1
             )
         else:
             self.target_num_hidden_layers = 36
+        if num_target_layers_explicit:
+            self.num_target_layers = (
+                int(explicit_num_target_layers)
+                if explicit_num_target_layers is not None
+                else None
+            )
+        else:
+            self.num_target_layers = self.target_num_hidden_layers
         self.target_layer_ids = target_layer_ids
         self.mask_token_id = mask_token_id
         self.sliding_window = (

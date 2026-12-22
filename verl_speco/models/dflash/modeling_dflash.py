@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import contextlib
+import math
 import os
 from typing import Any, Optional, Union
 
@@ -425,16 +426,23 @@ class DFlashDraftModel(PreTrainedModel):
         super().__init__(config)
         self._tied_weights_keys = _empty_tied_weights_keys()
         self.all_tied_weights_keys = _empty_tied_weights_keys()
+        self._has_loaded_embed_tokens: bool = True
         self.config = config
         self.hidden_size = config.hidden_size
         self.num_layers = config.num_hidden_layers
+        raw_target_layer_ids = getattr(config, "target_layer_ids", None)
         raw_target_num_hidden = getattr(config, "target_num_hidden_layers", None)
         raw_num_target_layers = getattr(config, "num_target_layers", None)
-        if raw_target_num_hidden is None:
-            raw_target_num_hidden = (
-                raw_num_target_layers if raw_num_target_layers is not None else 36
+        if raw_target_num_hidden is not None:
+            target_num_hidden = int(raw_target_num_hidden)
+        elif raw_num_target_layers is not None:
+            target_num_hidden = int(raw_num_target_layers)
+        elif raw_target_layer_ids:
+            target_num_hidden = max(
+                36, max(int(layer_id) for layer_id in raw_target_layer_ids) + 1
             )
-        target_num_hidden = int(raw_target_num_hidden)
+        else:
+            target_num_hidden = 36
         self.num_target_layers = int(
             raw_num_target_layers
             if raw_num_target_layers is not None
@@ -452,7 +460,7 @@ class DFlashDraftModel(PreTrainedModel):
             if raw_mask_token_id is not None
             else config.vocab_size - 1
         )
-        self.target_layer_ids = getattr(config, "target_layer_ids", None)
+        self.target_layer_ids = raw_target_layer_ids
         self.num_context_layers = getattr(config, "num_context_layers", None)
         if self.target_layer_ids is not None:
             self.target_layer_ids = [
@@ -462,11 +470,16 @@ class DFlashDraftModel(PreTrainedModel):
                 self.num_context_layers = len(self.target_layer_ids)
         else:
             if self.num_context_layers is None:
-                self.num_context_layers = (
-                    self.num_target_layers
-                    if self.num_target_layers != target_num_hidden
-                    else 5
-                )
+                # Only treat ``num_target_layers`` as a legacy context count
+                # when it was explicitly supplied below the authoritative
+                # target depth (e.g. ``num_target_layers=5, target_num_hidden_layers=40``).
+                if (
+                    raw_num_target_layers is not None
+                    and 0 < int(raw_num_target_layers) < target_num_hidden
+                ):
+                    self.num_context_layers = int(raw_num_target_layers)
+                else:
+                    self.num_context_layers = 5
             self.target_layer_ids = build_target_layer_ids(
                 int(self.num_context_layers), target_num_hidden
             )
@@ -488,11 +501,60 @@ class DFlashDraftModel(PreTrainedModel):
         )
         self.norm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
+    @staticmethod
+    def _is_param_hf_initialized(module: nn.Module, param: nn.Parameter) -> bool:
+        return bool(
+            getattr(module, "_is_hf_initialized", False)
+            or getattr(param, "_is_hf_initialized", False)
+        )
+
     @torch.no_grad()
     def _init_weights(self, module: nn.Module) -> None:
         if isinstance(module, DFlashRotaryEmbedding):
             if module.inv_freq.device.type != "meta":
                 module.reset_buffers(device=module.inv_freq.device)
+            return
+        if isinstance(module, DFlashRMSNorm):
+            if (
+                module.weight.device.type != "meta"
+                and not self._is_param_hf_initialized(module, module.weight)
+            ):
+                module.weight.fill_(1.0)
+                setattr(module.weight, "_is_hf_initialized", True)
+                setattr(module, "_is_hf_initialized", True)
+            return
+        if isinstance(module, nn.Embedding):
+            if (
+                module.weight.device.type != "meta"
+                and not self._is_param_hf_initialized(module, module.weight)
+            ):
+                nn.init.normal_(module.weight)
+                if module.padding_idx is not None:
+                    module.weight[module.padding_idx].zero_()
+                setattr(module.weight, "_is_hf_initialized", True)
+                setattr(module, "_is_hf_initialized", True)
+            return
+        if isinstance(module, nn.Linear):
+            if (
+                module.weight.device.type != "meta"
+                and not self._is_param_hf_initialized(module, module.weight)
+            ):
+                if getattr(module, "_dflash2_zero_init", False):
+                    module.weight.zero_()
+                else:
+                    nn.init.kaiming_uniform_(module.weight, a=math.sqrt(5))
+                setattr(module.weight, "_is_hf_initialized", True)
+                if module.bias is not None and not self._is_param_hf_initialized(
+                    module, module.bias
+                ):
+                    if getattr(module, "_dflash2_zero_init", False):
+                        module.bias.zero_()
+                    else:
+                        fan_in, _ = nn.init._calculate_fan_in_and_fan_out(module.weight)
+                        bound = 1 / math.sqrt(fan_in) if fan_in > 0 else 0.0
+                        nn.init.uniform_(module.bias, -bound, bound)
+                    setattr(module.bias, "_is_hf_initialized", True)
+                setattr(module, "_is_hf_initialized", True)
             return
         super()._init_weights(module)
 
@@ -519,6 +581,12 @@ class DFlashDraftModel(PreTrainedModel):
         if noise_embedding is not None:
             draft_hidden = noise_embedding.to(context_feature.dtype)
         else:
+            if not getattr(self, "_has_loaded_embed_tokens", True):
+                raise RuntimeError(
+                    "DFlash draft model was loaded without embed_tokens.weight "
+                    "(has_embed_tokens=False). Call load_embedding(target_model_path) "
+                    "or pass noise_embedding=... to forward()."
+                )
             draft_hidden = self.embed_tokens(draft_input_ids).to(context_feature.dtype)
 
         block_masks = block_mask if isinstance(block_mask, list) else None
@@ -558,3 +626,4 @@ class DFlashDraftModel(PreTrainedModel):
         self.embed_tokens.weight.copy_(
             _load_checkpoint_tensor(model_path, embedding_key)
         )
+        self._has_loaded_embed_tokens = True

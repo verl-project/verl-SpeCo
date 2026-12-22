@@ -1540,39 +1540,123 @@ class DFlashTrainerBackend:
         if path.endswith(".safetensors"):
             with safe_open(path, framework="pt", device="cpu") as f:
                 return {key: f.get_tensor(key) for key in f.keys()}
-        return torch.load(path, map_location="cpu", weights_only=True)
+        loaded = torch.load(path, map_location="cpu", weights_only=True)
+        if not isinstance(loaded, dict):
+            raise ValueError(
+                f"Expected checkpoint mapping in {path}, got {type(loaded).__name__}"
+            )
+        return loaded
+
+    def _load_sharded_state_dict(
+        self, model_path: str, index_path: str
+    ) -> dict[str, torch.Tensor]:
+        try:
+            with open(index_path, "r", encoding="utf-8") as f:
+                index_json = json.load(f)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(
+                f"Failed to read checkpoint index {index_path}: {exc}"
+            ) from exc
+        if not isinstance(index_json, dict):
+            raise ValueError(
+                f"Checkpoint index {index_path} must be a JSON object, "
+                f"got {type(index_json).__name__}"
+            )
+        weight_map = index_json.get("weight_map")
+        if not isinstance(weight_map, dict) or not weight_map:
+            raise ValueError(
+                f"Checkpoint index {index_path} must contain a non-empty weight_map"
+            )
+        expected_shard_by_key: dict[str, str] = {}
+        shard_paths: set[str] = set()
+        for key, shard_file in weight_map.items():
+            if (
+                not isinstance(key, str)
+                or not key
+                or not isinstance(shard_file, str)
+                or not shard_file
+            ):
+                raise ValueError(
+                    f"Checkpoint index {index_path} contains invalid weight_map "
+                    f"entry ({key!r}: {shard_file!r})"
+                )
+            shard_path = os.path.normpath(os.path.join(model_path, shard_file))
+            if not os.path.isfile(shard_path):
+                raise FileNotFoundError(
+                    f"Checkpoint index {index_path} references missing shard "
+                    f"{shard_path!r} for key {key!r}"
+                )
+            expected_shard_by_key[key] = shard_path
+            shard_paths.add(shard_path)
+
+        state_dict: dict[str, torch.Tensor] = {}
+        seen_origin: dict[str, str] = {}
+        for shard_path in sorted(shard_paths):
+            shard_state = self._load_state_file(shard_path)
+            for key, tensor in shard_state.items():
+                if key in seen_origin:
+                    raise ValueError(
+                        f"Duplicate tensor key {key!r} across shards "
+                        f"{seen_origin[key]!r} and {shard_path!r} in {model_path}"
+                    )
+                seen_origin[key] = shard_path
+                state_dict[key] = tensor
+
+        wrong_shard = sorted(
+            key
+            for key, actual_shard in seen_origin.items()
+            if key in expected_shard_by_key
+            and expected_shard_by_key[key] != actual_shard
+        )
+        extra_in_shards = sorted(
+            key for key in seen_origin if key not in expected_shard_by_key
+        )
+        missing_in_shards = sorted(
+            key for key in expected_shard_by_key if key not in seen_origin
+        )
+        if wrong_shard or extra_in_shards or missing_in_shards:
+            raise ValueError(
+                f"Sharded checkpoint index/shard mismatch in {model_path}: "
+                f"missing_in_shards={missing_in_shards[:8]} "
+                f"extra_in_shards={extra_in_shards[:8]} "
+                f"wrong_shard={wrong_shard[:8]}"
+            )
+        return state_dict
 
     def _load_draft_state_dict(self, model_path: str) -> dict[str, torch.Tensor]:
-        state_dict: dict[str, torch.Tensor] = {}
-        index_paths = glob.glob(os.path.join(model_path, "*.index.json"))
+        safetensors_path = os.path.join(model_path, "model.safetensors")
+        safetensors_index = os.path.join(model_path, "model.safetensors.index.json")
+        pytorch_path = os.path.join(model_path, "pytorch_model.bin")
+        pytorch_index = os.path.join(model_path, "pytorch_model.bin.index.json")
+
+        # Match HuggingFace precedence: single safetensors -> sharded safetensors
+        # -> single PyTorch .bin -> sharded PyTorch .bin -> custom *.index.json.
+        if os.path.isfile(safetensors_path):
+            return self._load_state_file(safetensors_path)
+        if os.path.isfile(safetensors_index):
+            return self._load_sharded_state_dict(model_path, safetensors_index)
+        if os.path.isfile(pytorch_path):
+            return self._load_state_file(pytorch_path)
+        if os.path.isfile(pytorch_index):
+            return self._load_sharded_state_dict(model_path, pytorch_index)
+
+        index_paths = sorted(glob.glob(os.path.join(model_path, "*.index.json")))
         if index_paths:
             if len(index_paths) > 1:
                 raise FileNotFoundError(
                     f"Multiple index.json files found in {model_path}"
                 )
-            with open(index_paths[0], "r", encoding="utf-8") as f:
-                index_json = json.load(f)
-            for shard_file in sorted(set(index_json.get("weight_map", {}).values())):
-                state_dict.update(
-                    self._load_state_file(os.path.join(model_path, shard_file))
-                )
-        else:
-            safetensors_path = os.path.join(model_path, "model.safetensors")
-            pytorch_path = os.path.join(model_path, "pytorch_model.bin")
-            if os.path.exists(safetensors_path):
-                state_dict = self._load_state_file(safetensors_path)
-            elif os.path.exists(pytorch_path):
-                state_dict = self._load_state_file(pytorch_path)
-            else:
-                raise FileNotFoundError(
-                    f"No model index, model.safetensors or pytorch_model.bin found in {model_path}"
-                )
-        return state_dict
+            return self._load_sharded_state_dict(model_path, index_paths[0])
+
+        raise FileNotFoundError(
+            f"No model index, model.safetensors or pytorch_model.bin found in {model_path}"
+        )
 
     def _normalize_draft_state_dict(
         self, state_dict: dict[str, torch.Tensor]
     ) -> dict[str, torch.Tensor]:
         normalized_state: dict[str, torch.Tensor] = {}
+        source_keys: dict[str, str] = {}
         for key, value in state_dict.items():
             normalized_key = key
             for prefix in (
@@ -1580,17 +1664,29 @@ class DFlashTrainerBackend:
                 "module.draft_model.",
                 "draft_model.",
                 "module.",
+                "model.",
             ):
                 if normalized_key.startswith(prefix):
                     normalized_key = normalized_key[len(prefix) :]
                     break
+            if normalized_key in normalized_state:
+                raise ValueError(
+                    f"Conflicting draft checkpoint keys {source_keys[normalized_key]!r} "
+                    f"and {key!r} both normalize to {normalized_key!r}"
+                )
+            source_keys[normalized_key] = key
             normalized_state[normalized_key] = value
-        # Aliases run after prefix stripping, and a key already spelled the way
-        # the model spells it wins, so a checkpoint this overlay wrote itself is
-        # never rewritten.
+        # Aliases run after prefix stripping; fail closed if both the alias and
+        # the canonical spelling are present so neither tensor is silently lost.
         for source, target in self._CHECKPOINT_KEY_ALIASES.items():
             if source in normalized_state:
-                normalized_state.setdefault(target, normalized_state.pop(source))
+                if target in normalized_state:
+                    raise ValueError(
+                        f"Conflicting draft checkpoint keys {source_keys[source]!r} "
+                        f"and {source_keys[target]!r} both map to {target!r}"
+                    )
+                source_keys[target] = source_keys.pop(source)
+                normalized_state[target] = normalized_state.pop(source)
         return normalized_state
 
     def _validate_normalized_state(
@@ -1767,9 +1863,9 @@ class DFlashTrainerBackend:
                 mismatched.append(
                     (key, tuple(value.shape), tuple(model_state[key].shape))
                 )
-                if key == "fc.weight":
+                if key in required_backbone_keys:
                     raise ValueError(
-                        "DFlash fc.weight shape mismatch after config normalization: "
+                        f"DFlash {key} shape mismatch after config normalization: "
                         f"checkpoint={tuple(value.shape)} model={tuple(model_state[key].shape)}"
                     )
                 continue

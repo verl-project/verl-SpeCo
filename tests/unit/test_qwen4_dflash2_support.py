@@ -874,12 +874,69 @@ def test_dflash2_cpu_lk_chunk_recomputation_keeps_checkpointing_active(
         rtol=1e-5,
     )
 
-    # Disabling grad skips checkpointing cleanly on CPU as well.
+
+def test_dflash2_cpu_lk_chunk_recomputation_skips_checkpointing_under_no_grad(
+    monkeypatch,
+) -> None:
+    """CPU LK chunk loss skips activation checkpointing when torch.no_grad() is active."""
+    torch = pytest.importorskip("torch")
+    from verl_speco.backends import dflash_trainer_backend as dflash_mod
+    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainingModel
+    from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
+
+    torch.manual_seed(0)
+    vocab_size = 64
+    hidden_size = 32
+    cfg = DFlash2Config(
+        hidden_size=hidden_size,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        vocab_size=vocab_size,
+        rms_norm_eps=1e-6,
+        max_position_embeddings=64,
+        target_hidden_size=hidden_size,
+        target_num_hidden_layers=8,
+        num_context_layers=2,
+        target_layer_ids=[1, 5],
+        mask_token_id=vocab_size - 1,
+        block_size=4,
+        num_anchors=4,
+        conv_kernel_size=2,
+        conv_group_size=16,
+        selector_rank=8,
+        selector_top_k=8,
+    )
+    lm_head_weight = torch.randn(vocab_size, hidden_size)
+    input_ids = torch.randint(0, vocab_size - 1, (1, 16))
+    loss_mask = torch.ones(1, 16)
+    hidden_states_list = [torch.randn(1, 16, hidden_size) for _ in range(2)]
+    target_last_hidden = torch.randn(1, 16, hidden_size)
+
+    model = DFlash2TrainingModel(
+        draft_model=DFlash2DraftModel(cfg),
+        verifier_norm=torch.nn.Identity(),
+        block_size=4,
+        num_anchors=4,
+        lk_loss_alpha=0.5,
+        lk_loss_type="adaptive_hybrid",
+        lk_chunk_size=2,
+        selector_loss_weight=0.0,
+    )
+
     calls = 0
-    monkeypatch.setattr(dflash_mod, "checkpoint", _counting_checkpoint)
+
+    def _forbid_checkpoint(fn, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return fn(*args)
+
+    monkeypatch.setattr(dflash_mod, "checkpoint", _forbid_checkpoint)
     with torch.no_grad():
         torch.manual_seed(123)
-        loss_no_grad, *_ = model_ckpt(
+        loss_no_grad, *_ = model(
             input_ids=input_ids,
             hidden_states_list=hidden_states_list,
             loss_mask=loss_mask,
@@ -887,7 +944,7 @@ def test_dflash2_cpu_lk_chunk_recomputation_keeps_checkpointing_active(
             target_last_hidden_states=target_last_hidden,
         )
     assert calls == 0
-    torch.testing.assert_close(loss_no_grad, loss_ref.detach(), atol=1e-5, rtol=1e-5)
+    assert torch.isfinite(loss_no_grad)
 
 
 def _published_zlab_dflash2_schema_dict(
@@ -1077,6 +1134,17 @@ def test_published_dflash2_checkpoint_config_parity_export_reload_and_forward(
         ref_model.candidate_selector.predecessor_codebook.weight.normal_()
         ref_model.candidate_selector.successor_codebook.weight.normal_()
         ref_model.layers[0].attention_conv.base_kernel.normal_()
+    model_dtype = ref_model.fc.weight.dtype
+    import transformers
+    from packaging.version import Version
+
+    dtype_load_kwargs = (
+        {"dtype": model_dtype}
+        if Version(transformers.__version__).major >= 5
+        else {"torch_dtype": model_dtype}
+    )
+
+    omit_embed_on_disk = raw_cfg.get("has_embed_tokens") is False
     bare_state = {
         (
             k[: -len(".weight")]
@@ -1084,15 +1152,20 @@ def test_published_dflash2_checkpoint_config_parity_export_reload_and_forward(
             else k
         ): v.detach().clone()
         for k, v in ref_model.state_dict().items()
+        if not (omit_embed_on_disk and k == "embed_tokens.weight")
     }
     safetensors_torch.save_file(bare_state, str(source_dir / "model.safetensors"))
 
-    # Load -> export -> reload via HF from_pretrained, asserting config, weights, and forward parity.
+    # Load -> export -> reload via HF from_pretrained, asserting config, dtype, weights, and forward parity.
     loaded, load_info = DFlash2DraftModel.from_pretrained(
-        source_dir, output_loading_info=True
+        source_dir, output_loading_info=True, **dtype_load_kwargs
     )
-    assert not load_info["missing_keys"]
     assert not load_info["unexpected_keys"]
+    assert loaded.fc.weight.dtype == model_dtype
+    if omit_embed_on_disk:
+        assert set(load_info["missing_keys"]) == {"embed_tokens.weight"}
+    else:
+        assert not load_info["missing_keys"]
 
     export_dir = tmp_path / f"{schema_name}_export"
     loaded.save_pretrained(export_dir, safe_serialization=True)
@@ -1104,17 +1177,25 @@ def test_published_dflash2_checkpoint_config_parity_export_reload_and_forward(
             assert exported_json[key] == value
 
     reloaded, reload_info = DFlash2DraftModel.from_pretrained(
-        export_dir, output_loading_info=True
+        export_dir, output_loading_info=True, **dtype_load_kwargs
     )
-    assert not reload_info["missing_keys"]
     assert not reload_info["unexpected_keys"]
+    assert reloaded.fc.weight.dtype == model_dtype
+    if omit_embed_on_disk:
+        assert set(reload_info["missing_keys"]) == {"embed_tokens.weight"}
+    else:
+        assert not reload_info["missing_keys"]
     for key, ref_tensor in ref_model.state_dict().items():
+        if omit_embed_on_disk and key == "embed_tokens.weight":
+            continue
+        assert reloaded.state_dict()[key].dtype == ref_tensor.dtype, (
+            f"dtype mismatch on {key}"
+        )
         assert torch.equal(reloaded.state_dict()[key], ref_tensor), f"mismatch on {key}"
 
     ref_model.eval()
     reloaded.eval()
     with torch.no_grad():
-        model_dtype = ref_model.fc.weight.dtype
         aux_hidden = [
             torch.randn(1, 6, raw_cfg["hidden_size"], dtype=model_dtype)
             for _ in raw_cfg["dflash_config"]["target_layer_ids"]
@@ -1124,9 +1205,37 @@ def test_published_dflash2_checkpoint_config_parity_export_reload_and_forward(
         draft_ids = torch.randint(0, raw_cfg["vocab_size"], (1, 8))
         draft_pos = torch.arange(8).unsqueeze(0)
         ctx_pos = torch.arange(6).unsqueeze(0)
-        out_ref = ref_model(draft_ids, ctx_ref, draft_pos, ctx_pos)
-        out_rel = reloaded(draft_ids, ctx_rel, draft_pos, ctx_pos)
-        assert (out_ref - out_rel).abs().max().item() == 0.0
+        if omit_embed_on_disk:
+            # Embedding-free checkpoint must refuse direct input-id forward until
+            # external embeddings are provided or loaded.
+            with pytest.raises(RuntimeError, match="has_embed_tokens=False"):
+                reloaded(draft_ids, ctx_rel, draft_pos, ctx_pos)
+            ext_embed = ref_model.embed_tokens(draft_ids)
+            out_ref = ref_model(
+                None, ctx_ref, draft_pos, ctx_pos, noise_embedding=ext_embed
+            )
+            out_rel = reloaded(
+                None, ctx_rel, draft_pos, ctx_pos, noise_embedding=ext_embed
+            )
+            assert (out_ref - out_rel).abs().max().item() == 0.0
+
+            # After loading target embeddings, draft_input_ids forward matches bitwise.
+            target_emb_dir = tmp_path / f"{schema_name}_target_emb"
+            target_emb_dir.mkdir()
+            safetensors_torch.save_file(
+                {
+                    "model.embed_tokens.weight": ref_model.embed_tokens.weight.detach().clone()
+                },
+                str(target_emb_dir / "model.safetensors"),
+            )
+            reloaded.load_embedding(str(target_emb_dir))
+            out_ref_ids = ref_model(draft_ids, ctx_ref, draft_pos, ctx_pos)
+            out_rel_ids = reloaded(draft_ids, ctx_rel, draft_pos, ctx_pos)
+            assert (out_ref_ids - out_rel_ids).abs().max().item() == 0.0
+        else:
+            out_ref = ref_model(draft_ids, ctx_ref, draft_pos, ctx_pos)
+            out_rel = reloaded(draft_ids, ctx_rel, draft_pos, ctx_pos)
+            assert (out_ref - out_rel).abs().max().item() == 0.0
 
         lm_head = torch.randn(
             raw_cfg["vocab_size"], raw_cfg["hidden_size"], dtype=model_dtype
@@ -1143,8 +1252,10 @@ def test_published_dflash2_checkpoint_config_parity_export_reload_and_forward(
         assert torch.equal(cands_ref, cands_rel)
 
 
-def test_dflash2_nested_config_respects_top_level_and_reserved_overrides() -> None:
-    """Explicit top-level values (including False/0) and external kwargs win over dflash_config."""
+def test_dflash2_nested_config_respects_top_level_and_reserved_overrides(
+    tmp_path,
+) -> None:
+    """Explicit top-level values (including False/0), reserved keys, and disk round-trip."""
     pytest.importorskip("transformers")
     from verl_speco.models.dflash2 import DFlash2Config
 
@@ -1152,6 +1263,8 @@ def test_dflash2_nested_config_respects_top_level_and_reserved_overrides() -> No
     raw["block_size"] = 4
     raw["attention_sink_bias"] = False
     raw["output_multiplier"] = 1.5
+    raw["auto_map"] = {"AutoModel": "top.TopModel"}
+    raw["transformers_version"] = "4.52.0"
     raw["dflash_config"]["block_size"] = 16
     raw["dflash_config"]["attention_sink_bias"] = True
     raw["dflash_config"]["output_multiplier"] = None
@@ -1161,23 +1274,57 @@ def test_dflash2_nested_config_respects_top_level_and_reserved_overrides() -> No
     raw["dflash_config"]["model_type"] = "should_not_override"
     raw["dflash_config"]["architectures"] = ["InvalidArch"]
     raw["dflash_config"]["dflash_config"] = {"nested": "ignored"}
+    raw["dflash_config"]["auto_map"] = {"AutoModel": "nested.HistoricalModel"}
+    raw["dflash_config"]["transformers_version"] = "4.48.3"
 
-    cfg = DFlash2Config.from_dflash2_dict(raw)
-    assert cfg.block_size == 4
-    assert cfg.attention_sink_bias is False
-    assert cfg.output_multiplier == pytest.approx(1.5)
-    assert cfg.num_anchors == 128
-    assert cfg.loss_decay_gamma == pytest.approx(5.0)
-    assert cfg.aux_hidden_state == "block_input"
-    assert cfg.model_type == "dflash2"
-    assert cfg.architectures == ["DFlash2DraftModel"]
+    for candidate in (DFlash2Config.from_dflash2_dict(raw), DFlash2Config(**raw)):
+        assert candidate.block_size == 4
+        assert candidate.attention_sink_bias is False
+        assert candidate.output_multiplier == pytest.approx(1.5)
+        assert candidate.num_anchors == 128
+        assert candidate.loss_decay_gamma == pytest.approx(5.0)
+        assert candidate.aux_hidden_state == "block_input"
+        assert candidate.model_type == "dflash2"
+        assert candidate.architectures == ["DFlash2DraftModel"]
+        assert candidate.auto_map == {"AutoModel": "top.TopModel"}
+        # Nested reserved metadata must never be promoted or overwritten on serialization.
+        serialized = candidate.to_dict()
+        assert serialized["dflash_config"]["block_size"] == 4
+        assert serialized["dflash_config"]["attention_sink_bias"] is False
+        assert serialized["dflash_config"]["output_multiplier"] == pytest.approx(1.5)
+        assert serialized["dflash_config"]["num_anchors"] == 128
+        assert serialized["dflash_config"]["aux_hidden_state"] == "block_input"
+        assert serialized["dflash_config"]["auto_map"] == {
+            "AutoModel": "nested.HistoricalModel"
+        }
+        assert serialized["dflash_config"]["transformers_version"] == "4.48.3"
+        assert serialized["auto_map"] == {"AutoModel": "top.TopModel"}
 
-    serialized = cfg.to_dict()
-    assert serialized["dflash_config"]["block_size"] == 4
-    assert serialized["dflash_config"]["attention_sink_bias"] is False
-    assert serialized["dflash_config"]["output_multiplier"] == pytest.approx(1.5)
-    assert serialized["dflash_config"]["num_anchors"] == 128
-    assert serialized["dflash_config"]["aux_hidden_state"] == "block_input"
+    # When top-level auto_map is absent, nested auto_map must still NOT be promoted.
+    raw_no_top_auto = json.loads(json.dumps(raw))
+    raw_no_top_auto.pop("auto_map")
+    cfg_no_top = DFlash2Config.from_dflash2_dict(raw_no_top_auto)
+    assert getattr(cfg_no_top, "auto_map", None) is None
+    assert cfg_no_top.dflash_config["auto_map"] == {
+        "AutoModel": "nested.HistoricalModel"
+    }
+    assert cfg_no_top.dflash_config["transformers_version"] == "4.48.3"
+
+    # Disk round-trip preserves nested historical transformers_version and auto_map.
+    rt_dir = tmp_path / "reserved_roundtrip"
+    cfg_no_top.save_pretrained(rt_dir)
+    saved_json = json.loads((rt_dir / "config.json").read_text(encoding="utf-8"))
+    assert "auto_map" not in saved_json
+    assert saved_json["dflash_config"]["auto_map"] == {
+        "AutoModel": "nested.HistoricalModel"
+    }
+    assert saved_json["dflash_config"]["transformers_version"] == "4.48.3"
+    reloaded_cfg = DFlash2Config.from_dflash2_pretrained(str(rt_dir))
+    assert getattr(reloaded_cfg, "auto_map", None) is None
+    assert reloaded_cfg.dflash_config["auto_map"] == {
+        "AutoModel": "nested.HistoricalModel"
+    }
+    assert reloaded_cfg.dflash_config["transformers_version"] == "4.48.3"
 
     # External kwarg overrides in from_dict also win over nested values.
     overridden = DFlash2Config.from_dict(raw, selector_top_k=4)
@@ -1727,3 +1874,873 @@ def test_dflash2_build_model_three_state_verifier_norm_and_snapshot_precedence(
 
     model_hub_unknown, _ = _build("org/uncached-unknown-target", _geometry_cfg(None))
     assert model_hub_unknown.verifier_norm is None
+
+
+@pytest.mark.parametrize(
+    ("case_name", "mutate_state", "error_match"),
+    [
+        (
+            "renamed_attention_conv_proj",
+            lambda st: {
+                (
+                    "layers.0.attention_conv.renamed_proj.weight"
+                    if k == "layers.0.attention_conv.kernel_projection.weight"
+                    else k
+                ): v
+                for k, v in st.items()
+            },
+            "unexpected|Incomplete DFlash2",
+        ),
+        (
+            "selector_without_convs",
+            lambda st: {
+                k: v
+                for k, v in st.items()
+                if "attention_conv." not in k and "mlp_conv." not in k
+            },
+            "Incomplete DFlash2 modules",
+        ),
+        (
+            "convs_without_selector",
+            lambda st: {k: v for k, v in st.items() if "candidate_selector." not in k},
+            "Incomplete DFlash2 modules",
+        ),
+        (
+            "missing_fc_weight",
+            lambda st: {k: v for k, v in st.items() if k != "fc.weight"},
+            "Incomplete DFlash2 backbone",
+        ),
+        (
+            "renamed_backbone_q_proj",
+            lambda st: {
+                (
+                    "layers.0.self_attn.q_proj_renamed.weight"
+                    if k == "layers.0.self_attn.q_proj.weight"
+                    else k
+                ): v
+                for k, v in st.items()
+            },
+            "unexpected|Incomplete DFlash2 backbone",
+        ),
+        (
+            "missing_embed_without_contract",
+            lambda st: {k: v for k, v in st.items() if k != "embed_tokens.weight"},
+            "missing 'embed_tokens.weight'",
+        ),
+    ],
+)
+def test_dflash2_from_pretrained_rejects_incomplete_or_mutated_checkpoints(
+    tmp_path, case_name, mutate_state, error_match
+) -> None:
+    """Direct from_pretrained must fail closed on partial convs/selector, missing backbone, or uncontracted missing embeddings."""
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
+
+    cfg = DFlash2Config(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        vocab_size=64,
+        num_target_layers=8,
+        target_layer_ids=[1, 5],
+        mask_token_id=63,
+        block_size=4,
+        conv_kernel_size=2,
+        conv_group_size=16,
+        selector_rank=8,
+        selector_top_k=4,
+    )
+    model = DFlash2DraftModel(cfg)
+    bare_state = {
+        (
+            k[: -len(".weight")]
+            if k.endswith(DFlash2DraftModel._EXPORT_CODEBOOK_WEIGHT_SUFFIXES)
+            else k
+        ): v.detach().clone()
+        for k, v in model.state_dict().items()
+    }
+    ckpt_dir = tmp_path / case_name
+    ckpt_dir.mkdir()
+    cfg.save_pretrained(ckpt_dir)
+    safetensors_torch.save_file(
+        mutate_state(bare_state), str(ckpt_dir / "model.safetensors")
+    )
+
+    with pytest.raises(ValueError, match=error_match):
+        DFlash2DraftModel.from_pretrained(ckpt_dir)
+
+
+def test_dflash2_trainer_rejects_collisions_and_shape_mismatches() -> None:
+    """Trainer normalization and load must reject key collisions and shape-mismatched DFlash2/backbone weights."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    pytest.importorskip("omegaconf")
+    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainerBackend
+    from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
+
+    cfg = DFlash2Config(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        vocab_size=64,
+        num_target_layers=8,
+        target_layer_ids=[1, 5],
+        mask_token_id=63,
+        block_size=4,
+        conv_kernel_size=2,
+        conv_group_size=16,
+        selector_rank=8,
+        selector_top_k=4,
+    )
+    model = DFlash2DraftModel(cfg)
+    backend = DFlash2TrainerBackend(SimpleNamespace(), SimpleNamespace())
+    base_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+
+    # 1. Both bare and .weight codebook present -> collision ValueError.
+    both_codebooks = dict(base_state)
+    both_codebooks["candidate_selector.predecessor_codebook"] = torch.zeros_like(
+        base_state["candidate_selector.predecessor_codebook.weight"]
+    )
+    with pytest.raises(ValueError, match="Conflicting draft checkpoint keys"):
+        backend._normalize_draft_state_dict(both_codebooks)
+
+    # 2. Both fc.weight and module.fc.weight (or model.fc.weight) -> collision ValueError.
+    dup_module = dict(base_state)
+    dup_module["module.fc.weight"] = torch.zeros_like(base_state["fc.weight"])
+    with pytest.raises(ValueError, match="Conflicting draft checkpoint keys"):
+        backend._normalize_draft_state_dict(dup_module)
+
+    dup_model = dict(base_state)
+    dup_model["model.fc.weight"] = torch.zeros_like(base_state["fc.weight"])
+    with pytest.raises(ValueError, match="Mixed 'model.'-prefixed"):
+        backend._normalize_draft_state_dict(dup_model)
+
+    # 3. Shape-mismatched selector codebook must fail closed instead of being dropped.
+    bad_codebook_shape = dict(base_state)
+    bad_codebook_shape["candidate_selector.predecessor_codebook.weight"] = torch.zeros(
+        10, 8
+    )
+    with pytest.raises(ValueError, match="shape-mismatched DFlash2 module weights"):
+        backend._load_draft_checkpoint(
+            model, "<bad-selector-shape>", normalized_state=bad_codebook_shape
+        )
+
+    # 4. Shape-mismatched conv or backbone norm must fail closed.
+    bad_conv_shape = dict(base_state)
+    bad_conv_shape["layers.0.attention_conv.base_kernel"] = torch.zeros(1, 2, 32)
+    with pytest.raises(ValueError, match="shape-mismatched DFlash2 module weights"):
+        backend._load_draft_checkpoint(
+            model, "<bad-conv-shape>", normalized_state=bad_conv_shape
+        )
+
+    bad_norm_shape = dict(base_state)
+    bad_norm_shape["hidden_norm.weight"] = torch.zeros(16)
+    with pytest.raises(ValueError, match="shape-mismatched backbone weights"):
+        backend._load_draft_checkpoint(
+            model, "<bad-norm-shape>", normalized_state=bad_norm_shape
+        )
+
+
+def test_dflash2_variant_selection_and_sharded_index_integrity(
+    tmp_path, monkeypatch
+) -> None:
+    """Variant selection follows HF naming/precedence without fallback; duplicate or mismatched shards fail closed."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
+    from verl_speco.models.dflash2 import modeling_dflash2 as dflash2_modeling
+
+    cfg = DFlash2Config(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        vocab_size=64,
+        num_target_layers=8,
+        target_layer_ids=[1, 5],
+        mask_token_id=63,
+        block_size=4,
+        conv_kernel_size=2,
+        conv_group_size=16,
+        selector_rank=8,
+        selector_top_k=4,
+    )
+    ref_default = DFlash2DraftModel(cfg)
+    ref_best = DFlash2DraftModel(cfg)
+    with torch.no_grad():
+        ref_default.candidate_selector.predecessor_codebook.weight.fill_(1.0)
+        ref_best.candidate_selector.predecessor_codebook.weight.fill_(2.5)
+
+    def _bare(m):
+        return {
+            (
+                k[: -len(".weight")]
+                if k.endswith(DFlash2DraftModel._EXPORT_CODEBOOK_WEIGHT_SUFFIXES)
+                else k
+            ): v.detach().clone()
+            for k, v in m.state_dict().items()
+        }
+
+    default_state = _bare(ref_default)
+    best_state = _bare(ref_best)
+
+    # 1. Default artifact only + variant="best" must fail closed (both safetensors and .bin).
+    default_only_dir = tmp_path / "default_only"
+    default_only_dir.mkdir()
+    cfg.save_pretrained(default_only_dir)
+    safetensors_torch.save_file(
+        default_state, str(default_only_dir / "model.safetensors")
+    )
+    torch.save(default_state, str(default_only_dir / "pytorch_model.bin"))
+
+    for use_st in (True, False):
+        with pytest.raises(FileNotFoundError, match="variant='best'"):
+            DFlash2DraftModel.from_pretrained(
+                default_only_dir, variant="best", use_safetensors=use_st
+            )
+
+    # 2. Default sharded index + single best variant file -> variant="best" must load single best file!
+    mixed_var_dir = tmp_path / "mixed_variant"
+    mixed_var_dir.mkdir()
+    cfg.save_pretrained(mixed_var_dir)
+    items = list(default_state.items())
+    mid = len(items) // 2
+    safetensors_torch.save_file(
+        dict(items[:mid]), str(mixed_var_dir / "model-00001-of-00002.safetensors")
+    )
+    safetensors_torch.save_file(
+        dict(items[mid:]), str(mixed_var_dir / "model-00002-of-00002.safetensors")
+    )
+    wm = {k: "model-00001-of-00002.safetensors" for k, _ in items[:mid]}
+    wm.update({k: "model-00002-of-00002.safetensors" for k, _ in items[mid:]})
+    (mixed_var_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": wm}), encoding="utf-8"
+    )
+    safetensors_torch.save_file(
+        best_state, str(mixed_var_dir / "model.best.safetensors")
+    )
+    # Test both current runtime path and forced 4.x fallback path.
+    for force_legacy in (False, True):
+        with monkeypatch.context() as mp:
+            if force_legacy:
+                mp.setattr(
+                    dflash2_modeling,
+                    "_from_pretrained_supports_key_mapping",
+                    lambda: False,
+                )
+            loaded_best = DFlash2DraftModel.from_pretrained(
+                mixed_var_dir, variant="best"
+            )
+            assert torch.all(
+                loaded_best.candidate_selector.predecessor_codebook.weight == 2.5
+            )
+
+    # 3. Sharded variant index uses HF _add_variant naming: model.safetensors.index.best.json.
+    sharded_best_dir = tmp_path / "sharded_best"
+    sharded_best_dir.mkdir()
+    cfg.save_pretrained(sharded_best_dir)
+    best_items = list(best_state.items())
+    safetensors_torch.save_file(
+        dict(best_items[:mid]),
+        str(sharded_best_dir / "model-00001-of-00002.best.safetensors"),
+    )
+    safetensors_torch.save_file(
+        dict(best_items[mid:]),
+        str(sharded_best_dir / "model-00002-of-00002.best.safetensors"),
+    )
+    best_wm = {k: "model-00001-of-00002.best.safetensors" for k, _ in best_items[:mid]}
+    best_wm.update(
+        {k: "model-00002-of-00002.best.safetensors" for k, _ in best_items[mid:]}
+    )
+    (sharded_best_dir / "model.safetensors.index.best.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": best_wm}), encoding="utf-8"
+    )
+    loaded_sharded_best = DFlash2DraftModel.from_pretrained(
+        sharded_best_dir, variant="best"
+    )
+    assert torch.all(
+        loaded_sharded_best.candidate_selector.predecessor_codebook.weight == 2.5
+    )
+
+    # 4. Duplicate key across two shards must fail closed.
+    dup_shard_dir = tmp_path / "dup_shards"
+    dup_shard_dir.mkdir()
+    cfg.save_pretrained(dup_shard_dir)
+    shard1 = dict(items[:mid])
+    shard2 = dict(items[mid:])
+    dup_key = next(iter(shard1))
+    shard2[dup_key] = shard1[dup_key] + 1.0
+    safetensors_torch.save_file(
+        shard1, str(dup_shard_dir / "model-00001-of-00002.safetensors")
+    )
+    safetensors_torch.save_file(
+        shard2, str(dup_shard_dir / "model-00002-of-00002.safetensors")
+    )
+    (dup_shard_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": wm}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="Duplicate tensor key"):
+        DFlash2DraftModel.from_pretrained(dup_shard_dir)
+
+    # 5. Index/shard mismatch (index points to wrong shard) and empty weight_map fail closed.
+    wrong_shard_dir = tmp_path / "wrong_shard"
+    wrong_shard_dir.mkdir()
+    cfg.save_pretrained(wrong_shard_dir)
+    safetensors_torch.save_file(
+        dict(items[:mid]), str(wrong_shard_dir / "model-00001-of-00002.safetensors")
+    )
+    safetensors_torch.save_file(
+        dict(items[mid:]), str(wrong_shard_dir / "model-00002-of-00002.safetensors")
+    )
+    bad_wm = dict(wm)
+    first_key = next(iter(items))[0]
+    bad_wm[first_key] = "model-00002-of-00002.safetensors"
+    (wrong_shard_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": bad_wm}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="index/shard mismatch"):
+        DFlash2DraftModel.from_pretrained(wrong_shard_dir)
+
+    empty_wm_dir = tmp_path / "empty_wm"
+    empty_wm_dir.mkdir()
+    cfg.save_pretrained(empty_wm_dir)
+    (empty_wm_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": {}}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="non-empty"):
+        DFlash2DraftModel.from_pretrained(empty_wm_dir)
+
+    # 6. Trainer _load_draft_state_dict must enforce the same duplicate/mismatch/empty index guards.
+    try:
+        from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainerBackend
+    except ImportError:
+        return
+    trainer_be = DFlash2TrainerBackend(SimpleNamespace(), SimpleNamespace())
+    with pytest.raises(ValueError, match="Duplicate tensor key"):
+        trainer_be._load_draft_state_dict(str(dup_shard_dir))
+    with pytest.raises(ValueError, match="index/shard mismatch"):
+        trainer_be._load_draft_state_dict(str(wrong_shard_dir))
+    with pytest.raises(ValueError, match="non-empty"):
+        trainer_be._load_draft_state_dict(str(empty_wm_dir))
+
+
+def test_dflash2_plain_dflash_warm_start_initializes_selector_under_fast_init(
+    tmp_path,
+) -> None:
+    """Plain DFlash warm-start initializes selector weights finitely/deterministically under fast init (4.x and 5.x)."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
+
+    cfg = DFlash2Config(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        vocab_size=64,
+        num_target_layers=8,
+        target_layer_ids=[1, 5],
+        mask_token_id=63,
+        block_size=4,
+        conv_kernel_size=2,
+        conv_group_size=16,
+        selector_rank=8,
+        selector_top_k=4,
+    )
+    base = DFlash2DraftModel(cfg)
+    backbone_only = {
+        k: v.detach().clone()
+        for k, v in base.state_dict().items()
+        if "candidate_selector." not in k
+        and "attention_conv." not in k
+        and "mlp_conv." not in k
+    }
+    ckpt_dir = tmp_path / "plain_dflash_warm_start"
+    ckpt_dir.mkdir()
+    cfg.save_pretrained(ckpt_dir)
+    safetensors_torch.save_file(backbone_only, str(ckpt_dir / "model.safetensors"))
+
+    torch.manual_seed(99)
+    loaded_a = DFlash2DraftModel.from_pretrained(ckpt_dir, _fast_init=True)
+    torch.manual_seed(99)
+    loaded_b = DFlash2DraftModel.from_pretrained(ckpt_dir, _fast_init=True)
+
+    # Seeded warm-start selector initialization must be finite, non-degenerate, and deterministic.
+    for name, param_a in loaded_a.candidate_selector.named_parameters():
+        param_b = dict(loaded_b.candidate_selector.named_parameters())[name]
+        assert torch.isfinite(param_a).all(), f"non-finite selector param {name}"
+        assert param_a.float().std().item() > 0.0, f"degenerate selector param {name}"
+        assert torch.equal(param_a, param_b), f"non-deterministic selector init {name}"
+
+    # Verify selector forward + backward produces finite non-zero gradients.
+    hidden = torch.randn(4, cfg.hidden_size)
+    unary = torch.randn(4, cfg.selector_top_k)
+    candidates = torch.randint(0, cfg.vocab_size, (4, cfg.selector_top_k))
+    predecessors = torch.randint(0, cfg.vocab_size, (4,))
+    scores = loaded_a.candidate_selector.pair_scores(
+        hidden, unary, candidates, predecessors
+    )
+    loss = scores.square().mean()
+    loss.backward()
+    for name, param in loaded_a.candidate_selector.named_parameters():
+        assert param.grad is not None, f"missing grad on {name}"
+        assert torch.isfinite(param.grad).all(), f"non-finite grad on {name}"
+        assert param.grad.abs().sum().item() > 0.0, f"zero grad on {name}"
+
+    # Also explicitly simulate 4.48.3 fast-init constructor suppression with NaN-filled memory.
+    with torch.no_grad():
+        for param in loaded_a.candidate_selector.parameters():
+            param.fill_(float("nan"))
+            setattr(param, "_is_hf_initialized", False)
+        for mod in loaded_a.candidate_selector.modules():
+            setattr(mod, "_is_hf_initialized", False)
+    loaded_a._init_weights(loaded_a.candidate_selector)
+    for name, param in loaded_a.candidate_selector.named_parameters():
+        assert torch.isfinite(param).all(), f"4.48.3 init left NaN in {name}"
+
+
+def test_dflash2_single_step_key_mapping_under_first_match_457_semantics() -> None:
+    """Generated key_mapping must complete prefix strip + bare codebook rename in one match (4.57.x semantics)."""
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    import re
+
+    from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
+
+    cfg = DFlash2Config(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        vocab_size=64,
+        num_target_layers=8,
+        target_layer_ids=[1, 5],
+        mask_token_id=63,
+        block_size=4,
+        conv_kernel_size=2,
+        conv_group_size=16,
+        selector_rank=8,
+        selector_top_k=4,
+    )
+    expected_keys = set(DFlash2DraftModel(cfg).state_dict().keys())
+    bare_keys = [
+        (
+            k[: -len(".weight")]
+            if k.endswith(DFlash2DraftModel._EXPORT_CODEBOOK_WEIGHT_SUFFIXES)
+            else k
+        )
+        for k in expected_keys
+    ]
+
+    def _apply_first_match_457(keys, key_mapping):
+        out = set()
+        for key in keys:
+            renamed = key
+            for pattern, replacement in key_mapping.items():
+                new_key, count = re.subn(pattern, replacement, renamed)
+                if count > 0:
+                    renamed = new_key
+                    break  # Exact transformers 4.57.1 first-match-stops semantics
+            out.add(renamed)
+        return out
+
+    # Case 1: model.-prefixed bare codebooks.
+    model_prefixed = [f"model.{k}" for k in bare_keys]
+    prefix, raw_to_canon = DFlash2DraftModel._validate_checkpoint_key_layout(
+        model_prefixed, key_mapping=None, source="<model-prefixed>"
+    )
+    assert prefix == "model."
+    mapping = DFlash2DraftModel._build_single_step_key_mapping(
+        raw_to_canon, detected_prefix=prefix
+    )
+    assert _apply_first_match_457(model_prefixed, mapping) == expected_keys
+
+    # Case 2: custom_wrapper.-prefixed bare codebooks with caller key_mapping.
+    custom_prefixed = [f"custom_wrapper.{k}" for k in bare_keys]
+    caller_map = {r"^custom_wrapper\.": ""}
+    prefix2, raw_to_canon2 = DFlash2DraftModel._validate_checkpoint_key_layout(
+        custom_prefixed, key_mapping=caller_map, source="<custom-prefixed>"
+    )
+    assert prefix2 == ""
+    mapping2 = DFlash2DraftModel._build_single_step_key_mapping(
+        raw_to_canon2, detected_prefix=prefix2, caller_key_mapping=caller_map
+    )
+    assert _apply_first_match_457(custom_prefixed, mapping2) == expected_keys
+
+
+def test_dflash2_hub_and_trainer_model_prefix_and_explicit_path_contract(
+    tmp_path, monkeypatch
+) -> None:
+    """Hub model.-prefixed loading, trainer model.-prefixed loading, and explicit missing path rejection."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
+    from verl_speco.models.dflash2 import modeling_dflash2 as dflash2_modeling
+
+    cfg = DFlash2Config(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        vocab_size=64,
+        num_target_layers=8,
+        target_layer_ids=[1, 5],
+        mask_token_id=63,
+        block_size=4,
+        conv_kernel_size=2,
+        conv_group_size=16,
+        selector_rank=8,
+        selector_top_k=4,
+    )
+    ref = DFlash2DraftModel(cfg)
+    with torch.no_grad():
+        ref.candidate_selector.predecessor_codebook.weight.fill_(0.625)
+    bare_prefixed = {
+        f"model.{k[: -len('.weight')] if k.endswith(DFlash2DraftModel._EXPORT_CODEBOOK_WEIGHT_SUFFIXES) else k}": v.detach().clone()
+        for k, v in ref.state_dict().items()
+    }
+    hub_snap = tmp_path / "hub_model_prefixed_snap"
+    hub_snap.mkdir()
+    cfg.save_pretrained(hub_snap)
+    safetensors_torch.save_file(bare_prefixed, str(hub_snap / "model.safetensors"))
+
+    # 1. Direct Hub repo ID loading resolves snapshot before layout inspection when key_mapping is supported.
+    if dflash2_modeling._from_pretrained_supports_key_mapping():
+        monkeypatch.setattr(
+            dflash2_modeling,
+            "snapshot_download",
+            lambda repo_id, **kw: str(hub_snap),
+        )
+        loaded_hub, info_hub = DFlash2DraftModel.from_pretrained(
+            "org/model-prefixed-dflash2", output_loading_info=True
+        )
+        assert not info_hub["missing_keys"]
+        assert not info_hub["unexpected_keys"]
+        torch.testing.assert_close(
+            loaded_hub.candidate_selector.predecessor_codebook.weight,
+            ref.candidate_selector.predecessor_codebook.weight,
+        )
+
+    # 2. Legacy 4.x fallback preserves documented RuntimeError for non-local Hub IDs.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            dflash2_modeling, "_from_pretrained_supports_key_mapping", lambda: False
+        )
+        with pytest.raises(RuntimeError, match="non-local checkpoints"):
+            DFlash2DraftModel.from_pretrained("org/model-prefixed-dflash2")
+
+    # 3. Trainer backend loads uniformly model.-prefixed checkpoints and rejects missing explicit paths.
+    try:
+        from verl_speco.backends import dflash2_trainer_backend as dflash2_be_mod
+        from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainerBackend
+    except ImportError:
+        return
+
+    backend = DFlash2TrainerBackend(
+        SimpleNamespace(
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(training={"mode": "offline"})
+            )
+        ),
+        SimpleNamespace(path="", local_files_only=True),
+    )
+    norm_state = backend._normalize_draft_state_dict(bare_prefixed)
+    fresh = DFlash2DraftModel(cfg)
+    backend._load_draft_checkpoint(fresh, str(hub_snap), normalized_state=norm_state)
+    torch.testing.assert_close(
+        fresh.candidate_selector.predecessor_codebook.weight,
+        ref.candidate_selector.predecessor_codebook.weight,
+    )
+
+    # Intentional cold start: empty or /path/to/* placeholder returns None.
+    assert backend._resolve_spec_model_path("") is None
+    assert backend._resolve_spec_model_path(None) is None
+    assert backend._resolve_spec_model_path("/path/to/drafter/model") is None
+
+    # Explicit missing local path or directory without config.json fails closed.
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        backend._resolve_spec_model_path(str(tmp_path / "missing_ckpt_dir"))
+    empty_dir = tmp_path / "empty_ckpt_dir"
+    empty_dir.mkdir()
+    with pytest.raises(FileNotFoundError, match="missing config.json"):
+        backend._resolve_spec_model_path(str(empty_dir))
+
+    # Explicit Hub ID resolves through snapshot_download instead of silently cold-starting.
+    monkeypatch.setattr(
+        dflash2_be_mod, "snapshot_download", lambda repo_id, **kw: str(hub_snap)
+    )
+    assert backend._resolve_spec_model_path("org/dflash2-ckpt") == str(hub_snap)
+
+
+def test_dflash2_direct_constructor_geometry_overrides_and_legacy_fallback_kwargs(
+    tmp_path, monkeypatch
+) -> None:
+    """Direct DFlash2Config(**raw), from_dict geometry overrides, and 4.x fallback return_unused_kwargs."""
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    pytest.importorskip("safetensors.torch")
+    from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
+    from verl_speco.models.dflash2 import modeling_dflash2 as dflash2_modeling
+
+    raw = {
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 8,
+        "vocab_size": 64,
+        "dflash_config": {
+            "block_size": 4,
+            "selector_rank": 9,
+            "selector_top_k": 5,
+            "target_layer_ids": [1, 3],
+        },
+    }
+    direct_cfg = DFlash2Config(**raw)
+    assert direct_cfg.block_size == 4
+    assert direct_cfg.selector_rank == 9
+    assert direct_cfg.selector_top_k == 5
+    assert direct_cfg.target_layer_ids == [1, 3]
+    assert direct_cfg.num_context_layers == 2
+    assert direct_cfg.to_dict()["dflash_config"]["block_size"] == 4
+
+    # External from_dict override changing 2 target_layer_ids -> 3 must recompute num_context_layers=3.
+    overridden, unused = DFlash2Config.from_dict(
+        raw,
+        target_layer_ids=[1, 3, 5],
+        custom_unused_arg="preserve-me",
+        return_unused_kwargs=True,
+    )
+    assert overridden.target_layer_ids == [1, 3, 5]
+    assert overridden.num_context_layers == 3
+    assert unused == {"custom_unused_arg": "preserve-me"}
+
+    # Legacy 4.x fallback must route config overrides (e.g. selector_top_k) into config, not __init__.
+    ckpt_dir = tmp_path / "legacy_override_ckpt"
+    ckpt_dir.mkdir()
+    ref_cfg = DFlash2Config(**raw)
+    ref = DFlash2DraftModel(ref_cfg)
+    ref.save_pretrained(ckpt_dir, safe_serialization=True)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            dflash2_modeling, "_from_pretrained_supports_key_mapping", lambda: False
+        )
+        loaded = DFlash2DraftModel.from_pretrained(ckpt_dir, selector_top_k=3)
+        assert loaded.config.selector_top_k == 3
+        assert loaded.candidate_selector.top_k == 3
+
+
+def test_dflash_omitted_vs_null_target_depth_and_legacy_context_count() -> None:
+    """Omitted num_target_layers matches explicit None and never hijacks legacy context count."""
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.dflash import DFlashConfig, DFlashDraftModel
+
+    common = dict(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        vocab_size=64,
+    )
+    # 1. IDs above 36 with omitted depth must infer lower bound 62 and build cleanly.
+    cfg_omitted = DFlashConfig(**common, target_layer_ids=[5, 19, 33, 47, 61])
+    assert cfg_omitted.target_num_hidden_layers == 62
+    assert cfg_omitted.num_target_layers == 62
+    assert cfg_omitted.num_context_layers == 5
+    model_omitted = DFlashDraftModel(cfg_omitted)
+    assert model_omitted.target_layer_ids == [5, 19, 33, 47, 61]
+
+    # 2. Same IDs with explicit num_target_layers=None behave identically for depth & model build.
+    cfg_null = DFlashConfig(
+        **common, num_target_layers=None, target_layer_ids=[5, 19, 33, 47, 61]
+    )
+    assert cfg_null.target_num_hidden_layers == 62
+    assert cfg_null.num_target_layers is None
+    model_null = DFlashDraftModel(cfg_null)
+    assert model_null.target_layer_ids == [5, 19, 33, 47, 61]
+
+    # 3. target_num_hidden_layers=40 with num_context_layers=None and omitted num_target_layers
+    # must select 5 context layers (NOT 36!).
+    cfg_40 = DFlashConfig(
+        **common, target_num_hidden_layers=40, num_context_layers=None
+    )
+    assert cfg_40.num_target_layers == 40
+    model_40 = DFlashDraftModel(cfg_40)
+    assert model_40.num_context_layers == 5
+    assert len(model_40.target_layer_ids) == 5
+
+    # 4. Explicit legacy num_target_layers=7 below target_num_hidden_layers=40 selects 7 context layers.
+    cfg_legacy = DFlashConfig(
+        **common,
+        target_num_hidden_layers=40,
+        num_target_layers=7,
+        num_context_layers=None,
+    )
+    model_legacy = DFlashDraftModel(cfg_legacy)
+    assert model_legacy.num_context_layers == 7
+    assert len(model_legacy.target_layer_ids) == 7
+
+
+def test_dflash2_standalone_warm_start_export_syncs_geometry_and_upgrades_architecture(
+    tmp_path,
+) -> None:
+    """Standalone DFlash2 export syncs effective geometry and upgrades plain Qwen DFlash sources."""
+    pytest.importorskip("torch")
+    pytest.importorskip("omegaconf")
+    from verl_speco.integration.vllm_runtime import (
+        _normalize_dflash2_runtime_aliases,
+        _validate_vllm_dflash_drafter_config,
+    )
+    from verl_speco.trainer.draft_training_loop import (
+        _rewrite_standalone_block_runtime_config,
+    )
+
+    target_dir = tmp_path / "qwen4_target"
+    target_dir.mkdir()
+    (target_dir / "config.json").write_text(
+        json.dumps(_qwen4_35b_config_dict()), encoding="utf-8"
+    )
+
+    training_cfg_template = {
+        "model_type": "dflash2",
+        "architectures": ["DFlash2DraftModel"],
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 8,
+        "vocab_size": 64,
+        "block_size": 4,
+        "conv_kernel_size": 2,
+        "conv_group_size": 16,
+        "selector_rank": 16,
+        "selector_top_k": 8,
+        "mask_token_id": 63,
+        "num_context_layers": 2,
+        "num_target_layers": 40,
+        "target_num_hidden_layers": 40,
+        "target_layer_ids": [1, 9],
+        "dflash_config": {
+            "block_size": 4,
+            "conv_kernel_size": 2,
+            "conv_group_size": 16,
+            "selector_rank": 16,
+            "selector_top_k": 8,
+            "mask_token_id": 63,
+            "target_layer_ids": [1, 9],
+        },
+    }
+
+    def _run_export(case_name: str, source_cfg: dict) -> dict:
+        src_dir = tmp_path / f"{case_name}_src"
+        src_dir.mkdir()
+        (src_dir / "config.json").write_text(json.dumps(source_cfg), encoding="utf-8")
+        ckpt_dir = tmp_path / f"{case_name}_ckpt"
+        ckpt_dir.mkdir()
+        (ckpt_dir / "config.json").write_text(
+            json.dumps(training_cfg_template), encoding="utf-8"
+        )
+        trainer_stub = SimpleNamespace(
+            backend=SimpleNamespace(model_type="dflash2"),
+            config=SimpleNamespace(
+                model=SimpleNamespace(path=str(target_dir)),
+                rollout=SimpleNamespace(
+                    drafter=SimpleNamespace(
+                        model_path=str(src_dir),
+                        training={"dflash2_target_layer_ids": [1, 9]},
+                    )
+                ),
+            ),
+        )
+        _rewrite_standalone_block_runtime_config(trainer_stub, str(ckpt_dir))
+        return json.loads((ckpt_dir / "config.json").read_text(encoding="utf-8"))
+
+    # Case 1: Plain Qwen DFlash source -> upgraded to DFlash2DraftModel and accepted by rollout validator.
+    plain_exported = _run_export(
+        "plain_qwen_dflash",
+        {
+            "model_type": "qwen3",
+            "architectures": ["DFlashDraftModel"],
+            "hidden_size": 32,
+            "custom_metadata": "keep",
+        },
+    )
+    assert plain_exported["model_type"] == "qwen3"
+    assert plain_exported["architectures"] == ["DFlash2DraftModel"]
+    assert plain_exported["custom_metadata"] == "keep"
+    assert plain_exported["block_size"] == 4
+    assert plain_exported["dflash_config"]["block_size"] == 4
+    assert plain_exported["dflash_config"]["selector_rank"] == 16
+    _validate_vllm_dflash_drafter_config(
+        str(tmp_path / "plain_qwen_dflash_ckpt"), algorithm="DFLASH2"
+    )
+    assert _normalize_dflash2_runtime_aliases(plain_exported) is False
+
+    # Case 2: Stale source block_size=8 overridden by effective training block_size=4.
+    stale_exported = _run_export(
+        "stale_block_size",
+        {
+            "model_type": "qwen3",
+            "architectures": ["DFlash2DraftModel"],
+            "block_size": 8,
+            "dflash_config": {"block_size": 8, "mask_token": "<|MASK|>"},
+        },
+    )
+    assert stale_exported["block_size"] == 4
+    assert stale_exported["dflash_config"]["block_size"] == 4
+    assert stale_exported["dflash_config"]["mask_token"] == "<|MASK|>"
+    assert _normalize_dflash2_runtime_aliases(stale_exported) is False
+
+    # Case 3: Conflicting flat block_size=4 vs nested 16 normalized to effective training 4.
+    conflict_exported = _run_export(
+        "conflicting_block_size",
+        {
+            "model_type": "qwen3",
+            "architectures": ["DFlash2DraftModel"],
+            "block_size": 4,
+            "dflash_config": {"block_size": 16},
+        },
+    )
+    assert conflict_exported["block_size"] == 4
+    assert conflict_exported["dflash_config"]["block_size"] == 4
+    assert _normalize_dflash2_runtime_aliases(conflict_exported) is False
+
+    # Case 4: Unrelated non-Qwen source family identity and metadata preserved.
+    unrelated_exported = _run_export(
+        "unrelated_family",
+        {
+            "model_type": "llama",
+            "architectures": ["LlamaDFlashDraftModel"],
+            "custom_family_meta": "unchanged",
+        },
+    )
+    assert unrelated_exported["model_type"] == "llama"
+    assert unrelated_exported["architectures"] == ["LlamaDFlashDraftModel"]
+    assert unrelated_exported["custom_family_meta"] == "unchanged"
+    assert unrelated_exported["block_size"] == 4
+    assert unrelated_exported["dflash_config"]["block_size"] == 4

@@ -4238,6 +4238,41 @@ def _rewrite_standalone_block_runtime_config(
         # architecture expected by vLLM and SGLang.
         runtime_config["model_type"] = "qwen3"
         runtime_config["architectures"] = ["DFlash2DraftModel"]
+    elif (
+        source_runtime_config is not None
+        and backend_type == "dflash2"
+        and runtime_config.get("speculators_config") is None
+    ):
+        # When warm-starting DFlash2 from a recognized plain Qwen DFlash
+        # checkpoint, upgrade the exported architecture to DFlash2DraftModel so
+        # vLLM/SGLang dispatch to the DFlash2 conv+selector draft class instead
+        # of rejecting or silently dropping the new modules, while preserving
+        # unrelated source-family identities and metadata untouched.
+        raw_archs = runtime_config.get("architectures") or []
+        arch_list = [raw_archs] if isinstance(raw_archs, str) else list(raw_archs)
+        raw_model_type = runtime_config.get("model_type")
+        norm_model_type = (
+            str(raw_model_type).strip().lower() if raw_model_type is not None else None
+        )
+        if (
+            arch_list
+            and set(arch_list).issubset(
+                {
+                    "DFlashDraftModel",
+                    "DFlashForCausalLM",
+                    "Qwen3DFlashModel",
+                    "Qwen3DFlashForCausalLM",
+                }
+            )
+            and (
+                norm_model_type is None
+                or norm_model_type in {"dflash", "dflash2"}
+                or norm_model_type.startswith("qwen")
+            )
+        ):
+            runtime_config["architectures"] = ["DFlash2DraftModel"]
+            if norm_model_type in {"dflash", "dflash2"}:
+                runtime_config["model_type"] = "qwen3"
 
     if backend_type == "lilicorr":
         # Match the released checkpoint layout: ``model_type`` stays a target
@@ -4282,6 +4317,23 @@ def _rewrite_standalone_block_runtime_config(
             if key in effective_config:
                 runtime_config[key] = deepcopy(effective_config[key])
                 variant_config[key] = deepcopy(effective_config[key])
+    elif backend_type == "dflash2":
+        # Saved DFlash2 weights match the effective training geometry (e.g.
+        # pinned block_size, conv/selector hyperparameters, target_layer_ids,
+        # mask_token_id). Overwrite both flat and nested dflash_config fields so
+        # stale or conflicting source aliases never survive export.
+        effective_config = {
+            **(
+                training_dflash_config
+                if isinstance(training_dflash_config, dict)
+                else {}
+            ),
+            **training_config,
+        }
+        for key in variant_alias_keys:
+            if key in effective_config and effective_config[key] is not None:
+                runtime_config[key] = deepcopy(effective_config[key])
+                dflash_config[key] = deepcopy(effective_config[key])
     else:
         _fill_if_missing(variant_config, training_config, variant_alias_keys)
     if backend_type == "domino":

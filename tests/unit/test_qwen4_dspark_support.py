@@ -3068,7 +3068,7 @@ def test_r3_closure_snapshot_depth_precedence_missing_weight_map_and_chained_key
         algorithm="DSPARK",
         vllm_aux_hidden_state_layer_ids=(1, 9, 17, 25, 33),
         target_layer_ids=(0, 8, 16, 24, 32),
-        vllm_endpoints=("http://10.0.0.2:8000/v1",),
+        vllm_endpoints=("http://192.0.2.1:8000/v1",),
         run_id="r3_remote_strict",
     )
     with pytest.raises(ValueError, match="Cannot determine target num_hidden_layers"):
