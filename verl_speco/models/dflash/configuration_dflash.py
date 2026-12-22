@@ -164,6 +164,9 @@ class DFlashConfig(PretrainedConfig):
         self.target_hidden_size = (
             hidden_size if target_hidden_size is None else target_hidden_size
         )
+        target_depth_inferred = (
+            target_num_hidden_layers is None and explicit_num_target_layers is None
+        )
         if target_num_hidden_layers is not None:
             self.target_num_hidden_layers = int(target_num_hidden_layers)
         elif explicit_num_target_layers is not None:
@@ -200,6 +203,7 @@ class DFlashConfig(PretrainedConfig):
             )
         else:
             self.num_target_layers = self.target_num_hidden_layers
+        super().__setattr__("_target_depth_inferred", target_depth_inferred)
         self.target_layer_ids = target_layer_ids
         self.mask_token_id = mask_token_id
         self.sliding_window = (
@@ -225,10 +229,20 @@ class DFlashConfig(PretrainedConfig):
         super().__setattr__(name, value)
         if name == "num_context_layers" and value is not None:
             super().__setattr__("_num_context_layers_explicit", True)
+        elif (
+            name in ("target_num_hidden_layers", "num_target_layers")
+            and value is not None
+            and not isinstance(value, _UnsetType)
+        ):
+            super().__setattr__("_target_depth_inferred", False)
 
     def to_dict(self):
         output = super().to_dict()
         output.pop("_num_context_layers_explicit", None)
+        target_depth_inferred = bool(output.pop("_target_depth_inferred", False))
+        if target_depth_inferred:
+            output["target_num_hidden_layers"] = None
+            output["num_target_layers"] = None
         return output
 
     @classmethod

@@ -2384,12 +2384,46 @@ def test_dflash2_variant_selection_and_sharded_index_integrity(
     with pytest.raises((ValueError, RuntimeError, KeyError)):
         DFlash2DraftModel.from_pretrained(missing_tensor_dir)
 
-    # 4. Trainer _load_draft_state_dict enforces duplicate-shard, index/shard mismatch,
-    #    empty weight_map, and duplicate JSON object keys (P1-2) fail-closed guards.
-    try:
-        from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainerBackend
-    except ImportError:
-        return
+
+def test_dflash2_trainer_sharded_index_integrity(tmp_path) -> None:
+    """Trainer _load_draft_state_dict enforces duplicate-shard, index mismatch, empty, and duplicate JSON key guards."""
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    pytest.importorskip("verl")
+    pytest.importorskip("omegaconf")
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainerBackend
+    from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
+
+    cfg = DFlash2Config(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        vocab_size=64,
+        num_target_layers=8,
+        target_layer_ids=[1, 5],
+        mask_token_id=63,
+        block_size=4,
+        conv_kernel_size=2,
+        conv_group_size=16,
+        selector_rank=8,
+        selector_top_k=4,
+    )
+    items = [
+        (
+            k[: -len(".weight")]
+            if k.endswith(DFlash2DraftModel._EXPORT_CODEBOOK_WEIGHT_SUFFIXES)
+            else k,
+            v.detach().clone(),
+        )
+        for k, v in DFlash2DraftModel(cfg).state_dict().items()
+    ]
+    mid = len(items) // 2
+    wm = {k: "model-00001-of-00002.safetensors" for k, _ in items[:mid]}
+    wm.update({k: "model-00002-of-00002.safetensors" for k, _ in items[mid:]})
     trainer_be = DFlash2TrainerBackend(SimpleNamespace(), SimpleNamespace())
 
     dup_shard_dir = tmp_path / "dup_shards"
@@ -2612,7 +2646,11 @@ def test_dflash2_trainer_model_prefix_and_explicit_path_contract(
     """Trainer loads uniformly model.-prefixed checkpoints and resolves/validates explicit paths."""
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")
+    pytest.importorskip("verl")
+    pytest.importorskip("omegaconf")
     safetensors_torch = pytest.importorskip("safetensors.torch")
+    from verl_speco.backends import dflash2_trainer_backend as dflash2_be_mod
+    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainerBackend
     from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
 
     cfg = DFlash2Config(
@@ -2643,12 +2681,6 @@ def test_dflash2_trainer_model_prefix_and_explicit_path_contract(
     hub_snap.mkdir()
     cfg.save_pretrained(hub_snap)
     safetensors_torch.save_file(bare_prefixed, str(hub_snap / "model.safetensors"))
-
-    try:
-        from verl_speco.backends import dflash2_trainer_backend as dflash2_be_mod
-        from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainerBackend
-    except ImportError:
-        return
 
     backend = DFlash2TrainerBackend(
         SimpleNamespace(
@@ -2768,6 +2800,69 @@ def test_dflash2_direct_constructor_geometry_and_nested_replacement_overrides(
     assert auth_replaced.num_context_layers == 3
     assert DFlash2DraftModel(auth_replaced).target_layer_ids == [1, 3, 5]
 
+    # R4 P1-1: explicit target depth that happens to equal max(old_ids) + 1 (e.g. 40 with [1, 39])
+    # must NEVER be overwritten or dropped when replacing target_layer_ids across all 8 combinations.
+    from verl_speco.models.dflash.modeling_dflash import validate_target_layer_ids
+
+    base_geom = {
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 8,
+        "vocab_size": 64,
+    }
+    for depth_key in ("num_target_layers", "target_num_hidden_layers"):
+        for location in ("flat", "nested"):
+            if location == "flat":
+                src_dict = {
+                    **base_geom,
+                    depth_key: 40,
+                    "target_layer_ids": [1, 39],
+                }
+            else:
+                src_dict = {
+                    **base_geom,
+                    "dflash_config": {
+                        depth_key: 40,
+                        "target_layer_ids": [1, 39],
+                    },
+                }
+            expanded = DFlash2Config.from_dict(src_dict, target_layer_ids=[1, 40])
+            assert expanded.target_num_hidden_layers == 40, (depth_key, location)
+            with pytest.raises(ValueError, match="target_layer_ids"):
+                validate_target_layer_ids(
+                    expanded.target_layer_ids, expanded.target_num_hidden_layers
+                )
+            with pytest.raises(ValueError, match="target_layer_ids"):
+                DFlash2DraftModel(expanded)
+
+            shrunk = DFlash2Config.from_dict(src_dict, target_layer_ids=[1, 20])
+            assert shrunk.target_num_hidden_layers == 40, (depth_key, location)
+            assert DFlash2DraftModel(shrunk).target_layer_ids == [1, 20]
+
+    # Serialized explicit depth=40 with [1, 39] also preserves 40 across kwarg & dflash_config overrides.
+    explicit_boundary = DFlash2Config(
+        **base_geom, num_target_layers=40, target_layer_ids=[1, 39]
+    )
+    explicit_serialized = explicit_boundary.to_dict()
+    assert explicit_serialized["num_target_layers"] == 40
+    assert explicit_serialized["target_num_hidden_layers"] == 40
+    explicit_expanded = DFlash2Config.from_dict(
+        explicit_serialized, target_layer_ids=[1, 40]
+    )
+    assert explicit_expanded.target_num_hidden_layers == 40
+    with pytest.raises(ValueError, match="target_layer_ids"):
+        DFlash2DraftModel(explicit_expanded)
+    explicit_shrunk = DFlash2Config.from_dict(
+        explicit_serialized,
+        dflash_config={"block_size": 12, "target_layer_ids": [1, 20]},
+    )
+    assert explicit_shrunk.target_num_hidden_layers == 40
+    assert explicit_shrunk.block_size == 12
+    assert DFlash2DraftModel(explicit_shrunk).target_layer_ids == [1, 20]
+
     # Explicit top-level kwarg alongside replacement dflash_config still wins.
     both_override = DFlash2Config.from_dict(
         raw,
@@ -2869,12 +2964,25 @@ def test_dflash_omitted_vs_null_target_depth_and_legacy_context_count() -> None:
     assert model_legacy_null.num_context_layers == 7
     assert len(model_legacy_null.target_layer_ids) == 7
 
-    try:
-        import torch
-        from verl_speco.backends.dflash_trainer_backend import DFlashTrainerBackend
-    except ImportError:
-        return
 
+def test_dflash_trainer_normalizes_legacy_omitted_and_null_context_layers() -> None:
+    """R4 P2: trainer normalizes omitted and explicit None legacy num_context_layers identically."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    pytest.importorskip("verl")
+    pytest.importorskip("omegaconf")
+    from verl_speco.backends.dflash_trainer_backend import DFlashTrainerBackend
+    from verl_speco.models.dflash import DFlashConfig
+
+    common = dict(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        vocab_size=64,
+    )
     be = DFlashTrainerBackend(
         SimpleNamespace(rollout=SimpleNamespace(drafter=SimpleNamespace(training={}))),
         SimpleNamespace(path="/unused"),
