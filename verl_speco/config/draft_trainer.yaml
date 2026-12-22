@@ -90,7 +90,7 @@ actor_rollout_ref:
         prepare_trust_remote_code: false
         prepare_token_config: {}
         save_interval_steps: 100
-        # Save on the last global batch of every N epochs; 0 disables.
+        # Save every N epochs; set save_interval_steps=0 to enable. 0 disables.
         save_interval_epochs: 0
         # Separate trainable-parameter export; zero disables, never a resume checkpoint.
         trainable_snapshot_interval_steps: 0

@@ -1212,6 +1212,10 @@ async def _run_standalone_draft_training_async(
         raise ValueError("save_interval_epochs must be a non-negative integer")
     if save_interval_epochs and training_cfg.get("num_epochs") is None:
         raise ValueError("save_interval_epochs requires num_epochs")
+    if save_interval_epochs and save_interval > 0:
+        raise ValueError(
+            "save_interval_epochs and save_interval_steps cannot both be enabled"
+        )
     snapshot_interval = training_cfg.get("trainable_snapshot_interval_steps", 0)
     snapshot_max_bytes = training_cfg.get("trainable_snapshot_max_bytes", 0)
     if type(snapshot_interval) is not int or snapshot_interval < 0:
@@ -1226,6 +1230,8 @@ async def _run_standalone_draft_training_async(
         training_cfg.get("token_metrics_interval_steps", 50)
     )
     successful_steps = 0
+    run_failed_samples = 0
+    run_valid_samples = 0
     initial_optimizer_step = 0
     optimizer_step = 0
     attempted_batches = 0
@@ -1279,12 +1285,18 @@ async def _run_standalone_draft_training_async(
             rank,
             time.perf_counter() - stage_started,
         )
-        if training_cfg.get("_epoch_pipeline") and not _all_ranks_true(
-            int(getattr(trainer.model_config, "block_size", 16))
-            == epoch_pipeline.planner.config.alignment,
-            trainer.runtime_device,
-        ):
-            raise ValueError("Epoch planner and Consumer block alignment differ")
+        if training_cfg.get("_epoch_pipeline"):
+            actual_block_size = getattr(trainer.model_config, "block_size", 16)
+            algorithm = str(drafter_cfg.get("speculative_algorithm", "")).lower()
+            if algorithm in {"dspark", "dsv4_dspark", "dflash2"}:
+                configured_block_size = training_cfg.get(f"{algorithm}_block_size")
+                if configured_block_size is not None:
+                    actual_block_size = configured_block_size
+            if not _all_ranks_true(
+                int(actual_block_size) == epoch_pipeline.planner.config.alignment,
+                trainer.runtime_device,
+            ):
+                raise ValueError("Epoch planner and Consumer block alignment differ")
         initial_optimizer_step = int(trainer.optimizer_steps_total)
         optimizer_step = initial_optimizer_step
         last_saved_step = optimizer_step
@@ -2030,14 +2042,25 @@ async def _run_standalone_draft_training_async(
             if feature_store_type == "ray_reference":
                 step_metrics["perf/commit_gate_wait_time"] = commit_gate_seconds
             if feature_store_type == "ray_reference":
-                failed_samples = torch.tensor(
-                    batch.get("_speco_failed_samples", 0),
+                sample_counts = torch.tensor(
+                    [
+                        batch.get("_speco_failed_samples", 0),
+                        batch.get("_speco_token_counts", {}).get("samples", 0),
+                    ],
                     dtype=torch.int64,
                     device=trainer.runtime_device,
                 )
                 if world_size > 1:
-                    dist.all_reduce(failed_samples, op=dist.ReduceOp.SUM)
-                step_metrics["data/failed_samples"] = float(failed_samples.item())
+                    dist.all_reduce(sample_counts, op=dist.ReduceOp.SUM)
+                failed_samples, valid_samples = sample_counts.tolist()
+                run_failed_samples += failed_samples
+                run_valid_samples += valid_samples
+                step_metrics["data/failed_samples"] = float(failed_samples)
+                step_metrics["data/run_valid_samples"] = float(run_valid_samples)
+                step_metrics["data/run_failed_samples"] = float(run_failed_samples)
+                step_metrics["data/run_failed_fraction"] = run_failed_samples / max(
+                    1, run_failed_samples + run_valid_samples
+                )
                 step_metrics.update(
                     token_window.update(
                         batch.get("_speco_token_counts"),
@@ -2217,7 +2240,7 @@ async def _run_standalone_draft_training_async(
                 epoch=epoch_progress["epoch"]
                 if save_interval_epochs
                 and epoch_progress is not None
-                and epoch_checkpoint_due(save_interval_epochs, epoch_progress)
+                and epoch_checkpoint_due(1, epoch_progress)
                 else None,
             )
             if rank == 0:

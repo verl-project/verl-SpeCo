@@ -9,9 +9,16 @@ def resolve_dflash2_block_size(training, checkpoint_block_size=8):
     return int(checkpoint_block_size if value is None else value)
 
 
+def resolve_prepare_block_size(algorithm, block_size=None):
+    defaults = {"DSPARK": 7, "DSV4_DSPARK": 6, "DFLASH2": 8}
+    return int(
+        defaults.get(algorithm.upper(), 16) if block_size is None else block_size
+    )
+
+
 def normalize_prepare_options(options=None, *, algorithm="DSPARK", block_size=None):
     algorithm = algorithm.upper()
-    block = int(block_size or (8 if algorithm == "DFLASH2" else 16))
+    block = resolve_prepare_block_size(algorithm, block_size)
     response_rows = (
         2
         if algorithm in {"DSPARK", "DSV4_DSPARK"}

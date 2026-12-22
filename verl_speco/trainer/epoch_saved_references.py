@@ -29,13 +29,6 @@ class SavedEpochReferences:
 
     def __call__(self, sample, epoch):
         path = self.root / sample["path"]
-        if "feature_size" in sample:
-            stat = path.stat()
-            if (
-                stat.st_size != sample["feature_size"]
-                or stat.st_mtime_ns != sample["feature_mtime_ns"]
-            ):
-                raise ValueError("Saved hidden feature changed after preparation")
         request = self.read_request(sample)
         meta = SampleMetadata(
             PROTOCOL_SCHEMA_VERSION,

@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 import math
 import time
+import errno
 from concurrent.futures import Executor
 from dataclasses import asdict
 from functools import partial
@@ -1187,13 +1188,23 @@ def _prepare_chunk(tag, **options):
 def _recover_epoch_read(tag, operation):
     if "epoch_context_limit" not in tag or tag.get("sample_unavailable"):
         return operation()
-    from safetensors import SafetensorError
-
     retries = int(tag.get("epoch_feature_recovery", {}).get("retries", 2))
     for attempt in range(retries + 1):
         try:
             return operation()
-        except (OSError, ValueError, RuntimeError, SafetensorError) as exc:
+        except OSError as exc:
+            if not isinstance(
+                exc, (TimeoutError, ConnectionError, InterruptedError, BlockingIOError)
+            ) and exc.errno not in {
+                errno.EAGAIN,
+                errno.EINTR,
+                errno.ETIMEDOUT,
+                errno.ESTALE,
+                errno.ECONNRESET,
+                errno.ECONNABORTED,
+                errno.ECONNREFUSED,
+            }:
+                raise
             logger.warning(
                 "Epoch capture read failed sample_id=%s sequence_no=%s attempt=%s/%s error=%s",
                 tag.get("sample_id"),

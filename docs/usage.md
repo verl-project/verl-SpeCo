@@ -1014,6 +1014,13 @@ again. When `PREPARED_METADATA` explicitly selects prepared data, its saved
 token window and filters remain authoritative. Online training still checks
 tokenizer/template compatibility.
 
+The prepared directory and its source data can be moved to new paths. For
+offline data, preserve the manifest and the feature filenames; feature file
+modification times do not affect reuse. Set `TRAIN_FILE` and either
+`PREPARED_METADATA` or `prepared_cache_dir` to the new locations. Hidden tensor
+contents are not hashed during preparation; token alignment and feature
+contracts are checked when features are consumed.
+
 `max_packed_tokens` is a separate batch budget. If a prepared sample exceeds it,
 training uses the largest right-truncated context prefix that fits after block
 alignment. Prefer preparing with a suitable per-sample limit so that truncating
@@ -1025,8 +1032,9 @@ If too few samples remain to fill every training rank, startup reports an error.
 #### Epoch checkpoints and resume
 
 With `SAVE_INTERVAL_EPOCHS=1`, completed epoch checkpoints are named `epoch1`,
-`epoch2`, and so on. Checkpoints triggered mid-epoch by `SAVE_INTERVAL_STEPS`
-retain the `draft_step_<step>` names. Keep the entire checkpoint directory,
+`epoch2`, and so on. Epoch and step save intervals cannot both be enabled; set
+`SAVE_INTERVAL_STEPS=0` when using epoch-based saves. Step-based saves use
+`draft_step_<step>` names. Keep the entire checkpoint directory,
 including optimizer state and standalone resume metadata.
 
 Resume through the same wrapper:

@@ -3,15 +3,14 @@
 from types import SimpleNamespace
 
 import pytest
+import torch
 from safetensors.torch import load_file, save_file
 from test_standalone_batch_prepare import _contract, _sample
 
 from verl_speco.trainer.standalone_batch_prepare import prepare_standalone_cpu_batch
 
 
-def test_partial_failures_accumulate_across_batches_and_success_resets(tmp_path):
-    from pathlib import Path
-
+def test_partial_failures_accumulate_across_batches_and_success_resets(tmp_path, monkeypatch):
     from verl_speco.producer.hidden_states_store import FileHiddenStatesStore
     from verl_speco.trainer.reference_batch_prefetch import _update_epoch_read_failures
     from verl_speco.trainer.standalone_data import ReadyEntry
@@ -19,11 +18,16 @@ def test_partial_failures_accumulate_across_batches_and_success_resets(tmp_path)
     contract = _contract()
     good, _ = _sample(tmp_path, contract, length=6, index=0)
     bad, _ = _sample(tmp_path, contract, length=6, index=1)
-    Path(bad["hidden_states_path"]).unlink()
     for tag in (good, bad):
         tag["epoch_context_limit"] = 6
         tag["epoch_feature_recovery"] = {"retries": 0, "max_consecutive_failures": 3}
     store = FileHiddenStatesStore()
+    load = store.load
+    def fail_bad(reference, **kwargs):
+        if reference == bad["hidden_states_path"]:
+            raise TimeoutError("temporary read failure")
+        return load(reference, **kwargs)
+    monkeypatch.setattr(store, "load", fail_bad)
 
     def prepare(tags):
         return prepare_standalone_cpu_batch(
@@ -34,6 +38,15 @@ def test_partial_failures_accumulate_across_batches_and_success_resets(tmp_path)
     entries = [ReadyEntry(str(i), tag) for i, tag in enumerate((good, bad))]
     partial = prepare([good, bad])
     assert partial["_speco_failed_samples"] == partial["_speco_read_failures"] == 1
+    good_batch = prepare([good])
+    for key in ("input_ids", "hidden_states", "loss_mask", "position_ids"):
+        torch.testing.assert_close(partial[key], good_batch[key])
+    empty = prepare_standalone_cpu_batch(
+        [bad], contract, pin_memory=False, hidden_states_store=store,
+        defer_epoch_breaker=True, target_hidden_size=2,
+    )
+    assert empty["_speco_token_counts"]["samples"] == 0
+    assert not empty["loss_mask"].any()
     count = _update_epoch_read_failures(0, partial, entries)
     count = _update_epoch_read_failures(count, prepare([good, bad]), entries)
     with pytest.raises(RuntimeError, match="consecutive failure limit"):
@@ -62,7 +75,7 @@ def test_partial_failures_accumulate_across_batches_and_success_resets(tmp_path)
 
 @pytest.mark.parametrize("damage", ["missing", "tokens", "nan", "shape"])
 @pytest.mark.parametrize("streaming", [False, True])
-def test_consumer_excludes_exhausted_capture_and_zeroes_empty_batch(
+def test_consumer_rejects_invalid_capture_without_skipping(
     tmp_path, monkeypatch, streaming, damage
 ):
     from transformers import AutoConfig
@@ -89,35 +102,21 @@ def test_consumer_excludes_exhausted_capture_and_zeroes_empty_batch(
     for tag in (good, bad):
         tag["epoch_context_limit"] = 6
         tag["epoch_feature_recovery"] = {"retries": 2, "max_consecutive_failures": 20}
-    batch = prepare_standalone_cpu_batch(
-        [good, bad], contract, pin_memory=False, streaming=streaming
-    )
-    assert batch["_speco_failed_samples"] == 1
-    assert batch["_speco_token_counts"]["samples"] == 1
-    assert int(batch["loss_mask"].sum()) == 5
-    empty = prepare_standalone_cpu_batch(
-        [bad], contract, pin_memory=False, streaming=streaming, target_hidden_size=2
-    )
-    assert empty["_speco_token_counts"]["samples"] == 0
-    assert not empty["loss_mask"].any()
-    bad["epoch_feature_recovery"]["max_consecutive_failures"] = 1
-    with pytest.raises(RuntimeError, match="consecutive failure limit"):
-        prepare_standalone_cpu_batch([bad], contract, pin_memory=False)
+    with pytest.raises((FileNotFoundError, ValueError, RuntimeError)):
+        prepare_standalone_cpu_batch([good, bad], contract, pin_memory=False, streaming=streaming)
 
 
-def test_consumer_recovers_missing_first_header_before_packing(tmp_path):
+def test_consumer_rejects_missing_first_header_before_packing(tmp_path):
     contract = _contract()
     bad, _ = _sample(tmp_path, contract, length=6, index=0)
     good, _ = _sample(tmp_path, contract, length=6, index=1)
     __import__("pathlib").Path(bad["hidden_states_path"]).unlink()
     for tag in (bad, good):
         tag["epoch_context_limit"] = 6
-    batch = prepare_standalone_cpu_batch(
-        [bad, good], contract, pin_memory=False, streaming=True, max_output_bytes=100000
-    )
-    assert batch["_speco_failed_samples"] == 1
-    assert batch["_speco_token_counts"]["samples"] == 1
-    assert int(batch["loss_mask"].sum()) == 5
+    with pytest.raises(FileNotFoundError):
+        prepare_standalone_cpu_batch(
+            [bad, good], contract, pin_memory=False, streaming=True, max_output_bytes=100000
+        )
 
 
 def test_remote_read_retry_gets_a_fresh_deadline(tmp_path, monkeypatch):
@@ -164,3 +163,17 @@ def test_remote_read_retry_gets_a_fresh_deadline(tmp_path, monkeypatch):
     assert all(value > 0 for value in calls)
     assert batch["_speco_token_counts"]["samples"] == 1
     assert not batch["_speco_failed_samples"]
+
+
+@pytest.mark.parametrize("error", [ValueError("bad shape"), RuntimeError("bad dtype"), FileNotFoundError("missing")])
+def test_nontransient_read_error_is_not_retried(error):
+    from verl_speco.trainer.standalone_batch_prepare import _recover_epoch_read
+
+    calls = []
+    def read():
+        calls.append(1)
+        raise error
+    with pytest.raises(type(error)) as caught:
+        _recover_epoch_read({"epoch_context_limit": 4}, read)
+    assert caught.value is error
+    assert len(calls) == 1

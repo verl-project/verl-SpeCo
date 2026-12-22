@@ -18,6 +18,7 @@ import hashlib
 import json
 import multiprocessing
 import os
+import stat
 import tempfile
 import time
 from collections import deque
@@ -45,8 +46,8 @@ def _progress(iterable, *, desc, total=None, unit="sample", weight=None):
             bar.update(weight(item) if weight is not None else 1)
 
 
-def _input_record_count(source):
-    """Count without tokenization; use Parquet footer counts when available."""
+def _scan_online_source(source):
+    """Fingerprint the source and obtain a progress total in one pass."""
     from verl_speco.producer.input_reader import (
         DEFAULT_MAX_JSON_ARRAY_BYTES,
         _load_json_array,
@@ -57,20 +58,24 @@ def _input_record_count(source):
     if kind == "parquet":
         from pyarrow.parquet import ParquetFile
 
-        return ParquetFile(source).metadata.num_rows
+        return _file_digest(source), ParquetFile(source).metadata.num_rows
     if kind == "json_array":
-        return len(_load_json_array(source, DEFAULT_MAX_JSON_ARRAY_BYTES))
-    with source.open("rb") as stream:
-        return sum(
-            bool(line.strip())
-            for line in _progress(
-                stream,
-                desc="Count input records",
-                total=source.stat().st_size,
-                unit="B",
-                weight=len,
-            )
+        return _file_digest(source), len(
+            _load_json_array(source, DEFAULT_MAX_JSON_ARRAY_BYTES)
         )
+    digest = hashlib.sha256()
+    count = 0
+    with source.open("rb") as stream:
+        for line in _progress(
+            stream,
+            desc="Scan input records",
+            total=source.stat().st_size,
+            unit="B",
+            weight=len,
+        ):
+            digest.update(line)
+            count += bool(line.strip())
+    return digest.hexdigest(), count
 
 
 def _digest(value):
@@ -94,6 +99,10 @@ class _SampleWriter:
         self.samples = (directory / "samples.jsonl").open("wb")
         self.index = (directory / "index.jsonl").open("wb")
         self.count = 0
+        self.hashes = {
+            "samples.jsonl": hashlib.sha256(),
+            "index.jsonl": hashlib.sha256(),
+        }
         self.totals = {"context_length": 0, "supervised_tokens": 0}
 
     def append(self, sample):
@@ -110,11 +119,12 @@ class _SampleWriter:
             record_sha256=hashlib.sha256(payload).hexdigest(),
         )
         self.samples.write(payload)
-        self.index.write(
-            (
-                json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n"
-            ).encode("utf-8")
-        )
+        index_payload = (
+            json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+        self.index.write(index_payload)
+        self.hashes["samples.jsonl"].update(payload)
+        self.hashes["index.jsonl"].update(index_payload)
         self.count += 1
         for key in self.totals:
             self.totals[key] += sample[key]
@@ -273,7 +283,7 @@ def build_online_index(
     config.setdefault("preserve_prompt_context", True)
     config.setdefault("response_feature_budget", True)
     tokenizer_identity = tokenizer_fingerprint(tokenizer)
-    before = _file_digest(source)
+    before, total = _scan_online_source(source)
     samples, seen = sample_writer if sample_writer is not None else [], set()
 
     def records():
@@ -303,9 +313,7 @@ def build_online_index(
     )
     samples.extend(
         sample
-        for sample in _progress(
-            prepared, desc="Prepare online data", total=_input_record_count(source)
-        )
+        for sample in _progress(prepared, desc="Prepare online data", total=total)
         if sample is not None
     )
     if not samples:
@@ -405,11 +413,10 @@ def build_index(dataset, *, sample_writer=None, token_config=None):
     ):
         raise ValueError("Expected standalone_raw_hidden schema_version=1")
     manifest_hash = hashlib.sha256()
-    samples, seen, contract, files = (
+    samples, seen, contract = (
         sample_writer if sample_writer is not None else [],
         set(),
         None,
-        [],
     )
     with (root / "manifest.jsonl").open("rb") as stream:
         for line_no, line in _progress(
@@ -440,7 +447,13 @@ def build_index(dataset, *, sample_writer=None, token_config=None):
             ):
                 raise ValueError(f"Invalid feature path at line {line_no}")
             feature = root / name
-            if not feature.is_file() or feature.is_symlink():
+            try:
+                feature_stat = feature.lstat()
+            except FileNotFoundError:
+                raise ValueError(
+                    f"Missing or non-regular feature file: {feature}"
+                ) from None
+            if not stat.S_ISREG(feature_stat.st_mode):
                 raise ValueError(f"Missing or non-regular feature file: {feature}")
             request = row["request"]
             ids, mask = request["input_ids"], request["loss_mask"]
@@ -484,15 +497,11 @@ def build_index(dataset, *, sample_writer=None, token_config=None):
             supervised = sum(mask[p] for p in positions)
             if not supervised:
                 continue
-            stat = feature.stat()
-            files.append([name, stat.st_size, stat.st_mtime_ns])
             samples.append(
                 {
                     "sample_id": sample_id,
                     "manifest_line": line_no,
                     "path": name,
-                    "feature_size": stat.st_size,
-                    "feature_mtime_ns": stat.st_mtime_ns,
                     "context_length": len(positions),
                     "supervised_tokens": supervised,
                     "request_sha256": _digest(request),
@@ -514,7 +523,6 @@ def build_index(dataset, *, sample_writer=None, token_config=None):
             {
                 "metadata": hashlib.sha256(metadata_bytes).hexdigest(),
                 "manifest": manifest_hash.hexdigest(),
-                "files": files,
                 "token_config": token_config,
             }
         ),
@@ -534,6 +542,7 @@ def prepare_data(
     mode="saved_hidden",
     tokenizer=None,
     token_config=None,
+    prepare_block_size=None,
     parser_strict_roles=False,
     num_workers=1,
     tokenizer_path=None,
@@ -581,6 +590,8 @@ def prepare_data(
         finally:
             writer.close()
         metadata.pop("samples")
+        if prepare_block_size is not None:
+            metadata["preprocessing"]["block_size"] = int(prepare_block_size)
         if auto_prepare_identity is not None:
             metadata["auto_prepare_identity"] = auto_prepare_identity
         elif check and (output / "metadata.json").is_file():
@@ -592,7 +603,7 @@ def prepare_data(
         metadata["schema_version"] = 2
         metadata["files"] = {
             name: {
-                "sha256": _file_digest(staged / name),
+                "sha256": writer.hashes[name].hexdigest(),
                 "bytes": (staged / name).stat().st_size,
             }
             for name in ("samples.jsonl", "index.jsonl")
@@ -605,9 +616,43 @@ def prepare_data(
             if {p.name for p in output.iterdir()} != names or any(
                 (output / name).is_symlink()
                 or not (output / name).is_file()
-                or _file_digest(output / name) != _file_digest(staged / name)
+                or _file_digest(output / name)
+                != (
+                    writer.hashes[name].hexdigest()
+                    if name in writer.hashes
+                    else _file_digest(staged / name)
+                )
                 for name in names
             ):
+                if (
+                    check
+                    and mode == "saved_hidden"
+                    and {p.name for p in output.iterdir()} == names
+                    and not any((output / name).is_symlink() for name in names)
+                ):
+                    from verl_speco.data.prepared_dataset import PreparedDataset
+                    from verl_speco.trainer.epoch_preparation import _matches_source
+
+                    try:
+                        existing = PreparedDataset(output, verify_payload=True)
+                    except (OSError, ValueError) as exc:
+                        raise ValueError(
+                            "Prepared metadata is stale or incompatible; choose a new output directory"
+                        ) from exc
+                    old_block = existing.metadata["preprocessing"].get("block_size")
+                    if (
+                        old_block is None
+                        or prepare_block_size is None
+                        or old_block == prepare_block_size
+                    ) and _matches_source(
+                        existing,
+                        root,
+                        mode,
+                        None,
+                        metadata["preprocessing"]["token_config"],
+                        False,
+                    ):
+                        return existing.metadata
                 raise ValueError(
                     "Prepared metadata is stale or incompatible; choose a new output directory"
                 )

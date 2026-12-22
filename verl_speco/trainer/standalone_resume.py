@@ -941,14 +941,17 @@ def validate_resume_input_fingerprint(metadata, fingerprint):
             )
         differs = input_content_identity(current) != identity
     else:
-        if isinstance(saved, dict) and "sha256" not in saved:
+        if isinstance(saved, dict) and saved.get("format") == "standalone_raw_hidden":
+            differs = input_content_identity(saved) != input_content_identity(current)
+        elif isinstance(saved, dict) and "sha256" not in saved:
             if saved.get("path") != current.get("path"):
                 raise ValueError(
                     "Legacy checkpoint has no content hash. Producer-only cold resume "
                     "requires Consumer-local input at the original path to verify and upgrade the checkpoint."
                 )
             current.pop("sha256", None)
-        if isinstance(saved, dict) and "sha256" in saved:
+            differs = saved != current
+        elif isinstance(saved, dict) and "sha256" in saved:
             differs = input_content_identity(saved) != input_content_identity(current)
         else:
             differs = saved != current

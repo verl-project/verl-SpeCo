@@ -35,26 +35,10 @@ def ensure_prepared(config, *, rank):
     )
     identity = {
         "prepare_policy": "right_truncate_and_filter_v1",
-        "source": str(source),
         "content": [_file_digest(p) for p in files],
         "options": options,
         "mode": mode,
-        "tokenizer": str(
-            training.get("prepare_tokenizer_path")
-            or config.actor_rollout_ref.model.path
-        ),
     }
-    if mode == "saved_hidden":
-        digest = hashlib.sha256()
-        with (source / "manifest.jsonl").open(encoding="utf-8") as stream:
-            for line in stream:
-                if line.strip():
-                    name = json.loads(line)["path"]
-                    stat = (source / name).stat()
-                    digest.update(
-                        json.dumps([name, stat.st_size, stat.st_mtime_ns]).encode()
-                    )
-        identity["feature_files"] = digest.hexdigest()
     if mode == "online":
         identity["parser_strict_roles"] = bool(
             training.get("prepare_parser_strict_roles", False)
@@ -66,7 +50,8 @@ def ensure_prepared(config, *, rank):
         from verl_speco.data.prepare import tokenizer_fingerprint
 
         tokenizer = AutoTokenizer.from_pretrained(
-            identity["tokenizer"],
+            training.get("prepare_tokenizer_path")
+            or config.actor_rollout_ref.model.path,
             trust_remote_code=bool(training.get("prepare_trust_remote_code", False)),
         )
         identity["tokenizer_fingerprint"] = tokenizer_fingerprint(tokenizer)
@@ -110,7 +95,12 @@ def ensure_prepared(config, *, rank):
                     parser_strict_roles=bool(
                         training.get("prepare_parser_strict_roles", False)
                     ),
-                    tokenizer_path=identity["tokenizer"] if mode == "online" else None,
+                    tokenizer_path=(
+                        training.get("prepare_tokenizer_path")
+                        or config.actor_rollout_ref.model.path
+                    )
+                    if mode == "online"
+                    else None,
                     num_workers=int(training.get("prepare_num_workers", 8))
                     if mode == "online"
                     else 1,
@@ -149,20 +139,23 @@ def _matches_source(dataset, source, mode, tokenizer, options, parser_strict_rol
             {"source_sha256": _file_digest(source), "preprocessing": settings}
         )
     else:
-        files = []
-        for index in range(len(dataset)):
-            name = dataset[index]["path"]
-            try:
-                stat = (source / name).stat()
-            except FileNotFoundError:
-                return False
-            files.append([name, stat.st_size, stat.st_mtime_ns])
-        expected = _digest(
-            {
-                "metadata": _file_digest(source / "metadata.json"),
-                "manifest": _file_digest(source / "manifest.jsonl"),
-                "files": files,
-                "token_config": recorded_options,
-            }
-        )
+        identity = {
+            "metadata": _file_digest(source / "metadata.json"),
+            "manifest": _file_digest(source / "manifest.jsonl"),
+            "token_config": recorded_options,
+        }
+        expected = _digest(identity)
+        if meta["source_fingerprint"] != expected:
+            # Earlier prepared directories included the original file stats in
+            # their fingerprint. Reconstruct it from the stored records, not
+            # from the files' current location or modification times.
+            files = []
+            for index in range(len(dataset)):
+                sample = dataset[index]
+                if "feature_size" not in sample or "feature_mtime_ns" not in sample:
+                    return False
+                files.append(
+                    [sample["path"], sample["feature_size"], sample["feature_mtime_ns"]]
+                )
+            expected = _digest({**identity, "files": files})
     return meta["source_fingerprint"] == expected

@@ -9,11 +9,16 @@ import os
 from pathlib import Path
 
 from verl_speco.data.prepare import prepare_data
-from verl_speco.data.prepare_policy import normalize_prepare_options
+from verl_speco.data.prepare_policy import (
+    normalize_prepare_options,
+    resolve_prepare_block_size,
+)
 
 
 def run_preparation(*args, algorithm="DSPARK", block_size=None, **kwargs):
     """Shared callable entry for CLI and automatic training preparation."""
+    block_size = resolve_prepare_block_size(algorithm, block_size)
+    kwargs["prepare_block_size"] = block_size
     kwargs["token_config"] = normalize_prepare_options(
         kwargs.get("token_config"), algorithm=algorithm, block_size=block_size
     )

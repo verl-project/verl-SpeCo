@@ -1448,11 +1448,7 @@ async def run_producer(
                 last_heartbeat_at = now
 
         def iter_epoch_requests():
-            from verl_speco.trainer.scheduler.epoch_pipeline import (
-                EpochReferencePipeline,
-            )
-
-            schedule = EpochReferencePipeline(epoch_recipe)
+            schedule = epoch_publish_queue.policy.pipeline
             for sequence, sample in schedule.publications(
                 consumed_sequence_nos, resume_metadata
             ):
