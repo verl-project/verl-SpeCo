@@ -26,6 +26,7 @@ from verl_speco.backends.dflash_trainer_backend import (
     DFlashTrainingModel,
     _block_acceptance_counts,
     _check_block_drafter_rows,
+    _resolve_causal_flags,
     _resolve_sliding_windows,
     _sliding_window_config,
     build_dflash_attention_masks,
@@ -991,6 +992,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
             block_size=self.block_size,
             device=device,
             windows=windows,
+            causal=_resolve_causal_flags(self.draft_model.config),
             document_ids=document_ids,
         )
 

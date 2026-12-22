@@ -29,9 +29,11 @@ __all__ = [
     "_create_dflash_dense_attention_mask",
     "_create_dflash_mask_mod",
     "_document_boundary_validity",
+    "_resolve_causal_flags",
     "_resolve_sliding_windows",
     "_sliding_window_config",
     "build_dflash_attention_masks",
+    "resolve_dflash_is_causal",
 ]
 
 
@@ -76,13 +78,17 @@ def _create_dflash_mask_mod(
     block_size: int,
     sliding_window: int | None = None,
     document_ids: torch.Tensor | None = None,
+    is_causal: bool = False,
 ):
     """Create DFlash block attention mask.
 
     A query block can attend to context tokens before its anchor and draft
     tokens inside the same block. Different sampled blocks are isolated. When
     ``sliding_window`` is set, context attention is capped to that many tokens
-    before the anchor. ``document_ids`` additionally isolates packed documents.
+    before the anchor. ``is_causal`` keeps draft-block attention causal (and
+    applies the sliding window inside the block); default non-causal block
+    attention matches the current serving contract. ``document_ids`` additionally
+    isolates packed documents.
     """
 
     _validate_mask_inputs(
@@ -94,6 +100,7 @@ def _create_dflash_mask_mod(
 
     def dflash_mask_mod(b, h, q_idx, kv_idx):
         q_block_id = q_idx // block_size
+        q_offset = q_idx % block_size
         anchor_pos = anchor_positions[b, q_block_id]
         is_context = kv_idx < ctx_len
         mask_context = is_context & (kv_idx < anchor_pos)
@@ -118,7 +125,14 @@ def _create_dflash_mask_mod(
             )
         is_draft = kv_idx >= ctx_len
         kv_block_id = (kv_idx - ctx_len) // block_size
+        kv_offset = (kv_idx - ctx_len) % block_size
         mask_draft = is_draft & (q_block_id == kv_block_id)
+        if is_causal:
+            mask_draft = mask_draft & (kv_offset <= q_offset)
+            if sliding_window is not None:
+                mask_draft = mask_draft & (
+                    kv_offset >= q_offset - (int(sliding_window) - 1)
+                )
         keep = block_keep_mask[b, q_block_id]
         if context_document_ids is not None and ctx_len > 0:
             # Only the document lookup can borrow the last context document's
@@ -135,6 +149,7 @@ def _create_dflash_mask_mod(
 
     dflash_mask_mod.__name__ = (
         f"dflash_mask_A{anchor_positions.shape[1]}_B{block_size}_C{ctx_len}"
+        f"_causal{int(is_causal)}_W{sliding_window}"
     )
     return dflash_mask_mod
 
@@ -146,13 +161,14 @@ def _create_dflash_dense_attention_mask(
     block_size: int,
     sliding_window: int | None = None,
     document_ids: torch.Tensor | None = None,
+    is_causal: bool = False,
 ) -> torch.Tensor:
     """Dense equivalent of :func:`_create_dflash_mask_mod` for SDPA devices.
 
     PyTorch FlexAttention is only used on CUDA, so other devices need an
     explicit boolean mask with ``True`` entries for each visible key. See
     :func:`_create_dflash_mask_mod` for the ``sliding_window``/``document_ids``
-    semantics.
+    and causal draft-block semantics.
     """
 
     _validate_mask_inputs(
@@ -164,6 +180,7 @@ def _create_dflash_dense_attention_mask(
 
     query_indices = torch.arange(draft_len, device=device)
     query_block_ids = query_indices // block_size
+    query_offsets = query_indices % block_size
     query_anchors = anchor_positions.index_select(1, query_block_ids)
     query_valid = block_keep_mask.index_select(1, query_block_ids)
     if document_ids is not None and ctx_len > 0:
@@ -190,10 +207,21 @@ def _create_dflash_dense_attention_mask(
             & (context_document_ids.unsqueeze(1) >= 0)
         )
 
-    draft_block_ids = torch.arange(draft_len, device=device) // block_size
+    draft_indices = torch.arange(draft_len, device=device)
+    draft_block_ids = draft_indices // block_size
+    draft_offsets = draft_indices % block_size
     draft_allowed = (
         query_block_ids.view(1, draft_len, 1) == draft_block_ids.view(1, 1, draft_len)
     ).expand(bsz, -1, -1)
+    if is_causal:
+        draft_allowed = draft_allowed & (
+            draft_offsets.view(1, 1, draft_len) <= query_offsets.view(1, draft_len, 1)
+        )
+        if sliding_window is not None:
+            draft_allowed = draft_allowed & (
+                draft_offsets.view(1, 1, draft_len)
+                >= (query_offsets - (int(sliding_window) - 1)).view(1, draft_len, 1)
+            )
     allowed = torch.cat([context_allowed, draft_allowed], dim=-1)
 
     # Some SDPA kernels do not define fully masked rows safely. Dummy anchor
@@ -224,6 +252,38 @@ def _resolve_sliding_windows(config) -> list[int | None]:
     ]
 
 
+def _layer_type_at(config, index: int, num_layers: int) -> str:
+    layer_types = getattr(config, "layer_types", None)
+    if layer_types and len(layer_types) == num_layers:
+        return str(layer_types[index])
+    window = getattr(config, "sliding_window", None)
+    if bool(getattr(config, "use_sliding_window", False)) and window is not None:
+        return "sliding_attention"
+    return "full_attention"
+
+
+def resolve_dflash_is_causal(is_causal: bool | None, layer_type: str) -> bool:
+    """Resolve the draft-block causal flag for one layer.
+
+    Current DFlash-family serving keeps draft blocks non-causal, so ``None``
+    preserves that behavior. An explicit bool opts into causal (or explicitly
+    non-causal) draft-block attention for every layer.
+    """
+
+    if is_causal is not None:
+        return bool(is_causal)
+    return False
+
+
+def _resolve_causal_flags(config) -> list[bool]:
+    num_layers = int(getattr(config, "num_hidden_layers", 1))
+    configured = getattr(config, "is_causal", None)
+    return [
+        resolve_dflash_is_causal(configured, _layer_type_at(config, index, num_layers))
+        for index in range(num_layers)
+    ]
+
+
 def _sliding_window_config(window, num_layers: int) -> dict:
     """Draft-config kwargs for an all-sliding fallback backbone."""
 
@@ -244,13 +304,15 @@ def build_dflash_attention_masks(
     block_size: int,
     device: torch.device,
     windows: list[int | None],
+    causal: list[bool] | bool | None = None,
     document_ids: torch.Tensor | None = None,
 ):
     """Build the attention masks shared by the DFlash-family training models.
 
     Returns ``(block_mask, dense_attention_mask)``. When all layers share one
-    window the two entries are single mask objects; mixed layer types yield
-    per-layer lists so :meth:`DFlashDraftModel.forward` can index them.
+    ``(window, is_causal)`` pair the two entries are single mask objects; mixed
+    layers yield per-layer lists so :meth:`DFlashDraftModel.forward` can index
+    them. ``causal`` defaults to False for callers that only specify windows.
     """
     if not isinstance(device, torch.device):
         raise TypeError(f"device must be a torch.device, got {type(device).__name__}")
@@ -259,8 +321,19 @@ def build_dflash_attention_masks(
     )
     bsz, num_blocks = anchor_positions.shape
     draft_len = num_blocks * block_size
+    num_layers = len(windows)
+    if causal is None:
+        causal_flags = [False] * num_layers
+    elif isinstance(causal, bool):
+        causal_flags = [causal] * num_layers
+    else:
+        causal_flags = [bool(value) for value in causal]
+        if len(causal_flags) != num_layers:
+            raise ValueError(
+                f"causal has {len(causal_flags)} entries but windows has {num_layers}"
+            )
 
-    def build(window: int | None):
+    def build(window: int | None, is_causal: bool):
         if device.type == "cuda":
             # Flex block masks are a CUDA-only affordance; import lazily so
             # this module stays importable without the transformers-backed
@@ -277,6 +350,7 @@ def build_dflash_attention_masks(
                     block_size,
                     sliding_window=window,
                     document_ids=document_ids,
+                    is_causal=is_causal,
                 ),
                 B=bsz,
                 H=None,
@@ -292,18 +366,24 @@ def build_dflash_attention_masks(
             block_size,
             sliding_window=window,
             document_ids=document_ids,
+            is_causal=is_causal,
         )
         return None, dense_mask
 
-    unique_windows: list[int | None] = []
-    for window in windows:
-        if window not in unique_windows:
-            unique_windows.append(window)
-    cache = {window: build(window) for window in unique_windows}
-    if len(unique_windows) == 1:
-        return cache[unique_windows[0]]
-    block_masks = [cache[window][0] for window in windows]
-    dense_masks = [cache[window][1] for window in windows]
+    unique_semantics: list[tuple[int | None, bool]] = []
+    for window, flag in zip(windows, causal_flags):
+        key = (window, flag)
+        if key not in unique_semantics:
+            unique_semantics.append(key)
+    cache = {key: build(*key) for key in unique_semantics}
+    if len(unique_semantics) == 1:
+        return cache[unique_semantics[0]]
+    block_masks = [
+        cache[(window, flag)][0] for window, flag in zip(windows, causal_flags)
+    ]
+    dense_masks = [
+        cache[(window, flag)][1] for window, flag in zip(windows, causal_flags)
+    ]
     return block_masks, dense_masks
 
 

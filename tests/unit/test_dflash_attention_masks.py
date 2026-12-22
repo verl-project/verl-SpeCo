@@ -29,9 +29,11 @@ from verl_speco.backends.dflash_attention_masks import (
     _create_dflash_dense_attention_mask,
     _create_dflash_mask_mod,
     _document_boundary_validity,
+    _resolve_causal_flags,
     _resolve_sliding_windows,
     _sliding_window_config,
     build_dflash_attention_masks,
+    resolve_dflash_is_causal,
 )
 
 
@@ -306,6 +308,104 @@ def test_flex_mask_mod_honors_sliding_window() -> None:
     assert bool(windowed(0, 0, 0, 8)) is True
 
 
+def test_causal_mask_blocks_future_draft_tokens() -> None:
+    anchor_positions, block_keep_mask = _mask_inputs()
+    causal = _create_dflash_dense_attention_mask(
+        anchor_positions,
+        block_keep_mask,
+        ctx_len=8,
+        block_size=2,
+        is_causal=True,
+    )
+    bidirectional = _create_dflash_dense_attention_mask(
+        anchor_positions,
+        block_keep_mask,
+        ctx_len=8,
+        block_size=2,
+        is_causal=False,
+    )
+    mask_mod = _create_dflash_mask_mod(
+        anchor_positions,
+        block_keep_mask,
+        ctx_len=8,
+        block_size=2,
+        is_causal=True,
+    )
+
+    # Draft keys start at ctx_len=8. Query 0 may only see draft key 0 when causal.
+    assert bool(causal[0, 0, 0, 8]) is True
+    assert bool(causal[0, 0, 0, 9]) is False
+    assert bool(bidirectional[0, 0, 0, 9]) is True
+    # Query 1 sees both keys of its block.
+    assert bool(causal[0, 0, 1, 8]) is True
+    assert bool(causal[0, 0, 1, 9]) is True
+    for query in range(4):
+        for key in range(12):
+            assert bool(mask_mod(0, 0, query, key)) == bool(causal[0, 0, query, key])
+
+
+def test_causal_mask_applies_window_inside_draft_block() -> None:
+    anchors = torch.tensor([[5]])
+    keep = torch.tensor([[True]])
+    dense = _create_dflash_dense_attention_mask(
+        anchors,
+        keep,
+        ctx_len=8,
+        block_size=4,
+        sliding_window=2,
+        is_causal=True,
+    )
+    mask_mod = _create_dflash_mask_mod(
+        anchors,
+        keep,
+        ctx_len=8,
+        block_size=4,
+        sliding_window=2,
+        is_causal=True,
+    )
+    # Context window stays anchor-relative, preserving current serving semantics.
+    assert bool(dense[0, 0, 3, 2]) is False
+    assert bool(dense[0, 0, 3, 3]) is True
+    assert bool(dense[0, 0, 3, 4]) is True
+    # Draft block is causal and windowed: query offset 3 sees offsets 2 and 3.
+    assert [bool(dense[0, 0, 3, 8 + offset]) for offset in range(4)] == [
+        False,
+        False,
+        True,
+        True,
+    ]
+    for query in range(4):
+        for key in range(12):
+            assert bool(mask_mod(0, 0, query, key)) == bool(dense[0, 0, query, key])
+
+
+def test_resolve_causal_flags_non_causal_default_and_explicit_override() -> None:
+    from types import SimpleNamespace
+
+    mixed = SimpleNamespace(
+        num_hidden_layers=4,
+        use_sliding_window=True,
+        sliding_window=8,
+        layer_types=[
+            "full_attention",
+            "sliding_attention",
+            "full_attention",
+            "sliding_attention",
+        ],
+        is_causal=None,
+    )
+    assert resolve_dflash_is_causal(None, "sliding_attention") is False
+    assert resolve_dflash_is_causal(True, "full_attention") is True
+    assert resolve_dflash_is_causal(False, "sliding_attention") is False
+    assert _resolve_causal_flags(mixed) == [False, False, False, False]
+
+    mixed.is_causal = True
+    assert _resolve_causal_flags(mixed) == [True, True, True, True]
+
+    mixed.is_causal = False
+    assert _resolve_causal_flags(mixed) == [False, False, False, False]
+
+
 def test_resolve_sliding_windows_uses_layer_types() -> None:
     from types import SimpleNamespace
 
@@ -358,6 +458,32 @@ def test_build_masks_returns_per_layer_lists_for_mixed_windows() -> None:
     # The full-attention layer sees the anchor's whole prefix, the windowed one does not.
     assert bool(dense_layers[1][0, 0, 0, 0]) is True
     assert bool(dense_layers[0][0, 0, 0, 0]) is False
+
+
+def test_build_masks_returns_per_layer_lists_for_mixed_causal_flags() -> None:
+    anchor_positions, block_keep_mask = _mask_inputs()
+    kwargs = {
+        "anchor_positions": anchor_positions,
+        "block_keep_mask": block_keep_mask,
+        "ctx_len": 8,
+        "block_size": 2,
+        "device": torch.device("cpu"),
+    }
+    _, dense_layers = build_dflash_attention_masks(
+        windows=[None, None],
+        causal=[False, True],
+        **kwargs,
+    )
+    assert isinstance(dense_layers, list) and len(dense_layers) == 2
+    assert bool(dense_layers[0][0, 0, 0, 9]) is True
+    assert bool(dense_layers[1][0, 0, 0, 9]) is False
+
+    _, dense = build_dflash_attention_masks(windows=[None, None], causal=True, **kwargs)
+    assert not isinstance(dense, list)
+    assert bool(dense[0, 0, 0, 9]) is False
+
+    with pytest.raises(ValueError, match="causal has 1 entries"):
+        build_dflash_attention_masks(windows=[None, None], causal=[True], **kwargs)
 
 
 def test_sliding_window_config_defaults_to_all_sliding() -> None:
