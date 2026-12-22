@@ -63,6 +63,51 @@ def check_embedding_alias_conflict(keys) -> None:
         )
 
 
+def scan_released_index_shards(
+    model_path: str,
+) -> tuple[dict[str, str], set[str], list[str]] | None:
+    """Scan all ``*.index.json`` files for released drafter keys.
+
+    Returns ``(key -> normalized shard, shards, index_paths)``, or ``None``
+    when no index files exist. Shared by the trainer backend and the released
+    loader so both resolve cross-index keys and conflicts identically.
+    """
+    import glob
+    import json
+    import os
+
+    index_paths = sorted(glob.glob(os.path.join(model_path, "*.index.json")))
+    if not index_paths:
+        return None
+    key_to_shard: dict[str, str] = {}
+    for path in index_paths:
+        try:
+            with open(path, encoding="utf-8") as f:
+                weight_map = json.load(f).get("weight_map", {})
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(weight_map, dict):
+            continue
+        for key in weight_map:
+            if not isinstance(key, str) or not is_released_drafter_key(key):
+                continue
+            shard = os.path.normpath(weight_map[key])
+            previous = key_to_shard.get(key)
+            if previous is not None and previous != shard:
+                # Two indexes disagree about where a drafter tensor lives
+                # (e.g. a bf16 and a quantized index in one directory); the
+                # metadata scan and loader could then read different shard
+                # sets. Fail closed.
+                raise ValueError(
+                    "DSV4 DSpark checkpoint has conflicting index "
+                    f"entries for {key!r}: {previous!r} vs {shard!r} "
+                    f"({path}); remove the stale index or merge them."
+                )
+            key_to_shard[key] = shard
+    check_embedding_alias_conflict(key_to_shard)
+    return key_to_shard, set(key_to_shard.values()), index_paths
+
+
 @dataclass
 class ReleasedDraftLoadResult:
     """Outcome of :func:`load_released_draft`."""
@@ -325,28 +370,16 @@ def load_released_draft(
 
     block_size = tuple(quant_cfg.get("weight_block_size", [128, 128]))
 
-    index_path = None
-    for name in (
-        "model.safetensors.index.json",
-        "quant_model_weights.safetensors.index.json",
-    ):
-        p = os.path.join(checkpoint_path, name)
-        if os.path.exists(p):
-            index_path = p
-            break
-
-    if index_path:
-        with open(index_path) as f:
-            index = json.load(f)
-        weight_map = index.get("weight_map", {})
-        mtp_keys = [k for k in weight_map if is_released_drafter_key(k)]
-        shards_needed = sorted({weight_map[k] for k in mtp_keys})
-        if not shards_needed:
+    scanned = scan_released_index_shards(checkpoint_path)
+    if scanned is not None:
+        key_to_shard, shard_names, _ = scanned
+        if not key_to_shard:
             raise ValueError(
                 f"DSV4 DSpark checkpoint {checkpoint_path} has no mtp.*/embed/head "
                 "weights; refusing to continue with randomly initialized drafter "
                 "parameters."
             )
+        shards_needed = sorted(shard_names)
     else:
         st_path = os.path.join(checkpoint_path, "model.safetensors")
         if not os.path.exists(st_path):
@@ -354,7 +387,6 @@ def load_released_draft(
         if not os.path.exists(st_path):
             raise FileNotFoundError(f"No safetensors found in {checkpoint_path}")
         shards_needed = [os.path.basename(st_path)]
-        weight_map = None
         checkpoint_path = os.path.dirname(st_path)
 
     model_state = dict(model.named_parameters())
@@ -472,6 +504,41 @@ def load_released_draft(
         ):
             return n_draft_layers - 1
         return -1
+
+    # Resolve the confidence head as one module so weight and bias always come
+    # from the same stage. Prefer the canonical stage among weight-bearing
+    # stages (or among all confidence keys when there is no weight), otherwise
+    # the lowest stage. Dropping biases from other stages lets the biasless
+    # fallback below zero the bias instead of loading a stale earlier-stage one.
+    confidence_keys = [
+        (key, mapped)
+        for key, (mapped, _tensor) in all_results.items()
+        if mapped.startswith("confidence_head.")
+    ]
+    if confidence_keys:
+        confidence_stages = {_stage_of(key) for key, _ in confidence_keys}
+        weight_stages = {
+            _stage_of(key)
+            for key, mapped in confidence_keys
+            if mapped == "confidence_head.proj.weight"
+        }
+        candidate_stages = weight_stages or confidence_stages
+        canonical = _canonical_stage("confidence_head.proj.weight")
+        selected_stage = (
+            canonical if canonical in candidate_stages else min(candidate_stages)
+        )
+        dropped_confidence = [
+            key for key, _ in confidence_keys if _stage_of(key) != selected_stage
+        ]
+        for key in dropped_confidence:
+            del all_results[key]
+        if dropped_confidence:
+            logger.warning(
+                "DSV4 DSpark: confidence head selected stage %d; dropped keys "
+                "from other stages: %s.",
+                selected_stage,
+                dropped_confidence,
+            )
 
     by_target: dict[str, list[str]] = {}
     for key, (mapped, _tensor) in all_results.items():

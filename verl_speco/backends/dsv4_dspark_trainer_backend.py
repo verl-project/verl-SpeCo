@@ -15,8 +15,6 @@ co-training is intentionally out of scope.
 
 from __future__ import annotations
 
-import glob
-import json
 import logging
 import os
 from copy import deepcopy
@@ -31,6 +29,7 @@ from verl_speco.models.dsv4_dspark import DSV4DSparkConfig, DSV4DSparkDraftModel
 from verl_speco.models.dsv4_dspark.weights import (
     check_embedding_alias_conflict,
     is_released_drafter_key,
+    scan_released_index_shards,
 )
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 
@@ -151,39 +150,15 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
     def _scan_drafter_index_shards(
         self, model_path: str
     ) -> tuple[dict[str, str], set[str], list[str]] | None:
-        """Scan every ``*.index.json`` for drafter (``mtp.*``/embed/head) keys.
+        """Scan every ``*.index.json`` for released drafter keys.
 
         Returns ``(key -> shard file, shards, index_paths)`` or ``None`` when
         the directory has no ``*.index.json`` at all (callers fall back to
-        their single-file logic).
+        their single-file logic). Delegates to the shared released-loader
+        implementation so metadata, state-dict, and released loading cannot
+        drift apart.
         """
-        index_paths = sorted(glob.glob(os.path.join(model_path, "*.index.json")))
-        if not index_paths:
-            return None
-        key_to_shard: dict[str, str] = {}
-        for path in index_paths:
-            try:
-                with open(path, encoding="utf-8") as f:
-                    weight_map = json.load(f).get("weight_map", {})
-            except (OSError, json.JSONDecodeError):
-                continue
-            for key in weight_map:
-                if isinstance(key, str) and is_released_drafter_key(key):
-                    shard = os.path.normpath(weight_map[key])
-                    previous = key_to_shard.get(key)
-                    if previous is not None and previous != shard:
-                        # Two indexes disagree about where a drafter tensor
-                        # lives (e.g. a bf16 and a quantized index in one
-                        # directory); the metadata scan and the actual loader
-                        # could then read different shard sets. Fail closed.
-                        raise ValueError(
-                            "DSV4 DSpark checkpoint has conflicting index "
-                            f"entries for {key!r}: {previous!r} vs {shard!r} "
-                            f"({path}); remove the stale index or merge them."
-                        )
-                    key_to_shard[key] = shard
-        check_embedding_alias_conflict(key_to_shard)
-        return key_to_shard, set(key_to_shard.values()), index_paths
+        return scan_released_index_shards(model_path)
 
     def _load_draft_state_dict(self, model_path: str) -> dict:
         """Load only the drafter (``mtp.*``) tensors, whatever the index layout.

@@ -640,6 +640,51 @@ def test_load_released_draft_zeroes_bias_for_biasless_confidence_head(tmp_path):
     assert torch.count_nonzero(model.confidence_head.proj.bias).item() == 0
 
 
+@pytest.mark.parametrize("final_has_bias", [False, True])
+def test_load_released_draft_confidence_head_uses_one_stage(tmp_path, final_has_bias):
+    model = _tiny_dsv4_model_with_confidence()
+    w0 = torch.full_like(model.confidence_head.proj.weight.detach(), 3.0)
+    w1 = torch.full_like(model.confidence_head.proj.weight.detach(), 4.0)
+    b0 = torch.full_like(model.confidence_head.proj.bias.detach(), 9.0)
+    b1 = torch.full_like(model.confidence_head.proj.bias.detach(), 5.0)
+    tensors = {
+        "embed.weight": model.embed_tokens.weight.detach().clone(),
+        "mtp.0.main_proj.weight": model.fc.weight.detach().clone(),
+        "mtp.0.confidence_head.proj.weight": w0,
+        "mtp.0.confidence_head.proj.bias": b0,
+        "mtp.1.confidence_head.proj.weight": w1,
+    }
+    if final_has_bias:
+        tensors["mtp.1.confidence_head.proj.bias"] = b1
+    _write_index(tmp_path, tensors)
+
+    result = load_released_draft(
+        model, str(tmp_path), n_draft_layers=2, target_dtype=torch.float32
+    )
+
+    torch.testing.assert_close(
+        model.confidence_head.proj.weight,
+        w1.to(model.confidence_head.proj.weight.dtype),
+    )
+    assert (
+        result.loaded["confidence_head.proj.weight"]
+        == "mtp.1.confidence_head.proj.weight"
+    )
+    if final_has_bias:
+        torch.testing.assert_close(
+            model.confidence_head.proj.bias,
+            b1.to(model.confidence_head.proj.bias.dtype),
+        )
+        assert (
+            result.loaded["confidence_head.proj.bias"]
+            == "mtp.1.confidence_head.proj.bias"
+        )
+    else:
+        assert torch.count_nonzero(model.confidence_head.proj.bias).item() == 0
+        assert "confidence_head.proj.bias" not in result.loaded
+    assert result.missing == []
+
+
 def test_dsv4_load_draft_state_dict_filters_shards_in_single_combined_index(tmp_path):
     _require_backend_stack()
     from verl_speco.backends.dsv4_dspark_trainer_backend import (
@@ -1059,6 +1104,61 @@ def test_load_released_draft_rejects_both_top_level_embedding_aliases(tmp_path):
     )
 
     with pytest.raises(ValueError, match="both top-level"):
+        load_released_draft(model, str(tmp_path), n_draft_layers=2)
+
+
+@pytest.mark.parametrize("embed_key", ["embed.weight", "embed_tokens.weight"])
+def test_load_released_draft_merges_disjoint_indexes(tmp_path, embed_key):
+    model = _tiny_dsv4_model()
+    fc = model.fc.weight.detach().clone().add_(1.0)
+    embed = model.embed_tokens.weight.detach().clone().add_(2.0)
+    safetensors_torch.save_file(
+        {"mtp.0.main_proj.weight": fc}, str(tmp_path / "a.safetensors")
+    )
+    safetensors_torch.save_file({embed_key: embed}, str(tmp_path / "b.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"mtp.0.main_proj.weight": "a.safetensors"}}),
+        encoding="utf-8",
+    )
+    (tmp_path / "quant_model_weights.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {embed_key: "b.safetensors"}}),
+        encoding="utf-8",
+    )
+
+    result = load_released_draft(
+        model, str(tmp_path), n_draft_layers=2, target_dtype=torch.float32
+    )
+
+    assert result.loaded["fc.weight"] == "mtp.0.main_proj.weight"
+    assert result.loaded["embed_tokens.weight"] == embed_key
+    torch.testing.assert_close(model.fc.weight, fc.to(model.fc.weight.dtype))
+    torch.testing.assert_close(
+        model.embed_tokens.weight,
+        embed.to(model.embed_tokens.weight.dtype),
+    )
+    assert result.missing == []
+
+
+def test_load_released_draft_rejects_conflicting_indexes(tmp_path):
+    model = _tiny_dsv4_model()
+    safetensors_torch.save_file(
+        {"mtp.0.main_proj.weight": model.fc.weight.detach().clone()},
+        str(tmp_path / "a.safetensors"),
+    )
+    safetensors_torch.save_file(
+        {"mtp.0.main_proj.weight": model.fc.weight.detach().clone()},
+        str(tmp_path / "b.safetensors"),
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"mtp.0.main_proj.weight": "a.safetensors"}}),
+        encoding="utf-8",
+    )
+    (tmp_path / "quant_model_weights.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"mtp.0.main_proj.weight": "./b.safetensors"}}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="conflicting index"):
         load_released_draft(model, str(tmp_path), n_draft_layers=2)
 
 
