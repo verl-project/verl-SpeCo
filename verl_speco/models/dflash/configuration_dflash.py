@@ -15,11 +15,18 @@ import json
 import logging
 import os
 from collections.abc import Mapping
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 from transformers import PretrainedConfig
 
 logger = logging.getLogger(__name__)
+
+
+class _UnsetType:
+    pass
+
+
+_UNSET = _UnsetType()
 
 DEFAULT_ROPE_THETA = 10000.0
 
@@ -119,10 +126,10 @@ class DFlashConfig(PretrainedConfig):
         rms_norm_eps: float = 1e-6,
         max_position_embeddings: int = 32768,
         rope_theta: Optional[float] = None,
-        num_target_layers: int = 36,
-        num_context_layers: Optional[int] = 5,
-        target_hidden_size: int = 4096,
-        target_num_hidden_layers: int = 36,
+        num_target_layers: Optional[int] = 36,
+        num_context_layers: Union[int, None, _UnsetType] = _UNSET,
+        target_hidden_size: Optional[int] = None,
+        target_num_hidden_layers: Optional[int] = None,
         target_layer_ids: Optional[list[int]] = None,
         mask_token_id: int = 151669,
         sliding_window: Optional[int] = None,
@@ -150,9 +157,26 @@ class DFlashConfig(PretrainedConfig):
             {"rope_theta": rope_theta, "rope_parameters": kwargs.get("rope_parameters")}
         )
         self.num_target_layers = num_target_layers
-        self.num_context_layers = num_context_layers
-        self.target_hidden_size = target_hidden_size
-        self.target_num_hidden_layers = target_num_hidden_layers
+        self.num_context_layers: Optional[int]
+        if isinstance(num_context_layers, _UnsetType):
+            self.num_context_layers = (
+                len(target_layer_ids) if target_layer_ids is not None else 5
+            )
+        else:
+            self.num_context_layers = num_context_layers
+        self.target_hidden_size = (
+            hidden_size if target_hidden_size is None else target_hidden_size
+        )
+        if target_num_hidden_layers is not None:
+            self.target_num_hidden_layers = target_num_hidden_layers
+        elif num_target_layers is not None:
+            self.target_num_hidden_layers = num_target_layers
+        elif target_layer_ids:
+            self.target_num_hidden_layers = max(
+                36, max(int(layer_id) for layer_id in target_layer_ids) + 1
+            )
+        else:
+            self.target_num_hidden_layers = 36
         self.target_layer_ids = target_layer_ids
         self.mask_token_id = mask_token_id
         self.sliding_window = (

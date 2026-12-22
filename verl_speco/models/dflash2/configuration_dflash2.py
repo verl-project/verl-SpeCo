@@ -13,14 +13,19 @@
 # limitations under the License.
 from __future__ import annotations
 
+from collections.abc import Mapping
+from copy import deepcopy
 import json
 import os
+from typing import Any
 
 from verl_speco.models.dflash import DFlashConfig
 
-# Keys the upstream z-lab DFlash2 checkpoints nest under ``dflash_config``
-# instead of putting at the config top level. ``from_dflash2_pretrained``
-# lifts them so the rest of this overlay can read them as plain attributes.
+# Canonical DFlash2 serving keys mirrored into ``dflash_config`` on export so
+# vLLM and SGLang can serve checkpoints saved by the trainer. On load,
+# ``_lift_nested_dflash_config`` lifts all non-None fields from
+# ``dflash_config`` (except ``_RESERVED_NESTED_KEYS``) so historical z-lab and
+# RadixArk/SpecForge checkpoints keep full parity.
 _NESTED_DFLASH_KEYS = (
     "block_size",
     "conv_kernel_size",
@@ -30,6 +35,7 @@ _NESTED_DFLASH_KEYS = (
     "mask_token_id",
     "target_layer_ids",
 )
+_RESERVED_NESTED_KEYS = frozenset({"model_type", "architectures", "dflash_config"})
 
 
 class DFlash2Config(DFlashConfig):
@@ -64,6 +70,7 @@ class DFlash2Config(DFlashConfig):
         **kwargs,
     ):
         architectures = kwargs.pop("architectures", None)
+        kwargs.pop("model_type", None)
         super().__init__(*args, **kwargs)
         self.architectures = architectures or ["DFlash2DraftModel"]
         self.block_size = int(block_size)
@@ -80,15 +87,22 @@ class DFlash2Config(DFlashConfig):
 
         vLLM's DFlash2 draft reads the convolution and selector knobs strictly
         from ``dflash_config``, so a checkpoint saved by the trainer has to carry
-        that block to be servable as a rollout drafter. The flat keys stay for
-        this overlay's own loaders; ``from_dflash2_pretrained`` lets a top-level
-        value win over the nested one, so the two never disagree.
+        that block to be servable as a rollout drafter. Extra metadata present in
+        historical z-lab or RadixArk/SpecForge ``dflash_config`` blocks (such as
+        ``mask_token``, ``attention_mode``, ``output_multiplier``,
+        ``final_logit_softcapping``, ``projector_type``, ``attention_sink_bias``,
+        and ``attention_value_scale``) is preserved, and top-level values are
+        mirrored back so the flat and nested views never disagree.
         """
         output = super().to_dict()
-        nested = dict(output.get("dflash_config") or {})
+        raw_nested = output.get("dflash_config")
+        nested = deepcopy(dict(raw_nested)) if isinstance(raw_nested, Mapping) else {}
+        for key in list(nested):
+            if key not in _RESERVED_NESTED_KEYS and output.get(key) is not None:
+                nested[key] = deepcopy(output[key])
         for key in _NESTED_DFLASH_KEYS:
             if output.get(key) is not None:
-                nested[key] = output[key]
+                nested[key] = deepcopy(output[key])
         if nested:
             output["dflash_config"] = nested
         return output
@@ -105,19 +119,44 @@ class DFlash2Config(DFlashConfig):
         return self.to_dict()
 
     @classmethod
-    def from_dflash2_dict(cls, config: dict) -> "DFlash2Config":
-        config = dict(config)
-        # Upstream checkpoints keep the DFlash2-specific knobs in a nested
-        # ``dflash_config`` block; a top-level value (from a checkpoint this
-        # overlay wrote itself) always wins.
-        nested = config.get("dflash_config") or {}
-        for key in _NESTED_DFLASH_KEYS:
-            if config.get(key) is None and nested.get(key) is not None:
-                config[key] = nested[key]
+    def _lift_nested_dflash_config(cls, config: Mapping[str, Any]) -> dict[str, Any]:
+        """Lift non-None ``dflash_config`` fields to the top level when unset.
 
-        config["model_type"] = cls.model_type
-        config["architectures"] = ["DFlash2DraftModel"]
-        return cls.from_dict(config)
+        Preserves compatibility with historical z-lab and RadixArk/SpecForge
+        checkpoints whose ``dflash_config`` carries both ``_NESTED_DFLASH_KEYS``
+        and additional metadata or training knobs. Non-None top-level values
+        (including ``False`` or ``0``) always win, reserved identity keys are
+        never overwritten, and the full nested ``dflash_config`` mapping
+        (including ``None``-valued keys) is retained for export round-trips.
+        """
+        normalized: dict[str, Any] = dict(config)
+        nested = normalized.get("dflash_config")
+        if nested is None:
+            return normalized
+        if not isinstance(nested, Mapping):
+            raise TypeError(
+                "DFlash2 dflash_config must be a mapping when provided, "
+                f"got {type(nested).__name__}"
+            )
+        nested_copy = deepcopy(dict(nested))
+        normalized["dflash_config"] = nested_copy
+        for key, value in nested_copy.items():
+            if key in _RESERVED_NESTED_KEYS:
+                continue
+            if normalized.get(key) is None and value is not None:
+                normalized[key] = deepcopy(value)
+        return normalized
+
+    @classmethod
+    def from_dict(cls, config_dict: dict[str, Any], **kwargs):
+        return super().from_dict(cls._lift_nested_dflash_config(config_dict), **kwargs)
+
+    @classmethod
+    def from_dflash2_dict(cls, config: Mapping[str, Any]) -> "DFlash2Config":
+        normalized = cls._lift_nested_dflash_config(config)
+        normalized["model_type"] = cls.model_type
+        normalized["architectures"] = ["DFlash2DraftModel"]
+        return super().from_dict(normalized)
 
     @classmethod
     def from_dflash2_pretrained(cls, model_path: str) -> "DFlash2Config":

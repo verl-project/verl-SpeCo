@@ -13,7 +13,7 @@
 # limitations under the License.
 import contextlib
 import os
-from typing import Optional
+from typing import Any, Optional, Union
 
 import torch
 import torch.nn as nn
@@ -98,6 +98,17 @@ class DFlashRotaryEmbedding(nn.Module):
             sin = emb.sin()[None, None, :, :].to(dtype)
         self.register_buffer("cos_cached", cos, persistent=False)
         self.register_buffer("sin_cached", sin, persistent=False)
+
+    def reset_buffers(self, device: Optional[torch.device] = None) -> None:
+        """Recompute non-persistent RoPE buffers (e.g. after meta-device init)."""
+        target_device = self.inv_freq.device if device is None else device
+        inv_freq = self._compute_inv_freq(device=target_device)
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        initial_cache_len = min(
+            max(int(self.max_position_embeddings) + 20, 1),
+            self._MAX_INITIAL_CACHE_LEN,
+        )
+        self._set_cos_sin_cache(initial_cache_len, target_device, torch.float32)
 
     def forward(self, x: torch.Tensor, seq_len: int):
         if seq_len > self.max_seq_len_cached:
@@ -376,33 +387,71 @@ class DFlashDecoderLayer(nn.Module):
         return residual + draft_hidden
 
 
+def _transformers_uses_dict_tied_weights() -> bool:
+    """Return True on transformers >= 5 where tied-weight keys are dicts.
+
+    ``transformers`` 4.x models declare ``_tied_weights_keys`` as a
+    ``list[str]`` (or ``None``), whereas ``transformers`` 5.x switched both
+    ``_tied_weights_keys`` and ``all_tied_weights_keys`` to ``dict[str, str]``
+    and calls ``.keys()`` / ``.items()`` during ``from_pretrained()``,
+    ``tie_weights()``, and ``save_pretrained()``. Detecting the runtime
+    ``PreTrainedModel`` contract (with a version fallback) keeps shared
+    ``DFlashDraftModel`` subclasses compatible across both major versions.
+    """
+    if hasattr(PreTrainedModel, "get_expanded_tied_weights_keys"):
+        return True
+    try:
+        from packaging.version import Version
+        import transformers
+
+        return Version(transformers.__version__).major >= 5
+    except Exception:
+        return False
+
+
+def _empty_tied_weights_keys() -> Union[dict[str, str], list[str]]:
+    return {} if _transformers_uses_dict_tied_weights() else []
+
+
 class DFlashDraftModel(PreTrainedModel):
     """DFlash draft model with target-context feature injection."""
 
     config_class = DFlashConfig
     _no_split_modules = ["DFlashDecoderLayer"]
-    _tied_weights_keys: dict[str, str] = {}
-    all_tied_weights_keys: dict[str, str] = {}
+    _tied_weights_keys: Any = _empty_tied_weights_keys()
+    all_tied_weights_keys: Any = _empty_tied_weights_keys()
 
     def __init__(self, config: PretrainedConfig):
         super().__init__(config)
+        self._tied_weights_keys = _empty_tied_weights_keys()
+        self.all_tied_weights_keys = _empty_tied_weights_keys()
         self.config = config
         self.hidden_size = config.hidden_size
         self.num_layers = config.num_hidden_layers
-        target_num_hidden = int(
-            getattr(
-                config,
-                "target_num_hidden_layers",
-                getattr(config, "num_target_layers", 36),
+        raw_target_num_hidden = getattr(config, "target_num_hidden_layers", None)
+        raw_num_target_layers = getattr(config, "num_target_layers", None)
+        if raw_target_num_hidden is None:
+            raw_target_num_hidden = (
+                raw_num_target_layers if raw_num_target_layers is not None else 36
             )
-        )
+        target_num_hidden = int(raw_target_num_hidden)
         self.num_target_layers = int(
-            getattr(config, "num_target_layers", target_num_hidden)
+            raw_num_target_layers
+            if raw_num_target_layers is not None
+            else target_num_hidden
         )
-        self.target_hidden_size = getattr(
-            config, "target_hidden_size", config.hidden_size
+        raw_target_hidden_size = getattr(config, "target_hidden_size", None)
+        self.target_hidden_size = int(
+            raw_target_hidden_size
+            if raw_target_hidden_size is not None
+            else config.hidden_size
         )
-        self.mask_token_id = getattr(config, "mask_token_id", config.vocab_size - 1)
+        raw_mask_token_id = getattr(config, "mask_token_id", None)
+        self.mask_token_id = int(
+            raw_mask_token_id
+            if raw_mask_token_id is not None
+            else config.vocab_size - 1
+        )
         self.target_layer_ids = getattr(config, "target_layer_ids", None)
         self.num_context_layers = getattr(config, "num_context_layers", None)
         if self.target_layer_ids is not None:
@@ -438,6 +487,14 @@ class DFlashDraftModel(PreTrainedModel):
             [DFlashDecoderLayer(config) for _ in range(self.num_layers)]
         )
         self.norm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
+    @torch.no_grad()
+    def _init_weights(self, module: nn.Module) -> None:
+        if isinstance(module, DFlashRotaryEmbedding):
+            if module.inv_freq.device.type != "meta":
+                module.reset_buffers(device=module.inv_freq.device)
+            return
+        super()._init_weights(module)
 
     def extract_context_feature(
         self, all_hidden_states: list[torch.Tensor]
