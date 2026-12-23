@@ -188,6 +188,17 @@ def _zero_standalone_padding_batch(batch: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _validate_dspine_parallelism(draft_config, world_size):
+    # A layer-sharded wrapper may gather on each forward and recomputation.
+    # Local supervision can give each rank a different number of forwards.
+    if world_size > 1 and resolve_drafter_strategy(draft_config) != "ddp":
+        raise ValueError(
+            "Multi-rank DSpine standalone training requires "
+            "actor_rollout_ref.rollout.drafter.training.strategy=ddp. "
+            "Layer-sharded training with unequal anchor counts is unsupported."
+        )
+
+
 def _prepare_dspine_batch(trainer, samples, step):
     # A bad capture on one rank must stop its peers before their model collectives.
     batch, error = None, None
@@ -206,50 +217,26 @@ async def _train_dspine_file_window(trainer, sample_batches, step):
     """Replay the same crops, anchors and teacher replacements with a window-wide CE."""
     device = trainer.runtime_device
     trainer.model.train()
-    cpu_batches = []
-    statistics = torch.zeros(2, device=device, dtype=torch.float32)
-    for samples in sample_batches:
+
+    def prepare(samples):
         batch = _prepare_dspine_batch(trainer, samples, step)
-        if not _all_ranks_true(batch is not None, device):
-            return False
-        assert batch is not None
-        # Keep only one microbatch's activations and inputs on the accelerator.
-        # The saved seed is used exclusively for this model's two random draws.
-        seed = int(torch.randint(2**32, (), dtype=torch.int64).item())
-        with (
-            torch.no_grad(),
-            torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16),
-        ):
-            statistics += trainer.backend.compute_loss(
-                trainer.model,
-                {**batch, "optimizer_step": step},
-                0,
-                ce_only=True,
-                sample_seed=seed,
-            )
-        cpu_batches.append(
-            (
-                {
-                    key: value.cpu() if torch.is_tensor(value) else value
-                    for key, value in batch.items()
-                },
-                seed,
-            )
-        )
-        del batch
-    statistics, _ = trainer._reduce_loss_statistics(statistics)
-    if not statistics[1].item():
+        return batch if _all_ranks_true(batch is not None, device) else None
+
+    cpu_batches = trainer.backend.prepare_accumulation_window(
+        trainer.model,
+        map(prepare, sample_batches),
+        step,
+        device,
+        trainer._reduce_loss_statistics,
+    )
+    if not cpu_batches:
         return False
-    for index, (cpu_batch, seed) in enumerate(cpu_batches):
+    for index, cpu_batch in enumerate(cpu_batches):
         batch = {
             key: value.to(device) if torch.is_tensor(value) else value
             for key, value in cpu_batch.items()
         }
-        batch.update(
-            _speco_dspine_window_ce=statistics,
-            _speco_dspine_sample_seed=seed,
-            _speco_allow_zero_accumulation=True,
-        )
+        batch["_speco_allow_zero_accumulation"] = True
         defer_sync = isinstance(
             trainer.model, torch.nn.parallel.DistributedDataParallel
         ) and index + 1 < len(cpu_batches)
@@ -543,8 +530,10 @@ def _standalone_recipe(
         or (str(key).startswith(prefixes) and "debug" not in str(key))
     }
     if is_dspine:
-        # Keep the default recipe compatible with checkpoints predating this key.
-        if selected.get("dspine_anchor_chunk") == 0:
+        # Explicit zero retains the pre-chunk recipe. Distinguish automatic
+        # NPU grouping from an explicit request to disable it on resume.
+        selected.setdefault("dspine_anchor_chunk", None)
+        if selected["dspine_anchor_chunk"] == 0:
             selected.pop("dspine_anchor_chunk")
         # Window CE and microbatch-local refinement change the optimizer trajectory.
         selected["dspine_objective_version"] = 2
@@ -582,6 +571,11 @@ def _standalone_recipe(
     cache_identity = training_cfg.get("target_model_cache_content_identity", False)
     if type(cache_identity) is not bool:
         raise ValueError("target_model_cache_content_identity must be a boolean")
+    if (
+        is_dspine
+        and type(training_cfg.get("dspine_allow_legacy_features", False)) is not bool
+    ):
+        raise ValueError("dspine_allow_legacy_features must be a boolean")
     if cache_identity:
         logical_id = training_cfg.get("target_model_logical_id")
         if (
@@ -622,11 +616,25 @@ def _standalone_recipe(
         selected["target_config_sha256"] = hashlib.sha256(content).hexdigest()
     else:
         selected["target_config_sha256"] = None
-    if cache_identity:
+    if cache_identity or (is_dspine and target_model_path):
         assert target_model_path is not None and target_config is not None
-        selected["target_model_cache_sha256"] = model_cache_content_sha256(
-            target_model_path
-        )
+        if cache_identity:
+            selected["target_model_cache_sha256"] = model_cache_content_sha256(
+                target_model_path
+            )
+        else:
+            from verl_speco.trainer.target_feature_replay import (
+                dspine_target_content_sha256,
+            )
+
+            digest = dspine_target_content_sha256(target_model_path)
+            selected["target_model_cache_sha256"] = digest
+            selected["target_model_path"] = f"sha256:{digest}"
+            if expected_feature.get("target_model_path") == target_model_path:
+                selected["expected_feature"] = {
+                    **expected_feature,
+                    "target_model_path": selected["target_model_path"],
+                }
         if (
             hashlib.sha256(target_config.read_bytes()).hexdigest()
             != selected["target_config_sha256"]
@@ -748,20 +756,33 @@ def _load_resume_across_ranks(
     training_plan,
     world_size,
     *,
+    feature_store_type: str = "tq",
     file_loader_config=None,
     current_fingerprint=None,
 ):
     """Make local resume failures and differing progress visible on every rank."""
-    consumed, metadata = set(), None
+    consumed: set[int] = set()
+    metadata = None
     try:
+        streaming = feature_store_type in {"tq", "ray_reference"}
+        if streaming and file_loader_config is not None:
+            raise ValueError(f"{feature_store_type} does not use file_loader_config")
+        if not streaming and file_loader_config is None:
+            raise ValueError(f"{feature_store_type} requires file_loader_config")
         consumed, metadata = load_standalone_resume(
             model_path, input_path=input_path, current_fingerprint=current_fingerprint
         )
-        if optimizer_step > 0 and metadata is None and file_loader_config is None:
+        if streaming and optimizer_step > 0 and metadata is None:
             raise ValueError(
                 "Standalone TQ checkpoint restored optimizer state but has no standalone_resume.json"
             )
-        _validate_resume_training_plan(metadata, optimizer_step, training_plan)
+        # Existing file-store trainers validate the loader and cursor only.
+        # DSpine also binds its step-dependent teacher schedule to the plan.
+        if (
+            streaming
+            or str(training_plan.get("algorithm", "")).strip().upper() == "DSPINE"
+        ):
+            _validate_resume_training_plan(metadata, optimizer_step, training_plan)
         digest = hashlib.sha256()
         for sequence_no in sorted(consumed):
             digest.update(f"{sequence_no},".encode("ascii"))
@@ -771,11 +792,11 @@ def _load_resume_across_ranks(
             "step": optimizer_step,
             "plan": training_plan,
         }
-        if file_loader_config is not None:
+        if not streaming:
             progress = (metadata or {}).get("data_progress")
             local["data_progress"] = progress
             local["has_sidecar"] = metadata is not None
-            if progress is not None:
+            if metadata is not None and progress is not None:
                 validate_standalone_loader_config(
                     metadata.get("data_loader"), file_loader_config
                 )
@@ -1237,6 +1258,8 @@ async def _run_standalone_draft_training_async(
         raise ValueError(
             f"feature_store.type={feature_store_type} requires standalone training.mode=offline"
         )
+    if is_dspine:
+        _validate_dspine_parallelism(draft_config, world_size)
     _disable_standalone_sequence_parallel(draft_config)
     _apply_standalone_fsdp_shard_default(draft_config)
 
@@ -1301,6 +1324,13 @@ async def _run_standalone_draft_training_async(
             algorithm=algorithm,
         ),
     }
+    if is_dspine:
+        # Reuse the content hash already verified across ranks at startup.
+        settings = trainer._standalone_training_plan["recipe"]["settings"]
+        backend.target_model_cache_sha256 = settings.get("target_model_cache_sha256")
+        backend.allow_legacy_features = settings.get(
+            "dspine_allow_legacy_features", False
+        )
     retention_keep = training_cfg.get("checkpoint_retention_keep_last", 0)
     retention_delete = training_cfg.get("checkpoint_retention_delete", False)
     retention_inherit = training_cfg.get("checkpoint_retention_inherit_run", False)
@@ -1442,6 +1472,7 @@ async def _run_standalone_draft_training_async(
                     initial_optimizer_step,
                     trainer._standalone_training_plan,
                     world_size,
+                    feature_store_type=feature_store_type,
                 )
         else:
             resume_input_fingerprint = _resolve_input_fingerprint(
@@ -1458,6 +1489,7 @@ async def _run_standalone_draft_training_async(
                 initial_optimizer_step,
                 trainer._standalone_training_plan,
                 world_size,
+                feature_store_type=feature_store_type,
                 file_loader_config=file_loader_config,
                 current_fingerprint=resume_input_fingerprint,
             )
@@ -1500,7 +1532,7 @@ async def _run_standalone_draft_training_async(
                 len(consumed_sequence_nos),
                 file_data_progress,
             )
-        elif resume_input_path is not None:
+        elif not resume_enabled and resume_input_path is not None:
             logger.info(
                 "[standalone rank=%s] resume_trainer_state_from_checkpoint=false; "
                 "ignoring the standalone resume sidecar under %s and starting fresh",
@@ -2063,8 +2095,13 @@ async def _run_standalone_draft_training_async(
                 raise RuntimeError(
                     "Standalone drafter training hit an unrecoverable OOM during "
                     f"batch={attempted_batches} optimizer_step={optimizer_step}. "
-                    "Reduce batch_size_per_gpu, feature_store.max_seq_len, "
-                    "dspark_num_anchors/block_size or disable DSpark L1 loss."
+                    + (
+                        "Reduce batch_size_per_gpu, dflash_num_anchors or dflash_max_window. "
+                        "Use a smaller positive dspine_anchor_chunk for attention memory."
+                        if is_dspine
+                        else "Reduce batch_size_per_gpu, feature_store.max_seq_len, "
+                        "dspark_num_anchors/block_size or disable DSpark L1 loss."
+                    )
                 ) from step_error
             current_stage = "synchronize_training_step"
             if feature_store_type != "ray_reference" and not _all_ranks_true(
@@ -4364,6 +4401,9 @@ def _log_standalone_step_metrics(metrics: dict[str, float], *, rank: int) -> Non
     fields = [f"step={int(metrics.get('train/step', 0.0))}"]
     for key, label in (
         ("dspine/loss", "loss"),
+        ("dspine/base_loss", "base_loss"),
+        ("dspine/alignment_loss", "alignment_loss"),
+        ("dspine/refinement_loss", "refinement_loss"),
         ("train/avg_loss", "avg_loss"),
         ("train/avg_acc", "avg_acc"),
         ("train/top1_acc", "top1"),

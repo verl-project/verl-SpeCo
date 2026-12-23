@@ -60,6 +60,47 @@ def dspine_target_fingerprint(model_path):
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
 
 
+def dspine_target_content_sha256(model_path: str | os.PathLike[str]) -> str:
+    """Bind a local HF checkpoint to its config, tensor mapping and shard bytes.
+
+    Names in the index are part of the layout. Absolute cache paths and HF
+    snapshot symlink destinations are not. Run once at startup, never per row.
+    """
+    from verl_speco.models.dspine.checkpoint import _checkpoint_shards
+    from verl_speco.trainer.standalone_resume import _file_sha256
+
+    root = Path(model_path)
+    shards = _checkpoint_shards(root)
+    files = [root / "config.json", *sorted(shards)]
+
+    def signature(path):
+        info = path.stat()
+        return (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+
+    before = [signature(path) for path in files]
+    manifest = [
+        (
+            path.name,
+            sorted(shards.get(path) or ()),
+            _file_sha256(path.resolve(strict=True)),
+        )
+        for path in files
+    ]
+    if before != [signature(path) for path in files] or shards != _checkpoint_shards(
+        root
+    ):
+        raise ValueError("DSpine target changed while fingerprinting")
+    return hashlib.sha256(
+        json.dumps(manifest, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
 @dataclass(frozen=True)
 class FeatureContract:
     """Explicit inputs for converting one vLLM payload into a training sample."""
@@ -82,6 +123,7 @@ class FeatureContract:
     # legacy/cotrain behavior of interpreting target_layer_ids directly.
     vllm_aux_hidden_state_layer_ids: list[int] | None = None
     target_config_sha256: str | None = None
+    target_model_cache_sha256: str | None = None
 
 
 @dataclass
@@ -634,6 +676,14 @@ def feature_from_vllm_payload(
     if source_metadata is None:
         source_metadata = getattr(request, "metadata", {})
     metadata = dict(source_metadata or {})
+    if algorithm == "DSPINE":
+        # Never let replay inputs supply the capture-side target identity.
+        metadata.pop("target_model_cache_sha256", None)
+        metadata.pop("target_config_sha256", None)
+        if feature_config.target_model_cache_sha256 is not None:
+            metadata["target_model_cache_sha256"] = (
+                feature_config.target_model_cache_sha256
+            )
     feature_start = int(feature_positions[0].item())
     feature_end = int(feature_positions[-1].item()) + 1
     metadata.update(
@@ -834,6 +884,28 @@ class TargetFeatureReplayer:
             else None
         )
 
+        self.target_model_cache_sha256 = None
+        if self.algorithm == "DSPINE":
+            verify_cache = self.training_cfg.get(
+                "target_model_cache_content_identity", False
+            )
+            if type(verify_cache) is not bool:
+                raise ValueError(
+                    "target_model_cache_content_identity must be a boolean"
+                )
+            if verify_cache:
+                from verl_speco.trainer.standalone_resume import (
+                    model_cache_content_sha256,
+                )
+
+                self.target_model_cache_sha256 = model_cache_content_sha256(
+                    self.model_path
+                )
+            else:
+                self.target_model_cache_sha256 = dspine_target_content_sha256(
+                    self.model_path
+                )
+
         self.cache: BoundedReplayCache | None = None
         self._cache_lock = threading.Lock()
         cache_cfg = _config_value(self.replay_cfg, "cache", {}) or {}
@@ -998,6 +1070,8 @@ class TargetFeatureReplayer:
             "use_logits": self.use_logits,
             "logits_topk": self.logits_topk,
         }
+        if self.algorithm == "DSPINE" and self.target_model_cache_sha256 is not None:
+            contract["target_model_cache_sha256"] = self.target_model_cache_sha256
         if self.backend == "vllm_file" and self.hidden_layout.endswith("_plus_last"):
             # Old cache entries contain pre-norm final hidden; never reuse them.
             contract["vllm_last_hidden_state_norm"] = "target_final_norm_v1"
@@ -1459,6 +1533,9 @@ class TargetFeatureReplayer:
                 use_logits=self.use_logits,
                 target_config_fingerprint=self.target_config_fingerprint,
                 target_config_sha256=getattr(self, "target_config_sha256", None),
+                target_model_cache_sha256=getattr(
+                    self, "target_model_cache_sha256", None
+                ),
                 source=source,
                 target_num_hidden_layers=getattr(
                     self, "target_num_hidden_layers", None

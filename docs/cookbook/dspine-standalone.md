@@ -1,8 +1,8 @@
 # Train a Qwen3-8B DSpine drafter on four Ascend 910Bs
 
-Last updated: 2026-12-17
+Last updated: 2026-12-23
 
-Use a frozen Qwen3-8B to capture features on one NPU, release that device, then train the drafter with four DDP ranks. The integration workflow saves after one optimizer update, resumes for one more update and exports BF16 serving weights. The final deployment check loads that export in a new process. The two updates exercise the training pipeline. Use a fully trained checkpoint for quality or throughput comparisons. [RFC #175](https://github.com/verl-project/verl-SpeCo/issues/175)
+Use a frozen Qwen3-8B to capture features on one NPU, release that device, then train the drafter with four DDP ranks. The integration workflow saves after one optimizer update, resumes for one more update and exports BF16 serving weights. An optional serving check loads that export in a new process. The two updates exercise the training pipeline. Use a fully trained checkpoint for quality or throughput comparisons. [RFC #175](https://github.com/verl-project/verl-SpeCo/issues/175)
 
 ## Set up
 
@@ -15,13 +15,23 @@ export DRAFT=/models/Qwen3-8B-DSpine-b16
 export DATA=/data/train.tokens.jsonl
 export WORK=/data/dspine-standalone-01
 export FEATURES="$WORK/features" HIDDEN_DIR="$WORK/transfer" RUN="$WORK/training"
-export MAX_LEN=1024 SEED=42 PORT=8000
+export SEED=42 PORT=8000
+export MAX_LEN=1024 LIMIT=32       # Two-step smoke test
+# export MAX_LEN=3072 LIMIT=224    # Four-card example with seven distinct batches
 mkdir -p "$WORK"
 ```
 
-Use a training environment with SpeCo, verl, Transformers, Safetensors and a working PyTorch/torch-npu/HCCL stack. The capture process needs vLLM-Ascend with `extract_hidden_states` and `ExampleHiddenStatesConnector`. The replay client uses the OpenAI Python SDK. The four-card 910B reference deployment used verl 0.8.0, PyTorch/torch-npu 2.10.0, and vLLM / vLLM-Ascend source revisions `dc68bd8c` / `8214d19f`. Its DSpine **generation** support came from a separate runtime adapter. Training, capture and serving can use different environments with access to the same files.
+Use a training environment with SpeCo, verl, Transformers, Safetensors and a working PyTorch/torch-npu/HCCL stack. The capture process needs vLLM-Ascend with `extract_hidden_states` and `ExampleHiddenStatesConnector`. The replay client uses the OpenAI Python SDK. The four-card 910B reference environment used verl 0.8.0, PyTorch/torch-npu 2.10.0, and vLLM / vLLM-Ascend source revisions `dc68bd8c` / `8214d19f` with a local adapter for DSpine generation. Training, capture and serving can use different environments with access to the same files.
 
-Use the frozen target's tokenizer to prepare JSONL rows with equal-length `input_ids` and `loss_mask`. Give prompt tokens mask 0 and assistant response tokens mask 1. The capture window starts at the front of each row in this example. Include at least 32 rows with a pair of consecutive supervised tokens inside that window.
+Use the frozen target's tokenizer to prepare JSONL rows with equal-length `input_ids` and `loss_mask`. Give prompt tokens mask 0 and assistant response tokens mask 1. The capture window starts at the front of each row in this example. For the two-step smoke test, use 32 rows that each contain at least two consecutive supervised tokens inside that window. For the [larger training example](#four-card-training-example), uncomment the last export in both terminals **before capture** and use a fresh work directory. Prepare 224 usable rows for seven updates with 32 distinct sequences per update. Each row needs at least one supervised pair. Sampling all 512 anchors from a row requires at least 512 eligible adjacent pairs in its window.
+
+### Target identity and relocation
+
+Use the **same immutable checkpoint** for the vLLM server and the extractor. The extractor and each training rank hash the local target config, tensor-to-shard mapping and all weight bytes once at startup. The digest identifies the local files. The extractor cannot verify the weights loaded by a remote server.
+
+- **Default.** A copy on a new mount works without overrides, including on resume. Hugging Face snapshot symlinks are resolved. Changing weights in place invalidates the features even when the path and config stay the same.
+- **Optional full-cache verification.** Set `target_model_cache_content_identity=true` and a stable `target_model_logical_id` under `actor_rollout_ref.rollout.drafter.training` on both extraction and training. This mode hashes every file in the target directory and requires symlinks to be expanded. Keep the same mode and logical ID on resume.
+- **Older features without a digest.** Recapture them to verify the weights or move the target. Only for trusted data with the original resolved path and matching config hash, training accepts `actor_rollout_ref.rollout.drafter.training.dspine_allow_legacy_features=true` with a warning. This cannot detect earlier in-place weight changes. An explicit digest mismatch always fails.
 
 ## Capture and check features
 
@@ -34,12 +44,12 @@ CAPTURE_DEVICES=0 bash "$ENTRY" capture-server
 In terminal B, wait until the health request succeeds, then replay the sequences.
 
 ```bash
-curl --fail --silent --show-error "http://127.0.0.1:$PORT/v1/models"
-LIMIT=32 EXTRACT_BATCH=2 bash "$ENTRY" extract
-wc -l "$FEATURES/manifest.jsonl"
+curl --fail --silent --show-error "http://127.0.0.1:$PORT/v1/models" &&
+  EXTRACT_BATCH=2 bash "$ENTRY" extract &&
+  wc -l "$FEATURES/manifest.jsonl"
 ```
 
-Expect 32 records for the input above. For a full dataset, run capture and extraction with a fresh feature directory and `LIMIT=0`, and set the same `MAX_LEN` in both terminals. Size the persistent store first. Six BF16 vectors of width 4,096 use about 48 KiB per retained token before file overhead. `HIDDEN_DIR` holds the connector's temporary tensors. `FEATURES` holds the complete training store, including token IDs and supervision masks. Keep this directory through resume. A retry of extraction needs a fresh `FEATURES` path.
+Check the manifest count against `LIMIT` and the number of usable input rows. For a full dataset, run capture and extraction with a fresh feature directory and `LIMIT=0`, and set the same `MAX_LEN` in both terminals. Size the persistent store first. Six BF16 vectors of width 4,096 use about 48 KiB per retained token before file overhead. `HIDDEN_DIR` holds the connector's temporary tensors. `FEATURES` holds the complete training store, including token IDs and supervision masks. Keep this directory through resume. A retry of extraction needs a fresh `FEATURES` path.
 
 For the released b16 configuration the extractor captures five intermediate layers in draft-config order. Decoder layer `i` is capture output `i + 1`. It also takes the target's last residual and applies the target final norm once. The training objective uses the saved feature at token position `t` to supervise the token at `t + 1`. The input masks use the original token positions.
 
@@ -59,65 +69,114 @@ The example below starts from the released draft. To initialize from scratch ins
 
 ```bash
 export INIT_DIR="$WORK/scratch-init"
-bash "$ENTRY" scratch
-export DRAFT="$INIT_DIR"
+bash "$ENTRY" scratch && export DRAFT="$INIT_DIR"
 ```
 
-Run the following in terminal B. Each optimizer step uses one sequence per rank, four in total. Use the same feature store, target, device order, seed, batch size and schedule on restart.
+Multi-rank DSpine requires `strategy=ddp`, which this launcher selects. The number of anchor groups can differ between ranks. Layer-sharded FSDP2 may require matching parameter gathers during forward and backward recomputation, so the trainer rejects multi-rank sharded strategies at startup.
+
+For the two-step smoke test, run the following in terminal B. Each optimizer step uses one sequence per rank, four in total. Use the same feature store, target, device order, seed, batch size and schedule on restart.
 
 ```bash
 export TRAIN_DEVICES=0,1,2,3 BATCH_PER_RANK=1 ANCHORS=2
 export SCHEDULE_STEPS=100 SAVE_EVERY=1
-STEPS=1 bash "$ENTRY" train
-DRAFT="$RUN/offline/draft_step_1" STEPS=2 bash "$ENTRY" train
+unset CHECKPOINT
+STEPS=1 bash "$ENTRY" train &&
+  DRAFT="$RUN/offline/draft_step_1" STEPS=2 bash "$ENTRY" train &&
+  export CHECKPOINT="$RUN/offline/draft_step_2"
 ```
 
 `STEPS` is the **total** number of optimizer updates. The second command should restore step 1 and finish at step 2. Each complete training checkpoint contains draft weights, optimizer state and the standalone data cursor. The target supplies the embeddings and output head. Keep the original checkpoint directory for each resume.
 
+Keep `standalone_resume.json` with the checkpoint. If the optimizer resumes but the file-store sidecar or cursor is missing, the loader warns and restarts at batch zero. This can repeat data. Streaming TQ resume requires the sidecar. If any rank reports a restore error, a file-loader configuration mismatch or `read_errors_exact=false`, all ranks reject the resume.
+
 A DSpine checkpoint whose recipe records the older per-sequence alignment loss will fail the training-plan check. To initialize another run from its weights, export the draft into a separate directory and use it as `DRAFT` with a fresh `RUN`. The released b16 checkpoint can be used directly for initialization.
 
-After capture and the optional feature check exit, DDP reads the saved store and uses devices 0–3. To measure peak memory with two sequences per rank, use a fresh output directory and a store with eight or more rows. Give each rank two different sequence lengths in its first batch.
+After an interrupted checkpoint write, set `DRAFT` to the highest complete step in the run and keep `RUN` and `FEATURES` unchanged.
+
+### Check two-rank resume
+
+This independent test creates a tiny Qwen3 target, drafter and features locally. Use a fresh output directory. The launcher starts both ranks itself.
 
 ```bash
-RUN="$WORK/ragged-b2" BATCH_PER_RANK=2 STEPS=1 VERL_DRAFTER_MEMORY_DIAGNOSTICS=1 \
-  bash "$ENTRY" train
+ASCEND_RT_VISIBLE_DEVICES=0,1 python tests/integration/test_dspine_dual_resume.py \
+  --backend hccl --out "$WORK/dual-hccl"
+# CPU alternative (run instead of the HCCL command)
+# python tests/integration/test_dspine_dual_resume.py --backend gloo --out "$WORK/dual-gloo"
 ```
 
-Record `peak_allocated_bytes` from the `stage=standalone_update` log on each rank after the first optimizer step.
+The two ranks sample 128 and 64 anchors, respectively, with a group size of 64. Each accumulates two single-sequence microbatches per optimizer update. The test compares two continuous updates against one update followed by a fresh process resuming for the second update. Look for `DUAL_OK` on the console and `dual.json` in the output directory. It checks the losses, optimizer step, data cursor and exact equality of the reloaded BF16 exports.
 
-For a longer run, choose `SCHEDULE_STEPS`, `LR`, `ANCHORS`, `MAX_LEN` and `BATCH_PER_RANK` before starting. `SCHEDULE_STEPS` controls teacher-code replacement and must match on resume. Configure the learning-rate schedule separately. File training accepts the override `actor_rollout_ref.rollout.drafter.training.gradient_accumulation_steps=2` to group two loader batches per optimizer update. The alignment term uses a single detached CE across all ranks and microbatches in the update. Refinement uses each microbatch's own coverage and teacher-mass denominators. The structured `dspine/loss` metric reports the full objective per input sequence.
+### Training metrics and memory
 
-If the attention mask exceeds device memory, set `dspine_anchor_chunk` to split the sampled anchors into smaller groups. The default (`0`) processes all sampled anchors together. This example samples up to 512 anchors and processes at most 8 at a time.
+Set `SCHEDULE_STEPS`, `LR`, `ANCHORS`, `MAX_LEN` and `BATCH_PER_RANK` before training. `SCHEDULE_STEPS` controls teacher-code replacement. Set the learning-rate schedule separately. The position decay `dflash_loss_decay_gamma` must be positive and finite. For file training, `actor_rollout_ref.rollout.drafter.training.gradient_accumulation_steps=2` groups two loader batches per optimizer update. Scheduled streaming requires one update per delivery.
+
+The three metrics below are weighted contributions per input sequence. Their sum is `dspine/loss` up to rounding.
+
+| Metric | Contribution |
+| --- | --- |
+| `dspine/base_loss` | Full-vocabulary prediction, 0.1 × cross-entropy plus 0.9 × L1 |
+| `dspine/alignment_loss` | Layer-wise feature alignment scaled by one detached cross-entropy across all ranks and microbatches in the update |
+| `dspine/refinement_loss` | Last-write candidate rescoring with each microbatch's own coverage and teacher-mass denominators |
+
+The launcher defaults to one sequence per rank, a 1,024-token window and at most two anchors. The shared defaults in `speco_base.yaml` are four sequences per rank, a 512-token window and at most 512 anchors. The number of eligible anchors depends on adjacent supervised tokens.
+
+`ANCHORS` limits how many anchors are sampled per sequence. `actor_rollout_ref.rollout.drafter.training.dspine_anchor_chunk` limits how many of those anchors share one attention pass. Keep the same setting when resuming.
+
+| Setting | Effect |
+| --- | --- |
+| `null` (default) | On NPU, cap each group at 32 if the configured anchor limit exceeds 32. Otherwise process all anchors together. Other devices use one group. |
+| `0` | Explicitly disable chunking. |
+| Positive integer | Override the group size, including values above 32. Multiple groups use activation recomputation in backward. |
+
+### Four-card training example
+
+Use a fresh run directory and features captured with `MAX_LEN=3072`. Stop the capture server before training.
+
+This example uses four DDP ranks with eight sequences each, for a global batch of 32 with one microbatch per update. It sets the NPU group size explicitly to match the automatic setting at 512 anchors.
 
 ```bash
-RUN="$WORK/chunked" ANCHORS=512 bash "$ENTRY" train \
-  actor_rollout_ref.rollout.drafter.training.dspine_anchor_chunk=8
+unset CHECKPOINT
+TRAIN_DEVICES=0,1,2,3 RUN="$WORK/training-bs8" \
+  MAX_LEN=3072 BATCH_PER_RANK=8 ANCHORS=512 STEPS=7 SAVE_EVERY=7 \
+  VERL_DRAFTER_MEMORY_DIAGNOSTICS=1 bash "$ENTRY" train \
+  actor_rollout_ref.rollout.drafter.training.dspine_anchor_chunk=32 &&
+  export CHECKPOINT="$WORK/training-bs8/offline/draft_step_7"
 ```
 
-Use the same chunk size when resuming. After an interrupted checkpoint write, set `DRAFT` to the highest complete step in the run and keep `RUN` and `FEATURES` unchanged.
+**Memory reference.** A separate BF16 benchmark on four Ascend 910B3 devices used a frozen Qwen3-8B target and fixed-width synthetic inputs. With a 3,072-token window, block size 16, eight sequences per rank and 512 anchors per sequence, automatic grouping used 32 anchors per pass.
+
+| Peak PyTorch memory per NPU | Maximum across ranks |
+| --- | ---: |
+| Allocated | 44.175 GiB |
+| Reserved (includes allocated memory) | 51.857 GiB |
+
+The run used two warm-up updates and five timed updates. The benchmark recorded `torch.npu.max_memory_allocated()` and `torch.npu.max_memory_reserved()` on each rank, including initialization and warm-up. On your own data, compare `peak_allocated_bytes` at `stage=standalone_update` across ranks and several updates. The training log reports current reserved memory in `reserved_bytes`. The reserved peak in the table comes from the separate benchmark.
+
+**Choosing a group size.** With 512 anchors, groups of 32 require 16 attention passes, compared with 64 passes for groups of 8. One dense boolean attention mask uses `B × Q × (L + Q)` bytes, where `B` is the per-rank batch size, `L` is the padded context length and `Q` is the block size times the anchors in the current group. For the example above, a single mask uses 14 MiB at 32 anchors per group, 32 MiB at 64, or 704 MiB with chunking disabled.
+
+Larger groups can improve throughput at the cost of a larger mask. The loss still needs outputs from all groups. Activations, attention workspaces and optimizer state also contribute to peak memory. If memory is tight, reduce `BATCH_PER_RANK` or `ANCHORS` and check several complete updates before scaling up.
 
 ## Export and cold-load on Ascend
 
-Export to a new directory in the training environment.
+In the training shell, export the completed checkpoint to a new directory. The smoke test sets `CHECKPOINT` to `$RUN/offline/draft_step_2` on success. The four-card example sets it to `$WORK/training-bs8/offline/draft_step_7`. If you start a new shell, set `ENTRY`, `WORK` and the absolute `CHECKPOINT` path first.
 
 ```bash
 export EXPORT_DIR="$WORK/export-bf16"
-DRAFT="$RUN/offline/draft_step_2" bash "$ENTRY" export
+DRAFT="${CHECKPOINT:?set CHECKPOINT to a completed training checkpoint}" bash "$ENTRY" export
 ```
 
 The serving directory contains the Qwen3 DSpine configuration and drafter-owned tensors in the runtime layout, including the codebook and integer format markers. Use this export with the **same target** in a fresh serving process.
 
-### Upstream serving check
+### Optional serving check on Ascend
 
-The production 910B reference used a separately installed MRV1 adapter. Use the serving environment below to test the exported checkpoint with upstream MRV2. [vLLM-Ascend #21738](https://github.com/vllm-project/vllm-ascend/pull/21738) reports A3/A5 tests with Qwen3.8-27B. For the Qwen3-8B / 910B check, the candidate pair is vLLM `65ada0c4` (includes [#67094](https://github.com/vllm-project/vllm/pull/67094)) and vLLM-Ascend `cd7f0bef`. Record the revisions actually tested. This serving check can use a separate installation from feature capture and training.
+Once the export is complete, you can optionally test generation. Use a serving environment with DSpine support in both [vLLM](https://github.com/vllm-project/vllm/pull/67094) and [vLLM-Ascend](https://github.com/vllm-project/vllm-ascend/pull/21738). The commands below target the upstream Model Runner V2 path. Verify the exported Qwen3-8B checkpoint on your 910B setup before benchmarking.
 
-For this Qwen3-8B recipe, start with the original export. The exporter records `code_bridge_second_pass` for the upstream all-layer causal layout using the checkpoint's draft depth and exact-sender candidate width. Older exports can omit this metadata. A fresh export from the same training checkpoint with this revision is the preferred way to test them. SpeCo training recipes using a subset of the feature layers remain outside this upstream serving layout. If the metadata check below fails, verify the producing recipe and weight layout first. For a separately validated compatibility directory, set `SERVE_DRAFT` to its absolute path and repeat the check. Preserve the source export and record both config hashes, any changed fields and the weight hashes so the PR identifies what actually loaded. [Upstream configuration check](https://github.com/vllm-project/vllm/blob/65ada0c40e18d1100deee9c3deb351326a309e82/vllm/v1/worker/gpu/spec_decode/dspine/speculator.py#L41-L81)
+Start with the original export. The upstream loader expects the all-layer causal layout and `code_bridge_second_pass` metadata. If an older export lacks that field, re-export from the training checkpoint. Recipes that use a subset of the feature layers require separate validation. To test a separately validated conversion, set `SERVE_DRAFT` to its absolute path, keep the original export and record any changes to the configuration and weights. [Upstream configuration check](https://github.com/vllm-project/vllm/blob/65ada0c40e18d1100deee9c3deb351326a309e82/vllm/v1/worker/gpu/spec_decode/dspine/speculator.py#L41-L81)
 
-Start the upstream server in a fresh shell without the deployment-specific MRV1 launcher. For a b16 checkpoint, configure 15 speculative tokens (one anchor and up to 15 proposals per block). The following commands exercise cold loading; use a longer context and response budget for benchmarking.
+Start the server in a fresh shell with `TARGET` and `EXPORT_DIR` set. For a b16 checkpoint, configure 15 speculative tokens (one anchor and up to 15 proposals per block). The short request checks cold loading. Use a longer context and response budget for benchmarking.
 
 ```bash
 : "${TARGET:?set the frozen Qwen3-8B model directory}" "${EXPORT_DIR:?set the absolute serving export directory}"
-unset VLLM_USE_V2_MODEL_RUNNER
 export ASCEND_RT_VISIBLE_DEVICES=0
 SERVE_DRAFT=${SERVE_DRAFT:-$EXPORT_DIR}
 SPEC=$(python - "$SERVE_DRAFT" <<'PY'
@@ -135,6 +194,14 @@ if (cfg.get("architectures") != ["DSpineDraftModel"] or cfg.get("block_size") !=
         or not isinstance(depth, int) or depth < 1 or refine.get("kind") != "exact_sender"
         or not isinstance(topk, int) or not 2 <= topk <= 64 or topk & (topk - 1)):
     sys.exit(f"{directory}: expected a b16 DSpine export with exact-sender refinement")
+if (cfg.get("is_causal") is False or not draft.get("draft_block_causal")
+        or draft.get("selected_prefix_feature_layers") != list(range(1, depth + 1))
+        or not draft.get("selected_prefix_feature_writes")
+        or draft.get("selected_prefix_feature_write_mode") != "independent"
+        or draft.get("selected_prefix_terminal") is not False
+        or draft.get("selected_prefix_feature_next_token_rows", False)
+        or draft.get("selected_prefix_feature_reliability") is not None):
+    sys.exit(f"{directory}: expected independent causal writes at every draft layer")
 expected = {"mode": "serial_table", "first_exact": depth - 1, "head_topk": topk}
 actual = cfg.get("code_bridge_second_pass")
 if not isinstance(actual, dict) or any(actual.get(k) != v for k, v in expected.items()):
@@ -149,12 +216,28 @@ vllm serve "$TARGET" --served-model-name target --host 127.0.0.1 --port 8001 \
   --per-request-spec-decode-metrics summary --speculative-config "$SPEC"
 ```
 
-From a second terminal, check a generation after the server is ready.
+From a second terminal, run a single request after the server is ready. Use the same request for the optional target-only comparison.
 
 ```bash
 curl --fail --silent --show-error http://127.0.0.1:8001/v1/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"target","prompt":"Explain why the Moon has phases.","temperature":0,"max_tokens":64}'
+  -d '{"model":"target","prompt":"Explain why the Moon has phases.","temperature":0,"max_tokens":64,"n":1,"return_token_ids":true}'
 ```
 
-For a comparison, start a fresh target-only server with the same arguments, omitting `--speculative-config "$SPEC"`. Use identical prompts, sampling settings, warm-up and concurrency. Record the resolved draft architecture and serving revisions. If the engine logs the selected class, retain the `AscendDSpineSpeculator` line. Otherwise document the architecture, pinned MRV2 dispatch mapping and observed spec-decode counters, and identify dispatch as inferred. Preserve the per-request summaries and collect deltas in verification rounds, proposed draft tokens and accepted draft tokens across measured requests. Report **mean acceptance length** as `1 + accepted / rounds`, **draft acceptance rate** as `accepted / proposed`, and **output throughput** as generated tokens divided by elapsed generation time. For a greedy parity check, compare token IDs per prompt and report the first differing position if present.
+### Optional comparison with target-only decoding
+
+For a DSpine smoke test, keep both flags in the command above. To measure the speedup, run the same workload twice on the same hardware.
+
+1. **DSpine.** Keep `--speculative-config "$SPEC"` to load the draft and `--per-request-spec-decode-metrics summary` to collect acceptance metrics. Save the results, then stop the server.
+2. **Target-only baseline.** Restart Qwen3-8B without either flag. The per-request speculative metrics option requires speculative decoding. For the same short request as above, run the following command in the serving shell.
+
+```bash
+vllm serve "$TARGET" --served-model-name target --host 127.0.0.1 --port 8001 \
+  --tensor-parallel-size 1 --dtype bfloat16 --max-model-len 512 --max-num-seqs 1
+```
+
+Keep prompts, sampling, context and output limits, warm-up and concurrency identical. Exclude warm-up requests. For each run, divide the total number of generated tokens by the elapsed generation time. Divide DSpine throughput by target-only throughput to get the throughput speedup. For a greedy comparison, compare `choices[0].token_ids` for each prompt and report the first mismatch, if any.
+
+For the DSpine run only, record the draft architecture and serving revisions. If the engine logs `AscendDSpineSpeculator`, save that line. Otherwise, use the architecture, the serving revision’s Model Runner V2 dispatch mapping and the speculative decoding counters to identify the implementation, and label that identification as inferred.
+
+For DSpine, send one prompt per request with `n=1`. Sum the values in `metrics.speculative_decoding` across measured responses. Use `num_spec_steps` for rounds, `num_draft_tokens` for proposed tokens and `num_accepted_draft_tokens` for accepted tokens. If you use cumulative server counters instead, take their deltas over the measurement interval. Compute **mean acceptance length** as `1 + accepted / rounds` and **draft acceptance rate** as `accepted / proposed` when the corresponding denominator is positive.

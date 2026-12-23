@@ -376,6 +376,49 @@ def test_optimizer_save_records_layout_for_retention(tmp_path):
     assert verify_standalone_checkpoint_integrity(checkpoint, require_optimizer_layout=True)
 
 
+def test_ddp_fresh_optimizer_restores_lazy_adamw_state(tmp_path, monkeypatch):
+    from verl_speco.trainer import base_trainer
+
+    # Exercise the plain DDP checkpoint path without starting a process group.
+    monkeypatch.setattr(base_trainer, "is_ddp_wrapped", lambda model: True)
+
+    def make_trainer():
+        trainer = object.__new__(base_trainer.DrafterBaseTrainer)
+        trainer.model = torch.nn.Linear(2, 2)
+        trainer.optimizer = torch.optim.AdamW(trainer.model.parameters(), lr=0.01)
+        trainer.lr_scheduler = trainer.fsdp_device_mesh = None
+        trainer._is_checkpoint_leader = lambda: True
+        trainer._get_sp_world_size = trainer._get_dp_world_size = lambda: 1
+        return trainer
+
+    # Only parameter ID 1 has gradients at the checkpoint.
+    source = make_trainer()
+    source.model.bias.sum().backward()
+    source.optimizer.step()
+    source.optimizer_steps_total = source.training_steps = 1
+    metadata = {"optimizer": source._save_optimizer_checkpoint(str(tmp_path))}
+    (tmp_path / "metadata.json").write_text(json.dumps(metadata))
+
+    resumed = make_trainer()
+    resumed.model.load_state_dict(source.model.state_dict())
+    assert not resumed.optimizer.state
+    resumed._load_optimizer_checkpoint(str(tmp_path), metadata)
+    assert set(resumed.optimizer.state) == {resumed.model.bias}
+    for name in ("step", "exp_avg", "exp_avg_sq"):
+        assert torch.equal(
+            source.optimizer.state[source.model.bias][name],
+            resumed.optimizer.state[resumed.model.bias][name],
+        )
+
+    for trainer in (source, resumed):
+        trainer.optimizer.zero_grad(set_to_none=True)
+        (-trainer.model(torch.ones(1, 2)).sum()).backward()
+        trainer.optimizer.step()
+    assert resumed.optimizer.state[resumed.model.bias]["step"].item() == 2
+    assert resumed.optimizer.state[resumed.model.weight]["step"].item() == 1
+    torch.testing.assert_close(source.model.state_dict(), resumed.model.state_dict(), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("damage", ["missing", "truncated", "metadata"])
 def test_optimizer_dependencies_are_required_for_new_integrity_seals(tmp_path, damage):
     from verl_speco.trainer.checkpoint import (retire_standalone_checkpoints,
@@ -1872,13 +1915,35 @@ def test_pre_dspine_checkpoint_resumes_with_same_training_settings(tmp_path):
         )
 
 
+def test_dspine_resume_binds_target_weights_without_relying_on_paths(tmp_path):
+    from verl_speco.trainer.draft_training_loop import _standalone_recipe, _validate_resume_training_plan
+
+    def plan(path):
+        cfg = {"transfer_queue": {"expected_feature": {"target_model_path": str(path)}}}
+        return {"recipe": _standalone_recipe(cfg, str(path), algorithm="DSPINE")}
+
+    root = tmp_path / "mount"
+    root.mkdir()
+    (root / "config.json").write_text("{}")
+    (root / "model.safetensors").write_bytes(b"target-a")
+    metadata = {"optimizer_step": 1, "training_plan": plan(root)}
+    root = root.rename(tmp_path / "new-mount")
+    _validate_resume_training_plan(metadata, 1, plan(root))
+    (root / "model.safetensors").write_bytes(b"target-b")
+    with pytest.raises(ValueError, match="training plan changed"):
+        _validate_resume_training_plan(metadata, 1, plan(root))
+    with pytest.raises(ValueError, match="dspine_allow_legacy_features"):
+        _standalone_recipe({"dspine_allow_legacy_features": "false"}, str(root), algorithm="DSPINE")
+
+
 def test_dspine_default_anchor_chunk_preserves_existing_recipe():
     from verl_speco.trainer.draft_training_loop import _standalone_recipe
 
     def recipe(**training):
         return _standalone_recipe(training, None, algorithm="DSPINE")["sha256"]
 
-    assert recipe() == recipe(dspine_anchor_chunk=0)
+    assert recipe() == recipe(dspine_anchor_chunk=None)
+    assert recipe() != recipe(dspine_anchor_chunk=0)
     assert recipe(dspine_anchor_chunk=8) != recipe(dspine_anchor_chunk=0)
 
 
@@ -1913,18 +1978,196 @@ def test_dspine_file_resume_schedule_and_optimizer_step(tmp_path):
         data_progress={"epoch": 0, "batch_index": 2, "read_errors_exact": True},
     )
     _, sidecar = _load_resume_across_ranks(
-        ckpt, source, 1, plan(2, 100), 1, file_loader_config=loader
+        ckpt,
+        source,
+        1,
+        plan(2, 100),
+        1,
+        feature_store_type="vllm_safetensors",
+        file_loader_config=loader,
     )
     assert sidecar["data_progress"]["batch_index"] == 2
     with pytest.raises(ValueError, match="training plan changed"):
         _load_resume_across_ranks(
-            ckpt, source, 1, plan(2, 200), 1, file_loader_config=loader
+            ckpt,
+            source,
+            1,
+            plan(2, 200),
+            1,
+            feature_store_type="vllm_safetensors",
+            file_loader_config=loader,
         )
     with pytest.raises(ValueError, match="restored optimizer step"):
         _load_resume_across_ranks(
-            ckpt, source, 2, plan(2, 100), 1, file_loader_config=loader
+            ckpt,
+            source,
+            2,
+            plan(2, 100),
+            1,
+            feature_store_type="vllm_safetensors",
+            file_loader_config=loader,
         )
     with pytest.raises(ValueError, match="loader configuration changed"):
         _load_resume_across_ranks(
-            ckpt, source, 1, plan(2, 100), 1, file_loader_config={"batch_size": 4}
+            ckpt,
+            source,
+            1,
+            plan(2, 100),
+            1,
+            feature_store_type="vllm_safetensors",
+            file_loader_config={"batch_size": 4},
         )
+
+
+@pytest.mark.parametrize("store", ["tq", "ray_reference", "vllm_safetensors"])
+def test_resume_requires_loader_only_for_file_stores(tmp_path, store):
+    from verl_speco.trainer.draft_training_loop import _load_resume_across_ranks
+
+    streaming = store in {"tq", "ray_reference"}
+    with pytest.raises(ValueError, match="file_loader_config"):
+        _load_resume_across_ranks(
+            tmp_path,
+            None,
+            0,
+            {},
+            1,
+            feature_store_type=store,
+            file_loader_config={} if streaming else None,
+        )
+    # An empty dictionary is still a supplied loader, and a fresh run has no sidecar.
+    assert _load_resume_across_ranks(
+        tmp_path,
+        None,
+        0,
+        {},
+        1,
+        feature_store_type=store,
+        file_loader_config=None if streaming else {},
+    ) == (set(), None)
+
+
+def test_preexisting_file_resume_keeps_cursor_contract(tmp_path):
+    from verl_speco.trainer.draft_training_loop import (
+        _load_resume_across_ranks,
+        _standalone_loader_config,
+    )
+
+    source = tmp_path / "data.jsonl"
+    source.write_text("{}\n", encoding="utf-8")
+    ckpt = tmp_path / "checkpoint"
+    store = "vllm_safetensors"
+    loader = _standalone_loader_config({}, {}, world_size=1, feature_store_type=store)
+    save_standalone_resume(
+        ckpt,
+        [],
+        optimizer_step=3,
+        input_path=source,
+        training_plan={"algorithm": "DFLASH", "recipe": {"lr": 0.01}},
+        data_progress={"epoch": 0, "batch_index": 2, "read_errors_exact": True},
+        loader_config=loader,
+    )
+    # Before DSpine, the file cursor was independent of the optimizer recipe.
+    plan = {"algorithm": "DFLASH", "recipe": {"lr": 0.02}}
+    _, metadata = _load_resume_across_ranks(
+        ckpt, source, 3, plan, 1, feature_store_type=store, file_loader_config=loader
+    )
+    assert metadata["data_progress"]["batch_index"] == 2
+    with pytest.raises(ValueError, match="loader configuration changed"):
+        _load_resume_across_ranks(
+            ckpt,
+            source,
+            3,
+            plan,
+            1,
+            feature_store_type=store,
+            file_loader_config={**loader, "batch_size": 8},
+        )
+
+
+def _resume_sidecar_worker(rank, port, root, store, cases, results):
+    from verl_speco.trainer.draft_training_loop import (
+        _load_resume_across_ranks,
+        _resolve_input_fingerprint,
+    )
+
+    source = root / "data.jsonl"
+    outcomes = {}
+    with gloo_process_group(rank, f"tcp://127.0.0.1:{port}", timeout=30):
+        for case in cases:
+            checkpoint = root / "ok"
+            if case == "missing" or (
+                rank == 1 and case in {"invalid", "inexact", "absent_one"}
+            ):
+                checkpoint = root / case
+            kwargs = {}
+            if store == "vllm_safetensors":
+                kwargs["file_loader_config"] = {
+                    "batch_size": 4 if rank == 1 and case == "loader" else 2
+                }
+                kwargs["current_fingerprint"] = _resolve_input_fingerprint(
+                    str(source), rank=rank
+                )
+            try:
+                consumed, metadata = _load_resume_across_ranks(
+                    checkpoint,
+                    source,
+                    1,
+                    {"world_size": 2},
+                    2,
+                    feature_store_type=store,
+                    **kwargs,
+                )
+            except ValueError as exc:
+                outcomes[case] = str(exc)
+            else:
+                outcomes[case] = (
+                    sorted(consumed),
+                    (metadata or {}).get("data_progress"),
+                )
+    results.put((rank, outcomes))
+
+
+@pytest.mark.skipif(
+    not torch.distributed.is_gloo_available(), reason="Gloo is unavailable"
+)
+@pytest.mark.parametrize("store", ["tq", "ray_reference", "vllm_safetensors"])
+def test_two_rank_resume_sidecar(tmp_path, store):
+    source = tmp_path / "data.jsonl"
+    source.write_text("{}\n", encoding="utf-8")
+    (tmp_path / "invalid").mkdir()
+    (tmp_path / "invalid" / "standalone_resume.json").write_text("{", encoding="utf-8")
+    file_store = store == "vllm_safetensors"
+    progress = {"epoch": 0, "batch_index": 2, "read_errors_exact": True}
+    for name in ("ok", "inexact") if file_store else ("ok",):
+        save_standalone_resume(
+            tmp_path / name,
+            [] if file_store else [0, 3],
+            optimizer_step=1,
+            input_path=source,
+            training_plan={"world_size": 2},
+            loader_config={"batch_size": 2} if file_store else None,
+            data_progress={**progress, "read_errors_exact": name == "ok"}
+            if file_store
+            else None,
+        )
+    expected = {
+        "missing": ([], None) if file_store else "has no standalone_resume.json",
+        "invalid": "JSONDecodeError",
+    }
+    if file_store:
+        expected.update(
+            absent_one="has_sidecar",
+            loader="loader configuration changed",
+            inexact="resume cursor is not exact",
+        )
+    # A final good load verifies both ranks can still enter the next collective.
+    expected["ok"] = ([], progress) if file_store else ([0, 3], None)
+    outputs = _run_two_rank(_resume_sidecar_worker, tmp_path, store, list(expected))
+    assert outputs[0][1] == outputs[1][1]
+    for case, value in expected.items():
+        result = outputs[0][1][case]
+        if isinstance(value, str):
+            assert "differs or failed across ranks" in result
+            assert value in result
+        else:
+            assert result == value

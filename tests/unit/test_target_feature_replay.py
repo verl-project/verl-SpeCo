@@ -533,7 +533,9 @@ def test_block_offline_features_roundtrip(tmp_path, algorithm, layout, position_
         position_ids=ids,
         feature_positions=ids,
         draft_position_ids=ids + 1,
-        metadata={},
+        metadata={"target_model_cache_sha256": "untrusted"}
+        if algorithm == "DSPINE"
+        else {},
     )
     contract = FeatureContract(
         algorithm=algorithm,
@@ -571,6 +573,15 @@ def test_block_offline_features_roundtrip(tmp_path, algorithm, layout, position_
             feature_from_vllm_payload(
                 {"token_ids": ids, "hidden_states": wrong_layers}, request, contract, final_norm=norm
             )
+    if algorithm == "DSPINE":
+        legacy = feature_from_vllm_payload(
+            {"token_ids": ids, "hidden_states": hidden},
+            request,
+            contract,
+            final_norm=norm,
+        )
+        assert "target_model_cache_sha256" not in legacy.metadata
+        contract = replace(contract, target_model_cache_sha256="a" * 64)
     sample = feature_from_vllm_payload(
         {"token_ids": ids, "hidden_states": hidden}, request, contract, final_norm=norm
     )
@@ -581,6 +592,9 @@ def test_block_offline_features_roundtrip(tmp_path, algorithm, layout, position_
     try:
         item = store.read(key).to_training_item()
         assert item["algorithm"] == algorithm
+        assert (
+            item.get("target_model_cache_sha256") == contract.target_model_cache_sha256
+        )
         assert item["target_layer_ids"] == taps
         torch.testing.assert_close(item["input_ids"], ids)
         torch.testing.assert_close(item["position_ids"], ids + position_shift)
@@ -592,3 +606,89 @@ def test_block_offline_features_roundtrip(tmp_path, algorithm, layout, position_
         torch.testing.assert_close(item["hidden_states"], expected)
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("verify_full_cache", [False, True])
+def test_dspine_replay_cache_key_binds_target_contents(tmp_path, monkeypatch, verify_full_cache):
+    import transformers
+    from omegaconf import OmegaConf
+    from safetensors.torch import save_file
+
+    transformers.Qwen3Config(
+        hidden_size=8,
+        intermediate_size=16,
+        num_hidden_layers=4,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        vocab_size=32,
+    ).save_pretrained(tmp_path)
+    monkeypatch.setattr(
+        "verl_speco.trainer.target_feature_replay.load_vllm_final_norm",
+        lambda *args, **kwargs: torch.nn.RMSNorm(8),
+    )
+    cfg = OmegaConf.create(
+        {
+            "actor_rollout_ref": {
+                "model": {"path": str(tmp_path)},
+                "rollout": {
+                    "drafter": {
+                        "speculative_algorithm": "DSPINE",
+                        "target_layer_ids": [0, 2],
+                        "training": {"target_model_cache_content_identity": verify_full_cache},
+                    }
+                },
+            }
+        }
+    )
+    ids = torch.arange(4)
+    sample = DraftReplaySample(
+        input_ids=ids,
+        loss_mask=torch.ones(4),
+        attention_mask=torch.ones(4),
+        position_ids=ids,
+        feature_positions=ids,
+        draft_position_ids=ids + 1,
+        algorithm="DSPINE",
+    )
+    keys = []
+    for value in (0.0, 1.0):
+        save_file({"w": torch.full((2,), value)}, tmp_path / "model.safetensors")
+        replayer = TargetFeatureReplayer(
+            cfg, rank=0, world_size=1, device=torch.device("cpu")
+        )
+        try:
+            assert replayer.target_model_cache_sha256
+            keys.append(replayer._cache_key(sample))
+        finally:
+            replayer.close()
+    assert keys[0] != keys[1]
+
+
+def test_dspine_sharded_target_digest_tracks_hf_symlink_content(tmp_path):
+    import json
+    import shutil
+
+    from verl_speco.trainer.target_feature_replay import dspine_target_content_sha256
+
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    (snapshot / "config.json").write_text("{}")
+    mapping = {"a": "weight1.safetensors", "b": "weight2.safetensors"}
+    index = snapshot / "model.safetensors.index.json"
+    index.write_text(json.dumps({"weight_map": mapping}))
+    for name in mapping.values():
+        blob = tmp_path / name
+        blob.write_bytes(b"weights")
+        try:
+            (snapshot / name).symlink_to(blob)
+        except OSError:
+            pytest.skip("Symlinks unavailable")
+    initial = dspine_target_content_sha256(snapshot)
+    copied = shutil.copytree(snapshot, tmp_path / "new-mount")
+    assert dspine_target_content_sha256(copied) == initial
+    (tmp_path / mapping["b"]).write_bytes(b"changed")
+    assert dspine_target_content_sha256(snapshot) != initial
+    # Swapping the index mappings must change the identity even for equal blobs.
+    mapping["a"], mapping["b"] = mapping["b"], mapping["a"]
+    (copied / index.name).write_text(json.dumps({"weight_map": mapping}))
+    assert dspine_target_content_sha256(copied) != initial

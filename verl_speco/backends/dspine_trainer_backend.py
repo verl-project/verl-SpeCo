@@ -14,6 +14,7 @@
 """Train Tencent's Qwen3 DSpine drafter on target hidden-state captures."""
 
 import logging
+import math
 from pathlib import Path
 
 import torch
@@ -81,10 +82,15 @@ class DSpineTrainingModel(nn.Module):
         self.block_size = int(config.block_size)
         self.num_anchors = int(training.get("dflash_num_anchors", 512))
 
-        self.anchor_chunk = training.get("dspine_anchor_chunk", 0)
-        if type(self.anchor_chunk) is not int or self.anchor_chunk < 0:
-            raise ValueError("dspine_anchor_chunk must be a non-negative integer")
+        self.anchor_chunk = training.get("dspine_anchor_chunk")
+        if self.anchor_chunk is not None and (
+            type(self.anchor_chunk) is not int or self.anchor_chunk < 0
+        ):
+            raise ValueError(
+                "dspine_anchor_chunk must be null or a non-negative integer"
+            )
         self._logged_chunked_forward = False
+        self._warned_dense_mask = False
         if self.anchor_chunk:
             logger.info(
                 "DSPINE_ANCHOR_CONFIG sampled_cap=%s physical_chunk=%s block_size=%s",
@@ -101,6 +107,7 @@ class DSpineTrainingModel(nn.Module):
         self.warmup_steps = int(training.get("lr_warmup_steps", 0) or 0)
         if (
             min(self.num_anchors, self.chunk_size, self.schedule_steps) < 1
+            or not math.isfinite(self.gamma)
             or self.gamma <= 0
             or self.warmup_steps < 0
         ):
@@ -122,6 +129,35 @@ class DSpineTrainingModel(nn.Module):
         )
         if self.top_k > config.vocab_size:
             raise ValueError("DSpine head_topk exceeds checkpoint vocabulary")
+
+    def _effective_chunk(self, device_type):
+        if self.anchor_chunk is not None:
+            return self.anchor_chunk
+        return 32 if device_type == "npu" and self.num_anchors > 32 else 0
+
+    def _check_dense_mask(self, batch_size, context_length, anchors):
+        # This is the size of one boolean mask, not an estimate of peak HBM.
+        physical = min(self._effective_chunk("npu") or anchors, anchors)
+        query_length = physical * self.block_size
+        mask_bytes = batch_size * query_length * (context_length + query_length)
+        if not self._warned_dense_mask and (
+            mask_bytes >= 64 * 1024**2
+            or (batch_size >= 16 and anchors >= 512 and context_length >= 3072)
+        ):
+            self._warned_dense_mask = True
+            logger.warning(
+                "DSpine dense attention mask requires %.1f MiB before attention "
+                "workspaces (batch=%s, context=%s, sampled anchors=%s, "
+                "anchors per group=%s). Chunking still retains outputs for all "
+                "anchors. If memory is tight reduce batch_size_per_gpu or "
+                "dflash_num_anchors. A smaller positive dspine_anchor_chunk "
+                "only bounds the size of each attention group.",
+                mask_bytes / 1024**2,
+                batch_size,
+                context_length,
+                anchors,
+                physical,
+            )
 
     def forward(
         self,
@@ -175,6 +211,8 @@ class DSpineTrainingModel(nn.Module):
         positions = blocks.positions.flatten(1)
         qlen = positions.shape[1]
         nblocks = blocks.anchors.shape[1]
+        if device.type == "npu":
+            self._check_dense_mask(bsz, ctx_len, nblocks)
         p = (
             replacement_probability(optimizer_step, self.schedule_steps, self.schedule)
             if self.training and self.use_teacher_codes
@@ -187,9 +225,7 @@ class DSpineTrainingModel(nn.Module):
                 torch.rand(blocks.keep.shape, device=device, generator=generator) < p
             ) & blocks.keep
 
-        context_feature = model.extract_context_feature(
-            list(hidden_states.detach().split(width, dim=-1))
-        )
+        context_feature = model.extract_context_feature(hidden_states.detach())
         context_positions = torch.arange(ctx_len, device=device).expand(bsz, -1)
         context_valid = attention_mask.bool()
 
@@ -241,18 +277,19 @@ class DSpineTrainingModel(nn.Module):
                 return result
             return result.hidden_states, result.refined_hidden, result.layer_features
 
-        if self.anchor_chunk and nblocks > self.anchor_chunk:
+        chunk = self._effective_chunk(device.type)
+        if chunk and nblocks > chunk:
             if not self._logged_chunked_forward:
                 logger.info(
                     "DSPINE_ANCHOR_CHUNK_ACTIVE sampled_shape=%s chunk=%s logical_step=%s",
                     nblocks,
-                    self.anchor_chunk,
+                    chunk,
                     optimizer_step,
                 )
                 self._logged_chunked_forward = True
             pieces = []
-            for start in range(0, nblocks, self.anchor_chunk):
-                stop = min(start + self.anchor_chunk, nblocks)
+            for start in range(0, nblocks, chunk):
+                stop = min(start + chunk, nblocks)
                 if torch.is_grad_enabled():
                     # Explicit bounds survive backward recomputation. This attention path
                     # has no dropout and all random choices were made outside this closure.
@@ -274,12 +311,16 @@ class DSpineTrainingModel(nn.Module):
                 draft_hidden = torch.cat(hidden, dim=1)
                 draft_refined = torch.cat(refined, dim=1)
                 layer_features = torch.cat(features, dim=2)
+                del hidden, refined, features
+            # Drop the individual checkpoint outputs before the projection.
+            del pieces, piece
         else:
             output = forward_blocks(context_feature, 0, nblocks)
             if ce_only:
                 draft_hidden = output
             else:
                 draft_hidden, draft_refined, layer_features = output
+            del output
         active_rows = blocks.scored.reshape(-1).nonzero(as_tuple=True)[0]
         # All ranks traverse the same model graph, even if the current rank's
         # batch contains no valid adjacent pair and contributes zero gradient.
@@ -289,6 +330,7 @@ class DSpineTrainingModel(nn.Module):
         teacher_pos = (positions.reshape(-1)[active_rows] - 1).clamp(0, ctx_len - 1)
         targets = blocks.target_ids.reshape(-1)[active_rows]
         hidden_rows = draft_hidden.flatten(0, 1)[active_rows]
+        del draft_hidden
         slots = active_rows % self.block_size
         active = blocks.scored.reshape(-1)[active_rows]
         if ce_only:
@@ -304,10 +346,13 @@ class DSpineTrainingModel(nn.Module):
         beta = (
             min(optimizer_step / self.warmup_steps, 1.0) if self.warmup_steps else 1.0
         )
+        refined_rows = draft_refined.flatten(0, 1)[active_rows]
+        feature_rows = layer_features.flatten(1, 2).index_select(1, active_rows)
+        del draft_refined, layer_features
         total, stats = dspine_loss(
             hidden_rows,
-            draft_refined.flatten(0, 1)[active_rows],
-            layer_features.flatten(1, 2).index_select(1, active_rows),
+            refined_rows,
+            feature_rows,
             model.token_codes(targets),
             target_last_hidden_states[row_batch, teacher_pos],
             targets,
@@ -344,6 +389,10 @@ class DSpineTrainingModel(nn.Module):
 
 
 class DSpineTrainerBackend(DFlashTrainerBackend):
+    target_model_cache_sha256: str | None = None
+    allow_legacy_features = False
+    _warned_legacy_features = False
+
     @property
     def model_type(self):
         return "dspine"
@@ -393,13 +442,36 @@ class DSpineTrainerBackend(DFlashTrainerBackend):
                 raise ValueError(
                     "DSpine requires features captured for the DSPINE algorithm"
                 )
-            source = item.get("target_model_path")
-            target = self.config.model.path
-            if not source or Path(source).resolve() != Path(target).resolve():
-                raise ValueError(
-                    f"DSpine feature target {source!r} disagrees with training target {target!r}"
-                )
+            captured = item.get("target_model_cache_sha256")
             fingerprint = item.get("target_config_sha256")
+            if captured is None:
+                if not self.allow_legacy_features:
+                    raise ValueError(
+                        "DSpine features lack a verified target identity. Recapture them "
+                        "or set dspine_allow_legacy_features=true for trusted legacy "
+                        "features on the same mount."
+                    )
+                source = item.get("target_model_path")
+                if (
+                    not source
+                    or Path(source).resolve() != Path(self.config.model.path).resolve()
+                ):
+                    raise ValueError("Legacy DSpine feature target path differs")
+                if not fingerprint:
+                    raise ValueError("Legacy DSpine features lack a target config hash")
+                if not self._warned_legacy_features:
+                    logger.warning(
+                        "Legacy DSpine features only bind the target path and config. "
+                        "The original target weights cannot be verified."
+                    )
+                    self._warned_legacy_features = True
+            elif (
+                not isinstance(captured, str)
+                or captured != self.target_model_cache_sha256
+            ):
+                raise ValueError(
+                    "DSpine capture and training target model contents differ"
+                )
             if fingerprint is not None and fingerprint != self.target_fingerprint:
                 raise ValueError(
                     "DSpine capture and training target config fingerprints differ"
@@ -423,6 +495,54 @@ class DSpineTrainerBackend(DFlashTrainerBackend):
             layers = hidden if isinstance(hidden, (list, tuple)) else [hidden]
             validate_dspine_dtypes(item["input_ids"], layers)
         return super().preprocess_individual_items(items, device, model_config)
+
+    def prepare_accumulation_window(
+        self, model, batches, step, device, reduce_statistics
+    ):
+        """Stage each crop once and replay its anchor and teacher draws for backward."""
+        staged = []
+        statistics = torch.zeros(2, device=device, dtype=torch.float32)
+        for batch in batches:
+            if batch is None:
+                return []
+            seed = int(torch.randint(2**32, (), dtype=torch.int64).item())
+            with (
+                torch.no_grad(),
+                torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16),
+            ):
+                statistics += self.compute_loss(
+                    model,
+                    {**batch, "optimizer_step": step},
+                    0,
+                    ce_only=True,
+                    sample_seed=seed,
+                )
+            saved = {
+                key: value.cpu() if torch.is_tensor(value) else value
+                for key, value in batch.items()
+            }
+            saved["_speco_dspine_sample_seed"] = seed
+            staged.append(saved)
+            del batch
+        statistics, _ = reduce_statistics(statistics)
+        if not statistics[1].item():
+            return []
+        for saved in staged:
+            saved["_speco_dspine_window_ce"] = statistics
+        return staged
+
+    def window_loss_options(self, batch, accumulation_steps, reduce_statistics):
+        stats = batch.get("_speco_dspine_window_ce")
+        if accumulation_steps > 1 and stats is None:
+            raise ValueError(
+                "DSpine accumulation needs CE statistics for the entire optimizer window"
+            )
+        return {
+            "reduce_statistics": reduce_statistics,
+            "window_ce_stats": stats,
+            "sample_seed": batch.get("_speco_dspine_sample_seed"),
+            "padding_rank": batch.get("_speco_sample_count") == 0,
+        }
 
     def compute_loss(self, model, batch, _current_pad_size, **objective_options):
         if getattr(self, "use_ulysses_sp", False):

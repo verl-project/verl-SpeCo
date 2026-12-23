@@ -31,6 +31,8 @@ from contextlib import contextmanager, nullcontext
 
 import torch
 import torch.distributed as dist
+from torch.distributed.checkpoint import DefaultLoadPlanner
+from torch.distributed.checkpoint.metadata import TensorStorageMetadata
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import MixedPrecision, ShardingStrategy
 from torch.nn import SmoothL1Loss
@@ -281,8 +283,31 @@ def _clip_dtensor_grad_norm_(
     return total_norm
 
 
+class _DDPOptimizerLoadPlanner(DefaultLoadPlanner):
+    """Load lazy per-parameter slots from an existing plain DDP checkpoint."""
+
+    def set_up_planner(self, state_dict, metadata=None, is_coordinator=False):
+        # AdamW has no moments until its first step. A planner based only on
+        # the new optimizer silently skips them. Allocate exactly the saved
+        # slots, including partial state, without taking a dummy optimizer step.
+        if metadata is None:
+            raise ValueError("DDP optimizer restore requires checkpoint metadata")
+        slots: dict[str, dict[str, Any]] = {}
+        for key, item in metadata.state_dict_metadata.items():
+            if not key.startswith("optimizer.state."):
+                continue
+            _, _, index, field = key.split(".", 3)
+            slots.setdefault(index, {})[field] = (
+                torch.empty(item.size, dtype=item.properties.dtype, device="cpu")
+                if isinstance(item, TensorStorageMetadata)
+                else None
+            )
+        state_dict["optimizer"]["state"] = slots
+        super().set_up_planner(state_dict, metadata, is_coordinator)
+
+
 class _DrafterOptimizerState:
-    """DCP Stateful adapter for FSDP1/FSDP2 optimizer state dicts."""
+    """DCP Stateful adapter for DDP and FSDP optimizer state dicts."""
 
     def __init__(self, model, optimizer, process_group=None):
         self.model = model
@@ -328,6 +353,12 @@ class _DrafterOptimizerState:
 
     def load_state_dict(self, state_dict):
         if self._is_ddp():
+            # DCP flattens mapping keys to strings. Optimizer.load_state_dict
+            # remaps saved IDs to live Parameters using integer group IDs.
+            state_dict = dict(state_dict)
+            state_dict["state"] = {
+                int(key): value for key, value in state_dict["state"].items()
+            }
             self.optimizer.load_state_dict(state_dict)
             return
         if isinstance(self.model, FSDP) and self.process_group is not None:
@@ -1428,6 +1459,13 @@ class DrafterBaseTrainer:
         if f"{prefix}/loss" in sums:
             denominator = sums.get(f"{prefix}/loss_sequences", steps)
             metrics[f"{prefix}/loss"] = sums[f"{prefix}/loss"] / max(denominator, 1)
+            if prefix == "dspine":
+                for term in ("base", "alignment", "refinement"):
+                    key = f"{prefix}/{term}_contribution"
+                    if key in sums:
+                        metrics[f"{prefix}/{term}_loss"] = sums[key] / max(
+                            denominator, 1
+                        )
         vat_batches = sums.get(f"{prefix}/vat/batch_count", 0.0)
         if vat_batches > 0:
             for key in _VAT_METRIC_KEYS:
@@ -1719,6 +1757,9 @@ class DrafterBaseTrainer:
             "lilicorr_oracle_eal_total": f"{prefix}/lilicorr_oracle_eal_total",
             "lilicorr_supervised_token_count": f"{prefix}/lilicorr_supervised_token_count",
         }
+        if prefix == "dspine":
+            for term in ("base", "alignment", "refinement"):
+                scalar_keys[f"{term}_contribution"] = f"{prefix}/{term}_contribution"
         for key in (*_VAT_METRIC_KEYS, "batch_count"):
             scalar_keys[f"vat/{key}"] = f"{prefix}/vat/{key}"
         for key in (*_OPD_METRIC_KEYS, "batch_count"):
@@ -3005,6 +3046,9 @@ class DrafterBaseTrainer:
                 },
                 checkpoint_id=optimizer_path,
                 process_group=self._checkpoint_process_group(),
+                planner=_DDPOptimizerLoadPlanner()
+                if is_ddp_wrapped(self.model)
+                else None,
             )
             trainer_state_file = metadata["optimizer"]["trainer_state_file"]
             trainer_state_path = os.path.join(optimizer_path, trainer_state_file)
@@ -8783,26 +8827,18 @@ class DrafterBaseTrainer:
                     }
                     if history and not padding_batch:
                         loss_batch["capture_sample_coverage"] = True
-                    if self.backend.model_type == "dspine":
+                    loss_options = {}
+                    if (
+                        getattr(type(self.backend), "window_loss_options", None)
+                        is not None
+                    ):
                         loss_batch["optimizer_step"] = self.optimizer_steps_total
-                        window_stats = batch.get("_speco_dspine_window_ce")
-                        if accumulation_steps > 1 and window_stats is None:
-                            raise ValueError(
-                                "DSpine accumulation needs CE statistics for the entire optimizer window"
-                            )
-                        loss_dict = self.backend.compute_loss(
-                            self.model,
-                            loss_batch,
-                            pad_size,
-                            reduce_statistics=self._reduce_loss_statistics,
-                            window_ce_stats=window_stats,
-                            sample_seed=batch.get("_speco_dspine_sample_seed"),
-                            padding_rank=batch.get("_speco_sample_count") == 0,
+                        loss_options = self.backend.window_loss_options(
+                            batch, accumulation_steps, self._reduce_loss_statistics
                         )
-                    else:
-                        loss_dict = self.backend.compute_loss(
-                            self.model, loss_batch, pad_size
-                        )
+                    loss_dict = self.backend.compute_loss(
+                        self.model, loss_batch, pad_size, **loss_options
+                    )
             l_v = loss_dict["total_local_vloss"]
             l_p = loss_dict["total_local_ploss"]
             l_n = loss_dict["local_num_tokens"]

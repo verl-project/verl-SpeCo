@@ -222,7 +222,9 @@ def test_export_preserves_declared_runtime_semantics(
         cfg[field] = value
     path.write_text(json.dumps(cfg))
     if conflict:
-        with pytest.raises(ValueError, match="Conflicting DSpine code_bridge_second_pass"):
+        with pytest.raises(
+            ValueError, match="Conflicting DSpine code_bridge_second_pass"
+        ):
             export_dspine_checkpoint(source, output)
         assert not output.exists()
     else:
@@ -406,17 +408,21 @@ def test_original_qwen3_dspine_architecture_loads_and_exports(model, tmp_path):
     target = tmp_path / "target"
     target.mkdir()
     (target / "config.json").write_text(
-        json.dumps({
-            "model_type": "qwen3",
-            "hidden_size": 12,
-            "vocab_size": 24,
-            "num_hidden_layers": 5,
-        })
+        json.dumps(
+            {
+                "model_type": "qwen3",
+                "hidden_size": 12,
+                "vocab_size": 24,
+                "num_hidden_layers": 5,
+            }
+        )
     )
     save_file({"lm_head.weight": torch.randn(24, 12)}, target / "model.safetensors")
     output = tmp_path / "scratch"
     for _ in range(2):
-        initialized = create_scratch_init(target=target, draft_config=config_file, output=output)
+        initialized = create_scratch_init(
+            target=target, draft_config=config_file, output=output
+        )
         assert initialized == output
     runtime_config = json.loads((output / "config.json").read_bytes())
     assert runtime_config["architectures"] == ["DSpineDraftModel"]
@@ -553,11 +559,31 @@ def _training_wrapper(draft, **overrides):
 def test_anchor_chunk_config(model, monkeypatch):
     # The legacy environment variable must not affect training config.
     monkeypatch.setenv("DSPINE_ANCHOR_CHUNK", "8")
-    assert _training_wrapper(model).anchor_chunk == 0
+    wrapper = _training_wrapper(model, dflash_num_anchors=512)
+    assert wrapper._effective_chunk("cpu") == 0
+    assert wrapper._effective_chunk("npu") == 32
+    assert _training_wrapper(model)._effective_chunk("npu") == 0
+    assert _training_wrapper(model, dspine_anchor_chunk=0)._effective_chunk("npu") == 0
     assert _training_wrapper(model, dspine_anchor_chunk=2).anchor_chunk == 2
     for invalid in (-1, 0.5, True):
         with pytest.raises(ValueError, match="dspine_anchor_chunk"):
             _training_wrapper(model, dspine_anchor_chunk=invalid)
+
+
+def test_dspine_dense_mask_warning_uses_actual_group_size(model, caplog):
+    wrapper = _training_wrapper(model, dflash_num_anchors=512, dspine_anchor_chunk=0)
+    wrapper.block_size = 16
+    wrapper._check_dense_mask(1, 3072, 2)
+    assert not caplog.records
+    wrapper._check_dense_mask(1, 3072, 512)
+    wrapper._check_dense_mask(1, 3072, 512)
+    assert caplog.text.count("88.0 MiB") == 1
+    assert "dspine_anchor_chunk" in caplog.text
+    caplog.clear()
+    wrapper = _training_wrapper(model, dflash_num_anchors=512, dspine_anchor_chunk=32)
+    wrapper.block_size = 16
+    wrapper._check_dense_mask(1, 3072, 512)
+    assert not caplog.records
 
 
 def _ragged_inputs(rank=0, micro=0, *, rows=2, empty_first=True):
@@ -639,6 +665,7 @@ def test_file_features_bind_algorithm_and_capture_target(model, tmp_path):
         SimpleNamespace(model=SimpleNamespace(path=str(tmp_path))), None
     )
     backend.target_fingerprint = "stored-hash"
+    backend.allow_legacy_features = True
     metadata = dict(
         algorithm="DSPINE",
         target_model_path=str(tmp_path),
@@ -660,3 +687,139 @@ def test_file_features_bind_algorithm_and_capture_target(model, tmp_path):
             backend.preprocess_individual_items(
                 [{**metadata, **changes}], torch.device("cpu"), model.config
             )
+
+
+def test_dspine_portable_target_requires_matching_content(tmp_path, caplog):
+    from types import SimpleNamespace
+
+    from safetensors.torch import save_file
+
+    from verl_speco.backends.dspine_trainer_backend import DSpineTrainerBackend
+    from verl_speco.trainer.target_feature_replay import (
+        dspine_target_content_sha256,
+        dspine_target_fingerprint,
+    )
+
+    source, target = tmp_path / "capture", tmp_path / "train"
+    for root in (source, target):
+        root.mkdir()
+        (root / "config.json").write_text("{}", encoding="utf-8")
+        save_file({"w": torch.ones(2)}, root / "model.safetensors")
+    config = SimpleNamespace(
+        model=SimpleNamespace(path=str(target)),
+        rollout=SimpleNamespace(drafter=SimpleNamespace(training={})),
+    )
+    backend = DSpineTrainerBackend(config, None)
+    backend.target_fingerprint = dspine_target_fingerprint(target)
+    model = SimpleNamespace(
+        hidden_size=4, num_context_layers=2, target_layer_ids=[1, 3]
+    )
+    item = dict(
+        algorithm="DSPINE",
+        target_model_path=str(source),
+        target_config_sha256=dspine_target_fingerprint(source),
+        hidden_states_layout="dflash_aux_plus_last",
+        last_hidden_state_norm="target_final_norm",
+        target_layer_ids=[1, 3],
+        input_ids=torch.ones(3, dtype=torch.long),
+        hidden_states=torch.randn(3, 12),
+    )
+
+    def check(**changes):
+        return backend.preprocess_individual_items(
+            [{**item, **changes}], torch.device("cpu"), model
+        )
+
+    digest = dspine_target_content_sha256(source)
+    backend.target_model_cache_sha256 = dspine_target_content_sha256(target)
+    check(target_model_cache_sha256=digest)
+    with pytest.raises(ValueError, match="dspine_allow_legacy_features"):
+        check(target_model_path=str(target))
+    backend.allow_legacy_features = True
+    check(target_model_path=str(target))
+    check(target_model_path=str(target))
+    assert caplog.text.count("original target weights cannot be verified") == 1
+    with pytest.raises(ValueError, match="feature target"):
+        check()
+    with pytest.raises(ValueError, match="lack a target config"):
+        check(target_model_path=str(target), target_config_sha256=None)
+
+    # The directory, tensor names/shapes, config and file sizes stay identical.
+    save_file({"w": torch.zeros(2)}, target / "model.safetensors")
+    backend.target_model_cache_sha256 = dspine_target_content_sha256(target)
+    for location in (source, target):
+        with pytest.raises(ValueError, match="contents differ"):
+            check(target_model_path=str(location), target_model_cache_sha256=digest)
+
+
+@pytest.mark.parametrize(
+    "gamma", [float("nan"), float("inf"), -float("inf"), 0.0, -1.0]
+)
+def test_dspine_rejects_invalid_decay(model, gamma):
+    with pytest.raises(ValueError, match="decay"):
+        _training_wrapper(model, dflash_loss_decay_gamma=gamma)
+
+
+def test_dspine_valid_decay_and_small_chunks_at_high_batch(model, caplog):
+    wrapper = _training_wrapper(
+        model, dflash_loss_decay_gamma=1.25, dspine_anchor_chunk=4
+    )
+    assert wrapper.gamma == 1.25
+    wrapper.block_size = 16
+    wrapper._check_dense_mask(16, 3072, 512)
+    assert "batch_size_per_gpu" in caplog.text
+
+
+def test_dspine_context_uses_detached_tensor_and_preserves_projection_gradients(
+    model, monkeypatch
+):
+    extract = model.extract_context_feature
+    batch = _ragged_inputs()
+    hidden = batch["hidden_states"].requires_grad_()
+    projected = []
+
+    def project(source):
+        assert torch.is_tensor(source) and not source.requires_grad
+        assert source.data_ptr() == hidden.data_ptr()
+        feature = extract(source)
+        feature.retain_grad()
+        projected.append(feature)
+        return feature
+
+    monkeypatch.setattr(model, "extract_context_feature", project)
+    result = _training_wrapper(model)(
+        batch["input_ids"],
+        batch["input_ids"],
+        batch["loss_mask"],
+        batch["attention_mask"],
+        hidden,
+        batch["target_last_hidden_states"],
+        torch.randn(24, 12),
+        2,
+        sample_seed=783,
+    )
+    result["total_local_ploss"].backward()
+    assert len(projected) == 1 and hidden.grad is None
+    reference = extract(list(hidden.detach().split(12, dim=-1)))
+    torch.testing.assert_close(projected[0], reference)
+    assert projected[0].grad is not None
+    (expected,) = torch.autograd.grad(reference, model.fc.weight, projected[0].grad)
+    torch.testing.assert_close(model.fc.weight.grad, expected)
+
+
+def test_dspine_parallel_strategy_rejects_sharded_multirank_before_training():
+    from types import SimpleNamespace
+
+    pytest.importorskip("verl")
+    from verl_speco.trainer.draft_training_loop import _validate_dspine_parallelism
+
+    training = {"strategy": "ddp"}
+    config = SimpleNamespace(
+        rollout=SimpleNamespace(drafter=SimpleNamespace(training=training))
+    )
+    _validate_dspine_parallelism(config, 2)
+    for strategy in ("fsdp", "fsdp2"):
+        training["strategy"] = strategy
+        _validate_dspine_parallelism(config, 1)
+        with pytest.raises(ValueError, match="strategy=ddp"):
+            _validate_dspine_parallelism(config, 2)

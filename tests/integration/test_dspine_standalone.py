@@ -15,6 +15,7 @@
 
 import json
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -42,14 +43,16 @@ from verl_speco.trainer.feature_store import (
     DraftReplaySample,
     VllmSafetensorsFeatureStore,
 )
+from verl_speco.trainer.standalone_resume import model_cache_content_sha256
 from verl_speco.trainer.target_feature_replay import (
     FeatureContract,
+    dspine_target_content_sha256,
     dspine_target_fingerprint,
     feature_from_vllm_payload,
 )
 
 
-def _write_training_inputs(root):
+def _write_training_inputs(root, *, portable=False):
     torch.manual_seed(743)
     target = Qwen3ForCausalLM(
         Qwen3Config(
@@ -77,6 +80,11 @@ def _write_training_inputs(root):
         None,
         "unit",
         target_config_sha256=dspine_target_fingerprint(root / "target"),
+        target_model_cache_sha256=(
+            model_cache_content_sha256(root / "target")
+            if portable
+            else dspine_target_content_sha256(root / "target")
+        ),
         target_num_hidden_layers=5,
         vllm_aux_hidden_state_layer_ids=[2, 4],
     )
@@ -128,7 +136,7 @@ def _write_training_inputs(root):
                 check_sample(store.read(key), request, target.model, [1, 3], tolerances)
 
 
-def _train(root, run, source, steps, horizon=100):
+def _train(root, run, source, steps, horizon=100, *, target, portable):
     drafter = "actor_rollout_ref.rollout.drafter"
     training = f"{drafter}.training"
     config_dir = Path(__file__).resolve().parents[2] / "verl_speco/config"
@@ -136,7 +144,15 @@ def _train(root, run, source, steps, horizon=100):
         cfg = compose(
             config_name="draft_trainer",
             overrides=[
-                f"actor_rollout_ref.model.path={root / 'target'}",
+                f"actor_rollout_ref.model.path={target}",
+                *(
+                    [
+                        f"{training}.target_model_cache_content_identity=true",
+                        f"{training}.target_model_logical_id=tiny-qwen3",
+                    ]
+                    if portable
+                    else []
+                ),
                 f"{drafter}.model_path={source}",
                 f"{drafter}.checkpoint_path={root / run}",
                 f"{drafter}.speculative_algorithm=DSPINE",
@@ -165,7 +181,8 @@ def _optimizer_state(checkpoint, output):
     return torch.load(output, weights_only=True)
 
 
-def test_file_training_resume_and_bf16_reload(tmp_path, monkeypatch):
+@pytest.mark.parametrize("portable", [False, True], ids=["default", "full-cache"])
+def test_file_training_resume_and_bf16_reload(tmp_path, monkeypatch, portable):
     from verl.utils import device
     from verl_speco.trainer import base_trainer, draft_training_loop
 
@@ -178,18 +195,23 @@ def test_file_training_resume_and_bf16_reload(tmp_path, monkeypatch):
         monkeypatch.setattr(module, "get_device_id", lambda: 0)
     monkeypatch.setattr(base_trainer, "device_name", "cpu")
     root = tmp_path.resolve()
-    _write_training_inputs(root)
-    assert capture_layer_ids(root / "target", root / "initial") == [2, 4, 5]
-    _train(root, "continuous", root / "initial", 2)
-    _train(root, "restart", root / "initial", 1)
+    _write_training_inputs(root, portable=portable)
+    target = root / "target"
+    assert capture_layer_ids(target, root / "initial") == [2, 4, 5]
+    train = partial(_train, root, target=target, portable=portable)
+    train("continuous", root / "initial", 2)
+    train("restart", root / "initial", 1)
+    # The original mount no longer exists, even for the saved feature rows.
+    target = target.rename(root / "new-mount")
+    train = partial(_train, root, target=target, portable=portable)
     first_step = root / "restart/draft_step_1"
     interrupted = root / "restart/draft_step_2"
     interrupted.mkdir()
     (interrupted / "metadata.json").write_text('{"step": 2, "complete": false}')
     check_resume_source(root / "restart", first_step)
     with pytest.raises(ValueError, match="training plan changed"):
-        _train(root, "restart", first_step, 2, horizon=200)
-    _train(root, "restart", first_step, 2)
+        train("restart", first_step, 2, horizon=200)
+    train("restart", first_step, 2)
 
     direct, resumed = (
         root / name / "draft_step_2" for name in ("continuous", "restart")

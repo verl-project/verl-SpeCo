@@ -270,12 +270,10 @@ def dspine_loss(
     )
     pair_loss = count * pair_mean
     alignment_sum = (weights * alignment).sum()
-    total = (
-        0.1 * ce_sum
-        + 0.9 * l1_sum
-        + refinement_weight * pair_loss
-        + 0.5 * alignment_beta * ce_mean * alignment_sum
-    )
+    base = 0.1 * ce_sum + 0.9 * l1_sum
+    refinement = refinement_weight * pair_loss
+    aligned = 0.5 * alignment_beta * ce_mean * alignment_sum
+    total = base + refinement + aligned
     with torch.no_grad():
 
         def per_slot(value):
@@ -294,6 +292,10 @@ def dspine_loss(
             "count_per_position": counts,
             "loss_sum_per_position": per_slot(ce.detach()),
             "correct_per_position": per_slot(correct.float()),
+            # These three are weighted contributions to the optimized loss.
+            "base_contribution": base.detach(),
+            "alignment_contribution": aligned.detach(),
+            "refinement_contribution": refinement.detach(),
             "refinement_loss_sum": pair_loss.detach(),
             "alignment_loss_sum": alignment_sum.detach(),
             "window_ce_weight": window_weight,

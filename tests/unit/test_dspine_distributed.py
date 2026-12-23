@@ -138,14 +138,21 @@ def _distributed_window_worker(rank, port, results):
                         torch.stack((d["ce_loss_sum"], d["ce_weighted_token_count"]))
                         for d in ratios
                     )
-                sequences = sum(batch["_speco_sample_count"] for batch, _, _ in parts)
-                expected = (
-                    sum(evaluate(part, window)["total_local_ploss"] for part in parts)
-                    / sequences
-                )
-            expected.backward()
+            sequences = sum(batch["_speco_sample_count"] for batch, _, _ in parts)
+            # Use a fresh autocast cache per microbatch, as in the trainer.
+            # Scaling the loss before BF16 backward is not equivalent to
+            # normalizing the accumulated FP32 gradients after backward.
+            expected = torch.zeros(())
+            for part in parts:
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    value = evaluate(part, window)["total_local_ploss"]
+                expected += value.detach()
+                (value if gas > 1 else value / sequences).backward()
+            expected /= sequences
             for name, param in reference.named_parameters():
                 if param.requires_grad:
+                    if gas > 1:
+                        param.grad.div_(sequences)
                     torch.testing.assert_close(
                         actual[name],
                         param.grad,
@@ -162,13 +169,31 @@ def _distributed_window_worker(rank, port, results):
                 == draws
             )
             assert metrics["dspine/loss"] == pytest.approx(expected.item(), rel=2e-5)
+            assert sum(
+                metrics[f"dspine/{term}_loss"]
+                for term in ("base", "alignment", "refinement")
+            ) == pytest.approx(expected.item(), rel=2e-5)
     results.put((rank, True))
+
+
+def _report_window_worker(rank, port, results):
+    # Propagate the actual rank error instead of leaving the parent blocked
+    # on a queue until the test times out.
+    import traceback
+
+    try:
+        _distributed_window_worker(rank, port, results)
+    except Exception:
+        results.put((rank, traceback.format_exc()))
 
 
 def test_two_rank_window_matches_serial_gradients_and_logged_objective():
     pytest.importorskip("verl")
     from standalone_test_utils import collect_gloo_workers
 
-    assert collect_gloo_workers(
-        _distributed_window_worker, lambda rank, port, q: (rank, port, q), timeout=75
-    ) == [(0, True), (1, True)]
+    rows = collect_gloo_workers(
+        _report_window_worker, lambda rank, port, q: (rank, port, q), timeout=75
+    )
+    assert [rank for rank, _ in rows] == [0, 1]
+    for rank, outcome in rows:
+        assert outcome is True, f"rank {rank}: {outcome}"
