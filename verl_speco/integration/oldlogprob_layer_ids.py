@@ -17,6 +17,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
+
 # Drafters that consume the DFlash aux context layers instead of the EAGLE
 # aux-plus-final layout. Domino and DFlash2 are DFlash variants, so they share
 # the layout.
@@ -109,8 +111,9 @@ def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> s
         == "vat"
     ):
         return "dflash_aux_plus_last"
-    if algorithm in {"DFLASH", "DSPARK"} and _get_nested(
-        training_cfg, ("drafter_opd", "enable"), False
+    if (
+        algorithm in {"DFLASH", "DSPARK"}
+        and resolve_rollout_feedback_config(training_cfg).mode == "opd"
     ):
         return "dflash_aux_plus_last"
     if algorithm in ("DSPARK", "DSV4_DSPARK"):

@@ -4,7 +4,6 @@
 
 import contextvars
 import hashlib
-from collections.abc import Mapping
 from numbers import Integral
 
 TRACE_KEY = "_speco_verify_trace"
@@ -14,65 +13,16 @@ TURN_TRACES: contextvars.ContextVar[list[dict] | None] = contextvars.ContextVar(
 )
 
 
-def _node_get(node, key, default=None):
-    if node is None:
-        return default
-    if hasattr(node, "get"):
-        return node.get(key, default)
-    return getattr(node, key, default)
-
-
-def output_req_id_map(output):
-    """Map request id -> row index for a vLLM ModelRunnerOutput.
-
-    Prefer the explicit ``req_id_to_index`` mapping when a vLLM build exposes
-    it; newer builds (e.g. 0.34) may expose only a ``req_ids`` list aligned
-    with ``sampled_token_ids``.
-    """
-    mapping = getattr(output, "req_id_to_index", None)
-    if isinstance(mapping, Mapping):
-        return mapping
-    req_ids = getattr(output, "req_ids", None)
-    if req_ids is not None:
-        return {rid: i for i, rid in enumerate(req_ids)}
-    return None
-
-
-def resolve_capture_verify_trace(training_cfg) -> bool:
-    """Whether any feature (Draft-OPD or RAR) wants L1 verification traces.
-
-    ``training_cfg`` is the ``actor_rollout_ref.rollout.drafter.training``
-    mapping. Draft-OPD and RAR can each opt in; either enables capture.
-    ``capture_verify_trace=true`` under ``rar`` is an independent opt-in, so it
-    still captures traces when ``rar.enable=false`` (for trace collection or
-    diagnostics without replay training). ``anchor_planner=random`` does not
-    consume traces and therefore never enables capture by itself.
-    """
-    for block in ("rar", "drafter_opd"):
-        cfg = _node_get(training_cfg, block)
-        if not cfg or not _node_get(cfg, "capture_verify_trace", False):
-            continue
-        if (
-            block == "rar"
-            and str(_node_get(cfg, "anchor_planner", "trace")).lower() == "random"
-        ):
-            # The uniform baseline does not consume the verification trace.
-            continue
-        return True
-    return False
-
-
 def snapshot_verify_step(scheduler, scheduled, output):
     """Read CPU counts before Scheduler mutates generated tokens or frees requests."""
     snapshots = []
-    mapping = output_req_id_map(output) or {}
     for rid in scheduled.num_scheduled_tokens:
         request = scheduler.requests.get(rid)
         if request is None or request.is_finished():
             continue
-        index = mapping.get(rid)
-        if index is None:
+        if rid not in output.req_id_to_index:
             continue  # A failed KV load has no worker row and commits no tokens.
+        index = output.req_id_to_index[rid]
         generated = (
             len(output.sampled_token_ids[index]) if output.sampled_token_ids else 0
         )
@@ -120,7 +70,7 @@ def validate_verify_trace(trace, *, layout, capacity):
     """Validate the scheduler/agent boundary; malformed evidence must not train."""
     if trace["layout"] != layout or trace["num_spec_tokens"] != capacity:
         raise ValueError(
-            "Draft-OPD trace layout or speculative capacity mismatch: "
+            "Verification trace layout or speculative capacity mismatch: "
             f"trace layout={trace['layout']}, num_spec_tokens={trace['num_spec_tokens']}; "
             f"expected layout={layout}, num_spec_tokens={capacity}"
         )
@@ -136,10 +86,12 @@ def validate_verify_trace(trace, *, layout, capacity):
             or (n > 0 and raw != a + 1)
             or step["truncated"] != (c < raw)
         ):
-            raise ValueError("Invalid Draft-OPD verify step or token coordinates")
+            raise ValueError("Invalid verification trace step or token coordinates")
         cursor += c
     if cursor + 1 - trace["prompt_length"] != trace["response_length"]:
-        raise ValueError("Draft-OPD committed tokens do not cover the response")
+        raise ValueError(
+            "Verification trace committed tokens do not cover the response"
+        )
 
 
 def token_digest(ids):
@@ -147,7 +99,13 @@ def token_digest(ids):
 
 
 def finish_serving_trace(
-    output, prompt_ids, drafter_before, drafter_after, *, target_version=None
+    output,
+    prompt_ids,
+    drafter_before,
+    drafter_after,
+    *,
+    target_version=None,
+    allow_missing=False,
 ):
     """Bind the evidence to the exact prefix returned by this serving call."""
     fields = output.extra_fields
@@ -156,9 +114,12 @@ def finish_serving_trace(
     if trace is None:
         if not token_ids and output.stop_reason in {"abort", "aborted"}:
             return
-        raise ValueError("Draft-OPD verification trace missing from serving output")
+        if allow_missing:
+            fields.pop(TRACE_KEY, None)
+            return
+        raise ValueError("Verification trace missing from serving output")
     if trace["response_length"] != len(token_ids):
-        raise ValueError("Draft-OPD trace and returned response length differ")
+        raise ValueError("Verification trace and returned response length differ")
     if not token_ids and output.stop_reason in {"abort", "aborted"}:
         fields.pop(TRACE_KEY)
         return
@@ -172,9 +133,7 @@ def finish_serving_trace(
 def trace_staleness(trace, *, target_version, drafter_revision, policy_tag=None):
     """Use the oldest version contributing tokens, including mixed segments."""
     if not trace:
-        raise ValueError(
-            "Draft-OPD verification trace missing at old-logprob collection"
-        )
+        raise ValueError("Verification trace missing at old-logprob collection")
     policy = trace.get("target_revision_min", policy_tag)
     turns = trace.get("turns", [trace])
     revisions = [
@@ -192,7 +151,7 @@ def trace_staleness(trace, *, target_version, drafter_revision, policy_tag=None)
         )
     ):
         raise ValueError(
-            "Draft-OPD trace has missing or invalid policy/drafter versions"
+            "Verification trace has missing or invalid policy/drafter versions"
         )
     return (
         target_version - int(policy),
@@ -205,7 +164,9 @@ def align_trace_to_prompt(trace, prompt_width):
     first = trace["turns"][0] if "turns" in trace else trace
     padding = prompt_width - first["prompt_length"]
     if padding < 0:
-        raise ValueError("Draft-OPD prompt width is shorter than the request prompt")
+        raise ValueError(
+            "Verification trace prompt width is shorter than the request prompt"
+        )
     return {**trace, "token_offset": padding}
 
 
@@ -225,7 +186,7 @@ def merge_turn_traces_for_outputs(output, *, opd_enabled=False):
     outputs = output if isinstance(output, list) else [output]
     if len(outputs) > 1 and (opd_enabled or TURN_TRACES.get()):
         raise ValueError(
-            "Draft-OPD supports only a single agent-loop output; "
+            "Verification-trace objectives support only a single agent-loop output; "
             "multi-output agent loops require P3 trajectory assignment"
         )
     for item in outputs:
@@ -241,7 +202,7 @@ def merge_turn_traces(output):
             end = turn["prompt_length"] + turn["response_length"]
             if token_digest(ids[:end]) != turn["prefix_digest"]:
                 raise ValueError(
-                    "Draft-OPD request tokens differ from the final agent trajectory"
+                    "Verification trace request tokens differ from the final agent trajectory"
                 )
         output.extra_fields[TRACE_KEY] = {"turns": list(turns)}
         target_versions = [turn.get("target_revision_min") for turn in turns]

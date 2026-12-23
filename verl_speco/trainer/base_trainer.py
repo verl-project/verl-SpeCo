@@ -62,6 +62,7 @@ from verl_speco.integration.oldlogprob_layer_ids import (
 )
 
 from verl_speco.integration.verify_trace import TRACE_KEY
+from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -893,11 +894,10 @@ class DrafterBaseTrainer:
             self.training_group_world_size > 1
             and self.ulysses_sequence_parallel_size > 1
         )
-        if self.use_ulysses_sp and training_cfg.get("drafter_opd", {}).get(
-            "enable", False
-        ):
+        feedback = resolve_rollout_feedback_config(training_cfg)
+        if self.use_ulysses_sp and feedback.uses_verify_trace:
             raise ValueError(
-                "Draft-OPD does not support Ulysses sequence parallelism > 1"
+                f"{feedback.label} does not support Ulysses sequence parallelism > 1"
             )
         setattr(self.backend, "use_ulysses_sp", self.use_ulysses_sp)
         self.use_native_dp_sp = (
@@ -5268,21 +5268,16 @@ class DrafterBaseTrainer:
 
                 if cpu_prompts is None:
                     raise ValueError(
-                        "Draft-OPD/RAR collection requires prompt token coordinates"
+                        "rollout_feedback collection requires prompt token coordinates"
                     )
                 data_item[TRACE_KEY] = align_trace_to_prompt(
                     data_item[TRACE_KEY], cpu_prompts[i].numel()
                 )
-                opd_enabled = bool(
-                    (self.config.rollout.drafter.training.get("drafter_opd") or {}).get(
-                        "enable", False
-                    )
-                )
-                if opd_enabled:
-                    if batch.get("response_mask") is None:
-                        raise ValueError(
-                            "Draft-OPD collection requires the agent response_mask"
-                        )
+            feedback = resolve_rollout_feedback_config(
+                self.config.rollout.drafter.training
+            )
+            if feedback.uses_verify_trace:
+                if batch.get("response_mask") is not None:
                     response_mask = (
                         batch["response_mask"][i].detach().cpu().float()[:response_len]
                     )
@@ -5290,6 +5285,10 @@ class DrafterBaseTrainer:
                         response_mask
                     )
                     data_item["loss_mask"] = full_loss_mask[feature_start:feature_end]
+                elif feedback.overrides_loss_mask:
+                    raise ValueError(
+                        "Draft-OPD collection requires the agent response_mask"
+                    )
             if shifted_block_labels:
                 if not 0 <= feature_start < feature_end < input_seq_length:
                     raise ValueError(
@@ -5520,11 +5519,47 @@ class DrafterBaseTrainer:
         safe_tensor = torch.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0)
 
         if clip_value is not None:
-            row_abs_max = (
-                safe_tensor.detach().float().abs().flatten(start_dim=2).amax(dim=-1)
-            )
-            bad_rows = bad_rows | (row_abs_max > clip_value)
-            safe_tensor = safe_tensor.clamp(min=-clip_value, max=clip_value)
+            small_tensor_limit = 8 * 1024 * 1024
+            small_feature_width_limit = 4096
+            feature_width = 1
+            for dimension in safe_tensor.shape[2:]:
+                feature_width *= dimension
+            if (
+                safe_tensor.dtype not in (torch.bfloat16, torch.float16)
+                or safe_tensor.numel() <= small_tensor_limit
+                or feature_width < small_feature_width_limit
+            ):
+                # Retain the original implementation for all other dtypes, for
+                # small tensors, and for long rows whose feature width is below
+                # the measured gain region.
+                row_abs_max = (
+                    safe_tensor.detach().float().abs().flatten(start_dim=2).amax(dim=-1)
+                )
+                bad_rows = bad_rows | (row_abs_max > clip_value)
+                safe_tensor = safe_tensor.clamp(min=-clip_value, max=clip_value)
+            else:
+                # Reduce in the input dtype so only per-row extrema are cast
+                # to FP32. BF16/FP16 values are exactly representable in FP32,
+                # so comparing the row extrema is equivalent to the legacy
+                # full-sized FP32 absolute-max scan after invalid values are
+                # replaced by nan_to_num.
+                detached = safe_tensor.detach()
+                reduce_dims = tuple(range(2, detached.dim()))
+                if len(reduce_dims) == 1 or detached.is_contiguous():
+                    row_min, row_max = torch.aminmax(
+                        detached.flatten(start_dim=2), dim=-1
+                    )
+                else:
+                    # Flattening can allocate a full-sized copy when the trailing
+                    # dimensions cannot be represented as a single strided dimension.
+                    row_min = torch.amin(detached, dim=reduce_dims)
+                    row_max = torch.amax(detached, dim=reduce_dims)
+                bad_rows |= (row_min.float() < -clip_value) | (
+                    row_max.float() > clip_value
+                )
+                # nan_to_num allocated this buffer, so clipping cannot modify
+                # the caller's data or an aliased reference payload.
+                safe_tensor.clamp_(min=-clip_value, max=clip_value)
 
         if logger.isEnabledFor(logging.DEBUG):
             dropped_rows = int(bad_rows.detach().sum().cpu().item())
@@ -7512,13 +7547,11 @@ class DrafterBaseTrainer:
         from verl_speco.integration.verify_trace import TRACE_KEY, trace_staleness
 
         from verl_speco.trainer.speco_ray_trainer import _get_nested
+        from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
 
         target = max(0, int(self.current_rl_step) - 1)
-        opd = (
-            _get_nested(
-                self.config, ("rollout", "drafter", "training", "drafter_opd"), {}
-            )
-            or {}
+        feedback = resolve_rollout_feedback_config(
+            _get_nested(self.config, ("rollout", "drafter", "training"), {})
         )
         eligible = []
         counts = (
@@ -7534,11 +7567,18 @@ class DrafterBaseTrainer:
         for item in items:
             count("replay_candidates")
             trace = item.get(TRACE_KEY)
+            if not trace:
+                if feedback.trace_optional:
+                    eligible.append(item)
+                    count("replay_eligible")
+                    count("replay_missing_trace")
+                else:
+                    count("replay_skipped_legacy")
+                continue
             # A buffer restored from older code may lack version evidence.
             turns = trace.get("turns", [trace]) if trace else []
             if (
-                not trace
-                or "target_revision_min" not in trace
+                "target_revision_min" not in trace
                 or not turns
                 or any(
                     "drafter_revision_min" not in turn
@@ -7557,9 +7597,10 @@ class DrafterBaseTrainer:
                     f"Draft-OPD replay trace invalid at step={self.current_rl_step}, "
                     f"request_id={item.get('request_id', item.get('_speco_vllm_request_id'))}: {exc}"
                 ) from exc
-            if policy_lag <= opd.get(
-                "max_policy_staleness", 0
-            ) and drafter_lag <= opd.get("max_drafter_staleness", 0):
+            if (
+                policy_lag <= feedback.max_policy_staleness
+                and drafter_lag <= feedback.max_drafter_staleness
+            ):
                 eligible.append(item)
                 count("replay_eligible")
             else:

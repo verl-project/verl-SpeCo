@@ -230,31 +230,30 @@ actor_rollout_ref:
 
       training:
         mode: online
-        # Opt-in joint trajectory/branch old-logprob and one-use distillation.
+        # DEPRECATED SpecOPD aliases; use rollout_feedback.
         specopd:
-          enable: false
-          # e2e_tv retains the original pure objective. tv/l1 use shared CE and distribution weights.
-          objective: e2e_tv
-          window_mode: null # Defaults to training.hidden_state_window_mode.
-          window_response_tokens: null # Defaults to training.hidden_state_window_tokens_per_sample.
-          random_max_offset: null # Defaults to training.hidden_state_random_max_offset, then 512.
-          anchor_count: 0 # 0 uses only proposals. null uses the backend's existing num_anchors.
-          random_anchor_count: null # Derived from anchor_count for mixed anchors.
-          first_reject_weight: null # Defaults to training.drafter_opd.first_reject_weight.
-          random_position_decay_gamma: null # Defaults to the backend's loss_decay_gamma.
-          max_branches_per_request: null # Derived from anchor_count, or 8 for legacy anchors.
-          proposal_width: null # Defaults to drafter.rollout.spec_verify_tokens.
-          max_proposal_tokens_per_request: null # Defaults to max_branches_per_request * proposal_width.
+          enable: null
+          objective: null
+          window_mode: null
+          window_response_tokens: null
+          random_max_offset: null
+          anchor_count: 0 # Keep the legacy proposal-only default; explicit null means auto.
+          random_anchor_count: null
+          first_reject_weight: null
+          random_position_decay_gamma: null
+          max_branches_per_request: null
+          proposal_width: null
+          max_proposal_tokens_per_request: null
           max_collect_samples_per_step: null
-          scoring_token_budget: 9216
-          max_dense_mask_elements: 84934656
-          max_wire_bytes: 1048576
-          min_scored_positions_per_update: 1
-          microbatch_trajectories: 1
-          training_microbatch_trajectories: 4
-          training_microbatch_token_budget: 16384
-          training_input_cache_mib: 64
-          actor_temperature: null # The three temperatures default to rollout.temperature.
+          scoring_token_budget: null
+          max_dense_mask_elements: null
+          max_wire_bytes: null
+          min_scored_positions_per_update: null
+          microbatch_trajectories: null
+          training_microbatch_trajectories: null
+          training_microbatch_token_budget: null
+          training_input_cache_mib: null
+          actor_temperature: null
           proposal_temperature: null
           target_temperature: null
         # Consumed by the standalone DFlash/DSpark producer only.
@@ -425,26 +424,57 @@ actor_rollout_ref:
         # Temperature used for both target and draft distributions in LK losses.
         # Set this to actor_rollout_ref.rollout.temperature for probabilistic drafts.
         # VAT KD defaults: DFlash=1, DSpark=0; acceptance is a greedy proxy.
-        drafter_opd:
-          enable: false
-          capture_verify_trace: false
+        # Rollout feedback objectives: L1 traces or SpecOPD proposals.
+        rollout_feedback:
+          mode: null # null: off. off | opd (Draft-OPD) | rar (Rollout Anchor Replay) | specopd
+          # Record vLLM verify traces; required by mode=opd/rar, allowed with off.
+          capture: null # null: false; preserves explicit false during alias merging.
+          anchor_planner: null # trace | mixed | random. null: opd=mixed, rar=trace.
+          random_anchor_ratio: null # [0, 1]. null: opd=0.25, rar=0.0.
+          missing_trace_policy: null # error | uniform | skip_sample (rar only). null: error.
           # V1 only. Maximum age of the oldest token-producing rollout version.
-          max_policy_staleness: 0
-          max_drafter_staleness: 0
-          anchor_planner: mixed
-          random_anchor_ratio: 0.25
-          loss: e2e_tv
-          first_reject_weight: 2.0
-          chunk_size: 1024
-        # Rollout Anchor Replay (RAR): sample training anchors from the
-        # rollout verification trace while keeping the standard DSpark loss.
-        # Mutually exclusive with drafter_opd.enable.
-        rar:
-          enable: false
-          capture_verify_trace: false
-          anchor_planner: trace        # trace | mixed | random
-          random_anchor_ratio: 0.0     # only used by mixed
-          missing_trace_policy: error  # error | uniform | skip_sample
+          max_policy_staleness: null # null: 0.
+          max_drafter_staleness: null # null: 0.
+          first_reject_weight: null # Shared by opd and specopd; defaults to 2.0.
+          specopd: # Dedicated proposal/scoring options; null uses SpecOPD defaults.
+            objective: null # null: e2e_tv; e2e_tv | tv | l1.
+            window_mode: null
+            window_response_tokens: null
+            random_max_offset: null
+            anchor_count: null # null: 0 (proposals only); auto inherits dspark_num_anchors.
+            random_anchor_count: null
+            random_position_decay_gamma: null
+            max_branches_per_request: null
+            proposal_width: null
+            max_proposal_tokens_per_request: null
+            max_collect_samples_per_step: null
+            scoring_token_budget: null
+            max_dense_mask_elements: null
+            max_wire_bytes: null
+            min_scored_positions_per_update: null
+            microbatch_trajectories: null
+            training_microbatch_trajectories: null
+            training_microbatch_token_budget: null
+            training_input_cache_mib: null
+            actor_temperature: null
+            proposal_temperature: null
+            target_temperature: null
+          opd: # Read only by mode=opd.
+            loss: null # null: e2e_tv.
+            chunk_size: null # null: 1024.
+        # DEPRECATED alias of rollout_feedback, kept so old overrides still parse.
+        # enable=true -> rollout_feedback.mode=opd; capture_verify_trace -> capture;
+        # loss/chunk_size -> rollout_feedback.opd.*; first_reject_weight -> rollout_feedback.first_reject_weight.
+        drafter_opd:
+          enable: null
+          capture_verify_trace: null
+          max_policy_staleness: null
+          max_drafter_staleness: null
+          anchor_planner: null
+          random_anchor_ratio: null
+          loss: null
+          first_reject_weight: null
+          chunk_size: null
         vat:
           kd_weight: null
           kd_temperature: 2.0

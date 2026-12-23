@@ -35,6 +35,15 @@ DFlashConfig = dflash_models.DFlashConfig
 DFlashDraftModel = dflash_models.DFlashDraftModel
 
 
+def opd_config(**options):
+    from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
+
+    opd = {key: options.pop(key) for key in ("loss", "chunk_size") if key in options}
+    return resolve_rollout_feedback_config(
+        {"rollout_feedback": {"mode": "opd", "capture": True, **options, "opd": opd}}
+    )
+
+
 def _load_saved_state(output_dir):
     """Load a saved drafter state dict from either serialization backend."""
 
@@ -212,7 +221,7 @@ def _small_dspark_training_model(
     confidence_head_alpha: float = 0.0,
     ce_target_source: str = "labels",
     confidence_target_mode: str = "greedy",
-    rar_config: dict | None = None,
+    rollout_feedback_config=None,
 ):
     config = DSparkConfig(
         hidden_size=8,
@@ -252,7 +261,7 @@ def _small_dspark_training_model(
         confidence_head_alpha=confidence_head_alpha,
         ce_target_source=ce_target_source,
         confidence_target_mode=confidence_target_mode,
-        rar_config=rar_config,
+        rollout_feedback_config=rollout_feedback_config,
     )
 
 
@@ -333,14 +342,21 @@ def test_rar_label_mask_accepts_prompt_boundary_and_drops_masked_label():
 
 
 def test_rar_mixed_ignores_out_of_context_uniform_anchors(monkeypatch):
+    from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
+
     model = _small_dspark_training_model(
         block_size=2,
         l1_loss_alpha=0.0,
-        rar_config={
-            "enable": True,
-            "anchor_planner": "mixed",
-            "random_anchor_ratio": 0.5,
-        },
+        rollout_feedback_config=resolve_rollout_feedback_config(
+            {
+                "rollout_feedback": {
+                    "mode": "rar",
+                    "capture": True,
+                    "anchor_planner": "mixed",
+                    "random_anchor_ratio": 0.5,
+                }
+            }
+        ),
     )
     seq_len = 6
     monkeypatch.setattr(
@@ -364,6 +380,42 @@ def test_rar_mixed_ignores_out_of_context_uniform_anchors(monkeypatch):
     assert int(diagnostics["rar_anchor_total"]) == 1
     assert int(diagnostics["rar_anchors_from_trace"]) == 1
     assert int(diagnostics["rar_anchors_random"]) == 0
+
+
+def test_rar_prefilters_masked_first_label_candidates_before_sampling():
+    from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
+
+    model = _small_dspark_training_model(
+        block_size=2,
+        l1_loss_alpha=0.0,
+        rollout_feedback_config=resolve_rollout_feedback_config(
+            {
+                "rollout_feedback": {
+                    "mode": "rar",
+                    "capture": True,
+                    "anchor_planner": "trace",
+                }
+            }
+        ),
+    )
+    seq_len = 6
+    plan = torch.full((1, seq_len, 3), -1, dtype=torch.long)
+    plan[0, 1] = torch.tensor([1, 1, 0])
+    plan[0, 3] = torch.tensor([1, 1, 0])
+    loss_mask = torch.ones(1, seq_len)
+    # Anchor 1 has first label at 2 (masked); anchor 3 has first label at 4.
+    loss_mask[0, 2] = 0.0
+    loss, *_, diagnostics = model(
+        input_ids=torch.arange(seq_len).unsqueeze(0) % 31,
+        hidden_states_list=[torch.randn(1, seq_len, 8) for _ in range(2)],
+        loss_mask=loss_mask,
+        lm_head_weight=torch.randn(32, 8),
+        opd_trace=plan,
+    )
+    assert torch.isfinite(loss)
+    assert int(diagnostics["rar_anchor_total"]) == 1
+    assert int(diagnostics["rar_anchors_from_trace"]) == 1
+    assert int(diagnostics["rar_first_label_dropped"]) == 0
 
 
 def test_dspark_forced_fused_loss_fails_closed_on_cpu():
@@ -2469,7 +2521,7 @@ def test_drafter_opd_backends_forward_backward(model_type, loss_type, vat, empty
                         mask_token_id=31, markov_rank=4, enable_confidence_head=True)
     model = training_cls(draft_cls(config), block_size=3, num_anchors=2,
                          per_position_loss_weight="vat" if vat else "fixed_exp_decay",
-                         drafter_opd_config={"enable": True, "anchor_planner": "trace", "loss": loss_type})
+                         rollout_feedback_config=opd_config(anchor_planner="trace", loss=loss_type))
     ids = torch.tensor([[1, 2, 3, 4, 5]])
     plan = torch.full((1, 5, 3), -1)
     if not empty:
@@ -2508,7 +2560,7 @@ def test_drafter_opd_e2e_backends_apply_first_rejection_weight(model_type, vat):
     model = training_cls(
         draft_cls(config), block_size=3, num_anchors=2,
         per_position_loss_weight="vat" if vat else "fixed_exp_decay",
-        drafter_opd_config={"enable": True, "anchor_planner": "trace", "loss": "e2e_tv"},
+        rollout_feedback_config=opd_config(anchor_planner="trace", loss="e2e_tv"),
     )
     plan = torch.full((1, 5, 3), -1)
     plan[0, 1] = torch.tensor([0, 1, 1])
@@ -2549,7 +2601,7 @@ def test_dflash_opd_zero_weight_prefix_matches_dense_loss_and_gradient(vat, fron
         DFlashDraftModel(config), block_size=4, num_anchors=1,
         front_position_weight=0, front_position_count=front_count,
         per_position_loss_weight="vat" if vat else "fixed_exp_decay",
-        drafter_opd_config={"enable": True, "anchor_planner": "trace", "loss": "e2e_tv"},
+        rollout_feedback_config=opd_config(anchor_planner="trace", loss="e2e_tv"),
     )
     outputs, tv_losses = [], []
     model.draft_model.register_forward_hook(lambda module, args, output: outputs.append(output))
@@ -2587,7 +2639,7 @@ def test_dflash_opd_zero_weight_prefix_matches_dense_loss_and_gradient(vat, fron
 def test_drafter_opd_trace_survives_feature_store_preprocess_and_batch_padding():
     trainer = _label_packing_trainer()
     training = trainer.config.rollout.drafter.training
-    training["drafter_opd"] = {"enable": True, "capture_verify_trace": True}
+    training["rollout_feedback"] = {"mode": "opd", "capture": True}
     trainer.model_config.block_size = 7
     training["dspark_block_size"] = 2
     sample = _feature_sample(5, 5)
@@ -2603,11 +2655,30 @@ def test_drafter_opd_trace_survives_feature_store_preprocess_and_batch_padding()
     assert (batch["opd_trace"][0, 0] == -1).all()
 
 
+@pytest.mark.parametrize("policy", ["uniform", "skip_sample"])
+def test_rar_optional_missing_trace_reaches_collate_with_empty_plan(policy):
+    trainer = _label_packing_trainer()
+    training = trainer.config.rollout.drafter.training
+    training["rollout_feedback"] = {
+        "mode": "rar",
+        "capture": True,
+        "missing_trace_policy": policy,
+    }
+    trainer.model_config.block_size = 7
+    training["dspark_block_size"] = 2
+    sample = _feature_sample(5, 5)
+    sample.hidden_states = torch.cat([sample.hidden_states, torch.randn(5, 8)], -1)
+    sample.metadata["hidden_states_layout"] = "dflash_aux_plus_last"
+    batch = trainer.prepare_training_batch_from_samples([sample], step=0)
+    assert batch is not None
+    assert (batch["opd_trace"][0] == -1).all()
+
+
 @pytest.mark.parametrize("model_type", ["dflash", "dspark"])
 def test_drafter_opd_requires_full_vocabulary(model_type):
     from verl_speco.backends.drafter_opd import DraftOPDObjective
     with pytest.raises(ValueError, match="requires full_vocab"):
-        DraftOPDObjective({}, layout=model_type, loss_mode="restricted_ce",
+        DraftOPDObjective(opd_config(), layout=model_type, loss_mode="restricted_ce",
                           per_position_loss_weight="fixed_exp_decay")
 
 
@@ -2622,7 +2693,7 @@ def test_dflash_vat_zero_weight_prefix_still_accepts_matches(mixed, front_count)
         DFlashDraftModel(config), block_size=4, num_anchors=1,
         front_position_weight=0., front_position_count=front_count,
         per_position_loss_weight="vat",
-        drafter_opd_config={"enable": mixed, "anchor_planner": "mixed", "loss": "ce"})
+        rollout_feedback_config=opd_config(anchor_planner="mixed", loss="ce") if mixed else None)
     model._sample_anchor_positions = lambda *args, **kwargs: (
         torch.tensor([[1]]), torch.ones(1, 1, dtype=torch.bool))
     loss, *_rest, metrics = model(

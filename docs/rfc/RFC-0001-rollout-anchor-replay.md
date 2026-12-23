@@ -3,7 +3,7 @@
 - Status: Draft
 - Authors: verl-SpeCo maintainers
 - Created: 2026-12-06
-- Last updated: 2026-12-12
+- Last updated: 2026-12-23
 - Target release: TBD (post v0.2.1)
 - Duplicate-work check: completed via public API + web (see §14); re-run with `gh`
   once `GITHUB_TOKEN` is valid.
@@ -137,34 +137,33 @@ without changing the loss, and (d) collection gating.
 
 ### 6.2 Configuration
 
-Add under `actor_rollout_ref.rollout.drafter.training` (defaults in
-`verl_speco/config/speco_base.yaml`, near `drafter_opd:`, line 409):
+Use the shared `rollout_feedback` entry under
+`actor_rollout_ref.rollout.drafter.training` (defaults in
+`verl_speco/config/speco_base.yaml`):
 
 ```yaml
-rar:
-  enable: false
-  # Independent of drafter_opd; unify via resolve_capture_verify_trace().
-  capture_verify_trace: false
-  anchor_planner: trace        # trace | mixed | random
-  random_anchor_ratio: 0.0     # only used by mixed
-  missing_trace_policy: error   # error | uniform | skip_sample
+rollout_feedback:
+  mode: rar                   # off | opd | rar | specopd
+  capture: true               # required by RAR
+  anchor_planner: trace       # trace | mixed | random (mode=rar default: trace)
+  random_anchor_ratio: 0.0    # mode=rar default: 0.0
+  missing_trace_policy: error  # error | uniform | skip_sample
 ```
 
 - `num_anchors` is inherited from the per-algorithm setting
-  (`dspark_num_anchors`, `dspark_trainer_backend.py:1946`).
+  (`dspark_num_anchors`).
 - Interactions:
-  - `rar.enable` and `drafter_opd.enable` are mutually exclusive for the same
-    run (both want to own anchor selection). Validate and fail if both set.
-  - `capture_verify_trace` resolution order:
-    `rar.capture_verify_trace or drafter_opd.capture_verify_trace` via a shared
-    helper `resolve_capture_verify_trace(training_cfg)`. `capture_verify_trace`
-    is an independent opt-in and still captures when `rar.enable=false` (for
-    trace collection/diagnostics). `anchor_planner=random` does not consume the
-    trace, so capture is disabled/ignored for that baseline unless Draft-OPD
-    opts in.
-  - Trace-based planners require `rollout.spec_verify_tokens ==
-    training.dspark_block_size`, `training.packing.enable=false`, and
-    `drafter.enable=true`; all are checked at startup.
+  - `mode` is mutually exclusive across RAR, Draft-OPD and SpecOPD. Legacy
+    `drafter_opd.*` / `specopd.*` overrides remain supported for their
+    respective objectives; RAR uses `rollout_feedback.*` directly.
+  - `capture_verify_trace` was replaced by `rollout_feedback.capture`;
+    capture is an independent opt-in and still records traces with `mode=off`
+    for diagnostics. `anchor_planner=random` does not consume the trace.
+  - Trace-based planners require DSPARK, `capture=true`, `drafter.enable=true`,
+    `rollout.spec_verify_tokens == training.dspark_block_size`,
+    `training.packing.enable=false`; all are checked by
+    `validate_rollout_feedback_config` before backend setup. V1 sync is
+    supported; V1 async modes are rejected for RAR.
 
 ### 6.3 Trace capture gate (minimal change)
 
@@ -177,7 +176,7 @@ capture = opd_cfg.get("training", {}).get("drafter_opd", {}).get("capture_verify
 Replace with:
 
 ```python
-capture = resolve_capture_verify_trace(opd_cfg.get("training", {}))
+capture = resolve_rollout_feedback_config(opd_cfg.get("training", {})).capture
 ```
 
 The existing guards stay unchanged:
@@ -186,15 +185,11 @@ The existing guards stay unchanged:
 
 ### 6.4 Anchor selector (new module)
 
-New module `verl_speco/backends/anchor_replay.py`:
+New module `verl_speco/backends/anchor_replay.py`, built on the shared
+`preprocess_trace(..., allow_missing=trace_optional)` and
+`plan_trace_anchors(...)` from `drafter_opd.py`:
 
 ```python
-@dataclass(frozen=True)
-class RarConfig:
-    planner: str            # trace | mixed | random
-    random_ratio: float     # used by mixed
-    missing_trace_policy: str  # error | uniform | skip_sample
-
 @dataclass(frozen=True)
 class AnchorSelection:
     anchors: torch.Tensor   # [B, num_anchors] long
@@ -205,36 +200,29 @@ class AnchorSelection:
     missing_rows: int       # rows with no usable trace (honored by policy)
     skipped_rows: int       # rows dropped via skip_sample
 
-def build_trace_plan(
-    item, *, start, end, layout, capacity, device, aligned_next_tokens,
-    allow_missing,
-) -> torch.Tensor | None:
-    """Thin wrapper over preprocess_trace; returns None when missing and allowed."""
-
 def select_replay_anchors(
-    *, anchors, keep, trace_plan, cfg, seq_len
+    *, anchors, keep, trace_plan, feedback, seq_len=None, candidate_mask=None
 ) -> AnchorSelection:
-    """Choose anchors: trace-only (planner=trace), trace+uniform (mixed),
-    or uniform (random). Enforces unique anchors per row and keeps the same
-    [B, num_anchors] budget; short traces leave unused slots rather than
-    backfilling with uniform anchors."""
+    """RAR-specific validation/missing policy around shared plan_trace_anchors."""
 ```
 
 Implementation notes:
-- Reuse candidate selection from `DraftOPDObjective.plan`
-  (`drafter_opd.py:97-124`) so "trace means trace-only" semantics are identical
-  (verified by `tests/unit/test_drafter_opd.py:229`).
-- `missing_trace_policy`:
-  - `error`: raise (current Draft-OPD behavior; see
-    `test_missing_trace_fails_instead_of_changing_anchor_policy`).
-  - `uniform`: fall back to `base_anchors` for that row (record metric).
-  - `skip_sample`: mark `keep=False` for that row (record metric).
-- A *malformed* trace still raises under every policy; the policy only decides
-  what to do when the trace is absent or has no candidate with `visible > 0`.
-- Preserve uniqueness and the per-row budget; downstream DSpark is invariant to
-  anchor order, so the selector does not re-sort.
-- `seq_len` is the cropped training-window length. Anchors outside
-  `[0, seq_len)` or duplicated within a row are rejected.
+- Reuse the shared `plan_trace_anchors` so trace/mixed quotas and deduplication
+  match Draft-OPD. Missing trace rows are passed via `rows=has_trace`.
+- `candidate_mask` (from `_rar_anchor_first_label_mask`) filters out trace
+  anchors whose first supervised DSpark label is masked *before* sampling. The
+  post-selection mask remains a safety check and `rar/first_label_dropped` is
+  still reported.
+- `missing_trace_policy`: `error` raises; `uniform` leaves the uniform sampler
+  output; `skip_sample` drops the row's anchors. Malformed traces always raise.
+- The serving boundary (`finish_serving_trace`) accepts missing traces when
+  `trace_optional` and the trainer resolves them. Legacy replay filtering and
+  V1 staleness checks keep missing-trace rows when allowed.
+- Multi-turn agent trajectories preserve full response tokens through
+  `attention_mask` (trace coordinates stay absolute) and apply `response_mask`
+  to control supervision, matching Draft-OPD coordinate preservation.
+- `select_replay_anchors` validates shape/dtype/device, trace width, duplicate
+  and out-of-window anchors.
 
 ### 6.5 Backend integration (DSpark; DFlash optional)
 
@@ -242,7 +230,7 @@ In `verl_speco/backends/dspark_trainer_backend.py`:
 
 1. Preprocess (near `preprocess_individual_items`, `:2122`):
    - If `rar_needs_trace` is set, build the each item's trace plan via
-     `build_trace_plan(...)` and append it to the existing `res["opd_trace"]`
+     `preprocess_trace(..., allow_missing=feedback.trace_optional)` and append it to the existing `res["opd_trace"]`
      list (the tensor slot is shared; only the objective differs).
    - Gate the existing `opd_trace` build (`:2163`) so Draft-OPD and RAR each
      build their own plan but never both.
@@ -270,14 +258,14 @@ In `verl_speco/backends/dspark_trainer_backend.py`:
    - Emit RAR metrics (Section 6.8).
 
 3. DFlash (`dflash_trainer_backend.py:546/703/1803`): mirror the same hook if
-   DFlash RAR is in scope; otherwise restrict `rar.enable` to
+   DFlash RAR is in scope; otherwise restrict `rollout_feedback.mode=rar` to
    `speculative_algorithm=DSPARK` and error otherwise.
 
 ### 6.6 Collection gating
 
 In `verl_speco/trainer/speco_ray_trainer.py`:
 
-- Read `rar.enable` / `anchor_planner` / `missing_trace_policy` from the
+- Read `rollout_feedback.mode` / `anchor_planner` / `missing_trace_policy` from the
   drafter training config.
 - Old-logprob collection trace attach (`:5804`, currently `if opd_enabled:`)
   becomes `if opd_enabled or rar_enabled:`. The same trace must be attached for
@@ -331,26 +319,24 @@ required. The adaptive scheduler state (`adaptive_schedule.json`) is unaffected.
 
 | File | Change |
 | --- | --- |
-| `verl_speco/config/speco_base.yaml` | Add `training.rar` block. |
-| `verl_speco/backends/anchor_replay.py` | **New.** `RarConfig`, `AnchorSelection`, `build_trace_plan`, `select_replay_anchors`. |
-| `verl_speco/backends/dspark_trainer_backend.py` | Build `rar_cfg`; build the shared trace plan; override anchors in `compute_loss`; RAR label validation; metrics. |
-| `verl_speco/backends/factory.py` | Fail fast when `rar.enable` is used with a non-DSPARK algorithm. |
-| `verl_speco/integration/vllm_runtime.py` | Shared capture gate via `resolve_capture_verify_trace`; startup validation. |
-| `verl_speco/integration/verify_trace.py` | `resolve_capture_verify_trace`, `output_req_id_map` (vLLM `req_ids` fallback). |
-| `verl_speco/integration/specopd_async.py`, `specopd_vllm.py` | Use the shared request-index helper. |
-| `verl_speco/trainer/speco_ray_trainer.py` | Extend trace-attach gate to RAR; tolerate missing traces per policy. |
-| `verl_speco/trainer/base_trainer.py` | Align trace for RAR; keep the OPD-only loss-mask override; map RAR metrics. |
-| `verl_speco/workers/speco_worker.py` | Guard trace-based loss-mask override to OPD only. |
-| `tests/unit/test_rar_anchor.py` | **New.** Planner/quota/missing-policy/validation tests. |
-| `examples/run_qwen3-8b_rar_drafter_dspark_vllm.sh` | **New.** Example mirroring the OPD script without Draft-OPD loss. |
-| `docs/usage.md` | Document RAR config, trace→window mapping, short traces, and the RAR vs Draft-OPD distinction. |
-
+| `verl_speco/rollout_feedback_config.py` | Enable `mode=rar` in shared validation (DSPARK-only), trace-optional and loss-mask semantics. |
+| `verl_speco/backends/anchor_replay.py` | **New.** `AnchorSelection`, `select_replay_anchors` using shared `plan_trace_anchors`. |
+| `verl_speco/backends/dspark_trainer_backend.py` | Consume resolved `rollout_feedback_config`; shared `preprocess_trace`; candidate prefilter + replay anchor override; metrics. |
+| `verl_speco/integration/vllm_runtime.py` | Capture via resolved feedback; pass `trace_optional` to `finish_serving_trace`. |
+| `verl_speco/integration/verify_trace.py` | `finish_serving_trace(allow_missing=...)`; malformed traces still fail closed. |
+| `verl_speco/trainer/speco_ray_trainer.py` | Shared feedback gate; tolerate optional missing traces; preserve full response tokens via `attention_mask`. |
+| `verl_speco/trainer/base_trainer.py` | Apply `response_mask` supervision for trace objectives; replay filtering keeps optional missing-trace rows; map RAR metrics. |
+| `verl_speco/trainer/v1/speco_mixin.py` | Skip staleness on optional missing traces; require V1 sync for RAR. |
+| `verl_speco/workers/speco_worker.py` | Apply `response_mask` supervision for trace objectives. |
+| `tests/unit/test_rar_anchor.py` | **New.** Planner/quota/missing-policy/candidate-filter/validation tests. |
+| `examples/run_qwen3-4b_rar_drafter_dspark_vllm.sh` | **New.** Example mirroring the OPD script without Draft-OPD loss. |
+| `docs/usage.md` | Document RAR config, trace→window mapping, short traces, multi-turn alignment, and RAR vs Draft-OPD. |
 ---
 
 ## 8. Compatibility and constraints
 
 - **verl**: no source change. RAR relies on verl-native `extra_fields` transport.
-  Add a startup check: when `rar.enable`, if `TRACE_KEY` is absent in the batch
+  Add a startup check: when trace replay is active, if `TRACE_KEY` is absent in the batch
   at collection, fail with an actionable message (points to capture/transport).
 - **Engine**: vLLM only (CUDA and Ascend MRV2 share the vLLM path). Requires
   `num_sampled_tokens_per_step == 1` (already asserted). SGLang unsupported
@@ -359,7 +345,7 @@ required. The adaptive scheduler state (`adaptive_schedule.json`) is unaffected.
   (`>=0.10,<1`) per `REQUIRED_VERL.txt`. Legacy vs V1 transport must both carry
   `extra_fields`; V1 is covered by `speco_mixin.py`; legacy must be confirmed on
   the target verl build.
-- **Mutual exclusion**: `rar.enable` XOR `drafter_opd.enable`.
+- **Mutual exclusion**: `rollout_feedback.mode` selects one of off / opd / rar / specopd.
 
 ---
 
@@ -396,11 +382,11 @@ Unit (`tests/unit/test_rar_anchor.py`):
 - Missing trace under each `missing_trace_policy`.
 - Invalid inputs (out-of-window, duplicate, zero budget, trace-width mismatch)
   raise.
-- `resolve_capture_verify_trace` and the vLLM `req_ids` fallback
-  (`output_req_id_map`).
+- Candidate prefilter (`candidate_mask`) and shared-planner equivalence.
+- Optional missing trace through serving/collection/V1 boundaries.
 
 Integration / E2E (not yet landed):
-- Trace transport with `rar.capture_verify_trace`.
+- Trace transport with `rollout_feedback.capture`.
 - DSpark `compute_loss` preserves the standard loss while anchors change.
 - A matched-budget comparison of `random`, `trace`, and `mixed` with acceptance
   length (issue #192 requirement) is reported in §11.5. Step time from the mixed
@@ -423,28 +409,26 @@ trace→window documentation, short-trace behavior, and RAR-specific label
 validation). M5 has the example, usage docs, and the matched-budget
 `random`/`trace`/`mixed` comparison in §11.5 (mixed 0.25 underperformed).
 
-- `verl_speco/backends/anchor_replay.py` — new `RarConfig`, `build_trace_plan`,
-  `select_replay_anchors` (with trace/random/missing-row counts).
-- `verl_speco/integration/verify_trace.py` — `resolve_capture_verify_trace`
-  (shared by RAR and Draft-OPD) and `output_req_id_map`.
-- `verl_speco/integration/vllm_runtime.py` — capture gate via the resolver;
-  startup validation for DSPARK/capacity/packing.
-- `verl_speco/backends/dspark_trainer_backend.py` — `rar_config` init/validation,
-  forward anchor override, short-trace handling, RAR label validation, trace
-  plan build; RAR XOR Draft-OPD.
-- `verl_speco/backends/factory.py` — fail-fast when RAR is enabled for a
-  non-DSPARK algorithm.
+- `verl_speco/backends/anchor_replay.py` — `select_replay_anchors` over shared
+  `plan_trace_anchors` (trace/random/missing-row counts).
+- `verl_speco/integration/verify_trace.py` — `finish_serving_trace` optional
+  missing-trace handling.
+- `verl_speco/integration/vllm_runtime.py` — capture via resolved feedback;
+  startup validation lives in the shared resolver.
+- `verl_speco/backends/dspark_trainer_backend.py` — `rollout_feedback_config`,
+  shared trace preprocess, candidate prefilter, anchor override, diagnostics.
+- `verl_speco/rollout_feedback_config.py` — DSPARK-only RAR startup validation.
 - `verl_speco/trainer/speco_ray_trainer.py` / `workers/speco_worker.py` —
-  trace attach gated by `opd or rar`; trace-based loss-mask override stays
-  Draft-OPD-only; missing-trace policy honored.
-- `verl_speco/trainer/base_trainer.py` — `collect_online_data` aligns the trace
-  for RAR but keeps the agent-`response_mask` loss-mask override Draft-OPD-only;
-  `_pack_training_diagnostics` maps `rar/*` metrics.
-- `verl_speco/config/speco_base.yaml` — `training.rar` defaults.
+  shared feedback trace gate; full response coordinates and `response_mask`
+  supervision; missing-trace policy honored.
+- `verl_speco/trainer/base_trainer.py` — `collect_online_data` aligns traces,
+  applies `response_mask` supervision for trace objectives, keeps optional
+  missing-trace rows in replay filtering, and maps `rar/*` metrics.
+- `verl_speco/config/speco_base.yaml` — shared `rollout_feedback` defaults (no `rar` block).
 - `docs/usage.md` — "Rollout Anchor Replay (RAR)" section, including the
   trace→cropped-window formula and the too-few-anchors behavior.
 - `tests/unit/test_rar_anchor.py` — planner/quota/missing-policy/validation.
-- `examples/run_qwen3-8b_rar_drafter_dspark_vllm.sh` — example.
+- `examples/run_qwen3-4b_rar_drafter_dspark_vllm.sh` — example.
 
 Verification: `python -m py_compile`, `ruff check --select E4,E7,E9,F`, and
 `ruff format --check` pass on all changed modules; `bash -n` on the example
@@ -551,7 +535,7 @@ Closest related work and why this is not a duplicate:
 | --- | --- | --- | --- |
 | **#183** (open) | `fix(dspark): update online training window sampling` — selects the *context window* and *anchor spacing* for DSpark training (prefix ≤2048 before first anchor, response-mask checks, reduced spacing on short responses; flag `dspark_response_window_sampling`). | It resamples anchors/windows by **segment-uniform spacing over the response**, **not** from recorded rollout anchors. It does not read the verification trace. RAR changes *which positions are eligible* to be the **actual rollout draft-block anchors**. | Adjacent: both touch DSpark anchor selection. Coordinate on the anchor sampler and avoid conflicting `dspark_response_window_sampling` semantics. A P2 review note on #183 (anchors concentrating at the response tail) confirms it is a spacing/balance policy, orthogonal to RAR (which intentionally biases toward recorded rollout anchors). Keep the two independently selectable. |
 | **#159** (open) | `feat(v1): adapt Draft-OPD to sync and async co-training` — captures/transports L1 verification traces through vLLM, agent loops, and TransferQueue; padding/abort handling. | Delivers the **trace transport** RAR depends on; it does not implement anchor replay with the standard DSpark loss (it carries Draft-OPD/VAT objectives). | RAR **builds on** #159's trace provenance; do not duplicate capture/transport. Gate capture through a shared resolver; reuse the L1 trace. |
-| **#150** (closed) | `Add Draft-OPD and verification-aware training for DFlash and DSpark` — origin of `drafter_opd`. | Draft-OPD changes the objective (prefix-survival TV + first-reject weighting); RAR keeps the standard DSpark loss and only changes anchor sampling. | Reuse `preprocess_trace`/planner semantics; keep RAR decoupled via `rar.enable` XOR `drafter_opd.enable`. |
+| **#150** (closed) | `Add Draft-OPD and verification-aware training for DFlash and DSpark` — origin of `drafter_opd`. | Draft-OPD changes the objective (prefix-survival TV + first-reject weighting); RAR keeps the standard DSpark loss and only changes anchor sampling. | Reuse `preprocess_trace`/planner semantics; keep RAR decoupled through the shared `rollout_feedback.mode` selector. |
 | **#128** (roadmap) | Q4 roadmap: "Improve replay and batching: … anchor / window budgets", "Exploratory: … Draft-OPD / VAT". | RAR is not listed. It is substantive, not busywork. | Add a roadmap line item for RAR (position-level rollout-anchor replay, standard loss) and link this RFC. |
 
 Conclusion: **not a duplicate and not low-value busywork**, so the fail-closed

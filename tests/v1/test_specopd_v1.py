@@ -239,3 +239,14 @@ def test_v1_native_trunk_scores_disjoint_keys(monkeypatch, branch_indices, calcu
     masked_entropy = sum((entropy * mask).sum().item() for entropy, mask in zip(entropies, masks, strict=True))
     expected_entropy = masked_entropy / response_mask.sum().item() if calculate_entropy else 0.0
     assert metrics["actor/entropy"] == pytest.approx(expected_entropy)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_specopd_config_does_not_enable_v1_l1_trace_gates(legacy):
+    from omegaconf import OmegaConf
+
+    training = {"specopd": {"enable": True}} if legacy else {"rollout_feedback": {"mode": "specopd"}}
+    config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"drafter": {"training": training}}}})
+    trainer = SimpleNamespace(config=config)
+    assert SpecoV1Mixin._speco_v1_opd_config(trainer) is None
+    SpecoV1Mixin._speco_validate_v1_drafter_opd_config(config)

@@ -49,6 +49,7 @@ from verl_speco.ops.dspark_fused_loss import (
     fused_total_variation,
 )
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
+from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
 
 
 logger = logging.getLogger(__name__)
@@ -109,8 +110,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
         ce_target_source: str = _CE_TARGET_SOURCE_LABELS,
         confidence_target_mode: str = "greedy",
         vat_config: dict | None = None,
-        drafter_opd_config: dict | None = None,
-        rar_config: dict | None = None,
+        rollout_feedback_config=None,
         debug_log: bool = False,
         debug_log_first_n: int = 2,
         debug_log_interval: int = 100,
@@ -132,7 +132,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
             dpace_alpha=dpace_alpha,
             vat_config=vat_config,
             vat_layout="dspark",
-            drafter_opd_config=drafter_opd_config,
+            rollout_feedback_config=rollout_feedback_config,
             lk_temperature=lk_temperature,
             lk_loss_type=lk_loss_type,
             lk_hybrid_eta=lk_hybrid_eta,
@@ -217,20 +217,17 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 raise ValueError(
                     "Draft-OPD observed confidence supervision requires VAT; disable the original confidence loss"
                 )
-        from verl_speco.backends.anchor_replay import RarConfig
-
-        self.rar_config = RarConfig.from_mapping(rar_config)
-        if self.rar_config is not None:
+        self.rollout_feedback_config = rollout_feedback_config
+        if (
+            rollout_feedback_config is not None
+            and rollout_feedback_config.mode == "rar"
+        ):
             logger.warning(
                 "[RAR] backend enabled: planner=%s ratio=%.2f policy=%s",
-                self.rar_config.planner,
-                self.rar_config.random_ratio,
-                self.rar_config.missing_trace_policy,
+                rollout_feedback_config.anchor_planner,
+                rollout_feedback_config.random_anchor_ratio,
+                rollout_feedback_config.missing_trace_policy,
             )
-            if self.opd_objective is not None:
-                raise ValueError(
-                    "rar.enable and drafter_opd.enable are mutually exclusive"
-                )
             if getattr(self.config, "dspark_bonus_anchor", False):
                 raise ValueError("RAR does not support DSpark bonus-anchor checkpoints")
         self.debug_log = bool(debug_log)
@@ -1196,12 +1193,12 @@ class DSparkTrainingModel(DFlashTrainingModel):
         # Anchors must point at a real context row (the hidden states may be one
         # row shorter than the label sequence when a trailing label token exists).
         rar_selection = None
-        rar_config = getattr(self, "rar_config", None)
+        feedback = getattr(self, "rollout_feedback_config", None)
         if self.opd_objective is not None:
             anchor_positions, block_keep_mask, observed, visible, rejected = (
                 self.opd_objective.plan(anchor_positions, block_keep_mask, opd_trace)
             )
-        elif rar_config is not None:
+        elif feedback is not None and feedback.mode == "rar":
             # Rollout Anchor Replay: replace uniform anchors with recorded
             # rollout anchors while keeping the standard DSpark loss below.
             # Drop out-of-context uniform anchors first so the mixed random
@@ -1211,12 +1208,30 @@ class DSparkTrainingModel(DFlashTrainingModel):
             )
             from verl_speco.backends.anchor_replay import select_replay_anchors
 
+            candidate_mask = None
+            if (
+                opd_trace is not None
+                and opd_trace.ndim == 3
+                and opd_trace.size(0) == bsz
+                and opd_trace.size(1) == seq_len
+            ):
+                candidate_mask = self._rar_anchor_first_label_mask(
+                    anchor_positions=self._cached_arange(
+                        "dspark_rar_candidate_positions", seq_len, device
+                    )
+                    .unsqueeze(0)
+                    .expand(bsz, seq_len),
+                    seq_len=seq_len,
+                    label_mask=loss_mask if uses_aligned_next_tokens else label_mask,
+                    next_token_loss_mask=next_token_loss_mask,
+                )
             selection = select_replay_anchors(
                 anchors=anchor_positions,
                 keep=block_keep_mask,
                 trace_plan=opd_trace,
-                cfg=rar_config,
+                feedback=feedback,
                 seq_len=seq_len,
+                candidate_mask=candidate_mask,
             )
             anchor_positions = selection.anchors
             block_keep_mask = selection.keep
@@ -2386,8 +2401,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
                 training_cfg.get("dspark_per_position_loss_weight", "fixed_exp_decay")
             ),
             vat_config=training_cfg.get("vat", {}),
-            drafter_opd_config=training_cfg.get("drafter_opd", {}),
-            rar_config=training_cfg.get("rar", {}),
+            rollout_feedback_config=resolve_rollout_feedback_config(training_cfg),
             dpace_alpha=float(training_cfg.get("dspark_dpace_alpha", 0.5)),
             ce_loss_alpha=float(
                 training_cfg.get(
@@ -2491,16 +2505,8 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             self.config.rollout.drafter.training
         )
 
-        training_cfg = self.config.rollout.drafter.training
-        opd_cfg = training_cfg.get("drafter_opd") or {}
-        rar_cfg = training_cfg.get("rar") or {}
-        opd_enabled = bool(opd_cfg.get("enable", False))
-        rar_enabled = bool(rar_cfg.get("enable", False))
-        rar_planner = str(rar_cfg.get("anchor_planner", "trace")).lower()
-        rar_needs_trace = rar_enabled and rar_planner != "random"
-        if opd_enabled and rar_enabled:
-            raise ValueError("rar.enable and drafter_opd.enable are mutually exclusive")
-        if opd_enabled or rar_needs_trace:
+        feedback = resolve_rollout_feedback_config(self.config.rollout.drafter.training)
+        if feedback.needs_trace:
             res["opd_trace"] = []
         for item in items:
             layout = item.get("hidden_states_layout")
@@ -2600,45 +2606,25 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
                 else:
                     start, end = max(0, ids.size(0) - max_window), ids.size(0)
 
-            if opd_enabled or rar_needs_trace:
-                capacity = int(
-                    training_cfg.get("dspark_block_size", model_config.block_size)
+            if feedback.needs_trace:
+                from verl_speco.backends.drafter_opd import preprocess_trace
+
+                res["opd_trace"].append(
+                    preprocess_trace(
+                        item,
+                        start=start,
+                        end=end,
+                        layout="dspark",
+                        capacity=int(
+                            self.config.rollout.drafter.training.get(
+                                "dspark_block_size", model_config.block_size
+                            )
+                        ),
+                        device=device,
+                        aligned_next_tokens=next_token_ids is not None,
+                        allow_missing=feedback.trace_optional,
+                    )
                 )
-                if opd_enabled:
-                    from verl_speco.backends.drafter_opd import preprocess_trace
-
-                    trace_plan = preprocess_trace(
-                        item,
-                        start=start,
-                        end=end,
-                        layout="dspark",
-                        capacity=capacity,
-                        device=device,
-                        aligned_next_tokens=next_token_ids is not None,
-                    )
-                else:
-                    from verl_speco.backends.anchor_replay import build_trace_plan
-
-                    missing_policy = str(
-                        rar_cfg.get("missing_trace_policy", "error")
-                    ).lower()
-                    trace_plan = build_trace_plan(
-                        item,
-                        start=start,
-                        end=end,
-                        layout="dspark",
-                        capacity=capacity,
-                        device=device,
-                        aligned_next_tokens=next_token_ids is not None,
-                        allow_missing=missing_policy != "error",
-                    )
-                    if trace_plan is None:
-                        # Tolerated missing trace (uniform / skip_sample): an
-                        # all -1 plan marks the row as having no replay anchors.
-                        trace_plan = torch.full(
-                            (end - start, 3), -1, dtype=torch.long, device=device
-                        )
-                res["opd_trace"].append(trace_plan)
             # ``ids`` / ``item_loss_mask`` carry the (optional) trailing label
             # token; the hidden context is one row shorter when it is present.
             hidden_end = max(start, min(end, int(full_h.size(0))))
