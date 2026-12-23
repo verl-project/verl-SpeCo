@@ -104,8 +104,7 @@ def resolve_num_hidden_layers_from_config(config: Any) -> int | None:
     Missing, unparseable, non-integer, or non-positive candidates are skipped.
     Returns ``None`` when nothing usable is found.
 
-    The rule is intentionally model-agnostic: there is no ``model_type`` or
-    model-name branching, and no additional wrapper keys are consulted.
+    For GLM Loop, hidden-state indices count executions of shared layers.
     """
     if config is None or isinstance(config, _LEAF_TYPES):
         return None
@@ -114,9 +113,22 @@ def resolve_num_hidden_layers_from_config(config: Any) -> int | None:
     if nested is not None and not isinstance(nested, _LEAF_TYPES):
         depth = _as_positive_int(_get_field(nested, "num_hidden_layers"))
         if depth is not None:
-            return depth
+            return _hidden_state_depth(nested, depth)
 
-    return _as_positive_int(_get_field(config, "num_hidden_layers"))
+    depth = _as_positive_int(_get_field(config, "num_hidden_layers"))
+    return _hidden_state_depth(config, depth) if depth is not None else None
+
+
+def _hidden_state_depth(config: Any, depth: int) -> int:
+    if _get_field(config, "model_type") != "glm_loop_text":
+        return depth
+    cycles = _as_positive_int(_get_field(config, "loop_cycles"))
+    shared = _as_positive_int(_get_field(config, "loop_layers"))
+    prelude = _as_positive_int(_get_field(config, "loop_prelude_layers"))
+    coda = _as_positive_int(_get_field(config, "loop_coda_layers"))
+    if not (cycles and shared and prelude and coda) or prelude + shared + coda != depth:
+        raise ValueError("Invalid glm_loop_text loop layout for num_hidden_layers")
+    return depth + (cycles - 1) * shared
 
 
 def resolve_local_num_hidden_layers(

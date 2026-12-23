@@ -177,6 +177,24 @@ it. vLLM sizes the convolution block as the bonus token plus
 `rollout.spec_verify_tokens`, so set `spec_verify_tokens = dflash2_block_size - 1`
 (see `examples/run_qwen3-8b_drafter_dflash2_vllm.sh`).
 
+For [Inferact/GLM-5.4-DFlash2](https://huggingface.co/Inferact/GLM-5.4-DFlash2),
+use the downloaded verifier and draft directories to prepare a training checkpoint.
+
+```bash
+python -m verl_speco.convert_speculators_dflash2 \
+  --input /models/GLM-5.4-DFlash2 --target /models/GLM-5.4-OPD-MXFP8 \
+  --output /models/GLM-5.4-DFlash2-training
+```
+
+The converter keeps the 2048-token query-relative window for this draft.
+The verifier executes 26 + 2 × 28 + 24 layers. Its hidden-state output IDs
+`[82, 88, 94, 100, 106]` correspond to zero-based decoder indices
+`[81, 87, 93, 99, 105]`. Use 7 verification tokens for block size 8.
+Online training requires a GLM Loop runtime that exports all five states,
+including output 106 before final normalization. The rollout capture path
+that excludes the final layer cannot supply these features. Verify this
+contract on the serving build before starting training.
+
 For SGLang DFlash2, also keep `speculative_algorithm=DFLASH2`: the overlay maps
 it onto SGLang's DFLASH speculative worker, which builds the DFlash2 modules
 from the checkpoint's `DFlash2DraftModel` architecture and `dflash_config`.
