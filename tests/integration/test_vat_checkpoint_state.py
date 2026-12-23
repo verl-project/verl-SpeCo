@@ -104,8 +104,11 @@ def test_auxiliary_head_production_checkpoint_resume(tmp_path):
         resumed._load_optimizer_checkpoint(str(tmp_path), metadata)
 
 
-@pytest.mark.parametrize("kind", ["eagle3", "dflash", "dspark"])
-def test_opd_two_rank_ulysses_startup_policy(kind, monkeypatch):
+@pytest.mark.parametrize(
+    ("kind", "opd"),
+    [("eagle3", False), ("eagle3", True), ("dflash", True), ("dspark", True), ("sp_capable", True)],
+)
+def test_two_rank_ulysses_startup_policy(kind, opd, monkeypatch):
     import verl_speco.trainer.base_trainer as base
 
     monkeypatch.setattr(base, "get_device_id", lambda: 0)
@@ -117,21 +120,38 @@ def test_opd_two_rank_ulysses_startup_policy(kind, monkeypatch):
         {
             "rollout": {
                 "tensor_model_parallel_size": 2,
-                "drafter": {"training": {"drafter_opd": {"enable": True}}},
+                "drafter": {"training": {"drafter_opd": {"enable": opd}}},
             }
         }
     )
-    backend = SimpleNamespace(model_type=kind)
+    if kind == "eagle3":
+        from verl_speco.backends.eagle3_trainer_backend import Eagle3TrainerBackend
+
+        backend = Eagle3TrainerBackend(config, None)
+    else:
+        backend = SimpleNamespace(model_type=kind)
 
     class ReachedMesh(Exception):
         pass
 
     def mesh(self):
+        assert self.ulysses_sequence_parallel_size == 1
         assert not self.use_ulysses_sp
+        assert not backend.use_ulysses_sp
+        assert config.rollout.tensor_model_parallel_size == 2
         raise ReachedMesh()
 
     monkeypatch.setattr(DrafterBaseTrainer, "_resolve_drafter_fsdp_device_mesh", mesh)
-    expected = ValueError if kind == "eagle3" else ReachedMesh
-    message = "Draft-OPD does not support Ulysses" if kind == "eagle3" else None
+    expected = ValueError if kind == "sp_capable" else ReachedMesh
+    message = "Draft-OPD does not support Ulysses" if kind == "sp_capable" else None
     with pytest.raises(expected, match=message):
         DrafterBaseTrainer(config, 2, 0, None, backend, training_process_group=object())
+
+
+def test_eagle3_rejects_shards_before_forward():
+    from verl_speco.backends.eagle3_trainer_backend import Eagle3TrainerBackend
+
+    backend = Eagle3TrainerBackend(OmegaConf.create({}), None)
+    backend.use_ulysses_sp = True
+    with pytest.raises(NotImplementedError, match="full sequences"):
+        backend.compute_loss(lambda **kwargs: pytest.fail("unexpected forward"), {}, 0)
