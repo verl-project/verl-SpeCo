@@ -23,7 +23,7 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter, sleep
-from typing import Any, Coroutine, Mapping, TypeGuard
+from typing import Any, Coroutine, Mapping, Sequence, TypeGuard
 from uuid import uuid4
 
 from verl_speco.integration.dflash2_contract import (
@@ -44,7 +44,11 @@ VALID_TRACE_DELIVERIES = ("custom_params", "rid")
 VALID_RS_FILTERS = ("off", "split_rows", "split_shadow")
 
 
-class MissingCaptureError(RuntimeError):
+class SGLangCaptureError(RuntimeError):
+    """Terminal capture failure, independent of the per-record skip policy."""
+
+
+class MissingCaptureError(SGLangCaptureError):
     """A completed rollout produced no readable capture files."""
 
 
@@ -135,16 +139,11 @@ def load_dflash2_contract(
         raise FileNotFoundError(
             f"Missing draft config.json for SGLang DFlash2 capture: {draft_config_path}"
         )
-    validate_dflash2_drafter_config(
-        draft_dir,
-        config=draft_raw,
-        engine="SGLang",
-        model_path_arg="sglang.draft_model_path",
-    )
-
+    nested = draft_raw.get("dflash_config", {})
+    if not isinstance(nested, Mapping):
+        raise ValueError(f"dflash_config must be a mapping in {draft_config_path}")
     # External capture may read nested values first, unlike the online adapters.
-    nested = draft_raw.get("dflash_config") or {}
-    for key in ("target_layer_ids", "block_size"):
+    for key in ("target_layer_ids", "block_size", *DFLASH2_RUNTIME_KEYS):
         # Training only falls back to nested values for absent keys.
         for scope, values in (("", draft_raw), ("dflash_config.", nested)):
             if key in values and values[key] is None:
@@ -159,6 +158,13 @@ def load_dflash2_contract(
             and json.dumps(draft_raw[key]) != json.dumps(nested[key])
         ):
             raise ValueError(f"Conflicting {key} declarations in {draft_config_path}")
+    validate_dflash2_drafter_config(
+        draft_dir,
+        config=draft_raw,
+        engine="SGLang",
+        model_path_arg="sglang.draft_model_path",
+    )
+
     for key in DFLASH2_RUNTIME_KEYS:
         value = dflash2_config_value(draft_raw, key)
         if not _is_nonneg_int(value) or value == 0:
@@ -198,6 +204,8 @@ def validate_sglang_sampling(
     expected_rs_filter: str | None,
 ) -> dict[str, Any]:
     """Validate and normalize sampling parameters before dispatching to SGLang."""
+    if not isinstance(sampling, Mapping):
+        raise ValueError("sglang.sampling must be a mapping")
     normalized = {key: value for key, value in sampling.items() if value is not None}
     max_new_tokens = normalized.get("max_new_tokens")
     if (
@@ -206,11 +214,17 @@ def validate_sglang_sampling(
         or max_new_tokens <= 0
     ):
         raise ValueError("sglang.sampling.max_new_tokens must be a positive integer")
+    if "ignore_eos" in sampling and type(sampling["ignore_eos"]) is not bool:
+        raise ValueError("sglang.sampling.ignore_eos must be a boolean")
     for key in ("temperature", "top_p"):
         value = normalized.get(key)
         if value is None:
             continue
-        if type(value) not in (int, float) or not math.isfinite(value):
+        try:
+            finite = type(value) in (int, float) and math.isfinite(value)
+        except OverflowError:
+            finite = False
+        if not finite:
             raise ValueError(f"sglang.sampling.{key} must be a finite number")
         if key == "top_p" and not 0 < value <= 1:
             raise ValueError("sglang.sampling.top_p must be in (0, 1]")
@@ -506,6 +520,26 @@ def _load_segments_with_wait(
     cache: dict[Path, tuple[int, int, int, Any]] = {}
 
     while True:
+        marker = folder / "capture_error.json"
+        try:
+            payload = marker.read_bytes()
+        except FileNotFoundError:
+            pass  # Older hooks and healthy requests have no failure marker.
+        else:
+            try:
+                failure = json.loads(payload)
+            except ValueError as exc:
+                raise SGLangCaptureError(f"Invalid {marker}") from exc
+            if (
+                isinstance(failure, dict)
+                and failure.get("code") == "nonzero_first_prefix"
+                and _is_nonneg_int(failure.get("prefix_len"))
+                and failure["prefix_len"] > 0
+            ):
+                raise SGLangCaptureError(
+                    f"Unsupported nonzero_first_prefix: prefix_len={failure['prefix_len']}"
+                )
+            raise SGLangCaptureError(f"Invalid {marker}")
         try:
             tensors, filters, total_bytes, verify_ct = _load_segments_once(
                 folder=folder,
@@ -573,17 +607,46 @@ class SGLangFeatureClientPool:
         trace_ready_timeout: float = 2.0,
         probe_sampling: Mapping[str, Any] | None = None,
     ):
-        if not endpoints:
+        if (
+            not isinstance(endpoints, Sequence)
+            or isinstance(endpoints, (str, bytes))
+            or not endpoints
+            or any(not isinstance(url, str) or not url.strip() for url in endpoints)
+        ):
             raise ValueError("Configure at least one SGLang endpoint")
-        if max_inflight_requests <= 0 or per_endpoint_concurrency <= 0:
+        if (
+            not _is_nonneg_int(max_inflight_requests)
+            or max_inflight_requests <= 0
+            or not _is_nonneg_int(per_endpoint_concurrency)
+            or per_endpoint_concurrency <= 0
+        ):
             raise ValueError(
                 "sglang.concurrency and sglang.per_endpoint_concurrency must be positive"
             )
-        if float(request_timeout) <= 0:
-            raise ValueError("sglang.request_timeout must be positive")
-        if max_retries < 0 or endpoint_cooldown < 0:
+        if any(
+            type(value) is bool
+            for value in (request_timeout, endpoint_cooldown, trace_ready_timeout)
+        ):
             raise ValueError(
-                "sglang.max_retries and sglang.endpoint_cooldown must be non-negative"
+                "sglang.request_timeout, endpoint_cooldown and trace_ready_timeout must be finite numbers"
+            )
+        try:
+            req_timeout = float(request_timeout)
+            cooldown = float(endpoint_cooldown)
+            ready_timeout = float(trace_ready_timeout)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(
+                "sglang.request_timeout, endpoint_cooldown and trace_ready_timeout must be finite numbers"
+            ) from exc
+        if not math.isfinite(req_timeout) or req_timeout <= 0:
+            raise ValueError("sglang.request_timeout must be a finite positive number")
+        if (
+            not _is_nonneg_int(max_retries)
+            or not math.isfinite(cooldown)
+            or cooldown < 0
+        ):
+            raise ValueError(
+                "sglang.max_retries and sglang.endpoint_cooldown must be finite and non-negative"
             )
         if capture_mode not in VALID_CAPTURE_MODES:
             raise ValueError(
@@ -593,10 +656,12 @@ class SGLangFeatureClientPool:
             raise ValueError(
                 f"sglang.trace_id_delivery must be one of {VALID_TRACE_DELIVERIES}, got {trace_id_delivery!r}"
             )
-        if min_verify_rounds < 0:
+        if not _is_nonneg_int(min_verify_rounds):
             raise ValueError("sglang.min_verify_rounds must be non-negative")
-        if float(trace_ready_timeout) < 0:
-            raise ValueError("sglang.trace_ready_timeout must be non-negative")
+        if not math.isfinite(ready_timeout) or ready_timeout < 0:
+            raise ValueError(
+                "sglang.trace_ready_timeout must be finite and non-negative"
+            )
         if probe_prompt_ids is not None:
             if (
                 not isinstance(probe_prompt_ids, (list, tuple))
@@ -695,7 +760,11 @@ class SGLangFeatureClientPool:
             if not isinstance(body, dict):
                 raise ValueError("Invalid /generate JSON response")
             output_ids = body.get("output_ids")
-            meta_info = body.get("meta_info") or {}
+            meta_info = body.get("meta_info")
+            if not isinstance(meta_info, dict) or not _is_nonneg_int(
+                meta_info.get("spec_verify_ct")
+            ):
+                raise ValueError("Missing or invalid meta_info.spec_verify_ct")
             if (
                 not isinstance(output_ids, list)
                 or len(output_ids) < 2
@@ -705,7 +774,7 @@ class SGLangFeatureClientPool:
                     f"Startup probe returned insufficient output_ids ({output_ids!r}); "
                     "need >= 2 tokens to verify prefill and verify capture hooks"
                 )
-            verify_rounds = int(meta_info.get("spec_verify_ct") or 0)
+            verify_rounds = meta_info["spec_verify_ct"]
             if verify_rounds < 1:
                 raise ValueError(
                     f"Startup probe ran {verify_rounds} verify rounds (expected >= 1)"
@@ -725,7 +794,7 @@ class SGLangFeatureClientPool:
             )
             await _finish_probe_work(read)
         except Exception as exc:
-            raise RuntimeError(
+            raise SGLangCaptureError(
                 f"Startup capture probe failed for endpoint={endpoint} "
                 f"capture_id={probe_id} trace_dir={self.trace_dir}: {exc}. "
                 "Verify the SGLang DFlash2 capture patch is installed, "
@@ -835,6 +904,8 @@ class SGLangFeatureClientPool:
         if not self.clients:
             raise RuntimeError("SGLangFeatureClientPool.start() must be called first")
 
+        import httpx
+
         previous: int | None = None
         timings = {
             "global_wait": 0.0,
@@ -877,7 +948,11 @@ class SGLangFeatureClientPool:
                     if not isinstance(body, dict):
                         raise ValueError("Invalid /generate JSON response")
                     output_ids = body.get("output_ids")
-                    meta_info = body.get("meta_info") or {}
+                    meta_info = body.get("meta_info")
+                    if not isinstance(meta_info, dict) or not _is_nonneg_int(
+                        meta_info.get("spec_verify_ct")
+                    ):
+                        raise ValueError("Missing or invalid meta_info.spec_verify_ct")
                     if (
                         not isinstance(output_ids, list)
                         or not output_ids
@@ -893,7 +968,7 @@ class SGLangFeatureClientPool:
                             f"Expected {sampling['max_new_tokens']} tokens with ignore_eos=true, "
                             f"got {len(output_ids)} for {capture_id}"
                         )
-                    verify_rounds = int(meta_info.get("spec_verify_ct") or 0)
+                    verify_rounds = meta_info["spec_verify_ct"]
                     if verify_rounds < self.min_verify_rounds:
                         # Valid short completion hitting EOS before verification:
                         # filter immediately without pointless HTTP retries.
@@ -915,11 +990,21 @@ class SGLangFeatureClientPool:
                     )
                 except SampleFilteredError:
                     raise
-                except Exception:
-                    if attempt < self.max_retries or not self.keep_failed_traces:
+                except (httpx.HTTPError, ValueError) as exc:
+                    service_error = isinstance(exc, httpx.TransportError) or (
+                        isinstance(exc, httpx.HTTPStatusError)
+                        and exc.response.is_server_error
+                    )
+                    retry = service_error and attempt < self.max_retries
+                    if retry or not self.keep_failed_traces:
                         await asyncio.to_thread(self._cleanup_trace_folder, capture_id)
-                    if attempt >= self.max_retries:
-                        raise
+                    if not retry:
+                        if not service_error and isinstance(exc, httpx.HTTPError):
+                            raise
+                        raise SGLangCaptureError(
+                            f"endpoint={self.endpoints[index]} sample_id={sample_id} "
+                            f"capture_id={capture_id}: {exc}"
+                        ) from exc
                     backoff_started = perf_counter()
                     await asyncio.sleep(self.endpoint_cooldown)
                     timings["retry_backoff"] += perf_counter() - backoff_started
@@ -977,6 +1062,7 @@ def read_and_validate_trace(
 
         validate_started = perf_counter()
         rows = torch.cat(tensors, dim=0).contiguous()
+        tensors.clear()
         kept = int(rows.size(0))
         supervised_tokens = kept - len(prompt_ids)
         if supervised_tokens < min_supervised_tokens:
@@ -984,7 +1070,9 @@ def read_and_validate_trace(
                 f"Trace for {response.capture_id} has only {supervised_tokens} supervised "
                 f"response tokens (required >= {min_supervised_tokens})"
             )
-        if validate_outputs and not bool(torch.isfinite(rows).all().item()):
+        if validate_outputs and any(
+            not torch.isfinite(chunk).all().item() for chunk in rows.split(256)
+        ):
             raise ValueError(
                 f"Non-finite hidden_states values in trace for {response.capture_id}"
             )
@@ -997,6 +1085,7 @@ def read_and_validate_trace(
             "sample_id": sample_id,
             "sequence_no": int(sequence_no),
             "source": "standalone_sglang_dflash2_rollout",
+            "sglang_capture_version": 2,
             **contract.capture_metadata(),
             "hidden_dtype": str(rows.dtype).replace("torch.", ""),
             "target_model_path": contract.target_model_path,
@@ -1066,6 +1155,7 @@ class TorchShardResumeWriter:
             metadata=metadata,
             strict_schema=True,
         )
+        self.committed_count = 0
         self._buffer: list[tuple[Any, str]] = []
         self._sidecar: Any = None
         self._closed = False
@@ -1100,6 +1190,7 @@ class TorchShardResumeWriter:
             self._failed = True
             raise
         if shard_name:
+            self.committed_count += len(keys)
             try:
                 stream = self._sidecar_stream()
                 stream.write(

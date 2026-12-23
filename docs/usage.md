@@ -1106,10 +1106,10 @@ Key configuration and operational notes:
   `conv_group_size`, `selector_rank`, `selector_top_k`) either at the top level or
   under `dflash_config`. Top-level keys take precedence over `dflash_config`,
   matching `DFlash2Config.from_dflash2_pretrained` and the online vLLM/SGLang
-  rollout validators. Standalone capture rejects conflicting `target_layer_ids`
-  (including order) or `block_size` declarations before contacting SGLang.
-  Omit unused declarations of these two fields. Explicit JSON `null` is invalid
-  at either level because the training loader only falls back for absent keys.
+  rollout validators. Standalone capture rejects conflicting declarations of
+  all six fields (including types and layer order) before contacting SGLang.
+  Omit unused declarations. Explicit JSON `null` is invalid at either level.
+  Supply a boolean for `ignore_eos` and finite numbers for temperature and top-p.
   The four runtime keys and block size must be positive integers. Capture requires
   contiguous prefill coverage from token zero, even for chunked prefill.
 - **Capability handshake**: On startup, the client validates `/server_info` on
@@ -1121,9 +1121,15 @@ Key configuration and operational notes:
   probe defaults to `input_ids=[1]`; set `sglang.probe_prompt_ids=[...]` if token
   `1` is special or rejected by a model, or set `sglang.probe_capture_on_start=false`
   to bypass the probe. If the server does not advertise capture support, this
-  bypass logs a warning. Under `on_error=skip`, a run with no new writes and
-  only missing trace files as failures raises after logging the affected samples.
-  Empty, fully resumed and filtered-only runs are unaffected.
+  bypass logs a warning.
+- **Failure policy**: Even with `on_error=skip`, missing or invalid captures,
+  malformed generation responses (including a missing or invalid nonnegative
+  integer `meta_info.spec_verify_ct`) and exhausted transport or HTTP 5xx
+  retries abort the run. This also applies after a successful probe or partial
+  writes. The final log counts newly committed samples after the writer closes
+  and lists resumed samples separately. Fix the cause and resume from the same
+  store. Valid shards are retained. Per-record input and tokenization errors,
+  HTTP 4xx responses and filtered samples remain skippable.
 - **ID delivery modes**: Use `sglang.trace_id_delivery=custom_params` (default)
   for capture patches reading `sampling_params.custom_params.speco_dflash2_trace_id`,
   or `rid` for legacy hooks matching the request `rid`.
@@ -1163,8 +1169,11 @@ Key configuration and operational notes:
   that leave these fields unchanged. Training checks recorded fields against
   the effective DFlash2 configuration. Plain DFlash checks target width and
   available layer IDs without imposing the DFlash2 convolution block size.
-  Older samples lack block size and target
-  width metadata and can only be checked against the fields they contain.
+  New samples carry `sglang_capture_version=2` in their own metadata. They
+  require valid `target_layer_ids`, `target_hidden_size`, `block_size`, and
+  `hidden_states_layout='dflash_aux'`. Unmarked samples retain checks on the
+  fields they contain. This sample marker does not change the v2 resume
+  fingerprint or store metadata.
 - **Filtering, trace retention, and shard sizing**:
   - `sglang.max_sequence_length` defaults to `4096`. Samples exceeding the limit
     or finishing before `min_verify_rounds` / `min_supervised_tokens` raise
@@ -1179,7 +1188,12 @@ Key configuration and operational notes:
     (NFS/Lustre) visibility lag while assuming synchronous atomic `.tmp` -> `.pt`
     writes on the server. If fewer verify segments are visible than the server
     reports in `spec_verify_ct`, the client waits until `trace_ready_timeout` and
-    then fails the sample, even if all returned tokens are already covered. Failed
+    then aborts, even if all returned tokens are already covered. A hook that
+    detects a nonzero first prefill prefix can atomically rename `capture_error.tmp`
+    to `<trace_dir>/<capture_id>/capture_error.json` containing e.g.
+    `{"code":"nonzero_first_prefix","prefix_len":8}`. This aborts polling
+    immediately. Without a marker, the reader waits for a delayed first chunk.
+    Later contiguous chunks may start above zero. Failed
     retry attempts clean up their prior `capture_id` directory; set
     `keep_failed_traces=false` (or periodically prune stale `speco-feature-*`
     folders, including any late-written directories from timed-out requests) on
@@ -1190,6 +1204,18 @@ Key configuration and operational notes:
     trainer caches `FEATURE_STORE_SHARD_CACHE_MAX=2` shards per rank).
   - Floating-point hidden dtypes `bfloat16` (recommended), `float16`, and
     `float32` are accepted as long as all segments of a sample share one dtype.
+    Optional `validate_outputs` scans 256 rows at a time after concatenation.
+
+  A Linux arm64 CPU smoke test (PyTorch 2.8, two threads) timed the trace
+  reader through writer close for one synthetic 4096 × 25600 BF16 sample
+  (two prefill files and one verify file) in each fresh process. Peak RSS
+  includes imports and input setup. Single-sample timings include filesystem
+  cache effects and cannot establish a speedup or a concurrency limit.
+
+  | validate_outputs | Peak RSS (MiB) | Samples/s | Segment loads |
+  |---|---:|---:|---:|
+  | false | 862.3 | 6.003 | 3 |
+  | true | 862.5 | 6.735 | 3 |
 
 
 ### Standalone training from saved raw hidden

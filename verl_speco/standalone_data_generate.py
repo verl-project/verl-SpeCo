@@ -21,10 +21,12 @@ import errno
 import hashlib
 import json
 import logging
+import math
 import os
 import threading
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AsyncExitStack, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -576,15 +578,53 @@ def _validate_sglang_rollout_config(sglang):
         validate_sglang_sampling,
     )
 
+    if not isinstance(sglang, Mapping):
+        raise ValueError("sglang config must be a mapping")
+
+    def _parse_int(name: str, default: int) -> int:
+        raw = sglang.get(name, default)
+        if type(raw) is bool or isinstance(raw, float):
+            raise ValueError(f"sglang.{name} must be an integer")
+        try:
+            return int(raw)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"sglang.{name} must be an integer") from exc
+
+    def _parse_finite_float(name: str, default: float) -> float:
+        raw = sglang.get(name, default)
+        if type(raw) is bool:
+            raise ValueError(f"sglang.{name} must be a finite number")
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"sglang.{name} must be a finite number") from exc
+        if not math.isfinite(value):
+            raise ValueError(f"sglang.{name} must be a finite number")
+        return value
+
+    def _parse_bool(name: str, default: bool) -> bool:
+        if name not in sglang:
+            return default
+        value = sglang[name]
+        if type(value) is not bool:
+            raise ValueError(f"sglang.{name} must be a boolean")
+        return value
+
     endpoints = sglang.get("endpoints")
-    concurrency = int(sglang.get("concurrency", 0))
-    per_endpoint_concurrency = int(sglang.get("per_endpoint_concurrency", 0))
-    request_timeout = float(sglang.get("request_timeout", 600))
-    max_retries = int(sglang.get("max_retries", -1))
-    endpoint_cooldown = float(sglang.get("endpoint_cooldown", -1))
     if (
-        not endpoints
-        or concurrency <= 0
+        not isinstance(endpoints, Sequence)
+        or isinstance(endpoints, (str, bytes))
+        or not endpoints
+        or any(not isinstance(url, str) or not url.strip() for url in endpoints)
+    ):
+        raise ValueError("sglang.endpoints must be a non-empty list of endpoint URLs")
+    concurrency = _parse_int("concurrency", 0)
+    per_endpoint_concurrency = _parse_int("per_endpoint_concurrency", 0)
+    request_timeout = _parse_finite_float("request_timeout", 600.0)
+    max_retries = _parse_int("max_retries", -1)
+    endpoint_cooldown = _parse_finite_float("endpoint_cooldown", -1.0)
+    if (
+        concurrency <= 0
         or per_endpoint_concurrency <= 0
         or request_timeout <= 0
         or max_retries < 0
@@ -593,7 +633,7 @@ def _validate_sglang_rollout_config(sglang):
         raise ValueError(
             "Configure sglang endpoints, positive concurrency/timeout, and retries/cooldown >= 0"
         )
-    file_concurrency = int(sglang.get("file_concurrency", 4))
+    file_concurrency = _parse_int("file_concurrency", 4)
     if file_concurrency <= 0:
         raise ValueError("sglang.file_concurrency must be positive")
     output_format = str(sglang.get("output_format", "torch_shard") or "torch_shard")
@@ -601,21 +641,26 @@ def _validate_sglang_rollout_config(sglang):
         raise ValueError(
             f"Unsupported sglang.output_format={output_format!r}; currently only 'torch_shard' is supported"
         )
-    max_sequence_length = int(sglang.get("max_sequence_length", 4096))
+    max_sequence_length = _parse_int("max_sequence_length", 4096)
     if max_sequence_length <= 0:
         raise ValueError("sglang.max_sequence_length must be positive")
-    min_supervised_tokens = int(sglang.get("min_supervised_tokens", 1))
+    min_supervised_tokens = _parse_int("min_supervised_tokens", 1)
     if min_supervised_tokens <= 0:
         raise ValueError("sglang.min_supervised_tokens must be positive")
-    min_verify_rounds = int(sglang.get("min_verify_rounds", 1))
+    min_verify_rounds = _parse_int("min_verify_rounds", 1)
     if min_verify_rounds < 0:
         raise ValueError("sglang.min_verify_rounds must be non-negative")
-    max_samples_per_shard = int(sglang.get("max_samples_per_shard", 8))
+    max_samples_per_shard = _parse_int("max_samples_per_shard", 8)
     if max_samples_per_shard <= 0:
         raise ValueError("sglang.max_samples_per_shard must be positive")
-    trace_ready_timeout = float(sglang.get("trace_ready_timeout", 2.0))
-    if not 0 <= trace_ready_timeout < float("inf"):
+    trace_ready_timeout = _parse_finite_float("trace_ready_timeout", 2.0)
+    if trace_ready_timeout < 0:
         raise ValueError("sglang.trace_ready_timeout must be finite and non-negative")
+    probe_capture_on_start = _parse_bool("probe_capture_on_start", True)
+    keep_failed_traces = _parse_bool("keep_failed_traces", True)
+    verify_server_paths = _parse_bool("verify_server_paths", True)
+    validate_outputs = _parse_bool("validate_outputs", False)
+    trust_remote_code = _parse_bool("trust_remote_code", False)
     raw_probe_prompt_ids = sglang.get("probe_prompt_ids")
     probe_prompt_ids: list[int] | None = None
     if raw_probe_prompt_ids is not None:
@@ -657,15 +702,20 @@ def _validate_sglang_rollout_config(sglang):
 
     contract = load_dflash2_contract(target_path, draft_path)
     expected_rs_filter = sglang.get("expected_rs_filter")
-    if sglang.get("probe_capture_on_start", True) and (
+    if probe_capture_on_start and (
         len(probe_prompt_ids or [1]) + contract.probe_tokens(expected_rs_filter)
         > max_sequence_length
     ):
         raise ValueError(
             "sglang.probe_prompt_ids plus probe output exceed max_sequence_length"
         )
+    raw_sampling = sglang.get("sampling")
+    if raw_sampling is None:
+        raw_sampling = {}
+    elif not isinstance(raw_sampling, Mapping):
+        raise ValueError("sglang.sampling must be a mapping")
     sampling = validate_sglang_sampling(
-        sglang.get("sampling") or {},
+        raw_sampling,
         block_size=contract.block_size,
         expected_rs_filter=expected_rs_filter,
     )
@@ -682,7 +732,11 @@ def _validate_sglang_rollout_config(sglang):
         "min_verify_rounds": min_verify_rounds,
         "max_samples_per_shard": max_samples_per_shard,
         "trace_ready_timeout": trace_ready_timeout,
-        "probe_capture_on_start": bool(sglang.get("probe_capture_on_start", True)),
+        "probe_capture_on_start": probe_capture_on_start,
+        "keep_failed_traces": keep_failed_traces,
+        "verify_server_paths": verify_server_paths,
+        "validate_outputs": validate_outputs,
+        "trust_remote_code": trust_remote_code,
         "probe_prompt_ids": probe_prompt_ids,
         "target_path": target_path,
         "capture_mode": capture_mode,
@@ -721,7 +775,10 @@ async def _sglang_rollout_hidden_components(
     expected_rs_filter = validated["expected_rs_filter"]
     sampling = validated["sampling"]
     max_new_tokens = int(sampling["max_new_tokens"])
-    keep_failed_traces = bool(sglang.get("keep_failed_traces", True))
+    keep_failed_traces = validated["keep_failed_traces"]
+    verify_server_paths = validated["verify_server_paths"]
+    validate_outputs = validated["validate_outputs"]
+    trust_remote_code = validated["trust_remote_code"]
 
     from verl_speco.producer.input_reader import (
         SampleFilteredError,
@@ -729,6 +786,8 @@ async def _sglang_rollout_hidden_components(
         tokenize_prompt_ids,
     )
     from verl_speco.producer.sglang_feature_client import (
+        MissingCaptureError,
+        SGLangCaptureError,
         SGLangFeatureClientPool,
         TorchShardResumeWriter,
         load_torch_shard_committed_ids,
@@ -737,7 +796,6 @@ async def _sglang_rollout_hidden_components(
 
     explicit_tokenizer_path = sglang.get("tokenizer_path")
     tokenizer_path = explicit_tokenizer_path or target_path
-    trust_remote_code = bool(sglang.get("trust_remote_code", False))
     tokenizer_lock = threading.Lock()
     tokenizer_holder: list[object] = []
 
@@ -805,7 +863,7 @@ async def _sglang_rollout_hidden_components(
         capture_mode=capture_mode,
         trace_id_delivery=trace_id_delivery,
         expected_rs_filter=expected_rs_filter,
-        verify_server_paths=bool(sglang.get("verify_server_paths", True)),
+        verify_server_paths=verify_server_paths,
         min_verify_rounds=min_verify_rounds,
         trace_dir=trace_dir,
         keep_failed_traces=keep_failed_traces,
@@ -867,7 +925,6 @@ async def _sglang_rollout_hidden_components(
     )
     stack.callback(file_executor.shutdown, wait=True)
     loop = asyncio.get_running_loop()
-    validate_outputs = bool(sglang.get("validate_outputs", False))
     request_concurrency = validated["concurrency"]
 
     def load_trace(response, record, timings, submitted):
@@ -914,7 +971,21 @@ async def _sglang_rollout_hidden_components(
             pending = loop.run_in_executor(
                 file_executor, load_trace, response, record, timings, perf_counter()
             )
-            sample = await _await_output_io(pending)
+            try:
+                sample = await _await_output_io(pending)
+            except (SampleFilteredError, OSError):
+                raise
+            except Exception as exc:
+                # Only the trace reader runs here. Input/tokenizer errors stay skippable.
+                error = (
+                    MissingCaptureError
+                    if isinstance(exc, MissingCaptureError)
+                    else SGLangCaptureError
+                )
+                raise error(
+                    f"endpoint={response.endpoint_url} sample_id={record.sample_id} "
+                    f"capture_id={response.capture_id}: {exc}"
+                ) from exc
         return _GenerationResult((sample, record.sample_id), timings, pool.diagnostics)
 
     setattr(process, "diagnostics", pool.diagnostics)
@@ -1196,7 +1267,7 @@ async def generate(config):
 
     validated_sglang = None
     if task == "sglang_rollout_hidden":
-        sglang = config.get("sglang") or {}
+        sglang = {} if config.get("sglang") is None else config["sglang"]
         validated_sglang = await asyncio.to_thread(
             _validate_sglang_rollout_config, sglang
         )
@@ -1204,7 +1275,7 @@ async def generate(config):
         per_endpoint = validated_sglang["per_endpoint_concurrency"]
         endpoint_count = len(validated_sglang["endpoints"])
         file_limit = validated_sglang["file_concurrency"]
-        validate_outputs = bool(sglang.get("validate_outputs", False))
+        validate_outputs = validated_sglang["validate_outputs"]
         completed: set[str] = set()
     else:
         vllm = config["vllm"]
@@ -1233,7 +1304,23 @@ async def generate(config):
     )
     inputs = asyncio.Queue(int(config["input_queue_size"]))
     results = asyncio.Queue(int(config["publish_queue_size"]))
-    async with AsyncExitStack() as stack:
+    store = None
+
+    @asynccontextmanager
+    async def resources():
+        try:
+            async with AsyncExitStack() as stack:
+                yield stack
+        finally:
+            # A cancelled writer can still finish a commit and close flushes the tail.
+            if task == "sglang_rollout_hidden" and store is not None:
+                logger.info(
+                    "SGLang final committed=%d resumed=%d",
+                    store.committed_count,
+                    len(completed),
+                )
+
+    async with resources() as stack:
         # Hold single-writer exclusivity across all tasks (responses, hidden,
         # sglang_rollout_hidden) from before identity/state checks through the
         # final writer/stream close (LIFO exit stack).
@@ -1291,7 +1378,6 @@ async def generate(config):
         errors = stack.enter_context(
             Path(str(output) + ".errors.jsonl").open("a", encoding="utf-8")  # noqa: ASYNC230, SIM115
         )
-        missing_captures = 0
         stats = {
             "written": 0,
             "failed": 0,
@@ -1388,8 +1474,12 @@ async def generate(config):
             for _ in range(worker_count):
                 await inputs.put(None)
 
+        def write_error(value):
+            errors.write(json.dumps(value, ensure_ascii=False) + "\n")
+            errors.flush()
+
         async def worker():
-            nonlocal active_workers, missing_captures
+            nonlocal active_workers
             while (item := await inputs.get()) is not None:
                 record, read_time, queued = item
                 started = perf_counter()
@@ -1408,11 +1498,22 @@ async def generate(config):
                         raise
                     if task == "sglang_rollout_hidden":
                         from verl_speco.producer.sglang_feature_client import (
-                            MissingCaptureError,
+                            SGLangCaptureError,
                         )
 
-                        if isinstance(exc, MissingCaptureError):
-                            missing_captures += 1
+                        if isinstance(exc, SGLangCaptureError):
+                            # Preserve skip-mode diagnostics on the serialized I/O path.
+                            failure = {
+                                "sample_id": record.sample_id,
+                                "kind": "failed",
+                                "error": str(exc),
+                            }
+                            await _await_output_io(
+                                loop.run_in_executor(
+                                    commit_executor, write_error, failure
+                                )
+                            )
+                            raise
                     is_filtered = isinstance(exc, SampleFilteredError)
                     await results.put(
                         (
@@ -1450,8 +1551,7 @@ async def generate(config):
                 if status == "ok":
                     write(value)
                 else:
-                    errors.write(json.dumps(value, ensure_ascii=False) + "\n")
-                    errors.flush()
+                    write_error(value)
                 timings["commit_io"] = perf_counter() - before
 
             while (item := await results.get()) is not None:
@@ -1512,19 +1612,10 @@ async def generate(config):
             await asyncio.gather(*tasks)
         finally:
             monitor.cancel()
-            for task in tasks:
-                task.cancel()
+            for pending_task in tasks:
+                pending_task.cancel()
             await asyncio.gather(*tasks, monitor, return_exceptions=True)
             log_window()
-    if (
-        missing_captures
-        and not stats["written"]
-        and missing_captures == stats["failed"]
-    ):
-        raise RuntimeError(
-            f"No SGLang capture files available for {missing_captures} rollout(s). "
-            "Check the capture hook, trace ID delivery and shared trace directory."
-        )
     logger.info("Standalone generation finished: %s", stats)
     return stats
 

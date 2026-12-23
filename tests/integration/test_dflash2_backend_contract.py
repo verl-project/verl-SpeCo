@@ -1005,6 +1005,60 @@ def test_default_rope_type_is_not_warned_about(caplog) -> None:
     assert caplog.text == ""
 
 
+def test_versioned_sglang_capture_contract():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.backends.dflash_trainer_backend import DFlashTrainerBackend
+    from verl_speco.trainer.feature_store import DraftFeatureSample
+
+    backend = _dflash2_backend()
+    plain = DFlashTrainerBackend(backend.config, None)
+    config = _tiny_dflash2_config()
+    item = DraftFeatureSample(
+        input_ids=torch.arange(8),
+        hidden_states=torch.randn(8, 16),
+        loss_mask=torch.ones(8),
+        algorithm="DFLASH2",
+        metadata={
+            "source": "standalone_sglang_dflash2_rollout",
+            "sglang_capture_version": 2,
+            "hidden_states_layout": "dflash_aux",
+            "target_layer_ids": [1, 3],
+            "block_size": 4,
+            "target_hidden_size": 8,
+        },
+    ).to_training_item()
+
+    for trainer in (backend, plain):
+        def preprocess(record, trainer=trainer):
+            return trainer.preprocess_individual_items([record], torch.device("cpu"), config)
+
+        preprocess(item)
+        for key in (
+            "target_layer_ids",
+            "block_size",
+            "target_hidden_size",
+            "hidden_states_layout",
+        ):
+            with pytest.raises(ValueError, match=key):
+                preprocess({k: v for k, v in item.items() if k != key})
+        for key, value in (
+            ("sglang_capture_version", None), ("sglang_capture_version", 3),
+            ("sglang_capture_version", 2.0), ("source", "other"),
+            ("block_size", True), ("block_size", 0), ("target_hidden_size", 8.0),
+            ("target_hidden_size", 4), ("target_layer_ids", [True, 3]),
+            ("target_layer_ids", [1, 1]), ("target_layer_ids", [3, 1]),
+            ("hidden_states_layout", None),
+            ("hidden_states_layout", "dflash_aux_plus_last"),
+        ):
+            with pytest.raises(ValueError, match=key):
+                preprocess({**item, key: value})
+    changed = [{**item, "block_size": 8}]
+    plain.preprocess_individual_items(changed, torch.device("cpu"), config)
+    with pytest.raises(ValueError, match="block_size"):
+        backend.preprocess_individual_items(changed, torch.device("cpu"), config)
+
+
 def test_sglang_capture_semantics_checked_before_dflash2_training():
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")

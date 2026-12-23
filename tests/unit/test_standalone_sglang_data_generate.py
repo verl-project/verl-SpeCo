@@ -308,6 +308,7 @@ def test_sglang_multi_endpoint_concurrent_capture_resume_and_inspect(
     # Verify Feature Store metadata, sample tensors, and inspect_feature_store contract.
     store = TorchShardFeatureStore(cfg["output_path"], read_only=True)
     meta = store.get_metadata()
+    assert "sglang_capture_version" not in meta
     assert meta["num_samples"] == 8
     assert meta["num_shards"] == 2
     assert meta["rs_filter"] == "split_rows"
@@ -317,6 +318,7 @@ def test_sglang_multi_endpoint_concurrent_capture_resume_and_inspect(
     seen_ids = set()
     for key in store.iter_keys():
         sample = store.read(key)
+        assert sample.to_training_item()["sglang_capture_version"] == 2
         assert sample.algorithm == "DFLASH2"
         assert sample.input_ids.tolist() == sample.hidden_states[:, 0].long().tolist()
         assert sample.loss_mask.tolist() == [0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0]
@@ -357,8 +359,25 @@ def test_sglang_preflight_and_init_failures_allow_inplace_rerun(
         ("trace_id_delivery", "bogus", "trace_id_delivery"),
         ("min_verify_rounds", -1, "min_verify_rounds"),
         ("max_samples_per_shard", 0, "max_samples_per_shard"),
+        ("concurrency", True, "concurrency"),
+        ("concurrency", 1.5, "concurrency"),
         ("request_timeout", 0, "concurrency/timeout"),
+        ("request_timeout", float("nan"), "request_timeout"),
+        ("request_timeout", float("inf"), "request_timeout"),
+        ("request_timeout", 10**400, "request_timeout"),
+        ("endpoint_cooldown", float("nan"), "endpoint_cooldown"),
+        ("endpoint_cooldown", float("inf"), "endpoint_cooldown"),
+        ("endpoint_cooldown", 10**400, "endpoint_cooldown"),
         ("trace_ready_timeout", -0.5, "trace_ready_timeout"),
+        ("trace_ready_timeout", float("nan"), "trace_ready_timeout"),
+        ("trace_ready_timeout", 10**400, "trace_ready_timeout"),
+        ("endpoints", "http://127.0.0.1:19811", "endpoints"),
+        ("sampling", [], "sampling"),
+        ("probe_capture_on_start", "false", "probe_capture_on_start"),
+        ("keep_failed_traces", "false", "keep_failed_traces"),
+        ("verify_server_paths", "false", "verify_server_paths"),
+        ("validate_outputs", "false", "validate_outputs"),
+        ("trust_remote_code", "false", "trust_remote_code"),
     ]
     for field, bad_value, pattern in invalid_cases:
         bad_cfg = json.loads(json.dumps(cfg))
@@ -368,6 +387,20 @@ def test_sglang_preflight_and_init_failures_allow_inplace_rerun(
         assert not state_path.exists()
         assert not output.exists()
         assert not errors_path.exists()
+
+    for bad_sglang in ([], "bad"):
+        bad_cfg = json.loads(json.dumps(cfg))
+        bad_cfg["sglang"] = bad_sglang
+        with pytest.raises(ValueError, match="sglang config must be a mapping"):
+            asyncio.run(generation.generate(bad_cfg))
+        assert not state_path.exists() and not output.exists()
+
+    for key, value in (("temperature", 10**400), ("top_p", 10**400), ("ignore_eos", "false")):
+        bad_cfg = json.loads(json.dumps(cfg))
+        bad_cfg["sglang"]["sampling"][key] = value
+        with pytest.raises(ValueError, match=key):
+            asyncio.run(generation.generate(bad_cfg))
+        assert not state_path.exists() and not output.exists()
 
     # Greedy sampling and invalid top_p rejected up front too.
     bad_greedy = json.loads(json.dumps(cfg))
@@ -1390,6 +1423,18 @@ def test_read_and_validate_trace_delayed_segments_and_boundaries(
     # Must include all 7 tokens (did not return early with 6 rows and delete folder!).
     assert sample_last.input_ids.tolist() == [10, 20, 1, 2, 3, 4, 5]
 
+    # An explicit hook failure wins even if a valid-looking segment is visible.
+    folder = trace_dir / "unsupported"
+    _write_trace_segment(folder, 1, "prefill", [20])
+    (folder / "capture_error.json").write_text(
+        json.dumps({"code": "nonzero_first_prefix", "prefix_len": 1})
+    )
+    with monkeypatch.context() as m:
+        m.setattr(sglang_client, "sleep", lambda _: pytest.fail("unexpected poll"))
+        with pytest.raises(RuntimeError, match="prefix_len=1") as rejected:
+            _call("unsupported", [10, 20], [1, 2, 3], verify_ct=1)
+        assert isinstance(rejected.value, sglang_client.SGLangCaptureError)
+
     # 3. Timeout when late segment never arrives.
     cid_timeout = "speco-feature-" + "c" * 32
     _write_trace_segment(trace_dir / cid_timeout, 0, "prefill", [10, 20])
@@ -1453,6 +1498,18 @@ def test_read_and_validate_trace_delayed_segments_and_boundaries(
     )
     with pytest.raises(ValueError, match="Conflicting hidden_states dtypes"):
         _call(cid_mixed, [10, 20], [1, 2, 3, 4, 5], verify_ct=1)
+
+    # Check the last row of one scan chunk, the next chunk and its short tail.
+    for index, value in [(255, float("nan")), (256, float("inf")), (258, -float("inf"))]:
+        folder = trace_dir / "nonfinite"
+        _write_trace_segment(folder, 0, "prefill", [10] * 257)
+        _write_trace_segment(folder, 257, "verify", [1, 2])
+        path = folder / ("0000000000.pt" if index < 257 else "0000000257.pt")
+        part = torch.load(path, weights_only=True)
+        part["hidden_states"][index - part["start"], 0] = value
+        torch.save(part, path)
+        with pytest.raises(ValueError, match="Non-finite"):
+            _call("nonfinite", [10] * 257, [1, 2, 3], verify_ct=1)
 
     # 8. spec_num_proposed_drafts omitted when absent, preserved when 0.
     cid_zero = "speco-feature-" + "4" * 32
@@ -2283,6 +2340,12 @@ def test_resume_aborts_when_manifest_missing_committed_sidecar_shard(
         ("top_k", 2.9),
         ("temperature", True),
         ("temperature", float("inf")),
+        ("temperature", 10**400),
+        ("top_p", 10**400),
+        ("ignore_eos", "false"),
+        ("ignore_eos", None),
+        ("ignore_eos", 0),
+        ("ignore_eos", 1),
     ],
 )
 def test_invalid_sampling_even_with_filter_off(key, value):
@@ -2294,16 +2357,36 @@ def test_invalid_sampling_even_with_filter_off(key, value):
         )
 
 
+@pytest.mark.parametrize("key", dflash2_contract.DFLASH2_RUNTIME_KEYS)
+def test_runtime_key_conflicts_fail_preflight(tmp_path, key, monkeypatch):
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: pytest.fail("unexpected HTTP"))
+    cfg = _make_sglang_config(tmp_path)
+    path = tmp_path / "draft/config.json"
+    raw = json.loads(path.read_text())
+    value = raw["dflash_config"][key]
+    for conflict in (value + 1, float(value), True):
+        path.write_text(json.dumps({**raw, key: conflict}))
+        with pytest.raises(ValueError, match=key):
+            asyncio.run(generation.generate(cfg))
+        assert not Path(cfg["output_path"] + ".generation.json").exists()
+    path.write_text(json.dumps({**raw, key: value}))
+    generation._validate_sglang_rollout_config(cfg["sglang"])
+
+
 def test_capture_schema_boundaries(tmp_path):
     cfg = _make_sglang_config(tmp_path)["sglang"]
     target = tmp_path / "target/config.json"
     draft = tmp_path / "draft/config.json"
+    with pytest.raises(TypeError, match="mapping"):
+        dflash2_contract.dflash2_config_value({"dflash_config": []}, "selector_rank")
     target.write_text("[]")
     with pytest.raises(ValueError, match="object"):
         generation._validate_sglang_rollout_config(cfg)
     target.write_text(json.dumps({"hidden_size": 2, "num_hidden_layers": 9}))
     raw = json.loads(draft.read_text())
     for override in (
+        {"dflash_config": []},
+        {"dflash_config": None},
         {"target_layer_ids": [8, 0]},
         {"block_size": 4.1},
         {"selector_top_k": 0},
@@ -2377,39 +2460,127 @@ def test_output_lock_without_fcntl(tmp_path, monkeypatch, caplog):
                 pytest.fail("in-process lock bypassed")
 
 
-def test_missing_capture_cannot_silently_skip_entire_run(tmp_path, monkeypatch, caplog):
-    cfg = _make_sglang_config(tmp_path, num_rows=2)
-    cfg["sglang"].update(probe_capture_on_start=False, trace_ready_timeout=0)
+@pytest.mark.parametrize(
+    "failure",
+    ["missing", "prefill", "mixed", "token", "marker", "protocol", "503", "timeout", "400", "input"],
+)
+def test_capture_failure_policy(tmp_path, monkeypatch, failure):
+    cfg = _make_sglang_config(tmp_path, num_rows=2 if failure == "mixed" else 1)
+    cfg["sglang"].update(probe_capture_on_start=False, trace_ready_timeout=0, max_retries=1)
     cfg["on_error"] = "skip"
-
-    partial = False
+    attempts = []
+    both_started = asyncio.Event()
 
     async def handler(request):
         if request.url.path == "/server_info":
             return httpx.Response(200, json=_server_info_payload(cfg))
         body = json.loads(request.content)
-        if partial and body["input_ids"][0] == 10:
-            folder = Path(cfg["sglang"]["trace_dir"]) / _extract_capture_id(body)
+        attempts.append(request.url.host)
+        if failure == "mixed":
+            if len(attempts) == 2:
+                both_started.set()
+            await asyncio.wait_for(both_started.wait(), timeout=5)
+        if failure == "timeout":
+            raise httpx.ReadTimeout("service timeout")
+        if failure in ("400", "503"):
+            return httpx.Response(int(failure))
+        folder = Path(cfg["sglang"]["trace_dir"]) / _extract_capture_id(body)
+        if failure == "prefill" or (failure == "mixed" and body["input_ids"][0] == 10):
             _write_trace_segment(folder, 0, "prefill", body["input_ids"])
-            _write_trace_segment(folder, 2, "verify", [1, 2, 3, 4])
-        return httpx.Response(
-            200,
-            json={"output_ids": [1, 2, 3, 4, 5], "meta_info": {"spec_verify_ct": 1}},
-        )
+        if failure == "token":
+            _write_trace_segment(folder, 0, "prefill", [0, 0])
+        if failure == "marker":
+            folder.mkdir()
+            (folder / "capture_error.json").write_text(
+                json.dumps({"code": "nonzero_first_prefix", "prefix_len": 3})
+            )
+        meta = {} if failure == "protocol" else {"spec_verify_ct": 1}
+        return httpx.Response(200, json={"output_ids": [1, 2, 3, 4, 5], "meta_info": meta})
 
     original = httpx.AsyncClient
     monkeypatch.setattr(
-        httpx,
-        "AsyncClient",
-        lambda **kwargs: original(**kwargs, transport=httpx.MockTransport(handler)),
+        httpx, "AsyncClient",
+        lambda **kw: original(**kw, transport=httpx.MockTransport(handler)),
     )
-    with pytest.raises(RuntimeError, match="No SGLang capture"):
+    if failure in ("400", "input"):
+        if failure == "input":
+            path = Path(cfg["input_path"])
+            row = json.loads(path.read_text())
+            path.write_text(json.dumps({**row, "prompt_ids": [-1]}) + "\n")
+        assert asyncio.run(generation.generate(cfg))["failed"] == 1
+        assert len(attempts) == (1 if failure == "400" else 0)
+        return
+    with pytest.raises(RuntimeError, match="endpoint=.*sample_id=.*capture_id=") as caught:
         asyncio.run(generation.generate(cfg))
-    assert "capability unverified" in caplog.text
-    assert len(Path(cfg["output_path"] + ".errors.jsonl").read_text().splitlines()) == 2
-    partial = True
+    assert isinstance(caught.value, sglang_client.SGLangCaptureError)
+    if failure == "missing":
+        assert isinstance(caught.value, sglang_client.MissingCaptureError)
+    if failure == "marker":
+        assert "prefix_len=3" in str(caught.value)
+    if failure in ("timeout", "503"):
+        assert attempts == ["sgl-a", "sgl-b"]
+    else:
+        assert len(attempts) == (2 if failure == "mixed" else 1)
+
+
+@pytest.mark.parametrize("probe", [False, True])
+def test_missing_capture_cannot_silently_skip_entire_run(tmp_path, monkeypatch, caplog, probe):
+    import threading
+
+    cfg = _make_sglang_config(tmp_path, num_rows=2)
+    cfg["sglang"].update(probe_capture_on_start=probe, trace_ready_timeout=0)
+    cfg["on_error"] = "skip"
+    trace_dir = Path(cfg["sglang"]["trace_dir"])
+    both_started = asyncio.Event()
+    buffered = threading.Event()
+    commit = sglang_client.TorchShardResumeWriter.commit
+    healthy = False
+    hosts = set()
+
+    def signal(writer, sample, sample_id):
+        commit(writer, sample, sample_id)
+        buffered.set()
+
+    async def handler(request):
+        if request.url.path == "/server_info":
+            return httpx.Response(200, json=_server_info_payload(cfg))
+        body = json.loads(request.content)
+        probe = _maybe_handle_startup_probe(body, trace_dir)
+        if probe is not None:
+            return probe
+        hosts.add(request.url.host)
+        if len(hosts) == 2:
+            both_started.set()
+        if not healthy:
+            await asyncio.wait_for(both_started.wait(), timeout=5)
+        if healthy or body["input_ids"][0] == 10:
+            folder = trace_dir / _extract_capture_id(body)
+            _write_trace_segment(folder, 0, "prefill", body["input_ids"])
+            _write_trace_segment(folder, 2, "verify", [1, 2, 3, 4])
+        else:
+            assert await asyncio.to_thread(buffered.wait, 5)
+        return httpx.Response(
+            200, json={"output_ids": [1, 2, 3, 4, 5], "meta_info": {"spec_verify_ct": 1}},
+        )
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(sglang_client.TorchShardResumeWriter, "commit", signal)
+    monkeypatch.setattr(
+        httpx, "AsyncClient",
+        lambda **kw: original(**kw, transport=httpx.MockTransport(handler)),
+    )
+    with caplog.at_level(logging.INFO), pytest.raises(sglang_client.MissingCaptureError):
+        asyncio.run(generation.generate(cfg))
+    assert ("capability unverified" in caplog.text) == (not probe)
+    assert "final committed=1 resumed=0" in caplog.text
+    error = json.loads(Path(cfg["output_path"] + ".errors.jsonl").read_text())
+    assert error["kind"] == "failed" and "capture_id=" in error["error"]
+    assert len(hosts) == 2
+    assert len(_read_all_manifest_sample_ids(Path(cfg["output_path"]))) == 1
+    healthy = True
+    cfg["sglang"]["probe_capture_on_start"] = True
     stats = asyncio.run(generation.generate(cfg))
-    assert stats["written"] == stats["failed"] == 1
+    assert stats == {"written": 1, "failed": 0, "filtered": 0, "resumed": 1}
 
 
 def test_recovery_never_retries_without_safe_loading(tmp_path, monkeypatch):
@@ -2459,7 +2630,9 @@ def test_probe_respects_advertised_context(tmp_path, monkeypatch):
         asyncio.run(generation.generate(cfg))
 
 
-@pytest.mark.parametrize("key", ["block_size", "target_layer_ids"])
+@pytest.mark.parametrize(
+    "key", ["block_size", "target_layer_ids", *dflash2_contract.DFLASH2_RUNTIME_KEYS]
+)
 @pytest.mark.parametrize("nested_null", [False, True])
 def test_capture_rejects_explicit_null_with_field_path(tmp_path, key, nested_null):
     cfg = _make_sglang_config(tmp_path)["sglang"]
@@ -2666,3 +2839,34 @@ def test_resume_legacy_manifest_fallback_and_invalid_counts(tmp_path):
     manifest.write_text(json.dumps(dict(row, num_samples=2)) + "\n")
     with pytest.raises(ValueError, match="sample count"):
         sglang_client.load_torch_shard_committed_ids(store)
+
+
+@pytest.mark.parametrize(
+    "meta_info",
+    [None, [], {}, {"spec_verify_ct": "1"}, {"spec_verify_ct": True}, {"spec_verify_ct": 1.0}],
+)
+def test_probe_rejects_invalid_spec_verify_ct_before_writing_state(
+    tmp_path, monkeypatch, meta_info
+):
+    cfg = _make_sglang_config(tmp_path, num_rows=1)
+    cfg["sglang"]["probe_capture_on_start"] = True
+    state_path = Path(cfg["output_path"] + ".generation.json")
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/server_info":
+            return httpx.Response(200, json=_server_info_payload(cfg))
+        return httpx.Response(
+            200,
+            json={"output_ids": [1, 2, 3, 4, 5], "meta_info": meta_info},
+        )
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kw: original(**kw, transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(sglang_client.SGLangCaptureError, match="spec_verify_ct"):
+        asyncio.run(generation.generate(cfg))
+    assert not state_path.exists()
+    assert not Path(cfg["output_path"]).exists()
