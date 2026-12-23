@@ -350,7 +350,10 @@ class LlamaForCausalLMPeagle(DraftModel):
         return self.project_hidden_states(self.mask_hidden.view(1, -1))
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.lm_head(self.norm(hidden_states))
+        features = (
+            hidden_states if self.config.norm_output else self.norm(hidden_states)
+        )
+        return self.lm_head(features)
 
     def selected_token_ids(self) -> torch.Tensor:
         return torch.nonzero(self.t2d, as_tuple=False).flatten()
@@ -397,9 +400,8 @@ class LlamaForCausalLMPeagle(DraftModel):
         )
         for layer in self.layers[1:]:
             hidden_states = layer(hidden_states, position_ids, block_mask)
-        # The final norm is applied in compute_logits (lm_head(norm(h))), matching
-        # the EAGLE-3 draft; forward_peagle returns the pre-norm hidden states.
-        return hidden_states
+        # Preserve the checkpoint's output convention without normalizing twice.
+        return self.norm(hidden_states) if self.config.norm_output else hidden_states
 
 
 __all__ = ["PeagleConfig", "LlamaForCausalLMPeagle"]

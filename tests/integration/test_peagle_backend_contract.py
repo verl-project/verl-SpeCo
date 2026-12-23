@@ -370,6 +370,7 @@ def test_peagle_target_config_attention_backend_is_overridden() -> None:
     cfg_dict = base_config.to_dict()
     cfg_dict["attention_backend"] = "flex_attention"
     cfg_dict["parallel_drafting"] = False
+    cfg_dict["norm_output"] = True
     target_config = transformers.LlamaConfig.from_dict(cfg_dict)
     assert target_config.to_dict()["attention_backend"] == "flex_attention"
     assert target_config.to_dict()["parallel_drafting"] is False
@@ -377,6 +378,45 @@ def test_peagle_target_config_attention_backend_is_overridden() -> None:
     draft_config = backend._build_draft_config(None, target_config)
     assert draft_config.attention_backend == "sdpa"
     assert draft_config.parallel_drafting is True
+    assert draft_config.norm_output is False
+
+
+@pytest.mark.parametrize("override", [None, False, True])
+def test_peagle_checkpoint_norm_policy(tmp_path, override) -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from omegaconf import OmegaConf
+    from verl_speco.backends.peagle_trainer_backend import PEagleTrainerBackend
+
+    config = _tiny_peagle_config()
+    config.norm_output = True
+    config.save_pretrained(tmp_path)
+    cfg = OmegaConf.create({
+        "rollout": {"drafter": {"training": {"peagle_norm_output": override}}}
+    })
+    draft = PEagleTrainerBackend(cfg, None)._build_draft_config(str(tmp_path), None)
+    assert draft.norm_output is (override is not False)
+
+
+def test_peagle_output_norm_moves_without_changing_predictions():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.peagle import LlamaForCausalLMPeagle
+
+    config = _tiny_peagle_config()
+    config.attention_backend = "sdpa"
+    model = LlamaForCausalLMPeagle(config).eval()
+    pos = torch.arange(4)
+    mask = model.build_peagle_block_mask(pos, torch.zeros_like(pos), torch.tensor([4]), 4)
+    args = (pos.unsqueeze(0), torch.randn(1, 4, config.hidden_size), pos.unsqueeze(0), mask)
+    with torch.no_grad():
+        model.norm.weight.fill_(1.5)
+        pre = model.forward_peagle(*args)
+        expected = model.compute_logits(pre)
+        model.config.norm_output = True
+        post = model.forward_peagle(*args)
+        torch.testing.assert_close(post, model.norm(pre))
+        torch.testing.assert_close(model.compute_logits(post), expected)
 
 
 def test_peagle_model_modules() -> None:

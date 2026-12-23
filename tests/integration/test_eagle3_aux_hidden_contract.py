@@ -595,3 +595,87 @@ def test_eagle3_empty_supervision_rank_matches_reference(strategy, ttt_length):
                 process.terminate()
             process.join(timeout=5)
         results.close()
+
+
+def test_eagle3_joint_norm_precedes_per_layer_norm() -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.auto import AutoDraftModelConfig
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    config = AutoDraftModelConfig._config_mapping["LlamaForCausalLMEagle3"].from_dict(
+        _minimal_eagle3_config(norm_before_fc=True, fc_norm=True)
+    )
+    model = LlamaForCausalLMEagle3(config)
+    x = torch.arange(1, 13, dtype=torch.float32).view(1, 1, -1)
+    with torch.no_grad():
+        model.input_norm.weight.copy_(torch.linspace(0.2, 1.5, 12))
+        model.fc.weight.copy_(torch.eye(8, 12))
+        chunks = model.input_norm(x).chunk(3, dim=-1)
+        expected = torch.cat([norm(chunk) for norm, chunk in zip(model.fc_norm, chunks)], -1)
+        torch.testing.assert_close(model.project_hidden_states(x), model.fc(expected))
+
+
+@pytest.mark.parametrize("override", [None, False, True])
+def test_eagle3_checkpoint_norm_policy(tmp_path, monkeypatch, override) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from omegaconf import OmegaConf
+    from verl_speco.backends.eagle3_trainer_backend import Eagle3TrainerBackend
+    from verl_speco.models.auto import AutoDraftModelConfig
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    config = AutoDraftModelConfig._config_mapping["LlamaForCausalLMEagle3"].from_dict(
+        _minimal_eagle3_config(eagle_config={"norm_before_fc": True}, norm_output=True)
+    )
+    source = LlamaForCausalLMEagle3(config)
+    with torch.no_grad():
+        source.input_norm.weight.fill_(2)
+    source.save_pretrained(tmp_path)
+    training = dict(use_logits=True, eagle3_norm_before_fc=override, eagle3_norm_output=override)
+    cfg = OmegaConf.create({
+        "rollout": {"drafter": {"model_path": str(tmp_path), "training": training}},
+        "model": {"path": "unused"},
+    })
+    monkeypatch.setattr(LlamaForCausalLMEagle3, "load_embedding", lambda *args: None)
+    loaded, _ = Eagle3TrainerBackend(cfg, config).build_model()
+    assert loaded.norm_output is (override is not False)
+    assert loaded.norm_before_fc is (override is not False)
+    if override is not False:
+        torch.testing.assert_close(loaded.input_norm.weight, source.input_norm.weight)
+
+
+@pytest.mark.parametrize("post_norm", [False, True])
+def test_eagle3_prediction_state_matches_head_and_next_input(post_norm):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.auto import AutoDraftModelConfig
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    config = AutoDraftModelConfig._config_mapping["LlamaForCausalLMEagle3"].from_dict(
+        _minimal_eagle3_config(norm_output=post_norm, attention_backend="sdpa")
+    )
+    draft = LlamaForCausalLMEagle3(config).eval()
+    states, head_inputs, next_inputs = [], [], []
+    draft.norm.register_forward_hook(lambda _, args, out: states.append((args[0], out)))
+    draft.lm_head.register_forward_pre_hook(lambda _, args: head_inputs.append(args[0]))
+    draft.midlayer.hidden_norm.register_forward_pre_hook(
+        lambda _, args: next_inputs.append(args[0])
+    )
+    with torch.no_grad():
+        draft.norm.weight.fill_(1.5)
+        result = draft(
+            input_ids=torch.tensor([[1, 2, 3, 4]]),
+            hidden_states=torch.randn(1, 4, 12),
+            loss_mask=torch.ones(1, 4),
+            ttt_length=2,
+        )
+        assert len(states) == len(next_inputs) == len(head_inputs) == 2
+        for i, (raw, normalized) in enumerate(states):
+            torch.testing.assert_close(head_inputs[i], normalized)
+            carried = normalized if post_norm else raw
+            actual = next_inputs[i + 1] if i == 0 else result["last_hidden_states"]
+            torch.testing.assert_close(actual, carried)
+        torch.testing.assert_close(
+            draft.compute_logits(result["last_hidden_states"]), result["logits"][-1]
+        )

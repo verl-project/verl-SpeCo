@@ -1579,6 +1579,17 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
             config.hidden_size,
             bias=False,
         )
+        # vLLM resolves the nested checkpoint setting before the flat key.
+        eagle_config = getattr(config, "eagle_config", None) or {}
+        self.norm_before_fc = eagle_config.get(
+            "norm_before_fc", getattr(config, "norm_before_fc", False)
+        )
+        self.input_norm = (
+            LlamaRMSNorm(self.fc.in_features, eps=config.rms_norm_eps)
+            if self.norm_before_fc
+            else None
+        )
+        self.norm_output = getattr(config, "norm_output", False)
         if getattr(config, "fc_norm", False):
             self.fc_norm = nn.ModuleList(
                 [
@@ -1707,8 +1718,12 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
                 attention_mask_is_causal_only=attention_mask_is_causal_only,
             )
 
-            # 璁＄畻logits
-            logits = self.compute_logits(current_hidden_states)
+            # The head always consumes post-norm features. The checkpoint
+            # determines which state is carried across prediction depths.
+            normalized = self.norm(current_hidden_states)
+            logits = self.lm_head(normalized)
+            if self.norm_output:
+                current_hidden_states = normalized
 
             # 淇濆瓨褰撳墠鐘舵€佷緵澶栧眰Loss浣跨敤
             all_step_logits.append(logits)
@@ -1742,6 +1757,8 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
                 f"(target_hidden_size={self.target_hidden_size}, "
                 f"num_aux_hidden_states={self.num_aux_hidden_states})"
             )
+        if self.input_norm is not None:
+            hidden_states = self.input_norm(hidden_states)
         if self.fc_norm is not None:
             chunks = hidden_states.chunk(self.num_aux_hidden_states, dim=-1)
             hidden_states = torch.cat(
@@ -1750,8 +1767,10 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
         return self.fc(hidden_states)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        norm_hidden_states = self.norm(hidden_states)
-        return self.lm_head(norm_hidden_states)
+        """Score the state returned by forward, respecting its normalization."""
+        return self.lm_head(
+            hidden_states if self.norm_output else self.norm(hidden_states)
+        )
 
     def backbone(
         self,

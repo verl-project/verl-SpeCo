@@ -73,6 +73,7 @@ _TARGET_CONFIG_DROP_KEYS = (
     "down_sample_ratio_min",
     "mask_token_id",
     "fc_norm",
+    "norm_output",
     "parallel_drafting",
 )
 
@@ -261,17 +262,19 @@ class PEagleTrainerBackend(Eagle3TrainerBackend):
         return self.config.rollout.drafter.training
 
     def _build_draft_config(self, spec_model_path, target_hf_config):
-        config_path = (
-            os.path.join(spec_model_path, "config.json") if spec_model_path else None
-        )
-        if config_path and os.path.exists(config_path):
+        training_cfg = self._training_cfg()
+        output_norm = training_cfg.get("peagle_norm_output")
+        if spec_model_path and os.path.isfile(
+            os.path.join(spec_model_path, "config.json")
+        ):
             config = PeagleConfig.from_pretrained(spec_model_path)
             config.attention_backend = normalize_peagle_attention_backend(
-                self._training_cfg().get("peagle_attention_backend", "auto")
+                training_cfg.get("peagle_attention_backend", "auto")
             )
+            if output_norm is not None:
+                config.norm_output = bool(output_norm)
             return config
 
-        training_cfg = self._training_cfg()
         target_text_config = resolve_target_text_config(target_hf_config)
         cfg_dict = (
             target_text_config.to_dict()
@@ -310,6 +313,7 @@ class PEagleTrainerBackend(Eagle3TrainerBackend):
             ),
             mask_token_id=training_cfg.get("peagle_mask_token_id", None),
             fc_norm=bool(training_cfg.get("peagle_fc_norm", False)),
+            norm_output=bool(output_norm),
             attention_backend=str(training_cfg.get("peagle_attention_backend", "auto")),
             parallel_drafting=True,
             **cfg_dict,

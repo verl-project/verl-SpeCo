@@ -801,6 +801,20 @@ class Eagle3TrainerBackend:
         validate_eagle3_attention_backend_ttt(requested_attention_backend, ttt_length)
         drafter_config.attention_backend = requested_attention_backend
 
+        # A missing override must leave a loaded drafter's architecture intact.
+        before_fc = training_cfg.get("eagle3_norm_before_fc")
+        if before_fc is not None:
+            drafter_config.norm_before_fc = bool(before_fc)
+            nested = getattr(drafter_config, "eagle_config", None)
+            if nested and "norm_before_fc" in nested:
+                drafter_config.eagle_config = {
+                    **nested,
+                    "norm_before_fc": bool(before_fc),
+                }
+        output_norm = training_cfg.get("eagle3_norm_output")
+        if output_norm is not None:
+            drafter_config.norm_output = bool(output_norm)
+
         self.vocab_size = drafter_config.vocab_size
 
         factory_cls = AutoEagle3DraftModel
