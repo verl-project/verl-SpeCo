@@ -717,6 +717,9 @@ def _apply_coverage_mask_to_loss_mask(
 
 
 class Eagle3TrainerBackend:
+    # Attention and the per-depth label shift both need the complete sequence.
+    supports_ulysses_sp = False
+
     # Hot-publish contract: which target-seeded drafter tensors this backend owns
     # and therefore has to ship to the rollout engine. The EAGLE-3 draft has its
     # own lm_head over the draft vocabulary, but seeds the embedding from the
@@ -1139,6 +1142,12 @@ class Eagle3TrainerBackend:
         """
         Compute Eagle3 multi-step prediction losses
         """
+        if getattr(self, "use_ulysses_sp", False):
+            raise NotImplementedError(
+                "EAGLE3 requires full sequences for attention and multi-step "
+                "targets. Disable Ulysses SP for the drafter."
+            )
+
         input_ids = batch["input_ids"]
         hidden_states = batch["hidden_states"]
         last_hidden_states = batch.get("last_hidden_states", None)
@@ -1246,127 +1255,34 @@ class Eagle3TrainerBackend:
         target_topk_logprobs_for_loss = None
         metric_input_ids = input_ids
 
-        # Gather outputs if using Ulysses SP
-        if getattr(self, "use_ulysses_sp", False):
-            from verl.utils.ulysses import gather_outputs_and_unpad
-
-            all_step_logits = [
-                gather_outputs_and_unpad(
-                    logits.squeeze(0),
-                    gather_dim=0,
-                    unpad_dim=0,
-                    padding_size=_current_pad_size,
-                ).unsqueeze(0)
-                for logits in all_step_logits
-            ]
-
-            all_step_position_mask = [
-                gather_outputs_and_unpad(
-                    m.squeeze(0),
-                    gather_dim=0,
-                    unpad_dim=0,
-                    padding_size=_current_pad_size,
-                ).unsqueeze(0)
-                for m in all_step_position_mask
-            ]
-
-            if diagnostics_enabled:
-                metric_input_ids = gather_outputs_and_unpad(
-                    input_ids.squeeze(0),
-                    gather_dim=0,
-                    unpad_dim=0,
-                    padding_size=_current_pad_size,
-                ).unsqueeze(0)
-
-            loss_mask = gather_outputs_and_unpad(
+        if use_logits:
+            target_topk_logprobs = batch["target_logprobs"]
+            _log_topk_draft_vocab_coverage(
+                target_topk_logprobs.squeeze(0),
+                draft_model.t2d,
                 loss_mask.squeeze(0),
-                gather_dim=0,
-                unpad_dim=0,
-                padding_size=_current_pad_size,
-            ).unsqueeze(0)
-
-            if use_logits:
-                target_topk_logprobs = gather_outputs_and_unpad(
-                    batch["target_logprobs"].squeeze(0),
-                    gather_dim=0,
-                    unpad_dim=0,
-                    padding_size=_current_pad_size,
-                ).unsqueeze(0)
-                _log_topk_draft_vocab_coverage(
-                    target_topk_logprobs.squeeze(0),
-                    draft_model.t2d,
-                    loss_mask.squeeze(0),
-                )
-                coverage_mask = _build_topk_draft_vocab_coverage_mask(
-                    target_topk_logprobs.squeeze(0),
-                    draft_model.t2d,
-                    min_hit_mass_ratio=logits_coverage_mask_min_ratio,
-                    require_top1=logits_coverage_mask_require_top1,
-                )
-                loss_mask = _apply_coverage_mask_to_loss_mask(loss_mask, coverage_mask)
-                target_topk_logprobs_for_loss = target_topk_logprobs
-            else:
-                if last_hidden_states is None:
-                    raise ValueError(
-                        "last_hidden_states is required when use_logits=False"
-                    )
-                last_hidden_states = gather_outputs_and_unpad(
-                    last_hidden_states.squeeze(0),
-                    gather_dim=0,
-                    unpad_dim=0,
-                    padding_size=_current_pad_size,
-                ).unsqueeze(0)
-                if torch.is_tensor(target_logz):
-                    target_logz = gather_outputs_and_unpad(
-                        target_logz.squeeze(0),
-                        gather_dim=0,
-                        unpad_dim=0,
-                        padding_size=_current_pad_size,
-                    ).unsqueeze(0)
-                with torch.no_grad():
-                    if raw_target_hidden:
-                        target_scores, bad_target_rows = self.target_model(
-                            last_hidden_states,
-                            hidden_is_raw=True,
-                            hidden_source=batch["hidden_source"],
-                        )
-                        loss_mask = loss_mask.masked_fill(bad_target_rows, 0.0)
-                    else:
-                        target_scores = self.target_model(last_hidden_states)
+            )
+            coverage_mask = _build_topk_draft_vocab_coverage_mask(
+                target_topk_logprobs.squeeze(0),
+                draft_model.t2d,
+                min_hit_mass_ratio=logits_coverage_mask_min_ratio,
+                require_top1=logits_coverage_mask_require_top1,
+            )
+            loss_mask = _apply_coverage_mask_to_loss_mask(loss_mask, coverage_mask)
+            target_topk_logprobs_for_loss = target_topk_logprobs
         else:
-            all_step_logits = all_step_logits
-            all_step_position_mask = all_step_position_mask
-            loss_mask = loss_mask
-            if use_logits:
-                target_topk_logprobs = batch["target_logprobs"]
-                _log_topk_draft_vocab_coverage(
-                    target_topk_logprobs.squeeze(0),
-                    draft_model.t2d,
-                    loss_mask.squeeze(0),
-                )
-                coverage_mask = _build_topk_draft_vocab_coverage_mask(
-                    target_topk_logprobs.squeeze(0),
-                    draft_model.t2d,
-                    min_hit_mass_ratio=logits_coverage_mask_min_ratio,
-                    require_top1=logits_coverage_mask_require_top1,
-                )
-                loss_mask = _apply_coverage_mask_to_loss_mask(loss_mask, coverage_mask)
-                target_topk_logprobs_for_loss = target_topk_logprobs
-            else:
-                if last_hidden_states is None:
-                    raise ValueError(
-                        "last_hidden_states is required when use_logits=False"
+            if last_hidden_states is None:
+                raise ValueError("last_hidden_states is required when use_logits=False")
+            with torch.no_grad():
+                if raw_target_hidden:
+                    target_scores, bad_target_rows = self.target_model(
+                        last_hidden_states,
+                        hidden_is_raw=True,
+                        hidden_source=batch["hidden_source"],
                     )
-                with torch.no_grad():
-                    if raw_target_hidden:
-                        target_scores, bad_target_rows = self.target_model(
-                            last_hidden_states,
-                            hidden_is_raw=True,
-                            hidden_source=batch["hidden_source"],
-                        )
-                        loss_mask = loss_mask.masked_fill(bad_target_rows, 0.0)
-                    else:
-                        target_scores = self.target_model(last_hidden_states)
+                    loss_mask = loss_mask.masked_fill(bad_target_rows, 0.0)
+                else:
+                    target_scores = self.target_model(last_hidden_states)
 
         length = len(all_step_logits)
         if length == 0:

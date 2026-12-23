@@ -487,6 +487,23 @@ def _producer_max_samples(
 ) -> int:
     """Return samples needed for exactly max_steps complete global batches."""
 
+    training_prefix = "actor_rollout_ref.rollout.drafter.training."
+    epochs = _find_override(
+        training_args, training_prefix + "num_epochs", normalize_key=True
+    )
+    if epochs is not None and _strip_quotes(epochs).lower() not in {"null", "none"}:
+        for key in (
+            training_prefix + "max_steps",
+            training_prefix + "step",
+            training_prefix + "batch_size_per_gpu",
+            _PRODUCER_PREFIX + ".max_samples",
+        ):
+            if _find_override(training_args, key, normalize_key=True) is not None:
+                raise ValueError(
+                    "num_epochs cannot be combined with explicit step/sample/batch-size limits"
+                )
+        # The epoch scheduler supplies the finite publication plan after prepare.
+        return 0
     raw_max_steps = _find_override(training_args, _MAX_STEPS_KEY, normalize_key=True)
     max_steps = int(_strip_quotes(raw_max_steps)) if raw_max_steps is not None else 1000
     if max_steps <= 0:

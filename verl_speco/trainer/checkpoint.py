@@ -29,6 +29,22 @@ from typing import Any, Optional, Union
 
 
 _DRAFT_STEP_PATTERN = re.compile(r"^draft_step_(\d+)$")
+_EPOCH_PATTERN = re.compile(r"^epoch([1-9]\d*)$")
+
+
+def checkpoint_epoch_from_name(path):
+    match = _EPOCH_PATTERN.fullmatch(os.path.basename(os.path.normpath(path)))
+    return int(match.group(1)) if match else None
+
+
+def standalone_checkpoint_name(step, epoch=None):
+    if epoch is None:
+        return f"draft_step_{int(step)}"
+    if type(epoch) is not int or epoch < 1:
+        raise ValueError("Checkpoint epoch must be a positive integer")
+    return f"epoch{epoch}"
+
+
 _WEIGHT_PATTERNS = (
     "*.safetensors",
     "*.bin",
@@ -450,6 +466,11 @@ def write_standalone_integrity_manifest(
         {
             "schema_version": 2,
             "step": step,
+            **(
+                {"epoch": metadata["epoch"]}
+                if checkpoint_epoch_from_name(path) is not None
+                else {}
+            ),
             "run_id": run_id,
             "resume_required": bool(require_resume),
             "metadata_sha256": _standalone_metadata_digest(metadata),
@@ -526,7 +547,7 @@ def standalone_retention_resume_identity(root, checkpoint_path, *, optimizer_ste
         or root.is_symlink()
         or not root.is_dir()
         or checkpoint.is_symlink()
-        or checkpoint.name != f"draft_step_{optimizer_step}"
+        or _managed_checkpoint_step(str(checkpoint)) != optimizer_step
         or checkpoint.resolve().parent != root.resolve()
         or not verify_standalone_checkpoint_integrity(checkpoint)
     ):
@@ -554,6 +575,7 @@ def retire_standalone_checkpoints(
     *,
     current_step: int,
     keep_last: int,
+    current_path: str | os.PathLike | None = None,
     protected_paths: tuple[str, ...] = (),
     delete: bool = False,
     ownership_check=None,
@@ -575,7 +597,18 @@ def retire_standalone_checkpoints(
         raise ValueError("Checkpoint retention root must be a real directory")
     base = original_root.resolve()
     protected = [Path(path).resolve() for path in protected_paths if path]
-    current = base / f"draft_step_{current_step}"
+    current = (
+        Path(current_path)
+        if current_path is not None
+        else base / f"draft_step_{current_step}"
+    )
+    if (
+        current.resolve().parent != base
+        or _managed_checkpoint_step(str(current)) != current_step
+    ):
+        raise ValueError(
+            "Current checkpoint is outside retention root or has another step"
+        )
     if not verify_standalone_checkpoint_integrity(
         current, require_optimizer_layout=True
     ):
@@ -682,7 +715,6 @@ def resolve_verified_standalone_checkpoint(
         step = _managed_checkpoint_step(str(candidate))
         if (
             step is None
-            or candidate.name != f"draft_step_{step}"
             or step > requested_step
             or candidate.is_symlink()
             or _standalone_integrity_run_id(candidate) != run_id
@@ -761,7 +793,23 @@ def validate_checkpoint_buffer_ownership(state: dict[str, Any]) -> None:
 
 def _managed_checkpoint_step(path: str) -> Optional[int]:
     match = _DRAFT_STEP_PATTERN.match(os.path.basename(os.path.normpath(path)))
-    return int(match.group(1)) if match is not None else None
+    if match is not None:
+        return int(match.group(1))
+    epoch = checkpoint_epoch_from_name(path)
+    if epoch is None:
+        return None
+    # The integrity seal lets rollback recover the global step even when the
+    # latest epoch checkpoint's ordinary metadata has become unreadable.
+    for filename in ("metadata.json", _STANDALONE_INTEGRITY):
+        try:
+            with open(os.path.join(path, filename), encoding="utf-8") as stream:
+                metadata = json.load(stream)
+            step = metadata.get("step")
+            if type(step) is int and step > 0 and metadata.get("epoch") == epoch:
+                return step
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+    return None
 
 
 def get_drafter_checkpoint_metadata(
