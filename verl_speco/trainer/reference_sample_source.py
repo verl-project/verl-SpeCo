@@ -444,6 +444,13 @@ class ScheduledFeatureDataLoader:
                 if self.rank == 0
                 else None
             )
+            epoch_progress = command.get("epoch_progress")
+            if epoch_progress is not None:
+                epoch_progress = dict(epoch_progress)
+                if command.get("rank_local_batch") is not None:
+                    epoch_progress["local_batch"] = command["rank_local_batch"][
+                        self.rank
+                    ]
             yield StandaloneLocalBatch(
                 local_keys=[]
                 if is_padding_rank
@@ -455,6 +462,7 @@ class ScheduledFeatureDataLoader:
                 tq_get_seconds=tq_get_seconds,
                 cycle_started_at=cycle_started_at,
                 plan_id=command.get("plan_id"),
+                epoch_progress=epoch_progress,
                 receipt_token=command.get("receipt_token"),
                 input_identity=command.get("input_identity"),
                 producer_incarnation=command.get("producer_incarnation"),
