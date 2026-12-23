@@ -17,6 +17,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from verl_speco.integration.dflash_loss_config import validate_dflash_loss_settings
+
 # Drafters that consume the DFlash aux context layers instead of the EAGLE
 # aux-plus-final layout. Domino and DFlash2 are DFlash variants, so they share
 # the layout.
@@ -76,6 +78,63 @@ def _is_dspark_config(config: Any) -> bool:
     )
 
 
+def is_single_accumulation(raw: Any) -> bool:
+    """An unset count defaults to one. Never round a fractional override."""
+    from decimal import Decimal, InvalidOperation
+
+    if raw is None:
+        return True
+    try:
+        count = Decimal(str(raw).strip())
+    except InvalidOperation:
+        return False
+    return count.is_finite() and count == 1
+
+
+def validate_tv_accumulation(algorithm, training):
+    """Reject ordinary accumulation when TV needs multiple objective masses."""
+    prefix = str(algorithm).strip().lower()
+    if prefix not in {"dflash", "dflash2"}:
+        return
+
+    validate_dflash_loss_settings(prefix, training)
+
+    def value(name, default):
+        raw = training.get(f"{prefix}_{name}")
+        return default if raw is None else raw
+
+    def enabled(name, default):
+        return float(value(name, default)) > 0
+
+    tv = enabled("tv_loss_alpha", 0)
+    selector_tv = (
+        prefix == "dflash2"
+        and str(value("selector_loss_type", "ce")).strip().lower() == "tv"
+    )
+    if not (tv or selector_tv):
+        return
+    selector = prefix == "dflash2" and enabled("selector_loss_weight", 1)
+    if not (tv or selector):
+        return
+    if _get_nested(training, ("drafter_opd", "enable"), False):
+        raise ValueError("Standalone TV cannot be combined with drafter_opd")
+    ce = enabled("ce_loss_alpha", 1)
+    lk = enabled("lk_loss_alpha", 0)
+    mixed = (
+        selector
+        or ce
+        or lk
+        or str(value("per_position_loss_weight", "")).strip().lower() == "vat"
+    )
+    steps = training.get("gradient_accumulation_steps")
+    if is_single_accumulation(steps):
+        return
+    if mixed:
+        raise ValueError("Mixed TV objectives require gradient_accumulation_steps=1")
+    if not str(steps).strip().isdecimal() or int(steps) < 1:
+        raise ValueError("TV requires a positive integer gradient_accumulation_steps")
+
+
 def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> str:
     """Return the hidden-state layout a drafter algorithm expects at training time.
 
@@ -98,14 +157,16 @@ def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> s
     if algorithm not in DFLASH_FAMILY_ALGORITHMS:
         return "eagle3_aux_plus_last"
     if (
-        algorithm in {"DFLASH", "DSPARK"}
+        algorithm in {"DFLASH", "DFLASH2", "DSPARK"}
         and str(
             _get_nested(
                 training_cfg,
                 (f"{algorithm.lower()}_per_position_loss_weight",),
                 "fixed_exp_decay",
             )
-        ).lower()
+        )
+        .strip()
+        .lower()
         == "vat"
     ):
         return "dflash_aux_plus_last"
@@ -143,16 +204,63 @@ def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> s
             == "target_argmax"
         ):
             return "dflash_aux_plus_last"
-    if (
-        algorithm == "DFLASH"
-        and float(_get_nested(training_cfg, ("dflash_lk_loss_alpha",), 0.0) or 0.0) > 0
+    if algorithm == "DFLASH" and (
+        float(_get_nested(training_cfg, ("dflash_lk_loss_alpha",), 0.0) or 0.0) > 0
+        or float(_get_nested(training_cfg, ("dflash_tv_loss_alpha",), 0.0) or 0.0) > 0
     ):
         return "dflash_aux_plus_last"
     if algorithm == "LILICORR":
         # The lattice head reads the target logits' argmax for the ground truth
         # and the distractor cost, so it always needs the final hidden layer.
         return "dflash_aux_plus_last"
+    if algorithm == "DFLASH2":
+        dflash2_tv_alpha = _get_nested(training_cfg, ("dflash2_tv_loss_alpha",), 0.0)
+        dflash2_lk_alpha = _get_nested(training_cfg, ("dflash2_lk_loss_alpha",), 0.0)
+        sel_weight = _get_nested(training_cfg, ("dflash2_selector_loss_weight",), 1.0)
+        if (
+            float(dflash2_tv_alpha or 0.0) > 0
+            or float(dflash2_lk_alpha or 0.0) > 0
+            or (
+                float(1.0 if sel_weight is None else sel_weight) > 0
+                and str(
+                    _get_nested(training_cfg, ("dflash2_selector_loss_type",), "ce")
+                    or "ce"
+                )
+                .strip()
+                .lower()
+                == "tv"
+            )
+        ):
+            return "dflash_aux_plus_last"
     return "dflash_aux"
+
+
+def resolve_collected_layout(algorithm, training, layout, model_config, hidden_states):
+    """Check the required last layer before enqueueing or writing a rollout."""
+    expected = resolve_drafter_hidden_states_layout(algorithm, training)
+    if algorithm in {"DFLASH", "DFLASH2"} and expected == "dflash_aux_plus_last":
+        width = getattr(model_config, "target_hidden_size", None) or getattr(
+            model_config, "hidden_size", None
+        )
+        layers = getattr(model_config, "num_context_layers", None) or getattr(
+            model_config, "num_target_layers", None
+        )
+        actual = (
+            hidden_states.size(-1)
+            if hidden_states is not None and hidden_states.ndim
+            else None
+        )
+        if (
+            layout not in (None, expected)
+            or not width
+            or not layers
+            or actual != (layers + 1) * width
+        ):
+            raise ValueError(
+                f"{algorithm} requires dflash_aux_plus_last, got layout {layout!r}, "
+                f"width {actual} for {layers} context layers of size {width}"
+            )
+    return layout or expected
 
 
 def _is_dflash_config(drafter_cfg: Any, model_configs: tuple[Any, ...]) -> bool:

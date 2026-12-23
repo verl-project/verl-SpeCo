@@ -1484,6 +1484,101 @@ def validate_hidden_states_store(
         ) from exc
 
 
+def _dflash_capture_settings(algorithm, training_args):
+    from verl_speco.integration.dflash_loss_config import dflash_loss_keys
+    from verl_speco.integration.oldlogprob_layer_ids import validate_tv_accumulation
+
+    prefix = "actor_rollout_ref.rollout.drafter.training"
+    family = algorithm.lower()
+    names = dflash_loss_keys(family)
+    capture_keys = {
+        "drafter_opd.enable",
+        f"{family}_tv_loss_alpha",
+        f"{family}_per_position_loss_weight",
+    }
+    if family == "dflash2":
+        capture_keys.update(
+            (
+                "dflash2_selector_loss_weight",
+                "dflash2_selector_loss_type",
+                "dflash2_lk_loss_alpha",
+            )
+        )
+    # The launcher must decide capture before the consumer composes its
+    # config. Only direct scalar overrides have an unambiguous contract.
+    names.extend(("gradient_accumulation_steps", "drafter_opd.enable"))
+    watched = {f"{prefix}.{name}" for name in names}
+    watched.update(
+        {
+            _ALGORITHM_KEY,
+            f"{prefix}.{family}_target_layer_ids",
+            f"{prefix}.{family}_block_size",
+        }
+    )
+    overrides = []
+    args = iter(training_args)
+    for arg in args:
+        # Ray composes draft_trainer directly. A redundant config name must
+        # not reach Hydra as an override.
+        option, sep, value = arg.partition("=")
+        if option in {"--config-name", "-cn"}:
+            if (value if sep else next(args, None)) != "draft_trainer":
+                raise ValueError("DFlash TQ requires config name draft_trainer")
+            continue
+        key = option.lstrip("+~")
+        if (arg.startswith("~") and key in watched) or key in {
+            "--config-path",
+            "--config-dir",
+            "-cp",
+            "-cd",
+            "hydra.searchpath",
+            "actor_rollout_ref",
+            "actor_rollout_ref.rollout",
+            "actor_rollout_ref.rollout.drafter",
+            prefix,
+            f"{prefix}.drafter_opd",
+        }:
+            raise ValueError(
+                "DFlash TQ cannot infer capture from custom config; use explicit training overrides"
+            )
+        overrides.append(arg)
+    # Only read the packaged training defaults for this fixed set of scalars.
+    # Consumer-only draft_trainer values override the shared speco_base.
+    shared = OmegaConf.select(OmegaConf.load(_PRODUCER_CONFIG_PATH), prefix)
+    local = OmegaConf.select(OmegaConf.load(_DRAFT_TRAINER_CONFIG_PATH), prefix)
+    layout = {}
+    forward = []
+    for name in names:
+        key = f"{prefix}.{name}"
+        raw = _find_override(overrides, key)
+        default = OmegaConf.select(shared, name)
+        value = OmegaConf.select(local, name, default=default)
+        if raw is not None:
+            value = _strip_quotes(raw).strip()
+            if raw.strip().lower() == "null":
+                value = None
+        if "${" in str(value):
+            raise ValueError(f"Unresolved DFlash config override: {name}")
+        if name == "drafter_opd.enable":
+            if (raw is None and type(value) is not bool) or (
+                raw is not None and raw.strip().lower() not in {"true", "false"}
+            ):
+                raise ValueError("drafter_opd.enable requires a boolean")
+            enabled = str(value).lower() == "true"
+            if enabled and family == "dflash2":
+                raise ValueError("DFLASH2 TQ does not support drafter_opd")
+            layout["drafter_opd"] = {"enable": enabled}
+            value = str(enabled).lower()
+        elif value is not None:
+            layout[name] = value
+        if name in capture_keys and (
+            raw is not None or str(value).lower() != str(default).lower()
+        ):
+            forward.append(f"{key}={value if value is not None else 'null'}")
+    validate_tv_accumulation(algorithm, layout)
+    return layout, forward, overrides
+
+
 def build_pipeline_commands(
     config: PipelineConfig,
     training_args: Sequence[str],
@@ -1543,7 +1638,10 @@ def build_pipeline_commands(
             )
             or "1"
         )
-        if int(_strip_quotes(accumulation)) != 1:
+        from verl_speco.integration.oldlogprob_layer_ids import is_single_accumulation
+
+        raw_steps = _strip_quotes(accumulation)
+        if raw_steps.lower() != "null" and not is_single_accumulation(raw_steps):
             raise ValueError(
                 "saved_hidden reference training requires gradient_accumulation_steps=1"
             )
@@ -1620,6 +1718,12 @@ def build_pipeline_commands(
     cache_path = _strip_quotes(cache_override) if cache_override else ""
     if cache_path.lower() in {"null", "none"}:
         cache_path = ""
+    dflash_layout = {}
+    layout_forward = []
+    if config.algorithm in {"DFLASH", "DFLASH2"}:
+        dflash_layout, layout_forward, training_args = _dflash_capture_settings(
+            config.algorithm, training_args
+        )
     vllm = None
     if config.data_source == "online":
         parsed_endpoint = urlparse(config.vllm_endpoints[0])
@@ -1629,7 +1733,11 @@ def build_pipeline_commands(
         # extract_hidden_states uses the model's layer-output convention. Qwen3-4B/8B
         # have 36 transformer layers; the default DSpark auxiliary selection ends at
         # 33 and requests the final layer output as 36.
-        if config.algorithm == "DFLASH2":
+        if (
+            config.algorithm == "DFLASH2"
+            and resolve_drafter_hidden_states_layout(config.algorithm, dflash_layout)
+            == "dflash_aux"
+        ):
             capture_layer_ids = list(config.vllm_aux_hidden_state_layer_ids)
         else:
             final_layer_id = _target_final_layer_id(
@@ -1876,6 +1984,8 @@ def build_pipeline_commands(
         _find_override(training_args, _DFLASH_LK_LOSS_ALPHA_KEY, normalize_key=True)
         or "0.0"
     )
+    if config.algorithm == "DFLASH":
+        dflash_lk_loss_alpha = str(dflash_layout.get("dflash_lk_loss_alpha", 0.0))
     ce_target_source = _strip_quotes(
         _find_override(training_args, _DSPARK_CE_TARGET_SOURCE_KEY, normalize_key=True)
         or "labels"
@@ -1889,6 +1999,7 @@ def build_pipeline_commands(
             f"{_DSPARK_CE_TARGET_SOURCE_KEY}={ce_target_source}",
         ]
     )
+    producer_overrides.extend(layout_forward)
     hidden_layout = resolve_drafter_hidden_states_layout(
         config.algorithm,
         {
@@ -1897,6 +2008,7 @@ def build_pipeline_commands(
             "dflash_lk_loss_alpha": float(dflash_lk_loss_alpha),
             "dspark_confidence_loss_alpha": float(dspark_confidence_loss_alpha),
             "ce_target_source": ce_target_source,
+            **dflash_layout,
         },
     )
     if capture is not None:

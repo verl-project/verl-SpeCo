@@ -49,7 +49,7 @@ from verl.utils.distributed import (
     set_numa_affinity,
 )
 from verl_speco.integration.oldlogprob_layer_ids import (
-    resolve_drafter_hidden_states_layout,
+    resolve_collected_layout,
 )
 from verl_speco.integration.opd_cotrain import ensure_student_only_feature_payload
 from verl_speco.integration.rollout_publish import release_draft_weights_payload
@@ -960,6 +960,16 @@ class SpecoWorker(Worker):
         # shards are replica-owned: only the drafter group leader may persist them.
         if not self.is_drafter_group_leader:
             return True
+        algorithm = (
+            str(self.config.rollout.drafter.speculative_algorithm).strip().upper()
+        )
+        hidden_layout = resolve_collected_layout(
+            algorithm,
+            self.config.rollout.drafter.training,
+            batch.get("hidden_states_layout"),
+            getattr(self.trainer, "model_config", None),
+            hidden_states,
+        )
         writer = self._get_feature_writer()
         if writer is None:
             logger.warning(
@@ -1009,7 +1019,6 @@ class SpecoWorker(Worker):
         target_model_path = (
             _config_str(model_cfg.get("path", None)) if model_cfg is not None else ""
         )
-        algorithm = str(self.config.rollout.drafter.speculative_algorithm).upper()
         next_token_ids = None
         next_token_loss_mask = None
         if algorithm == "DSPARK":
@@ -1018,10 +1027,6 @@ class SpecoWorker(Worker):
             if candidate_ids.numel() == input_ids.numel():
                 next_token_ids = candidate_ids
                 next_token_loss_mask = candidate_mask
-        default_hidden_layout = resolve_drafter_hidden_states_layout(
-            algorithm,
-            self.config.rollout.drafter.training,
-        )
         metadata = {
             "source": batch.get("hidden_target_logprobs_source", "rl_rollout"),
             "collection_id": str(collection_id) if collection_id is not None else None,
@@ -1030,8 +1035,7 @@ class SpecoWorker(Worker):
             "drafter_model_path": _config_str(
                 self.config.rollout.drafter.get("model_path", None)
             ),
-            "hidden_states_layout": batch.get("hidden_states_layout")
-            or default_hidden_layout,
+            "hidden_states_layout": hidden_layout,
             "target_layer_ids": batch.get("target_layer_ids"),
             "use_logits": bool(
                 self.config.rollout.drafter.training.get("use_logits", False)

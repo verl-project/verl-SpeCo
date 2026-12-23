@@ -941,6 +941,15 @@ async def _run_standalone_draft_training_async(
     training_events: Any | None = None,
     producer_handle: Any | None = None,
 ) -> dict[str, Any]:
+    from verl_speco.integration.oldlogprob_layer_ids import (
+        is_single_accumulation,
+        validate_tv_accumulation,
+    )
+
+    drafter = config.actor_rollout_ref.rollout.drafter
+    validate_tv_accumulation(drafter.get("speculative_algorithm"), drafter.training)
+    raw_steps = drafter.training.get("gradient_accumulation_steps")
+    accumulation_steps = 1 if is_single_accumulation(raw_steps) else int(raw_steps)
     rank, local_rank, world_size = _init_distributed()
     standalone_trackers: list[Any] = []
     logger.info(
@@ -1162,9 +1171,7 @@ async def _run_standalone_draft_training_async(
         ),
         "algorithm": algorithm,
         "batch_size_per_gpu": int(training_cfg.get("batch_size_per_gpu", 1)),
-        "gradient_accumulation_steps": int(
-            training_cfg.get("gradient_accumulation_steps", 1)
-        ),
+        "gradient_accumulation_steps": accumulation_steps,
         "seed": int(training_cfg.get("seed", 0) or 0),
         "deterministic_step_rng": training_cfg.get("deterministic_step_rng", False),
         **_standalone_rng_identity(
@@ -1521,7 +1528,7 @@ async def _run_standalone_draft_training_async(
                     raise ValueError(
                         "Reference input requires scheduler-controlled Consumer prefetch"
                     )
-                if int(training_cfg.get("gradient_accumulation_steps", 1)) != 1:
+                if accumulation_steps != 1:
                     raise ValueError(
                         "Reference input currently requires one optimizer step per scheduled batch"
                     )
@@ -4214,6 +4221,17 @@ def _standalone_step_metrics(
             raw_key = f"{prefix}/{lilicorr_name}"
             if raw_key in raw_metrics:
                 metrics[f"train/{lilicorr_name}"] = float(raw_metrics[raw_key])
+        for raw_key, train_key in (
+            ("tv_loss", "train/tv_loss"),
+            ("tv_overlap", "train/tv_overlap"),
+            ("tv_e2e_accept_len", "train/tv_e2e_accept_len"),
+            ("ce_loss", "train/ce_loss"),
+            ("selector_loss", "train/selector_loss"),
+            ("selector_accuracy", "train/selector_acc"),
+        ):
+            full_key = f"{prefix}/{raw_key}"
+            if full_key in raw_metrics:
+                metrics[train_key] = float(raw_metrics[full_key])
         for idx, value in enumerate(pred_losses):
             metrics[f"train/ploss_{idx}"] = float(value)
         for idx, value in enumerate(pred_accuracies):
@@ -4235,6 +4253,12 @@ def _log_standalone_step_metrics(metrics: dict[str, float], *, rank: int) -> Non
     fields = [f"step={int(metrics.get('train/step', 0.0))}"]
     for key, label in (
         ("train/avg_loss", "avg_loss"),
+        ("train/tv_loss", "tv_loss"),
+        ("train/tv_overlap", "tv_overlap"),
+        ("train/tv_e2e_accept_len", "tv_e2e_accept_len"),
+        ("train/ce_loss", "ce_loss"),
+        ("train/selector_loss", "selector_loss"),
+        ("train/selector_acc", "selector_acc"),
         ("train/avg_acc", "avg_acc"),
         ("train/top1_acc", "top1"),
         ("train/top5_acc", "top5"),
@@ -4490,7 +4514,10 @@ def _validate_reference_part_loss_recipe(trainer):
             or getattr(model.draft_model.config, "attention_dropout", 0.0)
         ):
             raise ValueError(
-                "DFlash2 reference parts require deterministic CE and selector losses"
+                "DFlash2 reference parts support deterministic CE, TV, and "
+                "selector losses with fixed_exp_decay weights "
+                "(dflash2_lk_loss_alpha, dpace, VAT, and Draft-OPD require "
+                "non-split reference or torch_shard training)"
             )
         return model
     if (
@@ -5166,6 +5193,16 @@ async def _reference_training_parts_across_ranks(
     dflash2 = (
         getattr(getattr(trainer, "backend", None), "model_type", None) == "dflash2"
     )
+    # Keep the original three statistics for ordinary CE windows. Encode
+    # the schema in the existing rank agreement check before any TV collective.
+    tv_window = dflash2 and (
+        getattr(part_model, "tv_loss_alpha", 0) > 0
+        or (
+            getattr(part_model, "selector_loss_weight", 0) > 0
+            and getattr(part_model, "selector_loss_type", "ce") == "tv"
+        )
+    )
+    schema = int(dflash2) + int(tv_window)
     counts = torch.tensor(
         [
             count if valid else 0,
@@ -5176,8 +5213,8 @@ async def _reference_training_parts_across_ranks(
             -int(confidence),
             int(dpace),
             -int(dpace),
-            int(dflash2),
-            -int(dflash2),
+            schema,
+            -schema,
         ],
         dtype=torch.int32,
         device=device,
@@ -5193,7 +5230,7 @@ async def _reference_training_parts_across_ranks(
             trainer.optimizer.zero_grad(set_to_none=True)
         raise RuntimeError("Reference loss statistics prepass differs across ranks")
     lk_weight = confidence_scale = l1_scale = lk_scale = ce_scale = None
-    selector_scale = None
+    selector_scale = tv_scale = None
     fingerprints = None
     vocabulary_fingerprint = None
     if work_counts is not None and _loss_statistics is None:
@@ -5203,7 +5240,9 @@ async def _reference_training_parts_across_ranks(
     if (adaptive or confidence or dpace or dflash2) and _loss_statistics is None:
         statistics = {
             "values": torch.zeros(
-                3 if dflash2 else 7, dtype=torch.float32, device=device
+                (4 if tv_window else 3) if dflash2 else 7,
+                dtype=torch.float32,
+                device=device,
             ),
             "fingerprints": [],
         }
@@ -5220,11 +5259,15 @@ async def _reference_training_parts_across_ranks(
         assert part_model is not None
         values, fingerprints = statistics["values"], statistics["fingerprints"]
         if dflash2:
-            # Match the unsplit rank-local objective before the trainer reduces
-            # token-weighted sums across ranks. Selector coverage provides its
-            # own denominator independently of the main CE.
-            ce_scale = values[0] / values[1].clamp_min(1e-6)
-            selector_scale = values[0] / values[2].clamp_min(1e-6)
+            if tv_window:
+                totals, _ = trainer._reduce_loss_statistics(values)
+                outer, ce, selector, tv = totals.unbind()
+                ce_scale = outer / ce.clamp_min(1.0)
+                tv_scale = outer / tv.clamp_min(1e-6)
+                selector_scale = outer / selector.clamp_min(1e-6)
+            else:
+                ce_scale = values[0] / values[1].clamp_min(1e-6)
+                selector_scale = values[0] / values[2].clamp_min(1e-6)
         if adaptive:
             lk_weight = torch.exp(
                 -part_model.lk_hybrid_eta * (values[0] / values[1].clamp_min(1.0))
@@ -5275,6 +5318,11 @@ async def _reference_training_parts_across_ranks(
                     + (
                         selector_scale.numel() * selector_scale.element_size()
                         if selector_scale is not None
+                        else 0
+                    )
+                    + (
+                        tv_scale.numel() * tv_scale.element_size()
+                        if tv_scale is not None
                         else 0
                     )
                     > max_device_bytes
@@ -5350,7 +5398,12 @@ async def _reference_training_parts_across_ranks(
                     if (
                         getattr(part_model, "l1_loss_alpha", 0) > 0
                         or getattr(part_model, "lk_loss_alpha", 0) > 0
+                        or getattr(part_model, "tv_loss_alpha", 0) > 0
                         or getattr(part_model, "confidence_head_alpha", 0) > 0
+                        or (
+                            getattr(part_model, "selector_loss_weight", 0) > 0
+                            and getattr(part_model, "selector_loss_type", "ce") == "tv"
+                        )
                     ) and (
                         target is None
                         or staged.get("last_hidden_state_norm") != "raw_target_residual"
@@ -5480,14 +5533,14 @@ async def _reference_training_parts_across_ranks(
                         )
                     diagnostic = result["diagnostics"]
                     if dflash2:
+                        zero = diagnostic["ce_weighted_token_count"].new_zeros(())
                         values = [
                             result["local_num_tokens"].detach().float(),
                             diagnostic["ce_weighted_token_count"].float(),
-                            diagnostic.get(
-                                "selector_weight_count",
-                                diagnostic["ce_weighted_token_count"].new_zeros(()),
-                            ).float(),
+                            diagnostic.get("selector_weight_count", zero).float(),
                         ]
+                        if tv_window:
+                            values.append(diagnostic["tv_loss_weight_sum"].float())
                     else:
                         values = [
                             diagnostic[name].detach().float()
@@ -5536,6 +5589,8 @@ async def _reference_training_parts_across_ranks(
                 staged["preselected_ce_scale"] = ce_scale
             if selector_scale is not None:
                 staged["preselected_selector_scale"] = selector_scale
+            if tv_scale is not None:
+                staged["preselected_tv_scale"] = tv_scale
             staged["_speco_allow_zero_accumulation"] = True
             error, ok = None, False
             try:

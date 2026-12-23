@@ -9,22 +9,53 @@ import pytest
 
 
 @contextmanager
+def cpu_training_device():
+    """Apply the same process-local isolation in pytest and spawned workers."""
+    import importlib.util
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+        torch = pytest.importorskip("torch")
+        from torch.utils.checkpoint import DefaultDeviceType
+
+        previous = DefaultDeviceType.get_device_type()
+        try:
+            # A late plugin import can replace the checkpoint default. Register
+            # it before pinning CPU, without querying any actual devices.
+            try:
+                if importlib.util.find_spec("torch_npu") is not None:
+                    import torch_npu  # noqa: F401
+            except Exception:  # noqa: BLE001
+                pass
+            npu = getattr(torch, "npu", None)
+            if npu is not None:
+                patch.setattr(npu, "is_available", lambda: False)
+                patch.setattr(npu, "device_count", lambda: 0)
+                patch.setattr(npu, "is_initialized", lambda: False)
+            DefaultDeviceType.set_device_type("cpu")
+            yield
+        finally:
+            DefaultDeviceType.set_device_type(previous)
+
+
+@contextmanager
 def gloo_process_group(rank, rendezvous, *, timeout, world_size=2):
     from datetime import timedelta
 
-    import torch.distributed as dist
+    with cpu_training_device():
+        import torch.distributed as dist
 
-    dist.init_process_group(
-        "gloo",
-        init_method=rendezvous,
-        rank=rank,
-        world_size=world_size,
-        timeout=timedelta(seconds=timeout),
-    )
-    try:
-        yield
-    finally:
-        dist.destroy_process_group()
+        dist.init_process_group(
+            "gloo",
+            init_method=rendezvous,
+            rank=rank,
+            world_size=world_size,
+            timeout=timedelta(seconds=timeout),
+        )
+        try:
+            yield
+        finally:
+            dist.destroy_process_group()
 
 
 @contextmanager
@@ -79,6 +110,17 @@ def collect_gloo_workers(target, arguments, *, count=2, timeout=45, join_timeout
         results.close()
 
 
+def shard_cpu_model(model):
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+
+    fully_shard(model, mesh=init_device_mesh("cpu", (2,)))
+    # Gloo reduce_scatter_tensor may perform SUM for AVG. Let FSDP divide
+    # explicitly so the CPU reference uses the same gradient averaging.
+    if hasattr(model, "set_force_sum_reduction_for_comms"):
+        model.set_force_sum_reduction_for_comms(True)
+
+
 def make_cpu_trainer(model, *, lr, distributed):
     import torch
     from verl_speco.trainer.base_trainer import DrafterBaseTrainer
@@ -91,7 +133,7 @@ def make_cpu_trainer(model, *, lr, distributed):
 
     trainer = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
     trainer.model, trainer.runtime_device = model, torch.device("cpu")
-    trainer.optimizer = torch.optim.SGD(model.parameters(), lr=lr)
+    trainer.optimizer = torch.optim.SGD(model.parameters(), lr=lr, foreach=False)
     trainer.lr_scheduler = None
     trainer.optimizer_steps_total = trainer.training_steps = 0
     trainer._standalone_validate_grad_graph = True

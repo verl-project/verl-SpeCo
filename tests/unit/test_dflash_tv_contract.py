@@ -1,0 +1,287 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Cross-module contracts for standalone and online DFlash training."""
+
+from types import SimpleNamespace as NS
+
+import pytest
+
+pytestmark = pytest.mark.usefixtures("cpu_training_only")
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("tv_loss_alpha", 1), ("lk_loss_alpha", 1), ("per_position_loss_weight", "vat")],
+)
+def test_sglang_capture_before_publication(monkeypatch, field, value):
+    from verl_speco.integration import sglang_runtime as s
+
+    published = []
+    monkeypatch.setattr(s, "set_drafter_config_env", published.append)
+    training = {
+        "collect_hidden_states_from_sgl": True,
+        "allow_sglang_prenorm_last_layer": True,
+        "dflash_" + field: value,
+    }
+    drafter = dict(
+        enable=True,
+        enable_drafter_training=True,
+        speculative_algorithm="DFLASH",
+        training=training,
+    )
+    rollout = dict(name="sglang", drafter=drafter)
+    config = dict(actor_rollout_ref=dict(rollout=rollout))
+    with pytest.raises(ValueError, match="dflash_aux_plus_last"):
+        s.configure_sglang_runtime_from_config(config)
+    with pytest.raises(ValueError, match="dflash_aux_plus_last"):
+        s._server_args_overrides_from_drafter(drafter, supported_fields=set())
+    server = s._SpecoSGLangHttpServerMixin()
+    server.replica_rank = 0
+    server._speco_drafter_config = drafter
+    server._drafter_collection_step = None
+    server._drafter_collection_samples = server._drafter_collection_tokens = 0
+    sampling = {"custom_params": {"keep": True}}
+    with pytest.raises(ValueError, match="dflash_aux_plus_last"):
+        server._speco_request_hidden_state_params(
+            sampling,
+            prompt_len=8,
+            request_id="dflash",
+            collection_global_steps=1,
+            max_new_tokens=16,
+        )
+    assert sampling == {"custom_params": {"keep": True}}
+    assert server._drafter_collection_step is None
+    assert server._drafter_collection_samples == server._drafter_collection_tokens == 0
+    training["use_logits"] = True
+    with pytest.raises(ValueError, match="dflash_aux_plus_last"):
+        s.configure_sglang_runtime_from_config(config)
+    training.pop("use_logits")
+    assert not published
+    rollout["name"] = "vllm"
+    assert s.configure_sglang_runtime_from_config(config)
+    rollout["name"] = "sglang"
+    training["collect_hidden_states_from_sgl"] = False
+    assert s.configure_sglang_runtime_from_config(config)
+    training.clear()
+    training["collect_hidden_states_from_sgl"] = True
+    assert s.configure_sglang_runtime_from_config(config)
+
+
+def _trainer(algorithm, training):
+    from verl_speco.trainer.base_trainer import DrafterBaseTrainer
+
+    b = object.__new__(DrafterBaseTrainer)
+    b.backend = NS(model_type=algorithm.lower())
+    b.config = NS(rollout=NS(drafter=NS(training=training, rollout={})))
+    b.rank = b.pad_token_id = b.buffer_version = 0
+    b.copy_stream = None
+    b.model_config = NS(
+        pad_token_id=0, hidden_size=2, target_hidden_size=2, num_context_layers=2
+    )
+    b.current_rl_step = 1
+    b.use_data_buffer = False
+    b.collected_data = []
+    return b
+
+
+@pytest.mark.parametrize("algo", ["DFLASH", "DFLASH2"])
+def test_online_layout_before_buffer(monkeypatch, algo):
+    import torch
+    from verl_speco.trainer import base_trainer
+
+    monkeypatch.setattr(base_trainer, "device_name", "cpu")
+    b = _trainer(algo, {algo.lower() + "_tv_loss_alpha": 1})
+    batch = {"input_ids": torch.arange(6).unsqueeze(0)}
+    for width, layout in [(4, None), (4, "dflash_aux_plus_last"), (6, "dflash_aux")]:
+        with pytest.raises(ValueError, match="dflash_aux_plus_last"):
+            b.collect_online_data(
+                dict(batch, hidden_states_layout=layout), torch.zeros(1, 5, width)
+            )
+        assert not b.collected_data
+    assert b.collect_online_data(batch, torch.zeros(1, 5, 6))
+    assert b.collected_data[0]["hidden_states_layout"] == "dflash_aux_plus_last"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"tv_loss_alpha": 1},
+        {"selector_loss_type": "tv"},
+        {"lk_loss_alpha": 1},
+        {"per_position_loss_weight": "vat"},
+    ],
+)
+def test_complete_head_despite_legacy_restriction(extra):
+    import torch
+    from verl_speco.trainer.speco_ray_trainer import SpecoRayPPOTrainer
+
+    cfg = {
+        "dflash_loss_mode": "restricted_ce",
+        **{"dflash2_" + k: v for k, v in extra.items()},
+    }
+    b = _trainer("DFLASH2", cfg)
+    b._target_lm_head_vocab_size = lambda: 8
+    b._dflash_target_lm_head_row_source_items = lambda: [
+        {"input_ids": torch.tensor([1, 3])}
+    ]
+    drafter = {"speculative_algorithm": "DFLASH"}
+    ray = NS(
+        _speco_drafter_training_config=lambda: cfg,
+        _speco_drafter_config=lambda: drafter,
+        _ray_get_if_needed=lambda x: x,
+        speco_get_drafter_target_lm_head_row_indices=lambda: [
+            {"row_indices": [1, 3], "source_vocab_size": 8}
+        ],
+    )
+    select = SpecoRayPPOTrainer._speco_get_drafter_target_lm_head_row_selection
+    assert select(ray)["selected_rows"] == 2
+    drafter["speculative_algorithm"] = "DFLASH2"
+    assert b.get_target_lm_head_row_indices() is None
+    selection = select(ray)
+    assert selection is None
+    head = torch.nn.Linear(2, 8, bias=False).requires_grad_(False)
+    b.backend.target_lm_head = NS(fc=head)
+    b._target_lm_head_weight_step = 1
+    source = torch.arange(16, dtype=torch.float32).reshape(8, 2)
+    b._pending_target_lm_head_row_indices = selection
+    b._pending_target_lm_head_source_vocab_size = 8
+    b._pending_target_lm_head_weight = source
+    assert b._apply_pending_target_lm_head_weight()
+    torch.testing.assert_close(head(torch.ones(2)), source.sum(1))
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("dflash_ce_loss_alpha", True),
+        ("dflash_lk_loss_alpha", -1),
+        ("dflash_tv_loss_type", "bad"),
+        ("dflash_distribution_loss_impl", "other"),
+        ("dflash_tv_temperature", 0),
+        ("dflash2_ce_loss_alpha", float("inf")),
+        ("dflash2_lk_loss_alpha", -1),
+        ("dflash2_selector_loss_weight", float("nan")),
+        ("dflash2_selector_loss_weight", False),
+        ("dflash2_selector_loss_type", "invalid"),
+        ("dflash2_selector_tv_temperature", -1),
+        ("dflash2_tv_chunk_size", 1.5),
+        ("dflash2_tv_chunk_size", -1),
+        ("lk_chunk_size", True),
+        ("lk_temperature", 0),
+        ("dflash2_lk_loss_type", "bad"),
+        ("dflash2_lk_hybrid_eta", -1),
+        ("dflash2_dpace_alpha", 1.1),
+        ("dflash2_per_position_loss_weight", "unknown"),
+    ],
+)
+def test_invalid_before_launch_or_asset_loading(key, value):
+    from verl_speco.backends.dflash_trainer_backend import DFlashTrainerBackend
+    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainerBackend
+    from verl_speco.integration.oldlogprob_layer_ids import validate_tv_accumulation
+    from verl_speco.standalone_tq_training_launcher import _dflash_capture_settings
+
+    family = "DFLASH" if key.startswith("dflash_") else "DFLASH2"
+    cls = DFlashTrainerBackend if family == "DFLASH" else DFlash2TrainerBackend
+    b = cls.__new__(cls)
+    b.config = NS(rollout=NS(drafter=NS(training={key: value})))
+    with pytest.raises(ValueError, match=key):
+        validate_tv_accumulation(family, {key: value})
+    with pytest.raises(ValueError, match=key):
+        _dflash_capture_settings(
+            family, [f"actor_rollout_ref.rollout.drafter.training.{key}={value}"]
+        )
+    with pytest.raises(ValueError, match=key):
+        b.build_model()
+
+
+def test_consumer_only_loss_settings():
+    from verl_speco.standalone_tq_training_launcher import _dflash_capture_settings
+
+    prefix = "actor_rollout_ref.rollout.drafter.training."
+    args = [
+        prefix + x
+        for x in (
+            "dflash2_selector_loss_weight=null",
+            "dflash2_tv_chunk_size=0",
+            "dflash2_selector_tv_temperature=null",
+            "dflash2_tv_loss_type=tv",
+            "dflash2_distribution_loss_impl=eager",
+            "dflash2_ce_loss_alpha=0",
+            "lk_chunk_size=0",
+        )
+    ]
+    _, forward, consumer = _dflash_capture_settings("DFLASH2", args)
+    assert consumer == args
+    assert forward == args[:1]
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("ce_loss_alpha", -1),
+        ("lk_loss_alpha", True),
+        ("tv_loss_alpha", True),
+        ("selector_loss_weight", float("nan")),
+        ("selector_tv_temperature", False),
+        ("tv_chunk_size", -1),
+        ("lk_chunk_size", 0.5),
+    ],
+)
+def test_direct_model_guard(key, value):
+    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainingModel
+
+    with pytest.raises(ValueError, match=key):
+        DFlash2TrainingModel(NS(config=NS()), **{key: value})
+
+
+def test_collect_only_rejects_aux_before_writer():
+    import torch
+    from verl_speco.workers.speco_worker import SpecoWorker
+
+    worker = SpecoWorker.__new__(SpecoWorker)
+    worker.is_drafter_group_leader = True
+    worker.trainer = _trainer("DFLASH", {"dflash_tv_loss_alpha": 1})
+    worker.config = worker.trainer.config
+    worker.config.rollout.drafter.speculative_algorithm = "DFLASH"
+    worker._get_feature_writer = lambda: pytest.fail(
+        "writer opened for aux-only sample"
+    )
+    with pytest.raises(ValueError, match="dflash_aux_plus_last"):
+        worker._write_rollout_feature_sample({}, torch.zeros(1, 5, 4), None)
+
+
+def test_non_tv_opd_and_consumer_only_overrides():
+    from verl_speco.standalone_tq_training_launcher import _dflash_capture_settings
+
+    prefix = "actor_rollout_ref.rollout.drafter.training."
+    args = [
+        prefix + x
+        for x in (
+            "drafter_opd.enable=true",
+            "dflash_tv_temperature=2",
+            "dflash_tv_chunk_size=0",
+        )
+    ]
+    layout, forward, consumer = _dflash_capture_settings("DFLASH", args)
+    assert layout["drafter_opd"]["enable"]
+    assert forward == args[:1]
+    assert consumer == args
+
+
+def test_direct_model_null_chunk_sizes_disable_chunking():
+    from verl_speco.backends.dflash_trainer_backend import DFlashTrainingModel
+
+    model = DFlashTrainingModel(NS(config=NS()), tv_chunk_size=None, lk_chunk_size=None)
+    assert model.tv_chunk_size == model.lk_chunk_size == 0

@@ -51,8 +51,17 @@ def _reset_ep_context():
         kernels_module._ACTIVE_BACKEND = saved_backend
 
 
+@pytest.fixture
+def cpu_training_only():
+    """Keep CPU optimizer and checkpoint work off the NPU runtime."""
+    from standalone_test_utils import cpu_training_device
+
+    with cpu_training_device():
+        yield
+
+
 @pytest.fixture(autouse=True)
-def _cpu_checkpoint_default_device():
+def _cpu_checkpoint_default_device(request):
     """Keep CPU unit tests off an unusable ``torch_npu`` accelerator.
 
     When ``torch_npu`` is installed without an available NPU, autocast/checkpoint
@@ -60,6 +69,9 @@ def _cpu_checkpoint_default_device():
     CPU backward. Pin the checkpoint default device to CPU for the test and
     restore the previous value afterwards.
     """
+    if "cpu_training_only" in request.fixturenames:
+        yield
+        return
     try:
         import importlib.util
 

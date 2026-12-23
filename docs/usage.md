@@ -767,7 +767,51 @@ Consumer prefetch and document-aware packing. On file-backed Ray references,
 `REFERENCE_OWNED_WINDOWS=true` enables per-anchor window reads with separate
 normalization for CE and selector loss.
 For a fresh hidden capture against the DFlash2 service above, set
-`INCLUDE_FINAL_HIDDEN=false` in `tools/run_standalone_data_generation.sh`.
+`INCLUDE_FINAL_HIDDEN=false` in `tools/run_standalone_data_generation.sh` for
+the default CE recipe. Enable `INCLUDE_FINAL_HIDDEN=true` for TV supervision.
+
+#### Opt-in DFlash and DFlash2 TV training
+
+Use the following overrides under `actor_rollout_ref.rollout.drafter.training`
+for CE plus Bebop multi-step TV on DFlash2.
+
+```yaml
+dflash2_ce_loss_alpha: 0.5
+dflash2_tv_loss_alpha: 1.0
+dflash2_tv_loss_type: e2e_tv
+gradient_accumulation_steps: 1
+```
+
+Use the `dflash_` prefix for DFlash. Choose `tv` for per-position total
+variation. DFlash2 also supports `dflash2_selector_loss_type=tv` on its top-k
+candidates. These objectives require `dflash_aux_plus_last` features. For TQ,
+use the packaged training defaults or explicit scalar command-line overrides.
+The DFlash TQ launcher accepts the default config name `draft_trainer`.
+It rejects custom config paths or names, search paths, parent mapping overrides
+and deletion of capture or accumulation settings before capture. DFlash2
+does not support Draft-OPD. Neither backbone nor selector TV can be combined
+with Draft-OPD. CE retains its unit denominator floor even with TV enabled.
+VAT, LK and selector losses use their own global denominators.
+
+A missing or null `dflash2_selector_loss_weight` uses 1.0 regardless of the
+checkpoint. Set it explicitly to 0 to disable selector supervision. DFlash2
+always synchronizes the full target vocabulary, even if an older DFlash
+recipe specifies restricted CE. For DFlash objectives requiring the final
+hidden state, disable SGLang engine collection and use
+`collect_hidden_states_from_old_logprob=true` instead.
+
+The original Ascend experiments used `gradient_accumulation_steps=1`.
+Mixed TV objectives require this setting because token, valid-prefix block
+and selector weights can have different denominators. The default DFlash2 CE
+selector also counts as a second objective. To accumulate pure backbone TV,
+set CE and LK weights to zero, disable VAT and set
+`dflash2_selector_loss_weight=0` for DFlash2. Internal reference-window
+splits use precomputed scales for the whole window. DFlash2 split windows
+require deterministic full-vocabulary training with fixed exponential decay
+and do not support LK, VAT, DPaCE or Draft-OPD.
+
+`tv_e2e_accept_len` measures expected accepted draft tokens and excludes
+the guaranteed target token.
 
 Standalone input also accepts JSON arrays of records in `.json` files
 (case-insensitive), including ShareGPT rows
