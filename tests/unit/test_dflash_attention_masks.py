@@ -41,6 +41,27 @@ def _mask_inputs():
     return anchor_positions, block_keep_mask
 
 
+def test_speculators_window_includes_current_query_and_shifts_per_slot() -> None:
+    anchors, keep = _mask_inputs()
+    _, dense = build_dflash_attention_masks(
+        anchor_positions=anchors,
+        block_keep_mask=keep,
+        ctx_len=9,
+        block_size=2,
+        windows=[3],
+        device=torch.device("cpu"),
+        query_relative=True,
+    )
+    mod = _create_dflash_mask_mod(
+        anchors, keep, 9, 2, sliding_window=3, query_relative=True
+    )
+    for q, visible in enumerate(
+        ([3, 4, 9, 10], [4, 9, 10], [6, 7, 11, 12], [7, 11, 12])
+    ):
+        assert dense[0, 0, q].nonzero().flatten().tolist() == visible
+        assert [k for k in range(13) if mod(0, 0, q, k)] == visible
+
+
 def test_dense_mask_caps_context_to_sliding_window() -> None:
     anchor_positions, block_keep_mask = _mask_inputs()
     windowed = _create_dflash_dense_attention_mask(

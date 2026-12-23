@@ -53,6 +53,7 @@ from verl_speco.models.dflash import (
     resolve_rope_theta,
 )
 from verl_speco.models.target.target_head import TargetHead
+from verl_speco.producer.target_config import resolve_num_hidden_layers_from_config
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 
 
@@ -578,6 +579,9 @@ class DFlashTrainingModel(nn.Module):
             block_size=self.block_size,
             device=device,
             windows=_resolve_sliding_windows(self.draft_model.config),
+            query_relative=getattr(
+                self.draft_model.config, "query_relative_sliding_window", False
+            ),
             document_ids=document_ids,
         )
 
@@ -1204,8 +1208,8 @@ class DFlashTrainerBackend:
             else target_text_config.hidden_size
         )
         num_context_layers = int(training_cfg.get("dflash_num_target_layers", 5))
-        target_num_hidden_layers = int(
-            getattr(target_text_config, "num_hidden_layers", 36)
+        target_num_hidden_layers = (
+            resolve_num_hidden_layers_from_config(target_text_config) or 36
         )
         mask_token_id_cfg = training_cfg.get("dflash_mask_token_id", None)
         mask_token_id = int(
@@ -1366,8 +1370,8 @@ class DFlashTrainerBackend:
             getattr(target_text_config, "hidden_size", None)
             or getattr(drafter_config, "target_hidden_size")
         )
-        target_num_hidden_layers_value = getattr(
-            target_text_config, "num_hidden_layers", None
+        target_num_hidden_layers_value = resolve_num_hidden_layers_from_config(
+            target_text_config
         ) or getattr(drafter_config, "target_num_hidden_layers", 36)
         if target_num_hidden_layers_value is None:
             raise ValueError("target_num_hidden_layers must be set for DFlash")

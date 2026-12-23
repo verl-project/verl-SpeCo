@@ -179,6 +179,108 @@ def runner_and_state(plans, starts, inputs, drafts):
     return runner, state
 
 
+def glm_loop_runner(p):
+    runner, state = runner_and_state([p], [2], [[3, 4]], [1])
+    runner.model_config.hf_config = NS(
+        model_type="glm_loop",
+        text_config=NS(
+            model_type="glm_loop_text",
+            hidden_size=2,
+            num_hidden_layers=78,
+            loop_prelude_layers=26,
+            loop_layers=28,
+            loop_cycles=2,
+            loop_coda_layers=24,
+        ),
+    )
+    runner.vllm_config = NS(parallel_config=NS(data_parallel_size=2))
+    ids = (82, 88, 94, 100, 106)
+    runner._get_eagle3_aux_layers_from_config = lambda: ids
+    state.aux_hidden_states = [torch.full_like(state.hidden_states, i) for i in ids]
+    return runner, state
+
+
+@pytest.mark.parametrize("v2", [False, True])
+def test_glm_loop_rollout_preserves_raw_final_context(directory, monkeypatch, v2):
+    from verl_speco.integration.vllm_rollout_capture_v2 import capture_v2_rows
+
+    server = NS(global_steps=1, replica_rank=0, config=NS(response_length=2))
+    drafter = {
+        "speculative_algorithm": "DFLASH2",
+        "training": {
+            capture.CAPTURE_FLAG: True,
+            "dflash2_target_layer_ids": [81, 87, 93, 99, 105],
+            "collect_interval_steps": 1,
+            "hidden_state_window_tokens_per_sample": 2,
+            "hidden_state_window_min_rows": 1,
+        },
+    }
+
+    async def generate(prompt_ids, sampling_params, request_id):
+        p = sampling_params["extra_args"][capture.CAPTURE_KEY]
+        assert p["expected_aux_layer_ids"] == [82, 88, 94, 100, 106]
+        runner, state = glm_loop_runner(p)
+        sampler = NS(sampled_token_ids=torch.tensor([[4, 5]]))
+        if v2:
+            monkeypatch.setitem(
+                sys.modules,
+                "vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils",
+                NS(
+                    get_eagle3_aux_layers_from_config=lambda _: runner._get_eagle3_aux_layers_from_config()
+                ),
+            )
+            runner.vllm_config.scheduler_config = NS(async_scheduling=False)
+            runner._speco_capture_plans = {"r0": p}
+            runner.vocab_size = 100
+            runner.speculative_config = NS()
+            state.input_batch = NS(
+                req_ids=["r0"],
+                num_draft_tokens_per_req=[1],
+                num_computed_tokens_np=[2],
+                query_start_loc_np=[0, 2],
+                num_scheduled_tokens=[2],
+                input_ids=runner.input_ids.gpu,
+            )
+            capture_v2_rows(
+                runner, state, (sampler, torch.tensor([2]), torch.tensor([0]))
+            )
+        else:
+            capture.capture_sampled_rows(runner, state, sampler)
+        return NS(token_ids=[4, 5], stop_reason="completed", extra_fields={})
+
+    output = asyncio.run(
+        capture.generate_with_capture(
+            server, generate, ([1, 2, 3], {"max_tokens": 2}, "r0"), {}, drafter
+        )
+    )
+    sample = output.extra_fields["drafter_sample"]
+    assert sample["hidden_states_layout"] == "dflash_aux"
+    assert sample["hidden_layer_ids"] == [82, 88, 94, 100, 106]
+    expected = torch.tensor([82, 88, 94, 100, 106]).repeat_interleave(2)
+    assert torch.equal(sample["hidden_states"], expected.expand(1, 2, 10))
+
+
+def test_glm_loop_rejects_incorrect_final_features(directory):
+    p = plan(layout="dflash_aux", expected_aux_layer_ids=[82, 88, 94, 100, 106])
+    runner, state = glm_loop_runner(p)
+    runner._get_eagle3_aux_layers_from_config = lambda: [82, 88, 94, 100, 107]
+    with pytest.raises(ValueError, match="depth 106"):
+        capture.capture_sampled_rows(runner, state, None)
+    runner._get_eagle3_aux_layers_from_config = lambda: [82, 88, 94, 100]
+    with pytest.raises(RuntimeError, match="metadata"):
+        capture.capture_sampled_rows(runner, state, None)
+    state.aux_hidden_states.pop()
+    with pytest.raises(RuntimeError, match="expected"):
+        capture.capture_sampled_rows(runner, state, None)
+    runner, state = glm_loop_runner(p)
+    state.aux_hidden_states[-1] = state.hidden_states
+    with pytest.raises(RuntimeError, match="pre-norm"):
+        capture.capture_sampled_rows(runner, state, None)
+    runner.model_config.hf_config = NS(num_hidden_layers=106, hidden_size=2)
+    with pytest.raises(ValueError, match="depth 106"):
+        capture.capture_sampled_rows(runner, state, None)
+
+
 def open_plan(p):
     path = capture.plan_directory(p)
     path.mkdir()
@@ -589,16 +691,17 @@ def test_frontend_failure_cleans_up(directory):
 
 
 @pytest.mark.parametrize(
-    "version,method",
+    "version,method,glm_loop",
     [
-        ("0.22.0", "eagle3"),
-        ("0.23.0", "dspark"),
-        ("0.24.0", "dspark"),
-        ("0.25.0", "dflash"),
+        ("0.22.0", "eagle3", False),
+        ("0.23.0", "dspark", False),
+        ("0.24.0", "dspark", False),
+        ("0.25.0", "dflash", False),
+        ("0.28.0", "dflash", True),
     ],
 )
 def test_real_hook_order_preserves_sampler_and_proposer(
-    directory, monkeypatch, version, method
+    directory, monkeypatch, version, method, glm_loop
 ):
     import importlib.metadata
     import sys
@@ -607,6 +710,9 @@ def test_real_hook_order_preserves_sampler_and_proposer(
     p = plan(end=4)
     open_plan(p)
     fake, state = runner_and_state([p], [2], [[3, 4, 99]], [2])
+    if glm_loop:
+        p["layout"] = "dflash_aux"
+        fake, state = glm_loop_runner(p)
     order = []
 
     class FakeRunner:
@@ -614,11 +720,11 @@ def test_real_hook_order_preserves_sampler_and_proposer(
             self.__dict__.update(fake.__dict__)
             self.execute_model_state = state
             self.device = NS(type="cuda")
-            self.supports_mm_inputs = False
+            self.supports_mm_inputs = glm_loop
             self.use_aux_hidden_state_outputs = True
             self.vllm_config = NS(
                 speculative_config=NS(method=method),
-                model_config=NS(hf_config=NS(model_type="qwen3")),
+                model_config=self.model_config,
                 parallel_config=NS(
                     tensor_parallel_size=1,
                     pipeline_parallel_size=1,
@@ -655,6 +761,8 @@ def test_real_hook_order_preserves_sampler_and_proposer(
     assert runner._speco_capture_state is None
     sample = capture.load_sample(p, [1, 2, 3], [4, 5])
     assert torch.all(sample["hidden_states"] >= 0)
+    if glm_loop:
+        assert torch.all(sample["hidden_states"][..., -2:] == 106)
 
     incompatible = FakeRunner()
     incompatible.execute_model_state = NS(hidden_states=state.hidden_states)

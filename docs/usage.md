@@ -177,6 +177,41 @@ it. vLLM sizes the convolution block as the bonus token plus
 `rollout.spec_verify_tokens`, so set `spec_verify_tokens = dflash2_block_size - 1`
 (see `examples/run_qwen3-8b_drafter_dflash2_vllm.sh`).
 
+For [Inferact/GLM-5.4-DFlash2](https://huggingface.co/Inferact/GLM-5.4-DFlash2),
+use the downloaded verifier and draft directories to prepare a training checkpoint.
+
+```bash
+python -m verl_speco.convert_speculators_dflash2 \
+  --input /models/GLM-5.4-DFlash2 --target /models/GLM-5.4-OPD-MXFP8 \
+  --output /models/GLM-5.4-DFlash2-training
+```
+
+The converter keeps the 2048-token query-relative window for this draft.
+The verifier executes 26 + 2 × 28 + 24 layers. Its hidden-state output IDs
+`[82, 88, 94, 100, 106]` correspond to zero-based decoder indices
+`[81, 87, 93, 99, 105]`. Use 7 verification tokens for block size 8.
+For online GRPO with DFlash2 training, use a trainable GLM-5.4 checkpoint
+supported by both the actor and vLLM. The published MXFP8 serving benchmark
+does not establish FSDP training support. Provide text-only parquet data
+and a job-specific shared directory visible to every Ray worker.
+
+```bash
+export MODEL_PATH=/models/GLM-5.4-trainable
+export DRAFTER_PATH=/models/GLM-5.4-DFlash2-training
+export TRAIN_FILE=/data/train.parquet TEST_FILE=/data/val.parquet
+export SPECO_CAPTURE_EXPORT_ROOT=/shared/jobs/glm54-run1
+bash examples/run_glm5.4_drafter_dflash2_vllm_rollout.sh --cfg job
+bash examples/run_glm5.4_drafter_dflash2_vllm_rollout.sh trainer.total_training_steps=2
+```
+
+The first command checks configs without starting workers. The second is a
+short training run. Adjust `NNODES`, `GPUS_PER_NODE`, and `GEN_TP` for the
+cluster. The draft uses TP 1 because its 12 KV heads cannot split evenly
+over the default 8 target ranks. Both vLLM runner adapters use the five raw
+auxiliary outputs in order. The serving build must expose output 106 before
+final normalization. Missing outputs or mismatched IDs invalidate the sample.
+The normalized target output cannot replace the fifth feature.
+
 For SGLang DFlash2, also keep `speculative_algorithm=DFLASH2`: the overlay maps
 it onto SGLang's DFLASH speculative worker, which builds the DFlash2 modules
 from the checkpoint's `DFlash2DraftModel` architecture and `dflash_config`.

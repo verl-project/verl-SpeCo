@@ -40,6 +40,7 @@ from verl_speco.producer.hidden_states_store import (
     HiddenStatesStore,
     build_hidden_states_store,
 )
+from verl_speco.producer.target_config import resolve_num_hidden_layers_from_config
 from verl_speco.trainer.feature_store import DraftFeatureSample, DraftReplaySample
 
 logger = logging.getLogger(__name__)
@@ -225,7 +226,7 @@ def load_vllm_final_norm(
     }
     norm.load_state_dict(state, strict=True, assign=True)
     norm = norm.to(device="cpu", dtype=dtype).eval().requires_grad_(False)
-    target_num_hidden_layers = getattr(text_config, "num_hidden_layers", None)
+    target_num_hidden_layers = resolve_num_hidden_layers_from_config(text_config)
     if target_num_hidden_layers is not None:
         # Keep the public return type stable while making the already-loaded
         # target depth available to standalone callers that build the capture plan.
@@ -749,12 +750,11 @@ class TargetFeatureReplayer:
             self.model_path,
             trust_remote_code=self.trust_remote_code,
         )
-        self.target_num_hidden_layers = int(
-            getattr(
-                getattr(self.target_config, "text_config", self.target_config),
-                "num_hidden_layers",
-            )
+        self.target_num_hidden_layers = resolve_num_hidden_layers_from_config(
+            self.target_config
         )
+        if self.target_num_hidden_layers is None:
+            raise ValueError("Target config lacks a valid num_hidden_layers")
         model_configs = [
             value
             for value in (

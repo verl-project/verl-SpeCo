@@ -39,6 +39,8 @@ import os
 import shutil
 from typing import Any
 
+from verl_speco.producer.target_config import resolve_num_hidden_layers_from_config
+
 # Transformer hyperparameters copied verbatim from ``transformer_layer_config``.
 _TRANSFORMER_KEYS = (
     "attention_bias",
@@ -131,7 +133,9 @@ def convert_speculators_dflash2_config(
         raise ValueError("speculators DFlash2 config lacks transformer_layer_config")
 
     target_text = target_config.get("text_config") or target_config
-    target_num_hidden_layers = int(target_text["num_hidden_layers"])
+    target_num_hidden_layers = resolve_num_hidden_layers_from_config(target_config)
+    if target_num_hidden_layers is None:
+        raise ValueError("Target config lacks a valid num_hidden_layers")
     target_layer_ids = _target_layer_ids(speculators_config)
     if max(target_layer_ids) >= target_num_hidden_layers:
         raise ValueError(
@@ -158,7 +162,9 @@ def convert_speculators_dflash2_config(
         and rope_parameters.get("rope_theta") is not None
     ):
         converted["rope_theta"] = rope_parameters["rope_theta"]
-    if keep_sliding_window:
+    if keep_sliding_window or target_text.get("model_type") == "glm_loop_text":
+        if speculators_config.get("sliding_window_non_causal") is True:
+            converted["query_relative_sliding_window"] = True
         for key in _SLIDING_WINDOW_KEYS:
             if key in transformer:
                 converted[key] = transformer[key]
@@ -198,6 +204,13 @@ def convert_speculators_dflash2_config(
     dflash_config["target_layer_ids"] = target_layer_ids
     converted["dflash_config"] = dflash_config
     converted["num_target_layers"] = target_num_hidden_layers
+    converted["target_num_hidden_layers"] = target_num_hidden_layers
+    converted["num_context_layers"] = len(target_layer_ids)
+    converted["target_hidden_size"] = int(
+        target_text.get("hidden_size")
+        or speculators_config.get("target_hidden_size")
+        or converted["hidden_size"]
+    )
     return converted
 
 
@@ -253,7 +266,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--keep-sliding-window",
         action="store_true",
-        help="keep the speculators sliding-window attention settings instead of full attention",
+        help="keep the speculators sliding-window attention settings (automatic for GLM Loop)",
     )
     parser.add_argument(
         "--link-weights",

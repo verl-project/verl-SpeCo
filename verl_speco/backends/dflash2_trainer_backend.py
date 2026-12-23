@@ -27,6 +27,7 @@ from verl_speco.backends.dflash_trainer_backend import (
 from verl_speco.data.prepare_policy import resolve_dflash2_block_size
 from verl_speco.models.dflash import resolve_rope_theta
 from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
+from verl_speco.producer.target_config import resolve_num_hidden_layers_from_config
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 
 logger = logging.getLogger(__name__)
@@ -255,8 +256,8 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
                 training_cfg, "dflash2_num_target_layers", "dflash_num_target_layers", 5
             )
         )
-        target_num_hidden_layers = int(
-            getattr(target_text_config, "num_hidden_layers", 36)
+        target_num_hidden_layers = (
+            resolve_num_hidden_layers_from_config(target_text_config) or 36
         )
         mask_token_id_cfg = self._training_value(
             training_cfg, "dflash2_mask_token_id", "dflash_mask_token_id", None

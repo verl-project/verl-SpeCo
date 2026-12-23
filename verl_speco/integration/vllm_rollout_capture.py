@@ -23,6 +23,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from verl_speco.producer.target_config import resolve_num_hidden_layers_from_config
+
 CAPTURE_KEY = "speco_rollout_capture"
 CAPTURE_FLAG = "collect_hidden_states_from_vllm"
 logger = logging.getLogger(__name__)
@@ -243,6 +245,15 @@ def plan_directory(plan: dict[str, Any]) -> Path:
     return capture_root() / sample_id
 
 
+def _capture_text_config(model_config):
+    hf = model_config.hf_config
+    return (
+        getattr(model_config, "hf_text_config", None)
+        or getattr(hf, "text_config", None)
+        or hf
+    )
+
+
 def capture_sampled_rows(
     runner: Any, state: Any, sampler_output: Any, *, selected=None
 ) -> None:
@@ -322,8 +333,9 @@ def capture_sampled_rows(
             )
     dcp_size = int(getattr(parallel, "decode_context_parallel_size", 1))
     dp_size = int(getattr(parallel, "data_parallel_size", 1))
+    text = _capture_text_config(runner.model_config)
     if tp_size > 1 or dcp_size > 1 or dp_size > 1:
-        width = int(runner.model_config.hf_config.hidden_size)
+        width = int(text.hidden_size)
         for hidden in [state.hidden_states, *(state.aux_hidden_states or [])]:
             if hidden.ndim != 2 or hidden.shape[-1] != width:
                 raise RuntimeError(
@@ -343,13 +355,33 @@ def capture_sampled_rows(
     layer_ids = list(layer_ids)
     if len(layer_ids) != len(state.aux_hidden_states):
         raise RuntimeError("Auxiliary layer metadata does not match model outputs")
-    depth = getattr(runner.model_config.hf_config, "num_hidden_layers", None)
-    if depth is None or any(
-        type(layer) is not int or not 0 <= layer < depth for layer in layer_ids
+    depth = resolve_num_hidden_layers_from_config(text)
+    # GLM Loop executes shared decoder layers multiple times. Its last raw
+    # residual is a DFlash context feature, distinct from the normalized
+    # output appended separately for plus_last layouts.
+    glm_dflash = getattr(text, "model_type", None) == "glm_loop_text" and all(
+        plan["layout"] in {"dflash_aux", "dflash_aux_plus_last"}
+        for _, _, plan in selected
+    )
+    max_layer = depth if glm_dflash else (depth or 0) - 1
+    if max_layer is None or any(
+        type(layer) is not int or not 0 <= layer <= max_layer for layer in layer_ids
     ):
         raise ValueError(
-            "Capture aux layers must exclude the pre-norm final-layer output"
+            f"Invalid capture aux layers {layer_ids} for target depth {depth}"
         )
+    for _, _, plan in selected:
+        expected = plan.get("expected_aux_layer_ids")
+        if expected is not None and layer_ids != expected:
+            raise RuntimeError(
+                f"vLLM returned aux layer IDs {layer_ids}, expected {expected}"
+            )
+    if glm_dflash and depth in layer_ids:
+        final = state.aux_hidden_states[layer_ids.index(depth)]
+        if final.data_ptr() == state.hidden_states.data_ptr():
+            raise RuntimeError(
+                "GLM Loop requires a distinct pre-norm final auxiliary output"
+            )
     _export_selected_rows(
         runner, state, sampler_output, selected, layer_ids, export_queue()
     )
@@ -1197,8 +1229,16 @@ def install_runner_capture(*, reference_enabled: bool = False) -> None:
             raise ValueError(
                 "vLLM capture requires sync scheduling and no prefix cache"
             )
-        if self.device.type != "cuda" or self.supports_mm_inputs:
-            raise ValueError("vLLM capture requires CUDA and a text-only target")
+        # GLM Loop has a vision tower even for text-only prompts. The frontend
+        # still rejects image, video and audio inputs before scheduling.
+        if self.device.type != "cuda" or (
+            self.supports_mm_inputs
+            and getattr(_capture_text_config(config.model_config), "model_type", None)
+            != "glm_loop_text"
+        ):
+            raise ValueError(
+                "vLLM capture requires CUDA and a text-only target or GLM Loop"
+            )
         if not self.use_aux_hidden_state_outputs:
             raise ValueError("vLLM capture requires an auxiliary-hidden-state drafter")
 
@@ -1697,6 +1737,10 @@ async def generate_with_capture(
     plan["layout"] = resolve_drafter_hidden_states_layout(
         drafter["speculative_algorithm"], training
     )
+    if str(drafter["speculative_algorithm"]).lower() == "dflash2":
+        decoder_ids = training.get("dflash2_target_layer_ids")
+        if decoder_ids is not None:
+            plan["expected_aux_layer_ids"] = [int(i) + 1 for i in decoder_ids]
     directory = plan_directory(plan)
     extra = dict(params.get("extra_args") or {})
     if CAPTURE_KEY in extra:

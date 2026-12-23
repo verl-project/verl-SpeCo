@@ -76,13 +76,16 @@ def _create_dflash_mask_mod(
     block_size: int,
     sliding_window: int | None = None,
     document_ids: torch.Tensor | None = None,
+    query_relative: bool = False,
 ):
     """Create DFlash block attention mask.
 
     A query block can attend to context tokens before its anchor and draft
     tokens inside the same block. Different sampled blocks are isolated. When
     ``sliding_window`` is set, context attention is capped to that many tokens
-    before the anchor. ``document_ids`` additionally isolates packed documents.
+    before the anchor. In speculators query-relative mode the window includes
+    the current query and shifts with its offset in the block.
+    ``document_ids`` additionally isolates packed documents.
     """
 
     _validate_mask_inputs(
@@ -98,7 +101,10 @@ def _create_dflash_mask_mod(
         is_context = kv_idx < ctx_len
         mask_context = is_context & (kv_idx < anchor_pos)
         if sliding_window is not None:
-            mask_context = mask_context & (kv_idx >= anchor_pos - sliding_window)
+            start = anchor_pos - sliding_window
+            if query_relative:
+                start = start + q_idx % block_size + 1
+            mask_context = mask_context & (kv_idx >= start)
         if context_document_ids is not None and ctx_len > 0:
             # document_ids covers the context only; draft keys never read it, so
             # clamp the lookup to keep the draft half of KV in range. Unused
@@ -146,6 +152,7 @@ def _create_dflash_dense_attention_mask(
     block_size: int,
     sliding_window: int | None = None,
     document_ids: torch.Tensor | None = None,
+    query_relative: bool = False,
 ) -> torch.Tensor:
     """Dense equivalent of :func:`_create_dflash_mask_mod` for SDPA devices.
 
@@ -176,9 +183,11 @@ def _create_dflash_dense_attention_mask(
     context_indices = torch.arange(ctx_len, device=device)
     context_allowed = context_indices.view(1, 1, ctx_len) < query_anchors.unsqueeze(-1)
     if sliding_window is not None:
+        start = query_anchors - sliding_window
+        if query_relative:
+            start = start + query_indices % block_size + 1
         context_allowed = context_allowed & (
-            context_indices.view(1, 1, ctx_len)
-            >= (query_anchors - sliding_window).unsqueeze(-1)
+            context_indices.view(1, 1, ctx_len) >= start.unsqueeze(-1)
         )
     if document_ids is not None and ctx_len > 0:
         context_document_ids = document_ids[:, :ctx_len]
@@ -245,6 +254,7 @@ def build_dflash_attention_masks(
     device: torch.device,
     windows: list[int | None],
     document_ids: torch.Tensor | None = None,
+    query_relative: bool = False,
 ):
     """Build the attention masks shared by the DFlash-family training models.
 
@@ -276,6 +286,7 @@ def build_dflash_attention_masks(
                     ctx_len,
                     block_size,
                     sliding_window=window,
+                    query_relative=query_relative,
                     document_ids=document_ids,
                 ),
                 B=bsz,
@@ -291,6 +302,7 @@ def build_dflash_attention_masks(
             ctx_len,
             block_size,
             sliding_window=window,
+            query_relative=query_relative,
             document_ids=document_ids,
         )
         return None, dense_mask

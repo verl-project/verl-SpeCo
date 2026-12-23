@@ -71,6 +71,38 @@ _TARGET_CONFIG = {
 }
 
 
+def test_glm_loop_uses_executed_layers_and_preserves_window() -> None:
+    target = {
+        "text_config": {
+            "model_type": "glm_loop_text",
+            "hidden_size": 6144,
+            "num_hidden_layers": 78,
+            "loop_prelude_layers": 26,
+            "loop_layers": 28,
+            "loop_cycles": 2,
+            "loop_coda_layers": 24,
+        }
+    }
+    draft = _speculators_config(
+        aux_hidden_state_layer_ids=[82, 88, 94, 100, 106],
+        sliding_window_non_causal=True,
+    )
+    result = convert_speculators_dflash2_config(draft, target)
+    assert result["num_target_layers"] == 106
+    assert result["target_num_hidden_layers"] == 106
+    assert result["target_hidden_size"] == 6144
+    assert result["num_context_layers"] == 5
+    assert result["dflash_config"]["target_layer_ids"] == [81, 87, 93, 99, 105]
+    assert result["sliding_window"] == 2048
+    assert result["query_relative_sliding_window"] is True
+    draft["aux_hidden_state_layer_ids"][-1] = 107
+    with pytest.raises(ValueError, match="exceed the target"):
+        convert_speculators_dflash2_config(draft, target)
+    target["text_config"]["loop_layers"] = 29
+    with pytest.raises(ValueError, match="loop layout"):
+        convert_speculators_dflash2_config(draft, target)
+
+
 def test_convert_emits_the_zlab_layout() -> None:
     converted = convert_speculators_dflash2_config(
         _speculators_config(), _TARGET_CONFIG
