@@ -167,6 +167,7 @@ def write_standalone_trainable_snapshot(directory, *, step, tensors, training_pl
 def read_standalone_trainable_snapshot(directory, *, expected_training_plan=None):
     """Validate a trainable export before a caller applies it to a matching model."""
     from safetensors.torch import load_file
+    from verl_speco.trainer.standalone_resume import normalize_standalone_training_plan
 
     directory = Path(directory)
     manifest_path, payload = (
@@ -194,7 +195,8 @@ def read_standalone_trainable_snapshot(directory, *, expected_training_plan=None
         raise ValueError("Invalid trainable snapshot manifest")
     if (
         expected_training_plan is not None
-        and manifest.get("training_plan") != expected_training_plan
+        and normalize_standalone_training_plan(manifest.get("training_plan"))
+        != normalize_standalone_training_plan(expected_training_plan)
     ):
         raise ValueError("Trainable snapshot training identity differs")
     before = payload.stat()

@@ -46,6 +46,42 @@ _HASH_CHUNK_BYTES = 64 * 1024
 _HASH_SAMPLE_COUNT = 6
 
 
+def normalize_standalone_training_plan(plan: Any) -> Any:
+    """Remove the historical startup-only resume setting from a valid recipe."""
+    if not isinstance(plan, dict):
+        return plan
+    recipe = plan.get("recipe")
+    if not isinstance(recipe, dict) or recipe.get("version") != 1:
+        return plan
+    settings = recipe.get("settings")
+    if (
+        not isinstance(settings, dict)
+        or "resume_trainer_state_from_checkpoint" not in settings
+    ):
+        return plan
+
+    # Validate the original digest before rewriting a legacy recipe. Preserve
+    # every other field so unrelated changes still fail identity checks.
+    encoded = json.dumps(
+        settings, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+    if hashlib.sha256(encoded).hexdigest() != recipe.get("sha256"):
+        return plan
+    settings = dict(settings)
+    del settings["resume_trainer_state_from_checkpoint"]
+    encoded = json.dumps(
+        settings, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+    return {
+        **plan,
+        "recipe": {
+            **recipe,
+            "settings": settings,
+            "sha256": hashlib.sha256(encoded).hexdigest(),
+        },
+    }
+
+
 def producer_data_recipe(config: Mapping[str, Any]) -> dict[str, Any]:
     """Capture Producer settings that alter selected tokens or sample admission."""
     defaults = {
@@ -591,6 +627,14 @@ def parse_bool_setting(value: Any, *, default: bool) -> bool:
     raise ValueError(f"Expected a boolean setting, got {value!r}")
 
 
+def resolve_resume_trainer_state(training_cfg: Mapping[str, Any]) -> bool:
+    """Resolve the current resume option, falling back only for an actual null."""
+    setting = training_cfg.get("resume_trainer_state_from_checkpoint")
+    if setting is None:
+        setting = training_cfg.get("resume_lr_scheduler_from_checkpoint", True)
+    return parse_bool_setting(setting, default=False)
+
+
 def save_standalone_resume(
     checkpoint_path: str | os.PathLike[str],
     consumed_sequence_nos: Iterable[int] | torch.Tensor,
@@ -968,7 +1012,9 @@ __all__ = [
     "RESUME_METADATA_NAME",
     "build_input_fingerprint",
     "load_standalone_resume",
+    "normalize_standalone_training_plan",
     "parse_bool_setting",
+    "resolve_resume_trainer_state",
     "save_standalone_resume",
     "validate_standalone_loader_config",
 ]

@@ -76,7 +76,8 @@ from verl_speco.trainer.standalone_resume import (
     input_content_identity,
     model_cache_content_sha256,
     load_standalone_resume,
-    parse_bool_setting,
+    normalize_standalone_training_plan,
+    resolve_resume_trainer_state,
     save_standalone_resume,
     validate_input_identity,
     validate_standalone_loader_config,
@@ -134,6 +135,30 @@ def _require_matching_rank_records(local, world_size, message):
     records = _gather_rank_records(local, world_size)
     if any(record.get("error") or record != records[0] for record in records):
         raise ValueError(f"{message}: {records}")
+
+
+async def _activate_standalone_across_ranks(trainer, world_size):
+    """Make every rank agree on activation before starting another collective."""
+    try:
+        activated = await trainer.activate_training_model()
+        error = (
+            getattr(trainer, "last_activation_error", None) if not activated else None
+        )
+    except Exception as exc:
+        activated = False
+        error = {"type": type(exc).__name__, "message": str(exc)}
+    records = _gather_rank_records(
+        {"activated": bool(activated), "error": error}, world_size
+    )
+    failed = {
+        rank: record["error"]
+        for rank, record in enumerate(records)
+        if not record["activated"]
+    }
+    if failed:
+        raise RuntimeError(
+            f"Failed to activate standalone drafter trainer across ranks: {failed}"
+        )
 
 
 def _verify_rollback_checkpoint_across_ranks(
@@ -432,7 +457,6 @@ def _standalone_recipe(
         "preserve_prompt_hidden_states",
         "max_seq_len",
         "hidden_state_clip_value",
-        "resume_trainer_state_from_checkpoint",
         "logits_topk",
         "logits_sparse_min_intersection",
         "logits_sparse_min_mass",
@@ -592,11 +616,13 @@ def _standalone_recipe_across_ranks(
         recipe = _standalone_recipe(
             training_cfg, target_model_path, algorithm=algorithm
         )
+        resume_enabled = _standalone_resume_enabled(training_cfg)
     except Exception as exc:  # All ranks must reach the same startup collective.
         error = f"{type(exc).__name__}: {exc}"
     local = {
         "error": error,
         "sha256": recipe["sha256"] if recipe else None,
+        "resume_enabled": resume_enabled if error is None else None,
         "snapshot_interval": snapshot_interval if error is None else None,
         "snapshot_max_bytes": snapshot_max_bytes if error is None else None,
         "snapshot_init": snapshot_init if error is None else None,
@@ -628,7 +654,7 @@ def _validate_resume_training_plan(metadata, training_plan: dict[str, Any]) -> N
         return
     # Validate the saved step format before activation, when the actual step is unknown.
     int(metadata.get("optimizer_step", -1))
-    saved_plan = metadata.get("training_plan")
+    saved_plan = normalize_standalone_training_plan(metadata.get("training_plan"))
     if (
         isinstance(saved_plan, dict)
         and "tail_policy" not in saved_plan
@@ -1332,11 +1358,7 @@ async def _run_standalone_draft_training_async(
             rank,
             drafter_cfg.speculative_algorithm,
         )
-        activated = await trainer.activate_training_model()
-        if not activated:
-            raise RuntimeError(
-                f"Failed to activate standalone drafter trainer on rank={rank}"
-            )
+        await _activate_standalone_across_ranks(trainer, world_size)
         logger.info(
             "[standalone rank=%s] drafter model activated elapsed=%.3fs",
             rank,
@@ -3237,13 +3259,7 @@ def _standalone_resume_enabled(training_cfg: Any) -> bool:
     weights-only initialization must not skip batches from the saved cursor.
     """
 
-    resume_setting = training_cfg.get("resume_trainer_state_from_checkpoint", None)
-    if resume_setting is None:
-        resume_setting = training_cfg.get("resume_lr_scheduler_from_checkpoint", True)
-    if resume_setting is None:
-        # Match base_trainer's bool(None) for an explicit null fallback.
-        return False
-    return parse_bool_setting(resume_setting, default=True)
+    return resolve_resume_trainer_state(training_cfg)
 
 
 def _resolve_input_fingerprint(path: str | None, *, rank: int) -> dict[str, Any] | None:

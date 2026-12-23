@@ -1853,16 +1853,57 @@ def test_resume_rank_consensus_reports_failed_or_different_progress(monkeypatch)
 
 @pytest.mark.parametrize("field,value", [("lr", 0.02), ("weight_decay", 0.05)])
 def test_file_store_resume_rejects_recipe_changes_before_activation(monkeypatch, field, value):
+    _check_file_store_resume_startup(monkeypatch, field, value)
+
+
+def test_file_store_resume_after_weights_only_initialization(monkeypatch):
+    _check_file_store_resume_startup(monkeypatch, "resume_trainer_state_from_checkpoint", True)
+
+
+def test_file_store_resume_rejects_remote_activation_failure(monkeypatch):
+    _check_file_store_resume_startup(monkeypatch, "activation_failure", True)
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_local_activation_failure_is_reported_before_raising(monkeypatch, raises):
+    from contextlib import closing
+    from verl_speco.trainer import draft_training_loop as loop
+
+    class Trainer:
+        async def activate_training_model(self):
+            if raises:
+                raise RuntimeError("scheduler mismatch")
+            self.last_activation_error = {"type": "RuntimeError", "message": "scheduler mismatch"}
+            return False
+
+    def gather(local, world_size):
+        assert world_size == 2
+        assert local == {"activated": False, "error": {"type": "RuntimeError", "message": "scheduler mismatch"}}
+        return [local, {"activated": True, "error": None}]
+
+    monkeypatch.setattr(loop, "_gather_rank_records", gather)
+    activation = loop._activate_standalone_across_ranks(Trainer(), 2)
+    with closing(activation), pytest.raises(RuntimeError, match="scheduler mismatch"):
+        activation.send(None)
+
+
+def _check_file_store_resume_startup(monkeypatch, field, value, *, rank=0, real_group=False):
     from contextlib import closing
 
+    import verl_speco.trainer.base_trainer as base
     import verl_speco.trainer.draft_training_loop as loop
+    from verl_speco.backends.lr_scheduler import build_drafter_lr_scheduler
 
     initial_training = {
         "lr": 0.01,
         "weight_decay": 0.01,
         "feature_store": {"type": "torch_shard", "path": "features"},
         "mode": "offline",
+        "resume_trainer_state_from_checkpoint": field != "resume_trainer_state_from_checkpoint",
     }
+    current_training = dict(initial_training)
+    if field not in {"activation_failure", "scheduler_failure"}:
+        current_training[field] = value
     config = OmegaConf.create({
         "speco": {"draft_training": {}},
         "actor_rollout_ref": {
@@ -1870,25 +1911,64 @@ def test_file_store_resume_rejects_recipe_changes_before_activation(monkeypatch,
             "rollout": {"drafter": {
                 "model_path": "checkpoint",
                 "speculative_algorithm": "EAGLE3",
-                "training": {**initial_training, field: value},
+                "training": current_training,
             }},
         },
     })
     trainer = None
     fingerprint = {"sha256": "fingerprint"}
+    progress = {"epoch": 1, "batch_index": 5, "read_errors_exact": True}
+    cleaned = []
 
-    class Trainer:
+    class DataLoaderReached(Exception):
+        pass
+
+    class Trainer(DrafterBaseTrainer):
         runtime_device = torch.device("cpu")
 
         def __init__(self, **kwargs):
             nonlocal trainer
             trainer = self
+            if field == "scheduler_failure":
+                self.backend = SimpleNamespace(setup_scheduler=build_drafter_lr_scheduler)
+                self._training_active = False
+                self.model = self.optimizer = None
+                self.is_offload_param = self.is_offload_optimizer = False
 
         async def activate_training_model(self):
-            pytest.fail("Recipe mismatch must be rejected before activation")
+            if field in {"lr", "weight_decay"}:
+                pytest.fail("Recipe mismatch must be rejected before activation")
+            if field == "scheduler_failure":
+                return await super().activate_training_model()
+            self.optimizer_steps_total = 3
+            return True
+
+        def _build_draft_model(self):
+            self.model = torch.nn.Linear(2, 2)
+            self.optimizer = torch.optim.SGD(self.model.parameters(), lr=0.01,
+                                             foreach=False, fused=False)
+            self.optimizer_steps_total = 3
+            self.lr_scheduler = self._build_resumed_lr_scheduler(
+                {"lr_scheduler_type": "linear", "lr_decay_steps": 10,
+                 "_resume_optimizer_steps": self.optimizer_steps_total},
+                {"last_epoch": 4 if rank == 0 else 3},
+            )
+
+        def _apply_pending_target_lm_head_weight(self):
+            return False
+
+        def _optimizer_state_on_runtime_device(self):
+            return True
+
+        def _move_target_lm_head(self, device):
+            return False
+
+        def _log_training_memory(self, stage):
+            pass
 
         async def cleanup_training(self, *, clear_data):
             assert clear_data
+            cleaned.append(rank)
 
     def load(path, *, input_path, current_fingerprint):
         assert path == "checkpoint"
@@ -1898,11 +1978,33 @@ def test_file_store_resume_rejects_recipe_changes_before_activation(monkeypatch,
             **trainer._standalone_training_plan,
             "recipe": loop._standalone_recipe(initial_training, "target"),
         }
-        return set(), {"optimizer_step": 3, "training_plan": saved_plan}
+        return set(), {"optimizer_step": 3, "training_plan": saved_plan, "data_progress": progress}
 
-    monkeypatch.setattr(loop, "_init_distributed", lambda: (0, 0, 1))
-    monkeypatch.setattr(loop.dist, "is_initialized", lambda: False)
+    def gather(local, world_size):
+        if "activated" in local and field == "activation_failure":
+            return [local, {"activated": False, "error": {"message": "injected scheduler mismatch"}}]
+        if "activated" in local and field == "scheduler_failure":
+            if rank == 0:
+                return [local, {"activated": True, "error": None}]
+            return [{"activated": False, "error": {"type": "RuntimeError",
+                    "message": "Drafter checkpoint lr_scheduler.last_epoch does not match optimizer_steps_total: scheduler=4 expected=3"}}, local]
+        return [local]
+
+    def build_loader(store, loader_config, *, rank, data_progress):
+        assert field == "resume_trainer_state_from_checkpoint"
+        assert trainer.optimizer_steps_total == 3
+        assert data_progress == progress
+        raise DataLoaderReached()
+
+    world_size = 2 if field == "scheduler_failure" else 1
+    monkeypatch.setattr(loop, "_init_distributed", lambda: (rank, rank, world_size))
+    if not real_group:
+        monkeypatch.setattr(loop.dist, "is_initialized", lambda: False)
+        monkeypatch.setattr(loop, "_sync_standalone_export_error", lambda *args, **kwargs: False)
+        monkeypatch.setattr(loop, "_gather_rank_records", gather)
+        monkeypatch.setattr(loop, "_validate_checkpoint_retention_across_ranks", lambda *args, **kwargs: None)
     monkeypatch.setattr(loop, "get_device_name", lambda: "cpu")
+    monkeypatch.setattr(base, "device_name", "cpu")
     for name in (
         "_verify_live_trainer_topology",
         "_verify_rollback_checkpoint_across_ranks",
@@ -1916,14 +2018,97 @@ def test_file_store_resume_rejects_recipe_changes_before_activation(monkeypatch,
         monkeypatch.setattr(loop, name, lambda *args, **kwargs: None)
     monkeypatch.setattr(loop, "_build_backend", lambda _: SimpleNamespace())
     monkeypatch.setattr(loop, "_build_standalone_tracking", lambda *args, **kwargs: [])
-    monkeypatch.setattr(loop, "_sync_standalone_export_error", lambda *args, **kwargs: False)
     monkeypatch.setattr(loop, "_resolve_input_fingerprint", lambda *args, **kwargs: fingerprint)
     monkeypatch.setattr(loop, "DrafterBaseTrainer", Trainer)
     monkeypatch.setattr(loop, "load_standalone_resume", load)
+    monkeypatch.setattr(loop, "build_feature_store_from_config", lambda *args, **kwargs: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(loop, "_build_file_feature_data_loader", build_loader)
 
     startup = loop._run_standalone_draft_training_async(config)
-    with closing(startup), pytest.raises(ValueError, match="Standalone resume training plan changed"):
-        startup.send(None)
+    with closing(startup):
+        if field == "resume_trainer_state_from_checkpoint":
+            with pytest.raises(DataLoaderReached):
+                startup.send(None)
+        elif field == "activation_failure":
+            with pytest.raises(RuntimeError, match="injected scheduler mismatch"):
+                startup.send(None)
+        elif field == "scheduler_failure":
+            with pytest.raises(RuntimeError, match="last_epoch does not match") as error:
+                startup.send(None)
+            assert cleaned == [rank]
+            assert (trainer.last_activation_error is not None) == (rank == 0)
+            assert not loop.dist.is_initialized()
+            return str(error.value)
+        else:
+            with pytest.raises(ValueError, match="Standalone resume training plan changed"):
+                startup.send(None)
+
+
+def _activation_consensus_gloo_worker(rank, port, failure, results):
+    import asyncio
+    import torch.distributed as dist
+    from verl_speco.trainer.draft_training_loop import _activate_standalone_across_ranks
+
+    class Trainer:
+        async def activate_training_model(self):
+            if rank == 0 and failure:
+                self.last_activation_error = {"type": "RuntimeError", "message": "scheduler mismatch"}
+                return False
+            return True
+
+    with gloo_process_group(rank, f"tcp://127.0.0.1:{port}", timeout=10):
+        try:
+            asyncio.run(_activate_standalone_across_ranks(Trainer(), 2))
+            error = None
+        except RuntimeError as exc:
+            error = str(exc)
+        # Both ranks must agree before entering cleanup's reduction.
+        cleanup = torch.tensor(1)
+        dist.all_reduce(cleanup)
+        results.put((rank, error, cleanup.item()))
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_activation_consensus_real_two_rank(failure):
+    rows = collect_gloo_workers(_activation_consensus_gloo_worker,
+                                lambda rank, port, results: (rank, port, failure, results))
+    assert all(count == 2 for _, _, count in rows)
+    if failure:
+        assert rows[0][1] == rows[1][1] and "scheduler mismatch" in rows[0][1]
+    else:
+        assert all(error is None for _, error, _ in rows)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_scheduler_failure_stops_standalone_startup(monkeypatch, rank):
+    _check_file_store_resume_startup(monkeypatch, "scheduler_failure", True, rank=rank)
+
+
+def _standalone_scheduler_failure_gloo_worker(rank, port, results):
+    from datetime import timedelta
+    import torch.distributed as dist
+
+    try:
+        dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}",
+                                rank=rank, world_size=2, timeout=timedelta(seconds=10))
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            error = _check_file_store_resume_startup(
+                monkeypatch, "scheduler_failure", True, rank=rank, real_group=True
+            )
+        results.put((rank, error, True))
+    except BaseException as exc:
+        results.put((rank, f"{type(exc).__name__}: {exc}", False))
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def test_scheduler_failure_cleans_up_real_two_rank_standalone():
+    rows = collect_gloo_workers(_standalone_scheduler_failure_gloo_worker,
+                                lambda rank, port, results: (rank, port, results))
+    assert all(succeeded for _, _, succeeded in rows), rows
+    assert rows[0][1] == rows[1][1]
+    assert "last_epoch does not match" in rows[0][1]
 
 
 def test_new_save_waits_for_previous_finalizer_and_surfaces_error():
@@ -2391,6 +2576,18 @@ def test_standalone_resume_enabled_matches_trainer_setting() -> None:
         is True
     )
     assert _standalone_resume_enabled({"resume_trainer_state_from_checkpoint": 0}) is False
+    for setting in ("", "null", "none", " NONE "):
+        assert _standalone_resume_enabled({
+            "resume_trainer_state_from_checkpoint": setting,
+            "resume_lr_scheduler_from_checkpoint": True,
+        }) is False
+        assert _standalone_resume_enabled({"resume_lr_scheduler_from_checkpoint": setting}) is False
+    assert _standalone_resume_enabled({"resume_trainer_state_from_checkpoint": None}) is True
+    assert _standalone_resume_enabled({
+        "resume_trainer_state_from_checkpoint": None,
+        "resume_lr_scheduler_from_checkpoint": False,
+    }) is False
+    assert _standalone_resume_enabled({"resume_lr_scheduler_from_checkpoint": None}) is False
     with pytest.raises(ValueError, match="boolean setting"):
         _standalone_resume_enabled(
             {"resume_trainer_state_from_checkpoint": "not-a-bool"}

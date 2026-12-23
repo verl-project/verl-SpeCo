@@ -753,6 +753,71 @@ def test_resume_binds_optimizer_step_and_training_plan(tmp_path):
     _validate_resume_training_plan(metadata, plan)  # legacy sidecar
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_resume_switch_can_change_after_saving_checkpoint(tmp_path, legacy):
+    import hashlib
+    from verl_speco.trainer.draft_training_loop import (
+        _load_resume_across_ranks, _standalone_recipe, _validate_resume_optimizer_step,
+    )
+    from verl_speco.trainer.checkpoint import (
+        read_standalone_trainable_snapshot, write_standalone_trainable_snapshot,
+    )
+
+    initial = {"lr": 0.01, "resume_trainer_state_from_checkpoint": False}
+    current = {**initial, "resume_trainer_state_from_checkpoint": True}
+    saved = _standalone_recipe(initial, None)
+    recipe = _standalone_recipe(current, None)
+    assert saved == recipe
+    if legacy:
+        settings = {**saved["settings"], "resume_trainer_state_from_checkpoint": False}
+        encoded = json.dumps(settings, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        saved = {**saved, "settings": settings, "sha256": hashlib.sha256(encoded).hexdigest()}
+
+    source = tmp_path / "input.jsonl"
+    source.write_text("{}\n", encoding="utf-8")
+    checkpoint = tmp_path / "checkpoint"
+    progress = {"epoch": 1, "batch_index": 5, "read_errors_exact": True}
+    plan = {"world_size": 1, "recipe": recipe}
+    saved_plan = {**plan, "recipe": saved}
+    save_standalone_resume(checkpoint, [1, 2], optimizer_step=3, input_path=source,
+                           training_plan=saved_plan, data_progress=progress)
+    consumed, metadata = _load_resume_across_ranks(checkpoint, source, plan, 1)
+    assert consumed == {1, 2}
+    assert metadata["data_progress"] == progress
+    _validate_resume_optimizer_step(metadata, 3, require_sidecar=True)
+    with pytest.raises(ValueError, match="training plan changed"):
+        _load_resume_across_ranks(checkpoint, source, {**plan, "recipe": _standalone_recipe({**current, "lr": 0.02}, None)}, 1)
+
+    snapshot = write_standalone_trainable_snapshot(tmp_path / "snapshot", step=3,
+                                                   tensors={"weight": torch.ones(1)}, training_plan=saved_plan)
+    read_standalone_trainable_snapshot(snapshot, expected_training_plan=plan)
+    if legacy:
+        # A corrupted historical hash must not be made valid by normalization.
+        from verl_speco.trainer.draft_training_loop import _validate_resume_training_plan
+        invalid_plan = {**saved_plan, "recipe": {**saved, "sha256": "0" * 64}}
+        with pytest.raises(ValueError, match="training plan changed"):
+            _validate_resume_training_plan({"optimizer_step": 3, "training_plan": invalid_plan}, plan)
+
+
+@pytest.mark.parametrize("setting", [
+    False, "", "null", "none",
+    {"resume_lr_scheduler_from_checkpoint": False},
+    {"resume_lr_scheduler_from_checkpoint": "null"},
+    {"resume_lr_scheduler_from_checkpoint": None},
+])
+def test_resume_switch_must_agree_across_ranks(monkeypatch, setting):
+    import verl_speco.trainer.draft_training_loop as loop
+
+    training = setting if isinstance(setting, dict) else {"resume_trainer_state_from_checkpoint": setting}
+    monkeypatch.setattr(loop.dist, "is_initialized", lambda: True)
+    def gather(out, local):
+        assert local["resume_enabled"] is False
+        out[:] = [local, {**local, "resume_enabled": True}]
+    monkeypatch.setattr(loop.dist, "all_gather_object", gather)
+    with pytest.raises(ValueError, match="recipe differs or failed across ranks"):
+        loop._standalone_recipe_across_ranks(training, None, 2)
+
+
 def test_resume_requires_same_deterministic_publication_mode(tmp_path):
     from verl_speco.standalone_tq_producer import _assert_resume_shuffle_alignment
     source = tmp_path / "input.jsonl"

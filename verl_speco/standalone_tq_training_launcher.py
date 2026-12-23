@@ -72,12 +72,6 @@ def load_standalone_resume(*args, **kwargs):
     return load(*args, **kwargs)
 
 
-def parse_bool_setting(*args, **kwargs):
-    from verl_speco.trainer.standalone_resume import parse_bool_setting as parse
-
-    return parse(*args, **kwargs)
-
-
 logger = logging.getLogger(__name__)
 
 _MODEL_PATH_KEY = "actor_rollout_ref.model.path"
@@ -319,20 +313,18 @@ def _strip_quotes(value: str) -> str:
     return value
 
 
-def _override_bool(value: str | None, *, default: bool) -> bool:
-    if value is None:
-        return default
-    return parse_bool_setting(_strip_quotes(value), default=default)
-
-
 @lru_cache(maxsize=1)
-def _default_resume_enabled() -> bool:
+def _default_resume_settings() -> dict[str, Any]:
     node: Any = OmegaConf.load(_PRODUCER_CONFIG_PATH)
     training = node["actor_rollout_ref"]["rollout"]["drafter"]["training"]
-    value = training.get("resume_trainer_state_from_checkpoint", None)
-    if value is None:
-        value = training.get("resume_lr_scheduler_from_checkpoint", True)
-    return bool(value)
+    return {
+        key: training[key]
+        for key in (
+            "resume_trainer_state_from_checkpoint",
+            "resume_lr_scheduler_from_checkpoint",
+        )
+        if key in training
+    }
 
 
 def _standalone_resume_enabled_from_args(training_args: Sequence[str]) -> bool:
@@ -344,12 +336,25 @@ def _standalone_resume_enabled_from_args(training_args: Sequence[str]) -> bool:
     explicitly as an override; the resolved value is forwarded to the Consumer.
     """
 
-    raw = _find_override(training_args, _RESUME_TRAINER_STATE_KEY, normalize_key=True)
-    if raw is None or _strip_quotes(raw).strip().lower() in {"", "null", "none"}:
-        raw = _find_override(
-            training_args, _RESUME_LR_SCHEDULER_KEY, normalize_key=True
-        )
-    return _override_bool(raw, default=_default_resume_enabled())
+    from hydra.core.override_parser.overrides_parser import OverridesParser
+    from verl_speco.trainer.standalone_resume import resolve_resume_trainer_state
+
+    settings = dict(_default_resume_settings())
+    trainer_override = _find_override(training_args, _RESUME_TRAINER_STATE_KEY)
+    scheduler_override = _find_override(training_args, _RESUME_LR_SCHEDULER_KEY)
+    parser = OverridesParser.create()
+    if scheduler_override is not None:
+        settings["resume_lr_scheduler_from_checkpoint"] = parser.parse_override(
+            f"resume={scheduler_override}"
+        ).value()
+        # Preserve the launcher's support for an explicit legacy override.
+        if trainer_override is None:
+            settings["resume_trainer_state_from_checkpoint"] = None
+    if trainer_override is not None:
+        settings["resume_trainer_state_from_checkpoint"] = parser.parse_override(
+            f"resume={trainer_override}"
+        ).value()
+    return resolve_resume_trainer_state(settings)
 
 
 def _single_train_file(value: str | None) -> str:

@@ -56,7 +56,7 @@ from verl.utils.ulysses import (
 from verl_speco.trainer.checkpoint import release_checkpoint_host_memory
 from verl_speco.utils.device import current_stream_sync, is_accelerator_device
 from verl_speco.trainer.feature_store import DraftFeatureSample
-from verl_speco.trainer.standalone_resume import parse_bool_setting
+from verl_speco.trainer.standalone_resume import resolve_resume_trainer_state
 from verl_speco.integration.oldlogprob_layer_ids import (
     resolve_drafter_hidden_states_layout,
 )
@@ -281,12 +281,49 @@ def _clip_dtensor_grad_norm_(
     return total_norm
 
 
-def _legacy_optimizer_load_planner():
+def _optimizer_load_planner(*, load_ddp_state=False, validate_groups=False):
+    """Prepare checkpoint-backed optimizer state and optional group validation."""
     from torch.distributed.checkpoint.default_planner import (
         DefaultLoadPlanner,
     )
+    from torch.distributed.checkpoint.metadata import (
+        BytesStorageMetadata,
+        TensorStorageMetadata,
+    )
+    from torch.distributed.checkpoint._traverse import set_element
 
-    class LegacyOptimizerLoadPlanner(DefaultLoadPlanner):
+    class OptimizerLoadPlanner(DefaultLoadPlanner):
+        def set_up_planner(self, state_dict, metadata=None, is_coordinator=False):
+            if load_ddp_state:
+                if metadata is None or not metadata.planner_data:
+                    raise ValueError(
+                        "DDP drafter optimizer checkpoint is missing DCP planner_data"
+                    )
+                # DDP optimizers allocate moments lazily. The fresh optimizer's
+                # state_dict has no destinations for saved moment tensors, so
+                # the default DCP planner would silently skip them.
+                state_dict["optimizer"]["state"] = {}
+                for key, storage in metadata.state_dict_metadata.items():
+                    if key != "optimizer.state" and not key.startswith(
+                        "optimizer.state."
+                    ):
+                        continue
+                    path = metadata.planner_data.get(key)
+                    if not path or tuple(path[:2]) != ("optimizer", "state"):
+                        raise ValueError(f"Invalid DDP optimizer state path for {key}")
+                    if isinstance(storage, TensorStorageMetadata):
+                        value = torch.empty(
+                            storage.size, dtype=storage.properties.dtype, device="cpu"
+                        )
+                    elif isinstance(storage, BytesStorageMetadata):
+                        value = None
+                    else:
+                        raise ValueError(
+                            f"Unsupported DDP optimizer state storage for {key}"
+                        )
+                    set_element(state_dict, tuple(path), value)
+            super().set_up_planner(state_dict, metadata, is_coordinator)
+
         def create_local_plan(self):
             def group_schema(mappings):
                 groups = {}
@@ -300,6 +337,8 @@ def _legacy_optimizer_load_planner():
                             fields.add(path[3])
                 return groups
 
+            if not validate_groups:
+                return super().create_local_plan()
             if not self.metadata.planner_data:
                 raise ValueError(
                     "Legacy drafter optimizer checkpoint is missing DCP planner_data; "
@@ -312,11 +351,11 @@ def _legacy_optimizer_load_planner():
                 )
             return super().create_local_plan()
 
-    return LegacyOptimizerLoadPlanner()
+    return OptimizerLoadPlanner()
 
 
 class _DrafterOptimizerState:
-    """DCP Stateful adapter for FSDP1/FSDP2 optimizer state dicts."""
+    """DCP Stateful adapter for DDP and FSDP optimizer state dicts."""
 
     def __init__(self, model, optimizer, process_group=None, *, validate_groups=False):
         self.model = model
@@ -383,7 +422,18 @@ class _DrafterOptimizerState:
                     "the current optimizer"
                 )
         if self._is_ddp():
-            self.optimizer.load_state_dict(state_dict)
+            # DCP's nested planner records dictionary keys as strings, but
+            # Optimizer.load_state_dict maps parameter state by its saved IDs.
+            param_ids = {
+                str(param_id): param_id
+                for group in state_dict["param_groups"]
+                for param_id in group["params"]
+            }
+            state = {
+                param_ids.get(key, key): value
+                for key, value in state_dict["state"].items()
+            }
+            self.optimizer.load_state_dict({**state_dict, "state": state})
             return
         if isinstance(self.model, FSDP) and self.process_group is not None:
             from torch.distributed.fsdp import (
@@ -2262,18 +2312,7 @@ class DrafterBaseTrainer:
 
         resume_metadata = {}
         resume_state = {}
-        resume_setting = drafter_train_config.get(
-            "resume_trainer_state_from_checkpoint", None
-        )
-        if resume_setting is None:
-            resume_setting = drafter_train_config.get(
-                "resume_lr_scheduler_from_checkpoint", True
-            )
-        resume_enabled = (
-            False
-            if resume_setting is None
-            else parse_bool_setting(resume_setting, default=False)
-        )
+        resume_enabled = resolve_resume_trainer_state(drafter_train_config)
         spec_model_path = self.config.rollout.drafter.get("model_path")
         if resume_enabled:
             from verl_speco.trainer.checkpoint import (
@@ -3181,21 +3220,24 @@ class DrafterBaseTrainer:
                     process_group=self._checkpoint_process_group(),
                 )
 
+            optimizer_state = _DrafterOptimizerState(
+                self.model,
+                self.optimizer,
+                self._checkpoint_process_group()
+                if self._use_replica_local_bubble_group()
+                else None,
+                validate_groups=self._legacy_standalone_optimizer_resume,
+            )
             optimizer_load_kwargs = {}
-            if self._legacy_standalone_optimizer_resume:
-                optimizer_load_kwargs["planner"] = _legacy_optimizer_load_planner()
+            ddp_optimizer = optimizer_state._is_ddp()
+            if ddp_optimizer or self._legacy_standalone_optimizer_resume:
+                optimizer_load_kwargs["planner"] = _optimizer_load_planner(
+                    load_ddp_state=ddp_optimizer,
+                    validate_groups=self._legacy_standalone_optimizer_resume,
+                )
 
             dcp.load(
-                {
-                    "optimizer": _DrafterOptimizerState(
-                        self.model,
-                        self.optimizer,
-                        self._checkpoint_process_group()
-                        if self._use_replica_local_bubble_group()
-                        else None,
-                        validate_groups=self._legacy_standalone_optimizer_resume,
-                    )
-                },
+                {"optimizer": optimizer_state},
                 checkpoint_id=optimizer_path,
                 process_group=self._checkpoint_process_group(),
                 **optimizer_load_kwargs,
