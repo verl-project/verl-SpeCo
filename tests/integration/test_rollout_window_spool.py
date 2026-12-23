@@ -3,6 +3,7 @@
 """Exercise node affinity and multi-return publication on a local Ray cluster."""
 
 import os
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -141,8 +142,15 @@ def test_ray_spool_publish_and_cleanup(ray_spool, tmp_path, monkeypatch):
         _check_node_counters(spool, tmp_path)
 
     ray.kill(spool.stores[0])
-    with pytest.raises(ray.exceptions.RayActorError):
-        spool.index([1], [session])
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            spool.index([1], [session])
+        except ray.exceptions.RayActorError:
+            break
+        if time.monotonic() >= deadline:
+            pytest.fail("Killed actor remained available for 10 seconds")
+        time.sleep(0.05)
 
 
 def _check_node_counters(spool, tmp_path):

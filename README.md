@@ -96,7 +96,10 @@ For two-node Uni-Agent training on Ascend, see the [V1 rollout window prefetch r
 | Verification-Aware Training | [DFlash](examples/run_qwen3-8b-vat_drafter_dflash_vllm.sh) · [DSpark](examples/run_qwen3-8b-vat_drafter_dspark_vllm.sh) | v0.2.1 |
 | SpecOPD | [DSpark on Ascend with synchronous V1 and vLLM MRV2](examples/run_qwen3-8b-specopd_drafter_dspark_vllm_npu.sh) | `main` after v0.2.1 |
 
-SpecOPD distills from full drafter proposals during online co-training.
+SpecOPD distills from full drafter proposals during online co-training. It
+requires the verl 0.9 synchronous V1 trainer with DSpark on vLLM; see the
+[SpecOPD guide](docs/usage.md#specopd) for configuration, mixed anchors,
+metrics, and limitations.
 
 ### Standalone Drafter Training
 

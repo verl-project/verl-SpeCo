@@ -639,6 +639,7 @@ class DrafterBaseTrainer:
     _standalone_retention_delete: bool
     _standalone_retention_run_id: str
     _standalone_retention_protected: tuple[str, ...]
+    _standalone_checkpoint_epoch: int | None
     _standalone_checkpoint_timeout: float
     _standalone_checkpoint_directory_lease: "StandaloneCheckpointDirectoryLease"
     _standalone_input_identity: dict[str, Any] | None
@@ -853,9 +854,8 @@ class DrafterBaseTrainer:
         self._last_optimizer_valid_tokens = 0
         self._frozen_param_names = {"model.embed_tokens.weight"}
 
-        # Ulysses Sequence Parallelism configuration. EAGLE3 can slice
-        # token-wise training tensors by the rollout TP size, but DFlash anchor
-        # sampling needs full local sequences and does not implement SP loss yet.
+        # Slicing by rollout TP is only valid for backends that can exchange
+        # context during attention and align supervision across shard boundaries.
         rollout_tp_size = int(self.config.rollout.get("tensor_model_parallel_size", 1))
         if self._is_block_drafter_backend():
             self.ulysses_sequence_parallel_size = 1
@@ -3062,6 +3062,9 @@ class DrafterBaseTrainer:
         )
 
         save_kwargs = self._infer_pretrained_save_kwargs()
+        from verl_speco.trainer.checkpoint import checkpoint_epoch_from_name
+
+        checkpoint_epoch = checkpoint_epoch_from_name(checkpoint_path)
         metadata_path = os.path.join(checkpoint_path, "metadata.json")
         buffer_state = self._speco_checkpoint_buffer_state()
         buffer_state_file = "buffer_state.pt" if buffer_state is not None else None
@@ -3099,6 +3102,11 @@ class DrafterBaseTrainer:
                 self._atomic_json_dump(
                     {
                         "step": step,
+                        **(
+                            {"epoch": checkpoint_epoch}
+                            if checkpoint_epoch is not None
+                            else {}
+                        ),
                         "format": "pretrained_drafter_checkpoint",
                         "serialization": "pytorch",
                         "complete": not defer_completion,
@@ -3173,7 +3181,14 @@ class DrafterBaseTrainer:
         if not self.checkpoint_dir:
             return None
 
-        checkpoint_path = os.path.join(self.checkpoint_dir, f"draft_step_{step}")
+        from verl_speco.trainer.checkpoint import standalone_checkpoint_name
+
+        checkpoint_path = os.path.join(
+            self.checkpoint_dir,
+            standalone_checkpoint_name(
+                step, getattr(self, "_standalone_checkpoint_epoch", None)
+            ),
+        )
         return self._save_pretrained_checkpoint_async(
             checkpoint_path,
             step,
@@ -3208,7 +3223,14 @@ class DrafterBaseTrainer:
             return {"saved": False, "reason": "missing_checkpoint_dir"}
 
         checkpoint_started = time.perf_counter()
-        checkpoint_path = os.path.join(self.checkpoint_dir, f"draft_step_{int(step)}")
+        from verl_speco.trainer.checkpoint import standalone_checkpoint_name
+
+        checkpoint_path = os.path.join(
+            self.checkpoint_dir,
+            standalone_checkpoint_name(
+                step, getattr(self, "_standalone_checkpoint_epoch", None)
+            ),
+        )
         # Expert-parallel ranks each hold a disjoint expert slice; dump every
         # rank's slice before the leader-only export so the drafter can be
         # reconstructed completely offline. A slice failure fails the checkpoint
@@ -5479,11 +5501,47 @@ class DrafterBaseTrainer:
         safe_tensor = torch.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0)
 
         if clip_value is not None:
-            row_abs_max = (
-                safe_tensor.detach().float().abs().flatten(start_dim=2).amax(dim=-1)
-            )
-            bad_rows = bad_rows | (row_abs_max > clip_value)
-            safe_tensor = safe_tensor.clamp(min=-clip_value, max=clip_value)
+            small_tensor_limit = 8 * 1024 * 1024
+            small_feature_width_limit = 4096
+            feature_width = 1
+            for dimension in safe_tensor.shape[2:]:
+                feature_width *= dimension
+            if (
+                safe_tensor.dtype not in (torch.bfloat16, torch.float16)
+                or safe_tensor.numel() <= small_tensor_limit
+                or feature_width < small_feature_width_limit
+            ):
+                # Retain the original implementation for all other dtypes, for
+                # small tensors, and for long rows whose feature width is below
+                # the measured gain region.
+                row_abs_max = (
+                    safe_tensor.detach().float().abs().flatten(start_dim=2).amax(dim=-1)
+                )
+                bad_rows = bad_rows | (row_abs_max > clip_value)
+                safe_tensor = safe_tensor.clamp(min=-clip_value, max=clip_value)
+            else:
+                # Reduce in the input dtype so only per-row extrema are cast
+                # to FP32. BF16/FP16 values are exactly representable in FP32,
+                # so comparing the row extrema is equivalent to the legacy
+                # full-sized FP32 absolute-max scan after invalid values are
+                # replaced by nan_to_num.
+                detached = safe_tensor.detach()
+                reduce_dims = tuple(range(2, detached.dim()))
+                if len(reduce_dims) == 1 or detached.is_contiguous():
+                    row_min, row_max = torch.aminmax(
+                        detached.flatten(start_dim=2), dim=-1
+                    )
+                else:
+                    # Flattening can allocate a full-sized copy when the trailing
+                    # dimensions cannot be represented as a single strided dimension.
+                    row_min = torch.amin(detached, dim=reduce_dims)
+                    row_max = torch.amax(detached, dim=reduce_dims)
+                bad_rows |= (row_min.float() < -clip_value) | (
+                    row_max.float() > clip_value
+                )
+                # nan_to_num allocated this buffer, so clipping cannot modify
+                # the caller's data or an aliased reference payload.
+                safe_tensor.clamp_(min=-clip_value, max=clip_value)
 
         if logger.isEnabledFor(logging.DEBUG):
             dropped_rows = int(bad_rows.detach().sum().cpu().item())

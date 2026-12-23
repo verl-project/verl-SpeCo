@@ -13,6 +13,7 @@
 # limitations under the License.
 import json
 import os
+from collections.abc import Mapping
 
 from typing import Union
 from transformers import AutoModelForCausalLM as AutoModelForCausalLMBase
@@ -24,6 +25,7 @@ from transformers import (
 
 from .dflash import DFlashConfig
 from .eagle.llama_eagle import LlamaForCausalLMEagle3
+from .rope_config import resolve_rope_config, strip_mrope_config
 
 
 _EAGLE3_ARCHITECTURE_ALIASES = {
@@ -174,6 +176,80 @@ class AutoEagle3DraftModel(AutoDraftModel):
     }
 
 
+def resolve_target_text_config(config):
+    """Return the text sub-config for composite VL configs, else *config*."""
+    if isinstance(config, Mapping):
+        text_config = config.get("text_config")
+        if isinstance(text_config, Mapping):
+            return text_config
+        return config
+    get_text_config = getattr(config, "get_text_config", None)
+    if callable(get_text_config):
+        text_config = get_text_config()
+        if text_config is not None and text_config is not config:
+            return text_config
+    text_config = getattr(config, "text_config", None)
+    if text_config is not None and (
+        isinstance(text_config, Mapping) or hasattr(text_config, "to_dict")
+    ):
+        return text_config
+    return config
+
+
+def _config_to_dict(config) -> dict:
+    to_dict = getattr(config, "to_dict", None)
+    if callable(to_dict):
+        return to_dict()
+    if isinstance(config, Mapping):
+        return dict(config)
+    raise TypeError(f"Target config cannot be converted to dict: {type(config)!r}")
+
+
+def _config_value(config, key: str, default=None):
+    if isinstance(config, Mapping):
+        return config.get(key, default)
+    return getattr(config, key, default)
+
+
+def _normalize_eagle3_rope_fields(config: dict) -> dict:
+    """Pre-resolve raw RoPE fields for LlamaConfig across transformers v4/v5.
+
+    Transformers 4.x injects a default top-level ``rope_theta=10000`` when only
+    v5 ``rope_parameters`` are present, and validates nested ``rope_scaling``
+    eagerly. Resolve the raw dict first and write a flat representation both
+    versions accept.
+    """
+
+    strip_mrope_config(config)
+    base, scaling = resolve_rope_config(config)
+    base = float(base)
+    scaling = dict(scaling or {})
+    scaling_type = (
+        scaling.get("rope_type") or scaling.get("type") or scaling.get("scaling_type")
+    )
+    scaling_type = (
+        str(scaling_type).strip().lower()
+        if scaling_type is not None and str(scaling_type).strip()
+        else "default"
+    )
+    for key in ("rope_theta", "rope_parameters", "rope_scaling"):
+        config.pop(key, None)
+    config["rope_theta"] = base
+    if scaling_type == "default":
+        config["rope_parameters"] = {
+            "rope_type": "default",
+            "rope_theta": base,
+        }
+    else:
+        scaling["rope_type"] = scaling_type
+        scaling.pop("type", None)
+        scaling.pop("scaling_type", None)
+        scaling.pop("rope_theta", None)
+        config["rope_scaling"] = dict(scaling)
+        config["rope_parameters"] = {**scaling, "rope_theta": base}
+    return config
+
+
 def eagle3_draft_config_from_target(
     target_config: PretrainedConfig, target_layer_ids=None
 ) -> LlamaConfig:
@@ -184,14 +260,28 @@ def eagle3_draft_config_from_target(
             f"{type(target_config)!r}"
         )
 
-    config = target_config.to_dict()
+    source_config = resolve_target_text_config(target_config)
+    config = _config_to_dict(source_config)
+    # The draft is text-only and receives 2-D position ids. A copied VL mRoPE
+    # config would select LlamaMutiRotaryEmbedding and expect 3-D positions.
+    strip_mrope_config(config)
+    config.pop("text_config", None)
+    config.pop("vision_config", None)
+    # The EAGLE3 draft is a single decoder layer; target layer-type layouts are
+    # not applicable and would fail LlamaConfig's layer_types validation.
+    config.pop("layer_types", None)
+    target_hidden_size = _config_value(source_config, "hidden_size")
+    if target_hidden_size is None:
+        target_hidden_size = getattr(target_config, "hidden_size", None)
+    if target_hidden_size is None:
+        raise ValueError("Cannot resolve target hidden_size for EAGLE3 draft")
     config.update(
         {
             "architectures": ["LlamaForCausalLMEagle3"],
             "model_type": "llama",
             "num_hidden_layers": 1,
             "pretraining_tp": int(config.get("pretraining_tp") or 1),
-            "target_hidden_size": int(target_config.hidden_size),
+            "target_hidden_size": int(target_hidden_size),
             "tie_word_embeddings": False,
         }
     )
@@ -202,6 +292,7 @@ def eagle3_draft_config_from_target(
         config["target_hidden_layer_ids"] = layer_ids
         config["eagle_aux_hidden_state_layer_ids"] = layer_ids
 
+    _normalize_eagle3_rope_fields(config)
     return LlamaConfig.from_dict(_normalize_eagle3_config_dict(config))
 
 
@@ -284,6 +375,7 @@ class AutoDraftModelConfig:
             config["architectures"] = ["DFlash2DraftModel"]
         elif architecture in _EAGLE3_ARCHITECTURE_ALIASES:
             config = _normalize_eagle3_config_dict(config)
+            config = _normalize_eagle3_rope_fields(config)
         elif architecture in _LILICORR_ARCHITECTURE_ALIASES:
             from .lilicorr import LiLiCorrConfig
 
