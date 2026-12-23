@@ -1,10 +1,10 @@
 # verl-SpeCo Usage Guide
 
-Last updated: 11/28/2026
+Last updated: 12/21/2026
 
 Use the version and runtime guidance below to install SpeCo and run online co-training or standalone drafter training. For the project overview and architecture, see the [README](../README.md).
 
-[Installation](#installation) · [Runtime compatibility](#runtime-compatibility) · [Online co-training](#quickstart) · [Standalone training](#separate-draft-model-training) · [Testing](#testing)
+[Installation](#installation) · [Runtime compatibility](#runtime-compatibility) · [Online co-training](#quickstart) · [SpecOPD](#specopd) · [Standalone training](#separate-draft-model-training) · [Testing](#testing)
 
 ## Installation
 
@@ -287,6 +287,50 @@ enable those options with this overlay yet. Online drafter training requires
 actor old-logprob inference, so it rejects
 `algorithm.rollout_correction.bypass_mode=true`.
 
+#### V1 async modes and partial rollout
+
+V1 `colocate_async` and `separate_async` use verl's
+`FullyAsyncLLMServerClient` and therefore partial rollout: when a weight
+synchronization or async switch aborts an in-flight request, completed tokens
+are retained and the unfinished trajectory is retried from the accumulated
+prefix. A resumed trajectory can span multiple model versions. `sync` has no
+partial rollout.
+
+The legacy `verl.experimental.one_step_off_policy` trainer is not supported.
+It has moved to `verl-recipe` (pinned to verl v0.9.1 with the V0 trainer), uses
+the non-resuming `LLMServerClient`, and SpeCo provides no entrypoint or trainer
+adapter for `OneStepOffRayTrainer`. Do not expect `--config-name=speco_trainer`
+or a V1 `trainer_mode` to select it.
+
+Draft-OPD supports both V1 async modes:
+
+- Each abort/resume segment is treated as an additional turn. Empty aborts
+  contribute no trace; nonempty turns must match the returned tokens and final
+  trajectory prefix digest.
+- Samples whose oldest token-producing segment exceeds
+  `drafter_opd.max_policy_staleness` or `drafter_opd.max_drafter_staleness`
+  (both default `0`) are excluded from collection and counted; replay checks
+  both limits again against current versions. With a zero drafter limit,
+  configure publication on every training cycle. The async Draft-OPD examples
+  set `MAX_POLICY_STALENESS=1` by default.
+- Track `opd/stale_samples_skipped_policy`, `opd/stale_samples_skipped_drafter`,
+  `opd/policy_lag_max`, `opd/drafter_lag_max`, and `opd/mixed_revision_turns`.
+- Draft-OPD async rejects
+  `trainer.v1.separate_async.hybrid_rollout.enable_switch=true`, Bubble Time,
+  `drafter_convergence_freeze`, multi-output agent loops, non-vLLM backends, and
+  `packing.enable=true`. SpecOPD and V1 Bubble Time remain sync-only.
+- CPU contract tests cover segment merging, abort/resume traces, staleness
+  gating, and revision publication. Distributed GPU smoke validation of async
+  sample retention and revision boundaries is still required.
+
+For V1 vLLM rollout hidden-state capture, partial rollout must not be expected
+to stitch a pre-abort prefix: an aborted segment is skipped, and a resumed
+segment captures only the suffix relative to its augmented prompt. Misaligned
+samples are rejected and counted as `drafter/rejected_response_mismatch` rather
+than trained on; only a zero-token abort aligns naturally. See
+[drafter_opd_gpu_implementation.md](drafter_opd_gpu_implementation.md) for the
+Draft-OPD async implementation contract.
+
 #### vLLM rollout hidden-state collection
 
 The [DSpark GPU example](../examples/run_qwen3-8b_drafter_dspark_vllm_rollout.sh)
@@ -493,6 +537,169 @@ Start in `shadow` mode and inspect the [freeze metrics](#what-is-monitored)
 before enabling `active`. The [V1 NPU example](../examples/run_qwen3-8b_v1_hard_freeze_smoke_drafter_dspark_vllm_npu.sh)
 exercises both options. Its thresholds are intended to trigger the smoke test.
 For Bubble Time, keep `drafter_convergence_freeze.economics.enabled=false`.
+
+### SpecOPD
+
+SpecOPD distills the DSpark drafter from the full fixed-width proposals
+generated during online co-training. Instead of training only on accepted
+tokens, vLLM rollout records each proposal round, its accepted prefix, and its
+rejected tail. The actor forwards the trajectory and its proposal branches
+together during old-logprob to collect hidden states, and the drafter is
+trained from those fixed histories with the synchronized target LM head. Each
+collection group is consumed once, updated with
+`specopd.optimizer_updates_per_collection` optimizer steps, and published at
+the end of the synchronous step. SpecOPD is available on `main` after v0.2.1.
+
+The [NPU Qwen3-8B DSpark SpecOPD example](../examples/run_qwen3-8b-specopd_drafter_dspark_vllm_npu.sh)
+runs synchronous V1 co-training with vLLM-Ascend MRV2:
+
+```bash
+MODEL_PATH=/path/to/target DRAFTER_PATH=/path/to/drafter \
+  TRAIN_FILE=/path/to/train.parquet TEST_FILE=/path/to/val.parquet \
+  CKPTS_DIR=/path/to/checkpoints \
+  bash examples/run_qwen3-8b-specopd_drafter_dspark_vllm_npu.sh
+```
+
+In addition to the required V1, vLLM DSpark, and old-logprob flags, the script
+sets `dspark_block_size=7`, `step=10`, collection/training intervals of `5`,
+`scheduler.execution.strategy=sync`, `specopd.enable=true`,
+`specopd.objective=tv`, and `specopd.anchor_count=null`. The objective, anchor
+mode, and numeric values are example choices; the requirements below still
+apply.
+
+Set `dspark_block_size`, `spec_verify_tokens`, and `specopd.proposal_width`
+to the same block width. The final vLLM `num_speculative_tokens` must match
+that resolved width; SpeCo rejects replacing it through
+`engine_kwargs.vllm.speculative_config`. With `dspark_num_anchors=64` and
+`specopd.anchor_count=null`, the example resolves to 48 proposal slots and 16
+random trunk anchors at proposal width 7. The example also enables
+`VERL_SPECO_V1_NATIVE_TRUNK_OLD_LOGPROB=1` so trajectories without collected
+branches use native old-logprob, and forwards that variable together with
+`VERL_SPECO_JOINT_PRESERVE_PV=1` through Ray's runtime environment.
+
+#### SpecOPD requirements and limitations
+
+- Use upstream verl `release/v0.9.0`; V1-only verl is rejected. SpecOPD
+  requires the V1 trainer with `trainer.use_v1=true`,
+  `trainer.v1.trainer_mode=sync`, and
+  `trainer.v1.separate_async.parameter_sync_step=1`. V1
+  `colocate_async`/`separate_async`, the legacy trainer
+  (`trainer.use_v1=false`), the legacy one-step-off trainer, and Bubble Time
+  are not supported.
+- Use vLLM rollout with DSpark. With vLLM async scheduling enabled,
+  ModelRunnerV2 is required (`VLLM_USE_V2_MODEL_RUNNER=1`); otherwise keep
+  async scheduling disabled.
+- Keep online hidden-state supervision (`training.mode=online`,
+  `training.use_logits=false`) and collect hidden states from actor
+  old-logprob inference with `collect_hidden_states_from_old_logprob=true`,
+  `collect_hidden_states_from_sgl=false`, and
+  `algorithm.rollout_correction.bypass_mode=false`. V1 SpecOPD rejects vLLM
+  rollout reference capture (`collect_hidden_states_from_vllm=true` with
+  `vllm_capture_reference=true`).
+- Use FSDP or FSDP2, PPO/GAE or GRPO, `critic_warmup=0`, and a single-turn
+  agent loop. Set `use_remove_padding=(ulysses_sequence_parallel_size > 1)`
+  and `use_fused_kernels=false`.
+- Keep collection and training intervals equal, use synchronous scheduler
+  execution (`scheduler.execution.strategy=sync`), and use synchronous
+  publication (`publish_async=false`, `publish_interval_steps` `0` or `1`,
+  `use_data_buffer=false`).
+- Keep the complete target LM head
+  (`target_lm_head_row_restricted_sync=false`). SpecOPD is mutually exclusive
+  with Draft-OPD, VAT, actor-side OPD (`distillation.enabled`), LoRA adapters,
+  group-filter refill, adaptive schedule, drafter convergence freeze, and
+  training quota.
+
+#### SpecOPD objectives and anchors
+
+`specopd.objective` selects the distillation loss:
+
+- `e2e_tv` (default): end-to-end total-variation survival loss
+  `1 - prod_i(1 - TV_i)` over each proposal prefix, without CE mixing.
+- `tv`: the same end-to-end TV distribution loss, mixed with teacher
+  cross-entropy using the existing `dspark_l1_loss_alpha` (distribution) and
+  `dspark_ce_loss_alpha` (CE) weights.
+- `l1`: position-wise `2 * TV` distribution loss, mixed with teacher
+  cross-entropy using the same two weights.
+
+For `tv` and `l1`, both weights must be finite, nonnegative, and not both zero.
+
+`specopd.anchor_count` controls which positions are trained:
+
+- `0`: legacy proposal-only mode; only captured verification rounds provide
+  proposal anchors.
+- `32` or `64`: mixed mode. One quarter (`anchor_count // 4`) of configured
+  slots are reserved for random trunk positions inside the response collection
+  window, and the rest are reserved for proposal anchors. Proposal anchors
+  weight the first rejected position by `first_reject_weight`; trunk anchors
+  use `random_position_decay_gamma`.
+- `null`: inherit `dspark_num_anchors`, which must resolve to `32` or `64`.
+
+In mixed mode, every eligible verification round has equal inclusion odds in a
+bounded uniform reservoir within the request budget. Anchor positions must be
+unique and fall inside the recorded collection window; when fewer proposal
+anchors are available, random trunk anchors fill the remaining configured
+slots. Requests excluded by `training.collection_sample_rate`, the per-replica
+limit, or the global collection quota still receive trajectory old-logprob
+but carry no SpecOPD proposals.
+
+#### SpecOPD configuration
+
+Options live under
+`actor_rollout_ref.rollout.drafter.training.specopd` in
+[`speco_base.yaml`](../verl_speco/config/speco_base.yaml). Unset (`null`)
+values inherit the shared drafter settings shown below.
+
+| Option | Default | Behavior |
+| --- | --- | --- |
+| `enable` | `false` | Enables SpecOPD collection, joint scoring, and training. |
+| `objective` | `e2e_tv` | One of `e2e_tv`, `tv`, or `l1`. |
+| `window_mode` | `null` | Inherits `training.hidden_state_window_mode` (`front`); accepts `front` or `random`. |
+| `window_response_tokens` | `null` | Inherits `training.hidden_state_window_tokens_per_sample` (`512`); maximum response tokens captured per request. |
+| `random_max_offset` | `null` | Inherits `training.hidden_state_random_max_offset`, then `512`; upper bound on the random window offset in `random` mode. |
+| `anchor_count` | `0` | `0` for proposal-only, `32` or `64` for mixed anchors, or `null` to inherit `dspark_num_anchors`. See objectives and anchors above. |
+| `random_anchor_count` | `null` | Derived: `anchor_count // 4` in mixed mode, `8` in legacy mode. |
+| `max_branches_per_request` | `null` | Derived from `anchor_count` proposal slots, or `8` in legacy mode. |
+| `proposal_width` | `null` | Inherits `drafter.rollout.spec_verify_tokens`; must equal `dspark_block_size` and the final `num_speculative_tokens`. |
+| `max_proposal_tokens_per_request` | `null` | Defaults to `max_branches_per_request * proposal_width`. |
+| `first_reject_weight` | `null` | Inherits `training.drafter_opd.first_reject_weight` (`2.0`); first-rejected-position weight in mixed mode. |
+| `random_position_decay_gamma` | `null` | Inherits `training.dspark_loss_decay_gamma` (`7.0`); exponential decay for random trunk anchors in mixed mode. |
+| `max_collect_samples_per_step` | `null` | Global per-step collection cap split across rollout replicas; `null` disables the global cap (the per-replica limit still applies). |
+| `scoring_token_budget` | `9216` | Maximum packed tokens per joint actor scoring call; startup checks the worst-case trajectory. |
+| `max_dense_mask_elements` | `84934656` | Maximum dense joint attention mask elements; startup checks the worst-case trajectory. |
+| `max_wire_bytes` | `1048576` | Per-request proposal transport limit; cannot exceed 1 MiB. |
+| `min_scored_positions_per_update` | `1` | Minimum collected scored positions required before training an optimizer group. |
+| `microbatch_trajectories` | `1` | Trajectories per joint scoring microbatch. |
+| `training_microbatch_trajectories` | `4` | Maximum trajectories per training microbatch. |
+| `training_microbatch_token_budget` | `16384` | Token budget used to group training microbatches. |
+| `training_input_cache_mib` | `64` | Budget for pre-staging prepared training batches on the device. |
+| `actor_temperature`, `proposal_temperature`, `target_temperature` | `null` | Default to `rollout.temperature`; explicit values must match it. |
+| `optimizer_updates_per_collection` | `training.step` | Optimizer updates per trained collection group; must equal `training.step`. |
+
+`training.collection_sample_rate` (default `1.0`) and
+`training.max_collect_samples_per_step_per_replica` (default `16`) also bound
+which requests collect proposals before rollout generation.
+
+#### SpecOPD lifecycle and metrics
+
+At bootstrap, SpecOPD synchronizes the target LM head, publishes the initial
+drafter, and acknowledges the serving revision and any configured per-replica
+collection quota on every rollout server. On collection cycles
+(`step % collect_interval_steps == 0`), vLLM records proposals during rollout,
+the actor jointly forwards trajectories and branches during old-logprob, and
+the drafter trains one one-use group at the actor-update boundary. At step end
+it publishes any update and acknowledges the resulting serving revision and
+quota. Non-collection steps use the normal old-logprob path. Missing proposal
+channels, revision mismatches, oversized or mismatched proposal records, and
+incomplete publication fail closed.
+
+Key metrics include `specopd/update_due`, `specopd/trained`,
+`specopd/published`, `specopd/optimizer_updates`, `specopd/scored_positions`,
+`specopd/proposal_anchors`, `specopd/trunk_anchors`,
+`specopd/actor_revision`, `specopd/drafter_revision`, and
+`specopd/ack_actor_revision`/`specopd/ack_drafter_revision`. Joint-scoring
+diagnostics include `specopd/model_forward_calls`, `specopd/logical_rows`,
+`specopd/independent_rows`, and `specopd/actor_sp_size`, alongside
+`timing_s/specopd_joint_oldlogprob` and `timing_s/specopd_train_rpc`.
 
 ### Bubble Time
 
@@ -903,6 +1110,180 @@ SPECO_VLLM_ENDPOINTS='[http://<host>:<port>/v1]' \
 Directly using `/tmp/leases.sqlite` or a group-readable shared job directory is
 rejected. Create a private subdirectory instead of changing permissions on a shared directory.
 Keep unresolved journals for fencing/reconciliation before reusing their paths.
+
+### Epoch training with a token budget
+
+The Ray Producer/Consumer launcher supports epoch-based, token-budget batching
+for online text and offline `saved_hidden` data. Both use
+`speco.draft_training.data_transport=ray_reference`. This is standalone training;
+`DATA_SOURCE=online` here means requesting features from an existing target-model
+service, rather than PPO co-training.
+
+For the Qwen3-8B DSpark wrapper, set **both** `NUM_EPOCHS` and
+`MAX_PACKED_TOKENS`:
+
+```bash
+export NUM_EPOCHS=2
+export MAX_PACKED_TOKENS=8192
+export TRAIN_SEED=42
+export IN_ORDER=true
+export PREPARED_METADATA=null
+export PREPARE_NUM_WORKERS=8
+export SAVE_INTERVAL_EPOCHS=1
+export SAVE_INTERVAL_STEPS=0
+export SAVE_FINAL_CHECKPOINT=true
+
+# Online: the target feature-extraction service must already be running.
+export DATA_SOURCE=online
+export TRAIN_FILE=/data/responses.jsonl
+export MODEL_PATH=/models/target
+export SPECO_VLLM_ENDPOINTS='[http://127.0.0.1:8000/v1]'
+export DRAFT_CKPTS_DIR=/checkpoints/drafter
+bash examples/run_qwen3-8b_drafter_dspark_separate_training.sh
+```
+
+Keep the model architecture, target hidden-state capture layers, loss settings,
+and device allocation configured as in the ordinary standalone example. Online
+epoch input must contain complete prompt/response samples; regenerate responses
+before preparation if the source contains only prompts. Preparation uses the
+local tokenizer, which must match the target service.
+
+For offline training, use the same command with:
+
+```bash
+export DATA_SOURCE=saved_hidden
+export TRAIN_FILE=/data/saved_hidden
+export PREPARED_METADATA=null
+bash examples/run_qwen3-8b_drafter_dspark_separate_training.sh
+```
+
+The offline source must be a committed `standalone_raw_hidden` dataset containing
+`metadata.json`, `manifest.jsonl`, and its referenced feature files. It does not
+need a running target service. Target weights and configuration are still needed
+for training. Saved feature files remain persistent across epochs and resume.
+
+The wrapper automatically omits `max_steps` and `batch_size_per_gpu` when
+`NUM_EPOCHS` is set. Do not append explicit `training.max_steps`, `training.step`,
+`training.batch_size_per_gpu`, or Producer `max_samples` overrides in epoch mode.
+Leave `gradient_accumulation_steps=1` and `packing.enable=true`.
+Without `NUM_EPOCHS`, the wrapper retains its existing step-based behavior.
+
+| Setting | Meaning |
+| --- | --- |
+| `NUM_EPOCHS` | Number of passes over the prepared dataset. |
+| `MAX_PACKED_TOKENS` | Maximum packed context tokens per rank per training batch, including block-alignment padding. |
+| `TRAIN_SEED` | Seed for the scheduler's epoch-specific sample permutation and deterministic training-step RNG. |
+| `IN_ORDER=true` | Publish complete local batches in planned order. |
+| `IN_ORDER=false` | Publish complete local batches as they become ready within an epoch; assign them to ranks at dispatch time. |
+| `PREPARED_METADATA` | Existing prepared directory; `null` enables automatic preparation or cache reuse. |
+| `PREPARE_NUM_WORKERS` | Parallel tokenizer processes for online preparation. |
+| `SAVE_INTERVAL_EPOCHS` | Save every N completed epochs; `0` disables epoch-triggered saves. |
+
+The scheduler constructs local batches from prepared sample lengths. A local
+batch is not permanently assigned to a rank. An incomplete final set of local
+batches is dropped so every training rank has work. The final optimizer-step
+count is derived from these plans; it is not a fixed samples-per-rank count.
+
+#### Manual and automatic preparation
+
+To prepare online data manually:
+
+```bash
+python tools/prepare_data.py /data/responses.jsonl \
+  --mode online \
+  --tokenizer /models/target \
+  --output /data/responses_prepared \
+  --max-sequence-length 8192 \
+  --num-workers 8 \
+  --algorithm DSPARK \
+  --block-size 8
+```
+
+For saved hidden states:
+
+```bash
+python tools/prepare_data.py /data/saved_hidden \
+  --mode saved_hidden \
+  --output /data/saved_hidden_prepared \
+  --max-sequence-length 8192 \
+  --algorithm DSPARK \
+  --block-size 8
+```
+
+For DFlash-family models, set `--block-size` to the drafter training block size;
+DSpark and DSV4 DSpark prepared data can be reused with a different block size. Run
+`python tools/prepare_data.py --help` for all options. Preparation writes
+`metadata.json`, `samples.jsonl`, and `index.jsonl` into the output directory.
+It stores token requests and lengths, not a second copy of hidden-state tensors;
+offline training still needs the original feature files.
+
+To train with that output:
+
+```bash
+export PREPARED_METADATA=/data/responses_prepared
+# Use /data/saved_hidden_prepared for the offline example.
+bash examples/run_qwen3-8b_drafter_dspark_separate_training.sh
+```
+
+With `PREPARED_METADATA=null`, startup prepares automatically into
+`<source-name>_prepared` next to the source, or reuses an existing compatible
+cache. The training configuration `prepared_cache_dir` can select another output
+directory. Automatic preparation derives the preprocessing settings from the
+Producer configuration, including `PRODUCER_MAX_SEQUENCE_LENGTH`.
+
+The preparation length limit applies to each sample's prompt and response
+combined. Longer samples are right-truncated; samples with insufficient remaining
+supervision are filtered out. Automatic cache reuse checks the effective
+preprocessing settings, including the Producer length limit and minimum
+supervised tokens. If they differ from the existing cache, startup reports an
+error. Choose a new cache directory or remove the existing cache to prepare
+again. When `PREPARED_METADATA` explicitly selects prepared data, its saved
+token window and filters remain authoritative. Online training still checks
+tokenizer/template compatibility.
+
+The prepared directory and its source data can be moved to new paths. For
+offline data, preserve the manifest and the feature filenames; feature file
+modification times do not affect reuse. Set `TRAIN_FILE` and either
+`PREPARED_METADATA` or `prepared_cache_dir` to the new locations. Hidden tensor
+contents are not hashed during preparation; token alignment and feature
+contracts are checked when features are consumed.
+
+`max_packed_tokens` is a separate batch budget. If a prepared sample exceeds it,
+training uses the largest right-truncated context prefix that fits after block
+alignment. Prefer preparing with a suitable per-sample limit so that truncating
+to the batch budget does not remove the answer's supervision.
+At startup, samples whose retained prefix has fewer supervised tokens than the
+prepared minimum are excluded from the epoch plan. The number excluded is logged.
+If too few samples remain to fill every training rank, startup reports an error.
+
+#### Epoch checkpoints and resume
+
+With `SAVE_INTERVAL_EPOCHS=1`, completed epoch checkpoints are named `epoch1`,
+`epoch2`, and so on. Epoch and step save intervals cannot both be enabled; set
+`SAVE_INTERVAL_STEPS=0` when using epoch-based saves. Step-based saves use
+`draft_step_<step>` names. Keep the entire checkpoint directory,
+including optimizer state and standalone resume metadata.
+
+Resume through the same wrapper:
+
+```bash
+export DRAFTER_PATH=/checkpoints/drafter/epoch1
+export NUM_EPOCHS=2
+export MAX_PACKED_TOKENS=8192
+export PREPARED_METADATA=/data/responses_prepared
+bash examples/run_qwen3-8b_drafter_dspark_separate_training.sh
+```
+
+`NUM_EPOCHS` is the total target, not the number of additional epochs. Keep the
+prepared dataset, seed, token budget, rank topology, and `IN_ORDER` setting
+consistent with the checkpoint. Resume uses consumed occurrence IDs, including
+noncontiguous IDs from out-of-order publication, to avoid repeating committed
+local batches. Resume also checks each epoch's actual batch plan and NumPy
+version. Older checkpoints created before plan fingerprints were added cannot
+resume their data progress; their model weights can still be loaded for a fresh
+training run. Online features not covered by the checkpoint may be requested
+again. Training logs include `epoch` and `epoch_batch`; `local_batch` may move
+backward when `IN_ORDER=false`.
 
 ## Configuration
 

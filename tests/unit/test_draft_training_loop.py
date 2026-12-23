@@ -1864,6 +1864,11 @@ def test_file_store_resume_rejects_remote_activation_failure(monkeypatch):
     _check_file_store_resume_startup(monkeypatch, "activation_failure", True)
 
 
+@pytest.mark.parametrize("alignment", [8, 16])
+def test_epoch_block_alignment_checked_after_resume_activation(monkeypatch, alignment):
+    _check_file_store_resume_startup(monkeypatch, "epoch_alignment", alignment)
+
+
 @pytest.mark.parametrize("raises", [False, True])
 def test_local_activation_failure_is_reported_before_raising(monkeypatch, raises):
     from contextlib import closing
@@ -1902,7 +1907,19 @@ def _check_file_store_resume_startup(monkeypatch, field, value, *, rank=0, real_
         "resume_trainer_state_from_checkpoint": field != "resume_trainer_state_from_checkpoint",
     }
     current_training = dict(initial_training)
-    if field not in {"activation_failure", "scheduler_failure"}:
+    if field == "epoch_alignment":
+        from verl_speco.trainer.scheduler import epoch_pipeline
+
+        current_training["_epoch_pipeline"] = {"test": True}
+        monkeypatch.setattr(
+            epoch_pipeline,
+            "EpochReferencePipeline",
+            lambda _: SimpleNamespace(
+                identity="epoch-plan",
+                planner=SimpleNamespace(config=SimpleNamespace(alignment=value)),
+            ),
+        )
+    elif field not in {"activation_failure", "scheduler_failure"}:
         current_training[field] = value
     config = OmegaConf.create({
         "speco": {"draft_training": {}},
@@ -1919,6 +1936,7 @@ def _check_file_store_resume_startup(monkeypatch, field, value, *, rank=0, real_
     fingerprint = {"sha256": "fingerprint"}
     progress = {"epoch": 1, "batch_index": 5, "read_errors_exact": True}
     cleaned = []
+    startup_events = []
 
     class DataLoaderReached(Exception):
         pass
@@ -1938,6 +1956,9 @@ def _check_file_store_resume_startup(monkeypatch, field, value, *, rank=0, real_
         async def activate_training_model(self):
             if field in {"lr", "weight_decay"}:
                 pytest.fail("Recipe mismatch must be rejected before activation")
+            startup_events.append("activation")
+            if field == "epoch_alignment":
+                self.model_config = SimpleNamespace(block_size=16)
             if field == "scheduler_failure":
                 return await super().activate_training_model()
             self.optimizer_steps_total = 3
@@ -1974,6 +1995,7 @@ def _check_file_store_resume_startup(monkeypatch, field, value, *, rank=0, real_
         assert path == "checkpoint"
         assert input_path == "features"
         assert current_fingerprint == fingerprint
+        startup_events.append("resume")
         saved_plan = {
             **trainer._standalone_training_plan,
             "recipe": loop._standalone_recipe(initial_training, "target"),
@@ -1991,7 +2013,7 @@ def _check_file_store_resume_startup(monkeypatch, field, value, *, rank=0, real_
         return [local]
 
     def build_loader(store, loader_config, *, rank, data_progress):
-        assert field == "resume_trainer_state_from_checkpoint"
+        assert field in {"resume_trainer_state_from_checkpoint", "epoch_alignment"}
         assert trainer.optimizer_steps_total == 3
         assert data_progress == progress
         raise DataLoaderReached()
@@ -2032,6 +2054,15 @@ def _check_file_store_resume_startup(monkeypatch, field, value, *, rank=0, real_
         elif field == "activation_failure":
             with pytest.raises(RuntimeError, match="injected scheduler mismatch"):
                 startup.send(None)
+        elif field == "epoch_alignment":
+            if value == 16:
+                with pytest.raises(DataLoaderReached):
+                    startup.send(None)
+            else:
+                with pytest.raises(ValueError, match="Epoch planner and Consumer block alignment differ"):
+                    startup.send(None)
+            assert startup_events == ["resume", "activation"]
+            assert cleaned == [rank]
         elif field == "scheduler_failure":
             with pytest.raises(RuntimeError, match="last_epoch does not match") as error:
                 startup.send(None)
