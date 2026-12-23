@@ -535,6 +535,12 @@ def configure_sglang_runtime_from_config(config: Any) -> dict[str, Any]:
         clear_drafter_config_env()
         return {}
 
+    # The driver configures both bridges even for vLLM rollouts.
+    if (
+        _get_nested(config, ("actor_rollout_ref", "rollout", "name"), "sglang")
+        == "sglang"
+    ):
+        _validate_dflash_collection(drafter)
     set_drafter_config_env(json.dumps(drafter, sort_keys=True))
     return drafter
 
@@ -559,6 +565,20 @@ def _drafter_hidden_states_layout(drafter_cfg: dict[str, Any]) -> str:
         drafter_cfg.get("speculative_algorithm"),
         drafter_cfg.get("training") or {},
     )
+
+
+def _validate_dflash_collection(drafter_cfg):
+    if (
+        str(drafter_cfg.get("speculative_algorithm")).strip().upper() == "DFLASH"
+        and drafter_cfg.get("enable_drafter_training")
+        and (drafter_cfg.get("training") or {}).get("collect_hidden_states_from_sgl")
+        and _drafter_hidden_states_layout(drafter_cfg) == "dflash_aux_plus_last"
+    ):
+        raise ValueError(
+            "DFLASH on SGLang only collects auxiliary layers, but training requires "
+            "dflash_aux_plus_last. Set collect_hidden_states_from_sgl=false and "
+            "collect_hidden_states_from_old_logprob=true."
+        )
 
 
 def _drafter_uses_eagle_last_hidden(drafter_cfg: dict[str, Any]) -> bool:
@@ -1124,6 +1144,7 @@ def _server_args_overrides_from_drafter(
         )
     rollout_cfg = drafter_cfg.get("rollout") or {}
     training_cfg = drafter_cfg.get("training") or {}
+    _validate_dflash_collection(drafter_cfg)
     server_algorithm = drafter_cfg.get("speculative_algorithm")
     if algorithm == "DFLASH2":
         # DFlash2 is a DFlash variant, not a ServerArgs algorithm: SGLang runs
@@ -2051,6 +2072,8 @@ class _SpecoSGLangHttpServerMixin:
         max_new_tokens: int,
     ) -> tuple[bool, dict[str, Any], dict[str, Any]]:
         drafter_cfg = self._speco_drafter_cfg()
+        if drafter_cfg.get("enable"):
+            _validate_dflash_collection(drafter_cfg)
         training_cfg = drafter_cfg.get("training") or {}
         front_hidden_tokens = _positive_int_or_none(
             training_cfg.get("hidden_state_window_tokens_per_sample", 512)

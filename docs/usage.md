@@ -793,6 +793,13 @@ does not support Draft-OPD. Neither backbone nor selector TV can be combined
 with Draft-OPD. CE retains its unit denominator floor even with TV enabled.
 VAT, LK and selector losses use their own global denominators.
 
+A missing or null `dflash2_selector_loss_weight` uses 1.0 regardless of the
+checkpoint. Set it explicitly to 0 to disable selector supervision. DFlash2
+always synchronizes the full target vocabulary, even if an older DFlash
+recipe specifies restricted CE. For DFlash objectives requiring the final
+hidden state, disable SGLang engine collection and use
+`collect_hidden_states_from_old_logprob=true` instead.
+
 The original Ascend experiments used `gradient_accumulation_steps=1`.
 Mixed TV objectives require this setting because token, valid-prefix block
 and selector weights can have different denominators. The default DFlash2 CE

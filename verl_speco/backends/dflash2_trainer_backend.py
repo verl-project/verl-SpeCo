@@ -14,7 +14,6 @@
 from __future__ import annotations
 
 import logging
-import math
 import os
 from copy import deepcopy
 
@@ -24,6 +23,11 @@ import torch.nn.functional as F
 from verl_speco.backends.dflash_trainer_backend import (
     DFlashTrainerBackend,
     DFlashTrainingModel,
+)
+from verl_speco.integration.dflash_loss_config import (
+    loss_number,
+    loss_choice,
+    validate_dflash_loss_settings,
 )
 from verl_speco.models.dflash import resolve_rope_theta
 from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
@@ -61,25 +65,21 @@ class DFlash2TrainingModel(DFlashTrainingModel):
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
-        self.selector_loss_weight = float(selector_loss_weight)
-        self.selector_loss_type = str(selector_loss_type or "ce").strip().lower()
-        if self.selector_loss_type not in {"ce", "tv"}:
-            raise ValueError(
-                f"selector_loss_type must be 'ce' or 'tv', got {selector_loss_type!r}"
-            )
+        self.selector_loss_weight = loss_number(
+            "selector_loss_weight",
+            1.0 if selector_loss_weight is None else selector_loss_weight,
+        )
+        self.selector_loss_type = loss_choice(
+            "selector_loss_type",
+            "ce" if selector_loss_type is None else selector_loss_type,
+        )
         if self.opd_objective is not None:
             raise ValueError("DFLASH2 does not support drafter_opd")
-        resolved_sel_temp = (
+        self.selector_tv_temperature = (
             self.tv_temperature
             if selector_tv_temperature is None
-            else float(selector_tv_temperature)
+            else loss_number("selector_tv_temperature", selector_tv_temperature)
         )
-        if not math.isfinite(resolved_sel_temp) or resolved_sel_temp <= 0:
-            raise ValueError(
-                "selector_tv_temperature must be finite and positive, "
-                f"got {selector_tv_temperature!r}"
-            )
-        self.selector_tv_temperature = resolved_sel_temp
         if self.loss_mode != "full_vocab":
             raise ValueError(
                 "DFlash2's candidate selector scores real vocabulary ids, so it "
@@ -398,6 +398,7 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
 
     def build_model(self):
         training_cfg = self.config.rollout.drafter.training
+        validate_dflash_loss_settings("dflash2", training_cfg)
         if (training_cfg.get("drafter_opd") or {}).get("enable"):
             raise ValueError("DFLASH2 does not support drafter_opd")
         target_model_path = self.config.model.path
@@ -495,7 +496,7 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
             selector_loss_weight=self._cfg_float(
                 training_cfg,
                 "dflash2_selector_loss_weight",
-                float(getattr(drafter_config, "selector_loss_weight", 1.0)),
+                1.0,
             ),
             selector_loss_type=str(
                 training_cfg.get("dflash2_selector_loss_type") or "ce"

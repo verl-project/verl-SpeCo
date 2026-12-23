@@ -6585,6 +6585,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         algorithm = str(
             _get_nested(drafter_cfg, ("speculative_algorithm",), "") or ""
         ).upper()
+        # A sparse update would leave stale rows in DFlash2's full-vocab head.
+        if algorithm == "DFLASH2":
+            return None
         if (
             algorithm in {"DSPARK", "DFLASH", "LILICORR"}
             and resolve_drafter_hidden_states_layout(algorithm, training_cfg)

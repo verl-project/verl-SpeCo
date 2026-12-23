@@ -14,7 +14,6 @@
 import logging
 import glob
 import json
-import math
 import os
 from copy import deepcopy
 from typing import Any
@@ -47,6 +46,11 @@ from verl_speco.backends.optimizers import build_drafter_optimizer
 from verl_speco.backends.target_hidden import (
     gather_aligned_target_hidden,
     normalize_raw_target_hidden,
+)
+from verl_speco.integration.dflash_loss_config import (
+    loss_number,
+    loss_choice,
+    validate_dflash_loss_settings,
 )
 from verl_speco.models.dflash import (
     DFlashConfig,
@@ -166,62 +170,39 @@ class DFlashTrainingModel(nn.Module):
         self.loss_decay_gamma = loss_decay_gamma
         self.front_position_weight = float(front_position_weight)
         self.front_position_count = max(int(front_position_count), 0)
-        self.loss_mode = str(loss_mode or "full_vocab")
+        self.loss_mode = loss_choice(
+            "loss_mode", "full_vocab" if loss_mode is None else loss_mode
+        )
         self.sampled_ce_negatives = max(int(sampled_ce_negatives), 0)
-        self.ce_loss_alpha = float(ce_loss_alpha)
-        self.lk_loss_alpha = float(lk_loss_alpha)
-        self.tv_loss_alpha = float(tv_loss_alpha)
-        if not math.isfinite(self.tv_loss_alpha) or self.tv_loss_alpha < 0:
-            raise ValueError(
-                f"tv_loss_alpha must be finite and non-negative, got {tv_loss_alpha!r}"
-            )
-        self.tv_loss_type = str(tv_loss_type or "e2e_tv").strip().lower()
-        if self.tv_loss_type not in {"tv", "e2e_tv"}:
-            raise ValueError(
-                f"tv_loss_type must be 'tv' or 'e2e_tv', got {tv_loss_type!r}"
-            )
-        self.tv_temperature = float(tv_temperature)
-        if not math.isfinite(self.tv_temperature) or self.tv_temperature <= 0:
-            raise ValueError(
-                f"tv_temperature must be finite and positive, got {tv_temperature!r}"
-            )
-        self.tv_chunk_size = max(int(tv_chunk_size or 0), 0)
-        self.distribution_loss_impl = (
-            str(distribution_loss_impl or "auto").strip().lower()
+        self.ce_loss_alpha = loss_number("ce_loss_alpha", ce_loss_alpha)
+        self.lk_loss_alpha = loss_number("lk_loss_alpha", lk_loss_alpha)
+        self.tv_loss_alpha = loss_number("tv_loss_alpha", tv_loss_alpha)
+        self.tv_loss_type = loss_choice(
+            "tv_loss_type", "e2e_tv" if tv_loss_type is None else tv_loss_type
         )
-        if self.distribution_loss_impl not in {"auto", "fused", "eager"}:
-            raise ValueError(
-                "distribution_loss_impl must be 'auto', 'fused', or 'eager', "
-                f"got {distribution_loss_impl!r}"
-            )
-        self.per_position_loss_weight = (
-            str(per_position_loss_weight or "fixed_exp_decay").strip().lower()
+        self.tv_temperature = loss_number("tv_temperature", tv_temperature)
+        self.tv_chunk_size = loss_number(
+            "tv_chunk_size", 0 if tv_chunk_size is None else tv_chunk_size
         )
-        if self.per_position_loss_weight not in {"fixed_exp_decay", "dpace", "vat"}:
-            raise ValueError(
-                "per_position_loss_weight must be 'fixed_exp_decay', 'dpace' or 'vat', "
-                f"got {per_position_loss_weight!r}"
-            )
-        self.dpace_alpha = float(dpace_alpha)
-        if not 0.0 <= self.dpace_alpha <= 1.0:
-            raise ValueError(f"dpace_alpha must be in [0, 1], got {dpace_alpha!r}")
-        self.lk_temperature = float(lk_temperature)
-        if not math.isfinite(self.lk_temperature) or self.lk_temperature <= 0:
-            raise ValueError(
-                f"lk_temperature must be finite and positive, got {lk_temperature!r}"
-            )
-        self.lk_loss_type = str(lk_loss_type or "alpha").strip().lower()
-        if self.lk_loss_type not in {"alpha", "adaptive_hybrid", "neg_log_overlap"}:
-            raise ValueError(
-                "lk_loss_type must be 'alpha', 'adaptive_hybrid' or "
-                f"'neg_log_overlap', got {lk_loss_type!r}"
-            )
-        self.lk_chunk_size = max(int(lk_chunk_size or 0), 0)
-        self.lk_hybrid_eta = float(lk_hybrid_eta)
-        if not math.isfinite(self.lk_hybrid_eta) or self.lk_hybrid_eta < 0:
-            raise ValueError(
-                f"lk_hybrid_eta must be finite and non-negative, got {lk_hybrid_eta!r}"
-            )
+        self.distribution_loss_impl = loss_choice(
+            "distribution_loss_impl",
+            "auto" if distribution_loss_impl is None else distribution_loss_impl,
+        )
+        self.per_position_loss_weight = loss_choice(
+            "per_position_loss_weight",
+            "fixed_exp_decay"
+            if per_position_loss_weight is None
+            else per_position_loss_weight,
+        )
+        self.dpace_alpha = loss_number("dpace_alpha", dpace_alpha)
+        self.lk_temperature = loss_number("lk_temperature", lk_temperature)
+        self.lk_loss_type = loss_choice(
+            "lk_loss_type", "alpha" if lk_loss_type is None else lk_loss_type
+        )
+        self.lk_chunk_size = loss_number(
+            "lk_chunk_size", 0 if lk_chunk_size is None else lk_chunk_size
+        )
+        self.lk_hybrid_eta = loss_number("lk_hybrid_eta", lk_hybrid_eta)
         self._tensor_template_cache: dict[tuple, torch.Tensor] = {}
         self.opd_objective = None
         if drafter_opd_config and drafter_opd_config.get("enable", False):
@@ -1812,6 +1793,8 @@ class DFlashTrainerBackend:
             )
 
     def build_model(self):
+        training_cfg = self.config.rollout.drafter.training
+        validate_dflash_loss_settings("dflash", training_cfg)
         target_model_path = self.config.model.path
         spec_model_path = self.config.rollout.drafter.model_path
         config_path = os.path.join(spec_model_path, "config.json")
@@ -1855,7 +1838,6 @@ class DFlashTrainerBackend:
         self.target_lm_head = self._build_target_lm_head(
             target_model_path, target_hf_config
         )
-        training_cfg = self.config.rollout.drafter.training
         verifier_norm = self._resolve_verifier_norm(training_cfg, target_model_path)
         clip = training_cfg.get("hidden_state_clip_value", 1.0e4)
         return DFlashTrainingModel(

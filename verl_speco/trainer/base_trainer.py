@@ -58,6 +58,7 @@ from verl_speco.utils.device import current_stream_sync, is_accelerator_device
 from verl_speco.trainer.feature_store import DraftFeatureSample
 from verl_speco.trainer.standalone_resume import parse_bool_setting
 from verl_speco.integration.oldlogprob_layer_ids import (
+    resolve_collected_layout,
     resolve_drafter_hidden_states_layout,
 )
 
@@ -1397,6 +1398,9 @@ class DrafterBaseTrainer:
     def _block_drafter_config_value(self, suffix: str, default: Any) -> Any:
         training_cfg = self.config.rollout.drafter.training
         prefix = self._block_drafter_metric_prefix()
+        if prefix == "dflash2" and suffix == "loss_mode":
+            # DFlash2 scores real vocab ids, even for ordinary CE.
+            return "full_vocab"
         value = training_cfg.get(f"{prefix}_{suffix}", None)
         if value is not None:
             return value
@@ -4612,7 +4616,16 @@ class DrafterBaseTrainer:
             )
             target_logprobs = None
         hidden_states_layout = batch.get("hidden_states_layout")
-        if hidden_states_layout is None:
+        model_type = getattr(self.backend, "model_type", None)
+        if model_type in {"dflash", "dflash2"}:
+            hidden_states_layout = resolve_collected_layout(
+                model_type.upper(),
+                self.config.rollout.drafter.training,
+                hidden_states_layout,
+                getattr(self, "model_config", None),
+                hidden_states,
+            )
+        elif hidden_states_layout is None:
             hidden_states_layout = (
                 "dflash_aux"
                 if self._is_block_drafter_backend()

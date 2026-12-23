@@ -15,8 +15,9 @@
 
 from __future__ import annotations
 
-import math
 from typing import Any
+
+from verl_speco.integration.dflash_loss_config import validate_dflash_loss_settings
 
 # Drafters that consume the DFlash aux context layers instead of the EAGLE
 # aux-plus-final layout. Domino and DFlash2 are DFlash variants, so they share
@@ -96,15 +97,14 @@ def validate_tv_accumulation(algorithm, training):
     if prefix not in {"dflash", "dflash2"}:
         return
 
+    validate_dflash_loss_settings(prefix, training)
+
     def value(name, default):
         raw = training.get(f"{prefix}_{name}")
         return default if raw is None else raw
 
     def enabled(name, default):
-        coefficient = float(value(name, default))
-        if not math.isfinite(coefficient) or coefficient < 0:
-            raise ValueError(f"{prefix}_{name} must be finite and non-negative")
-        return coefficient > 0
+        return float(value(name, default)) > 0
 
     tv = enabled("tv_loss_alpha", 0)
     selector_tv = (
@@ -233,6 +233,34 @@ def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> s
         ):
             return "dflash_aux_plus_last"
     return "dflash_aux"
+
+
+def resolve_collected_layout(algorithm, training, layout, model_config, hidden_states):
+    """Check the required last layer before enqueueing or writing a rollout."""
+    expected = resolve_drafter_hidden_states_layout(algorithm, training)
+    if algorithm in {"DFLASH", "DFLASH2"} and expected == "dflash_aux_plus_last":
+        width = getattr(model_config, "target_hidden_size", None) or getattr(
+            model_config, "hidden_size", None
+        )
+        layers = getattr(model_config, "num_context_layers", None) or getattr(
+            model_config, "num_target_layers", None
+        )
+        actual = (
+            hidden_states.size(-1)
+            if hidden_states is not None and hidden_states.ndim
+            else None
+        )
+        if (
+            layout not in (None, expected)
+            or not width
+            or not layers
+            or actual != (layers + 1) * width
+        ):
+            raise ValueError(
+                f"{algorithm} requires dflash_aux_plus_last, got layout {layout!r}, "
+                f"width {actual} for {layers} context layers of size {width}"
+            )
+    return layout or expected
 
 
 def _is_dflash_config(drafter_cfg: Any, model_configs: tuple[Any, ...]) -> bool:

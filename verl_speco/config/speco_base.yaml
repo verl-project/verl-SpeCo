@@ -687,6 +687,7 @@ actor_rollout_ref:
         dflash2_conv_group_size: 16
         dflash2_selector_rank: 256
         dflash2_selector_top_k: 16
+        # Missing or null uses 1.0 regardless of checkpoint metadata. Set 0 to disable.
         dflash2_selector_loss_weight: 1.0
         # LiLiCorr (arXiv:2608.20530): DFlash backbone + candidate-lattice head
         # that rescores the backbone's per-slot top-k. Geometry is config-driven;

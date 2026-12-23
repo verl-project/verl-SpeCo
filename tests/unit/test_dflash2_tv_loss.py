@@ -1544,7 +1544,7 @@ def test_non_tv_legacy_metrics_and_accumulation(monkeypatch, combine, ce, lk):
     assert trainer.optimizer_steps_total == 1
 
 
-def _build_selector_model(training):
+def _build_selector_model(training, checkpoint_weight=1.0):
     """Use the production builder, replacing only model assets and config loading."""
     from types import SimpleNamespace
     from unittest.mock import patch
@@ -1561,7 +1561,9 @@ def _build_selector_model(training):
         ),
     )
     backend._get_target_hf_config = lambda: None
-    backend._build_fallback_config = lambda *_: _tiny_dflash2_config(num_anchors=2)
+    backend._build_fallback_config = lambda *_: _tiny_dflash2_config(
+        num_anchors=2, selector_loss_weight=checkpoint_weight
+    )
     backend._normalize_dflash_config = lambda cfg, *_: cfg
     backend._build_target_lm_head = lambda *_: SimpleNamespace(
         fc=torch.nn.Linear(8, 24, bias=False)
@@ -1904,3 +1906,26 @@ def test_cpu_isolation_preloads_lazy_npu(monkeypatch, tmp_path, scope):
     finally:
         sys.modules.pop("torch_npu", None)
         DefaultDeviceType.set_device_type(previous)
+
+
+@pytest.mark.parametrize("weight", [None, 0.0, 0.5])
+def test_selector_weight_independent_of_checkpoint(weight):
+    from verl_speco.integration.oldlogprob_layer_ids import (
+        resolve_drafter_hidden_states_layout,
+        validate_tv_accumulation,
+    )
+
+    cfg = dict(dflash2_selector_loss_type="tv", dflash2_selector_loss_weight=weight)
+    _, model = _build_selector_model(cfg, checkpoint_weight=0 if weight is None else 2)
+    assert model.selector_loss_weight == (1.0 if weight is None else weight)
+    assert (
+        resolve_drafter_hidden_states_layout("DFLASH2", cfg) == "dflash_aux_plus_last"
+    ) == bool(model.selector_loss_weight)
+    cfg.update(
+        dflash2_tv_loss_alpha=1, dflash2_ce_loss_alpha=0, gradient_accumulation_steps=2
+    )
+    if model.selector_loss_weight:
+        with pytest.raises(ValueError, match="gradient_accumulation_steps"):
+            validate_tv_accumulation("DFLASH2", cfg)
+    else:
+        validate_tv_accumulation("DFLASH2", cfg)

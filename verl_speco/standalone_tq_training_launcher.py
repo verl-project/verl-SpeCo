@@ -1485,21 +1485,25 @@ def validate_hidden_states_store(
 
 
 def _dflash_capture_settings(algorithm, training_args):
+    from verl_speco.integration.dflash_loss_config import dflash_loss_keys
     from verl_speco.integration.oldlogprob_layer_ids import validate_tv_accumulation
 
     prefix = "actor_rollout_ref.rollout.drafter.training"
     family = algorithm.lower()
-    names = [
-        f"{family}_{suffix}"
-        for suffix in (
-            "tv_loss_alpha",
-            "lk_loss_alpha",
-            "ce_loss_alpha",
-            "per_position_loss_weight",
-        )
-    ]
+    names = dflash_loss_keys(family)
+    capture_keys = {
+        "drafter_opd.enable",
+        f"{family}_tv_loss_alpha",
+        f"{family}_per_position_loss_weight",
+    }
     if family == "dflash2":
-        names.extend(("dflash2_selector_loss_weight", "dflash2_selector_loss_type"))
+        capture_keys.update(
+            (
+                "dflash2_selector_loss_weight",
+                "dflash2_selector_loss_type",
+                "dflash2_lk_loss_alpha",
+            )
+        )
     # The launcher must decide capture before the consumer composes its
     # config. Only direct scalar overrides have an unambiguous contract.
     names.extend(("gradient_accumulation_steps", "drafter_opd.enable"))
@@ -1567,11 +1571,9 @@ def _dflash_capture_settings(algorithm, training_args):
             value = str(enabled).lower()
         elif value is not None:
             layout[name] = value
-        if name not in {
-            "gradient_accumulation_steps",
-            "dflash_lk_loss_alpha",
-            f"{family}_ce_loss_alpha",
-        } and (raw is not None or str(value).lower() != str(default).lower()):
+        if name in capture_keys and (
+            raw is not None or str(value).lower() != str(default).lower()
+        ):
             forward.append(f"{key}={value if value is not None else 'null'}")
     validate_tv_accumulation(algorithm, layout)
     return layout, forward, overrides
