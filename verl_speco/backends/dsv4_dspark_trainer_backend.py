@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 
 import torch
@@ -25,16 +26,55 @@ from verl_speco.backends.dspark_trainer_backend import (
     DSparkTrainerBackend,
     DSparkTrainingModel,
 )
+from verl.utils.device import get_device_name, get_torch_device
+
 from verl_speco.models.dsv4_dspark import DSV4DSparkConfig, DSV4DSparkDraftModel
 from verl_speco.models.dsv4_dspark.weights import (
     check_embedding_alias_conflict,
     is_released_drafter_key,
+    map_released_key,
     scan_released_index_shards,
+    select_confidence_head_stage,
+    stage_of_released_key,
 )
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+
+
+@contextmanager
+def _temporary_rng_seed(seed: int):
+    """Pin initialization RNG without polluting process/device RNG state."""
+    cpu_state = torch.get_rng_state()
+    torch_device = None
+    device_states = None
+    device_states_are_all = False
+    if get_device_name() != "cpu":
+        torch_device = get_torch_device()
+        try:
+            device_states = torch_device.get_rng_state_all()
+            device_states_are_all = True
+        except (AttributeError, RuntimeError):
+            try:
+                device_states = [torch_device.get_rng_state()]
+            except (AttributeError, RuntimeError):
+                device_states = None
+    try:
+        torch.manual_seed(seed)
+        yield
+    finally:
+        torch.set_rng_state(cpu_state)
+        if torch_device is not None and device_states is not None:
+            try:
+                if device_states_are_all:
+                    torch_device.set_rng_state_all(device_states)
+                else:
+                    torch_device.set_rng_state(device_states[0])
+            except (AttributeError, RuntimeError):
+                logger.warning(
+                    "Failed to restore device RNG state after draft model initialization"
+                )
 
 
 class _DSV4TrainingCfgView:
@@ -188,9 +228,14 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
 
         state_dict: dict = {}
         for shard_file in sorted(drafter_shards):
-            state_dict.update(
-                self._load_state_file(os.path.join(model_path, shard_file))
-            )
+            shard_name = os.path.normpath(shard_file)
+            loaded = self._load_state_file(os.path.join(model_path, shard_file))
+            for key, tensor in loaded.items():
+                if is_released_drafter_key(key) and key_to_shard.get(key) != shard_name:
+                    # Index-assigned drafter tensors are authoritative only from
+                    # their assigned shard; ignore shadowed duplicates elsewhere.
+                    continue
+                state_dict[key] = tensor
         return state_dict
 
     def _load_draft_state_metadata(self, model_path: str) -> dict:
@@ -203,6 +248,7 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
         """
         from safetensors import safe_open
 
+        key_to_shard = None
         scanned = self._scan_drafter_index_shards(model_path)
         if scanned is None:
             candidate = os.path.join(model_path, "model.safetensors")
@@ -213,13 +259,14 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             shards = {os.path.basename(candidate)}
             base_dir = model_path
         else:
-            _, shards, _ = scanned
+            key_to_shard, shards, _ = scanned
             if not shards:
                 return {}
             base_dir = model_path
 
         metadata: dict = {}
         for shard in sorted(shards):
+            shard_name = os.path.normpath(shard)
             shard_path = os.path.join(base_dir, shard)
             if not os.path.exists(shard_path):
                 # Match load_released_draft: tolerate a listed-but-missing shard.
@@ -234,6 +281,9 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 use_slice = hasattr(f, "get_slice")
                 for key in keys:
                     if not is_released_drafter_key(key):
+                        continue
+                    if key_to_shard is not None and key_to_shard.get(key) != shard_name:
+                        # Only use metadata from the index-assigned shard.
                         continue
                     if use_slice:
                         sl = f.get_slice(key)
@@ -252,6 +302,17 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
         # for the bare ``confidence_head.proj.*`` names, so surface them by
         # suffix before delegating.
         state = dict(normalized_state) if normalized_state else {}
+        n_draft_layers = int(getattr(drafter_config, "num_hidden_layers", 3))
+        selected_stage = select_confidence_head_stage(state, n_draft_layers)
+        if selected_stage is not None:
+            for key in list(state):
+                mapped = map_released_key(key, n_draft_layers)
+                if (
+                    mapped is not None
+                    and mapped.startswith("confidence_head.")
+                    and stage_of_released_key(key) != selected_stage
+                ):
+                    del state[key]
         for key, value in list(state.items()):
             for suffix in ("confidence_head.proj.weight", "confidence_head.proj.bias"):
                 if key.endswith(suffix) and suffix not in state:
@@ -291,10 +352,8 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             # not already carry a noise token; the checkpoint's value wins.
             drafter_config.mask_token_id = int(mask_token_id_cfg)
         target_layer_ids_cfg = training_cfg.get("dsv4_dspark_target_layer_ids", None)
-        if (
-            target_layer_ids_cfg is not None
-            and getattr(drafter_config, "target_layer_ids", None) is None
-        ):
+        checkpoint_layer_ids = getattr(drafter_config, "target_layer_ids", None)
+        if target_layer_ids_cfg is not None and checkpoint_layer_ids is None:
             # Only fill in the default selection when the checkpoint config does
             # not already carry one; a checkpoint's own selection wins.
             drafter_config.target_layer_ids = [
@@ -302,9 +361,8 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             ]
         elif (
             target_layer_ids_cfg is not None
-            and getattr(drafter_config, "target_layer_ids", None) is not None
-            and list(target_layer_ids_cfg)
-            != list(getattr(drafter_config, "target_layer_ids"))
+            and checkpoint_layer_ids is not None
+            and list(target_layer_ids_cfg) != list(checkpoint_layer_ids)
         ):
             # A checkpoint-provided selection intentionally wins over the
             # training override; make that visible instead of letting a user
@@ -314,14 +372,15 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 "DSV4 DSpark: checkpoint config provides target_layer_ids=%s; "
                 "ignoring the training override dsv4_dspark_target_layer_ids=%s "
                 "(the checkpoint selection wins).",
-                list(getattr(drafter_config, "target_layer_ids")),
+                list(checkpoint_layer_ids),
                 list(target_layer_ids_cfg),
             )
         # Legacy checkpoints may store output-index aux IDs (== target depth)
         # instead of decoder IDs. DFlash validates target_layer_ids as decoder
         # indices, so migrate that legacy spelling before building the model
-        # instead of crashing on a checkpoint vLLM itself accepts.
-        checkpoint_layer_ids = getattr(drafter_config, "target_layer_ids", None)
+        # instead of crashing on a checkpoint vLLM itself accepts. Never apply
+        # this rewrite to user-provided training config IDs: those must be
+        # validated strictly by the model config gate.
         if checkpoint_layer_ids:
             target_text_config = getattr(
                 target_hf_config, "text_config", target_hf_config
@@ -549,16 +608,6 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
         training_cfg = self.config.rollout.drafter.training
         normalized_state = None
         skip_loading = getattr(self, "_skip_weight_loading", False)
-        if skip_loading:
-            # Random init must be byte-identical on every rank. The EP paths
-            # never broadcast non-expert params (fully_shard runs without
-            # sync_module_states; EP+DDP all-reduces gradients only), and each
-            # rank's ambient RNG state has already diverged by build time
-            # (sampling, dataloading), so without pinning the seed here every
-            # rank would silently train a different attention / norm / mHC /
-            # router / embedding. GroupedExperts re-seeds itself per rank for
-            # its (disjoint) expert slices.
-            torch.manual_seed(0xD5A4)
 
         if config_path and os.path.exists(config_path):
             drafter_config = DSV4DSparkConfig.from_dsv4_dspark_pretrained(
@@ -667,7 +716,17 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                     ),
                 )
         else:
-            draft_model = DSV4DSparkDraftModel(deepcopy(drafter_config))
+            # Random init must be byte-identical on every rank. The EP paths
+            # never broadcast non-expert params (fully_shard runs without
+            # sync_module_states; EP+DDP all-reduces gradients only), and each
+            # rank's ambient RNG state has already diverged by build time
+            # (sampling, dataloading), so pin the RNG only for draft-model
+            # construction, then restore the caller's process/device RNG state.
+            # GroupedExperts re-seeds itself per rank for its (disjoint) expert
+            # slices.
+            init_ctx = _temporary_rng_seed(0xD5A4) if skip_loading else nullcontext()
+            with init_ctx:
+                draft_model = DSV4DSparkDraftModel(deepcopy(drafter_config))
         if not skip_loading and not used_released_weights:
             draft_model.load_embedding(target_model_path)
         draft_model.freeze_embedding()

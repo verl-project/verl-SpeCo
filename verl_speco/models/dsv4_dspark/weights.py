@@ -178,6 +178,40 @@ def map_released_key(key: str, n_draft_layers: int = 3) -> str | None:
     return None
 
 
+def stage_of_released_key(key: str) -> int:
+    """Return the ``mtp.<stage>`` index, or -1 for non-mtp keys."""
+    m = re.match(r"^mtp\.(\d+)\.", key)
+    return int(m.group(1)) if m else -1
+
+
+def select_confidence_head_stage(keys, n_draft_layers: int) -> int | None:
+    """Select the single stage for confidence-head metadata and weights.
+
+    Prefer the canonical last draft stage among weight-bearing stages (or
+    among all confidence keys when no weight exists), otherwise the lowest
+    stage. Shared by config inference and weight loading so both resolve the
+    same checkpoint stage.
+    """
+    confidence_keys = []
+    for key in keys:
+        if not isinstance(key, str):
+            continue
+        mapped = map_released_key(key, n_draft_layers)
+        if mapped is not None and mapped.startswith("confidence_head."):
+            confidence_keys.append((key, mapped))
+    if not confidence_keys:
+        return None
+    confidence_stages = {stage_of_released_key(key) for key, _mapped in confidence_keys}
+    weight_stages = {
+        stage_of_released_key(key)
+        for key, mapped in confidence_keys
+        if mapped == "confidence_head.proj.weight"
+    }
+    candidate_stages = weight_stages or confidence_stages
+    canonical = n_draft_layers - 1
+    return canonical if canonical in candidate_stages else min(candidate_stages)
+
+
 # FP4 e2m1fn lookup table: 4-bit index → float value
 # Values: ±{0, 0.5, 1, 1.5, 2, 3, 4, 6}
 _FP4_TABLE = [
@@ -370,6 +404,7 @@ def load_released_draft(
 
     block_size = tuple(quant_cfg.get("weight_block_size", [128, 128]))
 
+    key_to_shard = None
     scanned = scan_released_index_shards(checkpoint_path)
     if scanned is not None:
         key_to_shard, shard_names, _ = scanned
@@ -407,11 +442,19 @@ def load_released_draft(
         shard_path = os.path.join(checkpoint_path, shard_name)
         if not os.path.exists(shard_path):
             return {}
+        expected_shard = (
+            os.path.normpath(shard_name) if key_to_shard is not None else None
+        )
         results = {}
         with safe_open(shard_path, framework="pt") as f:
             shard_keys = list(f.keys())
             for key in shard_keys:
                 if not is_released_drafter_key(key):
+                    continue
+                if key_to_shard is not None and key_to_shard.get(key) != expected_shard:
+                    # When an index exists, a tensor is authoritative only from
+                    # the shard that index assigns to it. Ignore identically
+                    # named copies in other shards selected for other keys.
                     continue
                 # No blanket ``_scale``/``.scale`` skip here: ``map_released_key``
                 # drops quantization scales while keeping the mHC scale params.
@@ -492,10 +535,6 @@ def load_released_draft(
     # resolve deterministically instead: prefer the canonical exporting stage
     # (main at 0, head-stack at the last stage), else the lowest stage, and log
     # whatever was dropped.
-    def _stage_of(key: str) -> int:
-        m = re.match(r"^mtp\.(\d+)\.", key)
-        return int(m.group(1)) if m else -1
-
     def _canonical_stage(mapped: str) -> int:
         if mapped in ("fc.weight", "hidden_norm.weight"):
             return 0
@@ -516,19 +555,14 @@ def load_released_draft(
         if mapped.startswith("confidence_head.")
     ]
     if confidence_keys:
-        confidence_stages = {_stage_of(key) for key, _ in confidence_keys}
-        weight_stages = {
-            _stage_of(key)
-            for key, mapped in confidence_keys
-            if mapped == "confidence_head.proj.weight"
-        }
-        candidate_stages = weight_stages or confidence_stages
-        canonical = _canonical_stage("confidence_head.proj.weight")
-        selected_stage = (
-            canonical if canonical in candidate_stages else min(candidate_stages)
+        selected_stage = select_confidence_head_stage(
+            [key for key, _mapped in confidence_keys], n_draft_layers
         )
+        assert selected_stage is not None
         dropped_confidence = [
-            key for key, _ in confidence_keys if _stage_of(key) != selected_stage
+            key
+            for key, _mapped in confidence_keys
+            if stage_of_released_key(key) != selected_stage
         ]
         for key in dropped_confidence:
             del all_results[key]
@@ -553,8 +587,8 @@ def load_released_draft(
         ranked = sorted(
             keys,
             key=lambda k: (
-                0 if _stage_of(k) == canonical else 1,
-                _stage_of(k),
+                0 if stage_of_released_key(k) == canonical else 1,
+                stage_of_released_key(k),
                 k,
             ),
         )

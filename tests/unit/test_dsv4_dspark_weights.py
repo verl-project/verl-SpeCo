@@ -1162,6 +1162,45 @@ def test_load_released_draft_rejects_conflicting_indexes(tmp_path):
         load_released_draft(model, str(tmp_path), n_draft_layers=2)
 
 
+def test_load_released_draft_ignores_duplicate_key_in_unassigned_shard(tmp_path):
+    model = _tiny_dsv4_model()
+    assigned_fc = torch.full_like(model.fc.weight.detach(), 2.0)
+    decoy_fc = torch.full_like(model.fc.weight.detach(), 9.0)
+    safetensors_torch.save_file(
+        {
+            "embed.weight": model.embed_tokens.weight.detach().clone(),
+            "mtp.0.main_proj.weight": assigned_fc,
+        },
+        str(tmp_path / "a.safetensors"),
+    )
+    safetensors_torch.save_file(
+        {
+            "mtp.0.ffn.gate.weight": model.layers[0].ffn.router.weight.detach().clone(),
+            "mtp.0.main_proj.weight": decoy_fc,
+        },
+        str(tmp_path / "b.safetensors"),
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "embed.weight": "a.safetensors",
+                    "mtp.0.main_proj.weight": "a.safetensors",
+                    "mtp.0.ffn.gate.weight": "b.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = load_released_draft(
+        model, str(tmp_path), n_draft_layers=2, target_dtype=torch.float32
+    )
+
+    assert result.loaded["fc.weight"] == "mtp.0.main_proj.weight"
+    torch.testing.assert_close(model.fc.weight, assigned_fc.to(model.fc.weight.dtype))
+
+
 def test_load_draft_state_dict_rejects_conflicting_indexes(tmp_path):
     _require_backend_stack()
     from verl_speco.backends.dsv4_dspark_trainer_backend import (
@@ -1258,3 +1297,41 @@ def test_backend_scan_rejects_both_top_level_embedding_aliases(tmp_path):
 
     with pytest.raises(ValueError, match="both top-level"):
         backend._scan_drafter_index_shards(str(tmp_path))
+
+
+def test_backend_index_filters_shadowed_duplicate_keys(tmp_path):
+    _require_backend_stack()
+    from verl_speco.backends.dsv4_dspark_trainer_backend import (
+        DSV4DSparkTrainerBackend,
+    )
+
+    backend = DSV4DSparkTrainerBackend.__new__(DSV4DSparkTrainerBackend)
+    assigned = torch.full((2, 4), 2.0)
+    decoy = torch.full((9, 7), 9.0)
+    safetensors_torch.save_file(
+        {"embed.weight": torch.zeros(8, 4), "mtp.0.main_proj.weight": assigned},
+        str(tmp_path / "a.safetensors"),
+    )
+    safetensors_torch.save_file(
+        {"mtp.0.ffn.gate.weight": torch.zeros(4, 6), "mtp.0.main_proj.weight": decoy},
+        str(tmp_path / "b.safetensors"),
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "embed.weight": "a.safetensors",
+                    "mtp.0.main_proj.weight": "a.safetensors",
+                    "mtp.0.ffn.gate.weight": "b.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    metadata = backend._load_draft_state_metadata(str(tmp_path))
+    assert metadata["mtp.0.main_proj.weight"].shape == (2, 4)
+
+    state = backend._load_draft_state_dict(str(tmp_path))
+    assert state["mtp.0.main_proj.weight"].shape == (2, 4)
+    torch.testing.assert_close(state["mtp.0.main_proj.weight"], assigned)
