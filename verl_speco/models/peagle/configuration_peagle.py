@@ -15,6 +15,8 @@
 
 from transformers import LlamaConfig
 
+from ..rope_config import is_mrope_config, resolve_rope_config, strip_mrope_config
+
 
 PEAGLE_ATTENTION_BACKENDS = {"auto", "flex_attention", "sdpa", "eager"}
 
@@ -66,8 +68,48 @@ class PeagleConfig(LlamaConfig):
         parallel_drafting: bool = True,
         **kwargs,
     ):
+        rope_fields = {
+            key: kwargs.pop(key)
+            for key in ("rope_theta", "rope_parameters", "rope_scaling")
+            if key in kwargs
+        }
+        if rope_fields and is_mrope_config(rope_fields):
+            strip_mrope_config(rope_fields)
+        # Resolve raw fields before LlamaConfig.__init__: transformers 4.x
+        # injects a default top-level rope_theta and validates rope_scaling
+        # eagerly during parent initialization, which would either mask a v5
+        # rope_parameters base or reject nested layer-type blocks.
+        rope_base, rope_scaling = resolve_rope_config(rope_fields)
+        rope_base = float(rope_base)
+        canonical_scaling = dict(rope_scaling or {})
+        scaling_type = (
+            canonical_scaling.get("rope_type")
+            or canonical_scaling.get("type")
+            or canonical_scaling.get("scaling_type")
+        )
+        if scaling_type is None or not str(scaling_type).strip():
+            canonical_scaling = {"rope_type": "default"}
+            legacy_scaling = None
+        else:
+            scaling_type = str(scaling_type).strip().lower()
+            canonical_scaling["rope_type"] = scaling_type
+            canonical_scaling.pop("type", None)
+            canonical_scaling.pop("scaling_type", None)
+            canonical_scaling.pop("rope_theta", None)
+            if scaling_type == "default":
+                canonical_scaling = {"rope_type": "default"}
+                legacy_scaling = None
+            else:
+                legacy_scaling = dict(canonical_scaling)
         super().__init__(**kwargs)
         self.attention_backend = normalize_peagle_attention_backend(attention_backend)
+        # Flatten v4/v5/nested/base-only RoPE into the schemas consumed by
+        # transformers 4.x and 5.x LlamaRotaryEmbedding. In transformers 5,
+        # rope_scaling is a property alias for rope_parameters; assign the
+        # legacy view first, then the canonical v5 parameters.
+        self.rope_theta = rope_base
+        self.rope_scaling = legacy_scaling
+        self.rope_parameters = {**canonical_scaling, "rope_theta": rope_base}
         self.num_draft_layers = int(num_draft_layers)
         self.target_hidden_size = (
             int(target_hidden_size)
