@@ -4326,7 +4326,9 @@ def _standalone_step_metrics(
         getattr(trainer, "training_steps", successful_steps)
     )
     metrics["train/lr"] = _current_learning_rate(trainer)
-    flex_metrics = getattr(getattr(trainer, "optimizer", None), "get_flex_muon_metrics", None)
+    flex_metrics = getattr(
+        getattr(trainer, "optimizer", None), "get_flex_muon_metrics", None
+    )
     if flex_metrics is not None:
         metrics.update(flex_metrics())
     metrics["drafter/train_successful_steps"] = float(successful_steps)

@@ -21,6 +21,7 @@ parameter groups while keeping all state in ``self.state``.
 
 import logging
 from collections.abc import Sequence
+from typing import Any
 
 import torch
 from torch import Tensor
@@ -387,14 +388,16 @@ def build_drafter_optimizer(drafter_model: Module, drafter_train_config) -> Opti
                 drafter_train_config, "muon_adamw_name_hints", None
             ),
         )
-        optimizer_cls = MuonAdamW
-        options = {}
+        optimizer_cls: type[MuonAdamW] = MuonAdamW
+        options: dict[str, Any] = {}
         if optimizer_name == "flex_muon":
             from .flex_muon import FlexMuon
 
             optimizer_cls = FlexMuon
             options["config"] = drafter_train_config.get("flex_muon") or {}
-            muon_params, adamw_params = FlexMuon.partition(muon_params, adamw_params, options["config"])
+            muon_params, adamw_params = FlexMuon.partition(
+                muon_params, adamw_params, options["config"]
+            )
         if not muon_params and not adamw_params:
             raise ValueError("No trainable parameters found to optimize.")
         muon_lr = _config_value(drafter_train_config, "muon_lr", None)

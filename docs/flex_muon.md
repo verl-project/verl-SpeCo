@@ -1,5 +1,7 @@
 # FlexMuon for standalone drafter training
 
+Last updated: 12/24/2026
+
 FlexMuon keeps the existing Muon and AdamW update rules. It moves weights in
 modules named `mlp` and fusion weights named `fc.weight` to AdamW. The usual
 embedding, head and vector exclusions and `muon_adamw_name_hints` still apply.

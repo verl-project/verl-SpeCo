@@ -444,7 +444,11 @@ def _select_standalone_tracking_metrics(metrics: dict[str, float]) -> dict[str, 
             "lilicorr/lilicorr_penalty",
             "lilicorr/lilicorr_eal",
         )
-    keys += tuple(key for key in metrics if key.startswith(("flex_muon/r_mean/", "flex_muon/ns_steps/")))
+    keys += tuple(
+        key
+        for key in metrics
+        if key.startswith(("flex_muon/r_mean/", "flex_muon/ns_steps/"))
+    )
     selected = {
         key: float(metrics[key])
         for key in keys
