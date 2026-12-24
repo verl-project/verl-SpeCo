@@ -1,3 +1,5 @@
+> 当前范围：`target` 和 `target_init` 仅支持独立训练。co-train 显式选型或加载草稿 checkpoint。Mamba Block 已移除，旧配置明确拒绝。
+
 # 草稿 Attention 选择与 KV 估算
 
 ## 从零训练
@@ -20,7 +22,6 @@ actor_rollout_ref:
 | `target` | 扫描主模型逐层配置，继承唯一兼容结构及维度。全部未知时警告并用 GQA，已识别却无候选、多候选或同类维度冲突时明确报错 |
 | `gqa` | 四种算法均支持，读取旧 GQA 标量维度，可用 `*_num_key_value_heads` 调整 KV 头数 |
 | `mla` | DFlash、DSpark 共用 SpeCo 自研 MLA，不扫描主模型的层标签 |
-| `mamba2_block` | 保留 DSpark 独立训练实验路径 |
 
 DFlash、DFlash2、DSpark、Domino 分别使用 `dflash_`、`dflash2_`、`dspark_`、`domino_` 前缀，算法专用字段优先，未设置才读共享的 `dflash_` 字段。先选择类型，再解析该类型的参数。显式 `gqa` 会覆盖共享的 `mla`。GQA 的 `sliding_window` 使用相同的前缀优先级。MLA 不支持窗口。DSV4-DSpark 使用独立实现。
 

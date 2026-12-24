@@ -97,6 +97,7 @@ def test_backend_target_inherits_real_config(family, backend_cls):
     )
     if prefix == "dflash":
         backend.config.rollout.drafter.training.dflash_draft_attn = "target"
+    backend.standalone_training = True
     config = backend._build_fallback_config(target)
     if family == "qwen3":
         assert config.draft_attn == "gqa"

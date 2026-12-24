@@ -42,6 +42,12 @@ def draft_attention_fields(draft_model: str) -> tuple[str, ...]:
 
 
 def detect_draft_attention(fields: dict) -> str:
+    if any(
+        key.startswith("mamba_") and value is not None for key, value in fields.items()
+    ):
+        raise ValueError(
+            "Mamba Block draft attention has been removed; use a GQA or MLA checkpoint"
+        )
     matches = [name for name, kind in _KINDS.items() if kind.detect(fields)]
     if len(matches) > 1:
         raise ValueError(f"Ambiguous checkpoint draft_attn: {matches}")

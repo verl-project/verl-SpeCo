@@ -39,6 +39,13 @@ def prepare_initial_drafter(config) -> str | None:
         return None
     if not (drafter.get("enable") and drafter.get("enable_drafter_training")):
         return None
+    from verl_speco.backends.target_init import validate_inheritance_scope
+
+    validate_inheritance_scope(
+        training,
+        standalone=False,
+        prefixes=(str(drafter.speculative_algorithm).lower(), "dflash"),
+    )
     if not is_missing_drafter_path(drafter.get("model_path")):
         return str(drafter.model_path)
     aliases = [

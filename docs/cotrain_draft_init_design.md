@@ -1,3 +1,5 @@
+> 当前范围：co-train 只加载已有草稿或显式随机初始化 GQA/MLA。结构 target、旧 target/mla 亲和和 target_init 仅用于独立训练。Mamba Block 已移除。
+
 # Co-train 无草稿权重启动与 Attention 选型
 
 基于当前仓库工作区，沿用[草稿 Attention 总体设计](../../draft_attention_adaptation_concise.md)。
@@ -6,7 +8,7 @@
 
 ## 1. 用户行为
 
-开启联合训练时，用户只需准备目标模型，选择草稿算法及其结构参数。省略草稿权重时，系统按独立训练的规则初始化草稿模型。在线投机解码从首批请求起就使用这份初始权重，后续沿用现有训练和发布流程。随机初始化阶段接受率可能较低，启动成功不代表立即获得加速。
+开启联合训练时，用户只需准备目标模型，选择草稿算法及其结构参数。省略草稿权重时，系统按显式 GQA/MLA 结构随机初始化草稿模型。在线投机解码从首批请求起就使用这份初始权重，后续沿用现有训练和发布流程。随机初始化阶段接受率可能较低，启动成功不代表立即获得加速。
 
 以下是对现有 DSpark 在线训练配置的局部覆盖。省略 `model_path` 与显式传入 `null` 等价。
 
@@ -73,7 +75,7 @@ SFT 从训练前向采集特征，无需为此启动推理引擎。移除支持�
 
 ## 5. 支持范围与验收
 
-首批以 DSpark、DFlash 的 GQA 在线闭环为验收基线。DFlash2、Domino 复用已有 GQA 建模，按各引擎现有能力开放。DSpark、DFlash 的 MLA 复用独立训练选型，在线必须通过加载与更新检查。当前 [MLA 更新记录](p22_mla_weight_updates.md) 不能证明设备端已可用。`training_only` 仅适用于无需部署的训练流程。DSpark 的 `mamba2_block` 保持独立训练限定。EAGLE 系列和 DSV4 专用初始化沿用各自逻辑。
+首批以 DSpark、DFlash 的 GQA 在线闭环为验收基线。DFlash2、Domino 复用已有 GQA 建模，按各引擎现有能力开放。DSpark、DFlash 的 MLA 复用独立训练选型，在线必须通过加载与更新检查。当前 [MLA 更新记录](p22_mla_weight_updates.md) 不能证明设备端已可用。`training_only` 仅适用于无需部署的训练流程。EAGLE 系列和 DSV4 专用初始化沿用各自逻辑。
 
 | 验证层次 | 用例与通过条件 |
 | --- | --- |

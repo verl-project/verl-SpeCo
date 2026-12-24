@@ -41,15 +41,15 @@ export SAVE_FINAL_CHECKPOINT=true
 # Inherit this in the freshly started teacher and all local training processes.
 # Avoid reusing TCP sessions across successive experiment/client lifetimes.
 export MC_TCP_ENABLE_CONNECTION_POOL=0
-RUN_KINDS=${RUN_KINDS-baseline mla mamba}
+RUN_KINDS=${RUN_KINDS-baseline mla}
 read -r -a EXPERIMENT_KINDS <<< "${RUN_KINDS//,/ }"
 if (( ${#EXPERIMENT_KINDS[@]} == 0 )); then
-    echo 'RUN_KINDS must contain baseline, mla and/or mamba' >&2; exit 2
+    echo 'RUN_KINDS must contain baseline and/or mla' >&2; exit 2
 fi
 selected_kinds=' '
 for kind in "${EXPERIMENT_KINDS[@]}"; do
     case "$kind" in
-        baseline|mla|mamba) ;;
+        baseline|mla) ;;
         *) echo "Unsupported RUN_KINDS entry: $kind" >&2; exit 2 ;;
     esac
     if [[ "$selected_kinds" == *" $kind "* ]]; then
@@ -304,7 +304,6 @@ run_training() (
             export DSPARK_MLA_Q_LORA_RANK=${MLA_Q_LORA_RANK:-null}
             export DSPARK_MLA_KV_LORA_RANK=${MLA_KV_LORA_RANK:-null}
             ;;
-        mamba) local draft_kind=mamba2_block; export DSPARK_DRAFT_ATTN=mamba2_block ;;
     esac
     export DRAFT_CKPTS_DIR="$EXPERIMENT_ROOT/$draft_kind"
     export EXP_NAME="${EXPERIMENT_NAME:-attention_comparison}_${draft_kind}"

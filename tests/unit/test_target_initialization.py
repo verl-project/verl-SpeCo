@@ -63,6 +63,7 @@ def build(cfg):
     backend = build_trainer_backend(
         actor, Qwen3Config.from_pretrained(actor.model.path)
     )
+    backend.standalone_training = True
     return backend, backend.build_draft_model()
 
 
@@ -195,16 +196,13 @@ def test_multi_layer_mapping(tmp_path, mapping):
 
 
 @pytest.mark.parametrize("algorithm", ["DFLASH", "DSPARK"])
-def test_coordinator_materializes_inherited_weights(tmp_path, algorithm):
+def test_coordinator_rejects_inherited_weights(tmp_path, algorithm):
     from verl_speco.trainer.drafter_initialization import prepare_initial_drafter
 
     cfg, teacher = make_config(tmp_path, algorithm)
-    path = Path(prepare_initial_drafter(cfg))
-    _, reloaded = build(cfg)
-    for name, value in reloaded.layers[0].self_attn.named_parameters():
-        assert torch.equal(value, teacher.model.layers[7].self_attn.state_dict()[name])
-    assert prepare_initial_drafter(cfg) == str(path)
-    assert len(list(path.parent.iterdir())) == 1
+    with pytest.raises(ValueError, match="standalone"):
+        prepare_initial_drafter(cfg)
+    assert not (tmp_path / "output").exists()
 
 
 def test_disabled_and_invalid_checkpoint_path(tmp_path):

@@ -115,6 +115,7 @@ def test_default_gqa_does_not_validate_target_layer_layout():
         layer_types=["custom_attention"],
     )
     assert backend._build_fallback_config(target).draft_attn == "gqa"
+    backend.standalone_training = True
     backend.config.rollout.drafter.training.dspark_target_aware_attn = "target"
     with pytest.raises(ValueError, match="layer_types length"):
         backend._build_fallback_config(target)

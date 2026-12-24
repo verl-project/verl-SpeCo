@@ -1,3 +1,5 @@
+> 历史验证记录：Mamba Block 实现和启动入口已移除，本文不代表当前支持范围。
+
 # DSpark 三组离线实验 M1～M3
 
 2026-12-17。以下命令均从 verl-SpeCo 根目录执行。使用已安装本项目依赖的 Python 和匹配的上游 verl。若上游只有源码，设置 VERL_SPECO_UPSTREAM_ROOT 指向包含 verl/ 的目录。

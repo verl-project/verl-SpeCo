@@ -45,7 +45,9 @@ def backend(cls=DSparkTrainerBackend, **training):
             }
         }
     )
-    return cls(cfg, None)
+    b = cls(cfg, None)
+    b.standalone_training = True
+    return b
 
 
 def target(**kwargs):
@@ -167,6 +169,7 @@ def test_export_failure_preserves_training_checkpoint(tmp_path, caplog):
 def test_cotrain_uses_local_platform(monkeypatch):
     b = backend(dspark_target_aware_attn="target", export_platform="vllm_ascend")
     cfg = b._build_fallback_config(glm())
+    b.standalone_training = False
     monkeypatch.setattr(
         "verl_speco.draft_attention_runtime.resolve_export_platform", lambda _: "vllm"
     )
@@ -211,6 +214,7 @@ def test_cotrain_checks_module_and_logs_tp_cost(monkeypatch, caplog):
     b = backend(dspark_target_aware_attn="mla")
     b.config.rollout.tensor_model_parallel_size = 4
     cfg = b._build_fallback_config(target())
+    b.standalone_training = False
     monkeypatch.setattr(
         "verl_speco.draft_attention_runtime.resolve_export_platform",
         lambda _: "vllm_ascend",

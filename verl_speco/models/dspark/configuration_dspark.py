@@ -86,8 +86,6 @@ class DSparkConfig(DFlashConfig):
             if getattr(self, "draft_attn", None) == "mla"
             else architectures or [GQA_DSPARK.architecture]
         )
-        if getattr(self, "draft_attn", None) == "mamba2_block":
-            self.architectures = ["DSparkMambaBlockTrainingModel"]
         self.block_size = int(block_size)
         self.num_anchors = int(num_anchors)
         self.markov_rank = int(markov_rank)
@@ -128,7 +126,7 @@ class DSparkConfig(DFlashConfig):
             config["aux_hidden_state_layer_ids"] = [
                 int(layer_id) + 1 for layer_id in self.target_layer_ids
             ]
-        if getattr(self, "draft_attn", None) in ("mla", "mamba2_block"):
+        if getattr(self, "draft_attn", None) == "mla":
             active = super().to_dict()
             for key in (
                 *draft_attention_fields("dspark"),

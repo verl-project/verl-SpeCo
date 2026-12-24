@@ -192,3 +192,29 @@ def initialize_from_target(
         report["sha256"],
     )
     return report
+
+
+def validate_inheritance_scope(training, *, standalone, prefixes):
+    if standalone:
+        return
+
+    def option(name):
+        return next(
+            (
+                training.get(f"{prefix}_{name}")
+                for prefix in prefixes
+                if training.get(f"{prefix}_{name}") is not None
+            ),
+            None,
+        )
+
+    explicit = option("draft_attn")
+    legacy = option("target_aware_attn")
+    if explicit == "target" or (explicit is None and legacy in ("target", "mla")):
+        raise ValueError(
+            "Target attention inheritance requires standalone training; co-train must select gqa / mla explicitly"
+        )
+    if (training.get("target_init") or {}).get("enabled", False):
+        raise ValueError(
+            "target_init requires standalone training; train the draft separately and load its checkpoint for co-train"
+        )

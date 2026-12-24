@@ -1086,19 +1086,6 @@ class DSparkTrainingModel(DFlashTrainingModel):
         context_position_ids, draft_position_ids = self._create_position_ids(
             anchor_positions, seq_len
         )
-        if getattr(self.draft_model.config, "draft_attn", None) == "mamba2_block":
-            if getattr(self, "response_window_sampling", False):
-                raise ValueError("mamba2_block does not support response windows")
-            if self.block_size != self.draft_model.config.block_size:
-                raise ValueError("mamba2_block block_size must match checkpoint")
-            return self.draft_model(
-                draft_input_ids=None,
-                context_feature=context_feature,
-                draft_position_ids=draft_position_ids,
-                context_position_ids=context_position_ids,
-                noise_embedding=noise_embedding,
-                block_layout=(anchor_positions, block_keep_mask, document_ids),
-            )
         windows = _resolve_sliding_windows(self.draft_model.config)
         if getattr(self, "response_window_sampling", False):
             # The bound applies independently to each anchor and each layer.
@@ -2312,6 +2299,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
         )
 
     def build_draft_model(self):
+        self._validate_inheritance_scope(self.config.rollout.drafter.training)
         target_model_path = self.config.model.path
         spec_model_path = self.config.rollout.drafter.model_path
         config_path = (

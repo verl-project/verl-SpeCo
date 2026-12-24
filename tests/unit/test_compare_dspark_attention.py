@@ -183,7 +183,6 @@ def test_local_teacher(tmp_path, monkeypatch, family):
         )
         assert len(r["position_accuracy"]) == 8
         assert (out / r["kind"] / "checkpoint" / "model.safetensors").exists()
-    assert len(set(rows[2]["logical_cache_bytes"].values())) == 1
     assert all(len(set(row["logical_cache_bytes"].values())) == 3 for row in rows[:2])
     manifest = json.loads((out / "manifest.json").read_text())
     assert manifest["teacher_model_type"] == family

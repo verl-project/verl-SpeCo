@@ -22,7 +22,9 @@ from verl_speco.trainer.draft_training_loop import (
 
 
 def backend(cls=DSparkTrainerBackend, **options):
-    return cls(OmegaConf.create({"rollout": {"drafter": {"training": options}}}), None)
+    b = cls(OmegaConf.create({"rollout": {"drafter": {"training": options}}}), None)
+    b.standalone_training = True
+    return b
 
 
 def target(**fields):

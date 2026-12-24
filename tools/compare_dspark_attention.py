@@ -20,7 +20,7 @@ from verl_speco.models.dflash.draft_attention.cache import cache_bytes
 from verl_speco.models.dflash.modeling_dflash import build_target_layer_ids
 from verl_speco.models.dspark import DSparkConfig, DSparkDraftModel
 
-KINDS = ("gqa", "mla", "mamba2_block")
+KINDS = ("gqa", "mla")
 
 
 def dump(path, value):

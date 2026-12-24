@@ -19,15 +19,13 @@ from collections import Counter
 from .base import DraftAttentionKind, DraftAttentionSpec, positive_dimension
 from .gqa import GQAAttentionKind
 from .mla import MLAAttentionKind
-from .mamba2_block import MambaBlockKind
 from .profile import TargetAttentionProfile
 
 logger = logging.getLogger(__name__)
 
 _GQA = GQAAttentionKind()
 _MLA = MLAAttentionKind()
-_MAMBA = MambaBlockKind()
-ATTENTION_KINDS: tuple[DraftAttentionKind, ...] = (_GQA, _MLA, _MAMBA)
+ATTENTION_KINDS: tuple[DraftAttentionKind, ...] = (_GQA, _MLA)
 
 MLA_PRESETS = {
     "default": dict(_MLA.defaults, rope_interleave=True),
@@ -177,9 +175,9 @@ def _select_target(profile, *, draft_model):
 
 
 def _select_legacy(profile, *, draft_model, mode):
-    if mode not in (None, "target", "mla", "mamba2_block"):
+    if mode not in (None, "target", "mla"):
         raise ValueError(
-            f"Invalid target_aware_attn={mode!r}. Expected null, 'target', 'mla' or 'mamba2_block'"
+            f"Invalid target_aware_attn={mode!r}. Expected null, 'target' or 'mla'"
         )
     if profile is None or not profile.layers:
         raise ValueError("Empty target attention profile")
@@ -193,10 +191,6 @@ def _select_legacy(profile, *, draft_model, mode):
     skipped = []
     if mode is None:
         spec = _resolve(_GQA, profile, list(range(len(profile.layers))))
-    elif mode == "mamba2_block":
-        if draft_model not in _MAMBA.draft_models:
-            raise ValueError(f"mamba2_block is unavailable for {draft_model}")
-        spec = _resolve(_MAMBA, profile, list(range(len(profile.layers))))
     elif mode == "mla":
         if draft_model not in _MLA.draft_models:
             raise ValueError(f"mla is unavailable for {draft_model}")

@@ -21,7 +21,6 @@ import torch.nn.functional as F
 from huggingface_hub import snapshot_download
 from safetensors import safe_open
 from transformers import PretrainedConfig, PreTrainedModel
-from torch.utils.checkpoint import checkpoint
 
 from ..eagle.base import resolve_embedding_key
 from .configuration_dflash import DFlashConfig, resolve_rope_theta
@@ -271,7 +270,6 @@ class DFlashDecoderLayer(nn.Module):
         context_position_ids: torch.Tensor,
         block_mask=None,
         dense_attention_mask: Optional[torch.Tensor] = None,
-        block_layout=None,
     ) -> torch.Tensor:
         residual = draft_hidden
         draft_hidden = self.input_layernorm(draft_hidden)
@@ -285,7 +283,6 @@ class DFlashDecoderLayer(nn.Module):
             context_position_ids=context_position_ids,
             block_mask=block_mask,
             dense_attention_mask=dense_attention_mask,
-            **({"block_layout": block_layout} if block_layout is not None else {}),
         )
         if attention_kernel is not None:
             draft_hidden = self.attention_conv.finish(draft_hidden, attention_kernel)
@@ -364,9 +361,6 @@ class DFlashDraftModel(PreTrainedModel):
             [DFlashDecoderLayer(config, layer_idx=i) for i in range(self.num_layers)]
         )
         self.norm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        # Recompute whole Mamba decoder layers, including projections and MLP;
-        # checkpointing the recurrence alone does not bound their activations.
-        self.mamba_gradient_checkpointing = True
 
     def extract_context_feature(
         self, all_hidden_states: list[torch.Tensor]
@@ -387,7 +381,6 @@ class DFlashDraftModel(PreTrainedModel):
         block_mask=None,
         dense_attention_mask: Optional[torch.Tensor] = None,
         noise_embedding: Optional[torch.Tensor] = None,
-        block_layout=None,
     ) -> torch.Tensor:
         if noise_embedding is not None:
             draft_hidden = noise_embedding.to(context_feature.dtype)
@@ -412,17 +405,8 @@ class DFlashDraftModel(PreTrainedModel):
                     if dense_masks is not None
                     else dense_attention_mask
                 ),
-                **({"block_layout": block_layout} if block_layout is not None else {}),
             )
-            if (
-                block_layout is not None
-                and self.mamba_gradient_checkpointing
-                and self.training
-                and torch.is_grad_enabled()
-            ):
-                draft_hidden = checkpoint(layer, **layer_inputs, use_reentrant=False)
-            else:
-                draft_hidden = layer(**layer_inputs)
+            draft_hidden = layer(**layer_inputs)
         return self.norm(draft_hidden)
 
     def freeze_embedding(self) -> None:

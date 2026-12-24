@@ -1395,7 +1395,17 @@ class DFlashTrainerBackend:
 
     _key_prefixes = ("dflash",)
 
+    def _validate_inheritance_scope(self, training_cfg):
+        from verl_speco.backends.target_init import validate_inheritance_scope
+
+        validate_inheritance_scope(
+            training_cfg,
+            standalone=getattr(self, "standalone_training", False),
+            prefixes=self._key_prefixes,
+        )
+
     def _resolve_draft_attention(self, training_cfg, target_hf_config, num_layers):
+        self._validate_inheritance_scope(training_cfg)
         from verl_speco.models.dflash.draft_attention import (
             inspect_target_attention,
             select_draft_attention,
@@ -1524,8 +1534,6 @@ class DFlashTrainerBackend:
             except UnsupportedDraftRuntime as exc:
                 logger.warning("Training only: %s", exc)
             return
-        if kind == "mamba2_block":
-            raise UnsupportedDraftRuntime("mamba2_block requires standalone training")
         if kind == "gqa" and (
             (
                 self._read_draft_option(training, "target_aware_attn") is None
@@ -1906,7 +1914,10 @@ class DFlashTrainerBackend:
                 mismatched,
             )
 
-    def _initialize_draft_from_target(self, draft_model, target_hf_config, checkpoint_loaded):
+    def _initialize_draft_from_target(
+        self, draft_model, target_hf_config, checkpoint_loaded
+    ):
+        self._validate_inheritance_scope(self.config.rollout.drafter.training)
         from verl_speco.backends.target_init import initialize_from_target
 
         options = self.config.rollout.drafter.training.get("target_init")
@@ -1922,10 +1933,12 @@ class DFlashTrainerBackend:
             target_hf_config,
             self.config.model.path,
             options,
-            checkpoint_loaded=checkpoint_loaded or getattr(self, "_skip_weight_loading", False),
+            checkpoint_loaded=checkpoint_loaded
+            or getattr(self, "_skip_weight_loading", False),
         )
 
     def build_draft_model(self):
+        self._validate_inheritance_scope(self.config.rollout.drafter.training)
         target_model_path = self.config.model.path
         spec_model_path = self.config.rollout.drafter.model_path
         config_path = (

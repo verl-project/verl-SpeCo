@@ -338,7 +338,7 @@ def compare_memory(paths, labels, out, plt, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--log-dir", type=Path, help="Directory containing train_baseline/mla/mamba.log")
+    source.add_argument("--log-dir", type=Path, help="Directory containing train_baseline/mla.log")
     source.add_argument("--logs", type=Path, nargs="+", help="Explicit log paths, in legend order")
     parser.add_argument("--labels", nargs="+", help="Optional legend names, one per log")
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -365,7 +365,7 @@ def main():
         )
     ):
         parser.error("Memory time range must be finite, non-negative and ordered")
-    paths = args.logs or [args.log_dir / f"train_{kind}.log" for kind in ("baseline", "mla", "mamba")]
+    paths = args.logs or [args.log_dir / f"train_{kind}.log" for kind in ("baseline", "mla")]
     labels = args.labels or [p.stem.removeprefix("train_") for p in paths]
     if len(labels) != len(paths) or len(set(labels)) != len(labels):
         parser.error("Provide one unique label per log")

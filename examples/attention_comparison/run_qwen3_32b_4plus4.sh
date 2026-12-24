@@ -128,7 +128,7 @@ pids+=("$teacher_pid")
     --endpoints "$SPECO_VLLM_ENDPOINTS" --timeout-seconds "$VLLM_READY_TIMEOUT_SECONDS"
 
 # Run sequentially: all three jobs use the same four training GPUs.
-for kind in baseline mla mamba; do
+for kind in baseline mla; do
     kill -0 "$master_pid" "$teacher_pid"
     echo "$(date -Is) Starting $kind"
     setsid bash "examples/attention_comparison/train_${kind}.sh" \

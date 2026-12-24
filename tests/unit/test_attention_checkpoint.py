@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare formal optimizer save/resume for all three draft architectures."""
+"""Compare formal optimizer save/resume for GQA and MLA draft architectures."""
 
 from copy import deepcopy
 from pathlib import Path
@@ -11,7 +11,7 @@ import torch.distributed as dist
 from omegaconf import OmegaConf
 
 from standalone_test_utils import collect_gloo_workers, gloo_process_group
-from test_mamba_packed_memory import packed_data, training_model
+from test_attention_packed_memory import packed_data, training_model
 from verl_speco.backends.optimizers import build_drafter_optimizer
 from verl_speco.trainer.base_trainer import DrafterBaseTrainer
 
@@ -111,7 +111,7 @@ def _checkpoint_worker(rank, port, results, directory, retention, kind):
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="Gloo unavailable")
 @pytest.mark.parametrize("retention", [0, 2])
-@pytest.mark.parametrize("kind", ["gqa", "mla", "mamba2_block"])
+@pytest.mark.parametrize("kind", ["gqa", "mla"])
 def test_packed_draft_adam_checkpoint_roundtrip(tmp_path, retention, kind):
     assert collect_gloo_workers(
         _checkpoint_worker,

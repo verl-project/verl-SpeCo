@@ -14,7 +14,7 @@ try {
         $env:PYTHONPATH = "$Upstream;$PWD;$env:PYTHONPATH"
     }
     $runner = @("run", "--no-project", "--python", $Python, "python", "-m")
-    & uv @runner pytest -q --tb=short tests/unit/test_mamba_block.py tests/unit/test_compare_dspark_attention.py tests/unit/draft_attention tests/unit/test_p17_mla_cpu.py tests/unit/test_mla_cpu_distributed.py tests/unit/test_dspark_window_sampling.py
+    & uv @runner pytest -q --tb=short tests/unit/test_compare_dspark_attention.py tests/unit/draft_attention tests/unit/test_p17_mla_cpu.py tests/unit/test_mla_cpu_distributed.py tests/unit/test_dspark_window_sampling.py
     if ($LASTEXITCODE -ne 0) { throw "CPU/Gloo tests failed" }
     & uv @runner tools.compare_dspark_attention --synthetic --out $Out
     if ($LASTEXITCODE -ne 0) { throw "Synthetic comparison failed" }

@@ -1,6 +1,6 @@
 # 草稿骨干的目标权重初始化
 
-实现为 DFlash、DSpark 的冷启动增加一次性权重复制和可配置的继承参数学习率。支持本地、未量化、标准 RoPE 的 Qwen3 safetensors checkpoint，以及结构兼容的 GQA 草稿模型。模型训练后继续使用现有 hidden 特征、损失、TQ、Mooncake 和推理接口。H-Spec、LinearSpec 动态状态复用尚未实现。
+实现仅为 DFlash、DSpark 独立训练的冷启动增加一次性权重复制和可配置的继承参数学习率。支持本地、未量化、标准 RoPE 的 Qwen3 safetensors checkpoint，以及结构兼容的 GQA 草稿模型。模型训练后继续使用现有 hidden 特征、损失、TQ、Mooncake 和推理接口。不再规划 H-Spec、LinearSpec 的目标状态复用。
 
 ## 使用
 
@@ -39,7 +39,7 @@ actor_rollout_ref.rollout.drafter.training.target_init.layer_map=top
 
 top 从目标顶部连续取与草稿深度相同的层。例如目标 36 层、草稿 5 层时，复制零起算的 31–35 层。也可指定显式升序列表，例如 layer_map=[20,24,28,32,35]。该映射与教师 hidden 特征的 target_layer_ids 独立。
 
-已有草稿 checkpoint 优先加载，target_init 不再覆盖其参数。model_path 指向无效目录时会报错。共训协调器的 prepare_initial_drafter 会在首次构建时复制权重并导出，后续 worker 加载同一产物。FSDP 的跳过加载 rank 继续依赖既有广播流程，此项未做设备验证。
+已有草稿 checkpoint 优先加载，target_init 不再覆盖其参数。model_path 指向无效目录时会报错。co-train 拒绝开启 target_init 或 target 结构继承。需要继承时先独立训练，再将已有草稿 checkpoint 交给 co-train。FSDP 的跳过加载 rank 继续依赖既有广播流程，此项未做设备验证。
 
 初始化前检查配置、所有被选源参数、形状和浮点类型，通过后才开始写入。支持单文件和索引分片，按需读取选中参数。复制保留原 nn.Parameter 对象，源和草稿分别持有参数存储。config.json 中的 target_init_manifest 记录层映射、参数键、形状、类型、参数量、学习率倍率和源张量 SHA256，并随 save_pretrained 保存。
 

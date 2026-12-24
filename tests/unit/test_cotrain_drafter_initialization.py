@@ -105,7 +105,7 @@ def test_explicit_path_alias_is_preserved(tmp_path, alias):
 def test_unsupported_attention_is_not_published(tmp_path):
     cfg = configuration(tmp_path, kind="mamba2_block")
     cfg.actor_rollout_ref.rollout.drafter.training.dspark_hidden_size = 64
-    with pytest.raises(ValueError, match="standalone"):
+    with pytest.raises(ValueError, match="draft_attn"):
         prepare_initial_drafter(cfg)
     assert cfg.actor_rollout_ref.rollout.drafter.model_path is None
     assert not list((tmp_path / "output" / "drafter_init").iterdir())

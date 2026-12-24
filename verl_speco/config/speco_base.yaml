@@ -376,7 +376,7 @@ actor_rollout_ref:
         # default: it is only needed when a trainable param can miss a gradient.
         ddp_find_unused_parameters: false
         lr: 1e-5
-        # One-time Qwen3 -> GQA backbone initialization, only when model_path=null.
+        # Standalone only: Qwen3 -> GQA backbone initialization when model_path=null.
         # Existing draft checkpoints always take precedence.
         target_init:
           enabled: false
@@ -487,7 +487,7 @@ actor_rollout_ref:
         # From scratch only. target inherits compatible target attention structure.
         # Explicit gqa / mla choices are independent of target attention type.
         # null defaults to GQA. Algorithm prefix overrides shared dflash values.
-        # MLA training: DFlash / DSpark. mamba2_block: DSpark standalone only.
+        # MLA training: DFlash / DSpark. Target inheritance: standalone only.
         dflash_draft_attn: null
         dspark_draft_attn: null
         dflash2_draft_attn: null

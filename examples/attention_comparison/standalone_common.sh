@@ -3,9 +3,9 @@
 # Default online standalone training; only architecture/output differ.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-kind=${1:?Expected gqa, mla or mamba2_block}
+kind=${1:?Expected gqa or mla}
 shift
-case "$kind" in gqa|mla|mamba2_block) ;; *) exit 2 ;; esac
+case "$kind" in gqa|mla) ;; *) exit 2 ;; esac
 : "${MODEL_PATH:?Set MODEL_PATH}"
 : "${TRAIN_FILE:?Set TRAIN_FILE to online JSONL/Parquet input}"
 : "${EXPERIMENT_ROOT:?Set EXPERIMENT_ROOT}"
@@ -31,7 +31,5 @@ if [[ "$kind" == mla ]]; then
     export DSPARK_MLA_PRESET=${MLA_PRESET:-default}
     export DSPARK_MLA_Q_LORA_RANK=${MLA_Q_LORA_RANK:-null}
     export DSPARK_MLA_KV_LORA_RANK=${MLA_KV_LORA_RANK:-null}
-elif [[ "$kind" == mamba2_block ]]; then
-    export DSPARK_DRAFT_ATTN=mamba2_block
 fi
 exec bash examples/run_qwen3-8b_drafter_dspark_separate_training.sh "$@"

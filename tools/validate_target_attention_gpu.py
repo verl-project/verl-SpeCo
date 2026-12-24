@@ -46,7 +46,7 @@ def digest(model):
 
 
 def backend(target, options):
-    return DSparkTrainerBackend(
+    result = DSparkTrainerBackend(
         OmegaConf.create(
             {
                 "rollout": {
@@ -67,6 +67,9 @@ def backend(target, options):
         ),
         target,
     )
+
+    result.standalone_training = True
+    return result
 
 
 def dump(path, value):
