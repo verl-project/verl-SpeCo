@@ -45,6 +45,7 @@ from verl.utils.logger import log_with_rank
 from verl_speco.integration.oldlogprob_layer_ids import (
     resolve_drafter_hidden_states_layout,
     resolve_oldlogprob_aux_layer_ids,
+    validate_online_accumulation,
 )
 from verl_speco.integration.oldlogprob_runtime import (
     OLD_LOGPROB_AUX_LAYER_IDS_KEY,
@@ -85,6 +86,10 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
         从 kwargs 中提取 speco_worker_cls 参数，其余参数传递给父类。
         """
         self.speco_worker_cls = kwargs.pop("speco_worker_cls", None)
+        config = kwargs.get("config", args[0] if args else None)
+        sft = getattr(getattr(config, "speco", None), "sft_specific", None)
+        if sft and sft.get("enable_drafter_training", False):
+            validate_online_accumulation(config.rollout.drafter)
 
         # 多卡资源池共享：_build_engine（在 super().__init__ 中调用）会设置此属性
         # 必须在 super().__init__ 之前初始化，避免被覆盖

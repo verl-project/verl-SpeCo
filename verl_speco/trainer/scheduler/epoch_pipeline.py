@@ -315,6 +315,10 @@ def configure_epoch_pipeline(producer_config, consumer_config, overrides):
         )
     if get("num_epochs") is None and get("max_packed_tokens") is None:
         return None
+    from verl_speco.integration.oldlogprob_layer_ids import validate_tv_accumulation
+
+    drafter = consumer_config.actor_rollout_ref.rollout.drafter
+    validate_tv_accumulation(getattr(drafter, "speculative_algorithm", None), training)
     source_mode = consumer_config.speco.draft_training.get("data_source", "online")
     if source_mode not in {"online", "saved_hidden"}:
         raise ValueError(

@@ -265,6 +265,7 @@ class DrafterScheduleConfig:
     )
     # Preserve positional compatibility of the existing schedule fields.
     rollout_versioned_heads: bool = False
+    mixed_tv: bool = False
 
     @classmethod
     def from_mapping(cls, config) -> "DrafterScheduleConfig":

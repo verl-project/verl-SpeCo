@@ -567,7 +567,20 @@ def _drafter_hidden_states_layout(drafter_cfg: dict[str, Any]) -> str:
     )
 
 
-def _validate_dflash_collection(drafter_cfg):
+def _validate_dflash_collection(drafter_cfg, *, request=False):
+    if (
+        str(drafter_cfg.get("speculative_algorithm")).strip().upper() == "DFLASH2"
+        and (
+            not request
+            or _drafter_hidden_states_layout(drafter_cfg) == "dflash_aux_plus_last"
+        )
+        and (drafter_cfg.get("training") or {}).get("collect_hidden_states_from_sgl")
+    ):
+        raise ValueError(
+            "DFLASH2 on SGLang cannot collect hidden states from the engine. "
+            "Set collect_hidden_states_from_sgl=false and "
+            "collect_hidden_states_from_old_logprob=true instead."
+        )
     if (
         str(drafter_cfg.get("speculative_algorithm")).strip().upper() == "DFLASH"
         and drafter_cfg.get("enable_drafter_training")
@@ -1160,18 +1173,6 @@ def _server_args_overrides_from_drafter(
         )
 
         _assert_sglang_supports_dflash2()
-        if bool(training_cfg.get("collect_hidden_states_from_sgl")):
-            # sglang main rejects return_hidden_states for the DFLASH worker
-            # ("DFLASH speculative decoding does not support
-            # return_hidden_states yet"), and DFlash2 only exists on sglang
-            # main, so this combination always dies deep inside engine startup.
-            # Fail here with the fix instead.
-            raise ValueError(
-                "DFLASH2 on SGLang cannot collect hidden states from the engine: sglang "
-                "rejects return_hidden_states for the DFLASH worker. Set "
-                "actor_rollout_ref.rollout.drafter.training.collect_hidden_states_from_sgl=false "
-                "and collect_hidden_states_from_old_logprob=true instead."
-            )
         drafter_checkpoint_config = _load_vllm_dflash_drafter_config(
             drafter_cfg.get("model_path")
         )
@@ -2073,7 +2074,7 @@ class _SpecoSGLangHttpServerMixin:
     ) -> tuple[bool, dict[str, Any], dict[str, Any]]:
         drafter_cfg = self._speco_drafter_cfg()
         if drafter_cfg.get("enable"):
-            _validate_dflash_collection(drafter_cfg)
+            _validate_dflash_collection(drafter_cfg, request=True)
         training_cfg = drafter_cfg.get("training") or {}
         front_hidden_tokens = _positive_int_or_none(
             training_cfg.get("hidden_state_window_tokens_per_sample", 512)

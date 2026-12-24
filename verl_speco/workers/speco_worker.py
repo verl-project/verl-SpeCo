@@ -49,6 +49,8 @@ from verl.utils.distributed import (
     set_numa_affinity,
 )
 from verl_speco.integration.oldlogprob_layer_ids import (
+    collected_target_layer_ids,
+    normalize_collected_hidden,
     resolve_collected_layout,
 )
 from verl_speco.integration.opd_cotrain import ensure_student_only_feature_payload
@@ -963,12 +965,20 @@ class SpecoWorker(Worker):
         algorithm = (
             str(self.config.rollout.drafter.speculative_algorithm).strip().upper()
         )
+        target_layer_ids = batch.get("target_layer_ids")
+        if algorithm in {"DFLASH", "DFLASH2"}:
+            target_layer_ids = collected_target_layer_ids(batch)
+            hidden_states = normalize_collected_hidden(hidden_states)
         hidden_layout = resolve_collected_layout(
             algorithm,
             self.config.rollout.drafter.training,
             batch.get("hidden_states_layout"),
             getattr(self.trainer, "model_config", None),
             hidden_states,
+            target_config=getattr(self.config, "model", None),
+            drafter_cfg=self.config.rollout.drafter,
+            target_layer_ids=target_layer_ids,
+            backend=getattr(self.trainer, "backend", None),
         )
         writer = self._get_feature_writer()
         if writer is None:
@@ -1036,7 +1046,7 @@ class SpecoWorker(Worker):
                 self.config.rollout.drafter.get("model_path", None)
             ),
             "hidden_states_layout": hidden_layout,
-            "target_layer_ids": batch.get("target_layer_ids"),
+            "target_layer_ids": target_layer_ids,
             "use_logits": bool(
                 self.config.rollout.drafter.training.get("use_logits", False)
             ),

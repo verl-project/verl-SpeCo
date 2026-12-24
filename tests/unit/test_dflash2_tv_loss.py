@@ -1326,7 +1326,9 @@ def test_empty_selector_tv_keeps_zero_graph():
         model(**args)
 
 
-def _mixed_rank_worker(rank, port, output, strategy):
+def _mixed_rank_worker(
+    rank, port, output, strategy, selector_only=False, split=False, extra=None
+):
     import asyncio
     from contextlib import nullcontext
     from copy import deepcopy
@@ -1347,11 +1349,16 @@ def _mixed_rank_worker(rank, port, output, strategy):
         torch.amp.autocast = lambda *a, **kw: nullcontext()
         torch.manual_seed(89)
         model = DFlash2TrainingModel(
-            draft_model=DFlash2DraftModel(_tiny_dflash2_config(selector_top_k=24)),
+            draft_model=DFlash2DraftModel(
+                _tiny_dflash2_config(selector_top_k=12 if selector_only else 24)
+            ),
             block_size=4,
             num_anchors=2,
-            ce_loss_alpha=0.5,
-            tv_loss_alpha=1,
+            ce_loss_alpha=0 if selector_only else 0.5,
+            tv_loss_alpha=0 if selector_only else 1,
+            lk_loss_alpha=0.5 if extra == "lk" else 0,
+            per_position_loss_weight="vat" if extra == "vat" else "fixed_exp_decay",
+            vat_config={"self_cov_weight": 0.2},
             tv_loss_type="e2e_tv",
             distribution_loss_impl="eager",
         )
@@ -1370,6 +1377,31 @@ def _mixed_rank_worker(rank, port, output, strategy):
         )
         full["loss_mask"][2:, [4, 8]] = 0
         full["loss_mask"][3, 2] = 0
+        if selector_only and not extra:
+            # Tied logits let us set coverage independently of the backbone.
+            backend.target_lm_head.fc.weight.detach().zero_()
+            chosen = torch.topk(torch.zeros(24), 12, sorted=False).indices
+            missing = next(i for i in range(24) if i not in chosen)
+            labels = torch.full_like(full["input_ids"], missing)
+            labels[:2] = chosen[0]
+            full["label_ids"] = labels
+            for rank_id in range(2):
+                local = {k: v[rank_id * 2 : rank_id * 2 + 2] for k, v in full.items()}
+                with torch.no_grad():
+                    mass = backend.compute_loss(model, local, 0)["diagnostics"][
+                        "selector_weight_count"
+                    ]
+                assert bool(mass > 0) == (rank_id == 0)
+        if extra:
+            with torch.no_grad():
+                masses = []
+                for start in (0, 2):
+                    local = {k: v[start : start + 2] for k, v in full.items()}
+                    diag = backend.compute_loss(model, local, 0)["diagnostics"]
+                    masses.append(
+                        diag["selector_weight_count"] / diag["ce_weighted_token_count"]
+                    )
+                assert not torch.isclose(*masses)
         expected = deepcopy(model)
         # Independent oracle: one forward over the concatenated data, bypassing
         # the trainer's component normalization and distributed reductions.
@@ -1399,9 +1431,31 @@ def _mixed_rank_worker(rank, port, output, strategy):
         trainer._clip_training_grad_norm = check
         row = 2 * rank
         batch = {k: v[row : row + 2] for k, v in full.items()}
-        assert asyncio.run(
-            trainer.training_step_from_batch(batch, 0, raise_on_error=True)
-        )
+        if split:
+            from verl_speco.trainer.draft_training_loop import (
+                _reference_training_parts_across_ranks,
+            )
+
+            parts = [
+                {
+                    k: (
+                        v[:, i : i + 1].contiguous()
+                        if k.startswith("preselected_")
+                        else v
+                    )
+                    for k, v in batch.items()
+                }
+                for i in range(2)
+            ]
+            assert asyncio.run(
+                _reference_training_parts_across_ranks(
+                    trainer, parts, 0, device=torch.device("cpu")
+                )
+            )
+        else:
+            assert asyncio.run(
+                trainer.training_step_from_batch(batch, 0, raise_on_error=True)
+            )
         output.put((rank, trainer.optimizer_steps_total))
 
 
@@ -1412,6 +1466,19 @@ def test_mixed_rank_gradients_match_concatenated_batch(strategy):
     assert collect_gloo_workers(
         _mixed_rank_worker,
         lambda rank, port, output: (rank, port, output, strategy),
+        timeout=90,
+    ) == [(0, 1), (1, 1)]
+
+
+@pytest.mark.parametrize(
+    "split,extra", [(False, None), (True, None), (False, "lk"), (False, "vat")]
+)
+def test_r8_selector_ce_unequal_coverage(split, extra):
+    from standalone_test_utils import collect_gloo_workers
+
+    assert collect_gloo_workers(
+        _mixed_rank_worker,
+        lambda rank, port, output: (rank, port, output, "ddp", True, split, extra),
         timeout=90,
     ) == [(0, 1), (1, 1)]
 

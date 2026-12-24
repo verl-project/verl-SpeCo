@@ -58,6 +58,8 @@ from verl_speco.utils.device import current_stream_sync, is_accelerator_device
 from verl_speco.trainer.feature_store import DraftFeatureSample
 from verl_speco.trainer.standalone_resume import parse_bool_setting
 from verl_speco.integration.oldlogprob_layer_ids import (
+    collected_target_layer_ids,
+    normalize_collected_hidden,
     resolve_collected_layout,
     resolve_drafter_hidden_states_layout,
 )
@@ -3986,6 +3988,16 @@ class DrafterBaseTrainer:
         if loss_mode != "restricted_ce":
             return None
 
+        if (
+            self.backend.model_type == "dflash"
+            and getattr(self, "config", None) is not None
+            and resolve_drafter_hidden_states_layout(
+                "DFLASH", self.config.rollout.drafter.training
+            )
+            == "dflash_aux_plus_last"
+        ):
+            return None
+
         source_vocab_size = self._target_lm_head_vocab_size()
         if source_vocab_size is None or source_vocab_size <= 0:
             return None
@@ -4640,12 +4652,17 @@ class DrafterBaseTrainer:
         hidden_states_layout = batch.get("hidden_states_layout")
         model_type = getattr(self.backend, "model_type", None)
         if model_type in {"dflash", "dflash2"}:
+            hidden_states = normalize_collected_hidden(hidden_states)
             hidden_states_layout = resolve_collected_layout(
                 model_type.upper(),
                 self.config.rollout.drafter.training,
                 hidden_states_layout,
                 getattr(self, "model_config", None),
                 hidden_states,
+                target_config=getattr(self.config, "model", None),
+                drafter_cfg=self.config.rollout.drafter,
+                target_layer_ids=collected_target_layer_ids(batch),
+                backend=self.backend,
             )
         elif hidden_states_layout is None:
             hidden_states_layout = (
@@ -8873,11 +8890,17 @@ class DrafterBaseTrainer:
                         self.model, loss_batch, pad_size
                     )
             if "component_sums" in loss_dict:
-                if accumulation_steps != 1:
+                selector_ce = loss_dict.get("mixed_selector_ce", False)
+                if accumulation_steps != 1 and not selector_ce:
                     raise ValueError(
                         "Mixed TV objectives require gradient_accumulation_steps=1"
                     )
-                self._scale_tv_loss(loss_dict)
+                # Non-TV LK/VAT retain microbatch accumulation. Their local
+                # means already equal global means on a single process.
+                if not selector_ce or (
+                    dist.is_initialized() and dist.get_world_size() > 1
+                ):
+                    self._scale_tv_loss(loss_dict)
             l_v = loss_dict["total_local_vloss"]
             l_p = loss_dict["total_local_ploss"]
             l_n = loss_dict["local_num_tokens"]

@@ -5322,7 +5322,10 @@ async def _reference_training_parts_across_ranks(
             and getattr(part_model, "selector_loss_type", "ce") == "tv"
         )
     )
-    schema = int(dflash2) + int(tv_window)
+    selector_window = dflash2 and getattr(
+        part_model, "selector_ce_without_backbone_ce", False
+    )
+    schema = 3 if selector_window else int(dflash2) + int(tv_window)
     counts = torch.tensor(
         [
             count if valid else 0,
@@ -5385,6 +5388,11 @@ async def _reference_training_parts_across_ranks(
                 ce_scale = outer / ce.clamp_min(1.0)
                 tv_scale = outer / tv.clamp_min(1e-6)
                 selector_scale = outer / selector.clamp_min(1e-6)
+            elif selector_window:
+                # Outer mass is already covered selector mass. Emit raw sums;
+                # the trainer divides once by the globally reduced window mass.
+                ce_scale = values.new_zeros(())
+                selector_scale = values.new_ones(())
             else:
                 ce_scale = values[0] / values[1].clamp_min(1e-6)
                 selector_scale = values[0] / values[2].clamp_min(1e-6)

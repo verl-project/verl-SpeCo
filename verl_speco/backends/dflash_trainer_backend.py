@@ -244,6 +244,10 @@ class DFlashTrainingModel(nn.Module):
             or self.vat_objective is not None
         )
 
+    @property
+    def separate_objective_masses(self) -> bool:
+        return self.mixed_tv or getattr(self, "mixed_selector_ce", False)
+
     def _auxiliary_loss(
         self,
         *,
@@ -782,7 +786,9 @@ class DFlashTrainingModel(nn.Module):
                 base_loss_mask,
                 vat_active_mask,
                 flat_targets[vat_active_mask],
-                component_sums=vat_components if self.mixed_tv else None,
+                component_sums=vat_components
+                if self.separate_objective_masses
+                else None,
                 observed_accepted=observed if self.opd_objective is not None else None,
                 position_weights=front_weights
                 if self.front_position_count > 0 and self.front_position_weight != 1.0
@@ -1362,9 +1368,9 @@ class DFlashTrainingModel(nn.Module):
             if self.vat_objective is not None:
                 diagnostics["vat/ce_loss"] = ce_loss.detach()
 
-        # Keep differentiable sums for the one distributed TV batch.
+        # Keep differentiable sums for one distributed multi-objective batch.
         if (
-            self.mixed_tv
+            self.separate_objective_masses
             and preselected_ce_scale is None
             and preselected_tv_scale is None
             and preselected_selector_scale is None
@@ -2217,8 +2223,22 @@ class DFlashTrainerBackend:
         if not torch.is_tensor(local_num_tokens):
             local_num_tokens = count_pp.sum()
         local_num_tokens = local_num_tokens.to(loss)
+        selector_only = getattr(inner, "selector_ce_without_backbone_ce", False)
         backbone_mass = local_num_tokens
-        if tv_alpha > 0 or selector_tv:
+        if selector_only:
+            # Reference parts emit raw sums. The outer trainer reduces mass
+            # across all ranks and parts, including zero-coverage ranks.
+            local_num_tokens = diagnostics["selector_weight_count"].to(loss)
+            if getattr(inner, "mixed_selector_ce", False):
+                # Keep a nonempty outer mass for other supervised objectives.
+                vat_mass = diagnostics.pop("_vat_mass", None)
+                if vat_mass is not None:
+                    local_num_tokens = local_num_tokens + vat_mass.to(loss)
+                if inner.lk_loss_alpha > 0:
+                    local_num_tokens = local_num_tokens + diagnostics[
+                        "lk_weighted_token_count"
+                    ].to(loss)
+        elif tv_alpha > 0 or selector_tv:
             if not getattr(inner, "ce_loss_alpha", 1.0):
                 if getattr(inner, "lk_loss_alpha", 0.0):
                     backbone_mass = diagnostics["lk_weighted_token_count"].to(loss)
@@ -2246,7 +2266,7 @@ class DFlashTrainerBackend:
             ),
             "local_num_tokens": local_num_tokens,
             "normalize_by_exact_mass": (
-                tv_alpha > 0 or (preselected_scaled and selector_tv)
+                selector_only or tv_alpha > 0 or (preselected_scaled and selector_tv)
             ),
             "v_weight": 0.0,
             "p_weight": 1.0,
@@ -2263,6 +2283,8 @@ class DFlashTrainerBackend:
         if tv_alpha > 0 or selector_tv:
             result["supervised_tokens"] = diagnostics["quality_token_count"]
         if components is not None:
+            if selector_only:
+                result["mixed_selector_ce"] = True
             numerators, masses = zip(*components, strict=True)
             result["component_sums"] = torch.stack(numerators)
             result["component_masses"] = torch.stack(masses).detach().float()

@@ -285,3 +285,448 @@ def test_direct_model_null_chunk_sizes_disable_chunking():
 
     model = DFlashTrainingModel(NS(config=NS()), tv_chunk_size=None, lk_chunk_size=None)
     assert model.tv_chunk_size == model.lk_chunk_size == 0
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"dflash_tv_loss_alpha": 1},
+        {"dflash_lk_loss_alpha": 1},
+        {"dflash_per_position_loss_weight": "vat"},
+    ],
+)
+def test_r8_sparse_source(extra):
+    import torch
+
+    b = _trainer("DFLASH", dict(dflash_loss_mode="restricted_ce", **extra))
+    b._target_lm_head_vocab_size = lambda: 8
+    b._dflash_target_lm_head_row_source_items = lambda: [
+        {"input_ids": torch.tensor([1, 3])}
+    ]
+    result = b.get_target_lm_head_row_indices()
+    if extra:
+        assert result is None
+    else:
+        assert result["row_indices"].tolist() == [1, 3]
+
+
+@pytest.mark.parametrize("tv", [0, 1])
+def test_r8_dflash2_before_publish(monkeypatch, tv):
+    from verl_speco.integration import sglang_runtime as s
+
+    published = []
+    monkeypatch.setattr(s, "set_drafter_config_env", published.append)
+    training = dict(collect_hidden_states_from_sgl=True, dflash2_tv_loss_alpha=tv)
+    drafter = dict(
+        enable=True,
+        enable_drafter_training=True,
+        speculative_algorithm="DFLASH2",
+        training=training,
+    )
+    rollout = dict(name="sglang", drafter=drafter)
+    cfg = dict(actor_rollout_ref=dict(rollout=rollout))
+    with pytest.raises(ValueError, match="collect_hidden_states_from_old_logprob"):
+        s.configure_sglang_runtime_from_config(cfg)
+    assert not published
+    rollout["name"] = "vllm"
+    assert s.configure_sglang_runtime_from_config(cfg) == drafter
+    assert len(published) == 1
+
+
+@pytest.mark.parametrize("kind", ["lazy", "depth", "list", "tuple"])
+def test_r8_layout(kind, monkeypatch):
+    import torch
+    from verl_speco.trainer import base_trainer
+
+    monkeypatch.setattr(base_trainer, "device_name", "cpu")
+    b = _trainer(
+        "DFLASH2", dict(dflash2_tv_loss_alpha=1, dflash2_target_layer_ids=[1, 3])
+    )
+    b.config.model = NS(hf_config=NS(hidden_size=2))
+    b.model_config = (
+        None if kind == "lazy" else NS(num_target_layers=36, target_hidden_size=2)
+    )
+    batch = {"input_ids": torch.arange(6).unsqueeze(0)}
+
+    def hidden(n):
+        parts = [torch.ones(1, 5, 2)] * n
+        return (
+            parts
+            if kind == "list"
+            else tuple(parts)
+            if kind == "tuple"
+            else torch.cat(parts, -1)
+        )
+
+    with pytest.raises(ValueError, match="dflash_aux_plus_last"):
+        b.collect_online_data(batch, hidden(2))
+    assert b.collect_online_data(batch, hidden(3))
+    assert b.collected_data[0]["hidden_states_layout"] == "dflash_aux_plus_last"
+
+
+@pytest.mark.parametrize("entry", ["ppo", "sft", "v1", "epoch"])
+def test_r8_initialization(entry, monkeypatch):
+    from functools import partial
+    from omegaconf import OmegaConf
+
+    drafter = dict(
+        enable=True,
+        enable_drafter_training=True,
+        speculative_algorithm="DFLASH2",
+        training=dict(
+            dflash2_tv_loss_alpha=1, gradient_accumulation_steps=2, num_epochs=1
+        ),
+    )
+    rollout = dict(name="vllm", drafter=drafter)
+    cfg = OmegaConf.create(
+        dict(
+            actor_rollout_ref=dict(rollout=rollout),
+            rollout=rollout,
+            speco=dict(sft_specific=dict(enable_drafter_training=True)),
+        )
+    )
+    if entry == "v1":
+        from verl_speco.trainer.v1.training_config import validate_v1_training_config
+
+        run = partial(validate_v1_training_config, cfg)
+    elif entry == "epoch":
+        from verl_speco.trainer.scheduler.epoch_pipeline import configure_epoch_pipeline
+
+        run = partial(configure_epoch_pipeline, None, cfg, [])
+    else:
+        if entry == "ppo":
+            from verl_speco.trainer.speco_ray_trainer import (
+                SpecoRayPPOTrainer as trainer,
+            )
+        else:
+            from verl_speco.trainer.speco_sft_trainer import (
+                SpecoRaySFTRayTrainer as trainer,
+            )
+        monkeypatch.setattr(
+            trainer.__bases__[0],
+            "__init__",
+            lambda self, config: setattr(self, "config", config),
+        )
+        run = partial(trainer, config=cfg)
+    with pytest.raises(ValueError, match="gradient_accumulation_steps=1"):
+        run()
+
+
+def test_r8_bubble():
+    from verl_speco.trainer.scheduler import DrafterScheduler
+    from verl_speco.trainer.speco_ray_trainer import SpecoRayPPOTrainer
+    from omegaconf import OmegaConf
+
+    scheduler = DrafterScheduler()
+    scheduler._metadata_full_collective_idle_groups = (("a", "b"),)
+    p = object.__new__(SpecoRayPPOTrainer)
+    p.config = OmegaConf.create(
+        {
+            "actor_rollout_ref": {
+                "rollout": {
+                    "drafter": {
+                        "enable": True,
+                        "enable_drafter_training": True,
+                        "speculative_algorithm": "DFLASH",
+                        "training": {
+                            "dflash_tv_loss_alpha": 1,
+                            "execution_strategy": "rollout_idle_worker",
+                        },
+                    }
+                }
+            }
+        }
+    )
+    cfg = p._speco_drafter_schedule_config()
+    assert scheduler._idle_gradient_accumulation_steps(cfg, ("a", "b")) == 1
+    with pytest.raises(ValueError, match="replica_ratio=2"):
+        scheduler._idle_gradient_accumulation_steps(cfg, ("a",))
+    for key in ("dflash_ce_loss_alpha", "dflash_tv_loss_alpha"):
+        p.config.actor_rollout_ref.rollout.drafter.training[key] = 0
+        assert (
+            scheduler._idle_gradient_accumulation_steps(
+                p._speco_drafter_schedule_config(), ("a",)
+            )
+            == 2
+        )
+
+
+def test_r8_collect_only_before_activation():
+    import torch
+    from omegaconf import OmegaConf
+    from verl_speco.workers.speco_worker import SpecoWorker
+
+    worker = SpecoWorker.__new__(SpecoWorker)
+    worker.is_drafter_group_leader = True
+    worker.last_global_step = 0
+    worker.config = OmegaConf.create(
+        {
+            "model": {"path": "local"},
+            "rollout": {
+                "drafter": {
+                    "speculative_algorithm": "DFLASH",
+                    "training": {
+                        "mode": "collect_only",
+                        "dflash_tv_loss_alpha": 1,
+                        "dflash_num_target_layers": 2,
+                    },
+                }
+            },
+        }
+    )
+    loads = []
+
+    def load_config():
+        loads.append(1)
+        return NS(text_config=NS(hidden_size=2))
+
+    worker.trainer = NS(
+        model_config=None, backend=NS(_get_target_hf_config=load_config)
+    )
+    samples = []
+    worker._get_feature_writer = lambda: NS(write_many=samples.extend)
+    batch = {"input_ids": torch.arange(6), "loss_mask": torch.ones(6)}
+    layers = [torch.ones(1, 5, 2)] * 3
+    with pytest.raises(ValueError, match="dflash_aux_plus_last"):
+        worker._write_rollout_feature_sample(batch, layers[:2], None)
+    assert not samples
+    assert worker._write_rollout_feature_sample(batch, layers, None)
+    assert samples[0].metadata["hidden_states_layout"] == "dflash_aux_plus_last"
+    assert len(loads) == 1
+
+
+@pytest.mark.parametrize(
+    "checkpoint,counts,expected",
+    [
+        (
+            {"dflash_config": {"target_layer_ids": [1, 3]}},
+            {"dflash2_num_target_layers": 5},
+            2,
+        ),
+        ({"dflash_config": {"num_context_layers": 3}}, {}, 3),
+        ({}, {"dflash_num_target_layers": 3}, 3),
+        ({}, {}, 5),
+    ],
+)
+def test_r8_close_lazy_capture(tmp_path, monkeypatch, checkpoint, counts, expected):
+    import json
+    import torch
+    from omegaconf import OmegaConf
+    from verl_speco.trainer import base_trainer
+    from verl_speco.trainer.speco_ray_trainer import SpecoRayPPOTrainer
+
+    monkeypatch.setattr(base_trainer, "device_name", "cpu")
+    (tmp_path / "config.json").write_text(json.dumps(checkpoint))
+    training = dict(dflash2_tv_loss_alpha=1, **counts)
+    b = _trainer("DFLASH2", training)
+    b.model_config = None
+    b.config = OmegaConf.create(
+        {
+            "model": {"hidden_size": 2, "num_hidden_layers": 36},
+            "rollout": {
+                "drafter": {
+                    "speculative_algorithm": "DFLASH2",
+                    "model_path": str(tmp_path),
+                    "training": training,
+                }
+            },
+        }
+    )
+    p = object.__new__(SpecoRayPPOTrainer)
+    p.config = NS(actor_rollout_ref=b.config)
+    ids = p._speco_oldlogprob_aux_layer_ids()
+    assert len(ids) == expected
+    batch = {"input_ids": torch.arange(6).unsqueeze(0)}
+    aux = torch.ones(1, 5, expected * 2)
+    with pytest.raises(ValueError, match="dflash_aux_plus_last"):
+        b.collect_online_data(batch, aux)
+    assert b.collect_online_data(batch, torch.ones(1, 5, (expected + 1) * 2))
+    assert b.collect_online_data(
+        dict(batch, target_layer_ids=ids), [aux, torch.ones(1, 5, 2)]
+    )
+
+
+@pytest.mark.parametrize(
+    "disabled", ["enable", "enable_drafter_training", "collect_only"]
+)
+def test_r8_close_idle_disabled(disabled):
+    from omegaconf import OmegaConf
+    from verl_speco.trainer.speco_ray_trainer import SpecoRayPPOTrainer
+
+    p = object.__new__(SpecoRayPPOTrainer)
+    drafter = dict(
+        enable=True,
+        enable_drafter_training=True,
+        speculative_algorithm="DFLASH2",
+        training=dict(
+            execution_strategy="rollout_idle_worker",
+            gradient_accumulation_steps=2,
+            dflash2_tv_loss_alpha=1,
+        ),
+    )
+    if disabled == "collect_only":
+        drafter["training"]["mode"] = " Collect_Only "
+    else:
+        drafter[disabled] = False
+    p.config = OmegaConf.create(
+        {"actor_rollout_ref": {"rollout": {"drafter": drafter}}}
+    )
+    assert not p._speco_drafter_schedule_config().mixed_tv
+
+
+def test_r8_close_grouped_layers():
+    import torch
+    from verl_speco.integration.oldlogprob_layer_ids import normalize_collected_hidden
+
+    aux, last = torch.ones(3, 6), torch.zeros(3, 2)
+    assert torch.equal(
+        normalize_collected_hidden((aux, last)), torch.cat([aux, last], dim=-1)
+    )
+    with pytest.raises(ValueError, match="hidden layers") as exc:
+        normalize_collected_hidden([aux, last[:2]])
+    assert "plus_last" not in str(exc.value)
+
+
+def test_r8_close_dflash2_request():
+    from verl_speco.integration import sglang_runtime as s
+
+    server = s._SpecoSGLangHttpServerMixin()
+    server.replica_rank = 0
+    server._drafter_collection_step = None
+    server._drafter_collection_samples = server._drafter_collection_tokens = 0
+    server._speco_drafter_config = dict(
+        enable=True,
+        enable_drafter_training=True,
+        speculative_algorithm="DFLASH2",
+        training=dict(collect_hidden_states_from_sgl=True, dflash2_tv_loss_alpha=1),
+    )
+    with pytest.raises(ValueError, match="collect_hidden_states_from_old_logprob"):
+        server._speco_request_hidden_state_params(
+            {},
+            prompt_len=8,
+            request_id="tv",
+            collection_global_steps=1,
+            max_new_tokens=16,
+        )
+
+
+def test_r8_close_capture_payload():
+    import torch
+    from verl_speco.trainer import speco_ray_trainer as ray
+
+    trainer = object.__new__(ray.SpecoRayPPOTrainer)
+    trainer.global_steps = 1
+    drafter = NS(speculative_algorithm="DFLASH2", training={"dflash2_tv_loss_alpha": 1})
+    trainer.config = NS(actor_rollout_ref=NS(rollout=NS(drafter=drafter)))
+    trainer._speco_dispatch_bucket_count = lambda: None
+    captured = []
+
+    def collect(plan, payload):
+        captured.extend(payload.buckets[0])
+        return NS(collected_samples=len(captured))
+
+    trainer._speco_execute_collection = collect
+    batch = NS(
+        batch=dict(
+            prompts=torch.tensor([[1, 2]]),
+            responses=torch.tensor([[3, 4]]),
+            attention_mask=torch.ones(1, 4),
+        )
+    )
+    plan = dict(
+        target_layer_ids=[1, 3],
+        collect_mask=torch.tensor([True]),
+        hidden_positions=torch.arange(3).unsqueeze(0),
+        owner_rank=torch.tensor([0]),
+        prompt_lens=[2],
+        response_lens=[2],
+        selected_count=1,
+        owner_count=1,
+        collection_plan=NS(collection_id="layers"),
+    )
+    output = {ray.OLD_LOGPROB_HIDDEN_STATES_KEY: torch.ones(1, 3, 6)}
+    assert trainer._speco_collect_oldlogprob_features(batch, plan, output) == 1
+    assert captured[0]["target_layer_ids"] == [1, 3]
+
+
+@pytest.mark.parametrize("mode", ["online", "collect_only"])
+@pytest.mark.parametrize(
+    "algorithm,payload,training,layers",
+    [
+        ("DFLASH", {"hidden_layer_ids": [1, 8, 15]}, {}, 3),
+        (
+            "DFLASH2",
+            {"hidden_layer_ids": [1, 8, 15], "target_layer_ids": [1, 3]},
+            {},
+            2,
+        ),
+        (
+            "DFLASH2",
+            {"hidden_layer_ids": [1, 8, 15], "target_layer_ids": None},
+            {"dflash_target_layer_ids": [2, 4]},
+            3,
+        ),
+        ("DFLASH2", {}, {"dflash_target_layer_ids": [2, 4]}, 2),
+        (
+            "DFLASH2",
+            {},
+            {"dflash2_target_layer_ids": None, "dflash_target_layer_ids": [2, 4]},
+            2,
+        ),
+        (
+            "DFLASH2",
+            {},
+            {"dflash2_target_layer_ids": [1, 3, 5], "dflash_target_layer_ids": [2, 4]},
+            3,
+        ),
+    ],
+)
+def test_r8_vllm_lazy_layer_ids(
+    monkeypatch, mode, algorithm, payload, training, layers
+):
+    import torch
+    from omegaconf import OmegaConf
+    from verl_speco.trainer import base_trainer
+    from verl_speco.workers.speco_worker import SpecoWorker
+
+    monkeypatch.setattr(base_trainer, "device_name", "cpu")
+    options = dict(training, mode=mode, collect_hidden_states_from_vllm=True)
+    options[f"{algorithm.lower()}_tv_loss_alpha"] = 1
+    worker = SpecoWorker.__new__(SpecoWorker)
+    worker.enable_drafter = worker.in_drafter_train_group = (
+        worker.is_drafter_group_leader
+    ) = True
+    worker.last_global_step = 1
+    worker.trainer = _trainer(algorithm, options)
+    worker.trainer.model_config = None
+    worker.config = worker.trainer.config = OmegaConf.create(
+        {
+            "model": {"hidden_size": 2},
+            "rollout": {
+                "drafter": {"speculative_algorithm": algorithm, "training": options}
+            },
+        }
+    )
+    written = []
+    worker._get_feature_writer = lambda: NS(write_many=written.extend)
+    batch = dict(
+        payload,
+        input_ids=torch.arange(6).unsqueeze(0),
+        loss_mask=torch.ones(1, 6),
+        hidden_positions=torch.arange(5).unsqueeze(0),
+        hidden_source="vllm_rollout",
+        hidden_states_layout="dflash_aux_plus_last",
+    )
+    with pytest.raises(ValueError, match="dflash_aux_plus_last"):
+        worker._store_rollout_sample(batch, torch.ones(1, 5, layers * 2))
+    assert not written and not worker.trainer.collected_data
+    assert worker._store_rollout_sample(batch, torch.ones(1, 5, (layers + 1) * 2))
+    if mode == "collect_only":
+        assert len(written) == 1
+        if "hidden_layer_ids" in payload:
+            assert written[0].metadata["target_layer_ids"] == (
+                payload.get("target_layer_ids") or payload["hidden_layer_ids"]
+            )
+    else:
+        assert len(worker.trainer.collected_data) == 1

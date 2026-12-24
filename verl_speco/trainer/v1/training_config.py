@@ -34,7 +34,10 @@ def validate_v1_training_config(config) -> None:
         raise ValueError(
             "Phase-1 V1 online SPECO training supports rollout.name=vllm only"
         )
+    from verl_speco.integration.oldlogprob_layer_ids import validate_online_accumulation
     from verl_speco.trainer.scheduler import DrafterScheduleConfig
+
+    validate_online_accumulation(drafter)
 
     bubble = (
         DrafterScheduleConfig.from_mapping(training).execution_strategy.value

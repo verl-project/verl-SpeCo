@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 from typing import Any
 
 from verl_speco.integration.dflash_loss_config import validate_dflash_loss_settings
@@ -49,8 +51,6 @@ def _normalize_layer_ids(layer_ids: Any) -> list[int] | None:
         if not raw:
             return None
         if raw.startswith("["):
-            import json
-
             layer_ids = json.loads(raw)
         else:
             layer_ids = [part.strip() for part in raw.split(",") if part.strip()]
@@ -91,11 +91,11 @@ def is_single_accumulation(raw: Any) -> bool:
     return count.is_finite() and count == 1
 
 
-def validate_tv_accumulation(algorithm, training):
-    """Reject ordinary accumulation when TV needs multiple objective masses."""
+def validate_tv_accumulation(algorithm, training) -> bool:
+    """Validate configured steps and return whether this recipe requires one step."""
     prefix = str(algorithm).strip().lower()
     if prefix not in {"dflash", "dflash2"}:
-        return
+        return False
 
     validate_dflash_loss_settings(prefix, training)
 
@@ -112,10 +112,10 @@ def validate_tv_accumulation(algorithm, training):
         and str(value("selector_loss_type", "ce")).strip().lower() == "tv"
     )
     if not (tv or selector_tv):
-        return
+        return False
     selector = prefix == "dflash2" and enabled("selector_loss_weight", 1)
     if not (tv or selector):
-        return
+        return False
     if _get_nested(training, ("drafter_opd", "enable"), False):
         raise ValueError("Standalone TV cannot be combined with drafter_opd")
     ce = enabled("ce_loss_alpha", 1)
@@ -128,11 +128,21 @@ def validate_tv_accumulation(algorithm, training):
     )
     steps = training.get("gradient_accumulation_steps")
     if is_single_accumulation(steps):
-        return
+        return mixed
     if mixed:
         raise ValueError("Mixed TV objectives require gradient_accumulation_steps=1")
     if not str(steps).strip().isdecimal() or int(steps) < 1:
         raise ValueError("TV requires a positive integer gradient_accumulation_steps")
+    return False
+
+
+def validate_online_accumulation(drafter) -> bool:
+    training = _get_nested(drafter, ("training",), {}) or {}
+    if str(training.get("mode") or "online").strip().lower() == "collect_only":
+        return False
+    return validate_tv_accumulation(
+        _get_nested(drafter, ("speculative_algorithm",)), training
+    )
 
 
 def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> str:
@@ -235,16 +245,114 @@ def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> s
     return "dflash_aux"
 
 
-def resolve_collected_layout(algorithm, training, layout, model_config, hidden_states):
+def normalize_collected_hidden(hidden_states):
+    if isinstance(hidden_states, (list, tuple)):
+        import torch
+
+        if not hidden_states or not all(
+            torch.is_tensor(t)
+            and t.ndim > 0
+            and t.shape[:-1] == hidden_states[0].shape[:-1]
+            for t in hidden_states
+        ):
+            raise ValueError(
+                "Invalid collected hidden layers: expected matching leading dimensions"
+            )
+        return torch.cat(hidden_states, dim=-1)
+    return hidden_states
+
+
+def load_capture_model_config(model_path: Any) -> dict[str, Any] | None:
+    if not model_path:
+        return None
+    config_path = os.path.join(str(model_path), "config.json")
+    try:
+        with open(config_path, encoding="utf-8") as config_file:
+            config = json.load(config_file)
+    except (OSError, json.JSONDecodeError):
+        return None
+    return config if isinstance(config, dict) else None
+
+
+def collected_target_layer_ids(batch):
+    """Old-logprob and vLLM payloads name the same auxiliary layers differently."""
+    ids = batch.get("target_layer_ids")
+    return batch.get("hidden_layer_ids") if ids is None else ids
+
+
+def _collected_context_layers(
+    algorithm, training, model_config, target_layer_ids, drafter_cfg
+):
+    layers = _get_nested(model_config, ("num_context_layers",))
+    if layers:
+        return int(layers)
+    ids = _normalize_layer_ids(
+        _get_nested(model_config, ("target_layer_ids",))
+    ) or _normalize_layer_ids(target_layer_ids)
+    if ids:
+        return len(ids)
+
+    # Older payloads lack the actor's capture IDs. Reuse its checkpoint
+    # precedence and count defaults without needing the target depth.
+    drafter = drafter_cfg or {"speculative_algorithm": algorithm, "training": training}
+    configs = tuple(
+        cfg
+        for key in ("model_path", "checkpoint_path")
+        if (cfg := load_capture_model_config(_get_nested(drafter, (key,)))) is not None
+    )
+    for cfg in (drafter, *configs):
+        ids = _dflash_target_layer_ids_from_config(cfg, algorithm=algorithm)
+        if ids is not None:
+            return len(ids)
+    configured = training.get(f"{algorithm.lower()}_target_layer_ids")
+    if algorithm == "DFLASH2" and configured is None:
+        configured = training.get("dflash_target_layer_ids")
+    ids = _normalize_layer_ids(configured)
+    if ids:
+        return len(ids)
+    return _dflash_num_context_layers(
+        drafter, configs, is_dflash2=algorithm == "DFLASH2"
+    )
+
+
+def resolve_collected_layout(
+    algorithm,
+    training,
+    layout,
+    model_config,
+    hidden_states,
+    *,
+    target_config=None,
+    drafter_cfg=None,
+    target_layer_ids=None,
+    backend=None,
+):
     """Check the required last layer before enqueueing or writing a rollout."""
     expected = resolve_drafter_hidden_states_layout(algorithm, training)
     if algorithm in {"DFLASH", "DFLASH2"} and expected == "dflash_aux_plus_last":
-        width = getattr(model_config, "target_hidden_size", None) or getattr(
-            model_config, "hidden_size", None
+        # Collection may precede model activation. num_target_layers on a
+        # built drafter is the target depth, not the number of captured layers.
+        hidden_states = normalize_collected_hidden(hidden_states)
+        hf = _get_nested(target_config, ("hf_config",), None) or target_config
+        text = _get_nested(hf, ("text_config",), None) or hf
+        width = (
+            _get_nested(model_config, ("target_hidden_size",))
+            or _get_nested(text, ("hidden_size",))
+            or _get_nested(model_config, ("hidden_size",))
         )
-        layers = getattr(model_config, "num_context_layers", None) or getattr(
-            model_config, "num_target_layers", None
+        if not width and backend is not None:
+            width = getattr(backend, "_collected_target_width", None)
+            load = getattr(backend, "_get_target_hf_config", None)
+            if not width and callable(load):
+                hf = load()
+                width = _get_nested(
+                    _get_nested(hf, ("text_config",)) or hf, ("hidden_size",)
+                )
+                backend._collected_target_width = width
+        layers = _collected_context_layers(
+            algorithm, training, model_config, target_layer_ids, drafter_cfg
         )
+        width = int(width) if width else None
         actual = (
             hidden_states.size(-1)
             if hidden_states is not None and hidden_states.ndim
@@ -253,7 +361,7 @@ def resolve_collected_layout(algorithm, training, layout, model_config, hidden_s
         if (
             layout not in (None, expected)
             or not width
-            or not layers
+            or layers <= 0
             or actual != (layers + 1) * width
         ):
             raise ValueError(

@@ -90,8 +90,10 @@ from verl_speco.integration.oldlogprob_runtime import (
 )
 from verl_speco.integration.oldlogprob_layer_ids import (
     assert_sglang_aux_last_layer_norm_safe,
+    load_capture_model_config,
     resolve_drafter_hidden_states_layout,
     resolve_oldlogprob_aux_layer_ids,
+    validate_online_accumulation,
 )
 from verl_speco.integration.sglang_adapter import (
     DRAFTER_SAMPLE_KEY,
@@ -835,6 +837,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
 
     def __init__(self, *args, **kwargs):
         self.speco_worker_cls = kwargs.pop("speco_worker_cls", None)
+        config = kwargs.get("config", args[0] if args else None)
+        if self.is_drafter_training_enabled(config):
+            validate_online_accumulation(
+                _get_nested(config, ("actor_rollout_ref", "rollout", "drafter"))
+            )
         super().__init__(*args, **kwargs)
         self.drafter_wg = None
         self._drafter_scheduler = DrafterScheduler()
@@ -986,7 +993,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     raise RuntimeError(
                         "No authoritative Bubble training collectives discovered"
                     )
-                scheduler._idle_training_groups(self._speco_drafter_schedule_config())
+                schedule = self._speco_drafter_schedule_config()
+                groups = scheduler._idle_training_groups(schedule)
+                if schedule.mixed_tv:
+                    for group in groups:
+                        scheduler._idle_gradient_accumulation_steps(schedule, group)
             lease_groups_configured = configure_rollout_resource_groups(
                 self._speco_rollout_idle_event_bus_name(),
                 replica_groups,
@@ -1010,7 +1021,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         except Exception as error:  # noqa: BLE001
             if self._speco_rollout_idle_worker_enabled():
                 raise RuntimeError(
-                    "Unsafe or unavailable Bubble training resource metadata"
+                    f"Unsafe or unavailable Bubble training resource metadata: {error}"
                 ) from error
             logger.warning(
                 "[BubbleTime] failed to discover drafter training resource metadata; "
@@ -2736,7 +2747,22 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         return metrics
 
     def _speco_drafter_schedule_config(self) -> DrafterScheduleConfig:
-        return DrafterScheduleConfig.from_mapping(self._speco_drafter_training_config())
+        schedule = DrafterScheduleConfig.from_mapping(
+            self._speco_drafter_training_config()
+        )
+        if (
+            schedule.execution_strategy.value != "rollout_idle_worker"
+            or not SpecoRayPPOTrainer.is_drafter_training_enabled(
+                getattr(self, "config", None)
+            )
+        ):
+            return schedule
+        drafter = _get_nested(
+            getattr(self, "config", None), ("actor_rollout_ref", "rollout", "drafter")
+        )
+        if drafter and validate_online_accumulation(drafter):
+            return replace(schedule, mixed_tv=True)
+        return schedule
 
     def _speco_rollout_idle_worker_enabled(self) -> bool:
         return (
@@ -4921,17 +4947,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             return "front"
         return mode
 
-    @staticmethod
-    def _speco_load_model_config(model_path: Any) -> dict[str, Any] | None:
-        if not model_path:
-            return None
-        config_path = os.path.join(str(model_path), "config.json")
-        try:
-            with open(config_path, encoding="utf-8") as config_file:
-                config = json.load(config_file)
-        except (OSError, json.JSONDecodeError):
-            return None
-        return config if isinstance(config, dict) else None
+    _speco_load_model_config = staticmethod(load_capture_model_config)
 
     @staticmethod
     def _speco_num_hidden_layers_from_config(config) -> int | None:
@@ -6041,6 +6057,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             len(hidden_refs) if isinstance(hidden_refs, (list, tuple)) else 0,
             max(sample_ref_chunks.keys(), default=-1) + 1,
         )
+        capture_ids = collect_plan.get("target_layer_ids")
+        if capture_ids is not None and str(
+            _get_nested(self._speco_drafter_config(), ("speculative_algorithm",), "")
+        ).strip().upper() not in {"DFLASH", "DFLASH2"}:
+            capture_ids = None
         for batch_idx in range(item_count):
             if batch_idx >= int(collect_mask.numel()) or not bool(
                 collect_mask[batch_idx].item()
@@ -6169,6 +6190,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     f"{response_len}:{int(valid_positions[0].item())}"
                 ),
             }
+            if (
+                sample["hidden_states_layout"] == "dflash_aux_plus_last"
+                and capture_ids is not None
+            ):
+                sample["target_layer_ids"] = capture_ids
             if sample_loss_mask is not None:
                 sample["speco_window_loss_mask"] = sample_loss_mask.unsqueeze(0)
             if opd_enabled:
@@ -9544,10 +9570,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 batch_td[_SPECO_VLLM_REQUEST_MEAN_ACCEPT_LEN_KEY] = collect_plan[
                     "request_mean_accept_len"
                 ]
+            collect_plan["target_layer_ids"] = self._speco_oldlogprob_aux_layer_ids()
             tu.assign_non_tensor_data(
                 batch_td,
                 OLD_LOGPROB_AUX_LAYER_IDS_KEY,
-                self._speco_oldlogprob_aux_layer_ids(),
+                collect_plan["target_layer_ids"],
             )
             tu.assign_non_tensor_data(
                 batch_td,

@@ -89,6 +89,21 @@ class DFlash2TrainingModel(DFlashTrainingModel):
                 "candidate ids meaningless."
             )
 
+    @property
+    def selector_ce_without_backbone_ce(self) -> bool:
+        return (
+            self.ce_loss_alpha == 0
+            and self.tv_loss_alpha == 0
+            and self.selector_loss_weight > 0
+            and self.selector_loss_type == "ce"
+        )
+
+    @property
+    def mixed_selector_ce(self) -> bool:
+        return self.selector_ce_without_backbone_ce and (
+            self.lk_loss_alpha > 0 or self.vat_objective is not None
+        )
+
     def _auxiliary_loss(
         self,
         *,
@@ -205,7 +220,10 @@ class DFlash2TrainingModel(DFlashTrainingModel):
             )
         loss_sum = (per_row * row_weights).sum()
         weight_count = row_weights.sum()
-        selector_loss = loss_sum / weight_count.clamp_min(1e-6)
+        denominator = weight_count.clamp_min(1e-6)
+        if self.selector_ce_without_backbone_ce and not self.mixed_selector_ce:
+            denominator = torch.where(weight_count > 0, weight_count, 1.0)
+        selector_loss = loss_sum / denominator
 
         with torch.no_grad():
             scored = learnable & finite
