@@ -383,6 +383,7 @@ actor_rollout_ref:
         # weight matrices and AdamW to the rest (norms, biases, embeddings,
         # and output heads), mirroring speculators.train.optimizers. Muon needs
         # fsdp2 or ddp: FSDP1 shards parameters to 1D and is rejected.
+        # "flex_muon" additionally routes MLP and feature fusion fc weights to AdamW.
         optimizer: adamw
         weight_decay: 1e-2
         # AdamW (running-momentum) betas for the non-Muon parameter group.
@@ -399,6 +400,14 @@ actor_rollout_ref:
         # Extra parameter-name substrings kept on AdamW even when 2D, on top of
         # the built-in defaults (embeddings, lm_head, codebook, markov_w1/w2).
         muon_adamw_name_hints: null
+        flex_muon:
+          dynamic_ns: false
+          check_interval: 100
+          warmup_samples: 5
+          # Relative Gram R boundaries and corresponding NS counts, low to high R.
+          # Dynamic mode uses the first count during warmup instead of muon_ns_steps.
+          ratio_thresholds: [1.5, 3.0]
+          ns_steps: [5, 4, 3]
         lr_warmup_steps: 0
         # Supported standalone drafter scheduler types:
         # constant, cosine, linear, global_cosine.

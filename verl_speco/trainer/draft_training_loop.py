@@ -628,6 +628,8 @@ def _standalone_recipe(
             selected.pop("dspine_anchor_chunk")
         # Window CE and microbatch-local refinement change the optimizer trajectory.
         selected["dspine_objective_version"] = 2
+    if str(training_cfg.get("optimizer", "")).strip().lower() == "flex_muon":
+        selected["flex_muon"] = training_cfg.get("flex_muon")
     scheduler = (
         str(
             training_cfg.get("warmup_style")
@@ -4812,6 +4814,9 @@ def _standalone_step_metrics(
         getattr(trainer, "training_steps", successful_steps)
     )
     metrics["train/lr"] = _current_learning_rate(trainer)
+    flex_metrics = getattr(getattr(trainer, "optimizer", None), "get_flex_muon_metrics", None)
+    if flex_metrics is not None:
+        metrics.update(flex_metrics())
     metrics["drafter/train_successful_steps"] = float(successful_steps)
     metrics["drafter/train_attempted_batches"] = float(attempted_batches)
     metrics["perf/step_time"] = float(step_elapsed_sec)
