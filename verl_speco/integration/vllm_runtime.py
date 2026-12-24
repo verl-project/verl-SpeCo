@@ -41,7 +41,7 @@ import types
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
-from functools import lru_cache
+from functools import lru_cache, wraps
 from types import SimpleNamespace
 from typing import Any, Iterable, cast
 
@@ -2966,12 +2966,13 @@ def patch_vllm_dspark_runtime() -> bool:
 
 def _record_vllm_spec_decode_acceptance(
     scheduler: Any,
-    *,
-    request_id: Any,
     num_draft_tokens: Any,
     num_accepted_tokens: Any,
-    num_invalid_spec_tokens: Any,
+    num_invalid_spec_tokens: Any = None,
+    request_id: Any = None,
+    **_: Any,
 ) -> None:
+    # vLLM 0.35 passes ``num_verified_tokens`` instead of the last two arguments.
     draft_tokens = _int_or_zero(num_draft_tokens)
     accepted = max(0, _int_or_zero(num_accepted_tokens))
     if draft_tokens <= 0:
@@ -3002,7 +3003,8 @@ def _record_vllm_spec_decode_acceptance(
     # ``disable_log_stats`` controls vLLM's periodic log output, not trainer
     # metrics. The worker output observer publishes these cumulative counts
     # after recording the entire model batch, independently of this flag.
-    if not getattr(scheduler, "log_stats", True):
+    # vLLM 0.35 renamed ``log_stats`` to ``collect_stats``.
+    if not getattr(scheduler, "collect_stats", getattr(scheduler, "log_stats", True)):
         return
 
     now = time.monotonic()
@@ -3042,30 +3044,11 @@ def patch_vllm_spec_decode_acceptance_logging() -> bool:
     if getattr(original, "_speco_spec_decode_acceptance_logging", False):
         return True
 
-    def patched_make_spec_decoding_stats(
-        self,
-        spec_decoding_stats,
-        num_draft_tokens,
-        num_accepted_tokens,
-        num_invalid_spec_tokens,
-        request_id,
-    ):
-        result = original(
-            self,
-            spec_decoding_stats,
-            num_draft_tokens,
-            num_accepted_tokens,
-            num_invalid_spec_tokens,
-            request_id,
-        )
+    @wraps(original)
+    def patched_make_spec_decoding_stats(self, spec_decoding_stats, *args, **kwargs):
+        result = original(self, spec_decoding_stats, *args, **kwargs)
         try:
-            _record_vllm_spec_decode_acceptance(
-                self,
-                request_id=request_id,
-                num_draft_tokens=num_draft_tokens,
-                num_accepted_tokens=num_accepted_tokens,
-                num_invalid_spec_tokens=num_invalid_spec_tokens,
-            )
+            _record_vllm_spec_decode_acceptance(self, *args, **kwargs)
         except Exception as exc:  # noqa: BLE001
             logger.debug("Failed to log vLLM spec decode acceptance stats: %s", exc)
         return result
@@ -3132,6 +3115,25 @@ def _record_vllm_request_acceptance_stats(
         _int_or_zero(getattr(scheduler, "_speco_vllm_request_accept_record_count", 0))
         + 1
     )
+
+
+def _save_draft_counts(scheduler: Any, output: Any) -> None:
+    """Copy the counts that vLLM 0.35 keeps on a request to SpeCo's own store."""
+
+    request = scheduler.requests.get(output.request_id)
+    counts = (request or output).spec_decode_metrics
+    if counts and any(counts.histogram):
+        rounds = accepted = 0
+        for length, steps in enumerate(counts.histogram):
+            rounds += steps
+            accepted += length * steps
+        _speco_vllm_request_stats_store(scheduler).setdefault(
+            output.request_id, {"started_sec": time.perf_counter()}
+        ).update(
+            verify_rounds=rounds,
+            draft_tokens=counts.num_draft_tokens,
+            accepted_tokens=accepted,
+        )
 
 
 def _request_ids_from_scheduler_output(output: Any) -> list[str]:
@@ -3332,10 +3334,17 @@ def patch_vllm_request_acceptance_stats() -> bool:
         return False
 
     original_make_stats = getattr(Scheduler, "make_spec_decoding_stats", None)
-    if callable(original_make_stats) and not getattr(
-        original_make_stats, "_speco_request_acceptance_stats", False
+    # vLLM 0.35 passes no request id here, but can count the drafts on each request.
+    has_request_counts = callable(original_make_stats) and (
+        "num_verified_tokens" in inspect.signature(original_make_stats).parameters
+    )
+    if (
+        callable(original_make_stats)
+        and not has_request_counts
+        and not getattr(original_make_stats, "_speco_request_acceptance_stats", False)
     ):
 
+        @wraps(original_make_stats)
         def patched_make_spec_decoding_stats(
             self,
             spec_decoding_stats,
@@ -3380,6 +3389,16 @@ def patch_vllm_request_acceptance_stats() -> bool:
         "_speco_request_acceptance_stats",
         False,
     ):
+        if has_request_counts:
+            original_initialize = Scheduler.__init__
+
+            @wraps(original_initialize)
+            def patched_initialize(self, *args, **kwargs):
+                original_initialize(self, *args, **kwargs)
+                if self.num_spec_tokens and self.spec_decode_metrics_level == "none":
+                    self.spec_decode_metrics_level = "summary"
+
+            Scheduler.__init__ = patched_initialize
 
         def patched_update_from_output(self, scheduler_output, model_runner_output):
             opd_cfg = _load_env_drafter_config()
@@ -3446,6 +3465,8 @@ def patch_vllm_request_acceptance_stats() -> bool:
                         request_id = getattr(engine_core_output, "request_id", None)
                         if request_id is None:
                             continue
+                        if has_request_counts:
+                            _save_draft_counts(self, engine_core_output)
                         if (
                             is_finished
                             or getattr(engine_core_output, "finish_reason", None)

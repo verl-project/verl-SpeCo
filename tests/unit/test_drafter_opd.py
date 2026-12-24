@@ -55,27 +55,39 @@ def trace(layout="dspark", capacity=3):
     }
 
 
-def test_scheduler_snapshot_preserves_raw_acceptance_after_stop_and_grammar():
+@pytest.mark.parametrize(
+    "invalid,verified",
+    [
+        ({"num_invalid_spec_tokens": {"r": 1}}, {}),
+        ({}, {"num_verified_tokens_per_req": [0, 4]}),
+    ],
+    ids=["vllm-0.34", "vllm-0.35"],
+)
+def test_scheduler_snapshot_preserves_raw_acceptance_after_stop_and_grammar(
+    invalid, verified
+):
     request = SimpleNamespace(
         prompt_token_ids=[1, 2, 3], _output_token_ids=[4], is_finished=lambda: False
     )
     scheduler = SimpleNamespace(requests={"r": request})
     scheduled = SimpleNamespace(
-        num_scheduled_tokens={"r": 4},
-        scheduled_spec_decode_tokens={"r": [-1] * 3},
-        num_invalid_spec_tokens={"r": 1},
+        num_scheduled_tokens={"r": 6},
+        scheduled_spec_decode_tokens={"r": [-1] * 5},
+        **invalid,
     )
-    output = SimpleNamespace(req_id_to_index={"r": 0}, sampled_token_ids=[[5, 6, 7]])
+    output = SimpleNamespace(
+        req_id_to_index={"r": 1}, sampled_token_ids=[[], [5, 6, 7]], **verified
+    )
     snapshot = snapshot_verify_step(scheduler, scheduled, output)
     # Scheduler truncates at EOS and removes the finished request.
     request._output_token_ids.append(5)
     scheduler.requests.clear()
-    result = finish_verify_step(snapshot, layout="dspark", capacity=3)["r"]
+    result = finish_verify_step(snapshot, layout="dspark", capacity=5)["r"]
     step = result["steps"][0]
     assert step == {
         "anchor": 3,
         "commit": 1,
-        "drafts": 2,
+        "drafts": 4,
         "accepted": 2,
         "raw_generated": 3,
         "truncated": True,
