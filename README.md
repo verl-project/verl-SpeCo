@@ -150,7 +150,7 @@ Join the verl-SpeCo Feishu or WeChat group to discuss setup and training.
 
 | Feishu | WeChat |
 | :---: | :---: |
-| <img src="docs/assets/Lark_QR_Code.png" alt="verl-SpeCo Feishu group QR code" width="220"> | <img src="https://b7f2ae7fefee.blob.upstash.io/wechat.png" alt="verl-SpeCo WeCom group QR code for WeChat users" width="220"> |
+| <img src="docs/assets/Lark_QR_Code.png" alt="verl-SpeCo Feishu group QR code" width="220"> | <img src="https://ik.imagekit.io/frojj2vjx/verl-speco/wechat.png?updatedAt=1798082109745" alt="verl-SpeCo WeCom group QR code for WeChat users" width="220"> |
 
 Before contributing, follow [AGENTS.md](AGENTS.md), including duplicate-work
 checks and test reporting. See the usage guide for test commands.
