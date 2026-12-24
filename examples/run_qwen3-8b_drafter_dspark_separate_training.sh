@@ -85,6 +85,7 @@ SCHEDULER_HIGH_WATERMARK_SAMPLES=${SCHEDULER_HIGH_WATERMARK_SAMPLES:-${PRODUCER_
 # Standalone trainer.
 MAX_STEPS=${MAX_STEPS:-10000}
 SAVE_INTERVAL_STEPS=${SAVE_INTERVAL_STEPS:-2000}
+SAVE_INTERVAL_EPOCHS=${SAVE_INTERVAL_EPOCHS:-0}
 SAVE_FINAL_CHECKPOINT=${SAVE_FINAL_CHECKPOINT:-true}
 BATCH_SIZE_PER_GPU=${BATCH_SIZE_PER_GPU:-4}
 LEARNING_RATE=${LEARNING_RATE:-6e-4}
@@ -140,6 +141,22 @@ if [[ "${DATA_SOURCE}" == "online" ]]; then
     fi
 fi
 
+# Choose epoch/token-budget or the original fixed-sample step mode.
+if [[ -n "${NUM_EPOCHS:-}" ]]; then
+    training_budget_args=(
+        "actor_rollout_ref.rollout.drafter.training.num_epochs=${NUM_EPOCHS}"
+        "actor_rollout_ref.rollout.drafter.training.max_packed_tokens=${MAX_PACKED_TOKENS:?Set MAX_PACKED_TOKENS for epoch training}"
+        "actor_rollout_ref.rollout.drafter.training.prepared_metadata=${PREPARED_METADATA:-null}"
+        "actor_rollout_ref.rollout.drafter.training.seed=${TRAIN_SEED:-42}"
+        "actor_rollout_ref.rollout.drafter.training.in_order=${IN_ORDER:-true}"
+    )
+else
+    training_budget_args=(
+        "actor_rollout_ref.rollout.drafter.training.max_steps=${MAX_STEPS}"
+        "actor_rollout_ref.rollout.drafter.training.batch_size_per_gpu=${BATCH_SIZE_PER_GPU}"
+    )
+fi
+
 PYTHONUNBUFFERED=1 "${PYTHON_BIN}" -m verl_speco.standalone_tq_training_launcher \
     speco.draft_training.runtime_backend=ray \
     speco.draft_training.num_gpus_per_node=${draft_train_gpus_per_node} \
@@ -161,10 +178,10 @@ PYTHONUNBUFFERED=1 "${PYTHON_BIN}" -m verl_speco.standalone_tq_training_launcher
     actor_rollout_ref.rollout.drafter.speculative_algorithm=DSPARK \
     actor_rollout_ref.rollout.drafter.training.mode=offline \
     actor_rollout_ref.rollout.drafter.training.strategy=ddp \
-    actor_rollout_ref.rollout.drafter.training.max_steps=${MAX_STEPS} \
+    "${training_budget_args[@]}" \
     actor_rollout_ref.rollout.drafter.training.save_interval_steps=${SAVE_INTERVAL_STEPS} \
+    actor_rollout_ref.rollout.drafter.training.save_interval_epochs=${SAVE_INTERVAL_EPOCHS} \
     actor_rollout_ref.rollout.drafter.training.save_final_checkpoint=${SAVE_FINAL_CHECKPOINT} \
-    actor_rollout_ref.rollout.drafter.training.batch_size_per_gpu=${BATCH_SIZE_PER_GPU} \
     actor_rollout_ref.rollout.drafter.training.packing.enable=true \
     actor_rollout_ref.rollout.drafter.training.transfer_queue.consumer_batch_workers=12 \
     actor_rollout_ref.rollout.drafter.training.transfer_queue.consumer_prefetch_batches=12 \
@@ -210,6 +227,8 @@ PYTHONUNBUFFERED=1 "${PYTHON_BIN}" -m verl_speco.standalone_tq_training_launcher
     speco.standalone_tq_producer.pending_poll_interval_seconds=${PRODUCER_PENDING_POLL_INTERVAL} \
     speco.standalone_tq_producer.max_sequence_length=${PRODUCER_MAX_SEQUENCE_LENGTH} \
     speco.standalone_tq_producer.max_feature_length=${PRODUCER_MAX_FEATURE_LENGTH} \
+    speco.standalone_tq_producer.min_supervised_tokens=${PRODUCER_MIN_SUPERVISED_TOKENS:-1} \
+    actor_rollout_ref.rollout.drafter.training.prepare_num_workers=${PREPARE_NUM_WORKERS:-8} \
     speco.standalone_tq_producer.generation_max_tokens=${PRODUCER_GENERATION_MAX_TOKENS} \
     speco.standalone_tq_producer.shuffle=${PRODUCER_SHUFFLE} \
     speco.standalone_tq_producer.shuffle_seed=${PRODUCER_SHUFFLE_SEED} \

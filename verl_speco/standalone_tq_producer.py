@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import os
@@ -25,12 +26,14 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
 
 from verl_speco.config import config_int
+from verl_speco.data.render_boundary import RenderRequestError, RenderRouteError
 from verl_speco.integration.oldlogprob_layer_ids import (
     resolve_drafter_hidden_states_layout,
 )
@@ -56,6 +59,7 @@ from verl_speco.producer.metrics import ProducerDiagnostics, producer_window_met
 from verl_speco.producer.target_config import (
     resolve_local_num_hidden_layers,
     resolve_num_hidden_layers_from_config,
+    resolve_strict_local_num_hidden_layers,
 )
 from verl_speco.producer.vllm_feature_client import (
     RawVllmFeature,
@@ -325,6 +329,17 @@ def _assert_resume_shuffle_alignment(
     """
     saved = (resume_metadata or {}).get("producer_shuffle")
     saved_recipe = saved.get("data_recipe") if saved else None
+    epoch_identity = (data_recipe or {}).get("epoch_pipeline_identity")
+    if consumed_sequence_nos and epoch_identity:
+        saved_identity = ((resume_metadata or {}).get("training_plan") or {}).get(
+            "epoch_pipeline_identity"
+        )
+        if saved_identity != epoch_identity:
+            raise ValueError("Epoch checkpoint has a different dataset or schedule")
+        # Earlier epoch checkpoints stored the legacy raw-input recipe. The
+        # matching epoch identity proves their prepared data/plan is unchanged.
+        if saved_recipe is not None and saved_recipe.get("version") == 1:
+            saved_recipe = data_recipe
     if (
         consumed_sequence_nos
         and saved_recipe is not None
@@ -378,11 +393,14 @@ def _minimum_response_feature_rows(training_cfg: Mapping[str, Any]) -> int:
     algorithm = str(training_cfg.get("speculative_algorithm", "")).strip().upper()
     if algorithm in ("DSPARK", "DSV4_DSPARK"):
         return 2
-    if algorithm in {"DFLASH", "DFLASH2"}:
+    if algorithm in {"DFLASH", "DFLASH2", "LILICORR"}:
         block_size_key = f"{algorithm.lower()}_block_size"
-        block_size = int(
-            training_cfg.get(block_size_key, 8 if algorithm == "DFLASH2" else 16)
-        )
+        if algorithm == "DFLASH2":
+            from verl_speco.data.prepare_policy import resolve_dflash2_block_size
+
+            block_size = resolve_dflash2_block_size(training_cfg)
+        else:
+            block_size = int(training_cfg.get(block_size_key, 16))
         if block_size < 2:
             raise ValueError(f"{block_size_key} must be at least 2 for training")
         return block_size
@@ -396,13 +414,16 @@ def standalone_token_config(producer_cfg, training_cfg):
     config["response_feature_budget"] = algorithm in {
         "DFLASH",
         "DFLASH2",
+        "LILICORR",
         "DSPARK",
         "DSV4_DSPARK",
     }
     config["min_feature_rows"] = 3 if algorithm == "EAGLE3" else 1
     config["min_response_feature_rows"] = _minimum_response_feature_rows(training_cfg)
     config["response_block_size"] = (
-        config["min_response_feature_rows"] if algorithm in {"DFLASH", "DFLASH2"} else 0
+        config["min_response_feature_rows"]
+        if algorithm in {"DFLASH", "DFLASH2", "LILICORR"}
+        else 0
     )
     config["preserve_prompt_context"] = config["response_feature_budget"] and bool(
         training_cfg.get("preserve_prompt_hidden_states", True)
@@ -499,7 +520,7 @@ def validate_producer_config(config: Any, *, allow_native: bool = False) -> str:
         raise ValueError("drafter.speculative_algorithm must not be empty")
     minimum_rows = _minimum_response_feature_rows(training_cfg)
     budget = int(producer_cfg.get("max_feature_length", 0) or 0)
-    if 0 < budget < minimum_rows:
+    if not training_cfg.get("_epoch_pipeline") and 0 < budget < minimum_rows:
         raise ValueError(
             f"{algorithm} max_feature_length must be 0 or at least {minimum_rows}; "
             f"got {budget}"
@@ -681,6 +702,30 @@ class _OrderedReferenceQueue:
             return item
 
 
+class _EpochPublishQueue:
+    """Async I/O adapter; local batch selection belongs to the scheduler policy."""
+
+    def __init__(self, queue, recipe, consumed):
+        from verl_speco.trainer.scheduler.epoch_pipeline import (
+            EpochReferencePipeline,
+            LocalBatchPublication,
+        )
+
+        self.queue = queue
+        self.policy = LocalBatchPublication(EpochReferencePipeline(recipe), consumed)
+
+    async def get_batch(self):
+        while True:
+            ready = self.policy.pop()
+            if ready is not None:
+                return ready
+            item = await self.queue.get()
+            if item is _PUBLISH_DONE:
+                self.policy.finish()
+                return None
+            self.policy.add(int(item.request.sequence_no), item)
+
+
 async def _collect_reference_batch(
     queue, first, batch_size: int, *, timeout: float = 0.2, on_dequeue=None
 ):
@@ -742,8 +787,6 @@ async def _publish_saved_hidden(
     on_metrics=None,
 ) -> ProducerStats:
     """Index permanent files once; publish the existing reference protocol only."""
-    from pathlib import Path
-
     from verl_speco.producer.hidden_states_store import (
         bind_raw_hidden_contract,
         load_raw_hidden_manifest,
@@ -769,7 +812,11 @@ async def _publish_saved_hidden(
     algorithm = str(training_cfg["speculative_algorithm"]).upper()
     if algorithm not in {"DSPARK", "DFLASH", "DFLASH2", "EAGLE3"}:
         raise ValueError(
-            "saved_hidden supports DSPARK, DFLASH, DFLASH2 and EAGLE3 reference training"
+            "saved_hidden supports DSPARK, DFLASH, DFLASH2 and EAGLE3 "
+            "reference training; "
+            f"{algorithm} does not support saved_hidden. Set "
+            "speco.draft_training.data_source=online, or use one of the "
+            "supported algorithms."
         )
     if training_cfg.get("use_logits", False):
         raise ValueError(
@@ -804,6 +851,14 @@ async def _publish_saved_hidden(
     logger.info(
         "Saved hidden Producer indexed directory=%s samples=%s", root, len(rows)
     )
+    epoch_recipe = training_cfg.get("_epoch_pipeline")
+    if epoch_recipe:
+        from verl_speco.trainer.scheduler.epoch_pipeline import EpochReferencePipeline
+
+        prepared_schedule = EpochReferencePipeline(epoch_recipe)
+        prepared_indices = {
+            e["sample_id"]: i for i, e in enumerate(prepared_schedule.dataset.entries)
+        }
     first_contract = rows[0]["feature_contract"]
     training_rows: dict[int, dict[str, Any]] = {}
     for index, row in enumerate(rows):
@@ -812,7 +867,14 @@ async def _publish_saved_hidden(
             raise ValueError("Saved hidden dataset contains mixed feature contracts")
         contract = bind_raw_hidden_contract(stored, expected)
         request = row["request"]
-        if stored.get("contract_type") == "raw_capture":
+        if epoch_recipe:
+            if row["sample_id"] not in prepared_indices:
+                continue
+            prepared_sample = prepared_schedule.dataset[
+                prepared_indices[row["sample_id"]]
+            ]
+            request = prepared_sample.get("request", request)
+        elif stored.get("contract_type") == "raw_capture":
             try:
                 request = _saved_hidden_training_request(
                     request, producer_cfg, training_cfg
@@ -846,8 +908,15 @@ async def _publish_saved_hidden(
         if (
             supervised < minimum
             or len(positions) < (3 if algorithm == "EAGLE3" else 1)
-            or (algorithm in {"DFLASH", "DFLASH2"} and len(positions) <= minimum)
+            or (
+                algorithm in {"DFLASH", "DFLASH2", "LILICORR"}
+                and len(positions) <= minimum
+            )
         ):
+            if epoch_recipe:
+                raise ValueError(
+                    "Prepared sample has insufficient training rows for this recipe"
+                )
             logger.info(
                 "Skipping saved hidden sample %s: insufficient training rows",
                 row["sample_id"],
@@ -874,6 +943,44 @@ async def _publish_saved_hidden(
         deterministic_publication=deterministic_publication,
         data_recipe=producer_data_recipe(producer_cfg),
     )
+    if epoch_recipe:
+        from verl_speco.trainer.epoch_saved_references import SavedEpochReferences
+
+        schedule = prepared_schedule
+        bound = bind_raw_hidden_contract(
+            schedule.dataset.metadata["feature_contract"], expected
+        )
+        resolver = SavedEpochReferences(
+            root, schedule.dataset, bound, str(tq_cfg["run_id"])
+        )
+        from verl_speco.trainer.scheduler.epoch_pipeline import LocalBatchPublication
+
+        publication = LocalBatchPublication(schedule, consumed)
+        stats = ProducerStats()
+        for sequence, sample in schedule.publications(consumed, resume_metadata):
+            if before_publish is not None:
+                await before_publish()
+            # Validate freshness and use the prepared request without recropping.
+            entry = resolver(sample, 0)
+            tag = dict(entry.tag)
+            tag["sequence_no"] = sequence
+            tag["epoch_context_limit"] = epoch_recipe["context_limit"]
+            tag["epoch_feature_recovery"] = dict(
+                epoch_recipe.get("feature_recovery", {})
+            )
+            meta = SampleMetadata.from_dict(tag)
+            publication.add(sequence, {"key": make_sample_key(meta), "tag": tag})
+            stats.input_count += 1
+            while (ready_batch := publication.pop()) is not None:
+                await on_references(ready_batch)
+                stats.published_count += len(ready_batch)
+        publication.finish()
+        if on_metrics is not None:
+            await on_metrics(
+                stats.published_count,
+                {"producer/saved_hidden_samples": float(stats.published_count)},
+            )
+        return stats
     budget = int(producer_cfg.get("max_samples", 0) or 0)
     if budget < 0:
         raise ValueError("max_samples must be non-negative")
@@ -997,6 +1104,11 @@ async def run_producer(
         raise ValueError(
             "An injected producer store requires reference publication and an internally built client pool"
         )
+    epoch_recipe = _config_sections(config)[1].get("_epoch_pipeline")
+    if epoch_recipe and on_references is None:
+        raise ValueError(
+            "Epoch requests require the shared reference publication pipeline"
+        )
     on_missing_response = validate_producer_config(
         config, allow_native=getattr(hidden_states_store, "backend", None) == "native"
     )
@@ -1033,6 +1145,11 @@ async def run_producer(
     )
     if max_consecutive_feature_drops < 0:
         raise ValueError("max_consecutive_feature_drops must be >= 0")
+    generation_validation_retries = config_int(
+        producer_cfg, "generation_validation_retries", 2
+    )
+    if generation_validation_retries < 0:
+        raise ValueError("generation_validation_retries must be >= 0")
     connected = False
     completed = False
     pool = client_pool
@@ -1057,7 +1174,11 @@ async def run_producer(
         )
         if on_references is None:
             if transport is None:
-                from verl_speco.integration import transferqueue_bridge as transport
+                from verl_speco.integration import (
+                    transferqueue_bridge as transport_module,
+                )
+
+                transport = transport_module
 
             if not transport.configure_transfer_queue(tq_cfg):
                 raise RuntimeError("Standalone Producer requires TransferQueue==0.1.10")
@@ -1107,7 +1228,7 @@ async def run_producer(
             None if resume_metadata is None else resume_metadata.get("optimizer_step"),
         )
 
-        if tokenizer is None:
+        if tokenizer is None and not epoch_recipe:
             logger.info(
                 "Standalone Producer loading tokenizer path=%s",
                 producer_cfg["tokenizer_path"],
@@ -1235,13 +1356,18 @@ async def run_producer(
                 max_ordered_inflight
                 or (worker_count + input_queue.maxsize + publish_queue.maxsize)
             )
-            if deterministic_publication
+            if deterministic_publication or epoch_recipe
             else None
         )
         ordered_publish_queue = (
             _OrderedReferenceQueue(publish_queue, order_by_sequence, order_slots)
             if deterministic_publication
             else publish_queue
+        )
+        epoch_publish_queue = (
+            _EpochPublishQueue(publish_queue, epoch_recipe, consumed_sequence_nos)
+            if epoch_recipe
+            else None
         )
         stages: dict[str, tuple[str, float, str]] = {}
         sample_timings: dict[int, dict[str, float]] = {}
@@ -1336,6 +1462,32 @@ async def run_producer(
                 last_inputs = stats.input_count
                 last_published = stats.published_count
                 last_heartbeat_at = now
+
+        def iter_epoch_requests():
+            schedule = epoch_publish_queue.policy.pipeline
+            for sequence, sample in schedule.publications(
+                consumed_sequence_nos, resume_metadata
+            ):
+                values = sample["request"]
+                yield TokenizedRequest(
+                    sequence_no=sequence,
+                    sample_id=sample["sample_id"],
+                    **{
+                        key: torch.tensor(
+                            values[key],
+                            dtype=torch.float32 if key == "loss_mask" else torch.long,
+                        )
+                        for key in (
+                            "input_ids",
+                            "loss_mask",
+                            "position_ids",
+                            "feature_positions",
+                            "draft_position_ids",
+                        )
+                    },
+                    source_metadata=values.get("source_metadata", {}),
+                    vllm_prompt_token_ids=tuple(values["vllm_prompt_token_ids"]),
+                )
 
         def iter_requests():
             shuffle = bool(producer_cfg.get("shuffle", False))
@@ -1460,6 +1612,20 @@ async def run_producer(
                                 )
                             except SampleFilteredError:
                                 raise
+                            except RenderRouteError:
+                                # A missing/misconfigured render route cannot be
+                                # fixed per row; falling back would silently
+                                # change tokenization semantics.
+                                raise
+                            except RenderRequestError as exc:
+                                # Do not fall back to the local tokenizer; let
+                                # the configured row policy decide whether to skip.
+                                if (
+                                    str(producer_cfg.get("on_error", "skip") or "skip")
+                                    == "raise"
+                                ):
+                                    raise
+                                raise SampleFilteredError(str(exc)) from exc
                             except Exception as exc:  # noqa: BLE001 - fall back locally
                                 logger.warning(
                                     "Render-boundary tokenization failed for %s (%s); "
@@ -1512,7 +1678,7 @@ async def run_producer(
                     max_samples,
                 )
 
-        requests = iter(iter_requests())
+        requests = iter(iter_epoch_requests() if epoch_recipe else iter_requests())
         if producer_cfg.get("source_route_wave_samples", 0):
             from verl_speco.producer.source_routing import iter_source_route_waves
 
@@ -1560,7 +1726,9 @@ async def run_producer(
             started = time.monotonic()
             async with request_generation_lock:
                 request = await asyncio.to_thread(next_request)
-                if request is not _INPUT_DONE and deterministic_publication:
+                if request is not _INPUT_DONE and (
+                    deterministic_publication or epoch_recipe
+                ):
                     order_by_sequence[int(request.sequence_no)] = next_admission_order
                     next_admission_order += 1
             if (
@@ -1606,6 +1774,7 @@ async def run_producer(
             stages.pop("input", None)
 
         consecutive_replacements = 0
+        consecutive_epoch_failures = 0
 
         async def next_replacement(
             *,
@@ -1621,7 +1790,7 @@ async def run_producer(
             replacements. Returns None in unbounded mode (max_samples <= 0).
             """
             nonlocal consecutive_replacements
-            if deterministic_publication and not ordered_filtered:
+            if epoch_recipe or (deterministic_publication and not ordered_filtered):
                 raise RuntimeError(
                     "Ordered publication cannot replace a failed request; restart from the last checkpoint"
                 ) from cause
@@ -1688,6 +1857,7 @@ async def run_producer(
 
         async def request_worker() -> None:
             nonlocal peak_pending_bytes, peak_publish_queue, consecutive_replacements
+            nonlocal consecutive_epoch_failures
             current = asyncio.current_task()
             worker = current.get_name() if current is not None else "request-unknown"
             replacement_request = None
@@ -1846,18 +2016,81 @@ async def run_producer(
                 except Exception as exc:  # noqa: BLE001 - keep the producer alive
                     timing["prefill"] = time.monotonic() - prefill_started
                     account_request_failure(request, exc, stage="prefill")
+                    if epoch_recipe:
+                        consecutive_epoch_failures += 1
+                        if (
+                            consecutive_epoch_failures
+                            >= max_consecutive_feature_drops
+                            > 0
+                        ):
+                            raise RuntimeError(
+                                "Epoch feature generation exceeded consecutive failure limit "
+                                f"{max_consecutive_feature_drops}"
+                            ) from exc
+                        # Publish an explicit terminal outcome for this occurrence.
+                        # Keeping its key lets scheduler/resume count the planned batch
+                        # without replacing it with a different dataset sample.
+                        raw = VllmResponse(
+                            f".speco-unavailable-{run_id}-{request.sequence_no}",
+                            "unavailable",
+                        )
+                        tag = _reference_tag(
+                            request, raw, feature_contract, run_id, tq_cfg
+                        )
+                        tag["sample_unavailable"] = True
+                        tag["failure_reason"] = str(exc)[:1024]
+                        tag["epoch_context_limit"] = epoch_recipe["context_limit"]
+                        tag["request"]["loss_mask"] = [0] * len(
+                            tag["request"]["input_ids"]
+                        )
+                        now = time.monotonic()
+                        timing.update(
+                            reference_ready_at=now,
+                            reference_enqueued_at=now,
+                            publish_queue_started=now,
+                        )
+                        await publish_queue.put(
+                            PreparedFeature(
+                                request=request,
+                                raw=raw,
+                                sample=None,
+                                metadata=_sample_metadata(
+                                    request, None, feature_contract, run_id, tq_cfg
+                                ),
+                                timing=timing,
+                                reference_tag=tag,
+                            )
+                        )
+                        continue
                     if acquire_reference_slot is not None:
                         raise RuntimeError(
                             "Reference prefill failed; execution slot retained"
                         ) from exc
                     replacement_request = await next_replacement(cause=exc)
                     continue
+                consecutive_epoch_failures = 0
                 reference_ready_at = time.monotonic()
                 timing["prefill"] = reference_ready_at - prefill_started
                 timing.update(
                     (f"prefill_{key}", value) for key, value in raw.timings.items()
                 )
                 timing["reference_ready_at"] = reference_ready_at
+                if algorithm == "LILICORR" and not raw.is_handle:
+                    path = (
+                        raw.hidden_states_path
+                        if isinstance(raw, VllmResponse)
+                        else raw.temporary_path
+                    )
+                    if path:
+                        try:
+                            await asyncio.to_thread(
+                                _validate_lilicorr_capture_layers,
+                                path,
+                                feature_contract,
+                            )
+                        except (OSError, ValueError):
+                            await _delete_result_best_effort(raw)
+                            raise
                 if hidden_references:
                     reference = _as_vllm_reference(raw)
                     unsubmitted_references[reference.reference] = reference
@@ -1907,6 +2140,17 @@ async def run_producer(
                 timing["publish_queue_started"] = time.monotonic()
                 enqueue_started = time.monotonic()
                 metadata_started = time.monotonic()
+                reference_tag = (
+                    _reference_tag(request, raw, feature_contract, run_id, tq_cfg)
+                    if hidden_references
+                    else None
+                )
+                if epoch_recipe and reference_tag is not None:
+                    reference_tag["epoch_context_limit"] = epoch_recipe["context_limit"]
+                    reference_tag["epoch_feature_recovery"] = {
+                        "retries": generation_validation_retries,
+                        "max_consecutive_failures": max_consecutive_feature_drops,
+                    }
                 prepared = PreparedFeature(
                     request=request,
                     raw=raw,
@@ -1915,11 +2159,7 @@ async def run_producer(
                         request, sample, feature_contract, run_id, tq_cfg
                     ),
                     timing=timing,
-                    reference_tag=(
-                        _reference_tag(request, raw, feature_contract, run_id, tq_cfg)
-                        if hidden_references
-                        else None
-                    ),
+                    reference_tag=reference_tag,
                 )
                 timing["metadata_build"] = time.monotonic() - metadata_started
                 put_started = time.monotonic()
@@ -2109,18 +2349,27 @@ async def run_producer(
                     if ending:
                         stages.pop(worker, None)
                         return
-                    first = await ordered_publish_queue.get()
-                    if first is _PUBLISH_DONE:
-                        stages.pop(worker, None)
-                        return
-                    batch, ending = await _collect_reference_batch(
-                        ordered_publish_queue,
-                        first,
-                        reference_batch_size,
-                        on_dequeue=lambda item: item.timing.update(
-                            publisher_dequeued_at=time.monotonic()
-                        ),
-                    )
+                    if epoch_publish_queue is not None:
+                        batch = await epoch_publish_queue.get_batch()
+                        if batch is None:
+                            stages.pop(worker, None)
+                            return
+                        first = batch[0]
+                        for item in batch:
+                            item.timing["publisher_dequeued_at"] = time.monotonic()
+                    else:
+                        first = await ordered_publish_queue.get()
+                        if first is _PUBLISH_DONE:
+                            stages.pop(worker, None)
+                            return
+                        batch, ending = await _collect_reference_batch(
+                            ordered_publish_queue,
+                            first,
+                            reference_batch_size,
+                            on_dequeue=lambda item: item.timing.update(
+                                publisher_dequeued_at=time.monotonic()
+                            ),
+                        )
                     buffered.extend(batch)
                     entries = []
                     for item in buffered:
@@ -2588,8 +2837,8 @@ def _load_target_depth(model_path: str, trust_remote_code: bool) -> int:
     # DeepSeek-V4.1 ships a custom ``deepseek_v41`` config that public
     # Transformers does not know yet. The depth rule lives in one shared
     # resolver (issue #169) so the launcher and hidden-feature capture agree;
-    # AutoConfig remains the fallback for hub ids / remote-code checkpoints.
-    depth = resolve_local_num_hidden_layers(model_path)
+    # AutoConfig remains the fallback only for hub ids / non-local checkpoints.
+    depth = resolve_strict_local_num_hidden_layers(model_path)
     if depth is not None:
         return depth
 
@@ -2602,6 +2851,33 @@ def _load_target_depth(model_path: str, trust_remote_code: bool) -> int:
             f"Target model config exposes no positive num_hidden_layers: {model_path}"
         )
     return depth
+
+
+def _validate_lilicorr_capture_layers(path: str, contract: FeatureContract) -> None:
+    """Check the capture plan published beside files by the vLLM service script."""
+    try:
+        with (
+            Path(path)
+            .with_name("speco_capture_layer_ids.json")
+            .open(encoding="utf-8") as stream
+        ):
+            actual = json.load(stream)
+    except FileNotFoundError:
+        # External services may use the stock connector without a capture plan.
+        return
+    expected = [
+        *(contract.vllm_aux_hidden_state_layer_ids or []),
+        contract.target_num_hidden_layers,
+    ]
+    if (
+        not isinstance(actual, list)
+        or any(type(layer_id) is not int for layer_id in actual)
+        or actual != expected
+    ):
+        raise ValueError(
+            f"LiLiCorr vLLM capture layer IDs {actual!r} do not match "
+            f"the Producer's expected IDs {expected!r} for {path}"
+        )
 
 
 def _reference_tag(request, response, contract, run_id, tq_cfg):

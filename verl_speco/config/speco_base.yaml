@@ -185,6 +185,10 @@ speco:
     # request failure) are replaced while max_samples > 0; abort after this many
     # consecutive replacements without a successful feature conversion instead
     # of requesting replacements forever.
+    # HTTP retries belong to the vLLM client pool. Epoch Consumers retry feature
+    # reads/validation before excluding unavailable samples. The consecutive-drop
+    # limit also applies to request workers (0 disables it in epoch mode).
+    generation_validation_retries: 2
     max_consecutive_feature_drops: 20
     # Tolerant role cleaning for ShareGPT rows (unknown roles map to assistant,
     # order-violating turns are dropped instead of aborting the run).
@@ -623,6 +627,13 @@ actor_rollout_ref:
         dsv4_dspark_random_init: false
         # EAGLE3 target layers whose hidden states are concatenated as drafter input.
         eagle3_target_layer_ids: null
+        # Draft attention backend: auto (SDPA on every device), sdpa, eager, or
+        # fa (EAGLE3 only; fa is limited to ttt_length=1 because multi-step TTT
+        # needs softmax_lse gradients that flash_attn does not provide). auto
+        # stays on SDPA and flex_attention is rejected because the training
+        # forward does not yet supply the KV cache and 2D padding mask required
+        # by LlamaFlexAttention.
+        eagle3_attention_backend: auto
         # P-EAGLE (parallel drafting: COD-subsampled multi-depth forward + KL loss).
         peagle_num_draft_layers: 4
         peagle_num_aux_hidden_states: 3
@@ -632,6 +643,9 @@ actor_rollout_ref:
         peagle_down_sample_ratio_min: 0.2
         peagle_mask_token_id: null
         peagle_fc_norm: false
+        # auto -> flex_attention on CUDA, SDPA elsewhere; explicit overrides:
+        # flex_attention | sdpa | eager (NPU should use auto/sdpa).
+        peagle_attention_backend: auto
         # Domino (DFlash variant: causal GRU correction head + dual-logit curriculum).
         # Unset keys fall back to the matching dflash_* value.
         domino_block_size: 16
@@ -666,6 +680,32 @@ actor_rollout_ref:
         dflash2_selector_rank: 256
         dflash2_selector_top_k: 16
         dflash2_selector_loss_weight: 1.0
+        # LiLiCorr (arXiv:2608.20530): DFlash backbone + candidate-lattice head
+        # that rescores the backbone's per-slot top-k. Geometry is config-driven;
+        # defaults follow the paper's main model (block 16, K=8, width 1024).
+        # The head geometry is not a user knob beyond these; keep the surface
+        # minimal. Serving requires enforce_eager + full vocab + greedy drafts.
+        lilicorr_block_size: 16
+        lilicorr_num_anchors: 128
+        lilicorr_loss_decay_gamma: 7.0
+        lilicorr_max_window: 3072
+        lilicorr_sliding_window: null
+        lilicorr_num_hidden_layers: 5
+        lilicorr_num_target_layers: 5
+        lilicorr_backbone_hidden_size: null
+        lilicorr_mask_token_id: null
+        lilicorr_target_layer_ids: null
+        lilicorr_candidate_topk: 8
+        lilicorr_hidden_size: 1024
+        lilicorr_factor_dim: 1024
+        lilicorr_num_layers: 2
+        lilicorr_num_heads: 8
+        lilicorr_mlp_ratio: 2.0
+        lilicorr_logit_scale: 8.0
+        lilicorr_vector_eps: 1.0e-4
+        lilicorr_w_ce: 0.25
+        lilicorr_w_pen: 0.25
+        lilicorr_loss_chunk_anchors: 128
         # EAGLE-1 / EAGLE-2 draft training (single-step feature regression +
         # full-vocab soft-CE distillation against the frozen target head).
         eagle1_num_hidden_layers: 1
