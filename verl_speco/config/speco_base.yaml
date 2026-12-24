@@ -706,6 +706,40 @@ actor_rollout_ref:
         lilicorr_w_ce: 0.25
         lilicorr_w_pen: 0.25
         lilicorr_loss_chunk_anchors: 128
+        # DFlare (block diffusion with adaptive per-layer target fusion,
+        # heterogeneous target/draft KV projections, and optional progressive gamma).
+        dflare_block_size: 16
+        dflare_num_anchors: 512
+        dflare_loss_decay_gamma: 7.0
+        # Position-weight decay schedule: fixed (default) | linear | epoch_step
+        dflare_gamma_schedule: fixed
+        dflare_gamma_start: 4.5
+        dflare_gamma_max: 9.5
+        dflare_gamma_total_steps: 0
+        dflare_gamma_steps_per_epoch: 0
+        dflare_gamma_epoch_increment: 1.0
+        dflare_front_position_weight: 1.0
+        dflare_front_position_count: 0
+        dflare_hidden_size: null
+        dflare_sliding_window: null
+        dflare_num_target_layers: 9
+        dflare_num_hidden_layers: 7
+        dflare_mask_token_id: null
+        dflare_target_layer_ids: null
+        dflare_max_window: 512
+        dflare_fusion_init_mode: distance_prior
+        dflare_fusion_init_alpha: 2.0
+        dflare_use_heterogeneous_kv: true
+        dflare_use_fusion_softmax: true
+        dflare_activation_checkpointing: false
+        dflare_loss_mode: full_vocab
+        dflare_sampled_ce_negatives: 0
+        dflare_ce_loss_alpha: 1.0
+        dflare_lk_loss_alpha: 0.0
+        dflare_lk_loss_type: alpha
+        dflare_lk_hybrid_eta: 3.0
+        dflare_per_position_loss_weight: fixed_exp_decay
+        dflare_dpace_alpha: 0.5
         # EAGLE-1 / EAGLE-2 draft training (single-step feature regression +
         # full-vocab soft-CE distillation against the frozen target head).
         eagle1_num_hidden_layers: 1

@@ -1358,6 +1358,7 @@ def export_actor_lm_head_weight(
     is_dflash = drafter_speculative_algorithm(getattr(worker, "config", None)) in {
         "DFLASH",
         "DFLASH2",
+        "DFLARE",
         "DSPARK",
         "DSV4_DSPARK",
         "LILICORR",

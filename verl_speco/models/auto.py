@@ -57,6 +57,11 @@ _LILICORR_ARCHITECTURE_ALIASES = {
     "LiLiCorrSpeculator",
 }
 
+_DFLARE_ARCHITECTURE_ALIASES = {
+    "DFlareDraftModel",
+    "DFlashDFlareDraftModel",
+}
+
 
 def _normalize_int_list(value):
     if value is None:
@@ -340,6 +345,7 @@ class AutoDraftModelConfig:
             and architecture not in _DOMINO_ARCHITECTURE_ALIASES
             and architecture not in _DFLASH2_ARCHITECTURE_ALIASES
             and architecture not in _LILICORR_ARCHITECTURE_ALIASES
+            and architecture not in _DFLARE_ARCHITECTURE_ALIASES
         ):
             raise ValueError(f"Architecture {architecture} not supported")
 
@@ -373,6 +379,10 @@ class AutoDraftModelConfig:
                 config.setdefault(key, value)
             config["model_type"] = DFlash2Config.model_type
             config["architectures"] = ["DFlash2DraftModel"]
+        elif architecture in _DFLARE_ARCHITECTURE_ALIASES:
+            from .dflare import DFlareConfig
+
+            return DFlareConfig.from_dflare_dict(config)
         elif architecture in _EAGLE3_ARCHITECTURE_ALIASES:
             config = _normalize_eagle3_config_dict(config)
             config = _normalize_eagle3_rope_fields(config)

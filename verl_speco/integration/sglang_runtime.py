@@ -1108,6 +1108,11 @@ def _server_args_overrides_from_drafter(
             "LiLiCorr is vLLM-only (SGLang does not ship a lilicorr speculator); "
             "use vLLM or the standalone training path instead."
         )
+    if algorithm == "DFLARE":
+        raise ValueError(
+            "DFlare is vLLM-only in verl-SpeCo (SGLang rollout integration is not wired); "
+            "use vLLM or the standalone training path instead."
+        )
     if algorithm == "DOMINO":
         # Domino is a DFlash variant, not an engine-level method: engines expose it as
         # "dflash" and enable the causal correction head (prefix_gru + embed_proj) from

@@ -309,6 +309,13 @@ def _build_standalone_tracking(config: Any, *, rank: int) -> list[Any]:
             "dflash2_num_anchors",
             "dflash2_loss_mode",
             "dflash2_selector_loss_weight",
+            "dflare_block_size",
+            "dflare_num_anchors",
+            "dflare_loss_mode",
+            "dflare_num_target_layers",
+            "dflare_num_hidden_layers",
+            "dflare_gamma_schedule",
+            "dflare_loss_decay_gamma",
             "eagle3_block_size",
         )
         if _cfg_get(training_cfg, name) is not None
@@ -390,7 +397,7 @@ def _select_standalone_tracking_metrics(metrics: dict[str, float]) -> dict[str, 
     prefix = next(
         (
             name
-            for name in ("eagle3", "dflash", "dspark", "dflash2", "lilicorr")
+            for name in ("eagle3", "dflash", "dspark", "dflash2", "dflare", "lilicorr")
             if any(key.startswith(f"{name}/") for key in metrics)
         ),
         None,
@@ -444,6 +451,8 @@ def _select_standalone_tracking_metrics(metrics: dict[str, float]) -> dict[str, 
             "lilicorr/lilicorr_penalty",
             "lilicorr/lilicorr_eal",
         )
+    if prefix == "dflare":
+        keys += ("dflare/decay_gamma", "dflare/fusion_entropy_mean")
     selected = {
         key: float(metrics[key])
         for key in keys

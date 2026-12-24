@@ -437,6 +437,7 @@ def feature_from_vllm_payload(
         "EAGLE3",
         "DFLASH",
         "DFLASH2",
+        "DFLARE",
         "DSPARK",
         "DSV4_DSPARK",
         "LILICORR",
@@ -705,6 +706,7 @@ class TargetFeatureReplayer:
         if self.algorithm not in {
             "EAGLE3",
             "DFLASH",
+            "DFLARE",
             "DSPARK",
             "DSV4_DSPARK",
             "LILICORR",

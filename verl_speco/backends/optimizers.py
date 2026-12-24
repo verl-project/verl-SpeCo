@@ -36,6 +36,7 @@ _ADAMW_NAME_HINTS = (
     "codebook",
     "markov_w1",
     "markov_w2",
+    "layer_fusion_weights",
 )
 
 _MATRIX_NDIM = 2

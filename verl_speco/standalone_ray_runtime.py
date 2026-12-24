@@ -2663,6 +2663,7 @@ class StandaloneRayTrainer:
             "DSV4_DSPARK",
             "DFLASH",
             "DFLASH2",
+            "DFLARE",
             "EAGLE3",
             "LILICORR",
         }

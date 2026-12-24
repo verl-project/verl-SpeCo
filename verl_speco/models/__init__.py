@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:  # pragma: no cover - static-analysis only
     from .auto import AutoDraftModelConfig, AutoEagle3DraftModel
+    from .dflare import DFlareConfig, DFlareDraftModel
     from .dflash import DFlashConfig, DFlashDraftModel
     from .eagle.llama_eagle import LlamaForCausalLMEagle3
     from .lilicorr import LiLiCorrConfig, LiLiCorrDraftModel
@@ -37,6 +38,8 @@ if TYPE_CHECKING:  # pragma: no cover - static-analysis only
 __all__ = [
     "AutoDraftModelConfig",
     "AutoEagle3DraftModel",
+    "DFlareConfig",
+    "DFlareDraftModel",
     "DFlashConfig",
     "DFlashDraftModel",
     "LiLiCorrConfig",
@@ -46,6 +49,8 @@ __all__ = [
 ]
 
 _EXPORTS = {
+    "DFlareConfig": ("verl_speco.models.dflare", "DFlareConfig"),
+    "DFlareDraftModel": ("verl_speco.models.dflare", "DFlareDraftModel"),
     "DFlashConfig": ("verl_speco.models.dflash", "DFlashConfig"),
     "DFlashDraftModel": ("verl_speco.models.dflash", "DFlashDraftModel"),
     "LlamaForCausalLMEagle3": (
@@ -63,6 +68,7 @@ _EXPORTS = {
 _SUBMODULES = frozenset(
     {
         "auto",
+        "dflare",
         "dflash",
         "dflash2",
         "domino",

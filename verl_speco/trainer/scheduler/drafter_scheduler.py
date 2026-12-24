@@ -1563,6 +1563,7 @@ class DrafterScheduler:
         for key in (
             "drafter/spec_decode/mean_acceptance_length",
             "dflash2/mean_acceptance_length",
+            "dflare/mean_acceptance_length",
             "spec_decode/mean_acceptance_length",
         ):
             try:

@@ -92,6 +92,7 @@ _SPECO_VLLM_REQUEST_OUTPUT_STATS_BY_ID: dict[
 
 _VLLM_REPLICA_PATCHED = False
 _VLLM_DFLASH_CONFIG_ALIASES_PATCHED = False
+_VLLM_DFLARE_REGISTRY_ALIAS_PATCHED = False
 _VLLM_DSPARK_RUNTIME_PATCHED = False
 _VLLM_DSPARK_REGISTRY_ALIAS_PATCHED = False
 _NPU_TARGET_STAGING_STATE = threading.local()
@@ -967,8 +968,21 @@ def _drafter_algorithm(drafter_cfg: dict[str, Any]) -> str:
 # Draft architectures vLLM can serve through its DFlash speculative path.
 # vLLM registers DFlash2DraftModel; trainer-only architecture aliases are excluded.
 _DFLASH2_SERVABLE_ARCHITECTURES = frozenset({"DFlash2DraftModel"})
+_DFLARE_SERVABLE_ARCHITECTURES = frozenset(
+    {"DFlareDraftModel", "DFlashDFlareDraftModel"}
+)
 _DFLASH_SERVABLE_ARCHITECTURES = frozenset(
-    {"DFlashDraftModel", *_DFLASH2_SERVABLE_ARCHITECTURES}
+    {
+        "DFlashDraftModel",
+        *_DFLASH2_SERVABLE_ARCHITECTURES,
+        *_DFLARE_SERVABLE_ARCHITECTURES,
+    }
+)
+_DFLARE_RUNTIME_KEYS = (
+    "use_heterogeneous_kv",
+    "use_fusion_softmax",
+    "fusion_init_mode",
+    "fusion_init_alpha",
 )
 # Hyperparameters vLLM's DFlash2 draft (qwen3_dflash2.py) indexes straight out of
 # ``dflash_config`` when it builds the model; a missing key is a KeyError deep in
@@ -1118,6 +1132,67 @@ def _validate_vllm_dflash2_block_size(
         )
 
 
+def _normalize_dflare_runtime_aliases(config: Any) -> bool:
+    """Mirror DFlare hyperparameters into ``dflash_config`` for vLLM."""
+    architectures = _get_nested(config, ("architectures",), None) or []
+    if isinstance(architectures, str):
+        architectures = [architectures]
+    if _DFLARE_SERVABLE_ARCHITECTURES.isdisjoint(str(name) for name in architectures):
+        return False
+
+    dflash_config = _get_nested(config, ("dflash_config",), None)
+    if dflash_config is not None and not hasattr(dflash_config, "get"):
+        raise TypeError("DFlare dflash_config must be a mapping when provided")
+    changed = False
+    for key in (
+        *_DFLARE_RUNTIME_KEYS,
+        "block_size",
+        "mask_token_id",
+        "num_context_layers",
+    ):
+        top_level = _get_nested(config, (key,), None)
+        nested = _get_nested(dflash_config, (key,), None)
+        if top_level is None or top_level == nested:
+            continue
+        if nested is not None:
+            raise ValueError(
+                f"DFlare {key} conflicts with dflash_config.{key}: {top_level!r} != {nested!r}"
+            )
+        if dflash_config is None:
+            dflash_config = {}
+            _set_child(config, "dflash_config", dflash_config)
+        _set_child(dflash_config, key, top_level)
+        changed = True
+    return changed
+
+
+def _resolve_dflare_block_size(
+    drafter_cfg: dict[str, Any], config: dict[str, Any] | None
+) -> int | None:
+    training_cfg = drafter_cfg.get("training") or {}
+    block_size = _positive_int_or_none(training_cfg.get("dflare_block_size"))
+    if block_size is None and config is not None:
+        block_size = _positive_int_or_none(_dflash2_config_value(config, "block_size"))
+    return block_size
+
+
+def _validate_vllm_dflare_block_size(
+    config: dict[str, Any] | None,
+    drafter_cfg: dict[str, Any],
+    num_speculative_tokens: int,
+) -> None:
+    block_size = _resolve_dflare_block_size(drafter_cfg, config)
+    if block_size is None:
+        return
+    if int(num_speculative_tokens) + 1 > int(block_size):
+        raise ValueError(
+            "DFLARE rollout requires actor_rollout_ref.rollout.drafter.rollout.spec_verify_tokens "
+            "<= block_size - 1 so verification stays within the trained diffusion block: got "
+            f"spec_verify_tokens={num_speculative_tokens} but block_size={block_size} "
+            "(from drafter.training.dflare_block_size or the checkpoint's dflash_config)."
+        )
+
+
 def _load_vllm_dflash_drafter_config(spec_model_path: Any) -> dict[str, Any] | None:
     if not spec_model_path:
         return None
@@ -1169,6 +1244,24 @@ def _validate_vllm_dflash_drafter_config(
                 f"{engine} DFLASH2 requires the drafter config.json to carry the DFlash2 "
                 f"hyperparameters {list(_DFLASH2_RUNTIME_KEYS)} (top level or under dflash_config); "
                 f"missing {missing} in {config_path}."
+            )
+        return
+    if algorithm == "DFLARE":
+        if _DFLARE_SERVABLE_ARCHITECTURES.isdisjoint(architectures):
+            raise ValueError(
+                f"{engine} DFLARE requires actor_rollout_ref.rollout.drafter.model_path to point "
+                "to a DFlare drafter checkpoint with architectures in "
+                f"{sorted(_DFLARE_SERVABLE_ARCHITECTURES)}; got architectures={architectures!r} "
+                f"from {config_path}. Do not serve a plain DFlash checkpoint as DFLARE."
+            )
+        target_layer_ids = _first_present(
+            config.get("target_layer_ids"),
+            _get_nested(config, ("dflash_config", "target_layer_ids"), None),
+        )
+        if not target_layer_ids:
+            raise ValueError(
+                f"{engine} DFLARE requires non-empty target_layer_ids in {config_path} "
+                "(top level or under dflash_config)."
             )
         return
     if algorithm == "DSPARK":
@@ -1951,6 +2044,11 @@ def _speculative_method_from_drafter(drafter_cfg: dict[str, Any]) -> str:
         # uses). LILICORR is never a valid method string. The engine requires
         # enforce_eager, the full vocab and greedy drafts.
         return "dflash"
+    if algorithm == "DFLARE":
+        # DFlare reuses vLLM 0.26.0's DFlash proposer/speculator (method="dflash")
+        # and dispatches to verl_speco.integration.vllm_dflare_model:DFlareQwen3ForCausalLM
+        # via the registered DFlareDraftModel / DFlashDFlareDraftModel aliases.
+        return "dflash"
     if algorithm == "DSPARK":
         # MRV1 served DSpark through a DFlash compatibility alias. MRV2 owns a
         # native DSpark speculator and must keep method=dspark so the Markov
@@ -2204,6 +2302,12 @@ def build_vllm_speculative_config_from_drafter(
                 drafter_cfg,
                 num_speculative_tokens,
             )
+        elif algorithm == "DFLARE":
+            _validate_vllm_dflare_block_size(
+                drafter_checkpoint_config,
+                drafter_cfg,
+                num_speculative_tokens,
+            )
     else:
         num_speculative_tokens = _positive_int_or_none(
             _first_present(
@@ -2232,7 +2336,7 @@ def build_vllm_speculative_config_from_drafter(
         "num_speculative_tokens": num_speculative_tokens,
         "draft_sample_method": draft_sample_method,
     }
-    if method == "dspark":
+    if method == "dspark" or algorithm == "DFLARE":
         # verl launches the target model with load_format=dummy because actor
         # weights are published after vLLM starts. The draft model is a
         # separate checkpoint and must not inherit that target load policy.
@@ -2932,6 +3036,81 @@ def patch_vllm_dspark_draft_load_config(
     # as well as the defining module.
     dspark_speculator_module.load_dspark_model = (
         load_dspark_model_with_draft_load_config
+    )
+    return True
+
+
+def patch_vllm_dflash_draft_load_config(
+    dflash_utils_module: Any = None,
+    dflash_speculator_module: Any = None,
+) -> bool:
+    """Make vLLM 0.26.0 MRV2 ``load_dflash_model`` honor ``draft_load_config``.
+
+    MRV1's ``SpecDecodeBaseProposer._get_model`` forwards
+    ``speculative_config.draft_load_config`` to ``get_model``, whereas vLLM
+    0.26.0 MRV2's ``load_dflash_model`` copies ``vllm_config`` without swapping
+    ``load_config``. Under verl (which starts the target with
+    ``load_format=dummy``), MRV2 would otherwise initialize the DFlash/DFlare
+    draft with random dummy weights.
+    """
+
+    if dflash_utils_module is None or dflash_speculator_module is None:
+        try:
+            from vllm.v1.worker.gpu.spec_decode.dflash import (
+                speculator as imported_dflash_speculator_module,
+            )
+            from vllm.v1.worker.gpu.spec_decode.dflash import (
+                utils as imported_dflash_utils_module,
+            )
+
+            dflash_speculator_module = imported_dflash_speculator_module
+            dflash_utils_module = imported_dflash_utils_module
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Unable to install vLLM DFlash draft-load patch: %s", exc)
+            return False
+
+    current = getattr(dflash_utils_module, "load_dflash_model", None)
+    if not callable(current):
+        return False
+    if getattr(current, "_speco_draft_load_config", False):
+        dflash_speculator_module.load_dflash_model = current
+        return True
+
+    def load_dflash_model_with_draft_load_config(target_model, vllm_config):
+        speculative_config = getattr(vllm_config, "speculative_config", None)
+        draft_load_config = getattr(speculative_config, "draft_load_config", None)
+        if draft_load_config is None:
+            return current(target_model, vllm_config)
+
+        target_load_config = getattr(vllm_config, "load_config", None)
+        if draft_load_config is target_load_config:
+            return current(target_model, vllm_config)
+
+        logger.warning(
+            "[speco dflash/dflare] loading draft checkpoint with draft_load_format=%s "
+            "instead of target_load_format=%s",
+            getattr(draft_load_config, "load_format", None),
+            getattr(target_load_config, "load_format", None),
+        )
+        vllm_config.load_config = draft_load_config
+        try:
+            return current(target_model, vllm_config)
+        finally:
+            vllm_config.load_config = target_load_config
+
+    setattr(
+        load_dflash_model_with_draft_load_config,
+        "_speco_draft_load_config",
+        True,
+    )
+    setattr(
+        load_dflash_model_with_draft_load_config,
+        "_speco_original_load_dflash_model",
+        current,
+    )
+    dflash_utils_module.load_dflash_model = load_dflash_model_with_draft_load_config
+    dflash_speculator_module.load_dflash_model = (
+        load_dflash_model_with_draft_load_config
     )
     return True
 
@@ -3767,6 +3946,7 @@ def patch_vllm_dflash_config_aliases() -> bool:
         if str(method or "eagle").strip().lower() == "dflash":
             _normalize_dflash_target_layer_aliases(self)
             _normalize_dflash2_runtime_aliases(self)
+            _normalize_dflare_runtime_aliases(self)
             if _is_dspark_hf_config(self):
                 _set_child(self, "architectures", ["DFlashDraftModel"])
 
@@ -3815,9 +3995,30 @@ def patch_vllm_dspark_registry_aliases() -> bool:
     return True
 
 
+def patch_vllm_dflare_registry_aliases() -> bool:
+    """Register DFlare draft architecture aliases in vLLM's ModelRegistry."""
+
+    global _VLLM_DFLARE_REGISTRY_ALIAS_PATCHED
+    if _VLLM_DFLARE_REGISTRY_ALIAS_PATCHED:
+        return True
+    try:
+        from verl_speco.integration.vllm_dflare_model import (
+            register_dflare_vllm_models,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Unable to import DFlare vLLM model registration: %s", exc)
+        return False
+    if register_dflare_vllm_models():
+        _VLLM_DFLARE_REGISTRY_ALIAS_PATCHED = True
+        return True
+    return False
+
+
 def _speco_vllm_run_engine_core_with_acceptance_logging(*args, **kwargs):
     _maybe_apply_vllm_ascend_global_patch()
     patch_vllm_dflash_config_aliases()
+    patch_vllm_dflare_registry_aliases()
+    patch_vllm_dflash_draft_load_config()
     patch_vllm_dspark_registry_aliases()
     patch_vllm_dspark_runtime()
     # Umbrella installer: also patches per-request acceptance stats
@@ -3864,6 +4065,8 @@ def patch_vllm_engine_core_entrypoint() -> bool:
 def _speco_vllm_worker_main_with_runtime_observability(*args, **kwargs):
     _maybe_apply_vllm_ascend_global_patch()
     patch_vllm_dflash_config_aliases()
+    patch_vllm_dflare_registry_aliases()
+    patch_vllm_dflash_draft_load_config()
     patch_vllm_dspark_registry_aliases()
     patch_vllm_dspark_runtime()
     # Umbrella installer: per-request stats patches must reach worker
@@ -3950,6 +4153,8 @@ def install_vllm_runtime_observability() -> bool:
 
     _maybe_apply_vllm_ascend_global_patch()
     dflash_config_patched = patch_vllm_dflash_config_aliases()
+    dflare_registry_patched = patch_vllm_dflare_registry_aliases()
+    dflash_draft_load_patched = patch_vllm_dflash_draft_load_config()
     dspark_registry_patched = patch_vllm_dspark_registry_aliases()
     dspark_draft_load_patched = patch_vllm_dspark_draft_load_config()
     dspark_runtime_patched = patch_vllm_dspark_runtime()
@@ -3958,6 +4163,8 @@ def install_vllm_runtime_observability() -> bool:
     worker_proc_patched = patch_vllm_worker_proc_entrypoint()
     return (
         dflash_config_patched
+        or dflare_registry_patched
+        or dflash_draft_load_patched
         or dspark_registry_patched
         or dspark_draft_load_patched
         or dspark_runtime_patched
@@ -5637,12 +5844,21 @@ def configure_vllm_runtime_from_config(config: Any) -> dict[str, Any]:
             raise ValueError(
                 "Draft-OPD requires drafter.enable and capture_verify_trace"
             )
-        if _drafter_algorithm(drafter_cfg) not in {"DFLASH", "DSPARK"}:
-            raise ValueError("Draft-OPD supports DFLASH and DSPARK")
-        is_dflash = _drafter_algorithm(drafter_cfg) == "DFLASH"
-        block_key = "dflash_block_size" if is_dflash else "dspark_block_size"
-        block_size = int(drafter_cfg["training"].get(block_key, 16 if is_dflash else 7))
-        capacity = block_size - int(is_dflash)
+        if _drafter_algorithm(drafter_cfg) not in {"DFLASH", "DFLARE", "DSPARK"}:
+            raise ValueError("Draft-OPD supports DFLASH, DFLARE, and DSPARK")
+        algo = _drafter_algorithm(drafter_cfg)
+        is_dflash_like = algo in {"DFLASH", "DFLARE"}
+        block_key = (
+            "dflare_block_size"
+            if algo == "DFLARE"
+            else "dflash_block_size"
+            if algo == "DFLASH"
+            else "dspark_block_size"
+        )
+        block_size = int(
+            drafter_cfg["training"].get(block_key, 16 if is_dflash_like else 7)
+        )
+        capacity = block_size - int(is_dflash_like)
         verify_tokens = drafter_cfg.get("rollout", {}).get("spec_verify_tokens")
         if verify_tokens != capacity:
             raise ValueError(
@@ -5865,6 +6081,8 @@ def _draft_param_name_candidates(name: str) -> list[str]:
 
 def _draft_fused_param_candidates(name: str) -> list[tuple[str, Any]]:
     mappings = (
+        (".kv_proj_target.", ".k_proj_target.", 0),
+        (".kv_proj_target.", ".v_proj_target.", 1),
         (".qkv_proj.", ".q_proj.", "q"),
         (".qkv_proj.", ".k_proj.", "k"),
         (".qkv_proj.", ".v_proj.", "v"),
@@ -6284,6 +6502,8 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
         # patch here so it is active before GPUModelRunner.load_model(); the
         # WorkerDict-side installer runs in a different process and is too
         # early only for the frontend, not for this model-worker process.
+        patch_vllm_dflare_registry_aliases()
+        patch_vllm_dflash_draft_load_config()
         patch_vllm_dspark_draft_load_config()
         from verl_speco.integration.vllm_rollout_capture import (
             enabled,
@@ -6505,7 +6725,7 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
         )
         if "dspark" in model_type:
             return "dspark"
-        if "dflash" in model_type:
+        if "dflash" in model_type or "dflare" in model_type:
             return "dflash"
         if "eagle3" in model_type:
             return "eagle3"
