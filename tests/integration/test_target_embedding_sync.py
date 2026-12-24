@@ -164,16 +164,34 @@ def test_end_to_end_sync_checkpoint_reload_and_hot_publish_exclusion(tmp_path: P
                 "step": 1,
                 "format": "pretrained_drafter_checkpoint",
                 "complete": True,
+                "trainer_state": {
+                    "has_ever_applied_target_embedding": True,
+                    "applied_target_embedding_weight_step": 1,
+                },
             }
         ),
         encoding="utf-8",
     )
     torch.save(drafter.state_dict(), ckpt_dir / "weights.pt")
 
-    # Reload into fresh drafter: SpeCo checkpoint preserves synced embeddings
+    # Reload into fresh drafter with sync+resume enabled: preserves synced embeddings
     reloaded = _ToyDrafter(vocab=10, dim=4)
     reloaded.load_state_dict(torch.load(ckpt_dir / "weights.pt", weights_only=True))
-    backend_stub = SimpleNamespace(trains_draft_embeddings=False)
+    backend_stub = SimpleNamespace(
+        trains_draft_embeddings=False,
+        config=OmegaConf.create(
+            {
+                "rollout": {
+                    "drafter": {
+                        "training": {
+                            "sync_target_embeddings": True,
+                            "resume_trainer_state_from_checkpoint": True,
+                        }
+                    }
+                }
+            }
+        ),
+    )
     preserved = initialize_draft_embeddings(
         backend_stub,
         reloaded,
@@ -187,6 +205,38 @@ def test_end_to_end_sync_checkpoint_reload_and_hot_publish_exclusion(tmp_path: P
     torch.testing.assert_close(
         reloaded.embed_tokens.weight, actor.model.embed_tokens.weight
     )
+
+    # Reloading the same synced checkpoint with sync=False or resume=False re-seeds from target
+    for sync_flag, resume_flag in ((False, True), (True, False), (False, False)):
+        reloaded_reseed = _ToyDrafter(vocab=10, dim=4)
+        reloaded_reseed.load_state_dict(
+            torch.load(ckpt_dir / "weights.pt", weights_only=True)
+        )
+        stub_reseed = SimpleNamespace(
+            trains_draft_embeddings=False,
+            config=OmegaConf.create(
+                {
+                    "rollout": {
+                        "drafter": {
+                            "training": {
+                                "sync_target_embeddings": sync_flag,
+                                "resume_trainer_state_from_checkpoint": resume_flag,
+                            }
+                        }
+                    }
+                }
+            ),
+        )
+        preserved_reseed = initialize_draft_embeddings(
+            stub_reseed,
+            reloaded_reseed,
+            target_model_path=str(tmp_path / "new_target"),
+            spec_model_path=str(ckpt_dir),
+            loaded_from_checkpoint=True,
+        )
+        assert preserved_reseed is False
+        assert reloaded_reseed.loaded_from_target is True
+        assert reloaded_reseed.embed_tokens.weight.requires_grad is False
 
 
 def _dtensor_worker(rank: int, world_size: int, port: int) -> None:

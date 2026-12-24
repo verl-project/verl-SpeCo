@@ -57,9 +57,11 @@ from verl_speco.trainer.target_embedding_sync import (
     validate_target_embedding_sync_actor_compatibility,
 )
 from verl_speco.utils.embedding_keys import (
+    has_synced_target_embedding_metadata,
     initialize_draft_embeddings,
     is_speco_drafter_checkpoint_metadata,
     loaded_embedding_from_loading_info,
+    resolve_checkpoint_embedding_policy,
     should_preserve_checkpoint_embedding,
 )
 from verl_speco.workers.speco_worker import SpecoWorker
@@ -756,14 +758,57 @@ def test_unified_backend_embedding_helper_and_checkpoint_preservation(tmp_path: 
         ),
         encoding="utf-8",
     )
-    speco_dir = tmp_path / "speco_ckpt"
-    speco_dir.mkdir()
-    (speco_dir / "metadata.json").write_text(
+    speco_unsynced_dir = tmp_path / "speco_ckpt_unsynced"
+    speco_unsynced_dir.mkdir()
+    (speco_unsynced_dir / "metadata.json").write_text(
         json.dumps(
             {
                 "step": 3,
                 "format": "pretrained_drafter_checkpoint",
                 "complete": True,
+                "trainer_state": {"training_steps": 12},
+            }
+        ),
+        encoding="utf-8",
+    )
+    speco_synced_flag_dir = tmp_path / "speco_ckpt_synced_flag"
+    speco_synced_flag_dir.mkdir()
+    (speco_synced_flag_dir / "metadata.json").write_text(
+        json.dumps(
+            {
+                "step": 3,
+                "format": "pretrained_drafter_checkpoint",
+                "complete": True,
+                "trainer_state": {"has_ever_applied_target_embedding": True},
+            }
+        ),
+        encoding="utf-8",
+    )
+    speco_synced_step_dir = tmp_path / "speco_ckpt_synced_step"
+    speco_synced_step_dir.mkdir()
+    (speco_synced_step_dir / "metadata.json").write_text(
+        json.dumps(
+            {
+                "step": 3,
+                "format": "pretrained_drafter_checkpoint",
+                "complete": True,
+                "trainer_state": {"applied_target_embedding_weight_step": 3},
+            }
+        ),
+        encoding="utf-8",
+    )
+    speco_false_flag_dir = tmp_path / "speco_ckpt_false_flag"
+    speco_false_flag_dir.mkdir()
+    (speco_false_flag_dir / "metadata.json").write_text(
+        json.dumps(
+            {
+                "step": 3,
+                "format": "pretrained_drafter_checkpoint",
+                "complete": True,
+                "trainer_state": {
+                    "has_ever_applied_target_embedding": False,
+                    "applied_target_embedding_weight_step": 3,
+                },
             }
         ),
         encoding="utf-8",
@@ -779,37 +824,192 @@ def test_unified_backend_embedding_helper_and_checkpoint_preservation(tmp_path: 
         json.dumps({"step": 14}), encoding="utf-8"
     )
 
-    # P1-07: Only verified SpeCo checkpoint provenance preserves frozen embeddings
-    assert not should_preserve_checkpoint_embedding(
-        str(ext_dir), loaded_from_checkpoint=True
-    )
-    assert not should_preserve_checkpoint_embedding(
-        str(third_party_dir), loaded_from_checkpoint=True
-    )
-    assert not should_preserve_checkpoint_embedding(
-        str(incomplete_dir), loaded_from_checkpoint=True
-    )
-    assert not should_preserve_checkpoint_embedding(
-        str(mismatched_legacy), loaded_from_checkpoint=True
-    )
-    assert should_preserve_checkpoint_embedding(
-        str(speco_dir), loaded_from_checkpoint=True
-    )
-    assert should_preserve_checkpoint_embedding(
-        str(legacy_dir), loaded_from_checkpoint=True
-    )
+    # Provenance & synced-embedding metadata helpers
     assert is_speco_drafter_checkpoint_metadata(
         str(ext_dir), {"trainer_state": {"applied_target_embedding_weight_step": 4}}
     )
     assert is_speco_drafter_checkpoint_metadata(
         str(ext_dir), {"trainer_state": {"has_ever_applied_target_embedding": True}}
     )
+    assert is_speco_drafter_checkpoint_metadata(
+        str(tmp_path / "epoch1"),
+        {
+            "step": 10,
+            "epoch": 1,
+            "format": "pretrained_drafter_checkpoint",
+            "complete": True,
+        },
+    )
     assert not is_speco_drafter_checkpoint_metadata(
         str(legacy_dir), {"step": 12, "producer": "third_party"}
     )
+    assert not has_synced_target_embedding_metadata(None)
+    assert not has_synced_target_embedding_metadata(
+        {"format": "pretrained_drafter_checkpoint", "complete": True}
+    )
+    assert not has_synced_target_embedding_metadata(
+        {
+            "trainer_state": {
+                "has_ever_applied_target_embedding": False,
+                "applied_target_embedding_weight_step": 4,
+            }
+        }
+    )
+    assert not has_synced_target_embedding_metadata(
+        {"trainer_state": {"applied_target_embedding_weight_step": -1}}
+    )
+    assert not has_synced_target_embedding_metadata(
+        {"trainer_state": {"applied_target_embedding_weight_step": True}}
+    )
+    assert has_synced_target_embedding_metadata(
+        {"trainer_state": {"has_ever_applied_target_embedding": True}}
+    )
+    assert has_synced_target_embedding_metadata(
+        {"trainer_state": {"applied_target_embedding_weight_step": 0}}
+    )
 
-    # R2-P1-03: All four external metadata counterexamples must NOT preserve embeddings
-    # and must seed frozen draft embeddings from target_model_path.
+    # Policy resolution across OmegaConf (incl. struct), dict, SimpleNamespace, and legacy fallback
+    struct_cfg = OmegaConf.create(
+        {
+            "rollout": {
+                "drafter": {
+                    "training": {
+                        "sync_target_embeddings": True,
+                        "resume_trainer_state_from_checkpoint": False,
+                    }
+                }
+            }
+        }
+    )
+    OmegaConf.set_struct(struct_cfg, True)
+    assert resolve_checkpoint_embedding_policy(SimpleNamespace(config=struct_cfg)) == (
+        True,
+        False,
+    )
+    assert resolve_checkpoint_embedding_policy(
+        SimpleNamespace(
+            train_config={
+                "sync_target_embeddings": "true",
+                "resume_trainer_state_from_checkpoint": None,
+                "resume_lr_scheduler_from_checkpoint": "false",
+            }
+        )
+    ) == (True, False)
+    assert resolve_checkpoint_embedding_policy(
+        SimpleNamespace(
+            train_config={
+                "sync_target_embeddings": True,
+                "resume_trainer_state_from_checkpoint": None,
+                "resume_lr_scheduler_from_checkpoint": None,
+            }
+        )
+    ) == (True, False)
+    assert resolve_checkpoint_embedding_policy(
+        SimpleNamespace(
+            config=SimpleNamespace(
+                rollout=SimpleNamespace(
+                    drafter=SimpleNamespace(
+                        training=SimpleNamespace(sync_target_embeddings=True)
+                    )
+                )
+            )
+        )
+    ) == (True, True)
+    assert resolve_checkpoint_embedding_policy(SimpleNamespace()) == (False, True)
+    # Partial train_config falls back per-key to backend.config training subtree
+    assert resolve_checkpoint_embedding_policy(
+        SimpleNamespace(
+            train_config={"lr": 1e-4},
+            config=struct_cfg,
+        )
+    ) == (True, False)
+    assert resolve_checkpoint_embedding_policy(
+        SimpleNamespace(
+            train_config={"sync_target_embeddings": False},
+            config=struct_cfg,
+        )
+    ) == (False, False)
+
+    # Strict 4-condition gate on should_preserve_checkpoint_embedding
+    assert not should_preserve_checkpoint_embedding(
+        str(ext_dir),
+        loaded_from_checkpoint=True,
+        sync_target_embeddings=True,
+        resume_trainer_state=True,
+    )
+    assert not should_preserve_checkpoint_embedding(
+        str(third_party_dir),
+        loaded_from_checkpoint=True,
+        sync_target_embeddings=True,
+        resume_trainer_state=True,
+    )
+    assert not should_preserve_checkpoint_embedding(
+        str(incomplete_dir),
+        loaded_from_checkpoint=True,
+        sync_target_embeddings=True,
+        resume_trainer_state=True,
+    )
+    assert not should_preserve_checkpoint_embedding(
+        str(mismatched_legacy),
+        loaded_from_checkpoint=True,
+        sync_target_embeddings=True,
+        resume_trainer_state=True,
+    )
+    # Ordinary/legacy/false-flag SpeCo checkpoints without synced embedding markers re-seed from target
+    for unsynced_dir in (speco_unsynced_dir, speco_false_flag_dir, legacy_dir):
+        assert not should_preserve_checkpoint_embedding(
+            str(unsynced_dir),
+            loaded_from_checkpoint=True,
+            sync_target_embeddings=True,
+            resume_trainer_state=True,
+        ), unsynced_dir.name
+    # Synced SpeCo checkpoints preserve ONLY when BOTH sync=True AND resume=True
+    for synced_dir in (speco_synced_flag_dir, speco_synced_step_dir):
+        assert should_preserve_checkpoint_embedding(
+            str(synced_dir),
+            loaded_from_checkpoint=True,
+            sync_target_embeddings=True,
+            resume_trainer_state=True,
+        ), synced_dir.name
+        assert not should_preserve_checkpoint_embedding(
+            str(synced_dir),
+            loaded_from_checkpoint=True,
+            sync_target_embeddings=False,
+            resume_trainer_state=True,
+        ), synced_dir.name
+        assert not should_preserve_checkpoint_embedding(
+            str(synced_dir),
+            loaded_from_checkpoint=True,
+            sync_target_embeddings=True,
+            resume_trainer_state=False,
+        ), synced_dir.name
+        assert not should_preserve_checkpoint_embedding(
+            str(synced_dir),
+            loaded_from_checkpoint=True,
+            sync_target_embeddings=False,
+            resume_trainer_state=False,
+        ), synced_dir.name
+        assert not should_preserve_checkpoint_embedding(
+            str(synced_dir),
+            loaded_from_checkpoint=False,
+            sync_target_embeddings=True,
+            resume_trainer_state=True,
+        ), synced_dir.name
+        # Explicit string booleans parse via parse_bool_setting (never bool("false") -> True)
+        assert not should_preserve_checkpoint_embedding(
+            str(synced_dir),
+            loaded_from_checkpoint=True,
+            sync_target_embeddings="false",
+            resume_trainer_state="true",
+        ), synced_dir.name
+        assert not should_preserve_checkpoint_embedding(
+            str(synced_dir),
+            loaded_from_checkpoint=True,
+            sync_target_embeddings="true",
+            resume_trainer_state="false",
+        ), synced_dir.name
+
+    # External / forged / null-format counterexamples must NOT preserve even under (sync=True, resume=True)
     external_counterexamples = (
         ("ext_producer", {"producer": "external"}),
         (
@@ -861,45 +1061,103 @@ def test_unified_backend_embedding_helper_and_checkpoint_preservation(tmp_path: 
         def freeze_embedding(self):
             self.frozen = True
 
+    def _make_backend_cfg(
+        *,
+        sync_target_embeddings: bool,
+        resume_trainer_state: bool,
+        trains_draft_embeddings: bool = False,
+    ) -> SimpleNamespace:
+        return SimpleNamespace(
+            trains_draft_embeddings=trains_draft_embeddings,
+            config=OmegaConf.create(
+                {
+                    "rollout": {
+                        "drafter": {
+                            "training": {
+                                "sync_target_embeddings": sync_target_embeddings,
+                                "resume_trainer_state_from_checkpoint": resume_trainer_state,
+                            }
+                        }
+                    }
+                }
+            ),
+        )
+
     for dirname, meta_payload in external_counterexamples:
         cdir = tmp_path / dirname
         cdir.mkdir()
         (cdir / "metadata.json").write_text(json.dumps(meta_payload), encoding="utf-8")
         assert not should_preserve_checkpoint_embedding(
-            str(cdir), loaded_from_checkpoint=True
+            str(cdir),
+            loaded_from_checkpoint=True,
+            sync_target_embeddings=True,
+            resume_trainer_state=True,
         ), dirname
-        b_cnt = SimpleNamespace(trains_draft_embeddings=False)
+        b_cnt = _make_backend_cfg(
+            sync_target_embeddings=True, resume_trainer_state=True
+        )
         m_cnt = _MockDraft()
         assert (
             initialize_draft_embeddings(
                 b_cnt,
                 m_cnt,
-                target_model_path="/target",
+                target_model_path="/target_B",
                 spec_model_path=str(cdir),
                 loaded_from_checkpoint=True,
             )
             is False
         ), dirname
-        assert m_cnt.loaded_paths == ["/target"] and m_cnt.frozen is True
+        assert m_cnt.loaded_paths == ["/target_B"] and m_cnt.frozen is True
 
-    # Frozen backend resuming SpeCo checkpoint preserves synced embedding & freezes
-    b_speco = SimpleNamespace(trains_draft_embeddings=False)
-    m_speco = _MockDraft()
-    assert (
-        initialize_draft_embeddings(
-            b_speco,
-            m_speco,
-            target_model_path="/target",
-            spec_model_path=str(speco_dir),
+    # Full initialization regression matrix (Target A synced ckpt -> Target B / resume)
+    matrix_cases = (
+        # (ckpt_dir, sync, resume, expected_preserve)
+        (speco_synced_flag_dir, False, False, False),
+        (speco_synced_flag_dir, False, True, False),
+        (speco_synced_flag_dir, True, False, False),
+        (speco_unsynced_dir, True, True, False),
+        (speco_false_flag_dir, True, True, False),
+        (legacy_dir, True, True, False),
+        (speco_synced_flag_dir, True, True, True),
+        (speco_synced_step_dir, True, True, True),
+    )
+    for ckpt_dir, sync_flag, resume_flag, expected_preserve in matrix_cases:
+        b_mat = _make_backend_cfg(
+            sync_target_embeddings=sync_flag, resume_trainer_state=resume_flag
+        )
+        m_mat = _MockDraft()
+        preserved = initialize_draft_embeddings(
+            b_mat,
+            m_mat,
+            target_model_path="/target_B",
+            spec_model_path=str(ckpt_dir),
             loaded_from_checkpoint=True,
         )
-        is True
+        assert preserved is expected_preserve, (
+            ckpt_dir.name,
+            sync_flag,
+            resume_flag,
+        )
+        assert b_mat._embedding_loaded_from_checkpoint_preserved is expected_preserve
+        assert m_mat.loaded_paths == ([] if expected_preserve else ["/target_B"])
+        assert m_mat.frozen is True
+
+    # Resume apply-marker restoration aligns with preserved flag in DrafterBaseTrainer
+    tr_resume = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
+    tr_resume._reset_target_embedding_apply_markers(
+        checkpoint_trainer_state={
+            "has_ever_applied_target_embedding": True,
+            "applied_target_embedding_weight_step": 3,
+        }
     )
-    assert b_speco._embedding_loaded_from_checkpoint_preserved is True
-    assert m_speco.loaded_paths == [] and m_speco.frozen is True
+    assert tr_resume._has_ever_applied_target_embedding is True
+    assert tr_resume._applied_target_embedding_weight_step == 3
+    tr_resume._reset_target_embedding_apply_markers()
+    assert tr_resume._has_ever_applied_target_embedding is False
+    assert tr_resume._applied_target_embedding_weight_step is None
 
     # Frozen backend loading external checkpoint re-seeds from target & freezes
-    b_ext = SimpleNamespace(trains_draft_embeddings=False)
+    b_ext = _make_backend_cfg(sync_target_embeddings=True, resume_trainer_state=True)
     m_ext = _MockDraft()
     assert (
         initialize_draft_embeddings(
@@ -913,20 +1171,43 @@ def test_unified_backend_embedding_helper_and_checkpoint_preservation(tmp_path: 
     )
     assert m_ext.loaded_paths == ["/target"] and m_ext.frozen is True
 
-    # Trainable backend (P-EAGLE) preserves fine-tuned embedding & does NOT freeze
-    b_peagle = SimpleNamespace(trains_draft_embeddings=True)
+    # Trainable backend (P-EAGLE) and released weights preserve even with (sync=False, resume=False)
+    b_peagle = _make_backend_cfg(
+        sync_target_embeddings=False,
+        resume_trainer_state=False,
+        trains_draft_embeddings=True,
+    )
     m_peagle = _MockDraft()
     assert (
         initialize_draft_embeddings(
             b_peagle,
             m_peagle,
-            target_model_path="/target",
+            target_model_path="/target_B",
             spec_model_path=str(ext_dir),
             loaded_from_checkpoint=True,
         )
         is True
     )
     assert m_peagle.loaded_paths == [] and m_peagle.frozen is False
+
+    b_released = _make_backend_cfg(
+        sync_target_embeddings=False,
+        resume_trainer_state=False,
+        trains_draft_embeddings=False,
+    )
+    m_released = _MockDraft()
+    assert (
+        initialize_draft_embeddings(
+            b_released,
+            m_released,
+            target_model_path="/target_B",
+            spec_model_path=str(ext_dir),
+            loaded_from_checkpoint=True,
+            used_released_weights=True,
+        )
+        is True
+    )
+    assert m_released.loaded_paths == [] and m_released.frozen is True
 
     # P2-01: _is_frozen_publish_param preserves origin/main behavior for frozen & P-EAGLE
     tr_frozen = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
