@@ -260,6 +260,33 @@ def test_prefetch_tracking_subtracts_foreground_wait_not_background_wait():
 
 
 
+def test_flex_muon_recipe_only_tracks_active_optimizer():
+    from verl_speco.trainer.draft_training_loop import _standalone_recipe
+
+    config = {"optimizer": "muon"}
+    original = _standalone_recipe(config, None)
+    config["flex_muon"] = {"dynamic_ns": False}
+    assert _standalone_recipe(config, None) == original
+    config["optimizer"] = "flex_muon"
+    static = _standalone_recipe(config, None)
+    config["flex_muon"]["dynamic_ns"] = True
+    assert _standalone_recipe(config, None)["sha256"] != static["sha256"]
+
+
+def test_standalone_flex_muon_metrics():
+    from verl_speco.trainer import draft_training_loop as loop
+
+    stats = {"flex_muon/r_mean/4x8": 0.25, "flex_muon/ns_steps/4x8": 4}
+    trainer = SimpleNamespace(
+        get_training_metrics=lambda: {"dspark/loss": 0.5},
+        optimizer=SimpleNamespace(get_flex_muon_metrics=lambda: stats, param_groups=[{"lr": 0.001}]),
+    )
+    metrics = loop._standalone_step_metrics(
+        trainer, successful_steps=1, attempted_batches=1, step_elapsed_sec=0.1
+    )
+    assert stats.items() <= _select_standalone_tracking_metrics(metrics).items()
+
+
 def test_standalone_dspark_tracking_keeps_only_core_metrics():
     metrics = {
         "dspark/loss": 0.7, "dspark/ce_loss": 2.5, "dspark/l1_loss": 1.0,
