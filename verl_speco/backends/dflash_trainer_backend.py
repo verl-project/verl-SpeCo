@@ -1000,7 +1000,7 @@ class DFlashTrainingModel(nn.Module):
             active_loss_weights = active_weights * finite_loss.to(
                 dtype=active_weights.dtype
             )
-            loss_per_token[active_mask] = active_loss
+            loss_per_token[active_mask] = active_loss.to(loss_per_token.dtype)
             local_ce_den = active_loss_weights.sum()
             valid_token_count = local_ce_den.clamp(min=1e-6)
             local_ploss_sum = (active_loss * active_loss_weights).sum()

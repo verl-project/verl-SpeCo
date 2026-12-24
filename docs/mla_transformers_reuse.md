@@ -17,3 +17,5 @@ DFlash、DSpark 共用的 `DFlashMLAAttention` 现在继承 `DeepseekV3Attention
 父类对拼接序列计算 Q，因此多计算了无用的 context Q；kernel 只计算 draft query 的 attention。适配器为上下文输出补零，父类仍执行这些行的输出投影，最后丢弃上下文输出。该额外计算与临时张量开销尚未做 GPU 性能评估。
 
 历史 GPU 报告对应原先实现，不构成本实现的 GPU 证据。双卡 NCCL、CUDA Flex kernel、GPU vLLM 加载/推理/在线更新及 NPU 均须重新验收。此变更不改变 target 结构/权重继承仅限独立训练的范围。
+
+本轮 4090 实测及 BF16 修复见 [GPU 验证报告](mla_transformers_gpu_validation.md)。GPU vLLM 仍待验收。

@@ -438,7 +438,8 @@ def test_mla_not_available_to_other_drafters():
 
 @pytest.mark.parametrize("preset", ["default", "glm5"])
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_preset_flex_matches_dense(monkeypatch, preset, device):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_preset_flex_matches_dense(monkeypatch, preset, device, dtype):
     from torch.nn.attention.flex_attention import create_block_mask, flex_attention
     from verl_speco.models.dflash.draft_attention.selection import MLA_PRESETS
 
@@ -452,9 +453,9 @@ def test_preset_flex_matches_dense(monkeypatch, preset, device):
             flex_attention,
         )
     config = {**MLA_PRESETS[preset], "q_lora_rank": 6, "kv_lora_rank": 4}
-    attention = _tiny_attention(**config).to(device)
-    hidden = torch.randn(1, 2, 16, device=device, requires_grad=True)
-    context = torch.randn(1, 3, 16, device=device, requires_grad=True)
+    attention = _tiny_attention(**config).to(device=device, dtype=dtype)
+    hidden = torch.randn(1, 2, 16, device=device, dtype=dtype, requires_grad=True)
+    context = torch.randn(1, 3, 16, device=device, dtype=dtype, requires_grad=True)
     positions = (
         torch.tensor([[93, 94]], device=device),
         torch.tensor([[80, 84, 90]], device=device),
@@ -468,15 +469,16 @@ def test_preset_flex_matches_dense(monkeypatch, preset, device):
         expected = attention(
             hidden, context, *positions, dense_attention_mask=dense_mask
         )
-    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
+    atol, rtol = (3e-3, 3e-2) if dtype == torch.bfloat16 else (1e-5, 1e-4)
+    torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
     if device == "cuda":
         inputs = (hidden, context, *attention.parameters())
         gradient = torch.randn_like(expected)
         torch.testing.assert_close(
             torch.autograd.grad(actual, inputs, gradient),
             torch.autograd.grad(expected, inputs, gradient),
-            atol=1e-5,
-            rtol=1e-4,
+            atol=atol,
+            rtol=rtol,
         )
 
 
@@ -549,3 +551,23 @@ def test_transformers_mla_outputs_and_gradients(interleaved, q_rank, yarn):
         expected, (draft, context, *reference.parameters()), grad
     )
     torch.testing.assert_close(actual_grads, expected_grads, atol=1e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize("loss_mode", ["full_vocab", "restricted_ce", "sampled_ce"])
+def test_dflash_bfloat16_loss_without_autocast(loss_mode):
+    """Explicit BF16 CE must fit the FP32 per-token diagnostic buffer."""
+    from tests.unit.mla_test_utils import make_mla_training_model, mla_training_inputs
+
+    model = make_mla_training_model(algorithm="dflash").to(dtype=torch.bfloat16)
+    model.loss_mode = loss_mode
+    batch = mla_training_inputs()
+    batch["hidden_states_list"] = [x.bfloat16() for x in batch["hidden_states_list"]]
+    batch["target_last_hidden_states"] = batch["target_last_hidden_states"].bfloat16()
+    batch["lm_head_weight"] = batch["lm_head_weight"].bfloat16()
+    loss = model(**batch)[0]
+    assert torch.isfinite(loss)
+    loss.backward()
+    for name, parameter in model.named_parameters():
+        if parameter.requires_grad:
+            assert parameter.grad is not None, name
+            assert torch.isfinite(parameter.grad).all(), name

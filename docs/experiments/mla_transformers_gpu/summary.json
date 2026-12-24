@@ -1,0 +1,485 @@
+{
+  "base_commit": "56462bdb5ff371574233e242dc6ee88ab8c432ae",
+  "final_working_tree_fixes": [
+    "DFlash BF16 CE diagnostic assignment casts to FP32 buffer dtype",
+    "CUDA wide-head Flex tile limits also apply to BF16"
+  ],
+  "environment": {
+    "python": "3.12.11",
+    "torch": "2.13.0+cu130",
+    "transformers": "5.10.4",
+    "gpu": "NVIDIA GeForce RTX 4090",
+    "gpu_count": 2,
+    "kernels_overlay": "0.12.1",
+    "USE_HUB_KERNELS": "NO"
+  },
+  "exit_codes": {
+    "regression-final": 0,
+    "cuda-flex-final": 0,
+    "matrix": 0,
+    "real-teacher": 0
+  },
+  "suites": {
+    "regression-final": {
+      "name": "pytest",
+      "errors": "0",
+      "failures": "0",
+      "skipped": "0",
+      "tests": "66",
+      "time": "11.588",
+      "timestamp": "2026-12-24T14:15:07.728151+00:00",
+      "hostname": "cpod-1zadkrieosgz"
+    },
+    "cuda-flex-final": {
+      "name": "pytest",
+      "errors": "0",
+      "failures": "0",
+      "skipped": "0",
+      "tests": "4",
+      "time": "16.968",
+      "timestamp": "2026-12-24T14:14:47.262269+00:00",
+      "hostname": "cpod-1zadkrieosgz"
+    }
+  },
+  "ranks": [
+    {
+      "rank": 0,
+      "world_size": 2,
+      "torch": "2.13.0+cu130",
+      "device": "NVIDIA GeForce RTX 4090",
+      "cases": [
+        {
+          "name": "deepseek_v4_target",
+          "status": "expected_rejection",
+          "error": "draft_attn=target requires one compatible attention type for dspark; candidates=[], skipped=['dsv4: no matching type']. Set draft_attn=gqa or draft_attn=mla explicitly instead"
+        },
+        {
+          "name": "tiny_qwen3_target",
+          "rank": 0,
+          "status": "passed",
+          "attention": "gqa",
+          "dimensions": {
+            "hidden_size": 32,
+            "vocab_size": 64,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 16,
+            "q_lora_rank": null,
+            "kv_lora_rank": null,
+            "qk_nope_head_dim": null,
+            "qk_rope_head_dim": null,
+            "v_head_dim": null
+          },
+          "target_config_unchanged": true,
+          "losses": [
+            0.8795834183692932,
+            0.6812564730644226
+          ],
+          "trainable_sha256": "57de2cc4ad296c0074213b0b0079692cbda8fcbb2a3ecec149cbed6a898c2c5f",
+          "all_trainable_weights_equal_across_ranks": true,
+          "initial_trainable_sha256": "0affca51aa9589ec8f7daad185259e73fcb3c7384786d8b89ebac95f9f2ac483",
+          "checkpoint_reload_exact": true,
+          "features": "real_random_tiny_qwen3_teacher",
+          "attention_backend": "dense masks + CUDA SDPA",
+          "dtype": "bfloat16",
+          "steps": 2,
+          "peak_allocated_gib": 0.016199111938476562,
+          "duration_seconds": 1.9194158469326794
+        },
+        {
+          "name": "qwen3_8b_target",
+          "rank": 0,
+          "status": "passed",
+          "attention": "gqa",
+          "dimensions": {
+            "hidden_size": 4096,
+            "vocab_size": 151936,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "q_lora_rank": null,
+            "kv_lora_rank": null,
+            "qk_nope_head_dim": null,
+            "qk_rope_head_dim": null,
+            "v_head_dim": null
+          },
+          "target_config_unchanged": true,
+          "losses": [
+            2.514932632446289,
+            2.3809847831726074
+          ],
+          "trainable_sha256": "fc332e2ac73ff9db05b4c860654017fe10e907aa36cef8ab32d555c15532b507",
+          "all_trainable_weights_equal_across_ranks": true,
+          "initial_trainable_sha256": "809b354f8009e242f93f75b77472e56d1c0b57ea06174c52c98311acea715f34",
+          "checkpoint_reload_exact": null,
+          "features": "simulated_original_hidden_width",
+          "attention_backend": "dense masks + CUDA SDPA",
+          "dtype": "bfloat16",
+          "steps": 2,
+          "peak_allocated_gib": 4.623703479766846,
+          "duration_seconds": 2.6119200116954744
+        },
+        {
+          "name": "glm53_target",
+          "rank": 0,
+          "status": "passed",
+          "attention": "mla",
+          "dimensions": {
+            "hidden_size": 6144,
+            "vocab_size": 154880,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 64,
+            "head_dim": 64,
+            "q_lora_rank": 2048,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 192,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 256
+          },
+          "target_config_unchanged": true,
+          "losses": [
+            2.5526630878448486,
+            3.0652542114257812
+          ],
+          "trainable_sha256": "d3a671c086200938b37b1dbd10a602530eec87a2eab51e088028a9ae841d06f0",
+          "all_trainable_weights_equal_across_ranks": true,
+          "initial_trainable_sha256": "46e5c12bac9a7c871eba24ad3d9bd6c0437001ced2da0fcd09d4bb29691662af",
+          "checkpoint_reload_exact": null,
+          "features": "simulated_original_hidden_width",
+          "attention_backend": "dense masks + CUDA SDPA",
+          "dtype": "bfloat16",
+          "steps": 2,
+          "peak_allocated_gib": 8.84452772140503,
+          "duration_seconds": 5.061846966855228
+        },
+        {
+          "name": "glm53_target_rank_override",
+          "rank": 0,
+          "status": "passed",
+          "attention": "mla",
+          "dimensions": {
+            "hidden_size": 6144,
+            "vocab_size": 154880,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 64,
+            "head_dim": 64,
+            "q_lora_rank": 1024,
+            "kv_lora_rank": 256,
+            "qk_nope_head_dim": 192,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 256
+          },
+          "target_config_unchanged": true,
+          "losses": [
+            2.676145076751709,
+            2.966647148132324
+          ],
+          "trainable_sha256": "84f2d960e57027e8273a8d1a32f6e64b5333a45af3ed1953e1c48920530e77d4",
+          "all_trainable_weights_equal_across_ranks": true,
+          "initial_trainable_sha256": "576017e86ba2f5c857e7d065ed9f6becaf3ad6b56fb87a7e513fe23886017023",
+          "checkpoint_reload_exact": null,
+          "features": "simulated_original_hidden_width",
+          "attention_backend": "dense masks + CUDA SDPA",
+          "dtype": "bfloat16",
+          "steps": 2,
+          "peak_allocated_gib": 8.486096858978271,
+          "duration_seconds": 4.6583084859885275
+        },
+        {
+          "name": "deepseek_v4_explicit_gqa",
+          "rank": 0,
+          "status": "passed",
+          "attention": "gqa",
+          "dimensions": {
+            "hidden_size": 4096,
+            "vocab_size": 129280,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 1,
+            "head_dim": 512,
+            "q_lora_rank": null,
+            "kv_lora_rank": null,
+            "qk_nope_head_dim": null,
+            "qk_rope_head_dim": null,
+            "v_head_dim": null
+          },
+          "target_config_unchanged": true,
+          "losses": [
+            2.3643856048583984,
+            2.8548712730407715
+          ],
+          "trainable_sha256": "91682abe67f4d332dd2055d0df7f37e53e3c85d60fee347d9ecd5339562b4d73",
+          "all_trainable_weights_equal_across_ranks": true,
+          "initial_trainable_sha256": "afb7b4b98a4f2e125d4f585912b9b2686b49741d44e571a033cdb2324b01c168",
+          "checkpoint_reload_exact": null,
+          "features": "simulated_original_hidden_width",
+          "attention_backend": "dense masks + CUDA SDPA",
+          "dtype": "bfloat16",
+          "steps": 2,
+          "peak_allocated_gib": 11.193897724151611,
+          "duration_seconds": 5.4156413078308105
+        }
+      ],
+      "sources": {
+        "qwen3_8b": {
+          "repo": "Qwen/Qwen3-8B",
+          "revision": "b968826d9c46dd6066d109eabc6255188de91218",
+          "url": "https://huggingface.co/Qwen/Qwen3-8B/resolve/b968826d9c46dd6066d109eabc6255188de91218/config.json",
+          "sha256": "f7c4eadfbbf522470667b797a3c89be2524832d2d599797248dc304fff447c30"
+        },
+        "glm53": {
+          "repo": "zai-org/GLM-5.3",
+          "revision": "ba32f8c19c8738e2c57c71798c601d477a7bf844",
+          "url": "https://huggingface.co/zai-org/GLM-5.3/resolve/ba32f8c19c8738e2c57c71798c601d477a7bf844/config.json",
+          "sha256": "3ac72612095574542f7fff847ada8e59d9199dd8af44bdf625d7e02615572e69"
+        },
+        "deepseek_v4_flash": {
+          "repo": "deepseek-ai/DeepSeek-V4-Flash",
+          "revision": "60d8d70770c6776ff598c94bb586a859a38244f1",
+          "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/resolve/60d8d70770c6776ff598c94bb586a859a38244f1/config.json",
+          "sha256": "b628e63398a645abc711d92207f8737dd8140f7a4ef1e0a5b3616019e0ddd818"
+        }
+      },
+      "status": "passed"
+    },
+    {
+      "rank": 1,
+      "world_size": 2,
+      "torch": "2.13.0+cu130",
+      "device": "NVIDIA GeForce RTX 4090",
+      "cases": [
+        {
+          "name": "deepseek_v4_target",
+          "status": "expected_rejection",
+          "error": "draft_attn=target requires one compatible attention type for dspark; candidates=[], skipped=['dsv4: no matching type']. Set draft_attn=gqa or draft_attn=mla explicitly instead"
+        },
+        {
+          "name": "tiny_qwen3_target",
+          "rank": 1,
+          "status": "passed",
+          "attention": "gqa",
+          "dimensions": {
+            "hidden_size": 32,
+            "vocab_size": 64,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 16,
+            "q_lora_rank": null,
+            "kv_lora_rank": null,
+            "qk_nope_head_dim": null,
+            "qk_rope_head_dim": null,
+            "v_head_dim": null
+          },
+          "target_config_unchanged": true,
+          "losses": [
+            0.8399601578712463,
+            0.7897112965583801
+          ],
+          "trainable_sha256": "57de2cc4ad296c0074213b0b0079692cbda8fcbb2a3ecec149cbed6a898c2c5f",
+          "all_trainable_weights_equal_across_ranks": true,
+          "initial_trainable_sha256": "0affca51aa9589ec8f7daad185259e73fcb3c7384786d8b89ebac95f9f2ac483",
+          "checkpoint_reload_exact": true,
+          "features": "real_random_tiny_qwen3_teacher",
+          "attention_backend": "dense masks + CUDA SDPA",
+          "dtype": "bfloat16",
+          "steps": 2,
+          "peak_allocated_gib": 0.016199111938476562,
+          "duration_seconds": 1.8324756789952517
+        },
+        {
+          "name": "qwen3_8b_target",
+          "rank": 1,
+          "status": "passed",
+          "attention": "gqa",
+          "dimensions": {
+            "hidden_size": 4096,
+            "vocab_size": 151936,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "q_lora_rank": null,
+            "kv_lora_rank": null,
+            "qk_nope_head_dim": null,
+            "qk_rope_head_dim": null,
+            "v_head_dim": null
+          },
+          "target_config_unchanged": true,
+          "losses": [
+            2.4524173736572266,
+            2.261293888092041
+          ],
+          "trainable_sha256": "fc332e2ac73ff9db05b4c860654017fe10e907aa36cef8ab32d555c15532b507",
+          "all_trainable_weights_equal_across_ranks": true,
+          "initial_trainable_sha256": "809b354f8009e242f93f75b77472e56d1c0b57ea06174c52c98311acea715f34",
+          "checkpoint_reload_exact": null,
+          "features": "simulated_original_hidden_width",
+          "attention_backend": "dense masks + CUDA SDPA",
+          "dtype": "bfloat16",
+          "steps": 2,
+          "peak_allocated_gib": 4.623703479766846,
+          "duration_seconds": 2.6920604673214257
+        },
+        {
+          "name": "glm53_target",
+          "rank": 1,
+          "status": "passed",
+          "attention": "mla",
+          "dimensions": {
+            "hidden_size": 6144,
+            "vocab_size": 154880,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 64,
+            "head_dim": 64,
+            "q_lora_rank": 2048,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 192,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 256
+          },
+          "target_config_unchanged": true,
+          "losses": [
+            2.853482246398926,
+            2.755615234375
+          ],
+          "trainable_sha256": "d3a671c086200938b37b1dbd10a602530eec87a2eab51e088028a9ae841d06f0",
+          "all_trainable_weights_equal_across_ranks": true,
+          "initial_trainable_sha256": "46e5c12bac9a7c871eba24ad3d9bd6c0437001ced2da0fcd09d4bb29691662af",
+          "checkpoint_reload_exact": null,
+          "features": "simulated_original_hidden_width",
+          "attention_backend": "dense masks + CUDA SDPA",
+          "dtype": "bfloat16",
+          "steps": 2,
+          "peak_allocated_gib": 8.215014934539795,
+          "duration_seconds": 5.0071699558757246
+        },
+        {
+          "name": "glm53_target_rank_override",
+          "rank": 1,
+          "status": "passed",
+          "attention": "mla",
+          "dimensions": {
+            "hidden_size": 6144,
+            "vocab_size": 154880,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 64,
+            "head_dim": 64,
+            "q_lora_rank": 1024,
+            "kv_lora_rank": 256,
+            "qk_nope_head_dim": 192,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 256
+          },
+          "target_config_unchanged": true,
+          "losses": [
+            2.537562370300293,
+            2.641108989715576
+          ],
+          "trainable_sha256": "84f2d960e57027e8273a8d1a32f6e64b5333a45af3ed1953e1c48920530e77d4",
+          "all_trainable_weights_equal_across_ranks": true,
+          "initial_trainable_sha256": "576017e86ba2f5c857e7d065ed9f6becaf3ad6b56fb87a7e513fe23886017023",
+          "checkpoint_reload_exact": null,
+          "features": "simulated_original_hidden_width",
+          "attention_backend": "dense masks + CUDA SDPA",
+          "dtype": "bfloat16",
+          "steps": 2,
+          "peak_allocated_gib": 8.486626625061035,
+          "duration_seconds": 4.5287941209971905
+        },
+        {
+          "name": "deepseek_v4_explicit_gqa",
+          "rank": 1,
+          "status": "passed",
+          "attention": "gqa",
+          "dimensions": {
+            "hidden_size": 4096,
+            "vocab_size": 129280,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 1,
+            "head_dim": 512,
+            "q_lora_rank": null,
+            "kv_lora_rank": null,
+            "qk_nope_head_dim": null,
+            "qk_rope_head_dim": null,
+            "v_head_dim": null
+          },
+          "target_config_unchanged": true,
+          "losses": [
+            2.612285614013672,
+            2.641805648803711
+          ],
+          "trainable_sha256": "91682abe67f4d332dd2055d0df7f37e53e3c85d60fee347d9ecd5339562b4d73",
+          "all_trainable_weights_equal_across_ranks": true,
+          "initial_trainable_sha256": "afb7b4b98a4f2e125d4f585912b9b2686b49741d44e571a033cdb2324b01c168",
+          "checkpoint_reload_exact": null,
+          "features": "simulated_original_hidden_width",
+          "attention_backend": "dense masks + CUDA SDPA",
+          "dtype": "bfloat16",
+          "steps": 2,
+          "peak_allocated_gib": 11.193897724151611,
+          "duration_seconds": 5.436548283789307
+        }
+      ],
+      "sources": {
+        "qwen3_8b": {
+          "repo": "Qwen/Qwen3-8B",
+          "revision": "b968826d9c46dd6066d109eabc6255188de91218",
+          "url": "https://huggingface.co/Qwen/Qwen3-8B/resolve/b968826d9c46dd6066d109eabc6255188de91218/config.json",
+          "sha256": "f7c4eadfbbf522470667b797a3c89be2524832d2d599797248dc304fff447c30"
+        },
+        "glm53": {
+          "repo": "zai-org/GLM-5.3",
+          "revision": "ba32f8c19c8738e2c57c71798c601d477a7bf844",
+          "url": "https://huggingface.co/zai-org/GLM-5.3/resolve/ba32f8c19c8738e2c57c71798c601d477a7bf844/config.json",
+          "sha256": "3ac72612095574542f7fff847ada8e59d9199dd8af44bdf625d7e02615572e69"
+        },
+        "deepseek_v4_flash": {
+          "repo": "deepseek-ai/DeepSeek-V4-Flash",
+          "revision": "60d8d70770c6776ff598c94bb586a859a38244f1",
+          "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/resolve/60d8d70770c6776ff598c94bb586a859a38244f1/config.json",
+          "sha256": "b628e63398a645abc711d92207f8737dd8140f7a4ef1e0a5b3616019e0ddd818"
+        }
+      },
+      "status": "passed"
+    }
+  ],
+  "real_teacher": {
+    "cases": [
+      {
+        "algorithm": "dspark",
+        "attention": "mla",
+        "teacher": "/workspace/model/Qwen3-1.7B",
+        "data": "/workspace/dataset/aime-2024.parquet",
+        "tokens": 32,
+        "steps": 2,
+        "losses": [
+          3.305711030960083,
+          3.139545440673828
+        ],
+        "peak_allocated_gib": 2.1980690956115723,
+        "status": "passed"
+      },
+      {
+        "algorithm": "dflash",
+        "attention": "mla",
+        "teacher": "/workspace/model/Qwen3-1.7B",
+        "data": "/workspace/dataset/aime-2024.parquet",
+        "tokens": 32,
+        "steps": 2,
+        "losses": [
+          12.84375,
+          19.734375
+        ],
+        "peak_allocated_gib": 2.189537525177002,
+        "status": "passed"
+      }
+    ],
+    "duration_seconds": 10.520370200742036
+  },
+  "code_sha256": {
+    "verl_speco/models/dflash/draft_attention/mla.py": "0c291e8a1e11c4e4ff835e6dea6fdacdec4d546ec644931192cc94e76f0b8959",
+    "verl_speco/backends/dflash_trainer_backend.py": "98514c0dece03dc08248c8dcacd968603069c882321ab43bd69953b241e57b39",
+    "tools/validate_target_attention_gpu.py": "3e40ed7b2f495f57b32c9ee2f6cd1c160c74560da5c7a8fed52d7906474bbada",
+    "tests/unit/draft_attention/test_mla.py": "9b21b1ef4b98062538131d8f27f7aa612e55c71403ca78f8f6f64b43f948112c"
+  },
+  "gpu_after": "0, 4 MiB, 0 %\n1, 4 MiB, 0 %\n",
+  "matrix_scope": "SDPA/NCCL on base commit; later fixes affect DFlash CE and Flex dispatch, not this DSpark SDPA matrix"
+}

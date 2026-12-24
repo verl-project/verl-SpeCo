@@ -154,11 +154,8 @@ def _draft_attention(
     value = F.pad(value, (0, module.qk_head_dim - module.v_head_dim))
     if speco_block_mask is not None:
         kernel_kwargs = {}
-        if (
-            query.device.type == "cuda"
-            and query.dtype == torch.float32
-            and module.qk_head_dim > 128
-        ):
+        # Wide-head BF16 backward can also exceed the 99 KiB Ada limit.
+        if query.device.type == "cuda" and module.qk_head_dim > 128:
             kernel_kwargs["kernel_options"] = {
                 "BLOCK_M": 32,
                 "BLOCK_N": 32,
