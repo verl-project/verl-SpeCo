@@ -256,7 +256,15 @@ def collect_feedback(
                 metrics["speculation_optimizer/unsupported_topology"] = 1
                 metrics["speculation_optimizer/skip_reason/unsupported_topology"] = 1
         if metrics:
-            metrics.update(snapshot_metrics(windows))
+            diagnostics = snapshot_metrics(windows)
+            metrics.update(
+                {
+                    key: value
+                    for key, value in diagnostics.items()
+                    if controller.config.detailed_metrics
+                    or key.endswith(("/graphs", "/snapshot_ms", "/gpu_query_ms"))
+                }
+            )
         if not asynchronous and gen_s and step_s and 0 < gen_s <= step_s < float("inf"):
             totals = getattr(trainer, "_speco_timing_totals", (0, 0.0, 0.0))
             count, gen_total, step_total = totals

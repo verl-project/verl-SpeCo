@@ -96,7 +96,7 @@ def test_worker_to_trainer(monkeypatch):
                     "drafter": {
                         "enable": True,
                         "speculative_algorithm": "DSPARK",
-                        "workload_aware": {"enabled": True},
+                        "workload_aware": {"enabled": True, "detailed_metrics": True},
                     },
                 }
             }
@@ -136,7 +136,7 @@ def test_large_rollout_aggregates_before_delivery():
     first = stats.snapshots()
     assert len(first) == 1
     assert stats.snapshots() == first
-    c = SpeculationController(WorkloadConfig(enabled=True))
+    c = SpeculationController(WorkloadConfig(enabled=True, detailed_metrics=True))
     metrics = c.observe(first)
     assert metrics["spec_decode/missed_windows"] == 0
     assert metrics["spec_decode/steps"] == 800

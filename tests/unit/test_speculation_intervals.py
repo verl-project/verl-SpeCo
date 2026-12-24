@@ -691,3 +691,24 @@ def test_av_cache_uses_positions_and_progress():
     score = av_estimate([(100, p)], 3, {(100, 3, 210): (1, 8, 10)}, config().optimizer)
     assert score["shape_gain"] == pytest.approx(1 - 0.8 * 2.2 / 2.1)
     assert score["advance_loss"] > config().optimizer.max_advance_loss
+
+
+@pytest.mark.parametrize("av", [True, False])
+def test_compact_metrics_preserve_controller_inputs(av):
+    compact = SpeculationController(config())
+    detailed = SpeculationController(config(detailed_metrics=True))
+    short = compact.observe([window(1, av=av)])
+    full = detailed.observe([window(1, av=av)])
+    assert compact.state.latest == detailed.state.latest
+    assert (
+        compact.optimizer.recommendations["worker"]["changes"]
+        == detailed.optimizer.recommendations["worker"]["changes"]
+    )
+    assert short["speculation_optimizer/candidate_k"] == 3
+    assert (
+        short["spec_decode/effective_output_tokens"]
+        == full["spec_decode/effective_output_tokens"]
+    )
+    assert short["spec_decode/verify_k_p95"] == full["spec_decode/verify_k_p95"]
+    assert all("_histogram/" not in k and "/bs_le_" not in k for k in short)
+    assert f"spec_decode/bs_le_64/verify_k_histogram/{3 if av else 4}" in full

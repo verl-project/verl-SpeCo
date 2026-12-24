@@ -107,6 +107,7 @@ class WorkloadConfig:
     capture_all_k: bool = True
     optimizer: OptimizerConfig = OptimizerConfig()
     matrix: tuple = ()
+    detailed_metrics: bool = False
 
     def schedule(self, capacity, maximum):
         if not capacity or not maximum:
@@ -160,6 +161,8 @@ class WorkloadConfig:
         interval = values.get("profile_interval")
         if interval is None:
             interval = 8 if strategy else 16
+        if type(values.get("detailed_metrics", False)) is not bool:
+            raise ValueError("workload_aware.detailed_metrics must be boolean")
         options = cls(
             True,
             values.get("dynamic_k", True),
@@ -169,6 +172,7 @@ class WorkloadConfig:
             values.get("capture_all_k", True),
             opt,
             tuple(tuple(row) for row in matrix or ()),
+            detailed_metrics=values.get("detailed_metrics", False),
         )
         if min(options.metrics_interval, options.profile_interval) < 0:
             raise ValueError("workload_aware intervals must be nonnegative")

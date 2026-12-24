@@ -58,8 +58,9 @@ class SpeculationController:
                 grouped[key].append(row)
                 if row["cap"] > 0:
                     planned[row["cap"]].append(row)
-                bucket = 1 << (row["batch_size"] - 1).bit_length()
-                buckets[bucket].append(row)
+                if self.config.detailed_metrics:
+                    bucket = 1 << (row["batch_size"] - 1).bit_length()
+                    buckets[bucket].append(row)
         if not grouped:
             return {}
         latest = {key: summarize(rows) for key, rows in grouped.items()}
@@ -104,7 +105,12 @@ class SpeculationController:
                 )
         self.state.cursors = cursors
         self.state.latest = latest
-        metrics = {"spec_decode/" + name: value for name, value in report.items()}
+        # Keep complete evidence in state and optimizer inputs, independently of logging.
+        metrics = {
+            "spec_decode/" + name: value
+            for name, value in report.items()
+            if self.config.detailed_metrics or "_histogram/" not in name
+        }
         if self.optimizer is not None:
             if warmup:
                 metrics["speculation_optimizer/warmup"] = 1
@@ -147,6 +153,7 @@ class SpeculationController:
                             if len(updates) == 1
                             else f"speculation_optimizer/worker_{worker}/"
                         )
+                        metrics[prefix + "candidate_k"] = choice["k"]
                         metrics[prefix + "candidate_bs_min"] = choice["batch_size"]
                         metrics[prefix + "candidate_bs_max"] = choice["end"]
                         for key in (
@@ -168,9 +175,12 @@ class SpeculationController:
                     if item.get("trigger"):
                         key = "speculation_optimizer/trigger/" + item["trigger"]
                         metrics[key] = metrics.get(key, 0) + 1
-                    logger.info(
-                        "[SpeculationOptimizer] worker=%s %s", worker, json.dumps(item)
-                    )
+                    if self.config.detailed_metrics:
+                        logger.info(
+                            "[SpeculationOptimizer] worker=%s %s",
+                            worker,
+                            json.dumps(item),
+                        )
                 if len(updates) == 1:
                     item = next(iter(updates.values()))
                     for name in (

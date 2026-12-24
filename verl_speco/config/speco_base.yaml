@@ -228,6 +228,7 @@ actor_rollout_ref:
         adaptive_verification: false
         # DSpark MRV2 worker log interval in draft batches. Zero disables metrics.
         metrics_interval: 128
+        detailed_metrics: false  # Include per-BS metrics, histograms and worker diagnostics.
         # Sample one GPU round every N batches. Zero disables timing only.
         profile_interval: null  # strategy presets sample every 8 rounds, legacy every 16
         # Set publication to online for sync or V1 async TP trials.

@@ -285,9 +285,10 @@ class VerificationMetrics:
         if self.steps:
             snapshot = self._snapshot_rows()
             self._accumulate(snapshot)
-            logger.info(
-                "spec_decode/verification %s", json.dumps(self.report(snapshot))
-            )
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "spec_decode/verification %s", json.dumps(self.report(snapshot))
+                )
             self.details.clear()
             self.timings.clear()
             self.positions.clear()

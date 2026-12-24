@@ -140,7 +140,7 @@ class OnlinePublisher:
         )
 
     def _status(self, status, **values):
-        logger.info(
+        logger.debug(
             "[SpeculationPublisher] step=%s %s %s", self.last_step, status, values
         )
         return {
@@ -186,14 +186,13 @@ class OnlinePublisher:
             values["rollback_reason/" + trial.reason] = 1
         elif status == "trial_extended":
             values["extension_reason/" + trial.reason] = 1
-        logger.warning(
-            "[SpeculationPublisher] step=%s decision=%s reason=%s baseline=%s trial=%s metrics=%s",
+        logger.info(
+            "[SpeculationPublisher] step=%s decision=%s reason=%s baseline=%s trial=%s",
             self.last_step,
             status,
             trial.reason or status,
             trial.old,
             trial.new,
-            values,
         )
         return self._status(status, **values)
 
@@ -264,9 +263,6 @@ class OnlinePublisher:
         }
 
     def _skip(self, reason):
-        logger.warning(
-            "[SpeculationPublisher] step=%s skipped=%s", self.last_step, reason
-        )
         return self._status("skip_reason/" + reason)
 
     def advance(
