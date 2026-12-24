@@ -66,14 +66,18 @@ def main():
         else (3e-4 if dtype == torch.float32 else 5e-2)
     )
     cases = (
-        ("CE", 0.0, 0.0, None, False),
-        ("CE+L1", 0.7, 0.0, None, False),
-        ("CE+LK", 0.0, 0.7, None, False),
-        ("CE+confidence-greedy", 0.0, 0.0, "greedy", False),
-        ("CE+L1+confidence-probabilistic", 0.7, 0.0, "probabilistic", False),
-        ("CE+confidence-empty-rank", 0.0, 0.0, "greedy", True),
+        ("CE", 0.0, 0.0, None, False, False, False),
+        ("CE+L1", 0.7, 0.0, None, False, False, False),
+        ("CE+LK", 0.0, 0.7, None, False, False, False),
+        ("CE+confidence-greedy", 0.0, 0.0, "greedy", False, False, False),
+        ("CE+L1+confidence-probabilistic", 0.7, 0.0, "probabilistic", False, False, False),
+        ("CE+confidence-empty-rank", 0.0, 0.0, "greedy", True, False, False),
+        ("D-PACE+L1+confidence", 0.7, 0.0, "greedy", False, True, False),
+        ("D-PACE+LK-empty-rank", 0.0, 0.7, None, True, True, False),
+        ("adaptive-LK+L1", 0.7, 0.7, None, False, False, True),
+        ("D-PACE+adaptive-LK+confidence", 0.7, 0.7, "greedy", True, True, True),
     )
-    for case, l1, lk, confidence_mode, empty_rank in cases:
+    for case, l1, lk, confidence_mode, empty_rank, dpace, adaptive in cases:
         torch.manual_seed(712)
         config = DSparkConfig(
             hidden_size=32,
@@ -99,8 +103,10 @@ def main():
             ce_loss_alpha=1.0,
             l1_loss_alpha=l1,
             lk_loss_alpha=lk,
+            lk_loss_type="adaptive_hybrid" if adaptive else "alpha",
             confidence_head_alpha=0.5 if confidence_mode else 0.0,
             confidence_target_mode=confidence_mode or "greedy",
+            per_position_loss_weight="dpace" if dpace else "fixed_exp_decay",
             distribution_loss_impl="eager",
         ).to(device=device, dtype=dtype)
         reference = copy.deepcopy(model)
@@ -129,9 +135,14 @@ def main():
         mask = torch.ones((1, length), device=device)
         docs = torch.zeros((1, length), device=device, dtype=torch.long)
         anchors = torch.arange(2, 2 + block_count, device=device).unsqueeze(0)
+        if dpace:
+            docs[:, 7:] = 1
+            values = [1, 2, 3, 7] if size == 2 else [0, 1, 2, 3, 4, 7, 8, 9]
+            anchors = torch.tensor([values], device=device)
         keep = torch.ones_like(anchors, dtype=torch.bool)
         if empty_rank:
             keep[:, :2] = False
+            anchors[:, :2] = 0
         b0, b1 = rank * 2, (rank + 1) * 2
         c0, c1 = rank * length // size, (rank + 1) * length // size
         common = {
@@ -183,18 +194,19 @@ def main():
         local_den = result[5]["ce_weighted_token_count"]
         total_den = local_den.clone()
         dist.all_reduce(total_den)
+        training_den = torch.where(total_den > 0, total_den, torch.ones_like(total_den))
         total_loss = local_loss.detach().clone()
         dist.all_reduce(total_loss)
         check(
             f"{case} loss",
-            total_loss / total_den.clamp_min(1e-6),
+            total_loss / training_den,
             ref_loss,
             rank,
             atol,
             rtol,
         )
         ref_loss.backward()
-        (local_loss * size / total_den.clamp_min(1e-6)).backward()
+        (local_loss * size / training_den).backward()
         ref_parameters = dict(reference.named_parameters())
         for name, parameter in parallel.named_parameters():
             expected = ref_parameters[name]

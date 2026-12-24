@@ -2,6 +2,7 @@
 # Licensed under the Apache License, Version 2.0
 """CPU layout policy for one packed batch. All ranges are half-open."""
 
+
 def plan_cp_groups(ranks_per_node: int, nodes: int, size: int, method: str):
     """One logical replica per group. Its first rank owns the worker pool."""
     if type(size) is not int or size < 1 or ranks_per_node % size:

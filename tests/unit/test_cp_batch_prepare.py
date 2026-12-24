@@ -2,6 +2,7 @@
 # Licensed under the Apache License, Version 2.0
 import pytest
 import torch
+from dataclasses import replace
 from test_standalone_batch_prepare import _contract, _sample
 
 from verl_speco.trainer.standalone_batch_prepare import (
@@ -73,3 +74,18 @@ def test_clipping_precedes_sampling_and_preserves_raw_targets(tmp_path):
         assert not shard["loss_mask"].any()
         assert not shard["preselected_anchor_keep_mask"].any()
         assert shard["last_hidden_state_norm"] == "raw_target_residual"
+
+
+def test_dflash2_lk_target_hidden_is_aligned_for_each_shard(tmp_path):
+    contract = replace(_contract("DFLASH2"), hidden_states_layout="dflash_aux_plus_last")
+    tag, _ = _sample(tmp_path, contract, length=12)
+    full = prepare_standalone_cpu_batch([tag], contract, packing=True, block_size=2, pin_memory=False)
+    shards = prepare_cp_batches(
+        [tag], contract, size=2, method="ulysses", block_size=2, num_anchors=4, seed=42
+    )
+    for shard in shards:
+        anchors = shard["preselected_anchor_positions"]
+        keep = shard["preselected_anchor_keep_mask"]
+        labels = (anchors.unsqueeze(-1) + torch.arange(2) - 1).clamp(0, 11)
+        expected = full["target_last_hidden_states"][0, labels[0]]
+        torch.testing.assert_close(shard["aligned_target_hidden"][0][keep[0]], expected[keep[0]])

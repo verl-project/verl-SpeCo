@@ -16,11 +16,9 @@ from verl_speco.trainer import context_parallel_loss as cp
     ("field", "value"),
     [
         ("loss_mode", "sampled_ce"),
-        ("per_position_loss_weight", "dpace"),
-        ("lk_loss_type", "adaptive_hybrid"),
+        ("per_position_loss_weight", "vat"),
         ("opd_objective", object()),
         ("vat_objective", object()),
-        ("selector_loss_weight", 1.0),
     ],
 )
 def test_unsupported_cp_loss_modes_are_rejected(field, value):
@@ -39,6 +37,28 @@ def test_cp_accepts_confidence_loss():
         loss_mode="full_vocab", per_position_loss_weight="fixed_exp_decay",
         lk_loss_alpha=0, confidence_loss_enabled=True,
     )
+    cp.validate_cp_loss_model(model)
+
+
+def test_cp_accepts_dpace():
+    cp.validate_cp_loss_model(SimpleNamespace(loss_mode="full_vocab", per_position_loss_weight="dpace"))
+
+
+def test_cp_accepts_adaptive_hybrid():
+    cp.validate_cp_loss_model(SimpleNamespace(
+        loss_mode="full_vocab", per_position_loss_weight="dpace",
+        lk_loss_alpha=1, lk_loss_type="adaptive_hybrid",
+    ))
+
+
+def test_cp_accepts_selector_with_dpace_and_lk():
+    model = SimpleNamespace(loss_mode="full_vocab", per_position_loss_weight="fixed_exp_decay",
+                            lk_loss_alpha=0, selector_loss_weight=1.0)
+    cp.validate_cp_loss_model(model)
+    model.per_position_loss_weight = "dpace"
+    cp.validate_cp_loss_model(model)
+    model.lk_loss_alpha = 1
+    model.lk_loss_type = "adaptive_hybrid"
     cp.validate_cp_loss_model(model)
 
 

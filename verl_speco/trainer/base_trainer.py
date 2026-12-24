@@ -629,6 +629,7 @@ if TYPE_CHECKING:
 
 
 class DrafterBaseTrainer:
+    context_parallel_group: Any
     combine_standalone_metrics: bool = False
     _standalone_lease_snapshot_provider: Callable[[], dict[str, Any]]
     _standalone_resume_format: str
@@ -6481,7 +6482,8 @@ class DrafterBaseTrainer:
             self.config.rollout.drafter.training.get("lk_temperature", 1.0) or 1.0
         )
         block_distribution_loss_enabled = (
-            self.backend.model_type in {"dspark", "dsv4_dspark", "dflash", "lilicorr"}
+            self.backend.model_type
+            in {"dspark", "dsv4_dspark", "dflash", "dflash2", "lilicorr"}
             and resolve_drafter_hidden_states_layout(
                 self.backend.model_type.upper(), self.config.rollout.drafter.training
             )
@@ -8883,7 +8885,14 @@ class DrafterBaseTrainer:
         )
 
         cp_training = getattr(self, "context_parallel_group", None) is not None
-        denom = global_tokens.clamp(min=1e-6 if history or cp_training else 1.0)
+        if cp_training and not history:
+            # CP numerators already account for each loss's clamped global
+            # denominator. Preserve a positive CE mass even below 1e-6 here.
+            denom = torch.where(
+                global_tokens > 0, global_tokens, torch.ones_like(global_tokens)
+            )
+        else:
+            denom = global_tokens.clamp(min=1e-6 if history else 1.0)
         vloss = global_vloss / denom
         ploss = global_ploss / denom
 

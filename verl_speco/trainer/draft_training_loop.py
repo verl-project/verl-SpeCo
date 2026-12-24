@@ -1660,7 +1660,9 @@ async def _run_standalone_draft_training_async(
                         "CP requires process prefetch without node owner or owned windows"
                     )
                 model = getattr(trainer.model, "module", trainer.model)
-                from verl_speco.trainer.context_parallel_loss import validate_cp_loss_model
+                from verl_speco.trainer.context_parallel_loss import (
+                    validate_cp_loss_model,
+                )
 
                 validate_cp_loss_model(model)
                 cp_options = {

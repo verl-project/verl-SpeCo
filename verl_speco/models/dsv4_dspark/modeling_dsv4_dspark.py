@@ -310,6 +310,7 @@ class DSV4DSparkDraftModel(DSparkDraftModel):
         block_mask=None,
         dense_attention_mask: torch.Tensor | None = None,
         noise_embedding: torch.Tensor | None = None,
+        cp_layout=None,
     ) -> torch.Tensor:
         """Run the sparse backbone over the draft block.
 
@@ -317,6 +318,10 @@ class DSV4DSparkDraftModel(DSparkDraftModel):
         ``DSparkTrainingModel`` can drive it unchanged. Returns the final
         draft hidden states ``[bsz, block_len, hidden_size]``.
         """
+        if cp_layout is not None:
+            raise NotImplementedError(
+                "DSV4 DSpark does not support context parallelism"
+            )
         if noise_embedding is not None:
             draft_hidden = noise_embedding.to(context_feature.dtype)
         else:

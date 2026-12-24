@@ -680,6 +680,8 @@ actor_rollout_ref:
         dflash2_selector_rank: 256
         dflash2_selector_top_k: 16
         dflash2_selector_loss_weight: 1.0
+        # DFlash2 shares dflash_per_position_loss_weight, dflash_dpace_alpha,
+        # dflash_ce_loss_alpha, dflash_lk_loss_alpha and dflash_lk_* settings.
         # LiLiCorr (arXiv:2608.20530): DFlash backbone + candidate-lattice head
         # that rescores the backbone's per-slot top-k. Geometry is config-driven;
         # defaults follow the paper's main model (block 16, K=8, width 1024).

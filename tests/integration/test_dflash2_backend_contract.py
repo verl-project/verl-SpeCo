@@ -106,6 +106,49 @@ def test_dflash2_model_builds_conv_and_selector() -> None:
     assert selector.hidden_projection.out_features == config.selector_rank
 
 
+@pytest.mark.parametrize("raw_target", [False, True])
+def test_dflash2_build_model_forwards_dpace_and_lk_settings(monkeypatch, raw_target):
+    from types import SimpleNamespace
+    import torch
+    from verl_speco.models.dflash2 import DFlash2DraftModel
+
+    options = dict(
+        dflash_per_position_loss_weight="dpace", dflash_dpace_alpha=0.25,
+        dflash_ce_loss_alpha=0.8, dflash_lk_loss_alpha=0.6,
+        dflash_lk_loss_type="adaptive_hybrid", dflash_lk_hybrid_eta=2.0,
+        lk_temperature=1.5, lk_chunk_size=3,
+    )
+    expected_norm = None
+    if raw_target:
+        from verl_speco.trainer import target_feature_replay
+
+        options.update(
+            mode="offline", feature_store={"type": "ray_reference"},
+            transfer_queue={"expected_feature": {
+                "payload_kind": "vllm_reference", "hidden_states_layout": "dflash_aux_plus_last",
+            }},
+        )
+        expected_norm = torch.nn.LayerNorm(8)
+        monkeypatch.setattr(target_feature_replay, "load_vllm_final_norm", lambda *a, **k: expected_norm)
+    backend = _dflash2_backend(**options)
+    config = _tiny_dflash2_config()
+    monkeypatch.setattr(backend, "_get_target_hf_config", lambda: SimpleNamespace())
+    monkeypatch.setattr(backend, "_build_fallback_config", lambda _: config)
+    monkeypatch.setattr(backend, "_normalize_dflash_config", lambda value, *args: value)
+    monkeypatch.setattr(backend, "_build_target_lm_head", lambda *args: torch.nn.Linear(8, 32))
+    monkeypatch.setattr(DFlash2DraftModel, "load_embedding", lambda *args: None)
+    model, _ = backend.build_model()
+    assert model.per_position_loss_weight == "dpace"
+    assert model.dpace_alpha == 0.25
+    assert model.ce_loss_alpha == 0.8
+    assert model.lk_loss_alpha == 0.6
+    assert model.lk_loss_type == "adaptive_hybrid"
+    assert model.lk_hybrid_eta == 2.0
+    assert model.lk_temperature == 1.5
+    assert model.lk_chunk_size == 3
+    assert model.verifier_norm is expected_norm
+
+
 @pytest.mark.parametrize(
     "target_layer_ids",
     ([1, 1], [1, 4], [-1, 3]),

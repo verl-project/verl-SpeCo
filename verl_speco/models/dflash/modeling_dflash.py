@@ -563,11 +563,7 @@ class DFlashDraftModel(PreTrainedModel):
                     if dense_masks is not None
                     else dense_attention_mask
                 ),
-                **(
-                    {"cp_layout": cp_layout}
-                    if cp_layout is not None
-                    else {}
-                ),
+                **({"cp_layout": cp_layout} if cp_layout is not None else {}),
             )
         return self.norm(draft_hidden)
 

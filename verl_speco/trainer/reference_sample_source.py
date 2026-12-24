@@ -453,9 +453,7 @@ class ScheduledFeatureDataLoader:
             if epoch_progress is not None:
                 epoch_progress = dict(epoch_progress)
                 if command.get("rank_local_batch") is not None:
-                    epoch_progress["local_batch"] = command["rank_local_batch"][
-                        slot
-                    ]
+                    epoch_progress["local_batch"] = command["rank_local_batch"][slot]
             yield StandaloneLocalBatch(
                 local_keys=[]
                 if is_padding_rank

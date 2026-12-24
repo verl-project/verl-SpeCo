@@ -646,6 +646,8 @@ class DSparkTrainingModel(DFlashTrainingModel):
                     "kl_weight_sum": zero,
                     "forward_kl_sum": zero,
                     "tv_sum": zero,
+                    "weighted_kl_sum": zero,
+                    "weighted_tv_sum": zero,
                 },
             )
 
@@ -896,6 +898,8 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 "kl_weight_sum": kl_weight * diagnostic_count,
                 "forward_kl_sum": forward_kl_sum,
                 "tv_sum": tv_sum,
+                "weighted_kl_sum": weighted_forward_kl_sum,
+                "weighted_tv_sum": weighted_tv_sum,
             },
         )
 
@@ -1298,6 +1302,8 @@ class DSparkTrainingModel(DFlashTrainingModel):
             "kl_weight_sum": torch.zeros((), dtype=torch.float32, device=device),
             "forward_kl_sum": torch.zeros((), dtype=torch.float32, device=device),
             "tv_sum": torch.zeros((), dtype=torch.float32, device=device),
+            "weighted_kl_sum": torch.zeros((), dtype=torch.float32, device=device),
+            "weighted_tv_sum": torch.zeros((), dtype=torch.float32, device=device),
         }
         local_conf_sum = torch.zeros((), dtype=torch.float32, device=device)
         local_conf_den = torch.zeros((), dtype=torch.float32, device=device)
@@ -1306,6 +1312,9 @@ class DSparkTrainingModel(DFlashTrainingModel):
         active_logits = None
         active_log_probs = None
         restricted_vocab = None
+        finite_loss = torch.zeros(0, dtype=torch.bool, device=device)
+        active_loss = active_weights
+        active_loss_weights = active_weights
         use_fused_loss = self._use_fused_distribution_loss(device)
         vat_loss = flat_hidden[:0].sum()
         vat_metrics = {}
@@ -1482,7 +1491,9 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 ):
                     raise ValueError("Invalid D-PACE sequence anchor count")
                 weight_anchor_count = dpace_anchor_count
-                if weight_anchor_count is None and document_ids is not None:
+                if cp_prepared:
+                    weight_anchor_count = 1
+                elif weight_anchor_count is None and document_ids is not None:
                     block_loss_valid = torch.zeros_like(base_loss_mask)
                     block_loss_valid.view(-1)[active_mask] = finite_loss.to(
                         block_loss_valid.dtype
@@ -1683,7 +1694,52 @@ class DSparkTrainingModel(DFlashTrainingModel):
             else {}
         )
         if cp_prepared:
-            from verl_speco.trainer.context_parallel_loss import cp_loss_sum
+            from verl_speco.trainer.context_parallel_loss import (
+                cp_dpace_block_sums,
+                cp_dpace_totals,
+                cp_loss_sum,
+                cp_reduce_totals,
+            )
+
+            totals = None
+            adaptive = self.lk_loss_alpha > 0 and self.lk_loss_type == "adaptive_hybrid"
+            extras = (
+                (lk_diagnostics["acceptance_sum"], lk_diagnostics["count"])
+                if adaptive
+                else ()
+            )
+            if self.per_position_loss_weight == "dpace":
+                valid, ce_blocks, den_blocks, _ = cp_dpace_block_sums(
+                    base_loss_mask,
+                    active_mask,
+                    finite_loss,
+                    active_loss_weights,
+                    active_loss,
+                )
+                scale, totals = cp_dpace_totals(
+                    cp_layout,
+                    valid,
+                    (den_blocks,),
+                    (local_l1_den, local_lk_den, local_conf_den, *extras),
+                )
+                local_ploss_sum = (ce_blocks * scale).sum()
+                local_ce_den = (den_blocks * scale).sum()
+
+            elif adaptive:
+                totals = cp_reduce_totals(
+                    (local_ce_den, local_l1_den, local_lk_den, local_conf_den, *extras),
+                    cp_group,
+                )
+            if adaptive:
+                assert totals is not None
+                mean_acceptance = totals[4] / totals[5].clamp_min(1.0)
+                kl_weight = torch.exp(-self.lk_hybrid_eta * mean_acceptance)
+                local_lk_sum = (
+                    kl_weight * lk_diagnostics["weighted_kl_sum"]
+                    + (1.0 - kl_weight) * lk_diagnostics["weighted_tv_sum"]
+                )
+                lk_diagnostics["kl_weight_sum"] = kl_weight * lk_diagnostics["count"]
+                totals = totals[:4]
 
             loss = loss * 0 + cp_loss_sum(
                 (local_ploss_sum, local_l1_sum, local_lk_sum, local_conf_sum),
@@ -1695,6 +1751,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
                     self.confidence_head_alpha,
                 ),
                 cp_group,
+                totals=totals,
             )
         loss = loss + vat_loss
         with torch.no_grad():
