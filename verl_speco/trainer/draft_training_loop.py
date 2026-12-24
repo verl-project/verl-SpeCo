@@ -646,7 +646,9 @@ def _validate_resume_training_plan(
             for key, value in training_plan.items()
             if key != "rng_device_type"
         }
-    if saved_plan is not None and saved_plan != training_plan:
+    from verl_speco.trainer.checkpoint import standalone_plans_match
+
+    if saved_plan is not None and not standalone_plans_match(saved_plan, training_plan):
         raise ValueError(
             f"Standalone resume training plan changed: saved={saved_plan}, current={training_plan}"
         )
@@ -945,11 +947,21 @@ async def _run_standalone_draft_training_async(
 ) -> dict[str, Any]:
     from verl_speco.integration.oldlogprob_layer_ids import (
         is_single_accumulation,
-        validate_tv_accumulation,
+        validate_standalone_dflash,
     )
 
     drafter = config.actor_rollout_ref.rollout.drafter
-    validate_tv_accumulation(drafter.get("speculative_algorithm"), drafter.training)
+    feature_store_cfg = drafter.training.get("feature_store") or {}
+    feature_store_type = (
+        str(feature_store_cfg.get("type", "torch_shard") or "torch_shard")
+        .strip()
+        .lower()
+    )
+    validate_standalone_dflash(
+        drafter.get("speculative_algorithm"),
+        drafter.training,
+        scheduled=feature_store_type in {"tq", "ray_reference"},
+    )
     raw_steps = drafter.training.get("gradient_accumulation_steps")
     accumulation_steps = 1 if is_single_accumulation(raw_steps) else int(raw_steps)
     rank, local_rank, world_size = _init_distributed()
@@ -985,11 +997,6 @@ async def _run_standalone_draft_training_async(
         training_cfg, drafter_cfg.get("model_path"), world_size
     )
     feature_store_cfg = training_cfg.feature_store
-    feature_store_type = (
-        str(feature_store_cfg.get("type", "torch_shard") or "torch_shard")
-        .strip()
-        .lower()
-    )
     tq_cfg = training_cfg.get("transfer_queue") or {}
     node_reference_owner = tq_cfg.get("consumer_node_reference_owner", False)
     if type(node_reference_owner) is not bool:

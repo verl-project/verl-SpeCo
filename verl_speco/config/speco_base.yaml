@@ -499,7 +499,7 @@ actor_rollout_ref:
         dflash_lk_hybrid_eta: 3.0
         # Standalone TV / Bebop e2e TV loss (requires dflash_aux_plus_last).
         # Original Ascend experiments used gradient_accumulation_steps=1.
-        # Mixed TV requires one logical batch. Pure TV may accumulate.
+        # Standalone TV requires one step. Only online pure TV may accumulate.
         dflash_tv_loss_alpha: 0.0
         # e2e_tv: Bebop multi-step expected acceptance length; tv: per-position weighted TV.
         dflash_tv_loss_type: e2e_tv
@@ -733,7 +733,7 @@ actor_rollout_ref:
         # reference / saved_hidden and torch_shard paths. DFlash2 does not support Draft-OPD.
         dflash2_ce_loss_alpha: 1.0
         # Original Ascend experiments used gradient_accumulation_steps=1.
-        # Mixed TV (including the default CE selector) requires one logical batch.
+        # Standalone TV and online mixed TV require one logical batch.
         dflash2_tv_loss_alpha: 0.0
         dflash2_tv_loss_type: e2e_tv
         dflash2_tv_temperature: 1.0

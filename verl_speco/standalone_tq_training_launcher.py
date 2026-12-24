@@ -1738,9 +1738,14 @@ def build_pipeline_commands(
     dflash_layout = {}
     layout_forward = []
     if config.algorithm in {"DFLASH", "DFLASH2"}:
+        from verl_speco.integration.oldlogprob_layer_ids import (
+            validate_standalone_dflash,
+        )
+
         dflash_layout, layout_forward, training_args = _dflash_capture_settings(
             config.algorithm, training_args
         )
+        validate_standalone_dflash(config.algorithm, dflash_layout, scheduled=True)
     vllm = None
     if config.data_source == "online":
         parsed_endpoint = urlparse(config.vllm_endpoints[0])

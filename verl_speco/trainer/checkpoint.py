@@ -180,6 +180,71 @@ def write_standalone_trainable_snapshot(directory, *, step, tensors, training_pl
     return str(destination)
 
 
+# Defaults added to the shared YAML by TV training. Freeze these values at
+# introduction: a future default change must invalidate the previous recipe.
+_TV_RECIPE_DEFAULTS = {
+    **{
+        f"{prefix}_{key}": value
+        for prefix in ("dflash", "dflash2")
+        for key, value in {
+            "tv_loss_alpha": 0.0,
+            "tv_loss_type": "e2e_tv",
+            "tv_temperature": 1.0,
+            "tv_chunk_size": 1024,
+            "distribution_loss_impl": "auto",
+        }.items()
+    },
+    "dflash2_front_position_weight": 1.0,
+    "dflash2_front_position_count": 0,
+    "dflash2_selector_loss_type": "ce",
+    "dflash2_selector_tv_temperature": None,
+    "dflash2_ce_loss_alpha": 1.0,
+    "dflash2_lk_loss_alpha": 0.0,
+    "dflash2_lk_loss_type": "alpha",
+    "dflash2_lk_hybrid_eta": 3.0,
+    "dflash2_per_position_loss_weight": "fixed_exp_decay",
+    "dflash2_dpace_alpha": 0.5,
+}
+
+
+def standalone_plans_match(saved, current):
+    """Reconstruct a legacy plan only by removing newly added default keys."""
+    if saved == current:
+        return True
+    if not isinstance(saved, dict) or not isinstance(current, dict):
+        return False
+    old, new = saved.get("recipe"), current.get("recipe")
+    if (
+        not isinstance(old, dict)
+        or not isinstance(new, dict)
+        or new.get("version") != 1
+    ):
+        return False
+    previous, settings = old.get("settings"), new.get("settings")
+    if not isinstance(previous, dict) or not isinstance(settings, dict):
+        return False
+    added = settings.keys() - previous.keys()
+    if not added or any(
+        key not in _TV_RECIPE_DEFAULTS
+        or type(settings[key]) is not type(_TV_RECIPE_DEFAULTS[key])
+        or settings[key] != _TV_RECIPE_DEFAULTS[key]
+        for key in added
+    ):
+        return False
+
+    def digest(values):
+        encoded = json.dumps(
+            values, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    if new.get("sha256") != digest(settings):
+        return False
+    legacy = {k: v for k, v in settings.items() if k not in added}
+    recipe = {**new, "settings": legacy, "sha256": digest(legacy)}
+    return saved == {**current, "recipe": recipe} and old["sha256"] == digest(previous)
+
+
 def read_standalone_trainable_snapshot(directory, *, expected_training_plan=None):
     """Validate a trainable export before a caller applies it to a matching model."""
     from safetensors.torch import load_file
@@ -208,9 +273,8 @@ def read_standalone_trainable_snapshot(directory, *, expected_training_plan=None
         or manifest["optimizer_step"] < 0
     ):
         raise ValueError("Invalid trainable snapshot manifest")
-    if (
-        expected_training_plan is not None
-        and manifest.get("training_plan") != expected_training_plan
+    if expected_training_plan is not None and not standalone_plans_match(
+        manifest.get("training_plan"), expected_training_plan
     ):
         raise ValueError("Trainable snapshot training identity differs")
     before = payload.stat()

@@ -793,16 +793,22 @@ does not support Draft-OPD. Neither backbone nor selector TV can be combined
 with Draft-OPD. CE retains its unit denominator floor even with TV enabled.
 In mixed TV batches, VAT, LK and selector terms use separate global masses.
 With DFlash2 backbone CE and TV both disabled, selector CE uses the global
-weight of covered rows, including across reference windows. Adding LK or VAT
-to that selector CE recipe requires non-split batches. Each objective is
-normalized across ranks per microbatch before accumulating these mixed
+weight of covered rows. Standalone TQ and Ray reference jobs reject selector
+CE as the sole objective before training. An entire batch can miss the top-k,
+while the scheduler requires an optimizer update for every consumed batch.
+Adding LK or VAT to that selector CE recipe requires non-split batches.
+Each objective is normalized across ranks per microbatch before accumulating these mixed
 non-TV batches. With backbone
 CE enabled and TV disabled, selector CE retains the legacy CE-based outer
 weighting and accumulation behavior.
 
 A missing or null `dflash2_selector_loss_weight` uses 1.0 regardless of the
-checkpoint. Set it explicitly to 0 to disable selector supervision. DFlash2
-always synchronizes the full target vocabulary, even if an older DFlash
+checkpoint. Set it explicitly to 0 to disable selector supervision.
+Selector inputs are detached from the backbone. With selector-only training,
+zero backbone gradients can still allow optimizer updates from weight decay
+or existing momentum. This mode does not freeze backbone weights.
+
+DFlash2 always synchronizes the full target vocabulary, even if an older DFlash
 recipe specifies restricted CE. DFlash with restricted CE also synchronizes
 the full head when training requires the final hidden state. For DFlash2
 and for DFlash objectives requiring the final hidden state, disable SGLang
@@ -814,7 +820,9 @@ Mixed TV objectives require this setting because token, valid-prefix block
 and selector weights can have different denominators. This includes online
 PPO and SFT. BubbleTime must also preserve one effective step after scaling
 by the replica ratio. The default DFlash2 CE
-selector also counts as a second objective. To accumulate pure backbone TV,
+selector also counts as a second objective. Standalone TV requires
+`gradient_accumulation_steps=1` even for pure TV because the outer loop
+performs one update per batch. For online pure backbone TV accumulation,
 set CE and LK weights to zero, disable VAT and set
 `dflash2_selector_loss_weight=0` for DFlash2. Internal reference-window
 splits use precomputed scales for the whole window. DFlash2 split windows

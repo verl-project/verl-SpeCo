@@ -45,6 +45,8 @@ from verl.utils.logger import log_with_rank
 from verl_speco.integration.oldlogprob_layer_ids import (
     resolve_drafter_hidden_states_layout,
     resolve_oldlogprob_aux_layer_ids,
+    capture_model_configs,
+    uses_dflash_tv,
     validate_online_accumulation,
 )
 from verl_speco.integration.oldlogprob_runtime import (
@@ -394,6 +396,12 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
         layer_ids = resolve_oldlogprob_aux_layer_ids(
             drafter_cfg,
             target_num_hidden_layers=num_hidden_layers,
+            model_configs=capture_model_configs(drafter_cfg)
+            if uses_dflash_tv(
+                getattr(drafter_cfg, "speculative_algorithm", ""),
+                getattr(drafter_cfg, "training", None),
+            )
+            else (),
         )
         if layer_ids is not None:
             return layer_ids
@@ -1007,7 +1015,9 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
 
             # 每个 step 只计算一次 hidden layout 和 target layer ids
             sft_hidden_layout = self._speco_oldlogprob_hidden_layout()
-            sft_target_layer_ids = self._speco_oldlogprob_aux_layer_ids()
+            sft_target_layer_ids = collect_plan.get("target_layer_ids")
+            if sft_target_layer_ids is None:
+                sft_target_layer_ids = self._speco_oldlogprob_aux_layer_ids()
 
             # ===== 修复 refs/metas 索引错位问题 =====
             # oldlogprob_runtime 返回的 refs/metas 可能被 compact（None 被过滤），
@@ -1673,6 +1683,7 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
                     # 设置 hidden layout 和 aux layer ids（根据算法动态选择）
                     hidden_layout = self._speco_oldlogprob_hidden_layout()
                     aux_layer_ids = self._speco_oldlogprob_aux_layer_ids()
+                    collect_plan["target_layer_ids"] = aux_layer_ids
                     tu.assign_non_tensor_data(
                         data, OLD_LOGPROB_HIDDEN_LAYOUT_KEY, hidden_layout
                     )

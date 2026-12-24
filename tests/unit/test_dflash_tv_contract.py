@@ -730,3 +730,292 @@ def test_r8_vllm_lazy_layer_ids(
             )
     else:
         assert len(worker.trainer.collected_data) == 1
+
+
+@pytest.mark.parametrize(
+    "algorithm", ["DSPARK", "EAGLE3", "LILICORR", "DFLASH", "DFLASH2"]
+)
+def test_r8c_resume_shared_defaults(tmp_path, algorithm):
+    from pathlib import Path
+    from omegaconf import OmegaConf
+    from verl_speco.trainer.draft_training_loop import (
+        _standalone_recipe,
+        _load_resume_across_ranks,
+        save_standalone_resume,
+        _validate_resume_training_plan,
+    )
+
+    defaults = OmegaConf.load(
+        Path(__file__).resolve().parents[2] / "verl_speco/config/speco_base.yaml"
+    ).actor_rollout_ref.rollout.drafter.training
+    old = {"lr": 1e-5, "dflash2_selector_loss_weight": 1.0, "dflash_ce_loss_alpha": 1.0}
+    new = dict(old)
+    for prefix, names in {
+        "dflash": "tv_loss_alpha tv_loss_type tv_temperature tv_chunk_size distribution_loss_impl",
+        "dflash2": "tv_loss_alpha tv_loss_type tv_temperature tv_chunk_size distribution_loss_impl front_position_weight front_position_count selector_loss_type selector_tv_temperature ce_loss_alpha lk_loss_alpha lk_loss_type lk_hybrid_eta per_position_loss_weight dpace_alpha",
+    }.items():
+        for name in names.split():
+            key = f"{prefix}_{name}"
+            new[key] = defaults[key]
+
+    def plan(cfg):
+        return dict(
+            algorithm=algorithm,
+            recipe=_standalone_recipe(cfg, None, algorithm=algorithm),
+        )
+
+    source = tmp_path / "input.jsonl"
+    source.write_text("{}\n")
+    checkpoint = tmp_path / "ckpt"
+    saved = plan(old)
+    save_standalone_resume(
+        checkpoint, [0], optimizer_step=1, input_path=source, training_plan=saved
+    )
+    assert _load_resume_across_ranks(checkpoint, source, 1, plan(new), 1)[0] == {0}
+    meta = dict(training_plan=saved, optimizer_step=1)
+    for key, value in [
+        ("lr", 0.01),
+        ("dflash2_selector_loss_weight", 0),
+        ("dflash2_tv_loss_alpha", 1),
+        ("dflash_tv_temperature", 2),
+        ("dflash2_selector_loss_type", "tv"),
+    ]:
+        with pytest.raises(ValueError, match="training plan changed"):
+            _validate_resume_training_plan(meta, 1, plan({**new, key: value}))
+    saved["recipe"]["sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="training plan changed"):
+        _validate_resume_training_plan(meta, 1, plan(new))
+
+
+@pytest.mark.parametrize(
+    "store,fields,error",
+    [
+        (
+            "torch_shard",
+            dict(
+                dflash2_tv_loss_alpha=1,
+                dflash2_selector_loss_weight=0,
+                gradient_accumulation_steps=2,
+            ),
+            "gradient_accumulation_steps=1",
+        ),
+        (
+            "torch_shard",
+            dict(dflash2_tv_loss_alpha=1, dflash2_selector_loss_weight=0),
+            None,
+        ),
+        ("torch_shard", dict(gradient_accumulation_steps=2), None),
+        ("tq", {}, "selector CE"),
+        (" Ray_Reference ", {}, "selector CE"),
+        ("ray_reference", dict(dflash2_selector_loss_weight=None), "selector CE"),
+        ("ray_reference", dict(dflash2_selector_loss_type="tv"), None),
+        ("ray_reference", dict(dflash2_lk_loss_alpha=1), None),
+        ("ray_reference", dict(dflash2_per_position_loss_weight="vat"), None),
+        ("ray_reference", dict(dflash2_ce_loss_alpha=1), None),
+    ],
+)
+def test_r8c_standalone_before_distributed(monkeypatch, store, fields, error):
+    import asyncio
+    from omegaconf import OmegaConf
+    from verl_speco.trainer import draft_training_loop as loop
+
+    training = {"dflash2_ce_loss_alpha": 0, "feature_store": {"type": store}, **fields}
+    cfg = OmegaConf.create(
+        dict(
+            actor_rollout_ref=dict(
+                rollout=dict(
+                    drafter=dict(speculative_algorithm="DFLASH2", training=training)
+                )
+            )
+        )
+    )
+
+    def stop():
+        raise RuntimeError("reached distributed init")
+
+    monkeypatch.setattr(loop, "_init_distributed", stop)
+    with pytest.raises(
+        ValueError if error else RuntimeError, match=error or "reached distributed init"
+    ):
+        asyncio.run(loop._run_standalone_draft_training_async(cfg))
+
+
+@pytest.mark.parametrize(
+    "algorithm,fields,error",
+    [
+        (
+            "DFLASH",
+            [
+                "dflash_tv_loss_alpha=1",
+                "dflash_ce_loss_alpha=0",
+                "gradient_accumulation_steps=2",
+            ],
+            "gradient_accumulation_steps=1",
+        ),
+        ("DFLASH2", ["dflash2_ce_loss_alpha=0"], "selector CE"),
+    ],
+)
+def test_r8c_launcher_before_capture(algorithm, fields, error):
+    from verl_speco.standalone_tq_training_launcher import (
+        build_pipeline_commands,
+        resolve_pipeline_config,
+    )
+
+    prefix = "actor_rollout_ref.rollout.drafter."
+    args = [
+        "data.train_files=/data/train.jsonl",
+        "actor_rollout_ref.model.path=Qwen/Qwen3-8B",
+        prefix + "model_path=/models/draft",
+        prefix + "speculative_algorithm=" + algorithm,
+        prefix + "training.max_steps=10",
+        *[prefix + "training." + field for field in fields],
+    ]
+    with pytest.raises(ValueError, match=error):
+        build_pipeline_commands(
+            resolve_pipeline_config(args, environ={}),
+            args,
+            ray_address="10.0.0.1:6379",
+            env={},
+        )
+
+
+@pytest.mark.parametrize(
+    "key", ["dflash2_target_layer_ids", "dflash_target_layer_ids", "checkpoint"]
+)
+def test_r8c_capture_identity(tmp_path, key):
+    import torch
+    from omegaconf import OmegaConf
+    from verl_speco.trainer.speco_sft_trainer import SpecoRaySFTRayTrainer
+    from verl_speco.trainer.speco_ray_trainer import SpecoRayPPOTrainer
+    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainerBackend
+    from verl_speco.integration.oldlogprob_layer_ids import resolve_collected_layout
+
+    ids = [2, 6, 9]
+    training = dict(dflash2_num_target_layers=3, dflash2_tv_loss_alpha=1)
+    drafter = dict(speculative_algorithm="DFLASH2", training=training)
+    if key == "checkpoint":
+        (tmp_path / "config.json").write_text(
+            '{"dflash_config":{"target_layer_ids":[2,6,9]}}'
+        )
+        drafter["model_path"] = str(tmp_path)
+    else:
+        training[key] = ids
+    cfg = OmegaConf.create(
+        dict(rollout=dict(drafter=drafter), model=dict(num_hidden_layers=16))
+    )
+    sft = object.__new__(SpecoRaySFTRayTrainer)
+    sft.config = cfg
+    sft._speco_get_num_hidden_layers = lambda: 16
+    ppo = object.__new__(SpecoRayPPOTrainer)
+    ppo.config = NS(actor_rollout_ref=cfg)
+    assert (
+        sft._speco_oldlogprob_aux_layer_ids()
+        == ppo._speco_oldlogprob_aux_layer_ids()
+        == ids
+    )
+    model = NS(target_layer_ids=ids, num_context_layers=3, target_hidden_size=16)
+    if key != "checkpoint":
+        backend = object.__new__(DFlash2TrainerBackend)
+        backend.config = cfg
+        model = backend._build_fallback_config(
+            NS(
+                hidden_size=16,
+                num_hidden_layers=16,
+                num_attention_heads=2,
+                vocab_size=128,
+            )
+        )
+        assert list(model.target_layer_ids) == ids
+    for active in (None, model):
+
+        def resolve(payload):
+            return resolve_collected_layout(
+                "DFLASH2",
+                training,
+                None,
+                active,
+                torch.zeros(4, 64),
+                target_config={"hidden_size": 16},
+                drafter_cfg=drafter,
+                target_layer_ids=payload,
+            )
+
+        assert resolve(ids) == "dflash_aux_plus_last"
+        with pytest.raises(ValueError, match="target_layer_ids"):
+            resolve(ids[::-1])
+
+
+def test_r8c_snapshot(tmp_path):
+    import torch
+    from verl_speco.trainer.checkpoint import (
+        read_standalone_trainable_snapshot,
+        write_standalone_trainable_snapshot,
+    )
+    from verl_speco.trainer.draft_training_loop import _standalone_recipe
+
+    path = tmp_path / "snapshot"
+
+    def plan(alpha):
+        return {
+            "algorithm": "DSPARK",
+            "recipe": _standalone_recipe(
+                {} if alpha is None else {"dflash_tv_loss_alpha": alpha}, None
+            ),
+        }
+
+    write_standalone_trainable_snapshot(
+        path, step=1, tensors={"p": torch.ones(1)}, training_plan=plan(None)
+    )
+    weights, _ = read_standalone_trainable_snapshot(
+        path, expected_training_plan=plan(0.0)
+    )
+    assert weights["p"].item() == 1
+    with pytest.raises(ValueError, match="identity differs"):
+        read_standalone_trainable_snapshot(path, expected_training_plan=plan(1.0))
+
+
+def test_r8c_sft_uses_dispatched_ids(monkeypatch):
+    import torch
+    from tests.unit.test_speco_sft_ordering import (
+        _build_inputs,
+        _make_mock_trainer,
+        SpecoRaySFTRayTrainer,
+    )
+
+    batch, plan, output, refs = _build_inputs(3, 4, 2, torch.arange(3))
+    trainer, captured = _make_mock_trainer(monkeypatch, refs)
+    plan["target_layer_ids"] = [1, 4]
+    trainer._speco_oldlogprob_aux_layer_ids.return_value = [2, 5]
+    assert (
+        SpecoRaySFTRayTrainer._speco_collect_sft_features(trainer, batch, plan, output)
+        == 3
+    )
+    assert all(row["target_layer_ids"] == [1, 4] for row in captured["buckets"][0])
+    trainer._speco_oldlogprob_aux_layer_ids.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "algorithm,key",
+    [("DFLASH", "dflash_tv_loss_alpha"), ("DFLASH2", "dflash2_selector_loss_type")],
+)
+def test_r8c_tv_oldlogprob_scope(algorithm, key):
+    from verl_speco.integration.oldlogprob_layer_ids import (
+        resolve_oldlogprob_aux_layer_ids,
+    )
+
+    training = {
+        algorithm.lower() + "_target_layer_ids": [2, 6, 9],
+        algorithm.lower() + "_num_target_layers": 3,
+    }
+    cfg = {"speculative_algorithm": algorithm, "training": training}
+    assert resolve_oldlogprob_aux_layer_ids(cfg, target_num_hidden_layers=16) == [
+        1,
+        7,
+        13,
+    ]
+    training[key] = 1 if algorithm == "DFLASH" else "tv"
+    assert resolve_oldlogprob_aux_layer_ids(cfg, target_num_hidden_layers=16) == [
+        2,
+        6,
+        9,
+    ]

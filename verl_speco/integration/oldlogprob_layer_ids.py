@@ -136,6 +136,51 @@ def validate_tv_accumulation(algorithm, training) -> bool:
     return False
 
 
+def uses_dflash_tv(algorithm, training):
+    prefix = str(algorithm).strip().lower()
+    if prefix not in {"dflash", "dflash2"}:
+        return False
+    if float(_get_nested(training, (f"{prefix}_tv_loss_alpha",)) or 0) > 0:
+        return True
+    if prefix != "dflash2":
+        return False
+    weight = _get_nested(training, ("dflash2_selector_loss_weight",))
+    return (weight is None or float(weight) > 0) and str(
+        _get_nested(training, ("dflash2_selector_loss_type",))
+    ).strip().lower() == "tv"
+
+
+def validate_standalone_dflash(algorithm, training, *, scheduled):
+    """Guard only standalone entry points, before publishing work to consumers."""
+    validate_tv_accumulation(algorithm, training)
+    prefix = str(algorithm).strip().lower()
+    if prefix not in {"dflash", "dflash2"}:
+        return
+    if uses_dflash_tv(algorithm, training) and not is_single_accumulation(
+        training.get("gradient_accumulation_steps")
+    ):
+        raise ValueError("Standalone TV requires gradient_accumulation_steps=1")
+    # Scheduled plans require an optimizer ACK for every consumed batch.
+    # A top-k miss on all ranks has no selector CE supervision to apply.
+    if scheduled and prefix == "dflash2":
+        weight = training.get("dflash2_selector_loss_weight")
+        ce = training.get("dflash2_ce_loss_alpha")
+        if (
+            ce is not None
+            and float(ce) == 0
+            and (weight is None or float(weight) > 0)
+            and str(training.get("dflash2_selector_loss_type") or "ce").strip().lower()
+            == "ce"
+            and not float(training.get("dflash2_tv_loss_alpha") or 0)
+            and not float(training.get("dflash2_lk_loss_alpha") or 0)
+            and str(training.get("dflash2_per_position_loss_weight")).strip().lower()
+            != "vat"
+        ):
+            raise ValueError(
+                "Standalone TQ/reference cannot guarantee an optimizer update for selector CE alone; enable a backbone objective"
+            )
+
+
 def validate_online_accumulation(drafter) -> bool:
     training = _get_nested(drafter, ("training",), {}) or {}
     if str(training.get("mode") or "online").strip().lower() == "collect_only":
@@ -274,10 +319,25 @@ def load_capture_model_config(model_path: Any) -> dict[str, Any] | None:
     return config if isinstance(config, dict) else None
 
 
+def capture_model_configs(drafter):
+    return tuple(
+        cfg
+        for key in ("model_path", "checkpoint_path")
+        if (cfg := load_capture_model_config(_get_nested(drafter, (key,)))) is not None
+    )
+
+
 def collected_target_layer_ids(batch):
     """Old-logprob and vLLM payloads name the same auxiliary layers differently."""
     ids = batch.get("target_layer_ids")
     return batch.get("hidden_layer_ids") if ids is None else ids
+
+
+def _training_layer_ids(training, algorithm):
+    configured = _get_nested(training, (f"{algorithm.lower()}_target_layer_ids",))
+    if algorithm == "DFLASH2" and configured is None:
+        configured = _get_nested(training, ("dflash_target_layer_ids",))
+    return _normalize_layer_ids(configured)
 
 
 def _collected_context_layers(
@@ -295,19 +355,12 @@ def _collected_context_layers(
     # Older payloads lack the actor's capture IDs. Reuse its checkpoint
     # precedence and count defaults without needing the target depth.
     drafter = drafter_cfg or {"speculative_algorithm": algorithm, "training": training}
-    configs = tuple(
-        cfg
-        for key in ("model_path", "checkpoint_path")
-        if (cfg := load_capture_model_config(_get_nested(drafter, (key,)))) is not None
-    )
+    configs = capture_model_configs(drafter)
     for cfg in (drafter, *configs):
         ids = _dflash_target_layer_ids_from_config(cfg, algorithm=algorithm)
         if ids is not None:
             return len(ids)
-    configured = training.get(f"{algorithm.lower()}_target_layer_ids")
-    if algorithm == "DFLASH2" and configured is None:
-        configured = training.get("dflash_target_layer_ids")
-    ids = _normalize_layer_ids(configured)
+    ids = _training_layer_ids(training, algorithm)
     if ids:
         return len(ids)
     return _dflash_num_context_layers(
@@ -349,6 +402,28 @@ def resolve_collected_layout(
                     _get_nested(hf, ("text_config",)) or hf, ("hidden_size",)
                 )
                 backend._collected_target_width = width
+        # Old-logprob capture uses decoder indices. vLLM wire IDs follow a
+        # separate convention and cannot be compared as decoder indices here.
+        if (
+            target_layer_ids is not None
+            and not training.get("collect_hidden_states_from_vllm")
+            and uses_dflash_tv(algorithm, training)
+        ):
+            expected_ids = _normalize_layer_ids(
+                _get_nested(model_config, ("target_layer_ids",))
+            )
+            if not expected_ids:
+                expected_ids = resolve_oldlogprob_aux_layer_ids(
+                    {"speculative_algorithm": algorithm, "training": training}
+                    if not drafter_cfg
+                    else drafter_cfg,
+                    target_num_hidden_layers=None,
+                    model_configs=capture_model_configs(drafter_cfg),
+                )
+            if expected_ids and expected_ids != _normalize_layer_ids(target_layer_ids):
+                raise ValueError(
+                    f"{algorithm} target_layer_ids mismatch: expected {expected_ids}, got {target_layer_ids}"
+                )
         layers = _collected_context_layers(
             algorithm, training, model_config, target_layer_ids, drafter_cfg
         )
@@ -605,6 +680,11 @@ def resolve_oldlogprob_aux_layer_ids(
             )
             if layer_ids is not None:
                 return layer_ids
+        training = _get_nested(drafter_cfg, ("training",)) or {}
+        if uses_dflash_tv(algorithm, training):
+            ids = _training_layer_ids(training, algorithm)
+            if ids:
+                return ids
         if target_num_hidden_layers is None:
             return None
         return _build_dflash_target_layer_ids(
