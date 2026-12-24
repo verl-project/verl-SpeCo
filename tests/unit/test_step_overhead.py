@@ -42,8 +42,8 @@ def _trainer():
         value.mul_(2)
 
     namespace = dict(torch=torch, logging=logging, logger=logging.getLogger("overhead-test"),
-                     Any=Any, Optional=Optional, cast=cast, time=time, device_name="cpu",
-                     dist=SimpleNamespace(all_reduce=reduce))
+                     Any=Any, Optional=Optional, cast=cast, time=time, nullcontext=nullcontext,
+                     device_name="cpu", dist=SimpleNamespace(all_reduce=reduce))
     constants = [n for n in tree.body if isinstance(n, ast.Assign)
                  and any(isinstance(t, ast.Name) and t.id in {"_VAT_METRIC_KEYS", "_OPD_METRIC_KEYS"} for t in n.targets)]
     exec(compile(ast.Module(body=[*constants, cls], type_ignores=[]), str(path), "exec"), namespace)
