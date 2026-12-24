@@ -91,7 +91,8 @@ def test_fallback_and_per_model_options(cls):
         with pytest.raises(ValueError, match="sliding_window"):
             b._build_fallback_config(glm())
     else:
-        assert b._build_fallback_config(glm()).draft_attn == "gqa"
+        with pytest.raises(ValueError, match=b.model_type):
+            b._build_fallback_config(glm())
 
 
 def test_dspark_precedence_and_checkpoint_warning(caplog):

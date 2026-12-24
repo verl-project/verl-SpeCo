@@ -50,13 +50,12 @@ def test_legacy_unknown_falls_back(caplog):
     assert spec.name == "gqa"
     assert spec.config_kwargs == {"num_key_value_heads": 16}
     assert "unknown" in caplog.text
-    assert (
+    with pytest.raises(ValueError, match="one compatible attention type"):
         select(
             layer_types=["linear_attention", "future_attention"], num_key_value_heads=8
-        ).name
-        == "gqa"
-    )
-    assert select(compress_ratios=[0, 128]).name == "gqa"
+        )
+    with pytest.raises(ValueError, match="dsv4"):
+        select(compress_ratios=[0, 128])
 
 
 def test_glm_flash_skips_linear_and_adds_position_encoding(caplog):
@@ -108,7 +107,8 @@ def test_manual_mla_without_mla_layers():
 def test_mla_requires_supported_algorithm(draft):
     with pytest.raises(ValueError, match=draft):
         select("mla", draft, **GLM)
-    assert select("target", draft, **GLM).name == "gqa"
+    with pytest.raises(ValueError, match=draft):
+        select("target", draft, **GLM)
 
 
 @pytest.mark.parametrize("mode", ["gqa", "", "auto", True])
@@ -118,16 +118,21 @@ def test_bad_switch(mode):
 
 
 def test_ambiguous_or_inconsistent_layers():
-    assert (
-        select(**{**GLM, "kv_lora_rank": [None, 512]}, num_key_value_heads=4).name
-        == "gqa"
-    )
-    assert select(**{**GLM, "kv_lora_rank": [256, 512]}).name == "gqa"
-    assert select(num_key_value_heads=8, head_dim=[64, 128]).name == "gqa"
+    with pytest.raises(ValueError, match="candidates=.*gqa.*mla"):
+        select(**{**GLM, "kv_lora_rank": [None, 512]}, num_key_value_heads=4)
+    with pytest.raises(ValueError, match="Inconsistent mla"):
+        select(**{**GLM, "kv_lora_rank": [256, 512]})
+    with pytest.raises(ValueError, match="Inconsistent gqa"):
+        select(num_key_value_heads=8, head_dim=[64, 128])
 
 
-@pytest.mark.parametrize("mode", ["mla", "target"])
-def test_legacy_malformed_mla_uses_defaults(mode):
-    assert select(mode, kv_lora_rank=512).name == ("mla" if mode == "mla" else "gqa")
-    spec = select(mode, **{**GLM, "qk_rope_head_dim": 63})
-    assert spec.name == ("mla" if mode == "mla" else "gqa")
+def test_legacy_manual_malformed_mla_uses_defaults():
+    assert select("mla", kv_lora_rank=512).name == "mla"
+    assert select("mla", **{**GLM, "qk_rope_head_dim": 63}).name == "mla"
+
+
+def test_legacy_target_malformed_mla_reports_error():
+    with pytest.raises(ValueError, match="q_lora_rank"):
+        select("target", kv_lora_rank=512)
+    with pytest.raises(ValueError, match="even"):
+        select("target", **{**GLM, "qk_rope_head_dim": 63})

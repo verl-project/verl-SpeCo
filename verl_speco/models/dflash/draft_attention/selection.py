@@ -73,14 +73,22 @@ def select_draft_attention(
     mla_kv_lora_rank: int | None = None,
     mode: str | None = None,
 ) -> DraftAttentionSpec:
-    """Resolve scratch training. Explicit selection never classifies the target.
+    """Resolve scratch training, optionally inheriting target attention structure.
 
     ``mode`` is the deprecated target_aware_attn spelling. Checkpoint callers
     must use the saved config directly and never run this resolver.
     """
     if draft_model not in _GQA.draft_models:
         raise ValueError(f"Unsupported draft model: {draft_model!r}")
-    if draft_attn is not None:
+    if mla_preset is not None and (
+        draft_attn == "target" or (draft_attn is None and mode == "target")
+    ):
+        raise ValueError(
+            "draft_attn=target inherits target dimensions; use draft_attn=mla for mla_preset"
+        )
+    if draft_attn == "target":
+        spec = _select_target(profile, draft_model=draft_model)
+    elif draft_attn is not None:
         if not isinstance(draft_attn, str) or draft_attn not in {
             k.name for k in ATTENTION_KINDS
         }:
@@ -124,6 +132,50 @@ def select_draft_attention(
     return DraftAttentionSpec(spec.name, kwargs)
 
 
+def _select_target(profile, *, draft_model):
+    if profile is None or not profile.layers:
+        raise ValueError("Empty target attention profile")
+    labels = Counter(layer.base_type for layer in profile.layers)
+    if set(labels) == {"unknown"}:
+        logger.warning("All target attention layers are unknown. Falling back to gqa")
+        return _resolve(_GQA, profile, list(range(len(profile.layers))))
+    candidates = []
+    skipped = []
+    handled = set()
+    for resolver in ATTENTION_KINDS:
+        indices = [
+            i
+            for i, layer in enumerate(profile.layers)
+            if layer.base_type in resolver.target_attention_types
+        ]
+        if not indices:
+            continue
+        handled.update(resolver.target_attention_types)
+        if draft_model not in resolver.draft_models:
+            skipped.append(f"{resolver.name} is unavailable for {draft_model}")
+            continue
+        # Inconsistent or malformed target dimensions must not silently select
+        # a different architecture. Explicit gqa / mla remain available.
+        candidates.append(_resolve(resolver, profile, indices))
+    skipped.extend(
+        f"{label}: no matching type" for label in labels if label not in handled
+    )
+    logger.info(
+        "Draft model=%s target layers=%s candidates=%s skipped=%s",
+        draft_model,
+        dict(labels),
+        [spec.name for spec in candidates],
+        skipped,
+    )
+    if len(candidates) != 1:
+        raise ValueError(
+            f"draft_attn=target requires one compatible attention type for {draft_model}; "
+            f"candidates={[spec.name for spec in candidates]}, skipped={skipped}. "
+            "Set draft_attn=gqa or draft_attn=mla explicitly instead"
+        )
+    return candidates[0]
+
+
 def _select_legacy(profile, *, draft_model, mode):
     if mode not in (None, "target", "mla", "mamba2_block"):
         raise ValueError(
@@ -135,13 +187,11 @@ def _select_legacy(profile, *, draft_model, mode):
         logger.warning(
             "target_aware_attn=%s is deprecated; set draft_attn explicitly", mode
         )
+    if mode == "target":
+        return _select_target(profile, draft_model=draft_model)
     labels = Counter(layer.base_type for layer in profile.layers)
     skipped = []
-    if mode is None or (mode == "target" and set(labels) == {"unknown"}):
-        if mode == "target":
-            logger.warning(
-                "All target attention layers are unknown. Falling back to gqa"
-            )
+    if mode is None:
         spec = _resolve(_GQA, profile, list(range(len(profile.layers))))
     elif mode == "mamba2_block":
         if draft_model not in _MAMBA.draft_models:
@@ -164,37 +214,6 @@ def _select_legacy(profile, *, draft_model, mode):
                 spec = DraftAttentionSpec("mla", dict(MLA_PRESETS["default"]))
         else:
             spec = DraftAttentionSpec("mla", {**_MLA.defaults, "rope_interleave": True})
-    else:
-        candidates = []
-        handled = set()
-        for resolver in ATTENTION_KINDS:
-            indices = [
-                i
-                for i, layer in enumerate(profile.layers)
-                if layer.base_type in resolver.target_attention_types
-            ]
-            if not indices:
-                continue
-            handled.update(resolver.target_attention_types)
-            if draft_model not in resolver.draft_models:
-                skipped.append(f"{resolver.name} is unavailable for {draft_model}")
-                continue
-            try:
-                candidates.append(_resolve(resolver, profile, indices))
-            except ValueError as exc:
-                skipped.append(f"{resolver.name}: {exc}")
-        skipped.extend(
-            f"{label}: no matching type" for label in labels if label not in handled
-        )
-        if len(candidates) != 1:
-            logger.warning(
-                "Legacy target selection is ambiguous or unavailable: %s %s. Falling back to gqa",
-                candidates,
-                skipped,
-            )
-            spec = DraftAttentionSpec("gqa", _GQA.resolve_layer(profile, 0))
-        else:
-            spec = candidates[0]
     logger.info(
         "Draft model=%s mode=%s target layers=%s selected=%s skipped=%s",
         draft_model,

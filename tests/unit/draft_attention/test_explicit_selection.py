@@ -166,7 +166,7 @@ def test_rank_prefix_and_checkpoint_warning(caplog):
     assert "mla_q_lora_rank" in caplog.text and "Ignoring" in caplog.text
 
 
-@pytest.mark.parametrize("kind", ["auto", "target", "", True])
+@pytest.mark.parametrize("kind", ["auto", "", True])
 def test_bad_explicit_choice(kind):
     with pytest.raises(ValueError, match="draft_attn"):
         select_draft_attention(None, draft_model="dspark", draft_attn=kind)

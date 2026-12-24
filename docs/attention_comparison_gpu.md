@@ -50,37 +50,78 @@ Mamba 是 mamba2_block 历史状态分支加块内 GQA。三组现在统一沿�
 
 本地可检查脚本语法、launcher 参数及 Mooncake 配置生成；本机无 GPU/Mooncake 服务，完整在线设备训练尚未实测通过。
 
-## 8B、4 卡推理 + 4 卡训练、5 epoch 综合入口
+## 8B 综合入口：默认两卡推理 + 两卡训练、20000 步
 
 ```bash
 cd /model/ljh/attention-affinity/verl-SpeCo
-MODEL_PATH=/nas/disk1/model_inference/Qwen3-8B EPOCHS=5 \
+MODEL_PATH=/nas/disk1/model_inference/Qwen3-8B MAX_STEPS=20000 \
 nohup bash examples/attention_comparison/run_qwen3_8b_4plus4.sh \
   > examples/attention_comparison/run_qwen3_8b_4plus4.log 2>&1 &
 ```
 
-脚本统计原 JSONL 的非空行数 N，按 `MAX_STEPS=ceil(N * EPOCHS / global_batch)`
-换算训练预算；当前 global_batch=4×2=8，EPOCHS 默认 5。三组使用相同的预算，
-不复制数据文件，不修改 Producer、launcher 或 trainer。原数据循环按需重新
-遍历并按原规则洗牌。过滤、请求失败、packing 等会影响真实输入遍历量，因此
-EPOCHS 表示按原始数据量折算的名义轮数，并非严格的输入遍历次数。
-旧终端里的 MAX_STEPS 会被计算结果覆盖。单组入口仍使用原 step 模式。
+8B 综合脚本默认每组训练 20000 步，使用 `MAX_STEPS` 覆盖。不再按 EPOCHS
+换算，不生成额外数据文件。三组沿用原数据循环、过滤和洗牌规则。
 
-推理 GPU 0–3、TP=4；训练 GPU 4–7、每卡 batch=2；packing=true、anchors=512。
-抓层按实际模型深度生成。启动时输出原始样本数、全局 batch 和最终 step 数。
+脚本保留历史文件名 `run_qwen3_8b_4plus4.sh`，现在默认推理 GPU 4、5，
+各一个 TP=1 的完整 teacher（HTTP 8100、8101）；训练 GPU 6、7，
+每卡 batch=2、全局 batch=4；packing=true、anchors=512。
+支持用 `VLLM_DEVICES`、`VLLM_TP`、`TRAIN_DEVICES`、`TRAIN_GPUS` 覆盖；
+如需原 4+4 配置，显式设置 `VLLM_DEVICES=0,1,2,3 VLLM_TP=4 TRAIN_DEVICES=4,5,6,7 TRAIN_GPUS=4`。
+两个 TP1 teacher 默认全局请求并发=2、每服务并发=1，训练端同时配置两个地址。
+抓层按实际模型深度生成。启动时输出实验组、全局 batch 和最终 step 数。
 训练日志依然显示 step，训练达到该 step 数后执行最终保存。
 综合入口强制 `SAVE_INTERVAL_STEPS=0`、`SAVE_FINAL_CHECKPOINT=true`，
 即每组仅训练结束时保存一次，中途不保存。
 
-综合入口默认 pending=12、low=8、high=12、vLLM 请求并发=1、输入队列=8、
+综合入口默认 pending=12、low=8、high=12、vLLM 请求并发等于服务数、输入队列=8、
 发布队列=2，隐藏状态 Mooncake 内存段为每客户端 16 GiB。这是已验证配置的
 容量绕过方案，未修复 Mooncake 自动淘汰未消费数据的生命周期缺口。
 端口仍为 HTTP 8100、Mooncake RPC 51051。输出目录默认
 `/model/ljh/speco_experiments/qwen3_8b_时间戳/`，各组日志在其 `logs/` 中。
 
 `run_qwen3_8b_4plus4.sh` 是完整独立入口，不调用 32B 脚本。已有运行环境
-只需同步这个入口文件；它仍复用仓库现有的教师启动脚本、三组训练入口和
-Mooncake 环境配置。
+只需同步这个入口文件；它直接复用仓库原有 teacher 和 standalone 训练脚本，
+使用与三组包装脚本一致的结构选择。Mooncake 模式继续读取 Mooncake 环境配置。
+
+综合入口支持 `TRANSFER_BACKEND=mooncake|file`，默认保留 `mooncake`。
+`file` 模式不启动 Mooncake master，也不要求存在该命令；teacher 使用
+`ExampleHiddenStatesConnector`，隐藏状态放在本次输出目录的
+`teacher_hidden_states/service-0/`、`service-1/`（每服务独立目录），训练端使用同机共享文件和 TQ SimpleStorage。
+文件传输仍是在线 standalone 训练，不修改 Python 框架。输出目录应位于本地 SSD，
+并保持对所有训练进程可见；脚本不会自动清空隐藏状态目录。
+
+跳过 baseline、用文件传输分别训练 MLA 和 Mamba 20000 步：
+
+```bash
+cd /model/ljh/attention-affinity/verl-SpeCo
+MODEL_PATH=/nas/disk1/model_inference/Qwen3-8B \
+TRAIN_FILE=/nas/disk6/xyr/speco_paper/data/opb-cmb_zh-mix-qwen3-8b.jsonl \
+TRANSFER_BACKEND=file RUN_KINDS="mla mamba" MAX_STEPS=20000 \
+MEMORY_SAMPLE_INTERVAL=1 \
+nohup bash examples/attention_comparison/run_qwen3_8b_4plus4.sh \
+  > examples/attention_comparison/run_qwen3_8b_file_mla_mamba.log 2>&1 &
+```
+
+两种模式保持相同训练参数、最终保存和显存采样。文件模式启动输出必须包含
+`Transfer: backend=file hidden_states=file TQ=SimpleStorage`。由于后端影响吞吐，
+正式性能比较需让三组使用同一种传输模式。本地只验证脚本语法和配置分支，
+文件模式的 GPU 在线长训仍需在运行设备验证。
+
+8B 综合入口强制导出 `MC_TCP_ENABLE_CONNECTION_POOL=0`，让新启动的教师和
+本地训练进程继承，避免跨实验复用 TCP 连接池。此为连接生命周期问题的绕过
+验证配置，未修改框架或 Mooncake 实现；设备上的实际效果仍需运行验证。
+默认 `RUN_KINDS="baseline mla mamba"`。要跳过已完成的 baseline，使用：
+
+```bash
+MODEL_PATH=/nas/disk1/model_inference/Qwen3-8B \
+RUN_KINDS="mla mamba" MAX_STEPS=20000 MEMORY_SAMPLE_INTERVAL=1 \
+nohup bash examples/attention_comparison/run_qwen3_8b_4plus4.sh \
+  > examples/attention_comparison/run_qwen3_8b_mla_mamba.log 2>&1 &
+```
+
+也支持 `RUN_KINDS=mla,mamba`；按给定顺序执行。空列表、未知或重复名称会在
+服务启动前报错。每组单独训练 20000 步并仅在结束时保存，显存采样仅为选中组
+生成对应文件。默认创建新输出目录，不影响已有 baseline checkpoint 和日志。
 
 8B 入口还内嵌 nvidia-smi 显存采样器，默认每秒一次，每组分别生成教师和训练
 CSV：`logs/memory_<baseline|mla|mamba>_<teacher|training>.csv`。启动前检查

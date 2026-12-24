@@ -484,7 +484,8 @@ actor_rollout_ref:
         dflash_front_position_count: 0
         dflash_hard_sample_ratio: 0.0
         dflash_hidden_size: null
-        # From scratch only. Explicit draft choice, independent of target type.
+        # From scratch only. target inherits compatible target attention structure.
+        # Explicit gqa / mla choices are independent of target attention type.
         # null defaults to GQA. Algorithm prefix overrides shared dflash values.
         # MLA training: DFlash / DSpark. mamba2_block: DSpark standalone only.
         dflash_draft_attn: null

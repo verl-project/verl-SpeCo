@@ -106,7 +106,7 @@ DSPARK_SAMPLED_CE_NEGATIVES=${DSPARK_SAMPLED_CE_NEGATIVES:-0}
 DSPARK_LOSS_DECAY_GAMMA=${DSPARK_LOSS_DECAY_GAMMA:-4}
 DSPARK_NUM_TARGET_LAYERS=${DSPARK_NUM_TARGET_LAYERS:-5}
 DSPARK_NUM_HIDDEN_LAYERS=${DSPARK_NUM_HIDDEN_LAYERS:-5}
-# User-selected draft structure, independent of the target model family.
+# target inherits compatible target attention; explicit kinds select freely.
 # Existing checkpoints keep their saved attention and ranks.
 DSPARK_DRAFT_ATTN=${DSPARK_DRAFT_ATTN:-null}
 DSPARK_MLA_PRESET=${DSPARK_MLA_PRESET:-null}

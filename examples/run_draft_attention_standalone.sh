@@ -11,7 +11,8 @@ case "$algorithm" in
     *) echo 'DRAFT_ALGORITHM must be dflash or dspark' >&2; exit 2 ;;
 esac
 attention=${DRAFT_ATTN:-gqa}
-preset=${MLA_PRESET:-default}
+# Leave preset unset for target inheritance; explicit mla defaults internally.
+preset=${MLA_PRESET:-null}
 q_rank=${MLA_Q_LORA_RANK:-null}
 kv_rank=${MLA_KV_LORA_RANK:-null}
 training=actor_rollout_ref.rollout.drafter.training

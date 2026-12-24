@@ -83,7 +83,7 @@ Gloo 启动两个独立 CPU 进程，分别测试 DFlash/DSpark × FP32/BF16 aut
 - 将模型和 AdamW 恢复进新的 DDP 实例，第 6 步与连续训练的参数及 AdamW 步数、动量逐字节一致。
 - 教师权重摘要保持不变，教师无梯度。
 
-结果含各 rank 的六步损失及初末权重摘要，保存于[JSON 结果](experiments/target_init_cpu_gloo/summary.json)。测试中的训练恢复使用 torch.save/torch.load 模拟完整状态恢复，未调用生产 DCP 存储接口。
+初版结果含各 rank 的六步损失及初末权重摘要，保存于[JSON 结果](experiments/target_init_cpu_gloo/summary.json)。初版使用 torch.save/torch.load 恢复状态；后续双进程测试已改为调用 DrafterBaseTrainer 的生产 DCP 优化器保存、加载接口，在全新模型和空优化器中恢复 AdamW 及调度器状态。模型权重另存为 PyTorch 文件，草稿权重另经 save_pretrained 和正式后端重载。最新运行见[双进程 DCP 测试报告](target_init_cpu_gloo_dcp_validation.md)。
 
 仓库根目录运行以下命令。需要预先安装测试依赖，并将本仓库和上游 verl 放入 PYTHONPATH。上游源码可通过 VERL_SPECO_UPSTREAM_ROOT 指定。
 

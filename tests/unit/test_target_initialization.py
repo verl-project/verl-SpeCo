@@ -251,6 +251,9 @@ def update(model, optimizer, batch, seed, bf16):
 
 
 def gloo_worker(rank, port, results, raw_cfg, bf16, directory):
+    from test_cotrain_gloo_lifecycle import _optimizer_trainer
+    from verl_speco.trainer.base_trainer import DrafterBaseTrainer
+
     torch.set_num_threads(1)
     cfg = OmegaConf.create(raw_cfg)
     with gloo_process_group(rank, f"tcp://127.0.0.1:{port}", timeout=120):
@@ -300,31 +303,44 @@ def gloo_worker(rank, port, results, raw_cfg, bf16, directory):
             dist.all_gather_object(checksums, saved_sha)
             assert checksums[0] == checksums[1]
             checkpoint = Path(directory) / "resume.pt"
+            dcp_path = Path(directory) / "optimizer_dcp"
+            harness = _optimizer_trainer(model, optimizer, dist.group.WORLD, rank)
+            harness._get_sp_world_size = lambda: 1
+            harness.lr_scheduler = scheduler
+            manifest = DrafterBaseTrainer._save_optimizer_checkpoint(harness, str(dcp_path))
             if rank == 0:
+                (dcp_path / "metadata.json").write_text(
+                    json.dumps({"step": 5, "complete": True, "optimizer": manifest})
+                )
                 torch.save(
                     {
                         "model": model.module.state_dict(),
-                        "optimizer": optimizer.state_dict(),
-                        "scheduler": scheduler.state_dict(),
                     },
                     checkpoint,
                 )
                 model.module.draft_model.save_pretrained(Path(directory) / "draft")
             dist.barrier()
             state = torch.load(checkpoint, weights_only=True)
-            restored = deepcopy(model.module)
+            restored = backend.build_model()[0]
             restored.load_state_dict(state["model"])
+            restored = torch.nn.parallel.DistributedDataParallel(restored)
             restored_optimizer = backend.setup_optimizer(restored, training)
-            restored_optimizer.load_state_dict(state["optimizer"])
+            assert not restored_optimizer.state
+            restored_harness = _optimizer_trainer(
+                restored, restored_optimizer, dist.group.WORLD, rank
+            )
+            restored_harness._get_sp_world_size = lambda: 1
+            restored_state = DrafterBaseTrainer._load_optimizer_checkpoint(
+                restored_harness, str(dcp_path), {"optimizer": manifest}
+            )
             restored_scheduler = backend.setup_scheduler(restored_optimizer, training)
-            restored_scheduler.load_state_dict(state["scheduler"])
+            restored_scheduler.load_state_dict(restored_state["lr_scheduler"])
             for group, lr in zip(
                 restored_optimizer.param_groups,
                 restored_scheduler.get_last_lr(),
                 strict=True,
             ):
                 group["lr"] = lr
-            restored = torch.nn.parallel.DistributedDataParallel(restored)
             losses.append(update(model, optimizer, batch, 500 + rank, bf16))
             scheduler.step()
             update(restored, restored_optimizer, batch, 500 + rank, bf16)
@@ -364,6 +380,7 @@ def gloo_worker(rank, port, results, raw_cfg, bf16, directory):
                         "ddp_reference_equal": True,
                         "learning_rates": scheduler.get_last_lr(),
                         "lr_scale": scale,
+                        "production_dcp_resume": True,
                     },
                 )
             )

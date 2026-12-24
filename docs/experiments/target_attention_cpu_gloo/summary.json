@@ -1,0 +1,261 @@
+{
+  "environment": {
+    "platform": "Windows",
+    "python": "3.11.9",
+    "torch": "2.12.0+cpu",
+    "transformers": "5.12.1",
+    "cuda_available": false,
+    "cuda_device_count": 0,
+    "gloo_available": true
+  },
+  "distributed_cases": [
+    {
+      "world_size": 2,
+      "steps": 3,
+      "rank_override": false,
+      "rows": [
+        [
+          0,
+          {
+            "family": "qwen3",
+            "teacher_class": "Qwen3ForCausalLM",
+            "attention": "gqa",
+            "dimensions": {
+              "num_key_value_heads": 1,
+              "head_dim": 16
+            },
+            "losses": [
+              0.838689923286438,
+              0.9242621660232544,
+              0.8878482580184937
+            ],
+            "initial_sha256": "abb67ab68378f289e5d2169c99d8b4cde59cb0989be8756bc43a6f5c0499ad96",
+            "final_sha256": "72764946e6ec0d58bef271e04fb148869ffa4b6f94e8a1b58dd6f59bb1b2ae0e",
+            "ddp_reference_gradient_max_error": 0.0,
+            "ddp_reference_parameter_max_error": 0.0,
+            "checkpoint_reload_exact": true,
+            "logits_reload_max_error": 0.0,
+            "teacher_unchanged": true
+          }
+        ],
+        [
+          1,
+          {
+            "family": "qwen3",
+            "teacher_class": "Qwen3ForCausalLM",
+            "attention": "gqa",
+            "dimensions": {
+              "num_key_value_heads": 1,
+              "head_dim": 16
+            },
+            "losses": [
+              0.8485268950462341,
+              0.7626838684082031,
+              0.736420750617981
+            ],
+            "initial_sha256": "abb67ab68378f289e5d2169c99d8b4cde59cb0989be8756bc43a6f5c0499ad96",
+            "final_sha256": "72764946e6ec0d58bef271e04fb148869ffa4b6f94e8a1b58dd6f59bb1b2ae0e",
+            "ddp_reference_gradient_max_error": 0.0,
+            "ddp_reference_parameter_max_error": 0.0,
+            "checkpoint_reload_exact": true,
+            "logits_reload_max_error": 0.0,
+            "teacher_unchanged": true
+          }
+        ]
+      ]
+    },
+    {
+      "world_size": 2,
+      "steps": 3,
+      "rank_override": false,
+      "rows": [
+        [
+          0,
+          {
+            "family": "deepseek_v3",
+            "teacher_class": "DeepseekV3ForCausalLM",
+            "attention": "mla",
+            "dimensions": {
+              "q_lora_rank": 1536,
+              "kv_lora_rank": 512,
+              "qk_nope_head_dim": 128,
+              "qk_rope_head_dim": 64,
+              "v_head_dim": 128
+            },
+            "losses": [
+              0.8626903295516968,
+              0.7929134368896484,
+              0.7517040967941284
+            ],
+            "initial_sha256": "55f2bc2c3b2992c45af68b0653ce764942d0e87b627c77ee3b193e47a7d379d9",
+            "final_sha256": "9815769f81981349ca301f7da790c05f6dff36bd7df4ec0b1460f022ada753b0",
+            "ddp_reference_gradient_max_error": 0.0,
+            "ddp_reference_parameter_max_error": 0.0,
+            "checkpoint_reload_exact": true,
+            "logits_reload_max_error": 0.0,
+            "teacher_unchanged": true
+          }
+        ],
+        [
+          1,
+          {
+            "family": "deepseek_v3",
+            "teacher_class": "DeepseekV3ForCausalLM",
+            "attention": "mla",
+            "dimensions": {
+              "q_lora_rank": 1536,
+              "kv_lora_rank": 512,
+              "qk_nope_head_dim": 128,
+              "qk_rope_head_dim": 64,
+              "v_head_dim": 128
+            },
+            "losses": [
+              0.8541387319564819,
+              0.8084090948104858,
+              0.8426389694213867
+            ],
+            "initial_sha256": "55f2bc2c3b2992c45af68b0653ce764942d0e87b627c77ee3b193e47a7d379d9",
+            "final_sha256": "9815769f81981349ca301f7da790c05f6dff36bd7df4ec0b1460f022ada753b0",
+            "ddp_reference_gradient_max_error": 0.0,
+            "ddp_reference_parameter_max_error": 0.0,
+            "checkpoint_reload_exact": true,
+            "logits_reload_max_error": 0.0,
+            "teacher_unchanged": true
+          }
+        ]
+      ]
+    },
+    {
+      "world_size": 2,
+      "steps": 3,
+      "rank_override": false,
+      "rows": [
+        [
+          0,
+          {
+            "family": "glm5",
+            "teacher_class": "GlmMoeDsaForCausalLM",
+            "attention": "mla",
+            "dimensions": {
+              "q_lora_rank": 2048,
+              "kv_lora_rank": 512,
+              "qk_nope_head_dim": 192,
+              "qk_rope_head_dim": 64,
+              "v_head_dim": 256
+            },
+            "losses": [
+              0.8779087066650391,
+              0.8708388805389404,
+              0.8145884871482849
+            ],
+            "initial_sha256": "99ea7a362e0695416c97596a402e87f6236d693e1ea5a355e576519d9c000c6d",
+            "final_sha256": "842a71c32f14d5cb3b9418bf61b49f4b34939cea2a34aca05016b51d03cef9c9",
+            "ddp_reference_gradient_max_error": 0.0,
+            "ddp_reference_parameter_max_error": 0.0,
+            "checkpoint_reload_exact": true,
+            "logits_reload_max_error": 0.0,
+            "teacher_unchanged": true
+          }
+        ],
+        [
+          1,
+          {
+            "family": "glm5",
+            "teacher_class": "GlmMoeDsaForCausalLM",
+            "attention": "mla",
+            "dimensions": {
+              "q_lora_rank": 2048,
+              "kv_lora_rank": 512,
+              "qk_nope_head_dim": 192,
+              "qk_rope_head_dim": 64,
+              "v_head_dim": 256
+            },
+            "losses": [
+              0.8555716276168823,
+              0.8813454508781433,
+              0.8154189586639404
+            ],
+            "initial_sha256": "99ea7a362e0695416c97596a402e87f6236d693e1ea5a355e576519d9c000c6d",
+            "final_sha256": "842a71c32f14d5cb3b9418bf61b49f4b34939cea2a34aca05016b51d03cef9c9",
+            "ddp_reference_gradient_max_error": 0.0,
+            "ddp_reference_parameter_max_error": 0.0,
+            "checkpoint_reload_exact": true,
+            "logits_reload_max_error": 0.0,
+            "teacher_unchanged": true
+          }
+        ]
+      ]
+    },
+    {
+      "world_size": 2,
+      "steps": 3,
+      "rank_override": true,
+      "rows": [
+        [
+          0,
+          {
+            "family": "glm5",
+            "teacher_class": "GlmMoeDsaForCausalLM",
+            "attention": "mla",
+            "dimensions": {
+              "q_lora_rank": 12,
+              "kv_lora_rank": 6,
+              "qk_nope_head_dim": 192,
+              "qk_rope_head_dim": 64,
+              "v_head_dim": 256
+            },
+            "losses": [
+              0.8354902863502502,
+              0.6376583576202393,
+              0.8140726089477539
+            ],
+            "initial_sha256": "6c6cbab48f5647f4f3351853969dfee7d1f09d8d82d97292de9da23bf40bb7d0",
+            "final_sha256": "82d1631ac5288205ea533af7e3814abd4deea3a14d914a664feca8c54a64c39e",
+            "ddp_reference_gradient_max_error": 0.0,
+            "ddp_reference_parameter_max_error": 0.0,
+            "checkpoint_reload_exact": true,
+            "logits_reload_max_error": 0.0,
+            "teacher_unchanged": true
+          }
+        ],
+        [
+          1,
+          {
+            "family": "glm5",
+            "teacher_class": "GlmMoeDsaForCausalLM",
+            "attention": "mla",
+            "dimensions": {
+              "q_lora_rank": 12,
+              "kv_lora_rank": 6,
+              "qk_nope_head_dim": 192,
+              "qk_rope_head_dim": 64,
+              "v_head_dim": 256
+            },
+            "losses": [
+              0.9190906286239624,
+              0.701077938079834,
+              0.787004828453064
+            ],
+            "initial_sha256": "6c6cbab48f5647f4f3351853969dfee7d1f09d8d82d97292de9da23bf40bb7d0",
+            "final_sha256": "82d1631ac5288205ea533af7e3814abd4deea3a14d914a664feca8c54a64c39e",
+            "ddp_reference_gradient_max_error": 0.0,
+            "ddp_reference_parameter_max_error": 0.0,
+            "checkpoint_reload_exact": true,
+            "logits_reload_max_error": 0.0,
+            "teacher_unchanged": true
+          }
+        ]
+      ]
+    }
+  ],
+  "distributed_tests": {
+    "passed": 4,
+    "duration_seconds": 48.64
+  },
+  "regression_tests": {
+    "passed": 227,
+    "skipped": 2,
+    "duration_seconds": 20.3
+  },
+  "scope": "Random local reduced teacher models, real CPU forward and DSpark training, not pretrained full models or vLLM inference"
+}

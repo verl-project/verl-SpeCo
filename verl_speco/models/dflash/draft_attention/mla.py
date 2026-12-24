@@ -270,6 +270,24 @@ class DFlashMLAAttention(nn.Module):
                     "DFlash MLA attention received both block_mask and "
                     "dense_attention_mask"
                 )
+            kernel_kwargs = {}
+            if (
+                q.device.type == "cuda"
+                and q.dtype == torch.float32
+                and self.qk_head_dim > 128
+            ):
+                # Wide FP32 heads can exceed Blackwell's per-block shared
+                # memory limit with the default tiles (192-dim: 144 KiB).
+                # Bound both forward and backward tiles; BF16 is unchanged.
+                kernel_kwargs["kernel_options"] = {
+                    "BLOCK_M": 32,
+                    "BLOCK_N": 32,
+                    "BLOCK_M1": 16,
+                    "BLOCK_N1": 16,
+                    "BLOCK_M2": 16,
+                    "BLOCK_N2": 16,
+                    "num_stages": 1,
+                }
             attn_output = compile_friendly_flex_attention(
                 q,
                 k.contiguous(),
@@ -277,6 +295,7 @@ class DFlashMLAAttention(nn.Module):
                 block_mask=block_mask,
                 enable_gqa=False,
                 scale=self.scaling,
+                **kernel_kwargs,
             )
         else:
             attn_output = F.scaled_dot_product_attention(

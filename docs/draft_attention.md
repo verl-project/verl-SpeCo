@@ -2,15 +2,14 @@
 
 ## 从零训练
 
-在 `actor_rollout_ref.rollout.drafter.training` 下显式选择，与主模型的 Attention 类型无关。缺省使用 GQA。
+在 `actor_rollout_ref.rollout.drafter.training` 下选择。`target` 继承主模型的兼容 Attention 结构，也可显式指定与主模型不同的结构。缺省使用 GQA。
 
 ```yaml
 actor_rollout_ref:
   rollout:
     drafter:
       training:
-        dspark_draft_attn: mla
-        dspark_mla_preset: glm5
+        dspark_draft_attn: target
         dspark_mla_q_lora_rank: 1024
         dspark_mla_kv_lora_rank: 256
 ```
@@ -18,6 +17,7 @@ actor_rollout_ref:
 | 取值 | 行为 |
 | --- | --- |
 | `null` 或不填 | 默认 GQA。算法专用字段为空时读取共享 `dflash_draft_attn` |
+| `target` | 扫描主模型逐层配置，继承唯一兼容结构及维度。全部未知时警告并用 GQA，已识别却无候选、多候选或同类维度冲突时明确报错 |
 | `gqa` | 四种算法均支持，读取旧 GQA 标量维度，可用 `*_num_key_value_heads` 调整 KV 头数 |
 | `mla` | DFlash、DSpark 共用 SpeCo 自研 MLA，不扫描主模型的层标签 |
 | `mamba2_block` | 保留 DSpark 独立训练实验路径 |
@@ -29,9 +29,13 @@ DFlash、DFlash2、DSpark、Domino 分别使用 `dflash_`、`dflash2_`、`dspark
 | `default` 或不填 | 1536 | 512 | 128 | 64 | 128 |
 | `glm5` | 2048 | 512 | 192 | 64 | 256 |
 
-`*_mla_q_lora_rank` 和 `*_mla_kv_lora_rank` 可独立覆盖，须为正整数。预设不绑定主模型。GQA 不读取 MLA 参数。解析日志记录最终维度及字段来源。
+`*_mla_q_lora_rank` 和 `*_mla_kv_lora_rank` 可独立覆盖，须为正整数。显式 MLA 使用草稿预设，`target` 先继承主模型维度再应用 Rank 覆盖。`target` 不接受 `*_mla_preset`，使用预设时显式选择 `mla`。GQA 不读取 MLA Rank 参数。解析日志记录最终维度及字段来源。
 
-旧 `*_target_aware_attn` 仍可读取并提示迁移。`target` 只能唯一匹配时才沿用旧结果，其他情况警告并回退 GQA。旧 `mla` 无法读取一致的主模型维度时使用通用预设。新字段优先并跳过旧匹配。
+Qwen3 等 GQA 主模型继承 KV 头数和头维度。DeepSeek-V3、GLM-5 系继承 Q/KV Rank、NoPE/RoPE/V 头维度和 RoPE 参数，草稿使用稠密 MLA，不带入稀疏索引。GLM-5.3-Flash 混合配置跳过线性层，仅继承 MLA，主模型 RoPE 为 0 时草稿补 64 维。DSV4 暂无通用亲和类型，`target` 报错，可显式选 GQA 或使用独立 DSV4-DSpark 路径。
+
+结构继承不复制主模型权重，不改变 SpeCo 自研 MLA 实现。可选权重初始化由独立的 `target_init` 控制。
+
+旧 `*_target_aware_attn` 仍可读取并提示迁移。旧 `target` 与正式 `*_draft_attn=target` 执行相同规则，不再对匹配失败静默回退。旧 `mla` 无法读取一致的主模型维度时使用通用预设。新字段优先，显式 `gqa` / `mla` 跳过主模型匹配。
 
 如果初始草稿目录已有 `config.json`，训练后端沿用其中的结构，并对忽略的结构开关给出警告。改变训练开关不会转换已有权重。
 
@@ -40,6 +44,10 @@ DFlash、DFlash2、DSpark、Domino 分别使用 `dflash_`、`dflash2_`、`dspark
 ```bash
 DRAFT_ALGORITHM=dflash DRAFT_ATTN=mla MLA_PRESET=default \
 MLA_Q_LORA_RANK=1024 MLA_KV_LORA_RANK=256 \
+bash examples/run_draft_attention_standalone.sh
+
+# 主模型结构继承，不设置 MLA_PRESET
+DRAFT_ALGORITHM=dspark DRAFT_ATTN=target \
 bash examples/run_draft_attention_standalone.sh
 ```
 
@@ -76,6 +84,10 @@ python -m verl_speco.tools.estimate_draft_kv /path/to/draft/config.json --contex
 P1.7 的本地测试范围与运行命令见 [CPU 验证说明](p17_cpu_validation.md)。
 
 v1.5 新接口、两种算法的真实短训及分布式结果见 [P0/P1 验证](p01_attention_training.md)。本地验证工具为 `python -m tools.validate_draft_attention_training --out <新目录>`，生成 checkpoint、优化器状态、逐 token logits 和权重摘要。无需下载主模型或安装推理引擎。
+
+v1.6 的 `target` 继承、真实小型教师与双进程 Gloo 实训见[主模型结构继承验证](target_attention_cpu_gloo_validation.md)。
+
+两卡 Blackwell 上的官方 Qwen3-8B、GLM-5.3 和 DeepSeek-V4 配置检查、BF16/NCCL 训练及 CUDA 算子补测见[GPU 验证记录](target_attention_gpu_validation.md)。原始配置模拟训练与真实 vLLM 推理分别验收。
 
 GPU 实验性补丁、限制和应用方法见 [GPU 适配说明](../tools/vllm_glm5_dspark/README.md)。CPU 的 DSparkMLAReference 仅作数值参考，不用于生产推理。
 

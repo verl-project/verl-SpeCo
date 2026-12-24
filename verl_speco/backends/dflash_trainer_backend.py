@@ -1406,7 +1406,7 @@ class DFlashTrainerBackend:
         mode = self._read_draft_option(training_cfg, "target_aware_attn")
         window = self._read_draft_option(training_cfg, "sliding_window")
         text = getattr(target_hf_config, "text_config", None) or target_hf_config
-        # Only deprecated target matching scans the target's layer labels.
+        # Target affinity scans all layers; explicit kinds use scalar dimensions.
         # Explicit MLA uses its own preset, including its own rotary width.
         dimensions = {
             "num_hidden_layers": 1,
@@ -1421,7 +1421,9 @@ class DFlashTrainerBackend:
         if kv_override is not None and explicit != "mla":
             dimensions["num_key_value_heads"] = kv_override
         profile = inspect_target_attention(dimensions)
-        if explicit is None and mode is not None:
+        if explicit == "target" or (explicit is None and mode == "target"):
+            profile = inspect_target_attention(text)
+        elif explicit is None and mode is not None:
             try:
                 profile = inspect_target_attention(text)
             except ValueError as exc:
