@@ -368,15 +368,15 @@ def build_drafter_optimizer(drafter_model: Module, drafter_train_config) -> Opti
             weight_decay=weight_decay,
         )
 
-    if optimizer_name == "muon":
+    if optimizer_name in ("muon", "flex_muon"):
         if not _muon_kernel_available():  # pragma: no cover - torch version
             raise RuntimeError(
-                "optimizer=muon requires a torch build with the Muon kernel "
+                f"optimizer={optimizer_name} requires a torch build with the Muon kernel "
                 "(torch.optim._muon, added in torch>=2.9)."
             )
         if _is_fsdp1_wrapped(drafter_model):
             raise ValueError(
-                "optimizer=muon is not supported with FSDP1: FSDP1 shards "
+                f"optimizer={optimizer_name} is not supported with FSDP1: FSDP1 shards "
                 "parameters to 1D (even with use_orig_params=true), so the "
                 "Muon/AdamW split cannot identify the hidden matrices. Use the "
                 "fsdp2 or ddp strategy, or keep optimizer=adamw."
@@ -387,6 +387,14 @@ def build_drafter_optimizer(drafter_model: Module, drafter_train_config) -> Opti
                 drafter_train_config, "muon_adamw_name_hints", None
             ),
         )
+        optimizer_cls = MuonAdamW
+        options = {}
+        if optimizer_name == "flex_muon":
+            from .flex_muon import FlexMuon
+
+            optimizer_cls = FlexMuon
+            options["config"] = drafter_train_config.get("flex_muon") or {}
+            muon_params, adamw_params = FlexMuon.partition(muon_params, adamw_params, options["config"])
         if not muon_params and not adamw_params:
             raise ValueError("No trainable parameters found to optimize.")
         muon_lr = _config_value(drafter_train_config, "muon_lr", None)
@@ -398,7 +406,7 @@ def build_drafter_optimizer(drafter_model: Module, drafter_train_config) -> Opti
             len(muon_params),
             len(adamw_params),
         )
-        return MuonAdamW(
+        return optimizer_cls(
             [param for _, param in muon_params],
             [param for _, param in adamw_params],
             lr=lr,
@@ -414,6 +422,7 @@ def build_drafter_optimizer(drafter_model: Module, drafter_train_config) -> Opti
             muon_adjust_lr_fn=drafter_train_config.get(
                 "muon_adjust_lr_fn", "match_rms_adamw"
             ),
+            **options,
         )
 
     raise ValueError(f"Unsupported optimizer: {optimizer_name!r}")
