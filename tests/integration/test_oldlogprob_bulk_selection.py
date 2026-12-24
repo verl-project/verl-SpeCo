@@ -61,16 +61,18 @@ def selection_env(monkeypatch):
 
 
 class CudaControl:
+    device_type = "cuda"
+
     def __init__(self, value, copies):
         self.value, self.copies = value, copies
-        self.device = SimpleNamespace(type="cuda")
+        self.device = SimpleNamespace(type=self.device_type)
         self.shape = value.shape
 
     def bool(self):
-        return CudaControl(self.value.bool(), self.copies)
+        return type(self)(self.value.bool(), self.copies)
 
     def long(self):
-        return CudaControl(self.value.long(), self.copies)
+        return type(self)(self.value.long(), self.copies)
 
     def detach(self):
         return self
@@ -82,6 +84,13 @@ class CudaControl:
 
     def __getitem__(self, index):
         raise AssertionError("CUDA control values must be read in bulk")
+
+
+class NpuControl(CudaControl):
+    device_type = "npu"
+
+    def __getitem__(self, index):
+        raise AssertionError("NPU control values must be read in bulk")
 
 
 def data(empty=False):
@@ -251,6 +260,92 @@ def test_real_cuda_controls_match_cpu_reference(selection_env, monkeypatch):
         assert context[name] == expected
     wire = runtime._timing_tensor_from_context(context, torch.device("cuda"))
     assert runtime.decode_oldlogprob_timing(wire.sum(dim=0))["bulk_host_contexts"] == 1
+
+
+def test_fake_npu_controls_match_reference_without_scalar_reads(selection_env):
+    offsets, positions, mask, collect = data()
+    copies = []
+    batch = {
+        "input_ids": SimpleNamespace(
+            offsets=lambda: NpuControl(offsets, copies),
+            values=lambda: torch.zeros(14),
+        ),
+        runtime.OLD_LOGPROB_COLLECT_MASK_KEY: NpuControl(collect, copies),
+        runtime.OLD_LOGPROB_HIDDEN_POSITIONS_KEY: NpuControl(positions, copies),
+        runtime.OLD_LOGPROB_HIDDEN_POSITION_MASK_KEY: NpuControl(mask, copies),
+    }
+    context = runtime._build_selection_context(
+        SimpleNamespace(use_ulysses_sp=False), {}, batch
+    )
+    for name, expected in reference(offsets, positions, mask, collect, 1, 0).items():
+        assert context[name] == expected, name
+    assert len(copies) == 4
+    assert context["cuda_capture"] is True
+    assert context["timing_us"]["bulk_host_contexts"] == 1
+    timing = runtime._timing_tensor_from_context(context, torch.device("cpu"))
+    assert timing.shape == (5, 9)
+    assert runtime.decode_oldlogprob_timing(timing.sum(dim=0))["bulk_host_contexts"] == 1
+
+
+@pytest.mark.parametrize("field", ["collect", "positions", "mask", "offsets"])
+def test_mixed_npu_control_device_uses_bulk_host(selection_env, field):
+    offsets, positions, mask, collect = data()
+    copies = []
+    values = {
+        "collect": collect,
+        "positions": positions,
+        "mask": mask,
+        "offsets": offsets,
+    }
+    values[field] = NpuControl(values[field], copies)
+    batch = {
+        "input_ids": SimpleNamespace(
+            offsets=lambda: values["offsets"], values=lambda: torch.zeros(14)
+        ),
+        runtime.OLD_LOGPROB_COLLECT_MASK_KEY: values["collect"],
+        runtime.OLD_LOGPROB_HIDDEN_POSITIONS_KEY: values["positions"],
+        runtime.OLD_LOGPROB_HIDDEN_POSITION_MASK_KEY: values["mask"],
+    }
+    context = runtime._build_selection_context(
+        SimpleNamespace(use_ulysses_sp=False), {}, batch
+    )
+    for name, expected in reference(offsets, positions, mask, collect, 1, 0).items():
+        assert context[name] == expected, name
+    assert len(copies) == 1
+    assert context["cuda_capture"] is True
+    assert context["timing_us"]["bulk_host_contexts"] == 1
+
+
+@pytest.mark.skipif(
+    not (hasattr(torch, "npu") and torch.npu.is_available()), reason="requires NPU"
+)
+def test_real_npu_controls_match_cpu_reference(selection_env, monkeypatch):
+    offsets, positions, mask, collect = data()
+    batch = {
+        "input_ids": SimpleNamespace(
+            offsets=lambda: offsets.to("npu"),
+            values=lambda: torch.zeros(14, device="npu"),
+        ),
+        runtime.OLD_LOGPROB_COLLECT_MASK_KEY: collect.to("npu"),
+        runtime.OLD_LOGPROB_HIDDEN_POSITIONS_KEY: positions.to("npu"),
+        runtime.OLD_LOGPROB_HIDDEN_POSITION_MASK_KEY: mask.to("npu"),
+    }
+    original_item = torch.Tensor.item
+
+    def forbid_npu_scalar(tensor, *args):
+        if tensor.device.type == "npu":
+            raise AssertionError("per-value NPU read")
+        return original_item(tensor, *args)
+
+    monkeypatch.setattr(torch.Tensor, "item", forbid_npu_scalar)
+    context = runtime._build_selection_context(
+        SimpleNamespace(use_ulysses_sp=False), {}, batch
+    )
+    for name, expected in reference(offsets, positions, mask, collect, 1, 0).items():
+        assert context[name] == expected, name
+    timing = runtime._timing_tensor_from_context(context, torch.device("npu"))
+    assert timing.shape == (5, 9)
+    assert runtime.decode_oldlogprob_timing(timing.sum(dim=0))["bulk_host_contexts"] == 1
 
 
 @pytest.mark.parametrize("field", ["collect", "positions", "mask", "offsets"])

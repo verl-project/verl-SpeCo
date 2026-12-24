@@ -105,6 +105,15 @@ def test_cuda_dispatch_uses_packed_path(monkeypatch):
     assert runtime._gather_sparse_sp_selected_to_source({}, selected) is sentinel
 
 
+def test_npu_dispatch_uses_packed_path(monkeypatch):
+    sentinel = object()
+    monkeypatch.setattr(
+        runtime, "_gather_cuda_sparse_sp_selected_to_source", lambda *args: sentinel
+    )
+    selected = {"rows": SimpleNamespace(device=SimpleNamespace(type="npu"))}
+    assert runtime._gather_sparse_sp_selected_to_source({}, selected) is sentinel
+
+
 def _compare_real_gloo_worker(rank, port):
     from datetime import timedelta
 

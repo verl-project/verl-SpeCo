@@ -80,6 +80,15 @@ _TIMING_CONTROL_BYTES = 7
 _TIMING_BULK_HOST_CONTEXTS = 8
 _TIMING_WIDTH = 9
 
+_BULK_HOST_DEVICE_TYPES = frozenset({"cuda", "npu"})
+_PACKED_SP_DEVICE_TYPES = frozenset({"cuda", "npu"})
+
+
+def _is_device_type_in(tensor: Any, device_types: frozenset[str]) -> bool:
+    device = getattr(tensor, "device", None)
+    return getattr(device, "type", None) in device_types
+
+
 _PATCHED = False
 _MEGATRON_PATCHED = False
 _BATCH_POSTPROCESS_PATCHED = False
@@ -1384,8 +1393,8 @@ def _build_selection_context(
     batch_size, hidden_rows = hidden_positions.shape
     packed_values = input_ids.values()
     offsets = input_ids.offsets()
-    bulk_host = packed_values.device.type == "cuda" or any(
-        value.device.type == "cuda"
+    bulk_host = _is_device_type_in(packed_values, _BULK_HOST_DEVICE_TYPES) or any(
+        _is_device_type_in(value, _BULK_HOST_DEVICE_TYPES)
         for value in (collect_mask, hidden_positions, hidden_position_mask, offsets)
     )
     if not bulk_host:
@@ -1510,7 +1519,9 @@ def _build_selection_context(
 
     return {
         "batch_size": int(batch_size),
-        "cuda_capture": bool(bulk_host or packed_values.device.type == "cuda"),
+        "cuda_capture": bool(
+            bulk_host or _is_device_type_in(packed_values, _BULK_HOST_DEVICE_TYPES)
+        ),
         "output_batch_size": int(output_batch_size),
         "compact_selected": bool(compact_selected),
         "sparse_sp_merge": bool(sparse_sp_merge),
@@ -1953,7 +1964,7 @@ def _gather_cuda_sparse_sp_selected_to_source(context, sparse_selected):
     ):
         peer_count = int(peer_count)
         if not 0 <= peer_count <= max_count:
-            raise RuntimeError("Invalid CUDA sparse SP row count")
+            raise RuntimeError("Invalid packed sparse SP row count")
         if peer_count:
             row_parts.append(peer_rows[:peer_count])
             batch_parts.append(peer_meta[1 : peer_count + 1, 0])
@@ -2002,7 +2013,7 @@ def _gather_sparse_sp_selected_to_source(
     import torch.distributed as dist
 
     rows = sparse_selected["rows"]
-    if rows.device.type == "cuda":
+    if _is_device_type_in(rows, _PACKED_SP_DEVICE_TYPES):
         return _gather_cuda_sparse_sp_selected_to_source(context, sparse_selected)
     device = rows.device
     sp_group = context["sp_group"]
