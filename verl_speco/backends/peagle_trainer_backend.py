@@ -343,6 +343,7 @@ class PEagleTrainerBackend(Eagle3TrainerBackend):
             loaded = LlamaForCausalLMPeagle.from_pretrained(
                 spec_model_path,
                 config=draft_config,
+                dtype=torch.float32,
                 output_loading_info=True,
             )
             if isinstance(loaded, tuple):
