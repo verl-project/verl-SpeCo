@@ -270,6 +270,13 @@ def eagle3_draft_config_from_target(
     # The EAGLE3 draft is a single decoder layer; target layer-type layouts are
     # not applicable and would fail LlamaConfig's layer_types validation.
     config.pop("layer_types", None)
+    # A new draft has no checkpoint normalization policy to inherit.
+    config.pop("norm_output", None)
+    config.pop("norm_before_fc", None)
+    if isinstance(config.get("eagle_config"), Mapping):
+        nested = dict(config["eagle_config"])
+        nested.pop("norm_before_fc", None)
+        config["eagle_config"] = nested
     target_hidden_size = _config_value(source_config, "hidden_size")
     if target_hidden_size is None:
         target_hidden_size = getattr(target_config, "hidden_size", None)

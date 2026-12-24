@@ -1291,6 +1291,38 @@ def _validate_vllm_lilicorr_drafter_config(
             )
 
 
+def _validate_final_eagle3_norm(
+    drafter_cfg: dict[str, Any], speculative_config: dict[str, Any]
+) -> None:
+    """A low-level model override must preserve the online trainer's norm policy."""
+    if (
+        not drafter_cfg.get("enable_drafter_training")
+        or _drafter_algorithm(drafter_cfg) != "EAGLE3"
+    ):
+        return
+    if _get_nested(drafter_cfg, ("training", "mode"), None) == "offline":
+        return
+    original = drafter_cfg.get("model_path")
+    final = speculative_config.get("model")
+    if original == final:
+        return
+    if not original or not final:
+        raise ValueError(
+            "Online EAGLE3 requires both drafter.model_path and speculative_config.model"
+        )
+    from verl_speco.models.draft_norm import checkpoint_norms
+
+    expected = checkpoint_norms(original, "EAGLE3")
+    actual = checkpoint_norms(final, "EAGLE3")
+    for key, value in expected.items():
+        if actual[key] != value:
+            raise ValueError(
+                f"Online EAGLE3 {key} differs between drafter.model_path "
+                f"({value}) and final speculative_config.model ({actual[key]}). "
+                "Remove the model override or use a matching draft checkpoint."
+            )
+
+
 def _validate_final_vllm_lilicorr_config(
     drafter_cfg: dict[str, Any],
     speculative_config: Any,
@@ -4281,6 +4313,7 @@ def _ensure_vllm_drafter_speculative_config_from_env(rollout_cfg: Any) -> None:
     )
     _enforce_specopd_proposal_width(drafter_cfg, rollout_cfg, merged_speculative_config)
     _enforce_mrv2_dspark_runtime_contract(speculative_config, merged_speculative_config)
+    _validate_final_eagle3_norm(drafter_cfg, merged_speculative_config)
     _validate_final_vllm_lilicorr_config(
         drafter_cfg, merged_speculative_config, engine_kwargs
     )
@@ -5753,6 +5786,7 @@ def configure_vllm_runtime_from_config(config: Any) -> dict[str, Any]:
     )
     _enforce_specopd_proposal_width(drafter_cfg, rollout_cfg, merged_speculative_config)
     _enforce_mrv2_dspark_runtime_contract(speculative_config, merged_speculative_config)
+    _validate_final_eagle3_norm(drafter_cfg, merged_speculative_config)
     _validate_final_vllm_lilicorr_config(
         drafter_cfg, merged_speculative_config, engine_kwargs
     )

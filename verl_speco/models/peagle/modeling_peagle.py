@@ -349,10 +349,10 @@ class LlamaForCausalLMPeagle(DraftModel):
     def masked_projected_hidden(self) -> torch.Tensor:
         return self.project_hidden_states(self.mask_hidden.view(1, -1))
 
-    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        features = (
-            hidden_states if self.config.norm_output else self.norm(hidden_states)
-        )
+    def compute_logits(
+        self, hidden_states: torch.Tensor, *, hidden_is_post_norm: bool = False
+    ) -> torch.Tensor:
+        features = hidden_states if hidden_is_post_norm else self.norm(hidden_states)
         return self.lm_head(features)
 
     def selected_token_ids(self) -> torch.Tensor:

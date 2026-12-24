@@ -39,6 +39,7 @@ import torch
 import torch.nn as nn
 
 from verl_speco.backends.eagle3_trainer_backend import Eagle3TrainerBackend
+from verl_speco.models.draft_norm import resolve_draft_norm
 from verl_speco.models.auto import resolve_target_text_config
 from verl_speco.models.peagle import LlamaForCausalLMPeagle, PeagleConfig
 from verl_speco.models.peagle.cod_sampling import generate_cod_sample_indices
@@ -218,7 +219,9 @@ class PEagleTrainingModel(nn.Module):
                 position_ids=orig_positions.unsqueeze(0),
                 block_mask=block_mask,
             )
-            logits = draft.compute_logits(hidden)[0]  # [n, draft_vocab]
+            logits = draft.compute_logits(
+                hidden, hidden_is_post_norm=draft.config.norm_output
+            )[0]  # [n, draft_vocab]
             draft_target_logits = target_logits[b][orig_positions].index_select(
                 dim=-1, index=selected_token_ids
             )
@@ -263,7 +266,6 @@ class PEagleTrainerBackend(Eagle3TrainerBackend):
 
     def _build_draft_config(self, spec_model_path, target_hf_config):
         training_cfg = self._training_cfg()
-        output_norm = training_cfg.get("peagle_norm_output")
         if spec_model_path and os.path.isfile(
             os.path.join(spec_model_path, "config.json")
         ):
@@ -271,8 +273,9 @@ class PEagleTrainerBackend(Eagle3TrainerBackend):
             config.attention_backend = normalize_peagle_attention_backend(
                 training_cfg.get("peagle_attention_backend", "auto")
             )
-            if output_norm is not None:
-                config.norm_output = bool(output_norm)
+            config.norm_output = resolve_draft_norm(
+                training_cfg, "peagle_norm_output", config.norm_output
+            )
             return config
 
         target_text_config = resolve_target_text_config(target_hf_config)
@@ -313,7 +316,7 @@ class PEagleTrainerBackend(Eagle3TrainerBackend):
             ),
             mask_token_id=training_cfg.get("peagle_mask_token_id", None),
             fc_norm=bool(training_cfg.get("peagle_fc_norm", False)),
-            norm_output=bool(output_norm),
+            norm_output=resolve_draft_norm(training_cfg, "peagle_norm_output", False),
             attention_backend=str(training_cfg.get("peagle_attention_backend", "auto")),
             parallel_drafting=True,
             **cfg_dict,

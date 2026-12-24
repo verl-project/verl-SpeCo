@@ -34,6 +34,7 @@ from .flex_attention import (
     generate_eagle3_mask,
 )
 from .base import Eagle3DraftModel
+from ..draft_norm import eagle3_norm_before_fc, norm_flag
 
 try:
     from flash_attn import flash_attn_func
@@ -1579,17 +1580,15 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
             config.hidden_size,
             bias=False,
         )
-        # vLLM resolves the nested checkpoint setting before the flat key.
-        eagle_config = getattr(config, "eagle_config", None) or {}
-        self.norm_before_fc = eagle_config.get(
-            "norm_before_fc", getattr(config, "norm_before_fc", False)
-        )
+        self.norm_before_fc = eagle3_norm_before_fc(config)
         self.input_norm = (
             LlamaRMSNorm(self.fc.in_features, eps=config.rms_norm_eps)
             if self.norm_before_fc
             else None
         )
-        self.norm_output = getattr(config, "norm_output", False)
+        self.norm_output = norm_flag(
+            getattr(config, "norm_output", None), "norm_output"
+        )
         if getattr(config, "fc_norm", False):
             self.fc_norm = nn.ModuleList(
                 [
@@ -1635,14 +1634,16 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
         position_ids: Optional[torch.LongTensor] = None,
         past_key_value: Optional[Cache] = None,
         ttt_length: int = 1,
+        *,
+        hidden_states_sanitized: bool = False,
     ):
         """
         Arguments:
             hidden_states (`torch.FloatTensor`): concatenated target aux hidden states of shape
                 `(batch, seq_len, target_hidden_size * num_aux_hidden_states)`
             input_ids (`torch.LongTensor`): input ids of shape `(batch, seq_len)`
-            attention_mask (`torch.FloatTensor`): attention mask of size
-                `(batch, 1, tgt_len, src_len)` where padding elements are indicated by very large negative values.
+            attention_mask: (batch, seq_len), zero for padding.
+            hidden_states_sanitized: the trainer already removed non-finite rows.
             position_ids (`torch.LongTensor`, *optional*): position ids of shape `(batch, seq_len)`
             ttt_length (`int`): 棰勬祴闀垮害
         """
@@ -1659,6 +1660,16 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
         # make position ids
         device = hidden_states.device
 
+        # Padding can contain non-finite values. Mask before RMSNorm and the
+        # projection, since a zero loss weight cannot prevent NaN gradients.
+        # Prompt tokens with zero loss weight still provide attention context.
+        if (
+            not hidden_states_sanitized
+            and attention_mask is not None
+            and (self.norm_before_fc or self.norm_output)
+        ):
+            padding = attention_mask.to(hidden_states.device) == 0
+            hidden_states = hidden_states.masked_fill(padding.unsqueeze(-1), 0)
         current_hidden_states = self.project_hidden_states(hidden_states)
 
         if position_ids is None:
@@ -1720,8 +1731,7 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
 
             # The head always consumes post-norm features. The checkpoint
             # determines which state is carried across prediction depths.
-            normalized = self.norm(current_hidden_states)
-            logits = self.lm_head(normalized)
+            normalized, logits = self._norm_and_logits(current_hidden_states)
             if self.norm_output:
                 current_hidden_states = normalized
 
@@ -1766,11 +1776,19 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
             )
         return self.fc(hidden_states)
 
-    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Score the state returned by forward, respecting its normalization."""
-        return self.lm_head(
-            hidden_states if self.norm_output else self.norm(hidden_states)
+    def _norm_and_logits(
+        self, hidden_states: torch.Tensor, *, hidden_is_post_norm: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        features = hidden_states if hidden_is_post_norm else self.norm(hidden_states)
+        return features, self.lm_head(features)
+
+    def compute_logits(
+        self, hidden_states: torch.Tensor, *, hidden_is_post_norm: bool = False
+    ) -> torch.Tensor:
+        _, logits = self._norm_and_logits(
+            hidden_states, hidden_is_post_norm=hidden_is_post_norm
         )
+        return logits
 
     def backbone(
         self,

@@ -221,6 +221,55 @@ def test_vllm_lilicorr_rejects_invalid_final_merge(
         _ensure_vllm_drafter_speculative_config_from_env(rollout)
 
 
+@pytest.mark.parametrize("entry", ["initial", "server"])
+@pytest.mark.parametrize("source", ["drafter", "engine"])
+@pytest.mark.parametrize("field", ["norm_before_fc", "norm_output"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_online_eagle3_checks_final_norm_config(
+    tmp_path, monkeypatch, entry, source, field, enabled
+):
+    original, other = tmp_path / "original", tmp_path / "other"
+    original.mkdir()
+    other.mkdir()
+    (original / "config.json").write_text(json.dumps({field: enabled}), encoding="utf-8")
+    # The nested input flag takes precedence over the flat flag.
+    alternate = (
+        {"eagle_config": {field: not enabled}, field: enabled}
+        if field == "norm_before_fc"
+        else {field: not enabled}
+    )
+    (other / "config.json").write_text(json.dumps(alternate), encoding="utf-8")
+    drafter = _drafter(model_path=str(original))
+    override = {"model": str(other)}
+    if source == "drafter":
+        drafter["vllm"]["speculative_config_overrides"] = override
+    monkeypatch.setattr(vllm_runtime, "install_upstream_vllm_runtime_bridge", lambda: True)
+    monkeypatch.setattr(vllm_runtime, "_load_env_drafter_config", lambda: drafter)
+
+    def configure(engine_override=None):
+        engine = {"speculative_config": engine_override or (override if source == "engine" else {})}
+        rollout = {"name": "vllm", "drafter": drafter, "engine_kwargs": {"vllm": engine}}
+        if entry == "initial":
+            configure_vllm_runtime_from_config({"actor_rollout_ref": {"rollout": rollout}})
+        else:
+            _ensure_vllm_drafter_speculative_config_from_env(rollout)
+        return rollout["engine_kwargs"]["vllm"]["speculative_config"]["model"]
+
+    with pytest.raises(ValueError, match=field):
+        configure()
+    if source == "drafter":
+        # Higher-priority engine kwargs can restore a compatible final model.
+        assert configure({"model": str(original)}) == str(original)
+    drafter["enable_drafter_training"] = False
+    assert configure() == str(other)
+    drafter["enable_drafter_training"] = True
+    (other / "config.json").write_text(json.dumps({field: enabled}), encoding="utf-8")
+    assert configure() == str(other)
+    (other / "config.json").unlink()
+    with pytest.raises(ValueError, match="config.json"):
+        configure()
+
+
 def test_vllm_speculative_config_maps_eagle3_contract() -> None:
     config = build_vllm_speculative_config_from_drafter(_drafter())
 

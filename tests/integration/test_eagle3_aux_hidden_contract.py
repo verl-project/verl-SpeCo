@@ -280,7 +280,13 @@ def test_eagle3_fa_backend_requires_flash_attn(monkeypatch) -> None:
         llama_eagle.LlamaForCausalLMEagle3(config, attention_backend="fa")
 
 
-def test_eagle3_fa_backend_matches_sdpa_forward_and_gradients(monkeypatch) -> None:
+@pytest.mark.parametrize("backend,steps", [("fa", 1), ("eager", 1), ("eager", 2)])
+@pytest.mark.parametrize("joint", [False, True])
+@pytest.mark.parametrize("per_layer", [False, True])
+@pytest.mark.parametrize("post", [False, True])
+def test_eagle3_backends_match_sdpa_forward_and_gradients(
+    monkeypatch, backend, steps, joint, per_layer, post
+) -> None:
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")
     from verl_speco.models.auto import AutoDraftModelConfig
@@ -290,11 +296,11 @@ def test_eagle3_fa_backend_matches_sdpa_forward_and_gradients(monkeypatch) -> No
     _install_fake_flash_attn(monkeypatch, calls)
     config = AutoDraftModelConfig._config_mapping[
         "LlamaForCausalLMEagle3"
-    ].from_dict(_minimal_eagle3_config())
+    ].from_dict(_minimal_eagle3_config(norm_before_fc=joint, fc_norm=per_layer, norm_output=post))
     torch.manual_seed(0)
     sdpa = LlamaForCausalLMEagle3(config, attention_backend="sdpa").train()
-    fa = LlamaForCausalLMEagle3(config, attention_backend="fa").train()
-    fa.load_state_dict(sdpa.state_dict())
+    other = LlamaForCausalLMEagle3(config, attention_backend=backend).train()
+    other.load_state_dict(sdpa.state_dict())
 
     input_ids = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]])
     base_hidden = torch.randn(2, 4, 12)
@@ -311,8 +317,9 @@ def test_eagle3_fa_backend_matches_sdpa_forward_and_gradients(monkeypatch) -> No
             loss_mask=loss_mask,
             attention_mask=attention_mask,
             position_ids=position_ids,
+            ttt_length=steps,
         )
-        logits = out["logits"][0]
+        logits = torch.stack(out["logits"])
         logits.float().square().mean().backward()
         grads = {
             name: parameter.grad.detach().clone()
@@ -322,16 +329,19 @@ def test_eagle3_fa_backend_matches_sdpa_forward_and_gradients(monkeypatch) -> No
         return logits.detach(), hidden.grad.detach().clone(), grads
 
     sdpa_logits, sdpa_hidden_grad, sdpa_grads = run(sdpa)
-    fa_logits, fa_hidden_grad, fa_grads = run(fa)
+    logits, hidden_grad, grads = run(other)
 
-    assert len(calls) == 1
-    torch.testing.assert_close(fa_logits, sdpa_logits, rtol=1e-4, atol=1e-4)
-    torch.testing.assert_close(
-        fa_hidden_grad, sdpa_hidden_grad, rtol=1e-4, atol=1e-4
-    )
-    assert set(fa_grads) == set(sdpa_grads)
+    assert len(calls) == int(backend == "fa")
+    assert logits.shape[0] == steps
+    torch.testing.assert_close(logits, sdpa_logits, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(hidden_grad, sdpa_hidden_grad, rtol=1e-4, atol=1e-4)
+    assert set(grads) == set(sdpa_grads)
+    if joint:
+        assert "input_norm.weight" in grads
+    if per_layer:
+        assert "fc_norm.0.weight" in grads
     for name in sdpa_grads:
-        torch.testing.assert_close(fa_grads[name], sdpa_grads[name], rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(grads[name], sdpa_grads[name], rtol=1e-4, atol=1e-4)
 
 
 def test_eagle3_fa_backend_rejects_multi_step_ttt(monkeypatch) -> None:
@@ -616,33 +626,161 @@ def test_eagle3_joint_norm_precedes_per_layer_norm() -> None:
         torch.testing.assert_close(model.project_hidden_states(x), model.fc(expected))
 
 
-@pytest.mark.parametrize("override", [None, False, True])
-def test_eagle3_checkpoint_norm_policy(tmp_path, monkeypatch, override) -> None:
+@pytest.mark.parametrize("mode,source_flag,override,error", [
+    ("online", True, None, None),
+    ("online", False, None, None),
+    ("online", True, True, None),
+    ("online", True, False, "eagle3_norm_before_fc"),
+    ("online", False, True, "eagle3_norm_before_fc"),
+    ("offline", True, False, None),
+    ("offline", False, True, "input_norm.weight"),
+    ("offline", False, "false", "eagle3_norm_before_fc"),
+])
+def test_eagle3_checkpoint_norm_policy(tmp_path, mode, source_flag, override, error) -> None:
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")
     from omegaconf import OmegaConf
+    from safetensors.torch import save_file
     from verl_speco.backends.eagle3_trainer_backend import Eagle3TrainerBackend
     from verl_speco.models.auto import AutoDraftModelConfig
     from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
 
     config = AutoDraftModelConfig._config_mapping["LlamaForCausalLMEagle3"].from_dict(
-        _minimal_eagle3_config(eagle_config={"norm_before_fc": True}, norm_output=True)
+        _minimal_eagle3_config(eagle_config={"norm_before_fc": source_flag}, norm_output=True)
     )
     source = LlamaForCausalLMEagle3(config)
-    with torch.no_grad():
-        source.input_norm.weight.fill_(2)
+    if source_flag:
+        with torch.no_grad():
+            source.input_norm.weight.fill_(2)
     source.save_pretrained(tmp_path)
-    training = dict(use_logits=True, eagle3_norm_before_fc=override, eagle3_norm_output=override)
+
+    target = tmp_path / "target"
+    target.mkdir()
+    save_file({"model.embed_tokens.weight": torch.randn(32, 8)}, str(target / "model.safetensors"))
+    training = dict(mode=mode, use_logits=True, eagle3_norm_before_fc=override)
     cfg = OmegaConf.create({
         "rollout": {"drafter": {"model_path": str(tmp_path), "training": training}},
-        "model": {"path": "unused"},
+        "model": {"path": str(target)},
     })
-    monkeypatch.setattr(LlamaForCausalLMEagle3, "load_embedding", lambda *args: None)
-    loaded, _ = Eagle3TrainerBackend(cfg, config).build_model()
-    assert loaded.norm_output is (override is not False)
-    assert loaded.norm_before_fc is (override is not False)
-    if override is not False:
+    backend = Eagle3TrainerBackend(cfg, config)
+    if error:
+        with pytest.raises(ValueError, match=error):
+            backend.build_model()
+        return
+    if mode == "online":
+        cfg.rollout.drafter.training.eagle3_norm_output = False
+        with pytest.raises(ValueError, match="eagle3_norm_output"):
+            backend.build_model()
+    cfg.rollout.drafter.training.eagle3_norm_output = override
+    loaded, exported = backend.build_model()
+    assert loaded.norm_output is exported.norm_output is (override is not False)
+    assert loaded.norm_before_fc is (source_flag if override is None else override)
+    assert exported.eagle_config["norm_before_fc"] is loaded.norm_before_fc
+    if loaded.norm_before_fc:
         torch.testing.assert_close(loaded.input_norm.weight, source.input_norm.weight)
+
+
+@pytest.mark.parametrize("value", ["false", "true", "0", "yes", 0, 1, 2])
+def test_draft_norm_flags_reject_non_booleans(value):
+    pytest.importorskip("torch")
+    from transformers import LlamaConfig
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+    from verl_speco.models.peagle import PeagleConfig
+
+    with pytest.raises(ValueError, match="norm_output"):
+        PeagleConfig(norm_output=value)
+    with pytest.raises(ValueError, match="norm_output"):
+        LlamaForCausalLMEagle3(LlamaConfig(**_minimal_eagle3_config(norm_output=value)))
+    with pytest.raises(ValueError, match="norm_before_fc"):
+        LlamaForCausalLMEagle3(LlamaConfig(**_minimal_eagle3_config(eagle_config={"norm_before_fc": value})))
+
+
+def test_eagle3_nested_norm_precedence():
+    pytest.importorskip("torch")
+    from collections import UserDict
+    from types import SimpleNamespace
+    from transformers import LlamaConfig
+    from verl_speco.backends.eagle3_trainer_backend import _configure_eagle3_norm
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    for nested in (UserDict(norm_before_fc=True), SimpleNamespace(norm_before_fc=True)):
+        config = LlamaConfig(**_minimal_eagle3_config(norm_before_fc=False))
+        config.eagle_config = nested
+        assert LlamaForCausalLMEagle3(config).input_norm is not None
+        _configure_eagle3_norm(config, {"mode": "offline", "eagle3_norm_before_fc": False})
+        assert LlamaForCausalLMEagle3(config).input_norm is None
+
+
+def test_new_draft_does_not_inherit_target_normalization():
+    pytest.importorskip("torch")
+    from transformers import LlamaConfig
+    from verl_speco.models.auto import eagle3_draft_config_from_target
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    target = LlamaConfig(**_minimal_eagle3_config(
+        norm_before_fc=True, eagle_config={"norm_before_fc": True}, norm_output=True
+    ))
+    draft = LlamaForCausalLMEagle3(eagle3_draft_config_from_target(target))
+    assert draft.input_norm is None and not draft.norm_output
+    assert target.eagle_config["norm_before_fc"] is True
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_eagle3_padding_is_excluded_before_norm(staged):
+    torch = pytest.importorskip("torch")
+    from omegaconf import OmegaConf
+    from transformers import LlamaConfig
+    from verl_speco.backends.eagle3_trainer_backend import Eagle3TrainerBackend
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    config = LlamaConfig(**_minimal_eagle3_config(norm_before_fc=True, fc_norm=True, norm_output=True))
+    draft = LlamaForCausalLMEagle3(config)
+    backend = Eagle3TrainerBackend(OmegaConf.create({
+        "rollout": {"drafter": {"training": {"use_logits": False, "ttt_length": 2}}},
+        "model": {"path": "unused"},
+    }), config)
+    backend.target_model = torch.nn.Linear(4, 32, bias=False)
+    hidden = torch.randn(1, 6, 12)
+    batch = dict(input_ids=torch.tensor([[1, 2, 3, 4, 0, 0]]),
+                 attention_mask=torch.tensor([[1, 1, 1, 1, 0, 0]]),
+                 loss_mask=torch.tensor([[0., 1., 1., 1., 0., 0.]]),
+                 last_hidden_states=torch.randn(1, 6, 4), position_ids=torch.arange(6).unsqueeze(0))
+
+    def run(x):
+        draft.zero_grad(set_to_none=True)
+        inputs = dict(batch, hidden_states=x)
+        if staged:
+            from verl_speco.trainer.base_trainer import DrafterBaseTrainer
+
+            trainer = object.__new__(DrafterBaseTrainer)
+            trainer.config, trainer.backend, trainer.rank = backend.config, backend, 0
+            trainer.runtime_device = torch.device("cpu")
+            trainer.config.rollout.drafter.training.mode = "offline"
+            trainer.config.rollout.drafter.training.feature_store = {"type": "tq"}
+            inputs = trainer._stage_standalone_cpu_batch(inputs)
+        x = inputs["hidden_states"].requires_grad_()
+        observed = []
+        handle = draft.input_norm.register_forward_pre_hook(
+            lambda _, args: observed.append(args[0] is x)
+        )
+        try:
+            loss = backend.compute_loss(draft, inputs, 0)["total_local_ploss"]
+        finally:
+            handle.remove()
+        # Already sanitized rows need no second full hidden-state allocation.
+        if staged:
+            assert observed == [True]
+        loss.backward()
+        assert torch.isfinite(loss) and loss > 0 and torch.isfinite(x.grad).all()
+        assert x.grad[:, 0].count_nonzero() > 0  # a prompt token, not padding
+        assert x.grad[:, 4:].count_nonzero() == 0
+        return loss.detach(), draft.input_norm.weight.grad.clone()
+
+    hidden[:, 4:] = 0
+    reference = run(hidden.clone())
+    hidden[:, 4] = float("nan")
+    hidden[:, 5] = float("inf")
+    torch.testing.assert_close(run(hidden), reference)
 
 
 @pytest.mark.parametrize("post_norm", [False, True])
@@ -676,6 +814,8 @@ def test_eagle3_prediction_state_matches_head_and_next_input(post_norm):
             carried = normalized if post_norm else raw
             actual = next_inputs[i + 1] if i == 0 else result["last_hidden_states"]
             torch.testing.assert_close(actual, carried)
+        torch.testing.assert_close(draft.compute_logits(states[-1][0]), result["logits"][-1])
         torch.testing.assert_close(
-            draft.compute_logits(result["last_hidden_states"]), result["logits"][-1]
+            draft.compute_logits(result["last_hidden_states"], hidden_is_post_norm=post_norm),
+            result["logits"][-1],
         )

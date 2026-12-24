@@ -14,6 +14,7 @@
 import logging
 import math
 import os
+from collections.abc import Mapping
 from typing import Any, Optional, cast
 
 import torch
@@ -37,6 +38,7 @@ from verl_speco.models.auto import (
     AutoEagle3DraftModel,
     eagle3_draft_config_from_target,
 )
+from verl_speco.models.draft_norm import eagle3_norm_before_fc, resolve_draft_norm
 from verl_speco.models.eagle.llama_eagle import (
     resolve_eagle3_num_aux_hidden_states,
     validate_eagle3_attention_backend_ttt,
@@ -716,6 +718,23 @@ def _apply_coverage_mask_to_loss_mask(
     return masked_loss_mask
 
 
+def _configure_eagle3_norm(config, training) -> None:
+    before_fc = resolve_draft_norm(
+        training, "eagle3_norm_before_fc", eagle3_norm_before_fc(config)
+    )
+    config.norm_output = resolve_draft_norm(
+        training, "eagle3_norm_output", getattr(config, "norm_output", None)
+    )
+    if training.get("eagle3_norm_before_fc") is None:
+        return
+    config.norm_before_fc = before_fc
+    nested = getattr(config, "eagle_config", None)
+    if isinstance(nested, Mapping) and "norm_before_fc" in nested:
+        config.eagle_config = {**nested, "norm_before_fc": before_fc}
+    elif nested is not None and hasattr(nested, "norm_before_fc"):
+        nested.norm_before_fc = before_fc
+
+
 class Eagle3TrainerBackend:
     # Attention and the per-depth label shift both need the complete sequence.
     supports_ulysses_sp = False
@@ -801,19 +820,7 @@ class Eagle3TrainerBackend:
         validate_eagle3_attention_backend_ttt(requested_attention_backend, ttt_length)
         drafter_config.attention_backend = requested_attention_backend
 
-        # A missing override must leave a loaded drafter's architecture intact.
-        before_fc = training_cfg.get("eagle3_norm_before_fc")
-        if before_fc is not None:
-            drafter_config.norm_before_fc = bool(before_fc)
-            nested = getattr(drafter_config, "eagle_config", None)
-            if nested and "norm_before_fc" in nested:
-                drafter_config.eagle_config = {
-                    **nested,
-                    "norm_before_fc": bool(before_fc),
-                }
-        output_norm = training_cfg.get("eagle3_norm_output")
-        if output_norm is not None:
-            drafter_config.norm_output = bool(output_norm)
+        _configure_eagle3_norm(drafter_config, training_cfg)
 
         self.vocab_size = drafter_config.vocab_size
 
@@ -835,6 +842,13 @@ class Eagle3TrainerBackend:
             if isinstance(loaded, tuple):
                 drafter_module, loading_info = loaded
                 missing_keys = set(loading_info.get("missing_keys", []))
+                if "input_norm.weight" in missing_keys and eagle3_norm_before_fc(
+                    drafter_config
+                ):
+                    raise ValueError(
+                        "norm_before_fc requires input_norm.weight in the draft checkpoint. "
+                        "Use a compatible checkpoint or train a new draft from scratch."
+                    )
                 checkpoint_has_vocab_mapping = not {"t2d", "d2t"}.intersection(
                     missing_keys
                 )
@@ -1230,6 +1244,7 @@ class Eagle3TrainerBackend:
             loss_mask=loss_mask,
             position_ids=position_ids,
             ttt_length=ttt_length,
+            hidden_states_sanitized=batch.get("eagle3_hidden_states_sanitized") is True,
         )
 
         all_step_logits = outputs["logits"]

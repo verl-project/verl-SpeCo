@@ -7356,6 +7356,9 @@ class DrafterBaseTrainer:
                 batch["opd_trace"][row, : trace.size(0)] = trace
         if document_ids is not None:
             batch["document_ids"] = document_ids
+        if self.backend.model_type == "eagle3":
+            # This batch was rebuilt from _sanitize_training_batch above.
+            batch["eagle3_hidden_states_sanitized"] = True
         batch["_speco_pad_size"] = pad_size_for_batch
         batch["_speco_sample_count"] = items_used
         batch["_speco_sample_ids"] = tuple(used_sample_ids)
@@ -8335,6 +8338,8 @@ class DrafterBaseTrainer:
                 if key in result:
                     targets[key] = result.pop(key)
         result = self._sanitize_training_batch(result)
+        if self.backend.model_type == "eagle3":
+            result["eagle3_hidden_states_sanitized"] = True
         result.update(targets)
         return result
 

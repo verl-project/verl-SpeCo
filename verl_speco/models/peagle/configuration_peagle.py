@@ -15,6 +15,7 @@
 
 from transformers import LlamaConfig
 
+from ..draft_norm import norm_flag
 from ..rope_config import is_mrope_config, resolve_rope_config, strip_mrope_config
 
 
@@ -127,5 +128,5 @@ class PeagleConfig(LlamaConfig):
             int(mask_token_id) if mask_token_id is not None else self.vocab_size - 1
         )
         self.fc_norm = bool(fc_norm)
-        self.norm_output = bool(norm_output)
+        self.norm_output = norm_flag(norm_output, "norm_output")
         self.parallel_drafting = bool(parallel_drafting)

@@ -116,9 +116,13 @@ class DraftModel(PreTrainedModel):
         """
         raise NotImplementedError("Subclasses must implement embed_input_ids")
 
-    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """
-        Compute the logits of the draft model.
+    def compute_logits(
+        self, hidden_states: torch.Tensor, *, hidden_is_post_norm: bool = False
+    ) -> torch.Tensor:
+        """Score raw states by default.
+
+        Pass hidden_is_post_norm=True only for states already normalized by
+        the draft's final norm, e.g. a forward output with norm_output enabled.
         """
         raise NotImplementedError("Subclasses must implement compute_logits")
 

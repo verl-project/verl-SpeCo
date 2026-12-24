@@ -397,7 +397,11 @@ def _acquire_checkpoint_directory_across_ranks(directory, enabled, *, rank, devi
 
 
 def _standalone_recipe(
-    training_cfg: Any, target_model_path: str | None, *, algorithm: str = ""
+    training_cfg: Any,
+    target_model_path: str | None,
+    *,
+    algorithm: str = "",
+    draft_model_path: str | None = None,
 ) -> dict[str, Any]:
     """Capture configuration that changes training data, numerics or optimizer state."""
     explicit = {
@@ -459,6 +463,22 @@ def _standalone_recipe(
         if key in explicit
         or (str(key).startswith(prefixes) and "debug" not in str(key))
     }
+    # The old trainer ignored these flags. Preserve its recipe when the new
+    # defaults leave behavior unchanged, but fingerprint inherited opt-ins.
+    family = algorithm.strip().upper()
+    for key in ("eagle3_norm_before_fc", "eagle3_norm_output", "peagle_norm_output"):
+        if selected.get(key) is None:
+            selected.pop(key, None)
+    if (
+        family in {"EAGLE3", "PEAGLE"}
+        and draft_model_path
+        and (Path(draft_model_path) / "config.json").is_file()
+    ):
+        from verl_speco.models.draft_norm import checkpoint_norms
+
+        for key, enabled in checkpoint_norms(draft_model_path, family).items():
+            if enabled:
+                selected.setdefault(key, True)
     scheduler = (
         str(
             training_cfg.get("warmup_style")
@@ -569,7 +589,12 @@ def _standalone_recipe(
 
 
 def _standalone_recipe_across_ranks(
-    training_cfg, target_model_path, world_size, *, algorithm: str = ""
+    training_cfg,
+    target_model_path,
+    world_size,
+    *,
+    algorithm: str = "",
+    draft_model_path=None,
 ):
     """Reject local recipe failures or mismatches before ranks continue training."""
     recipe, error = None, None
@@ -592,7 +617,10 @@ def _standalone_recipe_across_ranks(
                 "trainable_snapshot_initialization_path must be a nonempty path or null"
             )
         recipe = _standalone_recipe(
-            training_cfg, target_model_path, algorithm=algorithm
+            training_cfg,
+            target_model_path,
+            algorithm=algorithm,
+            draft_model_path=draft_model_path,
         )
     except Exception as exc:  # All ranks must reach the same startup collective.
         error = f"{type(exc).__name__}: {exc}"
@@ -1186,6 +1214,7 @@ async def _run_standalone_draft_training_async(
             draft_config.model.get("path"),
             world_size,
             algorithm=algorithm,
+            draft_model_path=drafter_cfg.get("model_path"),
         ),
     }
     if training_cfg.get("_epoch_pipeline"):
