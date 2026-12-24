@@ -670,6 +670,7 @@ class DrafterBaseTrainer:
     _standalone_retention_delete: bool
     _standalone_retention_run_id: str
     _standalone_retention_protected: tuple[str, ...]
+    _standalone_checkpoint_epoch: int | None
     _standalone_checkpoint_timeout: float
     _standalone_checkpoint_directory_lease: "StandaloneCheckpointDirectoryLease"
     _standalone_input_identity: dict[str, Any] | None
@@ -884,9 +885,8 @@ class DrafterBaseTrainer:
         self._last_optimizer_valid_tokens = 0
         self._frozen_param_names = {"model.embed_tokens.weight"}
 
-        # Ulysses Sequence Parallelism configuration. EAGLE3 can slice
-        # token-wise training tensors by the rollout TP size, but DFlash anchor
-        # sampling needs full local sequences and does not implement SP loss yet.
+        # Slicing by rollout TP is only valid for backends that can exchange
+        # context during attention and align supervision across shard boundaries.
         rollout_tp_size = int(self.config.rollout.get("tensor_model_parallel_size", 1))
         if self._is_block_drafter_backend():
             self.ulysses_sequence_parallel_size = 1
@@ -3119,6 +3119,9 @@ class DrafterBaseTrainer:
         )
 
         save_kwargs = self._infer_pretrained_save_kwargs()
+        from verl_speco.trainer.checkpoint import checkpoint_epoch_from_name
+
+        checkpoint_epoch = checkpoint_epoch_from_name(checkpoint_path)
         metadata_path = os.path.join(checkpoint_path, "metadata.json")
         buffer_state = self._speco_checkpoint_buffer_state()
         buffer_state_file = "buffer_state.pt" if buffer_state is not None else None
@@ -3156,6 +3159,11 @@ class DrafterBaseTrainer:
                 self._atomic_json_dump(
                     {
                         "step": step,
+                        **(
+                            {"epoch": checkpoint_epoch}
+                            if checkpoint_epoch is not None
+                            else {}
+                        ),
                         "format": "pretrained_drafter_checkpoint",
                         "serialization": "safetensors"
                         if save_kwargs.get("safe_serialization")
@@ -3232,7 +3240,14 @@ class DrafterBaseTrainer:
         if not self.checkpoint_dir:
             return None
 
-        checkpoint_path = os.path.join(self.checkpoint_dir, f"draft_step_{step}")
+        from verl_speco.trainer.checkpoint import standalone_checkpoint_name
+
+        checkpoint_path = os.path.join(
+            self.checkpoint_dir,
+            standalone_checkpoint_name(
+                step, getattr(self, "_standalone_checkpoint_epoch", None)
+            ),
+        )
         return self._save_pretrained_checkpoint_async(
             checkpoint_path,
             step,
@@ -3267,7 +3282,14 @@ class DrafterBaseTrainer:
             return {"saved": False, "reason": "missing_checkpoint_dir"}
 
         checkpoint_started = time.perf_counter()
-        checkpoint_path = os.path.join(self.checkpoint_dir, f"draft_step_{int(step)}")
+        from verl_speco.trainer.checkpoint import standalone_checkpoint_name
+
+        checkpoint_path = os.path.join(
+            self.checkpoint_dir,
+            standalone_checkpoint_name(
+                step, getattr(self, "_standalone_checkpoint_epoch", None)
+            ),
+        )
         # Expert-parallel ranks each hold a disjoint expert slice; dump every
         # rank's slice before the leader-only export so the drafter can be
         # reconstructed completely offline. A slice failure fails the checkpoint
