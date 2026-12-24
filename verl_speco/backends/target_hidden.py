@@ -3,6 +3,7 @@
 """Memory-bounded target feature alignment for block drafters."""
 
 import torch
+from torch.utils.weak import WeakTensorKeyDictionary
 
 
 def gather_aligned_target_hidden(
@@ -67,3 +68,86 @@ def normalize_raw_target_hidden(
         if clip is not None:
             hidden = hidden.clamp(-clip, clip)
     return hidden, bad_rows
+
+
+# Keep one device scalar per frozen head. Tensor identity avoids comparing
+# weights by value. In-place actor sync (copy_/index_copy_) bumps _version,
+# and trainer offload/sync paths call invalidate_target_head_bound() to guard
+# against param.data rebinding across caching-allocator pointer reuse.
+_head_bounds = WeakTensorKeyDictionary()
+
+
+def invalidate_target_head_bound(head: torch.Tensor | None = None) -> None:
+    """Drop cached magnitude bound for a specific head tensor or all heads."""
+    if head is None:
+        _head_bounds.clear()
+        return
+    try:
+        _head_bounds.pop(head, None)
+    except TypeError:
+        pass
+
+
+@torch.no_grad()
+def _head_abs_max(head: torch.Tensor) -> torch.Tensor:
+    if head.numel() == 0:
+        return head.new_zeros((), dtype=torch.float32)
+    cacheable = (
+        not head.is_inference()
+        and not head.requires_grad
+        and not torch.is_inference_mode_enabled()
+        and not torch.compiler.is_compiling()
+    )
+    if cacheable:
+        key = (
+            head._version,
+            head.device,
+            head.dtype,
+            tuple(head.shape),
+            tuple(head.stride()),
+            head.storage_offset(),
+            head.data_ptr(),
+        )
+        cached = _head_bounds.get(head)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+    # Do not allocate a vocabulary-sized abs(head) temporary.
+    bound = torch.maximum(head.amax().float().abs(), head.amin().float().abs())
+    if cacheable:
+        _head_bounds[head] = (key, bound)
+    return bound
+
+
+@torch.no_grad()
+def select_chunked_targets(
+    target: torch.Tensor,
+    active_mask: torch.Tensor,
+    active_rows: torch.Tensor,
+    lm_head: torch.Tensor,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, bool]:
+    """Compact targets whose native projection is guaranteed finite.
+
+    Reuse the trainer's existing target gather. Its shape is sufficient to
+    prove that every CE row has a valid target. If the bound is inconclusive,
+    gather ALL original rows by index and let the loss use the actual masks.
+    No weight, label or row is silently dropped.
+    """
+    if active_rows.numel() == 0:
+        return target.index_select(0, active_rows), True
+    if target.numel() == 0 or lm_head.numel() == 0:
+        return target.index_select(0, active_rows), False
+    # Max absolute dot product <= H * max(abs(W)) * max(abs(target)).
+    # Leave headroom for input casts, accumulation and output rounding.
+    limit = torch.finfo(dtype).max / 4
+    head_max = _head_abs_max(lm_head)
+    row_max = torch.maximum(
+        target.amax(-1).float().abs(), target.amin(-1).float().abs()
+    )
+    safe = (row_max <= limit) & (head_max <= limit)
+    safe &= row_max * head_max <= limit / target.size(-1)
+    selected = target[active_mask & safe]
+    if selected.size(0) == active_rows.numel():
+        return selected, True
+    del selected
+    return target.index_select(0, active_rows), False

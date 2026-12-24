@@ -722,6 +722,12 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             debug_log_interval=int(
                 training_cfg.get("dsv4_dspark_debug_log_interval", 100)
             ),
+            fused_chunked_loss=training_cfg.get(
+                "dsv4_dspark_fused_chunked_loss", "false"
+            ),
+            fused_chunk_size=int(
+                training_cfg.get("dsv4_dspark_fused_chunk_size", 1024) or 0
+            ),
         ), drafter_config
 
     def _preprocess_label(self) -> str:

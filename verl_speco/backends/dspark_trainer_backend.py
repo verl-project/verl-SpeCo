@@ -36,13 +36,22 @@ from verl_speco.backends.lk_loss import (
     negative_log_acceptance_loss,
     negative_log_overlap_loss,
 )
-from verl_speco.backends.target_hidden import gather_aligned_target_hidden
+from verl_speco.backends.target_hidden import (
+    gather_aligned_target_hidden,
+    select_chunked_targets,
+)
 from verl_speco.integration.oldlogprob_prefix_alignment import (
     DSPARK_RESPONSE_WINDOW_CONTEXT_TOKENS,
     resolve_dspark_block_size,
 )
 from verl_speco.models.dflash import resolve_rope_theta
 from verl_speco.models.dspark import DSparkConfig, DSparkDraftModel
+from verl_speco.ops.dspark_fused_chunked_loss import (
+    fused_chunked_dspark_vocab_loss,
+    resolve_compute_dtype,
+    resolve_dspark_fused_chunk_size,
+    resolve_dspark_fused_chunked_loss_mode,
+)
 from verl_speco.ops.dspark_fused_loss import (
     fused_label_cross_entropy,
     fused_loss_capability,
@@ -113,6 +122,8 @@ class DSparkTrainingModel(DFlashTrainingModel):
         debug_log: bool = False,
         debug_log_first_n: int = 2,
         debug_log_interval: int = 100,
+        fused_chunked_loss: str | bool | None = "false",
+        fused_chunk_size: int = 1024,
         verifier_norm: Optional[torch.nn.Module] = None,
         target_hidden_clip_value: Optional[float] = None,
         response_window_sampling: bool = False,
@@ -219,6 +230,11 @@ class DSparkTrainingModel(DFlashTrainingModel):
         self.debug_log = bool(debug_log)
         self.debug_log_first_n = max(int(debug_log_first_n), 0)
         self.debug_log_interval = max(int(debug_log_interval), 1)
+        self.fused_chunked_loss_mode = resolve_dspark_fused_chunked_loss_mode(
+            fused_chunked_loss
+        )
+        self.fused_chunk_size = max(int(fused_chunk_size or 0), 0)
+        self._logged_fused_chunked_loss = False
         self._debug_forward_count = 0
 
     def _use_fused_distribution_loss(self, device: torch.device) -> bool:
@@ -489,6 +505,8 @@ class DSparkTrainingModel(DFlashTrainingModel):
         block_keep_mask: torch.Tensor,
         next_token_ids: Optional[torch.Tensor] = None,
         next_token_loss_mask: Optional[torch.Tensor] = None,
+        anchor_token_ids: Optional[torch.Tensor] = None,
+        vocab_size: Optional[int] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         bsz, seq_len = input_ids.shape
         device = input_ids.device
@@ -536,23 +554,36 @@ class DSparkTrainingModel(DFlashTrainingModel):
         eval_mask = (
             valid_label_mask & (target_loss_mask > 0.5) & block_keep_mask.unsqueeze(-1)
         )
-        eval_mask = eval_mask.to(torch.int32).cumprod(dim=-1).bool()
-
-        anchor_token_ids = torch.gather(
-            input_ids, 1, anchor_positions.clamp(0, max(seq_len - 1, 0))
-        )
+        if anchor_token_ids is None:
+            # A separate label sequence can have different anchor IDs.
+            anchor_token_ids = torch.gather(
+                input_ids, 1, anchor_positions.clamp(0, max(seq_len - 1, 0))
+            )
+            eval_mask &= (
+                (anchor_token_ids >= 0) & (anchor_token_ids < self.config.vocab_size)
+            ).unsqueeze(-1)
         prev_token_ids = torch.cat(
             [anchor_token_ids.unsqueeze(-1), target_ids[:, :, :-1]], dim=-1
         )
+        # A bad label also becomes the next Markov / confidence input. Stop
+        # supervision at the first invalid position, just like a masked label.
+        # In target_argmax mode, CE targets come from target_logits.argmax(-1)
+        # rather than target_ids, so only prev_token_ids (fed to embeddings)
+        # require in-range IDs — keeping the trailing slot supervised even if
+        # dataset target_ids carry ignore/pad sentinels.
+        if self.ce_target_source == _CE_TARGET_SOURCE_TARGET_ARGMAX:
+            eval_mask &= (prev_token_ids >= 0) & (
+                prev_token_ids < self.config.vocab_size
+            )
+        else:
+            vocab = self.config.vocab_size
+            if vocab_size is not None:
+                vocab = min(vocab, vocab_size)
+            eval_mask &= (target_ids >= 0) & (target_ids < vocab)
+        eval_mask = eval_mask.to(torch.int32).cumprod(dim=-1).bool()
         return target_ids, prev_token_ids, eval_mask, label_indices
 
-    def _markov_bias_for_active(
-        self,
-        *,
-        active_hidden: torch.Tensor,
-        active_prev_tokens: torch.Tensor,
-        restricted_vocab: Optional[torch.Tensor],
-    ) -> Optional[torch.Tensor]:
+    def _get_supported_markov_head(self):
         markov_head = getattr(self.draft_model, "markov_head", None)
         if markov_head is None:
             return None
@@ -560,10 +591,18 @@ class DSparkTrainingModel(DFlashTrainingModel):
             raise NotImplementedError(
                 "DSpark rnn markov_head_type requires full-block logits and is not supported yet"
             )
+        return markov_head
 
-        if restricted_vocab is None:
-            return markov_head.compute_step_bias(active_prev_tokens, active_hidden)
-
+    def _markov_inputs_for_active(
+        self,
+        *,
+        active_hidden: torch.Tensor,
+        active_prev_tokens: torch.Tensor,
+    ) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Return ``(markov_in, markov_w2_weight)`` for gated/vanilla Markov projection."""
+        markov_head = self._get_supported_markov_head()
+        if markov_head is None:
+            return None, None
         prev_embeddings = markov_head.get_prev_embeddings(active_prev_tokens)
         if hasattr(markov_head, "gate_proj"):
             gate = torch.sigmoid(
@@ -572,10 +611,67 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 )
             )
             prev_embeddings = gate.to(prev_embeddings.dtype) * prev_embeddings
-        markov_w2 = markov_head.markov_w2.weight.index_select(
-            0, restricted_vocab.to(markov_head.markov_w2.weight.device)
+        return prev_embeddings, markov_head.markov_w2.weight
+
+    def _markov_bias_for_active(
+        self,
+        *,
+        active_hidden: torch.Tensor,
+        active_prev_tokens: torch.Tensor,
+        restricted_vocab: Optional[torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        markov_head = self._get_supported_markov_head()
+        if markov_head is None:
+            return None
+
+        if restricted_vocab is None:
+            return markov_head.compute_step_bias(active_prev_tokens, active_hidden)
+
+        prev_embeddings, markov_w2_weight = self._markov_inputs_for_active(
+            active_hidden=active_hidden,
+            active_prev_tokens=active_prev_tokens,
+        )
+        assert prev_embeddings is not None and markov_w2_weight is not None
+        markov_w2 = markov_w2_weight.index_select(
+            0, restricted_vocab.to(markov_w2_weight.device)
         )
         return F.linear(prev_embeddings, markov_w2.to(prev_embeddings.dtype))
+
+    def _can_use_fused_chunked_loss(
+        self,
+        *,
+        lm_head_weight: torch.Tensor,
+        use_fused_loss: bool,
+        has_preselected_scales: bool = False,
+    ) -> bool:
+        if self.fused_chunked_loss_mode == "false":
+            return False
+        if self.fused_chunked_loss_mode == "auto" and not use_fused_loss:
+            return False
+        if self.loss_mode != "full_vocab":
+            return False
+        if self.ce_target_source != _CE_TARGET_SOURCE_LABELS:
+            return False
+        if self.per_position_loss_weight == "dpace":
+            return False
+        if self.lk_loss_alpha > 0:
+            return False
+        if self.vat_objective is not None:
+            return False
+        if self.opd_objective is not None and self.opd_objective.loss_type == "e2e_tv":
+            return False
+        if has_preselected_scales:
+            return False
+        if lm_head_weight.requires_grad or hasattr(lm_head_weight, "_local_tensor"):
+            return False
+        markov_head = getattr(self.draft_model, "markov_head", None)
+        if markov_head is not None:
+            if markov_head.__class__.__name__ == "DSparkRNNMarkovHead":
+                return False
+            mw2 = getattr(getattr(markov_head, "markov_w2", None), "weight", None)
+            if mw2 is None or hasattr(mw2, "_local_tensor"):
+                return False
+        return True
 
     def _gather_aligned_target_hidden(
         self,
@@ -1150,7 +1246,23 @@ class DSparkTrainingModel(DFlashTrainingModel):
             anchor_positions, block_keep_mask, observed, visible, rejected = (
                 self.opd_objective.plan(anchor_positions, block_keep_mask, opd_trace)
             )
-        block_keep_mask = block_keep_mask & (anchor_positions < seq_len)
+        # Reject invalid anchors before the backbone embeds them. Reuse these
+        # IDs as the first Markov inputs for the common aligned-label path.
+        anchor_ids = torch.gather(
+            input_ids, 1, anchor_positions.clamp(0, max(seq_len - 1, 0))
+        )
+        config = getattr(self, "config", None)
+        anchor_vocab_size = (
+            int(config.vocab_size)
+            if config is not None and getattr(config, "vocab_size", None) is not None
+            else lm_head_weight.size(0)
+        )
+        block_keep_mask = (
+            block_keep_mask
+            & (anchor_positions < seq_len)
+            & (anchor_ids >= 0)
+            & (anchor_ids < anchor_vocab_size)
+        )
         n_blocks = anchor_positions.shape[1]
         draft_hidden = self._forward_anchor_blocks(
             input_ids,
@@ -1166,6 +1278,8 @@ class DSparkTrainingModel(DFlashTrainingModel):
             self._build_label_tensors(
                 input_ids=label_source_ids,
                 loss_mask=label_source_mask,
+                anchor_token_ids=anchor_ids if label_source_ids is input_ids else None,
+                vocab_size=lm_head_weight.size(0),
                 anchor_positions=anchor_positions,
                 block_keep_mask=block_keep_mask,
                 next_token_ids=next_token_ids,
@@ -1239,17 +1353,51 @@ class DSparkTrainingModel(DFlashTrainingModel):
         flat_weights = weight_mask.reshape(-1)
         active_mask = flat_weights > 0
         flat_hidden = draft_hidden.reshape(-1, draft_hidden.size(-1))
-        active_hidden = flat_hidden[active_mask]
-        active_targets = flat_targets[active_mask]
-        active_prev_tokens = flat_prev_tokens[active_mask]
-        active_weights = flat_weights[active_mask]
-        active_target_hidden = (
-            aligned_target_hidden.reshape(-1, aligned_target_hidden.size(-1))[
-                active_mask
-            ]
-            if aligned_target_hidden is not None
-            else None
+        use_fused_loss = self._use_fused_distribution_loss(device)
+        has_preselected_scales = any(
+            scale is not None
+            for scale in (
+                preselected_lk_weight,
+                preselected_confidence_scale,
+                preselected_l1_scale,
+                preselected_lk_scale,
+                preselected_ce_scale,
+            )
         )
+        use_chunked = self._can_use_fused_chunked_loss(
+            lm_head_weight=lm_head_weight,
+            use_fused_loss=use_fused_loss,
+            has_preselected_scales=has_preselected_scales,
+        )
+        # Share one active index across draft, labels, Markov inputs and weights.
+        # Previously each boolean gather independently resolved its dynamic size.
+        active_rows = active_mask.nonzero(as_tuple=True)[0]
+        active_hidden = flat_hidden.index_select(0, active_rows)
+        active_targets = flat_targets.index_select(0, active_rows)
+        active_prev_tokens = flat_prev_tokens.index_select(0, active_rows)
+        active_weights = flat_weights.index_select(0, active_rows)
+        active_target_hidden = None
+        bounded_targets = False
+        if aligned_target_hidden is not None:
+            flat_target = aligned_target_hidden.reshape(
+                -1, aligned_target_hidden.size(-1)
+            )
+            if (
+                use_chunked
+                and self.ce_loss_alpha > 0
+                and self.l1_loss_alpha > 0
+                and active_rows.numel()
+                and torch.is_grad_enabled()
+            ):
+                active_target_hidden, bounded_targets = select_chunked_targets(
+                    flat_target,
+                    active_mask,
+                    active_rows,
+                    lm_head_weight,
+                    resolve_compute_dtype(device, active_hidden.dtype),
+                )
+            else:
+                active_target_hidden = flat_target.index_select(0, active_rows)
         loss_per_token = torch.zeros_like(flat_weights)
 
         sanitized_rows = torch.zeros((), dtype=torch.float32, device=device)
@@ -1273,7 +1421,8 @@ class DSparkTrainingModel(DFlashTrainingModel):
         active_logits = None
         active_log_probs = None
         restricted_vocab = None
-        use_fused_loss = self._use_fused_distribution_loss(device)
+        fused_top1_preds = None
+        fused_top5_correct = None
         vat_loss = flat_hidden[:0].sum()
         vat_metrics = {}
         if self.vat_objective is not None:
@@ -1304,14 +1453,14 @@ class DSparkTrainingModel(DFlashTrainingModel):
                     weight_mask, observed, rejected
                 )
             flat_weights = weight_mask.reshape(-1)
-            active_weights = flat_weights[active_mask]
+            active_weights = flat_weights.index_select(0, active_rows)
         if active_targets.numel() == 0:
             # Preserve zero-gradient paths through the backbone and optional
             # heads so other ranks can safely reduce a nonempty batch.
             dummy_hidden = torch.nan_to_num(
                 flat_hidden[:1], nan=0.0, posinf=0.0, neginf=0.0
             )
-            dummy_prev = flat_prev_tokens[:1]
+            dummy_prev = torch.zeros_like(flat_prev_tokens[:1])
             loss = (dummy_hidden * 0.0).sum()
             markov_head = getattr(self.draft_model, "markov_head", None)
             # RNN Markov training is already unsupported for active anchors;
@@ -1349,6 +1498,155 @@ class DSparkTrainingModel(DFlashTrainingModel):
                             * 0.0
                         ).sum()
                     )
+        elif use_chunked:
+            needs_target_distribution = (
+                self.l1_loss_alpha > 0 or self.confidence_loss_enabled
+            )
+            if needs_target_distribution and active_target_hidden is None:
+                raise ValueError(
+                    "DSpark L1/LK/confidence losses require target_last_hidden_states. "
+                    "Enable old-logprob dflash_aux_plus_last collection or disable "
+                    "dspark_l1_loss_alpha, dspark_lk_loss_alpha and dspark_confidence_loss_alpha."
+                )
+            resolved_chunk_size = resolve_dspark_fused_chunk_size(
+                self.fused_chunk_size, self.l1_chunk_size
+            )
+            if not self._logged_fused_chunked_loss:
+                logger.info(
+                    "[dspark-trainer] fused chunked vocab loss enabled "
+                    "(mode=%s chunk_size=%s triton=%s conf_mode=%s)",
+                    self.fused_chunked_loss_mode,
+                    resolved_chunk_size,
+                    use_fused_loss,
+                    self.confidence_target_mode,
+                )
+                self._logged_fused_chunked_loss = True
+
+            markov_in, markov_w2_weight = self._markov_inputs_for_active(
+                active_hidden=active_hidden,
+                active_prev_tokens=active_prev_tokens,
+            )
+            finite_target_hidden = (
+                torch.isfinite(active_target_hidden).all(dim=-1)
+                if needs_target_distribution
+                and active_target_hidden is not None
+                and not bounded_targets
+                else None
+            )
+            (
+                combined_vocab_loss,
+                active_loss_raw,
+                tv_per_token,
+                greedy_accept,
+                fused_top1_preds,
+                fused_top5_correct,
+                effective_target_valid,
+            ) = fused_chunked_dspark_vocab_loss(
+                active_hidden=active_hidden,
+                markov_in=markov_in,
+                markov_w2_weight=markov_w2_weight,
+                lm_head_weight=lm_head_weight,
+                active_target_hidden=(
+                    active_target_hidden if needs_target_distribution else None
+                ),
+                ce_targets=active_targets,
+                active_weights=active_weights,
+                finite_target_hidden=finite_target_hidden,
+                ce_loss_alpha=self.ce_loss_alpha,
+                l1_loss_alpha=self.l1_loss_alpha,
+                has_target=needs_target_distribution,
+                compute_greedy=bool(
+                    self.confidence_loss_enabled
+                    and self.confidence_target_mode == "greedy"
+                ),
+                compute_top5=True,
+                chunk_size=resolved_chunk_size,
+                use_triton=use_fused_loss,
+                validate_labels=False,
+                check_overflow_ratio=not bounded_targets,
+            )
+            finite_loss = torch.isfinite(active_loss_raw)
+            sanitized_rows = (~finite_loss).sum().to(dtype=torch.float32)
+            active_loss = torch.where(
+                finite_loss, active_loss_raw, torch.zeros_like(active_loss_raw)
+            )
+            active_loss_weights = active_weights * finite_loss.to(
+                dtype=active_weights.dtype
+            )
+            loss_per_token[active_rows] = active_loss
+            local_ce_den = active_loss_weights.sum()
+            local_ploss_sum = (active_loss * active_loss_weights).sum()
+
+            if needs_target_distribution:
+                distribution_mask = finite_loss & effective_target_valid
+                dist_weights = active_weights.float() * distribution_mask.float()
+                if self.l1_loss_alpha > 0:
+                    safe_tv = torch.where(
+                        distribution_mask, tv_per_token, torch.zeros_like(tv_per_token)
+                    )
+                    local_l1_sum = (2.0 * safe_tv * dist_weights).sum()
+                    local_l1_den = dist_weights.sum()
+                if self.confidence_loss_enabled:
+                    if self.confidence_target_mode == "greedy":
+                        acceptance_target = torch.where(
+                            distribution_mask,
+                            greedy_accept,
+                            torch.zeros_like(greedy_accept),
+                        ).detach()
+                    else:
+                        acceptance_target = torch.where(
+                            distribution_mask,
+                            (1.0 - tv_per_token).clamp(0.0, 1.0),
+                            torch.zeros_like(tv_per_token),
+                        ).detach()
+                    safe_conf_hidden = torch.where(
+                        distribution_mask.unsqueeze(-1),
+                        active_hidden,
+                        torch.zeros_like(active_hidden),
+                    )
+                    confidence_logits = self.draft_model.predict_confidence(
+                        safe_conf_hidden, prev_token_ids=active_prev_tokens
+                    )
+                    if confidence_logits is None:
+                        raise ValueError(
+                            "DSpark confidence loss requires draft_model.confidence_head"
+                        )
+                    if confidence_logits.shape != tv_per_token.shape:
+                        raise ValueError(
+                            "DSpark confidence logits must match the active-token shape: "
+                            f"expected={tuple(tv_per_token.shape)} got={tuple(confidence_logits.shape)}"
+                        )
+                    bce = F.binary_cross_entropy_with_logits(
+                        confidence_logits.float(),
+                        acceptance_target,
+                        reduction="none",
+                    )
+                    finite_confidence = torch.isfinite(bce) & distribution_mask
+                    confidence_weights = (
+                        active_weights.float() * finite_confidence.float()
+                    )
+                    local_conf_sum = (
+                        torch.where(finite_confidence, bce, torch.zeros_like(bce))
+                        * confidence_weights
+                    ).sum()
+                    local_conf_den = confidence_weights.sum()
+                    confidence_accept_sum = (
+                        acceptance_target * confidence_weights
+                    ).sum()
+                    safe_conf_pred = torch.where(
+                        finite_confidence,
+                        confidence_logits.detach().float().sigmoid(),
+                        torch.zeros_like(bce),
+                    )
+                    confidence_pred_sum = (safe_conf_pred * confidence_weights).sum()
+                    confidence_loss = local_conf_sum / local_conf_den.clamp(min=1e-6)
+                    loss = combined_vocab_loss + (
+                        confidence_loss * self.confidence_head_alpha
+                    )
+                else:
+                    loss = combined_vocab_loss
+            else:
+                loss = combined_vocab_loss
         else:
             ce_targets = active_targets
             active_target_logits = None
@@ -1467,14 +1765,16 @@ class DSparkTrainingModel(DFlashTrainingModel):
                     base_loss_mask=base_loss_mask,
                     sequence_anchor_count=weight_anchor_count,
                 )
-                ce_active_weights = ce_weight_mask.reshape(-1)[active_mask]
+                ce_active_weights = ce_weight_mask.reshape(-1).index_select(
+                    0, active_rows
+                )
             active_loss_weights = ce_active_weights * finite_loss.to(
                 dtype=ce_active_weights.dtype
             )
             distribution_loss_weights = active_weights * finite_loss.to(
                 dtype=active_weights.dtype
             )
-            loss_per_token[active_mask] = active_loss
+            loss_per_token[active_rows] = active_loss
             local_ce_den = active_loss_weights.sum()
             valid_token_count = local_ce_den.clamp(min=1e-6)
             local_ploss_sum = (active_loss * active_loss_weights).sum()
@@ -1664,7 +1964,16 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 dtype=torch.float32,
                 device=device,
             )
-            if active_logits is not None and active_targets.numel() > 0:
+            if fused_top1_preds is not None and active_targets.numel() > 0:
+                active_correct = fused_top1_preds.eq(active_targets)
+                correct[active_rows] = active_correct
+                top1_correct = active_correct.float().sum()
+                if fused_top5_correct is not None:
+                    top5_correct = fused_top5_correct
+                quality_token_count = active_targets.new_tensor(
+                    float(active_targets.numel()), dtype=torch.float32
+                )
+            elif active_logits is not None and active_targets.numel() > 0:
                 if restricted_vocab is not None:
                     pred_local = active_logits.argmax(dim=-1)
                     pred_tokens = restricted_vocab[pred_local]
@@ -1677,7 +1986,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
                     topk = min(5, active_logits.shape[-1])
                     top_tokens = active_logits.topk(topk, dim=-1).indices
                 active_correct = pred_tokens.eq(active_targets)
-                correct[active_mask] = active_correct
+                correct[active_rows] = active_correct
                 top1_correct = active_correct.float().sum()
                 top5_correct = (
                     top_tokens.eq(active_targets.unsqueeze(-1))
@@ -2294,6 +2603,10 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             debug_log=bool(training_cfg.get("dspark_debug_log", False)),
             debug_log_first_n=int(training_cfg.get("dspark_debug_log_first_n", 2)),
             debug_log_interval=int(training_cfg.get("dspark_debug_log_interval", 100)),
+            fused_chunked_loss=training_cfg.get("dspark_fused_chunked_loss", "auto"),
+            fused_chunk_size=int(
+                training_cfg.get("dspark_fused_chunk_size", 1024) or 0
+            ),
         ), drafter_config
 
     def _preprocess_label(self) -> str:

@@ -4228,6 +4228,13 @@ class DrafterBaseTrainer:
             target_head = getattr(self.backend, attribute, None)
             if target_head is None:
                 continue
+            head_module = self._target_lm_head_module()
+            if head_module is not None and hasattr(head_module, "weight"):
+                from verl_speco.backends.target_hidden import (
+                    invalidate_target_head_bound,
+                )
+
+                invalidate_target_head_bound(head_module.weight)
             cache_enabled = device_name == "cuda" and getattr(
                 self, "_gpu_head_host_reuse", False
             )
@@ -4314,6 +4321,9 @@ class DrafterBaseTrainer:
         if getattr(self, "_parked_target_lm_head_source", None) is not None:
             self._restore_parked_target_lm_head(self.runtime_device)
         target_weight = lm_head.weight
+        from verl_speco.backends.target_hidden import invalidate_target_head_bound
+
+        invalidate_target_head_bound(target_weight)
         source_weight = self._pending_target_lm_head_weight
         source_row_indices = self._pending_target_lm_head_row_indices
         source_vocab_size = self._pending_target_lm_head_source_vocab_size

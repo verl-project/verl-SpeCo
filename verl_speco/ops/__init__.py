@@ -13,6 +13,9 @@
 # limitations under the License.
 """SpeCo accelerator operations."""
 
+from verl_speco.ops.dspark_fused_chunked_loss import (
+    fused_chunked_dspark_vocab_loss,
+)
 from verl_speco.ops.dspark_fused_loss import (
     FusedLossCapability,
     fused_label_cross_entropy,
@@ -22,6 +25,7 @@ from verl_speco.ops.dspark_fused_loss import (
 
 __all__ = [
     "FusedLossCapability",
+    "fused_chunked_dspark_vocab_loss",
     "fused_label_cross_entropy",
     "fused_loss_capability",
     "fused_total_variation",

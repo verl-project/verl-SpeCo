@@ -911,10 +911,15 @@ def test_legacy_resume_ignores_shared_lilicorr_defaults(tmp_path, algorithm):
         checkpoint, [0], optimizer_step=1, input_path=source, training_plan=saved_plan
     )
 
+    resume_config = {**config, **shared_defaults}
+    if algorithm == "DSPARK":
+        # Legacy DSpark checkpoints predate dspark_fused_chunked_loss="auto";
+        # keep the legacy loss mode so this test isolates shared lilicorr_* defaults.
+        resume_config["dspark_fused_chunked_loss"] = False
     current_plan = {
         "algorithm": algorithm,
         "recipe": _standalone_recipe_across_ranks(
-            {**config, **shared_defaults}, None, 1, algorithm=algorithm
+            resume_config, None, 1, algorithm=algorithm
         ),
     }
     consumed, _ = _load_resume_across_ranks(checkpoint, source, 1, current_plan, 1)

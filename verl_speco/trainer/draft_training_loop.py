@@ -397,7 +397,10 @@ def _acquire_checkpoint_directory_across_ranks(directory, enabled, *, rank, devi
 
 
 def _standalone_recipe(
-    training_cfg: Any, target_model_path: str | None, *, algorithm: str = ""
+    training_cfg: Any,
+    target_model_path: str | None,
+    *,
+    algorithm: str | None = None,
 ) -> dict[str, Any]:
     """Capture configuration that changes training data, numerics or optimizer state."""
     explicit = {
@@ -450,15 +453,50 @@ def _standalone_recipe(
         "domino_",
         "peagle_",
     )
+    normalized_algorithm = str(algorithm or "").strip().upper()
     # Shared defaults must leave recipes for existing algorithms compatible.
-    if algorithm.strip().upper() == "LILICORR":
+    if normalized_algorithm == "LILICORR":
         prefixes += ("lilicorr_",)
+    excluded_fused_keys = frozenset(
+        {
+            "dspark_fused_chunked_loss",
+            "dspark_fused_chunk_size",
+        }
+    )
     selected = {
         str(key): training_cfg.get(key)
         for key in training_cfg.keys()
         if key in explicit
-        or (str(key).startswith(prefixes) and "debug" not in str(key))
+        or (
+            str(key).startswith(prefixes)
+            and "debug" not in str(key)
+            and str(key) not in excluded_fused_keys
+        )
     }
+
+    from verl_speco.ops.dspark_fused_chunked_loss import (
+        resolve_dspark_fused_chunk_size,
+        resolve_dspark_fused_chunked_loss_mode,
+    )
+
+    # Only an absent DSPARK key defaults to auto. Explicit null, like false,
+    # preserves the legacy recipe. Older callers without an algorithm only
+    # track explicitly supplied options.
+    for name in ("dspark", "dsv4_dspark"):
+        if normalized_algorithm and normalized_algorithm != name.upper():
+            continue
+        key = f"{name}_fused_chunked_loss"
+        default = "auto" if normalized_algorithm == "DSPARK" else "false"
+        mode = resolve_dspark_fused_chunked_loss_mode(
+            training_cfg.get(key, default), key_name=key
+        )
+        if mode != "false":
+            selected[key] = mode
+            chunk_key = f"{name}_fused_chunk_size"
+            selected[chunk_key] = resolve_dspark_fused_chunk_size(
+                training_cfg.get(chunk_key, 1024),
+                training_cfg.get(f"{name}_l1_chunk_size", 0),
+            )
     scheduler = (
         str(
             training_cfg.get("warmup_style")
@@ -569,7 +607,11 @@ def _standalone_recipe(
 
 
 def _standalone_recipe_across_ranks(
-    training_cfg, target_model_path, world_size, *, algorithm: str = ""
+    training_cfg,
+    target_model_path,
+    world_size,
+    *,
+    algorithm: str | None = None,
 ):
     """Reject local recipe failures or mismatches before ranks continue training."""
     recipe, error = None, None
