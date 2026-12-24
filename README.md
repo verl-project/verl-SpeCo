@@ -88,6 +88,8 @@ upstream verl checkout and rollout runtime.
 
 For Ascend, use [`examples/run_qwen3-8b_drafter_dspark_vllm_npu.sh`](examples/run_qwen3-8b_drafter_dspark_vllm_npu.sh). See [hardware smoke tests](docs/usage.md#hardware-smoke-tests) for the CI cases.
 
+For Qwen4-35B-A3B, see [DSpine2 b8 rollout and offline full-draft or tail training](docs/dspine2.md) with Tencent's SGLang plugin. The vLLM-Ascend rollout configuration is experimental.
+
 For two-node Uni-Agent training on Ascend, see the [V1 rollout window prefetch recipe](docs/uni_agent_v1.md).
 
 | Training method | Qwen3-8B vLLM examples | Availability |

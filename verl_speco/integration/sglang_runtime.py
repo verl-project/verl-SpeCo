@@ -1180,6 +1180,17 @@ def _server_args_overrides_from_drafter(
         "enable_weights_cpu_backup": True,
         "enable_draft_weights_cpu_backup": True,
     }
+    if algorithm == "DSPINE2":
+        from verl_speco.integration.dspine2 import validate_dspine2
+
+        block = validate_dspine2(drafter_cfg)
+        overrides.update(
+            speculative_algorithm="DSPINE2",
+            speculative_num_draft_tokens=block,
+            speculative_num_steps=1,
+            speculative_eagle_topk=1,
+            mamba_radix_cache_strategy="extra_buffer",
+        )
     if algorithm == "DSPARK":
         # SPECO counts the gamma drafted positions; SGLang also counts the
         # target's bonus-token verification slot.
@@ -1313,6 +1324,13 @@ def install_sglang_server_actor_runtime() -> dict[str, Any]:
             )
         return {}
 
+    if str(drafter_cfg.get("speculative_algorithm", "")).strip().upper() == "DSPINE2":
+        from importlib.metadata import entry_points
+
+        if not entry_points(group="sglang.srt.plugins", name="dspine"):
+            raise RuntimeError(
+                "DSPINE2 requires sglang-dspine installed on the SGLang rollout worker"
+            )
     _install_server_args_patch(drafter_cfg)
     _install_sglang_hidden_state_patch(drafter_cfg)
     os.environ[SPECO_SGLANG_RUNTIME_PATCHED_ENV] = "1"
@@ -1338,7 +1356,7 @@ def _is_sglang_draft_model(model) -> bool:
         any(
             token in str(name).lower()
             for name in names
-            for token in ("eagle", "dflash", "dspark")
+            for token in ("eagle", "dflash", "dspark", "dspine")
         )
         or getattr(config, "draft_vocab_size", None) is not None
     )

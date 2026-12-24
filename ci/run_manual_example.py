@@ -25,6 +25,13 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 LILICORR_EXAMPLE = "examples/run_qwen3-8b_drafter_lilicorr_vllm_npu.sh"
+DSPINE2_TRAIN = (
+    "examples/dspine2/run_qwen4-35b-a3b_drafter_dspine2_separate_training.sh"
+)
+STANDALONE_EXPORTS = {
+    LILICORR_EXAMPLE: "LiLiCorrDraftModel",
+    DSPINE2_TRAIN: "Qwen4DSpine2DraftModel",
+}
 AUTOMATIC_NPU_CASES = {
     f"examples/run_qwen3-8b_drafter_{algorithm}_vllm_npu.sh": algorithm
     for algorithm in ("eagle3", "dflash", "dspark")
@@ -116,6 +123,9 @@ def prepare(example, settings, hydra_args, output):
         )
         variables = json.loads(env.get("SPECO_CI_VARIABLES_JSON", "{}"))
         defaults = []
+        if example.startswith("examples/dspine2/"):
+            # The fixed draft has no optimizer steps or weight publications.
+            defaults.append("actor_rollout_ref.rollout.drafter.enable_drafter_training=False")
         for key, spec in profile.items():
             value = env.get(key) or variables.get(key) or spec["default"]
             env[key] = value
@@ -132,15 +142,18 @@ def prepare(example, settings, hydra_args, output):
             env.setdefault("SPECO_ACCELERATOR_COUNT", "8")
     if online:
         env["SPECO_CI_RESULT_PATH"] = str(output / "result.json")
-    if lilicorr:
+    if example in STANDALONE_EXPORTS:
         env.setdefault("MAX_STEPS", env.get("SPECO_TOTAL_TRAINING_STEPS", "2"))
+    if example == DSPINE2_TRAIN:
+        env.setdefault("CKPTS_DIR", str(output / "dspine2-checkpoints"))
+    if lilicorr:
         env.setdefault(
             "BATCH_SIZE_PER_GPU", env.get("SPECO_DRAFTER_BATCH_SIZE_PER_GPU", "1")
         )
     return env, args, online
 
 
-def _standalone_lilicorr_result(checkpoint, expected_steps):
+def _standalone_result(checkpoint, expected_steps, architecture):
     from verl_speco.trainer.checkpoint import (
         get_drafter_checkpoint_metadata,
         is_pretrained_drafter_checkpoint,
@@ -151,19 +164,24 @@ def _standalone_lilicorr_result(checkpoint, expected_steps):
         checkpoint
     ):
         raise ValueError(
-            f"Standalone LiLiCorr did not export a complete checkpoint at {checkpoint}"
+            f"Standalone {architecture} did not export a complete checkpoint at {checkpoint}"
         )
     optimizer_steps = metadata.get("trainer_state", {}).get("optimizer_steps_total")
     if type(optimizer_steps) is not int or optimizer_steps != expected_steps:
         raise ValueError(
-            f"Standalone LiLiCorr expected optimizer step {expected_steps}, "
+            f"Standalone {architecture} expected optimizer step {expected_steps}, "
             f"got {optimizer_steps!r}"
         )
     config = json.loads((checkpoint / "config.json").read_text(encoding="utf-8"))
-    if config.get("architectures") != ["LiLiCorrDraftModel"]:
+    if config.get("architectures") != [architecture]:
         raise ValueError(
-            f"Standalone LiLiCorr exported an unexpected architecture at {checkpoint}"
+            f"Standalone {architecture} exported an unexpected architecture at {checkpoint}"
         )
+    if architecture == STANDALONE_EXPORTS[DSPINE2_TRAIN]:
+        from verl_speco.producer.dspine2_trace import digest
+
+        if digest(checkpoint / "resume.pt") != metadata.get("resume_sha256"):
+            raise ValueError("DSpine2 resume state checksum mismatch")
     return {
         "schema_version": 1,
         "completed": True,
@@ -189,16 +207,18 @@ def main():
         )
         result_path = output / "result.json"
         result_path.unlink(missing_ok=True)
-        if example == LILICORR_EXAMPLE:
+        if example in STANDALONE_EXPORTS:
             max_steps = int(env["MAX_STEPS"])
             if max_steps < 1:
-                raise ValueError("LiLiCorr CI MAX_STEPS must be positive")
-            checkpoint_root = Path(env["DRAFT_CKPTS_DIR"])
+                raise ValueError("Standalone CI MAX_STEPS must be positive")
+            checkpoint_root = Path(
+                env["DRAFT_CKPTS_DIR" if example == LILICORR_EXAMPLE else "CKPTS_DIR"]
+            )
             checkpoint_root.mkdir(parents=True, exist_ok=True)
             checkpoint_dir = Path(
                 tempfile.mkdtemp(prefix="ci-", dir=checkpoint_root)
             ).resolve()
-            if not env.get("SPECO_VLLM_ENDPOINTS"):
+            if example == LILICORR_EXAMPLE and not env.get("SPECO_VLLM_ENDPOINTS"):
                 env["SPECO_LILICORR_START_TARGET"] = "true"
                 env.setdefault("HIDDEN_STATES_DIR", str(output / "lilicorr-hidden"))
             args.extend(
@@ -242,9 +262,11 @@ def main():
             validate_result(
                 json.loads(result_path.read_text(encoding="utf-8")), training=training
             )
-        elif example == LILICORR_EXAMPLE:
-            result = _standalone_lilicorr_result(
-                checkpoint_dir / f"draft_step_{max_steps}", max_steps
+        elif example in STANDALONE_EXPORTS:
+            result = _standalone_result(
+                checkpoint_dir / f"draft_step_{max_steps}",
+                max_steps,
+                STANDALONE_EXPORTS[example],
             )
             result_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
         status.update(exit_code=0, completed=True)

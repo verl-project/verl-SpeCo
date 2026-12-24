@@ -1291,6 +1291,27 @@ def _validate_vllm_lilicorr_drafter_config(
             )
 
 
+def _validate_final_dspine2_config(
+    drafter_cfg: dict[str, Any], speculative_config: dict[str, Any]
+) -> None:
+    """Protect the experimental MRV2 settings after both levels of overrides."""
+    if _drafter_algorithm(drafter_cfg) != "DSPINE2":
+        return
+    from verl_speco.integration.dspine2 import NUM_PROPOSALS
+
+    required = {
+        "method": "dspine2",
+        "model": drafter_cfg["model_path"],
+        "num_speculative_tokens": NUM_PROPOSALS,
+        "draft_sample_method": "greedy",
+        "draft_load_config": {"load_format": "auto"},
+        "enforce_eager": True,
+    }
+    for key, expected in required.items():
+        if speculative_config.get(key) != expected:
+            raise ValueError(f"Experimental vLLM DSPINE2 requires {key}={expected!r}")
+
+
 def _validate_final_vllm_lilicorr_config(
     drafter_cfg: dict[str, Any],
     speculative_config: Any,
@@ -1912,6 +1933,12 @@ def _use_vllm_v2_model_runner_hint() -> bool:
 
 def _speculative_method_from_drafter(drafter_cfg: dict[str, Any]) -> str:
     algorithm = _drafter_algorithm(drafter_cfg)
+    if algorithm == "DSPINE2":
+        if not _use_vllm_v2_model_runner_hint():
+            raise ValueError(
+                "Experimental DSPINE2 requires VLLM_USE_V2_MODEL_RUNNER=1 and a DSpine2-enabled vLLM build"
+            )
+        return "dspine2"
     if algorithm == "PEAGLE":
         # P-EAGLE trains against vLLM's parallel-drafting runtime (speculators
         # PR #480). This overlay wires the training path; enabling vLLM rollout
@@ -2161,7 +2188,12 @@ def build_vllm_speculative_config_from_drafter(
         )
 
     rollout_drafter_cfg = drafter_cfg.get("rollout") or {}
-    if method in ("dflash", "dspark"):
+    num_speculative_tokens: int | None
+    if method == "dspine2":
+        from verl_speco.integration.dspine2 import validate_dspine2
+
+        num_speculative_tokens = validate_dspine2(drafter_cfg) - 1
+    elif method in ("dflash", "dspark"):
         num_speculative_tokens = _positive_int_or_none(
             rollout_drafter_cfg.get("spec_verify_tokens")
         )
@@ -2232,7 +2264,7 @@ def build_vllm_speculative_config_from_drafter(
         "num_speculative_tokens": num_speculative_tokens,
         "draft_sample_method": draft_sample_method,
     }
-    if method == "dspark":
+    if method in ("dspark", "dspine2"):
         # verl launches the target model with load_format=dummy because actor
         # weights are published after vLLM starts. The draft model is a
         # separate checkpoint and must not inherit that target load policy.
@@ -2255,7 +2287,7 @@ def build_vllm_speculative_config_from_drafter(
     if max_model_len is not None:
         speculative_config["max_model_len"] = max_model_len
 
-    if _should_force_eager(drafter_cfg):
+    if method == "dspine2" or _should_force_eager(drafter_cfg):
         speculative_config["enforce_eager"] = True
 
     # Keep draft sampling greedy by default. Probability-overlap objectives can
@@ -2300,6 +2332,7 @@ def build_vllm_speculative_config_from_drafter(
             _bool_or_none(vllm_cfg.get("allow_lossy_speculative_sampling", False))
         ),
     )
+    _validate_final_dspine2_config(drafter_cfg, speculative_config)
     _validate_final_vllm_lilicorr_config(drafter_cfg, speculative_config)
     return speculative_config
 
@@ -4281,6 +4314,7 @@ def _ensure_vllm_drafter_speculative_config_from_env(rollout_cfg: Any) -> None:
     )
     _enforce_specopd_proposal_width(drafter_cfg, rollout_cfg, merged_speculative_config)
     _enforce_mrv2_dspark_runtime_contract(speculative_config, merged_speculative_config)
+    _validate_final_dspine2_config(drafter_cfg, merged_speculative_config)
     _validate_final_vllm_lilicorr_config(
         drafter_cfg, merged_speculative_config, engine_kwargs
     )
@@ -5753,6 +5787,7 @@ def configure_vllm_runtime_from_config(config: Any) -> dict[str, Any]:
     )
     _enforce_specopd_proposal_width(drafter_cfg, rollout_cfg, merged_speculative_config)
     _enforce_mrv2_dspark_runtime_contract(speculative_config, merged_speculative_config)
+    _validate_final_dspine2_config(drafter_cfg, merged_speculative_config)
     _validate_final_vllm_lilicorr_config(
         drafter_cfg, merged_speculative_config, engine_kwargs
     )
