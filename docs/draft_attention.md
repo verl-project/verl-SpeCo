@@ -21,7 +21,7 @@ actor_rollout_ref:
 | `null` 或不填 | 默认 GQA。算法专用字段为空时读取共享 `dflash_draft_attn` |
 | `target` | 扫描主模型逐层配置，继承唯一兼容结构及维度。全部未知时警告并用 GQA，已识别却无候选、多候选或同类维度冲突时明确报错 |
 | `gqa` | 四种算法均支持，读取旧 GQA 标量维度，可用 `*_num_key_value_heads` 调整 KV 头数 |
-| `mla` | DFlash、DSpark 共用 SpeCo 自研 MLA，不扫描主模型的层标签 |
+| `mla` | DFlash、DSpark 共用 Transformers DeepseekV3Attention 适配层，不扫描主模型的层标签 |
 
 DFlash、DFlash2、DSpark、Domino 分别使用 `dflash_`、`dflash2_`、`dspark_`、`domino_` 前缀，算法专用字段优先，未设置才读共享的 `dflash_` 字段。先选择类型，再解析该类型的参数。显式 `gqa` 会覆盖共享的 `mla`。GQA 的 `sliding_window` 使用相同的前缀优先级。MLA 不支持窗口。DSV4-DSpark 使用独立实现。
 
@@ -34,7 +34,7 @@ DFlash、DFlash2、DSpark、Domino 分别使用 `dflash_`、`dflash2_`、`dspark
 
 Qwen3 等 GQA 主模型继承 KV 头数和头维度。DeepSeek-V3、GLM-5 系继承 Q/KV Rank、NoPE/RoPE/V 头维度和 RoPE 参数，草稿使用稠密 MLA，不带入稀疏索引。GLM-5.3-Flash 混合配置跳过线性层，仅继承 MLA，主模型 RoPE 为 0 时草稿补 64 维。DSV4 暂无通用亲和类型，`target` 报错，可显式选 GQA 或使用独立 DSV4-DSpark 路径。
 
-结构继承不复制主模型权重，不改变 SpeCo 自研 MLA 实现。可选权重初始化由独立的 `target_init` 控制。
+结构继承不复制主模型权重，不改变 Transformers DeepseekV3Attention 适配层 实现。可选权重初始化由独立的 `target_init` 控制。
 
 旧 `*_target_aware_attn` 仍可读取并提示迁移。旧 `target` 与正式 `*_draft_attn=target` 执行相同规则，不再对匹配失败静默回退。旧 `mla` 无法读取一致的主模型维度时使用通用预设。新字段优先，显式 `gqa` / `mla` 跳过主模型匹配。
 
@@ -93,3 +93,5 @@ v1.6 的 `target` 继承、真实小型教师与双进程 Gloo 实训见[主模�
 GPU 实验性补丁、限制和应用方法见 [GPU 适配说明](../tools/vllm_glm5_dspark/README.md)。CPU 的 DSparkMLAReference 仅作数值参考，不用于生产推理。
 
 MLA 更新事务、分桶接收控制流程、缓存失效规则和设备限制见 [P2.2 权重更新说明](p22_mla_weight_updates.md)。实验性两阶段 SHM 发布、调度器暂停/缓存失效及提交 RPC 已接入，当前限定同主机、单发布者拥有全部 worker。GPU/NPU 真实设备验收、NPU 专用在线 loader 和部署侧 worker 重建仍待完成，在线更新保持关闭。
+
+MLA 当前实现及验证边界见 [Transformers 复用说明](mla_transformers_reuse.md)。

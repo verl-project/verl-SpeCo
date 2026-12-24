@@ -14,7 +14,7 @@ def test_latent_cache_matches_dense_blocks_and_rollback(shape, interleaved):
     torch.manual_seed(91)
     model = make_mla_training_model(shape).draft_model.eval()
     for layer in model.layers:
-        layer.self_attn.rope_interleave = interleaved
+        layer.self_attn.config.rope_interleave = interleaved
     reference = DSparkMLAReference(model)
     features = torch.randn(2, 7, 8)
     context_positions = torch.arange(80, 87).expand(2, -1)

@@ -8,8 +8,23 @@ to a forward call. This module is a numerical oracle, not a vLLM backend.
 
 import torch
 from torch.nn import functional as F
+from transformers.models.deepseek_v3.modeling_deepseek_v3 import (
+    apply_rotary_pos_emb,
+    apply_rotary_pos_emb_interleave,
+)
+
 
 from .mla_update import MLAWeightUpdate, derive_mla_weights
+
+def _rotate(attention, states, positions):
+    cos, sin = attention.rotary_emb(states, positions)
+    apply = (
+        apply_rotary_pos_emb_interleave
+        if attention.config.rope_interleave
+        else apply_rotary_pos_emb
+    )
+    return apply(states, states, cos, sin)[0]
+
 
 
 class DSparkMLAReference:
@@ -69,8 +84,7 @@ class DSparkMLAReference:
         )
         latent = attention.kv_a_layernorm(latent)
         rotary = rotary.unsqueeze(1)
-        cos, sin = attention.rotary_emb.at_positions(rotary, positions)
-        return latent, attention._apply_rotary(rotary, cos, sin)
+        return latent, _rotate(attention, rotary, positions)
 
     @torch.no_grad()
     def append_context(self, hidden_states_list, positions):
@@ -104,8 +118,7 @@ class DSparkMLAReference:
         q_nope, q_rotary = q.split(
             [attention.qk_nope_head_dim, attention.qk_rope_head_dim], dim=-1
         )
-        cos, sin = attention.rotary_emb.at_positions(q_rotary, positions)
-        q_rotary = attention._apply_rotary(q_rotary, cos, sin)
+        q_rotary = _rotate(attention, q_rotary, positions)
         latent, rotary = self._project_kv(attention, hidden, positions)
         if self.cache:
             context_latent, context_rotary = self.cache[index]

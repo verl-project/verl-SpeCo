@@ -366,10 +366,10 @@ def test_yarn_real_rotary_and_config_reload(tmp_path):
     config.save_pretrained(tmp_path)
     loaded = DSparkConfig.from_dspark_pretrained(tmp_path)
     attention = DSparkDraftModel(loaded).layers[0].self_attn
-    assert attention.rotary_emb.base == 50000.0
+    assert attention.config.rope_parameters["rope_theta"] == 50000.0
     assert attention.rotary_emb.attention_scaling == pytest.approx(1.25)
     assert attention.scaling == pytest.approx(_yarn_get_mscale(2.0) ** 2 / 8**0.5)
-    assert torch.isfinite(attention.rotary_emb.cos_cached).all()
+    assert torch.isfinite(attention.rotary_emb.inv_freq).all()
     assert not any("rotary_emb" in key for key in attention.state_dict())
 
 
@@ -491,3 +491,61 @@ def test_nested_legacy_mla_checkpoint_restores_weights():
     restored = DSparkDraftModel(config)
     restored.load_state_dict(original.state_dict(), strict=True)
     assert isinstance(restored.layers[0].self_attn, DFlashMLAAttention)
+
+
+@pytest.mark.parametrize("interleaved", [True, False])
+@pytest.mark.parametrize("q_rank", [8, None])
+@pytest.mark.parametrize("yarn", [False, True])
+def test_transformers_mla_outputs_and_gradients(interleaved, q_rank, yarn):
+    """Compare the adapter to unmodified HF MLA with a full-sequence mask."""
+    from copy import deepcopy
+    from transformers.models.deepseek_v3.modeling_deepseek_v3 import DeepseekV3Attention
+
+    rope = (
+        dict(
+            rope_type="yarn",
+            factor=4.0,
+            original_max_position_embeddings=16,
+            mscale_all_dim=1.0,
+        )
+        if yarn
+        else None
+    )
+    adapter = _tiny_attention(
+        q_lora_rank=q_rank,
+        rope_interleave=interleaved,
+        rope_parameters=rope,
+        rms_norm_eps=1e-5,
+    )
+    assert isinstance(adapter, DeepseekV3Attention)
+    config = deepcopy(adapter.config)
+    config._attn_implementation = "sdpa"
+    reference = DeepseekV3Attention(config, layer_idx=0).float().eval()
+    reference.is_causal = False
+    for name in ("q_a_layernorm", "kv_a_layernorm"):
+        if hasattr(reference, name):
+            getattr(reference, name).variance_epsilon = config.rms_norm_eps
+    reference.load_state_dict(adapter.state_dict(), strict=True)
+    draft = torch.randn(2, 2, 16, requires_grad=True)
+    context = torch.randn(2, 3, 16, requires_grad=True)
+    positions = torch.tensor([[1, 3, 5, 7, 8], [2, 6, 8, 10, 11]])
+    mask = torch.ones(2, 1, 5, 5, dtype=torch.bool)
+    mask[:, :, 3:, 1] = False
+    actual = adapter(
+        draft,
+        context,
+        positions[:, 3:],
+        positions[:, :3],
+        dense_attention_mask=mask[:, :, 3:],
+    )
+    hidden = torch.cat((context, draft), dim=1)
+    expected = reference(hidden, adapter.rotary_emb(hidden, positions), mask)[0][:, 3:]
+    torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+    grad = torch.randn_like(actual)
+    actual_grads = torch.autograd.grad(
+        actual, (draft, context, *adapter.parameters()), grad
+    )
+    expected_grads = torch.autograd.grad(
+        expected, (draft, context, *reference.parameters()), grad
+    )
+    torch.testing.assert_close(actual_grads, expected_grads, atol=1e-5, rtol=1e-4)

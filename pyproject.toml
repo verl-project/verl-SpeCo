@@ -17,6 +17,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+mla = ["transformers>=5.10.4,<6"]
 transfer-queue = ["TransferQueue==0.1.10"]
 
 [project.urls]

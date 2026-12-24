@@ -1,5 +1,7 @@
 # 主模型 Attention 继承的 GPU 验证
 
+> 历史快照：本报告对应切换到 Transformers MLA 之前的实现。当前 MLA 已复用上游，须重新执行 GPU、FlexAttention 及 vLLM 验收；下述 GPU 结果不能直接视为新实现的通过证据。
+
 使用两张 NVIDIA RTX PRO 6000 Blackwell Server Edition，PyTorch 2.13.0+cu130、Transformers 5.10.4，执行 BF16、双进程 NCCL/DDP 验证。当前工作区同步到服务器独立目录 `/root/autodl-tmp/attention-inheritance-validation/verl-SpeCo`，复用现有环境，没有下载主模型权重或引入 Speculators。
 
 ## 官方配置与模拟范围
