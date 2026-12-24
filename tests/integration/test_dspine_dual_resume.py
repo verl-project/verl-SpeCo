@@ -13,10 +13,10 @@
 # limitations under the License.
 """DSpine file-store regression with two DDP ranks and unequal chunk counts.
 
-Run the distributed check explicitly from the checkout (no weights or network
-needed): python tests/integration/test_dspine_dual_resume.py --backend gloo
+The two-rank run is manual. From the checkout (no weights or network needed):
+python tests/integration/test_dspine_dual_resume.py --backend gloo
 --out /tmp/dspine-check. Use --backend hccl on two visible Ascend devices.
-The fast pytest cases exercise the fixture and comparison guards.
+The fast pytest cases cover device selection, the fixture and comparison guards.
 """
 
 import argparse
@@ -29,7 +29,7 @@ import socket
 import subprocess
 import sys
 import time
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -207,6 +207,23 @@ def _config(root, phase):
                 f"{train}.feature_store.strict_token_alignment=strict",
             ],
         )
+
+
+def _worker_device(backend):
+    if backend != "gloo":
+        return nullcontext()
+
+    import torch
+    from unittest.mock import patch
+
+    # Pin only this test subprocess before SpeCo imports and caches verl's
+    # device helpers. Keep the real process group, DDP and trainer unchanged.
+    return patch.multiple(
+        "verl.utils.device",
+        get_device_name=lambda: "cpu",
+        get_torch_device=lambda: torch.cpu,
+        get_device_id=lambda: 0,
+    )
 
 
 def _worker(root, backend, phase):
@@ -488,9 +505,11 @@ def main():
     os.environ.setdefault("OMP_NUM_THREADS", "1")
     if args.backend == "gloo":
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
     root = args.out.resolve()
     if args.phase:
-        _worker(root, args.backend, args.phase)
+        with _worker_device(args.backend):
+            _worker(root, args.backend, args.phase)
         return
 
     def stop(signum, _frame):
@@ -504,6 +523,20 @@ def main():
     for phase in ("continuous", "prefix", "resume"):
         _launch(root, args.backend, phase, args.timeout)
     _compare(root, args.backend)
+
+
+def test_gloo_pins_cpu_even_when_verl_detects_npu(monkeypatch):
+    import pytest
+
+    torch = pytest.importorskip("torch")
+    device = pytest.importorskip("verl.utils.device")
+    monkeypatch.setattr(device, "get_device_name", lambda: "npu")
+    with _worker_device("gloo"):
+        assert device.get_device_name() == "cpu"
+        assert device.get_torch_device() is torch.cpu
+        assert device.get_device_id() == 0
+    with _worker_device("hccl"):
+        assert device.get_device_name() == "npu"
 
 
 def test_shuffled_anchor_widths():

@@ -34,6 +34,14 @@ class DSpineConfig(DFlashConfig):
         depth = int(kwargs["num_hidden_layers"])
         if block_size < 2 or depth < 1:
             raise ValueError("DSpine needs at least two slots and one decoder layer")
+        if kwargs.get("is_causal") is False:
+            raise ValueError("DSpine does not support is_causal=false")
+        if kwargs.get("use_sliding_window") or kwargs.get("sliding_window") is not None:
+            raise ValueError(
+                "DSpine does not support use_sliding_window or sliding_window"
+            )
+        if any(t != "full_attention" for t in (kwargs.get("layer_types") or [])):
+            raise ValueError("DSpine requires full_attention in all layer_types")
         if (
             spec.get("draft_block_causal") is not True
             or spec.get("selected_prefix_feature_writes") is not True

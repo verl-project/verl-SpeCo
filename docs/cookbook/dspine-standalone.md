@@ -1,6 +1,6 @@
 # Train a Qwen3-8B DSpine drafter on four Ascend 910Bs
 
-Last updated: 2026-12-23
+Last updated: 2026-12-24
 
 Use a frozen Qwen3-8B to capture features on one NPU, release that device, then train the drafter with four DDP ranks. The integration workflow saves after one optimizer update, resumes for one more update and exports BF16 serving weights. An optional serving check loads that export in a new process. The two updates exercise the training pipeline. Use a fully trained checkpoint for quality or throughput comparisons. [RFC #175](https://github.com/verl-project/verl-SpeCo/issues/175)
 
@@ -65,6 +65,10 @@ Expect `FEATURE_CHECK_OK samples=2` on the last line. For every checked layer, t
 
 ## Train, save, and resume
 
+DSpine requires complete offline feature records. This example uses `feature_store.type=vllm_safetensors` with target identity hashes and normalized final hidden states. Streaming `tq`, `ray_reference` and the raw `data_source=saved_hidden` workflow are unsupported.
+
+DSpine training uses FlexAttention on CUDA and dense SDPA on CPU and NPU. The EAGLE3 and PEAGLE attention settings do not select a DSpine backend. Use a causal checkpoint with full attention, `int32` or `int64` token IDs and the default label-based full-vocabulary objective.
+
 The example below starts from the released draft. To initialize from scratch instead, run the following optional commands **before the first training step**. `scratch` uses the draft architecture and initializes the frozen token codebook from the target LM head on CPU. The new directory becomes the training input.
 
 ```bash
@@ -87,7 +91,7 @@ STEPS=1 bash "$ENTRY" train &&
 
 `STEPS` is the **total** number of optimizer updates. The second command should restore step 1 and finish at step 2. Each complete training checkpoint contains draft weights, optimizer state and the standalone data cursor. The target supplies the embeddings and output head. Keep the original checkpoint directory for each resume.
 
-Keep `standalone_resume.json` with the checkpoint. If the optimizer resumes but the file-store sidecar or cursor is missing, the loader warns and restarts at batch zero. This can repeat data. Streaming TQ resume requires the sidecar. If any rank reports a restore error, a file-loader configuration mismatch or `read_errors_exact=false`, all ranks reject the resume.
+Keep `standalone_resume.json` with the checkpoint. If the optimizer resumes but the file-store sidecar or cursor is missing, the loader warns and restarts at batch zero. This can repeat data. If any rank reports a restore error, a file-loader configuration mismatch or `read_errors_exact=false`, all ranks reject the resume.
 
 A DSpine checkpoint whose recipe records the older per-sequence alignment loss will fail the training-plan check. To initialize another run from its weights, export the draft into a separate directory and use it as `DRAFT` with a fresh `RUN`. The released b16 checkpoint can be used directly for initialization.
 
@@ -95,7 +99,7 @@ After an interrupted checkpoint write, set `DRAFT` to the highest complete step 
 
 ### Check two-rank resume
 
-This independent test creates a tiny Qwen3 target, drafter and features locally. Use a fresh output directory. The launcher starts both ranks itself.
+Run this two-rank test manually. It creates a small Qwen3 target, drafter and features locally and launches both ranks. Use a fresh output directory for each run. The Gloo option runs on CPU even when torch-npu is installed.
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0,1 python tests/integration/test_dspine_dual_resume.py \
@@ -108,7 +112,7 @@ The two ranks sample 128 and 64 anchors, respectively, with a group size of 64. 
 
 ### Training metrics and memory
 
-Set `SCHEDULE_STEPS`, `LR`, `ANCHORS`, `MAX_LEN` and `BATCH_PER_RANK` before training. `SCHEDULE_STEPS` controls teacher-code replacement. Set the learning-rate schedule separately. The position decay `dflash_loss_decay_gamma` must be positive and finite. For file training, `actor_rollout_ref.rollout.drafter.training.gradient_accumulation_steps=2` groups two loader batches per optimizer update. Scheduled streaming requires one update per delivery.
+Set `SCHEDULE_STEPS`, `LR`, `ANCHORS`, `MAX_LEN` and `BATCH_PER_RANK` before training. `SCHEDULE_STEPS` controls teacher-code replacement. Set the learning-rate schedule separately. The position decay `dflash_loss_decay_gamma` must be positive and finite. For file training, `actor_rollout_ref.rollout.drafter.training.gradient_accumulation_steps=2` groups two loader batches per optimizer update.
 
 The three metrics below are weighted contributions per input sequence. Their sum is `dspine/loss` up to rounding.
 

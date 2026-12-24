@@ -52,6 +52,40 @@ from verl_speco.trainer.target_feature_replay import (
 )
 
 
+@pytest.mark.parametrize("accumulation", [1, 2])
+@pytest.mark.parametrize(
+    "store,source",
+    [
+        ("tq", "online"),
+        ("ray_reference", "online"),
+        ("tq", "saved_hidden"),
+        ("ray_reference", "saved_hidden"),
+        ("vllm_safetensors", "saved_hidden"),
+    ],
+)
+def test_unsupported_sources_fail_before_distributed_init(
+    monkeypatch, store, source, accumulation
+):
+    import asyncio
+    from omegaconf import OmegaConf
+    from verl_speco.trainer import draft_training_loop as loop
+
+    drafter = {
+        "speculative_algorithm": "DSPINE",
+        "training": {
+            "feature_store": {"type": store},
+            "gradient_accumulation_steps": accumulation,
+        },
+    }
+    cfg = OmegaConf.create({
+        "actor_rollout_ref": {"rollout": {"drafter": drafter}},
+        "speco": {"draft_training": {"data_source": source}},
+    })
+    monkeypatch.setattr(loop, "_init_distributed", lambda: pytest.fail("too late"))
+    with pytest.raises(ValueError, match="DSpine.*vllm_safetensors"):
+        asyncio.run(loop._run_standalone_draft_training_async(cfg, scheduled_commands=object()))
+
+
 def _write_training_inputs(root, *, portable=False):
     torch.manual_seed(743)
     target = Qwen3ForCausalLM(

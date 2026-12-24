@@ -21,15 +21,15 @@ pytest.importorskip("transformers")
 from verl_speco.models.dspine import DSpineConfig, DSpineDraftModel
 
 
-def make_tiny_draft():
+def make_tiny_draft(*, heads=3, head_dim=4):
     torch.manual_seed(305)
     config = DSpineConfig(
-        hidden_size=12,
+        hidden_size=heads * head_dim,
         num_hidden_layers=2,
         num_target_layers=5,
-        num_attention_heads=3,
+        num_attention_heads=heads,
         num_key_value_heads=1,
-        head_dim=4,
+        head_dim=head_dim,
         intermediate_size=20,
         vocab_size=24,
         max_position_embeddings=32,
@@ -66,6 +66,39 @@ def model():
     return make_tiny_draft()
 
 
+@pytest.mark.parametrize(
+    "dtype", [torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64]
+)
+def test_feature_token_dtype_matches_draft_forward(model, dtype):
+    from verl_speco.trainer.feature_store import DraftFeatureSample
+
+    sample = DraftFeatureSample(
+        input_ids=torch.tensor([2, 3, 4, 5], dtype=dtype),
+        loss_mask=torch.ones(4),
+        hidden_states=torch.randn(4, 24),
+        last_hidden_states=torch.randn(4, 12),
+        algorithm="DSPINE",
+    )
+    if dtype not in (torch.int32, torch.int64):
+        with pytest.raises(ValueError, match="int32 or int64"):
+            sample.validate()
+        return
+    sample.validate()
+    train = _training_wrapper(model)
+    ids = sample.input_ids[None]
+    batch = (
+        ids, ids, sample.loss_mask[None], torch.ones_like(ids),
+        sample.hidden_states[None], sample.last_hidden_states[None],
+        torch.randn(24, 12), 0,
+    )
+    with torch.no_grad():
+        stats = train(*batch, ce_only=True)
+    assert torch.isfinite(stats).all()
+    loss = train(*batch)["total_local_ploss"]
+    assert torch.isfinite(loss)
+    loss.backward()
+
+
 def test_forward_is_causal_and_blocks_are_independent(model):
     ids = torch.tensor([[2, 23, 23, 23, 8, 23, 23, 23]])
     positions = torch.tensor([[1, 2, 3, 4, 4, 5, 6, 7]])
@@ -82,6 +115,25 @@ def test_forward_is_causal_and_blocks_are_independent(model):
     changed = model(ids, ctx, positions, ctx_pos)
     torch.testing.assert_close(original[:, :4], changed[:, :4], rtol=0, atol=0)
     assert not torch.allclose(original[:, 4:], changed[:, 4:])
+
+
+def test_fallback_mask_excludes_padded_context(model):
+    ids = torch.tensor([[2, 23, 23, 23]])
+    positions = torch.tensor([[3, 4, 5, 6]])
+    ctx_pos = torch.arange(4)[None]
+    ctx = torch.randn(1, 4, 12)
+    valid = torch.tensor([[False, True, True, True]])
+    # Key 0 is padding, key 3 is at the anchor, and draft keys are causal.
+    prefix = torch.tensor([False, True, True, False]).expand(4, -1)
+    dense = torch.cat((prefix, torch.ones(4, 4, dtype=torch.bool).tril()), dim=1)
+    expected = model(
+        ids, ctx, positions, ctx_pos, dense_attention_mask=dense[None, None]
+    )
+    ctx[:, 0] += 100
+    actual = model(ids, ctx, positions, ctx_pos, context_valid=valid)
+    torch.testing.assert_close(actual, expected)
+    with pytest.raises(ValueError, match="context_valid"):
+        model(ids, ctx, positions, ctx_pos, context_valid=valid[:, :-1])
 
 
 def test_exact_sender_reconstructs_teacher_forced_last_write_and_backpropagates(model):
@@ -184,25 +236,25 @@ def test_serving_export_keeps_resume_weights_and_int64_markers(model, tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("field", "value", "conflict"),
+    ("field", "value", "error"),
     [
         (
             "code_bridge_second_pass",
             {"mode": "serial_table", "first_exact": 1, "head_topk": 4, "extra": True},
-            False,
+            None,
         ),
         (
             "code_bridge_second_pass",
             {"mode": "serial_table", "first_exact": 0, "head_topk": 4},
-            True,
+            "Conflicting DSpine code_bridge_second_pass",
         ),
-        ("code_bridge_second_pass", None, True),
-        ("is_causal", False, False),
-        ("selected_prefix_feature_layers", [2], False),
+        ("code_bridge_second_pass", None, "Conflicting DSpine code_bridge_second_pass"),
+        ("is_causal", False, "is_causal"),
+        ("selected_prefix_feature_layers", [2], None),
     ],
 )
 def test_export_preserves_declared_runtime_semantics(
-    model, tmp_path, field, value, conflict
+    model, tmp_path, field, value, error
 ):
     import json
 
@@ -221,10 +273,8 @@ def test_export_preserves_declared_runtime_semantics(
     else:
         cfg[field] = value
     path.write_text(json.dumps(cfg))
-    if conflict:
-        with pytest.raises(
-            ValueError, match="Conflicting DSpine code_bridge_second_pass"
-        ):
+    if error:
+        with pytest.raises(ValueError, match=error):
             export_dspine_checkpoint(source, output)
         assert not output.exists()
     else:
@@ -240,11 +290,9 @@ def test_export_preserves_declared_runtime_semantics(
 def test_mixed_batch_normalizer_matches_separate_rank_batches(model):
     from verl_speco.backends.dspine_trainer_backend import DSpineTrainingModel
 
-    config = model.config.dflash_config
-    config["selected_prefix_feature_teacher_schedule"] = {"kind": "block_bernoulli"}
+    config = _training_spec(model)
     config["selected_prefix_feature_teacher_layers"] = []
     config["selected_prefix_feature_gt_training"] = False
-    config["selected_prefix_last_write_refine"]["weight"] = 1.0
     trainer = DSpineTrainingModel(model, {"dflash_num_anchors": 8}).eval()
     ids = torch.tensor([[1, 2, 3], [4, 5, 6]])
     mask = torch.tensor([[1, 1, 1], [0, 1, 0]])
@@ -527,7 +575,13 @@ def test_dspine_rejects_ignored_loss_overrides():
         Path(__file__).parents[2] / "verl_speco/config/speco_base.yaml"
     )
     _validate_loss_config(defaults.actor_rollout_ref.rollout.drafter.training)
+    _validate_loss_config({"vocab_mapping_path": ""})
     for options in (
+        {"ce_target_source": "target_argmax"},
+        {"vocab_mapping_path": "vocab.json"},
+        {"dflash_sampled_ce_negatives": 16},
+        {"ttt_length": 2},
+        {"dflash_sliding_window": 512},
         {"dflash_per_position_loss_weight": "vat"},
         {"dflash_per_position_loss_weight": "dpace"},
         {"dflash_front_position_weight": 3.0},
@@ -538,9 +592,7 @@ def test_dspine_rejects_ignored_loss_overrides():
             _validate_loss_config(options)
 
 
-def _training_wrapper(draft, **overrides):
-    from verl_speco.backends.dspine_trainer_backend import DSpineTrainingModel
-
+def _training_spec(draft):
     spec = draft.config.dflash_config
     spec["selected_prefix_feature_teacher_schedule"] = {
         "kind": "block_bernoulli",
@@ -551,9 +603,158 @@ def _training_wrapper(draft, **overrides):
     spec["selected_prefix_feature_teacher_layers"] = [1, 2]
     spec["selected_prefix_feature_gt_training"] = True
     spec["selected_prefix_last_write_refine"]["weight"] = 1.0
+    return spec
+
+
+def _training_wrapper(draft, **overrides):
+    from verl_speco.backends.dspine_trainer_backend import DSpineTrainingModel
+
+    _training_spec(draft)
     return DSpineTrainingModel(
         draft, {"dflash_num_anchors": 3, "dspine_projection_chunk_size": 3, **overrides}
     )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("use_sliding_window", True),
+        ("sliding_window", 128),
+        ("layer_types", ["full_attention", "sliding_attention"]),
+        ("is_causal", False),
+    ],
+)
+def test_dspine_rejects_unsupported_attention_config(model, field, value):
+    config = model.config.to_dict()
+    config.update(is_causal=True, layer_types=["full_attention"] * 2)
+    DSpineConfig.from_dict(config)
+    config[field] = value
+    with pytest.raises(ValueError, match=field):
+        DSpineConfig.from_dict(config)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("hold_fraction", -0.1),
+        ("zero_fraction", 0.2),
+        ("zero_fraction", float("inf")),
+        ("peak_probability", 1.1),
+        ("peak_probability", float("nan")),
+        ("peak_probability", None),
+    ],
+)
+def test_dspine_validates_schedule_with_teacher_codes_disabled(model, field, value):
+    from verl_speco.backends.dspine_trainer_backend import DSpineTrainingModel
+
+    spec = _training_spec(model)
+    spec["selected_prefix_feature_gt_training"] = False
+    spec["selected_prefix_feature_teacher_schedule"][field] = value
+    with pytest.raises(ValueError, match="schedule"):
+        DSpineTrainingModel(model, {})
+
+
+@pytest.mark.parametrize("weight", [None, -1, float("nan"), float("inf"), -float("inf")])
+def test_dspine_validates_refinement_weight_at_training_init(model, weight):
+    from verl_speco.backends.dspine_trainer_backend import DSpineTrainingModel
+
+    refine = _training_spec(model)["selected_prefix_last_write_refine"]
+    if weight is None:
+        del refine["weight"]
+    else:
+        refine["weight"] = weight
+    with pytest.raises(ValueError, match="selected_prefix_last_write_refine.weight"):
+        DSpineTrainingModel(model, {})
+    refine["weight"] = 0.0
+    assert DSpineTrainingModel(model, {}).refinement_weight == 0.0
+
+
+@pytest.mark.parametrize(
+    ("field", "shape"),
+    [
+        ("input_ids", (2, 3, 1)),
+        ("attention_mask", (2, 2)),
+        ("attention_mask", (1, 3)),
+        ("label_ids", (1, 3)),
+        ("label_ids", (2, 2)),
+        ("label_ids", (2, 5)),
+        ("label_mask", (2, 3)),
+    ],
+)
+def test_training_rejects_misaligned_token_rows(model, field, shape):
+    wrapper = _training_wrapper(model)
+    batch = dict(
+        input_ids=torch.ones(2, 3, dtype=torch.long),
+        attention_mask=torch.ones(2, 3),
+        label_ids=torch.ones(2, 4, dtype=torch.long),
+        label_mask=torch.ones(2, 4),
+        hidden_states=torch.randn(2, 3, 24),
+        target_last_hidden_states=torch.randn(2, 3, 12),
+        lm_head_weight=torch.randn(24, 12),
+        optimizer_step=0,
+    )
+    batch[field] = batch[field].new_ones(shape)
+    with pytest.raises(ValueError, match=field):
+        wrapper(**batch)
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="requires CUDA FlexAttention"
+            ),
+        ),
+    ],
+)
+def test_chunked_gqa_matches_dense_forward_and_backward(device):
+    draft = make_tiny_draft(heads=2, head_dim=32)
+    ids = torch.arange(12).reshape(2, 6)
+    # All eligible pairs are selected. Row 0 has three anchors and row 1
+    # has one, so two excluded blocks must attend only to their own slots.
+    mask = torch.tensor([[0, 1, 1, 1, 1, 0], [0, 1, 1, 0, 0, 0]])
+    hidden = torch.randn(2, 6, 128)
+    head = torch.randn(24, 64)
+    grad = torch.randn(2, 12, 64)
+
+    def run(target, chunk):
+        wrapper = _training_wrapper(draft, dspine_anchor_chunk=chunk).to(target).eval()
+        wrapper.zero_grad(set_to_none=True)
+        outputs = []
+
+        def capture(module, args, kwargs, output):
+            assert (kwargs["block_mask"] is not None) == (target == "cuda")
+            outputs.append(output)
+
+        # Capture every slot before the CE reduction drops excluded rows.
+        with draft.register_forward_hook(capture, with_kwargs=True):
+            wrapper(
+                ids.to(target),
+                ids.to(target),
+                mask.to(target),
+                mask.to(target),
+                hidden.to(target),
+                hidden[..., :64].to(target),
+                head.to(target),
+                0,
+                ce_only=True,
+            )
+        assert len(outputs) == (2 if chunk else 1)
+        out = torch.cat(outputs, dim=1)
+        out.backward(grad.to(target))
+        return out.detach().cpu(), {
+            name: p.grad.cpu()
+            for name, p in draft.named_parameters()
+            if p.requires_grad
+        }
+
+    reference, ref_grads = run("cpu", 0)
+    actual, grads = run(device, 2)
+    torch.testing.assert_close(actual, reference, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(grads, ref_grads, rtol=1e-3, atol=1e-3)
 
 
 def test_anchor_chunk_config(model, monkeypatch):

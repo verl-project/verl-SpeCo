@@ -279,6 +279,20 @@ def test_standalone_dspark_tracking_keeps_only_core_metrics():
     assert "perf/other_time" not in metrics
 
 
+def test_standalone_dspine_tracking_filters_internal_and_nonfinite_metrics():
+    expected = {
+        "dspine/loss": 4.0, "dspine/base_loss": 1.0,
+        "dspine/alignment_loss": 1.0, "dspine/refinement_loss": 2.0,
+        "train/lr": 1e-5, "perf/step_time": 2.0,
+    }
+    assert _select_standalone_tracking_metrics({
+        **expected,
+        "dspine/base_contribution": 50.0, "dspine/loss_sequences": 50,
+        "dspine/top1_acc": float("nan"), "perf/train_time": float("inf"),
+    }) == expected
+    assert _select_standalone_tracking_metrics({"dspine/base_loss": float("nan")}) == {}
+
+
 def test_standalone_dspark_tracking_skips_missing_and_nonfinite_metrics():
     selected = _select_standalone_tracking_metrics({
         "dspark/ce_loss": float("nan"), "dspark/loss": 1.0,

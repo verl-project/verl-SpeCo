@@ -39,13 +39,10 @@ METADATA_NAME = "metadata.json"
 
 def validate_dspine_dtypes(input_ids, hidden_states):
     if not torch.is_tensor(input_ids) or input_ids.dtype not in (
-        torch.uint8,
-        torch.int8,
-        torch.int16,
         torch.int32,
         torch.int64,
     ):
-        raise ValueError("DSpine token IDs must have an integer dtype")
+        raise ValueError("DSpine token IDs require an integer dtype (int32 or int64)")
     for tensor in hidden_states:
         if tensor is not None and (
             not torch.is_tensor(tensor) or not tensor.is_floating_point()

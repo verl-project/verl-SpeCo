@@ -153,12 +153,17 @@ class DSpineDraftModel(DFlashDraftModel):
         dense_attention_mask=None,
         noise_embedding: Tensor | None = None,
         *,
+        context_valid: Tensor | None = None,
         block_token_ids: Tensor | None = None,
         replace_masks: dict[int, Tensor] | None = None,
         return_dspine_output: bool = False,
         refine_predecessor_ids: Tensor | None = None,
     ) -> DSpineOutput | Tensor:
         """Run block-causal draft layers; supplied masks also isolate packed documents.
+
+        For unpacked inputs without an explicit attention mask, pass
+        context_valid [batch, context length] to exclude padded context keys.
+        Omitting it treats all context rows as valid.
 
         replace_masks maps one-based layer numbers to boolean [batch, blocks].
         Exact IDs can be supplied during training. Without replacement, only
@@ -205,6 +210,12 @@ class DSpineDraftModel(DFlashDraftModel):
             row = torch.arange(slots, device=hidden.device)
             anchors = draft_position_ids[:, ::size].repeat_interleave(size, dim=1)
             context = context_position_ids[:, None, :] < anchors[..., None]
+            if context_valid is not None:
+                if context_valid.shape != context_position_ids.shape:
+                    raise ValueError(
+                        "context_valid must align with context_position_ids"
+                    )
+                context = context & context_valid[:, None, :].bool()
             same_block = row[:, None] // size == row[None, :] // size
             draft = same_block & (row[:, None] >= row[None, :])
             dense_attention_mask = torch.cat(

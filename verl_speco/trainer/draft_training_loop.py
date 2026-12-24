@@ -43,7 +43,12 @@ from torch.distributed.device_mesh import DeviceMesh
 from verl.utils.device import get_device_name, get_torch_device
 
 from verl_speco.backends.factory import build_trainer_backend
-from verl_speco.config import config_int, prefetch_depth, validate_timeout
+from verl_speco.config import (
+    config_int,
+    prefetch_depth,
+    validate_dspine_source,
+    validate_timeout,
+)
 from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
 from verl_speco.standalone_ray_runtime import put_queue
 from verl_speco.trainer.base_trainer import (
@@ -1076,6 +1081,27 @@ async def _run_standalone_draft_training_async(
     training_events: Any | None = None,
     producer_handle: Any | None = None,
 ) -> dict[str, Any]:
+    draft_config = config.actor_rollout_ref
+    drafter_cfg = draft_config.rollout.drafter
+    algorithm = str(drafter_cfg.get("speculative_algorithm", ""))
+    is_dspine = algorithm.strip().upper() == "DSPINE"
+    training_cfg = drafter_cfg.training
+    feature_store_cfg = training_cfg.feature_store
+    feature_store_type = (
+        str(feature_store_cfg.get("type", "torch_shard") or "torch_shard")
+        .strip()
+        .lower()
+    )
+    dspine_accumulation = 1
+    if is_dspine:
+        validate_dspine_source(
+            algorithm,
+            streaming=feature_store_type in {"tq", "ray_reference"},
+            data_source=str(config.speco.draft_training.get("data_source", "online")),
+        )
+        dspine_accumulation = config_int(training_cfg, "gradient_accumulation_steps", 1)
+        if dspine_accumulation < 1:
+            raise ValueError("DSpine gradient_accumulation_steps must be positive")
     rank, local_rank, world_size = _init_distributed()
     standalone_trackers: list[Any] = []
     logger.info(
@@ -1092,11 +1118,6 @@ async def _run_standalone_draft_training_async(
         events_available=training_events is not None,
         producer_available=producer_handle is not None,
     )
-    draft_config = config.actor_rollout_ref
-    drafter_cfg = draft_config.rollout.drafter
-    algorithm = str(drafter_cfg.get("speculative_algorithm", ""))
-    is_dspine = algorithm.strip().upper() == "DSPINE"
-    training_cfg = drafter_cfg.training
     if not training_cfg.get("_epoch_pipeline") and (
         training_cfg.get("num_epochs") is not None
         or training_cfg.get("max_packed_tokens") is not None
@@ -1109,12 +1130,6 @@ async def _run_standalone_draft_training_async(
         raise ValueError("checkpoint_resume_format must be tensor or gzip")
     _verify_rollback_checkpoint_across_ranks(
         training_cfg, drafter_cfg.get("model_path"), world_size
-    )
-    feature_store_cfg = training_cfg.feature_store
-    feature_store_type = (
-        str(feature_store_cfg.get("type", "torch_shard") or "torch_shard")
-        .strip()
-        .lower()
     )
     tq_cfg = training_cfg.get("transfer_queue") or {}
     node_reference_owner = tq_cfg.get("consumer_node_reference_owner", False)
@@ -1274,15 +1289,6 @@ async def _run_standalone_draft_training_async(
 
     _configure_device(local_rank)
     backend = _build_backend(draft_config)
-    dspine_accumulation = 1
-    if is_dspine:
-        dspine_accumulation = config_int(training_cfg, "gradient_accumulation_steps", 1)
-        if dspine_accumulation < 1:
-            raise ValueError("DSpine gradient_accumulation_steps must be positive")
-        if dspine_accumulation > 1 and feature_store_type in {"tq", "ray_reference"}:
-            raise ValueError(
-                "Scheduled DSpine streaming requires one optimizer update per delivery; use a file store for gradient accumulation"
-            )
     setattr(backend, "enable_standalone_training_metrics", True)
     training_device_mesh = _build_training_device_mesh(draft_config, world_size)
     trainer = DrafterBaseTrainer(

@@ -15,6 +15,7 @@
 
 import logging
 import math
+from collections.abc import Mapping
 from pathlib import Path
 
 import torch
@@ -39,6 +40,10 @@ logger = logging.getLogger(__name__)
 
 def _validate_loss_config(training):
     defaults = {
+        "ce_target_source": "labels",
+        "ttt_length": 1,
+        "dflash_sampled_ce_negatives": 0,
+        "dflash_sliding_window": None,
         "dflash_per_position_loss_weight": "fixed_exp_decay",
         "dflash_front_position_weight": 1.0,
         "dflash_front_position_count": 0,
@@ -59,6 +64,8 @@ def _validate_loss_config(training):
     unsupported = [
         k for k, default in defaults.items() if training.get(k, default) != default
     ]
+    if training.get("vocab_mapping_path") not in (None, ""):
+        unsupported.append("vocab_mapping_path")
     unsupported.extend(
         f"vat.{k}"
         for k, v in (training.get("vat") or {}).items()
@@ -114,19 +121,32 @@ class DSpineTrainingModel(nn.Module):
             raise ValueError(
                 "Invalid DSpine anchor count, chunk size, decay, or schedule"
             )
-        self.schedule = spec["selected_prefix_feature_teacher_schedule"]
+        self.schedule = spec.get("selected_prefix_feature_teacher_schedule")
         self.teacher_layers = spec["selected_prefix_feature_teacher_layers"]
-        if self.schedule["kind"] != "block_bernoulli" or not set(
-            self.teacher_layers
-        ).issubset(spec["selected_prefix_feature_layers"]):
-            raise ValueError(
-                "DSpine requires block-Bernoulli replacement in valid feature layers"
+        if (
+            not isinstance(self.schedule, Mapping)
+            or self.schedule.get("kind") != "block_bernoulli"
+            or not set(self.teacher_layers).issubset(
+                spec["selected_prefix_feature_layers"]
             )
+        ):
+            raise ValueError(
+                "DSpine requires a block-Bernoulli schedule in valid feature layers"
+            )
+        # Validate even when teacher codes are disabled or the model only evaluates.
+        try:
+            replacement_probability(0, self.schedule_steps, self.schedule)
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Invalid DSpine teacher replacement schedule") from exc
         self.use_teacher_codes = bool(spec["selected_prefix_feature_gt_training"])
-        self.top_k = int(spec["selected_prefix_last_write_refine"]["head_topk"])
-        self.refinement_weight = float(
-            spec["selected_prefix_last_write_refine"]["weight"]
-        )
+        refine = spec["selected_prefix_last_write_refine"]
+        self.top_k = int(refine["head_topk"])
+        weight = refine.get("weight")
+        if type(weight) not in (int, float) or not math.isfinite(weight) or weight < 0:
+            raise ValueError(
+                "selected_prefix_last_write_refine.weight must be finite and >= 0"
+            )
+        self.refinement_weight = float(weight)
         if self.top_k > config.vocab_size:
             raise ValueError("DSpine head_topk exceeds checkpoint vocabulary")
 
@@ -177,7 +197,17 @@ class DSpineTrainingModel(nn.Module):
         padding_rank=False,
     ):
         model = self.draft_model
+        if input_ids.ndim != 2:
+            raise ValueError("DSpine input_ids must have shape [batch, context_length]")
         bsz, ctx_len = input_ids.shape
+        if attention_mask.shape != input_ids.shape:
+            raise ValueError("DSpine attention_mask must match input_ids")
+        if label_ids.shape not in ((bsz, ctx_len), (bsz, ctx_len + 1)):
+            raise ValueError(
+                "DSpine label_ids must match input_ids with at most one trailing label"
+            )
+        if label_mask.shape != label_ids.shape:
+            raise ValueError("DSpine label_mask must match label_ids")
         width = model.config.target_hidden_size
         if hidden_states.shape != (bsz, ctx_len, width * model.num_context_layers):
             raise ValueError(
@@ -325,10 +355,11 @@ class DSpineTrainingModel(nn.Module):
         # All ranks traverse the same model graph, even if the current rank's
         # batch contains no valid adjacent pair and contributes zero gradient.
         if active_rows.numel() == 0:
-            active_rows = input_ids.new_zeros(1)
+            active_rows = active_rows.new_zeros(1)
         row_batch = active_rows // qlen
         teacher_pos = (positions.reshape(-1)[active_rows] - 1).clamp(0, ctx_len - 1)
-        targets = blocks.target_ids.reshape(-1)[active_rows]
+        # Embeddings accept int32 IDs, but both CE passes require int64 targets.
+        targets = blocks.target_ids.reshape(-1)[active_rows].long()
         hidden_rows = draft_hidden.flatten(0, 1)[active_rows]
         del draft_hidden
         slots = active_rows % self.block_size
