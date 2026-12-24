@@ -24,6 +24,7 @@ from verl_speco.backends.dflash_trainer_backend import (
     DFlashTrainerBackend,
     DFlashTrainingModel,
 )
+from verl_speco.data.prepare_policy import resolve_dflash2_block_size
 from verl_speco.integration.dflash_loss_config import (
     loss_number,
     loss_choice,
@@ -306,10 +307,8 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
         block-multiple guard. Resolve once and apply to both.
         """
         training_cfg = self.config.rollout.drafter.training
-        return self._cfg_int(
-            training_cfg,
-            "dflash2_block_size",
-            int(getattr(drafter_config, "block_size", 8)),
+        return resolve_dflash2_block_size(
+            training_cfg, getattr(drafter_config, "block_size", 8)
         )
 
     def _build_fallback_config(self, target_hf_config):

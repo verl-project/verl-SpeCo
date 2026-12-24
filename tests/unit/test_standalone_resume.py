@@ -320,21 +320,23 @@ def test_legacy_resume_fingerprint_without_content_hash_still_loads(tmp_path, sc
         validate_resume_input_fingerprint(metadata, changed_path)
 
 
-def _sealed_checkpoint(root, step, run_id, *, input_path=None, input_identity=None):
+def _sealed_checkpoint(root, step, run_id, *, input_path=None, input_identity=None, epoch=None):
     import torch.distributed.checkpoint as dcp
     from verl_speco.trainer.checkpoint import standalone_optimizer_storage_writer, write_standalone_integrity_manifest
 
-    checkpoint = root / f"draft_step_{step}"
+    checkpoint = root / (f"epoch{epoch}" if epoch is not None else f"draft_step_{step}")
     optimizer = checkpoint / "optimizer"
     optimizer.mkdir(parents=True)
     (checkpoint / "config.json").write_text("{}", encoding="utf-8")
     (checkpoint / "pytorch_model.bin").write_bytes(f"weights-{step}".encode())
-    dcp.save({"state": torch.tensor([step])}, storage_writer=standalone_optimizer_storage_writer(optimizer), no_dist=True)
+    dcp.save({"state": torch.tensor([step])}, storage_writer=standalone_optimizer_storage_writer(optimizer))
     (optimizer / "trainer_state.pt").write_bytes(b"state")
     metadata = {"step": step, "complete": False, "optimizer": {
         "format": "torch_distributed_checkpoint", "path": "optimizer",
         "trainer_state_file": "trainer_state.pt",
     }}
+    if epoch is not None:
+        metadata["epoch"] = epoch
     path = checkpoint / "metadata.json"
     path.write_text(json.dumps(metadata), encoding="utf-8")
     if input_path is not None:
@@ -1811,3 +1813,70 @@ def test_parse_bool_setting_handles_strings_and_numbers() -> None:
     assert parse_bool_setting(None, default=True) is True
     with pytest.raises(ValueError, match="boolean setting"):
         parse_bool_setting("nope", default=False)
+
+
+def test_prepared_epoch_recipe_ignores_unused_producer_preprocessing():
+    from verl_speco.trainer.standalone_resume import producer_data_recipe
+
+    first = {"_prepared_epoch_identity": "same-plan", "max_sequence_length": 8192,
+             "max_feature_length": 512, "min_supervised_tokens": 2}
+    second = {**first, "max_sequence_length": 1, "max_feature_length": 0,
+              "min_supervised_tokens": 999}
+    assert producer_data_recipe(first) == producer_data_recipe(second)
+    assert producer_data_recipe(first) != producer_data_recipe({**first, "_prepared_epoch_identity": "other-plan"})
+
+
+@pytest.mark.parametrize("saved_version", [1, 2])
+def test_epoch_resume_accepts_changed_unused_settings_and_migrates_old_recipe(saved_version):
+    from verl_speco.standalone_tq_producer import _assert_resume_shuffle_alignment
+    from verl_speco.trainer.standalone_resume import producer_data_recipe
+
+    current = producer_data_recipe({"_prepared_epoch_identity": "plan", "max_sequence_length": 1})
+    saved = producer_data_recipe({"max_sequence_length": 8192}) if saved_version == 1 else current
+    metadata = {"training_plan": {"epoch_pipeline_identity": "plan"},
+                "producer_shuffle": {"shuffle": False, "shuffle_seed": 42, "data_recipe": saved}}
+    _assert_resume_shuffle_alignment(metadata, shuffle=False, shuffle_seed=42,
+                                    consumed_sequence_nos={0}, data_recipe=current)
+    metadata["training_plan"]["epoch_pipeline_identity"] = "changed"
+    with pytest.raises(ValueError, match="different dataset or schedule"):
+        _assert_resume_shuffle_alignment(metadata, shuffle=False, shuffle_seed=42,
+                                        consumed_sequence_nos={0}, data_recipe=current)
+
+
+def test_epoch_checkpoint_integrity_retention_and_corrupted_latest_rollback(tmp_path):
+    from verl_speco.trainer.checkpoint import (
+        retire_standalone_checkpoints, resolve_verified_standalone_checkpoint,
+        standalone_retention_resume_identity, verify_standalone_checkpoint_integrity,
+    )
+    source = tmp_path / "data.jsonl"
+    source.write_text("sample\n")
+    root = tmp_path / "checkpoints"
+    run_id = "e" * 32
+    paths = [_sealed_checkpoint(root, epoch * 4, run_id, input_path=source, epoch=epoch)
+             for epoch in (1, 2, 3)]
+    assert all(verify_standalone_checkpoint_integrity(path) for path in paths)
+    consumed, resume = load_standalone_resume(paths[1])
+    assert resume["optimizer_step"] == 8 and consumed == set(range(8))
+    assert standalone_retention_resume_identity(root, paths[2], optimizer_step=12) == run_id
+    assert retire_standalone_checkpoints(root, current_step=12, current_path=paths[2],
+        keep_last=2) == [str(paths[0])]
+    (paths[2] / "metadata.json").write_text("broken")
+    assert resolve_verified_standalone_checkpoint(paths[2]) == str(paths[1])
+
+
+def test_epoch_async_writer_captures_named_path_and_step_mode_is_unchanged(tmp_path):
+    import ast
+    import os
+    from types import SimpleNamespace
+    from typing import Any
+    source = Path(__file__).resolve().parents[2] / "verl_speco/trainer/base_trainer.py"
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    method = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+                  and node.name == "_save_checkpoint_async")
+    namespace = {"os": os, "Any": Any}
+    exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), namespace)
+    trainer = SimpleNamespace(checkpoint_dir=str(tmp_path), _standalone_checkpoint_epoch=2,
+        _save_pretrained_checkpoint_async=lambda path, step, manifest, **kw: (path, step))
+    assert namespace["_save_checkpoint_async"](trainer, 12, {}) == (str(tmp_path / "epoch2"), 12)
+    trainer._standalone_checkpoint_epoch = None
+    assert namespace["_save_checkpoint_async"](trainer, 12, {}) == (str(tmp_path / "draft_step_12"), 12)

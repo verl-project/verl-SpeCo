@@ -185,6 +185,10 @@ speco:
     # request failure) are replaced while max_samples > 0; abort after this many
     # consecutive replacements without a successful feature conversion instead
     # of requesting replacements forever.
+    # HTTP retries belong to the vLLM client pool. Epoch Consumers retry feature
+    # reads/validation before excluding unavailable samples. The consecutive-drop
+    # limit also applies to request workers (0 disables it in epoch mode).
+    generation_validation_retries: 2
     max_consecutive_feature_drops: 20
     # Tolerant role cleaning for ShareGPT rows (unknown roles map to assistant,
     # order-violating turns are dropped instead of aborting the run).
