@@ -1287,6 +1287,8 @@ backward when `IN_ORDER=false`.
 
 ## Configuration
 
+See [decoder activation checkpointing](dflash_decoder_checkpointing.md) to control decoder activation memory for DFlash, DFlash2, DSpark, and Domino.
+
 SPECO-specific options live under:
 
 ```text

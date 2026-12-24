@@ -1518,6 +1518,23 @@ class DFlashTrainerBackend:
                 mismatched,
             )
 
+    def _configure_decoder_checkpointing(self, draft_model: DFlashDraftModel) -> None:
+        training_cfg = getattr(self.config.rollout.drafter, "training", None) or {}
+        if not training_cfg.get("enable_drafter_gradient_checkpointing", False):
+            return
+        # DSpark/Domino reuse the DFlash decoder and support the shared switch;
+        # DSV4 swaps in its own backbone and replays through DSPARK_RECOMPUTE, so
+        # warn instead of silently ignoring the flag.
+        if not getattr(draft_model, "supports_gradient_checkpointing", False):
+            logger.warning(
+                "enable_drafter_gradient_checkpointing is set but %s does not use "
+                "the shared DFlash decoder; it manages decoder replay itself "
+                "(e.g. DSV4 uses DSPARK_RECOMPUTE). Ignoring.",
+                type(draft_model).__name__,
+            )
+            return
+        draft_model.gradient_checkpointing_enable()
+
     def build_model(self):
         target_model_path = self.config.model.path
         spec_model_path = self.config.rollout.drafter.model_path
@@ -1558,6 +1575,7 @@ class DFlashTrainerBackend:
             draft_model = DFlashDraftModel(deepcopy(drafter_config))
         draft_model.load_embedding(target_model_path)
         draft_model.freeze_embedding()
+        self._configure_decoder_checkpointing(draft_model)
 
         self.target_lm_head = self._build_target_lm_head(
             target_model_path, target_hf_config

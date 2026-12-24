@@ -472,6 +472,8 @@ actor_rollout_ref:
         # speculators-style CE against the target model top-1 token.
         ce_target_source: labels
         vocab_mapping_path: null
+        # Replay layers of the shared DFlash decoder during backward.
+        enable_drafter_gradient_checkpointing: false
         dflash_block_size: 16
         dflash_num_anchors: 512
         dflash_loss_decay_gamma: 7.0
