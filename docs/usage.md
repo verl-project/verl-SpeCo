@@ -797,6 +797,10 @@ weight of covered rows. Standalone TQ and Ray reference jobs reject selector
 CE as the sole objective before training. An entire batch can miss the top-k,
 while the scheduler requires an optimizer update for every consumed batch.
 Adding LK or VAT to that selector CE recipe requires non-split batches.
+DFlash2 training requires at least one active objective. VAT supplies
+supervision when at least one of `vat.kd_weight`, `vat.accept_head_weight`
+or `vat.self_cov_weight` is positive. A null KD weight defaults to 1 for
+DFlash2. With all three weights zero, VAT only changes position weights.
 Each objective is normalized across ranks per microbatch before accumulating these mixed
 non-TV batches. With backbone
 CE enabled and TV disabled, selector CE retains the legacy CE-based outer
@@ -815,16 +819,24 @@ and for DFlash objectives requiring the final hidden state, disable SGLang
 engine collection and use
 `collect_hidden_states_from_old_logprob=true` instead.
 
+SFT synchronizes one target head before the forward pass. DFlash and
+DFlash2 TV, including selector TV, use only that step's hidden states even
+when `allow_cross_step_hidden=true`. An older sample would need its own head.
+Set `training.scheduler.execution.strategy=sync` for SFT TV. Its synchronous
+plans cannot reserve samples on a `rollout_idle_worker`.
+For TV old-logprob capture, `model_path` selects the input checkpoint.
+When layer IDs are absent, the input projection width determines how many
+target layers to capture. The save directory does not supply layer settings.
+
 The original Ascend experiments used `gradient_accumulation_steps=1`.
-Mixed TV objectives require this setting because token, valid-prefix block
-and selector weights can have different denominators. This includes online
-PPO and SFT. BubbleTime must also preserve one effective step after scaling
-by the replica ratio. The default DFlash2 CE
-selector also counts as a second objective. Standalone TV requires
-`gradient_accumulation_steps=1` even for pure TV because the outer loop
-performs one update per batch. For online pure backbone TV accumulation,
-set CE and LK weights to zero, disable VAT and set
-`dflash2_selector_loss_weight=0` for DFlash2. Internal reference-window
+Standalone, SFT and synchronous PPO/V1 require this setting for all TV
+recipes because they perform one update per batch. BubbleTime can accumulate
+pure backbone TV with CE and LK weights set to zero, VAT disabled and
+`dflash2_selector_loss_weight=0` for DFlash2. Mixed TV objectives require
+one effective step even after BubbleTime replica scaling because token,
+valid-prefix block and selector weights can have different denominators.
+The default DFlash2 CE selector counts as a second objective.
+Internal reference-window
 splits use precomputed scales for the whole window. DFlash2 split windows
 require deterministic full-vocabulary training with fixed exponential decay
 and do not support LK, VAT, DPaCE or Draft-OPD.

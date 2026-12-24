@@ -1565,7 +1565,8 @@ def _dflash_capture_settings(algorithm, training_args):
     local = OmegaConf.select(OmegaConf.load(_DRAFT_TRAINER_CONFIG_PATH), prefix)
     layout = {}
     forward = []
-    for name in names:
+
+    def setting(name):
         key = f"{prefix}.{name}"
         raw = _find_override(overrides, key)
         default = OmegaConf.select(shared, name)
@@ -1576,6 +1577,11 @@ def _dflash_capture_settings(algorithm, training_args):
                 value = None
         if "${" in str(value):
             raise ValueError(f"Unresolved DFlash config override: {name}")
+        return raw, default, value
+
+    for name in names:
+        key = f"{prefix}.{name}"
+        raw, default, value = setting(name)
         if name == "drafter_opd.enable":
             if (raw is None and type(value) is not bool) or (
                 raw is not None and raw.strip().lower() not in {"true", "false"}
@@ -1592,6 +1598,32 @@ def _dflash_capture_settings(algorithm, training_args):
             raw is not None or str(value).lower() != str(default).lower()
         ):
             forward.append(f"{key}={value if value is not None else 'null'}")
+    # Only the absence of backbone losses makes scheduling depend on VAT.
+    if (
+        str(layout.get("dflash2_per_position_loss_weight")).strip().lower() == "vat"
+        and float(layout.get("dflash2_ce_loss_alpha", 1)) == 0
+        and float(layout.get("dflash2_tv_loss_alpha", 0)) == 0
+        and float(layout.get("dflash2_lk_loss_alpha", 0)) == 0
+    ):
+        vat_key = f"{prefix}.vat"
+        vat_args = []
+        for arg in overrides:
+            key = arg.partition("=")[0].lstrip("+~")
+            if key == vat_key or key.startswith(vat_key + "."):
+                vat_args.append(arg)
+        if any(
+            arg.startswith("~") or arg.partition("=")[0].lstrip("+") == vat_key
+            for arg in vat_args
+        ):
+            # Use consumer merge order for dictionaries, deletions and scalars.
+            from verl_speco.standalone_ray_runtime import compose_runtime_config
+
+            if any("${" in arg for arg in vat_args):
+                raise ValueError("Unresolved DFlash config override: vat")
+            layout["vat"] = OmegaConf.select(compose_runtime_config(vat_args), vat_key)
+        else:
+            weights = ("kd_weight", "accept_head_weight", "self_cov_weight")
+            layout["vat"] = {w: setting(f"vat.{w}")[2] for w in weights}
     validate_tv_accumulation(algorithm, layout)
     return layout, forward, overrides
 

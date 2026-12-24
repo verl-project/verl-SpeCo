@@ -29,6 +29,7 @@ from verl_speco.integration.dflash_loss_config import (
     loss_number,
     loss_choice,
     validate_dflash_loss_settings,
+    validate_dflash2_objectives,
 )
 from verl_speco.models.dflash import resolve_rope_theta
 from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
@@ -73,6 +74,17 @@ class DFlash2TrainingModel(DFlashTrainingModel):
         self.selector_loss_type = loss_choice(
             "selector_loss_type",
             "ce" if selector_loss_type is None else selector_loss_type,
+        )
+        vat = self.vat_objective
+        validate_dflash2_objectives(
+            ce=self.ce_loss_alpha,
+            tv=self.tv_loss_alpha,
+            lk=self.lk_loss_alpha,
+            selector=self.selector_loss_weight,
+            selector_type=self.selector_loss_type,
+            vat_weights=(vat.kd_weight, vat.accept_weight, vat.cov_weight)
+            if vat is not None
+            else (),
         )
         if self.opd_objective is not None:
             raise ValueError("DFLASH2 does not support drafter_opd")

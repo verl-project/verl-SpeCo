@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import json
 import os
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 from verl_speco.integration.dflash_loss_config import validate_dflash_loss_settings
@@ -91,13 +93,13 @@ def is_single_accumulation(raw: Any) -> bool:
     return count.is_finite() and count == 1
 
 
-def validate_tv_accumulation(algorithm, training) -> bool:
+def validate_tv_accumulation(algorithm, training, *, scheduled=False) -> bool:
     """Validate configured steps and return whether this recipe requires one step."""
     prefix = str(algorithm).strip().lower()
     if prefix not in {"dflash", "dflash2"}:
         return False
 
-    validate_dflash_loss_settings(prefix, training)
+    validate_dflash_loss_settings(prefix, training, scheduled=scheduled)
 
     def value(name, default):
         raw = training.get(f"{prefix}_{name}")
@@ -152,7 +154,7 @@ def uses_dflash_tv(algorithm, training):
 
 def validate_standalone_dflash(algorithm, training, *, scheduled):
     """Guard only standalone entry points, before publishing work to consumers."""
-    validate_tv_accumulation(algorithm, training)
+    validate_tv_accumulation(algorithm, training, scheduled=scheduled)
     prefix = str(algorithm).strip().lower()
     if prefix not in {"dflash", "dflash2"}:
         return
@@ -160,34 +162,37 @@ def validate_standalone_dflash(algorithm, training, *, scheduled):
         training.get("gradient_accumulation_steps")
     ):
         raise ValueError("Standalone TV requires gradient_accumulation_steps=1")
-    # Scheduled plans require an optimizer ACK for every consumed batch.
-    # A top-k miss on all ranks has no selector CE supervision to apply.
-    if scheduled and prefix == "dflash2":
-        weight = training.get("dflash2_selector_loss_weight")
-        ce = training.get("dflash2_ce_loss_alpha")
-        if (
-            ce is not None
-            and float(ce) == 0
-            and (weight is None or float(weight) > 0)
-            and str(training.get("dflash2_selector_loss_type") or "ce").strip().lower()
-            == "ce"
-            and not float(training.get("dflash2_tv_loss_alpha") or 0)
-            and not float(training.get("dflash2_lk_loss_alpha") or 0)
-            and str(training.get("dflash2_per_position_loss_weight")).strip().lower()
-            != "vat"
-        ):
-            raise ValueError(
-                "Standalone TQ/reference cannot guarantee an optimizer update for selector CE alone; enable a backbone objective"
-            )
 
 
-def validate_online_accumulation(drafter) -> bool:
+def validate_online_accumulation(drafter, *, force_sync=False) -> bool:
     training = _get_nested(drafter, ("training",), {}) or {}
     if str(training.get("mode") or "online").strip().lower() == "collect_only":
         return False
-    return validate_tv_accumulation(
-        _get_nested(drafter, ("speculative_algorithm",)), training
-    )
+    algorithm = _get_nested(drafter, ("speculative_algorithm",))
+    mixed = validate_tv_accumulation(algorithm, training)
+    if not uses_dflash_tv(algorithm, training):
+        return mixed
+    if not is_single_accumulation(training.get("gradient_accumulation_steps")):
+        from verl_speco.trainer.scheduler import DrafterScheduleConfig
+
+        # SFT always submits sync plans. PPO/V1 honor scheduler.execution.strategy.
+        if (
+            force_sync
+            or DrafterScheduleConfig.from_mapping(training).execution_strategy.value
+            == "sync"
+        ):
+            raise ValueError("Synchronous TV requires gradient_accumulation_steps=1")
+    if force_sync:
+        # The SFT plan has no idle-worker reservation. A Bubble worker would
+        # ignore its sample bounds even after a successful head preflight.
+        strategy = _get_nested(
+            training,
+            ("scheduler", "execution", "strategy"),
+            training.get("execution_strategy", "sync"),
+        )
+        if str(strategy).strip().lower() == "rollout_idle_worker":
+            raise ValueError("SFT TV requires scheduler.execution.strategy=sync")
+    return mixed
 
 
 def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> str:
@@ -319,7 +324,85 @@ def load_capture_model_config(model_path: Any) -> dict[str, Any] | None:
     return config if isinstance(config, dict) else None
 
 
-def capture_model_configs(drafter):
+_FC_KEYS = (
+    "fc.weight",
+    "draft_model.fc.weight",
+    "module.fc.weight",
+    "module.draft_model.fc.weight",
+    "_orig_mod.draft_model.fc.weight",
+)
+
+
+@lru_cache(maxsize=16)
+def _fc_shape(path: Path, mtime_ns: int):
+    # Cache only shape metadata. The timestamp invalidates replaced checkpoints.
+    if path.suffix == ".safetensors":
+        from safetensors import safe_open
+
+        with safe_open(str(path), framework="pt", device="cpu") as f:
+            keys = set(f.keys())
+            for key in _FC_KEYS:
+                if key in keys:
+                    return tuple(f.get_slice(key).get_shape())
+    else:
+        import torch
+
+        state = torch.load(path, map_location="meta", weights_only=True)
+        for key in _FC_KEYS:
+            if key in state:
+                return tuple(state[key].shape)
+    return None
+
+
+def _checkpoint_fc_shape(root: Path):
+    indexes = list(root.glob("*.index.json"))
+    if len(indexes) > 1:
+        raise ValueError(f"Multiple checkpoint indexes in {root}")
+    if indexes:
+        weights = json.loads(indexes[0].read_text(encoding="utf-8")).get(
+            "weight_map", {}
+        )
+        paths = [root / weights[key] for key in _FC_KEYS if key in weights]
+    else:
+        paths = [root / "model.safetensors", root / "pytorch_model.bin"]
+    for path in paths:
+        if path.is_file():
+            return _fc_shape(path, path.stat().st_mtime_ns)
+    return None
+
+
+def capture_model_configs(drafter, target_config=None):
+    algorithm = _drafter_algorithm(drafter)
+    training = _get_nested(drafter, ("training",)) or {}
+    if uses_dflash_tv(algorithm, training):
+        # The backend loads model_path. checkpoint_path can be a save directory
+        # containing metadata from an unrelated run.
+        path = _get_nested(drafter, ("model_path",))
+        config = load_capture_model_config(path)
+        if config is None:
+            return ()
+        if not _dflash_target_layer_ids_from_config(
+            config, algorithm=algorithm
+        ) and not dflash_training_layer_ids(training, algorithm):
+            shape = _checkpoint_fc_shape(Path(path))
+            if shape is not None:
+                hf = _get_nested(target_config, ("hf_config",)) or target_config
+                text = _get_nested(hf, ("text_config",)) or hf
+                width = _get_nested(text, ("hidden_size",))
+                if not width:
+                    # PPO can have only a local target path before activation.
+                    target = load_capture_model_config(
+                        _get_nested(target_config, ("path",))
+                    )
+                    text = _get_nested(target, ("text_config",)) or target
+                    width = _get_nested(text, ("hidden_size",))
+                width = int(width or config.get("target_hidden_size") or 0)
+                if len(shape) != 2 or width <= 0 or shape[1] <= 0 or shape[1] % width:
+                    raise ValueError(
+                        f"Cannot infer TV context layers from fc.weight {shape} and target_hidden_size={width}"
+                    )
+                config["num_context_layers"] = shape[1] // width
+        return (config,)
     return tuple(
         cfg
         for key in ("model_path", "checkpoint_path")
@@ -333,7 +416,7 @@ def collected_target_layer_ids(batch):
     return batch.get("hidden_layer_ids") if ids is None else ids
 
 
-def _training_layer_ids(training, algorithm):
+def dflash_training_layer_ids(training, algorithm):
     configured = _get_nested(training, (f"{algorithm.lower()}_target_layer_ids",))
     if algorithm == "DFLASH2" and configured is None:
         configured = _get_nested(training, ("dflash_target_layer_ids",))
@@ -341,7 +424,7 @@ def _training_layer_ids(training, algorithm):
 
 
 def _collected_context_layers(
-    algorithm, training, model_config, target_layer_ids, drafter_cfg
+    algorithm, training, model_config, target_layer_ids, drafter_cfg, width
 ):
     layers = _get_nested(model_config, ("num_context_layers",))
     if layers:
@@ -355,12 +438,12 @@ def _collected_context_layers(
     # Older payloads lack the actor's capture IDs. Reuse its checkpoint
     # precedence and count defaults without needing the target depth.
     drafter = drafter_cfg or {"speculative_algorithm": algorithm, "training": training}
-    configs = capture_model_configs(drafter)
+    configs = capture_model_configs(drafter, {"hidden_size": width})
     for cfg in (drafter, *configs):
         ids = _dflash_target_layer_ids_from_config(cfg, algorithm=algorithm)
         if ids is not None:
             return len(ids)
-    ids = _training_layer_ids(training, algorithm)
+    ids = dflash_training_layer_ids(training, algorithm)
     if ids:
         return len(ids)
     return _dflash_num_context_layers(
@@ -398,10 +481,12 @@ def resolve_collected_layout(
             load = getattr(backend, "_get_target_hf_config", None)
             if not width and callable(load):
                 hf = load()
-                width = _get_nested(
-                    _get_nested(hf, ("text_config",)) or hf, ("hidden_size",)
-                )
+                text = _get_nested(hf, ("text_config",)) or hf
+                width = _get_nested(text, ("hidden_size",))
                 backend._collected_target_width = width
+                backend._collected_target_depth = _get_nested(
+                    text, ("num_hidden_layers",)
+                )
         # Old-logprob capture uses decoder indices. vLLM wire IDs follow a
         # separate convention and cannot be compared as decoder indices here.
         if (
@@ -417,15 +502,21 @@ def resolve_collected_layout(
                     {"speculative_algorithm": algorithm, "training": training}
                     if not drafter_cfg
                     else drafter_cfg,
-                    target_num_hidden_layers=None,
-                    model_configs=capture_model_configs(drafter_cfg),
+                    target_num_hidden_layers=_get_nested(text, ("num_hidden_layers",))
+                    or getattr(backend, "_collected_target_depth", None),
+                    model_configs=capture_model_configs(
+                        drafter_cfg, {"hidden_size": width}
+                    ),
                 )
             if expected_ids and expected_ids != _normalize_layer_ids(target_layer_ids):
                 raise ValueError(
                     f"{algorithm} target_layer_ids mismatch: expected {expected_ids}, got {target_layer_ids}"
                 )
+            # Without target depth, still validate the configured count. A
+            # decoder payload cannot establish its own expected input width.
+            target_layer_ids = expected_ids
         layers = _collected_context_layers(
-            algorithm, training, model_config, target_layer_ids, drafter_cfg
+            algorithm, training, model_config, target_layer_ids, drafter_cfg, width
         )
         width = int(width) if width else None
         actual = (
@@ -565,6 +656,7 @@ def _dflash_num_context_layers(
 ) -> int:
     training_cfg = _get_nested(drafter_cfg, ("training",), {}) or {}
     candidates = []
+    tv = uses_dflash_tv(_drafter_algorithm(drafter_cfg), training_cfg)
     if is_lilicorr:
         candidates.append(
             _get_nested(training_cfg, ("lilicorr_num_target_layers",), None)
@@ -580,7 +672,12 @@ def _dflash_num_context_layers(
         candidates.append(
             _get_nested(training_cfg, ("dflash2_num_target_layers",), None)
         )
-    candidates.append(_get_nested(training_cfg, ("domino_num_target_layers",), None))
+    # Preserve legacy non-TV plans. TV must not inherit the shared YAML's
+    # Domino default ahead of the DFlash count.
+    if not tv:
+        candidates.append(
+            _get_nested(training_cfg, ("domino_num_target_layers",), None)
+        )
     candidates.extend(
         (
             _get_nested(training_cfg, ("dflash_num_target_layers",), None),
@@ -588,18 +685,21 @@ def _dflash_num_context_layers(
             _get_nested(drafter_cfg, ("dflash_config", "num_context_layers"), None),
         )
     )
+    checkpoint_counts: list[Any] = []
     for config in model_configs:
         if is_dspark:
-            candidates.append(
+            checkpoint_counts.append(
                 _get_nested(config, ("dspark_config", "num_context_layers"), None)
             )
-        candidates.extend(
+        checkpoint_counts.extend(
             (
                 _get_nested(config, ("num_context_layers",), None),
                 _get_nested(config, ("dflash_config", "num_context_layers"), None),
             )
         )
-    for value in candidates:
+    # A TV checkpoint fixes the fc input width even if it omits layer IDs.
+    counts = checkpoint_counts + candidates if tv else candidates + checkpoint_counts
+    for value in counts:
         if value is not None:
             return int(value)
     return 5
@@ -681,22 +781,26 @@ def resolve_oldlogprob_aux_layer_ids(
             if layer_ids is not None:
                 return layer_ids
         training = _get_nested(drafter_cfg, ("training",)) or {}
-        if uses_dflash_tv(algorithm, training):
-            ids = _training_layer_ids(training, algorithm)
+        tv = uses_dflash_tv(algorithm, training)
+        if tv:
+            ids = dflash_training_layer_ids(training, algorithm)
             if ids:
                 return ids
         if target_num_hidden_layers is None:
             return None
-        return _build_dflash_target_layer_ids(
-            _dflash_num_context_layers(
-                drafter_cfg,
-                model_configs,
-                is_dspark=is_dspark,
-                is_dflash2=algorithm == "DFLASH2",
-                is_lilicorr=algorithm == "LILICORR",
-            ),
-            int(target_num_hidden_layers),
+        count = _dflash_num_context_layers(
+            drafter_cfg,
+            model_configs,
+            is_dspark=is_dspark,
+            is_dflash2=algorithm == "DFLASH2",
+            is_lilicorr=algorithm == "LILICORR",
         )
+        if tv:
+            # Use the model's spacing for shallow targets as well.
+            from verl_speco.models.dflash import build_target_layer_ids
+
+            return build_target_layer_ids(count, int(target_num_hidden_layers))
+        return _build_dflash_target_layer_ids(count, int(target_num_hidden_layers))
 
     # EAGLE-1/2 fuse a single (last) target hidden layer, unlike EAGLE-3's
     # low/mid/high triple. The last-layer feature is also what the frozen target

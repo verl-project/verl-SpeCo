@@ -73,7 +73,22 @@ def loss_number(name, value):
     return number
 
 
-def validate_dflash_loss_settings(prefix, training):
+def validate_dflash2_objectives(
+    *, ce, tv, lk, selector, selector_type, vat_weights, scheduled=False
+):
+    """VAT can reweight positions without supplying any independent loss."""
+    if ce > 0 or tv > 0 or lk > 0 or any(weight > 0 for weight in vat_weights):
+        return
+    if selector == 0:
+        raise ValueError("DFLASH2 training requires at least one active loss objective")
+    # A scheduled batch needs an optimizer ACK even if every top-k misses.
+    if scheduled and selector_type == "ce":
+        raise ValueError(
+            "Standalone TQ/reference cannot guarantee an optimizer update for selector CE alone; enable a backbone objective"
+        )
+
+
+def validate_dflash_loss_settings(prefix, training, *, scheduled=False):
     for key in dflash_loss_keys(prefix):
         raw = training.get(key)
         if raw is None:
@@ -88,3 +103,29 @@ def validate_dflash_loss_settings(prefix, training):
                 loss_number(name, raw)
         except ValueError as exc:
             raise ValueError(f"{key}: {exc}") from exc
+
+    if prefix == "dflash2":
+        ce = training.get("dflash2_ce_loss_alpha")
+        selector = training.get("dflash2_selector_loss_weight")
+        mode = str(training.get("dflash2_per_position_loss_weight")).strip().lower()
+        vat_weights = ()
+        if mode == "vat":
+            # Match VATObjective(layout="dflash"), including explicit null KD.
+            vat = training.get("vat") or {}
+            kd = vat.get("kd_weight")
+            vat_weights = (
+                loss_number("vat.kd_weight", 1 if kd is None else kd),
+                loss_number("vat.accept_head_weight", vat.get("accept_head_weight", 1)),
+                loss_number("vat.self_cov_weight", vat.get("self_cov_weight", 0)),
+            )
+        validate_dflash2_objectives(
+            ce=float(1 if ce is None else ce),
+            tv=float(training.get("dflash2_tv_loss_alpha") or 0),
+            lk=float(training.get("dflash2_lk_loss_alpha") or 0),
+            selector=float(1 if selector is None else selector),
+            selector_type=str(training.get("dflash2_selector_loss_type") or "ce")
+            .strip()
+            .lower(),
+            vat_weights=vat_weights,
+            scheduled=scheduled,
+        )

@@ -366,7 +366,8 @@ def test_r8_layout(kind, monkeypatch):
 
 
 @pytest.mark.parametrize("entry", ["ppo", "sft", "v1", "epoch"])
-def test_r8_initialization(entry, monkeypatch):
+@pytest.mark.parametrize("recipe", ["mixed", "pure", "disabled", "vat_zero"])
+def test_r8_initialization(entry, monkeypatch, recipe):
     from functools import partial
     from omegaconf import OmegaConf
 
@@ -378,6 +379,20 @@ def test_r8_initialization(entry, monkeypatch):
             dflash2_tv_loss_alpha=1, gradient_accumulation_steps=2, num_epochs=1
         ),
     )
+    error = "gradient_accumulation_steps=1"
+    training = drafter["training"]
+    if recipe != "mixed":
+        training.update(dflash2_ce_loss_alpha=0, dflash2_selector_loss_weight=0)
+    if recipe == "pure" and entry == "sft":
+        training["execution_strategy"] = "rollout_idle_worker"
+    if recipe in {"disabled", "vat_zero"}:
+        training["dflash2_tv_loss_alpha"] = 0
+        error = "at least one"
+    if recipe == "vat_zero":
+        training.update(
+            dflash2_per_position_loss_weight="vat",
+            vat=dict(kd_weight=0, accept_head_weight=0, self_cov_weight=0),
+        )
     rollout = dict(name="vllm", drafter=drafter)
     cfg = OmegaConf.create(
         dict(
@@ -409,7 +424,7 @@ def test_r8_initialization(entry, monkeypatch):
             lambda self, config: setattr(self, "config", config),
         )
         run = partial(trainer, config=cfg)
-    with pytest.raises(ValueError, match="gradient_accumulation_steps=1"):
+    with pytest.raises(ValueError, match=error):
         run()
 
 
@@ -805,6 +820,17 @@ def test_r8c_resume_shared_defaults(tmp_path, algorithm):
             None,
         ),
         ("torch_shard", dict(gradient_accumulation_steps=2), None),
+        ("torch_shard", dict(dflash2_selector_loss_weight=0), "at least one"),
+        ("tq", dict(dflash2_selector_loss_weight=0), "at least one"),
+        ("ray_reference", dict(dflash2_selector_loss_weight=0), "at least one"),
+        (
+            "ray_reference",
+            dict(
+                dflash2_per_position_loss_weight="vat",
+                vat=dict(kd_weight=0, accept_head_weight=0, self_cov_weight=0),
+            ),
+            "selector CE",
+        ),
         ("tq", {}, "selector CE"),
         (" Ray_Reference ", {}, "selector CE"),
         ("ray_reference", dict(dflash2_selector_loss_weight=None), "selector CE"),
@@ -853,6 +879,22 @@ def test_r8c_standalone_before_distributed(monkeypatch, store, fields, error):
             "gradient_accumulation_steps=1",
         ),
         ("DFLASH2", ["dflash2_ce_loss_alpha=0"], "selector CE"),
+        (
+            "DFLASH2",
+            ["dflash2_ce_loss_alpha=0", "dflash2_selector_loss_weight=0"],
+            "at least one",
+        ),
+        (
+            "DFLASH2",
+            [
+                "dflash2_ce_loss_alpha=0",
+                "dflash2_per_position_loss_weight=vat",
+                "vat.kd_weight=0",
+                "vat.accept_head_weight=0",
+                "vat.self_cov_weight=0",
+            ],
+            "selector CE",
+        ),
     ],
 )
 def test_r8c_launcher_before_capture(algorithm, fields, error):
@@ -1019,3 +1061,548 @@ def test_r8c_tv_oldlogprob_scope(algorithm, key):
         6,
         9,
     ]
+
+
+@pytest.mark.parametrize("algorithm", ["DFLASH", "DFLASH2"])
+@pytest.mark.parametrize("case", ["mixed_buffer", "old_only", "allow_cross_step", "ce"])
+def test_sft_tv_selects_only_synced_head_version(monkeypatch, algorithm, case):
+    from unittest.mock import MagicMock
+
+    import ray
+    import torch
+    from omegaconf import OmegaConf
+    from verl_speco.trainer import base_trainer
+    from verl_speco.trainer.data_buffer import DataBuffer
+    from verl_speco.trainer.speco_sft_trainer import SpecoRaySFTRayTrainer
+
+    monkeypatch.setattr(ray, "get", lambda value: value)
+    monkeypatch.setattr(base_trainer, "device_name", "cpu")
+    cfg = OmegaConf.merge(
+        OmegaConf.load("verl_speco/config/speco_base.yaml"),
+        OmegaConf.load("verl_speco/config/speco_sft_trainer.yaml"),
+    )
+    drafter = cfg.actor_rollout_ref.rollout.drafter
+    drafter.speculative_algorithm = algorithm
+    tv = case != "ce"
+    if tv:
+        if algorithm == "DFLASH2" and case == "allow_cross_step":
+            drafter.training.dflash2_selector_loss_type = "tv"
+        else:
+            drafter.training[algorithm.lower() + "_tv_loss_alpha"] = 1
+    drafter.training.allow_cross_step_hidden = case == "allow_cross_step"
+    b = _trainer(algorithm, drafter.training)
+    b.use_data_buffer = drafter.training.use_data_buffer
+    b.data_buffer = DataBuffer(store_hidden_states=False)
+    b.batch_size = 8
+    b.training_steps = 0
+    b.use_ulysses_sp = False
+    b.model = torch.nn.Linear(2, 2)
+    b._applied_target_lm_head_weight_step = b._target_lm_head_weight_step = 5
+    for step in (4, 5):
+        b.increment_rl_step(step)
+        if step == 5 and case == "old_only":
+            continue
+        assert b.collect_online_data(
+            dict(
+                global_step=step,
+                input_ids=torch.arange(11)[None],
+                loss_mask=torch.ones(1, 11),
+            ),
+            torch.full((1, 10, 6 if tv else 4), float(step)),
+        )
+
+    trainer = MagicMock(global_steps=5)
+    trainer.config.rollout.drafter = drafter
+    trainer._ray_get_if_needed.side_effect = lambda value: value
+    trainer._speco_publish_during_sft.return_value = False
+    wg = trainer._require_speco_worker_group.return_value
+    expected = [] if case == "old_only" else [5] if tv else [4, 5]
+
+    def status(n, full, **bounds):
+        step = 5 if tv else None
+        assert bounds == dict(min_sample_step=step, max_sample_step=step)
+        data = b.get_training_data_status(
+            sample_last_n_steps=n, require_full_batch=full, **bounds
+        )
+        assert data["trainable_samples"] == len(expected)
+        return [dict(data, available=True, rank=0, worker_incarnation=1)]
+
+    wg.get_drafter_training_data_status.side_effect = status
+    wg.preflight_drafter_training.side_effect = lambda plan: [
+        {
+            "ready": b.get_training_data_status(
+                min_sample_step=plan["min_sample_step"],
+                max_sample_step=plan["max_sample_step"],
+            )["trainable_batches"]
+            >= plan["min_batches"]
+        }
+    ]
+    wg.train_drafter.return_value = [{"trained": True, "successful_steps": 1}]
+    SpecoRaySFTRayTrainer.speco_train_drafter(trainer)
+    plan = wg.preflight_drafter_training.call_args.args[0]
+    assert plan["required_target_version"] == (5 if tv else None)
+    bounds = {key: plan[key] for key in ("min_sample_step", "max_sample_step")}
+    assert tuple(bounds.values()) == ((5, 5) if tv else (0, 5))
+    if not expected:
+        wg.train_drafter.assert_not_called()
+        assert b._prepare_training_batch(**bounds) is None
+        return
+    wg.train_drafter.assert_called_once_with(plan)
+
+    def inspect(items, *_):
+        assert [item["target_version"] for item in items] == expected
+        assert [float(item["hidden_states"].flatten()[0]) for item in items] == expected
+        raise StopIteration
+
+    b.backend.preprocess_individual_items = inspect
+    with pytest.raises(StopIteration):
+        b._prepare_training_batch(**bounds)
+
+
+@pytest.mark.parametrize("algorithm", ["DFLASH", "DFLASH2"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        "fallback",
+        "shallow",
+        "count",
+        "explicit",
+        "checkpoint",
+        "output",
+        "stale",
+        "indexed",
+        "bin",
+    ],
+)
+def test_tv_capture_matches_loaded_model(tmp_path, algorithm, source):
+    import json
+
+    import torch
+    from omegaconf import OmegaConf
+    from verl_speco.backends.dflash_trainer_backend import DFlashTrainerBackend
+    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainerBackend
+    from verl_speco.models.dflash import DFlashConfig
+    from verl_speco.models.dflash2 import DFlash2Config
+    from verl_speco.trainer.speco_ray_trainer import SpecoRayPPOTrainer
+    from verl_speco.trainer.speco_sft_trainer import SpecoRaySFTRayTrainer
+    from verl_speco.workers.speco_worker import SpecoWorker
+
+    drafter = OmegaConf.load(
+        "verl_speco/config/speco_base.yaml"
+    ).actor_rollout_ref.rollout.drafter
+    drafter.speculative_algorithm = algorithm
+    drafter.model_path = str(tmp_path)
+    drafter.checkpoint_path = None
+    prefix = algorithm.lower()
+    drafter.training[prefix + "_tv_loss_alpha"] = 1
+    drafter.training.mode = "collect_only"
+    ids = [1, 7, 13]
+    checkpoint = dict(
+        num_context_layers=3,
+        num_target_layers=16,
+        hidden_size=16,
+        target_hidden_size=16,
+    )
+    if source in {"fallback", "shallow"}:
+        drafter.training[prefix + "_num_target_layers"] = 3
+    if source == "output":
+        drafter.training[prefix + "_num_target_layers"] = 3
+        checkpoint.pop("num_context_layers")
+        output = tmp_path / "output"
+        output.mkdir()
+        (output / "config.json").write_text('{"num_context_layers":5}')
+        drafter.checkpoint_path = str(output)
+    if source in {"stale", "indexed", "bin"}:
+        # Both YAML and the old JSON say five. The actual projection takes three.
+        checkpoint["num_context_layers"] = 5
+        key = "module.draft_model.fc.weight"
+        state = {key: torch.zeros(16, 48)}
+        if source == "bin":
+            torch.save(state, tmp_path / "pytorch_model.bin")
+        else:
+            from safetensors.torch import save_file
+
+            name = "model.safetensors"
+            if source == "indexed":
+                name = "part-1.safetensors"
+                (tmp_path / "model.safetensors.index.json").write_text(
+                    json.dumps({"weight_map": {key: name}})
+                )
+            save_file(state, str(tmp_path / name))
+    if source == "shallow":
+        ids = [0, 2, 3]
+    if source in {"explicit", "checkpoint"}:
+        ids = [2, 6, 9]
+        drafter.training[prefix + "_target_layer_ids"] = ids
+    if source == "checkpoint":
+        ids = [3, 5, 7]
+        checkpoint["dflash_config"] = {"target_layer_ids": ids}
+    target = NS(
+        hidden_size=16, num_hidden_layers=16, num_attention_heads=2, vocab_size=128
+    )
+    if source == "shallow":
+        target.num_hidden_layers = 4
+    cfg = OmegaConf.create(dict(rollout=dict(drafter=drafter), model=vars(target)))
+    if source == "indexed":
+        # Before PPO activation the target may only be available by path.
+        target_dir = tmp_path / "target"
+        target_dir.mkdir()
+        (target_dir / "config.json").write_text(
+            json.dumps({"text_config": vars(target)})
+        )
+        cfg.model = {"path": str(target_dir), "num_hidden_layers": 16}
+        checkpoint.pop("target_hidden_size")
+    if algorithm == "DFLASH2":
+        backend = object.__new__(DFlash2TrainerBackend)
+        load = DFlash2Config.from_dflash2_pretrained
+    else:
+        backend = object.__new__(DFlashTrainerBackend)
+        load = DFlashConfig.from_dflash_pretrained
+    backend._get_target_hf_config = lambda: target
+    backend.config = cfg
+    if source in {"fallback", "shallow"}:
+        model = backend._build_fallback_config(target)
+    else:
+        (tmp_path / "config.json").write_text(json.dumps(checkpoint))
+
+        def normalize(width):
+            return backend._normalize_dflash_config(
+                load(str(tmp_path)),
+                target,
+                {"fc.weight": torch.zeros(16, width)},
+                str(tmp_path),
+            )
+
+        if source in {"stale", "indexed", "bin"}:
+            loaded = backend._normalize_draft_state_dict(
+                backend._load_draft_state_dict(str(tmp_path))
+            )
+            model = backend._normalize_dflash_config(
+                load(str(tmp_path)), target, loaded, str(tmp_path)
+            )
+        else:
+            model = normalize(48)
+        if source in {"explicit", "checkpoint"}:
+            with pytest.raises(ValueError, match="fc.weight"):
+                normalize(32)
+    sft = object.__new__(SpecoRaySFTRayTrainer)
+    sft.config = cfg
+    sft._speco_get_num_hidden_layers = lambda: target.num_hidden_layers
+    ppo = object.__new__(SpecoRayPPOTrainer)
+    ppo.config = NS(actor_rollout_ref=cfg)
+    assert (
+        sft._speco_oldlogprob_aux_layer_ids()
+        == ppo._speco_oldlogprob_aux_layer_ids()
+        == list(model.target_layer_ids)
+        == ids
+    )
+    worker = object.__new__(SpecoWorker)
+    worker.is_drafter_group_leader = True
+    worker.last_global_step = 5
+    worker.config = cfg
+    written = []
+    worker._get_feature_writer = lambda: NS(write_many=written.extend)
+    for active in (None, model):
+        worker.trainer = NS(model_config=active, backend=backend)
+
+        def write(payload, width):
+            batch = dict(
+                input_ids=torch.arange(6),
+                loss_mask=torch.ones(6),
+                target_layer_ids=payload,
+            )
+            return worker._write_rollout_feature_sample(
+                batch, torch.ones(1, 5, width), None
+            )
+
+        written.clear()
+        for bad, width in [
+            (ids[::-1], 64),
+            (ids[:2], 48),
+            (ids, 48),
+            ([1, 4, 7, 10, 13], 96),
+        ]:
+            with pytest.raises(
+                ValueError, match="target_layer_ids|dflash_aux_plus_last"
+            ):
+                write(bad, width)
+        assert not written
+        assert write(ids, 64)
+        assert len(written) == 1
+
+
+@pytest.mark.parametrize("algorithm", ["DFLASH", "DFLASH2"])
+def test_only_idle_worker_can_accumulate_online_pure_tv(algorithm):
+    from verl_speco.integration.oldlogprob_layer_ids import validate_online_accumulation
+
+    training = dict(
+        gradient_accumulation_steps=2,
+        dflash2_selector_loss_weight=0,
+        execution_strategy="rollout_idle_worker",
+    )
+    training[algorithm.lower() + "_ce_loss_alpha"] = 0
+    training[algorithm.lower() + "_tv_loss_alpha"] = 1
+    drafter = dict(speculative_algorithm=algorithm, training=training)
+    assert not validate_online_accumulation(drafter)
+    training["scheduler"] = {"execution": {"strategy": "sync"}}
+    with pytest.raises(ValueError, match="Synchronous TV"):
+        validate_online_accumulation(drafter)
+    training["gradient_accumulation_steps"] = 1
+    assert not validate_online_accumulation(drafter)
+    training.update(mode="collect_only", gradient_accumulation_steps=2)
+    assert not validate_online_accumulation(drafter)
+    training[algorithm.lower() + "_tv_loss_alpha"] = 0
+    assert not validate_online_accumulation(drafter)
+    training.update(mode="online", dflash2_selector_loss_weight=1)
+    training[algorithm.lower() + "_ce_loss_alpha"] = 1
+    assert not validate_online_accumulation(drafter)
+
+
+@pytest.mark.parametrize(
+    "active", ["kd_weight", "accept_head_weight", "self_cov_weight", "null", "none"]
+)
+def test_scheduled_vat_supervision(active):
+    from verl_speco.integration.oldlogprob_layer_ids import validate_standalone_dflash
+    from verl_speco.standalone_tq_training_launcher import _dflash_capture_settings
+    from verl_speco.trainer.scheduler.epoch_pipeline import configure_epoch_pipeline
+
+    vat = dict(kd_weight=0, accept_head_weight=0, self_cov_weight=0)
+    if active == "null":
+        vat["kd_weight"] = None
+    elif active != "none":
+        vat[active] = 0.5
+    fields = dict(dflash2_ce_loss_alpha=0, dflash2_per_position_loss_weight="vat")
+    prefix = "actor_rollout_ref.rollout.drafter.training."
+    args = [f"{prefix}{k}={v}" for k, v in fields.items()]
+    args.extend(
+        f"{prefix}vat.{k}={v if v is not None else 'null'}" for k, v in vat.items()
+    )
+    layout, forward, consumer = _dflash_capture_settings("DFLASH2", args)
+    assert consumer == args and all(".vat." not in arg for arg in forward)
+    training = dict(fields, vat=vat)
+    for config in (layout, training):
+        if active == "none":
+            with pytest.raises(ValueError, match="selector CE"):
+                validate_standalone_dflash("DFLASH2", config, scheduled=True)
+            validate_standalone_dflash("DFLASH2", config, scheduled=False)
+        else:
+            validate_standalone_dflash("DFLASH2", config, scheduled=True)
+    if active == "none":
+        drafter = NS(speculative_algorithm="DFLASH2", training=training)
+        cfg = NS(actor_rollout_ref=NS(rollout=NS(drafter=drafter)))
+        for epochs in (None, 1):
+            training["num_epochs"] = epochs
+            with pytest.raises(ValueError, match="selector CE"):
+                configure_epoch_pipeline(None, cfg, [])
+
+
+def test_disabled_dflash2_rejected_before_optimizer_update():
+    import torch
+    from verl_speco.backends.dflash2_trainer_backend import (
+        DFlash2TrainingModel,
+        DFlash2TrainerBackend,
+    )
+    from verl_speco.models.dflash2 import DFlash2DraftModel
+    from tests.unit.test_dflash2_tv_loss import _tiny_dflash2_config
+
+    draft = DFlash2DraftModel(_tiny_dflash2_config())
+    optimizer = torch.optim.AdamW(draft.parameters())
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, 1)
+    before = [p.detach().clone() for p in draft.parameters()]
+    epoch = scheduler.last_epoch
+    backend = object.__new__(DFlash2TrainerBackend)
+    training = dict(dflash2_ce_loss_alpha=0, dflash2_selector_loss_weight=0)
+    backend.config = NS(rollout=NS(drafter=NS(training=training)))
+    with pytest.raises(ValueError, match="at least one"):
+        backend.build_model()
+    with pytest.raises(ValueError, match="at least one"):
+        DFlash2TrainingModel(draft, ce_loss_alpha=0, selector_loss_weight=0)
+    assert not optimizer.state and scheduler.last_epoch == epoch
+    assert all(
+        torch.equal(p, old) for p, old in zip(draft.parameters(), before, strict=True)
+    )
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"dflash2_ce_loss_alpha": 1},
+        {"dflash2_lk_loss_alpha": 1},
+        {"dflash2_per_position_loss_weight": "vat"},
+        {"dflash2_selector_loss_weight": 1, "dflash2_selector_loss_type": "tv"},
+        {"dflash2_selector_loss_weight": 1},
+    ],
+)
+def test_dflash2_single_objective_still_builds(fields):
+    from tests.unit.test_dflash2_tv_loss import _build_selector_model
+
+    training = {"dflash2_ce_loss_alpha": 0, "dflash2_selector_loss_weight": 0, **fields}
+    _, model = _build_selector_model(training)
+    assert model.ce_loss_alpha == training["dflash2_ce_loss_alpha"]
+    assert model.selector_loss_weight == training["dflash2_selector_loss_weight"]
+
+
+def test_tv_count_override_preserves_non_tv_capture():
+    from verl_speco.integration.oldlogprob_layer_ids import (
+        resolve_oldlogprob_aux_layer_ids,
+    )
+
+    training = dict(domino_num_target_layers=5, dflash_num_target_layers=3)
+    drafter = dict(speculative_algorithm="DFLASH", training=training)
+
+    def resolve():
+        return resolve_oldlogprob_aux_layer_ids(drafter, target_num_hidden_layers=16)
+
+    legacy = [1, 4, 7, 10, 13]
+    assert resolve() == legacy
+    training["dflash_tv_loss_alpha"] = 1
+    assert resolve() == [1, 7, 13]
+    drafter["speculative_algorithm"] = "DOMINO"
+    assert resolve() == legacy
+
+
+@pytest.mark.parametrize(
+    "algorithm,field,value",
+    [
+        ("DFLASH", "dflash_tv_loss_alpha", 1),
+        ("DFLASH2", "dflash2_tv_loss_alpha", 1),
+        ("DFLASH2", "dflash2_selector_loss_type", "tv"),
+    ],
+)
+@pytest.mark.parametrize("nested", [False, True])
+def test_sft_tv_rejects_idle_worker_before_init(
+    algorithm, field, value, nested, monkeypatch
+):
+    from omegaconf import OmegaConf
+    from verl_speco.integration.oldlogprob_layer_ids import validate_online_accumulation
+    from verl_speco.trainer.speco_sft_trainer import SpecoRaySFTRayTrainer
+
+    training = {
+        field: value,
+        "gradient_accumulation_steps": 1,
+        "execution_strategy": "sync" if nested else "rollout_idle_worker",
+    }
+    if nested:
+        training["scheduler"] = {"execution": {"strategy": "rollout_idle_worker"}}
+    drafter = dict(speculative_algorithm=algorithm, training=training)
+    config = OmegaConf.create(
+        dict(
+            rollout=dict(drafter=drafter),
+            speco=dict(sft_specific=dict(enable_drafter_training=True)),
+        )
+    )
+    monkeypatch.setattr(
+        SpecoRaySFTRayTrainer.__bases__[0],
+        "__init__",
+        lambda *a, **kw: pytest.fail("started SFT before validation"),
+    )
+    with pytest.raises(
+        ValueError, match="SFT TV requires scheduler.execution.strategy=sync"
+    ):
+        SpecoRaySFTRayTrainer(config=config)
+    validate_online_accumulation(drafter)
+    training["scheduler"] = {"execution": {"strategy": "sync"}}
+    validate_online_accumulation(drafter, force_sync=True)
+    training["scheduler"]["execution"]["strategy"] = "rollout_idle_worker"
+    training.pop(field)
+    validate_online_accumulation(drafter, force_sync=True)
+
+
+def test_tv_capture_ignores_save_ids_and_invalid_fc_for_non_tv(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+    from verl_speco.integration.oldlogprob_layer_ids import (
+        capture_model_configs,
+        resolve_oldlogprob_aux_layer_ids,
+    )
+
+    output = tmp_path / "output"
+    output.mkdir()
+    (output / "config.json").write_text('{"target_layer_ids":[1,4,7,10,13]}')
+    (tmp_path / "config.json").write_text('{"target_hidden_size":16}')
+    training = dict(dflash2_num_target_layers=3, dflash2_tv_loss_alpha=1)
+    drafter = dict(
+        model_path=str(tmp_path),
+        checkpoint_path=str(output),
+        speculative_algorithm="DFLASH2",
+        training=training,
+    )
+
+    def ids():
+        return resolve_oldlogprob_aux_layer_ids(
+            drafter,
+            target_num_hidden_layers=16,
+            model_configs=capture_model_configs(drafter),
+        )
+
+    assert ids() == [1, 7, 13]
+    save_file({"fc.weight": torch.zeros(16, 47)}, str(tmp_path / "model.safetensors"))
+    with pytest.raises(ValueError, match="fc.weight"):
+        ids()
+    training["dflash2_tv_loss_alpha"] = 0
+    assert ids() == [1, 4, 7, 10, 13]
+
+
+@pytest.mark.parametrize(
+    "vat_args,valid",
+    [
+        (["vat={kd_weight:0.5,accept_head_weight:0,self_cov_weight:0}"], True),
+        (["vat={accept_head_weight:0.5}"], True),
+        (["vat={kd_weight:0,accept_head_weight:0,self_cov_weight:0}"], False),
+        (["vat={kd_weight:0,accept_head_weight:0}", "vat.self_cov_weight=0.5"], True),
+        (["vat.kd_weight=0.5", "vat={kd_weight:0,accept_head_weight:0}"], False),
+        (["vat={kd_weight:0,accept_head_weight:0}", "vat.kd_weight=null"], True),
+    ],
+    ids=["group", "partial", "zero", "group-first", "scalar-first", "null-kd"],
+)
+def test_non_tv_vat_group_matches_consumer(vat_args, valid):
+    from verl_speco.standalone_tq_training_launcher import (
+        build_pipeline_commands,
+        resolve_pipeline_config,
+    )
+    from verl_speco.standalone_ray_runtime import compose_runtime_config
+    from verl_speco.integration.oldlogprob_layer_ids import validate_standalone_dflash
+
+    key = "actor_rollout_ref.rollout.drafter."
+    args = [
+        "data.train_files=/data/train.jsonl",
+        "actor_rollout_ref.model.path=Qwen/Qwen3-8B",
+        key + "model_path=/models/draft",
+        key + "speculative_algorithm=DFLASH2",
+        key + "training.max_steps=10",
+    ]
+    args.extend(
+        key + "training." + s
+        for s in [
+            "dflash2_ce_loss_alpha=0",
+            "dflash2_per_position_loss_weight=vat",
+            *vat_args,
+        ]
+    )
+
+    def build():
+        return build_pipeline_commands(
+            resolve_pipeline_config(args, environ={}),
+            args,
+            ray_address="127.0.0.1:6379",
+            env={},
+        )
+
+    if valid:
+        overrides = build().consumer_overrides
+    else:
+        with pytest.raises(ValueError, match="selector CE"):
+            build()
+        overrides = args
+    training = compose_runtime_config(
+        overrides
+    ).actor_rollout_ref.rollout.drafter.training
+    assert (
+        training.dflash2_tv_loss_alpha == 0
+        and training.dflash2_selector_loss_type == "ce"
+    )
+    if valid:
+        validate_standalone_dflash("DFLASH2", training, scheduled=True)
+    else:
+        with pytest.raises(ValueError, match="selector CE"):
+            validate_standalone_dflash("DFLASH2", training, scheduled=True)

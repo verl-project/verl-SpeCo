@@ -52,6 +52,10 @@ from verl_speco.integration.dflash_loss_config import (
     loss_choice,
     validate_dflash_loss_settings,
 )
+from verl_speco.integration.oldlogprob_layer_ids import (
+    dflash_training_layer_ids,
+    uses_dflash_tv,
+)
 from verl_speco.models.dflash import (
     DFlashConfig,
     DFlashDraftModel,
@@ -1661,6 +1665,12 @@ class DFlashTrainerBackend:
         target_layer_ids = getattr(drafter_config, "target_layer_ids", None)
         if target_layer_ids is None and nested_target_layer_ids is not None:
             target_layer_ids = nested_target_layer_ids
+        if target_layer_ids is None and self.model_type in {"dflash", "dflash2"}:
+            training = self.config.rollout.drafter.training
+            if uses_dflash_tv(self.model_type, training):
+                target_layer_ids = dflash_training_layer_ids(
+                    training, self.model_type.upper()
+                )
         if target_layer_ids is not None:
             target_layer_ids = [int(layer_id) for layer_id in target_layer_ids]
 

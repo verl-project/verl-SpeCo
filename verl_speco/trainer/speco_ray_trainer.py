@@ -90,6 +90,7 @@ from verl_speco.integration.oldlogprob_runtime import (
 )
 from verl_speco.integration.oldlogprob_layer_ids import (
     assert_sglang_aux_last_layer_norm_safe,
+    capture_model_configs,
     load_capture_model_config,
     resolve_drafter_hidden_states_layout,
     resolve_oldlogprob_aux_layer_ids,
@@ -4987,13 +4988,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         if not bool(training_cfg.get("collect_hidden_states_from_sgl", False)):
             return
         drafter_cfg = self._speco_drafter_config()
-        model_configs = []
-        for path_key in ("model_path", "checkpoint_path"):
-            model_config = self._speco_load_model_config(
-                _get_nested(drafter_cfg, (path_key,), None)
-            )
-            if model_config is not None:
-                model_configs.append(model_config)
+        model_configs = capture_model_configs(
+            drafter_cfg, _get_nested(self.config, ("actor_rollout_ref", "model"))
+        )
         num_hidden_layers = self._speco_target_num_hidden_layers()
         try:
             layer_ids = resolve_oldlogprob_aux_layer_ids(
@@ -5014,13 +5011,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
 
     def _speco_oldlogprob_aux_layer_ids(self) -> list[int]:
         drafter_cfg = self._speco_drafter_config()
-        model_configs = []
-        for path_key in ("model_path", "checkpoint_path"):
-            model_config = self._speco_load_model_config(
-                _get_nested(drafter_cfg, (path_key,), None)
-            )
-            if model_config is not None:
-                model_configs.append(model_config)
+        model_configs = capture_model_configs(
+            drafter_cfg, _get_nested(self.config, ("actor_rollout_ref", "model"))
+        )
 
         num_hidden_layers = self._speco_target_num_hidden_layers()
         layer_ids = resolve_oldlogprob_aux_layer_ids(

@@ -91,7 +91,7 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
         config = kwargs.get("config", args[0] if args else None)
         sft = getattr(getattr(config, "speco", None), "sft_specific", None)
         if sft and sft.get("enable_drafter_training", False):
-            validate_online_accumulation(config.rollout.drafter)
+            validate_online_accumulation(config.rollout.drafter, force_sync=True)
 
         # 多卡资源池共享：_build_engine（在 super().__init__ 中调用）会设置此属性
         # 必须在 super().__init__ 之前初始化，避免被覆盖
@@ -396,7 +396,11 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
         layer_ids = resolve_oldlogprob_aux_layer_ids(
             drafter_cfg,
             target_num_hidden_layers=num_hidden_layers,
-            model_configs=capture_model_configs(drafter_cfg)
+            model_configs=capture_model_configs(
+                drafter_cfg,
+                getattr(self, "model_config", None)
+                or getattr(self.config, "model", None),
+            )
             if uses_dflash_tv(
                 getattr(drafter_cfg, "speculative_algorithm", ""),
                 getattr(drafter_cfg, "training", None),
@@ -508,10 +512,8 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
 
         global_step = int(getattr(self, "global_steps", 0) or 0)
 
-        # DSpark 用当前同步后的 lm_head 从 hidden 重建监督信号（CE target +
-        # distribution-matching）。若复用旧 step 的 hidden，会产生 head_current @
-        # hidden_old 的版本错配。仅在此 SFT 路径显式限定同版本样本范围
-        # （min=max=global_step），不改变共享 base_trainer 的其他训练路径。
+        # SFT has only the head synced before this forward. TV always rebuilds
+        # logits from the last hidden state, even with the legacy replay flags.
         use_logits = bool(drafter_training_cfg.get("use_logits", False))
         allow_cross_step_hidden = bool(
             drafter_training_cfg.get("allow_cross_step_hidden", False)
@@ -521,7 +523,8 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
             .strip()
             .lower()
         )
-        enforce_same_step = (
+        tv = uses_dflash_tv(model_type, drafter_training_cfg)
+        enforce_same_step = tv or (
             model_type == "dspark" and not use_logits and not allow_cross_step_hidden
         )
         status_min = global_step if enforce_same_step else None
@@ -588,11 +591,9 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
 
         # 取所有 worker 的最大 data_version 作为 plan 的 data_version
         plan_data_version = max(data_versions) if data_versions else None
-        # 取全局 min/max sample step，确保 DSpark 重建监督信号时 hidden 与 head 版本一致
         plan_min_sample_step = min(min_sample_steps) if min_sample_steps else None
         plan_max_sample_step = max(max_sample_steps) if max_sample_steps else None
-        # SFT DSpark 路径显式强制同版本采样：仅使用当前 step 样本，避免
-        # head_current @ hidden_old 的版本错配
+        # Keep the plan pinned even if a worker reports a wider range.
         if enforce_same_step:
             plan_min_sample_step = global_step
             plan_max_sample_step = global_step
@@ -609,7 +610,7 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
             "require_full_batch": require_full_batch,
             "sample_last_n_steps": sample_last_n_steps,
             "data_version": plan_data_version,
-            "required_target_version": None,
+            "required_target_version": global_step if tv else None,
             "min_sample_step": plan_min_sample_step,
             "max_sample_step": plan_max_sample_step,
             "plan_id": plan_id,
