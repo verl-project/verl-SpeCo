@@ -25,7 +25,12 @@ def prefix_candidate(stats, cap, retention):
 
 
 def cost(stats, options):
-    value = stats.get("ms_per_output_token", 0)
+    quality = stats.get("assessment")
+    if quality is not None and not quality["stable"]:
+        return None
+    value = (
+        quality["cost"] if quality is not None else stats.get("ms_per_output_token", 0)
+    )
     if (
         stats["timed_rounds"] >= options.min_timed_rounds
         and isfinite(value)

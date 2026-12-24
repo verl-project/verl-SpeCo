@@ -861,11 +861,21 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 # Weight the acceptance and prediction diagnostics by the same
                 # finite-token mask as the loss so ``accept_sum / conf_den`` and
                 # ``pred_sum / conf_den`` stay valid weighted means.
-                accept_sum = accept_sum + (acceptance_target * confidence_weights).sum()
+                accept_sum = (
+                    accept_sum
+                    + (
+                        torch.where(finite_confidence, acceptance_target, 0.0)
+                        * confidence_weights
+                    ).sum()
+                )
                 pred_sum = (
                     pred_sum
                     + (
-                        confidence_logits.detach().float().sigmoid()
+                        torch.where(
+                            finite_confidence,
+                            confidence_logits.detach().float().sigmoid(),
+                            0.0,
+                        )
                         * confidence_weights
                     ).sum()
                 )

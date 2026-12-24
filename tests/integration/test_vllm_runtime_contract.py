@@ -2225,9 +2225,9 @@ def test_vllm_ascend_dspark_runtime_detector_rejects_old_full_block_layout(
 @pytest.mark.parametrize(
     "requests,capacity,k,expected",
     [
-        (160, 256, 4, [[1, 16, 4], [17, 64, 3], [65, 256, 2]]),
-        (160, 32, 4, [[1, 3, 4], [4, 12, 3], [13, 32, 2]]),
-        (1, 8, 2, [[1, 1, 2], [2, 8, 1]]),
+        (160, 256, 7, [[1, 256, 7]]),
+        (160, 32, 4, [[1, 32, 4]]),
+        (1, 8, 2, [[1, 8, 2]]),
         (1, 1, 4, [[1, 1, 4]]),
         (160, 256, 1, [[1, 256, 1]]),
     ],
@@ -2239,7 +2239,7 @@ def test_dynamic_k_ranges(requests, capacity, k, expected):
 @pytest.mark.parametrize(
     "case",
     [
-        "auto", "disabled", "manual", "async", "dp", "replicas", "old", "missing",
+        "auto", "disabled", "manual", "async", "separate_async", "async_dp", "dp", "replicas", "old", "missing",
         "av", "both", "legacy", "override", "engine_override",
         "newer", "invalid", "prerelease", "uninstalled",
     ],
@@ -2281,7 +2281,7 @@ def test_dynamic_k_driver_config(monkeypatch, tmp_path, case):
         "n": 5,
         "max_num_seqs": 256,
         "tensor_model_parallel_size": 2,
-        "data_parallel_size": 2 if case == "dp" else 1,
+        "data_parallel_size": 2 if case in ("dp", "async_dp") else 1,
         "engine_kwargs": {"vllm": engine},
         "drafter": _drafter(
             speculative_algorithm="DSPARK",
@@ -2295,13 +2295,16 @@ def test_dynamic_k_driver_config(monkeypatch, tmp_path, case):
             vllm={"speculative_config_overrides": overrides},
         ),
     }
+    if case == "separate_async":
+        rollout.update(nnodes=1, n_gpus_per_node=4)
     config = {
         "actor_rollout_ref": {"rollout": rollout},
-        "data": {} if case == "missing" else {"train_batch_size": 32},
+        "data": {} if case in ("missing", "separate_async") else {"train_batch_size": 32},
         "trainer": {
             "default_local_dir": str(tmp_path),
             "n_gpus_per_node": 4 if case == "replicas" else 2,
-            "v1": {"trainer_mode": "colocate_async" if case == "async" else "sync"},
+            "v1": {"trainer_mode": "colocate_async" if case in ("async", "async_dp") else
+                   "separate_async" if case == "separate_async" else "sync"},
         },
     }
     configure_vllm_runtime_from_config(config)
@@ -2314,8 +2317,8 @@ def test_dynamic_k_driver_config(monkeypatch, tmp_path, case):
         assert spec[av_key] is False
     else:
         assert av_key not in spec
-    if case in ("auto", "both", "newer"):
-        assert spec[key] == [[1, 16, 4], [17, 64, 3], [65, 256, 2]]
+    if case in ("auto", "both", "newer", "async", "separate_async"):
+        assert spec[key] == [[1, 256, 4]]
     elif case == "manual":
         assert spec[key] == manual
     else:
@@ -3621,7 +3624,10 @@ def test_vllm_draft_ipc_streams_buckets_without_cloning(
     extension._speco_diag_draft_state = lambda *_args, **_kwargs: None
     extension._speco_resolve_draft_proposer = lambda: None
 
+    monkeypatch.delenv("SPECO_ONLINE_ROLLOUT_HIDDEN_DIR", raising=False)
+    extension.model_runner = SimpleNamespace()
     result = extension.update_draft_weights_from_ipc(use_shm=True)
+    assert extension.model_runner._speco_online_draft_revision == 1
 
     second_bucket = [("layers.0.norm.weight", "second")]
     if registers_confidence_head:

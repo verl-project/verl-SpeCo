@@ -9,13 +9,58 @@ from functools import wraps
 from verl_speco.speculation.config import WorkloadConfig
 
 logger = logging.getLogger(__name__)
+
+
+def log_graph_coverage(runner, capacity, maximum):
+    """Inspect dispatch on the reporting rank once, without replay or capture."""
+    if getattr(runner, "_speco_coverage_logged", False):
+        return getattr(runner, "_speco_graph_masks", None)
+    runner._speco_coverage_logged = True
+    try:
+        from .speculation_device import graph_manager, npu_eager
+
+        if npu_eager(runner):
+            return None
+        manager = graph_manager(runner)
+        if not getattr(manager, "_graphs_captured", False) or not manager.graphs:
+            logger.warning("[DynamicK] no captured graphs on reporting rank")
+            return
+        coverage = {}
+        masks = {}
+        for k in range(1, maximum + 1):
+            mask = 0
+            for b in range(1, capacity + 1):
+                desc = manager.dispatch(
+                    num_reqs=b,
+                    num_tokens=b * (k + 1),
+                    uniform_token_count=None
+                    if getattr(manager, "varlen_decode", False)
+                    else k + 1,
+                    num_active_loras=0,
+                    max_query_len=k + 1,
+                )
+                if desc in manager.graphs:
+                    mask |= 1 << (b - 1)
+            coverage[k] = mask.bit_count()
+            masks[str(k)] = hex(mask)
+        runner._speco_graph_masks = masks
+        logger.warning(
+            "[DynamicK] reporting rank graph coverage (K -> covered batch sizes out of %d): %s",
+            capacity,
+            coverage,
+        )
+        return masks
+    except Exception:
+        logger.warning("[DynamicK] graph coverage unavailable", exc_info=True)
+
+
 _capture_k = ContextVar("speco_graph_capture_k", default=None)
 
 
 def _enabled():
     from .vllm_runtime import (
-        _load_env_drafter_config,
         _is_vllm_ascend_runtime_hint,
+        _load_env_drafter_config,
         _use_vllm_v2_model_runner_hint,
     )
 
@@ -26,8 +71,8 @@ def _enabled():
         and policy.enabled
         and policy.dynamic_k
         and policy.capture_all_k
+        and (policy.optimizer.adaptive_intervals or not _is_vllm_ascend_runtime_hint())
         and _use_vllm_v2_model_runner_hint()
-        and not _is_vllm_ascend_runtime_hint()
     )
 
 
@@ -113,6 +158,10 @@ def install_all_k_capture(*, worker=False):
         if callable(getattr(VllmConfig, "get_decode_cudagraph_query_lens", None)):
             _install_query_lens(VllmConfig)
         elif worker:
+            from .vllm_runtime import _is_vllm_ascend_runtime_hint
+
+            if _is_vllm_ascend_runtime_hint():
+                return
             from vllm.v1.worker.gpu import cudagraph_utils
 
             _install_legacy(cudagraph_utils)

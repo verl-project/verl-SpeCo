@@ -11,6 +11,10 @@ class ScheduleOptimizer:
     def __init__(self, options):
         self.options = options
         self.history = {}
+        self.require_timings = False
+        self.gen_s = self.step_s = None
+        self.gen_unit = self.tail_s = None
+        self.sample_interval = 1
         self.recommendations = {}
 
     def observe(self, windows):
@@ -21,8 +25,23 @@ class ScheduleOptimizer:
             if not window.get("runtime"):
                 continue
             if worker not in self.history:
-                self.history[worker] = History(self.options.history_windows)
-            self.history[worker].append(window)
+                self.history[worker] = History(
+                    1
+                    if self.options.adaptive_intervals
+                    else self.options.history_windows
+                )
+            history = self.history[worker]
+            history.append(window)
+            history.sample_interval = self.sample_interval
+            history.require_timings = self.require_timings
+            history.step_s = self.step_s if len(windows) == 1 else None
+            history.gen_s = self.gen_s if len(windows) == 1 else None
+            history.gen_unit = self.gen_unit if len(windows) == 1 else None
+            history.tail_s = self.tail_s if len(windows) == 1 else None
+            diag = window.get("diagnostics", {})
+            history.monitor_ms = sum(
+                diag.get(key, 0) for key in ("snapshot_ms", "gpu_query_ms")
+            )
             changed.add(worker)
         updates = {}
         for worker in sorted(changed):
@@ -49,18 +68,62 @@ class ScheduleOptimizer:
         )
         if self.options.mode not in ("auto", mode):
             return dict(report, reason="runtime_mode_mismatch")
-        evidence = history.evidence(self.options.min_samples)
+        if self.options.adaptive_intervals:
+            from .buckets import plan
+
+            return plan(history, baseline, report, self.options)
+        evidence = history.evidence(self.options)
+        assessments = [
+            s["assessment"]
+            for group in evidence.values()
+            for s in group.values()
+            if "assessment" in s
+        ]
+        if assessments:
+            report.update(
+                cost_eval_ms=sum(a["eval_ms"] for a in assessments),
+                cost_windows=sum(a["windows"] for a in assessments),
+                cost_outliers=sum(a["outliers"] for a in assessments),
+                unstable_buckets=sum(not a["stable"] for a in assessments),
+            )
         before = after = 0.0
         supported = 0
+        filtered = 0
+        # Normalize over observed current-policy load, including non-candidates.
+        total_ms = sum(
+            stats.get(baseline[b - 1], {}).get("timed_ms", 0)
+            for b, stats in evidence.items()
+        )
         for b, stats in sorted(evidence.items()):
             current = baseline[b - 1]
             if current not in stats:
                 continue
+            if not stats[current].get("assessment", {}).get("stable", True):
+                continue
             supported += 1
-            choice = decide(stats, current, maximum, av, self.options)
+            eligible = {
+                k: s for k, s in stats.items() if k == current or history.covered(b, k)
+            }
+            filtered += len(stats) - len(eligible)
+            choice = decide(eligible, current, maximum, av, self.options)
             if not choice:
                 continue
-            report["changes"].append(dict(batch_size=b, current_k=current, **choice))
+            if not history.covered(b, choice["k"]):
+                filtered += 1
+                continue
+            target = stats.get(choice["k"], {}).get("assessment")
+            if target is not None and not target["stable"]:
+                continue
+            share = stats[current].get("timed_ms", 0) / total_ms if total_ms else 0.0
+            report["changes"].append(
+                dict(
+                    batch_size=b,
+                    current_k=current,
+                    time_share=share,
+                    priority=share * choice.get("gain", 1.0),
+                    **choice,
+                )
+            )
             candidate[b - 1] = choice["k"]
             if choice["reason"] == "measured":
                 measured[b - 1] = choice["k"]
@@ -70,6 +133,10 @@ class ScheduleOptimizer:
             candidate=compress(candidate),
             recommended=compress(measured),
             supported_batch_sizes=supported,
+            graph_filtered=filtered,
+        )
+        report["changes"].sort(
+            key=lambda c: (c["reason"] == "measured", c["priority"]), reverse=True
         )
         if before:
             report.update(decision="recommend", measured_region_gain=1 - after / before)

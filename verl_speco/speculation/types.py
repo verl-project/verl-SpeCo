@@ -22,6 +22,8 @@ class DrafterProfile:
     single_tp_engine: bool
     specopd: bool = False
     config_fields: frozenset[str] | None = None
+    trainer_mode: str = "sync"
+    tp_replicas: int = 0
 
 
 @dataclass(frozen=True)

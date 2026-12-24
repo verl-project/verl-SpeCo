@@ -5,6 +5,7 @@
 from collections import defaultdict, deque
 
 from ..feedback import summarize
+from .cost import estimate
 
 
 class History:
@@ -12,9 +13,18 @@ class History:
         self.frames = deque(maxlen=length)
         self.signature = None
         self.sequence = 0
+        self.graph_masks = None
+        self._cached = None
 
     def append(self, window):
+        self._cached = None
         profile = window["runtime"]
+        masks = profile.get("graph_masks")
+        self.graph_masks = (
+            {int(k): int(bits, 16) for k, bits in masks.items()}
+            if masks is not None
+            else None
+        )
         signature = (
             tuple(window["versions"]),
             profile["av"],
@@ -28,10 +38,29 @@ class History:
         self.sequence = window["sequence"]
         self.frames.append(window["rows"])
 
-    def evidence(self, min_samples):
+    def covered(self, batch, k):
+        return self.graph_masks is None or bool(
+            self.graph_masks.get(k, 0) & (1 << (batch - 1))
+        )
+
+    def evidence(self, options):
+        if self._cached is not None and self._cached[0] == options:
+            return self._cached[1]
+        groups = self.valid_groups(self.frames)
+        result = defaultdict(dict)
+        for (b, k), rows in groups.items():
+            stats = summarize(rows)
+            if stats["draft_requests"] >= options.min_samples:
+                if options.robust_cost:
+                    stats["assessment"] = estimate(rows, stats, options)
+                result[b][k] = stats
+        self._cached = (options, result)
+        return result
+
+    def valid_groups(self, frames):
         groups = defaultdict(list)
         _, av, capacity, maximum, _ = self.signature
-        for rows in self.frames:
+        for rows in frames:
             for row in rows:
                 b, k = row["batch_size"], row["cap"]
                 c = row["counts"]
@@ -59,9 +88,4 @@ class History:
                 ):
                     continue
                 groups[b, k].append(row)
-        result = defaultdict(dict)
-        for (b, k), rows in groups.items():
-            stats = summarize(rows)
-            if stats["draft_requests"] >= min_samples:
-                result[b][k] = stats
-        return result
+        return groups

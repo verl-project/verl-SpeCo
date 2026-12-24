@@ -17,13 +17,20 @@ torch = pytest.importorskip("torch")
 @pytest.mark.parametrize(
     "override,mode",
     [
-        ({}, "heuristic"),
+        ({}, "dynamic"),
         ({"version": "0.30.0rc2"}, "fixed"),
         ({"engine": "sglang"}, "fixed"),
         ({"method": "eagle3"}, "fixed"),
         ({"algorithm": "EAGLE3"}, "fixed"),
         ({"config_fields": frozenset({"method"})}, "fixed"),
         ({"ascend": True}, "fixed"),
+        (
+            {
+                "ascend": True,
+                "config_fields": frozenset({"num_speculative_tokens_per_batch_size"}),
+            },
+            "dynamic",
+        ),
         ({"specopd": True}, "fixed"),
         ({"synchronous": False}, "fixed"),
         ({"single_tp_engine": False}, "fixed"),
@@ -45,12 +52,8 @@ def test_contracts(override, mode):
     args = (DrafterProfile(**profile), 160, 256, 7)
     assert controller.startup(*args).mode == mode
     assert controller.startup(*args, explicit=True).mode == "manual"
-    if mode == "heuristic":
-        assert controller.startup(*args).schedule == (
-            (1, 16, 7),
-            (17, 64, 6),
-            (65, 256, 4),
-        )
+    if mode == "dynamic":
+        assert controller.startup(*args).schedule == ((1, 256, 7),)
 
 
 def batch():
@@ -71,6 +74,7 @@ def worker():
 
 def test_worker_to_trainer(monkeypatch):
     from verl_speco.trainer.scheduler import DrafterScheduler
+
     first, second = worker(), worker()
     for item in (first, second):
         item.record(
@@ -116,6 +120,43 @@ def test_worker_to_trainer(monkeypatch):
     assert collect_feedback(trainer, 2) == {}
 
 
+def test_large_rollout_aggregates_before_delivery():
+    stats = worker()
+    stats.robust_cost = True
+    item = batch()
+    tokens = torch.tensor([4, 1, 0])
+    for _ in range(800):
+        key = stats.record(item, tokens, caps={"a": 4, "b": 4}, timed=True)
+        stats.timings.append(
+            (key, NS(elapsed_time=lambda end: 2.5), NS(synchronize=lambda: None))
+        )
+        stats.flush()
+    assert len(stats.pending) == 1
+    assert not stats.history
+    first = stats.snapshots()
+    assert len(first) == 1
+    assert stats.snapshots() == first
+    c = SpeculationController(WorkloadConfig(enabled=True))
+    metrics = c.observe(first)
+    assert metrics["spec_decode/missed_windows"] == 0
+    assert metrics["spec_decode/steps"] == 800
+    assert metrics["spec_decode/verified_tokens"] == 3200
+    assert metrics["spec_decode/verify_k_histogram/0"] == 800
+    assert metrics["spec_decode/timed_ms"] == 2000
+    assert metrics["spec_decode/cost_worker_ms"] >= 0
+    bins = first[0]["rows"][0]["cost_bins"]
+    assert len(bins) == 1 and next(iter(bins.values()))[0] == 800
+    assert metrics["spec_decode/timed_output_tokens"] == 4000
+    assert not c.observe(stats.snapshots())
+    stats.record(item, tokens, versions=(0, 1, 0))
+    stats.record(item, tokens, versions=(0, 2, 0))
+    later = stats.snapshots(c.state.cursors)
+    assert [w["versions"][1] for w in later] == [1, 2]
+    assert c.observe(later)["spec_decode/steps"] == 2
+    assert not stats.snapshots(c.state.cursors)
+    assert not stats.history
+
+
 def test_zero_budget_and_unavailable_layout():
     stats = worker()
     item = batch()
@@ -134,13 +175,14 @@ def test_zero_budget_and_unavailable_layout():
     assert "spec_decode/round_time_ms" not in output
 
 
-def test_timing_and_prior_proposal_limit(monkeypatch):
+@pytest.mark.parametrize("ascend", [False, True])
+def test_timing_and_prior_proposal_limit(monkeypatch, ascend):
     from verl_speco.integration.vllm_verification_metrics import (
         install_verification_metrics,
     )
 
     class Runner:
-        device = "cuda"
+        device = "npu" if ascend else "cuda"
 
         def execute_model(self, k):
             self.execute_model_state = NS(
@@ -165,7 +207,11 @@ def test_timing_and_prior_proposal_limit(monkeypatch):
     monkeypatch.setitem(
         sys.modules, "vllm.v1.worker.gpu.model_runner", NS(GPUModelRunner=Runner)
     )
-    install_verification_metrics(2, 1)
+    if ascend:
+        monkeypatch.setitem(
+            sys.modules, "vllm_ascend.worker.v2.model_runner", NS(NPUModelRunner=Runner)
+        )
+    install_verification_metrics(2, 1, ascend=ascend)
     runner = Runner()
     for k in [4, 1]:
         runner.execute_model(k)
@@ -177,3 +223,15 @@ def test_timing_and_prior_proposal_limit(monkeypatch):
     assert result["spec_decode/cap_samples"] == 2
     assert result["spec_decode/cap_hit_rate"] == 0.5
     assert result["spec_decode/ms_per_output_token"] == 0.65
+
+
+
+def test_av_device_positions_match_timed_round():
+    stats=worker()
+    item=batch()
+    item.req_ids=["a","b"]
+    item.num_draft_tokens_per_req=np.array([4,4])
+    item.num_scheduled_tokens=np.array([5,5])
+    key=stats.record(item,torch.tensor([4,1]),caps={"a":4,"b":4},timed=True)
+    stats.timings.append((key,NS(elapsed_time=lambda end:2.5),NS(synchronize=lambda:None)))
+    assert stats.snapshots()[0]["rows"][0]["shape_times"]=={"6":[2.5,1]}

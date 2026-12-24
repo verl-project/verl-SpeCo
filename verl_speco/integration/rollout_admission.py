@@ -36,13 +36,19 @@ class RolloutAdmission:
         self._policy_idle.set()
 
     @asynccontextmanager
-    async def policy_boundary(self):
+    async def policy_boundary(self, *, drain=False):
         # Independent of the weight-sync gate. Never reopen someone else's gate.
-        if self._active or not self._policy_idle.is_set():
+        if (self._active and not drain) or not self._policy_idle.is_set():
             yield False
             return
         self._policy_idle.clear()
         try:
+            if self._active:
+                try:
+                    await asyncio.wait_for(self.wait_idle(), timeout=5)
+                except asyncio.TimeoutError:
+                    yield False
+                    return
             yield True
         finally:
             self._policy_idle.set()

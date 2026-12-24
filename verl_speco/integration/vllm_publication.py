@@ -48,7 +48,11 @@ def worker_schedule(runner, action, version, rows, changes):
             return False
         if getattr(runner, "_speco_active_schedule", rows) != rows:
             return False
-        manager = getattr(runner, "cudagraph_manager", None)
+        from .speculation_device import graph_manager, npu_eager
+
+        if npu_eager(runner):
+            return True
+        manager = graph_manager(runner)
         if changes and (
             not getattr(manager, "_graphs_captured", False)
             or not getattr(manager, "graphs", None)

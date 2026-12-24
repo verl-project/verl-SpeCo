@@ -28,6 +28,13 @@ class VLLMSpeculationAdapter:
         native = getattr(
             sys.modules.get("vllm.config.speculative"), "SpeculativeConfig", None
         )
+        if native is None and runtime.get("ascend") and runtime.get("runner_v2"):
+            try:
+                from vllm.config.speculative import SpeculativeConfig
+
+                native = SpeculativeConfig
+            except ImportError:
+                pass
         fields = getattr(native, "__dataclass_fields__", None)
         return DrafterProfile(
             engine="vllm",
@@ -41,12 +48,27 @@ class VLLMSpeculationAdapter:
             spec.setdefault(self.schedule_field, [list(row) for row in plan.schedule])
 
     def snapshots(self, servers, cursors):
-        import ray
+        return self.read_snapshots(self.request_snapshots(servers, cursors))
 
-        refs = [
+    @staticmethod
+    def request_snapshots(servers, cursors):
+        return [
             server.speco_verification_snapshots.remote(cursors) for server in servers
         ]
+
+    @staticmethod
+    def read_snapshots(refs, routes=None):
+        import ray
+
         replies = ray.get(refs, timeout=10)
+        if routes is not None:
+            for index, replica in enumerate(replies):
+                for worker in replica:
+                    for item in worker or ():
+                        if routes.setdefault(item["worker"], index) != index:
+                            raise ValueError(
+                                "Duplicate speculation worker across replicas"
+                            )
         return [
             item
             for replica in replies

@@ -6,10 +6,13 @@ import json
 import logging
 from collections import deque
 from functools import wraps
+from time import perf_counter
 from uuid import uuid4
 
 import numpy as np
 import torch
+
+from verl_speco.speculation.optimizer.cost import accumulate
 
 logger = logging.getLogger(__name__)
 
@@ -17,18 +20,24 @@ logger = logging.getLogger(__name__)
 class VerificationMetrics:
     """Count scheduled draft slots, including requests trimmed to zero by AV."""
 
-    def __init__(self):
+    def __init__(self, robust_cost=False, *, capture_shapes=True):
+        self.capture_shapes = capture_shapes
+        self.robust_cost = robust_cost
         self.steps = 0
         self.worker = uuid4().hex
         self.sequence = 0
+        # Bound unacknowledged deliveries, not local profiling intervals.
         self.history = deque(maxlen=64)
+        self.pending = {}
         self.versions = (0, 0, 0)
         self.details = {}
         self.timings = []
+        self.positions = []
 
     def record(self, batch, sampled, *, caps=None, versions=(0, 0, 0), timed=False):
         if versions != self.versions:
             self.flush()
+            self._seal()
             self.versions = versions
         drafts = batch.num_draft_tokens_per_req
         if drafts is None:
@@ -85,6 +94,9 @@ class VerificationMetrics:
         )
         ids, base_gpu, draft, limit = metadata.unbind()
         verified = starts[: active + 1].diff().long().index_select(0, ids) - base_gpu
+        if timed and self.capture_shapes:
+            # Device scalar only. Transfer together at the reporting boundary.
+            self.positions.append((key, starts[active] - starts[0]))
         accepted = (counts.index_select(0, ids) - 1).clamp_min(0)
         counters[3].add_(((draft == limit) & (verified == limit)).sum())
         if width not in detail[6]:
@@ -101,7 +113,56 @@ class VerificationMetrics:
     def snapshots(self, cursors=None):
         self.flush()
         last = (cursors or {}).get(self.worker, 0)
-        return [w for w in self.history if w["sequence"] > last]
+        while self.history and self.history[0]["sequence"] <= last:
+            self.history.popleft()
+        self._seal()
+        return list(self.history)
+
+    def _seal(self):
+        if not self.pending:
+            return
+        self.sequence += 1
+        self.history.append(
+            dict(
+                worker=self.worker,
+                sequence=self.sequence,
+                versions=self.versions,
+                rows=list(self.pending.values()),
+            )
+        )
+        self.pending.clear()
+
+    def _accumulate(self, rows):
+        for row in rows:
+            counts = row["counts"]
+            # Keep incomplete schedules and invalid layouts out of clean evidence.
+            key = (
+                row["batch_size"],
+                row["cap"],
+                row["mixed"],
+                bool(counts.get("invalid_layout_rows")),
+                counts["cap_samples"] == counts["draft_requests"],
+                counts["draft_tokens"] == row["cap"] * counts["draft_requests"],
+            )
+            if self.robust_cost and counts["timed_output_tokens"]:
+                start = perf_counter()
+                accumulate(self.pending.get(key, row), counts)
+                counts["cost_worker_ms"] = (perf_counter() - start) * 1000
+            if key not in self.pending:
+                self.pending[key] = row
+                continue
+            for size, (ms, n) in row.get("shape_times", {}).items():
+                pair = (
+                    self.pending[key]
+                    .setdefault("shape_times", {})
+                    .setdefault(size, [0.0, 0])
+                )
+                pair[0] += ms
+                pair[1] += n
+            for field in ("counts", "verify_k", "accepted_k", "scheduled_k"):
+                totals = self.pending[key][field]
+                for name, value in row[field].items():
+                    totals[name] = totals.get(name, 0) + value
 
     def _snapshot_rows(self):
         from collections import Counter
@@ -114,11 +175,17 @@ class VerificationMetrics:
             for detail in self.details.values()
             for value in (detail[5], *detail[6].values())
         ]
+        aligned = len(self.positions) == len(self.timings) and all(
+            pos[0] == timer[0] for pos, timer in zip(self.positions, self.timings)
+        )
+        if aligned and self.positions:
+            tensors.insert(0, torch.stack([v for _, v in self.positions]))
         host = iter(
             torch.cat([t.flatten() for t in tensors])
             .cpu()
             .split([t.numel() for t in tensors])
         )
+        sizes = next(host).tolist() if aligned and self.positions else []
         for (active, cap, mixed), detail in self.details.items():
             steps, rounds, drafts, verified, eligible, counters, hists = detail
             outputs, accepted, timed_outputs, hits = next(host).tolist()
@@ -137,16 +204,27 @@ class VerificationMetrics:
                 timed_rounds=0,
                 timed_ms=0.0,
             )
-            for key, start, end in self.timings:
+            shapes = {}
+            for index, (key, start, end) in enumerate(self.timings):
                 if key == (active, cap, mixed):
                     end.synchronize()
-                    counts["timed_ms"] += start.elapsed_time(end)
+                    ms = start.elapsed_time(end)
+                    counts["timed_ms"] += ms
+                    if (
+                        sizes
+                        and not mixed
+                        and active <= sizes[index] <= active * (cap + 1)
+                    ):
+                        pair = shapes.setdefault(str(int(sizes[index])), [0.0, 0])
+                        pair[0] += ms
+                        pair[1] += 1
                     counts["timed_rounds"] += 1
             row = dict(
                 batch_size=active,
                 mixed=mixed,
                 cap=cap,
                 counts=counts,
+                shape_times=shapes,
                 verify_k=Counter(),
                 accepted_k=Counter(),
                 scheduled_k=Counter(),
@@ -206,28 +284,25 @@ class VerificationMetrics:
     def flush(self):
         if self.steps:
             snapshot = self._snapshot_rows()
-            self.sequence += 1
-            self.history.append(
-                dict(
-                    worker=self.worker,
-                    sequence=self.sequence,
-                    versions=self.versions,
-                    rows=snapshot,
-                )
-            )
+            self._accumulate(snapshot)
             logger.info(
                 "spec_decode/verification %s", json.dumps(self.report(snapshot))
             )
             self.details.clear()
             self.timings.clear()
+            self.positions.clear()
             self.steps = 0
 
 
-def install_verification_metrics(interval, profile_interval=16):
+def install_verification_metrics(
+    interval, profile_interval=16, robust_cost=False, *, ascend=False
+):
     try:
         from vllm.distributed import get_tensor_model_parallel_rank
-        from vllm.v1.worker.gpu.model_runner import GPUModelRunner
-    except ImportError:
+        from .speculation_device import runner_class
+
+        GPUModelRunner = runner_class(ascend)
+    except (ImportError, AttributeError):
         logger.warning("Verification metrics unavailable without vLLM MRV2")
         return
     original = getattr(GPUModelRunner, "sample", None)
@@ -245,7 +320,11 @@ def install_verification_metrics(interval, profile_interval=16):
                 if get_tensor_model_parallel_rank() != 0:
                     self._speco_metrics_disabled = True
                     return result
-                metrics = self._speco_verification_metrics = VerificationMetrics()
+                metrics = self._speco_verification_metrics = VerificationMetrics(
+                    robust_cost,
+                    capture_shapes=getattr(self, "adaptive_verification", None)
+                    is not None,
+                )
             batch = args[1] if len(args) > 1 else kwargs["input_batch"]
             versions = (
                 getattr(self, "_speco_actor_sync_version", 0),

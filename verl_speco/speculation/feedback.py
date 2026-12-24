@@ -40,6 +40,17 @@ def summarize(rows):
     ):
         if counts[denominator]:
             result[key] = counts[numerator] / counts[denominator]
+    if counts["draft_requests"]:
+        result["zero_verify_ratio"] = (
+            histograms["verify_k"][0] / counts["draft_requests"]
+        )
+        result["wasted_verify_tokens"] = (
+            counts["verified_tokens"] - counts["accepted_tokens"]
+        )
+    if counts["effective_output_tokens"]:
+        result["rounds_per_1k_tokens"] = (
+            1000 * counts["steps"] / counts["effective_output_tokens"]
+        )
     result["verification_tokens_saved"] = (
         counts["draft_tokens"] - counts["verified_tokens"]
     )

@@ -136,6 +136,7 @@ def controller(**settings):
                     "optimizer": {
                         "enabled": True,
                         "publication": "online",
+                        "robust_cost": False,
                         "trial_steps": 2,
                         "min_samples": 4,
                         "min_timed_rounds": 1,
@@ -207,7 +208,11 @@ def test_trial_decisions(core, cost, actor, status):
             break
     assert report["speculation_optimizer/" + status] == 1
     assert core.scheduler.dynamic_sd_lookup[4] == (3 if status == "confirmed" else 7)
-    assert not c.publisher.advance(4, c.optimizer, apply)
+    if status == "rolled_back":
+        reason = "missing_control" if actor else ("performance_regression" if cost > 1 else "insufficient_gain")
+        assert report["speculation_optimizer/rollback_reason/" + reason] == 1
+    assert report["speculation_optimizer/trial_ms_per_token"] == pytest.approx(cost)
+    assert c.publisher.advance(4, c.optimizer, apply)["speculation_optimizer/skip_reason/cooldown"] == 1
 
 
 def test_expiry_and_unknown_commit(core):
@@ -228,10 +233,168 @@ def test_expiry_and_unknown_commit(core):
     assert core.scheduler.dynamic_sd_lookup[4] == 7
 
 
+@pytest.mark.parametrize("options", [{}, {"warmup_steps": 3}])
+def test_warmup_and_cap_metrics(monkeypatch, options):
+    from verl_speco.integration.speculation_feedback import collect_feedback
+
+    c = controller(**options)
+    first = options.get("warmup_steps", 0) + 1
+    server = NS(speco_verification_snapshots=NS(remote=lambda cursors: [[observe(controller(), cursors.get("a", 0)+1)]]))
+    trainer = NS(config={}, _speco_speculation_controller=c,
+                 llm_server_manager=NS(server_handles=[server]),total_training_steps=first)
+    monkeypatch.setitem(sys.modules, "ray", NS(get=lambda refs, **kw: refs))
+    for step in range(1, first):
+        report = collect_feedback(trainer, step)
+        assert report["speculation_optimizer/warmup"] == 1
+        assert report["spec_decode/planned_k_7/clip_ratio"] == pytest.approx(4/7)
+        assert report["spec_decode/planned_k_7/acceptance_rate"] == pytest.approx(2/7)
+        assert report["spec_decode/av_active"] == 1
+        assert c.state.cursors["a"] == step
+        assert not c.optimizer.history
+    assert "speculation_optimizer/warmup" not in collect_feedback(trainer, first)
+    assert c.optimizer.history
+    with pytest.raises(ValueError):
+        controller(warmup_steps=-1)
+
+
+def test_missing_windows_skip_and_recover():
+    c = controller()
+    observe(c,1)
+    metrics = c.observe([observe(controller(),3)])
+    assert metrics["spec_decode/missed_windows"] == 1
+    assert not c.optimizer.history and not c.optimizer.recommendations
+    report = c.publisher.advance(1,c.optimizer,lambda _: pytest.fail("incomplete"),fresh=False,missed_windows=1)
+    assert report["speculation_optimizer/skip_reason/missed_windows"] == 1
+    observe(c,4)
+    assert c.optimizer.recommendations
+
+
+def test_graph_coverage_once(caplog):
+    from verl_speco.integration.vllm_graph_capture import log_graph_coverage
+    manager = NS(_graphs_captured=True, graphs={2,4}, dispatch=lambda **kw: kw["num_tokens"])
+    runner = NS(cudagraph_manager=manager)
+    for _ in range(2):
+        log_graph_coverage(runner,2,2)
+    assert caplog.text.count("{1: 2, 2: 0}") == 1
+
+
+@pytest.mark.parametrize("mode", ["colocate_async", "separate_async"])
+def test_async_feedback_recommends_without_publishing(monkeypatch, mode):
+    from verl_speco.integration.speculation_feedback import collect_feedback
+
+    snapshots = []
+    def fetch(cursors):
+        snapshots.append(dict(cursors))
+        seq = cursors.get("a", 0) + 1
+        item = observe(controller(), seq)
+        return [[item], [dict(item, worker="b")]]
+
+    server = NS(speco_verification_snapshots=NS(remote=fetch))
+    options = dict(enabled=True, robust_cost=False, publication="recommend", warmup_steps=1, min_samples=4, min_timed_rounds=1)
+    drafter = dict(enable=True, speculative_algorithm="DSPARK", workload_aware=dict(enabled=True, optimizer=options))
+    trainer = NS(config={"trainer":{"v1":{"trainer_mode":mode}},
+        "actor_rollout_ref":{"rollout":{"name":"vllm","drafter":drafter}}},
+        standalone_server_manager=NS(server_handles=[object()]),
+        llm_server_manager=NS(server_handles=[object()]))
+    manager = trainer.standalone_server_manager if mode == "separate_async" else trainer.llm_server_manager
+    manager.server_handles = [server]
+    waits = iter([False, True, True])
+    def wait(refs, num_returns, timeout):
+        assert timeout < 1 and num_returns == 1
+        return (refs, []) if next(waits) else ([], refs)
+    monkeypatch.setitem(sys.modules, "ray", NS(get=lambda refs, timeout: refs, wait=wait))
+    assert collect_feedback(trainer, 1)["spec_decode/snapshot_pending"] == 1
+    assert collect_feedback(trainer, 2)["speculation_optimizer/warmup"] == 1
+    report = collect_feedback(trainer, 3)
+    c = trainer._speco_speculation_controller
+    assert snapshots == [{}, {"a":1,"b":1}]
+    assert not c.publisher and options["publication"] == "recommend"
+    assert report["speculation_optimizer/recommend_only"] == 1
+    assert report["speculation_optimizer/probe_engines"] == 2
+    assert set(c.optimizer.recommendations) == {"a","b"}
+
+
+@pytest.mark.parametrize("mode", ["colocate_async", "separate_async"])
+def test_async_online_isolated_trials(monkeypatch, mode):
+    from verl_speco.integration.speculation_feedback import collect_feedback
+
+    calls = []
+    def server(worker, price):
+        version = 0
+        def fetch(cursors):
+            window = observe(controller(), cursors.get(worker, 0)+1,
+                3 if version == 1 else 7, price if version else 1, version)
+            return [[dict(window,worker=worker)]]
+        def submit(request):
+            nonlocal version
+            assert request["worker"] == worker
+            assert request["version"] == version
+            calls.append((worker, request["rollback"]))
+            version += 1
+            return dict(status="applied",version=version,schedule=request["target"])
+        return NS(speco_verification_snapshots=NS(remote=fetch),speco_publish_schedule=NS(remote=submit))
+
+    handles = [server("a",0.8),server("b",1.2)]
+    trainer = NS(config={"trainer":{"v1":{"trainer_mode":mode}}},
+        _speco_speculation_controller=controller(warmup_steps=0), total_training_steps=12)
+    setattr(trainer,"standalone_server_manager" if mode=="separate_async" else "llm_server_manager",
+            NS(server_handles=handles))
+    ready = False
+    def wait(refs,timeout,**kwargs):
+        return (refs,[]) if timeout or ready else ([],refs)
+    monkeypatch.setitem(sys.modules,"ray",NS(wait=wait,get=lambda refs,timeout: refs))
+    prefix = "speculation_optimizer/"
+    assert collect_feedback(trainer,1)[prefix+"publication_pending"] == 2
+    assert collect_feedback(trainer,2)[prefix+"publication_pending"] == 2
+    assert len(calls) == 2
+    ready = True
+    assert collect_feedback(trainer,3)[prefix+"trial_started"] == 2
+    assert collect_feedback(trainer,4)[prefix+"rollback_pending"] == 1
+    result = collect_feedback(trainer,5)
+    assert result[prefix+"worker_a/confirmed"] == 1
+    assert result[prefix+"worker_b/rolled_back"] == 1
+    assert result[prefix+"worker_b/publication_rollback"] == 1
+    assert result[prefix+"worker_b/publication_applied"] == 1
+    trainer._speco_async_publication.close()
+    assert calls == [("a",False),("b",False),("b",True)]
+
+
+def test_async_stale_snapshot_and_bad_ack(monkeypatch):
+    from verl_speco.integration.async_publication import AsyncPublication
+    c = controller()
+    observe(c,1)
+    replies = iter([dict(status="applied",version=1,schedule=NEW),
+                    dict(status="applied",version=9,schedule=OLD)])
+    server = NS(speco_publish_schedule=NS(remote=lambda req:next(replies)))
+    monkeypatch.setitem(sys.modules,"ray",NS(get=lambda ref,timeout:ref,wait=lambda refs,timeout:(refs,[])))
+    pub = AsyncPublication(c.config.optimizer)
+    def tick(step):
+        return pub.advance(step,12,c.optimizer,{"a":0},[server])
+    tick(1)
+    tick(2)
+    assert tick(3)["speculation_optimizer/observing"] == 1
+    assert tick(4)["speculation_optimizer/rollback_pending"] == 1
+    with pytest.raises(PublicationError):
+        tick(5)
+
+
+def test_async_exit_settles_pending(core,monkeypatch):
+    from verl_speco.integration.async_publication import AsyncPublication
+    c = controller()
+    observe(c,1)
+    server = NS(speco_publish_schedule=NS(remote=lambda req:update_core(core,req)))
+    monkeypatch.setitem(sys.modules,"ray",NS(get=lambda ref,timeout:ref))
+    pub = AsyncPublication(c.config.optimizer)
+    pub.advance(1,10,c.optimizer,{"a":0},[server])
+    assert core.scheduler.dynamic_sd_lookup[4] == 3
+    pub.close()
+    assert core.scheduler.dynamic_sd_lookup[4] == 7
+
+
 def test_memory_transport_no_json(core, monkeypatch, tmp_path):
     from verl_speco.integration.speculation_feedback import collect_feedback
 
-    c = controller()
+    c = controller(warmup_steps=0)
     w = observe(controller(), 1)
     server = NS(
         speco_verification_snapshots=NS(remote=lambda cursors: [[w]]),
@@ -243,7 +406,11 @@ def test_memory_transport_no_json(core, monkeypatch, tmp_path):
         llm_server_manager=NS(server_handles=[server]),
     )
     monkeypatch.setitem(sys.modules, "ray", NS(get=lambda refs, **kw: refs))
-    assert collect_feedback(trainer, 1)["speculation_optimizer/trial_started"] == 1
+    w["diagnostics"] = {"graphs": 7}
+    report = collect_feedback(trainer, 1)
+    assert report["speculation_optimizer/trial_started"] == 1
+    assert report["speculation_optimizer/publication_applied"] == 1
+    assert report["spec_diag/graphs"] == 7
     assert core.scheduler.dynamic_sd_lookup[4] == 3
     assert not list(tmp_path.iterdir())
 
@@ -301,7 +468,13 @@ def test_server_to_utility_hook(core, monkeypatch):
     async def exercise():
         async with server._speco_rollout_admission().request():
             assert (await server.speco_publish_schedule(request()))["status"] == "busy"
-        assert (await server.speco_publish_schedule(request()))["status"] == "applied"
+            delayed = asyncio.create_task(server.speco_publish_schedule(dict(request(), wait_for_idle=True)))
+            await asyncio.sleep(0)
+            assert not delayed.done()
+        reply = await delayed
+        assert reply["status"] == "applied"
+        assert reply["publication_wait_ms"] >= 0
+        assert reply["publication_core_ms"] >= 0
 
     asyncio.run(exercise())
     assert core.scheduler.dynamic_sd_lookup[4] == 3

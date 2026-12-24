@@ -5,6 +5,9 @@ from packaging.version import InvalidVersion, Version
 from .types import DrafterProfile, SpeculationCapabilities, Support
 
 
+ASYNC_MODES = frozenset({"colocate_async", "separate_async"})
+
+
 def resolve_capabilities(profile: DrafterProfile) -> SpeculationCapabilities:
     """Only enable automatic policies for known execution contracts."""
     from dataclasses import replace
@@ -43,12 +46,27 @@ def _automatic_policy(profile):
         return SpeculationCapabilities(Support.UNKNOWN, "cannot determine vLLM version")
     if version < Version("0.30.0"):
         return SpeculationCapabilities(Support.NO, "requires vLLM >= 0.30.0")
-    if profile.ascend or profile.specopd or not profile.synchronous:
+    asynchronous = profile.trainer_mode in ASYNC_MODES
+    if not asynchronous and (not profile.synchronous or profile.trainer_mode != "sync"):
+        return SpeculationCapabilities(Support.NO, "unknown trainer mode")
+    if profile.ascend and (
+        profile.config_fields is None
+        or "num_speculative_tokens_per_batch_size" not in profile.config_fields
+    ):
         return SpeculationCapabilities(
-            Support.NO, "requires synchronous GPU MRV2 DSpark without SpecOPD"
+            Support.UNKNOWN, "Ascend MRV2 lacks a confirmed Dynamic K schema"
         )
-    if not profile.single_tp_engine:
+    if profile.specopd:
+        return SpeculationCapabilities(
+            Support.NO, "requires MRV2 DSpark without SpecOPD"
+        )
+    if not profile.single_tp_engine and not (asynchronous and profile.tp_replicas > 1):
         return SpeculationCapabilities(
             Support.NO, "expected one TP engine with DP=PP=1", Support.YES
         )
-    return SpeculationCapabilities(Support.YES, "eligible", Support.YES)
+    return SpeculationCapabilities(
+        Support.YES,
+        "eligible",
+        Support.YES,
+        hot_update=Support.UNKNOWN,
+    )

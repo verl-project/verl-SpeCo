@@ -1064,6 +1064,7 @@ def test_dspark_training_metrics_report_confidence_loss() -> None:
     assert metrics["dspark/confidence_loss"] == pytest.approx(1.5)
     assert metrics["dspark/confidence_accept_rate"] == pytest.approx(0.5)
     assert metrics["dspark/confidence_pred_mean"] == pytest.approx(0.25)
+    assert metrics["dspark/confidence_calibration_bias"] == pytest.approx(-0.25)
     assert metrics["dspark/confidence_weighted_token_count"] == pytest.approx(2.0)
 
 
