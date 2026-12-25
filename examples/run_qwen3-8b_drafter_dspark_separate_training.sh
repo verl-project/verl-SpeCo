@@ -106,12 +106,6 @@ DSPARK_SAMPLED_CE_NEGATIVES=${DSPARK_SAMPLED_CE_NEGATIVES:-0}
 DSPARK_LOSS_DECAY_GAMMA=${DSPARK_LOSS_DECAY_GAMMA:-4}
 DSPARK_NUM_TARGET_LAYERS=${DSPARK_NUM_TARGET_LAYERS:-5}
 DSPARK_NUM_HIDDEN_LAYERS=${DSPARK_NUM_HIDDEN_LAYERS:-5}
-# target inherits compatible target attention; explicit kinds select freely.
-# Existing checkpoints keep their saved attention and ranks.
-DSPARK_DRAFT_ATTN=${DSPARK_DRAFT_ATTN:-null}
-DSPARK_MLA_PRESET=${DSPARK_MLA_PRESET:-null}
-DSPARK_MLA_Q_LORA_RANK=${DSPARK_MLA_Q_LORA_RANK:-null}
-DSPARK_MLA_KV_LORA_RANK=${DSPARK_MLA_KV_LORA_RANK:-null}
 VLLM_AUX_HIDDEN_STATE_LAYER_IDS=${VLLM_AUX_HIDDEN_STATE_LAYER_IDS:-'[1,9,17,25,33]'}
 DSPARK_MARKOV_RANK=${DSPARK_MARKOV_RANK:-256}
 DSPARK_MARKOV_HEAD_TYPE=${DSPARK_MARKOV_HEAD_TYPE:-vanilla}
@@ -120,7 +114,6 @@ DSPARK_L1_LOSS_ALPHA=${DSPARK_L1_LOSS_ALPHA:-0.45}
 # auto selects the native CUDA/Ascend fused loss when its Triton backend is available.
 DSPARK_DISTRIBUTION_LOSS_IMPL=${DSPARK_DISTRIBUTION_LOSS_IMPL:-auto}
 DSPARK_L1_CHUNK_SIZE=${DSPARK_L1_CHUNK_SIZE:-0}
-DSPARK_LOSS_CHUNK_SIZE=${DSPARK_LOSS_CHUNK_SIZE:-256}
 # Train the confidence head against the analytical acceptance rate
 # alpha = sum_v min(p_v, q_v) = 1 - TV. The standalone producer collects the
 # target final hidden state whenever either loss is enabled, so the head can be
@@ -190,10 +183,6 @@ PYTHONUNBUFFERED=1 "${PYTHON_BIN}" -m verl_speco.standalone_tq_training_launcher
     actor_rollout_ref.rollout.drafter.training.dspark_loss_decay_gamma=${DSPARK_LOSS_DECAY_GAMMA} \
     actor_rollout_ref.rollout.drafter.training.dspark_num_target_layers=${DSPARK_NUM_TARGET_LAYERS} \
     actor_rollout_ref.rollout.drafter.training.dspark_num_hidden_layers=${DSPARK_NUM_HIDDEN_LAYERS} \
-    actor_rollout_ref.rollout.drafter.training.dspark_draft_attn=${DSPARK_DRAFT_ATTN} \
-    actor_rollout_ref.rollout.drafter.training.dspark_mla_preset=${DSPARK_MLA_PRESET} \
-    actor_rollout_ref.rollout.drafter.training.dspark_mla_q_lora_rank=${DSPARK_MLA_Q_LORA_RANK} \
-    actor_rollout_ref.rollout.drafter.training.dspark_mla_kv_lora_rank=${DSPARK_MLA_KV_LORA_RANK} \
     speco.standalone_tq_producer.vllm_aux_hidden_state_layer_ids=${VLLM_AUX_HIDDEN_STATE_LAYER_IDS} \
     actor_rollout_ref.rollout.drafter.training.dspark_markov_rank=${DSPARK_MARKOV_RANK} \
     actor_rollout_ref.rollout.drafter.training.dspark_markov_head_type=${DSPARK_MARKOV_HEAD_TYPE} \
@@ -201,7 +190,6 @@ PYTHONUNBUFFERED=1 "${PYTHON_BIN}" -m verl_speco.standalone_tq_training_launcher
     actor_rollout_ref.rollout.drafter.training.dspark_l1_loss_alpha=${DSPARK_L1_LOSS_ALPHA} \
     actor_rollout_ref.rollout.drafter.training.dspark_distribution_loss_impl=${DSPARK_DISTRIBUTION_LOSS_IMPL} \
     actor_rollout_ref.rollout.drafter.training.dspark_l1_chunk_size=${DSPARK_L1_CHUNK_SIZE} \
-    actor_rollout_ref.rollout.drafter.training.dspark_loss_chunk_size=${DSPARK_LOSS_CHUNK_SIZE} \
     actor_rollout_ref.rollout.drafter.training.dspark_confidence_head_alpha=${DSPARK_CONFIDENCE_HEAD_ALPHA} \
     actor_rollout_ref.rollout.drafter.training.dspark_confidence_target_mode=probabilistic \
     actor_rollout_ref.rollout.drafter.training.dspark_confidence_head_with_markov=${DSPARK_CONFIDENCE_HEAD_WITH_MARKOV} \

@@ -1,3 +1,1 @@
 *.sh text eol=lf
-# Official fixture hashes refer to the original LF bytes, including git archive.
-ci/fixtures/target_attention_official/*.json text eol=lf

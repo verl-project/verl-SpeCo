@@ -52,11 +52,6 @@ export DSPARK_NUM_TARGET_LAYERS=5
 
 # Drafter 自身的 Transformer 层数。
 export DSPARK_NUM_HIDDEN_LAYERS=5
-# 自由切换 gqa / mla。预设不读取主模型的 attention 标签。
-export DSPARK_DRAFT_ATTN="${DSPARK_DRAFT_ATTN:-mla}"
-export DSPARK_MLA_PRESET="${DSPARK_MLA_PRESET:-glm5}"
-export DSPARK_MLA_Q_LORA_RANK="${DSPARK_MLA_Q_LORA_RANK:-null}"
-export DSPARK_MLA_KV_LORA_RANK="${DSPARK_MLA_KV_LORA_RANK:-null}"
 
 export DSPARK_BLOCK_SIZE=8
 export DSPARK_NUM_ANCHORS=512
