@@ -41,6 +41,199 @@ class DFlashRMSNorm(nn.Module):
         return self.weight * hidden_states.to(input_dtype)
 
 
+_AUTOCAST_WEIGHT_GRAD_TOKEN_TILE = 1024
+
+
+def _accumulate_chunk_weight_grad(
+    accumulator: torch.Tensor,
+    output_grad: torch.Tensor,
+    input_chunk: torch.Tensor,
+    compute_dtype: torch.dtype,
+    weight_dtype: torch.dtype,
+) -> None:
+    if compute_dtype == weight_dtype:
+        accumulator.add_(
+            torch.matmul(
+                output_grad.reshape(-1, output_grad.shape[-1]).T,
+                input_chunk.reshape(-1, input_chunk.shape[-1]),
+            ).float()
+        )
+        return
+    output_flat = output_grad.reshape(-1, output_grad.shape[-1])
+    input_flat = input_chunk.reshape(-1, input_chunk.shape[-1])
+    for start in range(0, output_flat.shape[0], _AUTOCAST_WEIGHT_GRAD_TOKEN_TILE):
+        stop = min(start + _AUTOCAST_WEIGHT_GRAD_TOKEN_TILE, output_flat.shape[0])
+        accumulator.add_(
+            torch.matmul(
+                output_flat[start:stop].float().T,
+                input_flat[start:stop].float(),
+            )
+        )
+
+
+class _ChunkedLinear(torch.autograd.Function):
+    """Clamp a linear projection's backward workspace to one row chunk."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        tensor: torch.Tensor,
+        weight: torch.Tensor,
+        chunk_size: int,
+    ) -> torch.Tensor:
+        batch, length, _ = tensor.shape
+        if length == 0:
+            projected = F.linear(tensor, weight)
+            compute_dtype = projected.dtype
+            output = torch.empty_like(projected)
+        else:
+            compute_dtype = F.linear(tensor[:, :1], weight).dtype
+            output = torch.empty(
+                (batch, length, weight.shape[0]),
+                dtype=compute_dtype,
+                device=tensor.device,
+            )
+            for start in range(0, length, chunk_size):
+                stop = min(start + chunk_size, length)
+                output[:, start:stop].copy_(F.linear(tensor[:, start:stop], weight))
+        ctx.save_for_backward(tensor, weight)
+        ctx.input_shape = tuple(tensor.shape)
+        ctx.chunk_size = int(chunk_size)
+        ctx.compute_dtype = compute_dtype
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        tensor, weight = ctx.saved_tensors
+        _, length, _ = ctx.input_shape
+        need_input, need_weight, _ = ctx.needs_input_grad
+        compute_dtype = ctx.compute_dtype
+        grad_input = torch.empty_like(tensor) if need_input else None
+        grad_weight = torch.empty_like(weight) if need_weight else None
+        weight_accumulator = (
+            torch.zeros_like(weight, dtype=torch.float32) if need_weight else None
+        )
+        with torch.autocast(device_type=weight.device.type, enabled=False):
+            weight_compute = (
+                weight.to(compute_dtype) if grad_input is not None else None
+            )
+            for start in range(0, length, ctx.chunk_size):
+                stop = min(start + ctx.chunk_size, length)
+                output_grad = grad_output[:, start:stop].to(compute_dtype)
+                if grad_input is not None:
+                    grad_input[:, start:stop].copy_(
+                        torch.matmul(output_grad, weight_compute)
+                    )
+                if weight_accumulator is not None:
+                    input_chunk = tensor[:, start:stop].to(compute_dtype)
+                    _accumulate_chunk_weight_grad(
+                        weight_accumulator,
+                        output_grad,
+                        input_chunk,
+                        compute_dtype,
+                        weight.dtype,
+                    )
+        if grad_weight is not None:
+            if compute_dtype != weight.dtype:
+                weight_accumulator = weight_accumulator.to(compute_dtype)
+            grad_weight.copy_(weight_accumulator)
+        return grad_input, grad_weight, None
+
+
+class _HostChunkedLinear(torch.autograd.Function):
+    """Project a host-resident context in bounded device chunks."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        tensor: torch.Tensor,
+        weight: torch.Tensor,
+        chunk_size: int,
+    ) -> torch.Tensor:
+        if tensor.device.type != "cpu":
+            raise ValueError("_HostChunkedLinear requires a CPU source tensor")
+        batch, length, _ = tensor.shape
+        if length == 0:
+            input_chunk = tensor.to(
+                device=weight.device,
+                dtype=weight.dtype,
+                non_blocking=False,
+            )
+            projected = F.linear(input_chunk, weight)
+            compute_dtype = projected.dtype
+            output = torch.empty_like(projected)
+        else:
+            probe = tensor[:, :1].to(
+                device=weight.device,
+                dtype=weight.dtype,
+                non_blocking=False,
+            )
+            compute_dtype = F.linear(probe, weight).dtype
+            output = torch.empty(
+                (batch, length, weight.shape[0]),
+                dtype=compute_dtype,
+                device=weight.device,
+            )
+            for start in range(0, length, chunk_size):
+                stop = min(start + chunk_size, length)
+                input_chunk = tensor[:, start:stop].to(
+                    device=weight.device,
+                    dtype=compute_dtype,
+                    non_blocking=False,
+                )
+                output[:, start:stop].copy_(F.linear(input_chunk, weight))
+        ctx.save_for_backward(tensor, weight)
+        ctx.input_shape = tuple(tensor.shape)
+        ctx.chunk_size = int(chunk_size)
+        ctx.compute_dtype = compute_dtype
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        tensor, weight = ctx.saved_tensors
+        _, length, _ = ctx.input_shape
+        need_input, need_weight, _ = ctx.needs_input_grad
+        compute_dtype = ctx.compute_dtype
+        grad_input = torch.empty_like(tensor) if need_input else None
+        weight_accumulator = (
+            torch.zeros_like(weight, dtype=torch.float32) if need_weight else None
+        )
+        with torch.autocast(device_type=weight.device.type, enabled=False):
+            weight_compute = (
+                weight.to(compute_dtype) if grad_input is not None else None
+            )
+            for start in range(0, length, ctx.chunk_size):
+                stop = min(start + ctx.chunk_size, length)
+                output_grad = grad_output[:, start:stop].to(compute_dtype)
+                if grad_input is not None:
+                    grad_input[:, start:stop].copy_(
+                        torch.matmul(output_grad, weight_compute)
+                        .to(dtype=tensor.dtype)
+                        .to("cpu")
+                    )
+                if weight_accumulator is not None:
+                    input_chunk = tensor[:, start:stop].to(
+                        device=weight.device,
+                        dtype=compute_dtype,
+                        non_blocking=False,
+                    )
+                    _accumulate_chunk_weight_grad(
+                        weight_accumulator,
+                        output_grad,
+                        input_chunk,
+                        compute_dtype,
+                        weight.dtype,
+                    )
+        if weight_accumulator is not None and compute_dtype != weight.dtype:
+            weight_accumulator = weight_accumulator.to(compute_dtype)
+        grad_weight = (
+            weight_accumulator.to(weight.dtype)
+            if weight_accumulator is not None
+            else None
+        )
+        return grad_input, grad_weight, None
+
+
 class DFlashRotaryEmbedding(nn.Module):
     def __init__(
         self, dim: int, max_position_embeddings: int = 32768, base: float = 10000.0
@@ -405,6 +598,10 @@ class DFlashDraftModel(PreTrainedModel):
             [DFlashDecoderLayer(config) for _ in range(self.num_layers)]
         )
         self.norm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.context_projection_chunk_size = max(
+            int(getattr(config, "context_projection_chunk_size", 0) or 0),
+            0,
+        )
 
     def extract_context_feature(
         self, all_hidden_states: torch.Tensor | list[torch.Tensor]
@@ -413,28 +610,55 @@ class DFlashDraftModel(PreTrainedModel):
 
         ``all_hidden_states`` is either the already concatenated tensor of
         shape ``[batch, context_tokens, num_context_layers * target_hidden_size]``
-        or the legacy list of per-layer tensors. The Tensor path validates rank
-        and width and avoids the split-plus-concatenate round trip; the list
-        path keeps the existing layer-count contract.
+        or the legacy list of per-layer tensors. When ``context_cpu_offload``
+        is enabled and ``features`` resides on CPU, projection streams chunks
+        to the model device via ``_HostChunkedLinear``.
         """
         if isinstance(all_hidden_states, torch.Tensor):
-            if (
-                all_hidden_states.ndim != 3
-                or all_hidden_states.shape[-1] != self.fc.in_features
-            ):
+            features = all_hidden_states
+            if features.ndim != 3:
                 raise ValueError(
-                    "Expected concatenated auxiliary hidden states with shape "
-                    f"[batch, context_tokens, {self.fc.in_features}], "
-                    f"got {tuple(all_hidden_states.shape)}"
+                    "DFlash context tensor must have shape "
+                    f"[batch, context_tokens, hidden], got {tuple(features.shape)}"
                 )
-            features = all_hidden_states.contiguous()
-        else:
-            if len(all_hidden_states) != self.num_context_layers:
-                raise ValueError(
-                    f"DFlash expected {self.num_context_layers} hidden-state tensors, got {len(all_hidden_states)}"
-                )
+        elif len(all_hidden_states) == self.num_context_layers:
             features = torch.cat(all_hidden_states, dim=-1)
-        return self.hidden_norm(self.fc(features.to(self.fc.weight.dtype)))
+        elif len(all_hidden_states) == 1:
+            features = all_hidden_states[0]
+        else:
+            raise ValueError(
+                "DFlash expected "
+                f"{self.num_context_layers} hidden-state tensors, got "
+                f"{len(all_hidden_states)}"
+            )
+        if features.shape[-1] != self.fc.in_features:
+            raise ValueError(
+                "DFlash concatenated hidden-state width mismatch: "
+                f"expected {self.fc.in_features}, got {features.shape[-1]}"
+            )
+        if features.device.type == "cpu" and getattr(
+            self.config, "context_cpu_offload", False
+        ):
+            if self.context_projection_chunk_size <= 0:
+                raise ValueError(
+                    "context_cpu_offload requires a positive "
+                    "context_projection_chunk_size"
+                )
+            projected = _HostChunkedLinear.apply(
+                features, self.fc.weight, self.context_projection_chunk_size
+            )
+        else:
+            features = features.to(self.fc.weight.dtype)
+            if (
+                0 < self.context_projection_chunk_size < features.shape[1]
+                and torch.is_grad_enabled()
+            ):
+                projected = _ChunkedLinear.apply(
+                    features, self.fc.weight, self.context_projection_chunk_size
+                )
+            else:
+                projected = self.fc(features)
+        return self.hidden_norm(projected)
 
     def forward(
         self,
