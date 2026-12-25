@@ -1051,7 +1051,9 @@ class SpecoV1Mixin(V1BubbleMixin):
             )
             drafter = self.config.actor_rollout_ref.rollout.drafter
             training = drafter.get("training") or {}
-            from verl_speco.trainer.standalone_resume import resolve_resume_trainer_state
+            from verl_speco.trainer.standalone_resume import (
+                resolve_resume_trainer_state,
+            )
 
             resume_enabled = resolve_resume_trainer_state(training)
             if not resume_enabled and self._speco_resume_global_step_hint() is not None:

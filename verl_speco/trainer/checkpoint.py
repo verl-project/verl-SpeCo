@@ -209,11 +209,9 @@ def read_standalone_trainable_snapshot(directory, *, expected_training_plan=None
         or manifest["optimizer_step"] < 0
     ):
         raise ValueError("Invalid trainable snapshot manifest")
-    if (
-        expected_training_plan is not None
-        and normalize_standalone_training_plan(manifest.get("training_plan"))
-        != normalize_standalone_training_plan(expected_training_plan)
-    ):
+    if expected_training_plan is not None and normalize_standalone_training_plan(
+        manifest.get("training_plan")
+    ) != normalize_standalone_training_plan(expected_training_plan):
         raise ValueError("Trainable snapshot training identity differs")
     before = payload.stat()
     with payload.open("rb") as source:
