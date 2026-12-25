@@ -875,6 +875,12 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 ep_rank, experts_per_rank = self._released_load_ep_context(
                     drafter_config
                 )
+                checkpoint_declares_confidence_head, training_requests_head = (
+                    self._confidence_head_policy(drafter_config, training_cfg)
+                )
+                allow_missing_confidence_head = (
+                    training_requests_head and not checkpoint_declares_confidence_head
+                )
                 load_result = load_released_draft(
                     draft_model,
                     spec_model_path,
@@ -883,23 +889,8 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                     target_dtype=target_dtype,
                     ep_rank=ep_rank,
                     experts_per_rank=experts_per_rank,
+                    allow_missing_confidence_head=allow_missing_confidence_head,
                 )
-                checkpoint_declares_confidence_head, training_requests_head = (
-                    self._confidence_head_policy(drafter_config, training_cfg)
-                )
-                if (
-                    getattr(draft_model, "confidence_head", None) is not None
-                    and "confidence_head.proj.weight" not in load_result.loaded
-                    and (
-                        checkpoint_declares_confidence_head
-                        or not training_requests_head
-                    )
-                ):
-                    raise ValueError(
-                        "DSV4 DSpark checkpoint declares a confidence head but did "
-                        "not provide confidence_head.proj.weight; refusing to keep "
-                        "a randomly initialized confidence head."
-                    )
                 logger.info(
                     "DSV4 DSpark: released weight load coverage loaded=%d missing=%d "
                     "(ep_rank=%s experts_per_rank=%s)",

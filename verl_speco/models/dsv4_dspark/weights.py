@@ -378,6 +378,7 @@ def load_released_draft(
     ep_rank: int | None = None,
     experts_per_rank: int | None = None,
     require_complete: bool = True,
+    allow_missing_confidence_head: bool = False,
 ):
     """Load released DSV4 DSpark weights (mtp.* namespace) into our model.
 
@@ -400,6 +401,9 @@ def load_released_draft(
             stale context fails closed instead of mis-routing.
         require_complete: fail closed when any non-optional model parameter or
             buffer is left unpopulated by the checkpoint (default True).
+        allow_missing_confidence_head: allow a model with a confidence head to
+            keep its freshly initialized head when the checkpoint has no head
+            weight (default False; fresh-head training opts in explicitly).
     """
     import json
     import os
@@ -768,6 +772,17 @@ def load_released_draft(
                 f"DSV4 DSpark weight load did not populate required key "
                 f"{essential!r}; the checkpoint is not a usable DSpark drafter."
             )
+    confidence_proj = getattr(getattr(model, "confidence_head", None), "proj", None)
+    if (
+        confidence_proj is not None
+        and "confidence_head.proj.weight" not in loaded
+        and not allow_missing_confidence_head
+    ):
+        raise ValueError(
+            "DSV4 DSpark checkpoint declares a confidence head but did not provide "
+            "confidence_head.proj.weight; refusing to keep a randomly initialized "
+            "confidence head."
+        )
     if require_complete:
         loaded_expert_slots: dict[str, int] = {}
         for loaded_key in loaded:
@@ -797,7 +812,6 @@ def load_released_draft(
     # The released DSV4 confidence head is bias-less (no ``.bias`` key); zero the
     # model bias so it matches the checkpoint instead of keeping nn.Linear init.
     if "confidence_head.proj.bias" not in loaded:
-        confidence_proj = getattr(getattr(model, "confidence_head", None), "proj", None)
         if (
             confidence_proj is not None
             and getattr(confidence_proj, "bias", None) is not None

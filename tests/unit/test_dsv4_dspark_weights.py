@@ -1797,3 +1797,61 @@ def test_load_released_draft_rejects_incomplete_model_coverage(tmp_path):
         _load_released_draft_strict(
             model, str(tmp_path), n_draft_layers=2, target_dtype=torch.float32
         )
+
+
+def test_load_released_draft_rejects_missing_confidence_head_by_default(tmp_path):
+    model = _tiny_dsv4_model_with_confidence()
+    _write_index(
+        tmp_path,
+        {
+            "embed.weight": model.embed_tokens.weight.detach().clone(),
+            "mtp.0.main_proj.weight": model.fc.weight.detach().clone(),
+        },
+    )
+
+    with pytest.raises(ValueError, match="declares a confidence head"):
+        _load_released_draft_strict(
+            model,
+            str(tmp_path),
+            n_draft_layers=2,
+            target_dtype=torch.float32,
+            require_complete=False,
+        )
+
+    result = _load_released_draft_strict(
+        model,
+        str(tmp_path),
+        n_draft_layers=2,
+        target_dtype=torch.float32,
+        require_complete=False,
+        allow_missing_confidence_head=True,
+    )
+    assert result.loaded["fc.weight"] == "mtp.0.main_proj.weight"
+
+
+def test_load_released_draft_strict_completeness_with_ep_rank(tmp_path, monkeypatch):
+    _require_dsv4_model_stack()
+    from verl_speco.models.dsv4_dspark.backbone import moe_ep
+    from verl_speco.tools.convert_checkpoint import convert
+
+    monkeypatch.setattr(moe_ep, "_EP", None)
+    full_model = _tiny_dsv4_model()
+    released, _skipped, _n_unstacked = convert(full_model.state_dict(), 2)
+    _write_index(tmp_path, released)
+    moe_ep.configure(group=None, rank=1, size=2, experts_per_rank=2)
+    model = _tiny_dsv4_model()
+    assert model.layers[0].ffn.experts.w1.shape[0] == 2
+
+    _load_released_draft_strict(
+        model,
+        str(tmp_path),
+        n_draft_layers=2,
+        target_dtype=torch.float32,
+        ep_rank=1,
+        experts_per_rank=2,
+    )
+
+    torch.testing.assert_close(
+        model.layers[0].ffn.experts.w1[0],
+        full_model.layers[0].ffn.experts.w1.detach()[2].to(torch.float32),
+    )
