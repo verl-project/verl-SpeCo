@@ -890,7 +890,7 @@ def _load_resume_across_ranks(
         digest = hashlib.sha256()
         for sequence_no in sorted(consumed):
             digest.update(f"{sequence_no},".encode("ascii"))
-        local = {
+        local: dict[str, str | bool | None] = {
             "error": None,
             "progress": digest.hexdigest(),
             "metadata": hashlib.sha256(
