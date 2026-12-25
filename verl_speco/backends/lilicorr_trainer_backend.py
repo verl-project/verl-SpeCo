@@ -509,6 +509,7 @@ class LiLiCorrTrainerBackend(DFlashTrainerBackend):
                 trust_remote_code=bool(
                     self.config.model.get("trust_remote_code", False)
                 ),
+                target_config=target_hf_config,
             )
         clip = training_cfg.get("hidden_state_clip_value", 1.0e4)
         return LiLiCorrTrainingModel(

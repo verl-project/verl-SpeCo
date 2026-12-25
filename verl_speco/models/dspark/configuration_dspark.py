@@ -117,9 +117,16 @@ class DSparkConfig(DFlashConfig):
         return config
 
     def to_diff_dict(self) -> dict:
-        if self._source_checkpoint_config is not None:
-            return self.to_dict()
-        return super().to_diff_dict()
+        """Serialize the full config so cold-start checkpoints stay self-contained.
+
+        ``save_pretrained`` calls ``to_diff_dict``; stripping attributes that
+        happen to match ``DSparkConfig`` defaults (such as ``block_size``,
+        ``markov_rank``, ``markov_head_type``, ``confidence_head_with_markov``,
+        ``num_hidden_layers``, or ``rms_norm_eps``) breaks downstream
+        ``Qwen3Config`` / vLLM serving once standalone export rewrites
+        ``model_type`` to ``"qwen3"``.
+        """
+        return self.to_dict()
 
     @classmethod
     def from_dspark_dict(cls, config: dict) -> "DSparkConfig":
