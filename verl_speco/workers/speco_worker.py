@@ -2038,6 +2038,55 @@ class SpecoWorker(Worker):
             )
         return acknowledge(result)
 
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
+    def sync_target_embeddings_weight(
+        self, payload: Optional[dict], global_step: Optional[int] = None
+    ):
+        worker_id = str(self.rank)
+
+        def acknowledge(res: dict) -> dict:
+            enriched = dict(res)
+            enriched.setdefault("worker_id", worker_id)
+            return enriched
+
+        if not self.enable_drafter:
+            return acknowledge(
+                {"accepted": False, "applied": False, "reason": "disabled"}
+            )
+        if not self.in_drafter_train_group or self.trainer is None:
+            return acknowledge(
+                {
+                    "accepted": False,
+                    "applied": False,
+                    "reason": "not_in_training_group",
+                }
+            )
+        if not payload:
+            return acknowledge(
+                {"accepted": False, "applied": False, "reason": "missing_payload"}
+            )
+        target_worker_ids = payload.get("target_worker_ids")
+        if target_worker_ids and worker_id not in {
+            str(wid) for wid in target_worker_ids
+        }:
+            return acknowledge(
+                {"accepted": False, "applied": False, "reason": "not_target_worker"}
+            )
+        result = self.trainer.sync_target_embeddings_weight(
+            payload.get("weight"),
+            global_step=global_step,
+            defer_device_apply=bool(payload.get("defer_device_apply", False)),
+        )
+        if self.is_drafter_group_leader:
+            logger.debug(
+                "[speco target embedding sync] replica=%s source=%s step=%s res=%s",
+                self.replica_rank,
+                payload.get("name"),
+                global_step,
+                result,
+            )
+        return acknowledge(result)
+
     def _rebind_expired_dspark_parked_head(self) -> None:
         """Keep the rolling window's heads available when a restore source expires."""
         trainer = self.trainer
@@ -2636,6 +2685,46 @@ class SpecoWorker(Worker):
             )
             result["reason"] = "target_version_mismatch"
             return result
+        embed_sync_cfg = getattr(self.trainer, "_target_embedding_sync_config", None)
+        embed_sync_enabled = bool(
+            embed_sync_cfg is not None and getattr(embed_sync_cfg, "enabled", False)
+        )
+        embed_expected_step = (
+            required_target_version
+            if required_target_version is not None
+            else training_plan.get("source_global_step")
+        )
+        embed_due = bool(
+            embed_sync_enabled
+            and embed_expected_step is not None
+            and not isinstance(embed_expected_step, bool)
+            and embed_sync_cfg.should_sync(int(embed_expected_step))
+        )
+        if embed_sync_enabled:
+            pending_w = getattr(self.trainer, "_pending_target_embedding_weight", None)
+            pending_step = getattr(
+                self.trainer, "_pending_target_embedding_weight_step", None
+            )
+            applied_step = getattr(
+                self.trainer, "_applied_target_embedding_weight_step", None
+            )
+            if embed_due:
+                staged_matches = (
+                    pending_w is not None
+                    and pending_step is not None
+                    and int(pending_step) == int(embed_expected_step)
+                )
+                applied_matches = (
+                    pending_w is None
+                    and applied_step is not None
+                    and int(applied_step) == int(embed_expected_step)
+                )
+                if not (staged_matches or applied_matches):
+                    result["reason"] = "target_embedding_version_mismatch"
+                    return result
+            elif pending_w is not None:
+                result["reason"] = "unexpected_pending_target_embedding"
+                return result
         data_status = self.trainer.get_training_data_status(
             sample_last_n_steps=int(training_plan.get("sample_last_n_steps", 2)),
             require_full_batch=bool(training_plan.get("require_full_batch", False)),
@@ -2726,10 +2815,28 @@ class SpecoWorker(Worker):
         self._prepared_activation_started_resident = bool(
             getattr(self.trainer, "_training_device_resident", False)
         )
+        coordinated_embed_apply = (
+            bool(self.trainer._requires_coordinated_embedding_apply())
+            if callable(
+                getattr(self.trainer, "_requires_coordinated_embedding_apply", None)
+            )
+            else False
+        )
         activation_error: BaseException | None = None
         with _preserve_process_rng_state(self.device_name):
             try:
-                activated = bool(await self.trainer.activate_training_model())
+                # Distributed ranks can diverge on pre-activation preflight
+                # checks (e.g. buffer_version_changed). Defer collective
+                # embedding application until all ready ranks enter
+                # train_drafter together.
+                if coordinated_embed_apply:
+                    activated = bool(
+                        await self.trainer.activate_training_model(
+                            apply_pending_embeddings=False
+                        )
+                    )
+                else:
+                    activated = bool(await self.trainer.activate_training_model())
             except Exception as error:  # noqa: BLE001
                 activation_error = error
                 activated = False
@@ -2795,6 +2902,61 @@ class SpecoWorker(Worker):
                         ),
                     )
             return result
+        if embed_sync_enabled:
+            pending_w = getattr(self.trainer, "_pending_target_embedding_weight", None)
+            pending_step = getattr(
+                self.trainer, "_pending_target_embedding_weight_step", None
+            )
+            applied_step = getattr(
+                self.trainer, "_applied_target_embedding_weight_step", None
+            )
+            if coordinated_embed_apply:
+                if embed_due:
+                    staged_ok = (
+                        pending_w is not None
+                        and pending_step is not None
+                        and int(pending_step) == int(embed_expected_step)
+                    )
+                    applied_ok = (
+                        pending_w is None
+                        and applied_step is not None
+                        and int(applied_step) == int(embed_expected_step)
+                    )
+                    if not (staged_ok or applied_ok):
+                        self._prepared_training_plan_id = None
+                        self.trainer.release_training_data_reservation(
+                            str(training_plan.get("plan_id", ""))
+                        )
+                        await self.trainer.cleanup_training(clear_data=False)
+                        result["activated"] = False
+                        result["reason"] = "target_embedding_version_mismatch"
+                        return result
+                elif pending_w is not None:
+                    self._prepared_training_plan_id = None
+                    self.trainer.release_training_data_reservation(
+                        str(training_plan.get("plan_id", ""))
+                    )
+                    await self.trainer.cleanup_training(clear_data=False)
+                    result["activated"] = False
+                    result["reason"] = "unexpected_pending_target_embedding"
+                    return result
+            else:
+                still_pending = pending_w is not None
+                if still_pending or (
+                    embed_due
+                    and (
+                        applied_step is None
+                        or int(applied_step) != int(embed_expected_step)
+                    )
+                ):
+                    self._prepared_training_plan_id = None
+                    self.trainer.release_training_data_reservation(
+                        str(training_plan.get("plan_id", ""))
+                    )
+                    await self.trainer.cleanup_training(clear_data=False)
+                    result["activated"] = False
+                    result["reason"] = "target_embedding_not_applied"
+                    return result
         if execution_strategy == "rollout_idle_worker":
             deadline_ts = training_plan.get("deadline_ts")
             now_ts = time.time()
@@ -2856,6 +3018,11 @@ class SpecoWorker(Worker):
                 "data_version": actual_data_version,
                 "target_version": current_target_version,
                 "preflight_elapsed_sec": preflight_elapsed_sec,
+                "has_pending_target_embedding": bool(
+                    getattr(self.trainer, "_pending_target_embedding_weight", None)
+                    is not None
+                ),
+                "requires_coordinated_embedding_apply": bool(coordinated_embed_apply),
             }
         )
         logger.info(
@@ -2871,13 +3038,25 @@ class SpecoWorker(Worker):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     async def abort_drafter_training_preflight(self, plan_id: str):
-        was_prepared = self._prepared_training_plan_id == str(plan_id)
-        self._prepared_training_plan_id = None
-        self._prepared_training_data_version = None
-        self._prepared_training_target_version = None
-        self._prepared_training_activation_elapsed_sec = 0.0
-        self._prepared_training_preflight_elapsed_sec = 0.0
-        self._prepared_training_ready_ts = None
+        is_sync_cleanup = str(plan_id) == "__embedding_sync_abort__"
+        was_prepared = (
+            False
+            if is_sync_cleanup
+            else self._prepared_training_plan_id == str(plan_id)
+        )
+        if not is_sync_cleanup:
+            self._prepared_training_plan_id = None
+            self._prepared_training_data_version = None
+            self._prepared_training_target_version = None
+            self._prepared_training_activation_elapsed_sec = 0.0
+            self._prepared_training_preflight_elapsed_sec = 0.0
+            self._prepared_training_ready_ts = None
+        if self.trainer is not None:
+            # Discard unapplied pending embeddings symmetrically across all
+            # workers so an aborted plan or failed sync can never leave
+            # asymmetric pending state that diverges at a later collective apply.
+            self.trainer._pending_target_embedding_weight = None
+            self.trainer._pending_target_embedding_weight_step = None
         if was_prepared and self.trainer is not None:
             self.trainer.release_training_data_reservation(str(plan_id))
             await self.trainer.cleanup_training(clear_data=False)
@@ -3208,6 +3387,60 @@ class SpecoWorker(Worker):
             rl_insight_lane = f"drafter_worker_{int(self.rank)}"
             self.trainer.clear_pending_publish_state_dict()
             try:
+                # All participating ranks passed preflight and are resident on
+                # device here, so collective FSDP1/DTensor embedding application
+                # cannot deadlock against a rank that rejected preflight early.
+                embed_sync_cfg = getattr(
+                    self.trainer, "_target_embedding_sync_config", None
+                )
+                embed_sync_enabled = bool(
+                    embed_sync_cfg is not None
+                    and getattr(embed_sync_cfg, "enabled", False)
+                )
+                expected_embed_step = (
+                    training_plan.get("required_target_version")
+                    if training_plan.get("required_target_version") is not None
+                    else training_plan.get("source_global_step")
+                )
+                embed_due = bool(
+                    embed_sync_enabled
+                    and expected_embed_step is not None
+                    and not isinstance(expected_embed_step, bool)
+                    and embed_sync_cfg.should_sync(int(expected_embed_step))
+                )
+                pending_w = getattr(
+                    self.trainer, "_pending_target_embedding_weight", None
+                )
+                if embed_sync_enabled and not embed_due and pending_w is not None:
+                    raise RuntimeError(
+                        "Unexpected pending target embedding on non-due training step "
+                        f"(step={expected_embed_step}, pending_step="
+                        f"{getattr(self.trainer, '_pending_target_embedding_weight_step', None)})"
+                    )
+                if pending_w is not None:
+                    self.trainer._apply_pending_target_embedding_weight(
+                        record_for_training_rpc=True
+                    )
+                if embed_sync_enabled:
+                    still_pending = (
+                        getattr(self.trainer, "_pending_target_embedding_weight", None)
+                        is not None
+                    )
+                    applied_step = getattr(
+                        self.trainer, "_applied_target_embedding_weight_step", None
+                    )
+                    if still_pending or (
+                        embed_due
+                        and (
+                            applied_step is None
+                            or int(applied_step) != int(expected_embed_step)
+                        )
+                    ):
+                        raise RuntimeError(
+                            "Target-to-drafter embedding sync was not applied before "
+                            f"training (expected_step={expected_embed_step}, "
+                            f"applied_step={applied_step}, pending={still_pending})"
+                        )
                 train_loop_ts = time.time()
                 self.trainer.reset_training_metrics()
                 get_data_stats = getattr(self.trainer, "get_training_data_stats", None)
@@ -3827,6 +4060,11 @@ class SpecoWorker(Worker):
                     }
                 )
                 result.update(getattr(self.trainer, "_gpu_transfer_metrics", {}))
+                pop_emb_metrics = getattr(
+                    self.trainer, "pop_target_embedding_sync_metrics", None
+                )
+                if callable(pop_emb_metrics):
+                    result.update(pop_emb_metrics())
                 if coordinated_idle:
                     received_perf = getattr(
                         self, "_drafter_reclaim_received_perf", None

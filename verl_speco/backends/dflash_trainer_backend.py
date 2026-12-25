@@ -1464,7 +1464,7 @@ class DFlashTrainerBackend:
         draft_model: DFlashDraftModel,
         model_path: str,
         normalized_state: dict[str, torch.Tensor] | None = None,
-    ) -> None:
+    ) -> bool:
         if normalized_state is None:
             normalized_state = self._normalize_draft_state_dict(
                 self._load_draft_state_dict(model_path)
@@ -1515,6 +1515,29 @@ class DFlashTrainerBackend:
                 unexpected,
                 mismatched,
             )
+        return "embed_tokens.weight" in filtered_state
+
+    def _init_draft_embeddings(
+        self,
+        draft_model,
+        target_model_path: str,
+        spec_model_path: str | None,
+        *,
+        loaded_from_checkpoint: bool,
+        used_released_weights: bool = False,
+        skip_loading: bool = False,
+    ) -> bool:
+        from verl_speco.utils.embedding_keys import initialize_draft_embeddings
+
+        return initialize_draft_embeddings(
+            self,
+            draft_model,
+            target_model_path=target_model_path,
+            spec_model_path=spec_model_path,
+            loaded_from_checkpoint=loaded_from_checkpoint,
+            used_released_weights=used_released_weights,
+            skip_loading=skip_loading,
+        )
 
     def build_model(self):
         target_model_path = self.config.model.path
@@ -1543,19 +1566,24 @@ class DFlashTrainerBackend:
             drafter_config, target_hf_config, normalized_state, spec_model_path
         )
 
+        loaded_embed_from_ckpt = False
         if (
             spec_model_path
             and os.path.exists(spec_model_path)
             and os.path.exists(config_path)
         ):
             draft_model = DFlashDraftModel(deepcopy(drafter_config))
-            self._load_draft_checkpoint(
+            loaded_embed_from_ckpt = self._load_draft_checkpoint(
                 draft_model, spec_model_path, normalized_state=normalized_state
             )
         else:
             draft_model = DFlashDraftModel(deepcopy(drafter_config))
-        draft_model.load_embedding(target_model_path)
-        draft_model.freeze_embedding()
+        self._init_draft_embeddings(
+            draft_model,
+            target_model_path,
+            spec_model_path,
+            loaded_from_checkpoint=loaded_embed_from_ckpt,
+        )
 
         self.target_lm_head = self._build_target_lm_head(
             target_model_path, target_hf_config

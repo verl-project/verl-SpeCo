@@ -153,6 +153,8 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
         the directory has no ``*.index.json`` at all (callers fall back to
         their single-file logic).
         """
+        from verl_speco.utils.embedding_keys import is_embedding_param_name
+
         index_paths = sorted(glob.glob(os.path.join(model_path, "*.index.json")))
         if not index_paths:
             return None
@@ -164,9 +166,11 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             except (OSError, json.JSONDecodeError):
                 continue
             for key in weight_map:
-                if str(key).startswith("mtp.") or key in (
-                    "embed.weight",
-                    "head.weight",
+                key_str = str(key)
+                if (
+                    key_str.startswith("mtp.")
+                    or key_str in ("embed.weight", "head.weight")
+                    or is_embedding_param_name(key_str)
                 ):
                     key_to_shard[key] = weight_map[key]
         return key_to_shard, set(key_to_shard.values()), index_paths
@@ -186,11 +190,12 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             return super()._load_draft_state_dict(model_path)
         key_to_shard, drafter_shards, index_paths = scanned
 
-        if not key_to_shard:
+        has_mtp = any(str(key).startswith("mtp.") for key in key_to_shard)
+        if not has_mtp:
             if len(index_paths) == 1:
-                # Single index without drafter keys: defer to the base loader so
-                # non-mtp checkpoints keep working; build_model then falls back to
-                # the DFlash checkpoint path.
+                # Single index without mtp.* keys: defer to the base loader so
+                # non-mtp (SpeCo / DFlash) checkpoints load every shard rather
+                # than only embedding shards.
                 return super()._load_draft_state_dict(model_path)
             raise FileNotFoundError(
                 f"Multiple index.json files found in {model_path} and none "
@@ -207,19 +212,29 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
     def _load_draft_state_metadata(self, model_path: str) -> dict:
         """Return ``{key: _TensorMeta}`` for the drafter keys (keys + shapes only).
 
-        Reads the safetensors headers instead of the tensors, so a combined
-        checkpoint with ~100k target tensors does not get materialised just to
-        infer the drafter topology. Returns ``{}`` when the checkpoint carries no
-        drafter (``mtp.*``) keys, letting the caller fall back to a full load.
+        Reads safetensors headers directly so a combined checkpoint with ~100k
+        target tensors does not get materialised just to infer topology. Non-
+        safetensors shards (e.g. PyTorch ``.bin`` checkpoints written with
+        ``safe_serialization=False``) use the backend's format-aware state
+        loader instead of ``safe_open``.
         """
         from safetensors import safe_open
 
+        from verl_speco.utils.embedding_keys import is_embedding_param_name
+
         scanned = self._scan_drafter_index_shards(model_path)
         if scanned is None:
-            candidate = os.path.join(model_path, "model.safetensors")
-            if not os.path.exists(candidate):
-                candidate = os.path.join(model_path, "quant_model_weights.safetensors")
-            if not os.path.exists(candidate):
+            candidate = None
+            for filename in (
+                "model.safetensors",
+                "quant_model_weights.safetensors",
+                "pytorch_model.bin",
+            ):
+                probe = os.path.join(model_path, filename)
+                if os.path.exists(probe):
+                    candidate = probe
+                    break
+            if candidate is None:
                 return {}
             shards = {os.path.basename(candidate)}
             base_dir = model_path
@@ -228,6 +243,13 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             if not shards:
                 return {}
             base_dir = model_path
+
+        def _want_key(key: str) -> bool:
+            return (
+                key.startswith("mtp.")
+                or key in ("embed.weight", "head.weight")
+                or is_embedding_param_name(key)
+            )
 
         metadata: dict = {}
         for shard in sorted(shards):
@@ -240,21 +262,36 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                     shard_path,
                 )
                 continue
-            with safe_open(shard_path, framework="pt") as f:
-                keys = list(f.keys())
-                use_slice = hasattr(f, "get_slice")
-                for key in keys:
-                    if not (
-                        key.startswith("mtp.") or key in ("embed.weight", "head.weight")
-                    ):
-                        continue
-                    if use_slice:
-                        sl = f.get_slice(key)
-                        shape, dtype = sl.get_shape(), sl.get_dtype()
-                    else:
-                        tensor = f.get_tensor(key)
-                        shape, dtype = tuple(tensor.shape), tensor.dtype
-                    metadata[key] = _TensorMeta(shape, _to_torch_dtype(dtype))
+            if shard_path.endswith(".safetensors"):
+                with safe_open(shard_path, framework="pt") as f:
+                    keys = list(f.keys())
+                    use_slice = hasattr(f, "get_slice")
+                    for key in keys:
+                        if not _want_key(key):
+                            continue
+                        if use_slice:
+                            sl = f.get_slice(key)
+                            shape, dtype = sl.get_shape(), sl.get_dtype()
+                        else:
+                            tensor = f.get_tensor(key)
+                            shape, dtype = tuple(tensor.shape), tensor.dtype
+                        metadata[key] = _TensorMeta(shape, _to_torch_dtype(dtype))
+            else:
+                # Use meta-device deserialization to inspect PyTorch .bin shapes
+                # without allocating tensor storage on skip_loading ranks.
+                try:
+                    state = torch.load(
+                        shard_path, map_location="meta", weights_only=True
+                    )
+                except Exception:  # noqa: BLE001
+                    state = self._load_state_file(shard_path)
+                for key, tensor in state.items():
+                    key_str = str(key)
+                    if _want_key(key_str) and isinstance(tensor, torch.Tensor):
+                        metadata[key_str] = _TensorMeta(
+                            tuple(tensor.shape), tensor.dtype
+                        )
+                del state
         return metadata
 
     def _normalize_dspark_confidence_config(
@@ -605,10 +642,11 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                     experts_per_rank,
                 )
                 used_released_weights = True
+                loaded_embed_from_ckpt = "embed_tokens.weight" in load_result.loaded
             else:
                 # Non-mtp (DFlash-style) checkpoint: this path needs the actual
                 # tensors, so load them here rather than relying on the metadata.
-                self._load_draft_checkpoint(
+                loaded_embed_from_ckpt = self._load_draft_checkpoint(
                     draft_model,
                     spec_model_path,
                     normalized_state=self._normalize_draft_state_dict(
@@ -617,9 +655,43 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 )
         else:
             draft_model = DSV4DSparkDraftModel(deepcopy(drafter_config))
-        if not skip_loading and not used_released_weights:
-            draft_model.load_embedding(target_model_path)
-        draft_model.freeze_embedding()
+            loaded_embed_from_ckpt = False
+            random_init = bool(training_cfg.get("dsv4_dspark_random_init", False))
+            if (
+                skip_loading
+                and not random_init
+                and spec_model_path
+                and os.path.exists(spec_model_path)
+                and os.path.exists(config_path)
+            ):
+                # Mirror rank-0 preservation decision from lightweight header
+                # metadata so broadcast-receiving ranks agree on apply markers.
+                try:
+                    raw_meta = self._load_draft_state_metadata(spec_model_path)
+                    used_released_weights = any(
+                        str(k).startswith("mtp.") for k in raw_meta
+                    )
+                    model_embed = draft_model.state_dict().get("embed_tokens.weight")
+                    if used_released_weights:
+                        embed_meta = raw_meta.get("embed.weight")
+                    else:
+                        norm_meta = self._normalize_draft_state_dict(raw_meta)
+                        embed_meta = norm_meta.get("embed_tokens.weight")
+                    loaded_embed_from_ckpt = (
+                        embed_meta is not None
+                        and model_embed is not None
+                        and tuple(embed_meta.shape) == tuple(model_embed.shape)
+                    )
+                except Exception:  # noqa: BLE001
+                    loaded_embed_from_ckpt = False
+        self._init_draft_embeddings(
+            draft_model,
+            target_model_path,
+            spec_model_path,
+            loaded_from_checkpoint=loaded_embed_from_ckpt,
+            used_released_weights=used_released_weights,
+            skip_loading=skip_loading,
+        )
 
         if not skip_loading:
             self.target_lm_head = self._build_target_lm_head(

@@ -1312,6 +1312,89 @@ The online PPO entrypoint composes them through
 feature-store training uses
 [`draft_trainer.yaml`](.././verl_speco/config/draft_trainer.yaml).
 
+### Online Target-to-Drafter Embedding Synchronization
+
+When the Actor updates its input embedding table during online RL co-training,
+you can optionally enable synchronous full-table synchronization of the
+pre-update Actor input embeddings (`pi_old` at `global_step`) into the frozen
+drafter `embed_tokens.weight`. The feature is disabled by default
+(`sync_target_embeddings: false`), incurring zero extra weight copies or sync
+overhead when off.
+
+#### Support Matrix
+
+| Scope | Status | Notes |
+| --- | --- | --- |
+| Synchronous online co-training (`training.mode=online`, `scheduler.execution.strategy=sync`) | Supported | Both legacy PPO trainer and V1 sync trainer (`trainer.use_v1=true`, `trainer.v1.trainer_mode=sync`, `trainer.v1.sync.parameter_sync_step=1`). |
+| Actor embedding export | Supported | `FSDP1`, `FSDP2`, `Megatron`, and `VeOmni` (prefers `get_input_embeddings()` / canonical text `embed_tokens` on multimodal models). |
+| Drafter embedding application | Supported | `FSDP1`, `FSDP2` (`DTensor` `Shard(0)` / `Shard(1)` / `Replicate`), `DDP`, and unsharded modules; supports reduced-vocabulary `d2t` mapping; preserves target/drafter native dtype. |
+| Frozen-embedding drafter backends | Supported | `DFlash`, `DFlash2`, `Domino`, `DSpark`, `DSV4 DSpark`, `EAGLE-1`, `EAGLE3`, and `LiLiCorr` (`trains_draft_embeddings=false`). |
+| Checkpoint save and resume | Supported | Materializes pending embeddings before checkpoint save and preserves synced embeddings on resume when enabled. |
+| V1 async modes (`colocate_async` / `separate_async`) & `parameter_sync_step != 1` | Unsupported | Rejected fail-closed at startup; planned for follow-up PR. |
+| Bubble Time (`scheduler.execution.strategy=rollout_idle_worker`) | Unsupported | Rejected fail-closed at startup; planned for follow-up PR. |
+| SFT co-training (`speco.mode=sft`) & offline/standalone mode | Unsupported | Rejected fail-closed at startup. |
+| LoRA Actors (`lora_rank > 0` / `lora_adapter_path`) | Unsupported | Rejected fail-closed (LoRA adapter export omits `embed_tokens.weight`). |
+| Multi-version / cross-step replay | Unsupported | Rejected fail-closed for DSpark history replay, `use_data_buffer=true` with `sample_last_n_steps != 0`, `collect_hidden_states_from_vllm=true` with buffering or `sample_last_n_steps > 0`, `collect_hidden_states_from_rollout=true`, and `allow_cross_step_hidden=true`. |
+| Trainable draft embeddings (`trains_draft_embeddings=true`, e.g. `P-EAGLE`) | Unsupported | Rejected fail-closed to avoid overwriting fine-tuned draft embeddings. |
+| Dynamic vocabulary expansion (`source_vocab > draft_vocab` without `d2t`) | Unsupported | Rejected fail-closed with `ValueError`. |
+| Sparse row-restricted sync & rollout-side weight protection/refresh | Unsupported | Deferred to follow-up PRs. |
+
+#### Recommended Configuration
+
+Options live under `actor_rollout_ref.rollout.drafter.training` in
+[`verl_speco/config/speco_base.yaml`](.././verl_speco/config/speco_base.yaml):
+
+```yaml
+actor_rollout_ref:
+  rollout:
+    drafter:
+      training:
+        mode: online
+        sync_target_embeddings: true
+        sync_target_embeddings_interval: 1
+        resume_trainer_state_from_checkpoint: true
+        # Disable cross-step replay when using a data buffer:
+        use_data_buffer: false
+        sample_last_n_steps: 0
+```
+
+- `sync_target_embeddings` (default `false`): enables synchronous full-table
+  Actor-to-Drafter embedding synchronization.
+- `sync_target_embeddings_interval` (default `1`, integer `>= 1`): synchronizes
+  embeddings every `N` global steps when enabled.
+- `resume_trainer_state_from_checkpoint` (default `true`): controls whether
+  trainer state and previously synced checkpoint embeddings are restored on
+  resume.
+
+#### Parameter Constraints and Checkpoint Initialization Semantics
+
+- **Replay & buffer constraints**: When `use_data_buffer=true`, `DrafterBaseTrainer`
+  defaults `sample_last_n_steps` to `2` if omitted; explicitly set
+  `sample_last_n_steps=0` (or `use_data_buffer=false`) before enabling
+  `sync_target_embeddings=true` so embeddings never mix across actor revisions.
+- **Frozen draft embeddings**: `sync_target_embeddings=true` only applies to
+  backends with frozen draft embeddings (`trains_draft_embeddings=false`).
+  Hot-publish continues to skip `embed_tokens.weight`, while offline checkpoints
+  persist the synchronized weights and apply markers in `metadata.json`.
+- **Checkpoint embedding preservation vs. target re-seeding**: For
+  frozen-embedding backends (excluding released weights with embedded tables),
+  a checkpoint's `embed_tokens` tensor is preserved **only when all four
+  conditions hold**:
+  1. `embed_tokens` was loaded from the checkpoint;
+  2. `sync_target_embeddings=true`;
+  3. `resume_trainer_state_from_checkpoint=true` (or legacy
+     `resume_lr_scheduler_from_checkpoint=true` when unset); and
+  4. `metadata.json` proves verified SpeCo checkpoint provenance and explicitly
+     records an applied target-embedding sync (`has_ever_applied_target_embedding: true`
+     or non-negative integer `applied_target_embedding_weight_step`).
+
+  If any condition is false—for example when `sync_target_embeddings=false`,
+  when starting a fresh run against a new target model with
+  `resume_trainer_state_from_checkpoint=false`, or when loading an unsynced or
+  external checkpoint—the backend re-seeds `embed_tokens` from
+  `actor_rollout_ref.model.path`, preserving upstream default initialization
+  behavior.
+
 ## Online Monitoring with RL-Insight
 
 [RL-Insight](https://github.com/verl-project/rl-insight) can observe the drafter

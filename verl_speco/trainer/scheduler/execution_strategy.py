@@ -65,38 +65,16 @@ class SyncExecutionStrategy:
             except Exception:
                 executor.abort_training_preflight(plan)
                 raise
-            participants = [
-                result
-                for result in readiness
-                if isinstance(result, dict) and result.get("participating", False)
-            ]
-            expected_worker_ids = set((plan.worker_snapshots or {}).keys())
-            ready_worker_ids = {
-                str(result.get("worker_id", result.get("rank", "")))
-                for result in participants
-                if bool(result.get("ready", False))
-            }
-            all_expected_workers_ready = bool(expected_worker_ids) and (
-                ready_worker_ids == expected_worker_ids
-                and len(participants) == len(expected_worker_ids)
-                and all(bool(result.get("ready", False)) for result in participants)
-                and all(
-                    result.get("data_version") == plan.data_version
-                    for result in participants
-                )
-                and all(
-                    plan.required_target_version is None
-                    or result.get("target_version") == plan.required_target_version
-                    for result in participants
-                )
+            preflight_ok, preflight_reason = _evaluate_preflight_readiness(
+                plan, readiness
             )
-            if not all_expected_workers_ready:
+            if not preflight_ok:
                 executor.abort_training_preflight(plan)
                 return ExecutionOutcome(
                     raw_results=readiness,
                     elapsed_sec=time.perf_counter() - started_at,
                     launched=False,
-                    reason="worker_preflight_failed",
+                    reason=preflight_reason,
                 )
             runtime_state.mark_running()
             submission = executor.submit_training(plan)
@@ -108,7 +86,26 @@ class SyncExecutionStrategy:
         return ExecutionOutcome(raw_results=results, elapsed_sec=elapsed_sec)
 
 
-def _preflight_ready(plan: TrainingPlan, readiness: list[Any]) -> bool:
+def _has_asymmetric_pending_target_embedding(
+    participants: list[dict[str, Any]],
+) -> bool:
+    if not participants:
+        return False
+    if not any(
+        bool(result.get("requires_coordinated_embedding_apply", False))
+        for result in participants
+    ):
+        return False
+    pending_flags = {
+        bool(result.get("has_pending_target_embedding", False))
+        for result in participants
+    }
+    return len(pending_flags) > 1
+
+
+def _evaluate_preflight_readiness(
+    plan: TrainingPlan, readiness: list[Any]
+) -> tuple[bool, str]:
     participants = [
         result
         for result in readiness
@@ -120,7 +117,7 @@ def _preflight_ready(plan: TrainingPlan, readiness: list[Any]) -> bool:
         for result in participants
         if bool(result.get("ready", False))
     }
-    return bool(expected_worker_ids) and (
+    workers_ready = bool(expected_worker_ids) and (
         ready_worker_ids == expected_worker_ids
         and len(participants) == len(expected_worker_ids)
         and all(bool(result.get("ready", False)) for result in participants)
@@ -133,6 +130,16 @@ def _preflight_ready(plan: TrainingPlan, readiness: list[Any]) -> bool:
             for result in participants
         )
     )
+    if not workers_ready:
+        return False, "worker_preflight_failed"
+    if _has_asymmetric_pending_target_embedding(participants):
+        return False, "asymmetric_pending_target_embedding"
+    return True, "ready"
+
+
+def _preflight_ready(plan: TrainingPlan, readiness: list[Any]) -> bool:
+    ready, _ = _evaluate_preflight_readiness(plan, readiness)
+    return ready
 
 
 class RolloutIdleWorkerExecutionStrategy:
@@ -161,13 +168,16 @@ class RolloutIdleWorkerExecutionStrategy:
             except Exception:
                 executor.abort_training_preflight(plan)
                 raise
-            if not _preflight_ready(plan, readiness):
+            preflight_ok, preflight_reason = _evaluate_preflight_readiness(
+                plan, readiness
+            )
+            if not preflight_ok:
                 executor.abort_training_preflight(plan)
                 return ExecutionOutcome(
                     raw_results=readiness,
                     elapsed_sec=time.perf_counter() - started_at,
                     launched=False,
-                    reason="worker_preflight_failed",
+                    reason=preflight_reason,
                 )
             submission = executor.submit_training(plan)
             runtime_state.training_ref = submission

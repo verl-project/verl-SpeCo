@@ -81,7 +81,9 @@ class Eagle1TrainerBackend(Eagle3TrainerBackend):
             os.path.join(spec_model_path, "config.json") if spec_model_path else None
         )
         if config_path and os.path.exists(config_path):
-            return Eagle1Config.from_pretrained(spec_model_path)
+            loaded_cfg = Eagle1Config.from_pretrained(spec_model_path)
+            loaded_cfg.tie_word_embeddings = False
+            return loaded_cfg
 
         training_cfg = self.config.rollout.drafter.training
         draft_layers = int(training_cfg.get("eagle1_num_hidden_layers", 1))
@@ -121,22 +123,37 @@ class Eagle1TrainerBackend(Eagle3TrainerBackend):
             draft_config.target_hidden_size = int(target_hf_config.hidden_size)
         self.vocab_size = draft_config.vocab_size
 
+        from verl_speco.utils.embedding_keys import loaded_embedding_from_loading_info
+
+        loaded_embed_from_ckpt = False
         if spec_model_path and os.path.exists(
             os.path.join(spec_model_path, "config.json")
         ):
             log_drafter_checkpoint_step(
                 logger, spec_model_path, action="Loading EAGLE-1/2 drafter weights"
             )
-            drafter_module = LlamaForCausalLMEagle1.from_pretrained(
-                spec_model_path, config=draft_config
+            loaded = LlamaForCausalLMEagle1.from_pretrained(
+                spec_model_path, config=draft_config, output_loading_info=True
             )
+            if isinstance(loaded, tuple):
+                drafter_module, loading_info = loaded
+                loaded_embed_from_ckpt = loaded_embedding_from_loading_info(
+                    loading_info
+                )
+            else:
+                drafter_module = loaded
         else:
             drafter_module = LlamaForCausalLMEagle1(draft_config)
 
-        # Seed and freeze the draft token embeddings from the target model.
+        # Seed and freeze the draft token embeddings from the target model
+        # unless resuming a SpeCo checkpoint that persisted synced embeddings.
         target_model_path = self.config.model.path
-        drafter_module.load_embedding(target_model_path)
-        drafter_module.freeze_embedding()
+        self._init_draft_embeddings(
+            drafter_module,
+            target_model_path,
+            spec_model_path,
+            loaded_from_checkpoint=loaded_embed_from_ckpt,
+        )
 
         # EAGLE-1/2 always distills against the frozen target head (weight tying):
         # the draft carries no lm_head of its own, so token logits are produced by

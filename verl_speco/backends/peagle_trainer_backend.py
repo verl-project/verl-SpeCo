@@ -269,6 +269,7 @@ class PEagleTrainerBackend(Eagle3TrainerBackend):
             config.attention_backend = normalize_peagle_attention_backend(
                 self._training_cfg().get("peagle_attention_backend", "auto")
             )
+            config.tie_word_embeddings = False
             return config
 
         training_cfg = self._training_cfg()
@@ -333,7 +334,10 @@ class PEagleTrainerBackend(Eagle3TrainerBackend):
         draft_config = self._build_draft_config(spec_model_path, target_hf_config)
         self.vocab_size = draft_config.vocab_size
 
+        from verl_speco.utils.embedding_keys import loaded_embedding_from_loading_info
+
         checkpoint_has_vocab_mapping = False
+        loaded_embed_from_ckpt = False
         if spec_model_path and os.path.exists(
             os.path.join(spec_model_path, "config.json")
         ):
@@ -350,6 +354,9 @@ class PEagleTrainerBackend(Eagle3TrainerBackend):
                 missing_keys = set(loading_info.get("missing_keys", []))
                 checkpoint_has_vocab_mapping = not {"t2d", "d2t"}.intersection(
                     missing_keys
+                )
+                loaded_embed_from_ckpt = loaded_embedding_from_loading_info(
+                    loading_info
                 )
             else:
                 drafter_module = loaded
@@ -377,8 +384,16 @@ class PEagleTrainerBackend(Eagle3TrainerBackend):
         self._validate_vocab_mapping(drafter_module)
 
         # P-EAGLE trains the draft embeddings (speculators sets embed_requires_grad=True),
-        # so seed them from the target but do NOT freeze.
-        drafter_module.load_embedding(self.config.model.path)
+        # so seed them from the target only when the checkpoint did not already
+        # provide fine-tuned embeddings, and do NOT freeze.
+        self._init_draft_embeddings(
+            drafter_module,
+            self.config.model.path,
+            spec_model_path,
+            loaded_from_checkpoint=loaded_embed_from_ckpt,
+            trains_draft_embeddings=True,
+            freeze=False,
+        )
 
         target_device = (
             torch.device(f"{device_name}:{get_device_id()}")

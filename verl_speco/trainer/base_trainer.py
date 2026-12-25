@@ -23,6 +23,7 @@ import fnmatch
 import shutil
 from uuid import uuid4
 from collections import deque
+from collections.abc import Mapping
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional, Any, Callable, TYPE_CHECKING, cast
@@ -871,6 +872,27 @@ class DrafterBaseTrainer:
             )
         )
         self._protected_target_lm_head_versions: set[int] = set()
+        self._pending_target_embedding_weight: Any = None
+        self._pending_target_embedding_weight_step: int | None = None
+        self._applied_target_embedding_weight_step: int | None = None
+        self._has_ever_applied_target_embedding: bool = False
+        self._last_target_embedding_sync_metrics: dict[str, float | int] = {}
+        from verl_speco.trainer.target_embedding_sync import (
+            ensure_frozen_draft_embeddings,
+            parse_target_embedding_sync_config,
+            validate_target_embedding_sync_actor_compatibility,
+        )
+
+        self._target_embedding_sync_config = parse_target_embedding_sync_config(
+            self.config.rollout.drafter.training
+        )
+        if self._target_embedding_sync_config.enabled:
+            ensure_frozen_draft_embeddings(
+                bool(getattr(self.backend, "trains_draft_embeddings", False))
+            )
+            validate_target_embedding_sync_actor_compatibility(
+                self.config, sync_config=self._target_embedding_sync_config
+            )
         self._active_training_reservation_id: str | None = None
         self._active_training_target_version: int | None = None
         self._last_prepared_training_items: list[dict[str, Any]] = []
@@ -2002,9 +2024,13 @@ class DrafterBaseTrainer:
     def _build_draft_model(self):
         """build draft model"""
         logger.debug(f"[Rank {self.rollout_dp_rank}] Building drafter model...")
-        # A rebuilt backend owns a new target-head module even if the selected
-        # logical version did not change, so it must be materialized once.
+        # A rebuilt backend owns a new target-head module and fresh draft
+        # embeddings even if the selected logical version did not change.
+        # Only discard staged pending embeddings on rebuild (self.model exists);
+        # during initial lazy construction, preserve any pre-activation stage.
+        is_rebuild = getattr(self, "model", None) is not None
         self._applied_target_lm_head_weight_step = None
+        self._reset_target_embedding_apply_markers(clear_pending=is_rebuild)
         # A. 实例化模型（委托给backend）
         pending_target_weight = self._pending_target_lm_head_weight
         if (
@@ -2326,6 +2352,39 @@ class DrafterBaseTrainer:
                     )
         self.optimizer_steps_total = resume_optimizer_steps
         self.training_steps = resume_training_steps
+        if resume_enabled:
+            ckpt_embed_state = (
+                restored_trainer_state
+                if isinstance(restored_trainer_state, Mapping)
+                and (
+                    "applied_target_embedding_weight_step" in restored_trainer_state
+                    or "has_ever_applied_target_embedding" in restored_trainer_state
+                )
+                else resume_state
+            )
+            embed_preserved = bool(
+                getattr(
+                    self.backend, "_embedding_loaded_from_checkpoint_preserved", False
+                )
+            )
+            if embed_preserved:
+                self._reset_target_embedding_apply_markers(
+                    checkpoint_trainer_state=ckpt_embed_state,
+                )
+            else:
+                if isinstance(ckpt_embed_state, Mapping) and (
+                    ckpt_embed_state.get("applied_target_embedding_weight_step")
+                    is not None
+                    or ckpt_embed_state.get("has_ever_applied_target_embedding")
+                ):
+                    logger.warning(
+                        "[drafter resume] checkpoint=%s recorded synced embedding "
+                        "metadata (%s), but the backend re-seeded embed_tokens from "
+                        "the base target checkpoint; keeping apply markers reset.",
+                        spec_model_path,
+                        ckpt_embed_state.get("applied_target_embedding_weight_step"),
+                    )
+                self._reset_target_embedding_apply_markers()
         buffer_state_file = (
             resume_metadata.get("buffer_state_file") if resume_enabled else None
         )
@@ -2418,7 +2477,6 @@ class DrafterBaseTrainer:
 
     def _is_frozen_publish_param(self, name: str) -> bool:
         """Return whether a drafter state entry should be excluded from hot publish."""
-
         if "vat_objective.accept_head." in name:
             return True
         if any(frozen_name in name for frozen_name in self._frozen_param_names):
@@ -3140,6 +3198,18 @@ class DrafterBaseTrainer:
                 else None
             ),
         }
+        applied_embed_step = getattr(
+            self, "_applied_target_embedding_weight_step", None
+        )
+        if (
+            bool(getattr(self, "_has_ever_applied_target_embedding", False))
+            or applied_embed_step is not None
+        ):
+            trainer_state["has_ever_applied_target_embedding"] = True
+            if applied_embed_step is not None:
+                trainer_state["applied_target_embedding_weight_step"] = int(
+                    applied_embed_step
+                )
 
         def _write_full_checkpoint():
             write_started = time.perf_counter()
@@ -3271,6 +3341,46 @@ class DrafterBaseTrainer:
         validate_checkpoint_buffer_ownership(state)
         return state
 
+    def _materialize_pending_target_embedding_for_checkpoint(self) -> None:
+        """Apply pending target embeddings across all ranks before replica filtering.
+
+        ``fsdp_shard_size`` can reshape FSDP2 shard groups across rollout DP
+        replicas, so every participating rank must enter collective embedding
+        application together before non-checkpoint replicas return early.
+        """
+        if getattr(self, "_pending_target_embedding_weight", None) is None:
+            return
+        if self.model is None:
+            self._build_draft_model()
+        first_param = next(self.model.parameters(), None)
+        local_param = (
+            first_param.to_local()
+            if first_param is not None
+            and callable(getattr(first_param, "to_local", None))
+            else first_param
+        )
+        target_dev = (
+            getattr(getattr(first_param, "device_mesh", None), "device_type", None)
+            or device_name
+        )
+        was_on_device = (
+            local_param is not None and local_param.device.type == target_dev
+        )
+        is_fsdp_wrapped = (
+            isinstance(self.model, FSDP)
+            or getattr(self, "training_device_mesh", None) is not None
+            or getattr(self, "fsdp_device_mesh", None) is not None
+        )
+        loaded_for_apply = False
+        if is_fsdp_wrapped and not was_on_device and target_dev != "cpu":
+            load_fsdp_model_to_gpu(self.model)
+            loaded_for_apply = True
+        try:
+            self._apply_pending_target_embedding_weight(record_for_training_rpc=False)
+        finally:
+            if loaded_for_apply:
+                offload_fsdp_model_to_cpu(self.model)
+
     def save_checkpoint(
         self,
         step: int,
@@ -3290,6 +3400,10 @@ class DrafterBaseTrainer:
                 step, getattr(self, "_standalone_checkpoint_epoch", None)
             ),
         )
+        # Materialize any staged target embeddings across ALL participating
+        # ranks before non-checkpoint DP replicas exit, since fsdp_shard_size
+        # may group ranks across rollout DP replicas.
+        self._materialize_pending_target_embedding_for_checkpoint()
         # Expert-parallel ranks each hold a disjoint expert slice; dump every
         # rank's slice before the leader-only export so the drafter can be
         # reconstructed completely offline. A slice failure fails the checkpoint
@@ -3491,7 +3605,9 @@ class DrafterBaseTrainer:
                 json.dumps(stats, sort_keys=True),
             )
 
-    async def activate_training_model(self) -> bool:
+    async def activate_training_model(
+        self, *, apply_pending_embeddings: bool = True
+    ) -> bool:
         # 将模型和优化器状态从CPU加载到GPU，激活草稿模型进入训练状态
         start_ts = time.time()
         self.last_activation_error = None
@@ -3528,6 +3644,17 @@ class DrafterBaseTrainer:
 
             if self._training_active and self.model is not None:
                 timed("apply_active_head", self._apply_pending_target_lm_head_weight)
+                if (
+                    apply_pending_embeddings
+                    and getattr(self, "_pending_target_embedding_weight", None)
+                    is not None
+                ):
+                    timed(
+                        "apply_active_embeddings",
+                        lambda: self._apply_pending_target_embedding_weight(
+                            record_for_training_rpc=True
+                        ),
+                    )
                 logger.debug(
                     f"[DrafterTrainer rank {getattr(self, 'rank', -1)}] activate_training_model reused active model "
                     f"elapsed={time.time() - start_ts:.2f}s"
@@ -3630,6 +3757,17 @@ class DrafterBaseTrainer:
             )
             activation_stage = "apply_pending_target_head_on_device"
             timed("apply_device_head", self._apply_pending_target_lm_head_weight)
+            if (
+                apply_pending_embeddings
+                and getattr(self, "_pending_target_embedding_weight", None) is not None
+            ):
+                activation_stage = "apply_pending_target_embeddings"
+                timed(
+                    "apply_device_embeddings",
+                    lambda: self._apply_pending_target_embedding_weight(
+                        record_for_training_rpc=True
+                    ),
+                )
 
             # 先标记初始化完成，然后开启 active 开关，确保训练循环不会读到中间状态
             self._training_initialized = True
@@ -3824,6 +3962,138 @@ class DrafterBaseTrainer:
             "selected_rows": selected_rows,
             "source_vocab_size": pending_source_vocab_size,
         }
+
+    def _reset_target_embedding_apply_markers(
+        self,
+        *,
+        checkpoint_trainer_state: Mapping[str, Any] | None = None,
+        clear_pending: bool = False,
+    ) -> None:
+        """Reset or restore target embedding apply markers on build/resume."""
+        self._applied_target_embedding_weight_step = None
+        self._has_ever_applied_target_embedding = False
+        if clear_pending:
+            self._pending_target_embedding_weight = None
+            self._pending_target_embedding_weight_step = None
+        if not isinstance(checkpoint_trainer_state, Mapping):
+            return
+        raw_step = checkpoint_trainer_state.get("applied_target_embedding_weight_step")
+        if raw_step is not None and not isinstance(raw_step, bool):
+            self._applied_target_embedding_weight_step = int(raw_step)
+            self._has_ever_applied_target_embedding = True
+            return
+        if "has_ever_applied_target_embedding" in checkpoint_trainer_state:
+            self._has_ever_applied_target_embedding = bool(
+                checkpoint_trainer_state["has_ever_applied_target_embedding"]
+            )
+
+    def _requires_coordinated_embedding_apply(self) -> bool:
+        """Return whether embedding apply must wait for a guaranteed all-rank boundary."""
+        from verl_speco.trainer.target_embedding_sync import (
+            requires_coordinated_embedding_apply,
+        )
+
+        return requires_coordinated_embedding_apply(
+            self.model,
+            has_distributed_group=(
+                getattr(self, "training_device_mesh", None) is not None
+                or getattr(self, "fsdp_device_mesh", None) is not None
+                or getattr(self, "training_process_group", None) is not None
+                or int(getattr(self, "training_group_world_size", 1) or 1) > 1
+            ),
+        )
+
+    def sync_target_embeddings_weight(
+        self,
+        weight: torch.Tensor,
+        global_step: Optional[int] = None,
+        defer_device_apply: bool = False,
+    ) -> dict[str, Any]:
+        """Sync full-vocab Actor input embeddings into the frozen drafter."""
+        from verl_speco.trainer.target_embedding_sync import (
+            ensure_frozen_draft_embeddings,
+            validate_embedding_weight,
+        )
+
+        trains_emb = bool(
+            getattr(getattr(self, "backend", None), "trains_draft_embeddings", False)
+        )
+        ensure_frozen_draft_embeddings(trains_emb)
+        if weight is None:
+            return {"accepted": False, "applied": False, "reason": "missing_weight"}
+        source = validate_embedding_weight(weight, label="source embedding")
+        cpu_weight = source.detach().to(device="cpu", copy=True).contiguous()
+        self._pending_target_embedding_weight = cpu_weight
+        self._pending_target_embedding_weight_step = global_step
+        if (
+            global_step is None
+            or getattr(self, "_applied_target_embedding_weight_step", None)
+            == global_step
+        ):
+            self._applied_target_embedding_weight_step = None
+
+        coordinated_apply = self._requires_coordinated_embedding_apply()
+        if defer_device_apply or self.model is None or coordinated_apply:
+            return {
+                "accepted": True,
+                "applied": False,
+                "pending": True,
+                "deferred": bool(defer_device_apply or coordinated_apply),
+                "global_step": global_step,
+                "shape": tuple(int(d) for d in source.shape),
+            }
+        applied = self._apply_pending_target_embedding_weight(
+            record_for_training_rpc=False
+        )
+        assert applied is not None
+        return applied
+
+    def _apply_pending_target_embedding_weight(
+        self, *, record_for_training_rpc: bool = True
+    ) -> dict[str, Any] | None:
+        pending = getattr(self, "_pending_target_embedding_weight", None)
+        if pending is None or self.model is None:
+            return None
+        from verl_speco.trainer.target_embedding_sync import (
+            apply_target_embedding_weight,
+        )
+
+        trains_emb = bool(
+            getattr(getattr(self, "backend", None), "trains_draft_embeddings", False)
+        )
+        step = getattr(self, "_pending_target_embedding_weight_step", None)
+        result = apply_target_embedding_weight(
+            self.model,
+            pending,
+            trains_draft_embeddings=trains_emb,
+            global_step=step,
+        )
+        self._applied_target_embedding_weight_step = step
+        self._has_ever_applied_target_embedding = True
+        self._pending_target_embedding_weight = None
+        self._pending_target_embedding_weight_step = None
+        if record_for_training_rpc:
+            metrics: dict[str, float | int] = {
+                "drafter/embed_applied": 1,
+                "drafter/embed_synced": 1,
+                "drafter/embed_sync_l2_diff": float(result["l2_diff"]),
+                "drafter/embed_sync_max_abs_diff": float(result["max_abs_diff"]),
+            }
+            if step is not None:
+                metrics["drafter/embed_sync_applied_version"] = int(step)
+            if result.get("padded_rows"):
+                metrics["drafter/embed_sync_padded_rows"] = int(result["padded_rows"])
+            self._last_target_embedding_sync_metrics = metrics
+        return result
+
+    def pop_target_embedding_sync_metrics(self) -> dict[str, float | int]:
+        """Return and clear deferred target embedding sync metrics once per RPC."""
+        embed_sync_metrics = getattr(self, "_last_target_embedding_sync_metrics", None)
+        if not embed_sync_metrics:
+            return {}
+        reported = dict(embed_sync_metrics)
+        self._last_target_embedding_sync_metrics = {}
+        return reported
 
     def _prune_dspark_history_heads(self, keep_version: int | None = None) -> None:
         versions = {
@@ -10021,5 +10291,6 @@ class DrafterBaseTrainer:
         self._training_replay_sessions = replay["sessions"]
         self._target_lm_head_snapshots = deepcopy(state["heads"])
         self._applied_target_lm_head_weight_step = None
+        self._reset_target_embedding_apply_markers(clear_pending=True)
         self.buffer_version = int(state["buffer_version"])
         self._mark_buffer_changed()

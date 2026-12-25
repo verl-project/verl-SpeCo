@@ -1460,6 +1460,182 @@ def export_actor_lm_head_weight(
     )
 
 
+def export_actor_embedding_weight(
+    worker: Any,
+    *,
+    keep_model_on_device: bool = False,
+) -> Optional[dict]:
+    """Export the actor's full input embedding weight (``embed_tokens.weight``)."""
+    from verl_speco.trainer.target_embedding_sync import (
+        actor_uses_lora,
+        extract_actor_embedding_snapshot,
+        extract_embedding_from_named_tensors,
+        is_fsdp1_module,
+        resolve_embedding_parameter,
+    )
+
+    if (
+        not getattr(worker, "_is_actor", False)
+        or getattr(worker, "actor", None) is None
+    ):
+        return None
+    torch = _torch_module()
+    config = getattr(worker, "config", None)
+    actor_backend = actor_training_backend_name(config)
+    rank = getattr(worker, "rank", None)
+    engine = getattr(worker.actor, "engine", None)
+    if actor_uses_lora(config):
+        raise ValueError(
+            "sync_target_embeddings is incompatible with LoRA actors "
+            "(lora_rank / lora_adapter_path): LoRA adapter export omits embed_tokens.weight"
+        )
+
+    def _payload(snap: Optional[dict], strategy: str) -> Optional[dict]:
+        return None if snap is None else {**snap, "export_strategy": strategy}
+
+    if _is_veomni_actor_worker(worker):
+        module = getattr(engine, "module", None) if engine is not None else None
+        if engine is None or module is None:
+            raise RuntimeError("VeOmni embedding export requires an initialized engine")
+        first_param = next(module.parameters(), None)
+        local_param = (
+            first_param.to_local()
+            if first_param is not None
+            and callable(getattr(first_param, "to_local", None))
+            else first_param
+        )
+        currently_on_cpu = bool(
+            local_param is not None and local_param.device.type == "cpu"
+        )
+        need_load = bool(
+            getattr(engine, "_is_offload_param", False) and currently_on_cpu
+        )
+        restore_cpu = bool(need_load and not keep_model_on_device)
+        offload_fn = None
+        if need_load:
+            from verl.workers.engine.veomni.utils import (
+                load_veomni_model_to_gpu,
+                offload_veomni_model_to_cpu,
+            )
+
+            offload_fn = offload_veomni_model_to_cpu
+            load_veomni_model_to_gpu(module)
+        try:
+            snap = extract_actor_embedding_snapshot(module, rank=rank)
+        finally:
+            if restore_cpu and offload_fn is not None:
+                offload_fn(module)
+        return _payload(snap, "veomni_direct")
+
+    get_per_tensor_param = getattr(engine, "get_per_tensor_param", None)
+    use_engine = bool(actor_backend == "megatron")
+    if use_engine and not callable(get_per_tensor_param):
+        raise NotImplementedError(
+            "Megatron target embedding sync requires actor.engine.get_per_tensor_param()"
+        )
+
+    if not use_engine:
+        direct_fallback_cand: Any = None
+        for cand in _actor_module_candidates(worker):
+            if not isinstance(cand, torch.nn.Module):
+                continue
+            if is_fsdp1_module(cand):
+                first_param = next(cand.parameters(), None)
+                explicit_offload = bool(
+                    getattr(worker, "_is_offload_param", False)
+                    or getattr(engine, "_is_offload_param", False)
+                )
+                try:
+                    from verl.utils.device import get_device_name
+
+                    has_accel = str(get_device_name()).lower() != "cpu"
+                except Exception:  # noqa: BLE001
+                    has_accel = False
+                restore_cpu = bool(
+                    first_param is not None
+                    and first_param.device.type == "cpu"
+                    and (explicit_offload or has_accel)
+                )
+                offload_fsdp1 = None
+                if restore_cpu:
+                    try:
+                        from verl.utils.fsdp_utils import (
+                            load_fsdp_model_to_gpu,
+                            offload_fsdp_model_to_cpu,
+                        )
+                    except ImportError:
+                        load_fsdp_model_to_gpu = offload_fsdp_model_to_cpu = None
+                    if callable(load_fsdp_model_to_gpu) and callable(
+                        offload_fsdp_model_to_cpu
+                    ):
+                        load_fsdp_model_to_gpu(cand)
+                        offload_fsdp1 = offload_fsdp_model_to_cpu
+                    elif callable(get_per_tensor_param):
+                        continue
+                try:
+                    snap = extract_actor_embedding_snapshot(cand, rank=rank)
+                finally:
+                    if restore_cpu and offload_fsdp1 is not None:
+                        offload_fsdp1(cand)
+                return _payload(snap, "direct_fsdp1")
+            try:
+                _, param = resolve_embedding_parameter(cand)
+            except ValueError as exc:
+                if "Ambiguous" in str(exc):
+                    raise
+                continue
+            if callable(getattr(param, "full_tensor", None)):
+                return _payload(
+                    extract_actor_embedding_snapshot(cand, rank=rank), "direct_dtensor"
+                )
+            if actor_backend in {"fsdp", "fsdp2"}:
+                if direct_fallback_cand is None and not callable(get_per_tensor_param):
+                    direct_fallback_cand = cand
+                continue
+            return _payload(
+                extract_actor_embedding_snapshot(cand, rank=rank), "direct_module"
+            )
+        if direct_fallback_cand is not None:
+            if (
+                actor_backend in {"fsdp", "fsdp2"}
+                and torch.distributed.is_available()
+                and torch.distributed.is_initialized()
+                and torch.distributed.get_world_size() > 1
+            ):
+                raise RuntimeError(
+                    f"Refusing to export unwrapped local shard for actor_backend={actor_backend!r} "
+                    "without FSDP1 wrapper, DTensor, or actor.engine.get_per_tensor_param()"
+                )
+            return _payload(
+                extract_actor_embedding_snapshot(direct_fallback_cand, rank=rank),
+                "direct_module",
+            )
+
+    if callable(get_per_tensor_param):
+        per_tensor_param, _ = get_per_tensor_param(
+            layered_summon=getattr(worker, "layered_summon", False),
+            base_sync_done=True,
+        )
+        if rank not in (None, 0):
+            # Drain collective parameter generator on non-zero ranks (e.g. Megatron PP stages).
+            for _ in per_tensor_param:
+                pass
+            return None
+        name, selected = extract_embedding_from_named_tensors(per_tensor_param)
+        return _payload(
+            {
+                "name": name,
+                "weight": selected.detach().to(device="cpu", copy=True).contiguous(),
+                "source_vocab_size": int(selected.shape[0]),
+            },
+            "engine_full_param",
+        )
+
+    raise ValueError(
+        "Unable to locate actor input embedding weight (embed_tokens.weight)"
+    )
+
+
 class DraftWeightPublishMixin:
     """Mixin for external actor-rollout workers that publish SPECO draft weights."""
 
@@ -1590,6 +1766,12 @@ class DraftWeightPublishMixin:
                 reason,
             )
         return payload
+
+    @register(dispatch_mode=getattr(Dispatch, "ONE_TO_ALL", None))
+    def get_actor_embedding_weight(self, keep_model_on_device: bool = False):
+        return export_actor_embedding_weight(
+            self, keep_model_on_device=keep_model_on_device
+        )
 
     @register(dispatch_mode=getattr(Dispatch, "ONE_TO_ALL", None))
     def get_actor_lm_head_export_capability(self):
