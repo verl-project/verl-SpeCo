@@ -15,6 +15,8 @@ TURN_TRACES: contextvars.ContextVar[list[dict] | None] = contextvars.ContextVar(
 
 def snapshot_verify_step(scheduler, scheduled, output):
     """Read CPU counts before Scheduler mutates generated tokens or frees requests."""
+    verified = getattr(output, "num_verified_tokens_per_req", None)  # vLLM 0.35
+    invalid = getattr(scheduled, "num_invalid_spec_tokens", None)
     snapshots = []
     for rid in scheduled.num_scheduled_tokens:
         request = scheduler.requests.get(rid)
@@ -26,9 +28,12 @@ def snapshot_verify_step(scheduler, scheduled, output):
         generated = (
             len(output.sampled_token_ids[index]) if output.sampled_token_ids else 0
         )
-        drafts = len(scheduled.scheduled_spec_decode_tokens.get(rid, ()))
-        if scheduled.num_invalid_spec_tokens:
-            drafts -= scheduled.num_invalid_spec_tokens.get(rid, 0)
+        if verified:
+            drafts = verified[index]
+        else:
+            drafts = len(scheduled.scheduled_spec_decode_tokens.get(rid, ()))
+            if invalid:
+                drafts -= invalid.get(rid, 0)
         snapshots.append(
             (rid, request, len(request._output_token_ids), drafts, generated)
         )
