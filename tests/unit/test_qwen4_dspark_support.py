@@ -260,6 +260,30 @@ def test_qwen3_5_and_gemma3_multimodal_final_norm_regression_guard() -> None:
     )
 
 
+def _hide_qwen4_from_config_mapping(monkeypatch) -> None:
+    """Simulate older Transformers builds that do not register qwen4_moe."""
+    from transformers.models.auto import configuration_auto
+
+    base_mapping = configuration_auto.CONFIG_MAPPING
+    hidden = {"qwen4_moe", "qwen4_moe_text"}
+
+    class _FilteredConfigMapping:
+        def __contains__(self, key: object) -> bool:
+            if isinstance(key, str) and key.lower() in hidden:
+                return False
+            return key in base_mapping
+
+        def __getitem__(self, key: str):
+            if isinstance(key, str) and key.lower() in hidden:
+                raise KeyError(key)
+            return base_mapping[key]
+
+        def __getattr__(self, name: str):
+            return getattr(base_mapping, name)
+
+    monkeypatch.setattr(configuration_auto, "CONFIG_MAPPING", _FilteredConfigMapping())
+
+
 def test_qwen4_40_layer_standalone_and_oldlogprob_layer_ids_and_replay(
     tmp_path, monkeypatch
 ) -> None:
@@ -305,6 +329,8 @@ def test_qwen4_40_layer_standalone_and_oldlogprob_layer_ids_and_replay(
 
     # Simulate an older Transformers build that does not know qwen4_moe.
     import transformers
+
+    _hide_qwen4_from_config_mapping(monkeypatch)
 
     def _refuse(*args, **kwargs):
         raise ValueError("Unrecognized model_type 'qwen4_moe'")
@@ -367,6 +393,8 @@ def test_qwen4_fallback_config_geometry_and_bounded_rotary_init(
         json.dumps(_qwen4_35b_config_dict()), encoding="utf-8"
     )
 
+    _hide_qwen4_from_config_mapping(monkeypatch)
+
     def _refuse(*args, **kwargs):
         raise ValueError("Unrecognized model_type 'qwen4_moe'")
 
@@ -418,7 +446,6 @@ def test_qwen4_dspark_backend_e2e_no_final_norm_training_and_export(
     safetensors_torch = pytest.importorskip("safetensors.torch")
     import transformers
 
-    from verl_speco.backends import dflash_trainer_backend
     from verl_speco.backends.dspark_trainer_backend import DSparkTrainerBackend
     from verl_speco.integration.vllm_runtime import _validate_vllm_dflash_drafter_config
     from verl_speco.models.dspark import DSparkConfig, DSparkDraftModel
@@ -474,7 +501,8 @@ def test_qwen4_dspark_backend_e2e_no_final_norm_training_and_export(
     )
 
     # Ensure build_model runs on CPU and survives Transformers without qwen4_moe.
-    monkeypatch.setattr(dflash_trainer_backend, "device_name", "cpu")
+    monkeypatch.setattr("verl.utils.device.get_device_name", lambda: "cpu")
+    _hide_qwen4_from_config_mapping(monkeypatch)
 
     def _refuse(*args, **kwargs):
         raise ValueError("Unrecognized model_type 'qwen4_moe'")
@@ -1919,7 +1947,6 @@ def test_non_qwen4_standard_final_norm_backends_regression(
     pytest.importorskip("omegaconf")
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
-    from verl_speco.backends import dflash_trainer_backend
     from verl_speco.backends.dflash_trainer_backend import DFlashTrainerBackend
     from verl_speco.backends.dspark_trainer_backend import DSparkTrainerBackend
     from verl_speco.backends.eagle3_trainer_backend import Eagle3TrainerBackend
@@ -1956,7 +1983,7 @@ def test_non_qwen4_standard_final_norm_backends_regression(
     assert target_uses_final_norm(target_dir) is True
     assert target_aux_hidden_state_mode(target_dir) == "block_output"
 
-    monkeypatch.setattr(dflash_trainer_backend, "device_name", "cpu")
+    monkeypatch.setattr("verl.utils.device.get_device_name", lambda: "cpu")
     probe_h = torch.randn(2, 6, hidden_size, dtype=torch.bfloat16) * 2.0
     expected_normed = target_model.model.norm.to(torch.bfloat16)(probe_h)
 
