@@ -716,6 +716,8 @@ for the launch commands and runtime requirements.
 
 For DSpine, use the [four-device Qwen3-8B cookbook](cookbook/dspine-standalone.md) to capture features from a frozen target, train and resume with DDP, and export a BF16 drafter for serving.
 
+For long-sequence DFlash and DFlash2 training, see [loss recomputation](loss_recompute.md) to reduce the memory retained by the vocabulary loss.
+
 verl-SpeCo supports standalone DSpark and DFlash2 draft-model training from a finite
 verl-style prompt Parquet or prompt/response JSONL/Parquet file. For prompt-only
 rows, a producer asks the target vLLM service to generate the response while

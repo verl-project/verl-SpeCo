@@ -458,6 +458,23 @@ actor_rollout_ref:
         # Rows per chunk when computing DFlash/DSpark LK terms (bounds [rows, vocab]
         # fp32 temporaries; 0 disables chunking). Chunks are recomputed in backward.
         lk_chunk_size: 1024
+        # SpecForge-style loss execution. When enabled, chunk the vocabulary
+        # projection and retained loss intermediates, then replay each chunk
+        # during backward. A single chunk is never replayed; zero disables
+        # splitting. This bounds loss-phase memory for long sequences.
+        loss_recompute: false
+        loss_chunk_size: 0
+        # The replay frame has fixed overhead. For the measured Qwen3-8B
+        # vocabulary/head (151936 BF16), 1792 flattened rows is the crossover;
+        # lower this only after validating another model's memory ratio.
+        loss_recompute_min_rows: 1792
+        # Optional gate floor on the retained [rows, vocab] loss footprint
+        # (rows * vocab * (logit_dtype_size + 4), counting linear-output logits
+        # + fp32 log-softmax; this is not a peak-memory budget). 0 keeps the
+        # row-count-only gate above; set it to skip replay for small
+        # vocabularies where the row threshold alone would trigger a latency-only
+        # regression.
+        loss_recompute_min_bytes: 0
         eagle3_ce_loss_alpha: 1.0
         eagle3_lk_loss_alpha: 0.0
         # alpha: -log acceptance; adaptive_hybrid: lambda * KL + (1-lambda) * TV.
