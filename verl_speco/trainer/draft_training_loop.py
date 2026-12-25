@@ -88,6 +88,7 @@ from verl_speco.trainer.standalone_resume import (
     validate_standalone_loader_config,
 )
 from verl_speco.trainer.standalone_retry import retry_io
+from verl_speco.utils.futures import result_with_timeout
 from verl_speco.trainer.standalone_tracking import (
     StandaloneTokenWindow,
     _build_standalone_tracking,
@@ -3039,8 +3040,11 @@ def _save_standalone_checkpoint(
     future = save_async(int(step))
     if future is not None and wait:
         try:
-            future.result(
-                timeout=getattr(trainer, "_standalone_checkpoint_timeout", None)
+            result_with_timeout(
+                future,
+                getattr(trainer, "_standalone_checkpoint_timeout", None),
+                "Standalone checkpoint save did not finish within the configured "
+                "timeout",
             )
         finally:
             if future.done():
