@@ -228,6 +228,7 @@ def test_vllm_lilicorr_rejects_invalid_final_merge(
 def test_online_eagle3_checks_final_norm_config(
     tmp_path, monkeypatch, entry, source, field, enabled
 ):
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "0.22.0")
     original, other = tmp_path / "original", tmp_path / "other"
     original.mkdir()
     other.mkdir()
@@ -268,6 +269,63 @@ def test_online_eagle3_checks_final_norm_config(
     (other / "config.json").unlink()
     with pytest.raises(ValueError, match="config.json"):
         configure()
+
+
+@pytest.mark.parametrize(
+    "config,version,unsupported",
+    [
+        ({}, None, None),
+        ({"norm_output": True}, "0.18.0", "norm_output"),
+        ({"norm_output": True, "norm_before_fc": True}, "0.18.0", "norm_output"),
+        ({"norm_output": True}, "0.22.0rc1", "norm_output"),
+        ({"norm_output": True}, "0.22.0+local", None),
+        ({"norm_output": True}, None, "norm_output"),
+        ({"norm_output": True}, "unknown", "norm_output"),
+        ({"norm_before_fc": True}, "0.18.0", None),
+        ({"eagle_config": {"norm_before_fc": True}}, "0.21.0", "norm_before_fc"),
+        ({"eagle_config": {"norm_before_fc": True}}, "0.22.0", None),
+        ({"norm_before_fc": True, "eagle_config": {"norm_before_fc": False}}, "0.21.0", "norm_before_fc"),
+        ({"norm_before_fc": True, "eagle_config": {"norm_before_fc": True}}, "0.18.0", None),
+    ],
+)
+def test_online_eagle3_vllm_norm_support(tmp_path, monkeypatch, config, version, unsupported):
+    from importlib import metadata
+
+    def installed(name):
+        assert name == "vllm"
+        if version is None:
+            raise metadata.PackageNotFoundError(name)
+        return version
+
+    monkeypatch.setattr(metadata, "version", installed)
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    drafter = _drafter(model_path=str(tmp_path))
+    spec = {"model": str(tmp_path)}
+    with pytest.raises(ValueError, match=unsupported) if unsupported else nullcontext():
+        vllm_runtime._validate_final_eagle3_norm(drafter, spec)
+    drafter["training"]["mode"] = "offline"
+    vllm_runtime._validate_final_eagle3_norm(drafter, spec)
+
+
+def test_online_eagle3_new_draft_and_missing_config(tmp_path):
+    path = tmp_path / "draft"
+    drafter = _drafter(model_path=str(path))
+    spec = {"model": str(path)}
+    vllm_runtime._validate_final_eagle3_norm(drafter, spec)
+    path.mkdir()
+    with pytest.raises(ValueError, match="config.json"):
+        vllm_runtime._validate_final_eagle3_norm(drafter, spec)
+
+
+def test_online_eagle3_vllm_checks_representation_of_final_checkpoint(tmp_path, monkeypatch):
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "0.18.0")
+    original, final = tmp_path / "original", tmp_path / "final"
+    original.mkdir()
+    final.mkdir()
+    (original / "config.json").write_text('{"norm_before_fc": true}', encoding="utf-8")
+    (final / "config.json").write_text('{"eagle_config": {"norm_before_fc": true}}', encoding="utf-8")
+    with pytest.raises(ValueError, match="norm_before_fc"):
+        vllm_runtime._validate_final_eagle3_norm(_drafter(model_path=str(original)), {"model": str(final)})
 
 
 def test_vllm_speculative_config_maps_eagle3_contract() -> None:

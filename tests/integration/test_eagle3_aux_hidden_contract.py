@@ -819,3 +819,90 @@ def test_eagle3_prediction_state_matches_head_and_next_input(post_norm):
             draft.compute_logits(result["last_hidden_states"], hidden_is_post_norm=post_norm),
             result["logits"][-1],
         )
+
+
+@pytest.mark.parametrize("engine", ["reference", "vllm", "sglang"])
+@pytest.mark.parametrize("before_fc", [False, True])
+@pytest.mark.parametrize("post_norm", [False, True])
+def test_eagle3_two_step_rollout_parity(tmp_path, engine, before_fc, post_norm):
+    """Share the attention kernel, but let each engine project and carry its own state."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.auto import AutoDraftModelConfig
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3, prepare_decoder_attention_mask
+
+    if engine != "reference":
+        from importlib import import_module, metadata
+
+        from packaging.version import Version
+
+        try:
+            installed = Version(metadata.version(engine))
+        except metadata.PackageNotFoundError:
+            pytest.skip(f"{engine} is not installed")
+        if engine == "vllm":
+            module = "vllm.model_executor.models.llama_eagle3"
+            minimum = "0.22.0" if before_fc or post_norm else "0.18.0"
+        else:
+            module = "sglang.srt.models.llama_eagle3"
+            minimum = "0.5.17" if before_fc else ("0.5.12" if post_norm else "0.5.10")
+        if installed < Version(minimum):
+            pytest.skip(f"requires {engine}>={minimum} for this normalization policy")
+        runtime = import_module(module)
+
+    config = AutoDraftModelConfig._config_mapping["LlamaForCausalLMEagle3"].from_dict(
+        _minimal_eagle3_config(norm_output=post_norm, eagle_config={"norm_before_fc": before_fc})
+    )
+    with torch.no_grad(), torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(13)
+        trainer = LlamaForCausalLMEagle3(config).eval()
+        trainer.norm.weight.copy_(torch.linspace(0.5, 1.5, config.hidden_size))
+        trainer.save_pretrained(tmp_path)
+        rollout = LlamaForCausalLMEagle3.from_pretrained(tmp_path).eval()
+        rollout.reset_rope_buffers(dtype=torch.float32)
+        assert rollout.norm_output == post_norm and rollout.norm_before_fc == before_fc
+        ids = torch.tensor([[1, 2, 3, 4]])
+        aux = torch.randn(1, 4, 12)
+        inputs = []
+        trainer.midlayer.hidden_norm.register_forward_pre_hook(lambda _, args: inputs.append(args[0].clone()))
+        result = trainer(input_ids=ids, hidden_states=aux, loss_mask=torch.ones_like(ids).float(), ttt_length=2)
+        expected_states = [inputs[1], result["last_hidden_states"]]
+
+        positions = torch.arange(ids.size(1)).unsqueeze(0)
+        mask = prepare_decoder_attention_mask(torch.ones_like(ids, dtype=torch.bool), ids.size(), aux, 0)
+        cache = [[], []]
+
+        def layer(positions, embeds, hidden_states, *args, **kwargs):
+            raw = rollout.backbone(embeds, hidden_states, cache, mask, positions, use_cache=False)
+            return raw, torch.zeros_like(raw)
+
+        def norm(hidden, residual):
+            raw = hidden + residual
+            return rollout.norm(raw), raw
+
+        model = SimpleNamespace(
+            layers=[layer], midlayer=layer, norm=norm, norm_output=post_norm, is_mrope_enabled=False,
+            use_aux_hidden_state=True, norm_before_fc=before_fc, input_norm=rollout.input_norm,
+            fc_norm=None, fc=rollout.fc,
+        )
+        state = aux
+        if engine == "vllm":
+            state = runtime.Eagle3LlamaForCausalLM.combine_hidden_states(SimpleNamespace(model=model), aux)
+        elif engine == "reference":
+            state = rollout.fc(rollout.input_norm(aux) if before_fc else aux)
+
+        for step in range(2):
+            embeds = rollout.embed_input_ids(ids)
+            if engine == "sglang":
+                batch = SimpleNamespace(spec_info=SimpleNamespace(hidden_states=state))
+                features, (state,) = runtime.LlamaModel.forward(model, ids, positions, batch, embeds)
+            elif engine == "vllm":
+                features, state = runtime.LlamaModel.forward(model, ids, positions, state, embeds)
+            else:
+                raw, _ = layer(positions, embeds, state)
+                features = rollout.norm(raw)
+                state = features if post_norm else raw
+            valid = ids != 0
+            torch.testing.assert_close(rollout.lm_head(features)[valid], result["logits"][step][valid])
+            torch.testing.assert_close(state[valid], expected_states[step][valid])
+            ids = rollout._shift_right(ids)

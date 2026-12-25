@@ -14,8 +14,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -53,6 +55,36 @@ from verl_speco.integration.sglang_runtime import (
 )
 def test_interval_gate(step, interval, expected) -> None:
     assert speco_step_matches_interval(step, interval) is expected
+
+
+@pytest.mark.parametrize(
+    "config,version,unsupported",
+    [
+        ({}, "0.5.10", None),
+        ({"norm_output": True}, "0.5.10", "norm_output"),
+        ({"norm_output": True}, "0.5.11", "norm_output"),
+        ({"norm_output": True}, "0.5.12", None),
+        ({"norm_before_fc": True}, "0.5.10", "norm_before_fc"),
+        ({"eagle_config": {"norm_before_fc": True}}, "0.5.16", "norm_before_fc"),
+        ({"norm_before_fc": True, "norm_output": True}, "0.5.12", "norm_before_fc"),
+        ({"norm_before_fc": True, "eagle_config": {"norm_before_fc": False}}, "0.5.10", None),
+        ({"norm_before_fc": True, "norm_output": True}, "0.5.17", None),
+    ],
+)
+def test_online_eagle3_sglang_norm_support(tmp_path, monkeypatch, config, version, unsupported):
+    monkeypatch.setattr("importlib.metadata.version", lambda name: {"sglang": version}[name])
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    drafter = {
+        "enable": True,
+        "enable_drafter_training": True,
+        "model_path": str(tmp_path),
+        "speculative_algorithm": "EAGLE3",
+    }
+    fields = {"speculative_draft_model_path"}
+    with pytest.raises(ValueError, match=unsupported) if unsupported else nullcontext():
+        sglang_runtime._server_args_overrides_from_drafter(drafter, fields)
+    drafter["enable_drafter_training"] = False
+    sglang_runtime._server_args_overrides_from_drafter(drafter, fields)
 
 
 def test_hidden_state_request_flags_are_independent() -> None:

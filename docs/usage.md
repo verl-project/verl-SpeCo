@@ -1,6 +1,6 @@
 # verl-SpeCo Usage Guide
 
-Last updated: 12/21/2026
+Last updated: 12/25/2026
 
 Use the version and runtime guidance below to install SpeCo and run online co-training or standalone drafter training. For the project overview and architecture, see the [README](../README.md).
 
@@ -162,6 +162,30 @@ drafter backend you use.
 | DSpark | GPU: [main](https://github.com/vllm-project/vllm/tree/main)<br>NPU: [`58d3918`](https://github.com/vllm-project/vllm/tree/58d3918e3ea0a544ffedadad2ba84559e9c51d8f) | NPU: [`6af9257`](https://github.com/vllm-project/vllm-ascend/tree/6af9257e449ca139ccd228f0d71ca7d2c09909c9)<br>NPU (MRV2): [`27a9476`](https://github.com/vllm-project/vllm-ascend/tree/27a94764b5ead50ed3e42ab52a257c2173032750) | [`76e06fe`](https://github.com/sgl-project/sglang/tree/76e06febab732d28a61b75a61b7835284568cdfb) (adapter-tested; GPU rollout unverified) |
 | Domino | DFlash-compatible runtime with Domino projector support | Runtime-specific | Runtime-specific |
 | P-EAGLE | Not wired | Not wired | Not wired |
+
+For **online EAGLE3 training**, the draft checkpoint can require a newer
+engine. The Llama EAGLE3 rollout model must use the same input projection
+and the same state between predictions as the trainer, even when both load
+the same checkpoint.
+
+| Checkpoint setting | vLLM | vLLM-Ascend (with matching vLLM) | SGLang |
+| --- | --- | --- | --- |
+| Effective `norm_before_fc=true` matching the top-level flag | 0.18.0 | 0.18.0 | 0.5.17 |
+| Nested `eagle_config.norm_before_fc=true` with a false or missing top-level flag | 0.22.0 | 0.22.1rc1 | 0.5.17 |
+| Nested `false` overriding top-level `true` | 0.22.0 | 0.22.1rc1 | 0.5.10 |
+| `norm_output=true` | 0.22.0 | 0.22.1rc1 | 0.5.12 |
+
+The nested input flag takes precedence. Older vLLM reads only the top-level
+flag, so a nested `false` can also require an upgrade. Older SGLang skips
+input normalization entirely. With `norm_output=true`, prediction two uses
+the **post-norm** state from prediction one. Comparing only the first
+logits cannot detect a pre-norm handoff.
+
+SpeCo checks the installed engine version against the final local draft
+`config.json`. vLLM-Ascend uses vLLM's EAGLE3 model, so the check reads
+the **vLLM core** version. Pair [vLLM-Ascend 0.22.1rc1](https://github.com/vllm-project/vllm-ascend/blob/v0.22.1rc1/README.md#L89) with vLLM 0.22.1
+or use the stable 0.23.0 pair or later for both features. Standalone
+training does not require a rollout engine.
 
 For vLLM DFlash, the drafter checkpoint must use the DFlash draft model config
 expected by the runtime.

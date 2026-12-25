@@ -15,7 +15,11 @@
 
 import json
 from collections.abc import Mapping
+from importlib import metadata
 from pathlib import Path
+from typing import Literal
+
+from packaging.version import InvalidVersion, Version
 
 
 def norm_flag(value, name: str) -> bool:
@@ -41,7 +45,7 @@ def eagle3_norm_before_fc(config) -> bool:
     return norm_flag(value, "norm_before_fc")
 
 
-def checkpoint_norms(model_path, algorithm: str) -> dict[str, bool]:
+def _checkpoint_config(model_path) -> dict:
     """Read only config.json, without constructing the model or loading weights."""
     path = Path(model_path) / "config.json"
     try:
@@ -50,6 +54,14 @@ def checkpoint_norms(model_path, algorithm: str) -> dict[str, bool]:
         raise ValueError(f"Cannot verify draft normalization in {path}: {exc}") from exc
     if not isinstance(config, dict):
         raise ValueError(f"Expected a JSON object in {path}")
+    return config
+
+
+def checkpoint_norms(model_path, algorithm: str) -> dict[str, bool]:
+    return _config_norms(_checkpoint_config(model_path), algorithm)
+
+
+def _config_norms(config: dict, algorithm: str) -> dict[str, bool]:
     flags = {
         f"{algorithm.lower()}_norm_output": norm_flag(
             config.get("norm_output"), "norm_output"
@@ -58,6 +70,69 @@ def checkpoint_norms(model_path, algorithm: str) -> dict[str, bool]:
     if algorithm == "EAGLE3":
         flags["eagle3_norm_before_fc"] = eagle3_norm_before_fc(config)
     return flags
+
+
+def _require_engine_version(engine: str, minimum: str, feature: str) -> None:
+    requirement = f"Online EAGLE3 {feature} requires {engine}>={minimum}"
+    try:
+        installed = Version(metadata.version(engine))
+    except (metadata.PackageNotFoundError, InvalidVersion) as exc:
+        raise ValueError(
+            f"{requirement}. Cannot determine the installed version."
+        ) from exc
+    if installed < Version(minimum):
+        raise ValueError(
+            f"{requirement}, found {installed}. Upgrade the rollout engine or use a compatible checkpoint."
+        )
+
+
+def validate_online_eagle3_norm(
+    drafter: Mapping, engine: Literal["vllm", "sglang"], model_path
+) -> None:
+    """Validate the checkpoint the engine will actually read, even without an override."""
+    training = drafter.get("training") or {}
+    if not drafter.get("enable_drafter_training") or training.get("mode") == "offline":
+        return
+    original = drafter.get("model_path")
+    # Only a new draft built from the target lacks a checkpoint. Never skip
+    # an existing directory with a missing or unreadable config.json.
+    if (
+        original == model_path
+        and (not model_path or not Path(model_path).exists())
+        and not training.get("eagle3_norm_output")
+        and not training.get("eagle3_norm_before_fc")
+    ):
+        return
+    if not original or not model_path:
+        raise ValueError(
+            "Online EAGLE3 requires both drafter.model_path and speculative_config.model"
+        )
+
+    config = _checkpoint_config(model_path)
+    flags = _config_norms(config, "EAGLE3")
+    if original != model_path:
+        for key, value in checkpoint_norms(original, "EAGLE3").items():
+            if flags[key] != value:
+                raise ValueError(
+                    f"Online EAGLE3 {key} differs between drafter.model_path "
+                    f"({value}) and final speculative_config.model ({flags[key]}). "
+                    "Remove the model override or use a matching draft checkpoint."
+                )
+
+    before_fc = flags["eagle3_norm_before_fc"]
+    if engine == "vllm":
+        # vLLM-Ascend also uses vLLM's Eagle3LlamaForCausalLM. Before 0.22
+        # it reads only the flat flag, including when a nested false overrides true.
+        if before_fc != norm_flag(config.get("norm_before_fc"), "norm_before_fc"):
+            _require_engine_version(engine, "0.22.0", "eagle_config.norm_before_fc")
+        elif flags["eagle3_norm_output"]:
+            _require_engine_version(engine, "0.22.0", "norm_output")
+        elif before_fc:
+            _require_engine_version(engine, "0.18.0", "norm_before_fc")
+    elif before_fc:
+        _require_engine_version(engine, "0.5.17", "norm_before_fc")
+    elif flags["eagle3_norm_output"]:
+        _require_engine_version(engine, "0.5.12", "norm_output")
 
 
 def resolve_draft_norm(training, name: str, checkpoint_value) -> bool:
