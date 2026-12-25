@@ -51,13 +51,79 @@ from verl_speco.producer.target_config import (
     resolve_strict_local_num_hidden_layers,
     target_uses_final_norm,
 )
-from verl_speco.trainer.feature_store import DraftFeatureSample, DraftReplaySample
+from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
+from verl_speco.trainer.feature_store import (
+    DraftFeatureSample,
+    DraftReplaySample,
+    validate_dspine_dtypes,
+)
 
 logger = logging.getLogger(__name__)
 
 
 class HiddenStateAlignmentError(ValueError):
     """The returned hidden states cannot cover the requested training sample."""
+
+
+def dspine_target_fingerprint(model_path):
+    """Hash the saved config identically in the capture and training environments."""
+    path = Path(model_path) / "config.json"
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
+def _dspine_target_files(root):
+    from verl_speco.models.dspine.checkpoint import _checkpoint_shards
+
+    shards = _checkpoint_shards(root)
+    files = []
+    for path in (root / "config.json", *sorted(shards)):
+        info = path.stat()
+        signature = (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+        files.append((path, sorted(shards.get(path) or ()), signature))
+    return files
+
+
+def dspine_local_target_identity(model_path):
+    """Only share a digest for the same files on the same running kernel."""
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return None
+    if not boot:
+        return None
+    layout = [
+        (path.name, names, signature)
+        for path, names, signature in _dspine_target_files(Path(model_path))
+    ]
+    # This transient key never enters a checkpoint or a feature record.
+    return hashlib.sha256(json.dumps([boot, layout]).encode()).hexdigest()
+
+
+def dspine_target_content_sha256(model_path: str | os.PathLike[str]) -> str:
+    """Bind a local HF checkpoint to its config, tensor mapping and shard bytes.
+
+    Names in the index are part of the layout. Absolute cache paths and HF
+    snapshot symlink destinations are not. Run once at startup, never per row.
+    """
+    from verl_speco.trainer.standalone_resume import _file_sha256
+
+    root = Path(model_path)
+    files = _dspine_target_files(root)
+    manifest = [
+        (path.name, names, _file_sha256(path.resolve(strict=True)))
+        for path, names, _ in files
+    ]
+    if files != _dspine_target_files(root):
+        raise ValueError("DSpine target changed while fingerprinting")
+    return hashlib.sha256(
+        json.dumps(manifest, separators=(",", ":")).encode()
+    ).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -81,6 +147,8 @@ class FeatureContract:
     # Standalone-only vLLM output_hidden_states indices. None preserves the
     # legacy/cotrain behavior of interpreting target_layer_ids directly.
     vllm_aux_hidden_state_layer_ids: list[int] | None = None
+    target_config_sha256: str | None = None
+    target_model_cache_sha256: str | None = None
 
 
 @dataclass
@@ -506,6 +574,12 @@ def feature_from_vllm_payload(
         raise ValueError(
             "vLLM hidden-states payload must contain token_ids and hidden_states"
         )
+    algorithm = str(feature_config.algorithm).strip().upper()
+    if algorithm == "DSPINE":
+        try:
+            validate_dspine_dtypes(token_ids, [hidden])
+        except ValueError as exc:
+            raise HiddenStateAlignmentError(str(exc)) from exc
     feature_positions = request.feature_positions.detach().cpu().long()
     if int(feature_positions.numel()) <= 0:
         raise ValueError("vLLM feature positions must not be empty")
@@ -533,11 +607,11 @@ def feature_from_vllm_payload(
             "vLLM hidden_states contain NaN/Inf; refusing to train on them"
         )
 
-    algorithm = str(feature_config.algorithm).strip().upper()
     if algorithm not in {
         "EAGLE3",
         "DFLASH",
         "DFLASH2",
+        "DSPINE",
         "DSPARK",
         "DSV4_DSPARK",
         "LILICORR",
@@ -607,6 +681,12 @@ def feature_from_vllm_payload(
     required_layers = len(vllm_aux_layer_ids) + (
         1 if include_final and not final_reused_from_aux else 0
     )
+    # The connector returns unnamed layers. An extra one could be mistaken
+    # for the final residual and silently change DSpine's teacher distribution.
+    if algorithm == "DSPINE" and hidden.size(1) != required_layers:
+        raise HiddenStateAlignmentError(
+            f"DSpine capture returned {hidden.size(1)} layers, expected {required_layers}"
+        )
     if int(hidden.size(1)) < required_layers:
         raise HiddenStateAlignmentError(
             "vLLM hidden_states layer count is too small: "
@@ -697,14 +777,28 @@ def feature_from_vllm_payload(
         output_hidden = aux_hidden
     selected_input_ids = request.input_ids.index_select(0, feature_positions).long()
     selected_loss_mask = request.loss_mask.index_select(0, feature_positions).float()
-    draft_position_ids = request.draft_position_ids.detach().cpu().long()
-    if filtered:
-        draft_position_ids = draft_position_ids[keep_mask]
+    if algorithm == "DSPINE":
+        # DSpine aligns the next-token labels inside its block objective.
+        draft_position_ids = (
+            request.position_ids.detach().cpu().long()[feature_positions]
+        )
+    else:
+        draft_position_ids = request.draft_position_ids.detach().cpu().long()
+        if filtered:
+            draft_position_ids = draft_position_ids[keep_mask]
 
     source_metadata = getattr(request, "source_metadata", None)
     if source_metadata is None:
         source_metadata = getattr(request, "metadata", {})
     metadata = dict(source_metadata or {})
+    if algorithm == "DSPINE":
+        # Never let replay inputs supply the capture-side target identity.
+        metadata.pop("target_model_cache_sha256", None)
+        metadata.pop("target_config_sha256", None)
+        if feature_config.target_model_cache_sha256 is not None:
+            metadata["target_model_cache_sha256"] = (
+                feature_config.target_model_cache_sha256
+            )
     feature_start = int(feature_positions[0].item())
     feature_end = int(feature_positions[-1].item()) + 1
     metadata.update(
@@ -713,6 +807,11 @@ def feature_from_vllm_payload(
             "target_model_path": feature_config.target_model_id,
             "target_revision": feature_config.target_model_revision,
             "target_config_fingerprint": feature_config.target_config_fingerprint,
+            **(
+                {"target_config_sha256": feature_config.target_config_sha256}
+                if feature_config.target_config_sha256
+                else {}
+            ),
             "tokenizer_fingerprint": feature_config.tokenizer_fingerprint,
             "target_layer_ids": [
                 int(layer_id) for layer_id in feature_config.target_layer_ids
@@ -806,6 +905,7 @@ class TargetFeatureReplayer:
         if self.algorithm not in {
             "EAGLE3",
             "DFLASH",
+            "DSPINE",
             "DSPARK",
             "DSV4_DSPARK",
             "LILICORR",
@@ -873,6 +973,10 @@ class TargetFeatureReplayer:
                 "Token replay could not resolve target auxiliary layer ids"
             )
         self.target_layer_ids = [int(layer_id) for layer_id in layer_ids]
+        self.vllm_aux_layer_ids = None
+        if self.algorithm == "DSPINE":
+            _, outputs = normalize_standalone_layer_ids(self.algorithm, layer_ids, None)
+            self.vllm_aux_layer_ids = list(outputs)
         self.hidden_layout = resolve_drafter_hidden_states_layout(
             self.algorithm, self.training_cfg
         )
@@ -888,6 +992,33 @@ class TargetFeatureReplayer:
             self.target_config.to_dict(), sort_keys=True, default=str
         ).encode()
         self.target_config_fingerprint = hashlib.sha256(config_json).hexdigest()
+        self.target_config_sha256 = (
+            dspine_target_fingerprint(self.model_path)
+            if self.algorithm == "DSPINE"
+            else None
+        )
+
+        self.target_model_cache_sha256 = None
+        if self.algorithm == "DSPINE":
+            verify_cache = self.training_cfg.get(
+                "target_model_cache_content_identity", False
+            )
+            if type(verify_cache) is not bool:
+                raise ValueError(
+                    "target_model_cache_content_identity must be a boolean"
+                )
+            if verify_cache:
+                from verl_speco.trainer.standalone_resume import (
+                    model_cache_content_sha256,
+                )
+
+                self.target_model_cache_sha256 = model_cache_content_sha256(
+                    self.model_path
+                )
+            else:
+                self.target_model_cache_sha256 = dspine_target_content_sha256(
+                    self.model_path
+                )
 
         self.cache: BoundedReplayCache | None = None
         self._cache_lock = threading.Lock()
@@ -1053,6 +1184,8 @@ class TargetFeatureReplayer:
             "use_logits": self.use_logits,
             "logits_topk": self.logits_topk,
         }
+        if self.algorithm == "DSPINE" and self.target_model_cache_sha256 is not None:
+            contract["target_model_cache_sha256"] = self.target_model_cache_sha256
         if self.backend == "vllm_file" and self.hidden_layout.endswith("_plus_last"):
             # Old cache entries contain pre-norm final hidden; never reuse them.
             contract["vllm_last_hidden_state_norm"] = "target_final_norm_v1"
@@ -1493,12 +1626,17 @@ class TargetFeatureReplayer:
         )
         if expected_prompt_ids != prompt_ids:
             raise ValueError("prompt_ids do not match replay feature window")
+        algorithm = getattr(self, "algorithm", sample.algorithm)
         return feature_from_vllm_payload(
             payload,
             sample,
             FeatureContract(
-                algorithm=getattr(self, "algorithm", sample.algorithm),
+                algorithm=algorithm,
                 target_layer_ids=list(self.target_layer_ids),
+                vllm_aux_hidden_state_layer_ids=getattr(
+                    self, "vllm_aux_layer_ids", None
+                ),
+                require_full_alignment=algorithm == "DSPINE",
                 hidden_states_layout=self.hidden_layout,
                 dtype=self.dtype,
                 target_model_id=self.model_path,
@@ -1508,6 +1646,10 @@ class TargetFeatureReplayer:
                 ),
                 use_logits=self.use_logits,
                 target_config_fingerprint=self.target_config_fingerprint,
+                target_config_sha256=getattr(self, "target_config_sha256", None),
+                target_model_cache_sha256=getattr(
+                    self, "target_model_cache_sha256", None
+                ),
                 source=source,
                 target_num_hidden_layers=getattr(
                     self, "target_num_hidden_layers", None

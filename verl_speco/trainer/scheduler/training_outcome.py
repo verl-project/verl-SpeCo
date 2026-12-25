@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+import math
 from typing import Any, cast
 
 from verl_speco.trainer.scheduler.drafter_runtime_state import (
@@ -34,8 +35,6 @@ def _metric_float(value: object) -> float | None:
 
 def _forward_residency_metrics(results: list[dict[str, object]]) -> dict[str, float]:
     """Maximum host span per stage; individual maxima need not share a rank."""
-    import math
-
     metrics: dict[str, float] = {}
     for result in results:
         for key, raw_value in result.items():
@@ -84,6 +83,13 @@ _OPD_METRIC_PASSTHROUGH_SUFFIXES = frozenset(
 )
 
 
+def _block_metric_float(key: str, raw_value: object) -> float | None:
+    value = _metric_float(raw_value)
+    if key.startswith("dspine/") and value is not None and not math.isfinite(value):
+        return None
+    return value
+
+
 def _forward_block_metrics(
     results: list[dict[str, object]],
 ) -> dict[str, float]:
@@ -117,7 +123,7 @@ def _forward_block_metrics(
                 }
             ):
                 continue
-            value = _metric_float(raw_value)
+            value = _block_metric_float(key, raw_value)
             if value is not None:
                 collected.setdefault(key, []).append(value)
     return {key: sum(values) / len(values) for key, values in collected.items()}
@@ -500,9 +506,20 @@ class TrainingOutcome:
                 "lilicorr_supervised_tokens",
             )
         }
+        block_drafter_quality_metric_keys.update(
+            {
+                "dspine/loss",
+                "dspine/base_loss",
+                "dspine/alignment_loss",
+                "dspine/refinement_loss",
+                "dspine/top1_acc",
+                "dspine/top5_acc",
+                "dspine/mean_acceptance_length",
+            }
+        )
         block_drafter_position_metric_prefixes = tuple(
             f"{prefix}/{metric_name}/"
-            for prefix in ("dflash", "dspark", "eagle3", "lilicorr")
+            for prefix in ("dflash", "dspark", "eagle3", "lilicorr", "dspine")
             for metric_name in ("accuracy_per_position", "loss_per_position")
         )
         for result in normalized_results:
@@ -516,7 +533,7 @@ class TrainingOutcome:
             values = [
                 value
                 for result in normalized_results
-                if (value := _metric_float(result.get(key))) is not None
+                if (value := _block_metric_float(key, result.get(key))) is not None
             ]
             if values:
                 metrics[key] = sum(values) / len(values)
