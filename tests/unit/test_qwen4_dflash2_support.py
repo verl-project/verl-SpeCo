@@ -262,6 +262,30 @@ def test_qwen4_dflash2_cold_start_runtime_config_rewrite(tmp_path) -> None:
     assert _normalize_dflash2_runtime_aliases(exported) is False
 
 
+def _hide_qwen4_from_config_mapping(monkeypatch) -> None:
+    """Simulate older Transformers builds that do not register qwen4_moe."""
+    from transformers.models.auto import configuration_auto
+
+    base_mapping = configuration_auto.CONFIG_MAPPING
+    hidden = {"qwen4_moe", "qwen4_moe_text"}
+
+    class _FilteredConfigMapping:
+        def __contains__(self, key: object) -> bool:
+            if isinstance(key, str) and key.lower() in hidden:
+                return False
+            return key in base_mapping
+
+        def __getitem__(self, key: str):
+            if isinstance(key, str) and key.lower() in hidden:
+                raise KeyError(key)
+            return base_mapping[key]
+
+        def __getattr__(self, name: str):
+            return getattr(base_mapping, name)
+
+    monkeypatch.setattr(configuration_auto, "CONFIG_MAPPING", _FilteredConfigMapping())
+
+
 def test_qwen4_dflash2_fallback_config_geometry_and_bounded_rotary_init(
     tmp_path, monkeypatch
 ) -> None:
@@ -276,6 +300,8 @@ def test_qwen4_dflash2_fallback_config_geometry_and_bounded_rotary_init(
     (target_dir / "config.json").write_text(
         json.dumps(_qwen4_35b_config_dict()), encoding="utf-8"
     )
+
+    _hide_qwen4_from_config_mapping(monkeypatch)
 
     def _refuse(*args, **kwargs):
         raise ValueError("Unrecognized model_type 'qwen4_moe'")
@@ -374,7 +400,6 @@ def test_qwen4_dflash2_backend_e2e_no_final_norm_training_mixed_dtype_and_export
     transformers = pytest.importorskip("transformers")
     pytest.importorskip("omegaconf")
 
-    from verl_speco.backends import dflash_trainer_backend
     from verl_speco.backends.dflash2_trainer_backend import (
         DFlash2TrainerBackend,
         DFlash2TrainingModel,
@@ -435,7 +460,8 @@ def test_qwen4_dflash2_backend_e2e_no_final_norm_training_mixed_dtype_and_export
         encoding="utf-8",
     )
 
-    monkeypatch.setattr(dflash_trainer_backend, "device_name", "cpu")
+    monkeypatch.setattr("verl.utils.device.get_device_name", lambda: "cpu")
+    _hide_qwen4_from_config_mapping(monkeypatch)
 
     def _refuse(*args, **kwargs):
         raise ValueError("Unrecognized model_type 'qwen4_moe'")
@@ -1887,12 +1913,11 @@ def test_dflash2_build_model_three_state_verifier_norm_and_snapshot_precedence(
     pytest.importorskip("transformers")
     pytest.importorskip("omegaconf")
 
-    from verl_speco.backends import dflash_trainer_backend
     from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainerBackend
     from verl_speco.models.dflash2 import DFlash2DraftModel
 
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "empty_hf_cache"))
-    monkeypatch.setattr(dflash_trainer_backend, "device_name", "cpu")
+    monkeypatch.setattr("verl.utils.device.get_device_name", lambda: "cpu")
     monkeypatch.setattr(DFlash2DraftModel, "load_embedding", lambda self, path: None)
     monkeypatch.setattr(
         DFlash2TrainerBackend,
