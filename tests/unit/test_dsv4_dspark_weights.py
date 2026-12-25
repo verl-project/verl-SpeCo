@@ -1551,6 +1551,49 @@ def test_dsv4_load_draft_state_dict_merges_non_mtp_indexes(tmp_path):
     torch.testing.assert_close(state["fc.weight"], fc)
 
 
+def test_dsv4_load_draft_state_dict_non_mtp_index_filters_unassigned_shard(
+    tmp_path,
+):
+    _require_backend_stack()
+    from verl_speco.backends.dsv4_dspark_trainer_backend import (
+        DSV4DSparkTrainerBackend,
+    )
+
+    backend = DSV4DSparkTrainerBackend.__new__(DSV4DSparkTrainerBackend)
+    embed = torch.ones(8, 4)
+    fc = torch.full((4, 6), 2.0)
+    stale_fc = torch.full((4, 6), 9.0)
+    hidden_norm = torch.arange(6, dtype=torch.float32)
+    safetensors_torch.save_file(
+        {"embed_tokens.weight": embed, "fc.weight": fc},
+        str(tmp_path / "a.safetensors"),
+    )
+    safetensors_torch.save_file(
+        {"hidden_norm.weight": hidden_norm, "fc.weight": stale_fc},
+        str(tmp_path / "b.safetensors"),
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "embed_tokens.weight": "a.safetensors",
+                    "fc.weight": "a.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "quant_model_weights.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"hidden_norm.weight": "b.safetensors"}}),
+        encoding="utf-8",
+    )
+
+    state = backend._load_draft_state_dict(str(tmp_path))
+
+    assert set(state) == {"embed_tokens.weight", "fc.weight", "hidden_norm.weight"}
+    torch.testing.assert_close(state["fc.weight"], fc)
+
+
 def test_load_released_draft_ignores_unindexed_fp8_scale_candidate(tmp_path):
     model = _tiny_dsv4_model()
     expert_shape = tuple(model.layers[0].ffn.experts.w1.shape[1:])

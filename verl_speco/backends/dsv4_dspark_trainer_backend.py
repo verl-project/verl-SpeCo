@@ -263,9 +263,14 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 )
             merged_state_dict: dict = {}
             for shard_file in sorted(set(index_keys.values())):
-                merged_state_dict.update(
-                    self._load_state_file(os.path.join(model_path, shard_file))
-                )
+                shard_name = os.path.normpath(shard_file)
+                loaded = self._load_state_file(os.path.join(model_path, shard_file))
+                for key, tensor in loaded.items():
+                    assigned = index_keys.get(key)
+                    if assigned is not None and assigned != shard_name:
+                        # Ignore shadowed duplicate copies in unassigned shards.
+                        continue
+                    merged_state_dict[key] = tensor
             return merged_state_dict
 
         state_dict: dict = {}
@@ -721,6 +726,60 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             dsv4_hc_eps=float(training_cfg.get("dsv4_dspark_backbone_hc_eps", 1e-6)),
         )
 
+    def _confidence_head_policy(self, drafter_config, training_cfg):
+        """Return (checkpoint declares head, training requests head)."""
+        source_cfg = getattr(drafter_config, "_source_checkpoint_config", None) or {}
+        enable_value = source_cfg.get("enable_confidence_head")
+        if enable_value is not None:
+            checkpoint_declares_head = bool(enable_value)
+        else:
+            checkpoint_declares_head = (
+                float(source_cfg.get("confidence_head_alpha") or 0.0) > 0
+            )
+        training_requests_head = (
+            float(training_cfg.get("dsv4_dspark_confidence_head_alpha", 0.0) or 0.0) > 0
+            or float(training_cfg.get("dsv4_dspark_confidence_loss_alpha", 0.0) or 0.0)
+            > 0
+        )
+        return checkpoint_declares_head, training_requests_head
+
+    def _validate_non_mtp_state_coverage(
+        self, draft_model, normalized_state, drafter_config, training_cfg
+    ):
+        checkpoint_declares_head, training_requests_head = self._confidence_head_policy(
+            drafter_config, training_cfg
+        )
+        allow_fresh_confidence = training_requests_head and not checkpoint_declares_head
+        missing = []
+        mismatched = []
+        for name, tensor in draft_model.state_dict().items():
+            if name == "embed_tokens.weight":
+                # The target embedding is loaded separately after draft loading.
+                continue
+            if (
+                name.startswith("confidence_head.")
+                and allow_fresh_confidence
+                and name not in normalized_state
+            ):
+                continue
+            if name not in normalized_state:
+                missing.append(name)
+                continue
+            if tuple(normalized_state[name].shape) != tuple(tensor.shape):
+                mismatched.append(
+                    (name, tuple(normalized_state[name].shape), tuple(tensor.shape))
+                )
+        if missing or mismatched:
+            details = []
+            if missing:
+                details.append(f"missing={missing[:5]}")
+            if mismatched:
+                details.append(f"mismatched={mismatched[:5]}")
+            raise ValueError(
+                "DSV4 DSpark non-mtp checkpoint did not populate all model "
+                "parameters; refusing incomplete load: " + "; ".join(details)
+            )
+
     def build_model(self):
         target_model_path = self.config.model.path
         spec_model_path = self.config.rollout.drafter.model_path
@@ -825,28 +884,8 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                     ep_rank=ep_rank,
                     experts_per_rank=experts_per_rank,
                 )
-                source_cfg = (
-                    getattr(drafter_config, "_source_checkpoint_config", None) or {}
-                )
-                if "enable_confidence_head" in source_cfg:
-                    checkpoint_declares_confidence_head = bool(
-                        source_cfg.get("enable_confidence_head")
-                    )
-                else:
-                    checkpoint_declares_confidence_head = (
-                        float(source_cfg.get("confidence_head_alpha") or 0.0) > 0
-                    )
-                training_requests_head = (
-                    float(
-                        training_cfg.get("dsv4_dspark_confidence_head_alpha", 0.0)
-                        or 0.0
-                    )
-                    > 0
-                    or float(
-                        training_cfg.get("dsv4_dspark_confidence_loss_alpha", 0.0)
-                        or 0.0
-                    )
-                    > 0
+                checkpoint_declares_confidence_head, training_requests_head = (
+                    self._confidence_head_policy(drafter_config, training_cfg)
                 )
                 if (
                     getattr(draft_model, "confidence_head", None) is not None
@@ -873,12 +912,16 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             else:
                 # Non-mtp (DFlash-style) checkpoint: this path needs the actual
                 # tensors, so load them here rather than relying on the metadata.
+                normalized_state = self._normalize_draft_state_dict(
+                    self._load_draft_state_dict(spec_model_path)
+                )
+                self._validate_non_mtp_state_coverage(
+                    draft_model, normalized_state, drafter_config, training_cfg
+                )
                 self._load_draft_checkpoint(
                     draft_model,
                     spec_model_path,
-                    normalized_state=self._normalize_draft_state_dict(
-                        self._load_draft_state_dict(spec_model_path)
-                    ),
+                    normalized_state=normalized_state,
                 )
         else:
             # Every path into this branch constructs a randomly initialized

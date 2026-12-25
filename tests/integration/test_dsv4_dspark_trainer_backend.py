@@ -1920,7 +1920,16 @@ def test_dsv4_temporary_rng_seed_falls_back_to_single_device(monkeypatch):
     assert fake.restored is fake.state
 
 
-def test_dsv4_released_build_rejects_declared_but_missing_confidence_head(tmp_path):
+@pytest.mark.parametrize(
+    "declaration",
+    (
+        {"enable_confidence_head": True},
+        {"enable_confidence_head": None, "confidence_head_alpha": 1.0},
+    ),
+)
+def test_dsv4_released_build_rejects_declared_but_missing_confidence_head(
+    tmp_path, declaration
+):
     from safetensors.torch import save_file
 
     base_config = _tiny_dsv4_config()
@@ -1930,7 +1939,7 @@ def test_dsv4_released_build_rejects_declared_but_missing_confidence_head(tmp_pa
         {
             "architectures": ["DSV4DSparkDraftModel"],
             "model_type": "dsv4_dspark",
-            "enable_confidence_head": True,
+            **declaration,
         }
     )
     (tmp_path / "config.json").write_text(json.dumps(config_dict), encoding="utf-8")
@@ -1948,3 +1957,101 @@ def test_dsv4_released_build_rejects_declared_but_missing_confidence_head(tmp_pa
 
     with pytest.raises(ValueError, match="declares a confidence head"):
         backend.build_model()
+
+
+def test_dsv4_non_mtp_build_rejects_incomplete_checkpoint(tmp_path):
+    from safetensors.torch import save_file
+
+    base_config = _tiny_dsv4_config()
+    base_model = DSV4DSparkDraftModel(base_config)
+    state = {
+        key: tensor.detach().clone() for key, tensor in base_model.state_dict().items()
+    }
+    state.pop("layers.0.attn.attn_sink")
+    config_dict = base_config.to_dict()
+    config_dict.update(
+        {
+            "architectures": ["DSV4DSparkDraftModel"],
+            "model_type": "dsv4_dspark",
+        }
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config_dict), encoding="utf-8")
+    save_file(state, str(tmp_path / "a.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "a.safetensors" for key in state}}),
+        encoding="utf-8",
+    )
+    backend = _backend(_fallback_training_cfg())
+    backend.config.rollout.drafter.model_path = str(tmp_path)
+    backend.config.model.path = str(tmp_path)
+    backend._get_target_hf_config = _target_hf_config
+    backend._build_target_lm_head = lambda *args, **kwargs: None
+
+    with pytest.raises(ValueError, match="non-mtp checkpoint did not populate"):
+        backend.build_model()
+
+
+def test_dsv4_non_mtp_build_rejects_declared_missing_confidence_head(tmp_path):
+    from safetensors.torch import save_file
+
+    base_config = _tiny_dsv4_config()
+    base_model = DSV4DSparkDraftModel(base_config)
+    state = {
+        key: tensor.detach().clone() for key, tensor in base_model.state_dict().items()
+    }
+    config_dict = base_config.to_dict()
+    config_dict.update(
+        {
+            "architectures": ["DSV4DSparkDraftModel"],
+            "model_type": "dsv4_dspark",
+            "enable_confidence_head": True,
+        }
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config_dict), encoding="utf-8")
+    save_file(state, str(tmp_path / "a.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "a.safetensors" for key in state}}),
+        encoding="utf-8",
+    )
+    backend = _backend(_fallback_training_cfg())
+    backend.config.rollout.drafter.model_path = str(tmp_path)
+    backend.config.model.path = str(tmp_path)
+    backend._get_target_hf_config = _target_hf_config
+    backend._build_target_lm_head = lambda *args, **kwargs: None
+
+    with pytest.raises(ValueError, match="non-mtp checkpoint did not populate"):
+        backend.build_model()
+
+
+def test_dsv4_non_mtp_build_allows_explicit_fresh_confidence_head(tmp_path):
+    from safetensors.torch import save_file
+
+    base_config = _tiny_dsv4_config()
+    base_model = DSV4DSparkDraftModel(base_config)
+    state = {
+        key: tensor.detach().clone() for key, tensor in base_model.state_dict().items()
+    }
+    config_dict = base_config.to_dict()
+    config_dict.update(
+        {
+            "architectures": ["DSV4DSparkDraftModel"],
+            "model_type": "dsv4_dspark",
+        }
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config_dict), encoding="utf-8")
+    save_file(state, str(tmp_path / "a.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "a.safetensors" for key in state}}),
+        encoding="utf-8",
+    )
+    training = dict(_fallback_training_cfg())
+    training["dsv4_dspark_confidence_head_alpha"] = 0.3
+    backend = _backend(training)
+    backend.config.rollout.drafter.model_path = str(tmp_path)
+    backend.config.model.path = str(tmp_path)
+    backend._get_target_hf_config = _target_hf_config
+    backend._build_target_lm_head = lambda *args, **kwargs: None
+
+    model, _ = backend.build_model()
+
+    assert model.draft_model.confidence_head is not None
