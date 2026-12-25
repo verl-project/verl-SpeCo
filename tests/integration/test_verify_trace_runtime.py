@@ -115,3 +115,39 @@ def test_env_config_parsing_cached_until_raw_value_changes(monkeypatch):
     monkeypatch.setenv(runtime.SPECO_DRAFTER_CONFIG_ENV, '{invalid')
     with pytest.raises(RuntimeError, match="Invalid"):
         runtime._load_env_drafter_config()
+
+
+def test_finish_serving_trace_allow_missing_only_skips_absent_trace():
+    from verl_speco.integration.verify_trace import finish_serving_trace
+
+    output = SimpleNamespace(extra_fields={}, token_ids=[21], stop_reason="length")
+    with pytest.raises(ValueError, match="trace missing"):
+        finish_serving_trace(output, [11, 12], 0, 0)
+    finish_serving_trace(output, [11, 12], 0, 0, allow_missing=True)
+    assert TRACE_KEY not in output.extra_fields
+    output.extra_fields[TRACE_KEY] = {
+        "layout": "dspark",
+        "num_spec_tokens": 2,
+        "response_length": 2,
+    }
+    with pytest.raises(ValueError, match="response length differ"):
+        finish_serving_trace(output, [11, 12], 0, 0, allow_missing=True)
+
+
+def test_env_rollout_feedback_propagates_rar_trace_optional(monkeypatch):
+    runtime._parse_env_drafter_config.cache_clear()
+    runtime._ENV_ROLLOUT_FEEDBACK = (None, None)
+    config = {
+        "training": {
+            "rollout_feedback": {
+                "mode": "rar",
+                "capture": True,
+                "missing_trace_policy": "uniform",
+            }
+        }
+    }
+    monkeypatch.setenv(runtime.SPECO_DRAFTER_CONFIG_ENV, json.dumps(config))
+    feedback = runtime._env_rollout_feedback()
+    assert feedback.mode == "rar"
+    assert feedback.capture and feedback.trace_optional
+    runtime._ENV_ROLLOUT_FEEDBACK = (None, None)

@@ -64,6 +64,7 @@ from verl_speco.integration.oldlogprob_layer_ids import (
 )
 
 from verl_speco.integration.verify_trace import TRACE_KEY
+from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -924,11 +925,10 @@ class DrafterBaseTrainer:
             self.training_group_world_size > 1
             and self.ulysses_sequence_parallel_size > 1
         )
-        if self.use_ulysses_sp and training_cfg.get("drafter_opd", {}).get(
-            "enable", False
-        ):
+        feedback = resolve_rollout_feedback_config(training_cfg)
+        if self.use_ulysses_sp and feedback.uses_verify_trace:
             raise ValueError(
-                "Draft-OPD does not support Ulysses sequence parallelism > 1"
+                f"{feedback.label} does not support Ulysses sequence parallelism > 1"
             )
         setattr(self.backend, "use_ulysses_sp", self.use_ulysses_sp)
         self.use_native_dp_sp = (
@@ -1576,6 +1576,30 @@ class DrafterBaseTrainer:
             metrics[f"{prefix}/confidence_pred_mean"] = (
                 sums.get(f"{prefix}/confidence_pred_mean_sum", 0.0) / confidence_tokens
             )
+        rar_total_key = f"{prefix}/rar/anchor_total"
+        if rar_total_key in sums:
+            rar_total = sums.get(rar_total_key, 0.0)
+            from_trace = sums.get(f"{prefix}/rar/anchors_from_trace", 0.0)
+            rejected = sums.get(f"{prefix}/rar/trace_rejected", 0.0)
+            visible = sums.get(f"{prefix}/rar/trace_visible_sum", 0.0)
+            metrics[f"{prefix}/rar/anchor_total"] = rar_total / steps
+            metrics[f"{prefix}/rar/anchors_from_trace"] = from_trace / steps
+            metrics[f"{prefix}/rar/anchors_random"] = (
+                sums.get(f"{prefix}/rar/anchors_random", 0.0) / steps
+            )
+            metrics[f"{prefix}/rar/trace_rejected"] = rejected / steps
+            metrics[f"{prefix}/rar/first_label_dropped"] = (
+                sums.get(f"{prefix}/rar/first_label_dropped", 0.0) / steps
+            )
+            metrics[f"{prefix}/rar/missing_rows"] = (
+                sums.get(f"{prefix}/rar/missing_rows", 0.0) / steps
+            )
+            metrics[f"{prefix}/rar/skipped_rows"] = (
+                sums.get(f"{prefix}/rar/skipped_rows", 0.0) / steps
+            )
+            if from_trace > 0:
+                metrics[f"{prefix}/rar/mean_visible"] = visible / from_trace
+                metrics[f"{prefix}/rar/reject_fraction"] = rejected / from_trace
         for key in (
             f"{prefix}/valid_token_count",
             f"{prefix}/weighted_token_count",
@@ -1744,6 +1768,15 @@ class DrafterBaseTrainer:
             "masked_rows": f"{prefix}/masked_rows",
             "sampled_vocab_size": f"{prefix}/sampled_vocab_size",
             "loss_mode_id": f"{prefix}/loss_mode_id",
+            # Rollout Anchor Replay (RAR).
+            "rar_anchor_total": f"{prefix}/rar/anchor_total",
+            "rar_anchors_from_trace": f"{prefix}/rar/anchors_from_trace",
+            "rar_anchors_random": f"{prefix}/rar/anchors_random",
+            "rar_trace_rejected": f"{prefix}/rar/trace_rejected",
+            "rar_first_label_dropped": f"{prefix}/rar/first_label_dropped",
+            "rar_trace_visible_sum": f"{prefix}/rar/trace_visible_sum",
+            "rar_missing_rows": f"{prefix}/rar/missing_rows",
+            "rar_skipped_rows": f"{prefix}/rar/skipped_rows",
             # LiLiCorr candidate-lattice head.
             "lilicorr_ce_sum": f"{prefix}/lilicorr_ce_sum",
             "lilicorr_ce_total": f"{prefix}/lilicorr_ce_total",
@@ -5316,20 +5349,27 @@ class DrafterBaseTrainer:
 
                 if cpu_prompts is None:
                     raise ValueError(
-                        "Draft-OPD collection requires prompt token coordinates"
+                        "rollout_feedback collection requires prompt token coordinates"
                     )
                 data_item[TRACE_KEY] = align_trace_to_prompt(
                     data_item[TRACE_KEY], cpu_prompts[i].numel()
                 )
-                if batch.get("response_mask") is None:
+            feedback = resolve_rollout_feedback_config(
+                self.config.rollout.drafter.training
+            )
+            if feedback.uses_verify_trace:
+                if batch.get("response_mask") is not None:
+                    response_mask = (
+                        batch["response_mask"][i].detach().cpu().float()[:response_len]
+                    )
+                    full_loss_mask[prompt_len : prompt_len + response_len] = (
+                        response_mask
+                    )
+                    data_item["loss_mask"] = full_loss_mask[feature_start:feature_end]
+                elif feedback.overrides_loss_mask:
                     raise ValueError(
                         "Draft-OPD collection requires the agent response_mask"
                     )
-                response_mask = (
-                    batch["response_mask"][i].detach().cpu().float()[:response_len]
-                )
-                full_loss_mask[prompt_len : prompt_len + response_len] = response_mask
-                data_item["loss_mask"] = full_loss_mask[feature_start:feature_end]
             if shifted_block_labels:
                 if not 0 <= feature_start < feature_end < input_seq_length:
                     raise ValueError(
@@ -6500,7 +6540,7 @@ class DrafterBaseTrainer:
         trailing_label_rows = 0
         packing_enabled = self._packing_enabled()
         if packing_enabled and "opd_trace" in preprocessed_lists:
-            raise ValueError("Draft-OPD currently requires packing=false")
+            raise ValueError("Draft-OPD/RAR currently require packing=false")
 
         # Build training chunks inside each sample before packing. EAGLE3-style
         # models use next-token chunks, while DFlash keeps same-position blocks
@@ -7592,13 +7632,11 @@ class DrafterBaseTrainer:
         from verl_speco.integration.verify_trace import TRACE_KEY, trace_staleness
 
         from verl_speco.trainer.speco_ray_trainer import _get_nested
+        from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
 
         target = max(0, int(self.current_rl_step) - 1)
-        opd = (
-            _get_nested(
-                self.config, ("rollout", "drafter", "training", "drafter_opd"), {}
-            )
-            or {}
+        feedback = resolve_rollout_feedback_config(
+            _get_nested(self.config, ("rollout", "drafter", "training"), {})
         )
         eligible = []
         counts = (
@@ -7614,11 +7652,18 @@ class DrafterBaseTrainer:
         for item in items:
             count("replay_candidates")
             trace = item.get(TRACE_KEY)
+            if not trace:
+                if feedback.trace_optional:
+                    eligible.append(item)
+                    count("replay_eligible")
+                    count("replay_missing_trace")
+                else:
+                    count("replay_skipped_legacy")
+                continue
             # A buffer restored from older code may lack version evidence.
             turns = trace.get("turns", [trace]) if trace else []
             if (
-                not trace
-                or "target_revision_min" not in trace
+                "target_revision_min" not in trace
                 or not turns
                 or any(
                     "drafter_revision_min" not in turn
@@ -7637,9 +7682,10 @@ class DrafterBaseTrainer:
                     f"Draft-OPD replay trace invalid at step={self.current_rl_step}, "
                     f"request_id={item.get('request_id', item.get('_speco_vllm_request_id'))}: {exc}"
                 ) from exc
-            if policy_lag <= opd.get(
-                "max_policy_staleness", 0
-            ) and drafter_lag <= opd.get("max_drafter_staleness", 0):
+            if (
+                policy_lag <= feedback.max_policy_staleness
+                and drafter_lag <= feedback.max_drafter_staleness
+            ):
                 eligible.append(item)
                 count("replay_eligible")
             else:

@@ -5428,6 +5428,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             .strip()
             .upper()
         )
+        from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
+
+        feedback = resolve_rollout_feedback_config(training_cfg)
         prefix_window = None
         prefix_rows = int(training_cfg.get("oldlogprob_prefix_context_rows", 0))
         if prefix_rows:
@@ -5444,7 +5447,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             if (
                 algorithm != "DSPARK"
                 or not training_cfg.get("dspark_response_window_sampling", False)
-                or training_cfg.get("drafter_opd", {}).get("enable", False)
+                or feedback.needs_trace
                 or training_cfg.get("use_logits", False)
                 or not 0 < prefix_rows <= DSPARK_RESPONSE_WINDOW_CONTEXT_TOKENS
                 or not 0 < block_size <= response_rows
@@ -5481,12 +5484,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         padding_skipped = 0
         non_tensor = getattr(batch, "non_tensor_batch", {}) or {}
         padding_rows = non_tensor.get("_speco_v1_is_padding", [False] * batch_size)
-        opd = training_cfg.get("drafter_opd") or {}
         lag_filters = [
             (
                 axis,
                 non_tensor[f"_speco_opd_{axis}_lag"],
-                opd.get(f"max_{axis}_staleness", 0),
+                getattr(feedback, f"max_{axis}_staleness"),
             )
             for axis in ("policy", "drafter")
             if f"_speco_opd_{axis}_lag" in non_tensor
@@ -5511,7 +5513,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 )
                 response_len = assistant.numel()
                 prefix_offsets = prefix_window.offsets(assistant, block_size)
-            elif training_cfg.get("drafter_opd", {}).get("enable", False):
+            elif feedback.overrides_loss_mask or feedback.needs_trace:
                 response_len = int(
                     attention_mask[batch_idx, prompt_width:].detach().sum().item()
                 )
@@ -6102,12 +6104,14 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 payload_bytes += _speco_ref_meta_nbytes(ref_meta)
             owner = int(owner_rank[batch_idx].item())
             prompt_mask = attention_mask[batch_idx, : prompts.size(1)].bool()
-            opd_enabled = (
-                self._speco_drafter_training_config()
-                .get("drafter_opd", {})
-                .get("enable", False)
+            from verl_speco.rollout_feedback_config import (
+                resolve_rollout_feedback_config,
             )
-            if opd_enabled:
+
+            feedback = resolve_rollout_feedback_config(
+                self._speco_drafter_training_config()
+            )
+            if feedback.overrides_loss_mask or feedback.needs_trace:
                 response_mask = attention_mask[
                     batch_idx, prompts.size(1) : prompts.size(1) + responses.size(1)
                 ].bool()
@@ -6171,26 +6175,39 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             }
             if sample_loss_mask is not None:
                 sample["speco_window_loss_mask"] = sample_loss_mask.unsqueeze(0)
-            if opd_enabled:
+            if feedback.needs_trace:
                 traces = batch.non_tensor_batch.get(TRACE_KEY)
-                if traces is None or traces[batch_idx] is None:
-                    request_id = (
-                        request_ids[batch_idx] if request_ids is not None else None
-                    )
-                    raise ValueError(
-                        "Draft-OPD verification trace missing at old-logprob collection "
-                        f"before worker dispatch: step={self.global_steps}, "
-                        f"batch_idx={batch_idx}, request_id={request_id}, "
-                        f"trace_column_present={traces is not None}. "
-                        "Check vLLM scheduler capture and agent-loop trace transport."
-                    )
-                sample[TRACE_KEY] = traces[batch_idx]
-                sample["response_mask"] = (
-                    response_mask_tensor[batch_idx][response_mask][:response_len]
-                    .detach()
-                    .cpu()
-                    .unsqueeze(0)
+                trace_row = (
+                    traces[batch_idx]
+                    if traces is not None and batch_idx < len(traces)
+                    else None
                 )
+                if trace_row is None:
+                    if not feedback.trace_optional:
+                        request_id = (
+                            request_ids[batch_idx] if request_ids is not None else None
+                        )
+                        raise ValueError(
+                            f"{feedback.label} verification trace missing at old-logprob collection "
+                            f"before worker dispatch: step={self.global_steps}, "
+                            f"batch_idx={batch_idx}, request_id={request_id}, "
+                            f"trace_column_present={traces is not None}. "
+                            "Check vLLM scheduler capture and agent-loop trace transport."
+                        )
+                    # Missing trace is allowed by missing_trace_policy; the
+                    # backend applies uniform / skip_sample.
+                else:
+                    sample[TRACE_KEY] = trace_row
+            if feedback.overrides_loss_mask or feedback.needs_trace:
+                if response_mask_tensor is not None:
+                    sample["response_mask"] = (
+                        response_mask_tensor[batch_idx][response_mask][:response_len]
+                        .detach()
+                        .cpu()
+                        .unsqueeze(0)
+                    )
+                elif feedback.overrides_loss_mask:
+                    raise ValueError("Draft-OPD requires the agent response_mask")
             if hard_sampling_enabled:
                 if isinstance(request_ids, (list, tuple)) and batch_idx < len(
                     request_ids

@@ -460,11 +460,15 @@ def score_joint_batch(
     results = []
     for i, request in enumerate(packed.requests):
         n = len(request.trunk_ids)
-        rows = torch.arange(request.response_start - 1, n - 1, device=parameter.device)
+        # CPU-offloaded FSDP parameters can be back on CPU after forward,
+        # while the readouts remain on the accelerator.
+        rows = torch.arange(
+            request.response_start - 1, n - 1, device=output.logits.device
+        )
         owned = (rows >= start) & (rows < start + width)
         labels = torch.tensor(
             request.trunk_ids[request.response_start :],
-            device=parameter.device,
+            device=output.logits.device,
             dtype=torch.long,
         )
         local_probs, local_entropy = response_scores(
@@ -488,7 +492,7 @@ def score_joint_batch(
         if flat_rows:
             flat_logz = None
             if return_target_logz:
-                row_ids = torch.tensor(flat_rows, device=parameter.device)
+                row_ids = torch.tensor(flat_rows, device=output.logits.device)
                 owned_readouts = (row_ids >= start) & (row_ids < start + width)
                 flat_logz = output.logits.new_zeros(len(flat_rows), dtype=torch.float32)
                 flat_logz[owned_readouts] = (

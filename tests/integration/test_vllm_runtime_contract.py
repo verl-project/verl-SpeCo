@@ -268,16 +268,22 @@ def test_vllm_server_restores_idle_event_config_from_server_config(monkeypatch) 
     assert _rollout_idle_event_bus_name(resolved) == "bubble-bus"
 
 
+@pytest.mark.parametrize("feedback", [
+    {"drafter_opd": {"enable": True, "capture_verify_trace": True}},
+    {"specopd": {"enable": True, "anchor_count": None}},
+    {"rollout_feedback": {"mode": "opd", "capture": True}},
+    {"rollout_feedback": {"mode": "specopd", "specopd": {"anchor_count": "auto"}}},
+])
 @pytest.mark.parametrize("has_server_config", [False, True])
 def test_vllm_server_restores_sync_opd_config_without_idle_bus(
-    monkeypatch, has_server_config
+    monkeypatch, has_server_config, feedback
 ):
     monkeypatch.delenv(vllm_runtime.SPECO_DRAFTER_CONFIG_ENV, raising=False)
     monkeypatch.delenv("VERL_SPECO_SGLANG_DRAFTER_CONFIG", raising=False)
     runtime_config = _drafter(
         training={
             "scheduler": {"execution": {"strategy": "sync"}},
-            "drafter_opd": {"enable": True, "capture_verify_trace": True},
+            **feedback,
         }
     )
     server_config = (
@@ -1618,6 +1624,45 @@ def test_opd_capacity_is_checked_before_rollout_start(
         with pytest.raises(ValueError, match="Draft-OPD.*spec_verify_tokens"):
             configure_vllm_runtime_from_config(config)
         assert bridge_calls == []
+
+
+def test_rar_startup_validation_rejects_incomplete_config(monkeypatch):
+    monkeypatch.setattr(
+        vllm_runtime, "install_upstream_vllm_runtime_bridge", lambda: True
+    )
+    monkeypatch.setattr(vllm_runtime, "_is_vllm_ascend_runtime_hint", lambda: False)
+
+    def configure(training, verify_tokens=7, algorithm="DSPARK"):
+        drafter = _drafter(
+            speculative_algorithm=algorithm,
+            rollout={"spec_verify_tokens": verify_tokens},
+            training=training,
+        )
+        return configure_vllm_runtime_from_config(
+            {
+                "trainer": {"device": "cuda"},
+                "actor_rollout_ref": {
+                    "rollout": {"name": "vllm", "drafter": drafter}
+                },
+            }
+        )
+
+    rar = {
+        "mode": "rar",
+        "anchor_planner": "trace",
+        "capture": True,
+    }
+    base = {"dspark_block_size": 7, "rollout_feedback": rar}
+    with pytest.raises(ValueError, match="Conflicting drafter_opd.enable"):
+        configure({**base, "drafter_opd": {"enable": True}})
+    with pytest.raises(ValueError, match="capture=true"):
+        configure({**base, "rollout_feedback": {**rar, "capture": False}})
+    with pytest.raises(ValueError, match="packing"):
+        configure({**base, "packing": {"enable": True}})
+    with pytest.raises(ValueError, match="spec_verify_tokens"):
+        configure(base, verify_tokens=6)
+    with pytest.raises(ValueError, match="DSPARK only"):
+        configure(base, algorithm="EAGLE3")
 
 
 def test_vllm_speculative_config_maps_dspark_to_native_gpu_contract(

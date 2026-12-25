@@ -941,7 +941,10 @@ class SpecoWorker(Worker):
                 ).float()
         else:
             loss_mask[:] = 1.0
-        if batch.get(TRACE_KEY) is not None:
+        from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
+
+        feedback = resolve_rollout_feedback_config(self.config.rollout.drafter.training)
+        if feedback.uses_verify_trace and batch.get("response_mask") is not None:
             prompt_len = batch["prompts"].numel()
             response_mask = batch["response_mask"].detach().cpu().float().reshape(-1)
             loss_mask[prompt_len : prompt_len + response_mask.numel()] = response_mask
