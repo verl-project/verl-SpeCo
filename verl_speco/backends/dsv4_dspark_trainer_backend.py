@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from copy import deepcopy
 
 import torch
@@ -35,7 +35,7 @@ from verl_speco.models.dsv4_dspark.weights import (
     map_released_key,
     scan_released_index_shards,
     select_confidence_head_stage,
-    select_single_instance_key,
+    single_instance_key_rank,
     stage_of_released_key,
 )
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
@@ -367,13 +367,16 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             # Fill in the training default only when the checkpoint config does
             # not already carry a noise token; the checkpoint's value wins.
             drafter_config.mask_token_id = int(mask_token_id_cfg)
+        checkpoint_provides_target_layer_ids = any(
+            source_cfg.get(key) is not None
+            for key in (
+                "target_layer_ids",
+                "dspark_target_layer_ids",
+                "aux_hidden_state_layer_ids",
+            )
+        )
         target_layer_ids_cfg = training_cfg.get("dsv4_dspark_target_layer_ids", None)
         checkpoint_layer_ids = getattr(drafter_config, "target_layer_ids", None)
-        # The marker is consumed here and removed so it cannot leak into
-        # serialized config exports.
-        target_layer_ids_from_training = drafter_config.__dict__.pop(
-            "_target_layer_ids_from_training", False
-        )
         if checkpoint_layer_ids is not None:
             checkpoint_layer_ids = [int(layer_id) for layer_id in checkpoint_layer_ids]
         # Legacy checkpoints may store output-index aux IDs (== target depth)
@@ -382,7 +385,7 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
         # checkpoint does not emit a spurious override warning. Never rewrite
         # target_layer_ids that came from training/fallback config: those must
         # be validated strictly by the model config gate.
-        if checkpoint_layer_ids and not target_layer_ids_from_training:
+        if checkpoint_layer_ids and checkpoint_provides_target_layer_ids:
             target_text_config = getattr(
                 target_hf_config, "text_config", target_hf_config
             )
@@ -438,8 +441,17 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             )
         if normalized_state:
             n_draft_layers = int(getattr(drafter_config, "num_hidden_layers", 3))
-            fc_key = select_single_instance_key(
-                normalized_state, "fc.weight", n_draft_layers
+            fc_key = min(
+                (
+                    key
+                    for key in normalized_state
+                    if isinstance(key, str)
+                    and map_released_key(key, n_draft_layers) == "fc.weight"
+                ),
+                key=lambda key: single_instance_key_rank(
+                    key, "fc.weight", n_draft_layers
+                ),
+                default=None,
             )
             if fc_key and fc_key in normalized_state:
                 fc_w = normalized_state[fc_key]
@@ -520,7 +532,7 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             target_layer_ids = build_target_layer_ids(
                 num_context_layers, target_num_hidden_layers
             )
-        config = DSV4DSparkConfig(
+        return DSV4DSparkConfig(
             hidden_size=hidden_size,
             intermediate_size=int(
                 getattr(target_text_config, "intermediate_size", hidden_size * 4)
@@ -620,10 +632,6 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             ),
             dsv4_hc_eps=float(training_cfg.get("dsv4_dspark_backbone_hc_eps", 1e-6)),
         )
-        # This selection was already validated/normalized as decoder IDs; the
-        # legacy checkpoint migration must not rewrite it again.
-        config._target_layer_ids_from_training = True
-        return config
 
     def build_model(self):
         target_model_path = self.config.model.path
@@ -745,16 +753,16 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                     ),
                 )
         else:
-            # Random init must be byte-identical on every rank. The EP paths
-            # never broadcast non-expert params (fully_shard runs without
-            # sync_module_states; EP+DDP all-reduces gradients only), and each
-            # rank's ambient RNG state has already diverged by build time
-            # (sampling, dataloading), so pin the RNG only for draft-model
-            # construction, then restore the caller's process/device RNG state.
-            # GroupedExperts re-seeds itself per rank for its (disjoint) expert
-            # slices.
-            init_ctx = _temporary_rng_seed(0xD5A4) if skip_loading else nullcontext()
-            with init_ctx:
+            # Every path into this branch constructs a randomly initialized
+            # draft model (not only explicit skip_loading): random init must be
+            # byte-identical on every rank. The EP paths never broadcast
+            # non-expert params (fully_shard runs without sync_module_states;
+            # EP+DDP all-reduces gradients only), and each rank's ambient RNG
+            # state has already diverged by build time (sampling, dataloading),
+            # so pin the RNG only for draft-model construction, then restore the
+            # caller's process/device RNG state. GroupedExperts re-seeds itself
+            # per rank for its (disjoint) expert slices.
+            with _temporary_rng_seed(0xD5A4):
                 draft_model = DSV4DSparkDraftModel(deepcopy(drafter_config))
         if not skip_loading and not used_released_weights:
             draft_model.load_embedding(target_model_path)

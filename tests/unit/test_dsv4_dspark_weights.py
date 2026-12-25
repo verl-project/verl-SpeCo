@@ -1425,9 +1425,13 @@ def test_load_released_draft_reads_w8a8_scale_offset_from_assigned_shards(tmp_pa
             "embed.weight": model.embed_tokens.weight.detach().clone(),
             "mtp.0.main_proj.weight": model.fc.weight.detach().clone(),
             weight_key: torch.full(expert_shape, 2, dtype=torch.int8),
-            # Stale scale/offset copies; authoritative tensors live in b/c.
+            # Stale indexed scale/offset copies; authoritative tensors live in b/c.
             scale_key: torch.full(expert_shape, 99.0, dtype=torch.float32),
             offset_key: torch.full(expert_shape, 7.0, dtype=torch.float32),
+            # Unindexed stale FP4-style scale must not hijack format detection.
+            weight_key.replace(".weight", ".scale"): torch.full(
+                (expert_shape[0], 1), 11.0, dtype=torch.float32
+            ),
         },
         str(tmp_path / "a.safetensors"),
     )
@@ -1499,3 +1503,126 @@ def test_dsv4_load_draft_state_dict_falls_back_for_non_mtp_embed_alias(tmp_path)
     assert set(state) == {"embed_tokens.weight", "fc.weight", "hidden_norm.weight"}
     torch.testing.assert_close(state["embed_tokens.weight"], embed)
     torch.testing.assert_close(state["fc.weight"], fc)
+
+
+def test_load_released_draft_ignores_unindexed_fp8_scale_candidate(tmp_path):
+    model = _tiny_dsv4_model()
+    expert_shape = tuple(model.layers[0].ffn.experts.w1.shape[1:])
+    weight_key = "mtp.0.ffn.experts.0.w1.weight"
+    unindexed_scale_key = weight_key.replace(".weight", ".scale")
+    indexed_scale_key = weight_key + "_scale"
+    safetensors_torch.save_file(
+        {
+            "embed.weight": model.embed_tokens.weight.detach().clone(),
+            "mtp.0.main_proj.weight": model.fc.weight.detach().clone(),
+            weight_key: torch.ones(expert_shape, dtype=torch.float8_e4m3fn),
+            # Not present in the index: must not shadow the indexed scale key.
+            unindexed_scale_key: torch.full(
+                (expert_shape[0], 1), 9.0, dtype=torch.float32
+            ),
+        },
+        str(tmp_path / "a.safetensors"),
+    )
+    safetensors_torch.save_file(
+        {indexed_scale_key: torch.full((expert_shape[0], 1), 4.0, dtype=torch.float32)},
+        str(tmp_path / "b.safetensors"),
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "embed.weight": "a.safetensors",
+                    "mtp.0.main_proj.weight": "a.safetensors",
+                    weight_key: "a.safetensors",
+                    indexed_scale_key: "b.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    load_released_draft(
+        model, str(tmp_path), n_draft_layers=2, target_dtype=torch.float32
+    )
+
+    torch.testing.assert_close(
+        model.layers[0].ffn.experts.w1[0], torch.full(expert_shape, 4.0)
+    )
+
+
+def test_load_released_draft_rejects_missing_indexed_scale_shard(tmp_path):
+    model = _tiny_dsv4_model()
+    expert_shape = tuple(model.layers[0].ffn.experts.w1.shape[1:])
+    weight_key = "mtp.0.ffn.experts.0.w1.weight"
+    scale_key = weight_key + "_scale"
+    safetensors_torch.save_file(
+        {
+            "embed.weight": model.embed_tokens.weight.detach().clone(),
+            "mtp.0.main_proj.weight": model.fc.weight.detach().clone(),
+            weight_key: torch.zeros(expert_shape, dtype=torch.int8),
+        },
+        str(tmp_path / "a.safetensors"),
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "embed.weight": "a.safetensors",
+                    "mtp.0.main_proj.weight": "a.safetensors",
+                    weight_key: "a.safetensors",
+                    scale_key: "missing.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="does not exist") as exc_info:
+        load_released_draft(
+            model, str(tmp_path), n_draft_layers=2, target_dtype=torch.float32
+        )
+    message = str(exc_info.value)
+    assert scale_key in message
+    assert "missing.safetensors" in message
+
+
+def test_load_released_draft_rejects_missing_indexed_offset_key(tmp_path):
+    model = _tiny_dsv4_model()
+    expert_shape = tuple(model.layers[0].ffn.experts.w1.shape[1:])
+    weight_key = "mtp.0.ffn.experts.0.w1.weight"
+    scale_key = weight_key + "_scale"
+    offset_key = weight_key + "_offset"
+    safetensors_torch.save_file(
+        {
+            "embed.weight": model.embed_tokens.weight.detach().clone(),
+            "mtp.0.main_proj.weight": model.fc.weight.detach().clone(),
+            weight_key: torch.zeros(expert_shape, dtype=torch.int8),
+            scale_key: torch.full(expert_shape, 0.5, dtype=torch.float32),
+        },
+        str(tmp_path / "a.safetensors"),
+    )
+    safetensors_torch.save_file(
+        {"unrelated": torch.zeros(1)}, str(tmp_path / "b.safetensors")
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "embed.weight": "a.safetensors",
+                    "mtp.0.main_proj.weight": "a.safetensors",
+                    weight_key: "a.safetensors",
+                    scale_key: "a.safetensors",
+                    offset_key: "b.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="lacks that tensor") as exc_info:
+        load_released_draft(
+            model, str(tmp_path), n_draft_layers=2, target_dtype=torch.float32
+        )
+    message = str(exc_info.value)
+    assert offset_key in message
+    assert "b.safetensors" in message

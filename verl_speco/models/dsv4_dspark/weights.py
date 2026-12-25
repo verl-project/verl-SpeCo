@@ -202,24 +202,6 @@ def single_instance_key_rank(key: str, mapped: str, n_draft_layers: int) -> tupl
     return (0 if stage == canonical else 1, stage, key)
 
 
-def select_single_instance_key(
-    keys, mapped_target: str, n_draft_layers: int
-) -> str | None:
-    """Select the authoritative released key for a single-instance model key."""
-    candidates = [
-        key
-        for key in keys
-        if isinstance(key, str)
-        and map_released_key(key, n_draft_layers) == mapped_target
-    ]
-    if not candidates:
-        return None
-    return min(
-        candidates,
-        key=lambda key: single_instance_key_rank(key, mapped_target, n_draft_layers),
-    )
-
-
 def select_confidence_head_stage(keys, n_draft_layers: int) -> int | None:
     """Select the single stage for confidence-head metadata and weights.
 
@@ -485,33 +467,49 @@ def load_released_draft(
             f = stack.enter_context(safe_open(shard_path, framework="pt"))
             shard_keys = list(f.keys())
             shard_key_set = set(shard_keys)
-            companion_shards: dict[str, tuple | None] = {}
+            companion_shards: dict[str, tuple] = {}
 
             def _companion_tensor(candidate: str):
                 """Read a companion tensor from its index-authoritative shard."""
-                if key_to_shard is None or candidate not in key_to_shard:
+                if key_to_shard is None:
+                    return (
+                        f.get_tensor(candidate) if candidate in shard_key_set else None
+                    )
+                if candidate not in key_to_shard:
+                    if is_released_drafter_key(candidate):
+                        # Do not fall back to an unindexed local copy: that stale
+                        # copy could shadow another indexed scale spelling.
+                        return None
                     return (
                         f.get_tensor(candidate) if candidate in shard_key_set else None
                     )
                 assigned = key_to_shard[candidate]
                 if assigned == expected_shard:
-                    return (
-                        f.get_tensor(candidate) if candidate in shard_key_set else None
-                    )
+                    if candidate not in shard_key_set:
+                        raise ValueError(
+                            f"DSV4 DSpark index assigns companion {candidate!r} "
+                            f"to shard {assigned!r}, but the shard lacks that tensor."
+                        )
+                    return f.get_tensor(candidate)
                 if assigned not in companion_shards:
                     companion_path = os.path.join(checkpoint_path, assigned)
                     if not os.path.exists(companion_path):
-                        companion_shards[assigned] = None
-                    else:
-                        handle = stack.enter_context(
-                            safe_open(companion_path, framework="pt")
+                        raise ValueError(
+                            f"DSV4 DSpark index assigns companion {candidate!r} "
+                            f"to shard {assigned!r}, but that shard does not exist "
+                            f"under {checkpoint_path}."
                         )
-                        companion_shards[assigned] = (handle, set(handle.keys()))
-                entry = companion_shards[assigned]
-                if entry is None:
-                    return None
-                handle, keys = entry
-                return handle.get_tensor(candidate) if candidate in keys else None
+                    handle = stack.enter_context(
+                        safe_open(companion_path, framework="pt")
+                    )
+                    companion_shards[assigned] = (handle, set(handle.keys()))
+                handle, keys = companion_shards[assigned]
+                if candidate not in keys:
+                    raise ValueError(
+                        f"DSV4 DSpark index assigns companion {candidate!r} "
+                        f"to shard {assigned!r}, but the shard lacks that tensor."
+                    )
+                return handle.get_tensor(candidate)
 
             for key in shard_keys:
                 if not is_released_drafter_key(key):

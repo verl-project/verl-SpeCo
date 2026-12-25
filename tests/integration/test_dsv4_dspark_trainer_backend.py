@@ -276,12 +276,19 @@ def test_dsv4_normalize_does_not_rewrite_explicit_training_target_layer_ids():
         DSV4DSparkDraftModel(normalized)
 
 
-def test_dsv4_normalize_still_migrates_legacy_checkpoint_target_layer_ids(caplog):
+@pytest.mark.parametrize(
+    "source_key",
+    ("target_layer_ids", "dspark_target_layer_ids", "aux_hidden_state_layer_ids"),
+)
+def test_dsv4_normalize_still_migrates_legacy_checkpoint_target_layer_ids(
+    caplog, source_key
+):
     import logging as _logging
 
     backend = _backend(_fallback_training_cfg())
     config = _tiny_dsv4_config()
     config.target_layer_ids = [6, 8]
+    config._source_checkpoint_config = {source_key: [6, 8]}
 
     with caplog.at_level(
         _logging.WARNING, logger="verl_speco.backends.dsv4_dspark_trainer_backend"
@@ -304,6 +311,7 @@ def test_dsv4_normalize_rejects_out_of_range_target_layer_ids_without_migration(
     backend = _backend(_fallback_training_cfg())
     config = _tiny_dsv4_config()
     config.target_layer_ids = [5, 9]  # 9 exceeds target_depth=8
+    config._source_checkpoint_config = {"target_layer_ids": [5, 9]}
 
     with caplog.at_level(
         _logging.WARNING, logger="verl_speco.backends.dsv4_dspark_trainer_backend"
@@ -328,6 +336,7 @@ def test_dsv4_normalize_migrates_checkpoint_before_override_warning(caplog):
     backend = _backend(training_cfg)
     config = _tiny_dsv4_config()
     config.target_layer_ids = [6, 8]  # legacy output IDs -> decoder [5, 7]
+    config._source_checkpoint_config = {"target_layer_ids": [6, 8]}
 
     with caplog.at_level(
         _logging.WARNING, logger="verl_speco.backends.dsv4_dspark_trainer_backend"
@@ -1438,31 +1447,36 @@ def test_dsv4_build_model_wires_ce_target_source():
     assert model.confidence_target_mode == "probabilistic"
 
 
-def test_dsv4_random_init_pins_global_seed():
-    # Regression (P1-3): with random_init every rank skips weight loading and
-    # the EP paths never broadcast non-expert params (fully_shard without
-    # sync_module_states; EP+DDP all-reduces gradients only). Without pinning
-    # the seed in build_model, each rank's diverged ambient RNG state would
-    # silently produce a different attention/norm/mHC/router/embedding.
-    def _build_with_dirty_rng():
+@pytest.mark.parametrize("skip_loading", [True, False])
+def test_dsv4_random_init_pins_global_seed(skip_loading, monkeypatch):
+    # Regression (P1-3): every path that constructs a randomly initialized
+    # draft model must be byte-identical across ranks with diverged ambient RNG
+    # states, whether explicit skip_loading or the no-checkpoint fallback path.
+    monkeypatch.setattr(DSV4DSparkDraftModel, "load_embedding", lambda self, path: None)
+
+    def _build_with_dirty_rng(seed, draws):
         backend = _backend(dict(_fallback_training_cfg()))
         backend.config.rollout.drafter.model_path = ""
         backend._get_target_hf_config = _target_hf_config
         backend._build_target_lm_head = lambda *args, **kwargs: None
-        backend._skip_weight_loading = True
-        torch.manual_seed(123)
-        torch.rand(777)  # simulate rank-specific ambient RNG consumption
+        if skip_loading:
+            backend._skip_weight_loading = True
+        torch.manual_seed(seed)
+        torch.rand(draws)  # simulate rank-specific ambient RNG consumption
         model, _ = backend.build_model()
         return model
 
-    m1, m2 = _build_with_dirty_rng(), _build_with_dirty_rng()
+    m1 = _build_with_dirty_rng(123, 777)
+    m2 = _build_with_dirty_rng(456, 13)
     state1, state2 = m1.state_dict(), m2.state_dict()
     assert set(state1) == set(state2) and state1
     for key in state1:
         torch.testing.assert_close(state1[key], state2[key], msg=key)
 
 
-def test_dsv4_random_init_restores_process_rng_state():
+@pytest.mark.parametrize("skip_loading", [True, False])
+def test_dsv4_random_init_restores_process_rng_state(skip_loading, monkeypatch):
+    monkeypatch.setattr(DSV4DSparkDraftModel, "load_embedding", lambda self, path: None)
     for seed in (123, 456):
         training = dict(_fallback_training_cfg())
         # Keep post-init target-head construction from consuming ambient RNG so
@@ -1472,7 +1486,8 @@ def test_dsv4_random_init_restores_process_rng_state():
         backend.config.rollout.drafter.model_path = ""
         backend._get_target_hf_config = _target_hf_config
         backend._build_target_lm_head = lambda *args, **kwargs: None
-        backend._skip_weight_loading = True
+        if skip_loading:
+            backend._skip_weight_loading = True
         torch.manual_seed(seed)
         torch.rand(777)
         expected_state = torch.get_rng_state()
