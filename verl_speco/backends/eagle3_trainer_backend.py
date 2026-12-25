@@ -42,6 +42,10 @@ from verl_speco.models.eagle.llama_eagle import (
     validate_eagle3_attention_backend_ttt,
 )
 from verl_speco.models.target.target_head import TargetHead
+from verl_speco.ops.eagle_soft_cross_entropy import (
+    EAGLE_SOFT_CE_BLOCK_ROWS,
+    BlockwiseSoftCrossEntropy,
+)
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 
 
@@ -357,25 +361,38 @@ def _masked_soft_cross_entropy(
     target_p: torch.Tensor,
     position_mask: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if (
+        logits.device.type == "npu"
+        and torch.is_grad_enabled()
+        and logits.requires_grad
+        and not target_p.requires_grad
+        and logits.shape == target_p.shape
+        and logits.shape[:-1] == position_mask.shape
+        and logits.is_contiguous()
+        and target_p.is_contiguous()
+        and position_mask.numel() > EAGLE_SOFT_CE_BLOCK_ROWS
+    ):
+        loss, valid = BlockwiseSoftCrossEntropy.apply(
+            logits.flatten(0, -2), target_p.flatten(0, -2), position_mask.flatten()
+        )
+        return loss.reshape_as(position_mask), valid.reshape_as(position_mask)
+
     logits = logits.float()
     target_p = target_p.float()
     finite_logits = torch.isfinite(logits).all(dim=-1)
     finite_target = torch.isfinite(target_p).all(dim=-1) & (target_p.sum(dim=-1) > 0)
     valid_position = (position_mask > 0) & finite_logits & finite_target
 
-    safe_logits = torch.where(torch.isfinite(logits), logits, torch.zeros_like(logits))
-    safe_target = torch.where(
-        torch.isfinite(target_p), target_p, torch.zeros_like(target_p)
-    )
-    safe_target = torch.where(
-        valid_position.unsqueeze(-1), safe_target, torch.zeros_like(safe_target)
-    )
+    # Invalid rows already contribute zero to the loss. Mask both inputs before
+    # log_softmax so NaN/Inf rows cannot leak into backward. A scalar fill avoids
+    # allocating a full vocabulary-sized zero tensor.
+    valid_rows = valid_position.unsqueeze(-1)
+    safe_logits = torch.where(valid_rows, logits, 0.0)
+    safe_target = torch.where(valid_rows, target_p, 0.0)
 
     log_probs = F.log_softmax(safe_logits, dim=-1)
     per_token_ploss = -(safe_target * log_probs).sum(dim=-1)
-    per_token_ploss = torch.where(
-        valid_position, per_token_ploss, torch.zeros_like(per_token_ploss)
-    )
+    per_token_ploss = torch.where(valid_position, per_token_ploss, 0.0)
     return per_token_ploss, valid_position
 
 
@@ -734,6 +751,8 @@ class Eagle3TrainerBackend:
         self.target_model: Any = None
         self.vocab_size: Optional[int] = None
         self._target_token_to_draft_index: Optional[torch.Tensor] = None
+        self._draft_vocab_is_identity: Optional[bool] = None
+        self._draft_vocab_size: Optional[int] = None
 
     @property
     def model_type(self):
@@ -857,6 +876,10 @@ class Eagle3TrainerBackend:
                 )
         self._validate_vocab_mapping(drafter_module)
         t2d = drafter_module.t2d.to(dtype=torch.bool)
+        self._draft_vocab_size = int(drafter_module.draft_vocab_size)
+        self._draft_vocab_is_identity = (
+            drafter_module.draft_vocab_size == drafter_module.vocab_size
+        )
         target_token_to_draft_index = torch.cumsum(t2d.to(dtype=torch.long), dim=0) - 1
         target_token_to_draft_index = torch.where(
             t2d,
@@ -874,11 +897,19 @@ class Eagle3TrainerBackend:
                 if device_name != "cpu"
                 else torch.device("cpu")
             )
-            self.target_model = (
-                self._build_target_model(target_model_path, target_hf_config)
-                .to(target_device)
-                .eval()
+            self.target_model = self._build_target_model(
+                target_model_path, target_hf_config
             )
+            if (
+                not self._draft_vocab_is_identity
+                and training_cfg.get("mode") == "offline"
+                and isinstance(self.target_model, TargetHead)
+                and self.target_model.fc.out_features == t2d.numel()
+                and not _last_hidden_logprob_check_enabled()
+            ):
+                # Match the original target_scores[..., t2d] column order.
+                self.target_model.restrict_vocab(t2d)
+            self.target_model = self.target_model.to(target_device).eval()
             for param in self.target_model.parameters():
                 param.requires_grad_(False)
 
@@ -1320,6 +1351,7 @@ class Eagle3TrainerBackend:
                     t2d=draft_model.t2d,
                     loss_mask=loss_mask,
                     length=length,
+                    allow_inplace=lk_loss_alpha <= 0,
                 )
             )
             if lk_loss_alpha > 0:
@@ -1689,12 +1721,15 @@ class Eagle3TrainerBackend:
             }
         return result
 
-    def _compute_target_p_padded(self, target_scores, t2d, loss_mask, length):
+    def _compute_target_p_padded(
+        self, target_scores, t2d, loss_mask, length, *, allow_inplace=False
+    ):
         with torch.no_grad():
             target_p, position_mask = self._compute_target_p(
                 target_scores=target_scores,
                 t2d=t2d,
                 loss_mask=loss_mask,
+                allow_inplace=allow_inplace,
             )
 
             assert len(target_p.shape) == 3
@@ -1727,7 +1762,10 @@ class Eagle3TrainerBackend:
         t2d = t2d.to(device=target_scores.device, dtype=torch.bool)
         if target_scores.size(-1) == t2d.numel():
             target_subset_scores = target_scores[..., t2d]
-        elif target_scores.size(-1) == int(t2d.sum().detach().item()):
+        elif (
+            self._draft_vocab_size is not None
+            and target_scores.size(-1) == self._draft_vocab_size
+        ) or target_scores.size(-1) == int(t2d.sum().detach().item()):
             target_subset_scores = target_scores
         else:
             raise ValueError(
@@ -1837,12 +1875,23 @@ class Eagle3TrainerBackend:
             )
             return target_log_probs.detach()
 
-    def _compute_target_p(self, target_scores, t2d, loss_mask):
+    def _compute_target_p(self, target_scores, t2d, loss_mask, *, allow_inplace=False):
         loss_mask = loss_mask.to(device=target_scores.device)
         t2d = t2d.to(device=target_scores.device, dtype=torch.bool)
         if target_scores.size(-1) == t2d.numel():
-            target_subset_scores = target_scores[..., t2d]
-        elif target_scores.size(-1) == int(t2d.sum().detach().item()):
+            if self._draft_vocab_is_identity is True:
+                target_subset_scores = target_scores
+            elif (
+                self._draft_vocab_is_identity is None
+                and int(t2d.sum().detach().item()) == t2d.numel()
+            ):
+                target_subset_scores = target_scores
+            else:
+                target_subset_scores = target_scores[..., t2d]
+        elif (
+            self._draft_vocab_size is not None
+            and target_scores.size(-1) == self._draft_vocab_size
+        ) or target_scores.size(-1) == int(t2d.sum().detach().item()):
             target_subset_scores = target_scores
         else:
             raise ValueError(
@@ -1856,21 +1905,30 @@ class Eagle3TrainerBackend:
         target_subset_scores = target_subset_scores.float()
         finite_scores = torch.isfinite(target_subset_scores)
         finite_floor = torch.finfo(target_subset_scores.dtype).min
-        target_subset_scores = torch.where(
-            finite_scores,
-            target_subset_scores,
-            torch.full_like(target_subset_scores, finite_floor),
-        )
-        target_subset_scores = torch.where(
-            finite_target_mask.unsqueeze(-1),
-            target_subset_scores,
-            torch.zeros_like(target_subset_scores),
-        )
+        if allow_inplace:
+            invalid_scores = ~finite_scores
+            target_subset_scores.masked_fill_(invalid_scores, finite_floor)
+            target_subset_scores.masked_fill_(~finite_target_mask.unsqueeze(-1), 0.0)
+        else:
+            target_subset_scores = torch.where(
+                finite_scores,
+                target_subset_scores,
+                torch.full_like(target_subset_scores, finite_floor),
+            )
+            target_subset_scores = torch.where(
+                finite_target_mask.unsqueeze(-1),
+                target_subset_scores,
+                torch.zeros_like(target_subset_scores),
+            )
         target_p = F.softmax(target_subset_scores, dim=-1)
-        target_p = torch.where(
-            finite_scores & finite_target_mask.unsqueeze(-1),
-            target_p,
-            torch.zeros_like(target_p),
-        )
+        if allow_inplace:
+            target_p.masked_fill_(invalid_scores, 0.0)
+            target_p.masked_fill_(~finite_target_mask.unsqueeze(-1), 0.0)
+        else:
+            target_p = torch.where(
+                finite_scores & finite_target_mask.unsqueeze(-1),
+                target_p,
+                torch.zeros_like(target_p),
+            )
         target_p = target_p.detach()
         return target_p, position_mask
