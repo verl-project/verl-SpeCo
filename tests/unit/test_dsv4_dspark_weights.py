@@ -787,7 +787,7 @@ def test_dsv4_load_draft_state_metadata_reads_only_drafter_keys(tmp_path):
     assert entry.dtype == torch.float32
 
 
-def test_dsv4_load_draft_state_metadata_tolerates_missing_shard(tmp_path):
+def test_dsv4_load_draft_state_metadata_rejects_missing_shard(tmp_path):
     _require_backend_stack()
     from verl_speco.backends.dsv4_dspark_trainer_backend import (
         DSV4DSparkTrainerBackend,
@@ -810,9 +810,8 @@ def test_dsv4_load_draft_state_metadata_tolerates_missing_shard(tmp_path):
         encoding="utf-8",
     )
 
-    meta = backend._load_draft_state_metadata(str(tmp_path))
-
-    assert "mtp.0.ffn.gate.weight" in meta
+    with pytest.raises(FileNotFoundError, match="missing shard"):
+        backend._load_draft_state_metadata(str(tmp_path))
 
 
 def test_load_released_draft_dequant_fp8_with_weight_scale_key(tmp_path):
@@ -1577,7 +1576,7 @@ def test_load_released_draft_rejects_missing_indexed_scale_shard(tmp_path):
         encoding="utf-8",
     )
 
-    with pytest.raises(ValueError, match="does not exist") as exc_info:
+    with pytest.raises(FileNotFoundError, match="missing shard") as exc_info:
         load_released_draft(
             model, str(tmp_path), n_draft_layers=2, target_dtype=torch.float32
         )
@@ -1626,3 +1625,69 @@ def test_load_released_draft_rejects_missing_indexed_offset_key(tmp_path):
     message = str(exc_info.value)
     assert offset_key in message
     assert "b.safetensors" in message
+
+
+def test_load_released_draft_rejects_missing_indexed_weight_shard(tmp_path):
+    model = _tiny_dsv4_model()
+    safetensors_torch.save_file(
+        {
+            "embed.weight": model.embed_tokens.weight.detach().clone(),
+            "mtp.0.main_proj.weight": model.fc.weight.detach().clone(),
+        },
+        str(tmp_path / "a.safetensors"),
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "embed.weight": "a.safetensors",
+                    "mtp.0.main_proj.weight": "a.safetensors",
+                    "mtp.0.ffn.gate.weight": "missing.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(FileNotFoundError, match="missing shard") as exc_info:
+        load_released_draft(
+            model, str(tmp_path), n_draft_layers=2, target_dtype=torch.float32
+        )
+    assert "missing.safetensors" in str(exc_info.value)
+
+
+def test_load_released_draft_top_level_fp8_scale_uses_index_authority(tmp_path):
+    model = _tiny_dsv4_model()
+    embed_shape = tuple(model.embed_tokens.weight.shape)
+    scale_shape = (embed_shape[0], 1)
+    safetensors_torch.save_file(
+        {
+            "embed.weight": torch.ones(embed_shape, dtype=torch.float8_e4m3fn),
+            "mtp.0.main_proj.weight": model.fc.weight.detach().clone(),
+            # Unindexed stale spelling must not shadow the indexed scale.
+            "embed.scale": torch.full(scale_shape, 9.0, dtype=torch.float32),
+        },
+        str(tmp_path / "a.safetensors"),
+    )
+    safetensors_torch.save_file(
+        {"embed.weight_scale": torch.full(scale_shape, 4.0, dtype=torch.float32)},
+        str(tmp_path / "b.safetensors"),
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "embed.weight": "a.safetensors",
+                    "mtp.0.main_proj.weight": "a.safetensors",
+                    "embed.weight_scale": "b.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    load_released_draft(
+        model, str(tmp_path), n_draft_layers=2, target_dtype=torch.float32
+    )
+
+    torch.testing.assert_close(model.embed_tokens.weight, torch.full(embed_shape, 4.0))

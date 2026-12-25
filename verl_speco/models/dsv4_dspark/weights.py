@@ -39,6 +39,16 @@ _OPTIONAL_MISSING_PREFIXES = ("confidence_head.",)
 # Never match nested keys by suffix here (e.g. ``mtp.*.embed.weight``).
 _TOP_LEVEL_EMBEDDING_KEYS = ("embed.weight", "embed_tokens.weight")
 _RELEASED_TOP_LEVEL_KEYS = (*_TOP_LEVEL_EMBEDDING_KEYS, "head.weight")
+_TOP_LEVEL_COMPANION_KEYS = frozenset(
+    candidate
+    for base in _RELEASED_TOP_LEVEL_KEYS
+    for candidate in (
+        base.replace(".weight", ".scale"),
+        base + "_scale",
+        base.replace(".weight", ".weight_scale"),
+        base + "_offset",
+    )
+)
 
 # Keys whose absence means the checkpoint is not a usable DSV4 DSpark drafter.
 # ``embed_tokens.weight`` is essential because the released-load path never
@@ -89,7 +99,9 @@ def scan_released_index_shards(
         if not isinstance(weight_map, dict):
             continue
         for key in weight_map:
-            if not isinstance(key, str) or not is_released_drafter_key(key):
+            if not isinstance(key, str) or not (
+                is_released_drafter_key(key) or key in _TOP_LEVEL_COMPANION_KEYS
+            ):
                 continue
             shard = os.path.normpath(weight_map[key])
             previous = key_to_shard.get(key)
@@ -434,6 +446,20 @@ def load_released_draft(
                 "parameters."
             )
         shards_needed = sorted(shard_names)
+        missing_shards = [
+            shard
+            for shard in shards_needed
+            if not os.path.exists(os.path.join(checkpoint_path, shard))
+        ]
+        if missing_shards:
+            missing_shard = missing_shards[0]
+            assigned_key = next(
+                key for key, shard in key_to_shard.items() if shard == missing_shard
+            )
+            raise FileNotFoundError(
+                f"DSV4 DSpark checkpoint index assigns {assigned_key!r} to missing "
+                f"shard {missing_shard!r} under {checkpoint_path}"
+            )
     else:
         st_path = os.path.join(checkpoint_path, "model.safetensors")
         if not os.path.exists(st_path):
@@ -460,7 +486,9 @@ def load_released_draft(
         """Load, auto-detect dtype, dequantize all MTP tensors from one shard."""
         shard_path = os.path.join(checkpoint_path, shard_name)
         if not os.path.exists(shard_path):
-            return {}
+            raise FileNotFoundError(
+                f"DSV4 DSpark checkpoint index references missing shard {shard_path}"
+            )
         expected_shard = os.path.normpath(shard_name)
         results = {}
         with ExitStack() as stack:
@@ -476,7 +504,10 @@ def load_released_draft(
                         f.get_tensor(candidate) if candidate in shard_key_set else None
                     )
                 if candidate not in key_to_shard:
-                    if is_released_drafter_key(candidate):
+                    if (
+                        is_released_drafter_key(candidate)
+                        or candidate in _TOP_LEVEL_COMPANION_KEYS
+                    ):
                         # Do not fall back to an unindexed local copy: that stale
                         # copy could shadow another indexed scale spelling.
                         return None

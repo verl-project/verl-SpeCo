@@ -277,13 +277,19 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             shard_name = os.path.normpath(shard)
             shard_path = os.path.join(base_dir, shard)
             if not os.path.exists(shard_path):
-                # Match load_released_draft: tolerate a listed-but-missing shard.
-                logger.warning(
-                    "DSV4 DSpark: skipping missing shard %s while reading drafter "
-                    "metadata",
-                    shard_path,
+                assigned_key = next(
+                    (
+                        key
+                        for key, assigned in (key_to_shard or {}).items()
+                        if assigned == shard_name
+                    ),
+                    None,
                 )
-                continue
+                detail = f" for key {assigned_key!r}" if assigned_key else ""
+                raise FileNotFoundError(
+                    "DSV4 DSpark checkpoint index references missing shard "
+                    f"{shard_path}{detail}"
+                )
             with safe_open(shard_path, framework="pt") as f:
                 keys = list(f.keys())
                 use_slice = hasattr(f, "get_slice")
@@ -693,12 +699,10 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             and os.path.exists(spec_model_path)
             and os.path.exists(config_path)
         ):
-            draft_model = DSV4DSparkDraftModel(deepcopy(drafter_config))
             state_keys = set(normalized_state.keys()) if normalized_state else set()
-            if any(k.startswith("mtp.") for k in state_keys):
-                from verl_speco.models.dsv4_dspark.weights import load_released_draft
-
-                n_layers = int(getattr(drafter_config, "num_hidden_layers", 3))
+            uses_released_weights = any(k.startswith("mtp.") for k in state_keys)
+            target_dtype = None
+            if uses_released_weights:
                 target_dtype_str = str(
                     training_cfg.get("dsv4_dspark_weight_dtype", "bfloat16")
                 )
@@ -721,6 +725,12 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                         f"expected one of {sorted(dtype_map)}."
                     )
                 target_dtype = dtype_map[target_dtype_str]
+            with _temporary_rng_seed(0xD5A4):
+                draft_model = DSV4DSparkDraftModel(deepcopy(drafter_config))
+            if uses_released_weights:
+                from verl_speco.models.dsv4_dspark.weights import load_released_draft
+
+                n_layers = int(getattr(drafter_config, "num_hidden_layers", 3))
                 ep_rank, experts_per_rank = self._released_load_ep_context(
                     drafter_config
                 )
@@ -857,22 +867,8 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 # as 0.5 * tv_loss_alpha so ``l1 * alpha`` reproduces the TV loss.
                 + 0.5 * float(training_cfg.get("dsv4_dspark_tv_loss_alpha", 0.0))
             ),
-            confidence_head_alpha=(
-                # Mirror the DSpark base semantics: the head EXISTS when either
-                # knob is set (``head_alpha`` builds/loads the topology via
-                # _DSV4TrainingCfgView), and the BCE loss weight is the max of
-                # the two. Passing only ``loss_alpha`` here would silently
-                # freeze a head that ``head_alpha`` built.
-                max(
-                    float(
-                        training_cfg.get("dsv4_dspark_confidence_head_alpha", 0.0)
-                        or 0.0
-                    ),
-                    float(
-                        training_cfg.get("dsv4_dspark_confidence_loss_alpha", 0.0)
-                        or 0.0
-                    ),
-                )
+            confidence_head_alpha=float(
+                training_cfg.get("dsv4_dspark_confidence_loss_alpha", 0.0) or 0.0
             ),
             l1_chunk_size=int(training_cfg.get("dsv4_dspark_l1_chunk_size", 0)),
             distribution_loss_impl=str(
@@ -906,21 +902,13 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
 
     def _preprocess_requires_target_hidden(self, training_cfg) -> bool:
         # The l1/tv/confidence losses and target-argmax CE read the final target
-        # hidden state, so aux-only feature items cannot serve them. The
-        # confidence BCE weight is max(head_alpha, loss_alpha) (mirrors the
-        # DSpark base), so either knob activates the greedy confidence target
-        # and requires target logits.
+        # hidden state, so aux-only feature items cannot serve them. As in the
+        # base DSpark backend, only confidence_loss_alpha weights the BCE term
+        # (confidence_head_alpha only enables the head topology).
         return (
             float(training_cfg.get("dsv4_dspark_l1_loss_alpha", 0.0) or 0.0) > 0
             or float(training_cfg.get("dsv4_dspark_tv_loss_alpha", 0.0) or 0.0) > 0
-            or max(
-                float(
-                    training_cfg.get("dsv4_dspark_confidence_head_alpha", 0.0) or 0.0
-                ),
-                float(
-                    training_cfg.get("dsv4_dspark_confidence_loss_alpha", 0.0) or 0.0
-                ),
-            )
+            or float(training_cfg.get("dsv4_dspark_confidence_loss_alpha", 0.0) or 0.0)
             > 0
             or str(training_cfg.get("ce_target_source", "labels") or "labels").lower()
             == "target_argmax"
