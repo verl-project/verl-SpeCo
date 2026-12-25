@@ -287,10 +287,20 @@ def _run_gloo_resume_case(tmp_path: Path, mode: str) -> dict[str, str]:
 
     script = tmp_path / "gloo_resume_driver.py"
     script.write_text(textwrap.dedent(_GLOO_RESUME_DRIVER).lstrip(), encoding="utf-8")
+    import secrets
     import socket
-    with socket.socket() as rendezvous:
-        rendezvous.bind(("127.0.0.1", 0))
-        init_file = f"tcp://127.0.0.1:{rendezvous.getsockname()[1]}"
+
+    for _ in range(100):
+        port = 20000 + secrets.randbelow(10000)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as rendezvous:
+            try:
+                rendezvous.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        break
+    else:
+        raise RuntimeError("no free non-ephemeral local TCP port available")
+    init_file = f"tcp://127.0.0.1:{port}"
     result_dir = tmp_path / "results"
     result_dir.mkdir()
     repo_root = Path(__file__).resolve().parents[2]

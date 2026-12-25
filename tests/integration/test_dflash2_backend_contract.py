@@ -80,6 +80,153 @@ def _dflash2_backend(**training_overrides):
     )
 
 
+@pytest.mark.parametrize(
+    ("source_gamma", "override_gamma", "expected_gamma"),
+    [(7.0, 4.0, 4.0), (None, None, 7.0), (5.0, None, 5.0)],
+    ids=["launcher-override", "legacy-nested-only", "top-level"],
+)
+def test_dflash2_build_model_persists_active_loss_gamma(
+    tmp_path, monkeypatch, source_gamma, override_gamma, expected_gamma
+):
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+
+    from omegaconf import OmegaConf
+
+    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainerBackend
+    from verl_speco.models.dflash2 import DFlash2DraftModel
+
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source = _tiny_dflash2_config().to_dict()
+    if source_gamma is None:
+        source.pop("loss_decay_gamma", None)
+    else:
+        source["loss_decay_gamma"] = source_gamma
+    source["dflash_config"]["loss_decay_gamma"] = 3.0
+    source["dflash_config"]["num_anchors"] = 512
+    (source_dir / "config.json").write_text(json.dumps(source), encoding="utf-8")
+    training = {"dflash2_block_size": 4, "dflash2_num_anchors": 7}
+    if override_gamma is not None:
+        training["dflash2_loss_decay_gamma"] = override_gamma
+    backend = DFlash2TrainerBackend(
+        OmegaConf.create(
+            {
+                "rollout": {
+                    "drafter": {
+                        "model_path": str(source_dir),
+                        "training": training,
+                    }
+                },
+                "model": {"path": ""},
+            }
+        ),
+        None,
+    )
+    monkeypatch.setattr(backend, "_get_target_hf_config", lambda: object())
+    monkeypatch.setattr(backend, "_normalize_dflash_config", lambda cfg, *args: cfg)
+    monkeypatch.setattr(backend, "_load_draft_state_dict", lambda path: {})
+    monkeypatch.setattr(backend, "_load_draft_checkpoint", lambda *args, **kwargs: None)
+    monkeypatch.setattr(backend, "_build_target_lm_head", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        DFlash2DraftModel, "load_embedding", lambda *args, **kwargs: None
+    )
+
+    model, drafter_config = backend.build_model()
+    output_dir = tmp_path / "export"
+    model.draft_model.save_pretrained(output_dir)
+
+    assert model.loss_decay_gamma == pytest.approx(expected_gamma)
+    assert drafter_config.loss_decay_gamma == pytest.approx(expected_gamma)
+    assert model.num_anchors == 7
+    assert drafter_config.num_anchors == 7
+    exported = json.loads((output_dir / "config.json").read_text(encoding="utf-8"))
+    assert exported.get("loss_decay_gamma", 7.0) == pytest.approx(expected_gamma)
+    assert exported["dflash_config"]["loss_decay_gamma"] == pytest.approx(
+        expected_gamma
+    )
+    assert exported["num_anchors"] == 7
+    assert exported["dflash_config"]["num_anchors"] == 7
+
+
+def test_dflash2_nested_only_num_anchors_roundtrip(tmp_path):
+    pytest.importorskip("transformers")
+    from verl_speco.models.dflash2 import DFlash2Config
+
+    source = _tiny_dflash2_config().to_dict()
+    source.pop("num_anchors", None)
+    source["dflash_config"]["num_anchors"] = 17
+    (tmp_path / "config.json").write_text(json.dumps(source), encoding="utf-8")
+
+    loaded = DFlash2Config.from_dflash2_pretrained(str(tmp_path))
+    assert loaded.num_anchors == 17
+    exported = loaded.to_dict()
+    assert exported["num_anchors"] == 17
+    assert exported["dflash_config"]["num_anchors"] == 17
+
+
+def test_dflash2_nested_null_values_are_skipped(tmp_path):
+    pytest.importorskip("transformers")
+    from verl_speco.models.dflash2 import DFlash2Config
+
+    source = _tiny_dflash2_config().to_dict()
+    for key in ("block_size", "num_anchors"):
+        source.pop(key, None)
+        source["dflash_config"].pop(key, None)
+    source["dflash_config"].update({"block_size": None, "num_anchors": None})
+    (tmp_path / "config.json").write_text(json.dumps(source), encoding="utf-8")
+
+    loaded = DFlash2Config.from_dflash2_pretrained(str(tmp_path))
+
+    assert loaded.block_size == 8
+    assert loaded.num_anchors == 512
+    exported = loaded.to_dict()
+    assert exported["block_size"] == 8
+    assert exported["num_anchors"] == 512
+
+
+def test_dflash2_nested_explicit_zero_values_are_preserved(tmp_path):
+    pytest.importorskip("transformers")
+    from verl_speco.models.dflash2 import DFlash2Config
+
+    source = _tiny_dflash2_config().to_dict()
+    source.pop("num_anchors", None)
+    source["dflash_config"].pop("num_anchors", None)
+    source["dflash_config"]["num_anchors"] = 0
+    (tmp_path / "config.json").write_text(json.dumps(source), encoding="utf-8")
+
+    loaded = DFlash2Config.from_dflash2_pretrained(str(tmp_path))
+
+    assert loaded.num_anchors == 0
+    exported = loaded.to_dict()
+    assert exported["num_anchors"] == 0
+    assert exported["dflash_config"]["num_anchors"] == 0
+
+
+def test_dflash2_direct_export_syncs_stale_eagle_aux_alias(tmp_path):
+    pytest.importorskip("transformers")
+    from verl_speco.integration.vllm_runtime import (
+        _normalize_dflash_target_layer_aliases,
+    )
+    from verl_speco.models.dflash2 import DFlash2Config
+
+    source = _tiny_dflash2_config().to_dict()
+    source["target_layer_ids"] = [5, 6]
+    source["eagle_aux_hidden_state_layer_ids"] = [1, 2]
+    source["dflash_config"]["target_layer_ids"] = [1, 3]
+    source["dflash_config"]["eagle_aux_hidden_state_layer_ids"] = [2, 4]
+    (tmp_path / "config.json").write_text(json.dumps(source), encoding="utf-8")
+
+    loaded = DFlash2Config.from_dflash2_pretrained(str(tmp_path))
+    exported = loaded.to_dict()
+
+    assert exported["target_layer_ids"] == [5, 6]
+    assert exported["eagle_aux_hidden_state_layer_ids"] == [6, 7]
+    assert exported["dflash_config"]["target_layer_ids"] == [5, 6]
+    assert exported["dflash_config"]["eagle_aux_hidden_state_layer_ids"] == [6, 7]
+    assert _normalize_dflash_target_layer_aliases(exported) is False
+
+
 def test_dflash2_model_builds_conv_and_selector() -> None:
     pytest.importorskip("torch")
     pytest.importorskip("transformers")

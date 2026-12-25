@@ -147,11 +147,19 @@ def _compare_real_gloo_worker(rank, port):
     not dist.is_available() or not dist.is_gloo_available(), reason="requires Gloo"
 )
 def test_real_two_rank_packed_gather_matches_legacy():
+    import secrets
     import socket
 
     import torch.multiprocessing as mp
 
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
+    for _ in range(100):
+        port = 20000 + secrets.randbelow(10000)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            try:
+                listener.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        break
+    else:
+        raise RuntimeError("no free non-ephemeral local TCP port available")
     mp.spawn(_compare_real_gloo_worker, args=(port,), nprocs=2, join=True)

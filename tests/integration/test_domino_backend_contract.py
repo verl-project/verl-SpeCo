@@ -21,6 +21,9 @@ validated on GPU by ``ci/domino_gpu_smoke.py``.
 
 from __future__ import annotations
 
+import json
+from types import SimpleNamespace
+
 import pytest
 
 
@@ -48,6 +51,309 @@ def _tiny_domino_config():
         rms_norm_eps=1e-6,
         max_position_embeddings=64,
     )
+
+
+def test_domino_build_model_persists_active_loss_gamma(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+
+    from omegaconf import OmegaConf
+
+    from verl_speco.backends.domino_trainer_backend import DominoTrainerBackend
+    from verl_speco.models.domino import DominoDraftModel
+
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source = _tiny_domino_config().to_dict()
+    source["loss_decay_gamma"] = 7.0
+    source["dflash_config"] = {
+        "loss_decay_gamma": 7.0,
+        "target_layer_ids": [1, 3],
+    }
+    (source_dir / "config.json").write_text(json.dumps(source), encoding="utf-8")
+    backend = DominoTrainerBackend(
+        OmegaConf.create(
+            {
+                "rollout": {
+                    "drafter": {
+                        "model_path": str(source_dir),
+                        "training": {
+                            "domino_loss_decay_gamma": 4.0,
+                            "domino_block_size": 5,
+                            "domino_num_anchors": 7,
+                        },
+                    }
+                },
+                "model": {"path": ""},
+            }
+        ),
+        None,
+    )
+    monkeypatch.setattr(backend, "_get_target_hf_config", lambda: object())
+    monkeypatch.setattr(backend, "_normalize_dflash_config", lambda cfg, *args: cfg)
+    monkeypatch.setattr(backend, "_load_draft_state_dict", lambda path: {})
+    monkeypatch.setattr(backend, "_load_draft_checkpoint", lambda *args, **kwargs: None)
+    monkeypatch.setattr(backend, "_build_target_lm_head", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        DominoDraftModel, "load_embedding", lambda *args, **kwargs: None
+    )
+
+    model, drafter_config = backend.build_model()
+    output_dir = tmp_path / "export"
+    model.draft_model.save_pretrained(output_dir)
+
+    assert model.loss_decay_gamma == pytest.approx(4.0)
+    assert drafter_config.loss_decay_gamma == pytest.approx(4.0)
+    assert model.block_size == 5
+    assert model.num_anchors == 7
+    exported = json.loads((output_dir / "config.json").read_text(encoding="utf-8"))
+    assert exported["loss_decay_gamma"] == pytest.approx(4.0)
+    assert exported["dflash_config"]["loss_decay_gamma"] == pytest.approx(4.0)
+    assert exported["dflash_config"]["block_size"] == 5
+    assert exported["dflash_config"]["num_anchors"] == 7
+    assert exported["dflash_config"]["target_layer_ids"] == [1, 3]
+
+
+def test_domino_nested_dflash_only_roundtrip_preserves_metadata(tmp_path):
+    pytest.importorskip("transformers")
+    from verl_speco.models.domino import DominoConfig
+
+    source = {
+        "model_type": "qwen3",
+        "architectures": ["DominoDraftModel"],
+        "hidden_size": 8,
+        "intermediate_size": 16,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "vocab_size": 32,
+        "dflash_config": {
+            "block_size": 8,
+            "num_anchors": 17,
+            "projector_type": "domino",
+            "emb_dim": 64,
+            "gru_hidden_dim": 128,
+            "pure_draft_prefix_len": 2,
+            "target_layer_ids": [4, 5],
+            "mask_token_id": 31,
+            "loss_decay_gamma": 3.0,
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(source), encoding="utf-8")
+
+    loaded = DominoConfig.from_domino_pretrained(str(tmp_path))
+    exported = loaded.to_dict()
+
+    for config in (exported, exported["dflash_config"]):
+        assert config["block_size"] == 8
+        assert config["num_anchors"] == 17
+        assert config["projector_type"] == "domino"
+        assert config["emb_dim"] == 64
+        assert config["gru_hidden_dim"] == 128
+        assert config["pure_draft_prefix_len"] == 2
+        assert config["target_layer_ids"] == [4, 5]
+        assert config["mask_token_id"] == 31
+        assert config["loss_decay_gamma"] == pytest.approx(3.0)
+
+
+def test_domino_nested_null_values_are_skipped(tmp_path):
+    pytest.importorskip("transformers")
+    from verl_speco.models.domino import DominoConfig
+
+    source = {
+        "model_type": "qwen3",
+        "architectures": ["DominoDraftModel"],
+        "hidden_size": 8,
+        "intermediate_size": 16,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "vocab_size": 32,
+        "dflash_config": {
+            "block_size": None,
+            "num_anchors": None,
+            "loss_decay_gamma": None,
+            "projector_type": None,
+            "emb_dim": None,
+            "gru_hidden_dim": None,
+            "pure_draft_prefix_len": None,
+            "target_layer_ids": None,
+            "mask_token_id": None,
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(source), encoding="utf-8")
+
+    loaded = DominoConfig.from_domino_pretrained(str(tmp_path))
+
+    assert loaded.block_size == 16
+    assert loaded.num_anchors == 512
+    assert loaded.loss_decay_gamma == pytest.approx(7.0)
+    assert loaded.projector_type == "domino"
+    exported = loaded.to_dict()
+    assert exported["block_size"] == 16
+    assert exported["num_anchors"] == 512
+
+
+def test_domino_nested_explicit_zero_values_are_preserved(tmp_path):
+    pytest.importorskip("transformers")
+    from verl_speco.models.domino import DominoConfig
+
+    source = _tiny_domino_config().to_dict()
+    for key in ("num_anchors", "loss_decay_gamma"):
+        source.pop(key, None)
+        source["dflash_config"].pop(key, None)
+    source["dflash_config"].update({"num_anchors": 0, "loss_decay_gamma": 0.0})
+    (tmp_path / "config.json").write_text(json.dumps(source), encoding="utf-8")
+
+    loaded = DominoConfig.from_domino_pretrained(str(tmp_path))
+
+    assert loaded.num_anchors == 0
+    assert loaded.loss_decay_gamma == pytest.approx(0.0)
+    exported = loaded.to_dict()
+    assert exported["num_anchors"] == 0
+    assert exported["loss_decay_gamma"] == pytest.approx(0.0)
+
+
+def test_domino_direct_export_syncs_stale_eagle_aux_alias(tmp_path):
+    pytest.importorskip("transformers")
+    from verl_speco.integration.vllm_runtime import (
+        _normalize_dflash_target_layer_aliases,
+    )
+    from verl_speco.models.domino import DominoConfig
+
+    source = _tiny_domino_config().to_dict()
+    source["target_layer_ids"] = [5, 6]
+    source["eagle_aux_hidden_state_layer_ids"] = [1, 2]
+    source["dflash_config"]["target_layer_ids"] = [1, 3]
+    source["dflash_config"]["eagle_aux_hidden_state_layer_ids"] = [2, 4]
+    (tmp_path / "config.json").write_text(json.dumps(source), encoding="utf-8")
+
+    loaded = DominoConfig.from_domino_pretrained(str(tmp_path))
+    exported = loaded.to_dict()
+
+    assert exported["target_layer_ids"] == [5, 6]
+    assert exported["eagle_aux_hidden_state_layer_ids"] == [6, 7]
+    assert exported["dflash_config"]["target_layer_ids"] == [5, 6]
+    assert exported["dflash_config"]["eagle_aux_hidden_state_layer_ids"] == [6, 7]
+    assert _normalize_dflash_target_layer_aliases(exported) is False
+
+
+def test_domino_direct_export_validates_gamma_without_dflash_config(tmp_path):
+    pytest.importorskip("transformers")
+    config = _tiny_domino_config()
+    config.loss_decay_gamma = float("inf")
+
+    with pytest.raises(ValueError, match="loss_decay_gamma.*finite"):
+        config.save_pretrained(tmp_path)
+
+    assert not (tmp_path / "config.json").exists()
+
+
+def test_domino_direct_export_creates_runtime_dflash_config(tmp_path):
+    pytest.importorskip("transformers")
+    from verl_speco.models.domino import DominoConfig
+
+    config = _tiny_domino_config()
+    config.save_pretrained(tmp_path)
+    exported = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    nested = exported["dflash_config"]
+
+    assert nested["block_size"] == config.block_size
+    assert nested["num_anchors"] == config.num_anchors
+    assert nested["loss_decay_gamma"] == pytest.approx(config.loss_decay_gamma)
+    assert nested["projector_type"] == "domino"
+    assert nested["target_layer_ids"] == config.target_layer_ids
+    assert nested["mask_token_id"] == config.mask_token_id
+
+    assert isinstance(DominoConfig.from_dict(exported), DominoConfig)
+
+
+def test_domino_direct_and_standalone_add_missing_gamma_alias(tmp_path):
+    pytest.importorskip("transformers")
+
+    from verl_speco.models.domino import DominoConfig
+    from verl_speco.trainer.draft_training_loop import (
+        _rewrite_standalone_block_runtime_config,
+    )
+
+    source_dir = tmp_path / "source"
+    checkpoint_dir = tmp_path / "checkpoint"
+    source_dir.mkdir()
+    checkpoint_dir.mkdir()
+    source = _tiny_domino_config().to_dict()
+    source["loss_decay_gamma"] = 4.0
+    source["dflash_config"] = {"target_layer_ids": [1, 3]}
+    for directory in (source_dir, checkpoint_dir):
+        (directory / "config.json").write_text(json.dumps(source), encoding="utf-8")
+
+    direct = DominoConfig.from_domino_pretrained(str(source_dir))
+    direct.loss_decay_gamma = 4.0
+    direct_config = direct.to_dict()["dflash_config"]
+
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type="domino"),
+        model=SimpleNamespace(loss_decay_gamma=4.0),
+        config=SimpleNamespace(
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(model_path=str(source_dir), training={})
+            )
+        ),
+    )
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+    standalone = json.loads(
+        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
+    )["dflash_config"]
+
+    assert direct_config["loss_decay_gamma"] == pytest.approx(4.0)
+    assert standalone["loss_decay_gamma"] == pytest.approx(4.0)
+    for key in (
+        "block_size",
+        "num_anchors",
+        "projector_type",
+        "emb_dim",
+        "gru_hidden_dim",
+        "pure_draft_prefix_len",
+        "target_layer_ids",
+        "mask_token_id",
+        "loss_decay_gamma",
+    ):
+        assert direct_config[key] == standalone[key]
+    assert direct_config["target_layer_ids"] == [1, 3]
+
+
+def test_domino_build_model_rejects_boolean_gamma_before_float(tmp_path, monkeypatch):
+    pytest.importorskip("transformers")
+
+    from omegaconf import OmegaConf
+
+    from verl_speco.backends.domino_trainer_backend import DominoTrainerBackend
+
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source = _tiny_domino_config().to_dict()
+    (source_dir / "config.json").write_text(json.dumps(source), encoding="utf-8")
+    backend = DominoTrainerBackend(
+        OmegaConf.create(
+            {
+                "rollout": {
+                    "drafter": {
+                        "model_path": str(source_dir),
+                        "training": {"domino_loss_decay_gamma": True},
+                    }
+                },
+                "model": {"path": ""},
+            }
+        ),
+        None,
+    )
+    monkeypatch.setattr(backend, "_get_target_hf_config", lambda: object())
+    monkeypatch.setattr(backend, "_normalize_dflash_config", lambda cfg, *args: cfg)
+    monkeypatch.setattr(backend, "_load_draft_state_dict", lambda path: {})
+    monkeypatch.setattr(backend, "_load_draft_checkpoint", lambda *args, **kwargs: None)
+    monkeypatch.setattr(backend, "_build_target_lm_head", lambda *args, **kwargs: None)
+
+    with pytest.raises(ValueError, match="loss_decay_gamma.*boolean"):
+        backend.build_model()
 
 
 def test_domino_model_builds_projector_head() -> None:
