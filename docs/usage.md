@@ -170,10 +170,24 @@ the same checkpoint.
 
 | Checkpoint setting | vLLM | vLLM-Ascend (with matching vLLM) | SGLang |
 | --- | --- | --- | --- |
-| Effective `norm_before_fc=true` matching the top-level flag | 0.18.0 | 0.18.0 | 0.5.17 |
+| Top-level `norm_before_fc=true`, effective, three auxiliary layers | 0.18.0 | 0.18.0 | 0.5.17 |
+| Effective `norm_before_fc=true`, other auxiliary layer counts | 0.22.0 | 0.22.1rc1 | 0.5.17 |
+| Per-layer `fc_norm=true` | 0.22.0 | 0.22.1rc1 | 0.5.12 |
 | Nested `eagle_config.norm_before_fc=true` with a false or missing top-level flag | 0.22.0 | 0.22.1rc1 | 0.5.17 |
 | Nested `false` overriding top-level `true` | 0.22.0 | 0.22.1rc1 | 0.5.10 |
 | `norm_output=true` | 0.22.0 | 0.22.1rc1 | 0.5.12 |
+
+Apply the strictest requirement for the enabled features. Input normalization
+requires auxiliary features. With a draft override, the final checkpoint must
+agree on per-layer and joint normalization, layer count and per-layer width.
+Older vLLM builds the input norm for exactly three auxiliary layers. SGLang
+uses width to distinguish auxiliary features from recurrent states. If
+`num_aux_hidden_states * target_hidden_size == hidden_size`, it skips the
+projection on the first step. Online EAGLE3 rejects this auxiliary layout
+even with input normalization disabled. This check does not apply to the
+recurrent state passed between draft predictions. SGLang 0.5.12 and later
+also read the legacy `use_aux_norm` alias. SpeCo reads `fc_norm` only, so
+enabling the alias alone is incompatible with online training.
 
 The nested input flag takes precedence. Older vLLM reads only the top-level
 flag, so a nested `false` can also require an upgrade. Older SGLang skips

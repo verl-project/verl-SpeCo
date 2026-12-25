@@ -72,14 +72,42 @@ def _config_norms(config: dict, algorithm: str) -> dict[str, bool]:
     return flags
 
 
-def _require_engine_version(engine: str, minimum: str, feature: str) -> None:
-    requirement = f"Online EAGLE3 {feature} requires {engine}>={minimum}"
+def _online_eagle3_norms(config: dict) -> dict[str, bool]:
+    # Keep rollout-only checks out of the persisted training/resume signature.
+    flags = _config_norms(config, "EAGLE3")
+    flags["fc_norm"] = norm_flag(config.get("fc_norm"), "fc_norm")
+    return flags
+
+
+def _projection_layout(
+    config: dict, *, training: bool = False
+) -> tuple[int, int | None]:
+    # Llama EAGLE3 engines take an explicit count before the nested layer IDs.
+    eagle = config.get("eagle_config") or {}
+    count = config.get("num_aux_hidden_states")
+    if count is None and training:
+        # The trainer also accepts legacy top-level layer IDs.
+        from .eagle.llama_eagle import resolve_eagle3_num_aux_hidden_states
+
+        count = resolve_eagle3_num_aux_hidden_states(config)
+    elif count is None:
+        count = len(eagle.get("eagle_aux_hidden_state_layer_ids") or []) or 3
+    width = config.get("target_hidden_size", config.get("hidden_size"))
+    return count, width
+
+
+def _engine_version(engine: str, requirement: str) -> Version:
     try:
-        installed = Version(metadata.version(engine))
+        return Version(metadata.version(engine))
     except (metadata.PackageNotFoundError, InvalidVersion) as exc:
         raise ValueError(
             f"{requirement}. Cannot determine the installed version."
         ) from exc
+
+
+def _require_engine_version(engine: str, minimum: str, feature: str) -> None:
+    requirement = f"Online EAGLE3 {feature} requires {engine}>={minimum}"
+    installed = _engine_version(engine, requirement)
     if installed < Version(minimum):
         raise ValueError(
             f"{requirement}, found {installed}. Upgrade the rollout engine or use a compatible checkpoint."
@@ -109,9 +137,12 @@ def validate_online_eagle3_norm(
         )
 
     config = _checkpoint_config(model_path)
-    flags = _config_norms(config, "EAGLE3")
+    flags = _online_eagle3_norms(config)
+    before_fc = flags["eagle3_norm_before_fc"]
+    normalize_input = before_fc or flags["fc_norm"]
+    source = config if original == model_path else _checkpoint_config(original)
     if original != model_path:
-        for key, value in checkpoint_norms(original, "EAGLE3").items():
+        for key, value in _online_eagle3_norms(source).items():
             if flags[key] != value:
                 raise ValueError(
                     f"Online EAGLE3 {key} differs between drafter.model_path "
@@ -119,7 +150,40 @@ def validate_online_eagle3_norm(
                     "Remove the model override or use a matching draft checkpoint."
                 )
 
-    before_fc = flags["eagle3_norm_before_fc"]
+    count, width = _projection_layout(config)
+    use_aux = (config.get("eagle_config") or {}).get("use_aux_hidden_state", True)
+    if normalize_input:
+        if not use_aux:
+            raise ValueError(
+                "Online EAGLE3 input normalization requires use_aux_hidden_state=true."
+            )
+        if _projection_layout(source, training=True) != (count, width):
+            raise ValueError(
+                "Online EAGLE3 input normalization requires matching num_aux_hidden_states "
+                "and target_hidden_size in the training and final draft checkpoints."
+            )
+
+    # SGLang also reads a legacy alias that the trainer does not consume.
+    if engine == "sglang" and config.get("use_aux_norm") and not flags["fc_norm"]:
+        if _engine_version(engine, "Online EAGLE3 use_aux_norm") >= Version("0.5.12"):
+            raise ValueError(
+                "Online EAGLE3 use_aux_norm enables per-layer normalization only in SGLang. "
+                "Use a checkpoint with consistent fc_norm settings and weights."
+            )
+
+    # SGLang distinguishes raw auxiliary features from recurrent states by
+    # width. The first input must go through the FC even with both norms off.
+    if (
+        engine == "sglang"
+        and use_aux
+        and width is not None
+        and count * width == config.get("hidden_size")
+    ):
+        raise ValueError(
+            "Online EAGLE3 sglang skips the input projection when the concatenated "
+            "auxiliary width equals hidden_size. Use a different draft layout."
+        )
+
     if engine == "vllm":
         # vLLM-Ascend also uses vLLM's Eagle3LlamaForCausalLM. Before 0.22
         # it reads only the flat flag, including when a nested false overrides true.
@@ -127,12 +191,20 @@ def validate_online_eagle3_norm(
             _require_engine_version(engine, "0.22.0", "eagle_config.norm_before_fc")
         elif flags["eagle3_norm_output"]:
             _require_engine_version(engine, "0.22.0", "norm_output")
+        elif flags["fc_norm"]:
+            _require_engine_version(engine, "0.22.0", "fc_norm")
+        elif before_fc and count != 3:
+            _require_engine_version(
+                engine, "0.22.0", "norm_before_fc with num_aux_hidden_states != 3"
+            )
         elif before_fc:
             _require_engine_version(engine, "0.18.0", "norm_before_fc")
     elif before_fc:
         _require_engine_version(engine, "0.5.17", "norm_before_fc")
     elif flags["eagle3_norm_output"]:
         _require_engine_version(engine, "0.5.12", "norm_output")
+    elif flags["fc_norm"]:
+        _require_engine_version(engine, "0.5.12", "fc_norm")
 
 
 def resolve_draft_norm(training, name: str, checkpoint_value) -> bool:

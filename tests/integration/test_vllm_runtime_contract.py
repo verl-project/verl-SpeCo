@@ -223,7 +223,7 @@ def test_vllm_lilicorr_rejects_invalid_final_merge(
 
 @pytest.mark.parametrize("entry", ["initial", "server"])
 @pytest.mark.parametrize("source", ["drafter", "engine"])
-@pytest.mark.parametrize("field", ["norm_before_fc", "norm_output"])
+@pytest.mark.parametrize("field", ["norm_before_fc", "norm_output", "fc_norm"])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_online_eagle3_checks_final_norm_config(
     tmp_path, monkeypatch, entry, source, field, enabled
@@ -282,6 +282,18 @@ def test_online_eagle3_checks_final_norm_config(
         ({"norm_output": True}, None, "norm_output"),
         ({"norm_output": True}, "unknown", "norm_output"),
         ({"norm_before_fc": True}, "0.18.0", None),
+        ({"norm_before_fc": True, "num_aux_hidden_states": 3}, "0.18.0", None),
+        ({"norm_before_fc": True, "num_aux_hidden_states": 1}, "0.18.0", "num_aux_hidden_states"),
+        ({"norm_before_fc": True, "num_aux_hidden_states": 5}, "0.21.0", "num_aux_hidden_states"),
+        ({"norm_before_fc": True, "num_aux_hidden_states": 5}, "0.22.0", None),
+        ({"norm_before_fc": True, "eagle_config": {"eagle_aux_hidden_state_layer_ids": [1]}},
+         "0.21.0", "num_aux_hidden_states"),
+        ({"norm_before_fc": True, "eagle_config": {"use_aux_hidden_state": False}},
+         "0.22.0", "use_aux_hidden_state"),
+        ({"norm_before_fc": True, "target_layer_ids": [2]}, "0.22.0", "num_aux_hidden_states"),
+        ({"fc_norm": True}, "0.21.0", "fc_norm"),
+        ({"fc_norm": True}, "0.22.0", None),
+        ({"fc_norm": False}, "0.18.0", None),
         ({"eagle_config": {"norm_before_fc": True}}, "0.21.0", "norm_before_fc"),
         ({"eagle_config": {"norm_before_fc": True}}, "0.22.0", None),
         ({"norm_before_fc": True, "eagle_config": {"norm_before_fc": False}}, "0.21.0", "norm_before_fc"),
@@ -305,6 +317,20 @@ def test_online_eagle3_vllm_norm_support(tmp_path, monkeypatch, config, version,
         vllm_runtime._validate_final_eagle3_norm(drafter, spec)
     drafter["training"]["mode"] = "offline"
     vllm_runtime._validate_final_eagle3_norm(drafter, spec)
+
+
+def test_online_eagle3_override_checks_normalized_projection_layout(tmp_path, monkeypatch):
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "0.22.0")
+    initial, final = tmp_path / "initial", tmp_path / "final"
+    initial.mkdir()
+    final.mkdir()
+    config = {"fc_norm": True, "target_hidden_size": 4, "num_aux_hidden_states": 3}
+    (initial / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    # Equal total width does not imply equal per-layer normalization.
+    other = dict(config, num_aux_hidden_states=2, target_hidden_size=6)
+    (final / "config.json").write_text(json.dumps(other), encoding="utf-8")
+    with pytest.raises(ValueError, match="target_hidden_size"):
+        vllm_runtime._validate_final_eagle3_norm(_drafter(model_path=str(initial)), {"model": str(final)})
 
 
 def test_online_eagle3_new_draft_and_missing_config(tmp_path):
