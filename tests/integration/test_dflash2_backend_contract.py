@@ -109,7 +109,9 @@ def test_dflash2_model_builds_conv_and_selector() -> None:
 @pytest.mark.parametrize("raw_target", [False, True])
 def test_dflash2_build_model_forwards_dpace_and_lk_settings(monkeypatch, raw_target):
     from types import SimpleNamespace
-    import torch
+
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
     from verl_speco.models.dflash2 import DFlash2DraftModel
 
     options = dict(
