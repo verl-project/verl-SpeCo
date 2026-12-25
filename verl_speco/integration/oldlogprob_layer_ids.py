@@ -159,6 +159,9 @@ def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> s
 
 def _is_dflash_config(drafter_cfg: Any, model_configs: tuple[Any, ...]) -> bool:
     algorithm = _drafter_algorithm(drafter_cfg)
+    # A secondary checkpoint cannot change the explicitly selected backend.
+    if algorithm.strip() == "EAGLE3":
+        return False
     if algorithm in DFLASH_FAMILY_ALGORITHMS:
         return True
     return any(
@@ -331,6 +334,7 @@ def assert_sglang_aux_last_layer_norm_safe(
     *,
     collect_from_sgl: bool,
     allow_prenorm_last: bool,
+    eagle3: bool = False,
 ) -> None:
     """Fail closed when SGLang aux collection would capture the last layer pre-norm.
 
@@ -343,7 +347,23 @@ def assert_sglang_aux_last_layer_norm_safe(
     the combination unless the user opts in (e.g. a self-consistent SGLang-only
     train+serve setup, where pre-norm on both sides is fine).
     """
-    if not collect_from_sgl or allow_prenorm_last or not layer_ids:
+    if not collect_from_sgl or not layer_ids:
+        return
+    # SGLang Llama captures an explicit EAGLE3 index i at entry to
+    # decoder i + 1. There is no such slot after the last decoder, even
+    # if the caller accepts pre-norm features.
+    if eagle3 and list(layer_ids) != sorted(set(layer_ids)):
+        raise ValueError("SGLang EAGLE3 requires distinct layer IDs in order.")
+    if (
+        eagle3
+        and num_hidden_layers is not None
+        and any(int(i) < 0 or int(i) >= num_hidden_layers - 1 for i in layer_ids)
+    ):
+        raise ValueError(
+            f"SGLang EAGLE3 cannot capture layer IDs {list(layer_ids)}. "
+            f"The last decoder index with a capture slot is {num_hidden_layers - 2}."
+        )
+    if allow_prenorm_last:
         return
     # ``-1`` (the embedding) is divergent regardless of target depth, so it is
     # rejected even when ``num_hidden_layers`` is unresolved; the last layer can
@@ -370,11 +390,97 @@ def assert_sglang_aux_last_layer_norm_safe(
         )
 
 
+def _resolve_eagle3_capture(
+    drafter_cfg: Any,
+    model_configs: tuple[Any, ...],
+    depth: int | None,
+    capture_impl: str | None,
+    rollout_engine: str | None,
+) -> list[int] | None:
+    """Resolve draft inputs first, then check them against the capture backend."""
+    # SFT does not supply model_configs. A checkpoint owns its ordered
+    # layer selection even when the scratch setting is still present.
+    path = _get_nested(drafter_cfg, ("model_path",))
+    if path:
+        from pathlib import Path
+
+        saved = (Path(path) / "config.json").is_file()
+        if not saved and _get_nested(drafter_cfg, ("checkpoint_path",)):
+            # Ray may have supplied only the secondary checkpoint.
+            # build_model uses model_path or constructs a new draft.
+            model_configs = ()
+        elif saved and not model_configs:
+            from verl_speco.models.draft_norm import _checkpoint_config
+
+            model_configs = (_checkpoint_config(path),)
+    from verl_speco.models.draft_norm import (
+        eagle3_checkpoint_layer_ids,
+        eagle3_target_layer_ids,
+    )
+
+    explicit = eagle3_checkpoint_layer_ids(drafter_cfg, drafter=True)
+    # An implicit selection in model_path also owns the layout.
+    layers = eagle3_checkpoint_layer_ids(model_configs[0]) if model_configs else None
+    requested = _get_nested(drafter_cfg, ("training", "eagle3_target_layer_ids"))
+    if not model_configs and requested is not None:
+        layers = eagle3_target_layer_ids(requested)
+    if explicit is not None and layers is not None and explicit != layers:
+        raise ValueError(
+            f"EAGLE3 capture layers {explicit} conflict with draft layers {layers}"
+        )
+    selected = layers if layers is not None else explicit
+    old_logprob = _get_nested(
+        drafter_cfg, ("training", "collect_hidden_states_from_old_logprob")
+    )
+    native_sgl = capture_impl == "sglang"
+    paired_vllm = rollout_engine == "vllm" and old_logprob
+    if depth is None:
+        if native_sgl or paired_vllm:
+            raise ValueError(
+                "EAGLE3 rollout layer validation requires the target depth."
+            )
+        if selected is not None and any(i < 0 for i in selected):
+            raise ValueError(
+                "Negative EAGLE3 target_layer_ids require the target depth"
+            )
+        return selected
+    if selected is None:
+        default = _default_eagle3_aux_layer_ids(depth)
+        if (old_logprob or native_sgl) and default != sorted(set(default)):
+            raise ValueError(
+                "EAGLE3 default layer IDs must select three distinct layers in order."
+            )
+        return default
+    # Native SGLang uses decoder indices and checks slot availability separately.
+    if native_sgl:
+        return selected
+    # Only the full HF tuple exposes the embedding at output 0.
+    impl = capture_impl or _get_nested(
+        drafter_cfg, ("training", "old_logprob_hidden_capture_impl")
+    )
+    first = 0 if impl == "output_hidden_states" else 1
+    # Megatron maps output IDs to local stages and cannot consume negative indices.
+    outputs = [i if i >= 0 else depth + 1 + i for i in selected]
+    if any(not first <= i <= depth for i in outputs):
+        raise ValueError(
+            f"EAGLE3 target_layer_ids {selected} must select layer outputs for a target with {depth} layers"
+        )
+    # The independent teacher block still uses the normalized last state.
+    if paired_vllm and depth in outputs:
+        raise ValueError(
+            "EAGLE3 old-logprob and vLLM capture opposite sides of the final norm. "
+            "Select intermediate auxiliary layers."
+        )
+    return outputs
+
+
 def resolve_oldlogprob_aux_layer_ids(
     drafter_cfg: Any,
     *,
     target_num_hidden_layers: int | None,
     model_configs: list[Any] | tuple[Any, ...] = (),
+    capture_impl: str | None = None,
+    rollout_engine: str | None = None,
 ) -> list[int] | None:
     """Resolve target layer ids to capture during old-logprob hidden collection."""
 
@@ -418,6 +524,14 @@ def resolve_oldlogprob_aux_layer_ids(
         if target_num_hidden_layers is None:
             return None
         return [int(target_num_hidden_layers) - 1]
+    if (_drafter_algorithm(drafter_cfg).strip() or "EAGLE3") == "EAGLE3":
+        return _resolve_eagle3_capture(
+            drafter_cfg,
+            model_configs,
+            target_num_hidden_layers,
+            capture_impl,
+            rollout_engine,
+        )
     for config in (drafter_cfg, *model_configs):
         layer_ids = _generic_aux_layer_ids_from_config(config)
         if layer_ids is not None:

@@ -1054,6 +1054,18 @@ class Eagle3TrainerBackend:
             else:
                 full_h = raw_h.to(device, dtype=torch.bfloat16)
 
+            # Extra blocks would shift the teacher slice to an auxiliary layer.
+            # A logits-only source may omit the final block.
+            if layout == "eagle3_aux_plus_last":
+                expected_width = aux_hidden_size + h_dim
+                if full_h.size(-1) != expected_width and not (
+                    use_logits and full_h.size(-1) == aux_hidden_size
+                ):
+                    raise ValueError(
+                        f"EAGLE3 eagle3_aux_plus_last requires {num_aux_hidden_states} "
+                        f"auxiliary blocks plus the final hidden state of width {h_dim}, "
+                        f"got {full_h.size(-1)} hidden dims"
+                    )
             min_hidden_size = aux_hidden_size if use_logits else aux_hidden_size + h_dim
             if full_h.size(-1) < min_hidden_size:
                 raise ValueError(

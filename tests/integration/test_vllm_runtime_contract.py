@@ -284,6 +284,23 @@ def test_online_eagle3_checks_final_norm_config(
             else:
                 with pytest.raises(ValueError, match="rms_norm_eps"):
                     configure()
+        def checkpoint(path, ids):
+            nested = {"eagle_aux_hidden_state_layer_ids": ids}
+            (path / "config.json").write_text(json.dumps({field: enabled, "eagle_config": nested}), encoding="utf-8")
+
+        (other / "config.json").write_text(json.dumps({field: enabled}), encoding="utf-8")
+        for path in (original, other):
+            checkpoint(path, [1, 4, 7])
+            with pytest.raises(ValueError, match="layer IDs"):
+                configure()
+            (path / "config.json").write_text(json.dumps({field: enabled}), encoding="utf-8")
+        checkpoint(original, [2, 6, 9])
+        for layers in ([9, 6, 2], [1, 4, 7]):
+            checkpoint(other, layers)
+            with pytest.raises(ValueError, match="layer IDs"):
+                configure()
+        checkpoint(other, [2, 6, 9])
+        assert configure() == str(other)
     (other / "config.json").unlink()
     with pytest.raises(ValueError, match="config.json"):
         configure()
@@ -302,8 +319,10 @@ def test_online_eagle3_checks_final_norm_config(
         ({"norm_before_fc": True}, "0.18.0", None),
         ({"norm_before_fc": True, "num_aux_hidden_states": 3}, "0.18.0", None),
         ({"norm_before_fc": True, "num_aux_hidden_states": 1}, "0.18.0", "num_aux_hidden_states"),
-        ({"norm_before_fc": True, "num_aux_hidden_states": 5}, "0.21.0", "num_aux_hidden_states"),
-        ({"norm_before_fc": True, "num_aux_hidden_states": 5}, "0.22.0", None),
+        ({"norm_before_fc": True, "num_aux_hidden_states": 5,
+          "eagle_aux_hidden_state_layer_ids": [1, 2, 3, 4, 5]}, "0.21.0", "num_aux_hidden_states"),
+        ({"norm_before_fc": True, "num_aux_hidden_states": 5,
+          "eagle_aux_hidden_state_layer_ids": [1, 2, 3, 4, 5]}, "0.22.0", None),
         ({"norm_before_fc": True, "eagle_config": {"eagle_aux_hidden_state_layer_ids": [1]}},
          "0.21.0", "num_aux_hidden_states"),
         ({"norm_before_fc": True, "eagle_config": {"use_aux_hidden_state": False}},
@@ -402,6 +421,25 @@ def test_online_eagle3_new_draft_and_missing_config(tmp_path, monkeypatch):
     path.mkdir()
     with pytest.raises(ValueError, match="config.json"):
         vllm_runtime._validate_final_eagle3_norm(drafter, spec)
+
+
+@pytest.mark.parametrize("ids", [True, [True, 4], [1.7, 4], "[1.7,4]", [7, 4, 1], [1, 1, 7], [1, -3]])
+def test_online_eagle3_vllm_checks_capture_order(tmp_path, ids):
+    path = str(tmp_path / "new")
+    drafter = _drafter(model_path=path, training={"eagle3_target_layer_ids": ids})
+    with pytest.raises(ValueError, match="target_layer_ids|layer IDs"):
+        vllm_runtime._validate_final_eagle3_norm(drafter, {"model": path})
+    drafter["training"]["eagle3_target_layer_ids"] = "1,4"
+    vllm_runtime._validate_final_eagle3_norm(drafter, {"model": path})
+
+
+def test_online_eagle3_vllm_checks_flat_capture_ids(tmp_path):
+    config = {"eagle_config": {"eagle_aux_hidden_state_layer_ids": [1, 4, 7]},
+              "eagle_aux_hidden_state_layer_ids": [1, 5, 7]}
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    path = str(tmp_path)
+    with pytest.raises(ValueError, match="layer IDs"):
+        vllm_runtime._validate_final_eagle3_norm(_drafter(model_path=path), {"model": path})
 
 
 def test_online_eagle3_vllm_checks_representation_of_final_checkpoint(tmp_path, monkeypatch):

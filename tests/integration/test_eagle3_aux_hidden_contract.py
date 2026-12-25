@@ -725,42 +725,190 @@ def test_new_draft_does_not_inherit_target_normalization():
     target = LlamaConfig(**_minimal_eagle3_config(
         norm_before_fc=True, eagle_config={"norm_before_fc": True}, norm_output=True, fc_norm=True, use_aux_norm=True
     ))
+    target.dflash_config = {"target_layer_ids": [0, 3, 6]}
     draft = LlamaForCausalLMEagle3(eagle3_draft_config_from_target(target))
+    assert not getattr(draft.config, "dflash_config", None)
+    assert target.dflash_config == {"target_layer_ids": [0, 3, 6]}
     assert draft.fc_norm is None and not getattr(draft.config, "use_aux_norm", False)
     assert draft.input_norm is None and not draft.norm_output
     assert target.eagle_config["norm_before_fc"] is True
 
 
-def test_eagle3_online_scratch_norm_reaches_training(tmp_path):
+@pytest.mark.parametrize("layers", [[1, 4], [1, 4, 7], [7, 4, 1], [1, 4, 7, 8]])
+def test_eagle3_online_scratch_norm_reaches_training(tmp_path, monkeypatch, layers):
     torch = pytest.importorskip("torch")
     from omegaconf import OmegaConf
     from safetensors.torch import save_file
-    from transformers import LlamaConfig
+    from transformers import LlamaConfig, LlamaModel
     from verl_speco.backends.eagle3_trainer_backend import Eagle3TrainerBackend
+    from verl_speco.integration import oldlogprob_runtime as runtime
+    from verl_speco.integration.oldlogprob_layer_ids import resolve_oldlogprob_aux_layer_ids
 
-    stale = {"use_aux_hidden_state": False, "eagle_aux_hidden_state_layer_ids": [1]}
+    stale = {"use_aux_hidden_state": False, "eagle_aux_hidden_state_layer_ids": [2, 6, 9]}
     target = LlamaConfig(**_minimal_eagle3_config(
-        fc_norm=True, eagle_config=stale, num_aux_hidden_states=1, target_layer_ids=[1],
+        fc_norm=True, eagle_config=stale, num_hidden_layers=12, num_aux_hidden_states=3,
     ))
-    save_file({"model.embed_tokens.weight": torch.randn(32, 8)}, str(tmp_path / "model.safetensors"))
-    training = dict(mode="online", use_logits=True, eagle3_norm_before_fc=True, eagle3_norm_output=True,
-                    eagle3_target_layer_ids=[1, 2, 3])
+    teacher = LlamaModel(target).eval()
+    save_file({"model.embed_tokens.weight": teacher.embed_tokens.weight.detach(),
+               "lm_head.weight": torch.randn(32, 8)}, str(tmp_path / "model.safetensors"))
+    training = dict(mode="online", use_logits=False, ttt_length=2, collect_hidden_states_from_old_logprob=True,
+                    eagle3_norm_before_fc=True, eagle3_norm_output=True, eagle3_target_layer_ids=layers)
     cfg = OmegaConf.create({
-        "rollout": {"drafter": {"model_path": str(tmp_path / "new"), "training": training}},
+        "rollout": {"drafter": {"model_path": str(tmp_path / "new"), "training": training,
+                                "speculative_algorithm": "EAGLE3"}},
         "model": {"path": str(tmp_path)},
     })
-    model, exported = Eagle3TrainerBackend(cfg, target).build_model()
+    monkeypatch.setattr("verl_speco.backends.eagle3_trainer_backend.device_name", "cpu")
+    backend = Eagle3TrainerBackend(cfg, target)
+    model, exported = backend.build_model()
+    model.float()
+    backend.target_model.float()
     assert model.norm_output and exported.norm_before_fc
     assert model.fc_norm is None and target.fc_norm
-    assert exported.num_aux_hidden_states == 3 and target.num_aux_hidden_states == 1
-    assert exported.eagle_config["eagle_aux_hidden_state_layer_ids"] == [1, 2, 3]
+    assert exported.num_aux_hidden_states == len(layers) and target.num_aux_hidden_states == 3
+    assert exported.eagle_config["eagle_aux_hidden_state_layer_ids"] == layers
     assert exported.eagle_config.get("use_aux_hidden_state", True)
     assert target.eagle_config == stale
-    x = torch.randn(1, 4, 24, dtype=model.fc.weight.dtype, requires_grad=True)
-    output = model(torch.tensor([[1, 2, 3, 4]]), x, torch.ones(1, 4), ttt_length=2)
-    output["logits"][1].float().square().mean().backward()
-    for grad in (x.grad, model.input_norm.weight.grad, model.norm.weight.grad):
-        assert grad is not None and grad.isfinite().all() and grad.count_nonzero()
+    requested = resolve_oldlogprob_aux_layer_ids(cfg.rollout.drafter, target_num_hidden_layers=12)
+    assert requested == layers
+    ids = torch.arange(1, 8)
+    with torch.no_grad():
+        output = teacher(ids[None], output_hidden_states=True, use_cache=False)
+    # One sample on one rank. Keep production layer selection and concatenation.
+    utils = pytest.importorskip("verl.utils")
+    tu = SimpleNamespace(get_non_tensor_data=lambda data, key, default: data.get(key, default),
+                         assign_non_tensor_data=lambda data, key, value: data.__setitem__(key, value))
+    monkeypatch.setattr(utils, "tensordict_utils", tu, raising=False)
+    monkeypatch.setattr(runtime, "_build_selection_context", lambda *a: {"batch_size": 1, "hidden_rows": 7})
+    monkeypatch.setattr(runtime, "_select_rows_from_local_hidden", lambda ctx, x: x[None])
+    monkeypatch.setattr(runtime, "_merge_sp_selected", lambda ctx, x: (x, None))
+    monkeypatch.setattr(runtime, "_select_oldlogprob_target_logz", lambda *a, **kw: None)
+    request = {runtime.OLD_LOGPROB_COLLECT_MASK_KEY: torch.tensor([True]),
+               runtime.OLD_LOGPROB_HIDDEN_LAYOUT_KEY: "eagle3_aux_plus_last"}
+    runtime.assign_oldlogprob_aux_layers(request, [1], SimpleNamespace(speculative_algorithm="EAGLE2"))
+    assert request[runtime.OLD_LOGPROB_AUX_LAYER_ID_SPACE_KEY] == "decoder"
+    runtime.assign_oldlogprob_aux_layers(request, requested, cfg.rollout.drafter)
+    assert runtime._oldlogprob_aux_layer_id_space(request) == "output"
+    captured = runtime._select_oldlogprob_hidden_states(None, output, {}, request)
+    hidden = captured[runtime.OLD_LOGPROB_HIDDEN_STATES_KEY][0]
+    item = dict(input_ids=ids, hidden_states=hidden, hidden_states_layout="eagle3_aux_plus_last")
+    data = backend.preprocess_individual_items([item], "cpu", exported)
+    with pytest.raises(ValueError, match="eagle3_aux_plus_last"):
+        extra = torch.cat([hidden, hidden[:, -8:]], dim=-1)
+        backend.preprocess_individual_items([dict(item, hidden_states=extra)], "cpu", exported)
+
+    aux, last = data["h_states"][0], data["last_h_states"][0]
+    bank = output.hidden_states
+    expected = torch.cat([bank[i][0] for i in layers], -1).bfloat16(), bank[-1][0].bfloat16()
+    torch.testing.assert_close((aux, last), expected, rtol=0, atol=0)
+    start = model.fc.weight.detach().clone()
+    optimizer = torch.optim.SGD([model.fc.weight], lr=0.1)
+
+    def update(features, final):
+        with torch.no_grad():
+            model.fc.weight.copy_(start)
+        model.zero_grad(set_to_none=True)
+        x = features[None, :-2].float().requires_grad_()
+        batch = dict(input_ids=ids[None, 1:-1], hidden_states=x, last_hidden_states=final[None, 1:-1].float(),
+                     position_ids=torch.arange(5)[None], loss_mask=torch.ones(1, 5), attention_mask=torch.ones(1, 5))
+        loss = backend.compute_loss(model, batch, 0)["total_local_ploss"]
+        loss.backward()
+        for grad in (x.grad, model.input_norm.weight.grad, model.norm.weight.grad, model.fc.weight.grad):
+            assert grad is not None and grad.isfinite().all() and grad.count_nonzero()
+        optimizer.step()
+        assert not torch.equal(model.fc.weight, start)
+        return loss.detach(), model.fc.weight.grad.clone(), model.fc.weight.detach().clone()
+
+    torch.testing.assert_close(update(aux, last), update(*expected))
+
+
+@pytest.mark.parametrize("engine", ["vllm", "sglang"])
+def test_eagle3_capture_matches_raw_engine_input(tmp_path, engine):
+    from verl_speco.models.draft_norm import validate_online_eagle3_norm
+
+    path = str(tmp_path)
+    drafter = dict(model_path=path, enable_drafter_training=True, speculative_algorithm="EAGLE3",
+                   training={"collect_hidden_states_from_old_logprob": True})
+
+    def check(config):
+        (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        validate_online_eagle3_norm(drafter, engine, path)
+
+    from verl_speco.integration.oldlogprob_layer_ids import resolve_oldlogprob_aux_layer_ids as resolve
+
+    check({})
+    other = {"eagle_config": {"eagle_aux_hidden_state_layer_ids": [1, 4, 7]}}
+    dflash = {"architectures": ["DFlashDraftModel"], "dflash_config": {"target_layer_ids": [3, 5, 8]}}
+    assert resolve(drafter, target_num_hidden_layers=12, model_configs=[{}, dflash]) == [2, 6, 9]
+    assert resolve(drafter, target_num_hidden_layers=12, model_configs=[other, dflash]) == [1, 4, 7]
+    assert resolve({}, target_num_hidden_layers=12, model_configs=[dflash]) == [3, 5, 8]
+    if engine == "vllm":
+        with pytest.raises(ValueError, match="dflash_config"):
+            check({"dflash_config": dflash["dflash_config"]})
+        check({**other, "dflash_config": dflash["dflash_config"]})
+        check({})
+    assert resolve(drafter, target_num_hidden_layers=12, model_configs=[{}, other]) == [2, 6, 9]
+    with pytest.raises(ValueError, match="distinct"):
+        resolve(drafter, target_num_hidden_layers=6)
+    with pytest.raises(ValueError, match="num_aux_hidden_states"):
+        check({"num_aux_hidden_states": 2})
+    for invalid in ("1,4,7", ["1", "4", "7"], [1, True, 7], [1, 4.1, 7]):
+        with pytest.raises(ValueError, match="layer IDs"):
+            check({"eagle_config": {"eagle_aux_hidden_state_layer_ids": invalid}})
+    check({})
+    for outer in ({"eagle_aux_hidden_state_layer_ids": [1, 4, 7]},
+                  {"model": {"eagle_config": {"target_hidden_layer_ids": [1, 4, 7]}}}):
+        with pytest.raises(ValueError, match="conflict"):
+            validate_online_eagle3_norm({**drafter, **outer}, engine, path)
+
+
+def test_eagle3_capture_respects_saved_layers_and_rejects_scratch_conflicts(tmp_path):
+    from verl_speco.integration.oldlogprob_layer_ids import resolve_oldlogprob_aux_layer_ids as resolve
+
+    drafter = dict(speculative_algorithm="EAGLE3", model_path=str(tmp_path),
+                   training={"eagle3_target_layer_ids": "4,1"})
+    assert resolve(drafter, target_num_hidden_layers=None) == [4, 1]
+    paired = dict(drafter, training={**drafter["training"], "collect_hidden_states_from_old_logprob": True})
+    for kwargs in ({"rollout_engine": "vllm"}, {"capture_impl": "sglang"}):
+        with pytest.raises(ValueError, match="target depth"):
+            resolve(paired, target_num_hidden_layers=None, **kwargs)
+    full = dict(drafter, training={"eagle3_target_layer_ids": [0, 4],
+                                   "old_logprob_hidden_capture_impl": "output_hidden_states"})
+    assert resolve(full, target_num_hidden_layers=12) == [0, 4]
+    with pytest.raises(ValueError, match="target_layer_ids"):
+        resolve(full, target_num_hidden_layers=12, capture_impl="forward_hook")
+    negative = dict(drafter, training={"eagle3_target_layer_ids": [-8, -3, -1]})
+    assert resolve(negative, target_num_hidden_layers=12) == [5, 10, 12]
+    for last in (12, -1, 11):
+        online = dict(drafter, training={"eagle3_target_layer_ids": [1, last],
+                                         "collect_hidden_states_from_old_logprob": True})
+        if last == 11:
+            assert resolve(online, target_num_hidden_layers=12, rollout_engine="vllm") == [1, 11]
+        else:
+            with pytest.raises(ValueError, match="final norm"):
+                resolve(online, target_num_hidden_layers=12, rollout_engine="vllm")
+    with pytest.raises(ValueError, match="target depth"):
+        resolve(negative, target_num_hidden_layers=None)
+    conflicting = dict(drafter, eagle_aux_hidden_state_layer_ids=[1, 4])
+    with pytest.raises(ValueError, match="conflict"):
+        resolve(conflicting, target_num_hidden_layers=12)
+    saved = {"eagle_config": {"eagle_aux_hidden_state_layer_ids": [4, 1]}}
+    drafter["training"]["eagle3_target_layer_ids"] = [1, 4]
+    assert resolve(drafter, target_num_hidden_layers=12, model_configs=[saved]) == [4, 1]
+    (tmp_path / "config.json").write_text(json.dumps(saved), encoding="utf-8")
+    drafter["training"]["eagle3_target_layer_ids"] = None
+    assert resolve(drafter, target_num_hidden_layers=12) == [4, 1]
+    with pytest.raises(ValueError, match="conflict"):
+        resolve(conflicting, target_num_hidden_layers=12, model_configs=[saved])
+
+
+@pytest.mark.parametrize("value", [True, [True, 4], [1.7, 4], "[1.7,4]", "1,,4", [], [0, 4], [1, 13], [-13]])
+def test_eagle3_capture_rejects_invalid_layer_ids(value):
+    from verl_speco.integration.oldlogprob_layer_ids import resolve_oldlogprob_aux_layer_ids
+
+    drafter = {"speculative_algorithm": "EAGLE3", "training": {"eagle3_target_layer_ids": value}}
+    with pytest.raises(ValueError, match="target_layer_ids"):
+        resolve_oldlogprob_aux_layer_ids(drafter, target_num_hidden_layers=12)
 
 
 @pytest.mark.parametrize("joint,per,post", [

@@ -206,6 +206,20 @@ or use the stable 0.23.0 pair or later for both features. Version floors
 do not guarantee that every core and plugin combination works together.
 
 A new draft built from the target can set its own normalization flags.
+For old-logprob collection, set `training.eagle3_target_layer_ids` in the
+order expected by the draft projection. For example, `[1, 4]` selects those
+two hidden states followed by the final target state for the teacher.
+For online co-training, use strictly increasing, distinct layer IDs.
+Rollout collects each selected layer once in model order. A different order
+changes the projection inputs even when the shapes match. Both checkpoints
+must use the same explicit layer IDs or both use defaults. For SGLang with
+old-logprob collection, use the default layer selection. The SGLang Llama
+backend interprets explicit IDs as decoder indices, while old-logprob
+collection uses output indices. For vLLM with old-logprob collection, select
+intermediate layers. The final auxiliary state is captured before the target
+norm in vLLM and after it in old-logprob. The teacher still uses the final
+normalized output. Store IDs as a JSON array of integers in the rollout
+checkpoint. Without explicit IDs, the engines collect three layers.
 A single auxiliary layer in such a draft also triggers the SGLang width
 restriction above. An existing draft must contain its active normalization
 weights. Standalone training defaults to offline and needs no rollout engine. For a remote model ID, use

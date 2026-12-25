@@ -123,10 +123,57 @@ def test_sglang_single_layer_scratch_matches_export(tmp_path):
     sglang_runtime._server_args_overrides_from_drafter(drafter, fields)
     path.mkdir()
     for width in (8, 4):
-        config = dict(hidden_size=8, target_hidden_size=width, num_aux_hidden_states=1)
+        config = dict(hidden_size=8, target_hidden_size=width, num_aux_hidden_states=1,
+                      eagle_config={"eagle_aux_hidden_state_layer_ids": [1]})
         (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
         with pytest.raises(ValueError, match="skips the input projection") if width == 8 else nullcontext():
             sglang_runtime._server_args_overrides_from_drafter(drafter, fields)
+
+
+def test_online_eagle3_sglang_checks_capture_ids(tmp_path):
+    path = tmp_path / "draft"
+    training = {"eagle3_target_layer_ids": [1, 4], "collect_hidden_states_from_old_logprob": True}
+    drafter = dict(enable=True, enable_drafter_training=True, training=training,
+                   model_path=str(path), speculative_algorithm="EAGLE3")
+    fields = {"speculative_draft_model_path"}
+
+    def configure():
+        sglang_runtime._server_args_overrides_from_drafter(drafter, fields)
+
+    with pytest.raises(ValueError, match="old-logprob"):
+        configure()
+    training["eagle3_target_layer_ids"] = None
+    configure()
+    path.mkdir()
+    for ids in ([-8, -3, -1], [1, 1, 7], [7, 4, 1], [1, 4]):
+        config = {"eagle_config": {"eagle_aux_hidden_state_layer_ids": ids}}
+        (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        with pytest.raises(ValueError, match="layer IDs"):
+            configure()
+    training["collect_hidden_states_from_old_logprob"] = False
+    configure()
+
+
+def test_online_eagle3_sglang_checks_decoder_boundary():
+    from verl_speco.integration.oldlogprob_layer_ids import (
+        assert_sglang_aux_last_layer_norm_safe, resolve_oldlogprob_aux_layer_ids,
+    )
+
+    def check(ids, allow=False):
+        drafter = dict(speculative_algorithm="EAGLE3", training={"eagle3_target_layer_ids": ids})
+        selected = resolve_oldlogprob_aux_layer_ids(
+            drafter, target_num_hidden_layers=12, capture_impl="sglang"
+        )
+        assert selected == ids
+        assert_sglang_aux_last_layer_norm_safe(
+            selected, 12, collect_from_sgl=True, allow_prenorm_last=allow, eagle3=True
+        )
+
+    check([0, 10])
+    for allow in (True, False):
+        for last in (11, 12):
+            with pytest.raises(ValueError, match="last decoder"):
+                check([1, last], allow)
 
 
 def test_hidden_state_request_flags_are_independent() -> None:

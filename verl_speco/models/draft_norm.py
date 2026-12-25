@@ -14,7 +14,7 @@
 """Shared draft normalization settings for training, rollout and resume."""
 
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from importlib import metadata
 from pathlib import Path
 from typing import Literal
@@ -93,6 +93,55 @@ def _online_eagle3_norms(config: dict) -> dict[str, bool]:
     return flags
 
 
+def eagle3_target_layer_ids(value) -> list[int]:
+    """Keep FC input order and reject lossy conversions such as int(True)."""
+    error = "EAGLE3 target_layer_ids must contain integers"
+    if isinstance(value, str):
+        raw = value.strip()
+        if raw.startswith("["):
+            value = json.loads(raw)
+        else:
+            value = [part.strip() for part in raw.split(",")] if raw else []
+    if isinstance(value, int):
+        value = [value]
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
+        raise ValueError(error)
+    if not value:
+        raise ValueError("EAGLE3 target_layer_ids must not be empty")
+    result = []
+    for item in value:
+        if isinstance(item, str) and item.removeprefix("-").isdecimal():
+            item = int(item)
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise ValueError(error)
+        result.append(item)
+    return result
+
+
+def eagle3_checkpoint_layer_ids(config, *, drafter=False) -> list[int] | None:
+    """Use the same field precedence when building and collecting for the draft."""
+
+    def get(obj, name):
+        return obj.get(name) if isinstance(obj, Mapping) else getattr(obj, name, None)
+
+    if drafter:
+        model = get(config, "model")
+        if model is not None:
+            nested = get(model, "eagle_config")
+            if nested is not None:
+                ids = eagle3_checkpoint_layer_ids({"eagle_config": nested})
+                if ids is not None:
+                    return ids
+    eagle = get(config, "eagle_config")
+    for obj in (eagle, config):
+        for key in ("target_hidden_layer_ids", "eagle_aux_hidden_state_layer_ids"):
+            value = get(obj, key)
+            if value is not None:
+                return eagle3_target_layer_ids(value)
+    value = get(config, "target_layer_ids")
+    return eagle3_target_layer_ids(value) if value is not None else None
+
+
 def _projection_layout(
     config: dict, *, training: bool = False
 ) -> tuple[int, int | None]:
@@ -107,11 +156,84 @@ def _projection_layout(
 
         count = resolve_eagle3_num_aux_hidden_states(config)
     elif count is None:
-        count = len((eagle or {}).get("eagle_aux_hidden_state_layer_ids") or []) or 3
+        ids = (eagle or {}).get("eagle_aux_hidden_state_layer_ids")
+        if ids is not None and not isinstance(ids, list):
+            raise ValueError("EAGLE3 layer IDs must be a list of integers.")
+        count = len(ids) if ids else 3
     if not isinstance(count, int) or isinstance(count, bool) or count < 1:
         raise ValueError("EAGLE3 num_aux_hidden_states must be a positive integer")
     width = config.get("target_hidden_size", config.get("hidden_size"))
     return count, width
+
+
+def _check_rollout_layers(
+    drafter: Mapping, source: dict, config: dict, engine: str, count: int, online: bool
+) -> None:
+    """Compare what the engine reads with what the trainer actually collects."""
+    served = (
+        config.get("eagle_aux_hidden_state_layer_ids") if engine == "vllm" else None
+    )
+    if served is None:
+        served = (config.get("eagle_config") or {}).get(
+            "eagle_aux_hidden_state_layer_ids"
+        )
+    # With no EAGLE fields, vLLM falls back to DFlash decoder indices
+    # plus one. SpeCo would instead train on the default EAGLE3 layers.
+    if (
+        engine == "vllm"
+        and served is None
+        and not config.get("eagle_config")
+        and isinstance(config.get("dflash_config"), Mapping)
+        and config["dflash_config"].get("target_layer_ids")
+    ):
+        raise ValueError(
+            "EAGLE3 rollout would use dflash_config.target_layer_ids. "
+            "Remove stale DFlash metadata or specify the EAGLE3 layer IDs."
+        )
+    # Unlike scratch settings, an installed engine reads the raw checkpoint
+    # directly. Parsing strings in the trainer does not change that file.
+    if served is not None:
+        if (
+            not isinstance(served, list)
+            or not served
+            or any(type(i) is not int for i in served)
+        ):
+            raise ValueError(
+                f"{engine} EAGLE3 layer IDs must be a nonempty list of integers."
+            )
+        if served[0] < 0 or served != sorted(set(served)):
+            raise ValueError(
+                f"{engine} EAGLE3 requires nonnegative, strictly increasing layer IDs."
+            )
+    # Both engines collect three layers when no selection is specified.
+    if count != (len(served) if served is not None else 3):
+        raise ValueError(
+            "EAGLE3 num_aux_hidden_states must match the number of collected layers."
+        )
+    if not online:
+        return
+    trained = eagle3_checkpoint_layer_ids(source)
+    # Without the target depth we cannot prove that explicit and default
+    # selections agree even when their widths are identical.
+    if trained != served:
+        raise ValueError(
+            f"Online EAGLE3 requires matching ordered auxiliary layer IDs: "
+            f"training {trained}, rollout {served}. Use the same IDs or both defaults."
+        )
+    training = drafter.get("training") or {}
+    if training.get("collect_hidden_states_from_old_logprob"):
+        explicit = eagle3_checkpoint_layer_ids(drafter, drafter=True)
+        if explicit is not None and explicit != trained:
+            raise ValueError(
+                "EAGLE3 old-logprob layer IDs conflict with the draft selection."
+            )
+        if engine == "sglang" and served is not None:
+            # Native SGLang adds one to explicit decoder indices. Old-logprob
+            # uses output indices as written.
+            raise ValueError(
+                "SGLang and EAGLE3 old-logprob capture interpret explicit layer IDs "
+                "differently. Use the default layer selection or a matching rollout backend."
+            )
 
 
 def _engine_version(engine: str, requirement: str) -> Version:
@@ -186,11 +308,9 @@ def validate_online_eagle3_norm(
         }
         layers = training.get("eagle3_target_layer_ids")
         if layers is not None:
-            from .auto import _normalize_int_list
-
-            config["num_aux_hidden_states"] = len(_normalize_int_list(layers) or [])
-            if not config["num_aux_hidden_states"]:
-                raise ValueError("EAGLE3 target_layer_ids must not be empty")
+            ids = eagle3_target_layer_ids(layers)
+            config["eagle_config"] = {"eagle_aux_hidden_state_layer_ids": ids}
+            config["num_aux_hidden_states"] = len(ids)
     else:
         config = _checkpoint_config(model_path)
 
@@ -237,6 +357,8 @@ def validate_online_eagle3_norm(
         )
 
     if engine == "vllm":
+        if use_aux:
+            _check_rollout_layers(drafter, source, config, engine, count, online)
         requirement = _vllm_requirement(config, flags, count)
         if requirement:
             minimum, feature = requirement
@@ -259,6 +381,8 @@ def validate_online_eagle3_norm(
             "EAGLE3 sglang skips the input projection when the concatenated "
             "auxiliary width equals hidden_size. Use a different draft layout."
         )
+    if use_aux:
+        _check_rollout_layers(drafter, source, config, engine, count, online)
     alias = norm_flag(config.get("use_aux_norm"), "use_aux_norm")
     if alias and not flags["fc_norm"] and online:
         if _engine_version(engine, "Online EAGLE3 use_aux_norm") >= Version("0.5.12"):
