@@ -120,6 +120,7 @@ Those runtime packages are intentionally not pinned by this repository.
 | EAGLE3 | vLLM, SGLang | FSDP | Available |
 | DFlash | vLLM, SGLang | FSDP | Available |
 | DFlash2 | vLLM via DFlash, SGLang via DFLASH | FSDP | Available |
+| DSpine (Qwen3-8B b16) | External DSpine-capable runtime | Standalone DDP | [Offline training and BF16 export](cookbook/dspine-standalone.md) |
 | DSpark | vLLM, SGLang | FSDP | vLLM GPU and Ascend examples available; SGLang adapter tested, GPU rollout unverified on SGLang |
 | Domino | vLLM, SGLang via DFlash | FSDP | Available |
 | LiLiCorr | vLLM via DFlash | Standalone | Online hidden-state sampling |
@@ -750,6 +751,8 @@ See the [Bubble Time guide](bubble_time_drafter_training.md#paired-gpu-example)
 for the launch commands and runtime requirements.
 
 ## Separate Draft Model Training
+
+For DSpine, use the [four-device Qwen3-8B cookbook](cookbook/dspine-standalone.md) to capture features from a frozen target, train and resume with DDP, and export a BF16 drafter for serving.
 
 verl-SpeCo supports standalone DSpark and DFlash2 draft-model training from a finite
 verl-style prompt Parquet or prompt/response JSONL/Parquet file. For prompt-only

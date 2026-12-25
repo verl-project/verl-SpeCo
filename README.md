@@ -103,6 +103,8 @@ metrics, and limitations.
 
 ### Standalone Drafter Training
 
+For a Qwen3-8B DSpine drafter, see the [four-device Ascend 910B cookbook](docs/cookbook/dspine-standalone.md) for feature capture, training, resume and BF16 export.
+
 Train a DSpark drafter against a fixed target model for deployment or to
 initialize online co-training. Start with [`examples/run_qwen3-8b_drafter_dspark_separate_training.sh`](examples/run_qwen3-8b_drafter_dspark_separate_training.sh).
 The [standalone training guide](docs/usage.md#separate-draft-model-training)
@@ -153,7 +155,7 @@ Join the verl-SpeCo Feishu or WeChat group to discuss setup and training.
 
 | Feishu | WeChat |
 | :---: | :---: |
-| <img src="docs/assets/Lark_QR_Code.png" alt="verl-SpeCo Feishu group QR code" width="220"> | <img src="https://b7f2ae7fefee.blob.upstash.io/wechat.png" alt="verl-SpeCo WeCom group QR code for WeChat users" width="220"> |
+| <img src="docs/assets/Lark_QR_Code.png" alt="verl-SpeCo Feishu group QR code" width="220"> | <img src="https://ik.imagekit.io/frojj2vjx/verl-speco/wechat.png" alt="verl-SpeCo WeCom group QR code for WeChat users" width="220"> |
 
 Before contributing, follow [AGENTS.md](AGENTS.md), including duplicate-work
 checks and test reporting. See the usage guide for test commands.
