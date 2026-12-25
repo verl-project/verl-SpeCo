@@ -257,8 +257,15 @@ class LiLiCorrTrainerBackend(DFlashTrainerBackend):
         # strip it before the base aliasing/validation so every head weight
         # reaches the model.
         stripped = {}
+        source_keys = {}
         for key, value in state_dict.items():
             normalized_key = key[len("model.") :] if key.startswith("model.") else key
+            if normalized_key in stripped:
+                raise ValueError(
+                    f"Conflicting LiLiCorr checkpoint keys {source_keys[normalized_key]!r} "
+                    f"and {key!r} both normalize to {normalized_key!r}"
+                )
+            source_keys[normalized_key] = key
             stripped[normalized_key] = value
         return super()._normalize_draft_state_dict(stripped)
 
@@ -333,7 +340,10 @@ class LiLiCorrTrainerBackend(DFlashTrainerBackend):
         target_layer_ids = self._training_value(
             training_cfg, "lilicorr_target_layer_ids", "dflash_target_layer_ids", None
         )
-        if target_layer_ids is None:
+        if target_layer_ids is not None:
+            target_layer_ids = [int(layer_id) for layer_id in target_layer_ids]
+            num_context_layers = len(target_layer_ids)
+        else:
             target_layer_ids = build_target_layer_ids(
                 num_context_layers, target_num_hidden_layers
             )
@@ -509,6 +519,7 @@ class LiLiCorrTrainerBackend(DFlashTrainerBackend):
                 trust_remote_code=bool(
                     self.config.model.get("trust_remote_code", False)
                 ),
+                target_config=target_hf_config,
             )
         clip = training_cfg.get("hidden_state_clip_value", 1.0e4)
         return LiLiCorrTrainingModel(

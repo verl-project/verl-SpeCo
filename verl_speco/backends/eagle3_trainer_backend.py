@@ -748,10 +748,14 @@ class Eagle3TrainerBackend:
     def _get_target_hf_config(self):
         target_hf_config = getattr(self.target_model_config, "hf_config", None)
         if target_hf_config is not None:
+            self._loaded_target_hf_config = target_hf_config
+            self._loaded_target_hf_config_key = None
             return target_hf_config
         if hasattr(self.target_model_config, "hidden_size") and hasattr(
             self.target_model_config, "vocab_size"
         ):
+            self._loaded_target_hf_config = self.target_model_config
+            self._loaded_target_hf_config_key = None
             return self.target_model_config
 
         config_path = (
@@ -759,14 +763,32 @@ class Eagle3TrainerBackend:
             or getattr(self.target_model_config, "hf_config_path", None)
             or getattr(self.target_model_config, "path", None)
         )
+        from verl_speco.producer.target_config import (
+            load_target_config,
+            resolve_target_local_files_only,
+        )
+
+        local_files_only = resolve_target_local_files_only(
+            self.config, self.target_model_config
+        )
+        cache_key = (id(self.target_model_config), config_path, local_files_only)
+        cached = getattr(self, "_loaded_target_hf_config", None)
+        cached_key = getattr(self, "_loaded_target_hf_config_key", None)
+        if cached is not None and (cached_key is None or cached_key == cache_key):
+            return cached
         if config_path is None:
             raise ValueError("Cannot resolve target HF config for EAGLE3 drafter")
-        return AutoConfig.from_pretrained(
+        loaded = load_target_config(
             config_path,
             trust_remote_code=bool(
                 getattr(self.target_model_config, "trust_remote_code", False)
             ),
+            local_files_only=local_files_only,
+            auto_config_cls=AutoConfig,
         )
+        self._loaded_target_hf_config = loaded
+        self._loaded_target_hf_config_key = cache_key
+        return loaded
 
     def build_model(self):
         """build eagle3 draft model"""
@@ -940,15 +962,23 @@ class Eagle3TrainerBackend:
             return self._maybe_build_vllm_target_head(
                 _SyncedTargetHead(hidden_size=hidden_size, vocab_size=vocab_size),
                 target_model_path,
+                target_hf_config=target_hf_config,
             )
 
         target_head = TargetHead.from_pretrained(
             model_path=target_model_path,
+            target_config=target_hf_config,
         )
 
-        return self._maybe_build_vllm_target_head(target_head, target_model_path)
+        return self._maybe_build_vllm_target_head(
+            target_head,
+            target_model_path,
+            target_hf_config=target_hf_config,
+        )
 
-    def _maybe_build_vllm_target_head(self, head, target_model_path):
+    def _maybe_build_vllm_target_head(
+        self, head, target_model_path, target_hf_config=None
+    ):
         training = self.config.rollout.drafter.training
         if (
             self.model_type != "eagle3"
@@ -968,6 +998,7 @@ class Eagle3TrainerBackend:
             target_model_path,
             dtype=torch.bfloat16,
             trust_remote_code=bool(self.config.model.get("trust_remote_code", False)),
+            target_config=target_hf_config,
         )
         clip = training.get("hidden_state_clip_value", 1.0e4)
         return _Eagle3VllmTargetHead(

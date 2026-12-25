@@ -397,7 +397,6 @@ def test_plus_last_reuses_final_layer_when_it_is_already_an_aux_layer():
 
 def test_final_norm_loader_requires_checkpoint_weight(tmp_path):
     transformers = pytest.importorskip("transformers")
-    from safetensors import SafetensorError
     from safetensors.torch import save_file
 
     config = transformers.LlamaConfig(
@@ -410,7 +409,7 @@ def test_final_norm_loader_requires_checkpoint_weight(tmp_path):
     )
     config.save_pretrained(tmp_path)
     save_file({"unrelated.weight": torch.ones(8)}, str(tmp_path / "model.safetensors"))
-    with pytest.raises(SafetensorError, match="model.norm.weight"):
+    with pytest.raises(KeyError, match="model.norm.weight"):
         load_vllm_final_norm(str(tmp_path), dtype=torch.float32)
 
 

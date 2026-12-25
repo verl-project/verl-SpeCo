@@ -109,7 +109,10 @@ class DSV4DSparkDraftModel(DSparkDraftModel):
         from huggingface_hub import snapshot_download
         from safetensors import safe_open
 
-        from verl_speco.models.eagle.base import resolve_embedding_key
+        from verl_speco.checkpoint_tensor import (
+            AmbiguousCheckpointKeyError,
+            resolve_checkpoint_key,
+        )
 
         if not os.path.exists(model_path):
             model_path = snapshot_download(repo_id=model_path)
@@ -124,56 +127,78 @@ class DSV4DSparkDraftModel(DSparkDraftModel):
             super().load_embedding(model_path, embedding_key)
             return
 
-        # Resolve nested/multimodal embedding keys (e.g. ``model.language_model``)
-        # before the multi-index selection, matching the DFlash parent behavior.
-        embedding_key = resolve_embedding_key(model_path, embedding_key)
         weight_maps = []
         for ip in index_json_path:
             try:
-                with open(ip, "r") as f:
-                    weight_maps.append(json.load(f).get("weight_map", {}))
-            except (OSError, json.JSONDecodeError):
-                weight_maps.append({})
+                with open(ip, "r", encoding="utf-8") as f:
+                    raw_index = json.load(f)
+            except json.JSONDecodeError as exc:
+                raise json.JSONDecodeError(
+                    f"{ip}: {exc.msg}", exc.doc, exc.pos
+                ) from exc
+            weight_map = (
+                raw_index.get("weight_map") if isinstance(raw_index, dict) else None
+            )
+            if not isinstance(weight_map, dict):
+                raise ValueError(
+                    f"Checkpoint index {ip} does not contain a valid weight_map object"
+                )
+            weight_maps.append(weight_map)
 
-        if not any(embedding_key in weight_map for weight_map in weight_maps):
-            # Quantized checkpoints nest the embedding under a different prefix;
-            # accept it only when exactly one ``*.embed_tokens.weight`` exists.
-            candidates = sorted(
+        all_keys = list(
+            dict.fromkeys(key for weight_map in weight_maps for key in weight_map)
+        )
+        # Resolve nested/multimodal embedding keys strictly through the shared
+        # allowlisted resolver across the union of all index files so auxiliary
+        # module prefixes (e.g. ``audio_tower.``, ``projector.``, ``mtp.``) can
+        # never hijack a missing language-model embedding.
+        try:
+            resolved_key = resolve_checkpoint_key(
+                embedding_key, all_keys, raise_on_ambiguity=True
+            )
+        except AmbiguousCheckpointKeyError as exc:
+            raise FileNotFoundError(
+                f"{embedding_key!r} is ambiguous across index.json under "
+                f"{model_path} (embedding candidates: {exc})"
+            ) from exc
+
+        if resolved_key is not None:
+            embedding_key = resolved_key
+        else:
+            # Never bind an unrecognized-prefix ``*.embed_tokens.weight`` tensor,
+            # and do not silently fall back to ``embed.weight`` when multiple or
+            # unrecognized ``embed_tokens.weight`` keys are present.
+            unrecognized_embed_tokens = sorted(
                 {
                     key
-                    for weight_map in weight_maps
-                    for key in weight_map
-                    if key.endswith("embed_tokens.weight")
+                    for key in all_keys
+                    if key.endswith(".embed_tokens.weight")
+                    or key == "embed_tokens.weight"
                 }
             )
-            if not candidates:
-                # ModelSlim/W8A8 targets publish the top-level target embedding
-                # as ``embed.weight`` (no ``embed_tokens``). Accept only exact
-                # top-level aliases so ``mtp.*.embed.weight`` / markov / engram
-                # embeddings can never be selected by a suffix match. If any
-                # ``embed_tokens`` candidate exists we keep the old fail-closed
-                # behavior instead of silently preferring the top-level alias.
-                top_level = sorted(
-                    {
-                        key
-                        for weight_map in weight_maps
-                        for key in weight_map
-                        if key in ("embed.weight", "model.embed.weight")
-                    }
-                )
-                if len(top_level) != 1:
-                    raise FileNotFoundError(
-                        f"{embedding_key!r} not found in any index.json under "
-                        f"{model_path} (embedding candidates: {candidates}; "
-                        f"top-level candidates: {top_level})"
-                    )
-                candidates = top_level
-            if len(candidates) != 1:
+            if unrecognized_embed_tokens:
                 raise FileNotFoundError(
                     f"{embedding_key!r} not found in any index.json under "
-                    f"{model_path} (embedding candidates: {candidates})"
+                    f"{model_path} (embedding candidates: {unrecognized_embed_tokens})"
                 )
-            embedding_key = candidates[0]
+            # ModelSlim/W8A8 targets publish the top-level target embedding as
+            # ``embed.weight`` (no ``embed_tokens``). Accept only exact
+            # top-level aliases so ``mtp.*.embed.weight`` / markov / engram
+            # embeddings can never be selected by a suffix match.
+            top_level = sorted(
+                {
+                    key
+                    for key in all_keys
+                    if key in ("embed.weight", "model.embed.weight")
+                }
+            )
+            if len(top_level) != 1:
+                raise FileNotFoundError(
+                    f"{embedding_key!r} not found in any index.json under "
+                    f"{model_path} (embedding candidates: []; "
+                    f"top-level candidates: {top_level})"
+                )
+            embedding_key = top_level[0]
 
         # Several indexes can repeat the same key (e.g. a quantized and a
         # dequantized index). Accept them only when they agree on the shard:

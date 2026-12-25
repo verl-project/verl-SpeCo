@@ -396,7 +396,10 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             )
         mask_token_id = int(mask_token_id_cfg)
         target_layer_ids = training_cfg.get("dsv4_dspark_target_layer_ids", None)
-        if target_layer_ids is None:
+        if target_layer_ids is not None:
+            target_layer_ids = [int(layer_id) for layer_id in target_layer_ids]
+            num_context_layers = len(target_layer_ids)
+        else:
             from verl_speco.models.dflash import build_target_layer_ids
 
             target_layer_ids = build_target_layer_ids(

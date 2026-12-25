@@ -17,16 +17,26 @@ import logging
 import os
 from copy import deepcopy
 
+from huggingface_hub import snapshot_download
 import torch
 import torch.nn.functional as F
 
 from verl_speco.backends.dflash_trainer_backend import (
     DFlashTrainerBackend,
     DFlashTrainingModel,
+    _sliding_window_config,
 )
 from verl_speco.data.prepare_policy import resolve_dflash2_block_size
 from verl_speco.models.dflash import resolve_rope_theta
 from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
+from verl_speco.producer.target_config import (
+    extract_target_text_config,
+    find_broken_cached_hub_target_config,
+    find_broken_local_target_config,
+    has_local_or_cached_target_config,
+    resolve_target_local_files_only,
+    target_uses_final_norm,
+)
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 
 logger = logging.getLogger(__name__)
@@ -103,7 +113,9 @@ class DFlash2TrainingModel(DFlashTrainingModel):
         # Teacher-forced predecessor: the token immediately before the slot this
         # row predicts. Block-relative position 0 is the anchor and never carries
         # loss weight, so index - 1 stays inside the sequence for every active row.
-        predecessor_indices = (safe_label_indices - 1).clamp(min=0)
+        predecessor_indices = (safe_label_indices - 1).clamp(
+            min=0, max=max(input_ids.size(1) - 1, 0)
+        )
         flat_predecessor_indices = predecessor_indices.flatten(1)
         predecessor_ids = torch.gather(input_ids, 1, flat_predecessor_indices)
         predecessor_ids = predecessor_ids.reshape(-1)[active_mask]
@@ -193,37 +205,181 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
             return value
         return training_cfg.get(dflash_key, default)
 
+    def _normalize_draft_state_dict(
+        self, state_dict: dict[str, torch.Tensor]
+    ) -> dict[str, torch.Tensor]:
+        # Enforce uniform ``model.`` vs unprefixed layout across DFlash2 keys
+        # (matching ``DFlash2DraftModel.from_pretrained``) before stripping
+        # wrapper prefixes and checking collisions.
+        wrapper_prefixes = (
+            "_orig_mod.draft_model.",
+            "module.draft_model.",
+            "draft_model.",
+            "module.",
+        )
+        model_prefixed: list[str] = []
+        unprefixed_core: list[str] = []
+        for key in state_dict:
+            stripped = key
+            for prefix in wrapper_prefixes:
+                if stripped.startswith(prefix):
+                    stripped = stripped[len(prefix) :]
+                    break
+            if stripped.startswith("model."):
+                model_prefixed.append(key)
+            elif (
+                stripped.startswith("layers.")
+                or stripped
+                in {
+                    "fc.weight",
+                    "hidden_norm.weight",
+                    "norm.weight",
+                    "embed_tokens.weight",
+                }
+                or _is_dflash2_module_key(stripped)
+            ):
+                unprefixed_core.append(key)
+        if model_prefixed and unprefixed_core:
+            raise ValueError(
+                "Mixed 'model.'-prefixed and unprefixed DFlash2 checkpoint keys: "
+                f"prefixed={sorted(model_prefixed)[:4]} "
+                f"unprefixed={sorted(unprefixed_core)[:4]}"
+            )
+        return super()._normalize_draft_state_dict(state_dict)
+
     def _validate_normalized_state(
         self, draft_model, normalized_state, model_path: str
     ) -> None:
-        """Fail loud when a checkpoint carries DFlash2 modules under other names.
+        """Fail loud when a checkpoint has partial, renamed, or mismatched weights.
 
-        The base loader drops keys the model does not have, and its required-key
-        gate covers the DFlash backbone only. An upstream rename would therefore
-        leave the convolutions or the selector at their cold-start values, which
-        reads as a merely weak drafter rather than as a failed load. A checkpoint
-        carrying none of these keys is still accepted: warm-starting DFlash2 from
-        a plain DFlash backbone is a legitimate flow, and the DFlash2 modules
-        cold-start as an identity passthrough by design.
+        Validates names AND tensor shapes of all required backbone weights and
+        all DFlash2-specific weights (dynamic convolutions + candidate selector)
+        before ``load_state_dict(..., strict=False)`` runs, so a renamed or
+        shape-mismatched tensor can never be silently dropped into a cold-start
+        or randomly initialized parameter. A checkpoint carrying a complete
+        backbone and zero DFlash2 keys is still accepted (legitimate plain
+        DFlash warm-start).
         """
-        expected = {
-            key for key in draft_model.state_dict() if _is_dflash2_module_key(key)
-        }
-        present = expected.intersection(normalized_state)
-        stray = {
+        model_state = draft_model.state_dict()
+        expected_dflash2 = {key for key in model_state if _is_dflash2_module_key(key)}
+        expected_backbone = {
             key
-            for key in normalized_state
-            if _is_dflash2_module_key(key) and key not in expected
+            for key in model_state
+            if key != "embed_tokens.weight" and key not in expected_dflash2
         }
-        if not stray and (not present or present == expected):
-            return
-        raise ValueError(
-            "DFlash2 checkpoint carries only part of the DFlash2 modules under the "
-            "expected parameter names, so the rest would silently stay at their "
-            f"cold-start values: missing={sorted(expected - present)} "
-            f"unrecognized={sorted(stray)} model_path={model_path}. Add the "
-            "renamed keys to DFlash2TrainerBackend._CHECKPOINT_KEY_ALIASES."
+
+        missing_backbone = sorted(expected_backbone.difference(normalized_state))
+        if missing_backbone:
+            raise ValueError(
+                "Incomplete DFlash2 backbone checkpoint: "
+                f"missing={missing_backbone[:8]}"
+                f"{'...' if len(missing_backbone) > 8 else ''} "
+                f"model_path={model_path}"
+            )
+        mismatched_backbone = [
+            (key, tuple(normalized_state[key].shape), tuple(model_state[key].shape))
+            for key in sorted(expected_backbone)
+            if tuple(normalized_state[key].shape) != tuple(model_state[key].shape)
+        ]
+        if mismatched_backbone:
+            raise ValueError(
+                "DFlash2 checkpoint has shape-mismatched backbone weights: "
+                f"mismatched={mismatched_backbone[:8]} model_path={model_path}"
+            )
+
+        if "embed_tokens.weight" in normalized_state:
+            actual_embed_shape = tuple(normalized_state["embed_tokens.weight"].shape)
+            expected_embed_shape = tuple(model_state["embed_tokens.weight"].shape)
+            if actual_embed_shape != expected_embed_shape:
+                raise ValueError(
+                    "DFlash2 checkpoint has shape-mismatched embed_tokens.weight: "
+                    f"checkpoint={actual_embed_shape} model={expected_embed_shape} "
+                    f"model_path={model_path}"
+                )
+        elif getattr(draft_model.config, "has_embed_tokens", True) is not False:
+            raise ValueError(
+                f"DFlash2 checkpoint {model_path!r} is missing 'embed_tokens.weight' "
+                "and config does not declare has_embed_tokens=False."
+            )
+
+        mismatched_dflash2 = [
+            (key, tuple(normalized_state[key].shape), tuple(model_state[key].shape))
+            for key in sorted(expected_dflash2.intersection(normalized_state))
+            if tuple(normalized_state[key].shape) != tuple(model_state[key].shape)
+        ]
+        if mismatched_dflash2:
+            raise ValueError(
+                "DFlash2 checkpoint has shape-mismatched DFlash2 module weights "
+                "(refusing to drop mismatched tensors and leave them randomly "
+                f"initialized): mismatched={mismatched_dflash2[:8]} "
+                f"model_path={model_path}"
+            )
+
+        allowed_keys = expected_backbone | expected_dflash2 | {"embed_tokens.weight"}
+        unexpected = sorted(set(normalized_state) - allowed_keys)
+        valid_present = {
+            key
+            for key in expected_dflash2
+            if key in normalized_state
+            and tuple(normalized_state[key].shape) == tuple(model_state[key].shape)
+        }
+        if valid_present and valid_present != expected_dflash2:
+            raise ValueError(
+                "DFlash2 checkpoint carries only part of the DFlash2 modules under the "
+                "expected parameter names, so the rest would silently stay at their "
+                f"cold-start values: missing={sorted(expected_dflash2 - valid_present)} "
+                f"unrecognized={unexpected[:8]} model_path={model_path}. Add the "
+                "renamed keys to DFlash2TrainerBackend._CHECKPOINT_KEY_ALIASES."
+            )
+        if unexpected:
+            raise ValueError(
+                "DFlash2 checkpoint contains unrecognized or renamed keys "
+                "(refusing to silently drop tensors): "
+                f"unrecognized={unexpected[:8]}"
+                f"{'...' if len(unexpected) > 8 else ''} "
+                f"model_path={model_path}. Add valid renamed keys to "
+                "DFlash2TrainerBackend._CHECKPOINT_KEY_ALIASES."
+            )
+        draft_model._has_loaded_embed_tokens = "embed_tokens.weight" in normalized_state
+
+    def _resolve_spec_model_path(self, spec_model_path) -> str | None:
+        """Distinguish intentional cold start from an explicitly requested checkpoint."""
+        if spec_model_path is None:
+            return None
+        raw_path = os.fspath(spec_model_path).strip()
+        if not raw_path or raw_path.startswith("/path/to/"):
+            return None
+        if os.path.isdir(raw_path):
+            config_path = os.path.join(raw_path, "config.json")
+            if not os.path.isfile(config_path):
+                raise FileNotFoundError(
+                    f"DFlash2 drafter checkpoint directory {raw_path!r} is missing "
+                    "config.json"
+                )
+            return raw_path
+        if (
+            os.path.isabs(raw_path)
+            or raw_path.startswith(("./", "../", "~"))
+            or os.path.exists(raw_path)
+        ):
+            raise FileNotFoundError(
+                f"Explicitly configured DFlash2 drafter model_path {raw_path!r} "
+                "does not exist; leave rollout.drafter.model_path empty for "
+                "cold-start initialization."
+            )
+        local_files_only = resolve_target_local_files_only(
+            self.config, self.target_model_config
         )
+        resolved_dir = snapshot_download(
+            repo_id=raw_path, local_files_only=local_files_only
+        )
+        config_path = os.path.join(resolved_dir, "config.json")
+        if not os.path.isfile(config_path):
+            raise FileNotFoundError(
+                f"Resolved DFlash2 drafter Hub snapshot {resolved_dir!r} for "
+                f"{raw_path!r} is missing config.json"
+            )
+        return resolved_dir
 
     def _resolved_block_size(self, drafter_config) -> int:
         """Single source of truth for the block size.
@@ -241,7 +397,7 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
 
     def _build_fallback_config(self, target_hf_config):
         training_cfg = self.config.rollout.drafter.training
-        target_text_config = getattr(target_hf_config, "text_config", target_hf_config)
+        target_text_config = extract_target_text_config(target_hf_config)
         hidden_size_cfg = self._training_value(
             training_cfg, "dflash2_hidden_size", "dflash_hidden_size", None
         )
@@ -269,25 +425,49 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
         target_layer_ids = self._training_value(
             training_cfg, "dflash2_target_layer_ids", "dflash_target_layer_ids", None
         )
-        if target_layer_ids is None:
+        if target_layer_ids is not None:
+            target_layer_ids = [int(layer_id) for layer_id in target_layer_ids]
+            num_context_layers = len(target_layer_ids)
+        else:
             from verl_speco.models.dflash import build_target_layer_ids
 
             target_layer_ids = build_target_layer_ids(
                 num_context_layers, target_num_hidden_layers
             )
+        target_head_dim = getattr(target_text_config, "head_dim", None)
+        intermediate_size_cfg = self._training_value(
+            training_cfg,
+            "dflash2_intermediate_size",
+            "dflash_intermediate_size",
+            None,
+        )
+        target_intermediate_size = getattr(
+            target_text_config, "intermediate_size", None
+        )
+        intermediate_size = int(
+            intermediate_size_cfg
+            if intermediate_size_cfg is not None
+            else (
+                target_intermediate_size
+                if target_intermediate_size is not None
+                else hidden_size * 4
+            )
+        )
+        num_hidden_layers = int(
+            self._training_value(
+                training_cfg,
+                "dflash2_num_hidden_layers",
+                "dflash_num_hidden_layers",
+                5,
+            )
+        )
+        sliding_window = self._training_value(
+            training_cfg, "dflash2_sliding_window", "dflash_sliding_window", None
+        )
         return DFlash2Config(
             hidden_size=hidden_size,
-            intermediate_size=int(
-                getattr(target_text_config, "intermediate_size", hidden_size * 4)
-            ),
-            num_hidden_layers=int(
-                self._training_value(
-                    training_cfg,
-                    "dflash2_num_hidden_layers",
-                    "dflash_num_hidden_layers",
-                    5,
-                )
-            ),
+            intermediate_size=intermediate_size,
+            num_hidden_layers=num_hidden_layers,
             num_attention_heads=int(getattr(target_text_config, "num_attention_heads")),
             num_key_value_heads=int(
                 getattr(
@@ -296,6 +476,7 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
                     getattr(target_text_config, "num_attention_heads"),
                 )
             ),
+            head_dim=int(target_head_dim) if target_head_dim is not None else None,
             vocab_size=int(target_text_config.vocab_size),
             rms_norm_eps=float(getattr(target_text_config, "rms_norm_eps", 1e-6)),
             max_position_embeddings=int(
@@ -318,27 +499,26 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
             selector_loss_weight=float(
                 training_cfg.get("dflash2_selector_loss_weight", 1.0)
             ),
+            **_sliding_window_config(sliding_window, num_hidden_layers),
             architectures=["DFlash2DraftModel"],
         )
 
     def build_model(self):
         target_model_path = self.config.model.path
         spec_model_path = self.config.rollout.drafter.model_path
-        config_path = (
-            os.path.join(spec_model_path, "config.json") if spec_model_path else None
-        )
+        resolved_spec_path = self._resolve_spec_model_path(spec_model_path)
+        self.resolved_spec_model_path = resolved_spec_path
         target_hf_config = self._get_target_hf_config()
         normalized_state = None
 
-        if config_path and os.path.exists(config_path):
-            drafter_config = DFlash2Config.from_dflash2_pretrained(spec_model_path)
-            if spec_model_path and os.path.exists(spec_model_path):
-                log_drafter_checkpoint_step(
-                    logger, spec_model_path, action="Loading DFlash2 drafter weights"
-                )
-                normalized_state = self._normalize_draft_state_dict(
-                    self._load_draft_state_dict(spec_model_path)
-                )
+        if resolved_spec_path is not None:
+            drafter_config = DFlash2Config.from_dflash2_pretrained(resolved_spec_path)
+            log_drafter_checkpoint_step(
+                logger, resolved_spec_path, action="Loading DFlash2 drafter weights"
+            )
+            normalized_state = self._normalize_draft_state_dict(
+                self._load_draft_state_dict(resolved_spec_path)
+            )
         else:
             drafter_config = self._build_fallback_config(target_hf_config)
 
@@ -347,7 +527,10 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
                 f"DFlash2 config is not a DFlash2Config: {type(drafter_config)}"
             )
         drafter_config = self._normalize_dflash_config(
-            drafter_config, target_hf_config, normalized_state, spec_model_path
+            drafter_config,
+            target_hf_config,
+            normalized_state,
+            resolved_spec_path or "",
         )
         # Pin the config's block size to the one the trainer will use, so the
         # convolutions and the block layout cannot drift apart.
@@ -355,13 +538,9 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
         drafter_config.block_size = block_size
 
         draft_model = DFlash2DraftModel(deepcopy(drafter_config))
-        if (
-            spec_model_path
-            and os.path.exists(spec_model_path)
-            and os.path.exists(config_path)
-        ):
+        if resolved_spec_path is not None:
             self._load_draft_checkpoint(
-                draft_model, spec_model_path, normalized_state=normalized_state
+                draft_model, resolved_spec_path, normalized_state=normalized_state
             )
         draft_model.load_embedding(target_model_path)
         draft_model.freeze_embedding()
@@ -370,8 +549,54 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
             target_model_path, target_hf_config
         )
         training_cfg = self.config.rollout.drafter.training
+        verifier_norm = None
+        tq_expected = (
+            training_cfg.get("transfer_queue", {}).get("expected_feature", {}) or {}
+        )
+        if (
+            training_cfg.get("mode") == "offline"
+            and (training_cfg.get("feature_store") or {}).get("type")
+            in {"tq", "ray_reference"}
+            and not training_cfg.get("use_logits", False)
+            and tq_expected.get("payload_kind") == "vllm_reference"
+            and tq_expected.get("hidden_states_layout") == "dflash_aux_plus_last"
+        ):
+            from verl_speco.trainer.target_feature_replay import load_vllm_final_norm
+
+            trust_remote_code = bool(
+                self.config.model.get("trust_remote_code", False)
+                if hasattr(self.config.model, "get")
+                else getattr(self.config.model, "trust_remote_code", False)
+            )
+            verifier_norm = load_vllm_final_norm(
+                target_model_path,
+                dtype=torch.bfloat16,
+                trust_remote_code=trust_remote_code,
+                target_config=target_hf_config,
+            )
+        else:
+            broken_reason = find_broken_local_target_config(
+                target_model_path
+            ) or find_broken_cached_hub_target_config(target_model_path)
+            if broken_reason is not None:
+                raise ValueError(
+                    f"{broken_reason}; refusing to resolve DFlash2 verifier norm for "
+                    f"{target_model_path!r}"
+                )
+            uses_final_norm = (
+                target_uses_final_norm(target_model_path)
+                if has_local_or_cached_target_config(target_model_path)
+                else target_uses_final_norm(target_hf_config)
+            )
+            if uses_final_norm is False:
+                verifier_norm = torch.nn.Identity().eval().requires_grad_(False)
+        clip = training_cfg.get("hidden_state_clip_value", 1.0e4)
         training_model = DFlash2TrainingModel(
             draft_model=draft_model,
+            verifier_norm=verifier_norm,
+            target_hidden_clip_value=float(clip)
+            if clip is not None and float(clip) > 0
+            else None,
             block_size=block_size,
             num_anchors=int(
                 training_cfg.get(

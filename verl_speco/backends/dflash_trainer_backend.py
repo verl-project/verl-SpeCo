@@ -51,11 +51,35 @@ from verl_speco.models.dflash import (
     resolve_rope_theta,
 )
 from verl_speco.models.target.target_head import TargetHead
+from verl_speco.producer.target_config import (
+    extract_target_text_config,
+    load_target_config,
+    resolve_target_local_files_only,
+)
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+
+
+def _autocast_enabled(device_type: str) -> bool:
+    try:
+        return bool(torch.is_autocast_enabled(device_type))
+    except TypeError:
+        if device_type == "cpu":
+            return bool(torch.is_autocast_cpu_enabled())
+        return bool(torch.is_autocast_enabled())
+
+
+def _project_lm_head(
+    hidden: torch.Tensor, lm_head_weight: torch.Tensor
+) -> torch.Tensor:
+    if hidden.dtype != lm_head_weight.dtype and not _autocast_enabled(
+        hidden.device.type
+    ):
+        hidden = hidden.to(lm_head_weight.dtype)
+    return F.linear(hidden, lm_head_weight)
 
 
 class _SyncedTargetHead(nn.Module):
@@ -293,10 +317,12 @@ class DFlashTrainingModel(nn.Module):
         temperature = self.lk_temperature
         weights = weights.float()
         zero = weights.new_zeros(())
-        draft_logits = F.linear(draft_hidden, lm_head_weight).float() / temperature
+        draft_logits = (
+            _project_lm_head(draft_hidden, lm_head_weight).float() / temperature
+        )
         with torch.no_grad():
             target_logits = (
-                F.linear(target_hidden, lm_head_weight).float() / temperature
+                _project_lm_head(target_hidden, lm_head_weight).float() / temperature
             )
         if self.lk_loss_type == "neg_log_overlap":
             with torch.no_grad():
@@ -705,7 +731,7 @@ class DFlashTrainingModel(nn.Module):
                 if aligned_target_hidden is not None
                 else None
             )
-            all_vat_logits = F.linear(vat_hidden, lm_head_weight)
+            all_vat_logits = _project_lm_head(vat_hidden, lm_head_weight)
             weight_mask, vat_loss, vat_metrics = self.vat_objective(
                 all_vat_logits,
                 vat_hidden,
@@ -737,16 +763,18 @@ class DFlashTrainingModel(nn.Module):
                     input_ids, active_targets, vocab_size
                 )
                 restricted_weight = lm_head_weight.index_select(0, restricted_vocab)
-                active_logits = F.linear(active_hidden, restricted_weight)
+                active_logits = _project_lm_head(active_hidden, restricted_weight)
                 ce_targets = torch.searchsorted(restricted_vocab, active_targets)
             else:
                 active_logits = (
                     vat_logits
                     if self.vat_objective is not None
-                    else F.linear(active_hidden, lm_head_weight)
+                    else _project_lm_head(active_hidden, lm_head_weight)
                 )
                 ce_targets = active_targets
-            active_loss = F.cross_entropy(active_logits, ce_targets, reduction="none")
+            active_loss = F.cross_entropy(
+                active_logits.float(), ce_targets, reduction="none"
+            )
             finite_loss = torch.isfinite(active_loss)
             sanitized_rows = (~finite_loss).sum().to(dtype=torch.float32)
             active_loss = torch.where(
@@ -876,7 +904,7 @@ class DFlashTrainingModel(nn.Module):
             opd_logits = (
                 active_logits
                 if active_targets.numel()
-                else F.linear(active_hidden, lm_head_weight)
+                else _project_lm_head(active_hidden, lm_head_weight)
             )
             opd_active_mask = active_mask
             opd_target_hidden = active_target_hidden
@@ -884,7 +912,9 @@ class DFlashTrainingModel(nn.Module):
                 # Zero loss weight does not remove a probability from later prefixes.
                 # Keep CE/VAT selection intact; score the full visible prefix for TV.
                 opd_active_mask = base_loss_mask.reshape(-1) > 0
-                opd_logits = F.linear(flat_hidden[opd_active_mask], lm_head_weight)
+                opd_logits = _project_lm_head(
+                    flat_hidden[opd_active_mask], lm_head_weight
+                )
                 opd_target_hidden = (
                     aligned_target_hidden.reshape(-1, aligned_target_hidden.size(-1))[
                         opd_active_mask
@@ -1173,28 +1203,46 @@ class DFlashTrainerBackend:
     def _get_target_hf_config(self):
         target_hf_config = getattr(self.target_model_config, "hf_config", None)
         if target_hf_config is not None:
+            self._loaded_target_hf_config = target_hf_config
+            self._loaded_target_hf_config_key = None
             return target_hf_config
-        if hasattr(self.target_model_config, "hidden_size") and hasattr(
-            self.target_model_config, "vocab_size"
-        ):
+        if (
+            hasattr(self.target_model_config, "hidden_size")
+            and hasattr(self.target_model_config, "vocab_size")
+        ) or getattr(self.target_model_config, "text_config", None) is not None:
+            self._loaded_target_hf_config = self.target_model_config
+            self._loaded_target_hf_config_key = None
             return self.target_model_config
         config_path = (
             getattr(self.target_model_config, "local_hf_config_path", None)
             or getattr(self.target_model_config, "hf_config_path", None)
             or getattr(self.target_model_config, "path", None)
         )
+        local_files_only = resolve_target_local_files_only(
+            self.config, self.target_model_config
+        )
+        cache_key = (id(self.target_model_config), config_path, local_files_only)
+        cached = getattr(self, "_loaded_target_hf_config", None)
+        cached_key = getattr(self, "_loaded_target_hf_config_key", None)
+        if cached is not None and (cached_key is None or cached_key == cache_key):
+            return cached
         if config_path is None:
             raise ValueError("Cannot resolve target HF config for DFlash drafter")
-        return AutoConfig.from_pretrained(
+        loaded = load_target_config(
             config_path,
             trust_remote_code=bool(
                 getattr(self.target_model_config, "trust_remote_code", False)
             ),
+            local_files_only=local_files_only,
+            auto_config_cls=AutoConfig,
         )
+        self._loaded_target_hf_config = loaded
+        self._loaded_target_hf_config_key = cache_key
+        return loaded
 
     def _build_fallback_config(self, target_hf_config):
         training_cfg = self.config.rollout.drafter.training
-        target_text_config = getattr(target_hf_config, "text_config", target_hf_config)
+        target_text_config = extract_target_text_config(target_hf_config)
         hidden_size_cfg = training_cfg.get("dflash_hidden_size", None)
         hidden_size = int(
             hidden_size_cfg
@@ -1212,8 +1260,14 @@ class DFlashTrainerBackend:
             else target_text_config.vocab_size - 1
         )
         target_head_dim = getattr(target_text_config, "head_dim", None)
+        target_intermediate_size = getattr(
+            target_text_config, "intermediate_size", None
+        )
         target_layer_ids = training_cfg.get("dflash_target_layer_ids", None)
-        if target_layer_ids is None:
+        if target_layer_ids is not None:
+            target_layer_ids = [int(layer_id) for layer_id in target_layer_ids]
+            num_context_layers = len(target_layer_ids)
+        else:
             target_layer_ids = build_target_layer_ids(
                 num_context_layers, target_num_hidden_layers
             )
@@ -1221,7 +1275,9 @@ class DFlashTrainerBackend:
         return DFlashConfig(
             hidden_size=hidden_size,
             intermediate_size=int(
-                getattr(target_text_config, "intermediate_size", hidden_size * 4)
+                target_intermediate_size
+                if target_intermediate_size is not None
+                else hidden_size * 4
             ),
             num_hidden_layers=num_hidden_layers,
             num_attention_heads=int(getattr(target_text_config, "num_attention_heads")),
@@ -1268,39 +1324,135 @@ class DFlashTrainerBackend:
         if path.endswith(".safetensors"):
             with safe_open(path, framework="pt", device="cpu") as f:
                 return {key: f.get_tensor(key) for key in f.keys()}
-        return torch.load(path, map_location="cpu", weights_only=True)
+        loaded = torch.load(path, map_location="cpu", weights_only=True)
+        if not isinstance(loaded, dict):
+            raise ValueError(
+                f"Expected checkpoint mapping in {path}, got {type(loaded).__name__}"
+            )
+        return loaded
+
+    def _load_sharded_state_dict(
+        self, model_path: str, index_path: str
+    ) -> dict[str, torch.Tensor]:
+        def _reject_duplicate_json_keys(
+            pairs: list[tuple[str, object]],
+        ) -> dict[str, object]:
+            obj: dict[str, object] = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError(
+                        f"Duplicate JSON key {key!r} in checkpoint index {index_path}"
+                    )
+                obj[key] = value
+            return obj
+
+        try:
+            with open(index_path, "r", encoding="utf-8") as f:
+                index_json = json.load(f, object_pairs_hook=_reject_duplicate_json_keys)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(
+                f"Failed to read checkpoint index {index_path}: {exc}"
+            ) from exc
+        if not isinstance(index_json, dict):
+            raise ValueError(
+                f"Checkpoint index {index_path} must be a JSON object, "
+                f"got {type(index_json).__name__}"
+            )
+        weight_map = index_json.get("weight_map")
+        if not isinstance(weight_map, dict) or not weight_map:
+            raise ValueError(
+                f"Checkpoint index {index_path} must contain a non-empty weight_map"
+            )
+        expected_shard_by_key: dict[str, str] = {}
+        shard_paths: set[str] = set()
+        for key, shard_file in weight_map.items():
+            if (
+                not isinstance(key, str)
+                or not key
+                or not isinstance(shard_file, str)
+                or not shard_file
+            ):
+                raise ValueError(
+                    f"Checkpoint index {index_path} contains invalid weight_map "
+                    f"entry ({key!r}: {shard_file!r})"
+                )
+            shard_path = os.path.normpath(os.path.join(model_path, shard_file))
+            if not os.path.isfile(shard_path):
+                raise FileNotFoundError(
+                    f"Checkpoint index {index_path} references missing shard "
+                    f"{shard_path!r} for key {key!r}"
+                )
+            expected_shard_by_key[key] = shard_path
+            shard_paths.add(shard_path)
+
+        state_dict: dict[str, torch.Tensor] = {}
+        seen_origin: dict[str, str] = {}
+        for shard_path in sorted(shard_paths):
+            shard_state = self._load_state_file(shard_path)
+            for key, tensor in shard_state.items():
+                if key in seen_origin:
+                    raise ValueError(
+                        f"Duplicate tensor key {key!r} across shards "
+                        f"{seen_origin[key]!r} and {shard_path!r} in {model_path}"
+                    )
+                seen_origin[key] = shard_path
+                state_dict[key] = tensor
+
+        wrong_shard = sorted(
+            key
+            for key, actual_shard in seen_origin.items()
+            if key in expected_shard_by_key
+            and expected_shard_by_key[key] != actual_shard
+        )
+        extra_in_shards = sorted(
+            key for key in seen_origin if key not in expected_shard_by_key
+        )
+        missing_in_shards = sorted(
+            key for key in expected_shard_by_key if key not in seen_origin
+        )
+        if wrong_shard or extra_in_shards or missing_in_shards:
+            raise ValueError(
+                f"Sharded checkpoint index/shard mismatch in {model_path}: "
+                f"missing_in_shards={missing_in_shards[:8]} "
+                f"extra_in_shards={extra_in_shards[:8]} "
+                f"wrong_shard={wrong_shard[:8]}"
+            )
+        return state_dict
 
     def _load_draft_state_dict(self, model_path: str) -> dict[str, torch.Tensor]:
-        state_dict: dict[str, torch.Tensor] = {}
-        index_paths = glob.glob(os.path.join(model_path, "*.index.json"))
+        safetensors_path = os.path.join(model_path, "model.safetensors")
+        safetensors_index = os.path.join(model_path, "model.safetensors.index.json")
+        pytorch_path = os.path.join(model_path, "pytorch_model.bin")
+        pytorch_index = os.path.join(model_path, "pytorch_model.bin.index.json")
+
+        # Match HuggingFace precedence: single safetensors -> sharded safetensors
+        # -> single PyTorch .bin -> sharded PyTorch .bin -> custom *.index.json.
+        if os.path.isfile(safetensors_path):
+            return self._load_state_file(safetensors_path)
+        if os.path.isfile(safetensors_index):
+            return self._load_sharded_state_dict(model_path, safetensors_index)
+        if os.path.isfile(pytorch_path):
+            return self._load_state_file(pytorch_path)
+        if os.path.isfile(pytorch_index):
+            return self._load_sharded_state_dict(model_path, pytorch_index)
+
+        index_paths = sorted(glob.glob(os.path.join(model_path, "*.index.json")))
         if index_paths:
             if len(index_paths) > 1:
                 raise FileNotFoundError(
                     f"Multiple index.json files found in {model_path}"
                 )
-            with open(index_paths[0], "r", encoding="utf-8") as f:
-                index_json = json.load(f)
-            for shard_file in sorted(set(index_json.get("weight_map", {}).values())):
-                state_dict.update(
-                    self._load_state_file(os.path.join(model_path, shard_file))
-                )
-        else:
-            safetensors_path = os.path.join(model_path, "model.safetensors")
-            pytorch_path = os.path.join(model_path, "pytorch_model.bin")
-            if os.path.exists(safetensors_path):
-                state_dict = self._load_state_file(safetensors_path)
-            elif os.path.exists(pytorch_path):
-                state_dict = self._load_state_file(pytorch_path)
-            else:
-                raise FileNotFoundError(
-                    f"No model index, model.safetensors or pytorch_model.bin found in {model_path}"
-                )
-        return state_dict
+            return self._load_sharded_state_dict(model_path, index_paths[0])
+
+        raise FileNotFoundError(
+            f"No model index, model.safetensors or pytorch_model.bin found in {model_path}"
+        )
 
     def _normalize_draft_state_dict(
         self, state_dict: dict[str, torch.Tensor]
     ) -> dict[str, torch.Tensor]:
         normalized_state: dict[str, torch.Tensor] = {}
+        source_keys: dict[str, str] = {}
         for key, value in state_dict.items():
             normalized_key = key
             for prefix in (
@@ -1308,17 +1460,29 @@ class DFlashTrainerBackend:
                 "module.draft_model.",
                 "draft_model.",
                 "module.",
+                "model.",
             ):
                 if normalized_key.startswith(prefix):
                     normalized_key = normalized_key[len(prefix) :]
                     break
+            if normalized_key in normalized_state:
+                raise ValueError(
+                    f"Conflicting draft checkpoint keys {source_keys[normalized_key]!r} "
+                    f"and {key!r} both normalize to {normalized_key!r}"
+                )
+            source_keys[normalized_key] = key
             normalized_state[normalized_key] = value
-        # Aliases run after prefix stripping, and a key already spelled the way
-        # the model spells it wins, so a checkpoint this overlay wrote itself is
-        # never rewritten.
+        # Aliases run after prefix stripping; fail closed if both the alias and
+        # the canonical spelling are present so neither tensor is silently lost.
         for source, target in self._CHECKPOINT_KEY_ALIASES.items():
             if source in normalized_state:
-                normalized_state.setdefault(target, normalized_state.pop(source))
+                if target in normalized_state:
+                    raise ValueError(
+                        f"Conflicting draft checkpoint keys {source_keys[source]!r} "
+                        f"and {source_keys[target]!r} both map to {target!r}"
+                    )
+                source_keys[target] = source_keys.pop(source)
+                normalized_state[target] = normalized_state.pop(source)
         return normalized_state
 
     def _validate_normalized_state(
@@ -1359,7 +1523,7 @@ class DFlashTrainerBackend:
         normalized_state: dict[str, torch.Tensor] | None,
         spec_model_path: str,
     ) -> DFlashConfig:
-        target_text_config = getattr(target_hf_config, "text_config", target_hf_config)
+        target_text_config = extract_target_text_config(target_hf_config)
         target_hidden_size = int(
             getattr(target_text_config, "hidden_size", None)
             or getattr(drafter_config, "target_hidden_size")
@@ -1391,8 +1555,11 @@ class DFlashTrainerBackend:
         ids_num_context_layers = (
             len(target_layer_ids) if target_layer_ids is not None else None
         )
+        raw_num_target_layers = getattr(drafter_config, "num_target_layers", None)
         configured_num_target_layers = int(
-            getattr(drafter_config, "num_target_layers", target_num_hidden_layers)
+            raw_num_target_layers
+            if raw_num_target_layers is not None
+            else target_num_hidden_layers
         )
         configured_num_context_layers = getattr(
             drafter_config, "num_context_layers", None
@@ -1408,6 +1575,33 @@ class DFlashTrainerBackend:
             raise ValueError(
                 f"DFlash checkpoint/config mismatch in {spec_model_path}: fc.weight implies "
                 f"{state_num_context_layers} context layers, but target_layer_ids has {ids_num_context_layers} entries"
+            )
+        explicit_num_context_layers = getattr(
+            drafter_config,
+            "_num_context_layers_explicit",
+            configured_num_context_layers is not None,
+        )
+        if (
+            state_num_context_layers is not None
+            and explicit_num_context_layers
+            and configured_num_context_layers is not None
+            and state_num_context_layers != configured_num_context_layers
+        ):
+            raise ValueError(
+                f"DFlash checkpoint/config mismatch in {spec_model_path}: fc.weight implies "
+                f"{state_num_context_layers} context layers, but config declares "
+                f"num_context_layers={configured_num_context_layers}"
+            )
+        if (
+            ids_num_context_layers is not None
+            and explicit_num_context_layers
+            and configured_num_context_layers is not None
+            and ids_num_context_layers != configured_num_context_layers
+        ):
+            raise ValueError(
+                f"DFlash config mismatch in {spec_model_path}: target_layer_ids has "
+                f"{ids_num_context_layers} entries, but config declares "
+                f"num_context_layers={configured_num_context_layers}"
             )
 
         num_context_layers = (
@@ -1492,9 +1686,9 @@ class DFlashTrainerBackend:
                 mismatched.append(
                     (key, tuple(value.shape), tuple(model_state[key].shape))
                 )
-                if key == "fc.weight":
+                if key in required_backbone_keys:
                     raise ValueError(
-                        "DFlash fc.weight shape mismatch after config normalization: "
+                        f"DFlash {key} shape mismatch after config normalization: "
                         f"checkpoint={tuple(value.shape)} model={tuple(model_state[key].shape)}"
                     )
                 continue
@@ -1519,7 +1713,9 @@ class DFlashTrainerBackend:
     def build_model(self):
         target_model_path = self.config.model.path
         spec_model_path = self.config.rollout.drafter.model_path
-        config_path = os.path.join(spec_model_path, "config.json")
+        config_path = (
+            os.path.join(spec_model_path, "config.json") if spec_model_path else ""
+        )
         target_hf_config = self._get_target_hf_config()
         normalized_state = None
 
@@ -1579,6 +1775,7 @@ class DFlashTrainerBackend:
                 trust_remote_code=bool(
                     self.config.model.get("trust_remote_code", False)
                 ),
+                target_config=target_hf_config,
             )
         clip = training_cfg.get("hidden_state_clip_value", 1.0e4)
         return DFlashTrainingModel(
@@ -1626,9 +1823,7 @@ class DFlashTrainerBackend:
         synced_shape = getattr(self, "_initial_target_lm_head_shape", None)
         if synced_shape is not None and len(synced_shape) == 2:
             vocab_size, hidden_size = int(synced_shape[0]), int(synced_shape[1])
-            target_text_config = getattr(
-                target_hf_config, "text_config", target_hf_config
-            )
+            target_text_config = extract_target_text_config(target_hf_config)
             expected_hidden = getattr(target_text_config, "hidden_size", hidden_size)
             if int(expected_hidden) != hidden_size:
                 raise ValueError(
@@ -1651,7 +1846,10 @@ class DFlashTrainerBackend:
             return target_lm_head
 
         target_lm_head = (
-            TargetHead.from_pretrained(model_path=target_model_path)
+            TargetHead.from_pretrained(
+                model_path=target_model_path,
+                target_config=target_hf_config,
+            )
             .to(target_device)
             .eval()
         )

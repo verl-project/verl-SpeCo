@@ -40,6 +40,17 @@ from verl_speco.producer.hidden_states_store import (
     HiddenStatesStore,
     build_hidden_states_store,
 )
+from verl_speco.producer.target_config import (
+    extract_target_text_config,
+    find_broken_cached_hub_target_config,
+    find_broken_local_target_config,
+    has_local_or_cached_target_config,
+    load_target_config,
+    resolve_cached_hub_num_hidden_layers,
+    resolve_num_hidden_layers_from_config,
+    resolve_strict_local_num_hidden_layers,
+    target_uses_final_norm,
+)
 from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
 from verl_speco.trainer.feature_store import (
     DraftFeatureSample,
@@ -252,6 +263,27 @@ def _find_layers_and_final_norm(model: nn.Module) -> tuple[list[nn.Module], nn.M
     )
 
 
+def _load_target_config(
+    model_path: str,
+    *,
+    trust_remote_code: bool = False,
+    local_files_only: bool = False,
+) -> Any:
+    """Load target config via Transformers, falling back only on unregistered types."""
+    return load_target_config(
+        model_path,
+        trust_remote_code=trust_remote_code,
+        local_files_only=local_files_only,
+    )
+
+
+def _identity_final_norm(target_num_hidden_layers: int | None) -> nn.Module:
+    norm = nn.Identity().eval().requires_grad_(False)
+    if target_num_hidden_layers is not None:
+        norm._speco_target_num_hidden_layers = int(target_num_hidden_layers)
+    return norm
+
+
 def load_vllm_final_norm(
     model_path: str,
     *,
@@ -265,20 +297,89 @@ def load_vllm_final_norm(
     Constructing the architecture on meta discovers the norm without allocating
     target weights; only that module's checkpoint tensors are read into CPU RAM.
     The checkpoint must be the same frozen target served by the vLLM endpoint.
+
+    Targets in :data:`NO_FINAL_NORM_MODEL_TYPES` (such as Qwen4, which ends in
+    ``hyper_connection_mixer`` without a trailing RMSNorm) return a frozen
+    ``nn.Identity`` module without reading ``model.norm.weight``. Explicitly
+    local snapshots are validated fail-closed even when ``target_config`` is
+    provided, and offline metadata resolution uses local/cached configs only
+    without triggering network ``AutoConfig`` downloads.
     """
-    from transformers import AutoConfig, AutoModelForCausalLM
+    from transformers import AutoModelForCausalLM
 
     from verl_speco.checkpoint_tensor import _load_checkpoint_tensor
 
+    broken_reason = find_broken_local_target_config(
+        model_path
+    ) or find_broken_cached_hub_target_config(model_path)
+    if broken_reason is not None:
+        raise ValueError(
+            f"{broken_reason}; refusing to load vLLM final norm for {model_path!r}"
+        )
+
+    # Apply strict snapshot-first precedence: whenever a local or cached Hub
+    # snapshot exists for ``model_path``, validate its depth/config and use it
+    # authoritatively (discarding any potentially stale in-memory
+    # ``target_config`` whose rms_norm_eps/depth/architecture could conflict).
+    # Only genuinely uncached Hub IDs retain the in-memory fast path.
+    has_snapshot = has_local_or_cached_target_config(model_path)
+    if has_snapshot:
+        snapshot_depth = resolve_strict_local_num_hidden_layers(model_path)
+        if snapshot_depth is None:
+            snapshot_depth = resolve_cached_hub_num_hidden_layers(model_path)
+        snapshot_uses_final_norm = target_uses_final_norm(model_path)
+        uses_final_norm: bool | None = snapshot_uses_final_norm
+        if uses_final_norm is False:
+            logger.info(
+                "Target %s has no final norm; using Identity for vLLM final hidden states",
+                model_path,
+            )
+            return _identity_final_norm(snapshot_depth)
+        target_config = None
+    else:
+        uses_final_norm = (
+            target_uses_final_norm(target_config) if target_config is not None else None
+        )
+        if uses_final_norm is False:
+            depth = (
+                resolve_num_hidden_layers_from_config(target_config)
+                if target_config is not None
+                else None
+            )
+            logger.info(
+                "Target %s has no final norm; using Identity for vLLM final hidden states",
+                model_path,
+            )
+            return _identity_final_norm(depth)
+
     if target_config is None:
-        target_config = AutoConfig.from_pretrained(
-            model_path, trust_remote_code=trust_remote_code
+        target_config = _load_target_config(
+            model_path,
+            trust_remote_code=trust_remote_code,
+            local_files_only=True,
+        )
+        if uses_final_norm is None:
+            uses_final_norm = target_uses_final_norm(target_config)
+            if uses_final_norm is False:
+                logger.info(
+                    "Target %s has no final norm; using Identity for vLLM final hidden states",
+                    model_path,
+                )
+                return _identity_final_norm(
+                    resolve_num_hidden_layers_from_config(target_config)
+                )
+
+    if uses_final_norm is None:
+        logger.warning(
+            "Could not identify target architecture (model_type) for %s; "
+            "attempting to discover final norm from target config.",
+            model_path,
         )
     # Multimodal / MoE targets (for example Qwen3.6) nest the text backbone under
     # ``text_config``, while the top-level config only describes the wrapper and
     # has no ``vocab_size``/``hidden_size``. Flat text configs have no nested
     # ``text_config``, so they keep the previous behaviour.
-    text_config = getattr(target_config, "text_config", target_config)
+    text_config = extract_target_text_config(target_config)
     with torch.device("meta"):
         model = AutoModelForCausalLM.from_config(
             text_config,
@@ -804,6 +905,7 @@ class TargetFeatureReplayer:
         if self.algorithm not in {
             "EAGLE3",
             "DFLASH",
+            "DFLASH2",
             "DSPINE",
             "DSPARK",
             "DSV4_DSPARK",
@@ -843,18 +945,17 @@ class TargetFeatureReplayer:
             _config_value(self.replay_cfg, "require_arange_positions", True)
         )
 
-        from transformers import AutoConfig
-
-        self.target_config = AutoConfig.from_pretrained(
+        self.target_config = _load_target_config(
             self.model_path,
             trust_remote_code=self.trust_remote_code,
+            local_files_only=True,
         )
-        self.target_num_hidden_layers = int(
-            getattr(
-                getattr(self.target_config, "text_config", self.target_config),
-                "num_hidden_layers",
+        depth = resolve_num_hidden_layers_from_config(self.target_config)
+        if depth is None:
+            raise ValueError(
+                f"Target model config exposes no positive num_hidden_layers: {self.model_path}"
             )
-        )
+        self.target_num_hidden_layers = int(depth)
         model_configs = [
             value
             for value in (

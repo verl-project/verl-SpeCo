@@ -11,15 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import json
+import contextlib
+import math
 import os
-from typing import Optional
+from typing import Any, Optional, Union
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from huggingface_hub import snapshot_download
-from safetensors import safe_open
 from transformers import PretrainedConfig, PreTrainedModel
 
 from ..eagle.base import resolve_embedding_key
@@ -42,6 +42,12 @@ class DFlashRMSNorm(nn.Module):
 
 
 class DFlashRotaryEmbedding(nn.Module):
+    # Cap eager cos/sin cache pre-allocation so 1M-context targets (e.g. Qwen4
+    # with max_position_embeddings=1048576 and head_dim=256) do not materialize
+    # multi-gigabyte unused buffers per draft layer at init; ``forward()``
+    # extends the cache dynamically whenever a longer sequence is requested.
+    _MAX_INITIAL_CACHE_LEN = 32768
+
     def __init__(
         self, dim: int, max_position_embeddings: int = 32768, base: float = 10000.0
     ):
@@ -49,33 +55,67 @@ class DFlashRotaryEmbedding(nn.Module):
         self.dim = dim
         self.max_position_embeddings = max_position_embeddings
         self.base = base
-        inv_freq = 1.0 / (
-            self.base ** (torch.arange(0, self.dim, 2).float() / self.dim)
-        )
+        inv_freq = self._compute_inv_freq()
         self.register_buffer("inv_freq", inv_freq, persistent=False)
-        self._set_cos_sin_cache(
-            max_position_embeddings + 20, self.inv_freq.device, torch.float32
+        initial_cache_len = min(
+            max(int(max_position_embeddings) + 20, 1),
+            self._MAX_INITIAL_CACHE_LEN,
+        )
+        self._set_cos_sin_cache(initial_cache_len, self.inv_freq.device, torch.float32)
+
+    def _compute_inv_freq(self, device: Optional[torch.device] = None) -> torch.Tensor:
+        return 1.0 / (
+            self.base
+            ** (
+                torch.arange(0, self.dim, 2, device=device, dtype=torch.float32)
+                / self.dim
+            )
         )
 
     def _set_cos_sin_cache(
         self, seq_len: int, device: torch.device, dtype: torch.dtype
     ):
         self.max_seq_len_cached = seq_len
-        t = torch.arange(
-            self.max_seq_len_cached, device=device, dtype=self.inv_freq.dtype
+        # Recompute inv_freq and position indices in FP32 with autocast disabled
+        # so casting the drafter to BF16/FP16 cannot quantize inv_freq or
+        # collapse positions > 32768 when extending the capped initial cache.
+        autocast_ctx = (
+            torch.autocast(device_type=device.type, enabled=False)
+            if device.type != "meta"
+            else contextlib.nullcontext()
         )
-        freqs = torch.einsum("i,j->ij", t, self.inv_freq)
-        emb = torch.cat((freqs, freqs), dim=-1)
-        self.register_buffer(
-            "cos_cached", emb.cos()[None, None, :, :].to(dtype), persistent=False
+        with autocast_ctx:
+            inv_freq = (
+                self.inv_freq.to(device=device, dtype=torch.float32)
+                if self.inv_freq.dtype == torch.float32
+                else self._compute_inv_freq(device=device)
+            )
+            t = torch.arange(
+                self.max_seq_len_cached, device=device, dtype=torch.float32
+            )
+            freqs = torch.outer(t, inv_freq)
+            emb = torch.cat((freqs, freqs), dim=-1)
+            cos = emb.cos()[None, None, :, :].to(dtype)
+            sin = emb.sin()[None, None, :, :].to(dtype)
+        self.register_buffer("cos_cached", cos, persistent=False)
+        self.register_buffer("sin_cached", sin, persistent=False)
+
+    def reset_buffers(self, device: Optional[torch.device] = None) -> None:
+        """Recompute non-persistent RoPE buffers (e.g. after meta-device init)."""
+        target_device = self.inv_freq.device if device is None else device
+        inv_freq = self._compute_inv_freq(device=target_device)
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        initial_cache_len = min(
+            max(int(self.max_position_embeddings) + 20, 1),
+            self._MAX_INITIAL_CACHE_LEN,
         )
-        self.register_buffer(
-            "sin_cached", emb.sin()[None, None, :, :].to(dtype), persistent=False
-        )
+        self._set_cos_sin_cache(initial_cache_len, target_device, torch.float32)
 
     def forward(self, x: torch.Tensor, seq_len: int):
         if seq_len > self.max_seq_len_cached:
-            self._set_cos_sin_cache(seq_len=seq_len, device=x.device, dtype=x.dtype)
+            self._set_cos_sin_cache(
+                seq_len=seq_len, device=x.device, dtype=torch.float32
+            )
         return (
             self.cos_cached[:, :, :seq_len, ...].to(dtype=x.dtype),
             self.sin_cached[:, :, :seq_len, ...].to(dtype=x.dtype),
@@ -176,7 +216,12 @@ class DFlashAttention(nn.Module):
         super().__init__()
         self.hidden_size = config.hidden_size
         self.num_heads = config.num_attention_heads
-        self.head_dim = getattr(config, "head_dim", self.hidden_size // self.num_heads)
+        head_dim = getattr(config, "head_dim", None)
+        self.head_dim = (
+            int(head_dim)
+            if head_dim is not None
+            else self.hidden_size // self.num_heads
+        )
         self.num_kv_heads = config.num_key_value_heads
         self.num_kv_groups = self.num_heads // self.num_kv_heads
         self.q_proj = nn.Linear(
@@ -343,34 +388,79 @@ class DFlashDecoderLayer(nn.Module):
         return residual + draft_hidden
 
 
+def _transformers_uses_dict_tied_weights() -> bool:
+    """Return True on transformers >= 5 where tied-weight keys are dicts.
+
+    ``transformers`` 4.x models declare ``_tied_weights_keys`` as a
+    ``list[str]`` (or ``None``), whereas ``transformers`` 5.x switched both
+    ``_tied_weights_keys`` and ``all_tied_weights_keys`` to ``dict[str, str]``
+    and calls ``.keys()`` / ``.items()`` during ``from_pretrained()``,
+    ``tie_weights()``, and ``save_pretrained()``. Detecting the runtime
+    ``PreTrainedModel`` contract (with a version fallback) keeps shared
+    ``DFlashDraftModel`` subclasses compatible across both major versions.
+    """
+    if hasattr(PreTrainedModel, "get_expanded_tied_weights_keys"):
+        return True
+    try:
+        from packaging.version import Version
+        import transformers
+
+        return Version(transformers.__version__).major >= 5
+    except Exception:
+        return False
+
+
+def _empty_tied_weights_keys() -> Union[dict[str, str], list[str]]:
+    return {} if _transformers_uses_dict_tied_weights() else []
+
+
 class DFlashDraftModel(PreTrainedModel):
     """DFlash draft model with target-context feature injection."""
 
     config_class = DFlashConfig
     _no_split_modules = ["DFlashDecoderLayer"]
-    _tied_weights_keys: list[str] = []
-    all_tied_weights_keys: list[str] = []
+    _tied_weights_keys: Any = _empty_tied_weights_keys()
+    all_tied_weights_keys: Any = _empty_tied_weights_keys()
 
     def __init__(self, config: PretrainedConfig):
         super().__init__(config)
+        self._tied_weights_keys = _empty_tied_weights_keys()
+        self.all_tied_weights_keys = _empty_tied_weights_keys()
+        self._has_loaded_embed_tokens: bool = True
         self.config = config
         self.hidden_size = config.hidden_size
         self.num_layers = config.num_hidden_layers
-        target_num_hidden = int(
-            getattr(
-                config,
-                "target_num_hidden_layers",
-                getattr(config, "num_target_layers", 36),
+        raw_target_layer_ids = getattr(config, "target_layer_ids", None)
+        raw_target_num_hidden = getattr(config, "target_num_hidden_layers", None)
+        raw_num_target_layers = getattr(config, "num_target_layers", None)
+        if raw_target_num_hidden is not None:
+            target_num_hidden = int(raw_target_num_hidden)
+        elif raw_num_target_layers is not None:
+            target_num_hidden = int(raw_num_target_layers)
+        elif raw_target_layer_ids:
+            target_num_hidden = (
+                max(int(layer_id) for layer_id in raw_target_layer_ids) + 1
             )
-        )
+        else:
+            target_num_hidden = 36
         self.num_target_layers = int(
-            getattr(config, "num_target_layers", target_num_hidden)
+            raw_num_target_layers
+            if raw_num_target_layers is not None
+            else target_num_hidden
         )
-        self.target_hidden_size = getattr(
-            config, "target_hidden_size", config.hidden_size
+        raw_target_hidden_size = getattr(config, "target_hidden_size", None)
+        self.target_hidden_size = int(
+            raw_target_hidden_size
+            if raw_target_hidden_size is not None
+            else config.hidden_size
         )
-        self.mask_token_id = getattr(config, "mask_token_id", config.vocab_size - 1)
-        self.target_layer_ids = getattr(config, "target_layer_ids", None)
+        raw_mask_token_id = getattr(config, "mask_token_id", None)
+        self.mask_token_id = int(
+            raw_mask_token_id
+            if raw_mask_token_id is not None
+            else config.vocab_size - 1
+        )
+        self.target_layer_ids = raw_target_layer_ids
         self.num_context_layers = getattr(config, "num_context_layers", None)
         if self.target_layer_ids is not None:
             self.target_layer_ids = [
@@ -380,11 +470,16 @@ class DFlashDraftModel(PreTrainedModel):
                 self.num_context_layers = len(self.target_layer_ids)
         else:
             if self.num_context_layers is None:
-                self.num_context_layers = (
-                    self.num_target_layers
-                    if self.num_target_layers != target_num_hidden
-                    else 5
-                )
+                # Only treat ``num_target_layers`` as a legacy context count
+                # when it was explicitly supplied below the authoritative
+                # target depth (e.g. ``num_target_layers=5, target_num_hidden_layers=40``).
+                if (
+                    raw_num_target_layers is not None
+                    and 0 < int(raw_num_target_layers) < target_num_hidden
+                ):
+                    self.num_context_layers = int(raw_num_target_layers)
+                else:
+                    self.num_context_layers = 5
             self.target_layer_ids = build_target_layer_ids(
                 int(self.num_context_layers), target_num_hidden
             )
@@ -405,6 +500,63 @@ class DFlashDraftModel(PreTrainedModel):
             [DFlashDecoderLayer(config) for _ in range(self.num_layers)]
         )
         self.norm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
+    @staticmethod
+    def _is_param_hf_initialized(module: nn.Module, param: nn.Parameter) -> bool:
+        return bool(
+            getattr(module, "_is_hf_initialized", False)
+            or getattr(param, "_is_hf_initialized", False)
+        )
+
+    @torch.no_grad()
+    def _init_weights(self, module: nn.Module) -> None:
+        if isinstance(module, DFlashRotaryEmbedding):
+            if module.inv_freq.device.type != "meta":
+                module.reset_buffers(device=module.inv_freq.device)
+            return
+        if isinstance(module, DFlashRMSNorm):
+            if (
+                module.weight.device.type != "meta"
+                and not self._is_param_hf_initialized(module, module.weight)
+            ):
+                module.weight.fill_(1.0)
+                setattr(module.weight, "_is_hf_initialized", True)
+                setattr(module, "_is_hf_initialized", True)
+            return
+        if isinstance(module, nn.Embedding):
+            if (
+                module.weight.device.type != "meta"
+                and not self._is_param_hf_initialized(module, module.weight)
+            ):
+                nn.init.normal_(module.weight)
+                if module.padding_idx is not None:
+                    module.weight[module.padding_idx].zero_()
+                setattr(module.weight, "_is_hf_initialized", True)
+                setattr(module, "_is_hf_initialized", True)
+            return
+        if isinstance(module, nn.Linear):
+            if (
+                module.weight.device.type != "meta"
+                and not self._is_param_hf_initialized(module, module.weight)
+            ):
+                if getattr(module, "_dflash2_zero_init", False):
+                    module.weight.zero_()
+                else:
+                    nn.init.kaiming_uniform_(module.weight, a=math.sqrt(5))
+                setattr(module.weight, "_is_hf_initialized", True)
+                if module.bias is not None and not self._is_param_hf_initialized(
+                    module, module.bias
+                ):
+                    if getattr(module, "_dflash2_zero_init", False):
+                        module.bias.zero_()
+                    else:
+                        fan_in, _ = nn.init._calculate_fan_in_and_fan_out(module.weight)
+                        bound = 1 / math.sqrt(fan_in) if fan_in > 0 else 0.0
+                        nn.init.uniform_(module.bias, -bound, bound)
+                    setattr(module.bias, "_is_hf_initialized", True)
+                setattr(module, "_is_hf_initialized", True)
+            return
+        super()._init_weights(module)
 
     def extract_context_feature(
         self, all_hidden_states: torch.Tensor | list[torch.Tensor]
@@ -449,6 +601,12 @@ class DFlashDraftModel(PreTrainedModel):
         if noise_embedding is not None:
             draft_hidden = noise_embedding.to(context_feature.dtype)
         else:
+            if not getattr(self, "_has_loaded_embed_tokens", True):
+                raise RuntimeError(
+                    "DFlash draft model was loaded without embed_tokens.weight "
+                    "(has_embed_tokens=False). Call load_embedding(target_model_path) "
+                    "or pass noise_embedding=... to forward()."
+                )
             draft_hidden = self.embed_tokens(draft_input_ids).to(context_feature.dtype)
 
         block_masks = block_mask if isinstance(block_mask, list) else None
@@ -479,43 +637,19 @@ class DFlashDraftModel(PreTrainedModel):
     def load_embedding(
         self, model_path: str, embedding_key: str = "model.embed_tokens.weight"
     ) -> None:
+        from verl_speco.checkpoint_tensor import _load_checkpoint_tensor
+
         if not os.path.exists(model_path):
             model_path = snapshot_download(repo_id=model_path)
         # Multimodal / MoE targets nest the text embedding under a different key.
         embedding_key = resolve_embedding_key(model_path, embedding_key)
-
-        import glob as glob_mod
-
-        index_json_path = glob_mod.glob(os.path.join(model_path, "*.index.json"))
-        if len(index_json_path) == 0:
-            safetensors_path = os.path.join(model_path, "model.safetensors")
-            if os.path.exists(safetensors_path):
-                with safe_open(safetensors_path, framework="pt") as f:
-                    self.embed_tokens.weight.copy_(f.get_tensor(embedding_key))
-                return
-            pytorch_model_path = os.path.join(model_path, "pytorch_model.bin")
-            if os.path.exists(pytorch_model_path):
-                state_dict = torch.load(
-                    pytorch_model_path, map_location="cpu", weights_only=True
-                )
-                self.embed_tokens.weight.copy_(state_dict[embedding_key])
-                return
-            raise FileNotFoundError(
-                f"No index.json, model.safetensors or pytorch_model.bin found in {model_path}"
+        source_weight = _load_checkpoint_tensor(model_path, embedding_key)
+        expected_shape = tuple(self.embed_tokens.weight.shape)
+        actual_shape = tuple(source_weight.shape)
+        if actual_shape != expected_shape:
+            raise ValueError(
+                f"External embedding tensor {embedding_key!r} from {model_path!r} "
+                f"has shape {actual_shape}, expected {expected_shape}"
             )
-        if len(index_json_path) > 1:
-            raise FileNotFoundError(f"Multiple index.json files found in {model_path}")
-
-        with open(index_json_path[0], "r") as f:
-            index_json = json.load(f)
-        ckpt_file = index_json["weight_map"][embedding_key]
-        if ckpt_file.endswith(".safetensors"):
-            with safe_open(os.path.join(model_path, ckpt_file), framework="pt") as f:
-                self.embed_tokens.weight.copy_(f.get_tensor(embedding_key))
-        else:
-            state_dict = torch.load(
-                os.path.join(model_path, ckpt_file),
-                map_location="cpu",
-                weights_only=True,
-            )
-            self.embed_tokens.weight.copy_(state_dict[embedding_key])
+        self.embed_tokens.weight.copy_(source_weight)
+        self._has_loaded_embed_tokens = True
