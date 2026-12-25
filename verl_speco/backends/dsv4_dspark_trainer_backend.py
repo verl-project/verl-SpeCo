@@ -235,10 +235,38 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 # non-mtp checkpoints keep working; build_model then falls back to
                 # the DFlash checkpoint path.
                 return super()._load_draft_state_dict(model_path)
-            raise FileNotFoundError(
-                f"Multiple index.json files found in {model_path} and none "
-                "contains mtp.* drafter weights"
-            )
+            import json
+
+            index_keys: dict[str, str] = {}
+            for path in index_paths:
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        weight_map = json.load(f).get("weight_map", {})
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if not isinstance(weight_map, dict):
+                    continue
+                for key, value in weight_map.items():
+                    if not isinstance(key, str) or not isinstance(value, str):
+                        continue
+                    shard = os.path.normpath(value)
+                    previous = index_keys.get(key)
+                    if previous is not None and previous != shard:
+                        raise ValueError(
+                            "DSV4 DSpark non-mtp checkpoint has conflicting "
+                            f"index entries for {key!r}: {previous!r} vs {shard!r}"
+                        )
+                    index_keys[key] = shard
+            if not index_keys:
+                raise FileNotFoundError(
+                    f"No usable index.json entries found in {model_path}"
+                )
+            merged_state_dict: dict = {}
+            for shard_file in sorted(set(index_keys.values())):
+                merged_state_dict.update(
+                    self._load_state_file(os.path.join(model_path, shard_file))
+                )
+            return merged_state_dict
 
         state_dict: dict = {}
         for shard_file in sorted(drafter_shards):
@@ -797,6 +825,42 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                     ep_rank=ep_rank,
                     experts_per_rank=experts_per_rank,
                 )
+                source_cfg = (
+                    getattr(drafter_config, "_source_checkpoint_config", None) or {}
+                )
+                if "enable_confidence_head" in source_cfg:
+                    checkpoint_declares_confidence_head = bool(
+                        source_cfg.get("enable_confidence_head")
+                    )
+                else:
+                    checkpoint_declares_confidence_head = (
+                        float(source_cfg.get("confidence_head_alpha") or 0.0) > 0
+                    )
+                training_requests_head = (
+                    float(
+                        training_cfg.get("dsv4_dspark_confidence_head_alpha", 0.0)
+                        or 0.0
+                    )
+                    > 0
+                    or float(
+                        training_cfg.get("dsv4_dspark_confidence_loss_alpha", 0.0)
+                        or 0.0
+                    )
+                    > 0
+                )
+                if (
+                    getattr(draft_model, "confidence_head", None) is not None
+                    and "confidence_head.proj.weight" not in load_result.loaded
+                    and (
+                        checkpoint_declares_confidence_head
+                        or not training_requests_head
+                    )
+                ):
+                    raise ValueError(
+                        "DSV4 DSpark checkpoint declares a confidence head but did "
+                        "not provide confidence_head.proj.weight; refusing to keep "
+                        "a randomly initialized confidence head."
+                    )
                 logger.info(
                     "DSV4 DSpark: released weight load coverage loaded=%d missing=%d "
                     "(ep_rank=%s experts_per_rank=%s)",

@@ -1918,3 +1918,33 @@ def test_dsv4_temporary_rng_seed_falls_back_to_single_device(monkeypatch):
         pass
     assert torch.equal(torch.get_rng_state(), cpu_before)
     assert fake.restored is fake.state
+
+
+def test_dsv4_released_build_rejects_declared_but_missing_confidence_head(tmp_path):
+    from safetensors.torch import save_file
+
+    base_config = _tiny_dsv4_config()
+    base_model = DSV4DSparkDraftModel(base_config)
+    config_dict = base_config.to_dict()
+    config_dict.update(
+        {
+            "architectures": ["DSV4DSparkDraftModel"],
+            "model_type": "dsv4_dspark",
+            "enable_confidence_head": True,
+        }
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config_dict), encoding="utf-8")
+    released = _released_full_state(base_model)
+    save_file(released, str(tmp_path / "a.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "a.safetensors" for key in released}}),
+        encoding="utf-8",
+    )
+    backend = _backend(_fallback_training_cfg())
+    backend.config.rollout.drafter.model_path = str(tmp_path)
+    backend.config.model.path = str(tmp_path)
+    backend._get_target_hf_config = _target_hf_config
+    backend._build_target_lm_head = lambda *args, **kwargs: None
+
+    with pytest.raises(ValueError, match="declares a confidence head"):
+        backend.build_model()
