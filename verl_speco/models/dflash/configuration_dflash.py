@@ -118,6 +118,7 @@ class DFlashConfig(PretrainedConfig):
         sliding_window: Optional[int] = None,
         use_sliding_window: bool = False,
         layer_types: Optional[list[str]] = None,
+        is_causal: Optional[bool] = None,
         tie_word_embeddings: bool = False,
         **kwargs,
     ):
@@ -167,7 +168,22 @@ class DFlashConfig(PretrainedConfig):
                     f"layer_types has {len(layer_types)} entries but "
                     f"num_hidden_layers={num_hidden_layers}"
                 )
+            allowed_layer_types = {"full_attention", "sliding_attention"}
+            invalid = sorted(set(layer_types) - allowed_layer_types)
+            if invalid:
+                raise ValueError(
+                    f"Unsupported layer_types {invalid}; expected a subset of "
+                    f"{sorted(allowed_layer_types)}"
+                )
+            if "sliding_attention" in layer_types and not self.use_sliding_window:
+                raise ValueError(
+                    "layer_types contains sliding_attention but sliding_window is "
+                    "not enabled"
+                )
         self.layer_types = layer_types
+        if is_causal is not None and not isinstance(is_causal, bool):
+            raise ValueError(f"is_causal must be a bool or None, got {is_causal!r}")
+        self.is_causal = is_causal
 
     @classmethod
     def from_dflash_pretrained(cls, model_path: str):

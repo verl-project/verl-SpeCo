@@ -204,6 +204,21 @@ def test_dflash_config_validates_layer_types_length() -> None:
         DFlashConfig(num_hidden_layers=5, layer_types=["full_attention"] * 3)
 
 
+def test_dflash_config_validates_layer_types_values_and_sliding_capability() -> None:
+    with pytest.raises(ValueError, match="Unsupported layer_types"):
+        DFlashConfig(num_hidden_layers=2, layer_types=["bogus", "full_attention"])
+    with pytest.raises(ValueError, match="sliding_window is not enabled"):
+        DFlashConfig(
+            num_hidden_layers=2,
+            layer_types=["sliding_attention", "full_attention"],
+        )
+    with pytest.raises(ValueError, match="is_causal"):
+        DFlashConfig(is_causal="yes")  # type: ignore[arg-type]
+    assert DFlashConfig(is_causal=True).is_causal is True
+    assert DFlashConfig(is_causal=False).is_causal is False
+    assert DFlashConfig().is_causal is None
+
+
 def test_dspark_training_forward_with_mixed_sliding_layers() -> None:
     config = DSparkConfig(
         hidden_size=8,

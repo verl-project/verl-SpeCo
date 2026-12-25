@@ -29,6 +29,7 @@ from verl_speco.backends.dflash_attention_masks import (  # noqa: F401
     _create_dflash_dense_attention_mask,
     _create_dflash_mask_mod,
     _document_boundary_validity,
+    _resolve_causal_flags,
     _resolve_sliding_windows,
     _sliding_window_config,
     build_dflash_attention_masks,
@@ -574,6 +575,7 @@ class DFlashTrainingModel(nn.Module):
             block_size=self.block_size,
             device=device,
             windows=_resolve_sliding_windows(self.draft_model.config),
+            causal=_resolve_causal_flags(self.draft_model.config),
             document_ids=document_ids,
         )
 
