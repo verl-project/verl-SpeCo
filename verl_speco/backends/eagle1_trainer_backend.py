@@ -128,7 +128,7 @@ class Eagle1TrainerBackend(Eagle3TrainerBackend):
                 logger, spec_model_path, action="Loading EAGLE-1/2 drafter weights"
             )
             drafter_module = LlamaForCausalLMEagle1.from_pretrained(
-                spec_model_path, config=draft_config
+                spec_model_path, config=draft_config, dtype=torch.float32
             )
         else:
             drafter_module = LlamaForCausalLMEagle1(draft_config)
