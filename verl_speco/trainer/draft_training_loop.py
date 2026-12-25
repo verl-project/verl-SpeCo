@@ -82,7 +82,8 @@ from verl_speco.trainer.standalone_resume import (
     input_content_identity,
     model_cache_content_sha256,
     load_standalone_resume,
-    parse_bool_setting,
+    normalize_standalone_training_plan,
+    resolve_resume_trainer_state,
     save_standalone_resume,
     validate_input_identity,
     validate_standalone_loader_config,
@@ -140,6 +141,30 @@ def _require_matching_rank_records(local, world_size, message):
     records = _gather_rank_records(local, world_size)
     if any(record.get("error") or record != records[0] for record in records):
         raise ValueError(f"{message}: {records}")
+
+
+async def _activate_standalone_across_ranks(trainer, world_size):
+    """Make every rank agree on activation before starting another collective."""
+    try:
+        activated = await trainer.activate_training_model()
+        error = (
+            getattr(trainer, "last_activation_error", None) if not activated else None
+        )
+    except Exception as exc:
+        activated = False
+        error = {"type": type(exc).__name__, "message": str(exc)}
+    records = _gather_rank_records(
+        {"activated": bool(activated), "error": error}, world_size
+    )
+    failed = {
+        rank: record["error"]
+        for rank, record in enumerate(records)
+        if not record["activated"]
+    }
+    if failed:
+        raise RuntimeError(
+            f"Failed to activate standalone drafter trainer across ranks: {failed}"
+        )
 
 
 def _verify_rollback_checkpoint_across_ranks(
@@ -538,7 +563,6 @@ def _standalone_recipe(
         "preserve_prompt_hidden_states",
         "max_seq_len",
         "hidden_state_clip_value",
-        "resume_trainer_state_from_checkpoint",
         "logits_topk",
         "logits_sparse_min_intersection",
         "logits_sparse_min_mass",
@@ -750,11 +774,13 @@ def _standalone_recipe_across_ranks(
             algorithm=algorithm,
             shared_target=shared_target,
         )
+        resume_enabled = _standalone_resume_enabled(training_cfg)
     except Exception as exc:  # All ranks must reach the same startup collective.
         error = f"{type(exc).__name__}: {exc}"
     local = {
         "error": error,
         "sha256": recipe["sha256"] if recipe else None,
+        "resume_enabled": resume_enabled if error is None else None,
         "snapshot_interval": snapshot_interval if error is None else None,
         "snapshot_max_bytes": snapshot_max_bytes if error is None else None,
         "snapshot_init": snapshot_init if error is None else None,
@@ -765,16 +791,45 @@ def _standalone_recipe_across_ranks(
     return recipe
 
 
-def _validate_resume_training_plan(
-    metadata, optimizer_step: int, training_plan: dict[str, Any]
+def _validate_resume_optimizer_step(
+    metadata, optimizer_step: int, *, require_sidecar: bool
 ) -> None:
-    if metadata is None:
-        return
-    if int(metadata.get("optimizer_step", -1)) != optimizer_step:
+    if (
+        metadata is not None
+        and int(metadata.get("optimizer_step", -1)) != optimizer_step
+    ):
         raise ValueError(
             "Standalone resume progress does not match restored optimizer step"
         )
-    saved_plan = metadata.get("training_plan")
+    if require_sidecar and optimizer_step > 0 and metadata is None:
+        raise ValueError(
+            "Standalone TQ checkpoint restored optimizer state but has no standalone_resume.json"
+        )
+
+
+def _validate_resume_step_across_ranks(
+    metadata, optimizer_step: int, world_size: int, *, require_sidecar: bool
+) -> None:
+    error = None
+    try:
+        _validate_resume_optimizer_step(
+            metadata, optimizer_step, require_sidecar=require_sidecar
+        )
+    except ValueError as exc:
+        error = str(exc)
+    _require_matching_rank_records(
+        {"error": error, "step": optimizer_step},
+        world_size,
+        "Standalone resume step differs or failed across ranks",
+    )
+
+
+def _validate_resume_training_plan(metadata, training_plan: dict[str, Any]) -> None:
+    if metadata is None:
+        return
+    # Validate the saved step format before activation, when the actual step is unknown.
+    int(metadata.get("optimizer_step", -1))
+    saved_plan = normalize_standalone_training_plan(metadata.get("training_plan"))
     if (
         isinstance(saved_plan, dict)
         and "tail_policy" not in saved_plan
@@ -811,13 +866,12 @@ def _validate_resume_training_plan(
 def _load_resume_across_ranks(
     model_path,
     input_path,
-    optimizer_step,
     training_plan,
     world_size,
     *,
+    input_fingerprint=None,
     feature_store_type: str = "tq",
     file_loader_config=None,
-    current_fingerprint=None,
 ):
     """Make local resume failures and differing progress visible on every rank."""
     consumed: set[int] = set()
@@ -828,32 +882,23 @@ def _load_resume_across_ranks(
             raise ValueError(f"{feature_store_type} does not use file_loader_config")
         if not streaming and file_loader_config is None:
             raise ValueError(f"{feature_store_type} requires file_loader_config")
-        consumed, metadata = load_standalone_resume(
-            model_path, input_path=input_path, current_fingerprint=current_fingerprint
-        )
-        if streaming and optimizer_step > 0 and metadata is None:
-            raise ValueError(
-                "Standalone TQ checkpoint restored optimizer state but has no standalone_resume.json"
-            )
-        # Existing file-store trainers validate the loader and cursor only.
-        # DSpine also binds its step-dependent teacher schedule to the plan.
-        if (
-            streaming
-            or str(training_plan.get("algorithm", "")).strip().upper() == "DSPINE"
-        ):
-            _validate_resume_training_plan(metadata, optimizer_step, training_plan)
+        load_kwargs = {"input_path": input_path}
+        if input_fingerprint is not None:
+            load_kwargs["current_fingerprint"] = input_fingerprint
+        consumed, metadata = load_standalone_resume(model_path, **load_kwargs)
+        _validate_resume_training_plan(metadata, training_plan)
         digest = hashlib.sha256()
         for sequence_no in sorted(consumed):
             digest.update(f"{sequence_no},".encode("ascii"))
-        local = {
+        local: dict[str, str | bool | None] = {
             "error": None,
             "progress": digest.hexdigest(),
-            "step": optimizer_step,
-            "plan": training_plan,
+            "metadata": hashlib.sha256(
+                json.dumps(metadata, sort_keys=True).encode("utf-8")
+            ).hexdigest(),
         }
         if not streaming:
             progress = (metadata or {}).get("data_progress")
-            local["data_progress"] = progress
             local["has_sidecar"] = metadata is not None
             if metadata is not None and progress is not None:
                 validate_standalone_loader_config(
@@ -1360,6 +1405,7 @@ async def _run_standalone_draft_training_async(
         ),
         data_parallel_process_group=None,
         backend=backend,
+        rebuild_lr_scheduler_on_resume=True,
     )
     if lease_snapshot_provider is not None:
         trainer._standalone_lease_snapshot_provider = lease_snapshot_provider
@@ -1490,37 +1536,6 @@ async def _run_standalone_draft_training_async(
         # receives Producer windows. Subprocess/file training logs locally.
         if training_events is None:
             standalone_trackers = _build_standalone_tracking(config, rank=rank)
-        stage_started = time.perf_counter()
-        logger.info(
-            "[standalone rank=%s] activating drafter model algorithm=%s",
-            rank,
-            drafter_cfg.speculative_algorithm,
-        )
-        activated = await trainer.activate_training_model()
-        if not activated:
-            raise RuntimeError(
-                f"Failed to activate standalone drafter trainer on rank={rank}"
-            )
-        logger.info(
-            "[standalone rank=%s] drafter model activated elapsed=%.3fs",
-            rank,
-            time.perf_counter() - stage_started,
-        )
-        if training_cfg.get("_epoch_pipeline"):
-            actual_block_size = getattr(trainer.model_config, "block_size", 16)
-            algorithm = str(drafter_cfg.get("speculative_algorithm", "")).lower()
-            if algorithm in {"dspark", "dsv4_dspark", "dflash2"}:
-                configured_block_size = training_cfg.get(f"{algorithm}_block_size")
-                if configured_block_size is not None:
-                    actual_block_size = configured_block_size
-            if not _all_ranks_true(
-                int(actual_block_size) == epoch_pipeline.planner.config.alignment,
-                trainer.runtime_device,
-            ):
-                raise ValueError("Epoch planner and Consumer block alignment differ")
-        initial_optimizer_step = int(trainer.optimizer_steps_total)
-        optimizer_step = initial_optimizer_step
-        last_saved_step = optimizer_step
         resume_input_path = _standalone_resume_input_path(
             config, feature_store_type, feature_store_cfg
         )
@@ -1564,34 +1579,61 @@ async def _run_standalone_draft_training_async(
                     trainer._standalone_input_fingerprint_provider = (
                         input_fingerprint_provider
                     )
-            if resume_enabled:
-                consumed_sequence_nos, resume_metadata = _load_resume_across_ranks(
-                    drafter_cfg.get("model_path"),
-                    resume_input_path,
-                    initial_optimizer_step,
-                    trainer._standalone_training_plan,
-                    world_size,
-                    feature_store_type=feature_store_type,
-                )
         else:
             resume_input_fingerprint = _resolve_input_fingerprint(
                 resume_input_path, rank=rank
+            )
+        if resume_enabled:
+            consumed_sequence_nos, resume_metadata = _load_resume_across_ranks(
+                drafter_cfg.get("model_path"),
+                resume_input_path,
+                trainer._standalone_training_plan,
+                world_size,
+                input_fingerprint=resume_input_fingerprint,
+                feature_store_type=feature_store_type,
+                file_loader_config=file_loader_config,
+            )
+            saved_plan = (resume_metadata or {}).get("training_plan") or {}
+            trainer._legacy_standalone_optimizer_resume = "recipe" not in saved_plan
+        stage_started = time.perf_counter()
+        logger.info(
+            "[standalone rank=%s] activating drafter model algorithm=%s",
+            rank,
+            drafter_cfg.speculative_algorithm,
+        )
+        await _activate_standalone_across_ranks(trainer, world_size)
+        logger.info(
+            "[standalone rank=%s] drafter model activated elapsed=%.3fs",
+            rank,
+            time.perf_counter() - stage_started,
+        )
+        if training_cfg.get("_epoch_pipeline"):
+            actual_block_size = getattr(trainer.model_config, "block_size", 16)
+            algorithm = str(drafter_cfg.get("speculative_algorithm", "")).lower()
+            if algorithm in {"dspark", "dsv4_dspark", "dflash2"}:
+                configured_block_size = training_cfg.get(f"{algorithm}_block_size")
+                if configured_block_size is not None:
+                    actual_block_size = configured_block_size
+            if not _all_ranks_true(
+                int(actual_block_size) == epoch_pipeline.planner.config.alignment,
+                trainer.runtime_device,
+            ):
+                raise ValueError("Epoch planner and Consumer block alignment differ")
+        initial_optimizer_step = int(trainer.optimizer_steps_total)
+        optimizer_step = initial_optimizer_step
+        last_saved_step = optimizer_step
+        if resume_enabled:
+            _validate_resume_step_across_ranks(
+                resume_metadata,
+                initial_optimizer_step,
+                world_size,
+                require_sidecar=feature_store_type in {"tq", "ray_reference"},
             )
         if (
             feature_store_type not in {"tq", "ray_reference"}
             and resume_enabled
             and resume_input_path is not None
         ):
-            consumed_sequence_nos, resume_metadata = _load_resume_across_ranks(
-                drafter_cfg.get("model_path"),
-                resume_input_path,
-                initial_optimizer_step,
-                trainer._standalone_training_plan,
-                world_size,
-                feature_store_type=feature_store_type,
-                file_loader_config=file_loader_config,
-                current_fingerprint=resume_input_fingerprint,
-            )
             if initial_optimizer_step > 0 and resume_metadata is None:
                 logger.warning(
                     "[standalone rank=%s] checkpoint restored optimizer state but has "
@@ -3533,13 +3575,7 @@ def _standalone_resume_enabled(training_cfg: Any) -> bool:
     weights-only initialization must not skip batches from the saved cursor.
     """
 
-    resume_setting = training_cfg.get("resume_trainer_state_from_checkpoint", None)
-    if resume_setting is None:
-        resume_setting = training_cfg.get("resume_lr_scheduler_from_checkpoint", True)
-    if resume_setting is None:
-        # Match base_trainer's bool(None) for an explicit null fallback.
-        return False
-    return parse_bool_setting(resume_setting, default=True)
+    return resolve_resume_trainer_state(training_cfg)
 
 
 def _resolve_input_fingerprint(path: str | None, *, rank: int) -> dict[str, Any] | None:

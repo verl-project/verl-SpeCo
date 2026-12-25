@@ -774,7 +774,7 @@ def test_resume_requires_same_implicit_source_identity_setting():
 
 
 def test_resume_binds_optimizer_step_and_training_plan(tmp_path):
-    from verl_speco.trainer.draft_training_loop import _validate_resume_training_plan
+    from verl_speco.trainer.draft_training_loop import _validate_resume_optimizer_step, _validate_resume_training_plan
     source = tmp_path / "input.jsonl"
     source.write_text("{}\n", encoding="utf-8")
     plan = {"world_size": 2, "batch_size_per_gpu": 4, "seed": 42,
@@ -782,15 +782,85 @@ def test_resume_binds_optimizer_step_and_training_plan(tmp_path):
     checkpoint = tmp_path / "checkpoint"
     save_standalone_resume(checkpoint, [0], optimizer_step=3, input_path=source, training_plan=plan)
     _, metadata = load_standalone_resume(checkpoint, input_path=source)
-    _validate_resume_training_plan(metadata, 3, plan)
+    _validate_resume_optimizer_step(metadata, 3, require_sidecar=True)
+    _validate_resume_training_plan(metadata, plan)
     with pytest.raises(ValueError, match="optimizer step"):
-        _validate_resume_training_plan(metadata, 2, plan)
+        _validate_resume_optimizer_step(metadata, 2, require_sidecar=True)
+    with pytest.raises(ValueError, match="has no standalone_resume.json"):
+        _validate_resume_optimizer_step(None, 3, require_sidecar=True)
+    _validate_resume_optimizer_step(None, 0, require_sidecar=True)
+    _validate_resume_optimizer_step(None, 3, require_sidecar=False)
     with pytest.raises(ValueError, match="training plan changed"):
-        _validate_resume_training_plan(metadata, 3, {**plan, "world_size": 4})
+        _validate_resume_training_plan(metadata, {**plan, "world_size": 4})
     with pytest.raises(ValueError, match="training plan changed"):
-        _validate_resume_training_plan(metadata, 3, {**plan, "rng_device_type": "cuda"})
+        _validate_resume_training_plan(metadata, {**plan, "rng_device_type": "cuda"})
     del metadata["training_plan"]
-    _validate_resume_training_plan(metadata, 3, plan)  # legacy sidecar
+    _validate_resume_training_plan(metadata, plan)  # legacy sidecar
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_resume_switch_can_change_after_saving_checkpoint(tmp_path, legacy):
+    import hashlib
+    from verl_speco.trainer.draft_training_loop import (
+        _load_resume_across_ranks, _standalone_recipe, _validate_resume_optimizer_step,
+    )
+    from verl_speco.trainer.checkpoint import (
+        read_standalone_trainable_snapshot, write_standalone_trainable_snapshot,
+    )
+
+    initial = {"lr": 0.01, "resume_trainer_state_from_checkpoint": False}
+    current = {**initial, "resume_trainer_state_from_checkpoint": True}
+    saved = _standalone_recipe(initial, None)
+    recipe = _standalone_recipe(current, None)
+    assert saved == recipe
+    if legacy:
+        settings = {**saved["settings"], "resume_trainer_state_from_checkpoint": False}
+        encoded = json.dumps(settings, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        saved = {**saved, "settings": settings, "sha256": hashlib.sha256(encoded).hexdigest()}
+
+    source = tmp_path / "input.jsonl"
+    source.write_text("{}\n", encoding="utf-8")
+    checkpoint = tmp_path / "checkpoint"
+    progress = {"epoch": 1, "batch_index": 5, "read_errors_exact": True}
+    plan = {"world_size": 1, "recipe": recipe}
+    saved_plan = {**plan, "recipe": saved}
+    save_standalone_resume(checkpoint, [1, 2], optimizer_step=3, input_path=source,
+                           training_plan=saved_plan, data_progress=progress)
+    consumed, metadata = _load_resume_across_ranks(checkpoint, source, plan, 1)
+    assert consumed == {1, 2}
+    assert metadata["data_progress"] == progress
+    _validate_resume_optimizer_step(metadata, 3, require_sidecar=True)
+    with pytest.raises(ValueError, match="training plan changed"):
+        _load_resume_across_ranks(checkpoint, source, {**plan, "recipe": _standalone_recipe({**current, "lr": 0.02}, None)}, 1)
+
+    snapshot = write_standalone_trainable_snapshot(tmp_path / "snapshot", step=3,
+                                                   tensors={"weight": torch.ones(1)}, training_plan=saved_plan)
+    read_standalone_trainable_snapshot(snapshot, expected_training_plan=plan)
+    if legacy:
+        # A corrupted historical hash must not be made valid by normalization.
+        from verl_speco.trainer.draft_training_loop import _validate_resume_training_plan
+        invalid_plan = {**saved_plan, "recipe": {**saved, "sha256": "0" * 64}}
+        with pytest.raises(ValueError, match="training plan changed"):
+            _validate_resume_training_plan({"optimizer_step": 3, "training_plan": invalid_plan}, plan)
+
+
+@pytest.mark.parametrize("setting", [
+    False, "", "null", "none",
+    {"resume_lr_scheduler_from_checkpoint": False},
+    {"resume_lr_scheduler_from_checkpoint": "null"},
+    {"resume_lr_scheduler_from_checkpoint": None},
+])
+def test_resume_switch_must_agree_across_ranks(monkeypatch, setting):
+    import verl_speco.trainer.draft_training_loop as loop
+
+    training = setting if isinstance(setting, dict) else {"resume_trainer_state_from_checkpoint": setting}
+    monkeypatch.setattr(loop.dist, "is_initialized", lambda: True)
+    def gather(out, local):
+        assert local["resume_enabled"] is False
+        out[:] = [local, {**local, "resume_enabled": True}]
+    monkeypatch.setattr(loop.dist, "all_gather_object", gather)
+    with pytest.raises(ValueError, match="recipe differs or failed across ranks"):
+        loop._standalone_recipe_across_ranks(training, None, 2)
 
 
 def test_resume_requires_same_deterministic_publication_mode(tmp_path):
@@ -813,9 +883,9 @@ def test_legacy_training_plan_implies_drop_tail_policy():
     from verl_speco.trainer.draft_training_loop import _validate_resume_training_plan
     old_plan = {"world_size": 2}
     metadata = {"optimizer_step": 3, "training_plan": old_plan}
-    _validate_resume_training_plan(metadata, 3, {**old_plan, "tail_policy": "drop"})
+    _validate_resume_training_plan(metadata, {**old_plan, "tail_policy": "drop"})
     with pytest.raises(ValueError, match="training plan changed"):
-        _validate_resume_training_plan(metadata, 3, {**old_plan, "tail_policy": "partial"})
+        _validate_resume_training_plan(metadata, {**old_plan, "tail_policy": "partial"})
 
 @pytest.mark.parametrize("values", [[], [0], [5, 1, 5, 3], [0, 1, 2**63 - 1]])
 def test_compressed_resume_round_trip(tmp_path, monkeypatch, values):
@@ -922,11 +992,10 @@ def test_resume_recipe_binds_training_semantics_but_allows_operational_changes()
         changed = deepcopy(config)
         mutate(changed)
         with pytest.raises(ValueError, match="training plan changed"):
-            _validate_resume_training_plan(metadata, 7, {"world_size": 2, "recipe": _standalone_recipe(changed, "/logical-target")})
+            _validate_resume_training_plan(metadata, {"world_size": 2, "recipe": _standalone_recipe(changed, "/logical-target")})
     with pytest.raises(ValueError, match="training plan changed"):
-        _validate_resume_training_plan(metadata, 7, {"world_size": 2, "recipe": _standalone_recipe(config, "/different-target")})
-    _validate_resume_training_plan({"optimizer_step": 7, "training_plan": {"world_size": 2}},
-                                   7, {"world_size": 2, "recipe": recipe})
+        _validate_resume_training_plan(metadata, {"world_size": 2, "recipe": _standalone_recipe(config, "/different-target")})
+    _validate_resume_training_plan({"optimizer_step": 7, "training_plan": {"world_size": 2}}, {"world_size": 2, "recipe": recipe})
 
 
 @pytest.mark.parametrize("algorithm", ["DSPARK", "DFLASH"])
@@ -937,6 +1006,7 @@ def test_legacy_resume_ignores_shared_lilicorr_defaults(tmp_path, algorithm):
         _load_resume_across_ranks,
         _standalone_recipe,
         _standalone_recipe_across_ranks,
+        _validate_resume_optimizer_step,
     )
 
     base_path = Path(__file__).resolve().parents[2] / "verl_speco/config/speco_base.yaml"
@@ -960,7 +1030,8 @@ def test_legacy_resume_ignores_shared_lilicorr_defaults(tmp_path, algorithm):
             {**config, **shared_defaults}, None, 1, algorithm=algorithm
         ),
     }
-    consumed, _ = _load_resume_across_ranks(checkpoint, source, 1, current_plan, 1)
+    consumed, metadata = _load_resume_across_ranks(checkpoint, source, current_plan, 1)
+    _validate_resume_optimizer_step(metadata, 1, require_sidecar=True)
     assert consumed == {0}
 
 
@@ -969,6 +1040,7 @@ def test_resume_recipe_tracks_lilicorr_training_semantics():
 
     from verl_speco.trainer.draft_training_loop import (
         _standalone_recipe,
+        _validate_resume_optimizer_step,
         _validate_resume_training_plan,
     )
 
@@ -982,7 +1054,8 @@ def test_resume_recipe_tracks_lilicorr_training_semantics():
     assert recipe["settings"]["lilicorr_w_pen"] == 0.25
     plan = {"recipe": recipe}
     metadata = {"optimizer_step": 3, "training_plan": plan}
-    _validate_resume_training_plan(metadata, 3, plan)
+    _validate_resume_optimizer_step(metadata, 3, require_sidecar=True)
+    _validate_resume_training_plan(metadata, plan)
 
     for key in ("lilicorr_w_ce", "lilicorr_w_pen"):
         changed = deepcopy(config)
@@ -990,7 +1063,6 @@ def test_resume_recipe_tracks_lilicorr_training_semantics():
         with pytest.raises(ValueError, match="training plan changed"):
             _validate_resume_training_plan(
                 metadata,
-                3,
                 {
                     "recipe": _standalone_recipe(
                         changed, "/logical-target", algorithm="LILICORR"
@@ -1021,7 +1093,7 @@ def test_resume_recipe_detects_changed_target_config(tmp_path):
     after = _standalone_recipe({}, str(tmp_path))
     assert before["settings"]["target_config_sha256"] != after["settings"]["target_config_sha256"]
     with pytest.raises(ValueError, match="training plan changed"):
-        _validate_resume_training_plan(metadata, 2, {"recipe": after})
+        _validate_resume_training_plan(metadata, {"recipe": after})
 
 
 @pytest.mark.parametrize("kind", ["model", "saved_hidden"])
@@ -1061,14 +1133,14 @@ def test_verified_model_cache_identity_is_path_independent_and_content_bound(tmp
     assert original == copied
     assert original["settings"]["target_model_path"] == "model@revision"
     plan = {"recipe": original}
-    _validate_resume_training_plan({"optimizer_step": 1, "training_plan": plan}, 1, {"recipe": copied})
+    _validate_resume_training_plan({"optimizer_step": 1, "training_plan": plan}, {"recipe": copied})
     weights = second / "weights.safetensors"
     stat = weights.stat()
     weights.write_bytes(b"modified-weights")  # Same size, restored mtime.
     os.utime(weights, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     changed = _standalone_recipe(cfg, str(second))
     with pytest.raises(ValueError, match="training plan changed"):
-        _validate_resume_training_plan({"optimizer_step": 1, "training_plan": plan}, 1, {"recipe": changed})
+        _validate_resume_training_plan({"optimizer_step": 1, "training_plan": plan}, {"recipe": changed})
 
 
 def test_verified_model_cache_normalizes_expected_local_target_path(tmp_path):
@@ -1453,7 +1525,7 @@ def _gloo_recipe_resume_worker(rank, port, checkpoint, source, mismatch, results
                   "packing": {"enable": True}, "dspark_num_anchors": 16}
         plan = {"world_size": 2, "recipe": _standalone_recipe(config, None)}
         try:
-            consumed, _ = _load_resume_across_ranks(checkpoint, source, 1, plan, 2)
+            consumed, _ = _load_resume_across_ranks(checkpoint, source, plan, 2)
             results.put((rank, sorted(consumed)))
         except ValueError as exc:
             results.put((rank, str(exc)))
@@ -1593,8 +1665,7 @@ def test_resume_recipe_tracks_effective_cosine_parameters(key, value):
     recipe = _standalone_recipe(cfg, None)
     assert recipe == _standalone_recipe({**cfg, "num_cycles": None}, None)
     with pytest.raises(ValueError, match="training plan changed"):
-        _validate_resume_training_plan({"optimizer_step": 1, "training_plan": {"recipe": recipe}},
-                                      1, {"recipe": _standalone_recipe({**cfg, key: value}, None)})
+        _validate_resume_training_plan({"optimizer_step": 1, "training_plan": {"recipe": recipe}}, {"recipe": _standalone_recipe({**cfg, key: value}, None)})
 
 
 
@@ -1906,14 +1977,14 @@ def test_pre_dspine_checkpoint_resumes_with_same_training_settings(tmp_path):
     training.update(dspine_schedule_steps=None, dspine_projection_chunk_size=32)
     actual = _standalone_recipe_across_ranks(training, None, 1, algorithm="DFLASH")
     consumed, _ = _load_resume_across_ranks(
-        checkpoint, source, 1, {"algorithm": "DFLASH", "recipe": actual}, 1
+        checkpoint, source, {"algorithm": "DFLASH", "recipe": actual}, 1
     )
     assert consumed == {0}
     training["lr"] *= 2
     changed = _standalone_recipe_across_ranks(training, None, 1, algorithm="DFLASH")
     with pytest.raises(ValueError, match="training plan changed"):
         _load_resume_across_ranks(
-            checkpoint, source, 1, {"algorithm": "DFLASH", "recipe": changed}, 1
+            checkpoint, source, {"algorithm": "DFLASH", "recipe": changed}, 1
         )
 
 
@@ -1930,10 +2001,10 @@ def test_dspine_resume_binds_target_weights_without_relying_on_paths(tmp_path):
     (root / "model.safetensors").write_bytes(b"target-a")
     metadata = {"optimizer_step": 1, "training_plan": plan(root)}
     root = root.rename(tmp_path / "new-mount")
-    _validate_resume_training_plan(metadata, 1, plan(root))
+    _validate_resume_training_plan(metadata, plan(root))
     (root / "model.safetensors").write_bytes(b"target-b")
     with pytest.raises(ValueError, match="training plan changed"):
-        _validate_resume_training_plan(metadata, 1, plan(root))
+        _validate_resume_training_plan(metadata, plan(root))
     with pytest.raises(ValueError, match="dspine_allow_legacy_features"):
         _standalone_recipe({"dspine_allow_legacy_features": "false"}, str(root), algorithm="DSPINE")
 
@@ -2013,6 +2084,7 @@ def test_dspine_file_resume_schedule_and_optimizer_step(tmp_path):
     from verl_speco.trainer.draft_training_loop import (
         _standalone_recipe,
         _load_resume_across_ranks,
+        _validate_resume_step_across_ranks,
     )
 
     def plan(limit, horizon):
@@ -2044,38 +2116,28 @@ def test_dspine_file_resume_schedule_and_optimizer_step(tmp_path):
     _, sidecar = _load_resume_across_ranks(
         ckpt,
         source,
-        1,
         plan(2, 100),
         1,
         feature_store_type="vllm_safetensors",
         file_loader_config=loader,
     )
+    _validate_resume_step_across_ranks(sidecar, 1, 1, require_sidecar=False)
     assert sidecar["data_progress"]["batch_index"] == 2
     with pytest.raises(ValueError, match="training plan changed"):
         _load_resume_across_ranks(
             ckpt,
             source,
-            1,
             plan(2, 200),
             1,
             feature_store_type="vllm_safetensors",
             file_loader_config=loader,
         )
     with pytest.raises(ValueError, match="restored optimizer step"):
-        _load_resume_across_ranks(
-            ckpt,
-            source,
-            2,
-            plan(2, 100),
-            1,
-            feature_store_type="vllm_safetensors",
-            file_loader_config=loader,
-        )
+        _validate_resume_step_across_ranks(sidecar, 2, 1, require_sidecar=False)
     with pytest.raises(ValueError, match="loader configuration changed"):
         _load_resume_across_ranks(
             ckpt,
             source,
-            1,
             plan(2, 100),
             1,
             feature_store_type="vllm_safetensors",
@@ -2092,7 +2154,6 @@ def test_resume_requires_loader_only_for_file_stores(tmp_path, store):
         _load_resume_across_ranks(
             tmp_path,
             None,
-            0,
             {},
             1,
             feature_store_type=store,
@@ -2102,7 +2163,6 @@ def test_resume_requires_loader_only_for_file_stores(tmp_path, store):
     assert _load_resume_across_ranks(
         tmp_path,
         None,
-        0,
         {},
         1,
         feature_store_type=store,
@@ -2130,17 +2190,20 @@ def test_preexisting_file_resume_keeps_cursor_contract(tmp_path):
         data_progress={"epoch": 0, "batch_index": 2, "read_errors_exact": True},
         loader_config=loader,
     )
-    # Before DSpine, the file cursor was independent of the optimizer recipe.
-    plan = {"algorithm": "DFLASH", "recipe": {"lr": 0.02}}
+    plan = {"algorithm": "DFLASH", "recipe": {"lr": 0.01}}
     _, metadata = _load_resume_across_ranks(
-        ckpt, source, 3, plan, 1, feature_store_type=store, file_loader_config=loader
+        ckpt, source, plan, 1, feature_store_type=store, file_loader_config=loader
     )
     assert metadata["data_progress"]["batch_index"] == 2
+    with pytest.raises(ValueError, match="training plan changed"):
+        _load_resume_across_ranks(
+            ckpt, source, {**plan, "recipe": {"lr": 0.02}}, 1,
+            feature_store_type=store, file_loader_config=loader,
+        )
     with pytest.raises(ValueError, match="loader configuration changed"):
         _load_resume_across_ranks(
             ckpt,
             source,
-            3,
             plan,
             1,
             feature_store_type=store,
@@ -2152,6 +2215,7 @@ def _resume_sidecar_worker(rank, port, root, store, cases, results):
     from verl_speco.trainer.draft_training_loop import (
         _load_resume_across_ranks,
         _resolve_input_fingerprint,
+        _validate_resume_step_across_ranks,
     )
 
     source = root / "data.jsonl"
@@ -2168,18 +2232,20 @@ def _resume_sidecar_worker(rank, port, root, store, cases, results):
                 kwargs["file_loader_config"] = {
                     "batch_size": 4 if rank == 1 and case == "loader" else 2
                 }
-                kwargs["current_fingerprint"] = _resolve_input_fingerprint(
+                kwargs["input_fingerprint"] = _resolve_input_fingerprint(
                     str(source), rank=rank
                 )
             try:
                 consumed, metadata = _load_resume_across_ranks(
                     checkpoint,
                     source,
-                    1,
                     {"world_size": 2},
                     2,
                     feature_store_type=store,
                     **kwargs,
+                )
+                _validate_resume_step_across_ranks(
+                    metadata, 1, 2, require_sidecar=store in {"tq", "ray_reference"}
                 )
             except ValueError as exc:
                 outcomes[case] = str(exc)
