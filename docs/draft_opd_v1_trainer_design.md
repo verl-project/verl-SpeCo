@@ -1,11 +1,13 @@
 # Draft-OPD 适配 verl V1 Trainer 设计文档
 
-Last updated: 2026-12-08
+Last updated: 2026-12-20
 
-状态：草案 v0.1。范围：把已在 legacy trainer（`SpecoRayPPOTrainer`）上交付的 Draft-OPD L1（真实验证轨迹 + CE/E2E-TV，可叠加 VAT）接入 `--config-name=speco_v1_trainer` 的 V1 trainer（上游 `release/v0.9.0` 的 `verl.trainer.ppo.v1`）。
+状态：P1/P2 已实现，P3 未实现。范围：把已在 legacy trainer（`SpecoRayPPOTrainer`）上交付的 Draft-OPD L1（真实验证轨迹 + CE/E2E-TV，可叠加 VAT）接入 `--config-name=speco_v1_trainer` 的 V1 trainer（上游 `release/v0.9.0` 的 `verl.trainer.ppo.v1`）。
 前置文档：`docs/draft_opd_vat_spark_design.md`（算法设计）、`docs/drafter_opd_gpu_implementation.md`（legacy L1 实现）、`docs/bubble_time_v1.md`（V1 生命周期）。
 
 本文最初的设计结论来自静态阅读本仓库和上游 V1 源码快照。下方的实现状态包含后续 CPU 回归验证；PR 中由提交者报告的 GPU 性能结果与这些 CPU 验证分开说明，不视为由本文测试复现。
+
+> 实现状态更新（2026-12-20）：G4/G5 已按第 6 节完成实现，V1 `colocate_async` / `separate_async` 的分段 trace、policy/drafter staleness 门控、serving revision 发布与 replay 复查已有 CPU 契约测试；实现细节和验证边界见 `docs/drafter_opd_gpu_implementation.md` 的 “V1 async (P2)” 节。异步范围仅指 `colocate_async` / `separate_async`，legacy `one_step_off_policy` 不在适配范围。分布式 GPU async smoke 验证仍需单独执行；第 3–6 节保留原始设计记录。
 
 ---
 

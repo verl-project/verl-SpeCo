@@ -14,10 +14,14 @@
 import json
 import logging
 import os
-from collections.abc import Mapping
 from typing import Any, Optional
 
 from transformers import PretrainedConfig
+
+from verl_speco.models.rope_config import (
+    collect_rope_scaling_types,
+    resolve_rope_config,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,77 +34,63 @@ _UNSET = _UnsetType()
 
 DEFAULT_ROPE_THETA = 10000.0
 
-# rope_type values that need no scaling beyond the base.
-_UNSCALED_ROPE_TYPES = frozenset({"default", ""})
+# rope_type values that need no long-context scaling beyond the base. mrope is
+# a multimodal position-encoding structure, not a context-length scaling mode.
+_UNSCALED_ROPE_TYPES = frozenset({"default", "", "mrope"})
 
 # rope_type values already warned about, so a per-layer rotary build does not
 # repeat the same line once per decoder layer.
 _WARNED_ROPE_TYPES: set[str] = set()
 
 
-def _lookup(source: Any, key: str):
-    """Read ``key`` from either a mapping or a config object."""
-    if source is None:
-        return None
-    if isinstance(source, Mapping):
-        return source.get(key)
-    return getattr(source, key, None)
+def is_dspine_config(config: dict) -> bool:
+    """Recognize the DSpine name and the original Qwen3-8B release before its rename."""
+    architecture = config.get("architectures")
+    if architecture == ["DSpineDraftModel"]:
+        return True
+    spec = config.get("dflash_config") or {}
+    return (
+        architecture == ["DFlashDraftModel"]
+        and config.get("model_type") == "qwen3"
+        and isinstance(spec, dict)
+        and isinstance(spec.get("selected_prefix_code_bridge"), dict)
+        and isinstance(spec.get("selected_prefix_last_write_refine"), dict)
+    )
 
 
-def _warn_once_if_scaling_is_ignored(source: Any, rope_parameters: Any) -> None:
+def _warn_once_if_scaling_is_ignored(source: Any) -> None:
     """Warn when the config asks for RoPE scaling the DFlash draft cannot apply.
 
     ``DFlashRotaryEmbedding`` takes only a base, so a target using yarn, linear
     or llama3 scaling gets a draft whose rotary phase diverges from it past the
     original context length. That is invisible for the same reason a defaulted
-    base is, so say it once per distinct ``rope_type``.
+    base is, so say it once per distinct ``rope_type``. Nested layer-type blocks
+    are inspected too because the selected base block does not cover the
+    scaling configured on a sibling block.
     """
-    rope_type = _lookup(rope_parameters, "rope_type")
-    if rope_type is None:
-        rope_scaling = _lookup(source, "rope_scaling")
-        rope_type = _lookup(rope_scaling, "rope_type") or _lookup(rope_scaling, "type")
-    if rope_type is None:
-        return
-    rope_type = str(rope_type)
-    if rope_type in _UNSCALED_ROPE_TYPES or rope_type in _WARNED_ROPE_TYPES:
-        return
-    _WARNED_ROPE_TYPES.add(rope_type)
-    logger.warning(
-        "DFlash draft RoPE ignores rope_type=%r: the draft rotary applies the base only, "
-        "so its phase diverges from a target using scaled RoPE beyond the original "
-        "context length.",
-        rope_type,
-    )
+    for rope_type in collect_rope_scaling_types(source):
+        if rope_type in _UNSCALED_ROPE_TYPES or rope_type in _WARNED_ROPE_TYPES:
+            continue
+        _WARNED_ROPE_TYPES.add(rope_type)
+        logger.warning(
+            "DFlash draft RoPE ignores rope_type=%r: the draft rotary applies the base only, "
+            "so its phase diverges from a target using scaled RoPE beyond the original "
+            "context length.",
+            rope_type,
+        )
 
 
 def resolve_rope_theta(source: Any, default: float = DEFAULT_ROPE_THETA) -> float:
-    """Resolve the RoPE base from a config that may nest it under ``rope_parameters``.
+    """Resolve the RoPE base from a v4/v5 config, including nested rope blocks.
 
-    transformers 5 moved the RoPE base out of a top-level ``rope_theta`` and into
-    a ``rope_parameters`` dict. Released DFlash-family drafter checkpoints and
-    modern target configs carry only the nested spelling, so reading
-    ``rope_theta`` alone silently falls back to ``default``, which is three orders
-    of magnitude off for a model trained at 1e7. A top-level value still wins, so
-    a config this overlay wrote itself round-trips unchanged.
-    ``verl_speco.integration.sglang_patch`` bridges the same split on the serving
-    side.
-
-    Args:
-        source: A config object or a raw config mapping.
-        default: RoPE base to use when neither spelling carries one.
-
-    Returns:
-        float: The resolved RoPE base.
+    transformers 5 moved the base into ``rope_parameters``; Laguna-style configs
+    further nest it per layer type. Both spellings are flattened through
+    :func:`verl_speco.models.rope_config.resolve_rope_config`.
     """
-    rope_parameters = _lookup(source, "rope_parameters")
-    _warn_once_if_scaling_is_ignored(source, rope_parameters)
-    top_level = _lookup(source, "rope_theta")
-    if top_level is not None:
-        return float(top_level)
-    nested = _lookup(rope_parameters, "rope_theta")
-    if nested is not None:
-        return float(nested)
-    return float(default)
+
+    _warn_once_if_scaling_is_ignored(source)
+    base, _scaling = resolve_rope_config(source, default)
+    return base
 
 
 class DFlashConfig(PretrainedConfig):
@@ -153,9 +143,14 @@ class DFlashConfig(PretrainedConfig):
         # ``modeling_dflash`` reads ``rope_theta`` directly, so keep it a plain
         # attribute, but accept the transformers-5 ``rope_parameters`` spelling
         # the released checkpoints use.
-        self.rope_theta = resolve_rope_theta(
-            {"rope_theta": rope_theta, "rope_parameters": kwargs.get("rope_parameters")}
-        )
+        rope_source = {
+            "rope_theta": rope_theta,
+            "rope_parameters": kwargs.get("rope_parameters"),
+            "rope_scaling": kwargs.get("rope_scaling"),
+        }
+        if kwargs.get("text_config") is not None:
+            rope_source["text_config"] = kwargs["text_config"]
+        self.rope_theta = resolve_rope_theta(rope_source)
         self.num_target_layers = num_target_layers
         num_target_layers_explicit = not isinstance(num_target_layers, _UnsetType)
         explicit_num_target_layers: Optional[int] = (
@@ -251,6 +246,8 @@ class DFlashConfig(PretrainedConfig):
         with open(config_path, "r", encoding="utf-8") as f:
             config = json.load(f)
         architectures = config.get("architectures") or []
+        if is_dspine_config(config):
+            raise ValueError("Choose speculative_algorithm=DSPINE for this checkpoint")
         if "DFlashForCausalLM" in architectures or config.get("model_type") == "qwen3":
             config["model_type"] = cls.model_type
             config["architectures"] = ["DFlashForCausalLM"]

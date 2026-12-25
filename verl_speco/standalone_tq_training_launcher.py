@@ -46,6 +46,7 @@ from urllib.request import urlopen
 
 from omegaconf import OmegaConf
 
+from verl_speco.config import validate_dspine_source
 from verl_speco.draft_train_launcher import (
     normalize_training_args,
     resolve_launch_config,
@@ -494,6 +495,23 @@ def _producer_max_samples(
 ) -> int:
     """Return samples needed for exactly max_steps complete global batches."""
 
+    training_prefix = "actor_rollout_ref.rollout.drafter.training."
+    epochs = _find_override(
+        training_args, training_prefix + "num_epochs", normalize_key=True
+    )
+    if epochs is not None and _strip_quotes(epochs).lower() not in {"null", "none"}:
+        for key in (
+            training_prefix + "max_steps",
+            training_prefix + "step",
+            training_prefix + "batch_size_per_gpu",
+            _PRODUCER_PREFIX + ".max_samples",
+        ):
+            if _find_override(training_args, key, normalize_key=True) is not None:
+                raise ValueError(
+                    "num_epochs cannot be combined with explicit step/sample/batch-size limits"
+                )
+        # The epoch scheduler supplies the finite publication plan after prepare.
+        return 0
     raw_max_steps = _find_override(training_args, _MAX_STEPS_KEY, normalize_key=True)
     max_steps = int(_strip_quotes(raw_max_steps)) if raw_max_steps is not None else 1000
     if max_steps <= 0:
@@ -779,6 +797,7 @@ def resolve_pipeline_config(
     )
     if data_source not in {"online", "saved_hidden"}:
         raise ValueError(f"{_DATA_SOURCE_KEY} must be online or saved_hidden")
+    validate_dspine_source(algorithm, streaming=True)
     layer_args = list(training_args)
     saved_hidden_contract = None
     if data_source == "saved_hidden":
