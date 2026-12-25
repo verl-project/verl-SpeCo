@@ -63,7 +63,7 @@ from verl_speco.integration.drafter_config_env import (
 )
 from verl_speco.trainer.checkpoint import trim_process_host_memory
 
-from verl_speco.integration.verify_trace import TRACE_KEY
+from verl_speco.integration.verify_trace import TRACE_KEY, output_req_id_map
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -1781,7 +1781,7 @@ def _record_vllm_worker_spec_decode_output(
         return
     scheduled = getattr(scheduler_output, "scheduled_spec_decode_tokens", None)
     sampled = getattr(model_runner_output, "sampled_token_ids", None)
-    req_id_to_index = getattr(model_runner_output, "req_id_to_index", None)
+    req_id_to_index = output_req_id_map(model_runner_output)
     if (
         not isinstance(scheduled, dict)
         or not sampled

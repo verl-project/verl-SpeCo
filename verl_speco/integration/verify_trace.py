@@ -4,6 +4,7 @@
 
 import contextvars
 import hashlib
+from collections.abc import Mapping
 from numbers import Integral
 
 TRACE_KEY = "_speco_verify_trace"
@@ -13,16 +14,33 @@ TURN_TRACES: contextvars.ContextVar[list[dict] | None] = contextvars.ContextVar(
 )
 
 
+def output_req_id_map(output):
+    """Map request id -> row index for a vLLM ModelRunnerOutput.
+
+    Prefer the explicit ``req_id_to_index`` mapping when a vLLM build exposes
+    it; newer builds (e.g. 0.34) may expose only a ``req_ids`` list aligned
+    with ``sampled_token_ids``.
+    """
+    mapping = getattr(output, "req_id_to_index", None)
+    if isinstance(mapping, Mapping):
+        return mapping
+    req_ids = getattr(output, "req_ids", None)
+    if req_ids is not None:
+        return {rid: i for i, rid in enumerate(req_ids)}
+    return None
+
+
 def snapshot_verify_step(scheduler, scheduled, output):
     """Read CPU counts before Scheduler mutates generated tokens or frees requests."""
     snapshots = []
+    mapping = output_req_id_map(output) or {}
     for rid in scheduled.num_scheduled_tokens:
         request = scheduler.requests.get(rid)
         if request is None or request.is_finished():
             continue
-        if rid not in output.req_id_to_index:
+        index = mapping.get(rid)
+        if index is None:
             continue  # A failed KV load has no worker row and commits no tokens.
-        index = output.req_id_to_index[rid]
         generated = (
             len(output.sampled_token_ids[index]) if output.sampled_token_ids else 0
         )
