@@ -71,6 +71,44 @@ def _result(**extra: object) -> dict[str, object]:
     return result
 
 
+def test_from_execution_averages_finite_dspine_losses() -> None:
+    plan = _plan()
+    raw = [
+        _result(
+            **{
+                "dspine/loss": 6.0,
+                "dspine/base_loss": 3.0,
+                "dspine/alignment_loss": 1.0,
+                "dspine/refinement_loss": 2.0,
+                "dspine/base_contribution": 24.0,
+                "dspine/top1_acc": float("inf"),
+                "dspine/ce_loss": float("nan"),
+                "dspine/loss_per_position/1": 0.5,
+            }
+        ),
+        _result(
+            **{
+                "dspine/loss": 8.0,
+                "dspine/base_loss": 5.0,
+                "dspine/alignment_loss": float("nan"),
+                "dspine/refinement_loss": 2.0,
+            }
+        ),
+    ]
+    outcome = TrainingOutcome.from_execution(
+        ExecutionOutcome(raw_results=raw, elapsed_sec=1.0),
+        runtime_state=_running_state(plan),
+        plan=plan,
+    )
+    assert {k: v for k, v in outcome.metrics.items() if k.startswith("dspine/")} == {
+        "dspine/loss": 7.0,
+        "dspine/base_loss": 4.0,
+        "dspine/alignment_loss": 1.0,
+        "dspine/refinement_loss": 2.0,
+        "dspine/loss_per_position/1": 0.5,
+    }
+
+
 def test_from_execution_forwards_confidence_metrics() -> None:
     """Co-train confidence scalars must survive the outcome whitelist."""
     plan = _plan()
