@@ -60,41 +60,55 @@ def dspine_target_fingerprint(model_path):
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
 
 
-def dspine_target_content_sha256(model_path: str | os.PathLike[str]) -> str:
-    """Bind a local HF checkpoint to its config, tensor mapping and shard bytes.
-
-    Names in the index are part of the layout. Absolute cache paths and HF
-    snapshot symlink destinations are not. Run once at startup, never per row.
-    """
+def _dspine_target_files(root):
     from verl_speco.models.dspine.checkpoint import _checkpoint_shards
-    from verl_speco.trainer.standalone_resume import _file_sha256
 
-    root = Path(model_path)
     shards = _checkpoint_shards(root)
-    files = [root / "config.json", *sorted(shards)]
-
-    def signature(path):
+    files = []
+    for path in (root / "config.json", *sorted(shards)):
         info = path.stat()
-        return (
+        signature = (
             info.st_dev,
             info.st_ino,
             info.st_size,
             info.st_mtime_ns,
             info.st_ctime_ns,
         )
+        files.append((path, sorted(shards.get(path) or ()), signature))
+    return files
 
-    before = [signature(path) for path in files]
-    manifest = [
-        (
-            path.name,
-            sorted(shards.get(path) or ()),
-            _file_sha256(path.resolve(strict=True)),
-        )
-        for path in files
+
+def dspine_local_target_identity(model_path):
+    """Only share a digest for the same files on the same running kernel."""
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return None
+    if not boot:
+        return None
+    layout = [
+        (path.name, names, signature)
+        for path, names, signature in _dspine_target_files(Path(model_path))
     ]
-    if before != [signature(path) for path in files] or shards != _checkpoint_shards(
-        root
-    ):
+    # This transient key never enters a checkpoint or a feature record.
+    return hashlib.sha256(json.dumps([boot, layout]).encode()).hexdigest()
+
+
+def dspine_target_content_sha256(model_path: str | os.PathLike[str]) -> str:
+    """Bind a local HF checkpoint to its config, tensor mapping and shard bytes.
+
+    Names in the index are part of the layout. Absolute cache paths and HF
+    snapshot symlink destinations are not. Run once at startup, never per row.
+    """
+    from verl_speco.trainer.standalone_resume import _file_sha256
+
+    root = Path(model_path)
+    files = _dspine_target_files(root)
+    manifest = [
+        (path.name, names, _file_sha256(path.resolve(strict=True)))
+        for path, names, _ in files
+    ]
+    if files != _dspine_target_files(root):
         raise ValueError("DSpine target changed while fingerprinting")
     return hashlib.sha256(
         json.dumps(manifest, separators=(",", ":")).encode()

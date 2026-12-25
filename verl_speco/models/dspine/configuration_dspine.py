@@ -13,7 +13,26 @@
 # limitations under the License.
 """Qwen3 DSpine's published draft configuration and target feature taps."""
 
+from collections.abc import Mapping
+
 from ..dflash.configuration_dflash import DFlashConfig
+
+
+def _required(config, key):
+    value = config.get(key) if isinstance(config, Mapping) else None
+    if value is None:
+        raise ValueError(f"DSpine checkpoint requires {key}")
+    return value
+
+
+def refinement_head_topk(refine):
+    topk = refine.get("head_topk") if isinstance(refine, Mapping) else None
+    if type(topk) is not int or not 2 <= topk <= 64 or topk & (topk - 1):
+        raise ValueError(
+            "DSpine requires selected_prefix_last_write_refine.head_topk "
+            "to be an integer power of two in [2, 64]"
+        )
+    return topk
 
 
 class DSpineConfig(DFlashConfig):
@@ -31,17 +50,20 @@ class DSpineConfig(DFlashConfig):
                 "DSpine requires dflash_config and block_size from a draft checkpoint"
             )
         spec = dict(dflash_config)
-        depth = int(kwargs["num_hidden_layers"])
+        depth = _required(kwargs, "num_hidden_layers")
+        if type(block_size) is not int or type(depth) is not int:
+            raise ValueError("DSpine block_size and num_hidden_layers must be integers")
         if block_size < 2 or depth < 1:
             raise ValueError("DSpine needs at least two slots and one decoder layer")
         if kwargs.get("is_causal") is False:
             raise ValueError("DSpine does not support is_causal=false")
-        if kwargs.get("use_sliding_window") or kwargs.get("sliding_window") is not None:
-            raise ValueError(
-                "DSpine does not support use_sliding_window or sliding_window"
-            )
+        if kwargs.get("use_sliding_window"):
+            raise ValueError("DSpine does not support use_sliding_window=true")
         if any(t != "full_attention" for t in (kwargs.get("layer_types") or [])):
             raise ValueError("DSpine requires full_attention in all layer_types")
+        # DFlash defaults to full attention. Converted checkpoints may retain
+        # a window size even when sliding attention is disabled.
+        kwargs["sliding_window"] = None
         if (
             spec.get("draft_block_causal") is not True
             or spec.get("selected_prefix_feature_writes") is not True
@@ -54,43 +76,36 @@ class DSpineConfig(DFlashConfig):
             raise ValueError(
                 "Expected the causal, anchor-row DSpine independent-write checkpoint"
             )
-        active_layers = spec["selected_prefix_feature_layers"]
+        active_layers = _required(spec, "selected_prefix_feature_layers")
         if depth not in active_layers or any(
             not 1 <= i <= depth for i in active_layers
         ):
             raise ValueError(
                 "DSpine feature layers must include the final decoder layer"
             )
-        bridge = spec["selected_prefix_code_bridge"]
-        if min(bridge["rank"], bridge["code_size"], bridge["eps"]) <= 0:
+        bridge = _required(spec, "selected_prefix_code_bridge")
+        if min(_required(bridge, k) for k in ("rank", "code_size", "eps")) <= 0:
             raise ValueError("DSpine bridge sizes and epsilon must be positive")
-        refine = spec["selected_prefix_last_write_refine"]
-        topk = refine["head_topk"]
-        if (
-            refine.get("kind") != "exact_sender"
-            or refine.get("version", 1) != 1
-            or not 2 <= topk <= 64
-            or topk & (topk - 1)
-        ):
-            raise ValueError(
-                "Expected version 1 exact-sender refinement with a power-of-two head_topk"
-            )
+        refine = _required(spec, "selected_prefix_last_write_refine")
+        refinement_head_topk(refine)
+        if refine.get("kind") != "exact_sender" or refine.get("version", 1) != 1:
+            raise ValueError("Expected version 1 exact-sender refinement")
 
-        target_layers = list(spec["target_layer_ids"])
+        target_layers = list(_required(spec, "target_layer_ids"))
         if not target_layers:
             raise ValueError("DSpine requires target hidden-state layer IDs")
         for key, value in (
             ("target_layer_ids", target_layers),
             ("num_context_layers", len(target_layers)),
-            ("mask_token_id", spec["mask_token_id"]),
+            ("mask_token_id", _required(spec, "mask_token_id")),
+            ("target_hidden_size", _required(kwargs, "hidden_size")),
+            ("target_num_hidden_layers", _required(kwargs, "num_target_layers")),
         ):
             if key in kwargs and kwargs[key] != value:
                 raise ValueError(
                     f"{key} disagrees with the DSpine checkpoint configuration"
                 )
             kwargs[key] = value
-        kwargs.setdefault("target_hidden_size", kwargs["hidden_size"])
-        kwargs.setdefault("target_num_hidden_layers", kwargs["num_target_layers"])
         kwargs["architectures"] = ["DSpineDraftModel"]
         super().__init__(**kwargs)
         self.dflash_config = spec

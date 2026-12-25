@@ -11,11 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""DSpine file-store regression with two DDP ranks and unequal chunk counts.
+"""DSpine file-store regression with two or four DDP ranks and unequal chunk counts.
 
-The two-rank run is manual. From the checkout (no weights or network needed):
+Run manually from the checkout (no weights or network needed):
 python tests/integration/test_dspine_dual_resume.py --backend gloo
---out /tmp/dspine-check. Use --backend hccl on two visible Ascend devices.
+--out /tmp/dspine-check. Use --backend hccl on two visible Ascend devices
+or add --world-size 4 for four workers, each with its own Ascend device.
 The fast pytest cases cover device selection, the fixture and comparison guards.
 """
 
@@ -34,8 +35,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SEED = 743
-ROWS = 10  # Five per rank so step two ends strictly inside an epoch.
-WIDTHS = (128, 64)
+ROWS_PER_RANK = 5  # Step two ends strictly inside an epoch.
+WIDTHS = (128, 64, 128, 64)
 CHUNK = 64
 GAS = 2
 TERMS = ("dspine/base_loss", "dspine/alignment_loss", "dspine/refinement_loss")
@@ -46,15 +47,15 @@ def _require(condition, message):
         raise AssertionError(message)
 
 
-def _supervision(index):
+def _supervision(index, world_size):
     # VllmSafetensorsFeatureStore stores one sample per shard. File loading
     # shuffles before splitting the key list into contiguous rank slices.
-    order = list(range(ROWS))
+    order = list(range(ROWS_PER_RANK * world_size))
     random.Random(SEED).shuffle(order)
-    return WIDTHS[order.index(index) // (ROWS // 2)] + 1
+    return WIDTHS[order.index(index) // ROWS_PER_RANK] + 1
 
 
-def _inputs(root):
+def _inputs(root, world_size):
     import torch
     from transformers import Qwen3Config, Qwen3ForCausalLM
     from verl_speco.models.dspine import DSpineConfig, DSpineDraftModel
@@ -142,8 +143,8 @@ def _inputs(root):
         target.model.layers[-1].register_forward_hook(capture),
         torch.no_grad(),
     ):
-        for index in range(ROWS):
-            n = _supervision(index)
+        for index in range(ROWS_PER_RANK * world_size):
+            n = _supervision(index, world_size)
             ids = torch.randint(0, 127, (n + 7 + index,))
             pos = torch.arange(len(ids))
             request = DraftReplaySample(
@@ -170,7 +171,7 @@ def _inputs(root):
             )
 
 
-def _config(root, phase):
+def _config(root, phase, world_size):
     from hydra import compose, initialize_config_dir
 
     draft = "actor_rollout_ref.rollout.drafter"
@@ -181,7 +182,7 @@ def _config(root, phase):
         return compose(
             config_name="draft_trainer",
             overrides=[
-                "speco.draft_training.nproc_per_node=2",
+                f"speco.draft_training.nproc_per_node={world_size}",
                 "trainer.logger=[]",
                 f"actor_rollout_ref.model.path={root / 'target'}",
                 f"{draft}.model_path={model}",
@@ -226,7 +227,7 @@ def _worker_device(backend):
     )
 
 
-def _worker(root, backend, phase):
+def _worker(root, backend, phase, world_size):
     import torch
 
     rank = int(os.environ["RANK"])
@@ -262,6 +263,7 @@ def _worker(root, backend, phase):
             "DDP required",
         )
         _require(torch.distributed.get_backend() == backend, "Unexpected process group")
+        _require(torch.distributed.get_world_size() == world_size, "Unexpected process group size")
         device = trainer.runtime_device
         _require(
             device.type == ("npu" if backend == "hccl" else "cpu"),
@@ -286,8 +288,8 @@ def _worker(root, backend, phase):
     model.prepare_blocks = observe_blocks
     model.causal_block_visibility = observe_groups
     loop._standalone_step_metrics = observe_update
-    result = loop.run_standalone_draft_training(_config(root, phase))
-    _require((result["rank"], result["world_size"]) == (rank, 2), "Invalid rank topology")
+    result = loop.run_standalone_draft_training(_config(root, phase, world_size))
+    _require((result["rank"], result["world_size"]) == (rank, world_size), "Invalid rank topology")
     _require(
         result["initial_optimizer_step"] == int(phase == "resume"),
         "Wrong resume source",
@@ -355,7 +357,7 @@ def _adam_slots(path):
     return set(slots)
 
 
-def _compare(root, backend):
+def _compare(root, backend, world_size):
     import torch
     from safetensors.torch import load_file
     from verl_speco.models.dspine import DSpineConfig, DSpineDraftModel
@@ -365,7 +367,7 @@ def _compare(root, backend):
     )
 
     ranks = []
-    for rank in range(2):
+    for rank in range(world_size):
         direct, prefix, resumed = [
             json.loads((root / f"{phase}-{rank}.json").read_text())
             for phase in ("continuous", "prefix", "resume")
@@ -408,7 +410,7 @@ def _compare(root, backend):
     summary = dict(
         status="ok",
         backend=backend,
-        world_size=2,
+        world_size=world_size,
         batch_per_rank=1,
         accumulation=GAS,
         chunk=CHUNK,
@@ -421,11 +423,13 @@ def _compare(root, backend):
         different_tensors=len(changed),
         max_abs_diff=max(changed.values(), default=0.0),
     )
-    scratch = root / "dual.json.tmp"
+    name = "dual" if world_size == 2 else "quad"
+    scratch = root / f"{name}.json.tmp"
     scratch.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
-    scratch.replace(root / "dual.json")
+    scratch.replace(root / f"{name}.json")
+    widths = "/".join(map(str, WIDTHS[:world_size]))
     print(
-        f"DUAL_OK backend={backend} anchors=128/64 chunk=64 GAS=2 step=2 cursor=4 "
+        f"{name.upper()}_OK backend={backend} anchors={widths} chunk={CHUNK} GAS={GAS} step=2 cursor=4 "
         f"adam_step=2 adam_slots={len(direct_slots)} "
         f"continuous_loss={ranks[0]['continuous']['loss']:.8f} "
         f"resumed_loss={ranks[0]['resumed']['loss']:.8f} "
@@ -434,23 +438,23 @@ def _compare(root, backend):
     )
 
 
-def _launch(root, backend, phase, timeout):
+def _launch(root, backend, phase, timeout, world_size):
     port = os.environ.get("MASTER_PORT")
     if not port:
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = str(sock.getsockname()[1])
-    print(f"{phase}: launching two {backend} workers on port {port}", flush=True)
+    print(f"{phase}: launching {world_size} {backend} workers on port {port}", flush=True)
     children = []
     deadline = time.monotonic() + timeout
     try:
-        for rank in ("0", "1"):
+        for rank in range(world_size):
             env = dict(
                 os.environ,
-                WORLD_SIZE="2",
-                LOCAL_WORLD_SIZE="2",
-                RANK=rank,
-                LOCAL_RANK=rank,
+                WORLD_SIZE=str(world_size),
+                LOCAL_WORLD_SIZE=str(world_size),
+                RANK=str(rank),
+                LOCAL_RANK=str(rank),
                 MASTER_ADDR="127.0.0.1",
                 MASTER_PORT=port,
             )
@@ -461,6 +465,8 @@ def _launch(root, backend, phase, timeout):
                         __file__,
                         "--backend",
                         backend,
+                        "--world-size",
+                        str(world_size),
                         "--out",
                         str(root),
                         "--phase",
@@ -494,8 +500,9 @@ def _launch(root, backend, phase, timeout):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=["gloo", "hccl"], required=True)
+    parser.add_argument("--world-size", type=int, choices=(2, 4), default=2)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--timeout", type=int, default=420, help="Seconds per pair of workers")
+    parser.add_argument("--timeout", type=int, default=420, help="Seconds per phase")
     parser.add_argument("--phase", choices=["continuous", "prefix", "resume"], help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.timeout < 1:
@@ -509,7 +516,7 @@ def main():
     root = args.out.resolve()
     if args.phase:
         with _worker_device(args.backend):
-            _worker(root, args.backend, args.phase)
+            _worker(root, args.backend, args.phase, args.world_size)
         return
 
     def stop(signum, _frame):
@@ -519,10 +526,10 @@ def main():
     root.mkdir(exist_ok=True, parents=True)
     if any(p.name != "run.log" for p in root.iterdir()):
         parser.error("Use a fresh output directory")
-    _inputs(root)
+    _inputs(root, args.world_size)
     for phase in ("continuous", "prefix", "resume"):
-        _launch(root, args.backend, phase, args.timeout)
-    _compare(root, args.backend)
+        _launch(root, args.backend, phase, args.timeout, args.world_size)
+    _compare(root, args.backend, args.world_size)
 
 
 def test_gloo_pins_cpu_even_when_verl_detects_npu(monkeypatch):
@@ -545,15 +552,16 @@ def test_shuffled_anchor_widths():
     torch = pytest.importorskip("torch")
     from verl_speco.backends.dspine_objective import prepare_blocks
 
-    order = list(range(ROWS))
-    random.Random(SEED).shuffle(order)
-    per = ROWS // len(WIDTHS)
-    for rank, expected in enumerate(WIDTHS):
-        for index in order[rank * per : (rank + 1) * per]:
-            ids = torch.zeros((1, _supervision(index)), dtype=torch.long)
-            mask = torch.ones_like(ids)
-            blocks = prepare_blocks(ids, mask, mask, max(WIDTHS), 4, 127)
-            assert blocks.keep.sum().item() == expected
+    for world_size in (2, 4):
+        order = list(range(ROWS_PER_RANK * world_size))
+        random.Random(SEED).shuffle(order)
+        for rank, expected in enumerate(WIDTHS[:world_size]):
+            start = rank * ROWS_PER_RANK
+            for index in order[start : start + ROWS_PER_RANK]:
+                ids = torch.zeros((1, _supervision(index, world_size)), dtype=torch.long)
+                mask = torch.ones_like(ids)
+                blocks = prepare_blocks(ids, mask, mask, max(WIDTHS), 4, 127)
+                assert blocks.keep.sum().item() == expected
 
 
 def test_resume_evidence_mismatch():

@@ -1938,6 +1938,66 @@ def test_dspine_resume_binds_target_weights_without_relying_on_paths(tmp_path):
         _standalone_recipe({"dspine_allow_legacy_features": "false"}, str(root), algorithm="DSPINE")
 
 
+def test_dspine_rechecks_shared_digest_after_shard_replacement(tmp_path):
+    from verl_speco.trainer.draft_training_loop import _standalone_recipe
+    from verl_speco.trainer.target_feature_replay import (
+        dspine_local_target_identity, dspine_target_content_sha256,
+    )
+
+    (tmp_path / "config.json").write_text("{}")
+    weights = tmp_path / "model.safetensors"
+    weights.write_bytes(b"old")
+    identity = dspine_local_target_identity(tmp_path)
+    previous = dspine_target_content_sha256(tmp_path)
+    replacement = tmp_path / "new"
+    replacement.write_bytes(b"new")
+    replacement.replace(weights)
+    recipe = _standalone_recipe(
+        {}, str(tmp_path), algorithm="DSPINE", shared_target=(identity or "", previous)
+    )
+    current = recipe["settings"]["target_model_cache_sha256"]
+    assert current == dspine_target_content_sha256(tmp_path) != previous
+
+
+def _dspine_shared_target_worker(rank, port, paths, results):
+    from unittest.mock import patch
+
+    from verl_speco.trainer import target_feature_replay as replay
+    from verl_speco.trainer.draft_training_loop import _standalone_recipe_across_ranks
+
+    def recipe(path):
+        return _standalone_recipe_across_ranks({}, path, 2, algorithm="DSPINE")["sha256"]
+
+    original = replay.dspine_target_content_sha256
+    with gloo_process_group(rank, f"tcp://127.0.0.1:{port}", timeout=30):
+        with patch.object(replay, "dspine_target_content_sha256", wraps=original) as read:
+            digest = recipe(paths[0])
+            shared_reads = read.call_count
+            read.reset_mock()
+            with pytest.raises(ValueError, match="recipe differs or failed"):
+                recipe(paths[rank])
+            local_reads = read.call_count
+        with patch.object(replay, "dspine_target_content_sha256", side_effect=OSError("read failed")):
+            with pytest.raises(ValueError, match="read failed"):
+                recipe(paths[0])
+        results.put((rank, digest, shared_reads, local_reads))
+
+
+def test_dspine_shared_target_hashed_once_and_different_files_checked(tmp_path):
+    from verl_speco.trainer.target_feature_replay import dspine_local_target_identity
+
+    paths = [tmp_path / "first", tmp_path / "second"]
+    for i, path in enumerate(paths):
+        path.mkdir()
+        (path / "config.json").write_text("{}")
+        (path / "model.safetensors").write_bytes(bytes([i]))
+    shared = dspine_local_target_identity(paths[0]) is not None
+    rows = _run_two_rank(_dspine_shared_target_worker, list(map(str, paths)))
+    assert rows[0][1] == rows[1][1]
+    assert [row[2] for row in rows] == ([1, 0] if shared else [1, 1])
+    assert [row[3] for row in rows] == [1, 1]
+
+
 def test_dspine_default_anchor_chunk_preserves_existing_recipe():
     from verl_speco.trainer.draft_training_loop import _standalone_recipe
 
@@ -1966,6 +2026,8 @@ def test_dspine_file_resume_schedule_and_optimizer_step(tmp_path):
             "recipe": _standalone_recipe(cfg, None, algorithm="DSPINE"),
         }
 
+    assert plan(100, None) == plan(200, 100)
+    assert plan(100, None) != plan(200, None)
     source = tmp_path / "manifest.jsonl"
     source.write_text("{}\n")
     ckpt = tmp_path / "draft_step_1"

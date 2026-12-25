@@ -469,8 +469,39 @@ def _acquire_checkpoint_directory_across_ranks(directory, enabled, *, rank, devi
     return lease
 
 
+def _share_dspine_target(training_cfg, target_model_path):
+    """Publish rank 0's digest only for an identifiable shared checkpoint."""
+    response = [None]
+    if dist.get_rank() == 0:
+        try:
+            from verl_speco.trainer.target_feature_replay import (
+                dspine_local_target_identity,
+                dspine_target_content_sha256,
+            )
+
+            if target_model_path and not training_cfg.get(
+                "target_model_cache_content_identity", False
+            ):
+                identity = dspine_local_target_identity(target_model_path)
+                if identity is not None:
+                    digest = dspine_target_content_sha256(target_model_path)
+                    if identity != dspine_local_target_identity(target_model_path):
+                        raise ValueError("DSpine target changed while fingerprinting")
+                    response[0] = (identity, digest)
+        except Exception as exc:  # Peers must also reach the recipe consensus check.
+            response[0] = f"{type(exc).__name__}: {exc}"
+    dist.broadcast_object_list(response, src=0)
+    if isinstance(response[0], str):
+        raise ValueError(response[0])
+    return response[0]
+
+
 def _standalone_recipe(
-    training_cfg: Any, target_model_path: str | None, *, algorithm: str = ""
+    training_cfg: Any,
+    target_model_path: str | None,
+    *,
+    algorithm: str = "",
+    shared_target: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """Capture configuration that changes training data, numerics or optimizer state."""
     explicit = {
@@ -537,6 +568,9 @@ def _standalone_recipe(
         or (str(key).startswith(prefixes) and "debug" not in str(key))
     }
     if is_dspine:
+        from verl_speco.backends.dspine_objective import teacher_schedule_steps
+
+        selected["dspine_schedule_steps"] = teacher_schedule_steps(training_cfg)
         # Explicit zero retains the pre-chunk recipe. Distinguish automatic
         # NPU grouping from an explicit request to disable it on resume.
         selected.setdefault("dspine_anchor_chunk", None)
@@ -631,10 +665,17 @@ def _standalone_recipe(
             )
         else:
             from verl_speco.trainer.target_feature_replay import (
+                dspine_local_target_identity,
                 dspine_target_content_sha256,
             )
 
-            digest = dspine_target_content_sha256(target_model_path)
+            if shared_target and shared_target[0] == dspine_local_target_identity(
+                target_model_path
+            ):
+                digest = shared_target[1]
+            else:
+                # Different mounts or hosts must verify their own bytes.
+                digest = dspine_target_content_sha256(target_model_path)
             selected["target_model_cache_sha256"] = digest
             selected["target_model_path"] = f"sha256:{digest}"
             if expected_feature.get("target_model_path") == target_model_path:
@@ -678,6 +719,14 @@ def _standalone_recipe_across_ranks(
     """Reject local recipe failures or mismatches before ranks continue training."""
     recipe, error = None, None
     try:
+        # Broadcast before any rank-local validation that can fail.
+        shared_target = None
+        if (
+            algorithm.strip().upper() == "DSPINE"
+            and world_size > 1
+            and dist.is_initialized()
+        ):
+            shared_target = _share_dspine_target(training_cfg, target_model_path)
         snapshot_interval = training_cfg.get("trainable_snapshot_interval_steps", 0)
         if type(snapshot_interval) is not int or snapshot_interval < 0:
             raise ValueError(
@@ -696,7 +745,10 @@ def _standalone_recipe_across_ranks(
                 "trainable_snapshot_initialization_path must be a nonempty path or null"
             )
         recipe = _standalone_recipe(
-            training_cfg, target_model_path, algorithm=algorithm
+            training_cfg,
+            target_model_path,
+            algorithm=algorithm,
+            shared_target=shared_target,
         )
     except Exception as exc:  # All ranks must reach the same startup collective.
         error = f"{type(exc).__name__}: {exc}"

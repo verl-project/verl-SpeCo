@@ -21,6 +21,19 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 
+def teacher_schedule_steps(training):
+    """Resolve the same teacher horizon for training and resume checks."""
+    steps = training.get("dspine_schedule_steps")
+    if steps is None:
+        # Match standalone training's default when no limit is supplied.
+        steps = training.get("max_steps", training.get("step", 1000))
+    if type(steps) is not int or steps < 1:
+        raise ValueError(
+            "Set a positive integer dspine_schedule_steps or a positive max_steps"
+        )
+    return steps
+
+
 @dataclass
 class DSpineBlocks:
     anchors: Tensor

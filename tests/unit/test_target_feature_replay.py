@@ -664,6 +664,26 @@ def test_dspine_replay_cache_key_binds_target_contents(tmp_path, monkeypatch, ve
     assert keys[0] != keys[1]
 
 
+def test_dspine_digest_rejects_shard_change_during_read(tmp_path, monkeypatch):
+    from verl_speco.trainer import standalone_resume
+    from verl_speco.trainer.target_feature_replay import dspine_target_content_sha256
+
+    (tmp_path / "config.json").write_text("{}")
+    weights = tmp_path / "model.safetensors"
+    weights.write_bytes(b"before")
+    original = standalone_resume._file_sha256
+
+    def read_then_change(path):
+        digest = original(path)
+        if path.name == weights.name:
+            weights.write_bytes(b"after")
+        return digest
+
+    monkeypatch.setattr(standalone_resume, "_file_sha256", read_then_change)
+    with pytest.raises(ValueError, match="target changed"):
+        dspine_target_content_sha256(tmp_path)
+
+
 def test_dspine_sharded_target_digest_tracks_hf_symlink_content(tmp_path):
     import json
     import shutil

@@ -27,10 +27,12 @@ Use the frozen target's tokenizer to prepare JSONL rows with equal-length `input
 
 ### Target identity and relocation
 
-Use the **same immutable checkpoint** for the vLLM server and the extractor. The extractor and each training rank hash the local target config, tensor-to-shard mapping and all weight bytes once at startup. The digest identifies the local files. The extractor cannot verify the weights loaded by a remote server.
+Use the **same immutable checkpoint** for the vLLM server and the extractor. The extractor hashes the local config, tensor-to-shard mapping and weight bytes. It cannot verify the weights loaded by a remote server.
+
+At training startup and resume, rank 0 computes the default digest and broadcasts it. Other ranks reuse it only when they can verify the same host, files, timestamps and shard mapping. Otherwise they hash their local files. All ranks must agree on the resulting training recipe.
 
 - **Default.** A copy on a new mount works without overrides, including on resume. Hugging Face snapshot symlinks are resolved. Changing weights in place invalidates the features even when the path and config stay the same.
-- **Optional full-cache verification.** Set `target_model_cache_content_identity=true` and a stable `target_model_logical_id` under `actor_rollout_ref.rollout.drafter.training` on both extraction and training. This mode hashes every file in the target directory and requires symlinks to be expanded. Keep the same mode and logical ID on resume.
+- **Optional full-cache verification.** Set `target_model_cache_content_identity=true` and a stable `target_model_logical_id` under `actor_rollout_ref.rollout.drafter.training` on both extraction and training. This mode hashes every file in the target directory on each rank and requires symlinks to be expanded. Keep the same mode and logical ID on resume.
 - **Older features without a digest.** Recapture them to verify the weights or move the target. Only for trusted data with the original resolved path and matching config hash, training accepts `actor_rollout_ref.rollout.drafter.training.dspine_allow_legacy_features=true` with a warning. This cannot detect earlier in-place weight changes. An explicit digest mismatch always fails.
 
 ## Capture and check features
@@ -97,22 +99,26 @@ A DSpine checkpoint whose recipe records the older per-sequence alignment loss w
 
 After an interrupted checkpoint write, set `DRAFT` to the highest complete step in the run and keep `RUN` and `FEATURES` unchanged.
 
-### Check two-rank resume
+### Check two- or four-rank resume
 
-Run this two-rank test manually. It creates a small Qwen3 target, drafter and features locally and launches both ranks. Use a fresh output directory for each run. The Gloo option runs on CPU even when torch-npu is installed.
+The test creates a small Qwen3 target, drafter and features locally. Use a fresh output directory for each run. The Gloo option runs on CPU even when torch-npu is installed.
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0,1 python tests/integration/test_dspine_dual_resume.py \
   --backend hccl --out "$WORK/dual-hccl"
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 python tests/integration/test_dspine_dual_resume.py \
+  --backend hccl --world-size 4 --out "$WORK/quad-hccl"
 # CPU alternative (run instead of the HCCL command)
 # python tests/integration/test_dspine_dual_resume.py --backend gloo --out "$WORK/dual-gloo"
 ```
 
-The two ranks sample 128 and 64 anchors, respectively, with a group size of 64. Each accumulates two single-sequence microbatches per optimizer update. The test compares two continuous updates against one update followed by a fresh process resuming for the second update. Look for `DUAL_OK` on the console and `dual.json` in the output directory. It checks the losses, optimizer step, data cursor and exact equality of the reloaded BF16 exports.
+Even ranks sample 128 anchors and odd ranks sample 64, with a group size of 64. Each accumulates two single-sequence microbatches per optimizer update. The test compares two continuous updates against one update followed by a fresh process resuming for the second update. Look for `DUAL_OK` and `dual.json` or `QUAD_OK` and `quad.json`. It checks the losses, optimizer step, data cursor and exact equality of the reloaded BF16 exports.
 
 ### Training metrics and memory
 
-Set `SCHEDULE_STEPS`, `LR`, `ANCHORS`, `MAX_LEN` and `BATCH_PER_RANK` before training. `SCHEDULE_STEPS` controls teacher-code replacement. Set the learning-rate schedule separately. The position decay `dflash_loss_decay_gamma` must be positive and finite. For file training, `actor_rollout_ref.rollout.drafter.training.gradient_accumulation_steps=2` groups two loader batches per optimizer update.
+The launcher sets `dspine_schedule_steps` from `SCHEDULE_STEPS` (default 100). The YAML default `null` uses `max_steps` for teacher replacement, independently of LR decay. Set a positive horizon explicitly for unbounded training. Resume checks the effective horizon, so keep it fixed when extending `max_steps`. Older recipes that recorded a null horizon fail this check. Start a fresh run from exported weights in that case.
+
+Set `LR`, `ANCHORS`, `MAX_LEN` and `BATCH_PER_RANK` before training. The position decay `dflash_loss_decay_gamma` must be positive and finite. For file training, `actor_rollout_ref.rollout.drafter.training.gradient_accumulation_steps=2` groups two loader batches per optimizer update.
 
 The three metrics below are weighted contributions per input sequence. Their sum is `dspine/loss` up to rounding.
 

@@ -619,18 +619,70 @@ def _training_wrapper(draft, **overrides):
     ("field", "value"),
     [
         ("use_sliding_window", True),
-        ("sliding_window", 128),
         ("layer_types", ["full_attention", "sliding_attention"]),
         ("is_causal", False),
     ],
 )
 def test_dspine_rejects_unsupported_attention_config(model, field, value):
     config = model.config.to_dict()
-    config.update(is_causal=True, layer_types=["full_attention"] * 2)
+    config.update(is_causal=True, sliding_window=4096, layer_types=["full_attention"] * 2)
     DSpineConfig.from_dict(config)
     config[field] = value
     with pytest.raises(ValueError, match=field):
         DSpineConfig.from_dict(config)
+
+
+def test_dspine_ignores_disabled_window_size(model, tmp_path):
+    model.config.use_sliding_window = False
+    model.config.sliding_window = 4096
+    model.config.save_pretrained(tmp_path)
+    config = DSpineConfig.from_pretrained(tmp_path)
+    assert config.use_sliding_window is False and config.sliding_window is None
+
+
+@pytest.mark.parametrize("field", ["target_hidden_size", "target_num_hidden_layers"])
+def test_dspine_rejects_conflicting_target_dimensions(model, tmp_path, field):
+    setattr(model.config, field, 13)
+    model.config.save_pretrained(tmp_path)
+    with pytest.raises(ValueError, match=field):
+        DSpineConfig.from_pretrained(tmp_path)
+
+
+@pytest.mark.parametrize("value", [None, True, 4.0, 3, 128])
+def test_dspine_rejects_missing_or_invalid_topk(model, tmp_path, value):
+    from verl_speco.backends.dspine_trainer_backend import DSpineTrainingModel
+
+    refine = _training_spec(model)["selected_prefix_last_write_refine"]
+    if value is None:
+        del refine["head_topk"]
+    else:
+        refine["head_topk"] = value
+    model.config.save_pretrained(tmp_path)
+    with pytest.raises(ValueError, match="head_topk"):
+        DSpineConfig.from_pretrained(tmp_path)
+    with pytest.raises(ValueError, match="head_topk"):
+        DSpineTrainingModel(model, {"dspine_schedule_steps": 100})
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("selected_prefix_feature_teacher_layers", None),
+        ("selected_prefix_feature_teacher_layers", [True]),
+        ("selected_prefix_feature_gt_training", None),
+        ("selected_prefix_feature_gt_training", "false"),
+    ],
+)
+def test_dspine_rejects_missing_or_invalid_teacher_fields(model, field, value):
+    from verl_speco.backends.dspine_trainer_backend import DSpineTrainingModel
+
+    spec = _training_spec(model)
+    if value is None:
+        del spec[field]
+    else:
+        spec[field] = value
+    with pytest.raises(ValueError, match=field):
+        DSpineTrainingModel(model, {"dspine_schedule_steps": 100})
 
 
 @pytest.mark.parametrize(
@@ -710,28 +762,43 @@ def test_training_rejects_misaligned_token_rows(model, field, shape):
         ),
     ],
 )
-def test_chunked_gqa_matches_dense_forward_and_backward(device):
-    draft = make_tiny_draft(heads=2, head_dim=32)
+@pytest.mark.parametrize("ce_only", [True, False], ids=["hidden", "full_loss"])
+def test_chunked_gqa_matches_dense_forward_and_backward(device, ce_only):
+    import copy
+
+    master = make_tiny_draft(heads=2, head_dim=32)
     ids = torch.arange(12).reshape(2, 6)
     # All eligible pairs are selected. Row 0 has three anchors and row 1
     # has one, so two excluded blocks must attend only to their own slots.
     mask = torch.tensor([[0, 1, 1, 1, 1, 0], [0, 1, 1, 0, 0, 0]])
     hidden = torch.randn(2, 6, 128)
-    head = torch.randn(24, 64)
+    head = torch.randn(24, 64) / 8
     grad = torch.randn(2, 12, 64)
 
     def run(target, chunk):
-        wrapper = _training_wrapper(draft, dspine_anchor_chunk=chunk).to(target).eval()
+        draft = copy.deepcopy(master)
+        wrapper = _training_wrapper(draft, dspine_anchor_chunk=chunk).to(target)
+        wrapper.train(not ce_only)
+        # CPU and CUDA have different RNG streams. Use every eligible anchor
+        # and force teacher writes only at layer 1, leaving layer 2 to refine.
+        wrapper.schedule["peak_probability"] = 1.0
+        wrapper.teacher_layers = [1]
         wrapper.zero_grad(set_to_none=True)
         outputs = []
+        replacements = []
 
         def capture(module, args, kwargs, output):
             assert (kwargs["block_mask"] is not None) == (target == "cuda")
-            outputs.append(output)
+            if ce_only:
+                outputs.append(output)
+            else:
+                replacements.append(kwargs["replace_masks"][1].cpu())
+                output.refined_hidden.retain_grad()
+                outputs.append(output.refined_hidden)
 
         # Capture every slot before the CE reduction drops excluded rows.
         with draft.register_forward_hook(capture, with_kwargs=True):
-            wrapper(
+            result = wrapper(
                 ids.to(target),
                 ids.to(target),
                 mask.to(target),
@@ -740,13 +807,37 @@ def test_chunked_gqa_matches_dense_forward_and_backward(device):
                 hidden[..., :64].to(target),
                 head.to(target),
                 0,
-                ce_only=True,
+                ce_only=ce_only,
             )
         assert len(outputs) == (2 if chunk else 1)
         out = torch.cat(outputs, dim=1)
-        out.backward(grad.to(target))
-        return out.detach().cpu(), {
-            name: p.grad.cpu()
+        if ce_only:
+            out.backward(grad.to(target))
+            values = out.detach().cpu()
+        else:
+            assert torch.cat(replacements, dim=1).tolist() == [
+                [True, True, True],
+                [True, False, False],
+            ]
+            loss = result["total_local_ploss"]
+            terms = torch.stack(
+                [
+                    result["diagnostics"][f"{term}_contribution"]
+                    for term in ("base", "alignment", "refinement")
+                ]
+            )
+            assert (terms > 0).all()
+            loss.backward()
+            refined_grad = torch.cat([x.grad for x in outputs], dim=1)
+            assert refined_grad.abs().sum() > 0
+            values = (
+                loss.detach().cpu(),
+                terms.cpu(),
+                out.detach().cpu(),
+                refined_grad.cpu(),
+            )
+        return values, {
+            name: p.grad.detach().cpu().clone()
             for name, p in draft.named_parameters()
             if p.requires_grad
         }
@@ -755,6 +846,36 @@ def test_chunked_gqa_matches_dense_forward_and_backward(device):
     actual, grads = run(device, 2)
     torch.testing.assert_close(actual, reference, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(grads, ref_grads, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "dflash_block_size",
+        "dflash_num_anchors",
+        "dspine_projection_chunk_size",
+        "dspine_schedule_steps",
+        "lr_decay_steps",
+        "lr_warmup_steps",
+    ],
+)
+@pytest.mark.parametrize("value", [True, 1.5])
+def test_dspine_training_requires_integers(model, key, value):
+    with pytest.raises(ValueError, match=key):
+        _training_wrapper(model, **{key: value})
+
+
+def test_teacher_schedule_is_independent_of_lr_decay(model):
+    for decay in (100, 5000):
+        wrapper = _training_wrapper(
+            model, max_steps=200, lr_decay_steps=decay, dspine_schedule_steps=None
+        )
+        assert wrapper.schedule_steps == 200
+    explicit = _training_wrapper(model, max_steps=0, dspine_schedule_steps=75)
+    assert explicit.schedule_steps == 75
+    for invalid in (0, True, 1.5):
+        with pytest.raises(ValueError, match="dspine_schedule_steps"):
+            _training_wrapper(model, max_steps=invalid)
 
 
 def test_anchor_chunk_config(model, monkeypatch):

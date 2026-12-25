@@ -28,10 +28,12 @@ from verl_speco.backends.dspine_objective import (
     dspine_loss,
     prepare_blocks,
     replacement_probability,
+    teacher_schedule_steps,
 )
 from verl_speco.backends.dflash_trainer_backend import DFlashTrainerBackend
 from verl_speco.models.dspine import DSpineConfig, DSpineDraftModel
 from verl_speco.models.dspine.checkpoint import load_dspine_checkpoint
+from verl_speco.models.dspine.configuration_dspine import refinement_head_topk
 from verl_speco.trainer.feature_store import validate_dspine_dtypes
 
 
@@ -39,6 +41,15 @@ logger = logging.getLogger(__name__)
 
 
 def _validate_loss_config(training):
+    for key in (
+        "dflash_block_size",
+        "dflash_num_anchors",
+        "dspine_projection_chunk_size",
+        "lr_decay_steps",
+        "lr_warmup_steps",
+    ):
+        if key in training and type(training[key]) is not int:
+            raise ValueError(f"{key} must be an integer")
     defaults = {
         "ce_target_source": "labels",
         "ttt_length": 1,
@@ -86,8 +97,8 @@ class DSpineTrainingModel(nn.Module):
         self.draft_model = draft_model
         config = draft_model.config
         spec = config.dflash_config
-        self.block_size = int(config.block_size)
-        self.num_anchors = int(training.get("dflash_num_anchors", 512))
+        self.block_size = config.block_size
+        self.num_anchors = training.get("dflash_num_anchors", 512)
 
         self.anchor_chunk = training.get("dspine_anchor_chunk")
         if self.anchor_chunk is not None and (
@@ -106,14 +117,11 @@ class DSpineTrainingModel(nn.Module):
                 self.block_size,
             )
         self.gamma = float(training.get("dflash_loss_decay_gamma", 7.0))
-        self.chunk_size = int(training.get("dspine_projection_chunk_size", 32))
-        horizon = training.get("dspine_schedule_steps")
-        self.schedule_steps = int(
-            training.get("lr_decay_steps", 100) if horizon is None else horizon
-        )
-        self.warmup_steps = int(training.get("lr_warmup_steps", 0) or 0)
+        self.chunk_size = training.get("dspine_projection_chunk_size", 32)
+        self.schedule_steps = teacher_schedule_steps(training)
+        self.warmup_steps = training.get("lr_warmup_steps", 0)
         if (
-            min(self.num_anchors, self.chunk_size, self.schedule_steps) < 1
+            min(self.num_anchors, self.chunk_size) < 1
             or not math.isfinite(self.gamma)
             or self.gamma <= 0
             or self.warmup_steps < 0
@@ -122,7 +130,19 @@ class DSpineTrainingModel(nn.Module):
                 "Invalid DSpine anchor count, chunk size, decay, or schedule"
             )
         self.schedule = spec.get("selected_prefix_feature_teacher_schedule")
-        self.teacher_layers = spec["selected_prefix_feature_teacher_layers"]
+        # Serving-only exports need not contain the training recipe.
+        self.teacher_layers = spec.get("selected_prefix_feature_teacher_layers")
+        if not isinstance(self.teacher_layers, (list, tuple)) or any(
+            type(layer) is not int for layer in self.teacher_layers
+        ):
+            raise ValueError(
+                "DSpine requires selected_prefix_feature_teacher_layers as integer layer IDs"
+            )
+        self.use_teacher_codes = spec.get("selected_prefix_feature_gt_training")
+        if type(self.use_teacher_codes) is not bool:
+            raise ValueError(
+                "DSpine requires a boolean selected_prefix_feature_gt_training"
+            )
         if (
             not isinstance(self.schedule, Mapping)
             or self.schedule.get("kind") != "block_bernoulli"
@@ -138,9 +158,8 @@ class DSpineTrainingModel(nn.Module):
             replacement_probability(0, self.schedule_steps, self.schedule)
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise ValueError("Invalid DSpine teacher replacement schedule") from exc
-        self.use_teacher_codes = bool(spec["selected_prefix_feature_gt_training"])
-        refine = spec["selected_prefix_last_write_refine"]
-        self.top_k = int(refine["head_topk"])
+        refine = spec.get("selected_prefix_last_write_refine")
+        self.top_k = refinement_head_topk(refine)
         weight = refine.get("weight")
         if type(weight) not in (int, float) or not math.isfinite(weight) or weight < 0:
             raise ValueError(
@@ -258,6 +277,8 @@ class DSpineTrainingModel(nn.Module):
         context_feature = model.extract_context_feature(hidden_states.detach())
         context_positions = torch.arange(ctx_len, device=device).expand(bsz, -1)
         context_valid = attention_mask.bool()
+        chunk = self._effective_chunk(device.type)
+        chunked = bool(chunk and nblocks > chunk)
 
         def forward_blocks(context, start, stop):
             # Anchors share target context but never attend to another anchor's draft.
@@ -277,7 +298,16 @@ class DSpineTrainingModel(nn.Module):
                     compile_friendly_create_block_mask,
                 )
 
-                block_mask = compile_friendly_create_block_mask(
+                # On CUDA, compiling the varying per-chunk mask closures can
+                # produce incorrect backward gradients (PyTorch 2.8). Retain
+                # FlexAttention, but construct chunked masks eagerly.
+                if chunked:
+                    from torch.nn.attention.flex_attention import create_block_mask
+
+                    make_mask = create_block_mask
+                else:
+                    make_mask = compile_friendly_create_block_mask
+                block_mask = make_mask(
                     visible, bsz, None, group_len, ctx_len + group_len, device
                 )
             else:
@@ -307,8 +337,7 @@ class DSpineTrainingModel(nn.Module):
                 return result
             return result.hidden_states, result.refined_hidden, result.layer_features
 
-        chunk = self._effective_chunk(device.type)
-        if chunk and nblocks > chunk:
+        if chunked:
             if not self._logged_chunked_forward:
                 logger.info(
                     "DSPINE_ANCHOR_CHUNK_ACTIVE sampled_shape=%s chunk=%s logical_step=%s",
@@ -454,10 +483,7 @@ class DSpineTrainerBackend(DFlashTrainerBackend):
             "enable", False
         ):
             raise ValueError("DSpine requires unpacked target hidden-state supervision")
-        if (
-            int(training.get("dflash_block_size", config.block_size))
-            != config.block_size
-        ):
+        if training.get("dflash_block_size", config.block_size) != config.block_size:
             raise ValueError("DSpine block size must match the draft checkpoint")
 
         draft_model = DSpineDraftModel(config)
