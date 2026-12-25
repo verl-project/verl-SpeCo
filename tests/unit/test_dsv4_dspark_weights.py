@@ -34,10 +34,20 @@ _load_released_draft_strict = dsv4_weights.load_released_draft
 
 
 def load_released_draft(*args, **kwargs):
-    # Most mapping/dequantization tests intentionally build minimal packages.
-    # Completeness is covered separately by the strict wrapper tests.
-    kwargs.setdefault("require_complete", False)
-    return _load_released_draft_strict(*args, **kwargs)
+    # Most mapping/dequantization tests intentionally build minimal packages;
+    # mock the model state view so the completeness gate stays enabled in the
+    # public API while those focused tests exercise mapping/dequant only.
+    model = args[0] if args else kwargs["model"]
+    had_instance_state_dict = "state_dict" in model.__dict__
+    old_state_dict = model.__dict__.get("state_dict")
+    model.state_dict = lambda: {}
+    try:
+        return _load_released_draft_strict(*args, **kwargs)
+    finally:
+        if had_instance_state_dict:
+            model.state_dict = old_state_dict
+        else:
+            del model.state_dict
 
 
 def _require_optional_modules(*module_names: str) -> None:
@@ -1800,14 +1810,15 @@ def test_load_released_draft_rejects_incomplete_model_coverage(tmp_path):
 
 
 def test_load_released_draft_rejects_missing_confidence_head_by_default(tmp_path):
+    from verl_speco.tools.convert_checkpoint import convert
+
     model = _tiny_dsv4_model_with_confidence()
-    _write_index(
-        tmp_path,
-        {
-            "embed.weight": model.embed_tokens.weight.detach().clone(),
-            "mtp.0.main_proj.weight": model.fc.weight.detach().clone(),
-        },
-    )
+    released, _skipped, _n_unstacked = convert(model.state_dict(), 2)
+    released = {
+        key: tensor for key, tensor in released.items() if "confidence_head" not in key
+    }
+    _write_index(tmp_path, released)
+    initial_bias = model.confidence_head.proj.bias.detach().clone()
 
     with pytest.raises(ValueError, match="declares a confidence head"):
         _load_released_draft_strict(
@@ -1815,7 +1826,6 @@ def test_load_released_draft_rejects_missing_confidence_head_by_default(tmp_path
             str(tmp_path),
             n_draft_layers=2,
             target_dtype=torch.float32,
-            require_complete=False,
         )
 
     result = _load_released_draft_strict(
@@ -1823,10 +1833,20 @@ def test_load_released_draft_rejects_missing_confidence_head_by_default(tmp_path
         str(tmp_path),
         n_draft_layers=2,
         target_dtype=torch.float32,
-        require_complete=False,
         allow_missing_confidence_head=True,
     )
     assert result.loaded["fc.weight"] == "mtp.0.main_proj.weight"
+    torch.testing.assert_close(model.confidence_head.proj.bias, initial_bias)
+    assert torch.count_nonzero(model.confidence_head.proj.bias).item() > 0
+
+
+def test_scan_released_index_shards_rejects_corrupted_index(tmp_path):
+    (tmp_path / "model.safetensors.index.json").write_text(
+        "{not valid json", encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="unreadable index"):
+        dsv4_weights.scan_released_index_shards(str(tmp_path))
 
 
 def test_load_released_draft_strict_completeness_with_ep_rank(tmp_path, monkeypatch):

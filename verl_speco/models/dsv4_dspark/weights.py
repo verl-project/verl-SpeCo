@@ -94,8 +94,10 @@ def scan_released_index_shards(
         try:
             with open(path, encoding="utf-8") as f:
                 weight_map = json.load(f).get("weight_map", {})
-        except (OSError, json.JSONDecodeError):
-            continue
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(
+                f"DSV4 DSpark checkpoint has unreadable index {path!r}: {exc}"
+            ) from exc
         if not isinstance(weight_map, dict):
             continue
         for key in weight_map:
@@ -377,7 +379,6 @@ def load_released_draft(
     target_dtype=None,
     ep_rank: int | None = None,
     experts_per_rank: int | None = None,
-    require_complete: bool = True,
     allow_missing_confidence_head: bool = False,
 ):
     """Load released DSV4 DSpark weights (mtp.* namespace) into our model.
@@ -399,8 +400,6 @@ def load_released_draft(
             local slot. If omitted, the ambient ``moe_ep._EP`` context is used;
             the model's local expert count is always validated against it so a
             stale context fails closed instead of mis-routing.
-        require_complete: fail closed when any non-optional model parameter or
-            buffer is left unpopulated by the checkpoint (default True).
         allow_missing_confidence_head: allow a model with a confidence head to
             keep its freshly initialized head when the checkpoint has no head
             weight (default False; fresh-head training opts in explicitly).
@@ -511,16 +510,9 @@ def load_released_draft(
                         f.get_tensor(candidate) if candidate in shard_key_set else None
                     )
                 if candidate not in key_to_shard:
-                    if (
-                        is_released_drafter_key(candidate)
-                        or candidate in _TOP_LEVEL_COMPANION_KEYS
-                    ):
-                        # Do not fall back to an unindexed local copy: that stale
-                        # copy could shadow another indexed scale spelling.
-                        return None
-                    return (
-                        f.get_tensor(candidate) if candidate in shard_key_set else None
-                    )
+                    # Every companion candidate is indexed when an index exists;
+                    # do not fall back to an unindexed local copy.
+                    return None
                 assigned = key_to_shard[candidate]
                 if assigned == expected_shard:
                     if candidate not in shard_key_set:
@@ -783,35 +775,37 @@ def load_released_draft(
             "confidence_head.proj.weight; refusing to keep a randomly initialized "
             "confidence head."
         )
-    if require_complete:
-        loaded_expert_slots: dict[str, int] = {}
-        for loaded_key in loaded:
-            if not loaded_key.endswith("]"):
+    loaded_expert_slots: dict[str, int] = {}
+    for loaded_key in loaded:
+        if not loaded_key.endswith("]"):
+            continue
+        base, sep, slot = loaded_key.rpartition("[")
+        if sep and slot[:-1].isdigit():
+            loaded_expert_slots[base] = loaded_expert_slots.get(base, 0) + 1
+    missing_model_params = []
+    for name, tensor in model.state_dict().items():
+        if name.startswith(_OPTIONAL_MISSING_PREFIXES):
+            continue
+        if name in loaded:
+            continue
+        if name in loaded_expert_slots:
+            expected_slots = int(tensor.shape[0]) if tensor.ndim else 1
+            if loaded_expert_slots[name] >= expected_slots:
                 continue
-            base, sep, slot = loaded_key.rpartition("[")
-            if sep and slot[:-1].isdigit():
-                loaded_expert_slots[base] = loaded_expert_slots.get(base, 0) + 1
-        missing_model_params = []
-        for name, tensor in model.state_dict().items():
-            if name.startswith(_OPTIONAL_MISSING_PREFIXES):
-                continue
-            if name in loaded:
-                continue
-            if name in loaded_expert_slots:
-                expected_slots = int(tensor.shape[0]) if tensor.ndim else 1
-                if loaded_expert_slots[name] >= expected_slots:
-                    continue
-            missing_model_params.append(name)
-        if missing_model_params:
-            details = ", ".join(missing_model_params[:5])
-            raise ValueError(
-                f"DSV4 DSpark weight load did not populate {len(missing_model_params)} "
-                f"model parameter(s); the checkpoint is incomplete. First: {details}"
-            )
+        missing_model_params.append(name)
+    if missing_model_params:
+        details = ", ".join(missing_model_params[:5])
+        raise ValueError(
+            f"DSV4 DSpark weight load did not populate {len(missing_model_params)} "
+            f"model parameter(s); the checkpoint is incomplete. First: {details}"
+        )
 
     # The released DSV4 confidence head is bias-less (no ``.bias`` key); zero the
     # model bias so it matches the checkpoint instead of keeping nn.Linear init.
-    if "confidence_head.proj.bias" not in loaded:
+    if (
+        "confidence_head.proj.weight" in loaded
+        and "confidence_head.proj.bias" not in loaded
+    ):
         if (
             confidence_proj is not None
             and getattr(confidence_proj, "bias", None) is not None

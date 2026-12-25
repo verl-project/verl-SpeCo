@@ -44,8 +44,24 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
 
+_DRAFT_MODEL_KEY_PREFIXES = (
+    "_orig_mod.draft_model.",
+    "module.draft_model.",
+    "draft_model.",
+    "module.",
+)
+
+
+def _strip_draft_model_prefix(key: str) -> str:
+    for prefix in _DRAFT_MODEL_KEY_PREFIXES:
+        if key.startswith(prefix):
+            return key[len(prefix) :]
+    return key
+
+
 def _is_non_mtp_topology_key(key: str) -> bool:
     """Return whether *key* is needed to infer a non-mtp drafter topology."""
+    key = _strip_draft_model_prefix(key)
     return key in (
         "fc.weight",
         "hidden_norm.weight",
@@ -55,7 +71,7 @@ def _is_non_mtp_topology_key(key: str) -> bool:
 
 
 @contextmanager
-def _temporary_rng_seed(seed: int):
+def _temporary_rng_seed():
     """Pin initialization RNG without polluting process/device RNG state."""
     cpu_state = torch.get_rng_state()
     torch_device = None
@@ -72,7 +88,7 @@ def _temporary_rng_seed(seed: int):
             except (AttributeError, RuntimeError):
                 device_states = None
     try:
-        torch.manual_seed(seed)
+        torch.manual_seed(0xD5A4)
         yield
     finally:
         torch.set_rng_state(cpu_state)
@@ -328,8 +344,10 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                     try:
                         with open(path, encoding="utf-8") as f:
                             weight_map = json.load(f).get("weight_map", {})
-                    except (OSError, json.JSONDecodeError):
-                        continue
+                    except (OSError, json.JSONDecodeError) as exc:
+                        raise ValueError(
+                            f"DSV4 DSpark checkpoint has unreadable index {path!r}: {exc}"
+                        ) from exc
                     if not isinstance(weight_map, dict):
                         continue
                     for key in weight_map:
@@ -355,6 +373,8 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
         metadata: dict = {}
         for shard in sorted(shards):
             shard_name = os.path.normpath(shard)
+            if not shard_name.lower().endswith(".safetensors"):
+                continue
             shard_path = os.path.join(base_dir, shard)
             if not os.path.exists(shard_path):
                 assigned_key = next(
@@ -736,18 +756,17 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             checkpoint_declares_head = (
                 float(source_cfg.get("confidence_head_alpha") or 0.0) > 0
             )
+        training_view = _DSV4TrainingCfgView(training_cfg)
         training_requests_head = (
-            float(training_cfg.get("dsv4_dspark_confidence_head_alpha", 0.0) or 0.0) > 0
-            or float(training_cfg.get("dsv4_dspark_confidence_loss_alpha", 0.0) or 0.0)
-            > 0
+            float(training_view.get("dspark_confidence_head_alpha", 0.0) or 0.0) > 0
+            or float(training_view.get("dspark_confidence_loss_alpha", 0.0) or 0.0) > 0
         )
         return checkpoint_declares_head, training_requests_head
 
-    def _validate_non_mtp_state_coverage(
-        self, draft_model, normalized_state, drafter_config, training_cfg
-    ):
+    def _validate_normalized_state(self, draft_model, normalized_state, model_path):
+        training_cfg = self.config.rollout.drafter.training
         checkpoint_declares_head, training_requests_head = self._confidence_head_policy(
-            drafter_config, training_cfg
+            draft_model.config, training_cfg
         )
         allow_fresh_confidence = training_requests_head and not checkpoint_declares_head
         missing = []
@@ -866,7 +885,7 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                         f"expected one of {sorted(dtype_map)}."
                     )
                 target_dtype = dtype_map[target_dtype_str]
-            with _temporary_rng_seed(0xD5A4):
+            with _temporary_rng_seed():
                 draft_model = DSV4DSparkDraftModel(deepcopy(drafter_config))
             if uses_released_weights:
                 from verl_speco.models.dsv4_dspark.weights import load_released_draft
@@ -906,9 +925,6 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 normalized_state = self._normalize_draft_state_dict(
                     self._load_draft_state_dict(spec_model_path)
                 )
-                self._validate_non_mtp_state_coverage(
-                    draft_model, normalized_state, drafter_config, training_cfg
-                )
                 self._load_draft_checkpoint(
                     draft_model,
                     spec_model_path,
@@ -924,7 +940,7 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             # so pin the RNG only for draft-model construction, then restore the
             # caller's process/device RNG state. GroupedExperts re-seeds itself
             # per rank for its (disjoint) expert slices.
-            with _temporary_rng_seed(0xD5A4):
+            with _temporary_rng_seed():
                 draft_model = DSV4DSparkDraftModel(deepcopy(drafter_config))
         if not skip_loading and not used_released_weights:
             draft_model.load_embedding(target_model_path)

@@ -1824,13 +1824,15 @@ def test_dsv4_build_model_uses_loader_selected_main_proj_stage(
     torch.testing.assert_close(draft_model.fc.weight, fc_stage0)
 
 
-def test_dsv4_non_mtp_checkpoint_infers_topology_from_metadata(tmp_path):
+@pytest.mark.parametrize("prefix", ("", "draft_model."))
+def test_dsv4_non_mtp_checkpoint_infers_topology_from_metadata(tmp_path, prefix):
     from safetensors.torch import save_file
 
     config = _tiny_dsv4_config(enable_confidence_head=True)
     base_model = DSV4DSparkDraftModel(config)
     state = {
-        key: tensor.detach().clone() for key, tensor in base_model.state_dict().items()
+        f"{prefix}{key}": tensor.detach().clone()
+        for key, tensor in base_model.state_dict().items()
     }
     config_dict = config.to_dict()
     config_dict.update(
@@ -1867,8 +1869,58 @@ def test_dsv4_non_mtp_checkpoint_infers_topology_from_metadata(tmp_path):
     assert draft.confidence_head.proj.in_features == 64 + 8
     torch.testing.assert_close(
         draft.confidence_head.proj.weight,
-        state["confidence_head.proj.weight"],
+        base_model.confidence_head.proj.weight,
     )
+
+
+def test_dsv4_non_mtp_indexed_bin_checkpoint_skips_metadata_safe_open(tmp_path):
+    base_config = _tiny_dsv4_config()
+    base_model = DSV4DSparkDraftModel(base_config)
+    state = {
+        key: tensor.detach().clone() for key, tensor in base_model.state_dict().items()
+    }
+    config_dict = base_config.to_dict()
+    config_dict.update(
+        {
+            "architectures": ["DSV4DSparkDraftModel"],
+            "model_type": "dsv4_dspark",
+        }
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config_dict), encoding="utf-8")
+    torch.save(state, str(tmp_path / "pytorch_model-00001.bin"))
+    (tmp_path / "pytorch_model.bin.index.json").write_text(
+        json.dumps({"weight_map": {key: "pytorch_model-00001.bin" for key in state}}),
+        encoding="utf-8",
+    )
+    backend = _backend(_fallback_training_cfg())
+    backend.config.rollout.drafter.model_path = str(tmp_path)
+    backend.config.model.path = str(tmp_path)
+    backend._get_target_hf_config = _target_hf_config
+    backend._build_target_lm_head = lambda *args, **kwargs: None
+
+    model, _ = backend.build_model()
+
+    assert model.draft_model.fc.weight.shape == base_model.fc.weight.shape
+
+
+def test_dsv4_confidence_head_policy_uses_dspark_fallback_keys():
+    training = {"dspark_confidence_head_alpha": 0.3}
+    backend = _backend(training)
+    drafter_config = _tiny_dsv4_config(enable_confidence_head=False)
+    drafter_config._source_checkpoint_config = {"enable_confidence_head": False}
+    declares, requests = backend._confidence_head_policy(drafter_config, training)
+    assert declares is False
+    assert requests is True
+
+
+def test_dsv4_load_draft_checkpoint_directly_enforces_non_mtp_validation():
+    backend = _backend(_fallback_training_cfg())
+    model = DSV4DSparkDraftModel(_tiny_dsv4_config())
+    state = {key: tensor.detach().clone() for key, tensor in model.state_dict().items()}
+    state.pop("layers.0.attn.attn_sink")
+
+    with pytest.raises(ValueError, match="non-mtp checkpoint did not populate"):
+        backend._load_draft_checkpoint(model, "direct-call", normalized_state=state)
 
 
 def test_dsv4_temporary_rng_seed_restores_all_device_states(monkeypatch):
@@ -1888,7 +1940,7 @@ def test_dsv4_temporary_rng_seed_restores_all_device_states(monkeypatch):
     monkeypatch.setattr(dsv4_backend, "get_torch_device", lambda: fake)
     torch.manual_seed(999)
     cpu_before = torch.get_rng_state()
-    with dsv4_backend._temporary_rng_seed(0xD5A4):
+    with dsv4_backend._temporary_rng_seed():
         assert torch.initial_seed() == 0xD5A4
     assert torch.equal(torch.get_rng_state(), cpu_before)
     assert fake.restored is fake.states
@@ -1914,7 +1966,7 @@ def test_dsv4_temporary_rng_seed_falls_back_to_single_device(monkeypatch):
     monkeypatch.setattr(dsv4_backend, "get_torch_device", lambda: fake)
     torch.manual_seed(7)
     cpu_before = torch.get_rng_state()
-    with dsv4_backend._temporary_rng_seed(0xD5A4):
+    with dsv4_backend._temporary_rng_seed():
         pass
     assert torch.equal(torch.get_rng_state(), cpu_before)
     assert fake.restored is fake.state
