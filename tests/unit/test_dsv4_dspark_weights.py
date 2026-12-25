@@ -30,7 +30,14 @@ _unpack_fp4 = dsv4_weights._unpack_fp4
 _expand_scale = dsv4_weights._expand_scale
 _dequant_weight = dsv4_weights._dequant_weight
 _dequant_fp8 = dsv4_weights._dequant_fp8
-load_released_draft = dsv4_weights.load_released_draft
+_load_released_draft_strict = dsv4_weights.load_released_draft
+
+
+def load_released_draft(*args, **kwargs):
+    # Most mapping/dequantization tests intentionally build minimal packages.
+    # Completeness is covered separately by the strict wrapper tests.
+    kwargs.setdefault("require_complete", False)
+    return _load_released_draft_strict(*args, **kwargs)
 
 
 def _require_optional_modules(*module_names: str) -> None:
@@ -1691,3 +1698,19 @@ def test_load_released_draft_top_level_fp8_scale_uses_index_authority(tmp_path):
     )
 
     torch.testing.assert_close(model.embed_tokens.weight, torch.full(embed_shape, 4.0))
+
+
+def test_load_released_draft_rejects_incomplete_model_coverage(tmp_path):
+    model = _tiny_dsv4_model()
+    _write_index(
+        tmp_path,
+        {
+            "embed.weight": model.embed_tokens.weight.detach().clone(),
+            "mtp.0.main_proj.weight": model.fc.weight.detach().clone(),
+        },
+    )
+
+    with pytest.raises(ValueError, match="checkpoint is incomplete"):
+        _load_released_draft_strict(
+            model, str(tmp_path), n_draft_layers=2, target_dtype=torch.float32
+        )

@@ -189,6 +189,13 @@ def _fallback_training_cfg() -> dict:
     }
 
 
+def _released_full_state(model, n_layers=2):
+    from verl_speco.tools.convert_checkpoint import convert
+
+    state, _skipped, _n_unstacked = convert(model.state_dict(), n_layers)
+    return state
+
+
 def test_dsv4_fallback_config_uses_dsv4_backbone_defaults():
     backend = _backend(_fallback_training_cfg())
     config = backend._build_fallback_config(_target_hf_config())
@@ -554,27 +561,15 @@ def test_dsv4_released_quantized_weights_forward_backward_cpu(tmp_path):
     from safetensors.torch import save_file
 
     draft = DSV4DSparkDraftModel(_tiny_dsv4_config())
+    released = _released_full_state(draft)
     fc_shape = tuple(draft.fc.weight.shape)
-    save_file(
-        {
-            "embed.weight": draft.embed_tokens.weight.detach().clone(),
-            "mtp.0.main_proj.weight": torch.ones(fc_shape, dtype=torch.float8_e4m3fn),
-            "mtp.0.main_proj.weight_scale": torch.full(
-                (fc_shape[0], 1), 2.0, dtype=torch.float32
-            ),
-        },
-        str(tmp_path / "a.safetensors"),
+    released["mtp.0.main_proj.weight"] = torch.ones(fc_shape, dtype=torch.float8_e4m3fn)
+    released["mtp.0.main_proj.weight_scale"] = torch.full(
+        (fc_shape[0], 1), 2.0, dtype=torch.float32
     )
+    save_file(released, str(tmp_path / "a.safetensors"))
     (tmp_path / "model.safetensors.index.json").write_text(
-        json.dumps(
-            {
-                "weight_map": {
-                    "embed.weight": "a.safetensors",
-                    "mtp.0.main_proj.weight": "a.safetensors",
-                    "mtp.0.main_proj.weight_scale": "a.safetensors",
-                }
-            }
-        ),
+        json.dumps({"weight_map": {key: "a.safetensors" for key in released}}),
         encoding="utf-8",
     )
     dsv4_weights.load_released_draft(
@@ -1644,22 +1639,10 @@ def test_dsv4_released_build_pins_unloaded_confidence_head_seed(tmp_path):
         }
     )
     (tmp_path / "config.json").write_text(json.dumps(config_dict), encoding="utf-8")
-    save_file(
-        {
-            "embed.weight": base_model.embed_tokens.weight.detach().clone(),
-            "mtp.0.main_proj.weight": base_model.fc.weight.detach().clone(),
-        },
-        str(tmp_path / "a.safetensors"),
-    )
+    released = _released_full_state(base_model)
+    save_file(released, str(tmp_path / "a.safetensors"))
     (tmp_path / "model.safetensors.index.json").write_text(
-        json.dumps(
-            {
-                "weight_map": {
-                    "embed.weight": "a.safetensors",
-                    "mtp.0.main_proj.weight": "a.safetensors",
-                }
-            }
-        ),
+        json.dumps({"weight_map": {key: "a.safetensors" for key in released}}),
         encoding="utf-8",
     )
     training = dict(_fallback_training_cfg())
@@ -1710,24 +1693,15 @@ def test_dsv4_build_model_uses_loader_selected_confidence_stage(
     (tmp_path / "config.json").write_text(json.dumps(config_dict), encoding="utf-8")
     w0 = torch.full((1, 64), 3.0)
     w1 = torch.full((1, 64 + 8), 4.0)
-    save_file(
-        {
-            "embed.weight": base_model.embed_tokens.weight.detach().clone(),
-            "mtp.0.main_proj.weight": base_model.fc.weight.detach().clone(),
-            "mtp.0.confidence_head.proj.weight": w0,
-        },
-        str(tmp_path / stage0_shard),
-    )
+    released = _released_full_state(base_model)
+    released["mtp.0.confidence_head.proj.weight"] = w0
+    save_file(released, str(tmp_path / stage0_shard))
     save_file(
         {"mtp.1.confidence_head.proj.weight": w1},
         str(tmp_path / stage1_shard),
     )
-    weight_map = {
-        "embed.weight": stage0_shard,
-        "mtp.0.main_proj.weight": stage0_shard,
-        "mtp.0.confidence_head.proj.weight": stage0_shard,
-        "mtp.1.confidence_head.proj.weight": stage1_shard,
-    }
+    weight_map = {key: stage0_shard for key in released}
+    weight_map["mtp.1.confidence_head.proj.weight"] = stage1_shard
     (tmp_path / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": weight_map}), encoding="utf-8"
     )
@@ -1822,28 +1796,17 @@ def test_dsv4_build_model_uses_loader_selected_main_proj_stage(
     fc_stage1 = torch.zeros(
         (fc_stage0.shape[0], fc_stage0.shape[1] + base_config.target_hidden_size)
     )
-    save_file(
-        {
-            "embed.weight": base_model.embed_tokens.weight.detach().clone(),
-            "mtp.0.main_proj.weight": fc_stage0,
-        },
-        str(tmp_path / stage0_shard),
-    )
+    released = _released_full_state(base_model)
+    released["mtp.0.main_proj.weight"] = fc_stage0
+    save_file(released, str(tmp_path / stage0_shard))
     save_file(
         {"mtp.1.main_proj.weight": fc_stage1},
         str(tmp_path / stage1_shard),
     )
+    weight_map = {key: stage0_shard for key in released}
+    weight_map["mtp.1.main_proj.weight"] = stage1_shard
     (tmp_path / "model.safetensors.index.json").write_text(
-        json.dumps(
-            {
-                "weight_map": {
-                    "embed.weight": stage0_shard,
-                    "mtp.0.main_proj.weight": stage0_shard,
-                    "mtp.1.main_proj.weight": stage1_shard,
-                }
-            }
-        ),
-        encoding="utf-8",
+        json.dumps({"weight_map": weight_map}), encoding="utf-8"
     )
 
     training = dict(_fallback_training_cfg())
@@ -1859,3 +1822,99 @@ def test_dsv4_build_model_uses_loader_selected_main_proj_stage(
     draft_model = model.draft_model
     assert draft_model.config.num_context_layers == 2
     torch.testing.assert_close(draft_model.fc.weight, fc_stage0)
+
+
+def test_dsv4_non_mtp_checkpoint_infers_topology_from_metadata(tmp_path):
+    from safetensors.torch import save_file
+
+    config = _tiny_dsv4_config(enable_confidence_head=True)
+    base_model = DSV4DSparkDraftModel(config)
+    state = {
+        key: tensor.detach().clone() for key, tensor in base_model.state_dict().items()
+    }
+    config_dict = config.to_dict()
+    config_dict.update(
+        {
+            "architectures": ["DSV4DSparkDraftModel"],
+            "model_type": "dsv4_dspark",
+        }
+    )
+    for key in (
+        "target_layer_ids",
+        "num_context_layers",
+        "enable_confidence_head",
+        "confidence_head_alpha",
+        "confidence_head_with_markov",
+    ):
+        config_dict.pop(key, None)
+    (tmp_path / "config.json").write_text(json.dumps(config_dict), encoding="utf-8")
+    save_file(state, str(tmp_path / "a.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "a.safetensors" for key in state}}),
+        encoding="utf-8",
+    )
+    backend = _backend(_fallback_training_cfg())
+    backend.config.rollout.drafter.model_path = str(tmp_path)
+    backend.config.model.path = str(tmp_path)
+    backend._get_target_hf_config = _target_hf_config
+    backend._build_target_lm_head = lambda *args, **kwargs: None
+
+    model, _ = backend.build_model()
+
+    draft = model.draft_model
+    assert draft.config.num_context_layers == 2
+    assert draft.confidence_head is not None
+    assert draft.confidence_head.proj.in_features == 64 + 8
+    torch.testing.assert_close(
+        draft.confidence_head.proj.weight,
+        state["confidence_head.proj.weight"],
+    )
+
+
+def test_dsv4_temporary_rng_seed_restores_all_device_states(monkeypatch):
+    class _FakeDeviceAll:
+        def __init__(self):
+            self.states = [object(), object()]
+            self.restored = None
+
+        def get_rng_state_all(self):
+            return self.states
+
+        def set_rng_state_all(self, states):
+            self.restored = states
+
+    fake = _FakeDeviceAll()
+    monkeypatch.setattr(dsv4_backend, "get_device_name", lambda: "cuda")
+    monkeypatch.setattr(dsv4_backend, "get_torch_device", lambda: fake)
+    torch.manual_seed(999)
+    cpu_before = torch.get_rng_state()
+    with dsv4_backend._temporary_rng_seed(0xD5A4):
+        assert torch.initial_seed() == 0xD5A4
+    assert torch.equal(torch.get_rng_state(), cpu_before)
+    assert fake.restored is fake.states
+
+
+def test_dsv4_temporary_rng_seed_falls_back_to_single_device(monkeypatch):
+    class _FakeDeviceSingle:
+        def __init__(self):
+            self.state = object()
+            self.restored = None
+
+        def get_rng_state_all(self):
+            raise AttributeError("get_rng_state_all unavailable")
+
+        def get_rng_state(self):
+            return self.state
+
+        def set_rng_state(self, state):
+            self.restored = state
+
+    fake = _FakeDeviceSingle()
+    monkeypatch.setattr(dsv4_backend, "get_device_name", lambda: "npu")
+    monkeypatch.setattr(dsv4_backend, "get_torch_device", lambda: fake)
+    torch.manual_seed(7)
+    cpu_before = torch.get_rng_state()
+    with dsv4_backend._temporary_rng_seed(0xD5A4):
+        pass
+    assert torch.equal(torch.get_rng_state(), cpu_before)
+    assert fake.restored is fake.state

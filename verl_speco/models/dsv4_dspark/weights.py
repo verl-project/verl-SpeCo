@@ -377,6 +377,7 @@ def load_released_draft(
     target_dtype=None,
     ep_rank: int | None = None,
     experts_per_rank: int | None = None,
+    require_complete: bool = True,
 ):
     """Load released DSV4 DSpark weights (mtp.* namespace) into our model.
 
@@ -397,6 +398,8 @@ def load_released_draft(
             local slot. If omitted, the ambient ``moe_ep._EP`` context is used;
             the model's local expert count is always validated against it so a
             stale context fails closed instead of mis-routing.
+        require_complete: fail closed when any non-optional model parameter or
+            buffer is left unpopulated by the checkpoint (default True).
     """
     import json
     import os
@@ -764,6 +767,31 @@ def load_released_draft(
             raise ValueError(
                 f"DSV4 DSpark weight load did not populate required key "
                 f"{essential!r}; the checkpoint is not a usable DSpark drafter."
+            )
+    if require_complete:
+        loaded_expert_slots: dict[str, int] = {}
+        for loaded_key in loaded:
+            if not loaded_key.endswith("]"):
+                continue
+            base, sep, slot = loaded_key.rpartition("[")
+            if sep and slot[:-1].isdigit():
+                loaded_expert_slots[base] = loaded_expert_slots.get(base, 0) + 1
+        missing_model_params = []
+        for name, tensor in model.state_dict().items():
+            if name.startswith(_OPTIONAL_MISSING_PREFIXES):
+                continue
+            if name in loaded:
+                continue
+            if name in loaded_expert_slots:
+                expected_slots = int(tensor.shape[0]) if tensor.ndim else 1
+                if loaded_expert_slots[name] >= expected_slots:
+                    continue
+            missing_model_params.append(name)
+        if missing_model_params:
+            details = ", ".join(missing_model_params[:5])
+            raise ValueError(
+                f"DSV4 DSpark weight load did not populate {len(missing_model_params)} "
+                f"model parameter(s); the checkpoint is incomplete. First: {details}"
             )
 
     # The released DSV4 confidence head is bias-less (no ``.bias`` key); zero the

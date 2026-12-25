@@ -44,6 +44,16 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
 
+def _is_non_mtp_topology_key(key: str) -> bool:
+    """Return whether *key* is needed to infer a non-mtp drafter topology."""
+    return key in (
+        "fc.weight",
+        "hidden_norm.weight",
+        "norm.weight",
+        "embed_tokens.weight",
+    ) or key.startswith(("markov_head.", "confidence_head."))
+
+
 @contextmanager
 def _temporary_rng_seed(seed: int):
     """Pin initialization RNG without polluting process/device RNG state."""
@@ -247,16 +257,22 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
         return state_dict
 
     def _load_draft_state_metadata(self, model_path: str) -> dict:
-        """Return ``{key: _TensorMeta}`` for the drafter keys (keys + shapes only).
+        """Return ``{key: _TensorMeta}`` for drafter/topology keys (shapes only).
 
         Reads the safetensors headers instead of the tensors, so a combined
-        checkpoint with ~100k target tensors does not get materialised just to
-        infer the drafter topology. Returns ``{}`` when the checkpoint carries no
-        drafter (``mtp.*``) keys, letting the caller fall back to a full load.
+        released checkpoint with ~100k target tensors does not get materialised
+        just to infer the drafter topology. Released checkpoints return their
+        ``mtp.*``/top-level keys; non-mtp checkpoints also return canonical
+        topology keys (``fc.weight``, ``confidence_head.*``, ...). Returns ``{}``
+        when no checkpoint tensors exist, letting the caller fall back to a full
+        load.
         """
+        import json
+
         from safetensors import safe_open
 
         key_to_shard = None
+        index_paths: list[str] = []
         scanned = self._scan_drafter_index_shards(model_path)
         if scanned is None:
             candidate = os.path.join(model_path, "model.safetensors")
@@ -266,8 +282,39 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 return {}
             shards = {os.path.basename(candidate)}
             base_dir = model_path
+            released_mode = None
         else:
-            key_to_shard, shards, _ = scanned
+            key_to_shard, shards, index_paths = scanned
+            released_mode = any(key.startswith("mtp.") for key in key_to_shard)
+            if not released_mode:
+                # Non-mtp checkpoint: include canonical topology keys from every
+                # index shard so fc/confidence shapes are available to config
+                # normalization even when the config.json omits them.
+                topology_to_shard: dict[str, str] = {}
+                for path in index_paths:
+                    try:
+                        with open(path, encoding="utf-8") as f:
+                            weight_map = json.load(f).get("weight_map", {})
+                    except (OSError, json.JSONDecodeError):
+                        continue
+                    if not isinstance(weight_map, dict):
+                        continue
+                    for key in weight_map:
+                        if not isinstance(key, str) or not (
+                            is_released_drafter_key(key)
+                            or _is_non_mtp_topology_key(key)
+                        ):
+                            continue
+                        shard = os.path.normpath(weight_map[key])
+                        previous = topology_to_shard.get(key)
+                        if previous is not None and previous != shard:
+                            raise ValueError(
+                                "DSV4 DSpark checkpoint has conflicting index "
+                                f"entries for {key!r}: {previous!r} vs {shard!r}"
+                            )
+                        topology_to_shard[key] = shard
+                key_to_shard = topology_to_shard
+                shards = set(key_to_shard.values())
             if not shards:
                 return {}
             base_dir = model_path
@@ -293,8 +340,15 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             with safe_open(shard_path, framework="pt") as f:
                 keys = list(f.keys())
                 use_slice = hasattr(f, "get_slice")
+                file_has_mtp = any(key.startswith("mtp.") for key in keys)
+                include_topology = released_mode is False or (
+                    released_mode is None and not file_has_mtp
+                )
                 for key in keys:
-                    if not is_released_drafter_key(key):
+                    relevant = is_released_drafter_key(key) or (
+                        include_topology and _is_non_mtp_topology_key(key)
+                    )
+                    if not relevant:
                         continue
                     if key_to_shard is not None and key_to_shard.get(key) != shard_name:
                         # Only use metadata from the index-assigned shard.
