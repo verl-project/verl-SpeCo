@@ -50,6 +50,15 @@ def build_trainer_backend(config, model_config) -> Any:
 
     raw_algorithm = config.rollout.drafter.speculative_algorithm
     algorithm = str(raw_algorithm).strip().upper()
+    training = getattr(config.rollout.drafter, "training", None) or {}
+    if (
+        (training.get("target_init") or {}).get("enabled", False)
+        and algorithm not in {"DFLASH", "DSPARK"}
+    ):
+        raise ValueError(
+            f"target_init is unsupported for {algorithm}; "
+            "supported backends are DFlash and DSpark (standalone only)"
+        )
 
     if algorithm == "EAGLE3":
         from verl_speco.backends.eagle3_trainer_backend import Eagle3TrainerBackend

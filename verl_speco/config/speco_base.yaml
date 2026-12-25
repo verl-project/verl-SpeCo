@@ -376,7 +376,8 @@ actor_rollout_ref:
         # default: it is only needed when a trainable param can miss a gradient.
         ddp_find_unused_parameters: false
         lr: 1e-5
-        # Standalone only: Qwen3 -> GQA backbone initialization when model_path=null.
+        # DFlash/DSpark standalone only: Qwen3 -> GQA initialization when model_path=null.
+        # Other backends (including DFlash2 and Domino) reject enabled=true.
         # Existing draft checkpoints always take precedence.
         target_init:
           enabled: false

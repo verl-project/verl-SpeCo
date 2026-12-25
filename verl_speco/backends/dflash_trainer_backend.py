@@ -1398,6 +1398,14 @@ class DFlashTrainerBackend:
     def _validate_inheritance_scope(self, training_cfg):
         from verl_speco.backends.target_init import validate_inheritance_scope
 
+        if (
+            (training_cfg.get("target_init") or {}).get("enabled", False)
+            and self.model_type not in {"dflash", "dspark"}
+        ):
+            raise ValueError(
+                f"target_init is unsupported for {self.model_type}; "
+                "supported backends are DFlash and DSpark (standalone only)"
+            )
         validate_inheritance_scope(
             training_cfg,
             standalone=getattr(self, "standalone_training", False),

@@ -303,6 +303,7 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
         )
 
     def build_draft_model(self):
+        self._validate_inheritance_scope(self.config.rollout.drafter.training)
         target_model_path = self.config.model.path
         spec_model_path = self.config.rollout.drafter.model_path
         config_path = (

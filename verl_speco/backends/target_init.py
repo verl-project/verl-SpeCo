@@ -8,11 +8,12 @@ import json
 import logging
 import math
 from collections.abc import Sequence
-from pathlib import Path
+from pathlib import PurePosixPath, PureWindowsPath
 
 import torch
 from safetensors import safe_open
 
+from verl_speco.checkpoint_tensor import resolve_checkpoint_path
 from verl_speco.models.dflash.configuration_dflash import resolve_rope_theta
 
 logger = logging.getLogger(__name__)
@@ -129,7 +130,7 @@ def initialize_from_target(
     if not selected or any(parameter.is_meta for _, _, parameter in selected):
         raise ValueError("target_init requires materialized draft parameters")
 
-    root = Path(target_path)
+    root = resolve_checkpoint_path(target_path)
     index = root / "model.safetensors.index.json"
     if index.is_file():
         weight_map = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
@@ -139,8 +140,21 @@ def initialize_from_target(
     for _, source, _ in selected:
         if source not in weight_map:
             raise ValueError(f"target_init missing source tensor {source}")
-        path = (root / weight_map[source]).resolve()
-        if path.parent != root.resolve() or not path.is_file():
+        shard = weight_map[source]
+        # Validate the index entry before following filesystem links. HF Hub
+        # snapshots legitimately link flat shard names to the cache's blobs/.
+        if (
+            not isinstance(shard, str)
+            or PurePosixPath(shard).name != shard
+            or PureWindowsPath(shard).name != shard
+            or PureWindowsPath(shard).drive
+            or not shard.endswith(".safetensors")
+        ):
+            raise ValueError(
+                f"target_init invalid safetensors shard for {source}: {shard!r}"
+            )
+        path = root / shard
+        if not path.is_file():
             raise ValueError(
                 f"target_init missing or invalid safetensors shard for {source}"
             )

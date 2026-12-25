@@ -18,7 +18,7 @@ from collections import Counter
 
 from .base import DraftAttentionKind, DraftAttentionSpec, positive_dimension
 from .gqa import GQAAttentionKind
-from .mla import MLAAttentionKind
+from .mla_config import MLAAttentionKind
 from .profile import TargetAttentionProfile
 
 logger = logging.getLogger(__name__)
@@ -45,12 +45,23 @@ class _ConflictingLayers(ValueError):
 
 
 def _resolve(
-    resolver: DraftAttentionKind, profile: TargetAttentionProfile, indices: list[int]
+    resolver: DraftAttentionKind,
+    profile: TargetAttentionProfile,
+    indices: list[int],
+    *,
+    mla_rank_overrides=None,
 ) -> DraftAttentionSpec:
+    def resolve(index):
+        if isinstance(resolver, MLAAttentionKind):
+            return resolver.resolve_layer(
+                profile, index, rank_overrides=mla_rank_overrides
+            )
+        return resolver.resolve_layer(profile, index)
+
     first = indices[0]
-    params = resolver.resolve_layer(profile, first)
+    params = resolve(first)
     for index in indices[1:]:
-        other = resolver.resolve_layer(profile, index)
+        other = resolve(index)
         if other != params:
             fields = sorted(
                 k for k in params.keys() | other.keys() if other.get(k) != params.get(k)
@@ -78,6 +89,14 @@ def select_draft_attention(
     """
     if draft_model not in _GQA.draft_models:
         raise ValueError(f"Unsupported draft model: {draft_model!r}")
+    rank_overrides = {
+        name: value
+        for name, value in (
+            ("q_lora_rank", mla_q_lora_rank),
+            ("kv_lora_rank", mla_kv_lora_rank),
+        )
+        if value is not None
+    }
     if mla_preset is not None and (
         draft_attn == "target" or (draft_attn is None and mode == "target")
     ):
@@ -85,7 +104,9 @@ def select_draft_attention(
             "draft_attn=target inherits target dimensions; use draft_attn=mla for mla_preset"
         )
     if draft_attn == "target":
-        spec = _select_target(profile, draft_model=draft_model)
+        spec = _select_target(
+            profile, draft_model=draft_model, mla_rank_overrides=rank_overrides
+        )
     elif draft_attn is not None:
         if not isinstance(draft_attn, str) or draft_attn not in {
             k.name for k in ATTENTION_KINDS
@@ -107,7 +128,12 @@ def select_draft_attention(
             # No layer matching or consistency checks for explicit choices.
             spec = DraftAttentionSpec(draft_attn, resolver.resolve_layer(profile, 0))
     else:
-        spec = _select_legacy(profile, draft_model=draft_model, mode=mode)
+        spec = _select_legacy(
+            profile,
+            draft_model=draft_model,
+            mode=mode,
+            mla_rank_overrides=rank_overrides,
+        )
         if spec.name == "mla" and mla_preset is not None:
             if not isinstance(mla_preset, str) or mla_preset not in MLA_PRESETS:
                 raise ValueError(f"Invalid mla_preset={mla_preset!r}")
@@ -130,7 +156,7 @@ def select_draft_attention(
     return DraftAttentionSpec(spec.name, kwargs)
 
 
-def _select_target(profile, *, draft_model):
+def _select_target(profile, *, draft_model, mla_rank_overrides=None):
     if profile is None or not profile.layers:
         raise ValueError("Empty target attention profile")
     labels = Counter(layer.base_type for layer in profile.layers)
@@ -154,7 +180,9 @@ def _select_target(profile, *, draft_model):
             continue
         # Inconsistent or malformed target dimensions must not silently select
         # a different architecture. Explicit gqa / mla remain available.
-        candidates.append(_resolve(resolver, profile, indices))
+        candidates.append(
+            _resolve(resolver, profile, indices, mla_rank_overrides=mla_rank_overrides)
+        )
     skipped.extend(
         f"{label}: no matching type" for label in labels if label not in handled
     )
@@ -174,7 +202,7 @@ def _select_target(profile, *, draft_model):
     return candidates[0]
 
 
-def _select_legacy(profile, *, draft_model, mode):
+def _select_legacy(profile, *, draft_model, mode, mla_rank_overrides=None):
     if mode not in (None, "target", "mla"):
         raise ValueError(
             f"Invalid target_aware_attn={mode!r}. Expected null, 'target' or 'mla'"
@@ -186,7 +214,9 @@ def _select_legacy(profile, *, draft_model, mode):
             "target_aware_attn=%s is deprecated; set draft_attn explicitly", mode
         )
     if mode == "target":
-        return _select_target(profile, draft_model=draft_model)
+        return _select_target(
+            profile, draft_model=draft_model, mla_rank_overrides=mla_rank_overrides
+        )
     labels = Counter(layer.base_type for layer in profile.layers)
     skipped = []
     if mode is None:
@@ -199,7 +229,9 @@ def _select_legacy(profile, *, draft_model, mode):
         ]
         if indices:
             try:
-                spec = _resolve(_MLA, profile, indices)
+                spec = _resolve(
+                    _MLA, profile, indices, mla_rank_overrides=mla_rank_overrides
+                )
             except ValueError as exc:
                 logger.warning(
                     "Cannot reuse legacy target MLA dimensions: %s. Using default MLA",

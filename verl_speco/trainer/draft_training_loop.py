@@ -414,6 +414,9 @@ _OPTIONAL_ATTENTION_RECIPE_KEYS = (
     "dflash2_sliding_window",
     "domino_sliding_window",
 )
+# These control memory use without changing the training objective. Also strip
+# them from saved recipes written by versions that fingerprinted these keys.
+_EXECUTION_ONLY_RECIPE_KEYS = ("dspark_loss_chunk_size",)
 
 
 def _standalone_recipe(
@@ -473,8 +476,11 @@ def _standalone_recipe(
     selected = {
         str(key): training_cfg.get(key)
         for key in training_cfg.keys()
-        if key in explicit
-        or (str(key).startswith(prefixes) and "debug" not in str(key))
+        if key not in _EXECUTION_ONLY_RECIPE_KEYS
+        and (
+            key in explicit
+            or (str(key).startswith(prefixes) and "debug" not in str(key))
+        )
     }
     for key in _OPTIONAL_ATTENTION_RECIPE_KEYS:
         if selected.get(key) is None:
@@ -672,10 +678,13 @@ def _validate_resume_training_plan(
                 if any(
                     key in settings and settings[key] is None
                     for key in _OPTIONAL_ATTENTION_RECIPE_KEYS
-                ) or any(key in settings for key in _SCRATCH_ATTENTION_RECIPE_KEYS):
-                    # Resume always loads the checkpoint topology. These scratch
-                    # options have already been ignored by the model loader.
-                    for key in _SCRATCH_ATTENTION_RECIPE_KEYS:
+                ) or any(
+                    key in settings
+                    for key in _SCRATCH_ATTENTION_RECIPE_KEYS + _EXECUTION_ONLY_RECIPE_KEYS
+                ):
+                    # Resume loads the checkpoint topology; scratch options are
+                    # ignored. Execution-only settings can change on resume.
+                    for key in _SCRATCH_ATTENTION_RECIPE_KEYS + _EXECUTION_ONLY_RECIPE_KEYS:
                         settings.pop(key, None)
                     for key in _OPTIONAL_ATTENTION_RECIPE_KEYS:
                         if settings.get(key) is None:
