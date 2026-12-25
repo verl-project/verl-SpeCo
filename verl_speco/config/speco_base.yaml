@@ -219,6 +219,56 @@ actor_rollout_ref:
         spec_verify_tokens: 3
         cuda_graph_max_bs: null
 
+      # vLLM startup policy. Explicit vLLM overrides take precedence.
+      workload_aware:
+        enabled: false
+        strategy: null  # null preserves legacy switches, or static/observe/recommend/auto
+        matrix: null  # optional inclusive [min_bs, max_bs, k] rows
+        # MRV2 DSpark, vLLM >= 0.30.0. V1 async supports per-replica K trials.
+        dynamic_k: true
+        # Prepare K=1..Kmax for GPU MRV2 DSpark. False uses native schedule tiers.
+        capture_all_k: true
+        # For AV alone, enable this and set dynamic_k to false.
+        adaptive_verification: false
+        # DSpark MRV2 worker log interval in draft batches. Zero disables metrics.
+        metrics_interval: 128
+        detailed_metrics: false  # Include per-BS metrics, histograms and worker diagnostics.
+        # Sample one GPU round every N batches. Zero disables timing only.
+        profile_interval: null  # strategy presets sample every 8 rounds, legacy every 16
+        # Set publication to online for sync or V1 async TP trials.
+        optimizer:
+          enabled: false
+          mode: auto
+          publication: recommend
+          save_json: false
+          allow_probes: true
+          warmup_steps: 0  # Count the first valid step toward the baseline.
+          baseline_steps: 3
+          trial_steps: 3
+          cooldown_steps: 5
+          short_run_steps: 20
+          short_cooldown_steps: 2
+          max_trial_extension: 2
+          probe_window_steps: 10
+          max_probes: 2
+          failure_backoff_steps: 4
+          robust_cost: true
+          min_cost_windows: 5
+          min_control_groups: 3
+          max_cost_dispersion: 0.25
+          outlier_threshold: 3.5
+          max_regression: 0.05
+          history_windows: 32
+          min_samples: 256
+          min_timed_rounds: 8
+          verification_quantile: 0.95
+          output_retention: 0.98
+          max_advance_loss: 0.02
+          min_verification_saving: 0.05
+          zero_verify_warning: 0.30
+          cap_hit_threshold: 0.8
+          min_improvement: 0.03
+
       vllm:
         # File-based fallback for acceptance metrics. False disables sidecar
         # directory creation/read/write; request and engine stats stay enabled.

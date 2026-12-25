@@ -1576,6 +1576,10 @@ class DrafterBaseTrainer:
             metrics[f"{prefix}/confidence_pred_mean"] = (
                 sums.get(f"{prefix}/confidence_pred_mean_sum", 0.0) / confidence_tokens
             )
+            metrics[f"{prefix}/confidence_calibration_bias"] = (
+                metrics[f"{prefix}/confidence_pred_mean"]
+                - metrics[f"{prefix}/confidence_accept_rate"]
+            )
         for key in (
             f"{prefix}/valid_token_count",
             f"{prefix}/weighted_token_count",

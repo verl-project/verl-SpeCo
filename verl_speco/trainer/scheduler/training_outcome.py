@@ -63,6 +63,7 @@ _BLOCK_METRIC_PASSTHROUGH_SUFFIXES = frozenset(
         "confidence_loss",
         "confidence_accept_rate",
         "confidence_pred_mean",
+        "confidence_calibration_bias",
         "confidence_weighted_token_count",
         "ce_loss",
         "l1_loss",

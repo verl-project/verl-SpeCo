@@ -1948,36 +1948,9 @@ class SpecoV1Mixin(V1BubbleMixin):
         its iterator, so clean up every live iterator while the task is still
         in normal Python control flow.
         """
-        holders = [(self, "train_dataloader_it")]
-        for loader_name in ("train_dataloader", "val_dataloader"):
-            loader = getattr(self, loader_name, None)
-            if loader is not None:
-                holders.append((loader, "_iterator"))
+        from verl_speco.trainer.dataloader_cleanup import shutdown_dataloaders
 
-        shutdown_count = 0
-        seen: set[int] = set()
-        for owner, attribute in holders:
-            iterator = getattr(owner, attribute, None)
-            if iterator is None or id(iterator) in seen:
-                continue
-            seen.add(id(iterator))
-            shutdown_workers = getattr(iterator, "_shutdown_workers", None)
-            if callable(shutdown_workers):
-                shutdown_workers()
-                shutdown_count += 1
-
-        # Drop all references after shutdown so a later destructor cannot race
-        # Ray teardown or attempt to close the same multiprocessing iterator.
-        for owner, attribute in holders:
-            if hasattr(owner, attribute):
-                setattr(owner, attribute, None)
-
-        if shutdown_count:
-            logger.info(
-                "SPECO V1 shut down %s DataLoader iterator(s) before Ray teardown",
-                shutdown_count,
-            )
-        return shutdown_count
+        return shutdown_dataloaders(self)
 
     def _init_v1_speco_drafter_workers(self):
         from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup
@@ -3352,6 +3325,18 @@ class SpecoV1Mixin(V1BubbleMixin):
             batch, metrics, timing_raw, global_steps, epoch
         )
         metrics.update(self._speco_v1_spec_decode_metrics(batch))
+        from verl_speco.integration.speculation_feedback import collect_feedback
+
+        metrics.update(
+            collect_feedback(
+                self,
+                global_steps,
+                metrics.get("timing_s/gen"),
+                step_s=metrics.get("timing_s/step"),
+                gen_unit=metrics.get("timing_per_token_ms/gen"),
+                tail_s=metrics.get("timing_s/student_decode"),
+            )
+        )
         if self.__dict__.get("_speco_v1_opd_counts_step") == global_steps:
             metrics.update(self._speco_v1_opd_counts)
         if self.__dict__.get("_speco_v1_timing_step") == global_steps:
@@ -3843,6 +3828,9 @@ class SpecoV1Mixin(V1BubbleMixin):
             if attempt(self._speco_online_enabled_from_config, self.config):
                 attempt(self._speco_wait_pending_drafter_publish)
                 attempt(self._speco_wait_pending_drafter_checkpoint)
+            publication = self.__dict__.get("_speco_async_publication")
+            if publication is not None:
+                attempt(publication.close)
             attempt(self._speco_v1_shutdown_dataloaders)
             attempt(self._speco_close_reference_workers)
             close_heads = self.__dict__.get("_speco_close_async_head_snapshots")

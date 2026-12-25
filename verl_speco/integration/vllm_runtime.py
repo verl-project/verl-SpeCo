@@ -2262,6 +2262,12 @@ def build_vllm_speculative_config_from_drafter(
     # opt into probabilistic proposals explicitly through the stable config key
     # above (or through low-level speculative_config_overrides).
 
+    from verl_speco.speculation.config import WorkloadConfig
+
+    policy = WorkloadConfig.from_drafter(drafter_cfg)
+    if policy.enabled and policy.adaptive_verification:
+        speculative_config["enable_adaptive_verification"] = True
+
     overrides = vllm_cfg.get("speculative_config_overrides") or {}
     if not isinstance(overrides, dict):
         raise TypeError(
@@ -2302,6 +2308,107 @@ def build_vllm_speculative_config_from_drafter(
     )
     _validate_final_vllm_lilicorr_config(drafter_cfg, speculative_config)
     return speculative_config
+
+
+def _dynamic_k_schedule(requests: int, capacity: int, k: int) -> list[list[int]]:
+    from verl_speco.speculation.policies.heuristic import dynamic_k_schedule
+
+    return dynamic_k_schedule(requests, capacity, k)
+
+
+def _configure_dynamic_k(config, drafter, rollout, spec, engine_kwargs):
+    from verl_speco.integration.speculation_adapter import VLLMSpeculationAdapter
+    from verl_speco.speculation.config import WorkloadConfig
+    from verl_speco.speculation.controller import SpeculationController
+
+    policy = WorkloadConfig.from_drafter(drafter)
+    if not policy.enabled or not policy.dynamic_k:
+        return
+    adapter = VLLMSpeculationAdapter()
+    field = adapter.schedule_field
+    existing = _merge_speculative_config(
+        _get_nested(engine_kwargs, ("speculative_config",), None), {}
+    )
+    if policy.matrix:
+        if field in spec or field in existing:
+            raise ValueError("Choose one Dynamic K matrix source")
+        capacity = _positive_int_or_none(
+            _get_nested(engine_kwargs, ("max_num_seqs",), None)
+            or _get_nested(rollout, ("max_num_seqs",), None)
+        )
+        maximum = existing.get(
+            "num_speculative_tokens", spec.get("num_speculative_tokens")
+        )
+        spec[field] = policy.schedule(capacity, maximum)
+        logger.warning("[DynamicK] manual schedule=%s", spec[field])
+        return
+    if field in spec or field in existing:
+        logger.info("[DynamicK] preserving explicit schedule")
+        return
+    if any(
+        existing.get(key, spec.get(key)) != spec.get(key)
+        for key in ("method", "num_speculative_tokens")
+    ):
+        logger.warning("[DynamicK] preserving engine override of method or K")
+        return
+
+    def size(name, default=None):
+        return _positive_int_or_none(
+            _get_nested(engine_kwargs, (name,), _get_nested(rollout, (name,), default))
+        )
+
+    from verl_speco.speculation.capabilities import ASYNC_MODES
+
+    mode = str(_get_nested(config, ("trainer", "v1", "trainer_mode"), "sync")).lower()
+    # Standalone rollout has a separate GPU pool. Colocated engines share
+    # the trainer pool. For async recommendations each TP replica is independent.
+    pool = (
+        rollout if mode == "separate_async" else _get_nested(config, ("trainer",), {})
+    )
+    nodes = _positive_int_or_none(_get_nested(pool, ("nnodes",), 1))
+    gpus = _positive_int_or_none(_get_nested(pool, ("n_gpus_per_node",), None))
+    tp = size("tensor_model_parallel_size", 1)
+    replicas = (
+        nodes * gpus // tp if nodes and gpus and tp and not (nodes * gpus % tp) else 0
+    )
+    tp_only = bool(
+        size("data_parallel_size", 1) == 1
+        and size("pipeline_model_parallel_size", 1) == 1
+        and size("pipeline_parallel_size", 1) == 1
+    )
+    profile = adapter.profile(
+        algorithm=_drafter_algorithm(drafter),
+        method=spec.get("method", ""),
+        runner_v2=_use_vllm_v2_model_runner_hint(),
+        ascend=_is_vllm_ascend_runtime_hint(),
+        single_tp_engine=tp_only and replicas == 1,
+        tp_replicas=replicas if tp_only else 0,
+        synchronous=mode == "sync",
+        trainer_mode=mode,
+        specopd=spec_opd_enabled(drafter.get("training", {})),
+    )
+    prompts = _positive_int_or_none(
+        _get_nested(config, ("data", "train_batch_size"), None)
+    )
+    samples = _positive_int_or_none(_get_nested(rollout, ("n",), None))
+    capacity = size("max_num_seqs")
+    # Async queues can supply many trainer batches to the same engine.
+    requests = capacity if mode in ASYNC_MODES else (prompts or 0) * (samples or 0)
+    plan = SpeculationController(policy).startup(
+        profile, requests, capacity, spec.get("num_speculative_tokens")
+    )
+    if plan.schedule:
+        adapter.apply_startup(spec, plan)
+        logger.warning(
+            "[DynamicK] mode=%s replicas=%s requests=%s max_num_seqs=%s schedule=%s",
+            mode,
+            replicas,
+            requests,
+            capacity,
+            spec[field],
+        )
+    else:
+        logger.warning("[DynamicK] keeping fixed K: %s", plan.reason)
 
 
 def _merge_speculative_config(
@@ -3843,6 +3950,9 @@ def patch_vllm_engine_core_entrypoint() -> bool:
         logger.debug("Unable to install vLLM EngineCore entrypoint patch: %s", exc)
         return False
 
+    from verl_speco.integration.vllm_publication import install_core_method
+
+    install_core_method(EngineCoreProc)
     current = getattr(EngineCoreProc, "run_engine_core", None)
     if not callable(current):
         return False
@@ -4284,6 +4394,10 @@ def _ensure_vllm_drafter_speculative_config_from_env(rollout_cfg: Any) -> None:
     _validate_final_vllm_lilicorr_config(
         drafter_cfg, merged_speculative_config, engine_kwargs
     )
+    if merged_speculative_config.get("num_speculative_tokens_per_batch_size"):
+        from verl_speco.integration.vllm_graph_capture import install_all_k_capture
+
+        install_all_k_capture()
     _set_child(engine_kwargs, "speculative_config", merged_speculative_config)
     if bool(merged_speculative_config.get("enforce_eager")):
         _set_child(engine_kwargs, "enforce_eager", True)
@@ -4649,6 +4763,58 @@ class _SpecoVLLMHttpServerMixin:
     async def speco_set_rollout_capture_allowed(self, allowed):
         self._speco_rollout_capture_allowed = bool(allowed)
         return {"capture_allowed": self._speco_rollout_capture_allowed}
+
+    async def speco_verification_snapshots(self, cursors=None):
+        # The upstream server wrapper may discard the engine return value.
+        return await self.engine.collective_rpc(
+            "speco_verification_snapshots", timeout=8, args=(cursors,)
+        )
+
+    async def speco_publish_schedule(self, request):
+        from verl_speco.integration.vllm_publication import METHOD
+        from verl_speco.speculation.config import WorkloadConfig
+
+        options = WorkloadConfig.from_drafter(_load_env_drafter_config())
+        if not (
+            options.enabled
+            and options.optimizer.enabled
+            and options.optimizer.publication == "online"
+            and _use_vllm_v2_model_runner_hint()
+            and not spec_opd_enabled(_load_env_drafter_config().get("training", {}))
+        ):
+            return {"status": "unsupported"}
+
+        client = getattr(self.engine, "engine_core", None)
+        call = getattr(client, "call_utility_async", None)
+        if not callable(call) or len(getattr(client, "core_engines", (0,))) != 1:
+            return {"status": "unsupported"}
+        admission = self._speco_rollout_admission()
+        started = time.perf_counter()
+
+        def busy():
+            return {
+                "status": "busy",
+                "publication_wait_ms": (time.perf_counter() - started) * 1000,
+            }
+
+        drain = bool(request.get("drain"))
+        if request.get("wait_for_idle") and admission.active_requests and not drain:
+            import asyncio
+
+            try:
+                await asyncio.wait_for(admission.wait_idle(), timeout=5)
+            except asyncio.TimeoutError:
+                return busy()
+        async with admission.policy_boundary(drain=drain) as idle:
+            if not idle:
+                return busy()
+            admitted = time.perf_counter()
+            reply = await call(METHOD, request)
+            return dict(
+                reply,
+                publication_wait_ms=(admitted - started) * 1000,
+                publication_core_ms=(time.perf_counter() - admitted) * 1000,
+            )
 
     async def speco_set_serving_drafter_revision(
         self, revision, *, collection_quota=None
@@ -5437,6 +5603,8 @@ def _patch_upstream_vllm_http_server_methods(upstream_cls: type[Any]) -> bool:
         "speco_resume_rollout_admission",
         "speco_set_serving_drafter_revision",
         "speco_set_rollout_capture_allowed",
+        "speco_verification_snapshots",
+        "speco_publish_schedule",
         "_speco_request_id_from_generate_call",
         "_speco_pop_vllm_spec_decode_stats",
         "_speco_capture_request_spec_decode_stats",
@@ -5714,6 +5882,9 @@ def configure_vllm_runtime_from_config(config: Any) -> dict[str, Any]:
     rollout_cfg = _rollout_config_from_config(config)
     speculative_config = build_vllm_speculative_config_from_drafter(
         drafter_cfg, rollout_cfg=rollout_cfg
+    )
+    _configure_dynamic_k(
+        config, drafter_cfg, rollout_cfg, speculative_config, engine_kwargs
     )
     bridge_installed = install_upstream_vllm_runtime_bridge()
     idle_bus_name = _get_nested(
@@ -6271,6 +6442,60 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
     _speco_draft_level2_restore_pending = False
     _speco_draft_runtime_revision = 0
 
+    def speco_k_worker(self, action, version, rows, changes, worker):
+        from verl_speco.integration.vllm_publication import worker_schedule
+
+        metrics = getattr(self.model_runner, "_speco_verification_metrics", None)
+        if metrics is not None and metrics.worker != worker:
+            return False
+        return worker_schedule(self.model_runner, action, version, rows, changes)
+
+    def speco_verification_snapshots(self, cursors=None):
+        runner = getattr(self, "model_runner", None)
+        metrics = getattr(runner, "_speco_verification_metrics", None)
+        if metrics is None:
+            return []
+        from .speculation_diagnostics import snapshots
+
+        windows = snapshots(runner, metrics, cursors)
+        # P2 never changes the startup schedule. Read effective engine values
+        # here, including explicit overrides and native AV fallback.
+        config = getattr(runner, "vllm_config", None)
+        spec = getattr(config, "speculative_config", None)
+        scheduler = getattr(config, "scheduler_config", None)
+        maximum = getattr(spec, "num_speculative_tokens", None)
+        capacity = getattr(scheduler, "max_num_seqs", None)
+        if (
+            not maximum
+            or not capacity
+            or (
+                not hasattr(runner, "adaptive_verification")
+                and getattr(spec, "enable_adaptive_verification", False)
+            )
+        ):
+            return windows
+        runtime = {
+            "capacity": int(capacity),
+            "maximum": int(maximum),
+            "av": getattr(runner, "adaptive_verification", None) is not None,
+            "schedule": getattr(runner, "_speco_active_schedule", None)
+            or getattr(spec, "num_speculative_tokens_per_batch_size", None)
+            or [],
+        }
+        if runtime["schedule"]:
+            from .vllm_graph_capture import log_graph_coverage
+
+            masks = log_graph_coverage(runner, int(capacity), int(maximum))
+            if masks is not None:
+                runtime["graph_masks"] = masks
+        return [
+            dict(window, runtime=runtime)
+            if window.get("versions", (0, 0, 0))[-1]
+            == getattr(runner, "_speco_policy_version", 0)
+            else window
+            for window in windows
+        ]
+
     def speco_performance_snapshot(self):
         from verl_speco.integration.rollout_performance import safe_runtime_snapshot
 
@@ -6291,6 +6516,28 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
         )
 
         capture_config = _load_env_drafter_config()
+        from verl_speco.speculation.config import WorkloadConfig
+
+        policy = WorkloadConfig.from_drafter(capture_config)
+        if policy.enabled and policy.dynamic_k and policy.capture_all_k:
+            from verl_speco.integration.vllm_graph_capture import install_all_k_capture
+
+            install_all_k_capture(worker=True)
+        if (
+            policy.enabled
+            and policy.metrics_interval
+            and _drafter_algorithm(capture_config) == "DSPARK"
+        ):
+            from verl_speco.integration.vllm_verification_metrics import (
+                install_verification_metrics,
+            )
+
+            install_verification_metrics(
+                policy.metrics_interval,
+                policy.profile_interval,
+                robust_cost=policy.optimizer.enabled and policy.optimizer.robust_cost,
+                ascend=_is_vllm_ascend_runtime_hint(),
+            )
         training_config = capture_config.get("training") or {}
         if training_config.get("collect_hidden_states_from_rollout", False):
             from verl_speco.integration.vllm_rolling_window_capture import (
@@ -6388,6 +6635,9 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
 
             def _speco_sleep_hook(*args, **kwargs):
                 runner = getattr(instance, "model_runner", None)
+                metrics = getattr(runner, "_speco_verification_metrics", None)
+                if metrics is not None:
+                    metrics.flush()
                 collector = getattr(runner, "_speco_online_rollout_collector", None)
                 drain = getattr(collector, "drain", None)
                 if callable(drain):
@@ -7295,8 +7545,14 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
             int(getattr(self, "_speco_draft_runtime_revision", 0) or 0) + 1
         )
         runner = getattr(self, "model_runner", None)
-        if runner is not None and os.getenv("SPECO_ONLINE_ROLLOUT_HIDDEN_DIR"):
+        if runner is not None:
             runner._speco_online_draft_revision = self._speco_draft_runtime_revision
+        if is_dspark:
+            logger.warning(
+                "[DSparkConfidence] revision=%d confidence_head_params_loaded=%d",
+                self._speco_draft_runtime_revision,
+                sum("confidence_head" in name.split(".") for name in loaded_names),
+            )
         logger.warning(
             "SPECO committed online drafter revision=%d loaded_params=%d "
             "buckets=%d payload_bytes=%d receive_s=%.6f callback_submit_s=%.6f "
@@ -7624,6 +7880,13 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
                     int(getattr(self, "_speco_draft_runtime_revision", 0) or 0),
                 )
             self._speco_diag_draft_state("after_dspark_lm_head_sync")
+            runner = getattr(self, "model_runner", None)
+            if runner is not None and getattr(
+                getattr(runner, "sample", None), "_speco_metrics", False
+            ):
+                runner._speco_actor_sync_version = (
+                    getattr(runner, "_speco_actor_sync_version", 0) + 1
+                )
             return result
         finally:
             if is_npu:
