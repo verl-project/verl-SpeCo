@@ -164,10 +164,9 @@ drafter backend you use.
 | Domino | DFlash-compatible runtime with Domino projector support | Runtime-specific | Runtime-specific |
 | P-EAGLE | Not wired | Not wired | Not wired |
 
-For **online EAGLE3 training**, the draft checkpoint can require a newer
-engine. The Llama EAGLE3 rollout model must use the same input projection
-and the same state between predictions as the trainer, even when both load
-the same checkpoint.
+An **EAGLE3 rollout** can require a newer engine even when draft training
+is disabled. During co-training, the Llama EAGLE3 rollout model must also
+match the trainer's input projection and state between predictions.
 
 | Checkpoint setting | vLLM | vLLM-Ascend (with matching vLLM) | SGLang |
 | --- | --- | --- | --- |
@@ -179,12 +178,16 @@ the same checkpoint.
 | `norm_output=true` | 0.22.0 | 0.22.1rc1 | 0.5.12 |
 
 Apply the strictest requirement for the enabled features. Input normalization
-requires auxiliary features. With a draft override, the final checkpoint must
-agree on per-layer and joint normalization, layer count and per-layer width.
+requires auxiliary features. During online co-training, the trainer always
+publishes the projection. Keep the EAGLE3 method, auxiliary features, layer
+count, per-layer width, output width and `rms_norm_eps` aligned even for
+output-only norms. Weight updates do not synchronize those settings.
+Rollout-only and `collect_only` still require engine support for the final
+checkpoint, but do not publish training weights.
 Older vLLM builds the input norm for exactly three auxiliary layers. SGLang
 uses width to distinguish auxiliary features from recurrent states. If
 `num_aux_hidden_states * target_hidden_size == hidden_size`, it skips the
-projection on the first step. Online EAGLE3 rejects this auxiliary layout
+projection on the first step. EAGLE3 rollout rejects this auxiliary layout
 even with input normalization disabled. This check does not apply to the
 recurrent state passed between draft predictions. SGLang 0.5.12 and later
 also read the legacy `use_aux_norm` alias. SpeCo reads `fc_norm` only, so
@@ -196,11 +199,17 @@ input normalization entirely. With `norm_output=true`, prediction two uses
 the **post-norm** state from prediction one. Comparing only the first
 logits cannot detect a pre-norm handoff.
 
-SpeCo checks the installed engine version against the final local draft
-`config.json`. vLLM-Ascend uses vLLM's EAGLE3 model, so the check reads
-the **vLLM core** version. Pair [vLLM-Ascend 0.22.1rc1](https://github.com/vllm-project/vllm-ascend/blob/v0.22.1rc1/README.md#L89) with vLLM 0.22.1
-or use the stable 0.23.0 pair or later for both features. Standalone
-training does not require a rollout engine.
+SpeCo checks normalization requirements against the final local draft
+`config.json`, including rollout overrides. On Ascend, it checks both
+**vLLM** and **vLLM-Ascend** version floors. Pair [vLLM-Ascend 0.22.1rc1](https://github.com/vllm-project/vllm-ascend/blob/v0.22.1rc1/README.md#L89) with vLLM 0.22.1
+or use the stable 0.23.0 pair or later for both features. Version floors
+do not guarantee that every core and plugin combination works together.
+
+A new draft built from the target can set its own normalization flags.
+A single auxiliary layer in such a draft also triggers the SGLang width
+restriction above. An existing draft must contain its active normalization
+weights. Standalone training defaults to offline and needs no rollout engine. For a remote model ID, use
+a local snapshot to enable the checkpoint checks before rollout.
 
 For vLLM DFlash, the drafter checkpoint must use the DFlash draft model config
 expected by the runtime.

@@ -635,7 +635,7 @@ actor_rollout_ref:
         # by LlamaFlexAttention.
         eagle3_attention_backend: auto
         # null inherits the draft checkpoint; legacy drafts default to off.
-        # Online overrides must match the checkpoint used by the rollout engine.
+        # New drafts can opt in. Online overrides must match a loaded checkpoint.
         # Offline loading with joint normalization requires input_norm.weight.
         # Normalize the concatenated features before optional per-layer norms.
         eagle3_norm_before_fc: null
@@ -650,7 +650,7 @@ actor_rollout_ref:
         peagle_down_sample_ratio_min: 0.2
         peagle_mask_token_id: null
         peagle_fc_norm: false
-        # null inherits the checkpoint. Only offline training can override it.
+        # null inherits the checkpoint. New drafts can set this explicitly.
         # New drafts default to pre-norm features.
         peagle_norm_output: null
         # auto -> flex_attention on CUDA, SDPA elsewhere; explicit overrides:

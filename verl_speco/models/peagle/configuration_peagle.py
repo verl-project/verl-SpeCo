@@ -127,6 +127,6 @@ class PeagleConfig(LlamaConfig):
         self.mask_token_id = (
             int(mask_token_id) if mask_token_id is not None else self.vocab_size - 1
         )
-        self.fc_norm = bool(fc_norm)
+        self.fc_norm = norm_flag(fc_norm, "fc_norm")
         self.norm_output = norm_flag(norm_output, "norm_output")
         self.parallel_drafting = bool(parallel_drafting)

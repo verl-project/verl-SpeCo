@@ -229,6 +229,7 @@ def test_online_eagle3_checks_final_norm_config(
     tmp_path, monkeypatch, entry, source, field, enabled
 ):
     monkeypatch.setattr("importlib.metadata.version", lambda name: "0.22.0")
+    monkeypatch.setattr(vllm_runtime, "_is_vllm_ascend_runtime_hint", lambda: False)
     original, other = tmp_path / "original", tmp_path / "other"
     original.mkdir()
     other.mkdir()
@@ -264,8 +265,25 @@ def test_online_eagle3_checks_final_norm_config(
     drafter["enable_drafter_training"] = False
     assert configure() == str(other)
     drafter["enable_drafter_training"] = True
+    for mode in (" OFFLINE ", " Collect_Only "):
+        drafter["training"]["mode"] = mode
+        assert configure() == str(other)
+    drafter["training"]["mode"] = "online"
+    with pytest.raises(ValueError, match="method"):
+        configure({"model": str(original), "method": "draft_model"})
     (other / "config.json").write_text(json.dumps({field: enabled}), encoding="utf-8")
     assert configure() == str(other)
+    if field == "norm_output" and enabled:
+        from transformers import LlamaConfig
+
+        eps = LlamaConfig().rms_norm_eps
+        for value in (eps, eps * 10):
+            (other / "config.json").write_text(json.dumps({field: enabled, "rms_norm_eps": value}), encoding="utf-8")
+            if value == eps:
+                assert configure() == str(other)
+            else:
+                with pytest.raises(ValueError, match="rms_norm_eps"):
+                    configure()
     (other / "config.json").unlink()
     with pytest.raises(ValueError, match="config.json"):
         configure()
@@ -291,6 +309,11 @@ def test_online_eagle3_checks_final_norm_config(
         ({"norm_before_fc": True, "eagle_config": {"use_aux_hidden_state": False}},
          "0.22.0", "use_aux_hidden_state"),
         ({"norm_before_fc": True, "target_layer_ids": [2]}, "0.22.0", "num_aux_hidden_states"),
+        ({"norm_before_fc": True, "num_aux_hidden_states": 0}, "0.22.0", "num_aux_hidden_states"),
+        ({"norm_before_fc": True, "num_aux_hidden_states": True}, "0.22.0", "num_aux_hidden_states"),
+        ({"norm_before_fc": True, "eagle_config": ["bad"]}, "0.22.0", "eagle_config"),
+        ({"norm_before_fc": True, "eagle_config": {"use_aux_hidden_state": "false"}},
+         "0.22.0", "use_aux_hidden_state"),
         ({"fc_norm": True}, "0.21.0", "fc_norm"),
         ({"fc_norm": True}, "0.22.0", None),
         ({"fc_norm": False}, "0.18.0", None),
@@ -313,31 +336,69 @@ def test_online_eagle3_vllm_norm_support(tmp_path, monkeypatch, config, version,
     (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
     drafter = _drafter(model_path=str(tmp_path))
     spec = {"model": str(tmp_path)}
-    with pytest.raises(ValueError, match=unsupported) if unsupported else nullcontext():
-        vllm_runtime._validate_final_eagle3_norm(drafter, spec)
-    drafter["training"]["mode"] = "offline"
+    monkeypatch.setattr(vllm_runtime, "_is_vllm_ascend_runtime_hint", lambda: False)
+    for enabled, mode in [(True, "online"), (True, "offline"), (False, "online")]:
+        drafter["enable_drafter_training"] = enabled
+        drafter["training"]["mode"] = mode
+        with pytest.raises(ValueError, match=unsupported) if unsupported else nullcontext():
+            vllm_runtime._validate_final_eagle3_norm(drafter, spec)
+
+
+@pytest.mark.parametrize("flag,minimum", [("norm_before_fc", "0.18.0"), ("norm_output", "0.22.1rc1")])
+def test_online_eagle3_ascend_pair(tmp_path, monkeypatch, flag, minimum):
+    from importlib import metadata
+
+    (tmp_path / "config.json").write_text(json.dumps({flag: True}), encoding="utf-8")
+    spec = {"model": str(tmp_path)}
+    drafter = _drafter(model_path=str(tmp_path), enable_drafter_training=False)
+    versions = {"vllm": "0.22.1"}
+
+    def installed(name):
+        if name not in versions:
+            raise metadata.PackageNotFoundError(name)
+        return versions[name]
+
+    monkeypatch.setattr(metadata, "version", installed)
+    monkeypatch.setattr(vllm_runtime, "_is_vllm_ascend_runtime_hint", lambda: False)
+    vllm_runtime._validate_final_eagle3_norm(drafter, spec)
+    monkeypatch.setattr(vllm_runtime, "_is_vllm_ascend_runtime_hint", lambda: True)
+    for version in (None, "unknown", "0.17.0" if flag == "norm_before_fc" else "0.22.0"):
+        if version:
+            versions["vllm-ascend"] = version
+        with pytest.raises(ValueError, match="vllm-ascend"):
+            vllm_runtime._validate_final_eagle3_norm(drafter, spec)
+    versions["vllm-ascend"] = minimum
     vllm_runtime._validate_final_eagle3_norm(drafter, spec)
 
 
-def test_online_eagle3_override_checks_normalized_projection_layout(tmp_path, monkeypatch):
+@pytest.mark.parametrize("flags", [{}, {"fc_norm": True}, {"norm_output": True}])
+def test_online_eagle3_override_checks_normalized_projection_layout(tmp_path, monkeypatch, flags):
     monkeypatch.setattr("importlib.metadata.version", lambda name: "0.22.0")
     initial, final = tmp_path / "initial", tmp_path / "final"
     initial.mkdir()
     final.mkdir()
-    config = {"fc_norm": True, "target_hidden_size": 4, "num_aux_hidden_states": 3}
+    config = dict(flags, hidden_size=8, target_hidden_size=4, num_aux_hidden_states=3)
     (initial / "config.json").write_text(json.dumps(config), encoding="utf-8")
-    # Equal total width does not imply equal per-layer normalization.
-    other = dict(config, num_aux_hidden_states=2, target_hidden_size=6)
-    (final / "config.json").write_text(json.dumps(other), encoding="utf-8")
-    with pytest.raises(ValueError, match="target_hidden_size"):
-        vllm_runtime._validate_final_eagle3_norm(_drafter(model_path=str(initial)), {"model": str(final)})
+    drafter = _drafter(model_path=str(initial))
+    for count, width, hidden in [(2, 4, 8), (2, 6, 8), (3, 4, 16), (3, 4, 8)]:
+        other = dict(config, num_aux_hidden_states=count, target_hidden_size=width, hidden_size=hidden)
+        (final / "config.json").write_text(json.dumps(other), encoding="utf-8")
+        if config == other:
+            vllm_runtime._validate_final_eagle3_norm(drafter, {"model": str(final)})
+        else:
+            with pytest.raises(ValueError, match="target_hidden_size"):
+                vllm_runtime._validate_final_eagle3_norm(drafter, {"model": str(final)})
 
 
-def test_online_eagle3_new_draft_and_missing_config(tmp_path):
+def test_online_eagle3_new_draft_and_missing_config(tmp_path, monkeypatch):
     path = tmp_path / "draft"
     drafter = _drafter(model_path=str(path))
     spec = {"model": str(path)}
     vllm_runtime._validate_final_eagle3_norm(drafter, spec)
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "0.18.0")
+    drafter["training"].update(eagle3_norm_before_fc=True, eagle3_target_layer_ids="1,2")
+    with pytest.raises(ValueError, match="num_aux_hidden_states"):
+        vllm_runtime._validate_final_eagle3_norm(drafter, spec)
     path.mkdir()
     with pytest.raises(ValueError, match="config.json"):
         vllm_runtime._validate_final_eagle3_norm(drafter, spec)

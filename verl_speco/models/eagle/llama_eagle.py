@@ -1589,7 +1589,7 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
         self.norm_output = norm_flag(
             getattr(config, "norm_output", None), "norm_output"
         )
-        if getattr(config, "fc_norm", False):
+        if norm_flag(getattr(config, "fc_norm", None), "fc_norm"):
             self.fc_norm = nn.ModuleList(
                 [
                     LlamaRMSNorm(self.target_hidden_size, eps=config.rms_norm_eps)
@@ -1663,13 +1663,14 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
         # Padding can contain non-finite values. Mask before RMSNorm and the
         # projection, since a zero loss weight cannot prevent NaN gradients.
         # Prompt tokens with zero loss weight still provide attention context.
-        if (
-            not hidden_states_sanitized
-            and attention_mask is not None
-            and (self.norm_before_fc or self.norm_output)
+        if attention_mask is not None and attention_mask.shape != (
+            batch_size,
+            seq_length,
         ):
-            padding = attention_mask.to(hidden_states.device) == 0
-            hidden_states = hidden_states.masked_fill(padding.unsqueeze(-1), 0)
+            raise ValueError("EAGLE3 attention_mask must have shape [batch, sequence]")
+        valid = None if attention_mask is None else attention_mask.to(device).eq(1)
+        if not hidden_states_sanitized and valid is not None:
+            hidden_states = hidden_states.masked_fill(~valid.unsqueeze(-1), 0)
         current_hidden_states = self.project_hidden_states(hidden_states)
 
         if position_ids is None:
@@ -1699,10 +1700,16 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
                 attention_mask, (batch_size, seq_length), hidden_states, 0
             )
 
-        pad_id = self.config.pad_token_id
-        if pad_id is None:
-            pad_id = 0
-        current_position_mask = (input_ids != pad_id).float().unsqueeze(-1)
+        # Explicit validity takes precedence: token 0 can be real, and some
+        # tokenizers share the EOS and padding ID. Never guess a padding ID.
+        if valid is None:
+            pad_id = self.config.pad_token_id
+            valid = (
+                torch.ones_like(input_ids, dtype=torch.bool)
+                if pad_id is None
+                else input_ids.ne(pad_id)
+            )
+        current_position_mask = valid.float().unsqueeze(-1)
         current_loss_mask = loss_mask
         current_input_ids = input_ids
 
@@ -1746,7 +1753,11 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
                 # 杩欐牱鍦?idx+1 姝ユ椂锛屾ā鍨嬪疄闄呬笂鏄湪鍩轰簬 Token[n+idx] 棰勬祴 Token[n+idx+1]
                 current_input_ids = self._shift_right(current_input_ids)
                 current_loss_mask = self._shift_right(current_loss_mask)
-                current_position_mask = self._shift_right(current_position_mask)
+                # A prediction needs a valid origin and every intervening token.
+                # Shifting alone would promote left padding or bridge a gap.
+                current_position_mask = current_position_mask * self._shift_right(
+                    current_position_mask
+                )
 
         return {
             "logits": all_step_logits,

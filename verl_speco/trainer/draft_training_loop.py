@@ -1149,6 +1149,16 @@ def _validate_native_reader(
         )
 
 
+def _resolve_standalone_training_mode(training_cfg) -> str:
+    """Pass the launcher's offline default to the backend and resume checks."""
+    from verl_speco.models.draft_norm import draft_training_mode
+
+    mode = draft_training_mode(training_cfg, default="offline")
+    with open_dict(training_cfg):
+        training_cfg.mode = mode
+    return mode
+
+
 async def _run_standalone_draft_training_async(
     config,
     *,
@@ -1161,6 +1171,7 @@ async def _run_standalone_draft_training_async(
     algorithm = str(drafter_cfg.get("speculative_algorithm", ""))
     is_dspine = algorithm.strip().upper() == "DSPINE"
     training_cfg = drafter_cfg.training
+    training_mode = _resolve_standalone_training_mode(training_cfg)
     feature_store_cfg = training_cfg.feature_store
     feature_store_type = (
         str(feature_store_cfg.get("type", "torch_shard") or "torch_shard")
@@ -1341,9 +1352,6 @@ async def _run_standalone_draft_training_async(
             tq_cfg=tq_cfg,
             producer_cfg=config.speco.get("standalone_tq_producer") or {},
         )
-    training_mode = (
-        str(training_cfg.get("mode", "offline") or "offline").strip().lower()
-    )
     validate_standalone_training_source(
         training_cfg, scheduled_commands=scheduled_commands
     )

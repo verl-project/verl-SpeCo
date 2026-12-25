@@ -38,7 +38,11 @@ from verl_speco.models.auto import (
     AutoEagle3DraftModel,
     eagle3_draft_config_from_target,
 )
-from verl_speco.models.draft_norm import eagle3_norm_before_fc, resolve_draft_norm
+from verl_speco.models.draft_norm import (
+    check_missing_norm_weights,
+    eagle3_norm_before_fc,
+    resolve_draft_norm,
+)
 from verl_speco.models.eagle.llama_eagle import (
     resolve_eagle3_num_aux_hidden_states,
     validate_eagle3_attention_backend_ttt,
@@ -62,6 +66,21 @@ _RAW_HIDDEN_METADATA_SOURCE = "raw_hidden_metadata"
 
 class _Eagle3VllmTargetHead(torch.nn.Module):
     """EAGLE3-owned verifier norm and head for raw standalone vLLM residuals."""
+
+    @staticmethod
+    def accepts(training) -> bool:
+        from verl_speco.models.draft_norm import draft_training_mode
+
+        source = (
+            str((training.get("feature_store") or {}).get("type") or "").strip().lower()
+        )
+        expected = (training.get("transfer_queue") or {}).get("expected_feature") or {}
+        return (
+            draft_training_mode(training, default="offline") == "offline"
+            and source in {"tq", "ray_reference"}
+            and not training.get("use_logits", False)
+            and expected.get("payload_kind") == "vllm_reference"
+        )
 
     def __init__(self, head, verifier_norm, clip_value=None):
         super().__init__()
@@ -718,12 +737,18 @@ def _apply_coverage_mask_to_loss_mask(
     return masked_loss_mask
 
 
-def _configure_eagle3_norm(config, training) -> None:
+def _configure_eagle3_norm(config, training, *, from_checkpoint=True) -> None:
     before_fc = resolve_draft_norm(
-        training, "eagle3_norm_before_fc", eagle3_norm_before_fc(config)
+        training,
+        "eagle3_norm_before_fc",
+        eagle3_norm_before_fc(config),
+        from_checkpoint=from_checkpoint,
     )
     config.norm_output = resolve_draft_norm(
-        training, "eagle3_norm_output", getattr(config, "norm_output", None)
+        training,
+        "eagle3_norm_output",
+        getattr(config, "norm_output", None),
+        from_checkpoint=from_checkpoint,
     )
     if training.get("eagle3_norm_before_fc") is None:
         return
@@ -793,13 +818,15 @@ class Eagle3TrainerBackend:
             f"Initializing Eagle3 model with type: {getattr(self.target_model_config, 'model_type', None)}"
         )
         spec_model_path = self.config.rollout.drafter.model_path
-        config_path = os.path.join(spec_model_path, "config.json")
+        from_checkpoint = bool(spec_model_path and os.path.exists(spec_model_path))
         target_hf_config = self._get_target_hf_config()
         training_cfg = self.config.rollout.drafter.training
 
         # 1. Load config
-        if os.path.exists(config_path):
-            drafter_config = AutoDraftModelConfig.from_file(config_path)
+        if from_checkpoint:
+            drafter_config = AutoDraftModelConfig.from_file(
+                os.path.join(spec_model_path, "config.json")
+            )
         else:
             drafter_config = eagle3_draft_config_from_target(
                 target_hf_config,
@@ -820,7 +847,9 @@ class Eagle3TrainerBackend:
         validate_eagle3_attention_backend_ttt(requested_attention_backend, ttt_length)
         drafter_config.attention_backend = requested_attention_backend
 
-        _configure_eagle3_norm(drafter_config, training_cfg)
+        _configure_eagle3_norm(
+            drafter_config, training_cfg, from_checkpoint=from_checkpoint
+        )
 
         self.vocab_size = drafter_config.vocab_size
 
@@ -830,7 +859,7 @@ class Eagle3TrainerBackend:
         checkpoint_has_vocab_mapping = False
 
         # Initialize model
-        if spec_model_path and os.path.exists(spec_model_path):
+        if from_checkpoint:
             log_drafter_checkpoint_step(
                 logger, spec_model_path, action="Loading EAGLE3 drafter weights"
             )
@@ -842,13 +871,7 @@ class Eagle3TrainerBackend:
             if isinstance(loaded, tuple):
                 drafter_module, loading_info = loaded
                 missing_keys = set(loading_info.get("missing_keys", []))
-                if "input_norm.weight" in missing_keys and eagle3_norm_before_fc(
-                    drafter_config
-                ):
-                    raise ValueError(
-                        "norm_before_fc requires input_norm.weight in the draft checkpoint. "
-                        "Use a compatible checkpoint or train a new draft from scratch."
-                    )
+                check_missing_norm_weights(missing_keys)
                 checkpoint_has_vocab_mapping = not {"t2d", "d2t"}.intersection(
                     missing_keys
                 )
@@ -978,17 +1001,7 @@ class Eagle3TrainerBackend:
 
     def _maybe_build_vllm_target_head(self, head, target_model_path):
         training = self.config.rollout.drafter.training
-        if (
-            self.model_type != "eagle3"
-            or training.get("mode") != "offline"
-            or training.get("feature_store", {}).get("type")
-            not in {"tq", "ray_reference"}
-            or training.get("use_logits", False)
-            or training.get("transfer_queue", {})
-            .get("expected_feature", {})
-            .get("payload_kind")
-            != "vllm_reference"
-        ):
+        if self.model_type != "eagle3" or not _Eagle3VllmTargetHead.accepts(training):
             return head
         from verl_speco.trainer.target_feature_replay import load_vllm_final_norm
 
@@ -1160,14 +1173,7 @@ class Eagle3TrainerBackend:
             training = self.config.rollout.drafter.training
             if (
                 batch.get("hidden_source") != "standalone_vllm_reference"
-                or training.get("mode") != "offline"
-                or training.get("feature_store", {}).get("type")
-                not in {"tq", "ray_reference"}
-                or training.get("use_logits", False)
-                or training.get("transfer_queue", {})
-                .get("expected_feature", {})
-                .get("payload_kind")
-                != "vllm_reference"
+                or not _Eagle3VllmTargetHead.accepts(training)
                 or not isinstance(self.target_model, _Eagle3VllmTargetHead)
             ):
                 raise ValueError(

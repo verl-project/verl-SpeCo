@@ -39,7 +39,11 @@ import torch
 import torch.nn as nn
 
 from verl_speco.backends.eagle3_trainer_backend import Eagle3TrainerBackend
-from verl_speco.models.draft_norm import resolve_draft_norm
+from verl_speco.models.draft_norm import (
+    check_missing_norm_weights,
+    norm_flag,
+    resolve_draft_norm,
+)
 from verl_speco.models.auto import resolve_target_text_config
 from verl_speco.models.peagle import LlamaForCausalLMPeagle, PeagleConfig
 from verl_speco.models.peagle.cod_sampling import generate_cod_sample_indices
@@ -171,7 +175,8 @@ class PEagleTrainingModel(nn.Module):
         correct = torch.zeros((), device=device, dtype=torch.float32)
 
         for b in range(batch_size):
-            row_loss_mask = loss_mask[b : b + 1].long()
+            valid = attention_mask[b].bool()
+            row_loss_mask = loss_mask[b : b + 1].long().masked_fill(~valid, 0)
             anchor_pos, depth = generate_cod_sample_indices(
                 seq_length=seq_len,
                 loss_mask=row_loss_mask,
@@ -198,9 +203,11 @@ class PEagleTrainingModel(nn.Module):
                 input_ids[b][orig_positions],
                 torch.full_like(orig_positions, mask_token_id),
             ).unsqueeze(0)
-            real_proj = draft.project_hidden_states(
-                aux_hidden[b : b + 1][:, orig_positions]
-            )[0]  # [n, H]
+            # Gathered tensors are private copies. Mask before projection and KL:
+            # multiplying a non-finite value by zero later still yields NaN.
+            features = aux_hidden[b : b + 1][:, orig_positions]
+            features.masked_fill_(~valid[orig_positions, None], 0)
+            real_proj = draft.project_hidden_states(features)[0]  # [n, H]
             flat_hidden = torch.where(
                 is_depth0.unsqueeze(-1),
                 real_proj,
@@ -226,6 +233,7 @@ class PEagleTrainingModel(nn.Module):
                 dim=-1, index=selected_token_ids
             )
 
+            draft_target_logits.masked_fill_(~loss_positions.unsqueeze(-1), 0)
             elementwise = _kl_div_loss(logits, draft_target_logits)
             mask_f = loss_positions.to(elementwise.dtype)
             loss_num = loss_num + (elementwise * mask_f).sum()
@@ -315,8 +323,10 @@ class PEagleTrainerBackend(Eagle3TrainerBackend):
                 training_cfg.get("peagle_down_sample_ratio_min", 0.2)
             ),
             mask_token_id=training_cfg.get("peagle_mask_token_id", None),
-            fc_norm=bool(training_cfg.get("peagle_fc_norm", False)),
-            norm_output=resolve_draft_norm(training_cfg, "peagle_norm_output", False),
+            fc_norm=norm_flag(training_cfg.get("peagle_fc_norm"), "peagle_fc_norm"),
+            norm_output=resolve_draft_norm(
+                training_cfg, "peagle_norm_output", None, from_checkpoint=False
+            ),
             attention_backend=str(training_cfg.get("peagle_attention_backend", "auto")),
             parallel_drafting=True,
             **cfg_dict,
@@ -355,6 +365,7 @@ class PEagleTrainerBackend(Eagle3TrainerBackend):
             if isinstance(loaded, tuple):
                 drafter_module, loading_info = loaded
                 missing_keys = set(loading_info.get("missing_keys", []))
+                check_missing_norm_weights(missing_keys)
                 checkpoint_has_vocab_mapping = not {"t2d", "d2t"}.intersection(
                     missing_keys
                 )

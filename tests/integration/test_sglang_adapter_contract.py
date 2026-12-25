@@ -97,10 +97,36 @@ def test_online_eagle3_sglang_norm_support(tmp_path, monkeypatch, config, versio
         "speculative_algorithm": "EAGLE3",
     }
     fields = {"speculative_draft_model_path"}
-    with pytest.raises(ValueError, match=unsupported) if unsupported else nullcontext():
+    for enabled, mode in [(True, "online"), (False, "online"), (True, " OFFLINE "), (True, " Collect_Only ")]:
+        drafter["enable_drafter_training"] = enabled
+        drafter["training"] = {"mode": mode}
+        error = unsupported
+        if enabled and mode == "online" and config.get("eagle_config", {}).get("use_aux_hidden_state") is False:
+            # Rollout alone can omit the projection. The trainer always publishes it.
+            error = "use_aux_hidden_state"
+        if config.get("use_aux_norm") and not config.get("fc_norm") and (not enabled or mode != "online"):
+            # Without co-training, only the engine needs to understand the alias.
+            error = "use_aux_norm" if version == "0.5.11" else None
+        with pytest.raises(ValueError, match=error) if error else nullcontext():
+            sglang_runtime._server_args_overrides_from_drafter(drafter, fields)
+
+
+def test_sglang_single_layer_scratch_matches_export(tmp_path):
+    path = tmp_path / "draft"
+    training = {"eagle3_target_layer_ids": [1]}
+    drafter = dict(enable=True, enable_drafter_training=True, training=training,
+                   model_path=str(path), speculative_algorithm="EAGLE3")
+    fields = {"speculative_draft_model_path"}
+    with pytest.raises(ValueError, match="skips the input projection"):
         sglang_runtime._server_args_overrides_from_drafter(drafter, fields)
-    drafter["enable_drafter_training"] = False
+    training["eagle3_target_layer_ids"] = [1, 2, 3]
     sglang_runtime._server_args_overrides_from_drafter(drafter, fields)
+    path.mkdir()
+    for width in (8, 4):
+        config = dict(hidden_size=8, target_hidden_size=width, num_aux_hidden_states=1)
+        (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        with pytest.raises(ValueError, match="skips the input projection") if width == 8 else nullcontext():
+            sglang_runtime._server_args_overrides_from_drafter(drafter, fields)
 
 
 def test_hidden_state_request_flags_are_independent() -> None:

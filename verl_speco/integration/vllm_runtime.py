@@ -1295,10 +1295,21 @@ def _validate_final_eagle3_norm(
     drafter_cfg: dict[str, Any], speculative_config: dict[str, Any]
 ) -> None:
     if _drafter_algorithm(drafter_cfg) == "EAGLE3":
-        from verl_speco.models.draft_norm import validate_online_eagle3_norm
+        from verl_speco.models.draft_norm import (
+            is_online_draft_training,
+            validate_online_eagle3_norm,
+        )
 
+        method = speculative_config.get("method", "eagle3")
+        if is_online_draft_training(drafter_cfg) and method != "eagle3":
+            raise ValueError(
+                f"Online EAGLE3 requires speculative_config.method='eagle3', got {method!r}"
+            )
         validate_online_eagle3_norm(
-            drafter_cfg, "vllm", speculative_config.get("model")
+            drafter_cfg,
+            "vllm",
+            speculative_config.get("model"),
+            is_ascend=_is_vllm_ascend_runtime_hint,
         )
 
 

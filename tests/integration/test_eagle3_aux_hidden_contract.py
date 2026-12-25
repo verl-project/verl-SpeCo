@@ -632,6 +632,7 @@ def test_eagle3_joint_norm_precedes_per_layer_norm() -> None:
     ("online", True, True, None),
     ("online", True, False, "eagle3_norm_before_fc"),
     ("online", False, True, "eagle3_norm_before_fc"),
+    (" Offline ", True, False, None),
     ("offline", True, False, None),
     ("offline", False, True, "input_norm.weight"),
     ("offline", False, "false", "eagle3_norm_before_fc"),
@@ -689,6 +690,10 @@ def test_draft_norm_flags_reject_non_booleans(value):
 
     with pytest.raises(ValueError, match="norm_output"):
         PeagleConfig(norm_output=value)
+    with pytest.raises(ValueError, match="fc_norm"):
+        PeagleConfig(fc_norm=value)
+    with pytest.raises(ValueError, match="fc_norm"):
+        LlamaForCausalLMEagle3(LlamaConfig(**_minimal_eagle3_config(fc_norm=value)))
     with pytest.raises(ValueError, match="norm_output"):
         LlamaForCausalLMEagle3(LlamaConfig(**_minimal_eagle3_config(norm_output=value)))
     with pytest.raises(ValueError, match="norm_before_fc"):
@@ -718,22 +723,58 @@ def test_new_draft_does_not_inherit_target_normalization():
     from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
 
     target = LlamaConfig(**_minimal_eagle3_config(
-        norm_before_fc=True, eagle_config={"norm_before_fc": True}, norm_output=True
+        norm_before_fc=True, eagle_config={"norm_before_fc": True}, norm_output=True, fc_norm=True, use_aux_norm=True
     ))
     draft = LlamaForCausalLMEagle3(eagle3_draft_config_from_target(target))
+    assert draft.fc_norm is None and not getattr(draft.config, "use_aux_norm", False)
     assert draft.input_norm is None and not draft.norm_output
     assert target.eagle_config["norm_before_fc"] is True
 
 
-@pytest.mark.parametrize("staged", [False, True])
-def test_eagle3_padding_is_excluded_before_norm(staged):
+def test_eagle3_online_scratch_norm_reaches_training(tmp_path):
+    torch = pytest.importorskip("torch")
+    from omegaconf import OmegaConf
+    from safetensors.torch import save_file
+    from transformers import LlamaConfig
+    from verl_speco.backends.eagle3_trainer_backend import Eagle3TrainerBackend
+
+    stale = {"use_aux_hidden_state": False, "eagle_aux_hidden_state_layer_ids": [1]}
+    target = LlamaConfig(**_minimal_eagle3_config(
+        fc_norm=True, eagle_config=stale, num_aux_hidden_states=1, target_layer_ids=[1],
+    ))
+    save_file({"model.embed_tokens.weight": torch.randn(32, 8)}, str(tmp_path / "model.safetensors"))
+    training = dict(mode="online", use_logits=True, eagle3_norm_before_fc=True, eagle3_norm_output=True,
+                    eagle3_target_layer_ids=[1, 2, 3])
+    cfg = OmegaConf.create({
+        "rollout": {"drafter": {"model_path": str(tmp_path / "new"), "training": training}},
+        "model": {"path": str(tmp_path)},
+    })
+    model, exported = Eagle3TrainerBackend(cfg, target).build_model()
+    assert model.norm_output and exported.norm_before_fc
+    assert model.fc_norm is None and target.fc_norm
+    assert exported.num_aux_hidden_states == 3 and target.num_aux_hidden_states == 1
+    assert exported.eagle_config["eagle_aux_hidden_state_layer_ids"] == [1, 2, 3]
+    assert exported.eagle_config.get("use_aux_hidden_state", True)
+    assert target.eagle_config == stale
+    x = torch.randn(1, 4, 24, dtype=model.fc.weight.dtype, requires_grad=True)
+    output = model(torch.tensor([[1, 2, 3, 4]]), x, torch.ones(1, 4), ttt_length=2)
+    output["logits"][1].float().square().mean().backward()
+    for grad in (x.grad, model.input_norm.weight.grad, model.norm.weight.grad):
+        assert grad is not None and grad.isfinite().all() and grad.count_nonzero()
+
+
+@pytest.mark.parametrize("joint,per,post", [
+    (False, False, False), (False, True, False), (True, True, True), (False, False, True),
+])
+@pytest.mark.parametrize("gap", [0, 2, 4])
+def test_eagle3_padding_is_excluded_before_norm(gap, joint, per, post):
     torch = pytest.importorskip("torch")
     from omegaconf import OmegaConf
     from transformers import LlamaConfig
     from verl_speco.backends.eagle3_trainer_backend import Eagle3TrainerBackend
     from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
 
-    config = LlamaConfig(**_minimal_eagle3_config(norm_before_fc=True, fc_norm=True, norm_output=True))
+    config = LlamaConfig(**_minimal_eagle3_config(norm_before_fc=joint, fc_norm=per, norm_output=post))
     draft = LlamaForCausalLMEagle3(config)
     backend = Eagle3TrainerBackend(OmegaConf.create({
         "rollout": {"drafter": {"training": {"use_logits": False, "ttt_length": 2}}},
@@ -741,12 +782,13 @@ def test_eagle3_padding_is_excluded_before_norm(staged):
     }), config)
     backend.target_model = torch.nn.Linear(4, 32, bias=False)
     hidden = torch.randn(1, 6, 12)
-    batch = dict(input_ids=torch.tensor([[1, 2, 3, 4, 0, 0]]),
-                 attention_mask=torch.tensor([[1, 1, 1, 1, 0, 0]]),
-                 loss_mask=torch.tensor([[0., 1., 1., 1., 0., 0.]]),
+    valid = torch.ones(1, 6, dtype=torch.bool)
+    valid[:, gap:gap + 2] = False
+    ids = torch.arange(1, 7).unsqueeze(0).masked_fill(~valid, 0)
+    batch = dict(input_ids=ids, attention_mask=valid.long(), loss_mask=valid.float(),
                  last_hidden_states=torch.randn(1, 6, 4), position_ids=torch.arange(6).unsqueeze(0))
 
-    def run(x):
+    def run(x, staged):
         draft.zero_grad(set_to_none=True)
         inputs = dict(batch, hidden_states=x)
         if staged:
@@ -755,32 +797,154 @@ def test_eagle3_padding_is_excluded_before_norm(staged):
             trainer = object.__new__(DrafterBaseTrainer)
             trainer.config, trainer.backend, trainer.rank = backend.config, backend, 0
             trainer.runtime_device = torch.device("cpu")
-            trainer.config.rollout.drafter.training.mode = "offline"
-            trainer.config.rollout.drafter.training.feature_store = {"type": "tq"}
+            trainer.config.rollout.drafter.training.mode = " Offline "
+            trainer.config.rollout.drafter.training.feature_store = {"type": " TQ "}
             inputs = trainer._stage_standalone_cpu_batch(inputs)
         x = inputs["hidden_states"].requires_grad_()
         observed = []
-        handle = draft.input_norm.register_forward_pre_hook(
+        handle = (draft.input_norm or draft.fc).register_forward_pre_hook(
             lambda _, args: observed.append(args[0] is x)
         )
         try:
-            loss = backend.compute_loss(draft, inputs, 0)["total_local_ploss"]
+            result = backend.compute_loss(draft, inputs, 0)
+            # Count valid starts and adjacent pairs without crossing padding.
+            expected = valid.sum() + (valid[:, :-1] & valid[:, 1:]).sum()
+            assert result["local_num_tokens"] == expected
+            loss = result["total_local_ploss"]
         finally:
             handle.remove()
         # Already sanitized rows need no second full hidden-state allocation.
-        if staged:
+        if staged and (joint or not per):
             assert observed == [True]
         loss.backward()
         assert torch.isfinite(loss) and loss > 0 and torch.isfinite(x.grad).all()
-        assert x.grad[:, 0].count_nonzero() > 0  # a prompt token, not padding
-        assert x.grad[:, 4:].count_nonzero() == 0
-        return loss.detach(), draft.input_norm.weight.grad.clone()
+        assert x.grad[valid].count_nonzero() > 0
+        assert x.grad[~valid].count_nonzero() == 0
+        grads = {name: p.grad.clone() for name, p in draft.named_parameters() if p.grad is not None}
+        assert "fc.weight" in grads
+        return loss.detach(), x.grad, grads
 
-    hidden[:, 4:] = 0
-    reference = run(hidden.clone())
-    hidden[:, 4] = float("nan")
-    hidden[:, 5] = float("inf")
-    torch.testing.assert_close(run(hidden), reference)
+    reference = run(hidden.masked_fill(~valid.unsqueeze(-1), 0), False)
+    for staged in (False, True):
+        torch.testing.assert_close(run(hidden.clone(), staged), reference)
+        dirty = hidden.clone()
+        dirty[:, gap] = float("nan")
+        dirty[:, gap + 1] = float("inf")
+        torch.testing.assert_close(run(dirty, staged), reference)
+
+
+@pytest.mark.parametrize("pad", [None, 9])
+@pytest.mark.parametrize("steps", [1, 2, 3])
+def test_eagle3_valid_zero_or_shared_eos_is_supervised(pad, steps):
+    torch = pytest.importorskip("torch")
+    from omegaconf import OmegaConf
+    from transformers import LlamaConfig
+    from verl_speco.backends.eagle3_trainer_backend import Eagle3TrainerBackend
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    config = LlamaConfig(**_minimal_eagle3_config(pad_token_id=pad, eos_token_id=9, norm_output=True))
+    draft = LlamaForCausalLMEagle3(config)
+    backend = Eagle3TrainerBackend(OmegaConf.create({
+        "rollout": {"drafter": {"training": {"use_logits": False, "ttt_length": steps}}},
+        "model": {"path": "unused"},
+    }), config)
+    backend.target_model = torch.nn.Linear(4, 32, bias=False)
+    token = 0 if pad is None else pad
+    with torch.no_grad():
+        draft.embed_tokens.weight[token].copy_(draft.embed_tokens.weight[23])
+    ids = torch.tensor([[1, 2, token, 4, 5, 6]])
+    batch = dict(attention_mask=torch.ones_like(ids), loss_mask=torch.ones_like(ids).float(),
+                 position_ids=torch.arange(6).unsqueeze(0), hidden_states=torch.randn(1, 6, 12),
+                 last_hidden_states=torch.randn(1, 6, 4))
+
+    def score(inputs):
+        draft.zero_grad(set_to_none=True)
+        result = backend.compute_loss(draft, dict(batch, input_ids=inputs), 0)
+        assert result["local_num_tokens"] == sum(6 - i for i in range(steps))
+        loss = result["total_local_ploss"]
+        loss.backward()
+        return loss.detach(), draft.fc.weight.grad.clone()
+
+    torch.testing.assert_close(score(ids), score(ids.masked_fill(ids == token, 23)))
+    implicit = draft(ids, batch["hidden_states"], batch["loss_mask"], ttt_length=steps)
+    assert implicit["position_masks"][0].sum() == (6 if pad is None else 5)
+
+
+def test_eagle3_staged_reference_uses_launcher_mode(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+    from omegaconf import OmegaConf
+    from transformers import LlamaConfig
+    from verl_speco.backends.eagle3_trainer_backend import Eagle3TrainerBackend
+    from verl_speco.models.draft_norm import resolve_draft_norm
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+    from verl_speco.trainer.base_trainer import DrafterBaseTrainer
+    from verl_speco.trainer.draft_training_loop import _resolve_standalone_training_mode
+
+    config = LlamaConfig(**_minimal_eagle3_config(norm_output=True))
+    model = LlamaForCausalLMEagle3(config)
+    cfg = OmegaConf.create({"rollout": {"drafter": {"training": {
+        "ttt_length": 3, "use_logits": False, "feature_store": {"type": " TQ "},
+        "transfer_queue": {"expected_feature": {"payload_kind": "vllm_reference"}},
+    }}}, "model": {"path": "unused"}})
+    training = cfg.rollout.drafter.training
+    for mode in ("missing", None, "", " Offline "):
+        if mode != "missing":
+            training.mode = mode
+        assert _resolve_standalone_training_mode(training) == "offline"
+        for flag in ("eagle3_norm_output", "peagle_norm_output"):
+            training[flag] = False
+            assert resolve_draft_norm(training, flag, True) is False
+    training.mode = " Offline "
+    backend = Eagle3TrainerBackend(cfg, config)
+    head = SimpleNamespace(fc=torch.nn.Linear(4, 32, bias=False))
+    monkeypatch.setattr("verl_speco.trainer.target_feature_replay.load_vllm_final_norm",
+                        lambda *a, **kw: torch.nn.RMSNorm(4))
+    backend.target_model = backend._maybe_build_vllm_target_head(head, "unused")
+    trainer = object.__new__(DrafterBaseTrainer)
+    trainer.config, trainer.backend, trainer.rank = cfg, backend, 0
+    trainer.runtime_device = torch.device("cpu")
+    # Non-pad ID at a masked position, with an unscored prompt before it.
+    batch = trainer._stage_standalone_cpu_batch(dict(
+        input_ids=torch.arange(1, 7).unsqueeze(0),
+        attention_mask=torch.tensor([[1, 1, 0, 1, 1, 1]]),
+        loss_mask=torch.tensor([[0., 1., 0., 1., 1., 1.]]),
+        position_ids=torch.arange(6).unsqueeze(0), hidden_states=torch.randn(1, 6, 12),
+        last_hidden_states=torch.randn(1, 6, 4), last_hidden_state_norm="raw_target_residual",
+        hidden_source="standalone_vllm_reference",
+    ))
+    x = batch["hidden_states"].requires_grad_()
+    result = backend.compute_loss(model, batch, 0)
+    assert result["local_num_tokens"] == 4 + 3 + 1
+    result["total_local_ploss"].backward()
+    assert x.grad[:, 0].count_nonzero() > 0 and x.grad[:, 2].count_nonzero() == 0
+    with pytest.raises(ValueError, match="restricted"):
+        backend.compute_loss(model, dict(batch, hidden_source="other"), 0)
+
+
+@pytest.mark.parametrize("missing", ["norm.weight", "fc_norm.1.weight"])
+def test_eagle3_incomplete_norm_checkpoint(tmp_path, missing):
+    torch = pytest.importorskip("torch")
+    from omegaconf import OmegaConf
+    from transformers import LlamaConfig
+    from safetensors.torch import save_file
+    from verl_speco.backends.eagle3_trainer_backend import Eagle3TrainerBackend
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    config = LlamaConfig(**_minimal_eagle3_config(norm_output=True, fc_norm=True))
+    model = LlamaForCausalLMEagle3(config)
+    weights = model.state_dict()
+    del weights[missing]
+    model.save_pretrained(tmp_path, state_dict=weights)
+    target = tmp_path / "target"
+    target.mkdir()
+    save_file({"model.embed_tokens.weight": torch.randn(32, 8)}, str(target / "model.safetensors"))
+    cfg = OmegaConf.create({
+        "rollout": {"drafter": {"model_path": str(tmp_path), "training": {"use_logits": True}}},
+        "model": {"path": str(target)},
+    })
+    with pytest.raises(ValueError, match=missing):
+        Eagle3TrainerBackend(cfg, config).build_model()
 
 
 @pytest.mark.parametrize("post_norm", [False, True])
