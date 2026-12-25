@@ -207,7 +207,16 @@ class DFlashAttention(nn.Module):
         context_position_ids: torch.Tensor,
         block_mask=None,
         dense_attention_mask: Optional[torch.Tensor] = None,
+        cp_layout=None,
     ) -> torch.Tensor:
+        if cp_layout is not None:
+            return self._forward_ulysses(
+                draft_hidden,
+                context_hidden,
+                cp_layout,
+                block_mask,
+                dense_attention_mask,
+            )
         bsz, draft_len, _ = draft_hidden.shape
         ctx_len = context_hidden.shape[1]
 
@@ -271,6 +280,88 @@ class DFlashAttention(nn.Module):
         )
         return self.o_proj(attn_output)
 
+    def _forward_ulysses(
+        self, draft_hidden, context_hidden, layout, block_mask, dense_attention_mask
+    ):
+        from .ulysses import exchange
+        import torch.distributed as dist
+
+        if layout["method"] != "ulysses":
+            raise NotImplementedError(
+                "Only Ulysses context parallel attention is implemented"
+            )
+        group = layout["group"]
+        size = dist.get_world_size(group)
+        if self.num_heads % size or self.num_heads % self.num_kv_heads:
+            raise ValueError(
+                "Ulysses requires query heads divisible by CP size and KV heads"
+            )
+        bsz, draft_len, _ = draft_hidden.shape
+        ctx_len = context_hidden.shape[1]
+        q = self.q_norm(
+            self.q_proj(draft_hidden).view(
+                bsz, draft_len, self.num_heads, self.head_dim
+            )
+        )
+        kc = self.k_proj(context_hidden).view(
+            bsz, ctx_len, self.num_kv_heads, self.head_dim
+        )
+        vc = self.v_proj(context_hidden).view(
+            bsz, ctx_len, self.num_kv_heads, self.head_dim
+        )
+        kd = self.k_proj(draft_hidden).view(
+            bsz, draft_len, self.num_kv_heads, self.head_dim
+        )
+        vd = self.v_proj(draft_hidden).view(
+            bsz, draft_len, self.num_kv_heads, self.head_dim
+        )
+        if self.num_kv_heads % size:
+            repeats = self.num_heads // self.num_kv_heads
+            kc, vc, kd, vd = (
+                x.repeat_interleave(repeats, dim=2) for x in (kc, vc, kd, vd)
+            )
+        q, kc, vc, kd, vd = (exchange(x, 2, 1, group) for x in (q, kc, vc, kd, vd))
+        k = self.k_norm(torch.cat((kc, kd), dim=1)).transpose(1, 2)
+        v = torch.cat((vc, vd), dim=1).transpose(1, 2)
+        q = q.transpose(1, 2)
+        anchors = layout["global_anchor_positions"]
+        offsets = torch.arange(layout["block_size"], device=q.device)
+        draft_pos = (anchors.unsqueeze(-1) + offsets).flatten(1)
+        context_pos = (
+            torch.arange(kc.shape[1], device=q.device).unsqueeze(0).expand(bsz, -1)
+        )
+        positions = torch.cat((context_pos, draft_pos), dim=1)
+        rope_len = max(k.shape[2], int(positions.max().item()) + 1)
+        cos, sin = self.rotary_emb(q, seq_len=rope_len)
+        cos, sin = cos.to(q.device)[0, 0], sin.to(q.device)[0, 0]
+        q = q * cos[draft_pos].unsqueeze(1) + rotate_half(q) * sin[draft_pos].unsqueeze(
+            1
+        )
+        k = k * cos[positions].unsqueeze(1) + rotate_half(k) * sin[positions].unsqueeze(
+            1
+        )
+        if block_mask is not None:
+            output = compile_friendly_flex_attention(
+                q,
+                k.contiguous(),
+                v.contiguous(),
+                block_mask=block_mask,
+                enable_gqa=True,
+            )
+        else:
+            repeat = q.shape[1] // k.shape[1]
+            output = F.scaled_dot_product_attention(
+                q,
+                repeat_kv(k, repeat),
+                repeat_kv(v, repeat),
+                attn_mask=dense_attention_mask,
+                dropout_p=0.0,
+            )
+        output = exchange(output.transpose(1, 2).contiguous(), 1, 2, group)
+        return self.o_proj(
+            output.reshape(bsz, draft_len, self.num_heads * self.head_dim)
+        )
+
 
 class DFlashMLP(nn.Module):
     def __init__(self, config: PretrainedConfig):
@@ -314,6 +405,7 @@ class DFlashDecoderLayer(nn.Module):
         context_position_ids: torch.Tensor,
         block_mask=None,
         dense_attention_mask: Optional[torch.Tensor] = None,
+        cp_layout=None,
     ) -> torch.Tensor:
         residual = draft_hidden
         draft_hidden = self.input_layernorm(draft_hidden)
@@ -327,6 +419,7 @@ class DFlashDecoderLayer(nn.Module):
             context_position_ids=context_position_ids,
             block_mask=block_mask,
             dense_attention_mask=dense_attention_mask,
+            **({"cp_layout": cp_layout} if cp_layout is not None else {}),
         )
         if attention_kernel is not None:
             draft_hidden = self.attention_conv.finish(draft_hidden, attention_kernel)
@@ -445,6 +538,7 @@ class DFlashDraftModel(PreTrainedModel):
         block_mask=None,
         dense_attention_mask: Optional[torch.Tensor] = None,
         noise_embedding: Optional[torch.Tensor] = None,
+        cp_layout=None,
     ) -> torch.Tensor:
         if noise_embedding is not None:
             draft_hidden = noise_embedding.to(context_feature.dtype)
@@ -469,6 +563,7 @@ class DFlashDraftModel(PreTrainedModel):
                     if dense_masks is not None
                     else dense_attention_mask
                 ),
+                **({"cp_layout": cp_layout} if cp_layout is not None else {}),
             )
         return self.norm(draft_hidden)
 

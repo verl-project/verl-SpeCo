@@ -82,6 +82,8 @@ actor_rollout_ref:
         # Opt-in standalone prepared-data mode; explicit max_steps is mutually exclusive.
         num_epochs: null
         max_packed_tokens: null
+        context_parallel_size: 1
+        context_parallel_method: ulysses
         in_order: true
         prepared_metadata: null
         prepared_cache_dir: null

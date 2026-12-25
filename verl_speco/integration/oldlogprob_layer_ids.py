@@ -144,7 +144,7 @@ def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> s
         ):
             return "dflash_aux_plus_last"
     if (
-        algorithm == "DFLASH"
+        algorithm in {"DFLASH", "DFLASH2"}
         and float(_get_nested(training_cfg, ("dflash_lk_loss_alpha",), 0.0) or 0.0) > 0
     ):
         return "dflash_aux_plus_last"

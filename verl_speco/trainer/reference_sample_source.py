@@ -60,6 +60,7 @@ class ScheduledFeatureDataLoader:
         reference_command_max_bytes: int = 256 * 1024 * 1024,
         reference_command_frame_bytes: int = 4 * 1024 * 1024,
         node_ranks_per_host: int = 0,
+        cp_size: int = 1,
     ):
         self.store = store
         self.batch_size = int(batch_size)
@@ -90,6 +91,7 @@ class ScheduledFeatureDataLoader:
         ):
             raise ValueError("Invalid local reference owner topology")
         self.node_ranks_per_host = node_ranks_per_host
+        self.cp_size = cp_size
         ReferenceCommandAssembler(
             reference_command_max_bytes, reference_command_frame_bytes
         )
@@ -274,7 +276,7 @@ class ScheduledFeatureDataLoader:
             wire_assignments = command.get("assignments")
             if (
                 not isinstance(wire_assignments, list)
-                or len(wire_assignments) != self.world_size
+                or len(wire_assignments) * self.cp_size != self.world_size
             ):
                 raise RuntimeError("TQ loader received malformed rank assignments")
             assignment_digest = None
@@ -329,9 +331,12 @@ class ScheduledFeatureDataLoader:
                 delivery_times["command_delivery_time"] = (
                     time.monotonic() - command["dispatched_at"]
                 )
-            local_entries = [
-                _entry_from_wire(item) for item in wire_assignments[self.rank]
-            ]
+            slot = self.rank // self.cp_size
+            local_entries = (
+                [_entry_from_wire(item) for item in wire_assignments[slot]]
+                if self.rank % self.cp_size == 0
+                else []
+            )
             padding_ranks = command.get("padding_ranks", [])
             if (
                 not isinstance(padding_ranks, list)
@@ -448,9 +453,7 @@ class ScheduledFeatureDataLoader:
             if epoch_progress is not None:
                 epoch_progress = dict(epoch_progress)
                 if command.get("rank_local_batch") is not None:
-                    epoch_progress["local_batch"] = command["rank_local_batch"][
-                        self.rank
-                    ]
+                    epoch_progress["local_batch"] = command["rank_local_batch"][slot]
             yield StandaloneLocalBatch(
                 local_keys=[]
                 if is_padding_rank

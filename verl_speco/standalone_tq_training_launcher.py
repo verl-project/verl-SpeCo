@@ -1646,7 +1646,15 @@ def build_pipeline_commands(
         # extract_hidden_states uses the model's layer-output convention. Qwen3-4B/8B
         # have 36 transformer layers; the default DSpark auxiliary selection ends at
         # 33 and requests the final layer output as 36.
-        if config.algorithm == "DFLASH2":
+        dflash_lk_alpha = float(
+            _strip_quotes(
+                _find_override(
+                    training_args, _DFLASH_LK_LOSS_ALPHA_KEY, normalize_key=True
+                )
+                or "0.0"
+            )
+        )
+        if config.algorithm == "DFLASH2" and dflash_lk_alpha <= 0:
             capture_layer_ids = list(config.vllm_aux_hidden_state_layer_ids)
         else:
             final_layer_id = _target_final_layer_id(

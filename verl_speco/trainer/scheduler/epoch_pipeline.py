@@ -15,6 +15,7 @@ from verl_speco.data.epoch_batching import (
     epoch_context_limit,
 )
 from verl_speco.data.prepared_dataset import PreparedDataset, PreparedRequestReader
+from verl_speco.trainer.scheduler.context_parallel import plan_cp_groups
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +23,12 @@ logger = logging.getLogger(__name__)
 class EpochReferencePipeline:
     def __init__(self, recipe, dataset=None):
         self.recipe = dict(recipe)
+        cp = dict(recipe.get("context_parallel", {}))
+        self.rank_groups = (
+            plan_cp_groups(**cp)
+            if cp
+            else tuple((rank,) for rank in range(recipe["num_replicas"]))
+        )
         self.dataset = (
             dataset
             if dataset is not None
@@ -101,6 +108,7 @@ class EpochReferencePipeline:
                 {
                     "base": base_identity,
                     "local_batch_policy": 2,
+                    **({"context_parallel": cp, "cp_layout_version": 1} if cp else {}),
                     "in_order": self.in_order,
                 },
                 sort_keys=True,
@@ -313,8 +321,21 @@ def configure_epoch_pipeline(producer_config, consumer_config, overrides):
         raise ValueError(
             "save_interval_epochs and save_interval_steps cannot both be enabled"
         )
+    size = training.get("context_parallel_size", 1)
     if get("num_epochs") is None and get("max_packed_tokens") is None:
+        if type(size) is not int or size != 1:
+            raise ValueError(
+                "context_parallel_size requires num_epochs and max_packed_tokens"
+            )
         return None
+    runtime_cfg = consumer_config.speco.draft_training
+    cp = {
+        "ranks_per_node": int(runtime_cfg.nproc_per_node),
+        "nodes": int(runtime_cfg.nnodes),
+        "size": size,
+        "method": training.get("context_parallel_method", "ulysses"),
+    }
+    groups = plan_cp_groups(**cp)
     source_mode = consumer_config.speco.draft_training.get("data_source", "online")
     if source_mode not in {"online", "saved_hidden"}:
         raise ValueError(
@@ -449,16 +470,14 @@ def configure_epoch_pipeline(producer_config, consumer_config, overrides):
                 "Prepared tokenizer/template differs from the online Producer"
             )
     config = replace(config, alignment=block_size)
-    replicas = int(consumer_config.speco.draft_training.nproc_per_node) * int(
-        consumer_config.speco.draft_training.nnodes
-    )
     recipe = {
         "in_order": training.get("in_order", True),
         "context_limit": epoch_context_limit(config),
         "prepared_metadata": prepared,
         "batch_config": asdict(config),
-        "num_replicas": replicas,
+        "num_replicas": len(groups),
         **({"algorithm": "EAGLE3"} if str(algorithm_name).upper() == "EAGLE3" else {}),
+        **({"context_parallel": cp} if size > 1 else {}),
         "source_mode": source_mode,
         **({"saved_hidden_root": str(source)} if source_mode == "saved_hidden" else {}),
         "feature_recovery": {

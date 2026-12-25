@@ -74,6 +74,9 @@ class DFlash2TrainingModel(DFlashTrainingModel):
         active_targets,
         active_weights,
         loss_scale=None,
+        return_sum=False,
+        block_indices=None,
+        num_blocks=None,
     ):
         selector = self.draft_model.candidate_selector
         if self.selector_loss_weight <= 0:
@@ -133,6 +136,13 @@ class DFlash2TrainingModel(DFlashTrainingModel):
         )
         loss_sum = (per_row * row_weights).sum()
         weight_count = row_weights.sum()
+        if block_indices is not None:
+            block_loss = row_weights.new_zeros(num_blocks).scatter_add(
+                0, block_indices, per_row * row_weights
+            )
+            block_weight = row_weights.new_zeros(num_blocks).scatter_add(
+                0, block_indices, row_weights
+            )
         selector_loss = loss_sum / weight_count.clamp_min(1e-6)
 
         with torch.no_grad():
@@ -163,7 +173,14 @@ class DFlash2TrainingModel(DFlashTrainingModel):
                     float(active_targets.numel()), dtype=torch.float32, device=device
                 ),
             }
-        loss = selector_loss if loss_scale is None else loss_sum * loss_scale
+            if block_indices is not None:
+                metrics["_selector_block_weight"] = block_weight.detach()
+                metrics["_selector_block_loss"] = block_loss.detach()
+        loss = (
+            (block_loss if block_indices is not None else loss_sum)
+            if return_sum
+            else (selector_loss if loss_scale is None else loss_sum * loss_scale)
+        )
         return self.selector_loss_weight * loss, metrics
 
 
@@ -370,8 +387,32 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
             target_model_path, target_hf_config
         )
         training_cfg = self.config.rollout.drafter.training
+        verifier_norm = None
+        tq_expected = training_cfg.get("transfer_queue", {}).get("expected_feature", {})
+        if (
+            training_cfg.get("mode") == "offline"
+            and training_cfg.get("feature_store", {}).get("type")
+            in {"tq", "ray_reference"}
+            and not training_cfg.get("use_logits", False)
+            and tq_expected.get("payload_kind") == "vllm_reference"
+            and tq_expected.get("hidden_states_layout") == "dflash_aux_plus_last"
+        ):
+            from verl_speco.trainer.target_feature_replay import load_vllm_final_norm
+
+            verifier_norm = load_vllm_final_norm(
+                target_model_path,
+                dtype=torch.bfloat16,
+                trust_remote_code=bool(
+                    self.config.model.get("trust_remote_code", False)
+                ),
+            )
+        clip = training_cfg.get("hidden_state_clip_value", 1.0e4)
         training_model = DFlash2TrainingModel(
             draft_model=draft_model,
+            verifier_norm=verifier_norm,
+            target_hidden_clip_value=float(clip)
+            if clip is not None and float(clip) > 0
+            else None,
             block_size=block_size,
             num_anchors=int(
                 training_cfg.get(
@@ -390,6 +431,16 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
                     getattr(drafter_config, "selector_loss_weight", 1.0),
                 )
             ),
+            ce_loss_alpha=float(training_cfg.get("dflash_ce_loss_alpha", 1.0)),
+            lk_loss_alpha=float(training_cfg.get("dflash_lk_loss_alpha", 0.0)),
+            per_position_loss_weight=str(
+                training_cfg.get("dflash_per_position_loss_weight", "fixed_exp_decay")
+            ),
+            dpace_alpha=float(training_cfg.get("dflash_dpace_alpha", 0.5)),
+            lk_temperature=float(training_cfg.get("lk_temperature", 1.0)),
+            lk_loss_type=str(training_cfg.get("dflash_lk_loss_type", "alpha")),
+            lk_hybrid_eta=float(training_cfg.get("dflash_lk_hybrid_eta", 3.0)),
+            lk_chunk_size=int(training_cfg.get("lk_chunk_size", 1024)),
         )
         if training_model.selector_loss_weight <= 0 and (
             (training_cfg.get("feature_store") or {}).get("type")

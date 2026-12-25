@@ -104,6 +104,34 @@ def _prepare_batch(entries):
     return batch, time.perf_counter() - started
 
 
+def _prepare_cp_group(entries, options, binding, timeout, max_bytes):
+    from verl_speco.trainer.reference_shared_frame import serve_node_batches
+    from verl_speco.trainer.standalone_batch_prepare import prepare_cp_batches
+
+    started = time.perf_counter()
+    shards = prepare_cp_batches(
+        [entry.tag for entry in entries],
+        _STORE.reference_contract(entries),
+        hidden_states_store=_STORE.hidden_states_store,
+        read_timeout=float(_STORE.config.get("io_timeout_seconds", 30)),
+        **_OPTIONS,
+        **options,
+    )
+    owner = binding["rank"]
+    groups = {owner + i: shard for i, shard in enumerate(shards)}
+    if max_bytes and any(_prepared_host_bytes(shard) > max_bytes for shard in shards):
+        raise ValueError("CP shard exceeds consumer_prefetch_batch_bytes")
+    batch, _ = serve_node_batches(
+        groups,
+        binding=binding,
+        prepare=None,
+        max_bytes=max_bytes or 2**63 - 1,
+        timeout=timeout,
+        cp=True,
+    )
+    return batch, time.perf_counter() - started
+
+
 def _node_frame_batch(
     groups, *, binding, owner_rank, max_bytes, timeout, peer_processes=None
 ):
@@ -172,6 +200,7 @@ class ReferenceBatchPrefetchIterator(StandalonePrefetchIterator):
         max_host_bytes=0,
         max_batch_host_bytes=0,
         node_ranks_per_host=0,
+        cp_options=None,
     ):
         depth = _host_budget_depth(depth, max_host_bytes, max_batch_host_bytes)
         if workers < 1 or depth < 1:
@@ -194,6 +223,9 @@ class ReferenceBatchPrefetchIterator(StandalonePrefetchIterator):
                 "Node reference owner requires one prefetch batch and worker, delayed cleanup and a 3-batch host budget"
             )
         self.node_ranks_per_host = node_ranks_per_host
+        self.cp_options = cp_options
+        self.cp_size = cp_options["size"] if cp_options else 1
+        self.owner = loader.rank // self.cp_size * self.cp_size
         self.node_frame_bytes = max_batch_host_bytes
         self._pool_shutdown_thread = None
         self._pool_shutdown_error = None
@@ -206,16 +238,20 @@ class ReferenceBatchPrefetchIterator(StandalonePrefetchIterator):
         # user overrides are preserved; only child torch intra-op is forced to 1.
         for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
             os.environ.setdefault(name, "1")
-        self._pool = mp.get_context("spawn").Pool(
-            processes=min(workers, depth),
-            initializer=_initialize_worker,
-            initargs=(
-                loader.store.config,
-                dict(prepare_options or {}),
-                loader.io_retry_max_attempts,
-                not defer_cleanup,
-                max_batch_host_bytes,
-            ),
+        self._pool = (
+            None
+            if loader.rank != self.owner
+            else mp.get_context("spawn").Pool(
+                processes=min(workers, depth),
+                initializer=_initialize_worker,
+                initargs=(
+                    loader.store.config,
+                    dict(prepare_options or {}),
+                    loader.io_retry_max_attempts,
+                    not defer_cleanup,
+                    max_batch_host_bytes,
+                ),
+            )
         )
         try:
             self._node_worker_pid = (
@@ -240,12 +276,13 @@ class ReferenceBatchPrefetchIterator(StandalonePrefetchIterator):
             logger.info(
                 "Reference batch process prefetch rank=%s workers=%s depth=%s",
                 loader.rank,
-                min(workers, depth),
+                min(workers, depth) if self._pool is not None else 0,
                 depth,
             )
         except BaseException:
-            self._pool.terminate()
-            self._pool.join()
+            if self._pool is not None:
+                self._pool.terminate()
+                self._pool.join()
             raise
 
     def _run(self):
@@ -286,11 +323,11 @@ class ReferenceBatchPrefetchIterator(StandalonePrefetchIterator):
                     if assignment is None:
                         raise RuntimeError("Missing file batch assignment")
                     assignment.delivery_times["_worker_submitted_at"] = time.monotonic()
-                    if self.node_ranks_per_host:
+                    if self.node_ranks_per_host or self.cp_size > 1:
                         owner_rank = (
                             self.loader.rank
-                            // self.node_ranks_per_host
-                            * self.node_ranks_per_host
+                            // (self.node_ranks_per_host or self.cp_size)
+                            * (self.node_ranks_per_host or self.cp_size)
                         )
                         binding = {
                             "run_id": self.loader.store.run_id,
@@ -299,6 +336,28 @@ class ReferenceBatchPrefetchIterator(StandalonePrefetchIterator):
                             "rank": self.loader.rank,
                             "receipt_token": assignment.receipt_token,
                         }
+                    if self.cp_size > 1:
+                        if self._pool is None:
+                            result = binding
+                        else:
+                            progress = assignment.epoch_progress
+                            options = self.cp_options.copy()
+                            # CPU generators can ignore the high 32 bits of a seed.
+                            options["seed"] += (
+                                progress["epoch"] * 1_000_000_007
+                                + progress["local_batch"]
+                            )
+                            result = self._pool.apply_async(
+                                _prepare_cp_group,
+                                (
+                                    assignment.file_entries,
+                                    options,
+                                    binding,
+                                    self.close_timeout,
+                                    self.node_frame_bytes,
+                                ),
+                            )
+                    elif self.node_ranks_per_host:
                         result = self._pool.apply_async(
                             _node_frame_batch,
                             (assignment.node_file_entries,),
@@ -363,7 +422,20 @@ class ReferenceBatchPrefetchIterator(StandalonePrefetchIterator):
                 deadline = time.monotonic() + self.close_timeout
                 while not self.stop.is_set():
                     try:
-                        prepared, seconds = result.get(timeout=0.1)
+                        if self._pool is None:
+                            from verl_speco.trainer.reference_shared_frame import (
+                                receive_node_batch,
+                            )
+
+                            prepared, seconds = receive_node_batch(
+                                binding=result,
+                                owner_rank=self.owner,
+                                max_bytes=self.node_frame_bytes or 2**63 - 1,
+                                timeout=self.close_timeout,
+                                cp=True,
+                            )
+                        else:
+                            prepared, seconds = result.get(timeout=0.1)
                         self._active_result = None
                         break
                     except PoolTimeout:
@@ -447,6 +519,8 @@ class ReferenceBatchPrefetchIterator(StandalonePrefetchIterator):
         if self._pool_shutdown_thread is None:
 
             def shutdown_pool():
+                if self._pool is None:
+                    return
                 try:
                     # No more results will be consumed after the collector stops.
                     # Fence submissions, then cancel cached AsyncResults before

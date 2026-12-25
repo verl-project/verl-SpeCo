@@ -226,6 +226,7 @@ class DFlashTrainingModel(nn.Module):
         active_targets: torch.Tensor,
         active_weights: torch.Tensor,
         loss_scale: torch.Tensor | None,
+        return_sum: bool = False,
     ) -> tuple[torch.Tensor | None, dict[str, torch.Tensor]]:
         """Extra loss term contributed by a DFlash variant's own head.
 
@@ -286,6 +287,8 @@ class DFlashTrainingModel(nn.Module):
         target_hidden: torch.Tensor,
         weights: torch.Tensor,
         lm_head_weight: torch.Tensor,
+        block_indices: torch.Tensor | None = None,
+        num_blocks: int | None = None,
     ) -> tuple[torch.Tensor, ...]:
         """Chunked LK terms: (acc_sum, kl_sum, tv_sum, weighted_a, weighted_b).
 
@@ -297,6 +300,13 @@ class DFlashTrainingModel(nn.Module):
         temperature = self.lk_temperature
         weights = weights.float()
         zero = weights.new_zeros(())
+
+        def weighted_sum(values):
+            weighted = values * weights
+            if block_indices is None:
+                return weighted.sum()
+            return weights.new_zeros(num_blocks).scatter_add(0, block_indices, weighted)
+
         draft_logits = F.linear(draft_hidden, lm_head_weight).float() / temperature
         with torch.no_grad():
             target_logits = (
@@ -309,7 +319,7 @@ class DFlashTrainingModel(nn.Module):
                 F.log_softmax(draft_logits, dim=-1),
                 target_log_probs,
             )
-            return zero, zero, zero, (lk_loss * weights).sum(), zero
+            return zero, zero, zero, weighted_sum(lk_loss), zero
 
         draft_probs = torch.softmax(draft_logits, dim=-1)
         with torch.no_grad():
@@ -318,15 +328,25 @@ class DFlashTrainingModel(nn.Module):
             acceptance, forward_kl, tv = adaptive_hybrid_loss_components(
                 draft_probs, target_probs, target_probs
             )
+            if block_indices is not None:
+                weighted_kl = weights.new_zeros(num_blocks).scatter_add(
+                    0, block_indices, forward_kl * weights
+                )
+                weighted_tv = weights.new_zeros(num_blocks).scatter_add(
+                    0, block_indices, tv * weights
+                )
+            else:
+                weighted_kl = (forward_kl * weights).sum()
+                weighted_tv = (tv * weights).sum()
             return (
                 acceptance.sum(),
                 forward_kl.sum(),
                 tv.sum(),
-                (forward_kl * weights).sum(),
-                (tv * weights).sum(),
+                weighted_kl,
+                weighted_tv,
             )
         lk_loss = negative_log_acceptance_loss(draft_probs, target_probs)
-        return zero, zero, zero, (lk_loss * weights).sum(), zero
+        return zero, zero, zero, weighted_sum(lk_loss), zero
 
     @staticmethod
     def _dpace_document_anchor_counts(
@@ -539,6 +559,10 @@ class DFlashTrainingModel(nn.Module):
         preselected_ce_scale: torch.Tensor | None = None,
         preselected_selector_scale: torch.Tensor | None = None,
         dpace_anchor_count: torch.Tensor | None = None,
+        cp_aligned_target_hidden: torch.Tensor | None = None,
+        cp_prepared: bool = False,
+        cp_group=None,
+        cp_layout=None,
         separate_lattice_loss: bool = False,
     ):
         bsz, seq_len = input_ids.shape
@@ -570,16 +594,34 @@ class DFlashTrainingModel(nn.Module):
         context_position_ids, draft_position_ids = self._create_position_ids(
             anchor_positions, seq_len
         )
-
-        block_mask, dense_attention_mask = build_dflash_attention_masks(
-            anchor_positions=anchor_positions,
-            block_keep_mask=block_keep_mask,
-            ctx_len=seq_len,
-            block_size=self.block_size,
-            device=device,
-            windows=_resolve_sliding_windows(self.draft_model.config),
-            document_ids=document_ids,
-        )
+        if cp_layout is not None:
+            context_position_ids = cp_layout["context_indices"].clamp_min(0)
+            cp_layout["block_size"] = self.block_size
+        if cp_layout is not None:
+            cp_size = torch.distributed.get_world_size(cp_layout["group"])
+            ctx_len = hidden_states_list[0].shape[1] * cp_size
+            docs = document_ids
+            if docs is not None and docs.shape[1] < ctx_len:
+                docs = F.pad(docs, (0, ctx_len - docs.shape[1]), value=-1)
+            block_mask, dense_attention_mask = build_dflash_attention_masks(
+                anchor_positions=cp_layout["global_anchor_positions"],
+                block_keep_mask=cp_layout["global_anchor_keep_mask"],
+                ctx_len=ctx_len,
+                block_size=self.block_size,
+                device=device,
+                windows=_resolve_sliding_windows(self.draft_model.config),
+                document_ids=docs,
+            )
+        else:
+            block_mask, dense_attention_mask = build_dflash_attention_masks(
+                anchor_positions=anchor_positions,
+                block_keep_mask=block_keep_mask,
+                ctx_len=seq_len,
+                block_size=self.block_size,
+                device=device,
+                windows=_resolve_sliding_windows(self.draft_model.config),
+                document_ids=document_ids,
+            )
 
         draft_hidden = self.draft_model(
             draft_input_ids=None,
@@ -589,6 +631,7 @@ class DFlashTrainingModel(nn.Module):
             block_mask=block_mask,
             dense_attention_mask=dense_attention_mask,
             noise_embedding=noise_embedding,
+            **({"cp_layout": cp_layout} if cp_layout is not None else {}),
         )
         label_offsets = self._cached_arange(
             "label_offsets", self.block_size, device, view_shape=(1, 1, -1)
@@ -599,8 +642,12 @@ class DFlashTrainingModel(nn.Module):
         target_ids = torch.gather(
             label_ids.unsqueeze(1).expand(-1, n_blocks, -1), 2, safe_label_indices
         )
-        aligned_target_hidden = self._gather_dflash_aligned_target_hidden(
-            target_last_hidden_states, label_indices, block_keep_mask
+        aligned_target_hidden = (
+            cp_aligned_target_hidden
+            if cp_prepared
+            else self._gather_dflash_aligned_target_hidden(
+                target_last_hidden_states, label_indices, block_keep_mask
+            )
         )
 
         weight_mask = (
@@ -695,6 +742,7 @@ class DFlashTrainingModel(nn.Module):
         finite_loss = torch.zeros(0, dtype=torch.bool, device=device)
         active_logits = None
         active_loss_weights = active_weights
+        active_loss = active_weights
         vat_loss = flat_hidden[:0].sum()
         vat_metrics = {}
         if self.vat_objective is not None:
@@ -766,7 +814,9 @@ class DFlashTrainingModel(nn.Module):
                 ):
                     raise ValueError("Invalid D-PACE sequence anchor count")
                 weight_anchor_count = dpace_anchor_count
-                if weight_anchor_count is None and document_ids is not None:
+                if cp_prepared:
+                    weight_anchor_count = 1
+                elif weight_anchor_count is None and document_ids is not None:
                     block_loss_valid = torch.zeros_like(base_loss_mask)
                     block_loss_valid.view(-1)[active_mask] = finite_loss.to(
                         block_loss_valid.dtype
@@ -799,6 +849,81 @@ class DFlashTrainingModel(nn.Module):
                 else local_ploss_sum * preselected_ce_scale
             )
 
+        auxiliary_metrics: dict[str, torch.Tensor] = {}
+        auxiliary_loss = None
+        cp_selector = cp_prepared and getattr(self, "selector_loss_weight", 0) > 0
+        cp_dpace_selector = cp_selector and self.per_position_loss_weight == "dpace"
+        if cp_selector:
+            selector_options = {"return_sum": True}
+            if cp_dpace_selector:
+                selector_options.update(
+                    block_indices=active_mask.nonzero(as_tuple=True)[0]
+                    // self.block_size,
+                    num_blocks=base_loss_mask.numel() // self.block_size,
+                )
+            auxiliary_loss, auxiliary_metrics = self._auxiliary_loss(
+                input_ids=input_ids,
+                safe_label_indices=safe_label_indices,
+                active_mask=active_mask,
+                active_hidden=active_hidden,
+                active_logits=active_logits,
+                active_targets=active_targets,
+                active_weights=active_weights,
+                loss_scale=preselected_selector_scale,
+                **selector_options,
+            )
+
+        cp_totals = None
+        cp_adaptive = (
+            cp_prepared
+            and self.lk_loss_alpha > 0
+            and self.lk_loss_type == "adaptive_hybrid"
+        )
+        cp_dpace_defer = (
+            cp_prepared
+            and self.per_position_loss_weight == "dpace"
+            and (cp_adaptive or cp_selector)
+        )
+        adaptive_kl = local_ploss_sum.new_zeros(())
+        adaptive_tv = local_ploss_sum.new_zeros(())
+        if cp_prepared and self.per_position_loss_weight == "dpace":
+            from verl_speco.trainer.context_parallel_loss import (
+                cp_dpace_block_sums,
+                cp_dpace_totals,
+            )
+
+            valid, ce_blocks, den_blocks, block_indices = cp_dpace_block_sums(
+                base_loss_mask,
+                active_mask,
+                finite_loss,
+                active_loss_weights,
+                active_loss,
+            )
+            lk_den_blocks = torch.zeros_like(den_blocks)
+            if self.lk_loss_alpha > 0 and active_target_hidden is not None:
+                lk_valid = finite_loss & torch.isfinite(active_target_hidden).all(
+                    dim=-1
+                )
+                lk_den_blocks = lk_den_blocks.scatter_add(
+                    0,
+                    block_indices,
+                    active_loss_weights * lk_valid.to(active_loss_weights.dtype),
+                )
+            if cp_dpace_defer:
+                adaptive_kl = torch.zeros_like(den_blocks)
+                adaptive_tv = torch.zeros_like(den_blocks)
+            else:
+                scale, cp_totals = cp_dpace_totals(
+                    cp_layout,
+                    valid,
+                    (den_blocks, lk_den_blocks),
+                    (local_ce_den.new_zeros(()),),
+                )
+                local_ploss_sum = (ce_blocks * scale).sum()
+                local_ce_den = (den_blocks * scale).sum()
+                active_loss_weights = active_loss_weights * scale[block_indices]
+                loss = loss * 0 + local_ploss_sum / local_ce_den.clamp_min(1e-6)
+
         ce_loss = loss
         lk_loss = local_ploss_sum.new_zeros(())
         if (
@@ -823,15 +948,20 @@ class DFlashTrainingModel(nn.Module):
                 lk_target_hidden = active_target_hidden[lk_idx]
                 lk_weights = active_loss_weights[lk_idx]
                 lk_sums = [torch.zeros((), dtype=torch.float32, device=device)] * 5
+                if cp_dpace_defer:
+                    lk_sums[3] = torch.zeros_like(den_blocks)
+                    lk_sums[4] = torch.zeros_like(den_blocks)
                 chunk = self.lk_chunk_size if self.lk_chunk_size > 0 else lk_count
                 for start in range(0, lk_count, chunk):
                     end = min(start + chunk, lk_count)
-                    args = (
+                    args: tuple = (
                         lk_hidden[start:end],
                         lk_target_hidden[start:end],
                         lk_weights[start:end],
                         lm_head_weight,
                     )
+                    if cp_dpace_defer:
+                        args += (block_indices[lk_idx[start:end]], den_blocks.numel())
                     terms = (
                         checkpoint(self._lk_chunk_terms, *args, use_reentrant=False)
                         if torch.is_grad_enabled()
@@ -845,8 +975,10 @@ class DFlashTrainingModel(nn.Module):
                     kl_weight = torch.exp(
                         -self.lk_hybrid_eta * (acc_sum / count).detach()
                     )
+                    adaptive_kl, adaptive_tv = weighted_a, weighted_b
                     local_lk_sum = (
-                        kl_weight * weighted_a + (1.0 - kl_weight) * weighted_b
+                        kl_weight * weighted_a.sum()
+                        + (1.0 - kl_weight) * weighted_b.sum()
                     )
                     lk_diagnostic_count = count
                     lk_acceptance_sum = acc_sum.detach()
@@ -854,8 +986,63 @@ class DFlashTrainingModel(nn.Module):
                     lk_forward_kl_sum = kl_sum.detach()
                     lk_tv_sum = tv_sum.detach()
                 else:
-                    local_lk_sum = weighted_a
+                    adaptive_kl = weighted_a
+                    local_lk_sum = weighted_a.sum()
                 lk_loss = local_lk_sum / local_lk_den.clamp(min=1e-6)
+        selector_den = auxiliary_metrics.get(
+            "selector_weight_count", local_ce_den.new_zeros(())
+        )
+        if cp_dpace_defer:
+            selector_blocks = auxiliary_metrics.pop(
+                "_selector_block_weight", torch.zeros_like(den_blocks)
+            )
+            extras = (lk_acceptance_sum, lk_diagnostic_count) if cp_adaptive else ()
+            scale, reduced = cp_dpace_totals(
+                cp_layout, valid, (den_blocks, lk_den_blocks, selector_blocks), extras
+            )
+            local_ploss_sum = (ce_blocks * scale).sum()
+            local_ce_den = (den_blocks * scale).sum()
+            local_lk_den = (lk_den_blocks * scale).sum()
+            adaptive_kl = (adaptive_kl * scale).sum()
+            adaptive_tv = (adaptive_tv * scale).sum()
+            ce_loss = ce_loss * 0 + local_ploss_sum / local_ce_den.clamp_min(1e-6)
+            if cp_selector:
+                auxiliary_loss = (auxiliary_loss * scale).sum()
+                selector_den = (selector_blocks * scale).sum()
+                auxiliary_metrics["selector_loss_sum"] = (
+                    (auxiliary_metrics.pop("_selector_block_loss") * scale)
+                    .sum()
+                    .detach()
+                )
+                auxiliary_metrics["selector_weight_count"] = selector_den.detach()
+                auxiliary_metrics["selector_loss"] = auxiliary_metrics[
+                    "selector_loss_sum"
+                ] / selector_den.clamp_min(1e-6)
+            cp_totals = reduced[:3]
+            if not cp_adaptive:
+                local_lk_sum = adaptive_kl
+                lk_loss = local_lk_sum / local_lk_den.clamp_min(1e-6)
+        if cp_adaptive:
+            from verl_speco.trainer.context_parallel_loss import cp_reduce_totals
+
+            if not cp_dpace_defer:
+                reduced = cp_reduce_totals(
+                    (
+                        local_ce_den,
+                        local_lk_den,
+                        selector_den,
+                        lk_acceptance_sum,
+                        lk_diagnostic_count,
+                    ),
+                    cp_group,
+                )
+            cp_totals = reduced[:3]
+            kl_weight = torch.exp(
+                -self.lk_hybrid_eta * reduced[3] / reduced[4].clamp_min(1.0)
+            )
+            local_lk_sum = kl_weight * adaptive_kl + (1.0 - kl_weight) * adaptive_tv
+            lk_loss = local_lk_sum / local_lk_den.clamp_min(1e-6)
+            lk_kl_weight_sum = kl_weight * lk_diagnostic_count
         loss = (ce_loss * self.ce_loss_alpha) + (lk_loss * self.lk_loss_alpha)
 
         lattice_metrics: dict[str, torch.Tensor] = {}
@@ -910,8 +1097,7 @@ class DFlashTrainingModel(nn.Module):
             else {}
         )
         loss = loss + vat_loss
-        auxiliary_metrics: dict[str, torch.Tensor] = {}
-        if active_logits is not None or self._auxiliary_on_empty:
+        if not cp_selector and (active_logits is not None or self._auxiliary_on_empty):
             auxiliary_loss, auxiliary_metrics = self._auxiliary_loss(
                 input_ids=input_ids,
                 safe_label_indices=safe_label_indices,
@@ -921,9 +1107,27 @@ class DFlashTrainingModel(nn.Module):
                 active_targets=active_targets,
                 active_weights=active_weights,
                 loss_scale=preselected_selector_scale,
+                **({"return_sum": True} if cp_prepared else {}),
             )
-            if auxiliary_loss is not None:
-                loss = loss + auxiliary_loss
+        if auxiliary_loss is not None:
+            loss = loss + auxiliary_loss
+
+        if cp_prepared:
+            from verl_speco.trainer.context_parallel_loss import cp_loss_sum
+
+            selector_den = auxiliary_metrics.get(
+                "selector_weight_count", local_ce_den.new_zeros(())
+            )
+            selector_sum = (
+                auxiliary_loss if auxiliary_loss is not None else local_ploss_sum * 0
+            )
+            loss = loss * 0 + cp_loss_sum(
+                (local_ploss_sum, local_lk_sum, selector_sum),
+                (local_ce_den, local_lk_den, selector_den),
+                (self.ce_loss_alpha, self.lk_loss_alpha, 1.0),
+                cp_group,
+                totals=cp_totals,
+            )
 
         with torch.no_grad():
             correct = torch.zeros_like(binary_eval_mask, dtype=torch.bool)
@@ -1832,6 +2036,26 @@ class DFlashTrainerBackend:
             )
             if name in batch
         }
+        if "context_indices" in batch:
+            part_kwargs["cp_prepared"] = True
+            part_kwargs["cp_aligned_target_hidden"] = batch.get("aligned_target_hidden")
+            part_kwargs["cp_group"] = getattr(self, "context_parallel_group", None)
+            part_kwargs["cp_layout"] = {
+                key: batch[key]
+                for key in (
+                    "context_indices",
+                    "global_anchor_positions",
+                    "global_anchor_keep_mask",
+                    "block_start",
+                    "document_ids",
+                )
+            }
+            part_kwargs["cp_layout"]["group"] = part_kwargs["cp_group"]
+            part_kwargs["cp_layout"]["method"] = (
+                self.config.rollout.drafter.training.get(
+                    "context_parallel_method", "ulysses"
+                )
+            )
         if self.model_type == "lilicorr":
             part_kwargs["separate_lattice_loss"] = True
         loss, accuracy, loss_pp, acc_pp, count_pp, diagnostics = model(
@@ -1861,7 +2085,7 @@ class DFlashTrainerBackend:
             "total_local_vloss": torch.tensor(0.0, device=batch["input_ids"].device),
             "total_local_ploss": (
                 loss
-                if "preselected_ce_scale" in part_kwargs
+                if "preselected_ce_scale" in part_kwargs or "context_indices" in batch
                 else loss * local_num_tokens
             ),
             "local_num_tokens": local_num_tokens,

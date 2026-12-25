@@ -13,11 +13,12 @@ from verl_speco.standalone_ray_runtime import (
     _release_reference_entries,
 )
 from verl_speco.trainer.scheduler.epoch_pipeline import (
+    EpochReferencePipeline,
     configure_epoch_pipeline,
 )
 
 
-def configure(dataset, tmp_path, replicas=2, budget=8):
+def configure(dataset, tmp_path, replicas=2, budget=8, cp_size=1):
     _, producer, _ = pipeline(dataset)
     draft = tmp_path / "drafter"
     draft.mkdir()
@@ -39,6 +40,7 @@ def configure(dataset, tmp_path, replicas=2, budget=8):
                         "training": {
                             "num_epochs": 3,
                             "max_packed_tokens": budget,
+                            "context_parallel_size": cp_size,
                             "seed": 42,
                             "feature_store": {"type": "ray_reference"},
                             "packing": {"enable": True},
@@ -51,10 +53,42 @@ def configure(dataset, tmp_path, replicas=2, budget=8):
     return producer, consumer, configure_epoch_pipeline(producer, consumer, [])
 
 
+@pytest.mark.parametrize("in_order", [True, False])
+def test_cp_dispatch_order(dataset, tmp_path, in_order):
+    from verl_speco.trainer.standalone_data import ReadyEntry
+
+    _, _, schedule = configure(dataset, tmp_path, replicas=2, cp_size=2)
+    schedule = EpochReferencePipeline({**schedule.recipe, "in_order": in_order})
+    first, second = [
+        [ReadyEntry(str(i), {"sequence_no": i}) for i in schedule.local_batches[key]]
+        for key in schedule.local_order[:2]
+    ]
+    schedule.note_ready(second)
+    assert schedule.select_ready(0, second) == ([] if in_order else second)
+    schedule.note_ready(first)
+    assert schedule.select_ready(0, second + first) == (first if in_order else second)
+
+
+def test_cp_epoch_groups_and_resume_identity(dataset, tmp_path):
+    producer, _, schedule = configure(dataset, tmp_path, replicas=4, cp_size=2)
+    assert schedule.rank_groups == ((0, 1), (2, 3))
+    assert all(len(batch.assignments) == 2 for batch in schedule.batches)
+    _, wire = asyncio.run(collect(producer, batch_size=1))
+    assert len(wire) == 9
+    recipe = schedule.recipe.copy()
+    cp = recipe.pop("context_parallel")
+    legacy = EpochReferencePipeline(recipe)
+    assert legacy.batches == schedule.batches
+    assert legacy.identity != schedule.identity
+    recipe["context_parallel"] = dict(cp, size=1)
+    assert EpochReferencePipeline(recipe).identity != schedule.identity
+
+
 def test_saved_epoch_producer_shared_ready_path_and_resume(dataset, tmp_path):
     from verl_speco.trainer.standalone_resume import save_standalone_resume
 
     producer, consumer, schedule = configure(dataset, tmp_path)
+    assert "context_parallel" not in schedule.recipe
     assert len(schedule.batches) == 3
     stats, wire = asyncio.run(collect(producer, batch_size=1))
     assert stats.published_count == schedule.offsets[-1] == 9

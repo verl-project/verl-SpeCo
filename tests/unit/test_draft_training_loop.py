@@ -84,6 +84,7 @@ def test_persistent_lease_checkpoint_provider_is_bound_after_trainer_constructio
         pass
     class Trainer:
         def __init__(self, **kwargs):
+            self.backend = kwargs["backend"]
             self.constructed = True
         def __setattr__(self, name, value):
             if name == "_standalone_lease_snapshot_provider":
