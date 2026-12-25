@@ -717,6 +717,39 @@ def test_dsv4_load_draft_state_dict_filters_shards_in_single_combined_index(tmp_
     assert set(state) == {"mtp.0.ffn.gate.weight"}
 
 
+def test_dsv4_load_draft_state_dict_ignores_non_drafter_keys_in_shared_shard(
+    tmp_path,
+):
+    _require_backend_stack()
+    from verl_speco.backends.dsv4_dspark_trainer_backend import (
+        DSV4DSparkTrainerBackend,
+    )
+
+    backend = DSV4DSparkTrainerBackend.__new__(DSV4DSparkTrainerBackend)
+    safetensors_torch.save_file(
+        {
+            "mtp.0.ffn.gate.weight": torch.zeros(4, 64),
+            "layers.0.attn.wq_a.weight": torch.zeros(8, 8),
+        },
+        str(tmp_path / "combined.safetensors"),
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "mtp.0.ffn.gate.weight": "combined.safetensors",
+                    "layers.0.attn.wq_a.weight": "combined.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    state = backend._load_draft_state_dict(str(tmp_path))
+
+    assert set(state) == {"mtp.0.ffn.gate.weight"}
+
+
 def test_dsv4_load_draft_state_metadata_reads_only_drafter_keys(tmp_path):
     _require_backend_stack()
     from verl_speco.backends.dsv4_dspark_trainer_backend import (
@@ -1335,3 +1368,134 @@ def test_backend_index_filters_shadowed_duplicate_keys(tmp_path):
     state = backend._load_draft_state_dict(str(tmp_path))
     assert state["mtp.0.main_proj.weight"].shape == (2, 4)
     torch.testing.assert_close(state["mtp.0.main_proj.weight"], assigned)
+
+
+def test_load_released_draft_reads_fp8_scale_from_index_assigned_shard(tmp_path):
+    model = _tiny_dsv4_model()
+    expert_shape = tuple(model.layers[0].ffn.experts.w1.shape[1:])
+    weight_key = "mtp.0.ffn.experts.0.w1.weight"
+    scale_key = "mtp.0.ffn.experts.0.w1.scale"
+    stale_scale = torch.full((expert_shape[0], 1), 9.0, dtype=torch.float32)
+    authoritative_scale = torch.full((expert_shape[0], 1), 2.0, dtype=torch.float32)
+    safetensors_torch.save_file(
+        {
+            "embed.weight": model.embed_tokens.weight.detach().clone(),
+            "mtp.0.main_proj.weight": model.fc.weight.detach().clone(),
+            weight_key: torch.ones(expert_shape, dtype=torch.float8_e4m3fn),
+            # Stale copy in the weight shard; the index assigns this key to b.
+            scale_key: stale_scale,
+        },
+        str(tmp_path / "a.safetensors"),
+    )
+    safetensors_torch.save_file(
+        {scale_key: authoritative_scale}, str(tmp_path / "b.safetensors")
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "embed.weight": "a.safetensors",
+                    "mtp.0.main_proj.weight": "a.safetensors",
+                    weight_key: "a.safetensors",
+                    scale_key: "b.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    load_released_draft(
+        model, str(tmp_path), n_draft_layers=2, target_dtype=torch.float32
+    )
+
+    # The index-authoritative scale (2.0) must win over a stale local copy (9.0).
+    torch.testing.assert_close(
+        model.layers[0].ffn.experts.w1[0], torch.full(expert_shape, 2.0)
+    )
+
+
+def test_load_released_draft_reads_w8a8_scale_offset_from_assigned_shards(tmp_path):
+    model = _tiny_dsv4_model()
+    expert_shape = tuple(model.layers[0].ffn.experts.w1.shape[1:])
+    weight_key = "mtp.0.ffn.experts.0.w1.weight"
+    scale_key = weight_key + "_scale"
+    offset_key = weight_key + "_offset"
+    safetensors_torch.save_file(
+        {
+            "embed.weight": model.embed_tokens.weight.detach().clone(),
+            "mtp.0.main_proj.weight": model.fc.weight.detach().clone(),
+            weight_key: torch.full(expert_shape, 2, dtype=torch.int8),
+            # Stale scale/offset copies; authoritative tensors live in b/c.
+            scale_key: torch.full(expert_shape, 99.0, dtype=torch.float32),
+            offset_key: torch.full(expert_shape, 7.0, dtype=torch.float32),
+        },
+        str(tmp_path / "a.safetensors"),
+    )
+    safetensors_torch.save_file(
+        {scale_key: torch.full(expert_shape, 0.5, dtype=torch.float32)},
+        str(tmp_path / "b.safetensors"),
+    )
+    safetensors_torch.save_file(
+        {offset_key: torch.full(expert_shape, 1.0, dtype=torch.float32)},
+        str(tmp_path / "c.safetensors"),
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "embed.weight": "a.safetensors",
+                    "mtp.0.main_proj.weight": "a.safetensors",
+                    weight_key: "a.safetensors",
+                    scale_key: "b.safetensors",
+                    offset_key: "c.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    load_released_draft(
+        model, str(tmp_path), n_draft_layers=2, target_dtype=torch.float32
+    )
+
+    # 2 (int8) * 0.5 (authoritative scale) + 1.0 (authoritative offset) == 2.0.
+    torch.testing.assert_close(
+        model.layers[0].ffn.experts.w1[0], torch.full(expert_shape, 2.0)
+    )
+
+
+def test_dsv4_load_draft_state_dict_falls_back_for_non_mtp_embed_alias(tmp_path):
+    _require_backend_stack()
+    from verl_speco.backends.dsv4_dspark_trainer_backend import (
+        DSV4DSparkTrainerBackend,
+    )
+
+    backend = DSV4DSparkTrainerBackend.__new__(DSV4DSparkTrainerBackend)
+    embed = torch.ones(8, 4)
+    fc = torch.arange(24, dtype=torch.float32).reshape(4, 6)
+    hidden_norm = torch.arange(6, dtype=torch.float32)
+    safetensors_torch.save_file(
+        {"embed_tokens.weight": embed}, str(tmp_path / "embed.safetensors")
+    )
+    safetensors_torch.save_file(
+        {"fc.weight": fc, "hidden_norm.weight": hidden_norm},
+        str(tmp_path / "draft.safetensors"),
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "embed_tokens.weight": "embed.safetensors",
+                    "fc.weight": "draft.safetensors",
+                    "hidden_norm.weight": "draft.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    state = backend._load_draft_state_dict(str(tmp_path))
+
+    assert set(state) == {"embed_tokens.weight", "fc.weight", "hidden_norm.weight"}
+    torch.testing.assert_close(state["embed_tokens.weight"], embed)
+    torch.testing.assert_close(state["fc.weight"], fc)

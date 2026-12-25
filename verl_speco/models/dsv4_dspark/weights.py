@@ -184,6 +184,42 @@ def stage_of_released_key(key: str) -> int:
     return int(m.group(1)) if m else -1
 
 
+def canonical_stage_for_model_key(mapped: str, n_draft_layers: int) -> int:
+    """Return the canonical exporting stage for a single-instance model key."""
+    if mapped in ("fc.weight", "hidden_norm.weight"):
+        return 0
+    if mapped == "norm.weight" or mapped.startswith(
+        ("markov_head.", "confidence_head.", "hc_head.")
+    ):
+        return n_draft_layers - 1
+    return -1
+
+
+def single_instance_key_rank(key: str, mapped: str, n_draft_layers: int) -> tuple:
+    """Rank duplicate released keys for one model parameter deterministically."""
+    canonical = canonical_stage_for_model_key(mapped, n_draft_layers)
+    stage = stage_of_released_key(key)
+    return (0 if stage == canonical else 1, stage, key)
+
+
+def select_single_instance_key(
+    keys, mapped_target: str, n_draft_layers: int
+) -> str | None:
+    """Select the authoritative released key for a single-instance model key."""
+    candidates = [
+        key
+        for key in keys
+        if isinstance(key, str)
+        and map_released_key(key, n_draft_layers) == mapped_target
+    ]
+    if not candidates:
+        return None
+    return min(
+        candidates,
+        key=lambda key: single_instance_key_rank(key, mapped_target, n_draft_layers),
+    )
+
+
 def select_confidence_head_stage(keys, n_draft_layers: int) -> int | None:
     """Select the single stage for confidence-head metadata and weights.
 
@@ -371,6 +407,7 @@ def load_released_draft(
     import json
     import os
     from concurrent.futures import ThreadPoolExecutor, as_completed
+    from contextlib import ExitStack
 
     from safetensors import safe_open
 
@@ -442,12 +479,40 @@ def load_released_draft(
         shard_path = os.path.join(checkpoint_path, shard_name)
         if not os.path.exists(shard_path):
             return {}
-        expected_shard = (
-            os.path.normpath(shard_name) if key_to_shard is not None else None
-        )
+        expected_shard = os.path.normpath(shard_name)
         results = {}
-        with safe_open(shard_path, framework="pt") as f:
+        with ExitStack() as stack:
+            f = stack.enter_context(safe_open(shard_path, framework="pt"))
             shard_keys = list(f.keys())
+            shard_key_set = set(shard_keys)
+            companion_shards: dict[str, tuple | None] = {}
+
+            def _companion_tensor(candidate: str):
+                """Read a companion tensor from its index-authoritative shard."""
+                if key_to_shard is None or candidate not in key_to_shard:
+                    return (
+                        f.get_tensor(candidate) if candidate in shard_key_set else None
+                    )
+                assigned = key_to_shard[candidate]
+                if assigned == expected_shard:
+                    return (
+                        f.get_tensor(candidate) if candidate in shard_key_set else None
+                    )
+                if assigned not in companion_shards:
+                    companion_path = os.path.join(checkpoint_path, assigned)
+                    if not os.path.exists(companion_path):
+                        companion_shards[assigned] = None
+                    else:
+                        handle = stack.enter_context(
+                            safe_open(companion_path, framework="pt")
+                        )
+                        companion_shards[assigned] = (handle, set(handle.keys()))
+                entry = companion_shards[assigned]
+                if entry is None:
+                    return None
+                handle, keys = entry
+                return handle.get_tensor(candidate) if candidate in keys else None
+
             for key in shard_keys:
                 if not is_released_drafter_key(key):
                     continue
@@ -470,50 +535,48 @@ def load_released_draft(
                 if tensor.dtype == torch.float8_e4m3fn:
                     # FP8 (e4m3fn) weight + e8m0fnu block-wise scale. Probe every
                     # scale-key spelling seen in released checkpoints; fail closed
-                    # rather than silently dropping the scale.
-                    scale_key = next(
-                        (
-                            candidate
-                            for candidate in (
-                                key.replace(".weight", ".scale"),
-                                key + "_scale",
-                                key.replace(".weight", ".weight_scale"),
-                            )
-                            if candidate in shard_keys
-                        ),
-                        None,
-                    )
-                    if scale_key is None:
+                    # rather than silently dropping the scale. Companion tensors
+                    # are resolved through the index so a stale same-named copy in
+                    # the weight's shard cannot shadow the authoritative one.
+                    scale = None
+                    for candidate in (
+                        key.replace(".weight", ".scale"),
+                        key + "_scale",
+                        key.replace(".weight", ".weight_scale"),
+                    ):
+                        scale = _companion_tensor(candidate)
+                        if scale is not None:
+                            break
+                    if scale is None:
                         raise ValueError(
                             f"DSV4 DSpark FP8 weight {key!r} has no companion scale "
                             "tensor; refusing to cast without dequantization."
                         )
-                    scale = f.get_tensor(scale_key)
                     tensor = _dequant_fp8(tensor, scale, target_dtype, block_size)
 
                 elif tensor.dtype == torch.int8:
                     # Detect scale key format: .scale (FP4/FP8 block) vs _scale (W8A8 per-row)
                     fp4_scale_key = key.replace(".weight", ".scale")
-                    w8a8_scale_key = key + "_scale"
-                    if is_expert and fp4_scale_key in shard_keys:
+                    fp4_scale = _companion_tensor(fp4_scale_key) if is_expert else None
+                    if fp4_scale is not None:
                         # FP4-packed int8 + e8m0fnu scale (original checkpoint)
-                        scale = f.get_tensor(fp4_scale_key)
                         fp4_block = (block_size[0], block_size[1] // 2)
                         tensor = _dequant_fp4_packed(
-                            tensor, scale, target_dtype, fp4_block
+                            tensor, fp4_scale, target_dtype, fp4_block
                         )
-                    elif w8a8_scale_key in shard_keys:
-                        # W8A8: int8 + f32 scale/offset
-                        scale = f.get_tensor(w8a8_scale_key)
-                        offset_key = key + "_offset"
-                        offset = (
-                            f.get_tensor(offset_key)
-                            if offset_key in shard_keys
-                            else torch.zeros_like(scale)
-                        )
-                        tensor = _dequant_weight(tensor, scale, offset, target_dtype)
                     else:
-                        tensor = tensor.to(target_dtype)
+                        w8a8_scale = _companion_tensor(key + "_scale")
+                        if w8a8_scale is not None:
+                            # W8A8: int8 + f32 scale/offset
+                            scale = w8a8_scale
+                            offset = _companion_tensor(key + "_offset")
+                            if offset is None:
+                                offset = torch.zeros_like(scale)
+                            tensor = _dequant_weight(
+                                tensor, scale, offset, target_dtype
+                            )
+                        else:
+                            tensor = tensor.to(target_dtype)
 
                 elif tensor.dtype != target_dtype:
                     tensor = tensor.to(target_dtype)
@@ -535,15 +598,6 @@ def load_released_draft(
     # resolve deterministically instead: prefer the canonical exporting stage
     # (main at 0, head-stack at the last stage), else the lowest stage, and log
     # whatever was dropped.
-    def _canonical_stage(mapped: str) -> int:
-        if mapped in ("fc.weight", "hidden_norm.weight"):
-            return 0
-        if mapped == "norm.weight" or mapped.startswith(
-            ("markov_head.", "confidence_head.", "hc_head.")
-        ):
-            return n_draft_layers - 1
-        return -1
-
     # Resolve the confidence head as one module so weight and bias always come
     # from the same stage. Prefer the canonical stage among weight-bearing
     # stages (or among all confidence keys when there is no weight), otherwise
@@ -583,14 +637,9 @@ def load_released_draft(
     for mapped, keys in by_target.items():
         if len(keys) == 1:
             continue
-        canonical = _canonical_stage(mapped)
         ranked = sorted(
             keys,
-            key=lambda k: (
-                0 if stage_of_released_key(k) == canonical else 1,
-                stage_of_released_key(k),
-                k,
-            ),
+            key=lambda k: single_instance_key_rank(k, mapped, n_draft_layers),
         )
         for dropped in ranked[1:]:
             del all_results[dropped]

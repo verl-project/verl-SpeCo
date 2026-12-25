@@ -35,6 +35,7 @@ from verl_speco.models.dsv4_dspark.weights import (
     map_released_key,
     scan_released_index_shards,
     select_confidence_head_stage,
+    select_single_instance_key,
     stage_of_released_key,
 )
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
@@ -215,7 +216,10 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             return super()._load_draft_state_dict(model_path)
         key_to_shard, drafter_shards, index_paths = scanned
 
-        if not key_to_shard:
+        if not any(key.startswith("mtp.") for key in key_to_shard):
+            # A non-mtp checkpoint may still index a top-level embed alias
+            # (``embed_tokens.weight``); that alone must not bypass the base
+            # loader and starve it down to one embedding shard.
             if len(index_paths) == 1:
                 # Single index without drafter keys: defer to the base loader so
                 # non-mtp checkpoints keep working; build_model then falls back to
@@ -231,7 +235,11 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             shard_name = os.path.normpath(shard_file)
             loaded = self._load_state_file(os.path.join(model_path, shard_file))
             for key, tensor in loaded.items():
-                if is_released_drafter_key(key) and key_to_shard.get(key) != shard_name:
+                if not is_released_drafter_key(key):
+                    # A combined shard may also hold target-model tensors; this
+                    # method is explicitly drafter-only.
+                    continue
+                if key_to_shard.get(key) != shard_name:
                     # Index-assigned drafter tensors are authoritative only from
                     # their assigned shard; ignore shadowed duplicates elsewhere.
                     continue
@@ -304,19 +312,27 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
         state = dict(normalized_state) if normalized_state else {}
         n_draft_layers = int(getattr(drafter_config, "num_hidden_layers", 3))
         selected_stage = select_confidence_head_stage(state, n_draft_layers)
-        if selected_stage is not None:
-            for key in list(state):
-                mapped = map_released_key(key, n_draft_layers)
-                if (
-                    mapped is not None
-                    and mapped.startswith("confidence_head.")
-                    and stage_of_released_key(key) != selected_stage
-                ):
-                    del state[key]
+        confidence_suffixes = (
+            "confidence_head.proj.weight",
+            "confidence_head.proj.bias",
+        )
+        # Drop released confidence keys that cannot be mapped (for example an
+        # out-of-range ``mtp.2`` stage) or that belong to a non-selected stage.
+        for key in list(state):
+            if not key.startswith("mtp."):
+                continue
+            if not any(key.endswith(suffix) for suffix in confidence_suffixes):
+                continue
+            mapped = map_released_key(key, n_draft_layers)
+            if (
+                mapped not in confidence_suffixes
+                or stage_of_released_key(key) != selected_stage
+            ):
+                del state[key]
         for key, value in list(state.items()):
-            for suffix in ("confidence_head.proj.weight", "confidence_head.proj.bias"):
-                if key.endswith(suffix) and suffix not in state:
-                    state[suffix] = value
+            mapped = map_released_key(key, n_draft_layers)
+            if mapped in confidence_suffixes and mapped not in state:
+                state[mapped] = value
         # The released DSV4 DSpark confidence head carries only the weight (no
         # bias key). The shared resolver requires both to recognise the head, so
         # synthesize a zero bias here; ``load_released_draft`` then zeroes the
@@ -353,6 +369,44 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             drafter_config.mask_token_id = int(mask_token_id_cfg)
         target_layer_ids_cfg = training_cfg.get("dsv4_dspark_target_layer_ids", None)
         checkpoint_layer_ids = getattr(drafter_config, "target_layer_ids", None)
+        # The marker is consumed here and removed so it cannot leak into
+        # serialized config exports.
+        target_layer_ids_from_training = drafter_config.__dict__.pop(
+            "_target_layer_ids_from_training", False
+        )
+        if checkpoint_layer_ids is not None:
+            checkpoint_layer_ids = [int(layer_id) for layer_id in checkpoint_layer_ids]
+        # Legacy checkpoints may store output-index aux IDs (== target depth)
+        # instead of decoder IDs. Migrate a strictly valid legacy selection
+        # before comparing it with the training override, so an equivalent
+        # checkpoint does not emit a spurious override warning. Never rewrite
+        # target_layer_ids that came from training/fallback config: those must
+        # be validated strictly by the model config gate.
+        if checkpoint_layer_ids and not target_layer_ids_from_training:
+            target_text_config = getattr(
+                target_hf_config, "text_config", target_hf_config
+            )
+            target_depth = getattr(
+                target_text_config,
+                "num_hidden_layers",
+                getattr(drafter_config, "target_num_hidden_layers", None),
+            )
+            if target_depth is not None:
+                target_depth = int(target_depth)
+                if all(
+                    1 <= layer_id <= target_depth for layer_id in checkpoint_layer_ids
+                ) and any(
+                    layer_id == target_depth for layer_id in checkpoint_layer_ids
+                ):
+                    migrated = [layer_id - 1 for layer_id in checkpoint_layer_ids]
+                    logger.warning(
+                        "DSV4 DSpark: migrating legacy output-index "
+                        "target_layer_ids=%s -> decoder IDs=%s.",
+                        list(checkpoint_layer_ids),
+                        migrated,
+                    )
+                    drafter_config.target_layer_ids = migrated
+                    checkpoint_layer_ids = migrated
         if target_layer_ids_cfg is not None and checkpoint_layer_ids is None:
             # Only fill in the default selection when the checkpoint config does
             # not already carry one; a checkpoint's own selection wins.
@@ -375,36 +429,6 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 list(checkpoint_layer_ids),
                 list(target_layer_ids_cfg),
             )
-        # Legacy checkpoints may store output-index aux IDs (== target depth)
-        # instead of decoder IDs. DFlash validates target_layer_ids as decoder
-        # indices, so migrate that legacy spelling before building the model
-        # instead of crashing on a checkpoint vLLM itself accepts. Never apply
-        # this rewrite to user-provided training config IDs: those must be
-        # validated strictly by the model config gate.
-        if checkpoint_layer_ids:
-            target_text_config = getattr(
-                target_hf_config, "text_config", target_hf_config
-            )
-            target_depth = getattr(
-                target_text_config,
-                "num_hidden_layers",
-                getattr(drafter_config, "target_num_hidden_layers", None),
-            )
-            if target_depth is not None:
-                target_depth = int(target_depth)
-                migrated = [int(layer_id) for layer_id in checkpoint_layer_ids]
-                if any(1 <= layer_id <= target_depth for layer_id in migrated) and any(
-                    layer_id >= target_depth for layer_id in migrated
-                ):
-                    if all(layer_id >= 1 for layer_id in migrated):
-                        migrated = [layer_id - 1 for layer_id in migrated]
-                        logger.warning(
-                            "DSV4 DSpark: migrating legacy output-index "
-                            "target_layer_ids=%s -> decoder IDs=%s.",
-                            list(checkpoint_layer_ids),
-                            migrated,
-                        )
-                        drafter_config.target_layer_ids = migrated
         if (
             training_cfg.get("dsv4_dspark_num_target_layers", None) is not None
             and getattr(drafter_config, "num_context_layers", None) is None
@@ -413,8 +437,9 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 training_cfg["dsv4_dspark_num_target_layers"]
             )
         if normalized_state:
-            fc_key = next(
-                (k for k in normalized_state if k.endswith("main_proj.weight")), None
+            n_draft_layers = int(getattr(drafter_config, "num_hidden_layers", 3))
+            fc_key = select_single_instance_key(
+                normalized_state, "fc.weight", n_draft_layers
             )
             if fc_key and fc_key in normalized_state:
                 fc_w = normalized_state[fc_key]
@@ -495,7 +520,7 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             target_layer_ids = build_target_layer_ids(
                 num_context_layers, target_num_hidden_layers
             )
-        return DSV4DSparkConfig(
+        config = DSV4DSparkConfig(
             hidden_size=hidden_size,
             intermediate_size=int(
                 getattr(target_text_config, "intermediate_size", hidden_size * 4)
@@ -595,6 +620,10 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             ),
             dsv4_hc_eps=float(training_cfg.get("dsv4_dspark_backbone_hc_eps", 1e-6)),
         )
+        # This selection was already validated/normalized as decoder IDs; the
+        # legacy checkpoint migration must not rewrite it again.
+        config._target_layer_ids_from_training = True
+        return config
 
     def build_model(self):
         target_model_path = self.config.model.path
