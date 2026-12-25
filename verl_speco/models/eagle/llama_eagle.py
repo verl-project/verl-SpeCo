@@ -1661,18 +1661,35 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
             position_ids = position_ids.unsqueeze(0)
 
         # make attention mask
-        if attention_mask is None:
-            attention_mask = torch.ones(
-                (batch_size, seq_length), dtype=torch.bool, device=hidden_states.device
-            )
         attention_mask_is_causal_only = None
         if self.attention_backend == "fa":
-            attention_mask_is_causal_only = bool((attention_mask == 1).all().item())
+            attention_mask_is_causal_only = attention_mask is None or bool(
+                (attention_mask == 1).all().item()
+            )
+        elif (
+            self.attention_backend == "sdpa"
+            and ttt_length == 1
+            and past_key_value is None
+        ):
+            # Only skip a 2D padding mask when all positions are visible.
+            # Avoid reading tensor values while compiling or tracing a graph.
+            attention_mask_is_causal_only = attention_mask is None or (
+                attention_mask.shape == (batch_size, seq_length)
+                and not torch.compiler.is_compiling()
+                and not torch.jit.is_tracing()
+                and bool((attention_mask == 1).all().item())
+            )
         if attention_mask_is_causal_only is True:
-            # FlashAttention uses causal=True directly and ignores attention_mask;
-            # skip the O(B*S^2) dense mask allocation on the pure-causal path.
+            # FlashAttention and single-step SDPA handle causality internally.
+            # An explicit dense mask can prevent dispatch to a fused kernel.
             attention_mask = None
         else:
+            if attention_mask is None:
+                attention_mask = torch.ones(
+                    (batch_size, seq_length),
+                    dtype=torch.bool,
+                    device=hidden_states.device,
+                )
             attention_mask = prepare_decoder_attention_mask(
                 attention_mask, (batch_size, seq_length), hidden_states, 0
             )
