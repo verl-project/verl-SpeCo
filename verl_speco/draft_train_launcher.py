@@ -29,6 +29,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
+from verl_speco.config import validate_dspine_source
+
 
 _NPROC_KEYS = (
     "speco.draft_training.nproc_per_node",
@@ -178,8 +180,15 @@ def normalize_training_args(
 
 def validate_feature_store_launch_config(overrides: list[str]) -> None:
     """The torchrun entrypoint accepts complete offline features only."""
-    store_type = (
-        str(_find_override(overrides, (_FEATURE_STORE_TYPE_KEY,)) or "").strip().lower()
+
+    def value(key: str) -> str:
+        return (_find_override(overrides, (key,)) or "").strip().strip("\"'")
+
+    store_type = value(_FEATURE_STORE_TYPE_KEY).lower()
+    validate_dspine_source(
+        value("actor_rollout_ref.rollout.drafter.speculative_algorithm"),
+        streaming=store_type in {"tq", "ray_reference"},
+        data_source=value("speco.draft_training.data_source"),
     )
     if store_type in {"tq", "ray_reference"}:
         raise ValueError(
