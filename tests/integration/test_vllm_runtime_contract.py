@@ -268,16 +268,22 @@ def test_vllm_server_restores_idle_event_config_from_server_config(monkeypatch) 
     assert _rollout_idle_event_bus_name(resolved) == "bubble-bus"
 
 
+@pytest.mark.parametrize("feedback", [
+    {"drafter_opd": {"enable": True, "capture_verify_trace": True}},
+    {"specopd": {"enable": True, "anchor_count": None}},
+    {"rollout_feedback": {"mode": "opd", "capture": True}},
+    {"rollout_feedback": {"mode": "specopd", "specopd": {"anchor_count": "auto"}}},
+])
 @pytest.mark.parametrize("has_server_config", [False, True])
 def test_vllm_server_restores_sync_opd_config_without_idle_bus(
-    monkeypatch, has_server_config
+    monkeypatch, has_server_config, feedback
 ):
     monkeypatch.delenv(vllm_runtime.SPECO_DRAFTER_CONFIG_ENV, raising=False)
     monkeypatch.delenv("VERL_SPECO_SGLANG_DRAFTER_CONFIG", raising=False)
     runtime_config = _drafter(
         training={
             "scheduler": {"execution": {"strategy": "sync"}},
-            "drafter_opd": {"enable": True, "capture_verify_trace": True},
+            **feedback,
         }
     )
     server_config = (

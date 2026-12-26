@@ -64,6 +64,7 @@ from verl_speco.integration.oldlogprob_layer_ids import (
 )
 
 from verl_speco.integration.verify_trace import TRACE_KEY
+from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -924,11 +925,10 @@ class DrafterBaseTrainer:
             self.training_group_world_size > 1
             and self.ulysses_sequence_parallel_size > 1
         )
-        if self.use_ulysses_sp and training_cfg.get("drafter_opd", {}).get(
-            "enable", False
-        ):
+        feedback = resolve_rollout_feedback_config(training_cfg)
+        if self.use_ulysses_sp and feedback.uses_verify_trace:
             raise ValueError(
-                "Draft-OPD does not support Ulysses sequence parallelism > 1"
+                f"{feedback.label} does not support Ulysses sequence parallelism > 1"
             )
         setattr(self.backend, "use_ulysses_sp", self.use_ulysses_sp)
         self.use_native_dp_sp = (
@@ -7592,13 +7592,11 @@ class DrafterBaseTrainer:
         from verl_speco.integration.verify_trace import TRACE_KEY, trace_staleness
 
         from verl_speco.trainer.speco_ray_trainer import _get_nested
+        from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
 
         target = max(0, int(self.current_rl_step) - 1)
-        opd = (
-            _get_nested(
-                self.config, ("rollout", "drafter", "training", "drafter_opd"), {}
-            )
-            or {}
+        feedback = resolve_rollout_feedback_config(
+            _get_nested(self.config, ("rollout", "drafter", "training"), {})
         )
         eligible = []
         counts = (
@@ -7637,9 +7635,10 @@ class DrafterBaseTrainer:
                     f"Draft-OPD replay trace invalid at step={self.current_rl_step}, "
                     f"request_id={item.get('request_id', item.get('_speco_vllm_request_id'))}: {exc}"
                 ) from exc
-            if policy_lag <= opd.get(
-                "max_policy_staleness", 0
-            ) and drafter_lag <= opd.get("max_drafter_staleness", 0):
+            if (
+                policy_lag <= feedback.max_policy_staleness
+                and drafter_lag <= feedback.max_drafter_staleness
+            ):
                 eligible.append(item)
                 count("replay_eligible")
             else:
