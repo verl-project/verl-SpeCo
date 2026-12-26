@@ -274,9 +274,8 @@ def test_online_eagle3_checks_final_norm_config(
     (other / "config.json").write_text(json.dumps({field: enabled}), encoding="utf-8")
     assert configure() == str(other)
     if field == "norm_output" and enabled:
-        from transformers import LlamaConfig
-
-        eps = LlamaConfig().rms_norm_eps
+        # Exercise the config-only entry points even in the lightweight CI job.
+        eps = 1e-6
         for value in (eps, eps * 10):
             (other / "config.json").write_text(json.dumps({field: enabled, "rms_norm_eps": value}), encoding="utf-8")
             if value == eps:

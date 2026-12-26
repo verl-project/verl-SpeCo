@@ -96,7 +96,7 @@ def _online_eagle3_norms(config: dict) -> dict[str, bool]:
 
 def eagle3_target_layer_ids(value) -> list[int]:
     """Keep FC input order and reject lossy conversions such as int(True)."""
-    error = "EAGLE3 target_layer_ids must contain integers"
+    error = "EAGLE3 target_layer_ids must contain integer layer IDs"
     if isinstance(value, str):
         raw = value.strip()
         if raw.startswith("["):
@@ -152,10 +152,9 @@ def _projection_layout(
         raise ValueError("EAGLE3 eagle_config must be an object")
     count = config.get("num_aux_hidden_states")
     if count is None and training:
-        # The trainer also accepts legacy top-level layer IDs.
-        from .eagle.llama_eagle import resolve_eagle3_num_aux_hidden_states
-
-        count = resolve_eagle3_num_aux_hidden_states(config)
+        # Read legacy trainer aliases without importing the torch model.
+        ids = eagle3_checkpoint_layer_ids(config)
+        count = len(ids) if ids else 3
     elif count is None:
         ids = (eagle or {}).get("eagle_aux_hidden_state_layer_ids")
         if ids is not None and not isinstance(ids, list):
@@ -346,16 +345,15 @@ def validate_online_eagle3_norm(
                     "Remove the model override or use a matching draft checkpoint."
                 )
         # Epsilon is not a tensor: publishing weights never synchronizes it.
-        if source.get("rms_norm_eps") != config.get("rms_norm_eps"):
-            from transformers import LlamaConfig
-
-            default_eps = LlamaConfig().rms_norm_eps
-            if source.get("rms_norm_eps", default_eps) != config.get(
-                "rms_norm_eps", default_eps
-            ):
-                raise ValueError(
-                    "Online EAGLE3 requires matching rms_norm_eps in the draft and rollout checkpoints."
-                )
+        # LlamaConfig default for EAGLE3. Config validation also runs without
+        # Transformers, before any model is constructed.
+        default_eps = 1e-6
+        if source.get("rms_norm_eps", default_eps) != config.get(
+            "rms_norm_eps", default_eps
+        ):
+            raise ValueError(
+                "Online EAGLE3 requires matching rms_norm_eps in the draft and rollout checkpoints."
+            )
     # Equal flattened widths need not imply the same auxiliary grouping.
     if check_projection and (
         _projection_layout(source, training=True) != (count, width)

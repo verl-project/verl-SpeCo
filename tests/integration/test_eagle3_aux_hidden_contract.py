@@ -467,6 +467,30 @@ def test_qwen3_eagle3_config_alias_preserves_five_target_layers(tmp_path) -> Non
     assert loaded.num_aux_hidden_states == 5
 
 
+def test_eagle3_config_only_validation_matches_model_defaults(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.auto import AutoDraftModelConfig
+    from verl_speco.models.draft_norm import validate_online_eagle3_norm
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    original, rollout = tmp_path / "original", tmp_path / "rollout"
+    original.mkdir()
+    rollout.mkdir()
+    config = _minimal_eagle3_config(target_layer_ids=[1, 4])
+    del config["rms_norm_eps"]
+    path = original / "config.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    model = LlamaForCausalLMEagle3(AutoDraftModelConfig.from_file(str(path)))
+    exported = dict(config, rms_norm_eps=model.config.rms_norm_eps,
+                    num_aux_hidden_states=model.fc.in_features // config["target_hidden_size"],
+                    eagle_config={"eagle_aux_hidden_state_layer_ids": [1, 4]})
+    (rollout / "config.json").write_text(json.dumps(exported), encoding="utf-8")
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "0.22.0")
+    drafter = dict(model_path=str(original), enable_drafter_training=True)
+    validate_online_eagle3_norm(drafter, "vllm", str(rollout))
+
+
 def test_eagle3_model_uses_dynamic_aux_hidden_count() -> None:
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")
