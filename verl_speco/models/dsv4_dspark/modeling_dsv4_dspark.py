@@ -37,15 +37,11 @@ class DSV4DSparkDraftModel(DSparkDraftModel):
     def __init__(self, config: DSV4DSparkConfig) -> None:
         bb = _BackboneConfig(config)
         # The parent builds a DFlash decoder stack sized by ``num_hidden_layers``;
-        # the DSV4 backbone replaces it entirely. Zero the depth only for the
-        # parent call so we never materialize the unused DFlash layers, then
-        # restore it (the backbone modules read ``num_hidden_layers`` too).
+        # the DSV4 backbone replaces it entirely, so pass a private depth of 0
+        # instead of zeroing the shared config object (the backbone modules read
+        # ``num_hidden_layers`` too, and the model depth is restored below).
         draft_depth = int(config.num_hidden_layers)
-        try:
-            config.num_hidden_layers = 0
-            super().__init__(config)
-        finally:
-            config.num_hidden_layers = draft_depth
+        super().__init__(config, _stack_depth=0)
         # Restore the parent's depth attribute: the zero-depth ``super().__init__``
         # above left ``self.num_layers`` at 0, but the model depth is ``draft_depth``
         # (self-describing attribute, not to be confused with ``config``).
@@ -90,7 +86,7 @@ class DSV4DSparkDraftModel(DSparkDraftModel):
                 bb.rope_factor,
                 bb.beta_fast,
                 bb.beta_slow,
-                device=self.freqs_cis.device.type,
+                device=self.freqs_cis.device,
             )
         ).contiguous()
 

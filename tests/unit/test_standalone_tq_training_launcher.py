@@ -576,6 +576,40 @@ def test_target_final_layer_id_uses_local_model_config(tmp_path) -> None:
     assert _target_final_layer_id(str(tmp_path), (2, 10, 20)) == 48
 
 
+def test_target_final_layer_id_dsv4_requires_model_config() -> None:
+    with pytest.raises(ValueError, match="DSV4_DSPARK"):
+        _target_final_layer_id(
+            "Qwen/Qwen3-8B", (37, 38, 39), algorithm="DSV4_DSPARK"
+        )
+    assert _target_final_layer_id("Qwen/Qwen3-8B", (2, 10, 20)) == 23
+    assert (
+        _target_final_layer_id("Qwen/Qwen3-8B", (2, 10, 20), algorithm="DSPARK")
+        == 23
+    )
+
+
+def test_target_final_layer_id_dsv4_local_config_valid_and_broken(tmp_path) -> None:
+    valid = tmp_path / "valid"
+    valid.mkdir()
+    (valid / "config.json").write_text(
+        json.dumps({"num_hidden_layers": 40}), encoding="utf-8"
+    )
+    assert _target_final_layer_id(str(valid), (37, 38, 39), algorithm="DSV4_DSPARK") == 40
+
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "config.json").write_text(
+        json.dumps({"text_config": {"num_hidden_layers": 0}}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="DSV4_DSPARK"):
+        _target_final_layer_id(str(broken), (37, 38, 39), algorithm="DSV4_DSPARK")
+
+    missing = tmp_path / "missing"
+    missing.mkdir()
+    with pytest.raises(ValueError, match="DSV4_DSPARK"):
+        _target_final_layer_id(str(missing), (37, 38, 39), algorithm="DSV4_DSPARK")
+
+
 def test_vllm_capture_layer_ids_appends_missing_final_output() -> None:
     assert _vllm_capture_layer_ids((1, 9, 17, 25, 33), 36) == [
         1,
