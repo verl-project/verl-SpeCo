@@ -467,13 +467,8 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
     ):
         training_cfg = self.config.rollout.drafter.training
         source_cfg = getattr(drafter_config, "_source_checkpoint_config", None) or {}
-        # Nested released configs keep draft fields under ``text_config``; look
-        # there too so the checkpoint's noise token is recognised and the
-        # training default does not silently override it.
-        source_text_cfg = source_cfg.get("text_config")
-        source_text_cfg = source_text_cfg if isinstance(source_text_cfg, dict) else {}
         checkpoint_provides_mask = any(
-            source_cfg.get(key) is not None or source_text_cfg.get(key) is not None
+            source_cfg.get(key) is not None
             for key in (
                 "mask_token_id",
                 "dspark_noise_token_id",

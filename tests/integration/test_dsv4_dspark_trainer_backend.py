@@ -141,7 +141,7 @@ def test_dsv4_released_config_strips_target_fields_and_applies_backbone_defaults
         "dspark_target_layer_ids": [6, 7],
         "dspark_noise_token_id": 127,
         "layer_types": ["sliding_attention", "full_attention"] * 4,
-        "sliding_window": 128,
+        "sliding_window": 2048,
         "rope_theta": 10000,
         "rope_scaling": {
             "type": "yarn",
@@ -333,20 +333,6 @@ def test_dsv4_normalize_config_fills_target_layer_ids_from_training_default(capl
 
     normalized = backend._normalize_dflash_config(config, _target_hf_config(), None, "")
     assert normalized.target_layer_ids == [5, 6]
-
-
-def test_dsv4_normalize_respects_nested_checkpoint_noise_token():
-    training_cfg = _fallback_training_cfg()
-    training_cfg["dsv4_dspark_mask_token_id"] = 999
-    backend = _backend(training_cfg)
-    config = _tiny_dsv4_config(mask_token_id=127)
-    config._source_checkpoint_config = {
-        "text_config": {"dspark_noise_token_id": 128799}
-    }
-
-    normalized = backend._normalize_dflash_config(config, _target_hf_config(), None, "")
-
-    assert normalized.mask_token_id == 127
 
 
 def test_dsv4_normalize_does_not_rewrite_explicit_training_target_layer_ids():
