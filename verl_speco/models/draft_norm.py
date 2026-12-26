@@ -14,6 +14,7 @@
 """Shared draft normalization settings for training, rollout and resume."""
 
 import json
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from importlib import metadata
 from pathlib import Path
@@ -301,6 +302,12 @@ def validate_online_eagle3_norm(
     # must still contain a readable config. Remote IDs are resolved by the engine.
     exists = Path(model_path).exists()
     if not exists and not online:
+        warnings.warn(
+            f"Cannot verify EAGLE3 projection and normalization support for {engine} "
+            "without a local draft config. Use a local snapshot to check engine "
+            "compatibility before rollout.",
+            stacklevel=2,
+        )
         return
     new_draft = not exists and original == model_path
     if new_draft:
@@ -322,6 +329,8 @@ def validate_online_eagle3_norm(
     use_aux = (config.get("eagle_config") or {}).get("use_aux_hidden_state", True)
     if not isinstance(use_aux, bool):
         raise ValueError("EAGLE3 use_aux_hidden_state must be a boolean")
+    # Co-training publishes the FC even with output-only normalization.
+    # During inference alone, normalizing the recurrent state needs no input FC.
     check_projection = online or before_fc or flags["fc_norm"]
     if check_projection and not use_aux:
         raise ValueError("EAGLE3 projection requires use_aux_hidden_state=true.")
@@ -347,8 +356,7 @@ def validate_online_eagle3_norm(
                 raise ValueError(
                     "Online EAGLE3 requires matching rms_norm_eps in the draft and rollout checkpoints."
                 )
-    # Even output-only normalization publishes the FC. Equal flattened
-    # widths alone do not imply the same grouping of auxiliary features.
+    # Equal flattened widths need not imply the same auxiliary grouping.
     if check_projection and (
         _projection_layout(source, training=True) != (count, width)
         or source.get("hidden_size") != config.get("hidden_size")

@@ -183,8 +183,10 @@ requires auxiliary features. During online co-training, the trainer always
 publishes the projection. Keep the EAGLE3 method, auxiliary features, layer
 count, per-layer width, output width and `rms_norm_eps` aligned even for
 output-only norms. Weight updates do not synchronize those settings.
-Rollout-only and `collect_only` still require engine support for the final
-checkpoint, but do not publish training weights.
+Without online weight updates (rollout-only, offline or `collect_only`),
+`norm_output` alone can run with `use_aux_hidden_state=false`. It normalizes
+the recurrent state independently of the input projection. Engine support
+is still required, and enabled auxiliary inputs must match the layer count.
 Older vLLM and SGLang expect exactly three auxiliary layers at the FC input.
 With two layers, for example, the checkpoint supplies twice the target
 hidden size but the engine expects three times that size. SGLang
@@ -208,7 +210,20 @@ SpeCo checks projection and normalization requirements against the final local d
 or use the stable 0.23.0 pair or later for both features. Version floors
 do not guarantee that every core and plugin combination works together.
 
-A new draft built from the target can set its own normalization flags.
+A new draft built from the target uses its own normalization flags and
+layer selection. Only a draft loaded from `model_path` supplies a saved
+layout. A previous run's `checkpoint_path` cannot override a new draft.
+
+EAGLE3 `vllm_file` replay uses output indices even when actor capture uses
+forward hooks. Output 0 is the embedding. In file-only replay the last
+residual can serve as a raw auxiliary input and, after the target final
+norm, as the teacher. When also collecting old-logprob features, avoid the
+last auxiliary output because the two sources normalize it differently.
+Match the server's capture order to the requested layers, appending the
+final residual only if it is not already selected. Replay rejects missing
+or extra layers and ignores older EAGLE3 cache entries. An unnamed payload
+cannot reveal a different selection with the same number of layers.
+
 For old-logprob collection, set `training.eagle3_target_layer_ids` in the
 order expected by the draft projection. For example, `[1, 4]` selects those
 two hidden states followed by the final target state for the teacher.
@@ -225,8 +240,10 @@ normalized output. Store IDs as a JSON array of integers in the rollout
 checkpoint. Without explicit IDs, the engines collect three layers.
 A single auxiliary layer in such a draft also triggers the SGLang width
 restriction above. An existing draft must contain its active normalization
-weights. Standalone training defaults to offline and needs no rollout engine. For a remote model ID, use
-a local snapshot to enable the checkpoint checks before rollout.
+weights. Standalone training defaults to offline and needs no rollout engine.
+For a remote ID or missing path outside online co-training, SpeCo warns
+that it cannot verify the checkpoint or its engine requirements and leaves
+resolution to the engine. Use a local snapshot to enable these checks.
 
 For vLLM DFlash, the drafter checkpoint must use the DFlash draft model config
 expected by the runtime.

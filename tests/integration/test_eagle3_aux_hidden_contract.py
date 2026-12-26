@@ -862,6 +862,62 @@ def test_eagle3_capture_matches_raw_engine_input(tmp_path, engine):
             validate_online_eagle3_norm({**drafter, **outer}, engine, path)
 
 
+@pytest.mark.parametrize("path_kind", ["none", "blank", "missing", "empty"])
+def test_eagle3_scratch_ignores_secondary_checkpoint(tmp_path, path_kind):
+    from verl_speco.integration.oldlogprob_layer_ids import resolve_oldlogprob_aux_layer_ids as resolve
+
+    secondary = tmp_path / "old"
+    secondary.mkdir()
+    stale = {"eagle_config": {"eagle_aux_hidden_state_layer_ids": [7, 8, 9]}}
+    (secondary / "config.json").write_text(json.dumps(stale), encoding="utf-8")
+    paths = {"none": None, "blank": "", "missing": str(tmp_path / "new"), "empty": str(tmp_path)}
+    drafter = dict(speculative_algorithm="EAGLE3", model_path=paths[path_kind],
+                   checkpoint_path=str(secondary), training={})
+    for requested, expected in [([1, 4], [1, 4]), (None, [2, 6, 9]), ([1, 4, 7], [1, 4, 7])]:
+        drafter["training"]["eagle3_target_layer_ids"] = requested
+        assert resolve(drafter, target_num_hidden_layers=12, model_configs=[stale]) == expected
+
+
+def test_eagle3_secondary_cannot_replace_unreadable_draft(tmp_path):
+    from verl_speco.integration.oldlogprob_layer_ids import resolve_oldlogprob_aux_layer_ids as resolve
+
+    drafter = dict(speculative_algorithm="EAGLE3", model_path=str(tmp_path), checkpoint_path="old")
+    stale = {"target_hidden_layer_ids": [7, 8, 9]}
+    (tmp_path / "config.json").write_text("{", encoding="utf-8")
+    with pytest.raises(ValueError, match="config.json"):
+        resolve(drafter, target_num_hidden_layers=12, model_configs=[stale])
+    (tmp_path / "config.json").write_text('{"target_hidden_layer_ids": [1, 4]}', encoding="utf-8")
+    assert resolve(drafter, target_num_hidden_layers=12, model_configs=[stale]) == [1, 4]
+
+
+@pytest.mark.parametrize("engine,version", [("vllm", "0.22.0"), ("sglang", "0.5.12")])
+@pytest.mark.parametrize("mode", [None, "offline", "collect_only"])
+def test_eagle3_rollout_only_output_norm(tmp_path, monkeypatch, engine, version, mode):
+    from verl_speco.models.draft_norm import validate_online_eagle3_norm
+
+    monkeypatch.setattr("importlib.metadata.version", lambda name: version)
+    drafter = dict(enable_drafter_training=mode is not None, training={"mode": mode})
+    with pytest.warns(UserWarning, match="local snapshot"):
+        validate_online_eagle3_norm(drafter, engine, "org/remote-eagle3")
+    with pytest.warns(UserWarning, match="local snapshot"):
+        validate_online_eagle3_norm(drafter, engine, str(tmp_path / "missing"))
+
+    def validate(**layout):
+        config = {"norm_output": True, **layout}
+        (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        validate_online_eagle3_norm(drafter, engine, str(tmp_path))
+
+    validate(eagle_config={"use_aux_hidden_state": False})
+    with pytest.raises(ValueError, match="num_aux_hidden_states"):
+        validate(num_aux_hidden_states=2)
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "0.0.1")
+    with pytest.raises(ValueError, match="norm_output"):
+        validate(eagle_config={"use_aux_hidden_state": False})
+    drafter.update(enable_drafter_training=True, training={"mode": "online"}, model_path=str(tmp_path))
+    with pytest.raises(ValueError, match="use_aux_hidden_state"):
+        validate(eagle_config={"use_aux_hidden_state": False})
+
+
 def test_eagle3_capture_respects_saved_layers_and_rejects_scratch_conflicts(tmp_path):
     from verl_speco.integration.oldlogprob_layer_ids import resolve_oldlogprob_aux_layer_ids as resolve
 

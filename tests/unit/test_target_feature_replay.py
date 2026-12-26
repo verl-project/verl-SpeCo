@@ -414,6 +414,62 @@ def test_final_norm_loader_requires_checkpoint_weight(tmp_path):
         load_vllm_final_norm(str(tmp_path), dtype=torch.float32)
 
 
+@pytest.mark.parametrize(
+    "layers, paired",
+    [([0, 4], False), ([0, 12], False), ([0, 4, 12], False), ([0, 12], True), ([0, 13], False)],
+)
+def test_eagle3_file_replay_uses_output_indices(tmp_path, monkeypatch, layers, paired):
+    from omegaconf import OmegaConf
+    from transformers import LlamaConfig
+
+    LlamaConfig(num_hidden_layers=12, hidden_size=8, num_attention_heads=2).save_pretrained(tmp_path)
+    norm = torch.nn.RMSNorm(8)
+    monkeypatch.setattr(
+        "verl_speco.trainer.target_feature_replay.load_vllm_final_norm", lambda *a, **kw: norm
+    )
+    training = {
+        "target_feature_replay": {"backend": "vllm_file", "dtype": "float32"},
+        "old_logprob_hidden_capture_impl": "forward_hook",
+        "collect_hidden_states_from_old_logprob": paired,
+        "eagle3_target_layer_ids": layers,
+    }
+    drafter = {"speculative_algorithm": "EAGLE3", "training": training}
+    actor = {"model": {"path": str(tmp_path)}, "rollout": {"drafter": drafter}}
+    config = OmegaConf.create({"actor_rollout_ref": actor})
+
+    def build():
+        return TargetFeatureReplayer(config, rank=0, world_size=1, device=torch.device("cpu"))
+
+    if paired or max(layers) > 12:
+        with pytest.raises(ValueError, match="final norm" if paired else "target_layer_ids"):
+            build()
+        return
+    replay = build()
+    assert replay.target_layer_ids == layers
+    ids = torch.arange(4)
+    sample = DraftReplaySample(
+        input_ids=ids, loss_mask=torch.ones(4), attention_mask=torch.ones(4),
+        position_ids=ids, feature_positions=ids, draft_position_ids=ids + 1,
+    )
+    # Output 0 is the embedding. Reuse the raw final residual only when selected.
+    raw = torch.arange(4 * 4 * 8, dtype=torch.float32).reshape(4, 4, 8)
+
+    def convert(blocks):
+        return replay._feature_from_vllm_payload(
+            sample, {"token_ids": ids, "hidden_states": blocks}, prompt_ids=ids.tolist(), source="test"
+        )
+
+    # A stale server can return [0, 4, 7, 12]. Never take slot 7 for the teacher.
+    with pytest.raises(HiddenStateAlignmentError, match="EAGLE3"):
+        convert(raw)
+    expected = raw[:, [0, 1, 3] if 4 in layers else [0, 3]]
+    with pytest.raises(HiddenStateAlignmentError, match="EAGLE3"):
+        convert(expected[:, :-1])
+    feature = convert(expected)
+    torch.testing.assert_close(feature.hidden_states[:, :-8], expected[:, :len(layers)].flatten(1))
+    torch.testing.assert_close(feature.hidden_states[:, -8:], norm(raw[:, -1]))
+
+
 def test_vllm_replay_initializes_norm_and_invalidates_old_cache(tmp_path, monkeypatch):
     from omegaconf import OmegaConf
     import transformers

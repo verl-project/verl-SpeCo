@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 # Drafters that consume the DFlash aux context layers instead of the EAGLE
@@ -401,18 +402,17 @@ def _resolve_eagle3_capture(
     # SFT does not supply model_configs. A checkpoint owns its ordered
     # layer selection even when the scratch setting is still present.
     path = _get_nested(drafter_cfg, ("model_path",))
-    if path:
-        from pathlib import Path
+    saved = bool(path and (Path(path) / "config.json").is_file())
+    if _get_nested(drafter_cfg, ("checkpoint_path",)) and (
+        not saved or len(model_configs) == 1
+    ):
+        # Ray and replay skip unreadable configs. A single entry can be
+        # the secondary checkpoint, so use only the actual draft below.
+        model_configs = ()
+    if saved and not model_configs:
+        from verl_speco.models.draft_norm import _checkpoint_config
 
-        saved = (Path(path) / "config.json").is_file()
-        if not saved and _get_nested(drafter_cfg, ("checkpoint_path",)):
-            # Ray may have supplied only the secondary checkpoint.
-            # build_model uses model_path or constructs a new draft.
-            model_configs = ()
-        elif saved and not model_configs:
-            from verl_speco.models.draft_norm import _checkpoint_config
-
-            model_configs = (_checkpoint_config(path),)
+        model_configs = (_checkpoint_config(path),)
     from verl_speco.models.draft_norm import (
         eagle3_checkpoint_layer_ids,
         eagle3_target_layer_ids,
@@ -454,7 +454,7 @@ def _resolve_eagle3_capture(
     # Native SGLang uses decoder indices and checks slot availability separately.
     if native_sgl:
         return selected
-    # Only the full HF tuple exposes the embedding at output 0.
+    # Full HF outputs and vLLM file replay expose the embedding at output 0.
     impl = capture_impl or _get_nested(
         drafter_cfg, ("training", "old_logprob_hidden_capture_impl")
     )

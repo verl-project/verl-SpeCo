@@ -445,6 +445,7 @@ def feature_from_vllm_payload(
     normalize_final_hidden: bool = True,
     split_hidden_states: bool = False,
     validate_finite: bool = True,
+    require_exact_layers: bool = False,
     hidden_row_offset: int | None = None,
     hidden_row_positions: list[int] | None = None,
 ) -> DraftFeatureSample:
@@ -581,10 +582,13 @@ def feature_from_vllm_payload(
         1 if include_final and not final_reused_from_aux else 0
     )
     # The connector returns unnamed layers. An extra one could be mistaken
-    # for the final residual and silently change DSpine's teacher distribution.
-    if algorithm == "DSPINE" and hidden.size(1) != required_layers:
+    # for the final residual and silently change the teacher distribution.
+    if (algorithm == "DSPINE" or require_exact_layers) and hidden.size(
+        1
+    ) != required_layers:
+        name = "DSpine" if algorithm == "DSPINE" else algorithm
         raise HiddenStateAlignmentError(
-            f"DSpine capture returned {hidden.size(1)} layers, expected {required_layers}"
+            f"{name} capture returned {hidden.size(1)} layers, expected {required_layers}"
         )
     if int(hidden.size(1)) < required_layers:
         raise HiddenStateAlignmentError(
@@ -867,6 +871,9 @@ class TargetFeatureReplayer:
             self.drafter_cfg,
             target_num_hidden_layers=self.target_num_hidden_layers,
             model_configs=model_configs,
+            # File replay reads vLLM outputs, including the embedding at index 0.
+            capture_impl="output_hidden_states" if self.algorithm == "EAGLE3" else None,
+            rollout_engine="vllm",
         )
         if not layer_ids:
             raise RuntimeError(
@@ -1084,6 +1091,9 @@ class TargetFeatureReplayer:
             "use_logits": self.use_logits,
             "logits_topk": self.logits_topk,
         }
+        if self.algorithm == "EAGLE3":
+            # Older replay caches may have used an extra layer as the teacher.
+            contract["require_exact_layers"] = True
         if self.algorithm == "DSPINE" and self.target_model_cache_sha256 is not None:
             contract["target_model_cache_sha256"] = self.target_model_cache_sha256
         if self.backend == "vllm_file" and self.hidden_layout.endswith("_plus_last"):
@@ -1556,6 +1566,7 @@ class TargetFeatureReplayer:
                 ),
             ),
             final_norm=self.vllm_final_norm,
+            require_exact_layers=algorithm == "EAGLE3",
         )
 
     def metrics(self) -> dict[str, float]:
