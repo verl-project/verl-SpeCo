@@ -121,6 +121,71 @@ def test_dsv4_config_default_architecture():
     assert config.dsv4_hc_mult == 2
 
 
+def test_dsv4_released_config_strips_target_fields_and_applies_backbone_defaults():
+    released = {
+        "architectures": ["DeepseekV4ForCausalLM"],
+        "model_type": "deepseek_v4",
+        "hidden_size": 64,
+        "num_hidden_layers": 8,
+        "num_attention_heads": 4,
+        "head_dim": 16,
+        "qk_rope_head_dim": 8,
+        "q_lora_rank": 16,
+        "o_lora_rank": 16,
+        "o_groups": 2,
+        "rms_norm_eps": 1e-6,
+        "vocab_size": 128,
+        "moe_intermediate_size": 32,
+        "dspark_n_routed_experts": 4,
+        "dspark_num_experts_per_tok": 2,
+        "dspark_target_layer_ids": [6, 7],
+        "dspark_noise_token_id": 127,
+        "layer_types": ["sliding_attention", "full_attention"] * 4,
+        "sliding_window": 128,
+        "rope_theta": 10000,
+        "rope_scaling": {
+            "type": "yarn",
+            "factor": 16,
+            "original_max_position_embeddings": 65536,
+            "beta_fast": 32,
+            "beta_slow": 1,
+        },
+        "scoring_func": "softmax",
+        "routed_scaling_factor": 1.5,
+        "swiglu_limit": 10.0,
+    }
+
+    config = DSV4DSparkConfig.from_dsv4_dspark_dict(released)
+
+    assert config.architectures == ["DSV4DSparkDraftModel"]
+    assert getattr(config, "layer_types", None) is None
+    assert getattr(config, "rope_scaling", None) is None
+    assert config.dsv4_num_heads == 4
+    assert config.dsv4_head_dim == 16
+    assert config.dsv4_rope_head_dim == 8
+    assert config.dsv4_q_lora_rank == 16
+    assert config.dsv4_o_lora_rank == 16
+    assert config.dsv4_o_groups == 2
+    assert config.dsv4_n_routed_experts == 4
+    assert config.dsv4_n_activated_experts == 2
+    assert config.dsv4_moe_inter_dim == 32
+    assert config.dsv4_original_seq_len == 65536
+    assert config.dsv4_beta_fast == 32
+    assert config.dsv4_beta_slow == 1
+    assert config.dsv4_score_func == "softmax"
+    assert config.target_layer_ids == [6, 7]
+    assert config.use_sliding_window is False
+
+
+def test_dsv4_model_construction_preserves_config_depth():
+    config = _tiny_dsv4_config()
+    model = DSV4DSparkDraftModel(config)
+
+    assert config.num_hidden_layers == 2
+    assert model.num_layers == 2
+    assert model.config.num_hidden_layers == 2
+
+
 def test_dsv4_config_pretrained_roundtrip(tmp_path):
     source = _tiny_dsv4_config().to_dict()
     source.update(
@@ -270,17 +335,40 @@ def test_dsv4_normalize_config_fills_target_layer_ids_from_training_default(capl
     assert normalized.target_layer_ids == [5, 6]
 
 
+def test_dsv4_normalize_respects_nested_checkpoint_noise_token():
+    training_cfg = _fallback_training_cfg()
+    training_cfg["dsv4_dspark_mask_token_id"] = 999
+    backend = _backend(training_cfg)
+    config = _tiny_dsv4_config(mask_token_id=127)
+    config._source_checkpoint_config = {
+        "text_config": {"dspark_noise_token_id": 128799}
+    }
+
+    normalized = backend._normalize_dflash_config(config, _target_hf_config(), None, "")
+
+    assert normalized.mask_token_id == 127
+
+
 def test_dsv4_normalize_does_not_rewrite_explicit_training_target_layer_ids():
+    training_cfg = _fallback_training_cfg()
+    training_cfg["dsv4_dspark_target_layer_ids"] = [6, 7]
+    backend = _backend(training_cfg)
+    config = _tiny_dsv4_config()
+    config.target_layer_ids = None
+
+    normalized = backend._normalize_dflash_config(config, _target_hf_config(), None, "")
+    assert normalized.target_layer_ids == [6, 7]
+
+
+def test_dsv4_normalize_rejects_out_of_range_training_default():
     training_cfg = _fallback_training_cfg()
     training_cfg["dsv4_dspark_target_layer_ids"] = [6, 8]
     backend = _backend(training_cfg)
     config = _tiny_dsv4_config()
     config.target_layer_ids = None
 
-    normalized = backend._normalize_dflash_config(config, _target_hf_config(), None, "")
-    assert normalized.target_layer_ids == [6, 8]
-    with pytest.raises(ValueError, match="target_layer_ids must be decoder IDs"):
-        DSV4DSparkDraftModel(normalized)
+    with pytest.raises(ValueError, match="training default.*out of range"):
+        backend._normalize_dflash_config(config, _target_hf_config(), None, "")
 
 
 @pytest.mark.parametrize(
@@ -360,15 +448,31 @@ def test_dsv4_normalize_migrates_checkpoint_before_override_warning(caplog):
 
 def test_dsv4_fallback_training_target_layer_ids_are_not_migrated():
     training_cfg = _fallback_training_cfg()
-    training_cfg["dsv4_dspark_target_layer_ids"] = [6, 8]
+    training_cfg["dsv4_dspark_target_layer_ids"] = [6, 7]
     backend = _backend(training_cfg)
     config = backend._build_fallback_config(_target_hf_config())
 
     normalized = backend._normalize_dflash_config(config, _target_hf_config(), None, "")
 
-    assert normalized.target_layer_ids == [6, 8]
-    with pytest.raises(ValueError, match="target_layer_ids must be decoder IDs"):
-        DSV4DSparkDraftModel(normalized)
+    assert normalized.target_layer_ids == [6, 7]
+
+
+def test_dsv4_fallback_rejects_out_of_range_target_layer_ids():
+    training_cfg = _fallback_training_cfg()
+    training_cfg["dsv4_dspark_target_layer_ids"] = [6, 8]
+    backend = _backend(training_cfg)
+
+    with pytest.raises(ValueError, match="out of range"):
+        backend._build_fallback_config(_target_hf_config())
+
+
+def test_dsv4_fallback_default_uses_last_target_layers():
+    training_cfg = _fallback_training_cfg()
+    backend = _backend(training_cfg)
+
+    config = backend._build_fallback_config(_target_hf_config())
+
+    assert config.target_layer_ids == [6, 7]
 
 
 def test_dsv4_confidence_topology_reads_dsv4_keys():

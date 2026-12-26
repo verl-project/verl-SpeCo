@@ -52,6 +52,39 @@ def resolve_norm_topk_prob(value: object) -> bool:
     )
 
 
+def _apply_backbone_defaults(internal_config: dict) -> None:
+    """Populate the ``dsv4_*`` backbone fields from a released config.
+
+    Only fills keys that are not already set, so an explicit training override
+    (or a future checkpoint that records ``dsv4_*`` directly) still wins. A
+    released package whose draft-section values differ from the constructor
+    defaults must be honored here instead of surfacing later as a weight-load
+    shape mismatch.
+    """
+    rope_scaling = internal_config.get("rope_scaling") or {}
+    mapping = {
+        "dsv4_num_heads": internal_config.get("num_attention_heads"),
+        "dsv4_head_dim": internal_config.get("head_dim"),
+        "dsv4_rope_head_dim": internal_config.get("qk_rope_head_dim"),
+        "dsv4_q_lora_rank": internal_config.get("q_lora_rank"),
+        "dsv4_o_lora_rank": internal_config.get("o_lora_rank"),
+        "dsv4_o_groups": internal_config.get("o_groups"),
+        "dsv4_rope_theta": internal_config.get("rope_theta"),
+        "dsv4_original_seq_len": rope_scaling.get("original_max_position_embeddings"),
+        "dsv4_beta_fast": rope_scaling.get("beta_fast"),
+        "dsv4_beta_slow": rope_scaling.get("beta_slow"),
+        "dsv4_n_routed_experts": internal_config.get("dspark_n_routed_experts"),
+        "dsv4_n_activated_experts": internal_config.get("dspark_num_experts_per_tok"),
+        "dsv4_moe_inter_dim": internal_config.get("moe_intermediate_size"),
+        "dsv4_score_func": internal_config.get("scoring_func"),
+        "dsv4_route_scale": internal_config.get("routed_scaling_factor"),
+        "dsv4_swiglu_limit": internal_config.get("swiglu_limit"),
+    }
+    for key, value in mapping.items():
+        if value is not None and internal_config.get(key) is None:
+            internal_config[key] = value
+
+
 class DSV4DSparkConfig(DSparkConfig):
     model_type = "dsv4_dspark"
 
@@ -84,8 +117,8 @@ class DSV4DSparkConfig(DSparkConfig):
         **kwargs,
     ):
         architectures = kwargs.pop("architectures", None) or ["DSV4DSparkDraftModel"]
-        self.max_position_embeddings = kwargs.get("max_position_embeddings", 32768)
-        self.rope_theta = kwargs.get("rope_theta", 10000.0)
+        # ``max_position_embeddings``/``rope_theta`` are owned by DFlashConfig
+        # (which always normalizes/resolves them); no pre-set here.
         super().__init__(*args, architectures=architectures, **kwargs)
         self.norm_topk_prob = resolve_norm_topk_prob(norm_topk_prob)
         self.dsv4_num_heads = int(dsv4_num_heads)
@@ -222,6 +255,28 @@ class DSV4DSparkConfig(DSparkConfig):
             internal_config["enable_confidence_head"] = (
                 float(internal_config.get("confidence_head_alpha", 0.0)) > 0.0
             )
+        # This config describes the DRAFT model: never carry the target's
+        # serving architectures (e.g. ["DeepseekV4ForCausalLM"]) into it, or
+        # save_pretrained / Auto* dispatch would route drafter checkpoints to
+        # the target class. __init__ falls back to ["DSV4DSparkDraftModel"].
+        internal_config.pop("architectures", None)
+        # The per-layer attention types belong to the TARGET (e.g. 43+ layers of
+        # mixed sliding/full attention); the DSV4 draft is uniformly dense.
+        # Keeping the inherited list would break the
+        # ``len(layer_types) == num_hidden_layers`` contract as soon as the
+        # trainer rewrites the draft depth, so drop it and let the single
+        # global window apply to every draft layer.
+        internal_config.pop("layer_types", None)
+        _apply_backbone_defaults(internal_config)
+        # The draft RoPE is fully driven by the ``dsv4_rope_*`` keys (theta /
+        # factor / original seq len / betas, extracted above). The target's raw
+        # ``rope_scaling`` / ``rope_parameters`` must NOT reach
+        # ``PretrainedConfig.__init__``: transformers 5.x validates yarn
+        # scaling there and reads ``self.max_position_embeddings`` before the
+        # DFlashConfig body has assigned it, so a released config carrying yarn
+        # rope_scaling would crash during config construction.
+        internal_config.pop("rope_scaling", None)
+        internal_config.pop("rope_parameters", None)
         # The released config is the *target* config, which may declare sliding
         # window attention (``sliding_window``/``layer_types``). The DSV4 draft
         # backbone is dense sink attention and only supports a single dense mask,

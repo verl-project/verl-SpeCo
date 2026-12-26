@@ -467,8 +467,13 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
     ):
         training_cfg = self.config.rollout.drafter.training
         source_cfg = getattr(drafter_config, "_source_checkpoint_config", None) or {}
+        # Nested released configs keep draft fields under ``text_config``; look
+        # there too so the checkpoint's noise token is recognised and the
+        # training default does not silently override it.
+        source_text_cfg = source_cfg.get("text_config")
+        source_text_cfg = source_text_cfg if isinstance(source_text_cfg, dict) else {}
         checkpoint_provides_mask = any(
-            source_cfg.get(key) is not None
+            source_cfg.get(key) is not None or source_text_cfg.get(key) is not None
             for key in (
                 "mask_token_id",
                 "dspark_noise_token_id",
@@ -525,10 +530,29 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                     checkpoint_layer_ids = migrated
         if target_layer_ids_cfg is not None and checkpoint_layer_ids is None:
             # Only fill in the default selection when the checkpoint config does
-            # not already carry one; a checkpoint's own selection wins.
-            drafter_config.target_layer_ids = [
+            # not already carry one; a checkpoint's own selection wins. The
+            # training default is always a decoder-index selection, so validate
+            # it against the target depth before applying it.
+            default_target_layer_ids = [
                 int(layer_id) for layer_id in target_layer_ids_cfg
             ]
+            target_text_config = getattr(
+                target_hf_config, "text_config", target_hf_config
+            )
+            target_num_hidden_layers = getattr(
+                target_text_config, "num_hidden_layers", None
+            )
+            if target_num_hidden_layers is not None and any(
+                layer_id < 0 or layer_id >= int(target_num_hidden_layers)
+                for layer_id in default_target_layer_ids
+            ):
+                raise ValueError(
+                    f"DSV4 DSpark target_layer_ids={default_target_layer_ids} "
+                    "(training default) is out of range for the "
+                    f"{int(target_num_hidden_layers)}-layer target; set the "
+                    "correct decoder-layer IDs instead of relying on the default."
+                )
+            drafter_config.target_layer_ids = default_target_layer_ids
         elif (
             target_layer_ids_cfg is not None
             and checkpoint_layer_ids is not None
@@ -640,10 +664,29 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
         mask_token_id = int(mask_token_id_cfg)
         target_layer_ids = training_cfg.get("dsv4_dspark_target_layer_ids", None)
         if target_layer_ids is None:
-            from verl_speco.models.dflash import build_target_layer_ids
-
-            target_layer_ids = build_target_layer_ids(
-                num_context_layers, target_num_hidden_layers
+            # The released DSpark drafter taps the target's LAST
+            # ``num_context_layers`` decoder layers; the DFlash uniform-spacing
+            # convention would silently train on the wrong auxiliary layers.
+            target_layer_ids = list(
+                range(
+                    target_num_hidden_layers - num_context_layers,
+                    target_num_hidden_layers,
+                )
+            )
+        target_layer_ids = [int(layer_id) for layer_id in target_layer_ids]
+        # Fail closed on out-of-range decoder indices: e.g. the shared default
+        # ``[40, 41, 42]`` is valid for a 43-layer DeepSeek-V4 target but points
+        # past the end of a 40-layer target.
+        if any(
+            layer_id < 0 or layer_id >= target_num_hidden_layers
+            for layer_id in target_layer_ids
+        ):
+            raise ValueError(
+                f"dsv4_dspark_target_layer_ids={target_layer_ids} is out of "
+                f"range for the {target_num_hidden_layers}-layer target "
+                "(indices must be in "
+                f"[0, {target_num_hidden_layers - 1}]); set the correct "
+                "target-layer IDs explicitly."
             )
         return DSV4DSparkConfig(
             hidden_size=hidden_size,

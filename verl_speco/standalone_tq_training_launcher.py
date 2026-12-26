@@ -668,22 +668,48 @@ def _resolve_strict_local_depth(model_path: str) -> int | None:
     return resolve_strict_local_num_hidden_layers(model_path)
 
 
-def _target_final_layer_id(model_path: str, target_layer_ids: Sequence[int]) -> int:
+def _target_final_layer_id(
+    model_path: str,
+    target_layer_ids: Sequence[int],
+    algorithm: str | None = None,
+) -> int:
     """Resolve the final transformer-layer output ID from a local HF config.
 
     The local read follows the canonical rule shared with the TQ Producer
     (``verl_speco.producer.target_config``); see issue #169. Non-local model ids
     keep the ``max(target_layer_ids) + 3`` fallback used by dry runs and model
-    registry entries.
+    registry entries (DSV4's auxiliary IDs are algorithm-specific and fail
+    closed instead).
 
     A local model directory whose ``config.json`` exists but exposes no usable
     positive ``num_hidden_layers`` is a hard error (see
     :func:`_resolve_strict_local_depth`); RFC #169 §5.4, §10.
     """
 
-    depth = _resolve_strict_local_depth(model_path)
+    is_dsv4 = str(algorithm or "").strip().upper() == "DSV4_DSPARK"
+    try:
+        depth = _resolve_strict_local_depth(model_path)
+    except ValueError as exc:
+        if not is_dsv4:
+            raise
+        raise ValueError(
+            "Cannot resolve the target final layer for DSV4_DSPARK: "
+            f"{exc}. Provide the target model path with a readable config.json "
+            "(num_hidden_layers) instead of relying on the registry fallback."
+        ) from exc
     if depth is not None:
         return depth
+
+    # The DSV4 family has no meaningful registry guess: the Qwen3 heuristic
+    # below would silently mis-size the capture plan for a DeepSeek target
+    # (aux IDs are algorithm-specific), so fail closed instead.
+    if is_dsv4:
+        raise ValueError(
+            "Cannot resolve the target final layer for DSV4_DSPARK: "
+            f"{Path(model_path) / 'config.json'} does not exist. Provide the "
+            "target model path with its config.json (num_hidden_layers) "
+            "instead of relying on the registry fallback."
+        )
 
     # Keep dry-run and model-registry IDs usable. The configured Qwen3-4B/8B
     # vLLM outputs end at 33 and use transformer output 36 as the final state.
@@ -1652,7 +1678,9 @@ def build_pipeline_commands(
             capture_layer_ids = list(config.vllm_aux_hidden_state_layer_ids)
         else:
             final_layer_id = _target_final_layer_id(
-                config.model_path, config.vllm_aux_hidden_state_layer_ids
+                config.model_path,
+                config.vllm_aux_hidden_state_layer_ids,
+                algorithm=config.algorithm,
             )
             capture_layer_ids = _vllm_capture_layer_ids(
                 config.vllm_aux_hidden_state_layer_ids, final_layer_id
