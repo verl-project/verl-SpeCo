@@ -318,6 +318,11 @@ def test_online_eagle3_checks_final_norm_config(
         ({"norm_output": True}, "unknown", "norm_output"),
         ({"norm_before_fc": True}, "0.18.0", None),
         ({"norm_before_fc": True, "num_aux_hidden_states": 3}, "0.18.0", None),
+        ({"num_aux_hidden_states": 2, "norm_before_fc": False, "fc_norm": False, "norm_output": False,
+          "eagle_config": {"eagle_aux_hidden_state_layer_ids": [1, 4]}}, "0.18.0", "num_aux_hidden_states"),
+        ({"eagle_config": {"eagle_aux_hidden_state_layer_ids": [1, 4]}}, "0.21.0", "num_aux_hidden_states"),
+        ({"eagle_config": {"eagle_aux_hidden_state_layer_ids": [1, 4]}}, "0.22.0", None),
+        ({"eagle_config": {"eagle_aux_hidden_state_layer_ids": [1, 4]}}, None, "num_aux_hidden_states"),
         ({"norm_before_fc": True, "num_aux_hidden_states": 1}, "0.18.0", "num_aux_hidden_states"),
         ({"norm_before_fc": True, "num_aux_hidden_states": 5,
           "eagle_aux_hidden_state_layer_ids": [1, 2, 3, 4, 5]}, "0.21.0", "num_aux_hidden_states"),
@@ -363,11 +368,26 @@ def test_online_eagle3_vllm_norm_support(tmp_path, monkeypatch, config, version,
             vllm_runtime._validate_final_eagle3_norm(drafter, spec)
 
 
-@pytest.mark.parametrize("flag,minimum", [("norm_before_fc", "0.18.0"), ("norm_output", "0.22.1rc1")])
-def test_online_eagle3_ascend_pair(tmp_path, monkeypatch, flag, minimum):
+def test_vllm_rollout_without_aux_projection(tmp_path, monkeypatch):
+    config = {"num_aux_hidden_states": 2, "eagle_config": {"use_aux_hidden_state": False}}
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    drafter = _drafter(model_path=str(tmp_path), enable_drafter_training=False)
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "0.18.0")
+    vllm_runtime._validate_final_eagle3_norm(drafter, {"model": str(tmp_path)})
+
+
+@pytest.mark.parametrize(
+    "config,minimum",
+    [
+        ({"norm_before_fc": True}, "0.18.0"),
+        ({"norm_output": True}, "0.22.1rc1"),
+        ({"eagle_config": {"eagle_aux_hidden_state_layer_ids": [1, 4]}}, "0.22.1rc1"),
+    ],
+)
+def test_online_eagle3_ascend_pair(tmp_path, monkeypatch, config, minimum):
     from importlib import metadata
 
-    (tmp_path / "config.json").write_text(json.dumps({flag: True}), encoding="utf-8")
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
     spec = {"model": str(tmp_path)}
     drafter = _drafter(model_path=str(tmp_path), enable_drafter_training=False)
     versions = {"vllm": "0.22.1"}
@@ -381,7 +401,7 @@ def test_online_eagle3_ascend_pair(tmp_path, monkeypatch, flag, minimum):
     monkeypatch.setattr(vllm_runtime, "_is_vllm_ascend_runtime_hint", lambda: False)
     vllm_runtime._validate_final_eagle3_norm(drafter, spec)
     monkeypatch.setattr(vllm_runtime, "_is_vllm_ascend_runtime_hint", lambda: True)
-    for version in (None, "unknown", "0.17.0" if flag == "norm_before_fc" else "0.22.0"):
+    for version in (None, "unknown", "0.17.0" if minimum == "0.18.0" else "0.22.0"):
         if version:
             versions["vllm-ascend"] = version
         with pytest.raises(ValueError, match="vllm-ascend"):
@@ -424,7 +444,8 @@ def test_online_eagle3_new_draft_and_missing_config(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("ids", [True, [True, 4], [1.7, 4], "[1.7,4]", [7, 4, 1], [1, 1, 7], [1, -3]])
-def test_online_eagle3_vllm_checks_capture_order(tmp_path, ids):
+def test_online_eagle3_vllm_checks_capture_order(tmp_path, ids, monkeypatch):
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "0.22.1")
     path = str(tmp_path / "new")
     drafter = _drafter(model_path=path, training={"eagle3_target_layer_ids": ids})
     with pytest.raises(ValueError, match="target_layer_ids|layer IDs"):

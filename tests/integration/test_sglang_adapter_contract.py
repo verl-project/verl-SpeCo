@@ -61,6 +61,14 @@ def test_interval_gate(step, interval, expected) -> None:
     "config,version,unsupported",
     [
         ({}, "0.5.10", None),
+        ({"num_aux_hidden_states": 2, "norm_before_fc": False, "fc_norm": False, "norm_output": False,
+          "eagle_config": {"eagle_aux_hidden_state_layer_ids": [1, 4]}}, "0.5.10", "num_aux_hidden_states"),
+        ({"eagle_config": {"eagle_aux_hidden_state_layer_ids": [1, 4]}}, "0.5.11", "num_aux_hidden_states"),
+        ({"eagle_config": {"eagle_aux_hidden_state_layer_ids": [1, 4]}}, "0.5.12", None),
+        ({"num_aux_hidden_states": 2, "eagle_config": {"use_aux_hidden_state": False}},
+         "0.5.11", "num_aux_hidden_states"),
+        ({"norm_before_fc": True, "eagle_config": {"eagle_aux_hidden_state_layer_ids": [1, 4]}},
+         "0.5.12", "norm_before_fc"),
         ({"norm_output": True}, "0.5.10", "norm_output"),
         ({"norm_output": True}, "0.5.11", "norm_output"),
         ({"use_aux_norm": True}, "0.5.11", None),
@@ -111,7 +119,8 @@ def test_online_eagle3_sglang_norm_support(tmp_path, monkeypatch, config, versio
             sglang_runtime._server_args_overrides_from_drafter(drafter, fields)
 
 
-def test_sglang_single_layer_scratch_matches_export(tmp_path):
+def test_sglang_single_layer_scratch_matches_export(tmp_path, monkeypatch):
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "0.5.12")
     path = tmp_path / "draft"
     training = {"eagle3_target_layer_ids": [1]}
     drafter = dict(enable=True, enable_drafter_training=True, training=training,
@@ -130,7 +139,8 @@ def test_sglang_single_layer_scratch_matches_export(tmp_path):
             sglang_runtime._server_args_overrides_from_drafter(drafter, fields)
 
 
-def test_online_eagle3_sglang_checks_capture_ids(tmp_path):
+def test_online_eagle3_sglang_checks_capture_ids(tmp_path, monkeypatch):
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "0.5.12")
     path = tmp_path / "draft"
     training = {"eagle3_target_layer_ids": [1, 4], "collect_hidden_states_from_old_logprob": True}
     drafter = dict(enable=True, enable_drafter_training=True, training=training,

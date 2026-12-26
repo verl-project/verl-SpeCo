@@ -265,7 +265,9 @@ def is_online_draft_training(drafter: Mapping) -> bool:
     )
 
 
-def _vllm_requirement(config: dict, flags: dict, count: int) -> tuple[str, str] | None:
+def _vllm_requirement(
+    config: dict, flags: dict, count: int | None
+) -> tuple[str, str] | None:
     # Older vLLM reads only the flat flag and assumes three auxiliary layers.
     before_fc = flags["eagle3_norm_before_fc"]
     if before_fc != norm_flag(config.get("norm_before_fc"), "norm_before_fc"):
@@ -274,8 +276,8 @@ def _vllm_requirement(config: dict, flags: dict, count: int) -> tuple[str, str] 
         return "0.22.0", "norm_output"
     if flags["fc_norm"]:
         return "0.22.0", "fc_norm"
-    if before_fc and count != 3:
-        return "0.22.0", "norm_before_fc with num_aux_hidden_states != 3"
+    if count is not None and count != 3:
+        return "0.22.0", "num_aux_hidden_states != 3"
     return ("0.18.0", "norm_before_fc") if before_fc else None
 
 
@@ -359,7 +361,8 @@ def validate_online_eagle3_norm(
     if engine == "vllm":
         if use_aux:
             _check_rollout_layers(drafter, source, config, engine, count, online)
-        requirement = _vllm_requirement(config, flags, count)
+        # vLLM omits the FC entirely when auxiliary features are disabled.
+        requirement = _vllm_requirement(config, flags, count if use_aux else None)
         if requirement:
             minimum, feature = requirement
             _require_engine_version(engine, minimum, feature)
@@ -398,6 +401,9 @@ def validate_online_eagle3_norm(
         _require_engine_version(engine, "0.5.12", "fc_norm")
     elif alias and not online:
         _require_engine_version(engine, "0.5.12", "use_aux_norm")
+    elif count != 3:
+        # SGLang constructs the FC even when all normalization flags are off.
+        _require_engine_version(engine, "0.5.12", "num_aux_hidden_states != 3")
 
 
 def resolve_draft_norm(

@@ -1,6 +1,6 @@
 # verl-SpeCo Usage Guide
 
-Last updated: 12/25/2026
+Last updated: 12/26/2026
 
 Use the version and runtime guidance below to install SpeCo and run online co-training or standalone drafter training. For the project overview and architecture, see the [README](../README.md).
 
@@ -170,6 +170,7 @@ match the trainer's input projection and state between predictions.
 
 | Checkpoint setting | vLLM | vLLM-Ascend (with matching vLLM) | SGLang |
 | --- | --- | --- | --- |
+| FC input from fewer or more than three layers, even without normalization | 0.22.0 | 0.22.1rc1 | 0.5.12 |
 | Top-level `norm_before_fc=true`, effective, three auxiliary layers | 0.18.0 | 0.18.0 | 0.5.17 |
 | Effective `norm_before_fc=true`, other auxiliary layer counts | 0.22.0 | 0.22.1rc1 | 0.5.17 |
 | Per-layer `fc_norm=true` | 0.22.0 | 0.22.1rc1 | 0.5.12 |
@@ -184,7 +185,9 @@ count, per-layer width, output width and `rms_norm_eps` aligned even for
 output-only norms. Weight updates do not synchronize those settings.
 Rollout-only and `collect_only` still require engine support for the final
 checkpoint, but do not publish training weights.
-Older vLLM builds the input norm for exactly three auxiliary layers. SGLang
+Older vLLM and SGLang expect exactly three auxiliary layers at the FC input.
+With two layers, for example, the checkpoint supplies twice the target
+hidden size but the engine expects three times that size. SGLang
 uses width to distinguish auxiliary features from recurrent states. If
 `num_aux_hidden_states * target_hidden_size == hidden_size`, it skips the
 projection on the first step. EAGLE3 rollout rejects this auxiliary layout
@@ -199,7 +202,7 @@ input normalization entirely. With `norm_output=true`, prediction two uses
 the **post-norm** state from prediction one. Comparing only the first
 logits cannot detect a pre-norm handoff.
 
-SpeCo checks normalization requirements against the final local draft
+SpeCo checks projection and normalization requirements against the final local draft
 `config.json`, including rollout overrides. On Ascend, it checks both
 **vLLM** and **vLLM-Ascend** version floors. Pair [vLLM-Ascend 0.22.1rc1](https://github.com/vllm-project/vllm-ascend/blob/v0.22.1rc1/README.md#L89) with vLLM 0.22.1
 or use the stable 0.23.0 pair or later for both features. Version floors
