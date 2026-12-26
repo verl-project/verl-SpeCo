@@ -14,8 +14,10 @@ hyperparameters (latent attention, MoE and mHC), mirroring the released config.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 
 from verl_speco.models.dspark import DSparkConfig
+from verl_speco.models.rope_config import resolve_rope_config
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +63,35 @@ def _apply_backbone_defaults(internal_config: dict) -> None:
     defaults must be honored here instead of surfacing later as a weight-load
     shape mismatch.
     """
-    rope_scaling = internal_config.get("rope_scaling") or {}
+    for key in ("rope_scaling", "rope_parameters"):
+        value = internal_config.get(key)
+        if value is not None and not isinstance(value, Mapping):
+            raise ValueError(
+                f"DSV4 config {key} must be a mapping or null, "
+                f"got {type(value).__name__}: {value!r}"
+            )
+    default_theta = internal_config.get("dsv4_rope_theta")
+    if default_theta is None:
+        default_theta = 10000.0
+    try:
+        rope_theta, resolved_scaling = resolve_rope_config(
+            internal_config, default_base=float(default_theta)
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"DSV4 config has invalid RoPE parameters: {exc}") from exc
+    if isinstance(resolved_scaling, Mapping):
+        rope_scaling = resolved_scaling
+    else:
+        rope_scaling = {}
+        for key in ("rope_parameters", "rope_scaling"):
+            candidate = internal_config.get(key)
+            if isinstance(candidate, Mapping):
+                rope_scaling = candidate
+                break
+    # Preserve DFlashConfig's resolved base when the checkpoint only carries it
+    # under the transformers-v5 ``rope_parameters`` spelling.
+    if internal_config.get("rope_theta") is None:
+        internal_config["rope_theta"] = rope_theta
     mapping = {
         "dsv4_num_heads": internal_config.get("num_attention_heads"),
         "dsv4_head_dim": internal_config.get("head_dim"),
@@ -69,7 +99,8 @@ def _apply_backbone_defaults(internal_config: dict) -> None:
         "dsv4_q_lora_rank": internal_config.get("q_lora_rank"),
         "dsv4_o_lora_rank": internal_config.get("o_lora_rank"),
         "dsv4_o_groups": internal_config.get("o_groups"),
-        "dsv4_rope_theta": internal_config.get("rope_theta"),
+        "dsv4_rope_theta": rope_theta,
+        "dsv4_rope_factor": rope_scaling.get("factor"),
         "dsv4_original_seq_len": rope_scaling.get("original_max_position_embeddings"),
         "dsv4_beta_fast": rope_scaling.get("beta_fast"),
         "dsv4_beta_slow": rope_scaling.get("beta_slow"),

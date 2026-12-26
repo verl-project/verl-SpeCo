@@ -76,7 +76,14 @@ def place(
     precision) and cast back to the stream dtype.
     """
     placed = post.unsqueeze(-1) * out.unsqueeze(-2)
-    mixed = torch.einsum("...ij,...ih->...jh", comb.float(), residual_streams.float())
+    compute_dtype = torch.promote_types(comb.dtype, residual_streams.dtype)
+    if compute_dtype in (torch.float16, torch.bfloat16):
+        compute_dtype = torch.float32
+    mixed = torch.einsum(
+        "...ij,...ih->...jh",
+        comb.to(dtype=compute_dtype),
+        residual_streams.to(dtype=compute_dtype),
+    )
     return (placed + mixed).type_as(out)
 
 

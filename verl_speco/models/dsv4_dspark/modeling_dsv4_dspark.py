@@ -86,7 +86,7 @@ class DSV4DSparkDraftModel(DSparkDraftModel):
                 bb.rope_factor,
                 bb.beta_fast,
                 bb.beta_slow,
-                device=self.freqs_cis.device.type,
+                device=self.freqs_cis.device,
             )
         ).contiguous()
 

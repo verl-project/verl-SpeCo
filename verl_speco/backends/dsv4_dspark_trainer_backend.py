@@ -617,12 +617,33 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                             tuple(fc_w.shape),
                         )
                         drafter_config.num_context_layers = inferred
-        return super()._normalize_dflash_config(
+        normalized = super()._normalize_dflash_config(
             drafter_config,
             target_hf_config,
             normalized_state,
             spec_model_path,
         )
+        if target_layer_ids_cfg is None and checkpoint_layer_ids is None:
+            target_depth = int(getattr(normalized, "target_num_hidden_layers", 0) or 0)
+            num_context_layers = int(getattr(normalized, "num_context_layers", 0) or 0)
+            default_target_layer_ids = list(
+                range(target_depth - num_context_layers, target_depth)
+            )
+            if (
+                target_depth <= 0
+                or num_context_layers <= 0
+                or any(
+                    layer_id < 0 or layer_id >= target_depth
+                    for layer_id in default_target_layer_ids
+                )
+            ):
+                raise ValueError(
+                    "DSV4 DSpark cannot derive default target_layer_ids for "
+                    f"{num_context_layers} context layers from a {target_depth}-layer "
+                    "target; set dsv4_dspark_target_layer_ids explicitly."
+                )
+            normalized.target_layer_ids = default_target_layer_ids
+        return normalized
 
     def _resolve_draft_depth(self, training_cfg) -> int:
         """Resolve the number of draft layers.

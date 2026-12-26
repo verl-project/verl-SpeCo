@@ -30,7 +30,7 @@ def precompute_freqs_cis(
     factor: float,
     beta_fast: float,
     beta_slow: float,
-    device: str = "cpu",
+    device: torch.device | str = "cpu",
 ) -> torch.Tensor:
     """Precompute interleaved RoPE tables (YaRN-corrected when factor != 1).
 
