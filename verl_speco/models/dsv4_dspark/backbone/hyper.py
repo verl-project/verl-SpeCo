@@ -72,8 +72,9 @@ def place(
     ``sum(comb.unsqueeze(-1) * streams.unsqueeze(-2), dim=2)`` encodes the same
     math for the production 4D stream layout ``[b, s, hc, h]`` but silently
     changes meaning for other leading-dim ranks, so the explicit form is
-    preferred. The mixture is accumulated in fp32 (matching serving/fp32
-    precision) and cast back to the stream dtype.
+    preferred. The mixture is accumulated in fp32 for fp16/bf16 inputs and in
+    the promoted input precision for float64 inputs, then cast back to the
+    stream dtype.
     """
     placed = post.unsqueeze(-1) * out.unsqueeze(-2)
     compute_dtype = torch.promote_types(comb.dtype, residual_streams.dtype)

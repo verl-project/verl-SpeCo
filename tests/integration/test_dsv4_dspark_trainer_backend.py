@@ -258,6 +258,31 @@ def test_dsv4_released_config_rejects_malformed_rope_fields(key, bad_value):
         )
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    (
+        {"dsv4_rope_theta": 0.0},
+        {"dsv4_rope_theta": -1.0},
+        {"dsv4_rope_factor": 0.0},
+        {"dsv4_rope_factor": -1.0},
+        {"dsv4_original_seq_len": -1},
+        {"dsv4_beta_fast": 0.0},
+        {"dsv4_beta_slow": -1.0},
+    ),
+)
+def test_dsv4_released_config_rejects_invalid_rope_values(overrides):
+    key = next(iter(overrides))
+    with pytest.raises(ValueError, match=key):
+        DSV4DSparkConfig.from_dsv4_dspark_dict(_released_dsv4_config_dict(**overrides))
+
+
+def test_dsv4_released_config_rejects_invalid_rope_scaling_factor():
+    with pytest.raises(ValueError, match="dsv4_rope_factor"):
+        DSV4DSparkConfig.from_dsv4_dspark_dict(
+            _released_dsv4_config_dict(rope_scaling={"type": "yarn", "factor": 0})
+        )
+
+
 def test_dsv4_model_construction_preserves_config_depth():
     config = _tiny_dsv4_config()
     model = DSV4DSparkDraftModel(config)
@@ -425,6 +450,16 @@ def test_dsv4_normalize_checkpoint_without_target_layer_ids_uses_last_layers():
     normalized = backend._normalize_dflash_config(config, _target_hf_config(), None, "")
 
     assert normalized.target_layer_ids == [6, 7]
+
+
+def test_dsv4_normalize_preserves_nested_checkpoint_target_layer_ids():
+    backend = _backend(_fallback_training_cfg())
+    config = _tiny_dsv4_config(target_layer_ids=None)
+    config.dflash_config = {"target_layer_ids": [0, 1]}
+
+    normalized = backend._normalize_dflash_config(config, _target_hf_config(), None, "")
+
+    assert normalized.target_layer_ids == [0, 1]
 
 
 def test_dsv4_normalize_does_not_rewrite_explicit_training_target_layer_ids():

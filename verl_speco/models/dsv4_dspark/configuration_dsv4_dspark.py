@@ -14,6 +14,7 @@ hyperparameters (latent attention, MoE and mHC), mirroring the released config.
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Mapping
 
 from verl_speco.models.dspark import DSparkConfig
@@ -174,6 +175,26 @@ class DSV4DSparkConfig(DSparkConfig):
         self.dsv4_hc_mult = int(dsv4_hc_mult)
         self.dsv4_hc_sinkhorn_iters = int(dsv4_hc_sinkhorn_iters)
         self.dsv4_hc_eps = float(dsv4_hc_eps)
+        if not math.isfinite(self.dsv4_rope_theta) or self.dsv4_rope_theta <= 0:
+            raise ValueError(
+                f"dsv4_rope_theta must be a finite positive value, got {self.dsv4_rope_theta}"
+            )
+        if not math.isfinite(self.dsv4_rope_factor) or self.dsv4_rope_factor <= 0:
+            raise ValueError(
+                f"dsv4_rope_factor must be a finite positive value, got {self.dsv4_rope_factor}"
+            )
+        if self.dsv4_original_seq_len < 0:
+            raise ValueError(
+                f"dsv4_original_seq_len must be non-negative, got {self.dsv4_original_seq_len}"
+            )
+        if not math.isfinite(self.dsv4_beta_fast) or self.dsv4_beta_fast <= 0:
+            raise ValueError(
+                f"dsv4_beta_fast must be a finite positive value, got {self.dsv4_beta_fast}"
+            )
+        if not math.isfinite(self.dsv4_beta_slow) or self.dsv4_beta_slow <= 0:
+            raise ValueError(
+                f"dsv4_beta_slow must be a finite positive value, got {self.dsv4_beta_slow}"
+            )
 
     def to_dict(self) -> dict:
         config = super().to_dict()

@@ -492,6 +492,12 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
         checkpoint_layer_ids = getattr(drafter_config, "target_layer_ids", None)
         if checkpoint_layer_ids is not None:
             checkpoint_layer_ids = [int(layer_id) for layer_id in checkpoint_layer_ids]
+        nested_dflash_config = getattr(drafter_config, "dflash_config", None)
+        nested_target_layer_ids = (
+            nested_dflash_config.get("target_layer_ids")
+            if isinstance(nested_dflash_config, dict)
+            else None
+        )
         # Legacy checkpoints may store output-index aux IDs (== target depth)
         # instead of decoder IDs. Migrate a strictly valid legacy selection
         # before comparing it with the training override, so an equivalent
@@ -623,7 +629,11 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             normalized_state,
             spec_model_path,
         )
-        if target_layer_ids_cfg is None and checkpoint_layer_ids is None:
+        if (
+            target_layer_ids_cfg is None
+            and checkpoint_layer_ids is None
+            and nested_target_layer_ids is None
+        ):
             target_depth = int(getattr(normalized, "target_num_hidden_layers", 0) or 0)
             num_context_layers = int(getattr(normalized, "num_context_layers", 0) or 0)
             default_target_layer_ids = list(
