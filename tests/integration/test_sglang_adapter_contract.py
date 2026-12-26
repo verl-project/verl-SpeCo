@@ -14,8 +14,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -53,6 +55,135 @@ from verl_speco.integration.sglang_runtime import (
 )
 def test_interval_gate(step, interval, expected) -> None:
     assert speco_step_matches_interval(step, interval) is expected
+
+
+@pytest.mark.parametrize(
+    "config,version,unsupported",
+    [
+        ({}, "0.5.10", None),
+        ({"num_aux_hidden_states": 2, "norm_before_fc": False, "fc_norm": False, "norm_output": False,
+          "eagle_config": {"eagle_aux_hidden_state_layer_ids": [1, 4]}}, "0.5.10", "num_aux_hidden_states"),
+        ({"eagle_config": {"eagle_aux_hidden_state_layer_ids": [1, 4]}}, "0.5.11", "num_aux_hidden_states"),
+        ({"eagle_config": {"eagle_aux_hidden_state_layer_ids": [1, 4]}}, "0.5.12", None),
+        ({"num_aux_hidden_states": 2, "eagle_config": {"use_aux_hidden_state": False}},
+         "0.5.11", "num_aux_hidden_states"),
+        ({"norm_before_fc": True, "eagle_config": {"eagle_aux_hidden_state_layer_ids": [1, 4]}},
+         "0.5.12", "norm_before_fc"),
+        ({"norm_output": True}, "0.5.10", "norm_output"),
+        ({"norm_output": True}, "0.5.11", "norm_output"),
+        ({"use_aux_norm": True}, "0.5.11", None),
+        ({"use_aux_norm": True}, "0.5.12", "use_aux_norm"),
+        ({"use_aux_norm": True, "fc_norm": False, "norm_output": True}, "0.5.17", "use_aux_norm"),
+        ({"use_aux_norm": True, "fc_norm": True}, "0.5.17", None),
+        ({"fc_norm": True}, "0.5.11", "fc_norm"),
+        ({"fc_norm": True}, "0.5.12", None),
+        ({"norm_before_fc": True, "hidden_size": 8, "num_aux_hidden_states": 1}, "0.5.17", "equal"),
+        ({"fc_norm": True, "hidden_size": 8, "target_hidden_size": 4, "num_aux_hidden_states": 2},
+         "0.5.17", "equal"),
+        ({"norm_before_fc": True, "hidden_size": 8, "target_hidden_size": 4, "num_aux_hidden_states": 3},
+         "0.5.17", None),
+        ({"norm_output": True, "hidden_size": 8, "num_aux_hidden_states": 1}, "0.5.17", "equal"),
+        ({"hidden_size": 8, "num_aux_hidden_states": 1}, "0.5.17", "equal"),
+        ({"hidden_size": 8, "num_aux_hidden_states": 1, "eagle_config": {"use_aux_hidden_state": False}},
+         "0.5.17", None),
+        ({"norm_output": True, "hidden_size": 8, "num_aux_hidden_states": 3}, "0.5.12", None),
+        ({"norm_output": True}, "0.5.12", None),
+        ({"norm_before_fc": True}, "0.5.10", "norm_before_fc"),
+        ({"eagle_config": {"norm_before_fc": True}}, "0.5.16", "norm_before_fc"),
+        ({"norm_before_fc": True, "norm_output": True}, "0.5.12", "norm_before_fc"),
+        ({"norm_before_fc": True, "eagle_config": {"norm_before_fc": False}}, "0.5.10", None),
+        ({"norm_before_fc": True, "norm_output": True}, "0.5.17", None),
+    ],
+)
+def test_online_eagle3_sglang_norm_support(tmp_path, monkeypatch, config, version, unsupported):
+    monkeypatch.setattr("importlib.metadata.version", lambda name: {"sglang": version}[name])
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    drafter = {
+        "enable": True,
+        "enable_drafter_training": True,
+        "model_path": str(tmp_path),
+        "speculative_algorithm": "EAGLE3",
+    }
+    fields = {"speculative_draft_model_path"}
+    for enabled, mode in [(True, "online"), (False, "online"), (True, " OFFLINE "), (True, " Collect_Only ")]:
+        drafter["enable_drafter_training"] = enabled
+        drafter["training"] = {"mode": mode}
+        error = unsupported
+        if enabled and mode == "online" and config.get("eagle_config", {}).get("use_aux_hidden_state") is False:
+            # Rollout alone can omit the projection. The trainer always publishes it.
+            error = "use_aux_hidden_state"
+        if config.get("use_aux_norm") and not config.get("fc_norm") and (not enabled or mode != "online"):
+            # Without co-training, only the engine needs to understand the alias.
+            error = "use_aux_norm" if version == "0.5.11" else None
+        with pytest.raises(ValueError, match=error) if error else nullcontext():
+            sglang_runtime._server_args_overrides_from_drafter(drafter, fields)
+
+
+def test_sglang_single_layer_scratch_matches_export(tmp_path, monkeypatch):
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "0.5.12")
+    path = tmp_path / "draft"
+    training = {"eagle3_target_layer_ids": [1]}
+    drafter = dict(enable=True, enable_drafter_training=True, training=training,
+                   model_path=str(path), speculative_algorithm="EAGLE3")
+    fields = {"speculative_draft_model_path"}
+    with pytest.raises(ValueError, match="skips the input projection"):
+        sglang_runtime._server_args_overrides_from_drafter(drafter, fields)
+    training["eagle3_target_layer_ids"] = [1, 2, 3]
+    sglang_runtime._server_args_overrides_from_drafter(drafter, fields)
+    path.mkdir()
+    for width in (8, 4):
+        config = dict(hidden_size=8, target_hidden_size=width, num_aux_hidden_states=1,
+                      eagle_config={"eagle_aux_hidden_state_layer_ids": [1]})
+        (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        with pytest.raises(ValueError, match="skips the input projection") if width == 8 else nullcontext():
+            sglang_runtime._server_args_overrides_from_drafter(drafter, fields)
+
+
+def test_online_eagle3_sglang_checks_capture_ids(tmp_path, monkeypatch):
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "0.5.12")
+    path = tmp_path / "draft"
+    training = {"eagle3_target_layer_ids": [1, 4], "collect_hidden_states_from_old_logprob": True}
+    drafter = dict(enable=True, enable_drafter_training=True, training=training,
+                   model_path=str(path), speculative_algorithm="EAGLE3")
+    fields = {"speculative_draft_model_path"}
+
+    def configure():
+        sglang_runtime._server_args_overrides_from_drafter(drafter, fields)
+
+    with pytest.raises(ValueError, match="old-logprob"):
+        configure()
+    training["eagle3_target_layer_ids"] = None
+    configure()
+    path.mkdir()
+    for ids in ([-8, -3, -1], [1, 1, 7], [7, 4, 1], [1, 4]):
+        config = {"eagle_config": {"eagle_aux_hidden_state_layer_ids": ids}}
+        (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        with pytest.raises(ValueError, match="layer IDs"):
+            configure()
+    training["collect_hidden_states_from_old_logprob"] = False
+    configure()
+
+
+def test_online_eagle3_sglang_checks_decoder_boundary():
+    from verl_speco.integration.oldlogprob_layer_ids import (
+        assert_sglang_aux_last_layer_norm_safe, resolve_oldlogprob_aux_layer_ids,
+    )
+
+    def check(ids, allow=False):
+        drafter = dict(speculative_algorithm="EAGLE3", training={"eagle3_target_layer_ids": ids})
+        selected = resolve_oldlogprob_aux_layer_ids(
+            drafter, target_num_hidden_layers=12, capture_impl="sglang"
+        )
+        assert selected == ids
+        assert_sglang_aux_last_layer_norm_safe(
+            selected, 12, collect_from_sgl=True, allow_prenorm_last=allow, eagle3=True
+        )
+
+    check([0, 10])
+    for allow in (True, False):
+        for last in (11, 12):
+            with pytest.raises(ValueError, match="last decoder"):
+                check([1, last], allow)
 
 
 def test_hidden_state_request_flags_are_independent() -> None:

@@ -2320,6 +2320,21 @@ def _hidden_state_capture_target(
     return "layer", hidden_state_index - 1
 
 
+def assign_oldlogprob_aux_layers(batch: Any, layers: list[int], drafter: Any) -> None:
+    """Send the same output indices as the PPO trainer for EAGLE3."""
+    from verl.utils import tensordict_utils as tu
+
+    from .oldlogprob_layer_ids import _drafter_algorithm
+
+    algorithm = _drafter_algorithm(drafter).strip() or "EAGLE3"
+    tu.assign_non_tensor_data(batch, OLD_LOGPROB_AUX_LAYER_IDS_KEY, layers)
+    tu.assign_non_tensor_data(
+        batch,
+        OLD_LOGPROB_AUX_LAYER_ID_SPACE_KEY,
+        "output" if algorithm == "EAGLE3" else "decoder",
+    )
+
+
 def _oldlogprob_aux_layer_ids_from_batch(micro_batch: Any) -> list[int]:
     from verl.utils import tensordict_utils as tu
 

@@ -1291,6 +1291,28 @@ def _validate_vllm_lilicorr_drafter_config(
             )
 
 
+def _validate_final_eagle3_norm(
+    drafter_cfg: dict[str, Any], speculative_config: dict[str, Any]
+) -> None:
+    if _drafter_algorithm(drafter_cfg) == "EAGLE3":
+        from verl_speco.models.draft_norm import (
+            is_online_draft_training,
+            validate_online_eagle3_norm,
+        )
+
+        method = speculative_config.get("method", "eagle3")
+        if is_online_draft_training(drafter_cfg) and method != "eagle3":
+            raise ValueError(
+                f"Online EAGLE3 requires speculative_config.method='eagle3', got {method!r}"
+            )
+        validate_online_eagle3_norm(
+            drafter_cfg,
+            "vllm",
+            speculative_config.get("model"),
+            is_ascend=_is_vllm_ascend_runtime_hint,
+        )
+
+
 def _validate_final_vllm_lilicorr_config(
     drafter_cfg: dict[str, Any],
     speculative_config: Any,
@@ -4281,6 +4303,7 @@ def _ensure_vllm_drafter_speculative_config_from_env(rollout_cfg: Any) -> None:
     )
     _enforce_specopd_proposal_width(drafter_cfg, rollout_cfg, merged_speculative_config)
     _enforce_mrv2_dspark_runtime_contract(speculative_config, merged_speculative_config)
+    _validate_final_eagle3_norm(drafter_cfg, merged_speculative_config)
     _validate_final_vllm_lilicorr_config(
         drafter_cfg, merged_speculative_config, engine_kwargs
     )
@@ -5753,6 +5776,7 @@ def configure_vllm_runtime_from_config(config: Any) -> dict[str, Any]:
     )
     _enforce_specopd_proposal_width(drafter_cfg, rollout_cfg, merged_speculative_config)
     _enforce_mrv2_dspark_runtime_contract(speculative_config, merged_speculative_config)
+    _validate_final_eagle3_norm(drafter_cfg, merged_speculative_config)
     _validate_final_vllm_lilicorr_config(
         drafter_cfg, merged_speculative_config, engine_kwargs
     )

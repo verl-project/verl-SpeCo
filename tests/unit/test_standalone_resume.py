@@ -929,6 +929,44 @@ def test_resume_recipe_binds_training_semantics_but_allows_operational_changes()
                                    7, {"world_size": 2, "recipe": recipe})
 
 
+@pytest.mark.parametrize("algorithm", ["EAGLE3", "PEAGLE", "DFLASH", "DSPARK"])
+def test_resume_ignores_only_unset_draft_norm_defaults(tmp_path, algorithm):
+    from omegaconf import OmegaConf
+
+    from verl_speco.trainer.draft_training_loop import (
+        _standalone_recipe,
+        _validate_resume_training_plan,
+    )
+
+    base_path = Path(__file__).resolve().parents[2] / "verl_speco/config/speco_base.yaml"
+    defaults = OmegaConf.load(base_path).actor_rollout_ref.rollout.drafter.training
+    keys = ("eagle3_norm_before_fc", "eagle3_norm_output", "peagle_norm_output")
+    legacy = {"eagle3_fc_norm": None}
+    current = {**legacy, **{key: defaults[key] for key in keys}}
+
+    def plan(config, **kwargs):
+        return {"recipe": _standalone_recipe(config, None, algorithm=algorithm, **kwargs)}
+
+    saved = {"optimizer_step": 7, "training_plan": plan(legacy)}
+    _validate_resume_training_plan(saved, 7, plan(current))
+    assert "eagle3_fc_norm" in plan(current)["recipe"]["settings"]
+    if algorithm in ("EAGLE3", "PEAGLE"):
+        key = algorithm.lower() + "_norm_output"
+        for flag in (True, False):
+            with pytest.raises(ValueError, match="training plan changed"):
+                _validate_resume_training_plan(saved, 7, plan({**current, key: flag}))
+        # An old trainer ignored norm_output. Enabling it via the checkpoint
+        # changes the next prediction even with no explicit override.
+        (tmp_path / "config.json").write_text('{"norm_output": true}', encoding="utf-8")
+        inherited = plan(current, draft_model_path=str(tmp_path))
+        assert inherited["recipe"]["settings"][key] is True
+        with pytest.raises(ValueError, match="training plan changed"):
+            _validate_resume_training_plan(saved, 7, inherited)
+        _validate_resume_training_plan(
+            {"optimizer_step": 7, "training_plan": inherited}, 7, inherited
+        )
+
+
 @pytest.mark.parametrize("algorithm", ["DSPARK", "DFLASH"])
 def test_legacy_resume_ignores_shared_lilicorr_defaults(tmp_path, algorithm):
     from omegaconf import OmegaConf

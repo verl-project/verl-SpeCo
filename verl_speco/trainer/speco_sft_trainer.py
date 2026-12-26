@@ -47,7 +47,7 @@ from verl_speco.integration.oldlogprob_layer_ids import (
     resolve_oldlogprob_aux_layer_ids,
 )
 from verl_speco.integration.oldlogprob_runtime import (
-    OLD_LOGPROB_AUX_LAYER_IDS_KEY,
+    assign_oldlogprob_aux_layers,
     OLD_LOGPROB_COLLECT_MASK_KEY,
     OLD_LOGPROB_HIDDEN_CAPTURE_IMPL_KEY,
     OLD_LOGPROB_HIDDEN_CHUNK_META_KEY,
@@ -389,6 +389,7 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
         layer_ids = resolve_oldlogprob_aux_layer_ids(
             drafter_cfg,
             target_num_hidden_layers=num_hidden_layers,
+            capture_impl="forward_hook",
         )
         if layer_ids is not None:
             return layer_ids
@@ -1671,8 +1672,8 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
                     tu.assign_non_tensor_data(
                         data, OLD_LOGPROB_HIDDEN_LAYOUT_KEY, hidden_layout
                     )
-                    tu.assign_non_tensor_data(
-                        data, OLD_LOGPROB_AUX_LAYER_IDS_KEY, aux_layer_ids
+                    assign_oldlogprob_aux_layers(
+                        data, aux_layer_ids, self.config.rollout.drafter
                     )
                     if global_step <= 3:
                         logger.debug(
