@@ -15,10 +15,9 @@ co-training is intentionally out of scope.
 
 from __future__ import annotations
 
-import glob
-import json
 import logging
 import os
+from contextlib import contextmanager
 from copy import deepcopy
 
 import torch
@@ -27,11 +26,82 @@ from verl_speco.backends.dspark_trainer_backend import (
     DSparkTrainerBackend,
     DSparkTrainingModel,
 )
+from verl.utils.device import get_device_name, get_torch_device
+
 from verl_speco.models.dsv4_dspark import DSV4DSparkConfig, DSV4DSparkDraftModel
+from verl_speco.models.dsv4_dspark.weights import (
+    check_embedding_alias_conflict,
+    is_released_drafter_key,
+    map_released_key,
+    scan_released_index_shards,
+    select_confidence_head_stage,
+    single_instance_key_rank,
+    stage_of_released_key,
+)
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+
+
+_DRAFT_MODEL_KEY_PREFIXES = (
+    "_orig_mod.draft_model.",
+    "module.draft_model.",
+    "draft_model.",
+    "module.",
+)
+
+
+def _strip_draft_model_prefix(key: str) -> str:
+    for prefix in _DRAFT_MODEL_KEY_PREFIXES:
+        if key.startswith(prefix):
+            return key[len(prefix) :]
+    return key
+
+
+def _is_non_mtp_topology_key(key: str) -> bool:
+    """Return whether *key* is needed to infer a non-mtp drafter topology."""
+    key = _strip_draft_model_prefix(key)
+    return key in (
+        "fc.weight",
+        "hidden_norm.weight",
+        "norm.weight",
+        "embed_tokens.weight",
+    ) or key.startswith(("markov_head.", "confidence_head."))
+
+
+@contextmanager
+def _temporary_rng_seed():
+    """Pin initialization RNG without polluting process/device RNG state."""
+    cpu_state = torch.get_rng_state()
+    torch_device = None
+    device_states = None
+    device_states_are_all = False
+    if get_device_name() != "cpu":
+        torch_device = get_torch_device()
+        try:
+            device_states = torch_device.get_rng_state_all()
+            device_states_are_all = True
+        except (AttributeError, RuntimeError):
+            try:
+                device_states = [torch_device.get_rng_state()]
+            except (AttributeError, RuntimeError):
+                device_states = None
+    try:
+        torch.manual_seed(0xD5A4)
+        yield
+    finally:
+        torch.set_rng_state(cpu_state)
+        if torch_device is not None and device_states is not None:
+            try:
+                if device_states_are_all:
+                    torch_device.set_rng_state_all(device_states)
+                else:
+                    torch_device.set_rng_state(device_states[0])
+            except (AttributeError, RuntimeError):
+                logger.warning(
+                    "Failed to restore device RNG state after draft model initialization"
+                )
 
 
 class _DSV4TrainingCfgView:
@@ -147,33 +217,15 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
     def _scan_drafter_index_shards(
         self, model_path: str
     ) -> tuple[dict[str, str], set[str], list[str]] | None:
-        """Scan every ``*.index.json`` for drafter (``mtp.*``/embed/head) keys.
+        """Scan every ``*.index.json`` for released drafter keys.
 
         Returns ``(key -> shard file, shards, index_paths)`` or ``None`` when
         the directory has no ``*.index.json`` at all (callers fall back to
-        their single-file logic).
+        their single-file logic). Delegates to the shared released-loader
+        implementation so metadata, state-dict, and released loading cannot
+        drift apart.
         """
-        from verl_speco.utils.embedding_keys import is_embedding_param_name
-
-        index_paths = sorted(glob.glob(os.path.join(model_path, "*.index.json")))
-        if not index_paths:
-            return None
-        key_to_shard: dict[str, str] = {}
-        for path in index_paths:
-            try:
-                with open(path, encoding="utf-8") as f:
-                    weight_map = json.load(f).get("weight_map", {})
-            except (OSError, json.JSONDecodeError):
-                continue
-            for key in weight_map:
-                key_str = str(key)
-                if (
-                    key_str.startswith("mtp.")
-                    or key_str in ("embed.weight", "head.weight")
-                    or is_embedding_param_name(key_str)
-                ):
-                    key_to_shard[key] = weight_map[key]
-        return key_to_shard, set(key_to_shard.values()), index_paths
+        return scan_released_index_shards(model_path)
 
     def _load_draft_state_dict(self, model_path: str) -> dict:
         """Load only the drafter (``mtp.*``) tensors, whatever the index layout.
@@ -190,38 +242,89 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             return super()._load_draft_state_dict(model_path)
         key_to_shard, drafter_shards, index_paths = scanned
 
-        has_mtp = any(str(key).startswith("mtp.") for key in key_to_shard)
-        if not has_mtp:
+        if not any(key.startswith("mtp.") for key in key_to_shard):
+            # A non-mtp checkpoint may still index a top-level embed alias
+            # (``embed_tokens.weight``); that alone must not bypass the base
+            # loader and starve it down to one embedding shard.
             if len(index_paths) == 1:
                 # Single index without mtp.* keys: defer to the base loader so
                 # non-mtp (SpeCo / DFlash) checkpoints load every shard rather
                 # than only embedding shards.
                 return super()._load_draft_state_dict(model_path)
-            raise FileNotFoundError(
-                f"Multiple index.json files found in {model_path} and none "
-                "contains mtp.* drafter weights"
-            )
+            import json
+
+            index_keys: dict[str, str] = {}
+            for path in index_paths:
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        weight_map = json.load(f).get("weight_map", {})
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if not isinstance(weight_map, dict):
+                    continue
+                for key, value in weight_map.items():
+                    if not isinstance(key, str) or not isinstance(value, str):
+                        continue
+                    shard = os.path.normpath(value)
+                    previous = index_keys.get(key)
+                    if previous is not None and previous != shard:
+                        raise ValueError(
+                            "DSV4 DSpark non-mtp checkpoint has conflicting "
+                            f"index entries for {key!r}: {previous!r} vs {shard!r}"
+                        )
+                    index_keys[key] = shard
+            if not index_keys:
+                raise FileNotFoundError(
+                    f"No usable index.json entries found in {model_path}"
+                )
+            merged_state_dict: dict = {}
+            for shard_file in sorted(set(index_keys.values())):
+                shard_name = os.path.normpath(shard_file)
+                loaded = self._load_state_file(os.path.join(model_path, shard_file))
+                for key, tensor in loaded.items():
+                    assigned = index_keys.get(key)
+                    if assigned is not None and assigned != shard_name:
+                        # Ignore shadowed duplicate copies in unassigned shards.
+                        continue
+                    merged_state_dict[key] = tensor
+            return merged_state_dict
 
         state_dict: dict = {}
         for shard_file in sorted(drafter_shards):
-            state_dict.update(
-                self._load_state_file(os.path.join(model_path, shard_file))
-            )
+            shard_name = os.path.normpath(shard_file)
+            loaded = self._load_state_file(os.path.join(model_path, shard_file))
+            for key, tensor in loaded.items():
+                if not is_released_drafter_key(key):
+                    # A combined shard may also hold target-model tensors; this
+                    # method is explicitly drafter-only.
+                    continue
+                if key_to_shard.get(key) != shard_name:
+                    # Index-assigned drafter tensors are authoritative only from
+                    # their assigned shard; ignore shadowed duplicates elsewhere.
+                    continue
+                state_dict[key] = tensor
         return state_dict
 
     def _load_draft_state_metadata(self, model_path: str) -> dict:
-        """Return ``{key: _TensorMeta}`` for the drafter keys (keys + shapes only).
+        """Return ``{key: _TensorMeta}`` for drafter/topology keys (shapes only).
 
-        Reads safetensors headers directly so a combined checkpoint with ~100k
-        target tensors does not get materialised just to infer topology. Non-
-        safetensors shards (e.g. PyTorch ``.bin`` checkpoints written with
-        ``safe_serialization=False``) use the backend's format-aware state
-        loader instead of ``safe_open``.
+        Reads the safetensors headers instead of the tensors, so a combined
+        released checkpoint with ~100k target tensors does not get materialised
+        just to infer the drafter topology. Released checkpoints return their
+        ``mtp.*``/top-level keys; non-mtp checkpoints also return canonical
+        topology keys (``fc.weight``, ``confidence_head.*``, ``embed_tokens.weight``,
+        ...) and fall back to meta-device deserialization for PyTorch ``.bin``
+        shards instead of calling ``safe_open``. Returns ``{}`` when no
+        checkpoint tensors exist, letting the caller fall back to a full load.
         """
+        import json
+
         from safetensors import safe_open
 
         from verl_speco.utils.embedding_keys import is_embedding_param_name
 
+        key_to_shard = None
+        index_paths: list[str] = []
         scanned = self._scan_drafter_index_shards(model_path)
         if scanned is None:
             candidate = None
@@ -238,36 +341,87 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 return {}
             shards = {os.path.basename(candidate)}
             base_dir = model_path
+            released_mode = None
         else:
-            _, shards, _ = scanned
+            key_to_shard, shards, index_paths = scanned
+            released_mode = any(key.startswith("mtp.") for key in key_to_shard)
+            if not released_mode:
+                # Non-mtp checkpoint: include canonical topology keys from every
+                # index shard so fc/confidence shapes are available to config
+                # normalization even when the config.json omits them.
+                topology_to_shard: dict[str, str] = {}
+                for path in index_paths:
+                    try:
+                        with open(path, encoding="utf-8") as f:
+                            weight_map = json.load(f).get("weight_map", {})
+                    except (OSError, json.JSONDecodeError) as exc:
+                        raise ValueError(
+                            f"DSV4 DSpark checkpoint has unreadable index {path!r}: {exc}"
+                        ) from exc
+                    if not isinstance(weight_map, dict):
+                        continue
+                    for key in weight_map:
+                        if not isinstance(key, str) or not (
+                            is_released_drafter_key(key)
+                            or _is_non_mtp_topology_key(key)
+                            or is_embedding_param_name(key)
+                        ):
+                            continue
+                        shard = os.path.normpath(weight_map[key])
+                        previous = topology_to_shard.get(key)
+                        if previous is not None and previous != shard:
+                            raise ValueError(
+                                "DSV4 DSpark checkpoint has conflicting index "
+                                f"entries for {key!r}: {previous!r} vs {shard!r}"
+                            )
+                        topology_to_shard[key] = shard
+                key_to_shard = topology_to_shard
+                shards = set(key_to_shard.values())
             if not shards:
                 return {}
             base_dir = model_path
 
-        def _want_key(key: str) -> bool:
-            return (
-                key.startswith("mtp.")
-                or key in ("embed.weight", "head.weight")
-                or is_embedding_param_name(key)
-            )
-
         metadata: dict = {}
         for shard in sorted(shards):
+            shard_name = os.path.normpath(shard)
             shard_path = os.path.join(base_dir, shard)
             if not os.path.exists(shard_path):
-                # Match load_released_draft: tolerate a listed-but-missing shard.
-                logger.warning(
-                    "DSV4 DSpark: skipping missing shard %s while reading drafter "
-                    "metadata",
-                    shard_path,
+                assigned_key = next(
+                    (
+                        key
+                        for key, assigned in (key_to_shard or {}).items()
+                        if assigned == shard_name
+                    ),
+                    None,
                 )
-                continue
-            if shard_path.endswith(".safetensors"):
+                detail = f" for key {assigned_key!r}" if assigned_key else ""
+                raise FileNotFoundError(
+                    "DSV4 DSpark checkpoint index references missing shard "
+                    f"{shard_path}{detail}"
+                )
+            if shard_name.lower().endswith(".safetensors"):
                 with safe_open(shard_path, framework="pt") as f:
                     keys = list(f.keys())
                     use_slice = hasattr(f, "get_slice")
+                    file_has_mtp = any(key.startswith("mtp.") for key in keys)
+                    include_topology = released_mode is False or (
+                        released_mode is None and not file_has_mtp
+                    )
                     for key in keys:
-                        if not _want_key(key):
+                        relevant = is_released_drafter_key(key) or (
+                            include_topology
+                            and (
+                                _is_non_mtp_topology_key(key)
+                                or is_embedding_param_name(key)
+                            )
+                        )
+                        if not relevant:
+                            continue
+                        if (
+                            key_to_shard is not None
+                            and key_to_shard.get(key) != shard_name
+                        ):
+                            # Only use metadata from the index-assigned shard.
                             continue
                         if use_slice:
                             sl = f.get_slice(key)
@@ -285,13 +439,30 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                     )
                 except Exception:  # noqa: BLE001
                     state = self._load_state_file(shard_path)
+                keys = [str(k) for k in state]
+                file_has_mtp = any(key.startswith("mtp.") for key in keys)
+                include_topology = released_mode is False or (
+                    released_mode is None and not file_has_mtp
+                )
                 for key, tensor in state.items():
                     key_str = str(key)
-                    if _want_key(key_str) and isinstance(tensor, torch.Tensor):
-                        metadata[key_str] = _TensorMeta(
-                            tuple(tensor.shape), tensor.dtype
+                    relevant = is_released_drafter_key(key_str) or (
+                        include_topology
+                        and (
+                            _is_non_mtp_topology_key(key_str)
+                            or is_embedding_param_name(key_str)
                         )
+                    )
+                    if not relevant or not isinstance(tensor, torch.Tensor):
+                        continue
+                    if (
+                        key_to_shard is not None
+                        and key_to_shard.get(key_str) != shard_name
+                    ):
+                        continue
+                    metadata[key_str] = _TensorMeta(tuple(tensor.shape), tensor.dtype)
                 del state
+        check_embedding_alias_conflict(metadata)
         return metadata
 
     def _normalize_dspark_confidence_config(
@@ -301,10 +472,29 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
         # for the bare ``confidence_head.proj.*`` names, so surface them by
         # suffix before delegating.
         state = dict(normalized_state) if normalized_state else {}
+        n_draft_layers = int(getattr(drafter_config, "num_hidden_layers", 3))
+        selected_stage = select_confidence_head_stage(state, n_draft_layers)
+        confidence_suffixes = (
+            "confidence_head.proj.weight",
+            "confidence_head.proj.bias",
+        )
+        # Drop released confidence keys that cannot be mapped (for example an
+        # out-of-range ``mtp.2`` stage) or that belong to a non-selected stage.
+        for key in list(state):
+            if not key.startswith("mtp."):
+                continue
+            if not any(key.endswith(suffix) for suffix in confidence_suffixes):
+                continue
+            mapped = map_released_key(key, n_draft_layers)
+            if (
+                mapped not in confidence_suffixes
+                or stage_of_released_key(key) != selected_stage
+            ):
+                del state[key]
         for key, value in list(state.items()):
-            for suffix in ("confidence_head.proj.weight", "confidence_head.proj.bias"):
-                if key.endswith(suffix) and suffix not in state:
-                    state[suffix] = value
+            mapped = map_released_key(key, n_draft_layers)
+            if mapped in confidence_suffixes and mapped not in state:
+                state[mapped] = value
         # The released DSV4 DSpark confidence head carries only the weight (no
         # bias key). The shared resolver requires both to recognise the head, so
         # synthesize a zero bias here; ``load_released_draft`` then zeroes the
@@ -339,16 +529,71 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             # Fill in the training default only when the checkpoint config does
             # not already carry a noise token; the checkpoint's value wins.
             drafter_config.mask_token_id = int(mask_token_id_cfg)
+        checkpoint_provides_target_layer_ids = any(
+            source_cfg.get(key) is not None
+            for key in (
+                "target_layer_ids",
+                "dspark_target_layer_ids",
+                "aux_hidden_state_layer_ids",
+            )
+        )
         target_layer_ids_cfg = training_cfg.get("dsv4_dspark_target_layer_ids", None)
-        if (
-            target_layer_ids_cfg is not None
-            and getattr(drafter_config, "target_layer_ids", None) is None
-        ):
+        checkpoint_layer_ids = getattr(drafter_config, "target_layer_ids", None)
+        if checkpoint_layer_ids is not None:
+            checkpoint_layer_ids = [int(layer_id) for layer_id in checkpoint_layer_ids]
+        # Legacy checkpoints may store output-index aux IDs (== target depth)
+        # instead of decoder IDs. Migrate a strictly valid legacy selection
+        # before comparing it with the training override, so an equivalent
+        # checkpoint does not emit a spurious override warning. Never rewrite
+        # target_layer_ids that came from training/fallback config: those must
+        # be validated strictly by the model config gate.
+        if checkpoint_layer_ids and checkpoint_provides_target_layer_ids:
+            target_text_config = getattr(
+                target_hf_config, "text_config", target_hf_config
+            )
+            target_depth = getattr(
+                target_text_config,
+                "num_hidden_layers",
+                getattr(drafter_config, "target_num_hidden_layers", None),
+            )
+            if target_depth is not None:
+                target_depth = int(target_depth)
+                if all(
+                    1 <= layer_id <= target_depth for layer_id in checkpoint_layer_ids
+                ) and any(
+                    layer_id == target_depth for layer_id in checkpoint_layer_ids
+                ):
+                    migrated = [layer_id - 1 for layer_id in checkpoint_layer_ids]
+                    logger.warning(
+                        "DSV4 DSpark: migrating legacy output-index "
+                        "target_layer_ids=%s -> decoder IDs=%s.",
+                        list(checkpoint_layer_ids),
+                        migrated,
+                    )
+                    drafter_config.target_layer_ids = migrated
+                    checkpoint_layer_ids = migrated
+        if target_layer_ids_cfg is not None and checkpoint_layer_ids is None:
             # Only fill in the default selection when the checkpoint config does
             # not already carry one; a checkpoint's own selection wins.
             drafter_config.target_layer_ids = [
                 int(layer_id) for layer_id in target_layer_ids_cfg
             ]
+        elif (
+            target_layer_ids_cfg is not None
+            and checkpoint_layer_ids is not None
+            and list(target_layer_ids_cfg) != list(checkpoint_layer_ids)
+        ):
+            # A checkpoint-provided selection intentionally wins over the
+            # training override; make that visible instead of letting a user
+            # edit ``dsv4_dspark_target_layer_ids`` and wonder why nothing
+            # changed.
+            logger.warning(
+                "DSV4 DSpark: checkpoint config provides target_layer_ids=%s; "
+                "ignoring the training override dsv4_dspark_target_layer_ids=%s "
+                "(the checkpoint selection wins).",
+                list(checkpoint_layer_ids),
+                list(target_layer_ids_cfg),
+            )
         if (
             training_cfg.get("dsv4_dspark_num_target_layers", None) is not None
             and getattr(drafter_config, "num_context_layers", None) is None
@@ -357,8 +602,18 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 training_cfg["dsv4_dspark_num_target_layers"]
             )
         if normalized_state:
-            fc_key = next(
-                (k for k in normalized_state if k.endswith("main_proj.weight")), None
+            n_draft_layers = int(getattr(drafter_config, "num_hidden_layers", 3))
+            fc_key = min(
+                (
+                    key
+                    for key in normalized_state
+                    if isinstance(key, str)
+                    and map_released_key(key, n_draft_layers) == "fc.weight"
+                ),
+                key=lambda key: single_instance_key_rank(
+                    key, "fc.weight", n_draft_layers
+                ),
+                default=None,
             )
             if fc_key and fc_key in normalized_state:
                 fc_w = normalized_state[fc_key]
@@ -540,6 +795,59 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             dsv4_hc_eps=float(training_cfg.get("dsv4_dspark_backbone_hc_eps", 1e-6)),
         )
 
+    def _confidence_head_policy(self, drafter_config, training_cfg):
+        """Return (checkpoint declares head, training requests head)."""
+        source_cfg = getattr(drafter_config, "_source_checkpoint_config", None) or {}
+        enable_value = source_cfg.get("enable_confidence_head")
+        if enable_value is not None:
+            checkpoint_declares_head = bool(enable_value)
+        else:
+            checkpoint_declares_head = (
+                float(source_cfg.get("confidence_head_alpha") or 0.0) > 0
+            )
+        training_view = _DSV4TrainingCfgView(training_cfg)
+        training_requests_head = (
+            float(training_view.get("dspark_confidence_head_alpha", 0.0) or 0.0) > 0
+            or float(training_view.get("dspark_confidence_loss_alpha", 0.0) or 0.0) > 0
+        )
+        return checkpoint_declares_head, training_requests_head
+
+    def _validate_normalized_state(self, draft_model, normalized_state, model_path):
+        training_cfg = self.config.rollout.drafter.training
+        checkpoint_declares_head, training_requests_head = self._confidence_head_policy(
+            draft_model.config, training_cfg
+        )
+        allow_fresh_confidence = training_requests_head and not checkpoint_declares_head
+        missing = []
+        mismatched = []
+        for name, tensor in draft_model.state_dict().items():
+            if name == "embed_tokens.weight":
+                # The target embedding is loaded separately after draft loading.
+                continue
+            if (
+                name.startswith("confidence_head.")
+                and allow_fresh_confidence
+                and name not in normalized_state
+            ):
+                continue
+            if name not in normalized_state:
+                missing.append(name)
+                continue
+            if tuple(normalized_state[name].shape) != tuple(tensor.shape):
+                mismatched.append(
+                    (name, tuple(normalized_state[name].shape), tuple(tensor.shape))
+                )
+        if missing or mismatched:
+            details = []
+            if missing:
+                details.append(f"missing={missing[:5]}")
+            if mismatched:
+                details.append(f"mismatched={mismatched[:5]}")
+            raise ValueError(
+                "DSV4 DSpark non-mtp checkpoint did not populate all model "
+                "parameters; refusing incomplete load: " + "; ".join(details)
+            )
+
     def build_model(self):
         target_model_path = self.config.model.path
         spec_model_path = self.config.rollout.drafter.model_path
@@ -550,8 +858,10 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
         )
         target_hf_config = self._get_target_hf_config()
         training_cfg = self.config.rollout.drafter.training
+        raw_meta = None
         normalized_state = None
         skip_loading = getattr(self, "_skip_weight_loading", False)
+        random_init = bool(training_cfg.get("dsv4_dspark_random_init", False))
 
         if config_path and os.path.exists(config_path):
             drafter_config = DSV4DSparkConfig.from_dsv4_dspark_pretrained(
@@ -570,18 +880,23 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                     if key.startswith(("dsv4_", "hc_", "dspark_"))
                 ),
             )
-            if not skip_loading and spec_model_path and os.path.exists(spec_model_path):
-                log_drafter_checkpoint_step(
-                    logger,
-                    spec_model_path,
-                    action="Loading DSV4 DSpark drafter weights",
-                )
-                # Only keys + shapes are needed here (for mtp detection and
-                # num_context_layers/confidence inference); the released-weight
-                # loader re-reads the tensors, so avoid materialising ~40GB.
-                normalized_state = self._normalize_draft_state_dict(
-                    self._load_draft_state_metadata(spec_model_path)
-                )
+            if (
+                (not skip_loading or not random_init)
+                and spec_model_path
+                and os.path.exists(spec_model_path)
+            ):
+                if not skip_loading:
+                    log_drafter_checkpoint_step(
+                        logger,
+                        spec_model_path,
+                        action="Loading DSV4 DSpark drafter weights",
+                    )
+                # Only keys + shapes are needed here (for mtp detection,
+                # num_context_layers/confidence inference, and skip-rank
+                # embedding preservation parity); the released-weight loader
+                # re-reads the tensors, so avoid materialising ~40GB.
+                raw_meta = self._load_draft_state_metadata(spec_model_path)
+                normalized_state = self._normalize_draft_state_dict(raw_meta)
         else:
             drafter_config = self._build_fallback_config(target_hf_config)
 
@@ -600,12 +915,10 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             and os.path.exists(spec_model_path)
             and os.path.exists(config_path)
         ):
-            draft_model = DSV4DSparkDraftModel(deepcopy(drafter_config))
             state_keys = set(normalized_state.keys()) if normalized_state else set()
-            if any(k.startswith("mtp.") for k in state_keys):
-                from verl_speco.models.dsv4_dspark.weights import load_released_draft
-
-                n_layers = int(getattr(drafter_config, "num_hidden_layers", 3))
+            uses_released_weights = any(k.startswith("mtp.") for k in state_keys)
+            target_dtype = None
+            if uses_released_weights:
                 target_dtype_str = str(
                     training_cfg.get("dsv4_dspark_weight_dtype", "bfloat16")
                 )
@@ -620,9 +933,28 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                     # int8 would re-quantize the dequantized values (and int8
                     # params cannot train).
                 }
-                target_dtype = dtype_map.get(target_dtype_str, torch.bfloat16)
+                if target_dtype_str not in dtype_map:
+                    # A typo'd spelling must not silently fall back to bf16
+                    # (e.g. "flop16" would silently train in bf16).
+                    raise ValueError(
+                        f"Unknown dsv4_dspark_weight_dtype={target_dtype_str!r}; "
+                        f"expected one of {sorted(dtype_map)}."
+                    )
+                target_dtype = dtype_map[target_dtype_str]
+            with _temporary_rng_seed():
+                draft_model = DSV4DSparkDraftModel(deepcopy(drafter_config))
+            if uses_released_weights:
+                from verl_speco.models.dsv4_dspark.weights import load_released_draft
+
+                n_layers = int(getattr(drafter_config, "num_hidden_layers", 3))
                 ep_rank, experts_per_rank = self._released_load_ep_context(
                     drafter_config
+                )
+                checkpoint_declares_confidence_head, training_requests_head = (
+                    self._confidence_head_policy(drafter_config, training_cfg)
+                )
+                allow_missing_confidence_head = (
+                    training_requests_head and not checkpoint_declares_confidence_head
                 )
                 load_result = load_released_draft(
                     draft_model,
@@ -632,6 +964,7 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                     target_dtype=target_dtype,
                     ep_rank=ep_rank,
                     experts_per_rank=experts_per_rank,
+                    allow_missing_confidence_head=allow_missing_confidence_head,
                 )
                 logger.info(
                     "DSV4 DSpark: released weight load coverage loaded=%d missing=%d "
@@ -646,44 +979,45 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             else:
                 # Non-mtp (DFlash-style) checkpoint: this path needs the actual
                 # tensors, so load them here rather than relying on the metadata.
+                normalized_state = self._normalize_draft_state_dict(
+                    self._load_draft_state_dict(spec_model_path)
+                )
                 loaded_embed_from_ckpt = self._load_draft_checkpoint(
                     draft_model,
                     spec_model_path,
-                    normalized_state=self._normalize_draft_state_dict(
-                        self._load_draft_state_dict(spec_model_path)
-                    ),
+                    normalized_state=normalized_state,
                 )
         else:
-            draft_model = DSV4DSparkDraftModel(deepcopy(drafter_config))
+            # Every path into this branch constructs a randomly initialized
+            # draft model (not only explicit skip_loading): random init must be
+            # byte-identical on every rank. The EP paths never broadcast
+            # non-expert params (fully_shard runs without sync_module_states;
+            # EP+DDP all-reduces gradients only), and each rank's ambient RNG
+            # state has already diverged by build time (sampling, dataloading),
+            # so pin the RNG only for draft-model construction, then restore the
+            # caller's process/device RNG state. GroupedExperts re-seeds itself
+            # per rank for its (disjoint) expert slices.
+            with _temporary_rng_seed():
+                draft_model = DSV4DSparkDraftModel(deepcopy(drafter_config))
             loaded_embed_from_ckpt = False
-            random_init = bool(training_cfg.get("dsv4_dspark_random_init", False))
-            if (
-                skip_loading
-                and not random_init
-                and spec_model_path
-                and os.path.exists(spec_model_path)
-                and os.path.exists(config_path)
-            ):
-                # Mirror rank-0 preservation decision from lightweight header
-                # metadata so broadcast-receiving ranks agree on apply markers.
-                try:
-                    raw_meta = self._load_draft_state_metadata(spec_model_path)
-                    used_released_weights = any(
-                        str(k).startswith("mtp.") for k in raw_meta
+            if skip_loading and not random_init and raw_meta:
+                # Reuse the pre-construction header metadata so broadcast-
+                # receiving ranks agree with rank 0 on topology and markers.
+                used_released_weights = any(
+                    str(k).startswith("mtp.") for k in raw_meta
+                )
+                model_embed = draft_model.state_dict().get("embed_tokens.weight")
+                if used_released_weights:
+                    embed_meta = raw_meta.get("embed.weight") or raw_meta.get(
+                        "embed_tokens.weight"
                     )
-                    model_embed = draft_model.state_dict().get("embed_tokens.weight")
-                    if used_released_weights:
-                        embed_meta = raw_meta.get("embed.weight")
-                    else:
-                        norm_meta = self._normalize_draft_state_dict(raw_meta)
-                        embed_meta = norm_meta.get("embed_tokens.weight")
-                    loaded_embed_from_ckpt = (
-                        embed_meta is not None
-                        and model_embed is not None
-                        and tuple(embed_meta.shape) == tuple(model_embed.shape)
-                    )
-                except Exception:  # noqa: BLE001
-                    loaded_embed_from_ckpt = False
+                else:
+                    embed_meta = (normalized_state or {}).get("embed_tokens.weight")
+                loaded_embed_from_ckpt = (
+                    embed_meta is not None
+                    and model_embed is not None
+                    and tuple(embed_meta.shape) == tuple(model_embed.shape)
+                )
         self._init_draft_embeddings(
             draft_model,
             target_model_path,
@@ -699,13 +1033,12 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             )
         else:
             # skip_loading (random init) still needs a REAL target head whenever
-            # the loss reads target logits (target-argmax CE / distribution TV).
-            # An empty placeholder would make those losses produce zero tokens.
-            needs_real_head = (
-                str(training_cfg.get("ce_target_source", "labels")) == "target_argmax"
-                or float(training_cfg.get("dsv4_dspark_tv_loss_alpha", 0) or 0) > 0
-                or float(training_cfg.get("dsv4_dspark_l1_loss_alpha", 0) or 0) > 0
-            )
+            # the loss reads target logits (target-argmax CE / distribution TV /
+            # greedy confidence target). An empty placeholder would make those
+            # losses produce garbage; reuse the shared feature-layout predicate
+            # so the head requirement can never drift from the preprocessing
+            # requirement.
+            needs_real_head = self._preprocess_requires_target_hidden(training_cfg)
             if needs_real_head:
                 self.target_lm_head = self._build_target_lm_head(
                     target_model_path, target_hf_config
@@ -729,6 +1062,17 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 )
                 self.target_lm_head = TargetHead(lm_head_weight)
 
+        tv_loss_alpha = float(training_cfg.get("dsv4_dspark_tv_loss_alpha", 0.0) or 0.0)
+        if tv_loss_alpha > 0:
+            # Make the folding visible: the training-model l1 loss weight below
+            # carries 0.5 * tv_loss_alpha, so metric logs showing
+            # "distribution/l1" actually report the TV-scaled term.
+            logger.info(
+                "DSV4 DSpark: folding dsv4_dspark_tv_loss_alpha=%g into the "
+                "distribution (l1) loss weight as %g (L1 = 2 * TV).",
+                tv_loss_alpha,
+                0.5 * tv_loss_alpha,
+            )
         return DSparkTrainingModel(
             draft_model=draft_model,
             block_size=int(
@@ -773,7 +1117,7 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                 + 0.5 * float(training_cfg.get("dsv4_dspark_tv_loss_alpha", 0.0))
             ),
             confidence_head_alpha=float(
-                training_cfg.get("dsv4_dspark_confidence_loss_alpha", 0.0)
+                training_cfg.get("dsv4_dspark_confidence_loss_alpha", 0.0) or 0.0
             ),
             l1_chunk_size=int(training_cfg.get("dsv4_dspark_l1_chunk_size", 0)),
             distribution_loss_impl=str(
@@ -807,7 +1151,9 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
 
     def _preprocess_requires_target_hidden(self, training_cfg) -> bool:
         # The l1/tv/confidence losses and target-argmax CE read the final target
-        # hidden state, so aux-only feature items cannot serve them.
+        # hidden state, so aux-only feature items cannot serve them. As in the
+        # base DSpark backend, only confidence_loss_alpha weights the BCE term
+        # (confidence_head_alpha only enables the head topology).
         return (
             float(training_cfg.get("dsv4_dspark_l1_loss_alpha", 0.0) or 0.0) > 0
             or float(training_cfg.get("dsv4_dspark_tv_loss_alpha", 0.0) or 0.0) > 0

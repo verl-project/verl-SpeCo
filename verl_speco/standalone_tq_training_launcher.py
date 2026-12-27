@@ -46,6 +46,7 @@ from urllib.request import urlopen
 
 from omegaconf import OmegaConf
 
+from verl_speco.config import validate_dspine_source
 from verl_speco.draft_train_launcher import (
     normalize_training_args,
     resolve_launch_config,
@@ -723,6 +724,7 @@ def resolve_pipeline_config(
     )
     if data_source not in {"online", "saved_hidden"}:
         raise ValueError(f"{_DATA_SOURCE_KEY} must be online or saved_hidden")
+    validate_dspine_source(algorithm, streaming=True)
     layer_args = list(training_args)
     saved_hidden_contract = None
     if data_source == "saved_hidden":
