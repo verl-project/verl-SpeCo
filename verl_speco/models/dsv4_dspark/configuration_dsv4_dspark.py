@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Mapping
+from typing import Any
 
 from verl_speco.models.dspark import DSparkConfig
 from verl_speco.models.rope_config import resolve_rope_config
@@ -80,6 +81,7 @@ def _apply_backbone_defaults(internal_config: dict) -> None:
         )
     except (TypeError, ValueError) as exc:
         raise ValueError(f"DSV4 config has invalid RoPE parameters: {exc}") from exc
+    rope_scaling: Mapping[str, Any]
     if isinstance(resolved_scaling, Mapping):
         rope_scaling = resolved_scaling
     else:
