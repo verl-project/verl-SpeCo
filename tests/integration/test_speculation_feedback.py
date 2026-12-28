@@ -3,7 +3,6 @@
 from types import SimpleNamespace as NS
 import sys
 
-import numpy as np
 import pytest
 
 from verl_speco.speculation.config import WorkloadConfig
@@ -12,6 +11,8 @@ from verl_speco.speculation.types import DrafterProfile
 from verl_speco.integration.speculation_feedback import collect_feedback
 
 torch = pytest.importorskip("torch")
+
+import numpy as np  # noqa: E402
 
 
 @pytest.mark.parametrize(

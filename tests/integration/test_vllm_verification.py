@@ -2,10 +2,11 @@
 # Licensed under the Apache License, Version 2.0
 from types import SimpleNamespace as NS
 
-import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
+
+import numpy as np  # noqa: E402
 
 from verl_speco.integration.vllm_verification_metrics import VerificationMetrics  # noqa: E402
 
@@ -79,7 +80,7 @@ def test_metrics_hook_logs_once_and_preserves_sampler(monkeypatch, caplog):
     install_verification_metrics(1)
     batch = _av_batch()
     batch.num_draft_tokens_per_req = np.array([4, 4, 4])
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(logging.DEBUG, logger="verl_speco.integration.vllm_verification_metrics"):
         assert Runner().sample(None, batch, None) is result
     assert caplog.text.count("spec_decode/verification") == 1
     assert '"verification_tokens_saved": 5' in caplog.text
