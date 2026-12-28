@@ -24,7 +24,6 @@ from verl_speco.backends.lr_scheduler import (  # noqa: E402
     LinearWarmupDecayLR,
     build_drafter_lr_scheduler,
     resolve_standalone_lr_plan,
-    restore_drafter_scheduler,
 )
 
 
@@ -322,7 +321,6 @@ def test_resume_extended_run_uses_resolved_plan(kind, override, caplog):
     resumed = build_drafter_lr_scheduler(
         resumed_opt, {**resume, **resolved, "_resume_optimizer_steps": 6}
     )
-    restore_drafter_scheduler(resumed, state, standalone=True)
     reference_opt = _optimizer(1.0)
     reference = build_drafter_lr_scheduler(reference_opt, {**config, **expected_plan})
     _step(reference_opt, reference, 6)
@@ -391,8 +389,11 @@ def test_standalone_entry_resumes_decay_plan(tmp_path, monkeypatch, stop):
 
     async def train_batch(trainer, batch, step):
         trainer.model(torch.ones(1)).sum().backward()
-        rates.append(trainer.optimizer.param_groups[0]["lr"])
+        # Unit gradient makes the parameter delta equal the LR used by step().
+        param = next(trainer.model.parameters())
+        before = param.detach().clone()
         trainer.optimizer.step()
+        rates.append((before - param.detach()).item())
         trainer.optimizer.zero_grad()
         trainer.lr_scheduler.step()
         trainer.optimizer_steps_total += 1
@@ -466,7 +467,7 @@ def test_standalone_entry_resumes_decay_plan(tmp_path, monkeypatch, stop):
             if explicit
             else [0.2] * (7 - completed)
         )
-        assert rates == pytest.approx(expected)
+        assert rates == pytest.approx(expected, abs=5e-7)
 
 
 @pytest.mark.parametrize("alias", ["global_cosine", "clamped_global_cosine"])
@@ -514,8 +515,3 @@ def test_legacy_lambda_cosine_requires_explicit_plan():
         resolve_standalone_lr_plan(cfg, None, state)
     cfg.update(lr_decay_steps=10, lr_warmup_steps=0, min_lr_ratio=0.1, num_cycles=0.5)
     assert resolve_standalone_lr_plan(cfg, None, state)["lr_decay_steps"] == 10
-
-
-def test_standalone_rejects_inconsistent_scheduler_progress():
-    with pytest.raises(ValueError, match="last_epoch"):
-        restore_drafter_scheduler(ClampedGlobalCosineLR(_optimizer()), {"last_epoch": 1}, standalone=True)

@@ -192,18 +192,6 @@ def resolve_standalone_lr_plan(train_cfg, saved_plan, scheduler_state):
     return plan
 
 
-def restore_drafter_scheduler(scheduler, state, *, standalone):
-    if standalone:
-        # Construction at the completed optimizer step already applied the
-        # resolved plan, including the LR for the first resumed update.
-        if state.get("last_epoch", scheduler.last_epoch) != scheduler.last_epoch:
-            raise ValueError(
-                "Checkpoint scheduler last_epoch disagrees with optimizer steps"
-            )
-        return
-    scheduler.load_state_dict(state)
-
-
 def build_drafter_lr_scheduler(optimizer: Optimizer, train_cfg: Any) -> LRScheduler:
     """Build a drafter scheduler while retaining legacy warmup_style overrides."""
 

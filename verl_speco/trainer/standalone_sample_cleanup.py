@@ -37,6 +37,8 @@ def cleanup_standalone_samples(
     if hidden_store is None:
         hidden_store = FileHiddenStatesStore()
     for entry in entries:
+        if entry.tag.get("sample_unavailable"):
+            continue
         if entry.tag.get("payload_kind") == "vllm_reference":
             validate_reference_envelope(entry.tag)
             if entry.tag["backend"] != hidden_store.backend:

@@ -2672,7 +2672,10 @@ def test_rollout_tail_complete_requires_every_known_rank_to_release_serving():
     assert not scheduler.rollout_generation_tail_complete()
 
 
-def test_idle_worker_admission_uses_observed_replica_idle_window() -> None:
+def test_idle_worker_admission_uses_observed_replica_idle_window(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "verl_speco.trainer.scheduler.drafter_scheduler.time.time", lambda: 1000.0
+    )
     scheduler = _scheduler_with_statuses(("0", "1"))
     for replica_rank, worker_id in enumerate(("0", "1")):
         scheduler.on_worker_event(

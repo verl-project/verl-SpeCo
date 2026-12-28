@@ -900,7 +900,7 @@ def test_sampled_owned_windows_match_padded_batch_gradients(tmp_path):
         seen.append((result["local_num_tokens"].item(), kwargs["accumulation_index"], kwargs["accumulation_steps"]))
         result["total_local_ploss"].backward()
         return True
-    trainer = SimpleNamespace(model=local, backend=SimpleNamespace(model_type="dspark"),
+    trainer = SimpleNamespace(model=local, model_config=config, backend=SimpleNamespace(model_type="dspark"),
                               optimizer=torch.optim.SGD(local.parameters(), lr=0.01),
                               _stage_standalone_cpu_batch=lambda batch: batch, training_step_from_batch=train)
     torch.manual_seed(29)
@@ -2483,3 +2483,24 @@ def test_node_owner_drops_duplicate_and_removed_peers(monkeypatch):
             prepare=lambda entries: pytest.fail("Failed rendezvous must not prepare data"),
             max_bytes=4096, timeout=30, peer_processes={1: (1,), 2: (2,)})
     assert notified == [2, 99, 2, 1]
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+@pytest.mark.parametrize("all_failed", [True, False])
+def test_unavailable_samples_do_not_read_payload_or_supervise(tmp_path, monkeypatch, streaming, all_failed):
+    from types import SimpleNamespace
+    from transformers import AutoConfig
+
+    monkeypatch.setattr(AutoConfig, "from_pretrained", lambda *_a, **_kw: pytest.fail("worker loaded model config"))
+    contract = _contract()
+    good, _ = _sample(tmp_path, contract, index=0)
+    failed, _ = _sample(tmp_path, contract, index=1)
+    __import__("pathlib").Path(failed["hidden_states_path"]).unlink()
+    failed["sample_unavailable"] = True
+    failed["request"]["loss_mask"] = [0] * 5
+    tags = [failed] if all_failed else [good, failed]
+    batch = prepare_standalone_cpu_batch(tags, contract, pin_memory=False,
+        streaming=streaming, packing=True, block_size=2, max_packed_len=12, target_hidden_size=2)
+    assert batch["_speco_failed_samples"] == 1
+    assert batch["_speco_token_counts"]["samples"] == (0 if all_failed else 1)
+    assert int(batch["loss_mask"].sum()) == (0 if all_failed else 4)
