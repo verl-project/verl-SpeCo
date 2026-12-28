@@ -24,6 +24,7 @@ from verl_speco.backends.dflash_trainer_backend import (
     DFlashTrainerBackend,
     DFlashTrainingModel,
 )
+from verl_speco.data.prepare_policy import resolve_dflash2_block_size
 from verl_speco.models.dflash import resolve_rope_theta
 from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
@@ -234,10 +235,8 @@ class DFlash2TrainerBackend(DFlashTrainerBackend):
         block-multiple guard. Resolve once and apply to both.
         """
         training_cfg = self.config.rollout.drafter.training
-        return int(
-            training_cfg.get(
-                "dflash2_block_size", getattr(drafter_config, "block_size", 8)
-            )
+        return resolve_dflash2_block_size(
+            training_cfg, getattr(drafter_config, "block_size", 8)
         )
 
     def _build_fallback_config(self, target_hf_config):

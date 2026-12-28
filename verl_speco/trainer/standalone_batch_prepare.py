@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import time
+import errno
 from concurrent.futures import Executor
 from dataclasses import asdict
 from functools import partial
@@ -26,8 +28,62 @@ from verl_speco.trainer.target_feature_replay import (
 from verl_speco.transport.drafter_sample_protocol import validate_reference_tag
 
 
-@torch.no_grad()
+logger = logging.getLogger(__name__)
+
+
+class UnavailableEpochCapture(RuntimeError):
+    def __init__(self, tag, error):
+        super().__init__(str(error))
+        self.tag = tag
+
+
 def prepare_standalone_cpu_batch(
+    tags, feature_contract, *, defer_epoch_breaker=False, **options
+):
+    """Prepare a batch, excluding exhausted epoch captures before packing."""
+    tags = list(tags)
+    if not any("epoch_context_limit" in tag for tag in tags):
+        return _prepare_standalone_cpu_batch(tags, feature_contract, **options)
+    store = options.get("hidden_states_store")
+    if store is None:
+        store = FileHiddenStatesStore()
+        options["hidden_states_store"] = store
+    read_failures = 0
+    while True:
+        try:
+            batch = _prepare_standalone_cpu_batch(tags, feature_contract, **options)
+            if not defer_epoch_breaker and not batch["_speco_failed_samples"]:
+                store._epoch_read_failures = 0
+            batch["_speco_read_failures"] = read_failures
+            return batch
+        except UnavailableEpochCapture as exc:
+            read_failures += 1
+            failures = (
+                read_failures
+                if defer_epoch_breaker
+                else getattr(store, "_epoch_read_failures", 0) + 1
+            )
+            if not defer_epoch_breaker:
+                store._epoch_read_failures = failures
+            policy = exc.tag.get("epoch_feature_recovery", {})
+            maximum = int(policy.get("max_consecutive_failures", 20))
+            if maximum > 0 and failures >= maximum:
+                # A circuit breaker is terminal; generic transient-I/O retries
+                # must not follow the exhausted sample's timeout cause.
+                raise RuntimeError(
+                    "Epoch capture reads exceeded consecutive failure limit"
+                ) from None
+            failed = dict(exc.tag)
+            failed["sample_unavailable"] = True
+            failed["request"] = {
+                **failed["request"],
+                "loss_mask": [0] * len(failed["request"]["input_ids"]),
+            }
+            tags = [failed if tag is exc.tag else tag for tag in tags]
+
+
+@torch.no_grad()
+def _prepare_standalone_cpu_batch(
     tags: Sequence[Mapping[str, Any]],
     feature_contract: FeatureContract,
     *,
@@ -41,6 +97,7 @@ def prepare_standalone_cpu_batch(
     read_timeout: float = 30.0,
     streaming: bool = False,
     max_output_bytes: int = 0,
+    target_hidden_size: int | None = None,
 ) -> dict[str, Any]:
     """Prepare one assigned batch without trainer state, GPU work or deletion.
 
@@ -54,6 +111,23 @@ def prepare_standalone_cpu_batch(
         if hidden_states_store is not None
         else FileHiddenStatesStore()
     )
+    for tag in tags:
+        if tag.get("sample_unavailable"):
+            validate_reference_tag(tag)
+    failed_count = sum(bool(tag.get("sample_unavailable")) for tag in tags)
+    if failed_count:
+        valid = [tag for tag in tags if not tag.get("sample_unavailable")]
+        if valid:
+            tags = valid
+        else:
+            # Retain one small zero-loss graph when the entire local batch failed.
+            tag = dict(tags[0])
+            request = dict(tag["request"])
+            rows = max(3, block_size)
+            request["feature_positions"] = request["feature_positions"][:rows]
+            request["draft_position_ids"] = request["draft_position_ids"][:rows]
+            tag["request"] = request
+            tags = [tag]
     algorithm = _validate_reference_contracts(tags, feature_contract, store)
     if type(streaming) is not bool:
         raise ValueError("streaming must be a boolean")
@@ -77,6 +151,7 @@ def prepare_standalone_cpu_batch(
         read_deadline=read_deadline,
         read_timeout=read_timeout,
         partial_file_reads=streaming,
+        target_hidden_size=target_hidden_size,
     )
     if streaming:
         plan = _stream_plan(
@@ -87,9 +162,18 @@ def prepare_standalone_cpu_batch(
             max_packed_len=max_packed_len,
             max_window=max_window,
         )
-        if max_output_bytes and type(store) is FileHiddenStatesStore:
-            _, _, width = store.hidden_shape(
-                tags[0]["hidden_states_path"], timeout=read_timeout
+        if (
+            max_output_bytes
+            and type(store) is FileHiddenStatesStore
+            and not tags[0].get("sample_unavailable")
+        ):
+            _, _, width = _recover_epoch_read(
+                tags[0],
+                partial(
+                    store.hidden_shape,
+                    tags[0]["hidden_states_path"],
+                    timeout=read_timeout,
+                ),
             )
             # Count the final CPU tensors and one pinning copy, matching the
             # existing post-materialization _prepared_host_bytes budget.
@@ -139,8 +223,15 @@ def prepare_standalone_cpu_batch(
         "window_tokens": window_tokens,
         "supervised_tokens": supervised_tokens,
         "padding_tokens": int(batch["input_ids"].numel()) - window_tokens,
-        "samples": len(tags),
+        "samples": sum(not tag.get("sample_unavailable", False) for tag in tags),
     }
+    batch["_speco_failed_samples"] = failed_count
+    if failed_count and all(tag.get("sample_unavailable") for tag in tags):
+        batch["_speco_sample_count"] = 0
+        batch["_speco_token_counts"] = {
+            **{key: 0 for key in batch["_speco_token_counts"]},
+            "padding_tokens": int(batch["input_ids"].numel()),
+        }
     batch["hidden_source"] = "standalone_vllm_reference"
     batch["_speco_pad_size"] = 0
     if feature_contract.hidden_states_layout.endswith("_plus_last"):
@@ -150,12 +241,17 @@ def prepare_standalone_cpu_batch(
 
 def _validate_reference_contracts(tags, feature_contract, store):
     algorithm = feature_contract.algorithm.upper()
-    if algorithm not in {"DSPARK", "DSV4_DSPARK", "DFLASH", "DFLASH2", "EAGLE3"} or (
-        feature_contract.use_logits
-    ):
+    if algorithm not in {
+        "DSPARK",
+        "DSV4_DSPARK",
+        "DFLASH",
+        "DFLASH2",
+        "LILICORR",
+        "EAGLE3",
+    } or (feature_contract.use_logits):
         raise ValueError(
-            "Reference prefetch supports DSPARK/DSV4_DSPARK/DFLASH/DFLASH2/EAGLE3 hidden "
-            "supervision only"
+            "Reference prefetch supports DSPARK/DSV4_DSPARK/DFLASH/DFLASH2/"
+            "LILICORR/EAGLE3 hidden supervision only"
         )
     if not feature_contract.require_full_alignment:
         raise ValueError("Reference prefetch requires full feature alignment")
@@ -165,6 +261,8 @@ def _validate_reference_contracts(tags, feature_contract, store):
         "DSV4_DSPARK": {"dflash_aux", "dflash_aux_plus_last"},
         "DFLASH": {"dflash_aux", "dflash_aux_plus_last"},
         "DFLASH2": {"dflash_aux"},
+        # LiLiCorr uses the same aux(+final) supervision as DFlash.
+        "LILICORR": {"dflash_aux", "dflash_aux_plus_last"},
         "EAGLE3": {"eagle3_aux_plus_last"},
     }
     if feature_contract.hidden_states_layout not in valid_layouts[algorithm]:
@@ -174,10 +272,12 @@ def _validate_reference_contracts(tags, feature_contract, store):
     # Validate every reference before opening files; never combine contracts.
     for tag in tags:
         validate_reference_tag(tag)
-        if tag["backend"] != store.backend:
+        if not tag.get("sample_unavailable") and tag["backend"] != store.backend:
             raise ValueError("Hidden reference backend does not match consumer store")
-        if tag["backend"] == "file" and callable(
-            getattr(store, "validate_reference", None)
+        if (
+            not tag.get("sample_unavailable")
+            and tag["backend"] == "file"
+            and callable(getattr(store, "validate_reference", None))
         ):
             store.validate_reference(tag["hidden_states_path"])
         for name in (
@@ -200,6 +300,15 @@ def _validate_reference_contracts(tags, feature_contract, store):
     return algorithm
 
 
+def _epoch_prefix_length(tag, length):
+    limit = tag.get("epoch_context_limit")
+    if limit is None:
+        return length
+    if type(limit) is not int or limit <= 0:
+        raise ValueError("Invalid epoch context prefix limit")
+    return min(length, limit)
+
+
 def _stream_plan(tags, *, algorithm, packing, block_size, max_packed_len, max_window):
     """Plan all rows from metadata before materializing features."""
     lengths = [len(tag["request"]["feature_positions"]) for tag in tags]
@@ -207,6 +316,9 @@ def _stream_plan(tags, *, algorithm, packing, block_size, max_packed_len, max_wi
         lengths = [length - 2 for length in lengths]
     elif max_window:
         lengths = [min(length, max_window) for length in lengths]
+    lengths = [
+        _epoch_prefix_length(tag, n) for tag, n in zip(tags, lengths, strict=True)
+    ]
     if any(length <= 0 for length in lengths):
         raise ValueError("Reference training sample has no usable feature rows")
     placements = []
@@ -343,7 +455,7 @@ def prepare_owned_anchor_window(
         else FileHiddenStatesStore()
     )
     algorithm = _validate_reference_contracts([tag], feature_contract, store)
-    if algorithm not in {"DSPARK", "DFLASH2"}:
+    if algorithm not in {"DSPARK", "DFLASH2", "LILICORR"}:
         raise ValueError(
             "Owned anchor windows currently require the block training backend"
         )
@@ -464,6 +576,7 @@ def scan_owned_anchor_inputs(
     if _validate_reference_contracts([tag], feature_contract, store) not in {
         "DSPARK",
         "DFLASH2",
+        "LILICORR",
     }:
         raise ValueError(
             "Owned anchor scanning currently requires the block training backend"
@@ -475,6 +588,7 @@ def scan_owned_anchor_inputs(
     original_mask = torch.tensor(
         [request["loss_mask"][position] for position in positions], dtype=torch.float32
     )
+    original_mask = original_mask[: _epoch_prefix_length(tag, original_mask.numel())]
     start, end = _window((original_mask > 0).float(), max_window)
     selected = positions[start:end]
     aux_ids = (
@@ -726,6 +840,7 @@ def prepare_empty_owned_window(
     read_timeout=30.0,
     max_output_bytes=0,
     hidden_states_store=None,
+    target_hidden_size=None,
 ):
     """Build a graph-compatible zero-loss part without reading a full sample."""
     batch = prepare_standalone_cpu_batch(
@@ -737,6 +852,7 @@ def prepare_empty_owned_window(
         streaming=True,
         max_output_bytes=max_output_bytes,
         hidden_states_store=hidden_states_store,
+        target_hidden_size=target_hidden_size,
     )
     batch["loss_mask"].zero_()
     batch["label_mask"].zero_()
@@ -779,7 +895,7 @@ def _stream_batch(tags, prepare, *, algorithm, packing, plan):
 
 
 @torch.no_grad()
-def _prepare_chunk(
+def _read_reference_chunk(
     tag,
     *,
     feature_contract,
@@ -790,8 +906,11 @@ def _prepare_chunk(
     read_timeout,
     partial_file_reads=False,
     owned_window=None,
+    target_hidden_size=None,
 ):
     """One scheduler-assigned sample; workers perform CPU work only."""
+    if tag.get("sample_unavailable"):
+        return _unavailable_chunk(tag, feature_contract, algorithm, target_hidden_size)
     reference = (
         # The Mooncake store consumes the full transfer manifest the producer
         # recorded; the bare handle lacks the tensor layout get_sample needs.
@@ -811,7 +930,12 @@ def _prepare_chunk(
     if remaining <= 0:
         raise TimeoutError("Reference batch read deadline exceeded")
     if partial_file_reads and type(store) is FileHiddenStatesStore:
-        start, end = owned_window if owned_window is not None else (0, len(positions))
+        prefix = (
+            _epoch_prefix_length(tag, len(positions) - 2) + 2
+            if algorithm == "EAGLE3"
+            else _epoch_prefix_length(tag, len(positions))
+        )
+        start, end = owned_window if owned_window is not None else (0, prefix)
         if (
             owned_window is None
             and algorithm != "EAGLE3"
@@ -866,7 +990,7 @@ def _prepare_chunk(
         feature_contract,
         normalize_final_hidden=False,
         split_hidden_states=True,
-        validate_finite=False,
+        validate_finite="epoch_context_limit" in tag,
         hidden_row_offset=row_offset,
         hidden_row_positions=row_positions,
     )
@@ -880,7 +1004,7 @@ def _prepare_chunk(
     if algorithm == "EAGLE3":
         if final is None:
             raise ValueError("EAGLE3 file input requires final hidden states")
-        length = ids.numel() - 2
+        length = _epoch_prefix_length(tag, ids.numel() - 2)
         if length <= 0:
             raise ValueError("EAGLE3 requires at least three feature rows")
         return {
@@ -892,6 +1016,7 @@ def _prepare_chunk(
         }
     else:
         start, end = _window(mask, max_window)
+        end = start + _epoch_prefix_length(tag, end - start)
         chunk = {
             "input_ids": ids[start:end],
             "hidden_states": aux[start:end],
@@ -1016,3 +1141,85 @@ def _pack(
             offset += padded
         batch["attention_mask"][row, :offset] = 1
     return batch
+
+
+def _unavailable_chunk(tag, contract, algorithm, target_hidden_size=None):
+    """Materialize no remote payload for a terminal failed occurrence."""
+    import json
+    from pathlib import Path
+
+    width = target_hidden_size
+    if width is None:
+        config_file = Path(contract.target_model_id) / "config.json"
+        if config_file.is_file():
+            config = json.loads(config_file.read_text(encoding="utf-8"))
+            width = int(config.get("text_config", config)["hidden_size"])
+    if type(width) is not int or width <= 0:
+        raise ValueError(
+            "target_hidden_size is required to prepare an unavailable sample"
+        )
+    rows = len(tag["request"]["feature_positions"])
+    length = rows - 2 if algorithm == "EAGLE3" else rows
+    length = _epoch_prefix_length(tag, length)
+    aux = len(contract.vllm_aux_hidden_state_layer_ids or contract.target_layer_ids)
+    chunk = {
+        "input_ids": torch.zeros(length, dtype=torch.long),
+        "hidden_states": torch.zeros(length, width * aux, dtype=contract.dtype),
+        "loss_mask": torch.zeros(length, dtype=torch.float32),
+        "position_ids": torch.arange(length, dtype=torch.long),
+    }
+    if contract.hidden_states_layout.endswith("_plus_last"):
+        final_key = (
+            "last_hidden_states"
+            if algorithm == "EAGLE3"
+            else "target_last_hidden_states"
+        )
+        chunk[final_key] = torch.zeros(length, width, dtype=contract.dtype)
+    return chunk
+
+
+def _prepare_chunk(tag, **options):
+    def read():
+        attempt_options = options
+        if "epoch_context_limit" in tag and options.get("read_deadline") is not None:
+            # A timed-out capture must not make every subsequent attempt (or
+            # sample) inherit an expired batch deadline without doing I/O.
+            attempt_options = {
+                **options,
+                "read_deadline": time.monotonic() + options["read_timeout"],
+            }
+        return _read_reference_chunk(tag, **attempt_options)
+
+    return _recover_epoch_read(tag, read)
+
+
+def _recover_epoch_read(tag, operation):
+    if "epoch_context_limit" not in tag or tag.get("sample_unavailable"):
+        return operation()
+    retries = int(tag.get("epoch_feature_recovery", {}).get("retries", 2))
+    for attempt in range(retries + 1):
+        try:
+            return operation()
+        except OSError as exc:
+            if not isinstance(
+                exc, (TimeoutError, ConnectionError, InterruptedError, BlockingIOError)
+            ) and exc.errno not in {
+                errno.EAGAIN,
+                errno.EINTR,
+                errno.ETIMEDOUT,
+                errno.ESTALE,
+                errno.ECONNRESET,
+                errno.ECONNABORTED,
+                errno.ECONNREFUSED,
+            }:
+                raise
+            logger.warning(
+                "Epoch capture read failed sample_id=%s sequence_no=%s attempt=%s/%s error=%s",
+                tag.get("sample_id"),
+                tag.get("sequence_no"),
+                attempt + 1,
+                retries + 1,
+                str(exc)[:1024],
+            )
+            if attempt == retries:
+                raise UnavailableEpochCapture(tag, exc) from exc

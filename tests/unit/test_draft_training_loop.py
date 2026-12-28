@@ -279,6 +279,20 @@ def test_standalone_dspark_tracking_keeps_only_core_metrics():
     assert "perf/other_time" not in metrics
 
 
+def test_standalone_dspine_tracking_filters_internal_and_nonfinite_metrics():
+    expected = {
+        "dspine/loss": 4.0, "dspine/base_loss": 1.0,
+        "dspine/alignment_loss": 1.0, "dspine/refinement_loss": 2.0,
+        "train/lr": 1e-5, "perf/step_time": 2.0,
+    }
+    assert _select_standalone_tracking_metrics({
+        **expected,
+        "dspine/base_contribution": 50.0, "dspine/loss_sequences": 50,
+        "dspine/top1_acc": float("nan"), "perf/train_time": float("inf"),
+    }) == expected
+    assert _select_standalone_tracking_metrics({"dspine/base_loss": float("nan")}) == {}
+
+
 def test_standalone_dspark_tracking_skips_missing_and_nonfinite_metrics():
     selected = _select_standalone_tracking_metrics({
         "dspark/ce_loss": float("nan"), "dspark/loss": 1.0,
@@ -1246,6 +1260,49 @@ def test_standalone_dflash_checkpoint_preserves_source_runtime_config(tmp_path):
     assert runtime_config["target_layer_ids"] == [1, 9, 17]
     assert runtime_config["dflash_config"]["target_layer_ids"] == [1, 9, 17]
     assert runtime_config["eagle_aux_hidden_state_layer_ids"] == [2, 10, 18]
+    assert saved_training_config == training_config
+
+
+@pytest.mark.parametrize("backend_type", ["dflash", "dflash2"])
+def test_standalone_dflash_checkpoint_keeps_non_qwen_source_model_type(
+    tmp_path, backend_type
+):
+    # Regression guard for review P1-3: the DFlash/DFlash2 export must never
+    # overwrite a non-Qwen source ``model_type`` with ``"qwen3"``.
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    source_dir = tmp_path / "source_llama"
+    source_dir.mkdir()
+    source_config = {
+        "model_type": "llama",
+        "architectures": ["LlamaForCausalLM"],
+    }
+    (source_dir / "config.json").write_text(json.dumps(source_config), encoding="utf-8")
+    training_config = {
+        "model_type": backend_type,
+        "architectures": ["DFlashDraftModel"],
+        "target_layer_ids": [1, 9, 17],
+        "mask_token_id": 128001,
+        "num_context_layers": 3,
+    }
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config), encoding="utf-8"
+    )
+    trainer = _export_trainer(backend_type, str(source_dir))
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    runtime_config = json.loads(
+        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
+    )
+    saved_training_config = json.loads(
+        (checkpoint_dir / "speco_training_config.json").read_text(encoding="utf-8")
+    )
+    assert runtime_config["model_type"] == "llama"
+    assert runtime_config["architectures"] == ["LlamaForCausalLM"]
+    assert runtime_config["speco_training_model_type"] == backend_type
+    assert runtime_config["target_layer_ids"] == [1, 9, 17]
+    assert runtime_config["dflash_config"]["target_layer_ids"] == [1, 9, 17]
     assert saved_training_config == training_config
 
 
@@ -2327,3 +2384,32 @@ def test_resolve_input_fingerprint_without_dist(monkeypatch, tmp_path) -> None:
     fingerprint = _resolve_input_fingerprint(str(path), rank=0)
 
     assert fingerprint == build_input_fingerprint(path)
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "offset"), [("dspine", 1), ("dflash", 1), ("dspark", 0)]
+)
+def test_position_metrics_preserve_slot_numbers_across_gaps(algorithm, offset, caplog):
+    from verl_speco.trainer.draft_training_loop import _log_standalone_step_metrics, _standalone_step_metrics
+
+    raw = {f"{algorithm}/loss": 7.0}
+    for pos, count, loss, acc in [(offset, 3, 2.0, 0.5), (offset + 2, 1, 6.0, 0.25)]:
+        for name, value in (("count", count), ("loss", loss), ("accuracy", acc)):
+            raw[f"{algorithm}/{name}_per_position/{pos}"] = value
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type=algorithm), get_training_metrics=lambda: raw
+    )
+    out = _standalone_step_metrics(
+        trainer, successful_steps=1, attempted_batches=1, step_elapsed_sec=0.0
+    )
+    assert out["train/avg_loss"] == 3.0 and out["train/avg_acc"] == 0.4375
+    assert (
+        out["train/acc_0"] == 0.5
+        and out["train/acc_2"] == 0.25
+        and "train/acc_1" not in out
+    )
+    assert out["train/simulated_acc_len"] == 0.5
+    if algorithm == "dspine":
+        with caplog.at_level("INFO"):
+            _log_standalone_step_metrics(out, rank=0)
+        assert "loss=7.0000 avg_loss=3.0000" in caplog.text

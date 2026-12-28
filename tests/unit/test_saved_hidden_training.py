@@ -135,7 +135,6 @@ def test_directory_launch_uses_manifest_layers_and_no_online_services(
     dataset, monkeypatch
 ):
     from verl_speco import standalone_ray_runtime as runtime
-    from verl_speco import standalone_tq_training_launcher as launcher
 
     from verl_speco.producer import hidden_states_store
 
@@ -368,6 +367,21 @@ def test_saved_hidden_rejects_source_proportional_order(dataset):
     with pytest.raises(
         ValueError, match="saved_hidden does not support source_proportional_field"
     ):
+        asyncio.run(collect(config))
+
+
+def test_lilicorr_saved_hidden_launcher_points_to_online(dataset):
+    with pytest.raises(ValueError, match="does not support saved_hidden.*online"):
+        pipeline(
+            dataset,
+            ["actor_rollout_ref.rollout.drafter.speculative_algorithm=LILICORR"],
+        )
+
+
+def test_lilicorr_saved_hidden_producer_points_to_online(dataset):
+    _, config, _ = pipeline(dataset)
+    config.actor_rollout_ref.rollout.drafter.speculative_algorithm = "LILICORR"
+    with pytest.raises(ValueError, match="does not support saved_hidden.*online"):
         asyncio.run(collect(config))
 
 

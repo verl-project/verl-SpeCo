@@ -32,10 +32,12 @@ SUPPORTED_DRAFTER_ALGORITHMS = (
     "EAGLE3",
     "DFLASH",
     "DFLASH2",
+    "DSPINE",
     "DSPARK",
     "DSV4_DSPARK",
     "DOMINO",
     "PEAGLE",
+    "LILICORR",
 )
 
 
@@ -67,6 +69,10 @@ def build_trainer_backend(config, model_config) -> Any:
         from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainerBackend
 
         return DFlash2TrainerBackend(config, model_config)
+    if algorithm == "DSPINE":
+        from verl_speco.backends.dspine_trainer_backend import DSpineTrainerBackend
+
+        return DSpineTrainerBackend(config, model_config)
     if algorithm == "DSPARK":
         from verl_speco.backends.dspark_trainer_backend import DSparkTrainerBackend
 
@@ -85,6 +91,12 @@ def build_trainer_backend(config, model_config) -> Any:
         from verl_speco.backends.peagle_trainer_backend import PEagleTrainerBackend
 
         return PEagleTrainerBackend(config, model_config)
+    if algorithm == "LILICORR":
+        from verl_speco.backends.lilicorr_trainer_backend import (
+            LiLiCorrTrainerBackend,
+        )
+
+        return LiLiCorrTrainerBackend(config, model_config)
 
     raise ValueError(
         f"Unsupported drafter algorithm {raw_algorithm!r}; supported algorithms are "

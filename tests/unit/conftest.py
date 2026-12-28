@@ -49,3 +49,46 @@ def _reset_ep_context():
         ep_module._EP = saved_ep
     if kernels_module is not None and saved_backend is not None:
         kernels_module._ACTIVE_BACKEND = saved_backend
+
+
+@pytest.fixture(autouse=True)
+def _cpu_checkpoint_default_device():
+    """Keep CPU unit tests off an unusable ``torch_npu`` accelerator.
+
+    When ``torch_npu`` is installed without an available NPU, autocast/checkpoint
+    can infer ``npu`` as the default accelerator and call ``npu_init`` during a
+    CPU backward. Pin the checkpoint default device to CPU for the test and
+    restore the previous value afterwards.
+    """
+    try:
+        import importlib.util
+
+        import torch
+    except ImportError:
+        yield
+        return
+    checkpoint = getattr(getattr(torch, "utils", None), "checkpoint", None)
+    default_device_type = getattr(checkpoint, "DefaultDeviceType", None)
+    if default_device_type is None or not hasattr(
+        default_device_type, "get_device_type"
+    ):
+        yield
+        return
+    if importlib.util.find_spec("torch_npu") is None:
+        yield
+        return
+    try:
+        import torch_npu  # noqa: F401
+
+        available = bool(torch.npu.is_available())
+    except Exception:  # noqa: BLE001
+        available = False
+    if available:
+        yield
+        return
+    previous = default_device_type.get_device_type()
+    default_device_type.set_device_type("cpu")
+    try:
+        yield
+    finally:
+        default_device_type.set_device_type(previous)
