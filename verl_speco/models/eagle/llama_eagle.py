@@ -1568,9 +1568,16 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
             config, "target_hidden_size", config.hidden_size
         )
         self.num_aux_hidden_states = resolve_eagle3_num_aux_hidden_states(config)
-        self.embed_tokens = nn.Embedding(
-            config.vocab_size, config.hidden_size, config.pad_token_id
-        )
+        pad = config.pad_token_id
+        if pad is not None and (
+            isinstance(pad, bool)
+            or not isinstance(pad, int)
+            or not 0 <= pad < self.vocab_size
+        ):
+            raise ValueError(
+                "EAGLE3 pad_token_id must be None or an integer in [0, vocab_size)"
+            )
+        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, pad)
         self.midlayer = LlamaDecoderLayer(
             config, attention_backend=self.attention_backend
         )
@@ -1645,8 +1652,10 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
             attention_mask: (batch, seq_len), zero for padding. If omitted,
                 padding is inferred from pad_token_id when configured. Pass an
                 explicit mask to distinguish real EOS tokens sharing the PAD ID.
-            hidden_states_sanitized: the trainer already removed non-finite rows.
-            position_ids (`torch.LongTensor`, *optional*): position ids of shape `(batch, seq_len)`
+            hidden_states_sanitized: the trainer already zeroed masked rows using
+                the explicit attention mask. Ignored for inferred padding.
+            position_ids (`torch.LongTensor`, *optional*): (batch or 1, seq_len).
+                Multimodal RoPE requires (3, batch or 1, seq_len).
             ttt_length (`int`): 棰勬祴闀垮害
         """
         validate_eagle3_attention_backend_ttt(self.attention_backend, ttt_length)
@@ -1665,18 +1674,48 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
         # Padding can contain non-finite values. Mask before RMSNorm and the
         # projection, since a zero loss weight cannot prevent NaN gradients.
         # Prompt tokens with zero loss weight still provide attention context.
-        if attention_mask is not None and attention_mask.shape != (
-            batch_size,
-            seq_length,
+        for name, tensor in (
+            ("input_ids", input_ids),
+            ("loss_mask", loss_mask),
+            ("attention_mask", attention_mask),
         ):
-            raise ValueError("EAGLE3 attention_mask must have shape [batch, sequence]")
+            if tensor is not None and tensor.shape != (batch_size, seq_length):
+                raise ValueError(f"EAGLE3 {name} must have shape [batch, sequence]")
+        # Position IDs may be shared across the batch. Multimodal RoPE
+        # additionally needs one grid each for time, height and width.
+        if isinstance(self.midlayer.self_attn.rotary_emb, LlamaMutiRotaryEmbedding):
+            if position_ids is None or position_ids.shape not in (
+                (3, 1, seq_length),
+                (3, batch_size, seq_length),
+            ):
+                raise ValueError(
+                    "EAGLE3 mRoPE position_ids must have shape [3, batch or 1, sequence]"
+                )
+        elif position_ids is not None and position_ids.shape not in (
+            (1, seq_length),
+            (batch_size, seq_length),
+        ):
+            raise ValueError(
+                "EAGLE3 position_ids must have shape [batch or 1, sequence]"
+            )
+
         if attention_mask is not None:
             valid = attention_mask.to(device).eq(1)
-        elif self.config.pad_token_id is not None:
-            valid = input_ids.ne(self.config.pad_token_id).to(device)
+        elif self.embed_tokens.padding_idx is not None:
+            pad = self.embed_tokens.padding_idx
+            eos = getattr(self.config, "eos_token_id", None)
+            if pad == eos or (isinstance(eos, (list, tuple)) and pad in eos):
+                warnings.warn(
+                    "EAGLE3 PAD and EOS share an ID. Without attention_mask all "
+                    "occurrences are treated as padding. Pass attention_mask to retain real EOS tokens.",
+                    stacklevel=2,
+                )
+            valid = input_ids.ne(pad).to(device)
         else:
             valid = None
-        if not hidden_states_sanitized and valid is not None:
+        if valid is not None and (
+            attention_mask is None or not hidden_states_sanitized
+        ):
             hidden_states = hidden_states.masked_fill(~valid.unsqueeze(-1), 0)
         current_hidden_states = self.project_hidden_states(hidden_states)
 
