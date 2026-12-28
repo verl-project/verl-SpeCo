@@ -406,6 +406,10 @@ actor_rollout_ref:
         lr_decay_steps: 100
         min_lr_ratio: 0.1
         warmup_style: null
+        # Restore optimizer and trainer state. Standalone rebuilds the LR scheduler
+        # from the effective LR configuration at the restored optimizer step.
+        # Other entry points load the saved scheduler state when present.
+        # Fall back to resume_lr_scheduler_from_checkpoint only if this key is absent or null.
         resume_trainer_state_from_checkpoint: true
         use_logits: false
         target_lm_head_row_restricted_sync: true

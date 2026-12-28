@@ -114,7 +114,7 @@ from verl_speco.trainer.bubble_profiler import inject_bubble_metrics
 from verl_speco.trainer.collection_config import resolve_oldlogprob_window_train_rows
 from verl_speco.trainer.data_buffer import dspark_history_window
 from verl_speco.trainer.hard_sample_selection import partition_hard_candidates
-from verl_speco.trainer.standalone_resume import parse_bool_setting
+from verl_speco.trainer.standalone_resume import resolve_resume_trainer_state
 from verl_speco.trainer.scheduler import (
     AcceptanceFeedback,
     AfterActorUpdateContext,
@@ -1449,14 +1449,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             self._speco_ensure_drafter_checkpoint_path()
 
         training_cfg = self._speco_drafter_training_config()
-        resume_setting = training_cfg.get("resume_trainer_state_from_checkpoint", None)
-        if resume_setting is None:
-            resume_setting = training_cfg.get(
-                "resume_lr_scheduler_from_checkpoint", True
-            )
-        if resume_setting is None:
-            return
-        if not parse_bool_setting(resume_setting, default=False):
+        if not resolve_resume_trainer_state(training_cfg):
             return
 
         resume_step = self._speco_resume_global_step_hint()
