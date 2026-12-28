@@ -91,6 +91,9 @@ def make_cpu_trainer(model, *, lr, distributed):
 
     trainer = DrafterBaseTrainer.__new__(DrafterBaseTrainer)
     trainer.model, trainer.runtime_device = model, torch.device("cpu")
+    raw_model = getattr(model, "module", model)
+    if hasattr(raw_model, "draft_model"):
+        trainer.model_config = raw_model.draft_model.config
     trainer.optimizer = torch.optim.SGD(model.parameters(), lr=lr)
     trainer.lr_scheduler = None
     trainer.optimizer_steps_total = trainer.training_steps = 0

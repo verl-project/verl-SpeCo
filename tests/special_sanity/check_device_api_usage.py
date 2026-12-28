@@ -32,6 +32,11 @@ CUDA_KEYWORD_CHECK_WHITELIST = [
     # Read-only build/allocator metadata; never moves tensors or synchronizes.
     "verl_speco/trainer/performance_diagnostics.py",
     "verl_speco/backends/dflash_trainer_backend.py",
+    # Pure-torch DFlash mask builders extracted from dflash_trainer_backend;
+    # ``device.type == "cuda"`` only selects the FlexAttention block-mask path
+    # vs. the dense mask (no device API call), same boundary as
+    # verl_speco/models/dflash/flex_attention.py below.
+    "verl_speco/backends/dflash_attention_masks.py",
     "verl_speco/backends/domino_trainer_backend.py",
     "verl_speco/backends/dspark_trainer_backend.py",
     "verl_speco/integration/sglang_patch.py",
@@ -52,6 +57,9 @@ CUDA_KEYWORD_CHECK_WHITELIST = [
     # FlexAttention kernel dispatch distinguishes CUDA training from inference
     # and non-CUDA backends; no tensor placement/device allocation occurs here.
     "verl_speco/models/dflash/flex_attention.py",
+    # P-EAGLE selects FlexAttention on CUDA and portable SDPA elsewhere; this is
+    # backend dispatch only, with no tensor placement or device API calls.
+    "verl_speco/models/peagle/modeling_peagle.py",
     "verl_speco/trainer/base_trainer.py",
     # Maps pinned Ray worker resources to the upstream worker device type.
     "verl_speco/standalone_ray_runtime.py",

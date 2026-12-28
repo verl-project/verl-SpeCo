@@ -112,9 +112,12 @@ def test_older_worker_metadata_is_reported_as_unknown():
     assert not any(key.startswith("timing_s/") for key in metrics)
 
 
-def test_row_selection_keeps_sparse_path(monkeypatch):
+@pytest.mark.parametrize("algorithm", ["DSPARK", "LILICORR"])
+def test_row_selection_keeps_sparse_path(monkeypatch, algorithm):
     module = torch.nn.Module()
     module.lm_head = torch.nn.Linear(4, 8, bias=False)
+    worker = _worker(module)
+    worker.config["rollout"]["drafter"]["speculative_algorithm"] = algorithm
 
     def forbidden_full_export(*args, **kwargs):
         raise AssertionError("row selection must not invoke full-head export")
@@ -123,7 +126,7 @@ def test_row_selection_keeps_sparse_path(monkeypatch):
         rollout_publish, "_export_fsdp2_lm_head_full", forbidden_full_export
     )
     payload = rollout_publish.export_actor_lm_head_weight(
-        _worker(module), row_indices=[1, 5]
+        worker, row_indices=[1, 5]
     )
     assert payload["export_strategy"] == "direct_sparse"
     torch.testing.assert_close(

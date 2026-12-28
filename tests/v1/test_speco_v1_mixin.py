@@ -1485,6 +1485,84 @@ def test_setup_resolves_drafter_before_upstream_and_creates_worker_after(
     ]
 
 
+@pytest.mark.parametrize(
+    "role_names, selected_role",
+    [
+        (["ActorRollout", "ActorRolloutRef", "Actor"], "Actor"),
+        (["ActorRollout", "ActorRolloutRef"], "ActorRolloutRef"),
+        (["ActorRollout"], "ActorRollout"),
+    ],
+)
+def test_v1_drafter_uses_configured_actor_pool(monkeypatch, role_names, selected_role):
+    from verl.single_controller import ray as controller
+    from verl.trainer.ppo.utils import Role
+
+    role = getattr(Role, selected_role)
+    resource_pool = object()
+    actor_worker = types.SimpleNamespace(__ray_actor_class__=object())
+    launcher = types.SimpleNamespace()
+    group = types.SimpleNamespace(init_model=lambda: None)
+
+    def get_resource_pool(requested_role):
+        assert requested_role is role
+        return resource_pool
+
+    def create_worker_group(**kwargs):
+        assert kwargs["resource_pool"] is resource_pool
+        assert kwargs["ray_cls_with_init"] is launcher
+        return group
+
+    monkeypatch.setattr(controller, "RayClassWithInitArgs", lambda **kwargs: launcher)
+    monkeypatch.setattr(controller, "RayWorkerGroup", create_worker_group)
+
+    trainer = SpecoV1Mixin()
+    trainer.role_worker_mapping = {getattr(Role, name): actor_worker for name in role_names}
+    trainer.resource_pool_manager = types.SimpleNamespace(get_resource_pool=get_resource_pool)
+    trainer.speco_worker_cls = actor_worker
+    trainer.config = types.SimpleNamespace(
+        actor_rollout_ref=object(), trainer=types.SimpleNamespace(device="cpu")
+    )
+    trainer._speco_rollout_idle_worker_enabled = lambda: False
+    attached_groups = []
+    trainer.attach_speco_worker_group = attached_groups.append
+
+    trainer._init_v1_speco_drafter_workers()
+
+    assert attached_groups == [group]
+
+
+def test_v1_standalone_actor_keeps_hidden_capture_init_wrapper(monkeypatch):
+    from verl.trainer.ppo.utils import Role
+
+    from verl_speco.integration import rollout_publish
+    from verl_speco.integration.rollout_publish import DraftWeightPublishMixin
+    from verl_speco.integration.verl_npu_vllm_compat import VerlNPUVLLMImportCompatMixin
+
+    calls = []
+    monkeypatch.setattr(rollout_publish, "install_rollout_runtime_for_worker", lambda _: None)
+    monkeypatch.setattr(rollout_publish, "install_oldlogprob_hidden_runtime_for_worker", lambda _: calls.append("install"))
+    monkeypatch.setattr(rollout_publish, "validate_oldlogprob_hidden_runtime_for_worker", lambda _: calls.append("validate"))
+
+    class ActorWorker:
+        def init_model(self):
+            calls.append("actor")
+
+    trainer = SpecoV1Mixin()
+    trainer.role_worker_mapping = {Role.Actor: ActorWorker}
+    trainer.config = types.SimpleNamespace(
+        actor_rollout_ref=types.SimpleNamespace(
+            rollout={"name": "vllm", "drafter": {"enable": True}}
+        )
+    )
+    trainer._wrap_v1_actor_worker()
+    actor = trainer.role_worker_mapping[Role.Actor]
+    assert actor.__mro__[1:4] == (
+        VerlNPUVLLMImportCompatMixin, DraftWeightPublishMixin, ActorWorker
+    )
+    object.__new__(actor).init_model()
+    assert calls == ["install", "actor", "validate"]
+
+
 def test_init_creates_drafter_before_first_rollout_weight_update(monkeypatch):
     events = []
     runtime = types.ModuleType("verl_speco.integration.vllm_runtime")

@@ -1103,6 +1103,11 @@ def _server_args_overrides_from_drafter(
         return {}
 
     algorithm = str(drafter_cfg.get("speculative_algorithm", "") or "").strip().upper()
+    if algorithm == "LILICORR":
+        raise ValueError(
+            "LiLiCorr is vLLM-only (SGLang does not ship a lilicorr speculator); "
+            "use vLLM or the standalone training path instead."
+        )
     if algorithm == "DOMINO":
         # Domino is a DFlash variant, not an engine-level method: engines expose it as
         # "dflash" and enable the causal correction head (prefix_gru + embed_proj) from

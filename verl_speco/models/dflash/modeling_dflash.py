@@ -511,19 +511,39 @@ class DFlashDraftModel(PreTrainedModel):
         self.norm = DFlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def extract_context_feature(
-        self, all_hidden_states: list[torch.Tensor]
+        self, all_hidden_states: torch.Tensor | list[torch.Tensor]
     ) -> torch.Tensor:
-        if len(all_hidden_states) != self.num_context_layers:
-            raise ValueError(
-                f"DFlash expected {self.num_context_layers} hidden-state tensors, got {len(all_hidden_states)}"
-            )
-        concatenated = torch.cat(all_hidden_states, dim=-1)
+        """Project auxiliary target-layer features into the draft hidden space.
+
+        ``all_hidden_states`` is either the already concatenated tensor of
+        shape ``[batch, context_tokens, num_context_layers * target_hidden_size]``
+        or the legacy list of per-layer tensors. The Tensor path validates rank
+        and width and avoids the split-plus-concatenate round trip; the list
+        path keeps the existing layer-count contract.
+        """
+        if isinstance(all_hidden_states, torch.Tensor):
+            if (
+                all_hidden_states.ndim != 3
+                or all_hidden_states.shape[-1] != self.fc.in_features
+            ):
+                raise ValueError(
+                    "Expected concatenated auxiliary hidden states with shape "
+                    f"[batch, context_tokens, {self.fc.in_features}], "
+                    f"got {tuple(all_hidden_states.shape)}"
+                )
+            features = all_hidden_states.contiguous()
+        else:
+            if len(all_hidden_states) != self.num_context_layers:
+                raise ValueError(
+                    f"DFlash expected {self.num_context_layers} hidden-state tensors, got {len(all_hidden_states)}"
+                )
+            features = torch.cat(all_hidden_states, dim=-1)
         target_dtype = _resolve_linear_input_dtype(
-            concatenated.device, self.fc.weight.dtype, input_dtype=concatenated.dtype
+            features.device, self.fc.weight.dtype, input_dtype=features.dtype
         )
-        if concatenated.dtype != target_dtype:
-            concatenated = concatenated.to(target_dtype)
-        return self.hidden_norm(self.fc(concatenated))
+        if features.dtype != target_dtype:
+            features = features.to(target_dtype)
+        return self.hidden_norm(self.fc(features))
 
     def forward(
         self,

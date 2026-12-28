@@ -1069,6 +1069,15 @@ def _build_tokenized_request(
     vllm_prompt_token_ids: list[int] | None = None,
     feature_end_limit: int | None = None,
 ) -> TokenizedRequest:
+    # Prepared epoch data uses a bounded right-truncated prefill. Legacy
+    # Producer callers retain their existing overflow/filter behavior.
+    if _config_value(config, "prepare_right_truncate", False):
+        limit = int(_config_value(config, "max_sequence_length", 0) or 0)
+        if limit > 0:
+            full_ids = full_ids[:limit]
+            prompt_length = min(prompt_length, len(full_ids))
+            if vllm_prompt_token_ids is not None:
+                vllm_prompt_token_ids = vllm_prompt_token_ids[:limit]
     input_ids = torch.tensor(full_ids, dtype=torch.int64)
     if int(input_ids.numel()) <= 0:
         raise ValueError(f"Producer sample {sample_id!r} produced no input tokens")
@@ -1117,6 +1126,8 @@ def _build_tokenized_request(
     supervised_tokens = int(window_mask.sum().item())
     min_supervised = int(_config_value(config, "min_supervised_tokens", 1) or 0)
     min_supervised = max(min_supervised, min_response_rows)
+    if _config_value(config, "prepare_right_truncate", False):
+        min_supervised = max(1, min_supervised)
     if supervised_tokens < min_supervised:
         raise SampleFilteredError(
             f"Producer sample {sample_id!r} has {supervised_tokens} supervised "

@@ -2565,3 +2565,175 @@ def test_shared_env_flag_backwards_compat_and_npu_tokens(monkeypatch) -> None:
 
     monkeypatch.setenv("VERL_SPECO_TEST_FLAG", "auto")
     assert npu_attn_mod._env_flag_enabled("VERL_SPECO_TEST_FLAG", default=False) is True
+
+
+@pytest.mark.parametrize("sliding_window", [None, 3])
+def test_split_attention_preserves_anchor_at_context_end_without_document_ids(
+    sliding_window,
+) -> None:
+    """Parity with dflash_attention_masks when document_ids is None and anchor == ctx_len."""
+    torch.manual_seed(77)
+    ctx_len = 8
+    block_size = 3
+    anchors = torch.tensor([[5, 8]], dtype=torch.long)
+    keep = torch.tensor([[True, True]], dtype=torch.bool)
+    spec = build_dflash_split_attention_spec(
+        anchor_positions=anchors,
+        block_keep_mask=keep,
+        ctx_len=ctx_len,
+        block_size=block_size,
+        sliding_window=sliding_window,
+        document_ids=None,
+    )
+    assert spec.block_keep_mask.tolist() == [[True, True]]
+
+    q = torch.randn(1, 6, 4, 16)
+    kc = torch.randn(1, ctx_len, 2, 16)
+    vc = torch.randn(1, ctx_len, 2, 16)
+    kd = torch.randn(1, 6, 2, 16)
+    vd = torch.randn(1, 6, 2, 16)
+    scale = 1.0 / math.sqrt(16)
+
+    out_split = dflash_split_attention(
+        q, kc, vc, kd, vd, spec=spec, scale=scale, context_backend="eager_ref"
+    )
+    out_dense = _reference_dense_attention(
+        q,
+        kc,
+        vc,
+        kd,
+        vd,
+        anchors=anchors,
+        keep=keep,
+        block_size=block_size,
+        sliding_window=sliding_window,
+        document_ids=None,
+        scale=scale,
+    )
+    torch.testing.assert_close(out_split, out_dense, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("enable_per_doc", [False, True])
+@pytest.mark.parametrize("keep_oos", [True, False])
+@pytest.mark.parametrize("oos_anchor", [-1, 12, 20])
+def test_split_attention_out_of_range_anchor_with_documents_and_extra_doc_cols(
+    enable_per_doc, keep_oos, oos_anchor
+) -> None:
+    """Parity with dflash_attention_masks for out-of-range anchors & document_ids[:, :ctx_len]."""
+    torch.manual_seed(91)
+    ctx_len = 12
+    block_size = 2
+    # Wider than ctx_len (simulating document_ids covering context + extra cols).
+    docs = torch.tensor([[0] * 6 + [1] * 6 + [2, 2, 2]], dtype=torch.long)
+    anchors = torch.tensor([[4, 10, oos_anchor]], dtype=torch.long)
+    keep = torch.tensor([[True, True, keep_oos]], dtype=torch.bool)
+
+    specs = build_dflash_split_attention_specs(
+        anchor_positions=anchors,
+        block_keep_mask=keep,
+        ctx_len=ctx_len,
+        block_size=block_size,
+        windows=[4, None],
+        document_ids=docs,
+        enable_per_doc_context=enable_per_doc,
+    )
+    assert isinstance(specs, list) and len(specs) == 2
+    spec = specs[1]
+    assert spec.block_keep_mask.tolist() == [[True, True, False]]
+
+    q = torch.randn(1, 6, 4, 16)
+    kc = torch.randn(1, ctx_len, 2, 16)
+    vc = torch.randn(1, ctx_len, 2, 16)
+    kd = torch.randn(1, 6, 2, 16)
+    vd = torch.randn(1, 6, 2, 16)
+    scale = 1.0 / math.sqrt(16)
+
+    out_split = dflash_split_attention(
+        q, kc, vc, kd, vd, spec=spec, scale=scale, context_backend="eager_ref"
+    )
+    out_dense = _reference_dense_attention(
+        q,
+        kc,
+        vc,
+        kd,
+        vd,
+        anchors=anchors,
+        keep=keep,
+        block_size=block_size,
+        sliding_window=None,
+        document_ids=docs,
+        scale=scale,
+    )
+    torch.testing.assert_close(out_split, out_dense, rtol=1e-5, atol=1e-5)
+
+
+def test_split_spec_validates_inputs_and_extract_context_tensor_path(
+    monkeypatch,
+) -> None:
+    anchors = torch.tensor([[0]], dtype=torch.long)
+    keep = torch.tensor([[True]], dtype=torch.bool)
+    with pytest.raises(ValueError, match="block_size"):
+        build_dflash_split_attention_spec(
+            anchor_positions=anchors, block_keep_mask=keep, ctx_len=2, block_size=0
+        )
+    with pytest.raises(ValueError, match="ctx_len"):
+        build_dflash_split_attention_spec(
+            anchor_positions=anchors, block_keep_mask=keep, ctx_len=-1, block_size=2
+        )
+    with pytest.raises(ValueError, match="document_ids"):
+        build_dflash_split_attention_spec(
+            anchor_positions=anchors,
+            block_keep_mask=keep,
+            ctx_len=4,
+            block_size=2,
+            document_ids=torch.zeros(1, 2, dtype=torch.long),
+        )
+
+    # Merged #215 Tensor path + #224 _resolve_linear_input_dtype compatibility.
+    cfg = DFlashConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        target_hidden_size=32,
+        num_target_layers=6,
+        num_context_layers=3,
+    )
+    model = DFlashDraftModel(cfg).eval()
+    per_layer = [
+        torch.randn(1, 5, cfg.target_hidden_size) for _ in range(cfg.num_context_layers)
+    ]
+    concat_tensor = torch.cat(per_layer, dim=-1)
+    torch.testing.assert_close(
+        model.extract_context_feature(concat_tensor),
+        model.extract_context_feature(per_layer),
+        rtol=0.0,
+        atol=0.0,
+    )
+    with pytest.raises(ValueError, match="Expected concatenated auxiliary hidden states"):
+        model.extract_context_feature(concat_tensor[..., :-1])
+
+    seen_dtypes: list[torch.dtype] = []
+    monkeypatch.setattr(
+        modeling_dflash,
+        "_resolve_linear_input_dtype",
+        lambda device, weight_dtype, input_dtype=None: (
+            seen_dtypes.append(input_dtype) or weight_dtype
+        ),
+    )
+    _ = model.extract_context_feature(concat_tensor.to(torch.bfloat16))
+    assert seen_dtypes == [torch.bfloat16]
+
+    # DSpineDraftModel overrides forward without split_attention_spec and must opt out.
+    from verl_speco.models.dspine.modeling_dspine import DSpineDraftModel
+
+    assert DSpineDraftModel._supports_dflash_split_attention is False
+    assert (
+        npu_attn_mod._model_declares_split_attention_support(
+            object.__new__(DSpineDraftModel)
+        )
+        is False
+    )

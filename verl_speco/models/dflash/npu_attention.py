@@ -645,6 +645,40 @@ def _try_plan_per_doc_context_slices_direct(
     return tuple(slices), global_row_has_ctx
 
 
+def _validate_split_spec_inputs(
+    anchor_positions: torch.Tensor,
+    block_keep_mask: torch.Tensor,
+    ctx_len: int,
+    block_size: int,
+    document_ids: torch.Tensor | None,
+) -> None:
+    """Validate split-spec inputs to match ``dflash_attention_masks`` contracts."""
+    if type(block_size) is not int or block_size <= 0:
+        raise ValueError(f"block_size must be a positive integer, got {block_size!r}")
+    if type(ctx_len) is not int or ctx_len < 0:
+        raise ValueError(f"ctx_len must be a non-negative integer, got {ctx_len!r}")
+    if anchor_positions.ndim != 2 or block_keep_mask.ndim != 2:
+        raise ValueError("anchor_positions and block_keep_mask must be 2D tensors")
+    if anchor_positions.shape != block_keep_mask.shape:
+        raise ValueError(
+            "anchor_positions and block_keep_mask must have the same shape, got "
+            f"{tuple(anchor_positions.shape)} vs {tuple(block_keep_mask.shape)}"
+        )
+    if document_ids is not None:
+        if document_ids.ndim != 2:
+            raise ValueError("document_ids must be a 2D tensor")
+        if document_ids.shape[0] != anchor_positions.shape[0]:
+            raise ValueError(
+                "document_ids batch size must match anchor_positions, got "
+                f"{document_ids.shape[0]} vs {anchor_positions.shape[0]}"
+            )
+        if document_ids.shape[1] < ctx_len:
+            raise ValueError(
+                f"document_ids has {document_ids.shape[1]} context positions, "
+                f"expected at least ctx_len={ctx_len}"
+            )
+
+
 def build_dflash_split_attention_spec(
     *,
     anchor_positions: torch.Tensor,
@@ -657,12 +691,18 @@ def build_dflash_split_attention_spec(
     _packed_doc_meta: _PackedDocMeta | object | None = None,
 ) -> DFlashSplitAttentionSpec:
     """Build a :class:`DFlashSplitAttentionSpec` for one sliding-window setting."""
+    _validate_split_spec_inputs(
+        anchor_positions, block_keep_mask, ctx_len, block_size, document_ids
+    )
     bsz, num_blocks = anchor_positions.shape
     device = anchor_positions.device
     eye_mask = torch.eye(block_size, dtype=torch.bool, device=device).view(
         1, 1, block_size, block_size
     )
     keep_bool = block_keep_mask.to(dtype=torch.bool).contiguous()
+    context_document_ids = (
+        document_ids[:, :ctx_len] if document_ids is not None else None
+    )
 
     if ctx_len <= 0 or num_blocks <= 0:
         return DFlashSplitAttentionSpec(
@@ -676,16 +716,23 @@ def build_dflash_split_attention_spec(
             doc_slices=() if ctx_len <= 0 else None,
         )
 
+    if context_document_ids is not None:
+        # Match dflash_attention_masks: out-of-range anchors (including kept
+        # ones) must not inherit the last context document's visibility via
+        # clamping, and fall back to safe_self. Without document_ids, anchor ==
+        # ctx_len preserves full-prefix + own-block visibility.
+        keep_bool = keep_bool & (anchor_positions >= 0) & (anchor_positions < ctx_len)
+
     use_per_doc = (
         npu_per_doc_context_enabled()
         if enable_per_doc_context is None
         else bool(enable_per_doc_context)
     )
-    if use_per_doc and document_ids is not None and bsz == 1:
+    if use_per_doc and context_document_ids is not None and bsz == 1:
         doc_slices, global_row_has_ctx = _try_plan_per_doc_context_slices_direct(
             anchor_positions=anchor_positions,
             keep_bool=keep_bool,
-            document_ids=document_ids,
+            document_ids=context_document_ids,
             ctx_len=ctx_len,
             num_blocks=num_blocks,
             block_size=block_size,
@@ -712,10 +759,10 @@ def build_dflash_split_attention_spec(
         ctx_allowed = ctx_allowed & (
             ctx_indices >= (anchor_positions - sliding_window).unsqueeze(-1)
         )
-    if document_ids is not None:
+    if context_document_ids is not None:
         safe_anchors = anchor_positions.clamp(min=0, max=ctx_len - 1)
-        anchor_docs = torch.gather(document_ids, 1, safe_anchors)
-        doc_view = document_ids.unsqueeze(1)
+        anchor_docs = torch.gather(context_document_ids, 1, safe_anchors)
+        doc_view = context_document_ids.unsqueeze(1)
         ctx_allowed = (
             ctx_allowed & (doc_view == anchor_docs.unsqueeze(-1)) & (doc_view >= 0)
         )
@@ -753,6 +800,9 @@ def build_dflash_split_attention_specs(
     enable_per_doc_context: bool | None = None,
 ) -> DFlashSplitAttentionSpec | list[DFlashSplitAttentionSpec]:
     """Build shared or per-layer :class:`DFlashSplitAttentionSpec` objects."""
+    _validate_split_spec_inputs(
+        anchor_positions, block_keep_mask, ctx_len, block_size, document_ids
+    )
     unique_windows: list[int | None] = []
     for window in windows:
         if window not in unique_windows:
@@ -767,19 +817,27 @@ def build_dflash_split_attention_specs(
         else bool(enable_per_doc_context)
     )
     has_positive_window = any(w is None or w > 0 for w in unique_windows)
+    context_document_ids = (
+        document_ids[:, :ctx_len] if document_ids is not None else None
+    )
     if (
         len(unique_windows) > 1
         and use_per_doc
         and has_positive_window
-        and document_ids is not None
+        and context_document_ids is not None
         and anchor_positions.shape[0] == 1
         and ctx_len >= 2
         and anchor_positions.shape[1] >= 2
     ):
+        effective_keep = (
+            block_keep_mask.to(dtype=torch.bool).contiguous()
+            & (anchor_positions >= 0)
+            & (anchor_positions < ctx_len)
+        )
         extracted = _extract_packed_doc_meta(
             anchor_positions=anchor_positions,
-            keep_bool=block_keep_mask.to(dtype=torch.bool).contiguous(),
-            document_ids=document_ids,
+            keep_bool=effective_keep,
+            document_ids=context_document_ids,
             ctx_len=ctx_len,
             num_blocks=anchor_positions.shape[1],
         )
@@ -794,7 +852,7 @@ def build_dflash_split_attention_specs(
             ctx_len=ctx_len,
             block_size=block_size,
             sliding_window=window,
-            document_ids=document_ids,
+            document_ids=context_document_ids,
             enable_per_doc_context=enable_per_doc_context,
             _packed_doc_meta=shared_packed_meta,
         )

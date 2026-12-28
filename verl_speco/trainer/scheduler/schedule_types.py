@@ -169,6 +169,7 @@ class DrafterCollectionSource(str, Enum):
 
     SGLANG = "sglang"
     VLLM = "vllm"
+    ROLLOUT = "rollout"
     OLD_LOGPROB = "oldlogprob"
     TRANSFER_QUEUE = "transfer_queue"
 
@@ -518,6 +519,7 @@ class CollectionPlan:
         source_code = {
             DrafterCollectionSource.SGLANG: 1,
             DrafterCollectionSource.VLLM: 4,
+            DrafterCollectionSource.ROLLOUT: 4,
             DrafterCollectionSource.OLD_LOGPROB: 2,
             DrafterCollectionSource.TRANSFER_QUEUE: 3,
         }[self.source]

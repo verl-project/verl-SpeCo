@@ -575,6 +575,71 @@ def test_shared_root_replacement_between_validation_and_open_is_rejected(tmp_pat
             getattr(store, operation)(str(reference))
 
 
+def test_wait_for_lock_falls_back_to_read_only_when_lock_file_is_not_writable(
+    tmp_path, monkeypatch
+):
+    import sys
+    import types as pytypes
+    from contextlib import contextmanager
+
+    from verl_speco.producer import hidden_states_store as module
+
+    lock_path = tmp_path / "sample.safetensors.lock"
+    lock_path.write_bytes(b"")
+    open_modes = []
+    flock_calls = []
+
+    class _LockStream:
+        def fileno(self):
+            return 123
+
+    def fake_regular_file(path, *, root=None, identity=None, writable=False):
+        open_modes.append(writable)
+        if writable:
+            raise PermissionError(13, "Permission denied", str(path))
+
+        @contextmanager
+        def readonly():
+            yield _LockStream()
+
+        return readonly()
+
+    fake_fcntl = pytypes.SimpleNamespace(
+        LOCK_SH=1,
+        LOCK_NB=2,
+        LOCK_UN=4,
+        flock=lambda fd, operation: flock_calls.append((fd, operation)),
+    )
+    monkeypatch.setitem(sys.modules, "fcntl", fake_fcntl)
+    monkeypatch.setattr(module, "regular_file", fake_regular_file)
+
+    module._wait_for_lock(lock_path, timeout=1.0)
+
+    assert open_modes == [True, False]
+    assert flock_calls == [(123, 1 | 2), (123, 4)]
+
+
+def test_regular_file_writable_open_uses_read_write_flags(tmp_path, monkeypatch):
+    import os
+
+    from verl_speco.regular_file import regular_file
+
+    flags: list[int] = []
+    real_open = os.open
+
+    def tracked_open(path, flags_arg, *args, **kwargs):
+        flags.append(flags_arg)
+        return real_open(path, flags_arg, *args, **kwargs)
+
+    path = tmp_path / "sample.lock"
+    path.write_bytes(b"lock")
+    monkeypatch.setattr(os, "open", tracked_open)
+    with regular_file(path, writable=True) as stream:
+        assert stream.read() == b"lock"
+
+    assert any((flag & os.O_RDWR) == os.O_RDWR for flag in flags)
+
+
 @pytest.mark.parametrize("change", [None, "modify", "replace"])
 def test_file_tensor_bytes_reuses_pinned_file_and_detects_changes(tmp_path, monkeypatch, change):
     import os
