@@ -109,6 +109,11 @@ jobs:
     env:
       HF_ENDPOINT: "https://hf-mirror.com"
       HF_HUB_ENABLE_HF_TRANSFER: "0"
+      # Keep generated files and locks off the read-only model and dataset mounts.
+      HF_HOME: /root/.cache/temp/huggingface
+      HF_DATASETS_CACHE: /root/.cache/temp/hf-datasets
+      HF_HUB_CACHE: /root/.cache/temp/huggingface/hub
+      MODELSCOPE_CACHE: /root/.cache/temp/modelscope
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -170,10 +175,12 @@ jobs:
           )
           PY
 
-      - name: Prepare model cache
+      - name: Prepare writable caches
         run: |
-          mkdir -p /root/.cache/huggingface/hub
-          find /root/.cache/huggingface/hub -maxdepth 5 -name config.json -print
+          mkdir -p "$HF_DATASETS_CACHE" "$HF_HUB_CACHE" "$MODELSCOPE_CACHE"
+          if [ -d /root/.cache/huggingface/hub ]; then
+            find /root/.cache/huggingface/hub -maxdepth 5 -name config.json -print
+          fi
 
       - name: Verify model paths
         id: models

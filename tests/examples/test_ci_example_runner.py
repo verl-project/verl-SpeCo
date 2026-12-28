@@ -306,6 +306,10 @@ def test_gpu_and_npu_workflows_run_examples_on_self_hosted_runners() -> None:
             assert (
                 workflow["jobs"]["example"]["env"]["HF_HUB_ENABLE_HF_TRANSFER"] == "0"
             )
+            cache_env = workflow["jobs"]["example"]["env"]
+            for key in ("HF_HOME", "HF_DATASETS_CACHE", "HF_HUB_CACHE", "MODELSCOPE_CACHE"):
+                assert cache_env[key].startswith("/root/.cache/temp/")
+            assert "mkdir -p /root/.cache/huggingface" not in source
             assert "find /root/.cache/huggingface/hub" in source
             assert "Verify model paths" in source
             assert "Missing target model directory" in source
