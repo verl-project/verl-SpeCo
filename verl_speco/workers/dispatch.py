@@ -27,6 +27,7 @@ def normalize_dispatch_ranks(mesh_name, mapping) -> list[int]:
                 f"Mesh {mesh_name!r}, worker {worker_rank}: expected a nonnegative integer dp_rank, got {rank!r}"
             )
         ranks.append(int(rank))
+    # Workers can share a DP rank, but a missing rank would leave a batch shard unassigned.
     unique_ranks = set(ranks)
     if ranks and len(unique_ranks) != max(ranks) + 1:
         raise ValueError(
