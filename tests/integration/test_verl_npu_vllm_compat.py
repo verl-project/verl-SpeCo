@@ -181,8 +181,13 @@ def test_v090_npu_patch_preserves_existing_fused_moe_export(monkeypatch) -> None
     ]
 
 
-def test_worker_mixin_installs_compat_before_base_init(monkeypatch) -> None:
+@pytest.mark.parametrize("runs_v1", [False, True])
+def test_worker_mixin_installs_compat_before_base_init(monkeypatch, runs_v1) -> None:
     events = []
+    monkeypatch.setattr(
+        "verl_speco.integration.compat.check_compatible_verl",
+        lambda **kwargs: events.append(("verl_compat", kwargs)),
+    )
     monkeypatch.setattr(
         "verl_speco.integration.vllm_runtime.install_vllm_runtime_for_worker",
         lambda worker: events.append(("vllm_runtime", worker.__class__.__name__)),
@@ -211,10 +216,11 @@ def test_worker_mixin_installs_compat_before_base_init(monkeypatch) -> None:
             events.append("base")
 
     class WrappedWorker(compat.VerlNPUVLLMImportCompatMixin, BaseWorker):
-        pass
+        _speco_runs_v1 = runs_v1
 
     WrappedWorker()
     assert events == [
+        ("verl_compat", {"runs_v1": runs_v1}),
         "compat",
         "training_output_release",
         "reclaim",

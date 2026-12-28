@@ -71,6 +71,18 @@ def test_dispatch_rank_reports_invalid_worker(bad_rank):
         normalize_dispatch_ranks("actor", [0, SimpleNamespace(dp_rank=bad_rank)])
 
 
+def test_dispatch_ranks_preserve_worker_order_and_replicas():
+    assert normalize_dispatch_ranks("route", [1, 0, 1, 0]) == [1, 0, 1, 0]
+
+
+@pytest.mark.parametrize("ranks", [[0, 0, 2, 2], [1, 1]])
+@pytest.mark.parametrize("structured", [False, True])
+def test_dispatch_ranks_reject_missing_buckets(ranks, structured):
+    mapping = [SimpleNamespace(dp_rank=n) for n in ranks] if structured else ranks
+    with pytest.raises(ValueError, match="Mesh 'route'.*contiguous.*starting at 0"):
+        normalize_dispatch_ranks("route", mapping)
+
+
 @pytest.mark.parametrize("invalid", [None, 2, "False", SimpleNamespace(other=False)])
 def test_collect_flag_reports_invalid_worker(invalid):
     with pytest.raises(ValueError, match="train.*worker 1.*is_collect"):

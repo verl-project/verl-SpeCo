@@ -1,6 +1,6 @@
 # verl-SpeCo Usage Guide
 
-Last updated: 12/14/2026
+Last updated: 12/28/2026
 
 Use the version and runtime guidance below to install SpeCo and run online co-training or standalone drafter training. For the project overview and architecture, see the [README](../README.md).
 
@@ -251,9 +251,12 @@ Hardware coverage is synchronous DSpark on vLLM with a fixed or online
 drafter. Async modes, checkpoint restore, and later releases require separate
 validation. Unknown major versions follow the standard warning/strict policy.
 
-On `release/v0.9.0`, SPECO can now enter verl's native V1
-`TransferQueue` trainer with `trainer.use_v1=true`. Fixed-drafter serving and
-online DSpark drafter training support `sync`, `colocate_async`, and
+On `release/v0.9.0`, set `trainer.use_v1=true` to select the V1 trainer.
+SpeCo enables TransferQueue before Ray starts, even when the recipe sets
+`transfer_queue.enable=false`. Strict compatibility checks follow the selected
+runner. Only the legacy SpeCo trainer requires `main_ppo_v0.BaseTaskRunner`.
+
+Fixed-drafter serving and online DSpark drafter training support `sync`, `colocate_async`, and
 `separate_async` with vLLM rollout. The adapter preserves the configured
 agent-loop manager while wrapping vLLM actor workers with SPECO's runtime
 compatibility and draft-weight publication hooks. It does not add Uni-Agent

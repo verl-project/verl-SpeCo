@@ -39,7 +39,7 @@ def _module(monkeypatch, name, **attributes):
 
 
 @pytest.fixture
-def upstream(monkeypatch):
+def runtime_upstream(monkeypatch):
     for name in ("verl", "verl.trainer", "verl.trainer.ppo", "verl.utils"):
         _module(monkeypatch, name)
     _module(
@@ -57,8 +57,13 @@ def upstream(monkeypatch):
     _module(monkeypatch, "verl.trainer.constants_ppo", available_physical_cores=lambda: 2)
     _module(monkeypatch, "verl.utils.logging_utils", configure_verl_logging=Mock())
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
-    monkeypatch.setattr(compat, "check_compatible_verl", Mock())
     return entry
+
+
+@pytest.fixture
+def upstream(runtime_upstream, monkeypatch):
+    monkeypatch.setattr(compat, "check_compatible_verl", Mock())
+    return runtime_upstream
 
 
 def _load_runner(monkeypatch):
@@ -299,7 +304,7 @@ def test_v1_release_line_requires_matching_api(monkeypatch, version, accepted):
     monkeypatch.setattr(compat, "_missing_required_api", check)
     assert compat.resolve_verl_compatibility().supported is accepted
     if accepted:
-        check.assert_called_once_with(compat.V1_VERSION_RANGE)
+        check.assert_called_once_with(compat.V1_VERSION_RANGE, runs_v1=False)
         check.return_value = ("verl.trainer.ppo.v1.PPOTrainerSync",)
         assert not compat.resolve_verl_compatibility().supported
         with pytest.raises(RuntimeError, match="PPOTrainerSync"):
@@ -329,9 +334,19 @@ def test_task_runner_only_v0_shim_supports_speco_v1(upstream, monkeypatch, use_v
     config = OmegaConf.create(
         {
             "trainer": {"use_v1": use_v1},
+            "transfer_queue": {"enable": False},
+            "ray_kwargs": {
+                "ray_init": {
+                    "runtime_env": {
+                        "working_dir": "/workspace",
+                        "env_vars": {"EXISTING": "kept"},
+                    }
+                }
+            },
             "actor_rollout_ref": {"rollout": {"drafter": {"enable": True}}},
         }
     )
+    OmegaConf.set_struct(config, True)
     upstream.run_ppo = create_autospec(lambda config, task_runner_class: None)
     ray_remote = sys.modules["ray"].remote
 
@@ -343,6 +358,14 @@ def test_task_runner_only_v0_shim_supports_speco_v1(upstream, monkeypatch, use_v
         runner.options.return_value = runner
         ray_remote.return_value.return_value = runner
 
+        def check_before_ray(config, task_runner_class):
+            assert config.transfer_queue.enable
+            runtime_env = config.ray_kwargs.ray_init.runtime_env
+            assert runtime_env.working_dir == "/workspace"
+            assert runtime_env.env_vars.EXISTING == "kept"
+            assert runtime_env.env_vars.TRANSFER_QUEUE_ENABLE == "1"
+
+        upstream.run_ppo.side_effect = check_before_ray
         main.run(config)
 
         ray_remote.return_value.assert_called_once_with(adapter.SpecoTaskRunner)
@@ -354,6 +377,78 @@ def test_task_runner_only_v0_shim_supports_speco_v1(upstream, monkeypatch, use_v
             main.run(config)
         upstream.run_ppo.assert_not_called()
         ray_remote.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("use_v1", "missing_v1_api", "expected_error"),
+    [
+        (True, False, None),
+        (False, False, r"main_ppo_v0\.BaseTaskRunner"),
+        (True, True, r"ppo\.v1\.PPOTrainerSync"),
+    ],
+)
+def test_v09_strict_compatibility_checks_selected_runner(
+    runtime_upstream, monkeypatch, use_v1, missing_v1_api, expected_error
+):
+    class SyncTrainer:
+        def init(self):
+            pass
+
+        def fit(self, manager):
+            pass
+
+    shim = _module(monkeypatch, "verl.trainer.main_ppo_v0", TaskRunner=object())
+    v1 = _module(
+        monkeypatch,
+        "verl.trainer.ppo.v1",
+        PPOTrainerColocateAsync=object(),
+        PPOTrainerSeparateAsync=object(),
+        AgentLoopManagerTQ=object(),
+    )
+    if not missing_v1_api:
+        v1.PPOTrainerSync = SyncTrainer
+
+    # Stub the installed upstream modules. Run the real strict validator at
+    # both entry points, including the legacy-only BaseTaskRunner requirement.
+    modules = {}
+    for name, symbols in compat.REQUIRED_VERL_API_BY_RELEASE["0.9.0"]:
+        exports = modules.setdefault(name, SimpleNamespace())
+        vars(exports).update(dict.fromkeys(symbols))
+    modules.update({module.__name__: module for module in (runtime_upstream, shim, v1)})
+    monkeypatch.setattr(
+        compat, "importlib", SimpleNamespace(import_module=modules.__getitem__)
+    )
+    monkeypatch.setattr(compat, "_read_distribution_vcs_info", lambda: (None, None))
+    monkeypatch.setattr(sys.modules["verl"], "__version__", "0.9.0", raising=False)
+    monkeypatch.delenv(compat.ALLOW_UNSUPPORTED_ENV, raising=False)
+    monkeypatch.setenv(compat.STRICT_COMPAT_ENV, "1")
+    runtime_upstream.run_ppo = Mock()
+
+    adapter = _load_runner(monkeypatch)
+    delegated = Mock()
+    monkeypatch.setattr(adapter.SpecoTaskRunner, "_run_with_v1_trainer", delegated)
+    remote = sys.modules["ray"].remote
+    runner = Mock()
+    runner.options.return_value = runner
+    remote.return_value.return_value = runner
+    config = OmegaConf.create(
+        {
+            "trainer": {"use_v1": use_v1},
+            "transfer_queue": {"enable": False},
+            "actor_rollout_ref": {"rollout": {"drafter": {"enable": True}}},
+        }
+    )
+
+    if expected_error:
+        with pytest.raises(RuntimeError, match=expected_error):
+            main.run(config)
+        runtime_upstream.run_ppo.assert_not_called()
+        remote.assert_not_called()
+    else:
+        main.run(config)
+        runtime_upstream.run_ppo.assert_called_once_with(config, task_runner_class=runner)
+        adapter.SpecoTaskRunner().run(config)
+        delegated.assert_called_once_with(config)
 
 
 def test_runner_probe_propagates_missing_transitive_dependency(upstream, monkeypatch):
@@ -382,7 +477,7 @@ def test_imported_release_selects_api_contract(
     check = Mock(return_value=())
     monkeypatch.setattr(compat, "_missing_required_api", check)
     assert compat.resolve_verl_compatibility().supported
-    check.assert_called_once_with(expected)
+    check.assert_called_once_with(expected, runs_v1=False)
 
 
 @pytest.mark.parametrize("mode", ["sync", " SYNC "])

@@ -521,11 +521,13 @@ def _is_npu_worker() -> bool:
 class VerlNPUVLLMImportCompatMixin:
     """Install import compatibility when WorkerDict constructs the worker."""
 
+    _speco_runs_v1 = False
+
     def __init__(self, *args, **kwargs):
         from verl_speco.integration.compat import check_compatible_verl
         from verl_speco.integration.vllm_runtime import install_vllm_runtime_for_worker
 
-        check_compatible_verl()
+        check_compatible_verl(runs_v1=self._speco_runs_v1)
         install_verl_npu_vllm_import_compat()
         install_verl_fsdp_training_output_release_compat()
         install_verl_npu_checkpoint_reclaim()

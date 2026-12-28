@@ -28,7 +28,11 @@ from verl.trainer.ppo.utils import (
     need_reference_policy,
 )
 from verl.utils.config import validate_config
-from verl_speco.integration.compat import resolve_task_runner_api
+from verl_speco.integration.compat import (
+    check_compatible_verl,
+    resolve_task_runner_api,
+    uses_v1_task_runner,
+)
 from verl_speco.integration.drafter_config_env import (
     SPECO_VLLM_SPEC_DECODE_SIDECAR_KEY,
     serialize_worker_drafter_config,
@@ -225,18 +229,15 @@ class SpecoTaskRunner(_TaskRunnerBase):
 
         validate_specopd_config(config, runner_api=_VERL_TASK_RUNNER_API)
         validate_sync_opd_cotrain_config(config)
-        from verl_speco.integration.compat import check_compatible_verl
-
-        check_compatible_verl()
         trainer_config = getattr(config, "trainer", None)
         use_v1 = (
             trainer_config.get("use_v1", False)
             if hasattr(trainer_config, "get")
             else getattr(trainer_config, "use_v1", False)
         )
-        if _VERL_TASK_RUNNER_API == "v1-only" or (
-            _VERL_TASK_RUNNER_API == "0.9" and bool(use_v1)
-        ):
+        runs_v1 = uses_v1_task_runner(_VERL_TASK_RUNNER_API, bool(use_v1))
+        check_compatible_verl(runs_v1=runs_v1)
+        if runs_v1:
             # Install this in the task-runner process before V1 creates its
             # LLMServerManager and Ray workers, just as the legacy path does.
             _install_vllm_import_compat_for_task_runner(config)

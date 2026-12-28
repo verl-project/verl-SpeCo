@@ -429,6 +429,7 @@ def run(config) -> None:
     from verl_speco.integration.compat import (
         check_compatible_verl,
         resolve_task_runner_api,
+        uses_v1_task_runner,
         validate_v1_sync_trainer_api,
     )
 
@@ -441,27 +442,24 @@ def run(config) -> None:
 
     bypass = should_bypass_speco(config)
     # An explicit native V1 recipe does not need an importable V0 shim.
-    use_v1 = _config_get(config, "trainer", "use_v1", default=False)
+    use_v1 = bool(_config_get(config, "trainer", "use_v1", default=False))
     native_v1 = (
         bypass and use_v1 and getattr(main_ppo, "TaskRunnerV1", None) is not None
     )
-    if not bypass:
-        check_compatible_verl()
     runner_api = None if native_v1 else resolve_task_runner_api(main_ppo)
-    v1_only = runner_api == "v1-only"
-    runs_v1 = native_v1 or v1_only or (runner_api == "0.9" and use_v1)
+    runs_v1 = native_v1 or uses_v1_task_runner(runner_api, use_v1)
     if not bypass:
         from verl_speco.specopd_config import validate_specopd_runner
 
+        check_compatible_verl(runs_v1=runs_v1)
         validate_specopd_runner(config, runner_api)
-    if native_v1 or v1_only:
-        if not bypass:
-            from verl_speco.trainer.v1.training_config import (
-                validate_v1_training_config,
-            )
 
-            validate_v1_training_config(config)
+    if runner_api == "v1-only" and not bypass:
+        from verl_speco.trainer.v1.training_config import validate_v1_training_config
 
+        validate_v1_training_config(config)
+
+    if runs_v1:
         # Older recipes explicitly disable both. run_ppo reads the queue flag
         # while building the Ray environment, before the task runner starts.
         if _config_get(config, "trainer", "use_v1") is False or (
@@ -473,7 +471,6 @@ def run(config) -> None:
         OmegaConf.update(config, "trainer.use_v1", True, force_add=True)
         OmegaConf.update(config, "transfer_queue.enable", True, force_add=True)
 
-    if runs_v1 and _config_get(config, "transfer_queue", "enable"):
         # verl 0.9 writes this key directly into the Ray runtime environment.
         # Declare it before run_ppo so the write is valid under OmegaConf struct mode.
         env_path = "ray_kwargs.ray_init.runtime_env.env_vars"

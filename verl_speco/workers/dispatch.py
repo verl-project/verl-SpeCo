@@ -27,6 +27,11 @@ def normalize_dispatch_ranks(mesh_name, mapping) -> list[int]:
                 f"Mesh {mesh_name!r}, worker {worker_rank}: expected a nonnegative integer dp_rank, got {rank!r}"
             )
         ranks.append(int(rank))
+    unique_ranks = set(ranks)
+    if ranks and len(unique_ranks) != max(ranks) + 1:
+        raise ValueError(
+            f"Mesh {mesh_name!r}: expected contiguous dp_rank values starting at 0, got {sorted(unique_ranks)}"
+        )
     return ranks
 
 

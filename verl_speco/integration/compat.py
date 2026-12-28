@@ -13,8 +13,8 @@
 # limitations under the License.
 """Compatibility checks for the import-only verl dependency.
 
-Release 0.8 and 0.9 use legacy runners. The V1-only layout in 0.10 and later has its
-own API contract and does not export the legacy PPO trainer.
+verl 0.8 uses the legacy runner and 0.9 provides legacy and V1 runners.
+The API check for verl 0.9 follows the PPO runner selected by SpeCo.
 """
 
 from __future__ import annotations
@@ -85,6 +85,19 @@ COMMON_REQUIRED_VERL_API: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("verl.workers.utils.padding", ("left_right_2_no_padding", "no_padding_2_padding")),
 )
 
+_V1_REQUIRED_VERL_API = (
+    (
+        "verl.trainer.ppo.v1",
+        (
+            "PPOTrainerSync",
+            "PPOTrainerColocateAsync",
+            "PPOTrainerSeparateAsync",
+            "AgentLoopManagerTQ",
+        ),
+    ),
+    ("verl.utils.config", ("omega_conf_to_dataclass", "validate_config")),
+)
+
 REQUIRED_VERL_API_BY_RELEASE: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
     "0.8.0": COMMON_REQUIRED_VERL_API
     + (
@@ -114,19 +127,8 @@ REQUIRED_VERL_API_BY_RELEASE: dict[str, tuple[tuple[str, tuple[str, ...]], ...]]
         ("verl.workers.config.model", ("HFModelConfig",)),
     ),
     V1_VERSION_RANGE: COMMON_REQUIRED_VERL_API
-    + (
-        ("verl.trainer.main_ppo", ("TaskRunnerV1", "run_ppo")),
-        (
-            "verl.trainer.ppo.v1",
-            (
-                "PPOTrainerSync",
-                "PPOTrainerColocateAsync",
-                "PPOTrainerSeparateAsync",
-                "AgentLoopManagerTQ",
-            ),
-        ),
-        ("verl.utils.config", ("omega_conf_to_dataclass", "validate_config")),
-    ),
+    + (("verl.trainer.main_ppo", ("TaskRunnerV1", "run_ppo")),)
+    + _V1_REQUIRED_VERL_API,
 }
 
 # Backward-compatible public name.  It continues to describe the default 0.8
@@ -203,10 +205,16 @@ def _read_imported_verl_version() -> str | None:
 
 
 def _missing_required_api(
-    release_version: str = SUPPORTED_VERL_VERSION,
+    release_version: str = SUPPORTED_VERL_VERSION, *, runs_v1: bool = False
 ) -> tuple[str, ...]:
-    missing: list[str] = []
     required_api = REQUIRED_VERL_API_BY_RELEASE.get(release_version)
+    if release_version == "0.9.0" and runs_v1:
+        required_api = (
+            COMMON_REQUIRED_VERL_API
+            + (("verl.trainer.main_ppo", ("run_ppo",)),)
+            + _V1_REQUIRED_VERL_API
+        )
+    missing: list[str] = []
     if required_api is None:
         return (f"unsupported verl API contract {release_version}",)
     for module_name, symbols in required_api:
@@ -288,8 +296,12 @@ def resolve_task_runner_api(main_ppo) -> str:
     raise ImportError("verl exposes no supported PPO task runner")
 
 
+def uses_v1_task_runner(runner_api: str | None, use_v1: bool) -> bool:
+    return runner_api == "v1-only" or (runner_api == "0.9" and use_v1)
+
+
 def resolve_verl_compatibility(
-    allowed_versions: Sequence[str] = SUPPORTED_VERL_VERSIONS,
+    allowed_versions: Sequence[str] = SUPPORTED_VERL_VERSIONS, *, runs_v1: bool = False
 ) -> VerlCompatibility:
     """Return whether the importable verl matches the release API contract."""
 
@@ -334,7 +346,9 @@ def resolve_verl_compatibility(
             requested_revision,
         )
     missing_api = (
-        _missing_required_api(release_version) if release_version is not None else ()
+        _missing_required_api(release_version, runs_v1=runs_v1)
+        if release_version is not None
+        else ()
     )
 
     if release_version is not None and not missing_api:
@@ -387,10 +401,12 @@ def _env_flag_enabled(name: str) -> bool:
     return os.getenv(name, "").lower() in {"1", "true", "yes"}
 
 
-def check_compatible_verl(strict: bool | None = None) -> VerlCompatibility:
-    """Warn by default when verl is outside the supported API contracts."""
+def check_compatible_verl(
+    strict: bool | None = None, *, runs_v1: bool = False
+) -> VerlCompatibility:
+    """Warn by default when the installed API cannot run the selected trainer."""
 
-    result = resolve_verl_compatibility()
+    result = resolve_verl_compatibility(runs_v1=runs_v1)
     if result.supported:
         return result
 
