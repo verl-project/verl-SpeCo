@@ -169,13 +169,25 @@ def _parse_non_bool_int(raw: Any, default: int = 0) -> int:
 def actor_uses_lora(config: Any) -> bool:
     """Return whether the actor configuration enables LoRA adapters."""
     for prefix in ((), ("actor_rollout_ref",)):
-        rank = _parse_non_bool_int(
-            _cfg_get_nested(config, (*prefix, "model", "lora_rank"), 0)
-        )
-        if rank > 0 or bool(
-            _cfg_get_nested(config, (*prefix, "model", "lora_adapter_path"), None)
+        for rank_path in (
+            (*prefix, "model", "lora_rank"),
+            (*prefix, "model", "lora", "rank"),
+            (*prefix, "model", "lora", "lora_rank"),
         ):
-            return True
+            if _parse_non_bool_int(_cfg_get_nested(config, rank_path, 0)) > 0:
+                return True
+        for adapter_path_key in (
+            (*prefix, "model", "lora_adapter_path"),
+            (*prefix, "model", "lora", "adapter_path"),
+            (*prefix, "model", "lora", "lora_adapter_path"),
+        ):
+            adapter_path = _cfg_get_nested(config, adapter_path_key, None)
+            if (
+                bool(adapter_path.strip())
+                if isinstance(adapter_path, str)
+                else bool(adapter_path)
+            ):
+                return True
     return False
 
 
@@ -268,7 +280,8 @@ def validate_target_embedding_sync_actor_compatibility(
     if actor_uses_lora(config):
         raise ValueError(
             "sync_target_embeddings is incompatible with LoRA actors "
-            "(lora_rank / lora_adapter_path): LoRA adapter export omits embed_tokens.weight"
+            "(lora_rank / lora.rank / lora_adapter_path): "
+            "LoRA adapter export omits embed_tokens.weight"
         )
     raw_strategy = _cfg_get_nested(
         training,

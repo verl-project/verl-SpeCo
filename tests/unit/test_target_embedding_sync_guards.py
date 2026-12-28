@@ -114,11 +114,26 @@ def test_config_planning_and_compatibility_guards():
     ready = plan_embedding_sync(cfg, global_step=3)
     assert ready.should_run and ready.reason == "ready"
 
-    # LoRA detection (int, numeric string, adapter path, rejecting bool)
+    # LoRA detection (flat FSDP + nested Megatron model.lora.*, rejecting bool/empty)
     assert actor_uses_lora({"model": {"lora_rank": 8}})
     assert actor_uses_lora({"actor_rollout_ref": {"model": {"lora_rank": "16"}}})
     assert actor_uses_lora({"model": {"lora_adapter_path": "/tmp/adapter"}})
+    assert actor_uses_lora({"model": {"lora": {"rank": 8}}})
+    assert actor_uses_lora({"actor_rollout_ref": {"model": {"lora": {"rank": "16"}}}})
+    assert actor_uses_lora(
+        {"actor_rollout_ref": {"model": {"lora": {"rank": 8, "merge": False}}}}
+    )
+    assert actor_uses_lora(
+        {"actor_rollout_ref": {"model": {"lora": {"lora_rank": 4}}}}
+    )
+    assert actor_uses_lora(
+        {"actor_rollout_ref": {"model": {"lora": {"adapter_path": "/tmp/adapter"}}}}
+    )
     assert not actor_uses_lora({"model": {"lora_rank": False}})
+    assert not actor_uses_lora({"model": {"lora": {"rank": 0}}})
+    assert not actor_uses_lora({"model": {"lora": {"rank": False}}})
+    assert not actor_uses_lora({"model": {"lora": {"adapter_path": "   "}}})
+    assert not actor_uses_lora({"model": {"lora": None}})
 
     def _base_cfg(**overrides):
         base = {
@@ -143,6 +158,12 @@ def test_config_planning_and_compatibility_guards():
     with pytest.raises(ValueError, match="LoRA"):
         validate_target_embedding_sync_actor_compatibility(
             _base_cfg(actor_rollout_ref={"model": {"lora_rank": 8}})
+        )
+    with pytest.raises(ValueError, match="LoRA"):
+        validate_target_embedding_sync_actor_compatibility(
+            _base_cfg(
+                actor_rollout_ref={"model": {"lora": {"rank": 8, "merge": False}}}
+            )
         )
     with pytest.raises(ValueError, match="DSpark history replay"):
         validate_target_embedding_sync_actor_compatibility(

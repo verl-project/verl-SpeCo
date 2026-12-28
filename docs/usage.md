@@ -1333,7 +1333,7 @@ overhead when off.
 | V1 async modes (`colocate_async` / `separate_async`) & `parameter_sync_step != 1` | Unsupported | Rejected fail-closed at startup; planned for follow-up PR. |
 | Bubble Time (`scheduler.execution.strategy=rollout_idle_worker`) | Unsupported | Rejected fail-closed at startup; planned for follow-up PR. |
 | SFT co-training (`speco.mode=sft`) & offline/standalone mode | Unsupported | Rejected fail-closed at startup. |
-| LoRA Actors (`lora_rank > 0` / `lora_adapter_path`) | Unsupported | Rejected fail-closed (LoRA adapter export omits `embed_tokens.weight`). |
+| LoRA Actors (`lora_rank > 0` / `lora.rank > 0` / `lora_adapter_path`) | Unsupported | Rejected fail-closed (LoRA adapter export omits `embed_tokens.weight`). |
 | Multi-version / cross-step replay | Unsupported | Rejected fail-closed for DSpark history replay, `use_data_buffer=true` with `sample_last_n_steps != 0`, `collect_hidden_states_from_vllm=true` with buffering or `sample_last_n_steps > 0`, `collect_hidden_states_from_rollout=true`, and `allow_cross_step_hidden=true`. |
 | Trainable draft embeddings (`trains_draft_embeddings=true`, e.g. `P-EAGLE`) | Unsupported | Rejected fail-closed to avoid overwriting fine-tuned draft embeddings. |
 | Dynamic vocabulary expansion (`source_vocab > draft_vocab` without `d2t`) | Unsupported | Rejected fail-closed with `ValueError`. |

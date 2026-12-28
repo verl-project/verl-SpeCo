@@ -1487,7 +1487,8 @@ def export_actor_embedding_weight(
     if actor_uses_lora(config):
         raise ValueError(
             "sync_target_embeddings is incompatible with LoRA actors "
-            "(lora_rank / lora_adapter_path): LoRA adapter export omits embed_tokens.weight"
+            "(lora_rank / lora.rank / lora_adapter_path): "
+            "LoRA adapter export omits embed_tokens.weight"
         )
 
     def _payload(snap: Optional[dict], strategy: str) -> Optional[dict]:
