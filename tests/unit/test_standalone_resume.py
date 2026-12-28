@@ -1017,22 +1017,22 @@ def test_resume_ignores_only_unset_draft_norm_defaults(tmp_path, algorithm):
         return {"recipe": _standalone_recipe(config, None, algorithm=algorithm, **kwargs)}
 
     saved = {"optimizer_step": 7, "training_plan": plan(legacy)}
-    _validate_resume_training_plan(saved, 7, plan(current))
+    _validate_resume_training_plan(saved, plan(current))
     assert "eagle3_fc_norm" in plan(current)["recipe"]["settings"]
     if algorithm in ("EAGLE3", "PEAGLE"):
         key = algorithm.lower() + "_norm_output"
         for flag in (True, False):
             with pytest.raises(ValueError, match="training plan changed"):
-                _validate_resume_training_plan(saved, 7, plan({**current, key: flag}))
+                _validate_resume_training_plan(saved, plan({**current, key: flag}))
         # An old trainer ignored norm_output. Enabling it via the checkpoint
         # changes the next prediction even with no explicit override.
         (tmp_path / "config.json").write_text('{"norm_output": true}', encoding="utf-8")
         inherited = plan(current, draft_model_path=str(tmp_path))
         assert inherited["recipe"]["settings"][key] is True
         with pytest.raises(ValueError, match="training plan changed"):
-            _validate_resume_training_plan(saved, 7, inherited)
+            _validate_resume_training_plan(saved, inherited)
         _validate_resume_training_plan(
-            {"optimizer_step": 7, "training_plan": inherited}, 7, inherited
+            {"optimizer_step": 7, "training_plan": inherited}, inherited
         )
 
 
