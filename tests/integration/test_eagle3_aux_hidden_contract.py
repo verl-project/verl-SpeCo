@@ -344,6 +344,51 @@ def test_eagle3_backends_match_sdpa_forward_and_gradients(
         torch.testing.assert_close(grads[name], sdpa_grads[name], rtol=1e-4, atol=1e-4)
 
 
+@pytest.fixture
+def eagle3_ttt_case():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from omegaconf import OmegaConf
+    from transformers import LlamaConfig
+    from verl_speco.backends.eagle3_trainer_backend import Eagle3TrainerBackend
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    config = LlamaConfig(**_minimal_eagle3_config())
+    backend = Eagle3TrainerBackend(OmegaConf.create({
+        "rollout": {"drafter": {"model_path": None, "training": {"use_logits": False}}},
+        "model": {"path": "unused"},
+    }), config)
+    backend.target_model = torch.nn.Linear(4, 32, bias=False)
+    draft = LlamaForCausalLMEagle3(config)
+    batch = dict(input_ids=torch.arange(1, 6)[None], hidden_states=torch.randn(1, 5, 12),
+                 last_hidden_states=torch.randn(1, 5, 4),
+                 attention_mask=torch.ones(1, 5, dtype=torch.long), loss_mask=torch.ones(1, 5),
+                 position_ids=torch.arange(5)[None])
+    return backend, draft, batch
+
+
+@pytest.mark.parametrize("entry", ["build", "loss", "forward"])
+@pytest.mark.parametrize("steps", [0, -1, True, False, 1.7, None, "1.7"])
+def test_eagle3_rejects_invalid_ttt_length(eagle3_ttt_case, monkeypatch, entry, steps):
+    backend, draft, batch = eagle3_ttt_case
+    backend.config.rollout.drafter.training.ttt_length = steps
+    with pytest.raises(ValueError, match="ttt_length"):
+        if entry == "build":
+            monkeypatch.setattr(backend, "_get_target_hf_config", lambda: pytest.fail("loaded target config"))
+            backend.build_model()
+        elif entry == "forward":
+            draft(batch["input_ids"], batch["hidden_states"], batch["loss_mask"], ttt_length=steps)
+        else:
+            backend.compute_loss(draft, batch, 0)
+
+
+def test_eagle3_training_ttt_length_default_and_integer_string(eagle3_ttt_case):
+    backend, draft, batch = eagle3_ttt_case
+    assert backend.compute_loss(draft, batch, 0)["local_num_tokens"] == 5
+    backend.config.rollout.drafter.training.ttt_length = "2"
+    assert backend.compute_loss(draft, batch, 0)["local_num_tokens"] == 5 + 4
+
+
 def test_eagle3_fa_backend_rejects_multi_step_ttt(monkeypatch) -> None:
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")

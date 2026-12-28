@@ -114,8 +114,16 @@ def resolve_eagle3_num_aux_hidden_states(config) -> int:
 def validate_eagle3_attention_backend_ttt(
     attention_backend: str | None, ttt_length: int
 ) -> None:
+    if (
+        isinstance(ttt_length, bool)
+        or not isinstance(ttt_length, int)
+        or ttt_length < 1
+    ):
+        raise ValueError(
+            f"EAGLE3 ttt_length must be a positive integer, got {ttt_length!r}"
+        )
     backend = str(attention_backend or "auto").strip().lower()
-    if backend == "fa" and int(ttt_length) > 1:
+    if backend == "fa" and ttt_length > 1:
         raise ValueError(
             "EAGLE3 attention_backend='fa' only supports ttt_length=1: multi-step "
             "TTT requires gradients through softmax_lse, which flash_attn does not "
