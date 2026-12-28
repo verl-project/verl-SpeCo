@@ -634,6 +634,13 @@ actor_rollout_ref:
         # forward does not yet supply the KV cache and 2D padding mask required
         # by LlamaFlexAttention.
         eagle3_attention_backend: auto
+        # null inherits the draft checkpoint; legacy drafts default to off.
+        # New drafts can opt in. Online overrides must match a loaded checkpoint.
+        # Offline loading with joint normalization requires input_norm.weight.
+        # Normalize the concatenated features before optional per-layer norms.
+        eagle3_norm_before_fc: null
+        # Reuse the normalized prediction state as the next TTT input.
+        eagle3_norm_output: null
         # P-EAGLE (parallel drafting: COD-subsampled multi-depth forward + KL loss).
         peagle_num_draft_layers: 4
         peagle_num_aux_hidden_states: 3
@@ -643,6 +650,9 @@ actor_rollout_ref:
         peagle_down_sample_ratio_min: 0.2
         peagle_mask_token_id: null
         peagle_fc_norm: false
+        # null inherits the checkpoint. New drafts can set this explicitly.
+        # New drafts default to pre-norm features.
+        peagle_norm_output: null
         # auto -> flex_attention on CUDA, SDPA elsewhere; explicit overrides:
         # flex_attention | sdpa | eager (NPU should use auto/sdpa).
         peagle_attention_backend: auto

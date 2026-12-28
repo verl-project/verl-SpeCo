@@ -501,6 +501,7 @@ def _standalone_recipe(
     target_model_path: str | None,
     *,
     algorithm: str = "",
+    draft_model_path: str | None = None,
     shared_target: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """Capture configuration that changes training data, numerics or optimizer state."""
@@ -567,6 +568,22 @@ def _standalone_recipe(
         if key in explicit
         or (str(key).startswith(prefixes) and "debug" not in str(key))
     }
+    # The old trainer ignored these flags. Preserve its recipe when the new
+    # defaults leave behavior unchanged, but fingerprint inherited opt-ins.
+    family = algorithm.strip().upper()
+    for key in ("eagle3_norm_before_fc", "eagle3_norm_output", "peagle_norm_output"):
+        if selected.get(key) is None:
+            selected.pop(key, None)
+    if (
+        family in {"EAGLE3", "PEAGLE"}
+        and draft_model_path
+        and (Path(draft_model_path) / "config.json").is_file()
+    ):
+        from verl_speco.models.draft_norm import checkpoint_norms
+
+        for key, enabled in checkpoint_norms(draft_model_path, family).items():
+            if enabled:
+                selected.setdefault(key, True)
     if is_dspine:
         from verl_speco.backends.dspine_objective import teacher_schedule_steps
 
@@ -714,7 +731,12 @@ def _standalone_recipe(
 
 
 def _standalone_recipe_across_ranks(
-    training_cfg, target_model_path, world_size, *, algorithm: str = ""
+    training_cfg,
+    target_model_path,
+    world_size,
+    *,
+    algorithm: str = "",
+    draft_model_path=None,
 ):
     """Reject local recipe failures or mismatches before ranks continue training."""
     recipe, error = None, None
@@ -748,6 +770,7 @@ def _standalone_recipe_across_ranks(
             training_cfg,
             target_model_path,
             algorithm=algorithm,
+            draft_model_path=draft_model_path,
             shared_target=shared_target,
         )
     except Exception as exc:  # All ranks must reach the same startup collective.
@@ -1126,6 +1149,16 @@ def _validate_native_reader(
         )
 
 
+def _resolve_standalone_training_mode(training_cfg) -> str:
+    """Pass the launcher's offline default to the backend and resume checks."""
+    from verl_speco.models.draft_norm import draft_training_mode
+
+    mode = draft_training_mode(training_cfg, default="offline")
+    with open_dict(training_cfg):
+        training_cfg.mode = mode
+    return mode
+
+
 async def _run_standalone_draft_training_async(
     config,
     *,
@@ -1138,6 +1171,7 @@ async def _run_standalone_draft_training_async(
     algorithm = str(drafter_cfg.get("speculative_algorithm", ""))
     is_dspine = algorithm.strip().upper() == "DSPINE"
     training_cfg = drafter_cfg.training
+    training_mode = _resolve_standalone_training_mode(training_cfg)
     feature_store_cfg = training_cfg.feature_store
     feature_store_type = (
         str(feature_store_cfg.get("type", "torch_shard") or "torch_shard")
@@ -1318,9 +1352,6 @@ async def _run_standalone_draft_training_async(
             tq_cfg=tq_cfg,
             producer_cfg=config.speco.get("standalone_tq_producer") or {},
         )
-    training_mode = (
-        str(training_cfg.get("mode", "offline") or "offline").strip().lower()
-    )
     validate_standalone_training_source(
         training_cfg, scheduled_commands=scheduled_commands
     )
@@ -1389,6 +1420,7 @@ async def _run_standalone_draft_training_async(
             draft_config.model.get("path"),
             world_size,
             algorithm=algorithm,
+            draft_model_path=drafter_cfg.get("model_path"),
         ),
     }
     if is_dspine:

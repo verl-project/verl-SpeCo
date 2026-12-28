@@ -5666,10 +5666,19 @@ class DrafterBaseTrainer:
         hidden_states, bad_input_rows = self._sanitize_sequence_tensor(
             batch["hidden_states"], "hidden_states", clip_value
         )
+        eagle3 = getattr(self.backend, "model_type", None) == "eagle3"
+        if eagle3:
+            # Garbage in padding must not invalidate neighboring real targets.
+            bad_input_rows &= batch["attention_mask"].eq(1)
         batch["hidden_states"] = hidden_states
         batch["loss_mask"], batch["attention_mask"] = self._mask_loss_for_bad_inputs(
             batch["loss_mask"], bad_input_rows, batch["attention_mask"]
         )
+
+        if eagle3:
+            # The staging fast path skips masking before FC. Clear even finite
+            # padding in the private buffer returned by _sanitize_sequence_tensor.
+            hidden_states.masked_fill_(batch["attention_mask"].ne(1).unsqueeze(-1), 0)
 
         for target_key in ("target", "last_hidden_states", "target_last_hidden_states"):
             if target_key not in batch:
@@ -7419,6 +7428,9 @@ class DrafterBaseTrainer:
                 batch["opd_trace"][row, : trace.size(0)] = trace
         if document_ids is not None:
             batch["document_ids"] = document_ids
+        if self.backend.model_type == "eagle3":
+            # This batch was rebuilt from _sanitize_training_batch above.
+            batch["eagle3_hidden_states_sanitized"] = True
         batch["_speco_pad_size"] = pad_size_for_batch
         batch["_speco_sample_count"] = items_used
         batch["_speco_sample_ids"] = tuple(used_sample_ids)
@@ -8378,9 +8390,11 @@ class DrafterBaseTrainer:
     def _stage_standalone_cpu_batch(self, batch: dict[str, Any]) -> dict[str, Any]:
         """Transfer prepared CPU data only; each algorithm owns its target norm."""
         training = self.config.rollout.drafter.training
-        if training.get("mode") != "offline" or training.get("feature_store", {}).get(
-            "type"
-        ) not in {"tq", "ray_reference"}:
+        mode = str(training.get("mode") or "offline").strip().lower()
+        source = (
+            str((training.get("feature_store") or {}).get("type") or "").strip().lower()
+        )
+        if mode != "offline" or source not in {"tq", "ray_reference"}:
             raise ValueError(
                 "File batches require standalone offline file-reference training"
             )
@@ -8398,6 +8412,8 @@ class DrafterBaseTrainer:
                 if key in result:
                     targets[key] = result.pop(key)
         result = self._sanitize_training_batch(result)
+        if self.backend.model_type == "eagle3":
+            result["eagle3_hidden_states_sanitized"] = True
         result.update(targets)
         return result
 

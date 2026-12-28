@@ -4926,6 +4926,8 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         if not model_path:
             return None
         config_path = os.path.join(str(model_path), "config.json")
+        if str(model_path).endswith(".json") and os.path.isfile(model_path):
+            config_path = str(model_path)
         try:
             with open(config_path, encoding="utf-8") as config_file:
                 config = json.load(config_file)
@@ -4936,8 +4938,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
     @staticmethod
     def _speco_num_hidden_layers_from_config(config) -> int | None:
         candidates = (
-            ("num_hidden_layers",),
+            ("hf_config", "text_config", "num_hidden_layers"),
+            ("hf_config", "num_hidden_layers"),
             ("text_config", "num_hidden_layers"),
+            ("num_hidden_layers",),
             ("model", "num_hidden_layers"),
             ("n_layer",),
             ("num_layers",),
@@ -4955,9 +4959,14 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         num_layers = self._speco_num_hidden_layers_from_config(target_model_cfg)
         if num_layers is not None:
             return num_layers
-        target_model_path = _get_nested(target_model_cfg, ("path",), None)
-        target_config = self._speco_load_model_config(target_model_path)
-        return self._speco_num_hidden_layers_from_config(target_config)
+        for key in ("local_hf_config_path", "hf_config_path", "path"):
+            path = _get_nested(target_model_cfg, (key,), None)
+            if path:
+                config = self._speco_load_model_config(path)
+                depth = self._speco_num_hidden_layers_from_config(config)
+                if depth is not None:
+                    return depth
+        return None
 
     def _speco_validate_sglang_aux_last_layer_norm(self) -> None:
         """Fail closed if SGLang collection would capture the last aux layer pre-norm.
@@ -4965,7 +4974,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         SGLang's aux/context capture skips the target's final norm, so a last-layer
         (or ``-1``) ``target_layer_id`` diverges from the offline / old-logprob
         (post-norm / embedding) semantics; see ``assert_sglang_aux_last_layer_norm_safe``.
-        Best-effort: skips silently when the layer ids or target depth cannot be resolved.
+        EAGLE3 must resolve the native capture slots before rollout.
         """
         training_cfg = self._speco_drafter_training_config()
         if not bool(training_cfg.get("collect_hidden_states_from_sgl", False)):
@@ -4984,13 +4993,17 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 drafter_cfg,
                 target_num_hidden_layers=num_hidden_layers,
                 model_configs=model_configs,
+                capture_impl="sglang",
             )
-        except Exception:  # noqa: BLE001 -- best-effort guard, never masks the real resolve path
+        except Exception:  # noqa: BLE001 -- preserve best-effort validation for other algorithms
+            if self._speco_oldlogprob_aux_layer_id_space() == "output":
+                raise
             return
         assert_sglang_aux_last_layer_norm_safe(
             layer_ids,
             num_hidden_layers,
             collect_from_sgl=True,
+            eagle3=self._speco_oldlogprob_aux_layer_id_space() == "output",
             allow_prenorm_last=bool(
                 training_cfg.get("allow_sglang_prenorm_last_layer", False)
             ),
@@ -5011,6 +5024,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             drafter_cfg,
             target_num_hidden_layers=num_hidden_layers,
             model_configs=model_configs,
+            rollout_engine=_get_nested(
+                getattr(self, "config", None),
+                ("actor_rollout_ref", "rollout", "name"),
+                None,
+            ),
         )
         if layer_ids is None:
             raise RuntimeError(
