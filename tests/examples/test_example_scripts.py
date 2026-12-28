@@ -572,3 +572,73 @@ def test_two_node_ray_temp_is_unique_and_cleaned(tmp_path):
         paths.append((tmp_path / "ray.tmp").read_text().strip())
     assert paths[0] != paths[1]
     assert all(not Path(path).exists() for path in paths)
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "run_qwen3-8b_drafter_dspark_separate_training.sh",
+        "glm53-train/run_glm53_drafter_dspark_separate_training.sh",
+    ],
+)
+def test_standalone_script_lr_defaults(script, tmp_path):
+    bash = _require_working_bash()
+
+    def launch(**overrides):
+        env = {
+            "PATH": os.environ["PATH"],
+            "PYTHON_BIN": "echo",
+            "DATA_SOURCE": "saved_hidden",
+            "PRODUCER_SHUFFLE": "true",
+            "MAX_STEPS": "20000",
+            "DRAFTER_PATH": str(tmp_path),
+            **overrides,
+        }
+        output = subprocess.run(
+            [bash, str(ROOT / "examples" / script)],
+            env=env,
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout
+        prefix = "actor_rollout_ref.rollout.drafter.training."
+        args = dict(
+            arg[len(prefix) :].split("=", 1)
+            for arg in output.split()
+            if arg.startswith(prefix)
+        )
+        return tuple(
+            args.get(key, "null")
+            for key in (
+                "lr_scheduler_type",
+                "max_steps",
+                "lr_decay_steps",
+                "lr_warmup_steps",
+                "min_lr_ratio",
+            )
+        )
+
+    for steps in ("0", "50", "100", "20000"):
+        assert launch(MAX_STEPS=steps) == ("cosine", steps, "null", "0", "0.1")
+    assert launch(NUM_EPOCHS="1", MAX_PACKED_TOKENS="4096") == (
+        "cosine", "null", "null", "0", "0.1"
+    )
+    assert launch(LR_WARMUP_STEPS="25")[3] == "25"
+    assert launch(LR_SCHEDULER_TYPE="global_cosine")[3] == "0"
+    assert launch(LR_SCHEDULER_TYPE="linear")[3] == "100"
+    (tmp_path / "metadata.json").write_text("{}")
+    assert launch() == ("cosine", "20000", "null", "null", "null")
+    assert launch(LR_SCHEDULER_TYPE="global_cosine") == (
+        "global_cosine",
+        "20000",
+        "null",
+        "null",
+        "null",
+    )
+    assert launch(LR_DECAY_STEPS="9000", LR_WARMUP_STEPS="0", MIN_LR_RATIO="0.2") == (
+        "cosine",
+        "20000",
+        "9000",
+        "0",
+        "0.2",
+    )

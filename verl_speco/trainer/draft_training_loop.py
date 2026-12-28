@@ -521,6 +521,36 @@ def _share_dspine_target(training_cfg, target_model_path):
     return response[0]
 
 
+_COSINE_TYPES = {"cosine", "global_cosine", "clamped_global_cosine"}
+
+
+def _scheduler_type(training_cfg):
+    return (
+        str(
+            training_cfg.get("warmup_style")
+            or training_cfg.get("lr_scheduler_type")
+            or "constant"
+        )
+        .strip()
+        .lower()
+    )
+
+
+def _prepare_standalone_lr_config(training_cfg, max_steps):
+    with open_dict(training_cfg):
+        if _scheduler_type(training_cfg) in _COSINE_TYPES:
+            training_cfg["_standalone_max_steps"] = max_steps
+            return
+        # Restore speco_base defaults before model construction and recipe hashing.
+        for key, default in (
+            ("lr_decay_steps", 100),
+            ("lr_warmup_steps", 0),
+            ("min_lr_ratio", 0.1),
+        ):
+            if key in training_cfg and training_cfg[key] is None:
+                training_cfg[key] = default
+
+
 def _standalone_recipe(
     training_cfg: Any,
     target_model_path: str | None,
@@ -619,15 +649,7 @@ def _standalone_recipe(
             selected.pop("dspine_anchor_chunk")
         # Window CE and microbatch-local refinement change the optimizer trajectory.
         selected["dspine_objective_version"] = 2
-    scheduler = (
-        str(
-            training_cfg.get("warmup_style")
-            or training_cfg.get("lr_scheduler_type")
-            or "constant"
-        )
-        .strip()
-        .lower()
-    )
+    scheduler = _scheduler_type(training_cfg)
     if scheduler == "cosine":
         selected["step"] = int(training_cfg.get("step", 0) or 0)
         cycles = training_cfg.get("num_cycles", 0.5)
@@ -894,17 +916,24 @@ def _validate_resume_training_plan(metadata, training_plan: dict[str, Any]) -> N
             and isinstance(current_recipe, dict)
             and isinstance(saved_recipe.get("settings"), dict)
             and isinstance(current_recipe.get("settings"), dict)
+            and _scheduler_type(saved_recipe["settings"]) in _COSINE_TYPES
+            and _scheduler_type(current_recipe["settings"]) in _COSINE_TYPES
         ):
             # Compare against the original fingerprint with only the fields
-            # handled by resolve_standalone_lr_plan restored to their saved values.
+            # handled by resolve_standalone_lr_plan (and cosine alias/unused step
+            # fields) restored to their saved values.
             settings = dict(current_recipe["settings"])
             original = saved_recipe["settings"]
-            for key in (
+            keys = [
                 "lr_decay_steps",
                 "lr_warmup_steps",
                 "min_lr_ratio",
                 "num_cycles",
-            ):
+                "lr_scheduler_type",
+                "warmup_style",
+                "step",
+            ]
+            for key in keys:
                 if key in original:
                     settings[key] = original[key]
                 else:
@@ -1280,8 +1309,7 @@ async def _run_standalone_draft_training_async(
         producer_available=producer_handle is not None,
     )
     max_steps = int(training_cfg.get("max_steps", training_cfg.get("step", 1000)) or 0)
-    with open_dict(training_cfg):
-        training_cfg["_standalone_max_steps"] = max_steps
+    _prepare_standalone_lr_config(training_cfg, max_steps)
     if not training_cfg.get("_epoch_pipeline") and (
         training_cfg.get("num_epochs") is not None
         or training_cfg.get("max_packed_tokens") is not None

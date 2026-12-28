@@ -270,6 +270,10 @@ def test_scheduler_builder_does_not_replace_explicit_invalid_decay() -> None:
         ({"decay_steps": 0}, "lr_decay_steps"),
         ({"decay_steps": 10, "warmup_steps": 10}, "lr_warmup_steps"),
         ({"min_lr_ratio": 1.1}, "min_lr_ratio"),
+        ({"num_cycles": 0.0}, "num_cycles"),
+        ({"num_cycles": -0.5}, "num_cycles"),
+        ({"num_cycles": float("nan")}, "num_cycles"),
+        ({"num_cycles": float("inf")}, "num_cycles"),
     ],
 )
 def test_clamped_global_cosine_rejects_invalid_config(kwargs, message) -> None:
@@ -290,7 +294,7 @@ def test_linear_warmup_decay_rejects_invalid_config(kwargs, message) -> None:
         LinearWarmupDecayLR(_optimizer(), **kwargs)
 
 
-@pytest.mark.parametrize("kind", ["cosine", "global_cosine", "linear", "constant"])
+@pytest.mark.parametrize("kind", ["cosine", "global_cosine", "clamped_global_cosine"])
 @pytest.mark.parametrize("override", [False, True])
 def test_resume_extended_run_uses_resolved_plan(kind, override, caplog):
     config = {
@@ -300,7 +304,7 @@ def test_resume_extended_run_uses_resolved_plan(kind, override, caplog):
         "min_lr_ratio": 0.25,
     }
     plan = resolve_standalone_lr_plan(config, {}, {})
-    assert plan["lr_decay_steps"] == 10
+    assert plan["lr_decay_steps"] == (10 if kind == "cosine" else 100)
     opt = _optimizer(1.0)
     scheduler = build_drafter_lr_scheduler(opt, {**config, **plan})
     _step(opt, scheduler, 6)
@@ -329,19 +333,24 @@ def test_resume_extended_run_uses_resolved_plan(kind, override, caplog):
         _step(reference_opt, reference, 1)
         _step(resumed_opt, resumed, 1)
         assert resumed.get_last_lr() == pytest.approx(reference.get_last_lr())
-    if kind != "constant":
+    if kind == "cosine" or override:
         assert resumed.get_last_lr() == pytest.approx([expected_plan["min_lr_ratio"]])
 
 
-def test_legacy_linear_checkpoint_inherits_plan_except_explicit_warmup(caplog):
-    scheduler = LinearWarmupDecayLR(
-        _optimizer(), decay_steps=12, warmup_steps=2, min_lr_ratio=0.3
-    )
-    resolved = resolve_standalone_lr_plan(
-        {"_standalone_max_steps": 20, "lr_warmup_steps": 0}, {}, scheduler.state_dict()
-    )
-    assert resolved == {"lr_decay_steps": 12, "lr_warmup_steps": 0, "min_lr_ratio": 0.3}
-    assert "lr_warmup_steps" in caplog.text
+@pytest.mark.parametrize("kind", ["linear", "constant"])
+def test_non_cosine_preserves_standalone_defaults(kind):
+    from verl_speco.standalone_ray_runtime import compose_runtime_config
+    from verl_speco.trainer.draft_training_loop import _prepare_standalone_lr_config
+
+    cfg = compose_runtime_config([]).actor_rollout_ref.rollout.drafter.training
+    cfg.lr_scheduler_type = kind
+    _prepare_standalone_lr_config(cfg, 1000)
+    assert "_standalone_max_steps" not in cfg
+    assert (cfg.lr_decay_steps, cfg.lr_warmup_steps, cfg.min_lr_ratio) == (100, 0, 0.1)
+    opt = _optimizer(1.0)
+    scheduler = build_drafter_lr_scheduler(opt, cfg)
+    _step(opt, scheduler, 100)
+    assert scheduler.get_last_lr() == pytest.approx([0.1 if kind == "linear" else 1.0])
 
 
 @pytest.mark.parametrize("kind", ["cosine", "global_cosine", "clamped_global_cosine"])
@@ -515,3 +524,24 @@ def test_legacy_lambda_cosine_requires_explicit_plan():
         resolve_standalone_lr_plan(cfg, None, state)
     cfg.update(lr_decay_steps=10, lr_warmup_steps=0, min_lr_ratio=0.1, num_cycles=0.5)
     assert resolve_standalone_lr_plan(cfg, None, state)["lr_decay_steps"] == 10
+
+
+def test_standalone_lr_plan_handles_non_mapping_states_and_matches_builder_defaults():
+    cfg = {"lr_scheduler_type": "cosine", "_standalone_max_steps": 100, "min_lr_ratio": None}
+    plan = resolve_standalone_lr_plan(cfg, None, None)
+    assert plan == resolve_standalone_lr_plan(cfg, None, "corrupted")
+    direct = build_drafter_lr_scheduler(_optimizer(1.0), cfg)
+    assert direct.min_lr_ratio == pytest.approx(plan["min_lr_ratio"]) == pytest.approx(0.1)
+    with pytest.raises(ValueError, match="lr_schedule_plan"):
+        resolve_standalone_lr_plan(cfg, "corrupted", {})
+
+
+def test_linear_scheduler_falls_back_when_draft_trainer_decay_is_null():
+    from verl_speco.standalone_ray_runtime import compose_runtime_config
+
+    cfg = compose_runtime_config(
+        ["actor_rollout_ref.rollout.drafter.training.lr_scheduler_type=linear"]
+    ).actor_rollout_ref.rollout.drafter.training
+    scheduler = build_drafter_lr_scheduler(_optimizer(1.0), cfg)
+    assert isinstance(scheduler, LinearWarmupDecayLR)
+    assert scheduler.decay_steps == int(cfg.step)

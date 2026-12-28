@@ -173,6 +173,6 @@ bash examples/glm53-train/run_glm53_drafter_dspark_separate_training.sh \
     actor_rollout_ref.rollout.drafter.training.lr_decay_steps=100
 ```
 
-The wrapper assigns its exported settings directly, so edit the script to change them; external environment variables with the same names do not override those assignments. Training logs use console and TensorBoard, and checkpoints are saved under `DRAFT_CKPTS_DIR`.
+Fresh cosine runs default to zero warmup steps. To enable warmup, set `LR_WARMUP_STEPS` below the decay budget. When resuming from a checkpoint, leave it unset to inherit the saved warmup. The wrapper accepts environment overrides for `DRAFTER_PATH`, `MAX_STEPS`, and `LR_SCHEDULER_TYPE`. Edit the script for settings it assigns unconditionally. Training logs use console and TensorBoard, and checkpoints are saved under `DRAFT_CKPTS_DIR`.
 
 For quantized target weights, verify that training can read the required configuration, embeddings, and lm_head. End-to-end GLM training has not been validated for these examples.

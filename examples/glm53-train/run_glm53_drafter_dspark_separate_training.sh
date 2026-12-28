@@ -13,7 +13,7 @@ export TRAIN_FILE="/path/to/train.jsonl"
 export DRAFT_CKPTS_DIR="/path/to/glm53_dspark_checkpoints"
 
 # 留空初始化新 drafter；加载已有 drafter 时填写其目录。
-export DRAFTER_PATH=""
+export DRAFTER_PATH="${DRAFTER_PATH:-}"
 
 export TRAIN_DEVICES="0,1,2,3,4,5,6,7"
 export TRAIN_GPUS=8
@@ -28,17 +28,15 @@ export TRAIN_LOGGERS='["console","tensorboard"]'
 
 # ===================== 训练和保存 =====================
 
-export MAX_STEPS=10000
+export MAX_STEPS=${MAX_STEPS:-10000}
 export BATCH_SIZE_PER_GPU=1
 
 export SAVE_INTERVAL_STEPS=2000
 export SAVE_FINAL_CHECKPOINT=true
 
 export LEARNING_RATE=6e-4
-export LR_WARMUP_STEPS=100
-export LR_SCHEDULER_TYPE="cosine"
-export LR_DECAY_STEPS="${MAX_STEPS}"
-export MIN_LR_RATIO=0.1
+export LR_SCHEDULER_TYPE="${LR_SCHEDULER_TYPE:-cosine}"
+# 续训默认继承 checkpoint 的 LR 计划，可通过环境变量显式覆盖。
 
 export PARAM_OFFLOAD=false
 export OPTIMIZER_OFFLOAD=false

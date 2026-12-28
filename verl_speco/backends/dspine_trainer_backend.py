@@ -48,6 +48,8 @@ def _validate_loss_config(training):
         "lr_decay_steps",
         "lr_warmup_steps",
     ):
+        if key in ("lr_decay_steps", "lr_warmup_steps") and training.get(key) is None:
+            continue
         if key in training and type(training[key]) is not int:
             raise ValueError(f"{key} must be an integer")
     defaults = {
@@ -119,7 +121,7 @@ class DSpineTrainingModel(nn.Module):
         self.gamma = float(training.get("dflash_loss_decay_gamma", 7.0))
         self.chunk_size = training.get("dspine_projection_chunk_size", 32)
         self.schedule_steps = teacher_schedule_steps(training)
-        self.warmup_steps = training.get("lr_warmup_steps", 0)
+        self.warmup_steps = training.get("lr_warmup_steps") or 0
         if (
             min(self.num_anchors, self.chunk_size) < 1
             or not math.isfinite(self.gamma)
