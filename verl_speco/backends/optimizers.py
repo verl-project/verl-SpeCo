@@ -366,6 +366,7 @@ def build_drafter_optimizer(drafter_model: Module, drafter_train_config) -> Opti
             lr=lr,
             betas=betas,
             weight_decay=weight_decay,
+            foreach=drafter_train_config.get("_adamw_foreach"),
         )
 
     if optimizer_name == "muon":

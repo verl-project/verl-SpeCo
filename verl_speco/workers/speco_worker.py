@@ -1057,6 +1057,7 @@ class SpecoWorker(Worker):
             "hidden_raw_topk_logprob_check",
             "hidden_last_hidden_filter",
             "hidden_last_hidden_select",
+            "last_hidden_state_norm",
             "target_logprobs_position_start",
             "target_logprobs_position_end",
             "_verl_request_mean_accept_len",
@@ -1658,6 +1659,7 @@ class SpecoWorker(Worker):
                 "hidden_last_hidden_select",
                 "hidden_states_layout",
                 "target_layer_ids",
+                "last_hidden_state_norm",
                 "target_logprobs_position_start",
                 "target_logprobs_position_end",
                 "speco_window_loss_mask",
@@ -1996,9 +1998,9 @@ class SpecoWorker(Worker):
 
             resolve_started = time.perf_counter()
             decoded = decode_cpu_tensors(payload["head_wire"])
-            if set(decoded) != {"weight"}:
+            if set(decoded) not in ({"weight"}, {"weight", "dspine_input_embedding"}):
                 raise ValueError("Invalid target head wire names")
-            payload = {**payload, "weight": decoded["weight"]}
+            payload = {**payload, **decoded}
             logger.warning(
                 "[drafter head wire] action=decode rank=%s version=%s bytes=%s elapsed_s=%.4f",
                 self.rank,
@@ -2012,6 +2014,8 @@ class SpecoWorker(Worker):
         defer_device_apply = bool(payload.get("defer_device_apply", False))
         name = payload.get("name")
         head_kwargs: dict[str, Any] = {}
+        if "dspine_input_embedding" in payload:
+            head_kwargs["input_embedding"] = payload["dspine_input_embedding"]
         if getattr(self.trainer, "dspark_history_window", 0):
             head_kwargs["shared_snapshot"] = shared_snapshot
         if payload.get("source_target_version") is not None:

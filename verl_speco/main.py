@@ -434,7 +434,17 @@ def run(config) -> None:
         config = migrate_legacy_reward_impl(config)
 
     bypass = should_bypass_speco(config)
-    if has_only_v1_runner(main_ppo):
+    v1_only = has_only_v1_runner(main_ppo)
+    drafter = _config_get(config, "actor_rollout_ref", "rollout", "drafter")
+    if (
+        not bypass
+        and str(_config_get(drafter, "speculative_algorithm")).strip().upper()
+        == "DSPINE"
+    ):
+        from verl_speco.dspine_config import validate_dspine_grpo
+
+        validate_dspine_grpo(config, v1_only=v1_only)
+    if v1_only:
         from omegaconf import OmegaConf
 
         if not bypass:

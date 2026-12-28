@@ -512,6 +512,7 @@ class TrainingOutcome:
                 "dspine/base_loss",
                 "dspine/alignment_loss",
                 "dspine/refinement_loss",
+                "dspine/candidate_coverage",
                 "dspine/top1_acc",
                 "dspine/top5_acc",
                 "dspine/mean_acceptance_length",

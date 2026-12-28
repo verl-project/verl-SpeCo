@@ -22,7 +22,7 @@ import os
 import time
 import threading
 from contextlib import contextmanager
-from typing import Any, Optional, cast
+from typing import Any, Literal, Optional, cast
 
 from omegaconf import OmegaConf, open_dict
 
@@ -1010,9 +1010,12 @@ def _export_veomni_actor_lm_head_weight(
 
 
 def _export_fsdp2_lm_head_full(
-    worker: Any, diagnostics: dict | None = None
+    worker: Any,
+    diagnostics: dict | None = None,
+    *,
+    dspine_table: Literal["lm_head", "embed_tokens"] | None = None,
 ) -> tuple[bool, dict | None]:
-    """Export only an exposed FSDP2 head, without enumerating engine weights.
+    """Gather one exposed FSDP2 table without loading the entire actor.
 
     Selection must finish before the first collective. Unsupported layouts use
     the engine path; collective/copy failures must propagate on every rank,
@@ -1044,6 +1047,15 @@ def _export_fsdp2_lm_head_full(
             continue
         # Retain aliases so a tied output head is not hidden by embed_tokens.
         for name, tensor in named_parameters(remove_duplicate=False):
+            if dspine_table is not None:
+                # A paired export must resolve both names explicitly. A missing
+                # head on an untied actor must never select the input table.
+                if name == f"{dspine_table}.weight" or name.endswith(
+                    f".{dspine_table}.weight"
+                ):
+                    selected_name, selected_weight = name, tensor
+                    break
+                continue
             if name == "lm_head.weight" or name.endswith(".lm_head.weight"):
                 selected_name, selected_weight = name, tensor
                 break
@@ -1056,7 +1068,7 @@ def _export_fsdp2_lm_head_full(
     if selected_weight is None:
         selected_name, selected_weight = fallback_name, fallback_weight
     # A plain parameter may be a local shard under an unsupported wrapper.
-    # Do not infer completeness from its 2D shape alone. NPU keeps its old path.
+    # Do not infer completeness from its 2D shape alone.
     diagnostics.update(
         head_name=selected_name,
         parameter_type=f"{type(selected_weight).__module__}.{type(selected_weight).__qualname__}",
@@ -1080,7 +1092,7 @@ def _export_fsdp2_lm_head_full(
     if selected_weight.dim() != 2:
         diagnostics["fallback_reason"] = "head_not_2d"
         return False, None
-    if selected_weight.device_mesh.device_type == "npu":
+    if selected_weight.device_mesh.device_type == "npu" and dspine_table is None:
         diagnostics["fallback_reason"] = "npu_original_path"
         return False, None
 
@@ -1139,6 +1151,45 @@ def _export_fsdp2_lm_head_full(
         "selected_rows": None,
         "export_strategy": "direct_full",
     }
+
+
+def _export_dspine_actor_tables(worker: Any) -> dict | None:
+    """Take one pre-PPO snapshot for both exact-sender codes and target logits."""
+    if (
+        not getattr(worker, "_is_actor", False)
+        or getattr(worker, "actor", None) is None
+    ):
+        return None
+    started = time.perf_counter()
+    diagnostics: dict[str, Any] = {}
+    supported, head = _export_fsdp2_lm_head_full(
+        worker, diagnostics, dspine_table="lm_head"
+    )
+    if not supported:
+        raise RuntimeError(f"DSpine requires an exposed FSDP2 lm_head: {diagnostics}")
+    # Non-leader ranks must enter both collectives, in the same order.
+    embedding_info: dict[str, Any] = {}
+    supported, embedding = _export_fsdp2_lm_head_full(
+        worker, embedding_info, dspine_table="embed_tokens"
+    )
+    if not supported:
+        raise RuntimeError(
+            f"DSpine requires an exposed FSDP2 input embedding: {embedding_info}"
+        )
+    if head is None:
+        return None
+    if embedding is None or embedding["weight"].shape != head["weight"].shape:
+        raise RuntimeError("DSpine actor embedding and LM head shapes disagree")
+    head["dspine_input_embedding"] = embedding["weight"]
+    for key in (
+        "source_bytes",
+        "payload_bytes",
+        "gather_submit_s",
+        "cast_submit_s",
+        "host_copy_s",
+    ):
+        diagnostics[key] += embedding_info[key]
+    return _finish_head_export(worker, head, diagnostics, started)
 
 
 _HEAD_EXPORT_FALLBACK_CODES = {
@@ -1534,6 +1585,7 @@ class DraftWeightPublishMixin:
         self,
         row_indices: Any = None,
         keep_model_on_device: bool = False,
+        include_input_embedding: bool = False,
     ):
         from verl_speco.integration.phase_timing import phase_span
 
@@ -1541,9 +1593,16 @@ class DraftWeightPublishMixin:
         with phase_span(
             "lm_head_export", enabled=bubble, rank=getattr(self, "rank", None)
         ):
-            payload = export_actor_lm_head_weight(
-                self, row_indices=row_indices, keep_model_on_device=keep_model_on_device
-            )
+            if include_input_embedding:
+                if row_indices is not None or bubble:
+                    raise ValueError("DSpine requires full synchronous actor snapshots")
+                payload = _export_dspine_actor_tables(self)
+            else:
+                payload = export_actor_lm_head_weight(
+                    self,
+                    row_indices=row_indices,
+                    keep_model_on_device=keep_model_on_device,
+                )
         if bubble:
             return payload
         from verl_speco.trainer.gpu_transfer import gpu_transfer_enabled
@@ -1565,11 +1624,14 @@ class DraftWeightPublishMixin:
                 )
 
                 started = time.perf_counter()
-                wire = encode_cpu_tensors({"weight": payload["weight"]})
+                tables = {"weight": payload["weight"]}
+                if include_input_embedding:
+                    tables["dspine_input_embedding"] = payload["dspine_input_embedding"]
+                wire = encode_cpu_tensors(tables)
                 reason = "unsupported_tensor_layout"
                 if wire is not None:
-                    size = tensor_payload_bytes({"weight": payload["weight"]})
-                    payload = {**payload, "weight": None, "head_wire": wire}
+                    size = tensor_payload_bytes(tables)
+                    payload = {**payload, **dict.fromkeys(tables), "head_wire": wire}
                     payload["export_diagnostics"]["numpy_transport"] = 1
                     reason = "none"
                     logger.warning(
@@ -1790,6 +1852,25 @@ class DraftWeightPublishMixin:
         backend = rollout_backend_name(getattr(self, "config", None))
         rollout = getattr(self, "rollout", None)
         if backend == "vllm":
+            if drafter_speculative_algorithm(self.config) == "DSPINE":
+                # The worker may only see actor_rollout_ref, without the root
+                # speco.runtime settings. A generic native session cannot
+                # acknowledge a DSpine revision or refresh its serial tables.
+                from verl_speco.integration.vllm_runtime import (
+                    attach_update_draft_weights_to_rollout,
+                    speco_vllm_update_draft_weights,
+                )
+
+                attach_update_draft_weights_to_rollout(rollout)
+                updater = getattr(rollout, "update_draft_weights", None)
+                if (
+                    getattr(updater, "__func__", None)
+                    is not speco_vllm_update_draft_weights
+                ):
+                    raise RuntimeError(
+                        "DSpine requires the SpeCo compatibility updater"
+                    )
+                return
             from verl_speco.integration.native_draft_update import (
                 attach_draft_weight_updater,
             )

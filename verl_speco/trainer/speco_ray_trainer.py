@@ -5795,6 +5795,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             "prompt_lens": prompt_lens,
             "response_lens": response_lens,
             "hidden_rows": hidden_rows,
+            "dspine_target_layer_ids": (
+                self._speco_oldlogprob_aux_layer_ids()
+                if algorithm == "DSPINE"
+                else None
+            ),
             "prefix_window": prefix_window,
             "owner_count": owner_count,
             "eligible_owner_ranks": eligible_owner_ranks,
@@ -6180,6 +6185,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     f"{response_len}:{int(valid_positions[0].item())}"
                 ),
             }
+            if collect_plan.get("dspine_target_layer_ids") is not None:
+                # Old-logprob capture appends the actor's final norm output.
+                # Record the actual decoder IDs, not the vLLM capture offsets.
+                sample["last_hidden_state_norm"] = "target_final_norm"
+                sample["target_layer_ids"] = collect_plan["dspine_target_layer_ids"]
             if sample_loss_mask is not None:
                 sample["speco_window_loss_mask"] = sample_loss_mask.unsqueeze(0)
             if opd_enabled:
@@ -6597,7 +6607,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             _get_nested(drafter_cfg, ("speculative_algorithm",), "") or ""
         ).upper()
         if (
-            algorithm in {"DSPARK", "DFLASH", "LILICORR"}
+            algorithm in {"DSPARK", "DFLASH", "LILICORR", "DSPINE"}
             and resolve_drafter_hidden_states_layout(algorithm, training_cfg)
             == "dflash_aux_plus_last"
         ):
@@ -7194,6 +7204,15 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             if self.__dict__.get("_speco_v1_opd_head_version") == int(self.global_steps)
             else None
         )
+        algorithm = _get_nested(
+            self.config,
+            ("actor_rollout_ref", "rollout", "drafter", "speculative_algorithm"),
+            "",
+        )
+        if str(algorithm).strip().upper() == "DSPINE":
+            if bubble_prefetch or cached_head is not None:
+                raise ValueError("DSpine requires fresh, synchronous actor snapshots")
+            reference_kwargs["include_input_embedding"] = True
         if cached_head is not None:
             if row_indices is not None or async_head_only:
                 raise ValueError(
@@ -7254,6 +7273,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         fetch_elapsed = time.perf_counter() - fetch_started
         payload = self._first_non_null(payloads)
         if payload is None:
+            if reference_kwargs.get("include_input_embedding"):
+                raise RuntimeError(
+                    "DSpine received no actor snapshot for the current capture step"
+                )
             metrics = {
                 "drafter/target_lm_head_synced": 0,
                 "drafter/target_lm_head_selected_rows": selected_rows,
@@ -9555,7 +9578,8 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             tu.assign_non_tensor_data(
                 batch_td,
                 OLD_LOGPROB_AUX_LAYER_IDS_KEY,
-                self._speco_oldlogprob_aux_layer_ids(),
+                collect_plan.get("dspine_target_layer_ids")
+                or self._speco_oldlogprob_aux_layer_ids(),
             )
             tu.assign_non_tensor_data(
                 batch_td,

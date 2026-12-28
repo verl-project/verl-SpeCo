@@ -45,6 +45,7 @@ from functools import lru_cache
 from types import SimpleNamespace
 from typing import Any, Iterable, cast
 
+from verl_speco.integration import ascend_dspine_update as dspine_update
 from verl_speco.integration.verl_npu_vllm_compat import (
     install_verl_npu_vllm_import_compat,
 )
@@ -81,6 +82,7 @@ SPECO_VLLM_SPEC_DECODE_LOG_INTERVAL_ENV = (
 )
 SPECO_VLLM_SPEC_DECODE_PROBE_ENV = "VERL_SPECO_VLLM_SPEC_DECODE_PROBE"
 SPECO_VLLM_SPEC_DECODE_EXTRA_PREFIX = "_speco_vllm_spec_decode"
+_DSPINE_ROLLOUT_CONFIG_KEY = "_speco_dspine_runtime_config"
 SPECO_VLLM_DRAFT_DIAG_ENV = "VERL_SPECO_VLLM_DRAFT_DIAG"
 SPECO_VLLM_NPU_STAGING_ENV = "VERL_SPECO_VLLM_NPU_STAGING"
 SPECO_VLLM_NPU_STAGING_COPY_CHUNK_BYTES = 64 << 20
@@ -203,9 +205,16 @@ def _open_dict_if_needed(config: Any):
 def _rollout_config_without_drafter(config: Any) -> Any:
     """Copy a rollout config after removing SPECO-only upstream-incompatible keys."""
     plain_config = _plain_container(config)
-    if not isinstance(plain_config, dict) or "drafter" not in plain_config:
+    if not isinstance(plain_config, dict):
         return config
-    plain_config.pop("drafter")
+    engine_kwargs = plain_config.get("engine_kwargs") or {}
+    if (
+        "drafter" not in plain_config
+        and _DSPINE_ROLLOUT_CONFIG_KEY not in engine_kwargs
+    ):
+        return config
+    engine_kwargs.pop(_DSPINE_ROLLOUT_CONFIG_KEY, None)
+    plain_config.pop("drafter", None)
     try:
         from omegaconf import OmegaConf
 
@@ -1528,6 +1537,11 @@ def _ensure_vllm_server_drafter_env(
             )
         return resolved, source
 
+    # DSpine is strictly synchronous. A previous job's idle bus should not
+    # take precedence over a per-replica snapshot of the fixed/online mode.
+    if _drafter_algorithm(embedded_config) == "DSPINE":
+        return restore(embedded_config, "server_class")
+
     for candidate, source in candidates:
         configured_bus_name = _get_nested(
             candidate,
@@ -1934,6 +1948,9 @@ def _use_vllm_v2_model_runner_hint() -> bool:
 
 def _speculative_method_from_drafter(drafter_cfg: dict[str, Any]) -> str:
     algorithm = _drafter_algorithm(drafter_cfg)
+    if algorithm == "DSPINE":
+        # The engine dispatches on DSpineDraftModel within its DFlash route.
+        return "dflash"
     if algorithm == "PEAGLE":
         # P-EAGLE trains against vLLM's parallel-drafting runtime (speculators
         # PR #480). This overlay wires the training path; enabling vLLM rollout
@@ -2145,6 +2162,130 @@ def _dspark_dynamic_spec_config_from_rollout(
     return dynamic_config
 
 
+def _dspine_spec(drafter, rollout, path):
+    """Constrain launch to the Ascend eager proposer and full-snapshot receiver."""
+    checkpoint = _load_vllm_dflash_drafter_config(path) or {}
+    if not isinstance(checkpoint, dict):
+        raise ValueError("DSpine config.json must be a JSON object.")
+    block = checkpoint.get("block_size")
+    bridge = _get_nested(checkpoint, ("dflash_config", "selected_prefix_code_bridge"))
+    weights_path = os.path.join(path, "model.safetensors")
+    if (
+        checkpoint.get("architectures") != ["DSpineDraftModel"]
+        or type(block) is not int
+        or block != 16
+        or not isinstance(bridge, dict)
+        or not bridge
+        or not os.path.isfile(weights_path)
+        or os.path.getsize(weights_path) == 0
+    ):
+        raise ValueError(
+            "DSpine requires a local b16 DSpineDraftModel checkpoint with a bridge and nonempty model.safetensors."
+        )
+    width = _get_nested(drafter, ("rollout", "spec_verify_tokens"))
+    if type(width) is not int or width != block - 1:
+        raise ValueError(
+            f"DSpine requires spec_verify_tokens={block - 1} (block_size minus the anchor)."
+        )
+    options = drafter.get("vllm") or {}
+    tp = options.get("draft_tensor_parallel_size")
+    eager = options.get("enforce_eager")
+    if (
+        options.get("draft_sample_method", "greedy") != "greedy"
+        or options.get("speculative_config_overrides")
+        or (tp is not None and (type(tp) is not int or tp != 1))
+        or options.get("max_model_len") is not None
+        or (eager is not None and eager is not True)
+    ):
+        raise ValueError(
+            "DSpine requires greedy proposals, eager TP=1 and the built-in verification configuration."
+        )
+    if _use_vllm_v2_model_runner_hint():
+        raise ValueError("This Ascend DSpine receiver requires model runner V1.")
+    training = drafter.get("training") or {}
+    if _get_nested(training, ("scheduler", "execution", "strategy"), "sync") != "sync":
+        raise ValueError("DSpine requires synchronous rollout scheduling.")
+    if drafter.get("enable_drafter_training"):
+        if training.get("publish_async") or training.get(
+            "publish_trainable_only_export"
+        ):
+            raise ValueError("DSpine requires synchronous full-checkpoint publication.")
+        if not training.get("collect_hidden_states_from_old_logprob"):
+            raise ValueError(
+                "DSpine requires collect_hidden_states_from_old_logprob=true."
+            )
+    if rollout is not None:
+        required = {
+            "tensor_model_parallel_size": 1,
+            "pipeline_model_parallel_size": 1,
+            "data_parallel_size": 1,
+            "dtype": "bfloat16",
+            "quantization": None,
+            "enforce_eager": True,
+            "load_format": "auto",
+            "free_cache_engine": False,
+            "enable_sleep_mode": False,
+            "enable_prefix_caching": False,
+        }
+        engine = _get_nested(rollout, ("engine_kwargs", "vllm"), {}) or {}
+        from verl_speco.dspine_config import _require_value
+
+        for key, expected in required.items():
+            engine_key = key.replace("_model_parallel_size", "_parallel_size")
+            _require_value(key, _get_nested(rollout, (key,)), expected)
+            _require_value(
+                f"{key} (engine_kwargs.vllm.{engine_key})",
+                _get_nested(engine, (engine_key,), expected),
+                expected,
+            )
+        if _get_nested(rollout, ("mtp", "enable")) and _get_nested(
+            rollout, ("mtp", "enable_rollout")
+        ):
+            raise ValueError("Disable MTP when selecting DSpine.")
+    return {
+        "method": "dflash",
+        "model": path,
+        "num_speculative_tokens": width,
+        "draft_sample_method": "greedy",
+    }
+
+
+def _is_dspine_worker(worker):
+    architectures = _get_nested(
+        worker,
+        (
+            "vllm_config",
+            "speculative_config",
+            "draft_model_config",
+            "hf_config",
+            "architectures",
+        ),
+    )
+    return (
+        "DSpineDraftModel" in (architectures or ())
+        or _drafter_algorithm(_load_env_drafter_config()) == "DSPINE"
+    )
+
+
+def _configure_initial_weights(server, drafter):
+    server._speco_ascend_dspine_rl = bool(
+        drafter.get("enable") and _drafter_algorithm(drafter) == "DSPINE"
+    )
+    if server._speco_ascend_dspine_rl:
+        if _get_nested(server, ("rollout_mode", "value")) != "hybrid":
+            raise ValueError("DSpine requires a synchronous hybrid rollout replica.")
+        # load_format=auto has populated the full bridge already. The generic
+        # DFlash reload path cannot reconstruct the serial lookup tables.
+        server._speco_initial_draft_weights_required = False
+    else:
+        server._speco_initial_draft_weights_required = bool(
+            drafter.get("enable")
+            and _speculative_method_from_drafter(drafter) in {"dflash", "dspark"}
+        )
+    server._speco_initial_draft_weights_ready = False
+    server._speco_initial_draft_weights_lock = None
+
+
 def build_vllm_speculative_config_from_drafter(
     drafter_cfg: dict[str, Any],
     rollout_cfg: Any = None,
@@ -2181,6 +2322,9 @@ def build_vllm_speculative_config_from_drafter(
         raise ValueError(
             "actor_rollout_ref.rollout.drafter.model_path is required for vLLM speculative decoding"
         )
+
+    if algorithm == "DSPINE":
+        return _dspine_spec(drafter_cfg, rollout_cfg, spec_model_path)
 
     rollout_drafter_cfg = drafter_cfg.get("rollout") or {}
     if method in ("dflash", "dspark"):
@@ -4307,12 +4451,47 @@ def _ensure_vllm_drafter_speculative_config_from_env(rollout_cfg: Any) -> None:
     _validate_final_vllm_lilicorr_config(
         drafter_cfg, merged_speculative_config, engine_kwargs
     )
+    if (
+        _drafter_algorithm(drafter_cfg) == "DSPINE"
+        and merged_speculative_config != speculative_config
+    ):
+        raise ValueError(
+            "engine_kwargs.vllm.speculative_config cannot override the DSpine contract."
+        )
     _set_child(engine_kwargs, "speculative_config", merged_speculative_config)
     if bool(merged_speculative_config.get("enforce_eager")):
         _set_child(engine_kwargs, "enforce_eager", True)
 
 
 class _SpecoVLLMHttpServerMixin:
+    engine: Any
+
+    async def speco_dspine_reset_kv_cache(self) -> bool:
+        """Return the engine's reset receipt without the upstream void wrapper.
+
+        verl 0.8's ``clear_kv_cache`` awaits the reset but drops its boolean
+        result. Keep this operation on the mixin itself so dynamically built
+        Ray server classes expose the same acknowledgement contract as the
+        upstream-method bridge.
+        """
+        reset = await self.engine.reset_prefix_cache(reset_connector=True)
+        if reset is not True:
+            raise RuntimeError(
+                "Ascend DSpine KV cache reset failed at the weight update boundary: "
+                f"engine acknowledgement={reset!r}"
+            )
+        return True
+
+    async def speco_dspine_update_rpc(self, method: str, kwargs=None):
+        # verl 0.8's collective_rpc waits for completion but discards the
+        # return value. The caller must see the engine worker's receipt.
+        if method not in {
+            "speco_check_dspine_online_receiver",
+            "update_dspine_weights_from_ipc",
+        }:
+            raise ValueError(f"Unknown DSpine weight update operation: {method}")
+        return await self.engine.collective_rpc(method=method, kwargs=kwargs or {})
+
     @staticmethod
     def _speco_request_id_from_generate_call(
         args: tuple[Any, ...], kwargs: dict[str, Any]
@@ -4504,12 +4683,7 @@ class _SpecoVLLMHttpServerMixin:
             getattr(type(self), "_speco_drafter_config_env", None),
         )
         _log_capture_server_binding(self)
-        self._speco_initial_draft_weights_required = bool(
-            drafter_cfg.get("enable")
-            and _speculative_method_from_drafter(drafter_cfg) in {"dflash", "dspark"}
-        )
-        self._speco_initial_draft_weights_ready = False
-        self._speco_initial_draft_weights_lock = None
+        _configure_initial_weights(self, drafter_cfg)
         install_vllm_runtime_observability()
         idle_cfg = _rollout_idle_worker_config(drafter_cfg)
         logger.warning(
@@ -5310,8 +5484,9 @@ def _build_speco_vllm_http_server_class(upstream_module: Any):
     install_server_lifecycle_timing(upstream_cls)
     drafter_config_env = os.getenv(SPECO_DRAFTER_CONFIG_ENV)
     if issubclass(upstream_cls, _SpecoVLLMHttpServerMixin):
-        if drafter_config_env:
-            upstream_cls._speco_drafter_config_env = drafter_config_env
+        # A disabled run clears the environment. Do not restore a previous
+        # job's drafter from the shared server class when that happens.
+        upstream_cls._speco_drafter_config_env = drafter_config_env
         return upstream_cls
     if bool(getattr(upstream_cls, "_speco_vllm_http_methods_patched", False)):
         # Ray imports the base by reference in a fresh process. Keep the
@@ -5330,7 +5505,13 @@ def _build_speco_vllm_http_server_class(upstream_module: Any):
 
             return routed
 
-        for name in ("launch_server", "run_server", "generate", "speco_generate_probe"):
+        for name in (
+            "launch_server",
+            "run_server",
+            "generate",
+            "speco_generate_probe",
+            "clear_kv_cache",
+        ):
             method = getattr(upstream_cls, name, None)
             if method is not None:
                 # Cloudpickle removes class entries identical to inherited
@@ -5424,9 +5605,26 @@ class _SpecoVLLMHttpServerActorClass:
         return getattr(self._actor_class, name)
 
 
-def _remote_speco_vllm_http_server(ray_module: Any, server_cls: type[Any]) -> Any:
+def _remote_speco_vllm_http_server(
+    ray_module: Any, server_cls: type[Any], *, drafter_config_env: str | None = None
+) -> Any:
     """Create the HTTP actor with import compatibility active at process start."""
-
+    if drafter_config_env is not None:
+        snapshot = _parse_env_drafter_config(drafter_config_env)
+        if _drafter_algorithm(snapshot) != "DSPINE" or not isinstance(
+            snapshot.get("enable_drafter_training"), bool
+        ):
+            raise RuntimeError(
+                "Missing DSpine fixed/online configuration before creating the rollout server."
+            )
+        # An earlier bridge installation may hold the opposite training
+        # mode. Capture a private class AND the actor birth environment:
+        # a cached forkserver cannot observe a later os.environ mutation.
+        server_cls = type(
+            server_cls.__name__,
+            (server_cls,),
+            {"__module__": __name__, "_speco_drafter_config_env": drafter_config_env},
+        )
     return _SpecoVLLMHttpServerActorClass(
         ray_module.remote(server_cls),
         getattr(server_cls, "_speco_drafter_config_env", None)
@@ -5454,6 +5652,8 @@ def _patch_upstream_vllm_http_server_methods(upstream_cls: type[Any]) -> bool:
     import inspect
 
     helper_names = (
+        "speco_dspine_reset_kv_cache",
+        "speco_dspine_update_rpc",
         "_speco_rollout_admission",
         "speco_close_rollout_admission",
         "speco_wait_rollout_idle",
@@ -5479,6 +5679,16 @@ def _patch_upstream_vllm_http_server_methods(upstream_cls: type[Any]) -> bool:
     original_run_server = upstream_cls.run_server
     original_generate = upstream_cls.generate
 
+    original_clear_cache = getattr(upstream_cls, "clear_kv_cache", None)
+    if callable(original_clear_cache):
+
+        async def clear_cache(self, *args, **kwargs):
+            if getattr(self, "_speco_ascend_dspine_rl", False):
+                return await self.speco_dspine_reset_kv_cache(*args, **kwargs)
+            return await original_clear_cache(self, *args, **kwargs)
+
+        upstream_cls.clear_kv_cache = clear_cache
+
     async def launch_server_with_speco_stats(self, *args, **kwargs):
         self._speco_vllm_spec_decode_pending_stats = _new_vllm_spec_decode_stats()
         self._speco_vllm_request_spec_decode_stats = {}
@@ -5491,12 +5701,7 @@ def _patch_upstream_vllm_http_server_methods(upstream_cls: type[Any]) -> bool:
             self.config, getattr(type(self), "_speco_drafter_config_env", None)
         )
         _log_capture_server_binding(self)
-        self._speco_initial_draft_weights_required = bool(
-            drafter_cfg.get("enable")
-            and _speculative_method_from_drafter(drafter_cfg) in {"dflash", "dspark"}
-        )
-        self._speco_initial_draft_weights_ready = False
-        self._speco_initial_draft_weights_lock = None
+        _configure_initial_weights(self, drafter_cfg)
         _ensure_vllm_drafter_speculative_config_from_env(self.config)
         return await original_launch_server(self, *args, **kwargs)
 
@@ -5605,6 +5810,12 @@ def install_upstream_vllm_runtime_bridge() -> bool:
         # excludes SPECO's extension while the runtime receives it via env.
         replica_args = list(args)
         replica_kwargs = dict(kwargs)
+        replica_config = replica_kwargs.get(
+            "config", replica_args[1] if len(replica_args) >= 2 else None
+        )
+        context = _get_nested(
+            replica_config, ("engine_kwargs", _DSPINE_ROLLOUT_CONFIG_KEY)
+        )
         if "config" in replica_kwargs:
             replica_kwargs["config"] = _rollout_config_without_drafter(
                 replica_kwargs["config"]
@@ -5613,7 +5824,9 @@ def install_upstream_vllm_runtime_bridge() -> bool:
             replica_args[1] = _rollout_config_without_drafter(replica_args[1])
         upstream_replica_base.__init__(self, *replica_args, **replica_kwargs)
         live_server_cls = _build_speco_vllm_http_server_class(vllm_async_server)
-        self.server_class = _remote_speco_vllm_http_server(ray, live_server_cls)
+        self.server_class = _remote_speco_vllm_http_server(
+            ray, live_server_cls, drafter_config_env=context
+        )
 
     SpecoVLLMReplica = types.new_class(
         "SpecoVLLMReplica",
@@ -5653,6 +5866,11 @@ def configure_vllm_runtime_from_config(config: Any) -> dict[str, Any]:
     if _rollout_name(config) != "vllm":
         return {}
     drafter_cfg = _drafter_config_from_config(config)
+    rollout_cfg = _rollout_config_from_config(config)
+    rollout_engine_kwargs = _get_nested(rollout_cfg, ("engine_kwargs",))
+    if _has_config_field(rollout_engine_kwargs, _DSPINE_ROLLOUT_CONFIG_KEY):
+        with _open_dict_if_needed(rollout_engine_kwargs):
+            del rollout_engine_kwargs[_DSPINE_ROLLOUT_CONFIG_KEY]
     enabled = bool(drafter_cfg.get("enable"))
     opd_cfg = drafter_cfg.get("training", {}).get("drafter_opd", {})
     if opd_cfg.get("enable", False):
@@ -5733,8 +5951,18 @@ def configure_vllm_runtime_from_config(config: Any) -> dict[str, Any]:
         )
         _set_child(runtime_drafter, SPECO_VLLM_SPEC_DECODE_SIDECAR_KEY, sidecar_dir)
         drafter_env_payload[SPECO_VLLM_SPEC_DECODE_SIDECAR_KEY] = sidecar_dir
-    set_drafter_config_env(json.dumps(drafter_env_payload, sort_keys=True))
-    rollout_cfg = _rollout_config_from_config(config)
+    drafter_config_env = json.dumps(drafter_env_payload, sort_keys=True)
+    set_drafter_config_env(drafter_config_env)
+    if _drafter_algorithm(drafter_cfg) == "DSPINE":
+        # The trainer temporarily hides rollout.drafter from verl. Pass the
+        # mode via the typed engine_kwargs container, outside its vllm map.
+        # The replica bridge removes it before creating the upstream engine.
+        _set_child(
+            _ensure_child_mapping(rollout_cfg, "engine_kwargs"),
+            _DSPINE_ROLLOUT_CONFIG_KEY,
+            drafter_config_env,
+        )
+
     speculative_config = build_vllm_speculative_config_from_drafter(
         drafter_cfg, rollout_cfg=rollout_cfg
     )
@@ -5780,6 +6008,13 @@ def configure_vllm_runtime_from_config(config: Any) -> dict[str, Any]:
     _validate_final_vllm_lilicorr_config(
         drafter_cfg, merged_speculative_config, engine_kwargs
     )
+    if (
+        _drafter_algorithm(drafter_cfg) == "DSPINE"
+        and merged_speculative_config != speculative_config
+    ):
+        raise ValueError(
+            "engine_kwargs.vllm.speculative_config cannot override the DSpine contract."
+        )
     _set_child(engine_kwargs, "speculative_config", merged_speculative_config)
     if bool(drafter_cfg.get("enable")):
         _set_child(
@@ -6037,10 +6272,14 @@ async def speco_vllm_update_draft_weights(
     """Update only vLLM draft/speculative model weights from a ServerAdapter."""
 
     del args
-    if not weights:
-        return
-
     drafter_cfg = _load_env_drafter_config()
+    is_dspine = _drafter_algorithm(drafter_cfg) == "DSPINE"
+    if is_dspine and drafter_cfg.get("enable_drafter_training") is not True:
+        raise RuntimeError("Fixed DSpine does not accept draft-weight publication.")
+    if not weights:
+        if is_dspine:
+            raise ValueError("Empty DSpine weight publication.")
+        return
     training_cfg = drafter_cfg.get("training") or {}
     shm_ack_timeout = training_cfg.get("draft_update_shm_ack_timeout_s")
     if shm_ack_timeout is not None:
@@ -6061,6 +6300,21 @@ async def speco_vllm_update_draft_weights(
     flush_after = bool(training_cfg.get("draft_update_flush_after", True))
     generation_paused = False
     use_shm = _resolve_vllm_draft_update_use_shm(self, training_cfg)
+    if is_dspine:
+        if not (
+            self.rollout_rank == 0
+            and use_shm
+            and pause_generation
+            and flush_before
+            and flush_after
+        ):
+            raise ValueError(
+                "DSpine requires TP=1, SHM, generation pause and pre/post cache flush."
+            )
+        if tensor_count <= 0:
+            raise ValueError("DSpine requires a complete, named tensor snapshot.")
+        if type(global_steps) is not int or global_steps < 0:
+            raise ValueError("DSpine publication requires a nonnegative GRPO step.")
     if (
         getattr(self, "replica_rank", -1) == 0
         and getattr(self, "rollout_rank", -1) == 0
@@ -6091,20 +6345,44 @@ async def speco_vllm_update_draft_weights(
     update_committed = False
     try:
         if self.rollout_rank == 0 and pause_generation:
-            await _maybe_call_vllm_server_method(
+            pause_result = await _maybe_call_vllm_server_method(
                 self, "abort_all_requests", reset_prefix_cache=flush_before
             )
             generation_paused = True
+            if is_dspine:
+                if (
+                    not isinstance(pause_result, dict)
+                    or "error" in pause_result
+                    or type(pause_result.get("aborted_count")) is not int
+                    or pause_result.get("aborted_count") != 0
+                ):
+                    raise RuntimeError(
+                        f"DSpine update requires an idle, paused rollout: {pause_result!r}"
+                    )
+                if (
+                    await _maybe_call_vllm_server_method(
+                        self, "speco_dspine_reset_kv_cache"
+                    )
+                    is not True
+                ):
+                    raise RuntimeError(
+                        "Missing DSpine KV reset acknowledgement before draft publication."
+                    )
         elif self.rollout_rank == 0 and flush_before:
             await _maybe_call_vllm_server_method(self, "clear_kv_cache")
 
         phase_times["pause_s"] = time.perf_counter() - phase_started
         phase_started = time.perf_counter()
-        future = await self._execute_method(
-            "update_draft_weights_from_ipc",
-            non_block=True,
-            kwargs={**kwargs, "use_shm": use_shm},
-        )
+        if is_dspine:
+            future = await dspine_update.start_publication(
+                self, _draft_zmq_handle_from_base(self.zmq_handle), global_steps
+            )
+        else:
+            future = await self._execute_method(
+                "update_draft_weights_from_ipc",
+                non_block=True,
+                kwargs={**kwargs, "use_shm": use_shm},
+            )
 
         # Only the CUDA-IPC transport shares device allocations; shm stages
         # through host memory and is unaffected by the allocator mode.
@@ -6140,18 +6418,30 @@ async def speco_vllm_update_draft_weights(
                 bucket_size_mb=int(bucket_mb),
                 use_shm=use_shm,
             )
+            if is_dspine:
+                # The optional ACK wrapper only bounds recv. Always bound
+                # sends and disable linger on the underlying socket as well.
+                dspine_update.bound_shm_waits(sender)
             await sender.async_send_weights(_named_weight_iter(weights))
 
         phase_times["send_s"] = time.perf_counter() - phase_started
         phase_started = time.perf_counter()
-        if future is not None:
-            await future
+        ack = await future if future is not None else None
+        if is_dspine:
+            dspine_update.validate_receipt(ack, global_steps, tensor_count)
         phase_times["receiver_wait_s"] = time.perf_counter() - phase_started
         phase_started = time.perf_counter()
 
         if self.rollout_rank == 0:
             if flush_after:
-                await _maybe_call_vllm_server_method(self, "clear_kv_cache")
+                reset = await _maybe_call_vllm_server_method(
+                    self,
+                    "speco_dspine_reset_kv_cache" if is_dspine else "clear_kv_cache",
+                )
+                if is_dspine and reset is not True:
+                    raise RuntimeError(
+                        "Missing DSpine KV reset acknowledgement after draft publication."
+                    )
             # Native global_steps identifies the target/actor snapshot. SpecOPD
             # acknowledges its drafter revision separately; a draft-only publish
             # must not relabel target weights (including the initial bootstrap).
@@ -6236,6 +6526,10 @@ try:
         vLLMColocateWorkerExtension as _VLLMWorkerExtensionBase,
     )
 except Exception:  # noqa: BLE001
+    # vLLM launches EngineCore outside the Ray setup hook. Fail at import
+    # for DSpine because the object fallback cannot receive actor weights.
+    if _drafter_algorithm(_load_env_drafter_config()) == "DSPINE":
+        raise
     _VLLMWorkerExtensionBase = object
 
 
@@ -6512,6 +6806,44 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
         if model is not None:
             return model, proposer
         return None, proposer
+
+    def speco_check_dspine_online_receiver(
+        self,
+        require_training: bool = False,
+        expected_replica_rank: int | None = None,
+        expected_draft_socket: str | None = None,
+    ) -> bool:
+        config = _load_env_drafter_config()
+        if _drafter_algorithm(config) != "DSPINE" or not isinstance(
+            config.get("enable_drafter_training"), bool
+        ):
+            raise RuntimeError(
+                "Missing DSpine drafter training configuration on the engine worker."
+            )
+        if require_training and not config["enable_drafter_training"]:
+            raise RuntimeError("Fixed DSpine does not accept draft-weight publication.")
+        if expected_replica_rank is not None:
+            rank = int(os.environ.get("VERL_REPLICA_RANK", "0"))
+            if rank != expected_replica_rank:
+                raise RuntimeError(
+                    f"Draft publisher for replica {expected_replica_rank} reached replica {rank}."
+                )
+        if (
+            expected_draft_socket is not None
+            and expected_draft_socket != self._get_speco_draft_zmq_handle()
+        ):
+            raise RuntimeError(
+                "Draft publisher and engine worker resolved different SHM control sockets."
+            )
+        dspine_update.validate_receiver(self)
+        return True
+
+    def update_dspine_weights_from_ipc(self, *, use_shm: bool, publish_step: int):
+        if not use_shm:
+            raise RuntimeError("DSpine draft publication requires SHM.")
+        self.speco_check_dspine_online_receiver(require_training=True)
+        patch_verl_bucketed_weight_transfer_shm_reuse()
+        return dspine_update.receive_weights(self, publish_step)
 
     def _speco_draft_method(self) -> str:
         proposer = self._speco_resolve_draft_proposer()
@@ -6933,6 +7265,8 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
         )
 
     def _speco_update_draft_weights(self, weights: list[tuple[str, Any]]) -> int:
+        if _is_dspine_worker(self):
+            raise RuntimeError("DSpine requires the full-checkpoint receiver.")
         draft_model, proposer = self._speco_resolve_draft_model()
         if draft_model is None:
             return 0
@@ -7063,6 +7397,8 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
         without retaining a second complete drafter on the rollout device.
         """
 
+        if _is_dspine_worker(self):
+            raise RuntimeError("DSpine requires the full-checkpoint receiver.")
         import os
 
         import torch
@@ -7618,6 +7954,11 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
         use_shm: bool = False,
     ):
         """Update target weights while preserving online-owned drafter state."""
+        is_dspine = _is_dspine_worker(self)
+        if is_dspine:
+            if peft_config is not None:
+                raise ValueError("DSpine requires a full actor weight update.")
+            self.speco_check_dspine_online_receiver()
         patch_verl_bucketed_weight_transfer_rebuild_ipc()
         patch_verl_bucketed_weight_transfer_shm_reuse()
         patch_verl_bucketed_weight_transfer_npu_staging()
@@ -7636,6 +7977,17 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
                     base_sync_done=base_sync_done,
                     use_shm=use_shm,
                 )
+            if is_dspine:
+                # Both fixed and online drafts use a materialized table derived
+                # from the shared target head. Refresh it after every actor sync.
+                import torch
+
+                self.speco_check_dspine_online_receiver()
+                draft, _ = self._speco_resolve_draft_model()
+                draft.build_dspine_serial_tables()
+                torch.npu.synchronize()
+                dspine_update.record_target_refresh(self)
+                return result
             # Target synchronization must not roll the online drafter back to
             # its startup checkpoint. DSpark's outer proposal LM head is
             # Actor-owned, so update only that tensor after the target update.
@@ -7649,6 +8001,11 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
                 )
             self._speco_diag_draft_state("after_dspark_lm_head_sync")
             return result
+        except BaseException:
+            if is_dspine:
+                _, proposer = self._speco_resolve_draft_model()
+                proposer._speco_publish_failed = True
+            raise
         finally:
             if is_npu:
                 trim_process_host_memory()

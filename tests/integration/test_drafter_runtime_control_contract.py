@@ -1932,6 +1932,67 @@ def _oldlogprob_batch(response_mask: list[int]) -> SimpleNamespace:
     )
 
 
+def test_dspine_oldlogprob_and_actor_snapshot_share_step(tmp_path) -> None:
+    from verl_speco.integration.tensor_wire import encode_cpu_tensors
+    from verl_speco.workers.speco_worker import SpecoWorker
+
+    trainer = _oldlogprob_collect_plan_trainer()
+    trainer.global_steps = 3
+    drafter = trainer.config.actor_rollout_ref.rollout.drafter
+    drafter.speculative_algorithm = "DSPINE"
+    drafter.model_path = str(tmp_path)
+    ids = [1, 9, 17, 25, 33]
+    (tmp_path / "config.json").write_text(
+        json.dumps({"dflash_config": {"target_layer_ids": ids}})
+    )
+    trainer._speco_target_num_hidden_layers = lambda: 36
+    batch = _oldlogprob_batch([1, 1, 1])
+    plan = trainer._speco_build_oldlogprob_collect_plan(batch)
+    captured = []
+
+    def collect(plan, payload):
+        captured.extend(payload.buckets[0])
+        return SimpleNamespace(collected_samples=1)
+
+    trainer._speco_execute_collection = collect
+    output = {_speco_ray_trainer.OLD_LOGPROB_HIDDEN_STATES_KEY: torch.ones(1, 3, 24)}
+    assert trainer._speco_collect_oldlogprob_features(batch, plan, output) == 1
+    sample = captured[0]
+    assert sample["target_layer_ids"] == ids
+    assert sample["hidden_states_layout"] == "dflash_aux_plus_last"
+    assert sample["last_hidden_state_norm"] == "target_final_norm"
+
+    head = torch.ones(8, 4, dtype=torch.bfloat16)
+    received = []
+
+    def export(rows, **kwargs):
+        assert rows is None and kwargs["include_input_embedding"]
+        wire = encode_cpu_tensors({"weight": head, "dspine_input_embedding": -head})
+        return [{"head_wire": wire, "export_strategy": "direct_full"}]
+
+    worker = SimpleNamespace(
+        rank=0,
+        enable_drafter=True,
+        in_drafter_train_group=True,
+        is_drafter_group_leader=False,
+        trainer=SimpleNamespace(
+            sync_target_lm_head_weight=lambda w, **kw: received.append((w, kw))
+        ),
+    )
+    trainer._speco_actor_rollout_method = lambda name: export
+    trainer._speco_build_drafter_target_lm_head_sync_args = lambda payload: (
+        payload, trainer.global_steps, 1
+    )
+    trainer.speco_sync_target_lm_head_weight = lambda payload, global_step: (
+        SpecoWorker.sync_target_lm_head_weight(worker, payload, global_step=global_step)
+    )
+    trainer._speco_sync_target_lm_head_weight()
+    weight, kwargs = received[0]
+    assert kwargs["global_step"] == sample["global_step"] == 3
+    torch.testing.assert_close(weight, head)
+    torch.testing.assert_close(kwargs["input_embedding"], -head)
+
+
 def test_oldlogprob_collect_plan_honors_response_mask_before_window_selection() -> None:
     trainer = _oldlogprob_collect_plan_trainer()
 

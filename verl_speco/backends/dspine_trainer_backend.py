@@ -52,6 +52,7 @@ def _validate_loss_config(training):
             raise ValueError(f"{key} must be an integer")
     defaults = {
         "ce_target_source": "labels",
+        "dspine_bridge_only": False,
         "ttt_length": 1,
         "dflash_sampled_ce_negatives": 0,
         "dflash_sliding_window": None,
@@ -91,11 +92,14 @@ def _validate_loss_config(training):
 
 
 class DSpineTrainingModel(nn.Module):
+    # verl's FSDP2 policy looks for decoder classes on the training wrapper.
+    _no_split_modules = DSpineDraftModel._no_split_modules
+
     def __init__(self, draft_model, training):
         super().__init__()
         _validate_loss_config(training)
         self.draft_model = draft_model
-        config = draft_model.config
+        self.config = config = draft_model.config
         spec = config.dflash_config
         self.block_size = config.block_size
         self.num_anchors = training.get("dflash_num_anchors", 512)
@@ -107,6 +111,16 @@ class DSpineTrainingModel(nn.Module):
             raise ValueError(
                 "dspine_anchor_chunk must be null or a non-negative integer"
             )
+        # The number of eligible anchors varies across rollouts. Splitting them
+        # can give FSDP ranks different numbers of decoder all-gathers.
+        if training.get("mode") == "online":
+            if self.anchor_chunk is None:
+                self.anchor_chunk = 0
+            if 0 < self.anchor_chunk < self.num_anchors:
+                raise ValueError(
+                    "Online DSpine requires one decoder forward per rank. Set "
+                    "dspine_anchor_chunk=0 or >= dflash_num_anchors."
+                )
         self._logged_chunked_forward = False
         self._warned_dense_mask = False
         if self.anchor_chunk:
@@ -189,8 +203,8 @@ class DSpineTrainingModel(nn.Module):
                 "workspaces (batch=%s, context=%s, sampled anchors=%s, "
                 "anchors per group=%s). Chunking still retains outputs for all "
                 "anchors. If memory is tight reduce batch_size_per_gpu or "
-                "dflash_num_anchors. A smaller positive dspine_anchor_chunk "
-                "only bounds the size of each attention group.",
+                "dflash_num_anchors. In standalone training a smaller positive "
+                "dspine_anchor_chunk only bounds the size of each attention group.",
                 mask_bytes / 1024**2,
                 batch_size,
                 context_length,
@@ -209,6 +223,7 @@ class DSpineTrainingModel(nn.Module):
         lm_head_weight,
         optimizer_step,
         *,
+        actor_embedding_rows=None,
         sample_seed=None,
         ce_only=False,
         window_ce_stats=None,
@@ -321,6 +336,12 @@ class DSpineTrainingModel(nn.Module):
                 else {layer: selected[:, group] for layer in self.teacher_layers}
             )
             noisy_ids = blocks.noisy_ids[:, group].flatten(1)
+            noise_embedding = None
+            if actor_embedding_rows is not None:
+                ids, rows = actor_embedding_rows
+                noise_embedding = nn.functional.embedding(
+                    torch.searchsorted(ids, noisy_ids), rows
+                )
             result = model(
                 noisy_ids,
                 context,
@@ -328,6 +349,7 @@ class DSpineTrainingModel(nn.Module):
                 context_positions,
                 block_mask=block_mask,
                 dense_attention_mask=dense,
+                noise_embedding=noise_embedding,
                 block_token_ids=blocks.target_ids[:, group],
                 replace_masks=replace_masks,
                 return_dspine_output=not ce_only,
@@ -449,6 +471,8 @@ class DSpineTrainingModel(nn.Module):
 
 
 class DSpineTrainerBackend(DFlashTrainerBackend):
+    requires_actor_snapshot = False
+    actor_input_embedding: torch.Tensor | None = None
     target_model_cache_sha256: str | None = None
     allow_legacy_features = False
     _warned_legacy_features = False
@@ -461,14 +485,21 @@ class DSpineTrainerBackend(DFlashTrainerBackend):
         spec_path = self.config.rollout.drafter.model_path
         target_path = self.config.model.path
         training = self.config.rollout.drafter.training
-        if training.get("mode", "offline") != "offline":
-            raise ValueError("DSpine supports standalone offline training")
+        mode = training.get("mode", "offline")
+        if mode not in {"offline", "online"}:
+            raise ValueError(f"Unsupported DSpine training mode: {mode}")
+        self.requires_actor_snapshot = mode == "online"
+        if self.requires_actor_snapshot and training.get("use_data_buffer", False):
+            raise ValueError("Online DSpine requires current-step features only")
         config = DSpineConfig.from_pretrained(spec_path)
         self.mask_token_id = config.mask_token_id
         target_config = self._get_target_hf_config()
-        from verl_speco.trainer.target_feature_replay import dspine_target_fingerprint
+        if not self.requires_actor_snapshot:
+            from verl_speco.trainer.target_feature_replay import (
+                dspine_target_fingerprint,
+            )
 
-        self.target_fingerprint = dspine_target_fingerprint(target_path)
+            self.target_fingerprint = dspine_target_fingerprint(target_path)
         text = getattr(target_config, "text_config", target_config)
         dimensions = (text.hidden_size, text.vocab_size, text.num_hidden_layers)
         if dimensions != (
@@ -493,7 +524,7 @@ class DSpineTrainerBackend(DFlashTrainerBackend):
         self.target_lm_head = self._build_target_lm_head(target_path, target_config)
         return DSpineTrainingModel(draft_model, training), config
 
-    def preprocess_individual_items(self, items, device, model_config):
+    def _validate_offline_features(self, items):
         for item in items:
             if str(item.get("algorithm", "")).upper() != "DSPINE":
                 raise ValueError(
@@ -533,6 +564,20 @@ class DSpineTrainerBackend(DFlashTrainerBackend):
                 raise ValueError(
                     "DSpine capture and training target config fingerprints differ"
                 )
+
+    def preprocess_individual_items(self, items, device, model_config):
+        if self.requires_actor_snapshot:
+            # Live captures are bound to the actor snapshot by the trainer
+            # before the update. Offline samples must bind to target files.
+            for item in items:
+                step = item.get("global_step")
+                if type(step) is not int or step < 0:
+                    raise ValueError(
+                        "Online DSpine capture requires a non-negative global_step"
+                    )
+        else:
+            self._validate_offline_features(items)
+        for item in items:
             if item.get("hidden_states_layout") != "dflash_aux_plus_last":
                 raise ValueError(
                     "DSpine requires dflash_aux_plus_last with normalized final target hidden states"
@@ -551,6 +596,17 @@ class DSpineTrainerBackend(DFlashTrainerBackend):
             hidden = item["hidden_states"]
             layers = hidden if isinstance(hidden, (list, tuple)) else [hidden]
             validate_dspine_dtypes(item["input_ids"], layers)
+            if self.requires_actor_snapshot:
+                # Validate before the batch-readiness vote. A bad local index
+                # must not strand other ranks in the first FSDP all-gather.
+                ids = item["input_ids"]
+                if (
+                    not 0 <= self.mask_token_id < model_config.vocab_size
+                    or ((ids < 0) | (ids >= model_config.vocab_size)).any()
+                ):
+                    raise ValueError(
+                        "Online DSpine token ID outside the actor vocabulary"
+                    )
         return super().preprocess_individual_items(items, device, model_config)
 
     def prepare_accumulation_window(
@@ -615,6 +671,23 @@ class DSpineTrainerBackend(DFlashTrainerBackend):
         if self.target_lm_head is None:
             raise ValueError("DSpine requires the frozen target lm_head")
         labels = batch.get("label_ids", batch["input_ids"])
+        if self.requires_actor_snapshot:
+            if self.actor_input_embedding is None:
+                raise RuntimeError(
+                    "DSpine requires the actor embedding for the capture step"
+                )
+            # Every noisy token is a label or the mask. Select only these rows
+            # on the host before FSDP can materialize the entire table on device.
+            ids = torch.unique(
+                torch.cat(
+                    (
+                        labels.clamp_min(0).flatten(),
+                        labels.new_tensor([self.mask_token_id]),
+                    )
+                )
+            )
+            rows = self.actor_input_embedding.index_select(0, ids.cpu())
+            objective_options["actor_embedding_rows"] = ids, rows.to(labels.device)
         return model(
             input_ids=batch["input_ids"],
             label_ids=labels,

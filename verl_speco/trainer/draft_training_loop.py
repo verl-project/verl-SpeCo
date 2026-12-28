@@ -612,6 +612,9 @@ def _standalone_recipe(
         from verl_speco.backends.dspine_objective import teacher_schedule_steps
 
         selected["dspine_schedule_steps"] = teacher_schedule_steps(training_cfg)
+        # Legacy recipes may explicitly request the default full draft.
+        if selected.get("dspine_bridge_only") is False:
+            selected.pop("dspine_bridge_only")
         # Explicit zero retains the pre-chunk recipe. Distinguish automatic
         # NPU grouping from an explicit request to disable it on resume.
         selected.setdefault("dspine_anchor_chunk", None)
@@ -1217,6 +1220,8 @@ async def _run_standalone_draft_training_async(
     is_dspine = algorithm.strip().upper() == "DSPINE"
     training_cfg = drafter_cfg.training
     training_mode = _resolve_standalone_training_mode(training_cfg)
+    if is_dspine and training_mode != "offline":
+        raise ValueError("DSpine standalone training requires training.mode=offline")
     feature_store_cfg = training_cfg.feature_store
     feature_store_type = (
         str(feature_store_cfg.get("type", "torch_shard") or "torch_shard")
