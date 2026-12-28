@@ -26,6 +26,8 @@ from transformers.cache_utils import Cache
 from transformers.models.llama.configuration_llama import LlamaConfig
 # from yunchang.comm import SeqAllToAll4D
 
+from verl_speco.models.rope_config import resolve_rope_config
+
 from .flex_attention import (
     compile_friendly_create_block_mask,
     compile_friendly_flex_attention,
@@ -704,82 +706,98 @@ class LlamaAttention(nn.Module):
         self._init_rope()
 
     def _init_rope(self):
-        if self.config.rope_scaling is None:
+        base, rope_scaling = resolve_rope_config(self.config)
+        self.rope_theta = base
+        self.mrope_section = None
+        if rope_scaling is None:
             self.rotary_emb = LlamaRotaryEmbedding(
                 self.head_dim,
                 max_position_embeddings=self.max_position_embeddings,
-                base=getattr(self.config, "rope_theta", 10000),
+                base=base,
+            )
+            return
+
+        def rope_get(key, default=None):
+            return rope_scaling.get(key, default)
+
+        scaling_type = str(
+            rope_get("rope_type", rope_get("type", "default")) or "default"
+        ).lower()
+        scaling_factor = rope_get("factor")
+
+        if scaling_type in {"default", ""}:
+            self.rotary_emb = LlamaRotaryEmbedding(
+                self.head_dim,
+                max_position_embeddings=self.max_position_embeddings,
+                base=base,
+            )
+        elif scaling_type == "linear":
+            if scaling_factor is None:
+                raise ValueError(
+                    "Linear RoPE scaling requires 'factor' in rope_scaling config."
+                )
+            self.rotary_emb = LlamaLinearScalingRotaryEmbedding(
+                self.head_dim,
+                max_position_embeddings=self.max_position_embeddings,
+                base=base,
+                scaling_factor=scaling_factor,
+            )
+        elif scaling_type == "dynamic":
+            if scaling_factor is None:
+                raise ValueError(
+                    "Dynamic RoPE scaling requires 'factor' in rope_scaling config."
+                )
+            self.rotary_emb = LlamaDynamicNTKScalingRotaryEmbedding(
+                self.head_dim,
+                max_position_embeddings=self.max_position_embeddings,
+                base=base,
+                scaling_factor=scaling_factor,
+            )
+        elif scaling_type == "llama3":
+            # for nv type
+            self.rotary_emb = LlamaRotaryEmbedding(
+                self.head_dim,
+                max_position_embeddings=self.max_position_embeddings,
+                base=base,
+                scaling_factor=(scaling_factor if scaling_factor is not None else 1.0),
+                low_freq_factor=rope_get("low_freq_factor"),
+                high_freq_factor=rope_get("high_freq_factor"),
+                orig_max_position=rope_get("original_max_position_embeddings"),
+            )
+        elif scaling_type == "mrope":
+            if "mrope_section" not in rope_scaling:
+                raise ValueError("mRoPE config requires 'mrope_section'")
+            self.mrope_section = rope_scaling["mrope_section"]
+            self.rotary_emb = LlamaMutiRotaryEmbedding(
+                self.head_dim,
+                max_position_embeddings=self.max_position_embeddings,
+                base=base,
+            )
+        elif scaling_type == "yarn":
+            if scaling_factor is None:
+                raise ValueError(
+                    "YaRN RoPE scaling requires 'factor' in rope_scaling config."
+                )
+            yarn_kwargs = {}
+            for key in (
+                "original_max_position_embeddings",
+                "beta_fast",
+                "beta_slow",
+                "mscale",
+                "mscale_all_dim",
+            ):
+                value = rope_get(key)
+                if value is not None:
+                    yarn_kwargs[key] = value
+            self.rotary_emb = LlamaYarnRotaryEmbedding(
+                self.head_dim,
+                max_position_embeddings=self.max_position_embeddings,
+                base=base,
+                scaling_factor=scaling_factor,
+                **yarn_kwargs,
             )
         else:
-            rope_scaling = self.config.rope_scaling
-
-            def rope_get(key, default=None):
-                if isinstance(rope_scaling, dict):
-                    return rope_scaling.get(key, default)
-                return getattr(rope_scaling, key, default)
-
-            scaling_type = rope_get("rope_type", rope_get("type"))
-            scaling_factor = rope_get("factor")
-
-            if scaling_type == "default":
-                self.rotary_emb = LlamaRotaryEmbedding(
-                    self.head_dim,
-                    max_position_embeddings=self.max_position_embeddings,
-                    base=getattr(self.config, "rope_theta", 10000),
-                )
-                return
-            elif scaling_type == "linear":
-                if scaling_factor is None:
-                    raise ValueError(
-                        "Linear RoPE scaling requires 'factor' in rope_scaling config."
-                    )
-                self.rotary_emb = LlamaLinearScalingRotaryEmbedding(
-                    self.head_dim,
-                    max_position_embeddings=self.max_position_embeddings,
-                    scaling_factor=scaling_factor,
-                )
-            elif scaling_type == "dynamic":
-                if scaling_factor is None:
-                    raise ValueError(
-                        "Dynamic RoPE scaling requires 'factor' in rope_scaling config."
-                    )
-                self.rotary_emb = LlamaDynamicNTKScalingRotaryEmbedding(
-                    self.head_dim,
-                    max_position_embeddings=self.max_position_embeddings,
-                    scaling_factor=scaling_factor,
-                )
-            elif scaling_type == "llama3":
-                # for nv type
-                self.rotary_emb = LlamaRotaryEmbedding(
-                    self.head_dim,
-                    max_position_embeddings=self.max_position_embeddings,
-                    base=getattr(self.config, "rope_theta", 10000),
-                    scaling_factor=(
-                        scaling_factor if scaling_factor is not None else 1.0
-                    ),
-                    low_freq_factor=rope_get("low_freq_factor"),
-                    high_freq_factor=rope_get("high_freq_factor"),
-                    orig_max_position=rope_get("original_max_position_embeddings"),
-                )
-            elif scaling_type == "mrope":
-                self.rotary_emb = LlamaMutiRotaryEmbedding(
-                    self.head_dim, max_position_embeddings=self.max_position_embeddings
-                )
-            elif scaling_type == "yarn":
-                self.rotary_emb = LlamaYarnRotaryEmbedding(
-                    self.head_dim,
-                    max_position_embeddings=self.max_position_embeddings,
-                    original_max_position_embeddings=rope_get(
-                        "original_max_position_embeddings"
-                    ),
-                    scaling_factor=scaling_factor,
-                    beta_fast=rope_get("beta_fast"),
-                    beta_slow=rope_get("beta_slow"),
-                    mscale=rope_get("mscale"),
-                    mscale_all_dim=rope_get("mscale_all_dim"),
-                )
-            else:
-                raise ValueError(f"Unknown RoPE scaling type {scaling_type}")
+            raise ValueError(f"Unknown RoPE scaling type {scaling_type}")
 
     def _shape(self, tensor: torch.Tensor, seq_len: int, bsz: int):
         return (
@@ -825,7 +843,7 @@ class LlamaAttention(nn.Module):
                     key_states,
                     cos,
                     sin,
-                    self.config.rope_scaling["mrope_section"],
+                    self.mrope_section,
                 )
             else:
                 rotary_seq_len = _rotary_seq_len_for_position_ids(q_len, position_ids)
@@ -886,7 +904,7 @@ class LlamaAttention(nn.Module):
                     key_states,
                     cos,
                     sin,
-                    self.config.rope_scaling["mrope_section"],
+                    self.mrope_section,
                 )
             else:
                 shifted_position_ids = position_ids + lck
@@ -1004,7 +1022,7 @@ class LlamaFlexAttention(LlamaAttention):
                 key_states,
                 cos,
                 sin,
-                self.config.rope_scaling["mrope_section"],
+                self.mrope_section,
             )
         else:
             shifted_position_ids = position_ids + lck
@@ -1136,7 +1154,7 @@ class LlamaFlashAttention(LlamaAttention):
                 key_states,
                 cos,
                 sin,
-                self.config.rope_scaling["mrope_section"],
+                self.mrope_section,
                 unsqueeze_dim=2,
             )
         else:
