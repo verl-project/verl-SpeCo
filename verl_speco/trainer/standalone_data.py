@@ -68,6 +68,7 @@ class StandaloneLocalBatch:
     producer_incarnation: str | None = None
     assignment_digest: str | None = None
     node_file_entries: dict[int, list[ReadyEntry]] | None = None
+    epoch_progress: dict[str, int] | None = None
 
 
 def build_assignments(

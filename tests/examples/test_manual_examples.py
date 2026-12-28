@@ -22,6 +22,18 @@ from ci.run_manual_example import prepare
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def test_manual_dspine_runs_the_training_stage(tmp_path):
+    from ci.run_manual_example import DSPINE_EXAMPLE, command_for
+
+    settings = {"TARGET": "/target", "DRAFT": "/draft", "FEATURES": "/features", "RUN": "/run"}
+    env, args, online = prepare(DSPINE_EXAMPLE, settings, "trainer.logger=[]", tmp_path)
+    assert not online
+    assert json.loads((ROOT / "ci/manual_examples.json").read_text())[DSPINE_EXAMPLE] == "npu"
+    assert command_for(DSPINE_EXAMPLE, env, args) == [
+        "bash", DSPINE_EXAMPLE, "train", "trainer.logger=[]"
+    ]
+
+
 def test_manual_workflow_covers_every_example_and_routes_hardware():
     manifest = json.loads((ROOT / "ci/manual_examples.json").read_text())
     scripts = {
