@@ -1642,7 +1642,9 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
             hidden_states (`torch.FloatTensor`): concatenated target aux hidden states of shape
                 `(batch, seq_len, target_hidden_size * num_aux_hidden_states)`
             input_ids (`torch.LongTensor`): input ids of shape `(batch, seq_len)`
-            attention_mask: (batch, seq_len), zero for padding.
+            attention_mask: (batch, seq_len), zero for padding. If omitted,
+                padding is inferred from pad_token_id when configured. Pass an
+                explicit mask to distinguish real EOS tokens sharing the PAD ID.
             hidden_states_sanitized: the trainer already removed non-finite rows.
             position_ids (`torch.LongTensor`, *optional*): position ids of shape `(batch, seq_len)`
             ttt_length (`int`): 棰勬祴闀垮害
@@ -1668,7 +1670,12 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
             seq_length,
         ):
             raise ValueError("EAGLE3 attention_mask must have shape [batch, sequence]")
-        valid = None if attention_mask is None else attention_mask.to(device).eq(1)
+        if attention_mask is not None:
+            valid = attention_mask.to(device).eq(1)
+        elif self.config.pad_token_id is not None:
+            valid = input_ids.ne(self.config.pad_token_id).to(device)
+        else:
+            valid = None
         if not hidden_states_sanitized and valid is not None:
             hidden_states = hidden_states.masked_fill(~valid.unsqueeze(-1), 0)
         current_hidden_states = self.project_hidden_states(hidden_states)
@@ -1683,32 +1690,23 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
             )
             position_ids = position_ids.unsqueeze(0)
 
-        # make attention mask
-        if attention_mask is None:
-            attention_mask = torch.ones(
-                (batch_size, seq_length), dtype=torch.bool, device=hidden_states.device
+        # Attention and supervision must agree on which positions are padding.
+        if valid is None:
+            valid = torch.ones(
+                (batch_size, seq_length), dtype=torch.bool, device=device
             )
         attention_mask_is_causal_only = None
         if self.attention_backend == "fa":
-            attention_mask_is_causal_only = bool((attention_mask == 1).all().item())
+            attention_mask_is_causal_only = bool(valid.all().item())
         if attention_mask_is_causal_only is True:
             # FlashAttention uses causal=True directly and ignores attention_mask;
             # skip the O(B*S^2) dense mask allocation on the pure-causal path.
             attention_mask = None
         else:
             attention_mask = prepare_decoder_attention_mask(
-                attention_mask, (batch_size, seq_length), hidden_states, 0
+                valid, (batch_size, seq_length), hidden_states, 0
             )
 
-        # Explicit validity takes precedence: token 0 can be real, and some
-        # tokenizers share the EOS and padding ID. Never guess a padding ID.
-        if valid is None:
-            pad_id = self.config.pad_token_id
-            valid = (
-                torch.ones_like(input_ids, dtype=torch.bool)
-                if pad_id is None
-                else input_ids.ne(pad_id)
-            )
         current_position_mask = valid.float().unsqueeze(-1)
         current_loss_mask = loss_mask
         current_input_ids = input_ids

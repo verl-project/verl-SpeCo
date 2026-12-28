@@ -366,7 +366,10 @@ def test_eagle3_fa_backend_rejects_multi_step_ttt(monkeypatch) -> None:
         )
 
 
-def test_eagle3_fa_backend_falls_back_to_sdpa_for_padding_mask(monkeypatch) -> None:
+@pytest.mark.parametrize("implicit", [False, True])
+def test_eagle3_fa_backend_falls_back_to_sdpa_for_padding_mask(
+    monkeypatch, implicit
+) -> None:
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")
     from verl_speco.models.auto import AutoDraftModelConfig
@@ -399,6 +402,8 @@ def test_eagle3_fa_backend_falls_back_to_sdpa_for_padding_mask(monkeypatch) -> N
     hidden_states[1, 2:] = 100.0
     loss_mask = torch.ones(2, 4)
     attention_mask = torch.tensor([[1, 1, 1, 1], [1, 1, 0, 0]])
+    if implicit:
+        input_ids = input_ids.masked_fill(attention_mask == 0, config.pad_token_id)
     position_ids = torch.arange(4).unsqueeze(0).expand(2, -1)
 
     with torch.no_grad():
@@ -414,7 +419,7 @@ def test_eagle3_fa_backend_falls_back_to_sdpa_for_padding_mask(monkeypatch) -> N
             input_ids=input_ids,
             hidden_states=hidden_states,
             loss_mask=loss_mask,
-            attention_mask=attention_mask,
+            attention_mask=None if implicit else attention_mask,
             position_ids=position_ids,
         )
 
@@ -1059,6 +1064,44 @@ def test_eagle3_padding_is_excluded_before_norm(gap, joint, per, post):
         dirty[:, gap] = float("nan")
         dirty[:, gap + 1] = float("inf")
         torch.testing.assert_close(run(dirty, staged), reference)
+
+
+@pytest.mark.parametrize("backend", ["sdpa", "eager"])
+@pytest.mark.parametrize("fill", [5.0, float("nan")])
+def test_eagle3_implicit_padding_matches_explicit_mask(backend, fill) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from transformers import LlamaConfig
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    torch.manual_seed(42)
+    config = LlamaConfig(**_minimal_eagle3_config(pad_token_id=9))
+    draft = LlamaForCausalLMEagle3(config, attention_backend=backend)
+    ids = torch.tensor([[9, 1, 2, 3, 4], [1, 2, 9, 3, 4], [1, 2, 3, 4, 9]])
+    valid = ids.ne(9)
+    # The prompt token is visible even though it has no loss.
+    loss_mask = (valid & ids.ne(1)).float()
+    hidden = torch.randn(3, 5, 12)
+
+    def run(mask, value):
+        draft.zero_grad(set_to_none=True)
+        x = hidden.masked_fill(~valid.unsqueeze(-1), value).requires_grad_()
+        out = draft(ids, x, loss_mask, attention_mask=mask, ttt_length=2)
+        windows = (valid, valid & torch.nn.functional.pad(valid[:, 1:], (0, 1)))
+        selected = []
+        for logits, positions, expected in zip(
+            out["logits"], out["position_masks"], windows, strict=True
+        ):
+            assert torch.equal(positions.squeeze(-1).bool(), expected)
+            selected.append(logits[expected])
+        scores = torch.cat(selected)
+        assert torch.isfinite(scores).all()
+        scores.square().sum().backward()
+        assert x.grad[~valid].count_nonzero() == 0
+        assert torch.isfinite(draft.fc.weight.grad).all()
+        return scores.detach(), x.grad, draft.fc.weight.grad
+
+    torch.testing.assert_close(run(None, fill), run(valid.long(), 0.0))
 
 
 @pytest.mark.parametrize("pad", [None, 9])
