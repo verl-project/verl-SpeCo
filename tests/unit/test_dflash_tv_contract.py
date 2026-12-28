@@ -1606,3 +1606,99 @@ def test_non_tv_vat_group_matches_consumer(vat_args, valid):
     else:
         with pytest.raises(ValueError, match="selector CE"):
             validate_standalone_dflash("DFLASH2", training, scheduled=True)
+
+
+def _ppo_schedule(algorithm, training):
+    from verl_speco.trainer.speco_ray_trainer import SpecoRayPPOTrainer
+
+    drafter = NS(
+        enable=True,
+        enable_drafter_training=True,
+        speculative_algorithm=algorithm,
+        training=training,
+    )
+    driver = object.__new__(SpecoRayPPOTrainer)
+    driver.config = NS(actor_rollout_ref=NS(rollout=NS(drafter=drafter)))
+    return driver._speco_drafter_schedule_config()
+
+
+@pytest.mark.parametrize(
+    "algorithm,loss",
+    [
+        ("DFLASH", {"dflash_tv_loss_alpha": 1}),
+        ("DFLASH2", {"dflash2_tv_loss_alpha": 1}),
+        ("DFLASH2", {"dflash2_selector_loss_type": "tv"}),
+    ],
+    ids=["dflash", "dflash2", "selector"],
+)
+@pytest.mark.parametrize(
+    "case", ["mixed", "allow_cross_step", "old_only", "full_batch"]
+)
+def test_ppo_tv_buffer_uses_current_head(algorithm, loss, case):
+    from verl_speco.trainer.data_buffer import DataBuffer
+
+    training = dict(
+        use_data_buffer=True,
+        collect_hidden_states_from_old_logprob=True,
+        sample_last_n_steps=20,
+        allow_cross_step_hidden=case == "allow_cross_step",
+        require_full_batch=case == "full_batch",
+        **loss,
+    )
+    schedule = _ppo_schedule(algorithm, training)
+    assert training["sample_last_n_steps"] == 20
+
+    trainer = _trainer(algorithm, training)
+    trainer.batch_size = 2
+    trainer.use_data_buffer = True
+    trainer.data_buffer = DataBuffer(store_hidden_states=False)
+    for step in (4, 5):
+        trainer.increment_rl_step(step)
+        if step == 4 or case != "old_only":
+            trainer.data_buffer.add_batch({"target_version": step})
+    status = trainer.get_training_data_status(
+        sample_last_n_steps=schedule.sample_last_n_steps,
+        require_full_batch=schedule.require_full_batch,
+    )
+    assert status["min_sample_step"] == status["max_sample_step"] == 5
+    assert status["trainable_samples"] == int(case != "old_only")
+    assert status["trainable_batches"] == int(case in {"mixed", "allow_cross_step"})
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param({"dflash2_tv_loss_alpha": 0}, id="ce"),
+        pytest.param({"dflash2_tv_loss_alpha": 0, "dflash2_lk_loss_alpha": 1}, id="lk"),
+        pytest.param(
+            {
+                "dflash2_tv_loss_alpha": 0,
+                "dflash2_selector_loss_type": "tv",
+                "dflash2_selector_loss_weight": 0,
+            },
+            id="disabled-selector",
+        ),
+        pytest.param({"execution_strategy": "rollout_idle_worker"}, id="bubble"),
+        pytest.param(
+            {
+                "collect_hidden_states_from_old_logprob": False,
+                "collect_hidden_states_from_vllm": True,
+            },
+            id="vllm",
+        ),
+        pytest.param(
+            {"collect_hidden_states_from_old_logprob": False}, id="other-source"
+        ),
+        pytest.param({"mode": "collect_only"}, id="collect-only"),
+        pytest.param({"use_data_buffer": False}, id="no-buffer"),
+    ],
+)
+def test_ppo_preserves_other_replay_windows(overrides):
+    training = dict(
+        use_data_buffer=True,
+        collect_hidden_states_from_old_logprob=True,
+        sample_last_n_steps=7,
+        dflash2_tv_loss_alpha=1,
+    )
+    training.update(overrides)
+    assert _ppo_schedule("DFLASH2", training).sample_last_n_steps == 7

@@ -94,6 +94,7 @@ from verl_speco.integration.oldlogprob_layer_ids import (
     load_capture_model_config,
     resolve_drafter_hidden_states_layout,
     resolve_oldlogprob_aux_layer_ids,
+    uses_dflash_tv,
     validate_online_accumulation,
 )
 from verl_speco.integration.sglang_adapter import (
@@ -2748,9 +2749,23 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         return metrics
 
     def _speco_drafter_schedule_config(self) -> DrafterScheduleConfig:
-        schedule = DrafterScheduleConfig.from_mapping(
-            self._speco_drafter_training_config()
-        )
+        training = self._speco_drafter_training_config()
+        schedule = DrafterScheduleConfig.from_mapping(training)
+        if (
+            schedule.execution_strategy is DrafterExecutionStrategy.SYNC
+            and schedule.use_data_buffer
+            and not schedule.rollout_versioned_heads
+            and training.get("collect_hidden_states_from_old_logprob", False)
+            and self._speco_online_enabled()
+            and self._speco_drafter_training_mode() == "online"
+            and uses_dflash_tv(
+                _get_nested(self._speco_drafter_config(), ("speculative_algorithm",)),
+                training,
+            )
+        ):
+            # Sync TV reconstructs logits with this step's actor head. Restrict
+            # the worker probe so capacity and sampling use the same bounds.
+            return replace(schedule, sample_last_n_steps=0)
         if (
             schedule.execution_strategy.value != "rollout_idle_worker"
             or not SpecoRayPPOTrainer.is_drafter_training_enabled(
