@@ -113,7 +113,7 @@ def resolve_eagle3_num_aux_hidden_states(config) -> int:
 
 def validate_eagle3_attention_backend_ttt(
     attention_backend: str | None, ttt_length: int
-) -> None:
+) -> str:
     if (
         isinstance(ttt_length, bool)
         or not isinstance(ttt_length, int)
@@ -122,13 +122,36 @@ def validate_eagle3_attention_backend_ttt(
         raise ValueError(
             f"EAGLE3 ttt_length must be a positive integer, got {ttt_length!r}"
         )
-    backend = str(attention_backend or "auto").strip().lower()
+    if attention_backend is not None and not isinstance(attention_backend, str):
+        raise ValueError("EAGLE3 attention_backend must be a string or None")
+    backend = (attention_backend or "auto").strip().lower()
+    if backend == "auto":
+        # The EAGLE3 training forward does not provide the KV cache or 2D
+        # padding mask that LlamaFlexAttention requires, so keep auto on
+        # the portable SDPA path until flex training inputs are wired in.
+        backend = "sdpa"
+    elif backend == "flex_attention":
+        raise ValueError(
+            "EAGLE3 attention_backend='flex_attention' is disabled: the training "
+            "forward does not provide the KV cache and 2D padding mask required "
+            "by LlamaFlexAttention; use 'auto', 'sdpa', 'eager' or 'fa'."
+        )
+    if backend not in {"sdpa", "eager", "fa"}:
+        raise ValueError(
+            f"EAGLE3 attention_backend must be auto, sdpa, eager or fa, got {backend!r}"
+        )
     if backend == "fa" and ttt_length > 1:
         raise ValueError(
             "EAGLE3 attention_backend='fa' only supports ttt_length=1: multi-step "
             "TTT requires gradients through softmax_lse, which flash_attn does not "
             "provide; use 'sdpa' or 'eager' for ttt_length > 1."
         )
+    if backend == "fa" and flash_attn_func is None:
+        raise ImportError(
+            "EAGLE3 attention_backend='fa' requires flash_attn; install "
+            "flash_attn or use 'auto', 'sdpa' or 'eager'."
+        )
+    return backend
 
 
 def _is_pure_causal_attention_mask(
@@ -1543,32 +1566,15 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
 
         self.config = config
         self.quant_config = quant_config
-        requested_backend = attention_backend or getattr(
-            config, "attention_backend", "auto"
+        requested_backend = (
+            getattr(config, "attention_backend", "auto")
+            if attention_backend is None
+            or (isinstance(attention_backend, str) and attention_backend == "")
+            else attention_backend
         )
-        requested_backend = str(requested_backend or "auto").strip().lower()
-        if requested_backend == "auto":
-            # The EAGLE3 training forward does not provide the KV cache or 2D
-            # padding mask that LlamaFlexAttention requires, so keep auto on
-            # the portable SDPA path until flex training inputs are wired in.
-            requested_backend = "sdpa"
-        elif requested_backend == "flex_attention":
-            raise ValueError(
-                "EAGLE3 attention_backend='flex_attention' is disabled: the training "
-                "forward does not provide the KV cache and 2D padding mask required "
-                "by LlamaFlexAttention; use 'auto', 'sdpa', 'eager' or 'fa'."
-            )
-        if requested_backend not in {"sdpa", "eager", "fa"}:
-            raise ValueError(
-                "EAGLE3 attention_backend must be auto, sdpa, eager or fa, "
-                f"got {requested_backend!r}"
-            )
-        if requested_backend == "fa" and flash_attn_func is None:
-            raise ImportError(
-                "EAGLE3 attention_backend='fa' requires flash_attn; install "
-                "flash_attn or use 'auto', 'sdpa' or 'eager'."
-            )
-        self.attention_backend = requested_backend
+        self.attention_backend = validate_eagle3_attention_backend_ttt(
+            requested_backend, 1
+        )
 
         self.vocab_size = config.vocab_size
         self.draft_vocab_size = getattr(config, "draft_vocab_size", config.vocab_size)
