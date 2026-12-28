@@ -1,6 +1,6 @@
 # verl-SpeCo Usage Guide
 
-Last updated: 12/26/2026
+Last updated: 12/28/2026
 
 Use the version and runtime guidance below to install SpeCo and run online co-training or standalone drafter training. For the project overview and architecture, see the [README](../README.md).
 
@@ -215,10 +215,15 @@ layer selection. Only a draft loaded from `model_path` supplies a saved
 layout. A previous run's `checkpoint_path` cannot override a new draft.
 
 EAGLE3 `vllm_file` replay uses output indices even when actor capture uses
-forward hooks. Output 0 is the embedding. In file-only replay the last
-residual can serve as a raw auxiliary input and, after the target final
-norm, as the teacher. When also collecting old-logprob features, avoid the
-last auxiliary output because the two sources normalize it differently.
+forward hooks. Output 0 is the embedding. vLLM captures each output once
+in model order, so replay requires strictly increasing layer IDs after
+resolving negative indices. On a 12-layer target, `[4, -1]` selects
+`[4, 12]`, while `[-1, 4]` and `[12, -1]` are rejected.
+
+In file-only replay the last residual can serve as a raw auxiliary input
+and, after the target final norm, as the teacher. When also collecting
+old-logprob features, avoid the last auxiliary output because the two
+sources normalize it differently.
 Match the server's capture order to the requested layers, appending the
 final residual only if it is not already selected. Replay rejects missing
 or extra layers and ignores older EAGLE3 cache entries. An unnamed payload

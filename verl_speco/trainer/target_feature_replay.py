@@ -880,6 +880,15 @@ class TargetFeatureReplayer:
                 "Token replay could not resolve target auxiliary layer ids"
             )
         self.target_layer_ids = [int(layer_id) for layer_id in layer_ids]
+        # vLLM returns each output once in model order. The draft's FC input
+        # order and the teacher slot must both agree with that order.
+        if self.algorithm == "EAGLE3" and self.target_layer_ids != sorted(
+            set(self.target_layer_ids)
+        ):
+            raise ValueError(
+                "EAGLE3 vllm_file replay requires strictly increasing output layer IDs "
+                f"after resolving negative indices, got {self.target_layer_ids}"
+            )
         self.vllm_aux_layer_ids = None
         if self.algorithm == "DSPINE":
             _, outputs = normalize_standalone_layer_ids(self.algorithm, layer_ids, None)
