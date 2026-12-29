@@ -114,6 +114,18 @@ class DSparkConfig(DFlashConfig):
         # A source checkpoint may predate the confidence head. Training can add the
         # head later, so these live values must win over the preserved source JSON.
         config.update(confidence_config)
+        live_causal = self.is_causal
+        if live_causal is None and isinstance(
+            getattr(self, "dflash_config", None), dict
+        ):
+            live_causal = self.dflash_config.get("causal")
+        if live_causal is not None:
+            if self.is_causal is not None:
+                config["is_causal"] = self.is_causal
+            nested = config.get("dflash_config")
+            nested = dict(nested) if isinstance(nested, dict) else {}
+            nested["causal"] = live_causal
+            config["dflash_config"] = nested
         return config
 
     def to_diff_dict(self) -> dict:

@@ -214,9 +214,59 @@ def test_dflash_config_validates_layer_types_values_and_sliding_capability() -> 
         )
     with pytest.raises(ValueError, match="is_causal"):
         DFlashConfig(is_causal="yes")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="dflash_config.causal"):
+        DFlashConfig(dflash_config={"causal": "yes"})
     assert DFlashConfig(is_causal=True).is_causal is True
     assert DFlashConfig(is_causal=False).is_causal is False
     assert DFlashConfig().is_causal is None
+    assert DFlashConfig(is_causal=True).to_dict()["dflash_config"]["causal"] is True
+    assert DFlashConfig(is_causal=False).to_dict()["dflash_config"]["causal"] is False
+    assert "dflash_config" not in DFlashConfig().to_dict()
+    nested_only = DFlashConfig(dflash_config={"causal": True}).to_dict()
+    assert nested_only["dflash_config"]["causal"] is True
+
+
+def test_dflash_post_construction_override_is_validated_on_resolution() -> None:
+    from verl_speco.backends.dflash_attention_masks import _resolve_causal_flags
+
+    config = DFlashConfig(
+        num_hidden_layers=2, layer_types=["full_attention", "full_attention"]
+    )
+    # Transformers' from_dict() can setattr attributes after __init__; the
+    # resolution entry must reject the non-bool value instead of coercing it.
+    config.is_causal = "false"  # type: ignore[assignment]
+    with pytest.raises(ValueError, match="is_causal"):
+        _resolve_causal_flags(config)
+
+
+def test_dsv4_config_load_save_reload_clears_target_sliding_fields(tmp_path) -> None:
+    import json
+
+    from verl_speco.models.dsv4_dspark import DSV4DSparkConfig
+
+    released = {
+        "architectures": ["DeepseekV4ForCausalLM"],
+        "model_type": "deepseek_v4",
+        "num_hidden_layers": 2,
+        "hidden_size": 64,
+        "num_attention_heads": 4,
+        "vocab_size": 128,
+        "sliding_window": 128,
+        "use_sliding_window": True,
+        "layer_types": ["sliding_attention", "sliding_attention"],
+    }
+    (tmp_path / "config.json").write_text(json.dumps(released), encoding="utf-8")
+    config = DSV4DSparkConfig.from_dsv4_dspark_pretrained(str(tmp_path))
+    assert config.layer_types is None
+    assert config.sliding_window is None
+    assert config.use_sliding_window is False
+
+    saved = tmp_path / "saved"
+    config.save_pretrained(str(saved))
+    reloaded = DSV4DSparkConfig.from_dsv4_dspark_pretrained(str(saved))
+    assert reloaded.layer_types is None
+    assert reloaded.sliding_window is None
+    assert reloaded.use_sliding_window is False
 
 
 def test_dspark_training_forward_with_mixed_sliding_layers() -> None:

@@ -33,6 +33,7 @@ from verl_speco.backends.dflash_attention_masks import (
     _resolve_sliding_windows,
     _sliding_window_config,
     build_dflash_attention_masks,
+    resolve_dflash_causal_override,
     resolve_dflash_is_causal,
 )
 
@@ -64,13 +65,15 @@ def test_dense_mask_caps_context_to_sliding_window() -> None:
 
 
 def test_dense_mask_window_is_anchor_relative() -> None:
-    """Pin the training-side SWA semantics (verified against the vLLM kernel).
+    """Pin the non-causal training-side SWA semantics (verified against vLLM).
 
-    The window is relative to the block ANCHOR, not the per-query draft
-    position: every query of a block sees exactly ``[anchor - window, anchor)``
-    of context. A strict per-query SWA would instead use
-    ``[anchor + j - window, anchor + j)`` — identical except for the
-    ``block_size - 1`` tokens just below the anchor.
+    In non-causal mode the window is relative to the block ANCHOR, not the
+    per-query draft position: every query of a block sees exactly
+    ``[anchor - window, anchor)`` of context. A strict per-query SWA would
+    instead use ``[anchor + j - window, anchor + j)`` — identical except for
+    the ``block_size - 1`` tokens just below the anchor. Causal mode instead
+    uses one per-token window ending at ``anchor + j`` (see
+    :func:`test_causal_dense_and_flex_masks_match_serving_reference`).
 
     This anchor-relative contract is NOT an approximation: the vLLM DSpark
     serving kernel (``ComputeDSparkNoncausalSWAIndicesKernel`` in
@@ -363,11 +366,15 @@ def test_causal_mask_applies_window_inside_draft_block() -> None:
         sliding_window=2,
         is_causal=True,
     )
-    # Context window stays anchor-relative, preserving current serving semantics.
+    # Per-token causal SWA: query offset 0 (absolute position 5) sees context
+    # position 4 plus draft offset 0; later queries roll past the anchor.
+    assert bool(dense[0, 0, 0, 3]) is False
+    assert bool(dense[0, 0, 0, 4]) is True
+    assert bool(dense[0, 0, 0, 8]) is True
+    # Query offset 3 (absolute position 8) sees only positions 7 and 8.
     assert bool(dense[0, 0, 3, 2]) is False
-    assert bool(dense[0, 0, 3, 3]) is True
-    assert bool(dense[0, 0, 3, 4]) is True
-    # Draft block is causal and windowed: query offset 3 sees offsets 2 and 3.
+    assert bool(dense[0, 0, 3, 3]) is False
+    assert bool(dense[0, 0, 3, 4]) is False
     assert [bool(dense[0, 0, 3, 8 + offset]) for offset in range(4)] == [
         False,
         False,
@@ -379,7 +386,76 @@ def test_causal_mask_applies_window_inside_draft_block() -> None:
             assert bool(mask_mod(0, 0, query, key)) == bool(dense[0, 0, query, key])
 
 
-def test_resolve_causal_flags_non_causal_default_and_explicit_override() -> None:
+def _serving_causal_swa_reference(
+    anchor_positions: torch.Tensor,
+    block_size: int,
+    ctx_len: int,
+    window: int | None,
+) -> torch.Tensor:
+    """Transcription of vLLM's per-token causal SWA index math.
+
+    ``_compute_swa_indices_and_lens_kernel`` computes
+    ``pos = prefix_len + token_idx`` and
+    ``start_pos = max(pos - window_size + 1, 0)``, then attends contiguously up
+    to ``pos``. Context keys live at absolute positions ``0..ctx_len-1`` and
+    draft keys of a block at ``anchor + 0..block_size-1``.
+    """
+    bsz, num_blocks = anchor_positions.shape
+    visible = torch.zeros(
+        bsz, num_blocks, block_size, ctx_len + num_blocks * block_size, dtype=torch.bool
+    )
+    for b in range(bsz):
+        for blk in range(num_blocks):
+            anchor = int(anchor_positions[b, blk])
+            draft_start = ctx_len + blk * block_size
+            for j in range(block_size):
+                pos = anchor + j
+                start = max(pos - window + 1, 0) if window is not None else 0
+                if start < anchor:
+                    visible[b, blk, j, start:anchor] = True
+                for k in range(block_size):
+                    if k <= j and anchor + k >= start:
+                        visible[b, blk, j, draft_start + k] = True
+    return visible.reshape(
+        bsz, 1, num_blocks * block_size, ctx_len + num_blocks * block_size
+    )
+
+
+@pytest.mark.parametrize("window", [None, 1, 2, 3, 4, 7, 16])
+@pytest.mark.parametrize("block_size", [2, 4])
+def test_causal_dense_and_flex_masks_match_serving_reference(
+    window, block_size
+) -> None:
+    ctx_len = 12
+    anchors = torch.tensor([[1, 5, 10], [3, 7, 11]])
+    keep = torch.ones(2, 3, dtype=torch.bool)
+    expected = _serving_causal_swa_reference(anchors, block_size, ctx_len, window)
+    dense = _create_dflash_dense_attention_mask(
+        anchors,
+        keep,
+        ctx_len=ctx_len,
+        block_size=block_size,
+        sliding_window=window,
+        is_causal=True,
+    )
+    torch.testing.assert_close(dense.bool(), expected)
+    mask_mod = _create_dflash_mask_mod(
+        anchors,
+        keep,
+        ctx_len=ctx_len,
+        block_size=block_size,
+        sliding_window=window,
+        is_causal=True,
+    )
+    for batch in range(anchors.shape[0]):
+        for query in range(anchors.shape[1] * block_size):
+            for key in range(ctx_len + anchors.shape[1] * block_size):
+                assert bool(mask_mod(batch, 0, query, key)) is bool(
+                    expected[batch, 0, query, key]
+                ), (window, block_size, batch, query, key)
+
+
+def test_resolve_causal_flags_matches_vllm_default_and_explicit_override() -> None:
     from types import SimpleNamespace
 
     mixed = SimpleNamespace(
@@ -394,16 +470,63 @@ def test_resolve_causal_flags_non_causal_default_and_explicit_override() -> None
         ],
         is_causal=None,
     )
-    assert resolve_dflash_is_causal(None, "sliding_attention") is False
+    assert resolve_dflash_is_causal(None, "sliding_attention") is True
+    assert resolve_dflash_is_causal(None, "full_attention") is False
     assert resolve_dflash_is_causal(True, "full_attention") is True
     assert resolve_dflash_is_causal(False, "sliding_attention") is False
-    assert _resolve_causal_flags(mixed) == [False, False, False, False]
+    assert _resolve_causal_flags(mixed) == [False, True, False, True]
 
     mixed.is_causal = True
     assert _resolve_causal_flags(mixed) == [True, True, True, True]
 
     mixed.is_causal = False
     assert _resolve_causal_flags(mixed) == [False, False, False, False]
+
+    # Existing nested serving field is honored when top-level is_causal is unset.
+    nested = SimpleNamespace(
+        num_hidden_layers=2,
+        layer_types=["full_attention", "full_attention"],
+        is_causal=None,
+        dflash_config={"causal": True},
+    )
+    assert _resolve_causal_flags(nested) == [True, True]
+    # An explicit top-level value is authoritative over the legacy nested field.
+    nested.is_causal = False
+    assert _resolve_causal_flags(nested) == [False, False]
+    # No layer_types falls back to vLLM's non-causal default.
+    no_layers = SimpleNamespace(
+        num_hidden_layers=2,
+        use_sliding_window=True,
+        sliding_window=8,
+        layer_types=None,
+        is_causal=None,
+    )
+    assert _resolve_causal_flags(no_layers) == [False, False]
+
+
+def test_resolve_causal_override_and_masks_reject_implicit_coercion() -> None:
+    assert resolve_dflash_causal_override({"is_causal": True}) is True
+    assert resolve_dflash_causal_override({"dflash_config": {"causal": False}}) is False
+    assert (
+        resolve_dflash_causal_override(
+            {"is_causal": True, "dflash_config": {"causal": False}}
+        )
+        is True
+    )
+    with pytest.raises(ValueError, match="is_causal"):
+        resolve_dflash_is_causal("false", "full_attention")
+    with pytest.raises(ValueError, match="is_causal"):
+        resolve_dflash_causal_override({"is_causal": "false"})
+    with pytest.raises(ValueError, match="dflash_config.causal"):
+        resolve_dflash_causal_override({"dflash_config": {"causal": "0"}})
+
+    anchors, keep = _mask_inputs()
+    with pytest.raises(ValueError, match="is_causal"):
+        _create_dflash_dense_attention_mask(
+            anchors, keep, ctx_len=8, block_size=2, is_causal="false"
+        )
+    with pytest.raises(ValueError, match="is_causal"):
+        _create_dflash_mask_mod(anchors, keep, ctx_len=8, block_size=2, is_causal=1)
 
 
 def test_resolve_sliding_windows_uses_layer_types() -> None:
@@ -484,6 +607,14 @@ def test_build_masks_returns_per_layer_lists_for_mixed_causal_flags() -> None:
 
     with pytest.raises(ValueError, match="causal has 1 entries"):
         build_dflash_attention_masks(windows=[None, None], causal=[True], **kwargs)
+    with pytest.raises(ValueError, match="causal must be"):
+        build_dflash_attention_masks(windows=[None, None], causal="false", **kwargs)
+    with pytest.raises(ValueError, match="causal\\[1\\]"):
+        build_dflash_attention_masks(
+            windows=[None, None], causal=[True, "false"], **kwargs
+        )
+    with pytest.raises(ValueError, match="causal\\[0\\]"):
+        build_dflash_attention_masks(windows=[None, None], causal=[1, True], **kwargs)
 
 
 def test_sliding_window_config_defaults_to_all_sliding() -> None:

@@ -1249,6 +1249,76 @@ def test_standalone_dflash_checkpoint_preserves_source_runtime_config(tmp_path):
     assert saved_training_config == training_config
 
 
+def test_standalone_dflash_checkpoint_syncs_explicit_causal_to_dflash_config(
+    tmp_path, caplog
+) -> None:
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    source_dir = tmp_path / "source_dflash"
+    source_dir.mkdir()
+    source_config = {
+        "model_type": "qwen3",
+        "architectures": ["DFlashForCausalLM"],
+        "dflash_config": {"causal": False},
+    }
+    (source_dir / "config.json").write_text(json.dumps(source_config), encoding="utf-8")
+    training_config = {
+        "model_type": "dflash",
+        "architectures": ["DFlashDraftModel"],
+        "target_layer_ids": [1, 9, 17],
+        "mask_token_id": 151669,
+        "num_context_layers": 3,
+        "is_causal": True,
+        "layer_types": ["full_attention", "full_attention"],
+    }
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config), encoding="utf-8"
+    )
+    trainer = _export_trainer("dflash", str(source_dir))
+
+    with caplog.at_level("WARNING"):
+        _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    runtime_config = json.loads(
+        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
+    )
+    assert runtime_config["is_causal"] is True
+    assert runtime_config["dflash_config"]["causal"] is True
+    assert "source causal=False differs from training causal=True" in caplog.text
+
+
+def test_standalone_dflash_checkpoint_accepts_nested_causal_without_top_level(
+    tmp_path,
+) -> None:
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    source_dir = tmp_path / "source_dflash"
+    source_dir.mkdir()
+    (source_dir / "config.json").write_text(
+        json.dumps(
+            {"model_type": "qwen3", "architectures": ["DFlashForCausalLM"]}
+        ),
+        encoding="utf-8",
+    )
+    training_config = {
+        "model_type": "dflash",
+        "architectures": ["DFlashDraftModel"],
+        "dflash_config": {"causal": True},
+    }
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config), encoding="utf-8"
+    )
+    trainer = _export_trainer("dflash", str(source_dir))
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    runtime_config = json.loads(
+        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
+    )
+    assert runtime_config["is_causal"] is True
+    assert runtime_config["dflash_config"]["causal"] is True
+
+
 @pytest.mark.parametrize("backend_type", ["dflash", "dflash2"])
 def test_standalone_dflash_checkpoint_keeps_non_qwen_source_model_type(
     tmp_path, backend_type

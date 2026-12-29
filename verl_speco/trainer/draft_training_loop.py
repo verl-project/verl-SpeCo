@@ -3958,6 +3958,34 @@ def _rewrite_standalone_block_runtime_config(
     dflash_config = _ensure_dict_child(runtime_config, "dflash_config")
     _fill_if_missing(dflash_config, training_config, common_alias_keys)
 
+    if backend_type in {"dflash", "dflash2", "dspark", "dsv4_dspark", "domino"}:
+        from verl_speco.backends.dflash_attention_masks import (
+            resolve_dflash_causal_override,
+        )
+
+        effective_causal = resolve_dflash_causal_override(training_config)
+        source_causal = resolve_dflash_causal_override(runtime_config)
+        if effective_causal is not None:
+            if source_causal is not None and source_causal != effective_causal:
+                logger.warning(
+                    "Standalone export: source causal=%r differs from training "
+                    "causal=%r; exporting the training value.",
+                    source_causal,
+                    effective_causal,
+                )
+            # Training is authoritative; mirror the explicit override into
+            # both the trainer-facing top-level field and the vLLM nested field.
+            runtime_config["is_causal"] = effective_causal
+            dflash_config["causal"] = effective_causal
+        elif source_causal is not None:
+            logger.warning(
+                "Standalone export: dropping source causal override %r because "
+                "the training config has no explicit causal override.",
+                source_causal,
+            )
+            runtime_config.pop("is_causal", None)
+            dflash_config.pop("causal", None)
+
     variant_config = (
         _ensure_dict_child(runtime_config, variant_child_key)
         if variant_child_key
