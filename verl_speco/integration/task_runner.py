@@ -30,6 +30,7 @@ from verl.trainer.ppo.utils import (
 from verl.utils.config import validate_config
 from verl_speco.integration.compat import (
     check_compatible_verl,
+    import_optional_verl_module,
     resolve_task_runner_api,
     uses_v1_task_runner,
 )
@@ -218,13 +219,17 @@ class SpecoTaskRunner(_TaskRunnerBase):
         from verl_speco.specopd_config import validate_specopd_config
 
         if _VERL_TASK_RUNNER_API == "v1-only":
-            import torch
-            from verl.trainer.constants_ppo import available_physical_cores
             from verl.utils.logging_utils import configure_verl_logging
 
-            threads = available_physical_cores()
-            os.environ["OMP_NUM_THREADS"] = str(threads)
-            torch.set_num_threads(threads)
+            # Some downstream V1 runners predate verl's thread tuning helper.
+            constants = import_optional_verl_module("verl.trainer.constants_ppo")
+            get_core_count = getattr(constants, "available_physical_cores", None)
+            if callable(get_core_count):
+                import torch
+
+                threads = get_core_count()
+                os.environ["OMP_NUM_THREADS"] = str(threads)
+                torch.set_num_threads(threads)
             configure_verl_logging()
 
         validate_specopd_config(config, runner_api=_VERL_TASK_RUNNER_API)

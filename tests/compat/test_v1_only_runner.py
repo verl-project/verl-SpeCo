@@ -14,6 +14,7 @@
 """Exercise SpeCo's driver and Ray actor boundary without creating a cluster."""
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -131,6 +132,7 @@ def test_original_recipe_flags_reach_correct_runner(
             assert task_runner_class is adapter.SpecoTaskRunner
             task_runner_class().run(config)
             delegated.assert_called_once_with(config)
+            assert os.environ["OMP_NUM_THREADS"] == "2"
             sys.modules["torch"].set_num_threads.assert_called_once_with(2)
             sys.modules["verl.utils.logging_utils"].configure_verl_logging.assert_called_once_with()
             with pytest.raises(RuntimeError, match="legacy runner"):
@@ -324,6 +326,41 @@ def test_empty_v0_shim_uses_available_runner_exports(upstream, monkeypatch):
     assert _load_runner(monkeypatch)._VERL_TASK_RUNNER_API == "v1-only"
     upstream.TaskRunner = type("LegacyRunner", (), {})
     assert issubclass(_load_runner(monkeypatch).SpecoTaskRunner, upstream.TaskRunner)
+
+
+@pytest.mark.parametrize(
+    "constants",
+    [{}, {"available_physical_cores": 2}, None],
+    ids=["missing_helper", "non_callable", "missing_module"],
+)
+def test_empty_v0_shim_preserves_threads_without_core_helper(
+    upstream, monkeypatch, constants
+):
+    _module(monkeypatch, "verl.trainer.main_ppo_v0")
+    if constants is None:
+        monkeypatch.delitem(sys.modules, "verl.trainer.constants_ppo")
+        monkeypatch.delattr(sys.modules["verl.trainer"], "constants_ppo")
+        monkeypatch.delenv("OMP_NUM_THREADS")
+    else:
+        _module(monkeypatch, "verl.trainer.constants_ppo", **constants)
+
+    original_threads = os.getenv("OMP_NUM_THREADS")
+    adapter = _load_runner(monkeypatch)
+    assert adapter._VERL_TASK_RUNNER_API == "v1-only"
+    delegated = Mock()
+    monkeypatch.setattr(adapter.SpecoTaskRunner, "_run_with_v1_trainer", delegated)
+    config = OmegaConf.create(
+        {
+            "trainer": {"use_v1": True},
+            "actor_rollout_ref": {"rollout": {"drafter": {"enable": True}}},
+        }
+    )
+    adapter.SpecoTaskRunner().run(config)
+
+    delegated.assert_called_once_with(config)
+    assert os.getenv("OMP_NUM_THREADS") == original_threads
+    sys.modules["torch"].set_num_threads.assert_not_called()
+    sys.modules["verl.utils.logging_utils"].configure_verl_logging.assert_called_once_with()
 
 
 @pytest.mark.parametrize("use_v1", [True, False])
