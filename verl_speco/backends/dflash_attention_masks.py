@@ -23,6 +23,8 @@ import ...`` keeps working.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import torch
 
 __all__ = [
@@ -41,7 +43,7 @@ __all__ = [
 def _read_config_field(source, key: str):
     if source is None:
         return None
-    if isinstance(source, dict):
+    if isinstance(source, Mapping):
         return source.get(key)
     return getattr(source, key, None)
 

@@ -3963,6 +3963,12 @@ def _rewrite_standalone_block_runtime_config(
             resolve_dflash_causal_override,
         )
 
+        if backend_type != "dsv4_dspark":
+            # Keep the runtime config's sliding fields aligned with training so
+            # vLLM's layer_types-based causal default matches the trained mask.
+            for key in ("layer_types", "sliding_window", "use_sliding_window"):
+                if key in training_config:
+                    runtime_config[key] = deepcopy(training_config[key])
         effective_causal = resolve_dflash_causal_override(training_config)
         source_causal = resolve_dflash_causal_override(runtime_config)
         if effective_causal is not None:

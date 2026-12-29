@@ -117,6 +117,8 @@ def test_convert_defaults_to_full_attention_but_can_keep_the_window() -> None:
     assert windowed["use_sliding_window"] is True
     assert windowed["sliding_window"] == 2048
     assert windowed["layer_types"] == ["sliding_attention"] * 5
+    assert windowed["dflash_config"]["causal"] is False
+    assert "causal" not in full["dflash_config"]
 
 
 def test_convert_prefers_explicit_target_layer_ids() -> None:

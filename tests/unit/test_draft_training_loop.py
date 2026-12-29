@@ -1287,6 +1287,54 @@ def test_standalone_dflash_checkpoint_syncs_explicit_causal_to_dflash_config(
     assert "source causal=False differs from training causal=True" in caplog.text
 
 
+def test_standalone_dflash_checkpoint_syncs_layer_types_for_default_causal(
+    tmp_path,
+) -> None:
+    from types import SimpleNamespace
+
+    from verl_speco.backends.dflash_attention_masks import _resolve_causal_flags
+
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    source_dir = tmp_path / "source_dflash"
+    source_dir.mkdir()
+    (source_dir / "config.json").write_text(
+        json.dumps(
+            {"model_type": "qwen3", "architectures": ["DFlashForCausalLM"]}
+        ),
+        encoding="utf-8",
+    )
+    training_config = {
+        "model_type": "dflash",
+        "architectures": ["DFlashDraftModel"],
+        "num_hidden_layers": 2,
+        "layer_types": ["sliding_attention", "full_attention"],
+        "sliding_window": 128,
+        "use_sliding_window": True,
+    }
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config), encoding="utf-8"
+    )
+    trainer = _export_trainer("dflash", str(source_dir))
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    runtime_config = json.loads(
+        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
+    )
+    assert runtime_config["layer_types"] == ["sliding_attention", "full_attention"]
+    assert runtime_config["sliding_window"] == 128
+    assert runtime_config["use_sliding_window"] is True
+    assert "causal" not in runtime_config["dflash_config"]
+    exported = SimpleNamespace(
+        num_hidden_layers=2,
+        layer_types=runtime_config["layer_types"],
+        is_causal=runtime_config.get("is_causal"),
+        dflash_config=runtime_config["dflash_config"],
+    )
+    assert _resolve_causal_flags(exported) == [True, False]
+
+
 def test_standalone_dflash_checkpoint_accepts_nested_causal_without_top_level(
     tmp_path,
 ) -> None:
