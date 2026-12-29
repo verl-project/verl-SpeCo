@@ -344,6 +344,120 @@ def test_eagle3_backends_match_sdpa_forward_and_gradients(
         torch.testing.assert_close(grads[name], sdpa_grads[name], rtol=1e-4, atol=1e-4)
 
 
+@pytest.fixture
+def eagle3_ttt_case():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from omegaconf import OmegaConf
+    from transformers import LlamaConfig
+    from verl_speco.backends.eagle3_trainer_backend import Eagle3TrainerBackend
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    config = LlamaConfig(**_minimal_eagle3_config())
+    backend = Eagle3TrainerBackend(OmegaConf.create({
+        "rollout": {"drafter": {"model_path": None, "training": {"use_logits": False}}},
+        "model": {"path": "unused"},
+    }), config)
+    backend.target_model = torch.nn.Linear(4, 32, bias=False)
+    draft = LlamaForCausalLMEagle3(config)
+    batch = dict(input_ids=torch.arange(1, 6)[None], hidden_states=torch.randn(1, 5, 12),
+                 last_hidden_states=torch.randn(1, 5, 4),
+                 attention_mask=torch.ones(1, 5, dtype=torch.long), loss_mask=torch.ones(1, 5),
+                 position_ids=torch.arange(5)[None])
+    return backend, draft, batch
+
+
+@pytest.mark.parametrize("entry", ["build", "loss", "forward"])
+@pytest.mark.parametrize("steps", [0, -1, True, False, 1.7, None, "1.7", "1_0", "+2", " 2 ", "٢"])
+def test_eagle3_rejects_invalid_ttt_length(eagle3_ttt_case, monkeypatch, entry, steps):
+    backend, draft, batch = eagle3_ttt_case
+    backend.config.rollout.drafter.training.ttt_length = steps
+    with pytest.raises(ValueError, match="ttt_length"):
+        if entry == "build":
+            monkeypatch.setattr(backend, "_get_target_hf_config", lambda: pytest.fail("loaded target config"))
+            backend.build_model()
+        elif entry == "forward":
+            draft(batch["input_ids"], batch["hidden_states"], batch["loss_mask"], ttt_length=steps)
+        else:
+            backend.compute_loss(draft, batch, 0)
+
+
+def test_eagle3_training_ttt_length_default_and_integer_string(eagle3_ttt_case):
+    backend, draft, batch = eagle3_ttt_case
+    assert backend.compute_loss(draft, batch, 0)["local_num_tokens"] == 5
+    import torch
+
+    def train(value):
+        backend.config.rollout.drafter.training.ttt_length = value
+        draft.zero_grad(set_to_none=True)
+        logits = []
+        hook = draft.register_forward_hook(lambda m, args, out: logits.extend(out["logits"]))
+        try:
+            result = backend.compute_loss(draft, batch, 0)
+        finally:
+            hook.remove()
+        assert result["local_num_tokens"] == 5 + 4
+        result["total_local_ploss"].backward()
+        return logits, {name: p.grad for name, p in draft.named_parameters()}
+
+    reference = train(2)
+    for value in ("2", "02"):
+        torch.testing.assert_close(train(value), reference, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("name,expected", [(None, "eager"), ("", "eager"), ("auto", "sdpa")])
+def test_eagle3_attention_override_inherits_config(eagle3_ttt_case, name, expected):
+    _, draft, _ = eagle3_ttt_case
+    draft.config.attention_backend = "eager"
+    assert type(draft)(draft.config, attention_backend=name).attention_backend == expected
+
+
+@pytest.mark.parametrize("value", [False, 0, [], {}])
+@pytest.mark.parametrize("steps", [1, 2])
+def test_eagle3_rejects_non_string_backend(eagle3_ttt_case, monkeypatch, value, steps):
+    backend, draft, batch = eagle3_ttt_case
+    cfg = backend.config.rollout.drafter.training
+    cfg.ttt_length = steps
+    cfg.eagle3_attention_backend = value
+    monkeypatch.setattr(backend, "_get_target_hf_config", lambda: pytest.fail("loaded target config"))
+    with pytest.raises(ValueError, match="attention_backend"):
+        backend.build_model()
+    with pytest.raises(ValueError, match="attention_backend"):
+        backend.compute_loss(draft, batch, 0)
+    with pytest.raises(ValueError, match="attention_backend"):
+        type(draft)(draft.config, attention_backend=value)
+
+
+@pytest.mark.parametrize("name", [None, "", "auto", "sdpa", "eager", "fa", "FA", "flex_attention", "bogus"])
+@pytest.mark.parametrize("steps", [1, 2])
+def test_eagle3_early_attention_validation(eagle3_ttt_case, monkeypatch, name, steps):
+    from verl_speco.models.eagle import llama_eagle
+
+    backend, draft, batch = eagle3_ttt_case
+    cfg = backend.config.rollout.drafter.training
+    cfg.eagle3_attention_backend = name
+    cfg.ttt_length = steps
+    monkeypatch.setattr(llama_eagle, "flash_attn_func", None)
+    monkeypatch.setattr(backend, "_get_target_hf_config", lambda: pytest.fail("loaded target config"))
+    if name in ("flex_attention", "bogus", "fa", "FA"):
+        error = ImportError if name in ("fa", "FA") and steps == 1 else ValueError
+        with pytest.raises(error, match="attention_backend"):
+            backend.build_model()
+        with pytest.raises(error, match="attention_backend"):
+            backend.compute_loss(draft, batch, 0)
+    else:
+        class TargetRead(Exception):
+            pass
+
+        def load():
+            raise TargetRead
+
+        monkeypatch.setattr(backend, "_get_target_hf_config", load)
+        with pytest.raises(TargetRead):
+            backend.build_model()
+        assert backend.compute_loss(draft, batch, 0)["local_num_tokens"] == (5 if steps == 1 else 9)
+
+
 def test_eagle3_fa_backend_rejects_multi_step_ttt(monkeypatch) -> None:
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")

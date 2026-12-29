@@ -595,6 +595,12 @@ def _standalone_recipe(
     # The old trainer ignored these flags. Preserve its recipe when the new
     # defaults leave behavior unchanged, but fingerprint inherited opt-ins.
     family = algorithm.strip().upper()
+    if family in {"EAGLE1", "EAGLE2", "EAGLE3"} and "ttt_length" in selected:
+        from verl_speco.models.eagle_ttt import eagle_ttt_length
+
+        selected["ttt_length"] = eagle_ttt_length(
+            selected["ttt_length"], single_step=family != "EAGLE3"
+        )
     for key in ("eagle3_norm_before_fc", "eagle3_norm_output", "peagle_norm_output"):
         if selected.get(key) is None:
             selected.pop(key, None)
