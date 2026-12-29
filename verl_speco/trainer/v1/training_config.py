@@ -34,15 +34,16 @@ def validate_v1_training_config(config) -> None:
         raise ValueError(
             "Phase-1 V1 online SPECO training supports rollout.name=vllm only"
         )
-    from verl_speco.integration.oldlogprob_layer_ids import validate_online_accumulation
+    from verl_speco.integration.oldlogprob_layer_ids import (
+        uses_dflash_tv,
+        validate_online_accumulation,
+    )
     from verl_speco.trainer.scheduler import DrafterScheduleConfig
 
     validate_online_accumulation(drafter)
 
-    bubble = (
-        DrafterScheduleConfig.from_mapping(training).execution_strategy.value
-        == "rollout_idle_worker"
-    )
+    strategy = DrafterScheduleConfig.from_mapping(training).execution_strategy.value
+    bubble = strategy == "rollout_idle_worker"
     mode = str(config.trainer.v1.get("trainer_mode", "sync"))
     idle = (training.get("scheduler", {}) or {}).get("idle_worker", {}) or {}
     if bubble and idle.get("v1_head_preparation_enable", False):
@@ -102,6 +103,19 @@ def validate_v1_training_config(config) -> None:
             raise ValueError("Async rollout capture requires parameter_sync_step=1")
         if bool(training.get("collect_hidden_states_from_old_logprob", False)):
             raise ValueError("V1 rollout and actor hidden collection must be exclusive")
+    if (
+        local_updates != 1
+        and strategy == "sync"
+        and training.get("collect_hidden_states_from_old_logprob", False)
+        and str(training.get("mode") or "online").strip().lower() == "online"
+        and uses_dflash_tv(drafter.get("speculative_algorithm"), training)
+    ):
+        # One global step has one exported head. Local actor updates can
+        # change it between old-logprob capture and TV reconstruction.
+        raise ValueError(
+            f"V1 synchronous old-logprob TV training requires trainer.v1.{mode}.parameter_sync_step=1 "
+            "to keep the target head aligned with the collected hidden states"
+        )
     if bool(training.get("collect_hidden_states_from_sgl", False)):
         raise ValueError(
             "verl V1 online SPECO training currently requires "

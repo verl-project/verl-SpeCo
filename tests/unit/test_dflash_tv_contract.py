@@ -1702,3 +1702,90 @@ def test_ppo_preserves_other_replay_windows(overrides):
     )
     training.update(overrides)
     assert _ppo_schedule("DFLASH2", training).sample_last_n_steps == 7
+
+
+@pytest.mark.parametrize("mode", ["sync", "colocate_async", "separate_async"])
+@pytest.mark.parametrize("buffer", [False, True], ids=["direct", "buffer"])
+@pytest.mark.parametrize(
+    "algorithm,loss",
+    [
+        pytest.param("DFLASH", {"dflash_tv_loss_alpha": 1}, id="dflash"),
+        pytest.param("DFLASH2", {"dflash2_tv_loss_alpha": 1}, id="dflash2"),
+        pytest.param("DFLASH2", {"dflash2_selector_loss_type": "tv"}, id="selector"),
+    ],
+)
+def test_v1_tv_requires_one_actor_update(mode, buffer, algorithm, loss):
+    from verl_speco.trainer.v1.speco_mixin import SpecoV1Mixin
+
+    class Harness(SpecoV1Mixin):
+        def _speco_install_v1_standalone_publish_worker(self):
+            pytest.fail("TV head mismatch must be rejected before worker setup")
+
+    trainer = Harness()
+    trainer.config = _v1_capture_config(mode, algorithm, loss)
+    training = trainer.config.actor_rollout_ref.rollout.drafter.training
+    training.use_data_buffer = buffer
+    training.sample_last_n_steps = 0
+    training.gradient_accumulation_steps = 1
+    trainer._speco_validate_v1_training_config(trainer.config)
+    trainer.config.trainer.v1[mode].parameter_sync_step = 2
+    with pytest.raises(
+        ValueError, match=rf"trainer\.v1\.{mode}\.parameter_sync_step=1"
+    ):
+        trainer._setup()
+
+
+def _v1_capture_config(mode, algorithm, loss):
+    from omegaconf import OmegaConf
+
+    drafter = dict(
+        enable=True,
+        enable_drafter_training=True,
+        speculative_algorithm=algorithm,
+        training={"collect_hidden_states_from_old_logprob": True, **loss},
+    )
+    return OmegaConf.create(
+        dict(
+            actor_rollout_ref=dict(rollout=dict(name="vllm", drafter=drafter)),
+            trainer=dict(v1={"trainer_mode": mode, mode: {"parameter_sync_step": 1}}),
+            algorithm={},
+        )
+    )
+
+
+@pytest.mark.parametrize("mode", ["sync", "colocate_async", "separate_async"])
+@pytest.mark.parametrize(
+    "algorithm,settings",
+    [
+        pytest.param("DFLASH", {}, id="ce"),
+        pytest.param("DFLASH2", {"dflash2_lk_loss_alpha": 1}, id="lk"),
+        pytest.param(
+            "DFLASH2",
+            {"dflash2_selector_loss_type": "tv", "dflash2_selector_loss_weight": 0},
+            id="disabled",
+        ),
+        pytest.param("EAGLE3", {"dflash_tv_loss_alpha": 1}, id="other"),
+        pytest.param(
+            "DFLASH2",
+            {"mode": "collect_only", "dflash2_tv_loss_alpha": 1},
+            id="collect",
+        ),
+    ],
+)
+def test_v1_tv_preserves_local_updates(mode, algorithm, settings):
+    from verl_speco.trainer.v1.training_config import validate_v1_training_config
+
+    config = _v1_capture_config(mode, algorithm, settings)
+    config.trainer.v1[mode].parameter_sync_step = 2
+    validate_v1_training_config(config)
+
+
+def test_v1_tv_preserves_versioned_rollout():
+    from verl_speco.trainer.v1.training_config import validate_v1_training_config
+
+    config = _v1_capture_config("sync", "DFLASH2", {"dflash2_tv_loss_alpha": 1})
+    config.trainer.v1.sync.parameter_sync_step = 2
+    training = config.actor_rollout_ref.rollout.drafter.training
+    training.collect_hidden_states_from_old_logprob = False
+    training.collect_hidden_states_from_vllm = True
+    validate_v1_training_config(config)

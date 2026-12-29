@@ -917,6 +917,12 @@ For TV old-logprob capture, `model_path` selects the input checkpoint.
 When layer IDs are absent, the input projection width determines how many
 target layers to capture. The save directory does not supply layer settings.
 
+For V1 online TV training with old-logprob capture and synchronous drafter
+execution, set `trainer.v1.<mode>.parameter_sync_step=1` for the active
+trainer mode (`sync`, `colocate_async` or `separate_async`). Multiple actor
+updates within one global step can change the target head after capture,
+even with the data buffer disabled. This also applies to selector TV.
+
 The original Ascend experiments used `gradient_accumulation_steps=1`.
 Standalone, SFT and synchronous PPO/V1 require this setting for all TV
 recipes because they perform one update per batch. BubbleTime can accumulate
