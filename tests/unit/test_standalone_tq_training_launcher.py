@@ -754,6 +754,46 @@ def test_dsv4_pipeline_normalizes_checkpoint_layer_id_sources(
     )
 
 
+@pytest.mark.parametrize(
+    "drafter_config",
+    (
+        {
+            "target_layer_ids": [1, 5],
+            "eagle_aux_hidden_state_layer_ids": [3, 7],
+        },
+        {
+            "target_layer_ids": [1, 5],
+            "dsv4_dspark_config": {"target_layer_ids": [2, 6]},
+        },
+    ),
+)
+def test_dsv4_pipeline_rejects_conflicting_checkpoint_layer_ids(
+    tmp_path, drafter_config
+) -> None:
+    model_dir = tmp_path / "target-8"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        json.dumps({"num_hidden_layers": 8}), encoding="utf-8"
+    )
+    drafter_dir = tmp_path / "drafter"
+    drafter_dir.mkdir()
+    (drafter_dir / "config.json").write_text(
+        json.dumps(drafter_config), encoding="utf-8"
+    )
+    args = [
+        item.replace("Qwen/Qwen3-8B", str(model_dir)) for item in _training_args()
+    ]
+    args.extend(
+        [
+            "actor_rollout_ref.rollout.drafter.speculative_algorithm=DSV4_DSPARK",
+            f"actor_rollout_ref.rollout.drafter.model_path={drafter_dir}",
+        ]
+    )
+
+    with pytest.raises(ValueError, match="conflicting checkpoint layer IDs"):
+        resolve_pipeline_config(args, environ={})
+
+
 def test_vllm_capture_layer_ids_appends_missing_final_output() -> None:
     assert _vllm_capture_layer_ids((1, 9, 17, 25, 33), 36) == [
         1,

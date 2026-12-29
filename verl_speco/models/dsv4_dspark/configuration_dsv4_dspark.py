@@ -323,12 +323,12 @@ class DSV4DSparkConfig(DSparkConfig):
         # The released checkpoint is the target config plus a ``dspark_*``/``hc_*``
         # draft section. Consume those draft keys (target_layer_ids must be
         # explicit so a variant selection is not silently replaced by a default).
-        if internal_config.get("target_layer_ids") is None:
-            resolved_layer_ids = resolve_checkpoint_layer_ids(internal_config)
-            if resolved_layer_ids is not None:
-                internal_config["target_layer_ids"] = list(
-                    resolved_layer_ids.decoder_ids
-                )
+        resolved_layer_ids = resolve_checkpoint_layer_ids(internal_config)
+        if (
+            internal_config.get("target_layer_ids") is None
+            and resolved_layer_ids is not None
+        ):
+            internal_config["target_layer_ids"] = list(resolved_layer_ids.decoder_ids)
         draft_key_sources = {
             "block_size": ("dspark_block_size",),
             "markov_rank": ("dspark_markov_rank",),

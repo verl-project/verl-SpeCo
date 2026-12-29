@@ -611,6 +611,28 @@ def test_dsv4_normalize_converts_output_indexed_checkpoint_aliases(source_key):
     assert normalized.target_layer_ids == [1, 5]
 
 
+@pytest.mark.parametrize(
+    "source_config",
+    (
+        {
+            "target_layer_ids": [1, 5],
+            "eagle_aux_hidden_state_layer_ids": [3, 7],
+        },
+        {
+            "target_layer_ids": [1, 5],
+            "dsv4_dspark_config": {"target_layer_ids": [2, 6]},
+        },
+    ),
+)
+def test_dsv4_normalize_rejects_conflicting_checkpoint_layer_ids(source_config):
+    backend = _backend(_fallback_training_cfg())
+    config = _tiny_dsv4_config(target_layer_ids=[1, 5])
+    config._source_checkpoint_config = source_config
+
+    with pytest.raises(ValueError, match="conflicting checkpoint layer IDs"):
+        backend._normalize_dflash_config(config, _target_hf_config(), None, "")
+
+
 def test_dsv4_normalize_does_not_rewrite_explicit_training_target_layer_ids():
     training_cfg = _fallback_training_cfg()
     training_cfg["dsv4_dspark_target_layer_ids"] = [6, 7]
@@ -1120,6 +1142,28 @@ def test_dsv4_config_lifts_output_indexed_layer_ids(key):
         }
     )
     assert config.target_layer_ids == [40, 41, 42]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    (
+        {
+            "target_layer_ids": [1, 5],
+            "eagle_aux_hidden_state_layer_ids": [3, 7],
+        },
+        {
+            "target_layer_ids": [1, 5],
+            "dsv4_dspark_config": {"target_layer_ids": [2, 6]},
+        },
+    ),
+)
+def test_dsv4_config_rejects_conflicting_layer_ids(overrides):
+    released = _released_dsv4_config_dict()
+    released.pop("dspark_target_layer_ids", None)
+    released.update(overrides)
+
+    with pytest.raises(ValueError, match="conflicting checkpoint layer IDs"):
+        DSV4DSparkConfig.from_dsv4_dspark_dict(released)
 
 
 def test_dsv4_fallback_config_requires_mask_token_id():

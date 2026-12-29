@@ -4324,11 +4324,20 @@ def _rewrite_standalone_block_runtime_config(
                     f"{launcher_target_layer_ids} imply {expected_vllm_ids}"
                 )
         elif saved_layer_ids not in (None, launcher_target_layer_ids):
-            raise ValueError(
-                "Cannot safely migrate standalone checkpoint target_layer_ids "
-                f"{saved_layer_ids}: source config has no explicit vLLM auxiliary "
-                f"IDs and launcher expects {launcher_target_layer_ids}"
+            resolved_saved = resolve_checkpoint_layer_ids(
+                training_config,
+                num_hidden_layers=_target_depth_for_layer_validation(trainer),
             )
+            legacy_saved_ids = saved_layer_ids == expected_vllm_ids
+            if not legacy_saved_ids and (
+                resolved_saved is None
+                or list(resolved_saved.decoder_ids) != launcher_target_layer_ids
+            ):
+                raise ValueError(
+                    "Cannot safely migrate standalone checkpoint target_layer_ids "
+                    f"{saved_layer_ids}: source config has no explicit vLLM auxiliary "
+                    f"IDs and launcher expects {launcher_target_layer_ids}"
+                )
         # save_pretrained may have serialized a released speculators config whose
         # target_layer_ids were copied verbatim from output-index aux IDs. The
         # standalone launcher's decoder IDs are authoritative for this run.

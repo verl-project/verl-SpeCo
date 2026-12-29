@@ -1620,6 +1620,50 @@ def test_standalone_layer_migration_accepts_legacy_output_index_target_ids(
     _assert_standalone_layer_migration(trainer, "dsv4_dspark")
 
 
+def test_standalone_checkpoint_export_accepts_legacy_target_layer_ids(tmp_path) -> None:
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    training_config = {
+        "model_type": "deepseek_v4",
+        "target_layer_ids": [6, 8],
+        "dspark_target_layer_ids": [6, 8],
+    }
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config), encoding="utf-8"
+    )
+    source_dir = tmp_path / "source_dsv4"
+    source_dir.mkdir()
+    (source_dir / "config.json").write_text(
+        json.dumps(training_config), encoding="utf-8"
+    )
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "config.json").write_text(
+        json.dumps({"num_hidden_layers": 8}), encoding="utf-8"
+    )
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type="dsv4_dspark"),
+        config=SimpleNamespace(
+            model=SimpleNamespace(path=str(target)),
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(
+                    model_path=str(source_dir),
+                    training={"dsv4_dspark_target_layer_ids": [5, 7]},
+                )
+            ),
+        ),
+    )
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    runtime_config = json.loads(
+        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
+    )
+    assert runtime_config["target_layer_ids"] == [5, 7]
+    assert runtime_config["dspark_target_layer_ids"] == [5, 7]
+    assert runtime_config["eagle_aux_hidden_state_layer_ids"] == [6, 8]
+
+
 def test_standalone_checkpoint_export_error_surfaces_in_main_thread(
     monkeypatch, tmp_path
 ) -> None:

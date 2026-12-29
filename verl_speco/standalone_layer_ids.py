@@ -115,26 +115,40 @@ def resolve_checkpoint_layer_ids(
         child = config.get(child_key)
         if isinstance(child, Mapping):
             candidates.append((f"{child_key}.", child))
+    resolved_entries: list[ResolvedCheckpointLayerIds] = []
     for prefix, candidate in candidates:
         for key in _CHECKPOINT_OUTPUT_LAYER_KEYS:
             value = candidate.get(key)
             if value is not None:
-                return _normalize_checkpoint_layer_ids(
-                    value,
-                    field=f"{prefix}{key}",
-                    output_indexed=True,
-                    num_hidden_layers=num_hidden_layers,
+                resolved_entries.append(
+                    _normalize_checkpoint_layer_ids(
+                        value,
+                        field=f"{prefix}{key}",
+                        output_indexed=True,
+                        num_hidden_layers=num_hidden_layers,
+                    )
                 )
         for key in _CHECKPOINT_DECODER_LAYER_KEYS:
             value = candidate.get(key)
             if value is not None:
-                return _normalize_checkpoint_layer_ids(
-                    value,
-                    field=f"{prefix}{key}",
-                    output_indexed=False,
-                    num_hidden_layers=num_hidden_layers,
+                resolved_entries.append(
+                    _normalize_checkpoint_layer_ids(
+                        value,
+                        field=f"{prefix}{key}",
+                        output_indexed=False,
+                        num_hidden_layers=num_hidden_layers,
+                    )
                 )
-    return None
+    if not resolved_entries:
+        return None
+    first = resolved_entries[0]
+    if any(entry.decoder_ids != first.decoder_ids for entry in resolved_entries[1:]):
+        details = ", ".join(
+            f"{entry.field}={list(entry.raw_ids)} -> decoder {list(entry.decoder_ids)}"
+            for entry in resolved_entries
+        )
+        raise ValueError(f"conflicting checkpoint layer IDs: {details}")
+    return first
 
 
 def _reject_duplicate_layer_ids(values: tuple[int, ...], name: str) -> None:
