@@ -58,7 +58,10 @@ from verl_speco.producer.target_config import (
     resolve_local_num_hidden_layers,
     resolve_strict_local_num_hidden_layers,
 )
-from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
+from verl_speco.standalone_layer_ids import (
+    normalize_standalone_layer_ids,
+    resolve_checkpoint_layer_ids,
+)
 
 
 def _local_ip() -> str:
@@ -421,46 +424,8 @@ def _checkpoint_target_layer_ids(
     config = _local_drafter_config(training_args)
     if not config:
         return None
-    candidates: list[Mapping[str, Any]] = [config]
-    for child_key in ("dflash_config", "dsv4_dspark_config"):
-        child = config.get(child_key)
-        if isinstance(child, Mapping):
-            candidates.append(child)
-    raw_ids: Any = None
-    for candidate in candidates:
-        for key in (
-            "target_layer_ids",
-            "dspark_target_layer_ids",
-            "aux_hidden_state_layer_ids",
-        ):
-            value = candidate.get(key)
-            if value is not None:
-                raw_ids = value
-                break
-        if raw_ids is not None:
-            break
-    if raw_ids is None:
-        return None
-    if not isinstance(raw_ids, (list, tuple)):
-        raise ValueError("checkpoint target_layer_ids must be a list of integers")
-    try:
-        layer_ids = [int(layer_id) for layer_id in raw_ids]
-    except (TypeError, ValueError) as exc:
-        raise ValueError(
-            "checkpoint target_layer_ids must contain only integers"
-        ) from exc
-    if not layer_ids or any(layer_id < 0 for layer_id in layer_ids):
-        raise ValueError(
-            "checkpoint target_layer_ids must contain non-negative decoder IDs"
-        )
-    # Mirror the DSV4 backend's legacy output-index migration.
-    if (
-        num_hidden_layers is not None
-        and all(1 <= layer_id <= num_hidden_layers for layer_id in layer_ids)
-        and any(layer_id == num_hidden_layers for layer_id in layer_ids)
-    ):
-        layer_ids = [layer_id - 1 for layer_id in layer_ids]
-    return tuple(layer_ids)
+    resolved = resolve_checkpoint_layer_ids(config, num_hidden_layers=num_hidden_layers)
+    return None if resolved is None else resolved.decoder_ids
 
 
 def _checkpoint_num_context_layers(training_args: Sequence[str]) -> int | None:

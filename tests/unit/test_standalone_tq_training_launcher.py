@@ -715,6 +715,45 @@ def test_dsv4_pipeline_infers_checkpoint_context_count(tmp_path) -> None:
     assert config.vllm_aux_hidden_state_layer_ids == (39, 40)
 
 
+@pytest.mark.parametrize(
+    ("field", "raw_ids", "expected_target_ids"),
+    (
+        ("aux_hidden_state_layer_ids", [2, 6], (1, 5)),
+        ("eagle_aux_hidden_state_layer_ids", [2, 6], (1, 5)),
+        ("target_layer_ids", [6, 8], (5, 7)),
+    ),
+)
+def test_dsv4_pipeline_normalizes_checkpoint_layer_id_sources(
+    tmp_path, field, raw_ids, expected_target_ids
+) -> None:
+    model_dir = tmp_path / "target-8"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        json.dumps({"num_hidden_layers": 8}), encoding="utf-8"
+    )
+    drafter_dir = tmp_path / "drafter"
+    drafter_dir.mkdir()
+    (drafter_dir / "config.json").write_text(
+        json.dumps({field: raw_ids}), encoding="utf-8"
+    )
+    args = [
+        item.replace("Qwen/Qwen3-8B", str(model_dir)) for item in _training_args()
+    ]
+    args.extend(
+        [
+            "actor_rollout_ref.rollout.drafter.speculative_algorithm=DSV4_DSPARK",
+            f"actor_rollout_ref.rollout.drafter.model_path={drafter_dir}",
+        ]
+    )
+
+    config = resolve_pipeline_config(args, environ={})
+
+    assert config.target_layer_ids == expected_target_ids
+    assert config.vllm_aux_hidden_state_layer_ids == tuple(
+        layer_id + 1 for layer_id in expected_target_ids
+    )
+
+
 def test_vllm_capture_layer_ids_appends_missing_final_output() -> None:
     assert _vllm_capture_layer_ids((1, 9, 17, 25, 33), 36) == [
         1,

@@ -20,6 +20,7 @@ from typing import Any
 
 from verl_speco.models.dspark import DSparkConfig
 from verl_speco.models.rope_config import resolve_rope_config
+from verl_speco.standalone_layer_ids import resolve_checkpoint_layer_ids
 
 logger = logging.getLogger(__name__)
 
@@ -322,11 +323,13 @@ class DSV4DSparkConfig(DSparkConfig):
         # The released checkpoint is the target config plus a ``dspark_*``/``hc_*``
         # draft section. Consume those draft keys (target_layer_ids must be
         # explicit so a variant selection is not silently replaced by a default).
+        if internal_config.get("target_layer_ids") is None:
+            resolved_layer_ids = resolve_checkpoint_layer_ids(internal_config)
+            if resolved_layer_ids is not None:
+                internal_config["target_layer_ids"] = list(
+                    resolved_layer_ids.decoder_ids
+                )
         draft_key_sources = {
-            "target_layer_ids": (
-                "dspark_target_layer_ids",
-                "aux_hidden_state_layer_ids",
-            ),
             "block_size": ("dspark_block_size",),
             "markov_rank": ("dspark_markov_rank",),
             "dsv4_hc_mult": ("hc_mult",),

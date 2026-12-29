@@ -1515,20 +1515,25 @@ def test_standalone_dflash_checkpoint_rejects_negative_decoder_layer_id(tmp_path
     assert not (checkpoint_dir / "speco_training_config.json").exists()
 
 
-def _migration_trainer(model_type: str, model_path, target_layer_ids=None):
+def _migration_trainer(
+    model_type: str, model_path, target_layer_ids=None, *, target_model_path=None
+):
     """Trainer stand-in carrying the launcher-provided decoder layer IDs."""
     training = (
         {}
         if target_layer_ids is None
         else {f"{model_type}_target_layer_ids": target_layer_ids}
     )
+    config = SimpleNamespace(
+        rollout=SimpleNamespace(
+            drafter=SimpleNamespace(model_path=model_path, training=training)
+        )
+    )
+    if target_model_path is not None:
+        config.model = SimpleNamespace(path=str(target_model_path))
     return SimpleNamespace(
         backend=SimpleNamespace(model_type=model_type),
-        config=SimpleNamespace(
-            rollout=SimpleNamespace(
-                drafter=SimpleNamespace(model_path=model_path, training=training)
-            )
-        ),
+        config=config,
     )
 
 
@@ -1580,6 +1585,39 @@ def test_standalone_layer_migration_rejects_mismatched_decoder_ids(tmp_path) -> 
         _assert_standalone_layer_migration(
             _migration_trainer("dspark", source, [1, 9, 17]), "dspark"
         )
+
+
+@pytest.mark.parametrize(
+    "field", ("aux_hidden_state_layer_ids", "eagle_aux_hidden_state_layer_ids")
+)
+def test_standalone_layer_migration_accepts_output_indexed_checkpoint_ids(
+    tmp_path, field
+) -> None:
+    source = _write_drafter_config(tmp_path / field, {field: [2, 6]})
+
+    _assert_standalone_layer_migration(
+        _migration_trainer("dsv4_dspark", source, [1, 5]), "dsv4_dspark"
+    )
+
+
+@pytest.mark.parametrize("with_target_config", [False, True])
+def test_standalone_layer_migration_accepts_legacy_output_index_target_ids(
+    tmp_path, with_target_config
+) -> None:
+    source = _write_drafter_config(tmp_path / "legacy", {"target_layer_ids": [6, 8]})
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "config.json").write_text(
+        json.dumps({"num_hidden_layers": 8}), encoding="utf-8"
+    )
+    trainer = _migration_trainer(
+        "dsv4_dspark",
+        source,
+        [5, 7],
+        target_model_path=target if with_target_config else None,
+    )
+
+    _assert_standalone_layer_migration(trainer, "dsv4_dspark")
 
 
 def test_standalone_checkpoint_export_error_surfaces_in_main_thread(
