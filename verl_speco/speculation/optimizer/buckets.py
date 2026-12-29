@@ -2,14 +2,15 @@
 # Licensed under the Apache License, Version 2.0
 """Schedule-aligned load buckets. Never blend raw costs across model revisions."""
 
+from collections import Counter, deque
 from itertools import groupby
 from math import isfinite
-from collections import Counter, deque
 from statistics import median
-from .decision import prefix_candidate
+
 from ..feedback import percentile
+from .cost import av_estimate, estimate
+from .decision import prefix_candidate
 from .matrix import compress
-from .cost import estimate, av_estimate
 from .workload import Workload
 
 
@@ -47,15 +48,21 @@ def targets(points, bs, k, av, options):
         if hit >= options.cap_hit_threshold:
             return [k + 1]
         if hint >= k:
-            return []
+            # The tail at the current cap is censored. Offer a bounded
+            # exploratory candidate when P90 is below the cap.
+            hint = max(1, percentile(histogram, 0.90))
+        if hint >= k:
+            # A censored quantile does not measure lost accepted tokens.
+            # Only try the adjacent cap, subject to av_estimate below.
+            return [k - 1] if k > 1 else []
         return list(range(hint, k))
     # Prefer adjacent changes. More distant prefixes are fallback probes
     # when adjacent shapes are unavailable or recently explored.
     direction = 1 if hit >= options.cap_hit_threshold else -1
     proposals = [k + direction, hint]
-    if not av and k >= 6:
+    if k >= 6:
         # Test a coarse reduction and retain the neighboring refinements.
-        proposals.extend((k // 2, (k + k // 2 + 1) // 2))
+        proposals.extend((k // 2, (k + k // 2 + 1) // 2, k // 2 + 1))
     proposals.append(k - direction)
     return [v for v in dict.fromkeys(proposals) if v != k]
 
@@ -75,7 +82,7 @@ def points_for(history, table, options, report):
             continue
         counts = [r["counts"] for r in rows]
 
-        def total(name):
+        def total(name, counts=counts):
             return sum(c.get(name, 0) for c in counts)
 
         ms, n, out = (
@@ -94,29 +101,45 @@ def points_for(history, table, options, report):
         elif not estimate_stats["stable"]:
             report["unstable_buckets"] += 1
             continue
-        points[b] = dict(
-            k=k,
-            steps=total("steps"),
-            n=n,
-            rounds=total("timed_rounds"),
-            ms=ms,
-            cost=estimate_stats["cost"] if estimate_stats["stable"] else ms / out,
-            advance=total("effective_output_tokens") / n,
-            verify=total("verified_tokens") / n,
-            accepted=int_key_sum(rows, "accepted_k"),
-            verified=int_key_sum(rows, "verify_k") if history.signature[1] else None,
-            hit=total("cap_hits") / n
+        points[b] = {
+            "cost_windows": estimate_stats["windows"],
+            "cost_stable": estimate_stats["stable"],
+            "dispersion": estimate_stats["dispersion"],
+            "k": k,
+            "steps": total("steps"),
+            "n": n,
+            "rounds": total("timed_rounds"),
+            "ms": ms,
+            "cost": estimate_stats["cost"] if estimate_stats["stable"] else ms / out,
+            "advance": total("effective_output_tokens") / n,
+            "verify": total("verified_tokens") / n,
+            "accepted": int_key_sum(rows, "accepted_k"),
+            "verified": int_key_sum(rows, "verify_k") if history.signature[1] else None,
+            "hit": total("cap_hits") / n
             if history.signature[1]
             else sum(
                 r["accepted_k"].get(k, r["accepted_k"].get(str(k), 0)) for r in rows
             )
             / n,
-        )
+        }
     return points
 
 
-def graph_ranges(history, points, bs, target, report):
-    """Split at unsupported shapes, including holes with no timing samples."""
+def _graph_ok(history, b, current_k, target):
+    """Allow target K if captured, or if baseline (b, current_k) is already uncaptured."""
+    if history.covered(b, target):
+        return True
+    masks = history.graph_masks
+    if masks is None:
+        return True
+    cur_mask = masks.get(current_k)
+    if cur_mask is None:
+        return False
+    return bool(cur_mask) and not history.covered(b, current_k)
+
+
+def graph_ranges(history, points, bs, target, report, current_k=None):
+    """Split at shapes that lose a captured graph or cross the baseline graph cliff."""
     lo, hi = bs[0], bs[-1]
     if history.graph_masks is None:
         yield bs
@@ -124,9 +147,19 @@ def graph_ranges(history, points, bs, target, report):
     missing = 0
     missing_ms = 0.0
     first_missing = None
-    for covered, run in groupby(
-        range(lo, hi + 1), lambda b: history.covered(b, target)
-    ):
+    if current_k is not None:
+
+        def group_key(b):
+            if not _graph_ok(history, b, current_k, target):
+                return (False, False)
+            return (True, history.covered(b, current_k))
+
+    else:
+
+        def group_key(b):
+            return (history.covered(b, target), False)
+
+    for (covered, _), run in groupby(range(lo, hi + 1), group_key):
         if covered:
             observed = [b for b in run if b in points]
             if observed:
@@ -140,14 +173,14 @@ def graph_ranges(history, points, bs, target, report):
     if missing:
         report["graph_filtered"] += 1
         report["graph_gaps"].append(
-            dict(
-                start=lo,
-                end=hi,
-                k=target,
-                missing=missing,
-                first_missing=first_missing,
-                missing_sample_ms=missing_ms,
-            )
+            {
+                "start": lo,
+                "end": hi,
+                "k": target,
+                "missing": missing,
+                "first_missing": first_missing,
+                "missing_sample_ms": missing_ms,
+            }
         )
 
 
@@ -159,12 +192,33 @@ def eligible_ranges(history, points, group, k, av, maximum, options, report, tot
     ):
         return
     proposals = targets(points, group, k, av, options)
+    if not av:
+        # Revisit intermediate widths even after switching to a short prefix.
+        proposals.extend(
+            t for t in range(3, maximum + 1) if t != k and t not in proposals
+        )
+    if av and not any(1 <= target <= maximum for target in proposals):
+        report["av_cap_blocked"] = report.get("av_cap_blocked", 0) + 1
     if maximum != k and maximum not in proposals and (not av or k + 1 in proposals):
         proposals.append(maximum)
+    graph_upgrade_target = None
+    if not av and history.graph_masks and any(not history.covered(b, k) for b in group):
+        uncovered = [b for b in group if not history.covered(b, k)]
+        has_upgrade = any(
+            1 <= t < k
+            and sum(history.covered(b, t) for b in uncovered) * 2 >= len(uncovered)
+            for t in proposals
+        )
+        if not has_upgrade:
+            for t in range(k - 1, 1, -1):
+                if sum(history.covered(b, t) for b in uncovered) * 2 >= len(uncovered):
+                    graph_upgrade_target = t
+                    proposals.append(t)
+                    break
     for target in proposals:
         if not 1 <= target <= maximum:
             continue
-        for bs in graph_ranges(history, points, group, target, report):
+        for bs in graph_ranges(history, points, group, target, report, current_k=k):
             if (
                 sum(points[b]["n"] for b in bs) < options.min_samples
                 or sum(points[b]["rounds"] for b in bs) < options.min_timed_rounds
@@ -174,8 +228,14 @@ def eligible_ranges(history, points, group, k, av, maximum, options, report, tot
             if share < 0.015:
                 continue
             if len(bs) != len(group):
-                if target != maximum and target not in targets(
-                    points, bs, k, av, options
+                if (
+                    (av or target < 3)
+                    and target
+                    not in (
+                        maximum,
+                        graph_upgrade_target,
+                    )
+                    and target not in targets(points, bs, k, av, options)
                 ):
                     continue
                 report["graph_subranges"] += 1
@@ -190,7 +250,7 @@ def collect_baseline(history, options, report, elapsed):
         getattr(history, "baseline_key", None) != key
         or history.sequence != getattr(history, "baseline_seq", -1) + 1
     ):
-        history.baselines = deque(maxlen=options.baseline_steps)
+        history.baselines = deque(maxlen=options.history_windows)
     history.baseline_key = key
     history.baseline_seq = history.sequence
     frames = history.baselines
@@ -208,14 +268,14 @@ def collect_baseline(history, options, report, elapsed):
                 history.step_s,
             )
         )
-    report["baseline_steps"] = len(frames)
+    report["baseline_observations"] = len(frames)
     report["baseline_model_pairs"] = len({f[3] for f in frames})
-    if len(frames) < options.baseline_steps:
+    if not frames:
         return False
 
     def signal(i):
-        values = [f[i] for f in frames]
-        return median(values) if all(v and v > 0 for v in values) else None
+        values = [f[i] for f in frames if f[i] and f[i] > 0]
+        return median(values) if values else None
 
     history.baseline_elapsed = median(f[4] for f in frames)
     history.baseline_gen_s = signal(5)
@@ -225,7 +285,15 @@ def collect_baseline(history, options, report, elapsed):
     reference = {}
     for b, p in history.points.items():
         samples = [frame[b] for frame, *_ in frames if b in frame]
-        if len(samples) < options.baseline_steps // 2 + 1:
+        if len(samples) < len(frames) // 2 + 1:
+            continue
+        # Request volume is checked on the complete target interval.
+        # Small BS can still supply independent controls.
+        if sum(q["rounds"] for q in samples) < options.min_timed_rounds:
+            continue
+        if len(samples) == 1 and not (
+            p["cost_stable"] and p["cost_windows"] >= options.min_cost_windows
+        ):
             continue
         cost = median(q["cost"] for q in samples)
         if (
@@ -255,7 +323,14 @@ def collect_baseline(history, options, report, elapsed):
                 hit=sum(q["hit"] * q["n"] for q in samples) / n,
             )
     history.baseline_points = reference
-    return bool(reference)
+    if not reference:
+        return False
+    if len(frames) == 1:
+        total_ms = sum(p["ms"] for p in history.points.values())
+        ref_ms = sum(p["ms"] for p in reference.values())
+        if total_ms > 0 and ref_ms < 0.5 * total_ms:
+            return False
+    return True
 
 
 def update_prices(history, maximum, table, report, options):
@@ -276,10 +351,17 @@ def update_prices(history, maximum, table, report, options):
     for key in stale:
         del cache[key]
     if av:
+        all_rows = history.frames[-1]
+        report["av_shape_rows"] = sum(bool(r.get("shape_times")) for r in all_rows)
+        report["av_shape_samples"] = sum(
+            n for r in all_rows for _, n in r.get("shape_times", {}).values()
+        )
+        report["av_shape_eligible_rows"] = 0
         for (b, k), rows in history.valid_groups([history.frames[-1]]).items():
             if b not in history.points or history.points[b]["k"] != k:
                 continue
             for row in rows:
+                report["av_shape_eligible_rows"] += bool(row.get("shape_times"))
                 for size, (ms, n) in row.get("shape_times", {}).items():
                     if (
                         not n
@@ -311,15 +393,20 @@ def update_prices(history, maximum, table, report, options):
                 # A shift at this BS invalidates its unobserved alternatives.
                 for other in range(1, maximum + 1):
                     cache.pop((b, other), None)
-            cache[key] = (history.sequence, price)
+            cache[key] = (history.sequence, price, p["rounds"], p["dispersion"])
     report["cached_round_shapes"] = len(cache)
-    key = (versions[:2], av, capacity, maximum)
+    key = (versions[:2], shape_key)
     if getattr(history, "price_key", None) != key:
         history.price_key = key
         history.prices = {}
     prices = history.prices
     for b, p in history.points.items():
-        prices[b, p["k"]] = (history.sequence, p["cost"])
+        prices[b, p["k"]] = (
+            history.sequence,
+            p["cost"],
+            p["cost_stable"],
+            p["dispersion"],
+        )
     history.prices = {
         k: v
         for k, v in prices.items()
@@ -365,7 +452,36 @@ def prefix_advance(point, target):
     )
 
 
-def probe_prior(history, target, region):
+def _round_costs(points):
+    costs = {}
+    for b, point in points.items():
+        if point.get("rounds", 0) > 0 and point.get("ms", 0) > 0:
+            costs.setdefault(point["k"], []).append((b, point["ms"] / point["rounds"]))
+    return costs
+
+
+def _load_share(b, p, peak, same_k):
+    """Estimate the verify-sensitive fraction of round time from observed BS scaling."""
+    rounds = p.get("rounds", 0)
+    if rounds > 0 and p.get("ms", 0) > 0:
+        cur_ms = p["ms"] / rounds
+        # Discount batch-dependent growth at low/mid BS where KV-cache bandwidth
+        # and drafter batching (both insensitive to verify width K) dominate.
+        load_weight = 0.25 + 0.75 * min(1.0, b / max(1, peak))
+        lower = [ms for ob, ms in same_k if ob <= b / 2]
+        if lower:
+            floor_ms = min(lower)
+            if cur_ms > floor_ms > 0:
+                return min(0.85, (cur_ms - floor_ms) / cur_ms) * load_weight
+            return 0.0
+        if same_k and max(ob for ob, _ in same_k) >= 2 * b:
+            floor_ms = min(ms for _, ms in same_k)
+            raw = max(0.0, min(0.85, (cur_ms - floor_ms) / cur_ms))
+            return raw * load_weight
+    return 0.5 * (b / peak)
+
+
+def probe_prior(history, target, region, round_costs=None):
     # Rank unknown shapes only. Higher concurrency increases the fraction
     # of work sensitive to verification width. Charge lost prefix tokens.
     peak = max(history.baseline_points)
@@ -378,13 +494,17 @@ def probe_prior(history, target, region):
             extra = 0.5 * p["hit"] * (target - k)
             ratio = cached[1] * p["rounds"] / p["ms"] if cached else 1.0
             gain = 1 - ratio * p["advance"] / (p["advance"] + extra)
-        elif k < 6 and not cached:
-            gain = 0.10
         else:
             if cached:
                 ratio = cached[1] * p["rounds"] / p["ms"]
             else:
-                ratio = 1 - 0.5 * (b / peak) * (k - target) / (k + 1)
+                if round_costs is None:
+                    round_costs = _round_costs(history.baseline_points)
+                share = _load_share(b, p, peak, round_costs.get(k, ()))
+                # For short prefixes rank adjacent probes first: only credit
+                # one unmeasured step of savings until the shape is priced.
+                width = k - target if k >= 6 else 1
+                ratio = 1 - share * width / (k + 1)
             gain = 1 - ratio * p["advance"] / prefix_advance(p, target)
         saved += gain * p["ms"]
     return saved / sum(p["ms"] for _, p in region)
@@ -402,11 +522,42 @@ def matrix_gain(history, lo, hi, target):
     return savings * history.sample_interval / history.duration_ms
 
 
+def probe_signal(region, share):
+    # Only compare observations at the same serving K. Model versions alone
+    # do not justify repeating an unchanged experiment.
+    n = sum(p["n"] for _, p in region)
+    return (
+        share,
+        sum(p["ms"] for _, p in region) / sum(p["rounds"] for _, p in region),
+        *(
+            sum(p[field] * p["n"] for _, p in region) / n
+            for field in ("advance", "verify", "hit")
+        ),
+    )
+
+
+def unchanged_probe(state, key, signal, noise):
+    lo, hi, old, new = key
+    for (a, b, source, target), previous in state.probe_signals.items():
+        if (source, target) != (old, new):
+            continue
+        overlap = min(hi, b) - max(lo, a) + 1
+        if overlap < 0.8 * (max(hi, b) - min(lo, a) + 1):
+            continue
+        if all(
+            abs(x - y) <= max(noise, 0.1) * max(abs(y), scale)
+            for x, y, scale in zip(signal, previous, (0.1, 1e-9, 1, 1, 1), strict=True)
+        ):
+            return True
+    return False
+
+
 def plan(history, table, report, options):
     _, av, capacity, maximum, schedule = history.signature
     if not hasattr(history, "workload"):
         history.workload = Workload()
     state = history.workload
+    history.alternatives = []
     points = history.points = points_for(history, table, options, report)
     elapsed = (
         sum(row["counts"].get("timed_ms", 0) for row in history.frames[-1])
@@ -417,6 +568,8 @@ def plan(history, table, report, options):
     update_prices(history, maximum, table, report, options)
     ready = collect_baseline(history, options, report, elapsed)
     trigger = state.observe(points, (av, capacity, maximum))
+    if options.publication == "online" and points:
+        trigger = trigger or "online"
     report.update(
         trigger=trigger,
         reason="stable",
@@ -445,7 +598,8 @@ def plan(history, table, report, options):
     report["reason"] = "insufficient_coverage"
     choices = []
     report["unprofitable_candidates"] = 0
-    for start, end, k in compress(table):
+    round_costs = None if av else _round_costs(points)
+    for start, end, k in report["current"]:
         groups = {}
         for b in sorted(points):
             if start <= b <= end:
@@ -476,8 +630,6 @@ def plan(history, table, report, options):
                     continue
                 key = (lo, hi, k, target)
                 last = state.attempts.get(key)
-                if last is not None and state.tick - last < options.probe_window_steps:
-                    continue
                 gain = state.forecast(key)
                 region = [(b, p) for b, p in points.items() if lo <= b <= hi]
                 fraction = (
@@ -490,6 +642,37 @@ def plan(history, table, report, options):
                     )
                 )
                 predicted = matrix_gain(history, lo, hi, target)
+                # A price is transferable only within one model pair. Sparse
+                # observations are not enough to bypass the exploration budget.
+                noise = max(p["dispersion"] for _, p in region)
+                if predicted is None and not av:
+                    # A model update invalidates token prices, not execution
+                    # times. Discount probes with noisy historical shapes.
+                    for b, _ in region:
+                        cached = history.round_prices.get((b, target))
+                        if cached:
+                            noise = max(noise, cached[3])
+                if predicted is not None:
+                    prices = [history.prices[b, target] for b, _ in region]
+                    noise = max(noise, max(price[3] for price in prices))
+                    if predicted <= 0:
+                        report["unprofitable_candidates"] += 1
+                        continue
+                    if not all(price[2] for price in prices) or not all(
+                        p["cost_stable"] for _, p in region
+                    ):
+                        predicted = None
+                if predicted is None and unchanged_probe(
+                    state, key, probe_signal(region, share), noise
+                ):
+                    report["reason"] = "unchanged_probe"
+                    continue
+                blocked, _ = state.probe_limits(bucket(lo))
+                if blocked and (
+                    predicted is None or predicted < options.min_improvement * share
+                ):
+                    report["reason"] = "probe_backoff"
+                    continue
                 av_stats = {}
                 if av:
                     av_stats = av_estimate(
@@ -507,6 +690,15 @@ def plan(history, table, report, options):
                         or av_stats["verification_saving"]
                         < options.min_verification_saving
                     ):
+                        report["av_prefix_blocked"] = (
+                            report.get("av_prefix_blocked", 0) + 1
+                        )
+                        continue
+                    if (
+                        av_stats["shape_gain"] is not None
+                        and av_stats["shape_gain"] <= 0
+                    ):
+                        report["unprofitable_candidates"] += 1
                         continue
                     prior = av_stats["shape_gain"]
                     if prior is None:
@@ -517,7 +709,7 @@ def plan(history, table, report, options):
                             else av_stats["cap_pressure"] / (target - k)
                         )
                 else:
-                    prior = probe_prior(history, target, region)
+                    prior = probe_prior(history, target, region, round_costs)
                 if not av and gain is not None and trigger in ("periodic", "bootstrap"):
                     prior = (prior + gain) / 2
                 confidence = 1.0
@@ -526,7 +718,48 @@ def plan(history, table, report, options):
                     confidence = max(hi / max(points), 0.1)
                     if target < k // 2:
                         confidence *= 0.5
-                if predicted is None and prior <= 0:
+                if predicted is None and not av and target < k and history.graph_masks:
+                    reg_ms = sum(p["ms"] for _, p in region)
+                    if reg_ms > 0:
+                        upgrade_share = (
+                            sum(
+                                p["ms"]
+                                for b, p in region
+                                if not history.covered(b, k)
+                                and history.covered(b, target)
+                            )
+                            / reg_ms
+                        )
+                        eager_only_share = (
+                            sum(
+                                p["ms"]
+                                for b, p in region
+                                if not history.covered(b, k)
+                                and not history.covered(b, target)
+                            )
+                            / reg_ms
+                        )
+                        if upgrade_share >= 0.5:
+                            # Crossing from eager into FULL CUDA Graph is the strongest
+                            # latency cliff; undo the sub-midpoint penalty and boost priority.
+                            if k >= 6 and target < k // 2:
+                                confidence *= 2.0
+                            confidence *= 1.0 + upgrade_share
+                        elif eager_only_share >= 0.5:
+                            # Eager -> eager has no graph speedup; rank behind graph upgrades.
+                            confidence *= 0.35
+                bootstrap_probe = (
+                    predicted is None
+                    and state.bootstrap > 0
+                    and options.allow_probes
+                    and not av
+                    and 0 <= fraction * prior < 0.001
+                )
+                if (
+                    predicted is None
+                    and not bootstrap_probe
+                    and prior <= max(noise, options.min_improvement)
+                ):
                     report["unprofitable_candidates"] += 1
                     continue
                 # With unchanged prefix acceptance and round cost, increasing K
@@ -542,7 +775,12 @@ def plan(history, table, report, options):
                         * history.sample_interval
                         / history.duration_ms
                     )
-                if (predicted if predicted is not None else optimistic) < 0.015:
+                # Require the estimated saving to clear observed timing noise.
+                minimum = max(options.min_improvement, noise) * share
+                if predicted is None and not history.baseline_gen_s:
+                    minimum = max(minimum, 0.015)
+                potential = predicted if predicted is not None else optimistic
+                if potential <= 0 or potential < minimum:
                     report["unprofitable_candidates"] += 1
                     continue
                 choices.append(
@@ -551,18 +789,24 @@ def plan(history, table, report, options):
                         end=hi,
                         current_k=k,
                         k=target,
-                        reason="interval_probe",
+                        reason="measured"
+                        if predicted is not None
+                        else "interval_probe",
                         time_share=share,
-                        priority=(
-                            predicted
-                            if predicted is not None
-                            else fraction * prior * confidence
-                        )
-                        / (1 + int(last is not None)),
+                        priority=predicted
+                        if predicted is not None
+                        else (
+                            fraction
+                            * max(prior, 0.001)
+                            * confidence
+                            / (1 + int(last is not None))
+                        ),
                         predicted_global_gain=predicted,
                         **av_stats,
                         probe_gain_prior=None
-                        if av and av_stats["shape_gain"] is None
+                        if predicted is not None
+                        or bootstrap_probe
+                        or (av and av_stats["shape_gain"] is None)
                         else fraction * prior,
                     )
                 )
@@ -572,43 +816,70 @@ def plan(history, table, report, options):
     if not choices and report["unprofitable_candidates"]:
         report["reason"] = "insufficient_projected_gain"
     if choices:
-        if state.bootstrap:
-            # Prefer a different hot region on the second calibration.
-            cutoff = 0.5 * max(x["priority"] for x in choices)
-            hot = [
-                c
-                for c in choices
-                if c["priority"] >= cutoff
-                and not any(
-                    lo <= c["end"] and hi >= c["batch_size"]
-                    for lo, hi, _, _ in state.attempts
-                )
+        # Apply disjoint, directly priced improvements together; leave a
+        # control region untouched. Unknown costs get one isolated probe.
+        selected = []
+        covered = set()
+        for item in sorted(choices, key=lambda c: c["priority"], reverse=True):
+            if item["reason"] != "measured":
+                continue
+            region = set(range(item["batch_size"], item["end"] + 1))
+            if covered & region:
+                continue
+            remaining = [
+                p for b, p in points.items() if b not in covered and b not in region
             ]
-            choices = hot or choices
-        # Move toward a cheaper fully priced fixed schedule one interval at
-        # a time, preserving an independent control region and atomic rollback.
-        fixed = report.get("fixed_max_gain")
-        measured = [c for c in choices if c["predicted_global_gain"] is not None]
-        if (
-            fixed is not None
-            and fixed >= 0.015
-            and fixed >= max((c["predicted_global_gain"] for c in measured), default=0)
-        ):
-            choices = [c for c in measured if c["k"] == maximum] or choices
-        best = max(choices, key=lambda c: c["priority"])
+            required_rounds = options.min_timed_rounds
+            if len(remaining) < options.min_control_groups:
+                required_rounds = max(
+                    required_rounds,
+                    options.min_control_groups * options.min_cost_windows,
+                )
+            if (
+                len(remaining) < 2
+                or sum(p["ms"] for p in remaining) < 0.05 * total
+                or sum(p["rounds"] for p in remaining) < required_rounds
+            ):
+                continue
+            selected.append(item)
+            covered.update(region)
+        history.alternatives = sorted(
+            (c for c in choices if c["reason"] == "interval_probe"),
+            key=lambda c: c["priority"],
+            reverse=True,
+        )
+        if not selected:
+            if state.bootstrap:
+                cutoff = 0.5 * max(x["priority"] for x in choices)
+                hot = [
+                    c
+                    for c in choices
+                    if c["priority"] >= cutoff
+                    and not any(
+                        lo <= c["end"] and hi >= c["batch_size"]
+                        for lo, hi, _, _ in state.attempts
+                    )
+                ]
+                choices = hot or choices
+            selected = [max(choices, key=lambda c: c["priority"])]
+        best = selected[0]
         if options.publication == "recommend":
-            state.started(
-                (best["batch_size"], best["end"], best["current_k"], best["k"])
+            lo, hi = best["batch_size"], best["end"]
+            key = (lo, hi, best["current_k"], best["k"])
+            state.started(key)
+            state.probe_signals[key] = probe_signal(
+                [(b, p) for b, p in points.items() if lo <= b <= hi], best["time_share"]
             )
             state.finish(None, None, False)
         values = table.copy()
-        values[best["batch_size"] - 1 : best["end"]] = [best["k"]] * (
-            best["end"] - best["batch_size"] + 1
-        )
+        for item in selected:
+            values[item["batch_size"] - 1 : item["end"]] = [item["k"]] * (
+                item["end"] - item["batch_size"] + 1
+            )
         report.update(
-            changes=[best],
-            decision="probe",
+            changes=selected,
+            decision="recommend" if best["reason"] == "measured" else "probe",
             candidate=compress(values),
-            reason="interval_probe",
+            reason=best["reason"],
         )
     return report

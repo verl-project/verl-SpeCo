@@ -11,14 +11,11 @@ class OptimizerConfig:
     save_json: bool = False
     allow_probes: bool = True
     warmup_steps: int = 0
-    baseline_steps: int = 3
     trial_steps: int = 3
     cooldown_steps: int = 5
     short_run_steps: int = 20
     short_cooldown_steps: int = 2
     max_trial_extension: int = 2
-    probe_window_steps: int = 10
-    max_probes: int = 2
     failure_backoff_steps: int = 4
     robust_cost: bool = True
     min_cost_windows: int = 5
@@ -53,10 +50,7 @@ class OptimizerConfig:
             "history_windows",
             "min_samples",
             "min_timed_rounds",
-            "baseline_steps",
             "trial_steps",
-            "probe_window_steps",
-            "max_probes",
             "failure_backoff_steps",
         ):
             value = getattr(self, name)
@@ -131,7 +125,11 @@ class WorkloadConfig:
         if not values.get("enabled"):
             return cls()
         strategy = values.get("strategy")
-        opt = OptimizerConfig(**(values.get("optimizer") or {}))
+        settings = dict(values.get("optimizer") or {})
+        # Older serialized configurations may contain retired probe limits.
+        settings.pop("probe_window_steps", None)
+        settings.pop("max_probes", None)
+        opt = OptimizerConfig(**settings)
         if strategy is not None:
             if strategy not in ("static", "observe", "recommend", "auto"):
                 raise ValueError("invalid workload_aware.strategy")
@@ -180,9 +178,12 @@ class WorkloadConfig:
             raise ValueError("interval optimization requires timing")
         if options.optimizer.enabled and not options.metrics_interval:
             raise ValueError("workload_aware.optimizer requires metrics_interval > 0")
-        if options.optimizer.enabled and options.optimizer.publication == "online":
-            if not options.dynamic_k or not options.profile_interval:
-                raise ValueError(
-                    "online publication requires dynamic_k and profile_interval > 0"
-                )
+        if (
+            options.optimizer.enabled
+            and options.optimizer.publication == "online"
+            and (not options.dynamic_k or not options.profile_interval)
+        ):
+            raise ValueError(
+                "online publication requires dynamic_k and profile_interval > 0"
+            )
         return options

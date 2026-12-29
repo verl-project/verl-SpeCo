@@ -2311,7 +2311,7 @@ def build_vllm_speculative_config_from_drafter(
 
 
 def _dynamic_k_schedule(requests: int, capacity: int, k: int) -> list[list[int]]:
-    from verl_speco.speculation.policies.heuristic import dynamic_k_schedule
+    from verl_speco.speculation.optimizer.matrix import dynamic_k_schedule
 
     return dynamic_k_schedule(requests, capacity, k)
 

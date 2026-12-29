@@ -8822,12 +8822,21 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         ):
             data = dict(data)
             data.update(latest_rollout_metrics)
+        if (
+            isinstance(data, dict)
+            and "training/global_step" in data
+            and "timing_s/gen" in data
+            and "timing_s/step" in data
+        ):
+            # Tracking can run after upstream advances self.global_steps.
+            # Attribute completed timings to the step carried by the log.
+            data = dict(data)
             from verl_speco.integration.speculation_feedback import collect_feedback
 
             data.update(
                 collect_feedback(
                     self,
-                    self.global_steps,
+                    int(data["training/global_step"]),
                     data.get("timing_s/gen"),
                     step_s=data.get("timing_s/step"),
                     gen_unit=data.get("timing_per_token_ms/gen"),

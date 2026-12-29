@@ -231,7 +231,7 @@ actor_rollout_ref:
         detailed_metrics: false  # Include per-BS metrics, histograms and worker diagnostics.
         # Sample one GPU round every N batches. Zero disables timing only.
         profile_interval: null  # strategy presets sample every 8 rounds, legacy every 16
-        # Set publication to online for sync or V1 async TP trials.
+        # strategy=auto evaluates the current schedule on each valid snapshot.
         optimizer:
           enabled: false
           mode: auto
@@ -239,14 +239,11 @@ actor_rollout_ref:
           save_json: false
           allow_probes: true
           warmup_steps: 0  # Count the first valid step toward the baseline.
-          baseline_steps: 3
-          trial_steps: 3
-          cooldown_steps: 5
+          trial_steps: 3  # Confirmation metric only in auto mode.
+          cooldown_steps: 5  # Failure backoff in auto mode, legacy trial cooldown otherwise.
           short_run_steps: 20
           short_cooldown_steps: 2
-          max_trial_extension: 2
-          probe_window_steps: 10
-          max_probes: 2
+          max_trial_extension: 2  # Legacy fixed trials only.
           failure_backoff_steps: 4
           robust_cost: true
           min_cost_windows: 5

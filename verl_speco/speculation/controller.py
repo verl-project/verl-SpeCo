@@ -2,14 +2,21 @@
 # Licensed under the Apache License, Version 2.0
 import json
 import logging
+from dataclasses import dataclass, field
 
 from .capabilities import resolve_capabilities
 from .config import WorkloadConfig
-from .policies.heuristic import dynamic_k_schedule
-from .state import FeedbackState
+from .optimizer.matrix import dynamic_k_schedule
 from .types import DrafterProfile, SpeculationPlan, Support
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class FeedbackState:
+    # Per worker incarnation. A restarted engine can start its sequence at zero.
+    cursors: dict[str, int] = field(default_factory=dict)
+    latest: dict = field(default_factory=dict)
 
 
 class SpeculationController:
@@ -31,6 +38,7 @@ class SpeculationController:
     def observe(self, windows, *, warmup=False):
         """Keep disjoint evidence for later policy decisions. Logging can pool it."""
         from collections import defaultdict
+
         from .feedback import summarize
 
         grouped = defaultdict(list)
@@ -131,6 +139,11 @@ class SpeculationController:
                     "graph_subranges",
                     "unprofitable_candidates",
                     "cached_round_shapes",
+                    "av_cap_blocked",
+                    "av_prefix_blocked",
+                    "av_shape_rows",
+                    "av_shape_samples",
+                    "av_shape_eligible_rows",
                 ):
                     metrics["speculation_optimizer/" + key] = sum(
                         r.get(key, 0) for r in updates.values()
@@ -184,7 +197,7 @@ class SpeculationController:
                 if len(updates) == 1:
                     item = next(iter(updates.values()))
                     for name in (
-                        "baseline_steps",
+                        "baseline_observations",
                         "baseline_model_pairs",
                         "fixed_max_supported",
                         "fixed_max_gain",

@@ -59,16 +59,23 @@ def worker_schedule(runner, action, version, rows, changes):
             or not callable(getattr(manager, "dispatch", None))
         ):
             return False
-        for b, k in changes:
+
+        def _covered(batch_size, spec_k):
             varlen = getattr(manager, "varlen_decode", False)
             desc = manager.dispatch(
-                num_reqs=b,
-                num_tokens=b * (k + 1),
-                uniform_token_count=None if varlen else k + 1,
+                num_reqs=batch_size,
+                num_tokens=batch_size * (spec_k + 1),
+                uniform_token_count=None if varlen else spec_k + 1,
                 num_active_loras=0,
-                max_query_len=k + 1,
+                max_query_len=spec_k + 1,
             )
-            if desc not in manager.graphs:
+            return desc in manager.graphs
+
+        for b, k in changes:
+            if _covered(b, k):
+                continue
+            old_k = next((rk for lo, hi, rk in rows if lo <= b <= hi), None)
+            if old_k is None or _covered(b, old_k):
                 return False
         return True
     if action == "verify":

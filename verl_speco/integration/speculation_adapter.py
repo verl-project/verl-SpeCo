@@ -57,22 +57,52 @@ class VLLMSpeculationAdapter:
         ]
 
     @staticmethod
-    def read_snapshots(refs, routes=None):
+    def _preview(value, limit=240):
+        text = repr(value)
+        return text if len(text) <= limit else text[: limit - 3] + "..."
+
+    @classmethod
+    def read_snapshots(cls, refs, routes=None):
         import ray
 
         replies = ray.get(refs, timeout=10)
-        if routes is not None:
-            for index, replica in enumerate(replies):
-                for worker in replica:
-                    for item in worker or ():
+        if not isinstance(replies, (list, tuple)):
+            raise TypeError(
+                "Expected list/tuple of replica replies from ray.get, got "
+                f"{type(replies).__name__}: {cls._preview(replies)}"
+            )
+        windows = []
+        for index, replica in enumerate(replies):
+            if not isinstance(replica, (list, tuple)):
+                raise TypeError(
+                    f"Expected worker reply list for replica {index}, got "
+                    f"{type(replica).__name__}: {cls._preview(replica)}"
+                )
+            for worker_index, worker in enumerate(replica):
+                if not worker:
+                    continue
+                if not isinstance(worker, (list, tuple)):
+                    raise TypeError(
+                        f"Expected snapshot list for replica {index} worker "
+                        f"{worker_index}, got {type(worker).__name__}: "
+                        f"{cls._preview(worker)}"
+                    )
+                for item_index, item in enumerate(worker):
+                    if (
+                        not isinstance(item, dict)
+                        or "worker" not in item
+                        or "sequence" not in item
+                        or "rows" not in item
+                    ):
+                        raise TypeError(
+                            f"Expected snapshot dict for replica {index} worker "
+                            f"{worker_index} item {item_index}, got "
+                            f"{type(item).__name__}: {cls._preview(item)}"
+                        )
+                    if routes is not None:
                         if routes.setdefault(item["worker"], index) != index:
                             raise ValueError(
                                 "Duplicate speculation worker across replicas"
                             )
-        return [
-            item
-            for replica in replies
-            for worker in replica
-            if worker
-            for item in worker
-        ]
+                    windows.append(item)
+        return windows

@@ -161,14 +161,12 @@ def test_deferred_measurements_require_identical_versions(changed):
     assert bool(c.publisher.trial) is not changed
 
 
-def test_trial_extension_backoff_and_probe_budget():
+def test_legacy_extension_and_candidate_backoff():
     c = controller(
         publication="online",
         trial_steps=1,
         max_trial_extension=1,
         cooldown_steps=0,
-        max_probes=1,
-        probe_window_steps=10,
     )
     schedule = [[1, 8, 7]]
     observe(c, window(row(price=1), schedule=schedule))
@@ -200,21 +198,10 @@ def test_trial_extension_backoff_and_probe_budget():
         == 1
     )
     observe(c, window(row(5, price=1), seq=5, schedule=schedule, versions=(5, 2, 2)))
-    assert (
-        c.publisher.advance(5, c.optimizer, applied)[
-            "speculation_optimizer/skip_reason/probe_budget"
-        ]
-        == 1
-    )
-    assert (
-        c.publisher.advance(11, c.optimizer, applied)[
-            "speculation_optimizer/trial_started"
-        ]
-        == 1
-    )
+    assert c.publisher.advance(5, c.optimizer, applied)["speculation_optimizer/trial_started"]
 
 
-def test_regression_throttles_probes_but_allows_measured_gain():
+def test_regression_backoff_allows_measured_gain():
     c = controller(publication="online", cooldown_steps=0)
     schedule = [[1, 8, 7]]
     observe(c, window(row(price=1), schedule=schedule))
@@ -235,12 +222,6 @@ def test_regression_throttles_probes_but_allows_measured_gain():
         == 1
     )
     observe(c, window(row(5, price=1), seq=3, schedule=schedule, versions=(1, 2, 2)))
-    assert (
-        c.publisher.advance(3, c.optimizer, applied)[
-            "speculation_optimizer/skip_reason/probe_budget"
-        ]
-        == 1
-    )
     observe(
         c, window(row(5, k=3, price=0.7), seq=4, schedule=schedule, versions=(1, 2, 2))
     )

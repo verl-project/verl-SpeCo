@@ -66,7 +66,7 @@ class ReplicaPublisher(OnlinePublisher):
         self.acknowledged_version = trial.version
         if rollback:
             self.trial = None
-            self.resume_step = step + self.cooldown + 1
+            self.resume_step = step + (0 if trial.evidence else self.cooldown) + 1
             return {**self._decision("rolled_back", trial), **diagnostics}
         trial.started = step
         self.trial = trial
@@ -76,6 +76,9 @@ class ReplicaPublisher(OnlinePublisher):
         step = self.last_step or 0
         if self.pending:
             self.poll(step, closing=True)
+        if self.trial and self.trial.evidence and not self.trial.rollback:
+            self.monitors.clear()
+            self.trial = None
         if self.trial:
             trial = self.trial
             if not trial.rollback:
@@ -83,8 +86,10 @@ class ReplicaPublisher(OnlinePublisher):
             trial.rollback = True
             self._commit(server, trial, True)
             self.poll(step, closing=True)
-            if self.trial:
+            if self.trial is trial:
                 raise PublicationError("Unconfirmed async trial could not be restored")
+            self.monitors.clear()
+            self.trial = None
 
 
 class AsyncPublication:
@@ -132,7 +137,11 @@ class AsyncPublication:
                 remaining = last - step if isinstance(last, int) and last > 0 else None
                 final = remaining is not None and (
                     remaining <= 0
-                    or (not pub.trial and remaining < self.options.trial_steps + 1)
+                    or (
+                        not self.options.adaptive_intervals
+                        and not pub.trial
+                        and remaining < self.options.trial_steps + 1
+                    )
                 )
                 result = pub.advance(
                     step,
@@ -166,7 +175,7 @@ class AsyncPublication:
         for server, pub in self.replicas.values():
             try:
                 pub.close(server)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - settle every replica before raising
                 errors.append(exc)
         if errors:
             raise PublicationError(

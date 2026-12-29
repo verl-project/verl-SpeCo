@@ -1,12 +1,12 @@
 # Copyright 2026 Bytedance Ltd. and/or its affiliates
 # Licensed under the Apache License, Version 2.0
-"""Trial one K interval at a time. No serialization or engine dependencies."""
+"""Publish atomic K schedules and monitor disjoint BS intervals independently."""
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
+from .optimizer.buckets import bucket, probe_signal
 from .optimizer.cost import evaluate
-
 from .optimizer.decision import cost
 from .optimizer.matrix import compress, expand
 
@@ -36,6 +36,7 @@ class Trial:
     control_stats: dict = field(default_factory=dict)
     diagnostics: dict = field(default_factory=dict)
     evidence: object = None
+    confirmed: bool = False
 
 
 class PublicationError(RuntimeError):
@@ -51,8 +52,7 @@ class OnlinePublisher:
         self.switch_ms = 0.0
         self.last_step = None
         self.failures = {}
-        self.probes = []
-        self.probe_penalty_until = 0
+        self.monitors = []
         self.deferred = None
 
     def _record_outcome(self, status, trial, old_k):
@@ -62,36 +62,62 @@ class OnlinePublisher:
             pair = (trial.batch, trial.evidence.end, old_k, trial.k)
             monitor = trial.evidence.monitor
             if status == "trial_started":
-                monitor.started(pair)
+                # The applied schedule is the next baseline immediately.
+                monitor.started(pair, continuous=True)
+                for interval in trial.evidence.intervals:
+                    monitor.attempts[interval] = monitor.tick
+                    lo, hi, _, _ = interval
+                    region = [
+                        (b, p)
+                        for b, p in trial.evidence.reference.items()
+                        if lo <= b <= hi
+                    ]
+                    if trial.probe and region:
+                        monitor.probe_signals[interval] = probe_signal(
+                            region, trial.time_share
+                        )
             elif status in ("confirmed", "rolled_back"):
                 monitor.finish(pair, trial.gain, status == "confirmed")
-                if self.cooldown < self.options.cooldown_steps:
-                    monitor.due = min(monitor.due, monitor.tick + self.cooldown + 1)
+                scope = bucket(trial.batch)
+                if status == "confirmed":
+                    monitor.backoffs.pop(scope, None)
+                    monitor.backoffs.pop(0, None)
+                elif trial.reason in (
+                    "performance_regression",
+                    "gen_regression",
+                    "gen_time_regression",
+                    "step_time_regression",
+                    "tail_regression",
+                ):
+                    if trial.reason in (
+                        "gen_regression",
+                        "gen_time_regression",
+                        "step_time_regression",
+                    ):
+                        scope = 0
+                    evidence = trial.evidence
+                    # Gen is included in Step. Never charge both for the same loss.
+                    loss = max(0.0, -evidence.execution_net_ms)
+                    if scope == 0:
+                        for name, baseline in (
+                            ("gen_time", evidence.gen_s),
+                            ("step_time", evidence.step_s),
+                        ):
+                            if baseline:
+                                # The window triggering a safety veto is not a valid vote.
+                                change = sum(
+                                    evidence.valid.get(name, ())
+                                ) + evidence.safety.get(name, 0)
+                                loss = max(loss, change * baseline * 1000)
+                    loss += evidence.overhead_ms + self.switch_ms
+                    delay = monitor.record_failure(scope, self.cooldown, loss)
+                    trial.diagnostics["probe_backoff_steps"] = delay
+                    trial.diagnostics["probe_loss_ms"] = loss
         if status == "trial_started":
             self.deferred = None
-            if trial.probe:
-                self.probes.append(self.last_step)
         elif status == "confirmed":
             self.failures.pop(key, None)
-            self.probe_penalty_until = 0
-        elif status == "rolled_back":
-            if trial.probe and trial.reason in (
-                "performance_regression",
-                "gen_regression",
-                "tail_regression",
-                "step_time_regression",
-                "gen_time_regression",
-            ):
-                self.probe_penalty_until = (
-                    self.last_step + self.options.probe_window_steps
-                )
-            if trial.evidence and trial.reason in (
-                "missing_control",
-                "unstable_controls",
-                "insufficient_samples",
-                "missing_feedback",
-            ):
-                return
+        elif status == "rolled_back" and not trial.evidence:
             count = min(4, self.failures.get(key, (0, 0))[0] + 1)
             severity = {
                 "performance_regression": 2,
@@ -148,22 +174,125 @@ class OnlinePublisher:
             for key, value in {status: 1, **values}.items()
         }
 
+    def _applied(self, trial, rollback):
+        """Rebase independent monitors only after the serving engine acknowledges."""
+        schedule = trial.old if rollback else trial.new
+        changed = trial.evidence.intervals
+        active = []
+        for old in self.monitors:
+            if old is trial or any(
+                lo <= old.evidence.end and hi >= old.batch for lo, hi, _, _ in changed
+            ):
+                continue
+            # Restore only this monitor's slice, preserving all later changes.
+            values = expand(schedule[-1][1], max(k for _, _, k in schedule), schedule)
+            lo, hi, prior, _ = old.evidence.intervals[0]
+            values[lo - 1 : hi] = [prior] * (hi - lo + 1)
+            old.old, old.new, old.version = compress(values), schedule, trial.version
+            for start, end, _, _ in changed:
+                old.evidence.excluded.update(range(start, end + 1))
+            active.append(old)
+        if not rollback:
+            for interval in changed:
+                lo, hi, prior, width = interval
+                evidence = replace(
+                    trial.evidence,
+                    end=hi,
+                    intervals=(interval,),
+                    excluded=set(),
+                    overhead_ms=trial.evidence.overhead_ms / len(changed),
+                    valid={},
+                    safety={},
+                    gains=[],
+                    net_windows=[],
+                )
+                for other in active:
+                    evidence.excluded.update(range(other.batch, other.evidence.end + 1))
+                for start, end, _, _ in changed:
+                    if start != lo:
+                        evidence.excluded.update(range(start, end + 1))
+                group = [
+                    point for b, point in evidence.reference.items() if lo <= b <= hi
+                ]
+                ms = sum(point["ms"] for point in group)
+                total = sum(
+                    point["ms"]
+                    for b, point in evidence.reference.items()
+                    if any(a <= b <= z for a, z, _, _ in changed)
+                )
+                values = expand(
+                    schedule[-1][1], max(k for _, _, k in schedule), schedule
+                )
+                values[lo - 1 : hi] = [prior] * (hi - lo + 1)
+                active.append(
+                    replace(
+                        trial,
+                        old=compress(values),
+                        batch=lo,
+                        k=width,
+                        evidence=evidence,
+                        diagnostics={},
+                        time_share=trial.time_share * ms / total,
+                        baseline=ms
+                        / sum(point["ms"] / point["cost"] for point in group),
+                    )
+                )
+        self.monitors = active
+        self.trial = active[-1] if active else None
+
+    def _eligible(self, change, points):
+        # Other monitored regions cannot act as unchanged controls.
+        occupied = set(range(change["batch_size"], change["end"] + 1))
+        for monitor in self.monitors:
+            if (
+                change["batch_size"] > monitor.evidence.end
+                or change["end"] < monitor.batch
+            ):
+                occupied.update(range(monitor.batch, monitor.evidence.end + 1))
+                continue
+            # A replacement must cover the monitored slice so its untouched
+            # portion does not lose rollback coverage.
+            if (
+                change["batch_size"] > monitor.batch
+                or change["end"] < monitor.evidence.end
+            ):
+                return False
+            gain = monitor.diagnostics.get("window_local_gain")
+            if gain is None or gain <= -self.options.max_regression:
+                return False
+            if (
+                monitor.probe
+                and change["reason"] != "measured"
+                and len(monitor.evidence.gains) < 2
+            ):
+                return False
+        controls = [p for b, p in points.items() if b not in occupied]
+        return (
+            len(controls) >= 2
+            and sum(p["rounds"] for p in controls) >= self.options.min_timed_rounds
+        )
+
     def _decision(self, status, trial):
         old_k = next(k for lo, hi, k in trial.old if lo <= trial.batch <= hi)
         self._record_outcome(status, trial, old_k)
-        values = dict(
-            time_share=trial.time_share,
-            is_probe=int(trial.probe),
-            batch_size=trial.batch,
-            old_k=old_k,
-            trial_k=trial.k,
-            policy_version=trial.version,
-            baseline_ms_per_token=trial.baseline,
-        )
+        if trial.evidence and status in ("trial_started", "rolled_back"):
+            self._applied(trial, status == "rolled_back")
+        values = {
+            "time_share": trial.time_share,
+            "is_probe": int(trial.probe),
+            "batch_size": trial.batch,
+            "old_k": old_k,
+            "trial_k": trial.k,
+            "policy_version": trial.version,
+            "baseline_ms_per_token": trial.baseline,
+        }
         if trial.evidence:
             if trial.evidence.projected_net_s is not None:
                 values["projected_remaining_net_s"] = trial.evidence.projected_net_s
-            values["effective_cooldown_steps"] = self.cooldown
+            values["effective_cooldown_steps"] = 0
+            if status == "observing" and trial.reason:
+                values["monitor_reason/" + trial.reason] = 1
+            values["changed_intervals"] = len(trial.evidence.intervals) or 1
             values.update(
                 target_bs_min=trial.batch,
                 target_bs_max=trial.evidence.end,
@@ -186,7 +315,8 @@ class OnlinePublisher:
             values["rollback_reason/" + trial.reason] = 1
         elif status == "trial_extended":
             values["extension_reason/" + trial.reason] = 1
-        logger.info(
+        emit = logger.info if status == "observing" else logger.warning
+        emit(
             "[SpeculationPublisher] step=%s decision=%s reason=%s baseline=%s trial=%s",
             self.last_step,
             status,
@@ -199,13 +329,13 @@ class OnlinePublisher:
     @staticmethod
     def _request(trial, rollback):
         current, target = (trial.new, trial.old) if rollback else (trial.old, trial.new)
-        return dict(
-            worker=trial.worker,
-            version=trial.version,
-            current=current,
-            target=target,
-            rollback=rollback,
-        )
+        return {
+            "worker": trial.worker,
+            "version": trial.version,
+            "current": current,
+            "target": target,
+            "rollback": rollback,
+        }
 
     def _commit(self, apply, trial, rollback):
         request = self._request(trial, rollback)
@@ -292,12 +422,53 @@ class OnlinePublisher:
                 self.cooldown = min(
                     self.options.cooldown_steps, self.options.short_cooldown_steps
                 )
-            if step >= total_steps or (
-                not self.trial and remaining < self.options.trial_steps
+            final = final or remaining <= 0
+        observed = {}
+        if self.trial and not self.monitors:
+            return self._check_trial(
+                step, optimizer, apply, fresh and not missed_windows, final
+            )
+        if self.monitors:
+            previous = self.trial
+            observed_version = previous.version
+            # Service pending restores before accepting another transaction.
+            ordered = sorted(
+                enumerate(self.monitors),
+                key=lambda item: (not item[1].rollback, -item[0]),
+            )
+            for _, monitor in ordered:
+                self.trial = monitor
+                result = self._check_trial(
+                    step, optimizer, apply, fresh and not missed_windows, final
+                )
+                if monitor.rollback:
+                    return result
+                if monitor is previous:
+                    observed = result
+            self.monitors = [
+                m
+                for m in self.monitors
+                if not final and m.evidence.seen < max(2, self.options.history_windows)
+            ]
+            self.trial = self.monitors[-1] if self.monitors else None
+            if final or not fresh or missed_windows:
+                return observed
+            if any(
+                v >= self.options.max_regression
+                for m in self.monitors
+                for v in m.evidence.safety.values()
             ):
-                final = True
-        if self.trial:
-            return self._check_trial(step, optimizer, apply, fresh, final)
+                return observed
+        result = self._publish(
+            step, optimizer, apply, fresh, final, missed_windows, remaining
+        )
+        if observed and "speculation_optimizer/trial_started" in result:
+            # Attribute the completed window to its serving policy even if
+            # this step has already published a newer one.
+            observed["speculation_optimizer/observed_policy_version"] = observed_version
+        return {**observed, **result}
+
+    def _publish(self, step, optimizer, apply, fresh, final, missed_windows, remaining):
         if missed_windows:
             self.deferred = None
             return self._skip("missed_windows")
@@ -336,6 +507,16 @@ class OnlinePublisher:
             return self._skip(report.get("reason", "no_candidate"))
         prices = {} if self.options.adaptive_intervals else self._prices(history)
         changes = self._ranked(step, worker, history, report, prices)
+        if self.options.adaptive_intervals and self.monitors and changes:
+            changes = [c for c in changes if self._eligible(c, history.baseline_points)]
+            if not changes:
+                changes = [
+                    c
+                    for c in getattr(history, "alternatives", ())
+                    if self._eligible(c, history.baseline_points)
+                ]
+            if not changes:
+                return self._skip("interval_evidence")
         if not changes:
             if report.get("unstable_buckets") and not report.get(
                 "supported_batch_sizes"
@@ -344,17 +525,35 @@ class OnlinePublisher:
             return self._skip(
                 "graph_unavailable" if report.get("graph_filtered") else "no_candidate"
             )
-        self.probes = [
-            s for s in self.probes if step - s < self.options.probe_window_steps
-        ]
         self.failures = {
-            key: value
-            for key, value in self.failures.items()
-            if step < value[1] + self.options.probe_window_steps
+            k: v
+            for k, v in self.failures.items()
+            if step < v[1] + self.options.history_windows
         }
-        budget = self.options.max_probes
-        if step < self.probe_penalty_until:
-            budget = max(1, budget // 2)
+        if self.options.adaptive_intervals:
+            measured = [
+                c
+                for c in changes
+                if c["reason"] == "measured"
+                and step
+                >= self.failures.get(
+                    (worker, c["batch_size"], c["current_k"], c["k"], av), (0, 0)
+                )[1]
+                and c["predicted_global_gain"] * history.duration_ms
+                > self.switch_ms + history.monitor_ms
+            ]
+            if changes[0]["reason"] == "measured":
+                if not measured:
+                    return self._skip("switch_cost_or_backoff")
+                changes = [
+                    dict(
+                        measured[0],
+                        time_share=sum(c["time_share"] for c in measured),
+                        predicted_global_gain=sum(
+                            c["predicted_global_gain"] for c in measured
+                        ),
+                    )
+                ]
         reason = "probes_disabled"
         for change in changes:
             probe = change["reason"] != "measured"
@@ -363,18 +562,26 @@ class OnlinePublisher:
             if step < self.failures.get(key, (0, 0))[1]:
                 reason = "candidate_backoff"
                 continue
-            if probe and not self.options.allow_probes:
+            if probe and remaining is not None and remaining < 2:
+                reason = "insufficient_remaining_steps"
                 continue
-            if probe and len(self.probes) >= budget:
-                reason = "probe_budget"
+            if probe and not self.options.allow_probes:
                 continue
             evidence = None
             baseline = prices.get((b, change["current_k"]))
             if self.options.adaptive_intervals:
-                from .optimizer.trial import Evidence
+                from .optimizer.monitor import Evidence
 
                 end = change["end"]
                 projected_net_s = None
+                intervals = tuple(
+                    (c["batch_size"], c["end"], c["current_k"], c["k"])
+                    for c in (measured if not probe else [change])
+                )
+                # The engine-wide loss is shared by all intervals in this RPC.
+                debt = history.workload.exploration_loss(
+                    {bucket(lo) for lo, _, _, _ in intervals}
+                )
                 if remaining is not None and (
                     change.get("predicted_global_gain") is not None
                     or change.get("probe_gain_prior") is not None
@@ -382,11 +589,11 @@ class OnlinePublisher:
                     predicted = change.get("predicted_global_gain")
                     if predicted is None:
                         predicted = change["probe_gain_prior"]
-                    # Reserve a switch back and a trial-sized loss at the veto
-                    # threshold. Unpriced probes do not count as measured gains.
+                    # Reserve a switch back and the two-window safety veto.
+                    # Measured switches need no exploration allowance.
                     duration = history.duration_ms
                     risk = (
-                        self.options.trial_steps
+                        (2 if probe else 0)
                         * self.options.max_regression
                         * change["time_share"]
                         * duration
@@ -395,9 +602,22 @@ class OnlinePublisher:
                         remaining * (predicted * duration - history.monitor_ms)
                         - 2 * self.switch_ms
                         - risk
+                        - debt
                     ) / 1000
                     if projected_net_s <= 0:
                         reason = "insufficient_payback"
+                        continue
+                elif remaining is not None and debt > 0:
+                    # Unpriced probes have no reliable return estimate. Bound
+                    # their accumulated loss by one trial's regression allowance.
+                    allowance = (
+                        2
+                        * self.options.max_regression
+                        * change["time_share"]
+                        * history.duration_ms
+                    )
+                    if debt >= allowance:
+                        reason = "exploration_budget"
                         continue
                 evidence = Evidence(
                     history.baseline_points,
@@ -409,8 +629,13 @@ class OnlinePublisher:
                     gen_s=history.baseline_gen_s,
                     step_s=history.baseline_step_s,
                     projected_net_s=projected_net_s,
+                    intervals=intervals,
                 )
-                group = [p for j, p in evidence.reference.items() if b <= j <= end]
+                group = [
+                    p
+                    for j, p in evidence.reference.items()
+                    if any(lo <= j <= hi for lo, hi, _, _ in intervals)
+                ]
                 baseline = sum(p["ms"] for p in group) / sum(
                     p["ms"] / p["cost"] for p in group
                 )
@@ -420,7 +645,10 @@ class OnlinePublisher:
                 continue
             values = expand(capacity, maximum, schedule)
             end = change.get("end", b)
-            values[b - 1 : end] = [k] * (end - b + 1)
+            for lo, hi, _, width in (
+                evidence.intervals if evidence else [(b, end, None, k)]
+            ):
+                values[lo - 1 : hi] = [width] * (hi - lo + 1)
             assessments = {} if evidence else self._assessments(history)
             trial = Trial(
                 worker,
@@ -519,12 +747,18 @@ class OnlinePublisher:
                 if gain <= -self.options.max_regression:
                     t.reason = "performance_regression"
                     t.rollback = True
-        if t.evidence:
-            deadline = step - t.started >= max(
-                12, 3 * (self.options.trial_steps + self.options.max_trial_extension)
-            )
-            final = final or deadline
-            expired = final or t.evidence.seen >= self.options.trial_steps
+        if t.evidence and not t.rollback:
+            # Confirmation is telemetry only. Uncertain returns keep serving;
+            # the next candidate is evaluated independently on every snapshot.
+            status = "observing"
+            if (
+                not t.confirmed
+                and gain is not None
+                and gain >= self.options.min_improvement
+            ):
+                t.confirmed = True
+                status = "confirmed"
+            return self._decision(status, t)
         if (
             expired
             and not t.rollback
@@ -551,7 +785,7 @@ class OnlinePublisher:
                     )
                 )
             )
-            and (t.evidence.seen if t.evidence else step - t.started)
+            and step - t.started
             < self.options.trial_steps + self.options.max_trial_extension
         ):
             return self._decision("trial_extended", t)
@@ -561,6 +795,6 @@ class OnlinePublisher:
             if status != "applied":
                 return self._decision("rollback_pending", t)
             self.trial = None
-            self.resume_step = step + self.cooldown + 1
+            self.resume_step = step + (0 if t.evidence else self.cooldown) + 1
             return self._decision("rolled_back", t)
         return self._decision("observing", t)

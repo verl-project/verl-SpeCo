@@ -96,7 +96,7 @@ class VerificationMetrics:
         verified = starts[: active + 1].diff().long().index_select(0, ids) - base_gpu
         if timed and self.capture_shapes:
             # Device scalar only. Transfer together at the reporting boundary.
-            self.positions.append((key, starts[active] - starts[0]))
+            self.positions.append((key, (starts[active] - starts[0]).clone()))
         accepted = (counts.index_select(0, ids) - 1).clamp_min(0)
         counters[3].add_(((draft == limit) & (verified == limit)).sum())
         if width not in detail[6]:
@@ -327,6 +327,10 @@ def install_verification_metrics(
                     is not None,
                 )
             batch = args[1] if len(args) > 1 else kwargs["input_batch"]
+            # AV can be initialized after the metrics object is constructed.
+            metrics.capture_shapes = (
+                getattr(self, "adaptive_verification", None) is not None
+            )
             versions = (
                 getattr(self, "_speco_actor_sync_version", 0),
                 getattr(self, "_speco_online_draft_revision", 0),

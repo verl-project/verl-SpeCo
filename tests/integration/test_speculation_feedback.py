@@ -236,3 +236,15 @@ def test_av_device_positions_match_timed_round():
     key=stats.record(item,torch.tensor([4,1]),caps={"a":4,"b":4},timed=True)
     stats.timings.append((key,NS(elapsed_time=lambda end:2.5),NS(synchronize=lambda:None)))
     assert stats.snapshots()[0]["rows"][0]["shape_times"]=={"6":[2.5,1]}
+
+
+def test_av_sampled_position_survives_buffer_reuse():
+    stats = worker()
+    item = batch()
+    item.req_ids = ["a", "b"]
+    item.num_draft_tokens_per_req = np.array([4, 4])
+    item.num_scheduled_tokens = np.array([5, 5])
+    key = stats.record(item, torch.tensor([4, 1]), caps={"a": 4, "b": 4}, timed=True)
+    item.query_start_loc[2] = 9
+    stats.timings.append((key, NS(elapsed_time=lambda end: 2.5), NS(synchronize=lambda: None)))
+    assert stats.snapshots()[0]["rows"][0]["shape_times"] == {"6": [2.5, 1]}

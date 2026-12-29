@@ -20,6 +20,18 @@ class ScheduleOptimizer:
     def observe(self, windows):
         changed = set()
         self.recommendations = {}
+        runtime_windows = [w for w in windows if w.get("runtime")]
+        single_worker = len({w["worker"] for w in runtime_windows}) == 1
+        total_steps = (
+            sum(
+                r.get("counts", {}).get("steps", 0)
+                for w in runtime_windows
+                for r in w.get("rows", ())
+            )
+            if single_worker
+            else 0
+        )
+        last_window = runtime_windows[-1] if single_worker else None
         for window in windows:
             worker = window["worker"]
             if not window.get("runtime"):
@@ -34,10 +46,20 @@ class ScheduleOptimizer:
             history.append(window)
             history.sample_interval = self.sample_interval
             history.require_timings = self.require_timings
-            history.step_s = self.step_s if len(windows) == 1 else None
-            history.gen_s = self.gen_s if len(windows) == 1 else None
-            history.gen_unit = self.gen_unit if len(windows) == 1 else None
-            history.tail_s = self.tail_s if len(windows) == 1 else None
+            window_steps = (
+                sum(r.get("counts", {}).get("steps", 0) for r in window.get("rows", ()))
+                if single_worker
+                else 0
+            )
+            use_step_timings = len(runtime_windows) == 1 or (
+                window is last_window
+                and total_steps > 0
+                and window_steps >= 0.9 * total_steps
+            )
+            history.step_s = self.step_s if use_step_timings else None
+            history.gen_s = self.gen_s if use_step_timings else None
+            history.gen_unit = self.gen_unit if use_step_timings else None
+            history.tail_s = self.tail_s if use_step_timings else None
             diag = window.get("diagnostics", {})
             history.monitor_ms = sum(
                 diag.get(key, 0) for key in ("snapshot_ms", "gpu_query_ms")
@@ -53,25 +75,26 @@ class ScheduleOptimizer:
     def _recommend(self, history):
         versions, av, capacity, maximum, schedule = history.signature
         baseline = expand(capacity, maximum, schedule)
-        candidate = baseline.copy()
-        measured = baseline.copy()
+        current = compress(baseline)
         mode = "av_guided" if av else "empirical"
-        report = dict(
-            mode=mode,
-            versions=versions,
-            sequence=history.sequence,
-            current=compress(baseline),
-            candidate=compress(baseline),
-            recommended=compress(baseline),
-            decision="hold",
-            changes=[],
-        )
+        report = {
+            "mode": mode,
+            "versions": versions,
+            "sequence": history.sequence,
+            "current": current,
+            "candidate": [row.copy() for row in current],
+            "recommended": [row.copy() for row in current],
+            "decision": "hold",
+            "changes": [],
+        }
         if self.options.mode not in ("auto", mode):
             return dict(report, reason="runtime_mode_mismatch")
         if self.options.adaptive_intervals:
             from .buckets import plan
 
             return plan(history, baseline, report, self.options)
+        candidate = baseline.copy()
+        measured = baseline.copy()
         evidence = history.evidence(self.options)
         assessments = [
             s["assessment"]

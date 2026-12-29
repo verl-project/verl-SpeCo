@@ -19,6 +19,22 @@ from verl_speco.speculation.publication import PublicationError
 logger = logging.getLogger(__name__)
 
 
+def _ensure_visible_warning_logger(target: logging.Logger) -> None:
+    """Keep feedback warnings visible even if parent loggers are suppressed."""
+    level = target.level
+    target.disabled = False
+    target.setLevel(level if 0 < level < logging.WARNING else logging.WARNING)
+    if not any(
+        getattr(handler, "_speco_feedback_handler", False)
+        for handler in target.handlers
+    ):
+        handler = logging.StreamHandler()
+        handler._speco_feedback_handler = True  # type: ignore[attr-defined]
+        handler.setFormatter(logging.Formatter("%(levelname)s:%(asctime)s:%(message)s"))
+        target.addHandler(handler)
+    target.propagate = False
+
+
 def _write_recommendations(directory, step, reports):
     """Atomically replace the trainer's latest read-only recommendation."""
     path = Path(directory) / "speculation_recommendations.json"
@@ -67,6 +83,12 @@ def collect_feedback(
                 return {}
             controller = trainer._speco_speculation_controller = SpeculationController(
                 options
+            )
+            _ensure_visible_warning_logger(
+                logging.getLogger("verl_speco.speculation.controller")
+            )
+            _ensure_visible_warning_logger(
+                logging.getLogger("verl_speco.speculation.publication")
             )
         if getattr(trainer, "_speco_feedback_step", None) == step:
             return {}
@@ -144,6 +166,7 @@ def collect_feedback(
         except PublicationError:
             raise
         except Exception:
+            _ensure_visible_warning_logger(logger)
             if asynchronous:
                 routes.clear()
                 trainer._speco_pending_feedback = None
@@ -162,7 +185,7 @@ def collect_feedback(
                 )
                 return {"speculation_optimizer/skip_reason/snapshot_error": 1}
             logger.warning(
-                "Trial feedback missing; checking rollback deadline", exc_info=True
+                "Missing K feedback; checking publication state", exc_info=True
             )
             windows = []
         warmup = (
@@ -207,6 +230,7 @@ def collect_feedback(
                         directory, source_step, controller.optimizer.recommendations
                     )
                 except (OSError, TypeError, ValueError):
+                    _ensure_visible_warning_logger(logger)
                     logger.warning(
                         "Unable to write K recommendation report", exc_info=True
                     )
@@ -244,7 +268,8 @@ def collect_feedback(
                         and (
                             remaining <= 0
                             or (
-                                not controller.publisher.trial
+                                not controller.config.optimizer.adaptive_intervals
+                                and not controller.publisher.trial
                                 and remaining < controller.config.optimizer.trial_steps
                             )
                         ),
@@ -288,5 +313,10 @@ def collect_feedback(
     except PublicationError:
         raise
     except Exception:
-        logger.warning("Could not collect speculation feedback", exc_info=True)
+        _ensure_visible_warning_logger(logger)
+        logger.warning(
+            "[SpeculationFeedback] step=%s failed to collect speculation feedback",
+            step,
+            exc_info=True,
+        )
         return {}
