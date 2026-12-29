@@ -786,7 +786,7 @@ def test_r8c_resume_shared_defaults(tmp_path, algorithm):
     save_standalone_resume(
         checkpoint, [0], optimizer_step=1, input_path=source, training_plan=saved
     )
-    assert _load_resume_across_ranks(checkpoint, source, 1, plan(new), 1)[0] == {0}
+    assert _load_resume_across_ranks(checkpoint, source, plan(new), 1)[0] == {0}
     meta = dict(training_plan=saved, optimizer_step=1)
     for key, value in [
         ("lr", 0.01),
@@ -796,10 +796,10 @@ def test_r8c_resume_shared_defaults(tmp_path, algorithm):
         ("dflash2_selector_loss_type", "tv"),
     ]:
         with pytest.raises(ValueError, match="training plan changed"):
-            _validate_resume_training_plan(meta, 1, plan({**new, key: value}))
+            _validate_resume_training_plan(meta, plan({**new, key: value}))
     saved["recipe"]["sha256"] = "0" * 64
     with pytest.raises(ValueError, match="training plan changed"):
-        _validate_resume_training_plan(meta, 1, plan(new))
+        _validate_resume_training_plan(meta, plan(new))
 
 
 @pytest.mark.parametrize(

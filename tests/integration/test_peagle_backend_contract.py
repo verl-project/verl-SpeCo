@@ -172,7 +172,7 @@ def test_peagle_oov_labels_are_counted_as_misses(monkeypatch) -> None:
         1, kwargs["sampled_input_ids"].shape[1], config.hidden_size
     )
 
-    def fake_compute_logits(hidden):
+    def fake_compute_logits(hidden, *, hidden_is_post_norm=False):
         logits = torch.zeros(1, hidden.shape[1], config.draft_vocab_size)
         logits[..., 0] = 10.0
         return logits
@@ -370,6 +370,7 @@ def test_peagle_target_config_attention_backend_is_overridden() -> None:
     cfg_dict = base_config.to_dict()
     cfg_dict["attention_backend"] = "flex_attention"
     cfg_dict["parallel_drafting"] = False
+    cfg_dict["norm_output"] = True
     target_config = transformers.LlamaConfig.from_dict(cfg_dict)
     assert target_config.to_dict()["attention_backend"] == "flex_attention"
     assert target_config.to_dict()["parallel_drafting"] is False
@@ -377,6 +378,103 @@ def test_peagle_target_config_attention_backend_is_overridden() -> None:
     draft_config = backend._build_draft_config(None, target_config)
     assert draft_config.attention_backend == "sdpa"
     assert draft_config.parallel_drafting is True
+    assert draft_config.norm_output is False
+    backend.config.rollout.drafter.training.peagle_norm_output = True
+    assert backend._build_draft_config(None, target_config).norm_output is True
+
+
+@pytest.mark.parametrize("override", [None, False, True])
+def test_peagle_checkpoint_norm_policy(tmp_path, monkeypatch, override) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from safetensors.torch import save_file
+    from verl_speco.models.peagle import LlamaForCausalLMPeagle, PeagleConfig
+
+    config = _tiny_peagle_config()
+    config.norm_output = True
+    source = LlamaForCausalLMPeagle(config)
+    with torch.no_grad():
+        source.norm.weight.fill_(1.5)
+    source.save_pretrained(tmp_path)
+    backend, _ = _peagle_backend_and_target()
+    monkeypatch.setattr("verl_speco.backends.peagle_trainer_backend.device_name", "cpu")
+
+    target = tmp_path / "target"
+    target.mkdir()
+    embed, head = torch.randn(32, 8), torch.randn(32, 8)
+    save_file({"model.embed_tokens.weight": embed, "lm_head.weight": head}, str(target / "model.safetensors"))
+    backend.config.model.path = str(target)
+    backend.config.rollout.drafter.model_path = str(tmp_path)
+    training = backend.config.rollout.drafter.training
+    training.peagle_norm_output = "false"
+    with pytest.raises(ValueError, match="peagle_norm_output"):
+        backend.build_model()
+    training.peagle_norm_output = override
+    if override is False:
+        with pytest.raises(ValueError, match="peagle_norm_output"):
+            backend.build_model()
+        training.mode = " Offline "
+    model, exported = backend.build_model()
+    draft = model.draft_model
+    torch.testing.assert_close(draft.embed_tokens.weight, embed)
+    torch.testing.assert_close(backend.target_model.fc.weight, head)
+    torch.testing.assert_close(draft.norm.weight, source.norm.weight)
+    assert draft.config.norm_output is exported.norm_output is (override is not False)
+    draft.save_pretrained(tmp_path / "export")
+    assert PeagleConfig.from_pretrained(tmp_path / "export").norm_output is exported.norm_output
+
+
+def test_peagle_output_norm_moves_without_changing_predictions():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.models.peagle import LlamaForCausalLMPeagle
+
+    config = _tiny_peagle_config()
+    config.attention_backend = "sdpa"
+    model = LlamaForCausalLMPeagle(config).eval()
+    pos = torch.arange(4)
+    mask = model.build_peagle_block_mask(pos, torch.zeros_like(pos), torch.tensor([4]), 4)
+    args = (pos.unsqueeze(0), torch.randn(1, 4, config.hidden_size), pos.unsqueeze(0), mask)
+    with torch.no_grad():
+        model.norm.weight.fill_(1.5)
+        pre = model.forward_peagle(*args)
+        expected = model.compute_logits(pre)
+        model.config.norm_output = True
+        post = model.forward_peagle(*args)
+        torch.testing.assert_close(post, model.norm(pre))
+        torch.testing.assert_close(model.compute_logits(pre), expected)
+        torch.testing.assert_close(model.compute_logits(post, hidden_is_post_norm=True), expected)
+
+
+@pytest.mark.parametrize("attention", ["eager", "sdpa", "flex_attention"])
+def test_peagle_norm_output_gradients(attention):
+    torch = pytest.importorskip("torch")
+    from verl_speco.models.peagle import LlamaForCausalLMPeagle
+
+    device = "cuda" if attention == "flex_attention" else "cpu"
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("P-EAGLE flex attention requires CUDA")
+    config = _tiny_peagle_config()
+    config.attention_backend = attention
+    model = LlamaForCausalLMPeagle(config).to(device)
+    with torch.no_grad():
+        model.norm.weight.fill_(1.5)
+    pos = torch.arange(4, device=device)
+    mask = model.build_peagle_block_mask(pos, torch.zeros_like(pos), torch.tensor([4], device=device), 4)
+    hidden = torch.randn(1, 4, config.hidden_size, device=device)
+
+    def run(post):
+        model.zero_grad(set_to_none=True)
+        model.config.norm_output = post
+        x = hidden.clone().requires_grad_()
+        state = model.forward_peagle(pos[None], x, pos[None], mask)
+        logits = model.compute_logits(state, hidden_is_post_norm=post)
+        logits.square().mean().backward()
+        grads = {k: p.grad.clone() for k, p in model.named_parameters() if p.grad is not None}
+        assert "norm.weight" in grads
+        return logits.detach(), x.grad, grads
+
+    torch.testing.assert_close(run(False), run(True))
 
 
 def test_peagle_model_modules() -> None:
@@ -656,13 +754,13 @@ def test_peagle_compute_loss_calls_the_module_forward() -> None:
     assert float(out["accuracy"]) == pytest.approx(0.75)
 
 
-def _peagle_training_model_and_batch(batch_size: int, seq_len: int, seq_lengths):
+def _peagle_training_model_and_batch(batch_size: int, seq_len: int, seq_lengths, config=None):
     import torch
 
     from verl_speco.backends.peagle_trainer_backend import PEagleTrainingModel
     from verl_speco.models.peagle import LlamaForCausalLMPeagle
 
-    config = _tiny_peagle_config()
+    config = config or _tiny_peagle_config()
     model = PEagleTrainingModel(
         LlamaForCausalLMPeagle(config), num_depths=2, down_sample_ratio=0.5
     )
@@ -675,6 +773,59 @@ def _peagle_training_model_and_batch(batch_size: int, seq_len: int, seq_lengths)
         seq_lengths=seq_lengths,
     )
     return model, kwargs
+
+
+@pytest.mark.parametrize("post", [False, True])
+def test_peagle_masked_rows_do_not_pollute_gradients(post):
+    torch = pytest.importorskip("torch")
+    backend, target = _peagle_backend_and_target()
+    backend.config.rollout.drafter.training.update(mode="online", peagle_norm_output=post)
+    config = backend._build_draft_config(None, target)
+    assert config.norm_output is post
+    model, batch = _peagle_training_model_and_batch(1, 6, None, config)
+    batch["attention_mask"][:, 4:] = 0
+    batch["loss_mask"][:, 4:] = 0
+    batch["aux_hidden"][:, :4].normal_()
+    batch["target_logits"][:, :4].normal_()
+
+    def run():
+        torch.manual_seed(42)
+        model.zero_grad(set_to_none=True)
+        loss, count, _ = model(**batch)
+        assert count > 0
+        loss.backward()
+        return loss.detach(), {n: p.grad for n, p in model.named_parameters() if p.grad is not None}
+
+    clean = run()
+    for name in ("aux_hidden", "target_logits"):
+        batch[name][:, 4] = float("nan")
+        batch[name][:, 5] = float("inf")
+    torch.testing.assert_close(run(), clean)
+    for name in ("aux_hidden", "target_logits"):
+        assert batch[name][:, 4].isnan().all() and batch[name][:, 5].isinf().all()
+
+
+def test_peagle_trainer_scores_each_state_once():
+    torch = pytest.importorskip("torch")
+    model, batch = _peagle_training_model_and_batch(1, 6, None)
+    draft = model.draft_model
+    batch["aux_hidden"].normal_()
+    with torch.no_grad():
+        draft.norm.weight.fill_(1.5)
+    norm_calls = []
+    draft.norm.register_forward_hook(lambda *_: norm_calls.append(1))
+
+    def run(post):
+        torch.manual_seed(42)
+        draft.config.norm_output = post
+        model.zero_grad(set_to_none=True)
+        loss, count, _ = model(**batch)
+        assert count > 0
+        loss.backward()
+        return loss.detach(), draft.norm.weight.grad.clone()
+
+    torch.testing.assert_close(run(False), run(True))
+    assert len(norm_calls) == 2
 
 
 def test_peagle_rejects_packed_lengths_for_a_multi_row_batch() -> None:

@@ -32,7 +32,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from verl_speco.config import config_int
+from verl_speco.config import config_int, validate_dspine_source
 from verl_speco.data.render_boundary import RenderRequestError, RenderRouteError
 from verl_speco.integration.oldlogprob_layer_ids import (
     is_single_accumulation,
@@ -434,6 +434,9 @@ def standalone_token_config(producer_cfg, training_cfg):
 
 def validate_producer_config(config: Any, *, allow_native: bool = False) -> str:
     producer_cfg, training_cfg, tq_cfg = _config_sections(config)
+    validate_dspine_source(
+        str(training_cfg.get("speculative_algorithm")), streaming=True
+    )
     required = (
         "input_path",
         "tokenizer_path",

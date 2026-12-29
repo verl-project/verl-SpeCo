@@ -1569,9 +1569,22 @@ def test_resume_setting_from_args_matches_trainer() -> None:
         )
         is True
     )
+    for setting in ('', '"null"', 'none', '"none"', '""'):
+        assert _standalone_resume_enabled_from_args([f"{trainer_key}={setting}"]) is False
+        assert _standalone_resume_enabled_from_args([f"{scheduler_key}={setting}"]) is False
+        assert _standalone_resume_enabled_from_args([
+            f"{trainer_key}={setting}", f"{scheduler_key}=true",
+        ]) is False
+    assert _standalone_resume_enabled_from_args([f"{trainer_key}=null"]) is True
+    assert _standalone_resume_enabled_from_args([
+        f"{trainer_key}=null", f"{scheduler_key}=false",
+    ]) is False
+    assert _standalone_resume_enabled_from_args([f"{scheduler_key}=null"]) is False
+    assert _standalone_resume_enabled_from_args([f"{trainer_key}=2"]) is True
 
 
-def test_producer_resume_path_follows_resume_setting(tmp_path) -> None:
+@pytest.mark.parametrize("disabled_setting", ["false", '"null"', '""'])
+def test_producer_resume_path_follows_resume_setting(tmp_path, disabled_setting) -> None:
     (tmp_path / "config.json").write_text(
         json.dumps({"num_hidden_layers": 36}), encoding="utf-8"
     )
@@ -1615,8 +1628,7 @@ def test_producer_resume_path_follows_resume_setting(tmp_path) -> None:
 
     disabled_args = [
         *args,
-        "actor_rollout_ref.rollout.drafter.training."
-        "resume_trainer_state_from_checkpoint=false",
+        f"{resume_key}={disabled_setting}",
     ]
     disabled = build_pipeline_commands(
         resolve_pipeline_config(disabled_args, environ={}),
