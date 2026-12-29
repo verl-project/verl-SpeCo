@@ -25,9 +25,8 @@ from verl_speco.trainer.draft_training_loop import (
 )
 
 
-@pytest.mark.parametrize("with_source", [False, True])
-def test_export_writes_vllm_servable_config(tmp_path, with_source):
-    training_config = {
+def _lilicorr_training_config():
+    return {
         "model_type": "lilicorr",
         "architectures": ["LiLiCorrDraftModel"],
         "hidden_size": 4096,
@@ -52,6 +51,11 @@ def test_export_writes_vllm_servable_config(tmp_path, with_source):
         "target_model_type": "qwen3",
         "dflash_config": {"block_size": 16},
     }
+
+
+@pytest.mark.parametrize("with_source", [False, True])
+def test_export_writes_vllm_servable_config(tmp_path, with_source):
+    training_config = _lilicorr_training_config()
     (tmp_path / "config.json").write_text(json.dumps(training_config))
 
     source = None
@@ -104,3 +108,99 @@ def test_export_writes_vllm_servable_config(tmp_path, with_source):
     ):
         assert nested[key] == exported[key] == training_config[key], key
     assert nested["target_layer_ids"] == [1, 9, 17, 25, 33]
+    assert exported["is_causal"] is True
+    assert exported["causal"] is True
+    assert nested["causal"] is True
+
+
+def test_export_syncs_lilicorr_sliding_fields_and_resolves_causal_conflict(
+    tmp_path,
+):
+    training_config = _lilicorr_training_config()
+    layer_types = [
+        "sliding_attention",
+        "full_attention",
+        "sliding_attention",
+        "full_attention",
+        "sliding_attention",
+    ]
+    training_config.update(
+        {
+            "causal": True,
+            "is_causal": False,
+            "layer_types": layer_types,
+            "sliding_window": 128,
+            "use_sliding_window": True,
+            "dflash_config": {"block_size": 16, "causal": False},
+        }
+    )
+    (tmp_path / "config.json").write_text(json.dumps(training_config))
+
+    source = tmp_path / "source"
+    source.mkdir()
+    source_config = {
+        **training_config,
+        "causal": True,
+        "layer_types": ["full_attention"] * 5,
+        "sliding_window": None,
+        "use_sliding_window": False,
+        "dflash_config": {"block_size": 16},
+    }
+    source_config.pop("is_causal", None)
+    (source / "config.json").write_text(json.dumps(source_config))
+
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type="lilicorr"),
+        config=SimpleNamespace(
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(
+                    model_path=str(source),
+                    training={"lilicorr_target_layer_ids": [1, 9, 17, 25, 33]},
+                )
+            )
+        ),
+    )
+    _rewrite_standalone_block_runtime_config(trainer, str(tmp_path))
+    exported = json.loads((tmp_path / "config.json").read_text())
+
+    assert exported["layer_types"] == layer_types
+    assert exported["sliding_window"] == 128
+    assert exported["use_sliding_window"] is True
+    assert exported["is_causal"] is False
+    # Training's generic is_causal override wins over LiLiCorr's legacy causal.
+    assert exported["causal"] is False
+    assert exported["dflash_config"]["causal"] is False
+
+
+def test_export_syncs_lilicorr_top_level_is_causal_only(tmp_path):
+    training_config = _lilicorr_training_config()
+    training_config.pop("causal")
+    training_config["is_causal"] = True
+    (tmp_path / "config.json").write_text(json.dumps(training_config))
+
+    source = tmp_path / "source"
+    source.mkdir()
+    source_config = {
+        **training_config,
+        "causal": False,
+        "dflash_config": {"block_size": 16},
+    }
+    (source / "config.json").write_text(json.dumps(source_config))
+
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type="lilicorr"),
+        config=SimpleNamespace(
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(
+                    model_path=str(source),
+                    training={"lilicorr_target_layer_ids": [1, 9, 17, 25, 33]},
+                )
+            )
+        ),
+    )
+    _rewrite_standalone_block_runtime_config(trainer, str(tmp_path))
+    exported = json.loads((tmp_path / "config.json").read_text())
+
+    assert exported["is_causal"] is True
+    assert exported["causal"] is True
+    assert exported["dflash_config"]["causal"] is True

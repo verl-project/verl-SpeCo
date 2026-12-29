@@ -61,9 +61,10 @@ def resolve_dflash_causal_override(config) -> bool | None:
     """Return the explicit DFlash causal override from a config or mapping.
 
     The training-facing ``is_causal`` field takes precedence over the legacy
-    serving field ``dflash_config.causal``. ``None`` means no explicit
-    override: per-layer causality is derived from ``layer_types`` using the
-    pinned vLLM DFlash resolver.
+    serving field ``dflash_config.causal``. LiLiCorr configurations additionally
+    carry a legacy top-level ``causal`` alias as the last fallback. ``None``
+    means no explicit override: per-layer causality is derived from
+    ``layer_types`` using the pinned vLLM DFlash resolver.
     """
 
     top_level = _validate_causal_flag(
@@ -75,7 +76,19 @@ def resolve_dflash_causal_override(config) -> bool | None:
     )
     if top_level is not None:
         return top_level
-    return nested
+    if nested is not None:
+        return nested
+    model_type = str(_read_config_field(config, "model_type") or "").lower()
+    architectures = _read_config_field(config, "architectures") or ()
+    is_lilicorr = model_type == "lilicorr" or (
+        isinstance(architectures, (list, tuple))
+        and any(str(arch) == "LiLiCorrDraftModel" for arch in architectures)
+    )
+    if is_lilicorr:
+        return _validate_causal_flag(
+            _read_config_field(config, "causal"), name="causal"
+        )
+    return None
 
 
 def _validate_mask_inputs(

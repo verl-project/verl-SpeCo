@@ -3958,7 +3958,15 @@ def _rewrite_standalone_block_runtime_config(
     dflash_config = _ensure_dict_child(runtime_config, "dflash_config")
     _fill_if_missing(dflash_config, training_config, common_alias_keys)
 
-    if backend_type in {"dflash", "dflash2", "dspark", "dsv4_dspark", "domino"}:
+    effective_causal = None
+    if backend_type in {
+        "dflash",
+        "dflash2",
+        "dspark",
+        "dsv4_dspark",
+        "domino",
+        "lilicorr",
+    }:
         from verl_speco.backends.dflash_attention_masks import (
             resolve_dflash_causal_override,
         )
@@ -3983,6 +3991,8 @@ def _rewrite_standalone_block_runtime_config(
             # both the trainer-facing top-level field and the vLLM nested field.
             runtime_config["is_causal"] = effective_causal
             dflash_config["causal"] = effective_causal
+            if backend_type == "lilicorr":
+                runtime_config["causal"] = effective_causal
         elif source_causal is not None:
             logger.warning(
                 "Standalone export: dropping source causal override %r because "
@@ -3991,6 +4001,8 @@ def _rewrite_standalone_block_runtime_config(
             )
             runtime_config.pop("is_causal", None)
             dflash_config.pop("causal", None)
+            if backend_type == "lilicorr":
+                runtime_config.pop("causal", None)
 
     variant_config = (
         _ensure_dict_child(runtime_config, variant_child_key)
@@ -4010,8 +4022,17 @@ def _rewrite_standalone_block_runtime_config(
         }
         for key in variant_alias_keys:
             if key in effective_config:
-                runtime_config[key] = deepcopy(effective_config[key])
-                variant_config[key] = deepcopy(effective_config[key])
+                value = effective_config[key]
+                if (
+                    backend_type == "lilicorr"
+                    and key == "causal"
+                    and effective_causal is not None
+                ):
+                    # The legacy LiLiCorr causal flag must not overwrite the
+                    # effective generic causal override resolved above.
+                    value = effective_causal
+                runtime_config[key] = deepcopy(value)
+                variant_config[key] = deepcopy(value)
     else:
         _fill_if_missing(variant_config, training_config, variant_alias_keys)
     if backend_type == "domino":

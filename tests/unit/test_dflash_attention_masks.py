@@ -513,6 +513,23 @@ def test_resolve_causal_override_and_masks_reject_implicit_coercion() -> None:
         )
         is True
     )
+    assert (
+        resolve_dflash_causal_override(
+            {"model_type": "lilicorr", "causal": False}
+        )
+        is False
+    )
+    assert (
+        resolve_dflash_causal_override(
+            {
+                "model_type": "qwen3",
+                "architectures": ["LiLiCorrDraftModel"],
+                "is_causal": True,
+                "causal": False,
+            }
+        )
+        is True
+    )
     with pytest.raises(ValueError, match="is_causal"):
         resolve_dflash_is_causal("false", "full_attention")
     with pytest.raises(ValueError, match="is_causal"):
