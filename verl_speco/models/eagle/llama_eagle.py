@@ -1568,9 +1568,16 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
             config, "target_hidden_size", config.hidden_size
         )
         self.num_aux_hidden_states = resolve_eagle3_num_aux_hidden_states(config)
-        self.embed_tokens = nn.Embedding(
-            config.vocab_size, config.hidden_size, config.pad_token_id
-        )
+        pad = config.pad_token_id
+        if pad is not None and (
+            isinstance(pad, bool)
+            or not isinstance(pad, int)
+            or not 0 <= pad < self.vocab_size
+        ):
+            raise ValueError(
+                "EAGLE3 pad_token_id must be None or an integer in [0, vocab_size)"
+            )
+        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, pad)
         self.midlayer = LlamaDecoderLayer(
             config, attention_backend=self.attention_backend
         )
@@ -1642,9 +1649,13 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
             hidden_states (`torch.FloatTensor`): concatenated target aux hidden states of shape
                 `(batch, seq_len, target_hidden_size * num_aux_hidden_states)`
             input_ids (`torch.LongTensor`): input ids of shape `(batch, seq_len)`
-            attention_mask: (batch, seq_len), zero for padding.
-            hidden_states_sanitized: the trainer already removed non-finite rows.
-            position_ids (`torch.LongTensor`, *optional*): position ids of shape `(batch, seq_len)`
+            attention_mask: (batch, seq_len), zero for padding. If omitted,
+                padding is inferred from pad_token_id when configured. Pass an
+                explicit mask to distinguish real EOS tokens sharing the PAD ID.
+            hidden_states_sanitized: the trainer already zeroed masked rows using
+                the explicit attention mask. Ignored for inferred padding.
+            position_ids (`torch.LongTensor`, *optional*): (batch or 1, seq_len).
+                Multimodal RoPE requires (3, batch or 1, seq_len).
             ttt_length (`int`): 棰勬祴闀垮害
         """
         validate_eagle3_attention_backend_ttt(self.attention_backend, ttt_length)
@@ -1663,13 +1674,48 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
         # Padding can contain non-finite values. Mask before RMSNorm and the
         # projection, since a zero loss weight cannot prevent NaN gradients.
         # Prompt tokens with zero loss weight still provide attention context.
-        if attention_mask is not None and attention_mask.shape != (
-            batch_size,
-            seq_length,
+        for name, tensor in (
+            ("input_ids", input_ids),
+            ("loss_mask", loss_mask),
+            ("attention_mask", attention_mask),
         ):
-            raise ValueError("EAGLE3 attention_mask must have shape [batch, sequence]")
-        valid = None if attention_mask is None else attention_mask.to(device).eq(1)
-        if not hidden_states_sanitized and valid is not None:
+            if tensor is not None and tensor.shape != (batch_size, seq_length):
+                raise ValueError(f"EAGLE3 {name} must have shape [batch, sequence]")
+        # Position IDs may be shared across the batch. Multimodal RoPE
+        # additionally needs one grid each for time, height and width.
+        if isinstance(self.midlayer.self_attn.rotary_emb, LlamaMutiRotaryEmbedding):
+            if position_ids is None or position_ids.shape not in (
+                (3, 1, seq_length),
+                (3, batch_size, seq_length),
+            ):
+                raise ValueError(
+                    "EAGLE3 mRoPE position_ids must have shape [3, batch or 1, sequence]"
+                )
+        elif position_ids is not None and position_ids.shape not in (
+            (1, seq_length),
+            (batch_size, seq_length),
+        ):
+            raise ValueError(
+                "EAGLE3 position_ids must have shape [batch or 1, sequence]"
+            )
+
+        if attention_mask is not None:
+            valid = attention_mask.to(device).eq(1)
+        elif self.embed_tokens.padding_idx is not None:
+            pad = self.embed_tokens.padding_idx
+            eos = getattr(self.config, "eos_token_id", None)
+            if pad == eos or (isinstance(eos, (list, tuple)) and pad in eos):
+                warnings.warn(
+                    "EAGLE3 PAD and EOS share an ID. Without attention_mask all "
+                    "occurrences are treated as padding. Pass attention_mask to retain real EOS tokens.",
+                    stacklevel=2,
+                )
+            valid = input_ids.ne(pad).to(device)
+        else:
+            valid = None
+        if valid is not None and (
+            attention_mask is None or not hidden_states_sanitized
+        ):
             hidden_states = hidden_states.masked_fill(~valid.unsqueeze(-1), 0)
         current_hidden_states = self.project_hidden_states(hidden_states)
 
@@ -1683,32 +1729,23 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
             )
             position_ids = position_ids.unsqueeze(0)
 
-        # make attention mask
-        if attention_mask is None:
-            attention_mask = torch.ones(
-                (batch_size, seq_length), dtype=torch.bool, device=hidden_states.device
+        # Attention and supervision must agree on which positions are padding.
+        if valid is None:
+            valid = torch.ones(
+                (batch_size, seq_length), dtype=torch.bool, device=device
             )
         attention_mask_is_causal_only = None
         if self.attention_backend == "fa":
-            attention_mask_is_causal_only = bool((attention_mask == 1).all().item())
+            attention_mask_is_causal_only = bool(valid.all().item())
         if attention_mask_is_causal_only is True:
             # FlashAttention uses causal=True directly and ignores attention_mask;
             # skip the O(B*S^2) dense mask allocation on the pure-causal path.
             attention_mask = None
         else:
             attention_mask = prepare_decoder_attention_mask(
-                attention_mask, (batch_size, seq_length), hidden_states, 0
+                valid, (batch_size, seq_length), hidden_states, 0
             )
 
-        # Explicit validity takes precedence: token 0 can be real, and some
-        # tokenizers share the EOS and padding ID. Never guess a padding ID.
-        if valid is None:
-            pad_id = self.config.pad_token_id
-            valid = (
-                torch.ones_like(input_ids, dtype=torch.bool)
-                if pad_id is None
-                else input_ids.ne(pad_id)
-            )
         current_position_mask = valid.float().unsqueeze(-1)
         current_loss_mask = loss_mask
         current_input_ids = input_ids
