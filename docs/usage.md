@@ -842,8 +842,14 @@ from this endpoint onward. The legacy names `global_cosine` and
 checkpoints can resume with `cosine`. Linear and constant schedules retain
 their existing defaults and resume checks. A cosine checkpoint records the
 resolved decay endpoint, warmup steps, minimum LR ratio and cosine cycle count in
-`metadata.json` under `trainer_state.lr_schedule_plan`. Increasing only
-`max_steps` continues the original curve. To change it, explicitly set
+`metadata.json` under `trainer_state.lr_schedule_plan`. Increasing `max_steps`
+preserves the saved LR curve. For DSpine, also keep the teacher schedule
+unchanged. When `training.dspine_schedule_steps` is unset, it defaults to
+`max_steps`. For example, to extend a run from 1000 to 2000 steps, set
+`training.dspine_schedule_steps=1000` on resume if the original run used
+that default. Otherwise the changed teacher schedule fails the resume check.
+
+To change the LR curve, explicitly set
 `lr_decay_steps`, `lr_warmup_steps`, `min_lr_ratio`, or `num_cycles` under
 `actor_rollout_ref.rollout.drafter.training`. A changed value can cause a
 jump at the first resumed optimizer update. With the Qwen3 and GLM DSpark

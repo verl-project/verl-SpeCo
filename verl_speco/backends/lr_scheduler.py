@@ -40,6 +40,18 @@ def _scheduler_last_epoch(optimizer: Optimizer, train_cfg: Any) -> int:
     return optimizer_steps - 1
 
 
+def _step_count(key: str, value: Any) -> int:
+    if type(value) is not int:
+        raise ValueError(f"{key} must be an integer, got {value!r}")
+    return value
+
+
+def _lr_number(key: str, value: Any) -> float:
+    if type(value) not in (int, float):
+        raise ValueError(f"{key} must be a number, got {value!r}")
+    return float(value)
+
+
 class ClampedGlobalCosineLR(LRScheduler):
     """Cosine decay over global successful optimizer steps with a fixed floor."""
 
@@ -53,10 +65,10 @@ class ClampedGlobalCosineLR(LRScheduler):
         warmup_steps: int = 0,
         last_epoch: int = -1,
     ) -> None:
-        self.num_cycles = float(num_cycles)
-        self.decay_steps = int(decay_steps)
-        self.min_lr_ratio = float(min_lr_ratio)
-        self.warmup_steps = int(warmup_steps)
+        self.num_cycles = _lr_number("num_cycles", num_cycles)
+        self.decay_steps = _step_count("lr_decay_steps", decay_steps)
+        self.min_lr_ratio = _lr_number("min_lr_ratio", min_lr_ratio)
+        self.warmup_steps = _step_count("lr_warmup_steps", warmup_steps)
         if not math.isfinite(self.num_cycles) or self.num_cycles <= 0.0:
             raise ValueError(
                 f"num_cycles must be finite and positive, got {self.num_cycles}"
@@ -105,9 +117,9 @@ class LinearWarmupDecayLR(LRScheduler):
         warmup_steps: int = 0,
         last_epoch: int = -1,
     ) -> None:
-        self.decay_steps = int(decay_steps)
-        self.min_lr_ratio = float(min_lr_ratio)
-        self.warmup_steps = int(warmup_steps)
+        self.decay_steps = _step_count("lr_decay_steps", decay_steps)
+        self.min_lr_ratio = _lr_number("min_lr_ratio", min_lr_ratio)
+        self.warmup_steps = _step_count("lr_warmup_steps", warmup_steps)
         if self.decay_steps <= 0:
             raise ValueError(f"lr_decay_steps must be positive, got {self.decay_steps}")
         if self.warmup_steps < 0:
@@ -152,7 +164,7 @@ def _standalone_decay_budget(train_cfg):
     kind = train_cfg.get("warmup_style") or train_cfg.get("lr_scheduler_type")
     if str(kind).strip().lower() != "cosine":
         return 100  # Preserve the historical global_cosine default.
-    max_steps = int(train_cfg["_standalone_max_steps"])
+    max_steps = _step_count("max_steps", train_cfg["_standalone_max_steps"])
     # A single pass has no known optimizer-step count before loading the data.
     return max_steps if max_steps > 0 else 100
 
@@ -185,8 +197,8 @@ def resolve_standalone_lr_plan(train_cfg, saved_plan, scheduler_state):
                 raise ValueError(
                     f"Cannot recover cosine LR plan from checkpoint. Set training.{key} explicitly."
                 )
-        convert = float if key in {"min_lr_ratio", "num_cycles"} else int
-        plan[key] = convert(defaults[key] if value is None else value)
+        validate = _lr_number if key in {"min_lr_ratio", "num_cycles"} else _step_count
+        plan[key] = validate(key, defaults[key] if value is None else value)
         if saved is not None and explicit is not None and plan[key] != saved:
             logging.getLogger(__name__).warning(
                 "Overriding checkpoint %s from %s to %s; learning rate may jump",
@@ -206,7 +218,7 @@ def build_drafter_lr_scheduler(optimizer: Optimizer, train_cfg: Any) -> LRSchedu
     scheduler_type = str(scheduler_type).strip().lower()
     default_warmup_steps = 0 if configured_scheduler_type is not None else 1000
     configured_warmup_steps = train_cfg.get("lr_warmup_steps", default_warmup_steps)
-    warmup_steps = int(
+    warmup_steps = (
         default_warmup_steps
         if configured_warmup_steps is None
         else configured_warmup_steps
@@ -216,7 +228,7 @@ def build_drafter_lr_scheduler(optimizer: Optimizer, train_cfg: Any) -> LRSchedu
     if scheduler_type == "constant":
         return get_constant_schedule_with_warmup(
             optimizer=optimizer,
-            num_warmup_steps=warmup_steps,
+            num_warmup_steps=int(warmup_steps),
             last_epoch=last_epoch,
         )
     if scheduler_type == "cosine" and "_standalone_max_steps" not in train_cfg:
@@ -224,7 +236,7 @@ def build_drafter_lr_scheduler(optimizer: Optimizer, train_cfg: Any) -> LRSchedu
         num_cycles = train_cfg.get("num_cycles", 0.5)
         return get_cosine_schedule_with_warmup(
             optimizer=optimizer,
-            num_warmup_steps=warmup_steps,
+            num_warmup_steps=int(warmup_steps),
             num_training_steps=int(train_cfg.get("step", 0) or 0),
             min_lr_ratio=float(min_lr_ratio or 0.0),
             num_cycles=float(0.5 if num_cycles is None else num_cycles),
@@ -243,10 +255,10 @@ def build_drafter_lr_scheduler(optimizer: Optimizer, train_cfg: Any) -> LRSchedu
         num_cycles = train_cfg.get("num_cycles")
         return ClampedGlobalCosineLR(
             optimizer,
-            decay_steps=int(decay_steps),
-            min_lr_ratio=float(min_lr_ratio),
+            decay_steps=decay_steps,
+            min_lr_ratio=min_lr_ratio,
             warmup_steps=warmup_steps,
-            num_cycles=float(0.5 if num_cycles is None else num_cycles),
+            num_cycles=0.5 if num_cycles is None else num_cycles,
             last_epoch=last_epoch,
         )
     if scheduler_type in {"linear", "linear_decay"}:
@@ -256,8 +268,8 @@ def build_drafter_lr_scheduler(optimizer: Optimizer, train_cfg: Any) -> LRSchedu
         min_lr_ratio = train_cfg.get("min_lr_ratio", 0.0)
         return LinearWarmupDecayLR(
             optimizer,
-            decay_steps=int(0 if decay_steps is None else decay_steps),
-            min_lr_ratio=float(0.0 if min_lr_ratio is None else min_lr_ratio),
+            decay_steps=0 if decay_steps is None else decay_steps,
+            min_lr_ratio=0.0 if min_lr_ratio is None else min_lr_ratio,
             warmup_steps=warmup_steps,
             last_epoch=last_epoch,
         )

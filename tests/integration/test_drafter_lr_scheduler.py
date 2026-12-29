@@ -253,6 +253,29 @@ def test_linear_scheduler_builder_resumes_from_successful_optimizer_steps() -> N
     assert optimizer.param_groups[0]["lr"] == pytest.approx(4.888888888888889e-6)
 
 
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("lr_decay_steps", True),
+        ("lr_decay_steps", 4.5),
+        ("lr_warmup_steps", "1"),
+        ("min_lr_ratio", False),
+        ("num_cycles", "0.5"),
+    ],
+)
+def test_scheduler_rejects_implicit_conversions(key, value):
+    cfg = {"_standalone_max_steps": 10, "lr_decay_steps": 10, key: value}
+    with pytest.raises(ValueError, match=key):
+        resolve_standalone_lr_plan(cfg, None, None)
+    with pytest.raises(ValueError, match=key):
+        resolve_standalone_lr_plan({"_standalone_max_steps": 10}, {key: value}, None)
+    for kind in ("cosine", "linear"):
+        if kind == "linear" and key == "num_cycles":
+            continue
+        with pytest.raises(ValueError, match=key):
+            build_drafter_lr_scheduler(_optimizer(), {**cfg, "lr_scheduler_type": kind})
+
+
 def test_scheduler_builder_does_not_replace_explicit_invalid_decay() -> None:
     with pytest.raises(ValueError, match="lr_decay_steps"):
         build_drafter_lr_scheduler(

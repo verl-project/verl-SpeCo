@@ -624,11 +624,13 @@ def test_standalone_script_lr_defaults(script, tmp_path):
         "cosine", "null", "null", "0", "0.1"
     )
     assert launch(LR_WARMUP_STEPS="25")[3] == "25"
-    assert launch(LR_SCHEDULER_TYPE="global_cosine")[3] == "0"
+    assert launch(LR_SCHEDULER_TYPE="Cosine") == ("cosine", "20000", "null", "0", "0.1")
+    for alias in ("global_cosine", "clamped_global_cosine"):
+        assert launch(LR_SCHEDULER_TYPE=alias.upper()) == (alias, "20000", "null", "0", "0.1")
     assert launch(LR_SCHEDULER_TYPE="linear")[3] == "100"
     (tmp_path / "metadata.json").write_text("{}")
     assert launch() == ("cosine", "20000", "null", "null", "null")
-    assert launch(LR_SCHEDULER_TYPE="global_cosine") == (
+    assert launch(LR_SCHEDULER_TYPE="Global_Cosine") == (
         "global_cosine",
         "20000",
         "null",

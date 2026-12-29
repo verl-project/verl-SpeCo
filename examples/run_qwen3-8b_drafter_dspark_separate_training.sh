@@ -89,7 +89,7 @@ SAVE_INTERVAL_EPOCHS=${SAVE_INTERVAL_EPOCHS:-0}
 SAVE_FINAL_CHECKPOINT=${SAVE_FINAL_CHECKPOINT:-true}
 BATCH_SIZE_PER_GPU=${BATCH_SIZE_PER_GPU:-4}
 LEARNING_RATE=${LEARNING_RATE:-6e-4}
-LR_SCHEDULER_TYPE=${LR_SCHEDULER_TYPE:-cosine}
+LR_SCHEDULER_TYPE=$(printf '%s' "${LR_SCHEDULER_TYPE:-cosine}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
 if [[ "${LR_SCHEDULER_TYPE}" =~ ^(cosine|global_cosine|clamped_global_cosine)$ ]]; then
     # Leave the cosine plan unset on resume so the checkpoint supplies its values.
     if [[ -n "${DRAFTER_PATH}" && -f "${DRAFTER_PATH}/metadata.json" ]]; then
@@ -98,9 +98,7 @@ if [[ "${LR_SCHEDULER_TYPE}" =~ ^(cosine|global_cosine|clamped_global_cosine)$ ]
         MIN_LR_RATIO=${MIN_LR_RATIO:-null}
     else
         LR_WARMUP_STEPS=${LR_WARMUP_STEPS:-0}
-        if [[ "${LR_SCHEDULER_TYPE}" == "cosine" ]]; then
-            LR_DECAY_STEPS=${LR_DECAY_STEPS:-null}
-        fi
+        LR_DECAY_STEPS=${LR_DECAY_STEPS:-null}
     fi
 fi
 LR_WARMUP_STEPS=${LR_WARMUP_STEPS:-100}
