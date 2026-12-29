@@ -127,13 +127,11 @@ def update_core(self, request):
     if target == old:
         return {"status": "unchanged"}
     rollback = request.get("rollback", False)
-    if rollback and target != getattr(self, "_speco_previous_schedule", None):
-        return {"status": "stale"}
-    changes = (
-        []
-        if rollback
-        else [[b, new[b]] for b in range(1, capacity + 1) if lookup[b] != new[b]]
-    )
+    changed = [b for b in range(1, capacity + 1) if lookup[b] != new[b]]
+    previous = getattr(self, "_speco_previous_widths", {})
+    if rollback and any(previous.get(b) != new[b] for b in changed):
+        return {"status": "stale", "version": version, "schedule": old}
+    changes = [] if rollback else [[b, new[b]] for b in changed]
 
     def ranks(action, revision, table):
         replies = self.collective_rpc(
@@ -158,7 +156,15 @@ def update_core(self, request):
         if not ranks("apply", version, old) or not ranks("verify", version, old):
             raise RuntimeError("unable to restore consistent TP policy")
         return {"status": "restored", "version": version, "schedule": old}
-    self._speco_previous_schedule = old
+    # A disjoint transaction must preserve rollback eligibility for other BS.
+    # Record predecessors only after every rank and the scheduler acknowledge.
+    previous = previous.copy()
+    for b in changed:
+        if rollback:
+            del previous[b]
+        else:
+            previous[b] = lookup[b]
+    self._speco_previous_widths = previous
     self._speco_policy_version = version + 1
     return {"status": "applied", "version": version + 1, "schedule": target}
 

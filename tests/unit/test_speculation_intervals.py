@@ -351,7 +351,7 @@ def test_conflicting_pair_cannot_confirm():
 def test_tail_veto():
     c = SpeculationController(config())
     for seq in range(1, 4):
-        c.optimizer.tail_s = 10 if seq == 1 else 12
+        c.optimizer.tail_s = 10 if seq == 1 else 14
         c.observe([window(1) if seq == 1 else window(seq, 1, 3, 0.8)])
         result = c.publisher.advance(seq, c.optimizer, apply)
     assert result["speculation_optimizer/rollback_reason/tail_regression"]
@@ -558,7 +558,8 @@ def test_invalid_windows_cannot_confirm_gen_gain():
 
 
 @pytest.mark.parametrize(
-    "step_s,decision", [(9.5, "confirmed"), (10.02, "observing"), (11, "rolled_back")]
+    "step_s,decision",
+    [(9.5, "confirmed"), (10.02, "observing"), (11, "observing"), (14, "rolled_back")],
 )
 def test_wall_clock_gates_and_metrics(step_s, decision):
     c = SingleChangeController(config())
@@ -579,17 +580,35 @@ def test_wall_clock_gates_and_metrics(step_s, decision):
         assert result[prefix + "gen_observed_gain"] == pytest.approx(0.1)
         assert result[prefix + "step_observed_gain"] == pytest.approx(0.05)
         assert result[prefix + "step_observed_saved_s"] == pytest.approx(1.5)
-    if step_s == 11:
+    if step_s == 14:
         assert seq == 3 and result[prefix + "rollback_reason/step_time_regression"]
 
 
 def test_guard_still_uses_unmatched_windows():
     c = SpeculationController(config())
     for seq in (1, 2, 3):
-        c.optimizer.step_s = 10 if seq == 1 else 12
+        c.optimizer.step_s = 10 if seq == 1 else 14
         c.observe([window(1) if seq == 1 else window(seq, 1, 3, 0.8, False)])
         result = c.publisher.advance(seq, c.optimizer, apply)
     assert result["speculation_optimizer/rollback_reason/step_time_regression"]
+
+
+def test_longer_rollout_does_not_veto_stable_token_cost():
+    c = SingleChangeController(config())
+    for seq in (1, 2, 3, 4):
+        c.optimizer.gen_unit = 1
+        c.optimizer.gen_s = 10 if seq == 1 else 12
+        c.optimizer.step_s = 20 if seq == 1 else 22
+        c.optimizer.tail_s = 8 if seq == 1 else 9.6
+        frame = window(seq, int(seq > 1), 3 if seq > 1 else 4)
+        for row in frame["rows"]:
+            row["counts"]["timed_ms"] /= 1 + seq / 10
+        c.observe([frame])
+        result = c.publisher.advance(seq, c.optimizer, apply)
+    assert result["speculation_optimizer/observing"]
+    assert result["speculation_optimizer/window_local_gain"] == pytest.approx(0)
+    assert result["speculation_optimizer/gen_time_regression"] == pytest.approx(0.2)
+    assert c.publisher.trial.version == 1
 
 
 def test_sync_requires_baseline_timings():

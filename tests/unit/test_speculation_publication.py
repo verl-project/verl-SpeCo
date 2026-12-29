@@ -84,6 +84,42 @@ def test_transaction(core):
     )
 
 
+def test_disjoint_rollbacks_validate_each_batch_predecessor(core):
+    both = [[1, 3, 7], [4, 4, 3], [5, 5, 7], [6, 6, 4], [7, 8, 7]]
+    assert update_core(core, request())["version"] == 1
+    assert (
+        update_core(core, dict(request(), version=1, current=NEW, target=both))[
+            "version"
+        ]
+        == 2
+    )
+    invalid = [[1, 3, 7], [4, 4, 2], [5, 8, 7]]
+    assert (
+        update_core(
+            core,
+            dict(request(), version=2, current=both, target=invalid, rollback=True),
+        )["status"]
+        == "stale"
+    )
+    assert (
+        update_core(
+            core, dict(request(), version=2, current=both, target=NEW, rollback=True)
+        )["version"]
+        == 3
+    )
+    assert (
+        update_core(
+            core, dict(request(), version=3, current=NEW, target=OLD, rollback=True)
+        )["version"]
+        == 4
+    )
+    assert core.scheduler.dynamic_sd_lookup == [0] + [7] * 8
+    assert all(
+        r._speco_policy_version == 4 and r._speco_active_schedule == OLD
+        for r in core.runners
+    )
+
+
 def test_busy_graph_and_shape_guards(core):
     core.batch_queue = [object()]
     assert update_core(core, request())["status"] == "busy"

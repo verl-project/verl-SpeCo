@@ -58,12 +58,39 @@ the startup policy supplies the initial schedule.
 Publication and benefit confirmation are separate events. Check generation
 time and total training step time as well as verification counts and K.
 
+Routine rollback uses matched interval cost per effective output token. The
+token-normalized generation guard also requires matched observations. Raw
+generation, step, and student decode durations can rise when a rollout has
+longer samples. They remain available for end-to-end confirmation and act as
+an emergency rollback guard if two consecutive observations each exceed the
+baseline by at least the larger of 30% and three times `max_regression`.
+
 ## Usage
 
 Add these Hydra overrides to an existing
 [DSpark MRV2 launch script](../examples/dspark_mrv2/). This example uses
 a capacity of 256 and a maximum speculative width of 7. Adjust the schedule
 endpoint and K for other limits.
+
+### Use a manually configured schedule
+
+To serve a fixed batch-size-to-K schedule, use `strategy=static`. In this
+example, the engine uses K=7 for BS 1–248 and K=3 for BS 249–256.
+
+```bash
+actor_rollout_ref.rollout.max_num_seqs=256 \
+actor_rollout_ref.rollout.drafter.rollout.spec_verify_tokens=7 \
+actor_rollout_ref.rollout.drafter.workload_aware.enabled=true \
+actor_rollout_ref.rollout.drafter.workload_aware.strategy=static \
+actor_rollout_ref.rollout.drafter.workload_aware.dynamic_k=true \
+actor_rollout_ref.rollout.drafter.workload_aware.adaptive_verification=false \
+'actor_rollout_ref.rollout.drafter.workload_aware.matrix=[[1,248,7],[249,256,3]]'
+```
+
+With `static`, the engine still selects K by batch size, and the schedule
+stays fixed throughout the run. To start from the same schedule and allow
+online updates, change `strategy` to `auto`. The optimizer then treats the
+manual schedule as its starting point.
 
 ### Dynamic K
 

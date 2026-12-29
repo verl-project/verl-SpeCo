@@ -553,7 +553,7 @@ def unchanged_probe(state, key, signal, noise):
 
 
 def plan(history, table, report, options):
-    _, av, capacity, maximum, schedule = history.signature
+    versions, av, capacity, maximum, schedule = history.signature
     if not hasattr(history, "workload"):
         history.workload = Workload()
     state = history.workload
@@ -750,7 +750,10 @@ def plan(history, table, report, options):
                             confidence *= 0.35
                 bootstrap_probe = (
                     predicted is None
+                    # Only the first publication can use the weak bootstrap
+                    # prior. Later probes must clear the normal cost gate.
                     and state.bootstrap > 0
+                    and versions[-1] == 0
                     and options.allow_probes
                     and not av
                     and 0 <= fraction * prior < 0.001

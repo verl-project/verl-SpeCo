@@ -102,8 +102,9 @@ class Evidence:
             "control_count": len(controls),
             "trial_windows": self.seen,
         }
-        # All observations may veto an unsafe trial. Only matched observations
-        # may contribute to confirmation, including end-to-end timing.
+        # Raw durations depend on workload size. Only a severe sustained
+        # increase may veto without matching the workload.
+        previous_gen = self.safety.pop("gen", None)
         changes = {}
         if t.av:
             t.diagnostics["av_drifted_bs"] = drifted
@@ -121,9 +122,15 @@ class Evidence:
                 continue
             change = current / baseline - 1
             changes[name] = change
+            if name == "gen":
+                continue
+            threshold = max(0.30, 3 * options.max_regression)
             previous = self.safety.get(name, 0)
-            self.safety[name] = change
-            if min(previous, change) >= options.max_regression:
+            if change >= threshold:
+                self.safety[name] = change
+            else:
+                self.safety.pop(name, None)
+            if min(previous, change) >= threshold:
                 t.rollback = True
                 return None, name + "_regression"
         matched = sum(w for _, w, _ in treated)
@@ -321,6 +328,12 @@ class Evidence:
             and gain <= -max(0.15, 3 * options.max_regression)
         ):
             return gain, ""
+        gen_change = changes.get("gen")
+        if gen_change is not None and gen_change >= options.max_regression:
+            self.safety["gen"] = gen_change
+            if previous_gen is not None:
+                t.rollback = True
+                return None, "gen_regression"
         if len(self.gains) < options.trial_steps:
             return None, "insufficient_samples"
         if -options.max_regression < mid < options.min_improvement and any(
