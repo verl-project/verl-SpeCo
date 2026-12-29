@@ -24,6 +24,7 @@ from verl_speco.models.dflash import DFlashConfig
 from verl_speco.models.dflash.draft_attention import draft_attention_fields
 
 from verl_speco.models.dflash.draft_attention.profile import normalize_checkpoint_fields
+from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +114,6 @@ class DSparkConfig(DFlashConfig):
         source_config = config.pop("_source_checkpoint_config", None)
         if source_config is not None:
             config.update(deepcopy(source_config))
-        config["model_type"] = self.model_type
         # A source checkpoint may predate the confidence head. Training can add the
         # head later, so these live values must win over the preserved source JSON.
         config.update(confidence_config)
@@ -122,11 +122,11 @@ class DSparkConfig(DFlashConfig):
             and "aux_hidden_state_layer_ids" in source_config
             and self.target_layer_ids is not None
         ):
+            # Source aux IDs address hidden-state outputs. Keep them intact;
+            # standalone target IDs may instead address decoder layers.
             config["target_layer_ids"] = list(self.target_layer_ids)
-            config["aux_hidden_state_layer_ids"] = [
-                int(layer_id) for layer_id in self.target_layer_ids
-            ]
         if getattr(self, "draft_attn", None) == "mla":
+            config["model_type"] = self.model_type
             active = super().to_dict()
             for key in (
                 *draft_attention_fields("dspark"),
@@ -240,15 +240,15 @@ class DSparkConfig(DFlashConfig):
             raise ValueError(
                 "Checkpoint auxiliary layers must be nonnegative layer indices"
             )
-        if (
-            aux_layer_ids
-            and internal_config.get("target_layer_ids") is not None
-            and list(aux_layer_ids)
-            != [int(layer_id) for layer_id in internal_config["target_layer_ids"]]
-        ):
-            raise ValueError(
-                "Checkpoint auxiliary layers disagree with target_layer_ids"
-            )
+        target_layer_ids = internal_config.get("target_layer_ids")
+        if aux_layer_ids and target_layer_ids is not None:
+            # Older SpeCo exports copied aux IDs verbatim into target IDs.
+            # Preserve that legacy format, while accepting the standalone
+            # decoder/output convention (aux = target + 1) as well.
+            if list(aux_layer_ids) != list(target_layer_ids):
+                normalize_standalone_layer_ids(
+                    "DSPARK", target_layer_ids, aux_layer_ids
+                )
         if internal_config.get("target_layer_ids") is None and aux_layer_ids:
             internal_config["target_layer_ids"] = [
                 int(layer_id) for layer_id in aux_layer_ids

@@ -103,7 +103,7 @@ class DFlashMLAAttention(DeepseekV3Attention):
             hidden_size=config.hidden_size,
             num_attention_heads=config.num_attention_heads,
             num_key_value_heads=config.num_attention_heads,
-            q_lora_rank=config.q_lora_rank,
+            q_lora_rank=getattr(config, "q_lora_rank", None),
             kv_lora_rank=config.kv_lora_rank,
             qk_nope_head_dim=config.qk_nope_head_dim,
             qk_rope_head_dim=config.qk_rope_head_dim,

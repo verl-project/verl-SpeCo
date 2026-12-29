@@ -50,11 +50,165 @@ def test_released_auxiliary_layer_ids_round_trip(ids):
     assert DSparkConfig.from_dspark_dict(exported).target_layer_ids == ids
 
 
+@pytest.mark.parametrize("target_ids", [[1, 9], [2, 10]])
+def test_decoder_and_legacy_auxiliary_ids_round_trip(target_ids):
+    source = checkpoint()
+    source.update(aux_hidden_state_layer_ids=[2, 10], target_layer_ids=target_ids)
+    config = DSparkConfig.from_dspark_dict(source)
+    exported = config.to_dict()
+    assert exported["aux_hidden_state_layer_ids"] == [2, 10]
+    assert exported["target_layer_ids"] == target_ids
+    assert DSparkConfig.from_dspark_dict(exported).target_layer_ids == target_ids
+
+
 def test_conflicting_auxiliary_ids_are_rejected():
     source = checkpoint()
-    source.update(aux_hidden_state_layer_ids=[2, 10], target_layer_ids=[1, 9])
-    with pytest.raises(ValueError, match="disagree"):
+    source.update(aux_hidden_state_layer_ids=[2, 11], target_layer_ids=[1, 9])
+    with pytest.raises(ValueError, match="do not match"):
         DSparkConfig.from_dspark_dict(source)
+
+
+def _standalone_config_exporter():
+    """Run the real exporter and JSON writer without importing the verl trainer stack."""
+    import ast
+    import json
+    import logging
+    import os
+    from copy import deepcopy
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    root = Path(__file__).resolve().parents[2]
+    path = root / "verl_speco/trainer/draft_training_loop.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    names = {
+        "_ensure_dict_child",
+        "_load_source_drafter_config",
+        "_fill_if_missing",
+        "_VARIANT_RUNTIME_ALIASES",
+        "_STANDALONE_TRAINING_LAYER_KEYS",
+        "_standalone_training_layer_ids",
+        "_source_vllm_aux_layer_ids",
+        "_rewrite_standalone_block_runtime_config",
+    }
+    nodes = [
+        ast.ImportFrom(
+            module="__future__", names=[ast.alias(name="annotations")], level=0
+        )
+    ]
+    for node in tree.body:
+        name = getattr(node, "name", None)
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            name = node.target.id
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+        if name in names:
+            nodes.append(node)
+    base = root / "verl_speco/trainer/base_trainer.py"
+    writer = next(
+        node
+        for node in ast.walk(ast.parse(base.read_text(encoding="utf-8")))
+        if isinstance(node, ast.FunctionDef) and node.name == "_atomic_json_dump"
+    )
+    writer.decorator_list = []
+    nodes.append(writer)
+    namespace = dict(
+        json=json, os=os, deepcopy=deepcopy, logger=logging.getLogger(__name__)
+    )
+    exec(
+        compile(
+            ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])),
+            str(path),
+            "exec",
+        ),
+        namespace,
+    )
+    namespace["DrafterBaseTrainer"] = SimpleNamespace(
+        _atomic_json_dump=namespace["_atomic_json_dump"]
+    )
+    return namespace["_rewrite_standalone_block_runtime_config"]
+
+
+@pytest.mark.parametrize("explicit_target_ids", [False, True])
+def test_dspark_load_standalone_export_reload(tmp_path, explicit_target_ids):
+    import json
+    from types import SimpleNamespace
+    from safetensors.torch import load_file
+    from verl_speco.models.dspark import DSparkDraftModel
+
+    source_dir = tmp_path / "source"
+    output_dir = tmp_path / "exported"
+    source_dir.mkdir()
+    source = DSparkConfig(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        vocab_size=32,
+        num_target_layers=12,
+        target_num_hidden_layers=12,
+        num_context_layers=2,
+        target_hidden_size=16,
+        mask_token_id=31,
+    ).to_dict()
+    source.update(
+        model_type="qwen3",
+        architectures=["Qwen3DSparkModel"],
+        aux_hidden_state_layer_ids=[2, 10],
+        source_only_field={"preserved": True},
+    )
+    source.pop("target_layer_ids", None)
+    if explicit_target_ids:
+        source["target_layer_ids"] = [1, 9]
+    (source_dir / "config.json").write_text(json.dumps(source), encoding="utf-8")
+    initial = DSparkDraftModel(DSparkConfig.from_dspark_pretrained(str(source_dir)))
+    initial.save_pretrained(source_dir)
+
+    loaded_config = DSparkConfig.from_dspark_pretrained(str(source_dir))
+    loaded = DSparkDraftModel(loaded_config)
+    loaded.load_state_dict(
+        load_file(str(source_dir / "model.safetensors")), strict=True
+    )
+    loaded.save_pretrained(output_dir)
+    assert loaded_config.to_dict()["model_type"] == "qwen3"
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type="dspark"),
+        config=SimpleNamespace(
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(
+                    model_path=str(source_dir),
+                    training={
+                        "dspark_target_layer_ids": [1, 9],
+                        "export_platform": "vllm",
+                    },
+                )
+            )
+        ),
+    )
+    _standalone_config_exporter()(trainer, str(output_dir))
+    exported = json.loads((output_dir / "config.json").read_text(encoding="utf-8"))
+    assert exported["model_type"] == "qwen3"
+    assert exported["source_only_field"] == {"preserved": True}
+    assert exported["target_layer_ids"] == [1, 9]
+    assert exported["aux_hidden_state_layer_ids"] == [2, 10]
+    assert exported["eagle_aux_hidden_state_layer_ids"] == [2, 10]
+    for child in ("dflash_config", "dspark_config"):
+        assert exported[child]["target_layer_ids"] == [1, 9]
+    sidecar = json.loads(
+        (output_dir / "speco_training_config.json").read_text(encoding="utf-8")
+    )
+    assert DSparkConfig.from_dspark_dict(sidecar).target_layer_ids == [1, 9]
+    reloaded_config = DSparkConfig.from_dspark_pretrained(str(output_dir))
+    assert reloaded_config.target_layer_ids == [1, 9]
+    assert reloaded_config.to_dict()["aux_hidden_state_layer_ids"] == [2, 10]
+    reloaded = DSparkDraftModel(reloaded_config)
+    reloaded.load_state_dict(
+        load_file(str(output_dir / "model.safetensors")), strict=True
+    )
+    for key, weight in loaded.state_dict().items():
+        torch.testing.assert_close(reloaded.state_dict()[key], weight, rtol=0, atol=0)
 
 
 def mla_config(**kwargs):
@@ -74,6 +228,17 @@ def mla_config(**kwargs):
     )
     options.update(kwargs)
     return DFlashConfig(**options)
+
+
+def test_mla_serialization_still_converts_source_identity():
+    from verl_speco.draft_attention_runtime import MLA_DSPARK
+
+    source = mla_config().to_dict()
+    source["model_type"] = "qwen3"
+    config = DSparkConfig.from_dspark_dict(source)
+    exported = config.to_dict()
+    assert exported["model_type"] == "dspark"
+    assert exported["architectures"] == [MLA_DSPARK.architecture]
 
 
 def test_mla_still_rejects_sliding_window():
@@ -96,6 +261,24 @@ def test_nested_rope_and_layer_index_reach_hf_attention():
     context = torch.randn(1, 3, 16, requires_grad=True)
     result = module(draft, context, torch.tensor([[3, 4]]), torch.tensor([[0, 1, 2]]))
     result.square().mean().backward()
+    assert torch.isfinite(draft.grad).all()
+    assert torch.isfinite(context.grad).all()
+
+
+@pytest.mark.parametrize("query_rank", ["missing", None, 8])
+def test_mla_query_projection_optional_rank_forward_backward(query_rank):
+    config = mla_config(q_lora_rank=None if query_rank == "missing" else query_rank)
+    if query_rank == "missing":
+        del config.q_lora_rank
+    kind = get_draft_attention("mla")
+    kind.validate(config)
+    module = kind.build_attention(config, 0)
+    assert hasattr(module, "q_proj") == (query_rank != 8)
+    draft = torch.randn(1, 2, 16, requires_grad=True)
+    context = torch.randn(1, 3, 16, requires_grad=True)
+    output = module(draft, context, torch.tensor([[3, 4]]), torch.tensor([[0, 1, 2]]))
+    assert torch.isfinite(output).all()
+    output.square().mean().backward()
     assert torch.isfinite(draft.grad).all()
     assert torch.isfinite(context.grad).all()
 
