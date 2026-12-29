@@ -344,6 +344,120 @@ def test_eagle3_backends_match_sdpa_forward_and_gradients(
         torch.testing.assert_close(grads[name], sdpa_grads[name], rtol=1e-4, atol=1e-4)
 
 
+@pytest.fixture
+def eagle3_ttt_case():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from omegaconf import OmegaConf
+    from transformers import LlamaConfig
+    from verl_speco.backends.eagle3_trainer_backend import Eagle3TrainerBackend
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    config = LlamaConfig(**_minimal_eagle3_config())
+    backend = Eagle3TrainerBackend(OmegaConf.create({
+        "rollout": {"drafter": {"model_path": None, "training": {"use_logits": False}}},
+        "model": {"path": "unused"},
+    }), config)
+    backend.target_model = torch.nn.Linear(4, 32, bias=False)
+    draft = LlamaForCausalLMEagle3(config)
+    batch = dict(input_ids=torch.arange(1, 6)[None], hidden_states=torch.randn(1, 5, 12),
+                 last_hidden_states=torch.randn(1, 5, 4),
+                 attention_mask=torch.ones(1, 5, dtype=torch.long), loss_mask=torch.ones(1, 5),
+                 position_ids=torch.arange(5)[None])
+    return backend, draft, batch
+
+
+@pytest.mark.parametrize("entry", ["build", "loss", "forward"])
+@pytest.mark.parametrize("steps", [0, -1, True, False, 1.7, None, "1.7", "1_0", "+2", " 2 ", "٢"])
+def test_eagle3_rejects_invalid_ttt_length(eagle3_ttt_case, monkeypatch, entry, steps):
+    backend, draft, batch = eagle3_ttt_case
+    backend.config.rollout.drafter.training.ttt_length = steps
+    with pytest.raises(ValueError, match="ttt_length"):
+        if entry == "build":
+            monkeypatch.setattr(backend, "_get_target_hf_config", lambda: pytest.fail("loaded target config"))
+            backend.build_model()
+        elif entry == "forward":
+            draft(batch["input_ids"], batch["hidden_states"], batch["loss_mask"], ttt_length=steps)
+        else:
+            backend.compute_loss(draft, batch, 0)
+
+
+def test_eagle3_training_ttt_length_default_and_integer_string(eagle3_ttt_case):
+    backend, draft, batch = eagle3_ttt_case
+    assert backend.compute_loss(draft, batch, 0)["local_num_tokens"] == 5
+    import torch
+
+    def train(value):
+        backend.config.rollout.drafter.training.ttt_length = value
+        draft.zero_grad(set_to_none=True)
+        logits = []
+        hook = draft.register_forward_hook(lambda m, args, out: logits.extend(out["logits"]))
+        try:
+            result = backend.compute_loss(draft, batch, 0)
+        finally:
+            hook.remove()
+        assert result["local_num_tokens"] == 5 + 4
+        result["total_local_ploss"].backward()
+        return logits, {name: p.grad for name, p in draft.named_parameters()}
+
+    reference = train(2)
+    for value in ("2", "02"):
+        torch.testing.assert_close(train(value), reference, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("name,expected", [(None, "eager"), ("", "eager"), ("auto", "sdpa")])
+def test_eagle3_attention_override_inherits_config(eagle3_ttt_case, name, expected):
+    _, draft, _ = eagle3_ttt_case
+    draft.config.attention_backend = "eager"
+    assert type(draft)(draft.config, attention_backend=name).attention_backend == expected
+
+
+@pytest.mark.parametrize("value", [False, 0, [], {}])
+@pytest.mark.parametrize("steps", [1, 2])
+def test_eagle3_rejects_non_string_backend(eagle3_ttt_case, monkeypatch, value, steps):
+    backend, draft, batch = eagle3_ttt_case
+    cfg = backend.config.rollout.drafter.training
+    cfg.ttt_length = steps
+    cfg.eagle3_attention_backend = value
+    monkeypatch.setattr(backend, "_get_target_hf_config", lambda: pytest.fail("loaded target config"))
+    with pytest.raises(ValueError, match="attention_backend"):
+        backend.build_model()
+    with pytest.raises(ValueError, match="attention_backend"):
+        backend.compute_loss(draft, batch, 0)
+    with pytest.raises(ValueError, match="attention_backend"):
+        type(draft)(draft.config, attention_backend=value)
+
+
+@pytest.mark.parametrize("name", [None, "", "auto", "sdpa", "eager", "fa", "FA", "flex_attention", "bogus"])
+@pytest.mark.parametrize("steps", [1, 2])
+def test_eagle3_early_attention_validation(eagle3_ttt_case, monkeypatch, name, steps):
+    from verl_speco.models.eagle import llama_eagle
+
+    backend, draft, batch = eagle3_ttt_case
+    cfg = backend.config.rollout.drafter.training
+    cfg.eagle3_attention_backend = name
+    cfg.ttt_length = steps
+    monkeypatch.setattr(llama_eagle, "flash_attn_func", None)
+    monkeypatch.setattr(backend, "_get_target_hf_config", lambda: pytest.fail("loaded target config"))
+    if name in ("flex_attention", "bogus", "fa", "FA"):
+        error = ImportError if name in ("fa", "FA") and steps == 1 else ValueError
+        with pytest.raises(error, match="attention_backend"):
+            backend.build_model()
+        with pytest.raises(error, match="attention_backend"):
+            backend.compute_loss(draft, batch, 0)
+    else:
+        class TargetRead(Exception):
+            pass
+
+        def load():
+            raise TargetRead
+
+        monkeypatch.setattr(backend, "_get_target_hf_config", load)
+        with pytest.raises(TargetRead):
+            backend.build_model()
+        assert backend.compute_loss(draft, batch, 0)["local_num_tokens"] == (5 if steps == 1 else 9)
+
+
 def test_eagle3_fa_backend_rejects_multi_step_ttt(monkeypatch) -> None:
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")
@@ -366,7 +480,10 @@ def test_eagle3_fa_backend_rejects_multi_step_ttt(monkeypatch) -> None:
         )
 
 
-def test_eagle3_fa_backend_falls_back_to_sdpa_for_padding_mask(monkeypatch) -> None:
+@pytest.mark.parametrize("implicit", [False, True])
+def test_eagle3_fa_backend_falls_back_to_sdpa_for_padding_mask(
+    monkeypatch, implicit
+) -> None:
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")
     from verl_speco.models.auto import AutoDraftModelConfig
@@ -399,6 +516,8 @@ def test_eagle3_fa_backend_falls_back_to_sdpa_for_padding_mask(monkeypatch) -> N
     hidden_states[1, 2:] = 100.0
     loss_mask = torch.ones(2, 4)
     attention_mask = torch.tensor([[1, 1, 1, 1], [1, 1, 0, 0]])
+    if implicit:
+        input_ids = input_ids.masked_fill(attention_mask == 0, config.pad_token_id)
     position_ids = torch.arange(4).unsqueeze(0).expand(2, -1)
 
     with torch.no_grad():
@@ -414,7 +533,7 @@ def test_eagle3_fa_backend_falls_back_to_sdpa_for_padding_mask(monkeypatch) -> N
             input_ids=input_ids,
             hidden_states=hidden_states,
             loss_mask=loss_mask,
-            attention_mask=attention_mask,
+            attention_mask=None if implicit else attention_mask,
             position_ids=position_ids,
         )
 
@@ -1061,6 +1180,124 @@ def test_eagle3_padding_is_excluded_before_norm(gap, joint, per, post):
         torch.testing.assert_close(run(dirty, staged), reference)
 
 
+@pytest.mark.parametrize("backend,steps", [("sdpa", 1), ("sdpa", 2), ("eager", 2), ("fa", 1)])
+@pytest.mark.parametrize("fill", [5.0, float("nan"), float("inf")])
+def test_eagle3_implicit_padding_matches_explicit_mask(monkeypatch, backend, steps, fill) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from transformers import LlamaConfig
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    torch.manual_seed(42)
+    if backend == "fa":
+        _install_fake_flash_attn(monkeypatch)
+    config = LlamaConfig(**_minimal_eagle3_config(pad_token_id=9))
+    draft = LlamaForCausalLMEagle3(config, attention_backend=backend)
+    ids = torch.tensor([[9, 1, 2, 3, 4], [1, 2, 9, 3, 4], [1, 2, 3, 4, 9]])
+    valid = ids.ne(9)
+    # The prompt token is visible even though it has no loss.
+    loss_mask = (valid & ids.ne(1)).float()
+    hidden = torch.randn(3, 5, 12)
+
+    def run(mask, value, sanitized=False):
+        draft.zero_grad(set_to_none=True)
+        x = hidden.masked_fill(~valid.unsqueeze(-1), value).requires_grad_()
+        out = draft(ids, x, loss_mask, attention_mask=mask, ttt_length=steps,
+                    position_ids=torch.arange(5)[None], hidden_states_sanitized=sanitized)
+        windows = (valid, valid & torch.nn.functional.pad(valid[:, 1:], (0, 1)))
+        selected = []
+        for logits, positions, expected in zip(
+            out["logits"], out["position_masks"], windows[:steps], strict=True
+        ):
+            assert torch.equal(positions.squeeze(-1).bool(), expected)
+            selected.append(logits[expected])
+        scores = torch.cat(selected)
+        assert torch.isfinite(scores).all()
+        scores.square().sum().backward()
+        assert x.grad[~valid].count_nonzero() == 0
+        grads = {name: p.grad for name, p in draft.named_parameters() if p.requires_grad}
+        assert all(g is not None and torch.isfinite(g).all() for g in grads.values())
+        return scores.detach(), x.grad, grads
+
+    reference = run(valid.long(), 0.0)
+    torch.testing.assert_close(run(None, fill), reference)
+    torch.testing.assert_close(run(None, fill, sanitized=True), reference)
+
+
+@pytest.mark.parametrize("pad", [-1, 32, True, "9"])
+def test_eagle3_invalid_pad_id(pad):
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from transformers import LlamaConfig
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    cfg = LlamaConfig(**_minimal_eagle3_config())
+    # Exercise the model guard even when Transformers validates assignment.
+    object.__setattr__(cfg, "pad_token_id", pad)
+    with pytest.raises(ValueError, match="pad_token_id"):
+        LlamaForCausalLMEagle3(cfg)
+
+
+@pytest.mark.parametrize("field", ["input_ids", "loss_mask", "attention_mask", "position_ids"])
+@pytest.mark.parametrize("shape", [(3, 4), (2, 3)])
+def test_eagle3_padding_shape_mismatch(field, shape):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from transformers import LlamaConfig
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    draft = LlamaForCausalLMEagle3(LlamaConfig(**_minimal_eagle3_config(pad_token_id=9)))
+    args = dict(input_ids=torch.ones(2, 4, dtype=torch.long), loss_mask=torch.ones(2, 4),
+                hidden_states=torch.randn(2, 4, 12))
+    args[field] = torch.ones(shape, dtype=torch.long)
+    with pytest.raises(ValueError, match=field):
+        draft(**args)
+
+
+@pytest.mark.parametrize("backend", ["sdpa", "eager"])
+def test_eagle3_padding_preserves_multimodal_position_ids(backend):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from transformers import LlamaConfig
+    from verl_speco.models.auto import AutoEagle3DraftModel
+
+    cfg = _minimal_eagle3_config(hidden_size=16, pad_token_id=9)
+    del cfg["rope_scaling"]
+    cfg["rope_parameters"] = dict(type="mrope", rope_type="default",
+                                  mrope_section=[1, 1, 2], rope_theta=1000000.0)
+    draft = AutoEagle3DraftModel.from_config(LlamaConfig.from_dict(cfg), attention_backend=backend)
+    ids = torch.tensor([[1, 9, 3, 4, 5], [2, 4, 5, 6, 7]])
+    hidden = torch.randn(2, 5, 12)
+    shared = torch.arange(5).reshape(1, 1, 5).expand(3, 1, 5).clone()
+    shared[1, 0, 3] = 1
+
+    def run(pos, mask):
+        draft.zero_grad(set_to_none=True)
+        out = draft(ids, hidden, torch.ones_like(ids), attention_mask=mask,
+                    position_ids=pos, ttt_length=2)
+        logits = torch.cat([x[m.squeeze(-1).bool()] for x, m in
+                            zip(out["logits"], out["position_masks"], strict=True)])
+        logits.square().sum().backward()
+        return logits.detach(), {name: p.grad for name, p in draft.named_parameters()}
+
+    torch.testing.assert_close(run(shared, None), run(shared.expand(3, 2, 5), ids.ne(9)))
+    for bad in (shared[:2], shared[0], shared.expand(3, 3, 5), shared[:, :, :4], None):
+        with pytest.raises(ValueError, match="position_ids"):
+            run(bad, None)
+
+
+@pytest.mark.parametrize("shape", [(1, 4, 12), (2, 1, 12)])
+def test_eagle3_rejects_broadcast_hidden_rows(shape):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from transformers import LlamaConfig
+    from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
+
+    draft = LlamaForCausalLMEagle3(LlamaConfig(**_minimal_eagle3_config(pad_token_id=9)))
+    with pytest.raises(ValueError, match="input_ids"):
+        draft(torch.ones(2, 4, dtype=torch.long), torch.randn(shape), torch.ones(2, 4))
+
+
 @pytest.mark.parametrize("pad", [None, 9])
 @pytest.mark.parametrize("steps", [1, 2, 3])
 def test_eagle3_valid_zero_or_shared_eos_is_supervised(pad, steps):
@@ -1070,7 +1307,9 @@ def test_eagle3_valid_zero_or_shared_eos_is_supervised(pad, steps):
     from verl_speco.backends.eagle3_trainer_backend import Eagle3TrainerBackend
     from verl_speco.models.eagle.llama_eagle import LlamaForCausalLMEagle3
 
-    config = LlamaConfig(**_minimal_eagle3_config(pad_token_id=pad, eos_token_id=9, norm_output=True))
+    torch.manual_seed(42)
+    config = LlamaConfig(**_minimal_eagle3_config(
+        pad_token_id=pad, eos_token_id=[2, 9] if steps == 2 else 9, norm_output=True))
     draft = LlamaForCausalLMEagle3(config)
     backend = Eagle3TrainerBackend(OmegaConf.create({
         "rollout": {"drafter": {"training": {"use_logits": False, "ttt_length": steps}}},
@@ -1094,7 +1333,22 @@ def test_eagle3_valid_zero_or_shared_eos_is_supervised(pad, steps):
         return loss.detach(), draft.fc.weight.grad.clone()
 
     torch.testing.assert_close(score(ids), score(ids.masked_fill(ids == token, 23)))
-    implicit = draft(ids, batch["hidden_states"], batch["loss_mask"], ttt_length=steps)
+    if pad is not None:
+        # The explicitly valid EOS contributes to later tokens, not just its own loss.
+        def after_eos(mask):
+            draft.zero_grad(set_to_none=True)
+            out = draft(ids, batch["hidden_states"], batch["loss_mask"], attention_mask=mask)
+            later = out["logits"][0][:, 3:]
+            later.square().sum().backward()
+            return later.detach(), draft.fc.weight.grad.clone()
+
+        keep = after_eos(torch.ones_like(ids))
+        drop = after_eos(ids.ne(token))
+        assert all(not torch.equal(x, y) for x, y in zip(keep, drop, strict=True))
+        with pytest.warns(UserWarning, match="attention_mask"):
+            implicit = draft(ids, batch["hidden_states"], batch["loss_mask"], ttt_length=steps)
+    else:
+        implicit = draft(ids, batch["hidden_states"], batch["loss_mask"], ttt_length=steps)
     assert implicit["position_masks"][0].sum() == (6 if pad is None else 5)
 
 
