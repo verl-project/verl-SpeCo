@@ -43,6 +43,7 @@ from verl_speco.models.draft_norm import (
     eagle3_norm_before_fc,
     resolve_draft_norm,
 )
+from verl_speco.models.eagle_ttt import eagle_ttt_length
 from verl_speco.models.eagle.llama_eagle import (
     resolve_eagle3_num_aux_hidden_states,
     validate_eagle3_attention_backend_ttt,
@@ -817,10 +818,14 @@ class Eagle3TrainerBackend:
         logger.debug(
             f"Initializing Eagle3 model with type: {getattr(self.target_model_config, 'model_type', None)}"
         )
+        training_cfg = self.config.rollout.drafter.training
+        attention_backend = validate_eagle3_attention_backend_ttt(
+            training_cfg.get("eagle3_attention_backend"),
+            eagle_ttt_length(training_cfg.get("ttt_length", 1)),
+        )
         spec_model_path = self.config.rollout.drafter.model_path
         from_checkpoint = bool(spec_model_path and os.path.exists(spec_model_path))
         target_hf_config = self._get_target_hf_config()
-        training_cfg = self.config.rollout.drafter.training
 
         # 1. Load config
         if from_checkpoint:
@@ -840,12 +845,7 @@ class Eagle3TrainerBackend:
             drafter_config.draft_vocab_size = drafter_config.vocab_size
         if not hasattr(drafter_config, "target_hidden_size"):
             drafter_config.target_hidden_size = target_hf_config.hidden_size
-        requested_attention_backend = str(
-            training_cfg.get("eagle3_attention_backend", "auto")
-        )
-        ttt_length = int(training_cfg.get("ttt_length", 1))
-        validate_eagle3_attention_backend_ttt(requested_attention_backend, ttt_length)
-        drafter_config.attention_backend = requested_attention_backend
+        drafter_config.attention_backend = attention_backend
 
         _configure_eagle3_norm(
             drafter_config, training_cfg, from_checkpoint=from_checkpoint
@@ -1248,9 +1248,11 @@ class Eagle3TrainerBackend:
                 "logits_coverage_mask_require_top1", False
             )
         )
-        ttt_length = int(self.config.rollout.drafter.training.get("ttt_length", 1))
-        if ttt_length < 1:
-            raise ValueError(f"EAGLE3 ttt_length must be >= 1, got {ttt_length}")
+        training_cfg = self.config.rollout.drafter.training
+        ttt_length = eagle_ttt_length(training_cfg.get("ttt_length", 1))
+        validate_eagle3_attention_backend_ttt(
+            training_cfg.get("eagle3_attention_backend"), ttt_length
+        )
         diagnostics_enabled = logger.isEnabledFor(logging.DEBUG)
         draft_model = model.module if hasattr(model, "module") else model
 
