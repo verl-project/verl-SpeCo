@@ -1,3 +1,4 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
 # SPDX-License-Identifier: Apache-2.0
 """Materialize one shared initial checkpoint before co-train creates rollout."""
 

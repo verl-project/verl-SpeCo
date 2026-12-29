@@ -1,3 +1,4 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
 # SPDX-License-Identifier: Apache-2.0
 """CPU contracts for released DSpark configs and HF-backed MLA construction."""
 
@@ -203,3 +204,47 @@ def test_loss_chunking_is_opt_in():
     path = Path(__file__).resolve().parents[2] / "verl_speco/config/speco_base.yaml"
     config = OmegaConf.load(path)
     assert config.actor_rollout_ref.rollout.drafter.training.dspark_loss_chunk_size == 0
+
+
+@pytest.mark.parametrize(
+    "fields,expected",
+    [
+        ({"model_type": "deepseek_v2"}, False),
+        (
+            {"model_type": "deepseek_v2", "architectures": ["DeepseekV2ForCausalLM"]},
+            False,
+        ),
+        ({"model_type": "glm5_dspark"}, True),
+        ({"model_type": "deepseek_v2", "draft_attn": "mla"}, True),
+        ({"model_type": "deepseek_v2", "architectures": ["Glm5DSparkModel"]}, True),
+        ({"model_type": "dflash", "draft_attn": "mla"}, False),
+    ],
+)
+def test_mla_runtime_requires_explicit_draft_identity(fields, expected):
+    import ast
+    from pathlib import Path
+    from typing import Any
+    from verl_speco.draft_attention_runtime import MLA_DSPARK
+
+    path = (
+        Path(__file__).resolve().parents[2] / "verl_speco/integration/vllm_runtime.py"
+    )
+    source = ast.parse(path.read_text(encoding="utf-8"))
+    names = {"_get_nested", "_is_dflash_mla", "_is_mla_dspark"}
+    nodes = [
+        n for n in source.body if isinstance(n, ast.FunctionDef) and n.name in names
+    ]
+    namespace = {"Any": Any, "MLA_DSPARK": MLA_DSPARK}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
+    if fields.get("architectures") == ["Glm5DSparkModel"]:
+        fields = dict(fields, architectures=[MLA_DSPARK.architecture])
+    assert namespace["_is_mla_dspark"](fields) is expected
+
+
+def test_explicit_null_mla_rope_theta_uses_config_default():
+    pytest.importorskip("transformers", minversion="5.10.4")
+    config = mla_config(
+        rope_theta=12345.0, rope_parameters={"rope_type": "default", "rope_theta": None}
+    )
+    module = get_draft_attention("mla").build_attention(config, 0)
+    assert module.config.rope_parameters["rope_theta"] == 12345.0

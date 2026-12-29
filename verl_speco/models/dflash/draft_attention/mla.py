@@ -46,18 +46,6 @@ def _draft_attention(
     query = query[:, :, speco_context_len:]
     value = F.pad(value, (0, module.qk_head_dim - module.v_head_dim))
     if speco_block_mask is not None:
-        kernel_kwargs = {}
-        # Wide-head BF16 backward can also exceed the 99 KiB Ada limit.
-        if query.device.type == "cuda" and module.qk_head_dim > 128:
-            kernel_kwargs["kernel_options"] = {
-                "BLOCK_M": 32,
-                "BLOCK_N": 32,
-                "BLOCK_M1": 16,
-                "BLOCK_N1": 16,
-                "BLOCK_M2": 16,
-                "BLOCK_N2": 16,
-                "num_stages": 1,
-            }
         output = compile_friendly_flex_attention(
             query,
             key.contiguous(),
@@ -65,7 +53,7 @@ def _draft_attention(
             block_mask=speco_block_mask,
             enable_gqa=False,
             scale=scaling,
-            **kernel_kwargs,
+            wide_head_mla=True,
         )
     else:
         output = F.scaled_dot_product_attention(
@@ -108,7 +96,9 @@ class DFlashMLAAttention(DeepseekV3Attention):
                 )
             rope = deepcopy(selected)
         rope["rope_type"] = rope.get("rope_type") or rope.get("type") or "default"
-        rope.setdefault("rope_theta", getattr(config, "rope_theta", None) or 10000.0)
+        rope["rope_theta"] = (
+            rope.get("rope_theta") or getattr(config, "rope_theta", None) or 10000.0
+        )
         hf_config = DeepseekV3Config(
             hidden_size=config.hidden_size,
             num_attention_heads=config.num_attention_heads,

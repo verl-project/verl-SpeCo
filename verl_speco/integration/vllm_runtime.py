@@ -870,8 +870,7 @@ def _is_mla_dspark(config: Any) -> bool:
         return False
     return (
         _get_nested(config, ("draft_attn",), None) == "mla"
-        or _get_nested(config, ("model_type",), None)
-        in (MLA_DSPARK.model_type, "glm5_dspark")
+        or _get_nested(config, ("model_type",), None) == "glm5_dspark"
         or MLA_DSPARK.architecture
         in (_get_nested(config, ("architectures",), None) or [])
     )

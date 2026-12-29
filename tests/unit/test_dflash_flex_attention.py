@@ -99,6 +99,37 @@ def test_kernel_options_are_copied_and_overrides_preserved(monkeypatch, options)
     assert options == original
 
 
+@pytest.mark.parametrize(
+    "device,width,mla,bounded",
+    [
+        ("cuda", 192, True, True),
+        ("cuda", 128, True, False),
+        ("cuda", 192, False, False),
+        ("cpu", 192, True, False),
+    ],
+)
+def test_wide_mla_tiles_stay_at_device_boundary(
+    monkeypatch, device, width, mla, bounded
+):
+    query = SimpleNamespace(
+        device=SimpleNamespace(type=device), requires_grad=False, size=lambda dim: width
+    )
+    calls = []
+    monkeypatch.setattr(flex, "is_torchdynamo_compiling", lambda: True)
+    monkeypatch.setattr(
+        flex, "flex_attention", lambda *args, **kwargs: calls.append(kwargs)
+    )
+    options = {"BLOCK_M": 64}
+    flex.compile_friendly_flex_attention(
+        query, query, query, wide_head_mla=mla, kernel_options=options
+    )
+    actual = calls[0]["kernel_options"]
+    assert actual["BLOCK_M"] == 64
+    assert (actual.get("BLOCK_N") == 32) is bounded
+    assert "wide_head_mla" not in calls[0]
+    assert options == {"BLOCK_M": 64}
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/Triton")
 def test_logged_short_gqa_shape_forward_and_backward():
     from torch.nn.attention.flex_attention import create_block_mask

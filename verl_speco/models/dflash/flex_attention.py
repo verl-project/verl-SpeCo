@@ -43,8 +43,22 @@ def compile_friendly_flex_attention(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
+    *,
+    wide_head_mla: bool = False,
     **kwargs,
 ) -> torch.Tensor:
+    # Bound wide-head MLA tiles for the per-kernel shared-memory limit.
+    if wide_head_mla and query.device.type == "cuda" and query.size(-1) > 128:
+        kwargs["kernel_options"] = {
+            "BLOCK_M": 32,
+            "BLOCK_N": 32,
+            "BLOCK_M1": 16,
+            "BLOCK_N1": 16,
+            "BLOCK_M2": 16,
+            "BLOCK_N2": 16,
+            "num_stages": 1,
+            **dict(kwargs.get("kernel_options") or {}),
+        }
     if (
         query.device.type == "cuda"
         and torch.is_grad_enabled()

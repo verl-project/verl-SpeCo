@@ -1,3 +1,4 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
 # SPDX-License-Identifier: Apache-2.0
 """One-time, validated Qwen3 weight inheritance for GQA draft backbones."""
 
