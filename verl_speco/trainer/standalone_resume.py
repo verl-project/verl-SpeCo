@@ -47,7 +47,7 @@ _HASH_SAMPLE_COUNT = 6
 
 
 def normalize_standalone_training_plan(plan: Any) -> Any:
-    """Canonicalize behavior-preserving defaults in a valid legacy recipe."""
+    """Normalize legacy resume flags, EAGLE step counts and DSpine defaults."""
     if not isinstance(plan, dict):
         return plan
     recipe = plan.get("recipe")
@@ -56,11 +56,12 @@ def normalize_standalone_training_plan(plan: Any) -> Any:
     settings = recipe.get("settings")
     if not isinstance(settings, dict):
         return plan
-    full_draft = (
-        str(plan.get("algorithm", "")).strip().upper() == "DSPINE"
-        and settings.get("dspine_bridge_only") is False
+    family = str(plan.get("algorithm", "")).strip().upper()
+    legacy_steps = family in {"EAGLE1", "EAGLE2", "EAGLE3"} and isinstance(
+        settings.get("ttt_length"), str
     )
-    if "resume_trainer_state_from_checkpoint" not in settings and not full_draft:
+    full_draft = family == "DSPINE" and settings.get("dspine_bridge_only") is False
+    if not (legacy_steps or full_draft or "resume_trainer_state_from_checkpoint" in settings):
         return plan
 
     # Validate the original digest before rewriting a legacy recipe. Preserve
@@ -74,6 +75,12 @@ def normalize_standalone_training_plan(plan: Any) -> Any:
     settings.pop("resume_trainer_state_from_checkpoint", None)
     if full_draft:
         del settings["dspine_bridge_only"]
+    if legacy_steps:
+        from verl_speco.models.eagle_ttt import eagle_ttt_length
+
+        settings["ttt_length"] = eagle_ttt_length(
+            settings["ttt_length"], single_step=family != "EAGLE3"
+        )
     encoded = json.dumps(
         settings, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode("utf-8")
