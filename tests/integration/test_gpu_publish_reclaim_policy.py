@@ -196,3 +196,28 @@ def test_cgroup_pressure_respects_container_limit(monkeypatch, used, limit, pres
 
     monkeypatch.setattr(publish_reclaim.Path, "read_text", read)
     assert publish_reclaim.cgroup_memory_pressure() is pressure
+
+
+def test_consumer_reclaim_counts_only_successful_sync_cpu_snapshots(monkeypatch):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    training = {}
+    monkeypatch.setattr(
+        rollout_publish, "_gpu_transfer_training_config", lambda worker: (training, "test")
+    )
+    weights = {"a": torch.zeros(4), "b": torch.zeros(2, dtype=torch.float16)}
+
+    def options(success=True, asynchronous=False):
+        return rollout_publish._consumer_reclaim_options(
+            None, weights, publish_async=asynchronous, succeeded=success
+        )
+
+    assert options() == {}
+    training["gpu_defer_draft_consumer_reclaim"] = True
+    assert options() == {"defer_host_reclaim": True, "released_bytes": 20}
+    assert options(success=False) == options(asynchronous=True) == {}
+    training["gpu_transfer_optimizations"] = False
+    assert options() == {}
+    training["gpu_transfer_optimizations"] = True
+    weights["other"] = object()
+    assert options() == {}

@@ -336,6 +336,8 @@ actor_rollout_ref:
         publish_trainable_only_export: true
         # One rollback switch for CUDA host reuse and lossless transport.
         gpu_transfer_optimizations: true
+        # Allow pressure-based host reclamation after successful sync Ray-ref updates.
+        gpu_defer_draft_consumer_reclaim: false
         # FSDP2 casts before GPU-to-CPU copy; Bubble FSDP1 batches eligible copies.
         gpu_publish_cast_before_copy: true
         # Maximum queued Bubble FSDP1 snapshot copy bytes per leader, in MiB.

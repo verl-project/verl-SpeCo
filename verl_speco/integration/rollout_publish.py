@@ -124,6 +124,7 @@ def _gpu_transfer_training_config(worker):
                 for key in (
                     "gpu_transfer_optimizations",
                     "gpu_head_numpy_transport",
+                    "gpu_defer_draft_consumer_reclaim",
                     "gpu_publish_cast_before_copy",
                 )
             ):
@@ -383,6 +384,24 @@ def _release_publish_host_memory_on_demand(released_bytes):
         result = _release_publish_host_memory()
         _publish_reclaim_policy.reset()
         return {**result, **details}
+
+
+def _consumer_reclaim_options(worker, weights, *, publish_async, succeeded):
+    if publish_async or not succeeded or not isinstance(weights, dict) or not weights:
+        return {}
+    training, _ = _gpu_transfer_training_config(worker)
+    if not training or not training.get("gpu_defer_draft_consumer_reclaim", False):
+        return {}
+    import torch
+
+    if not training.get("gpu_transfer_optimizations", True) or not torch.cuda.is_available():
+        return {}
+    size = 0
+    for tensor in weights.values():
+        if not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu":
+            return {}
+        size += tensor.nbytes
+    return {"defer_host_reclaim": True, "released_bytes": size} if size else {}
 
 
 def release_draft_weights_payload(
@@ -1667,13 +1686,18 @@ class DraftWeightPublishMixin:
                 time.perf_counter() - materialize_ts,
                 len(materialized_weights) if materialized_weights else 0,
             )
+        succeeded = False
         try:
             await self.rollout.update_draft_weights(
                 materialized_weights, global_steps=global_steps
             )
+            succeeded = True
         finally:
             if used_ref:
-                reclaim = release_draft_weights_payload(materialized_weights)
+                options = _consumer_reclaim_options(
+                    self, materialized_weights, publish_async=publish_async, succeeded=succeeded
+                )
+                reclaim = release_draft_weights_payload(materialized_weights, **options)
                 logger.warning(
                     "[speco publish reclaim] role=consumer async=%s "
                     "global_steps=%s num_weights=%s payload_cleared=%s "
