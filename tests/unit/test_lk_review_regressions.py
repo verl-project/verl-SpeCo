@@ -101,7 +101,13 @@ def test_eagle3_lk_metrics_ignore_log_cadence(standalone_metrics, lk_loss_type):
     )
 
     path = "verl_speco/backends/eagle3_trainer_backend.py"
+    from verl_speco.models.eagle_ttt import eagle_ttt_length
+
+    validate = load_function("verl_speco/models/eagle/llama_eagle.py",
+                             "validate_eagle3_attention_backend_ttt", flash_attn_func=None)
     compute = load_function(path, "compute_loss", math=math,
+                            eagle_ttt_length=eagle_ttt_length,
+                            validate_eagle3_attention_backend_ttt=validate,
                             adaptive_hybrid_acceptance_loss=adaptive_hybrid_acceptance_loss,
                             negative_log_acceptance_loss=negative_log_acceptance_loss,
                             negative_log_overlap_loss=negative_log_overlap_loss,
