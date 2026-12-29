@@ -96,9 +96,14 @@ For two-node Uni-Agent training on Ascend, see the [V1 rollout window prefetch r
 | Verification-Aware Training | [DFlash](examples/run_qwen3-8b-vat_drafter_dflash_vllm.sh) · [DSpark](examples/run_qwen3-8b-vat_drafter_dspark_vllm.sh) | v0.2.1 |
 | SpecOPD | [DSpark on Ascend with synchronous V1 and vLLM MRV2](examples/run_qwen3-8b-specopd_drafter_dspark_vllm_npu.sh) | `main` after v0.2.1 |
 
-SpecOPD distills from full drafter proposals during online co-training.
+SpecOPD distills from full drafter proposals during online co-training. It
+requires the verl 0.9 synchronous V1 trainer with DSpark on vLLM; see the
+[SpecOPD guide](docs/usage.md#specopd) for configuration, mixed anchors,
+metrics, and limitations.
 
 ### Standalone Drafter Training
+
+For a Qwen3-8B DSpine drafter, see the [four-device Ascend 910B cookbook](docs/cookbook/dspine-standalone.md) for feature capture, training, resume and BF16 export.
 
 Train a DSpark drafter against a fixed target model for deployment or to
 initialize online co-training. Start with [`examples/run_qwen3-8b_drafter_dspark_separate_training.sh`](examples/run_qwen3-8b_drafter_dspark_separate_training.sh).
@@ -150,7 +155,7 @@ Join the verl-SpeCo Feishu or WeChat group to discuss setup and training.
 
 | Feishu | WeChat |
 | :---: | :---: |
-| <img src="docs/assets/Lark_QR_Code.png" alt="verl-SpeCo Feishu group QR code" width="220"> | <img src="https://b7f2ae7fefee.blob.upstash.io/wechat.png" alt="verl-SpeCo WeCom group QR code for WeChat users" width="220"> |
+| <img src="docs/assets/Lark_QR_Code.png" alt="verl-SpeCo Feishu group QR code" width="220"> | <img src="https://ik.imagekit.io/frojj2vjx/verl-speco/wechat.png" alt="verl-SpeCo WeCom group QR code for WeChat users" width="220"> |
 
 Before contributing, follow [AGENTS.md](AGENTS.md), including duplicate-work
 checks and test reporting. See the usage guide for test commands.

@@ -14,6 +14,7 @@
 import logging
 import math
 import os
+from collections.abc import Mapping
 from typing import Any, Optional, cast
 
 import torch
@@ -37,7 +38,15 @@ from verl_speco.models.auto import (
     AutoEagle3DraftModel,
     eagle3_draft_config_from_target,
 )
-from verl_speco.models.eagle.llama_eagle import resolve_eagle3_num_aux_hidden_states
+from verl_speco.models.draft_norm import (
+    check_missing_norm_weights,
+    eagle3_norm_before_fc,
+    resolve_draft_norm,
+)
+from verl_speco.models.eagle.llama_eagle import (
+    resolve_eagle3_num_aux_hidden_states,
+    validate_eagle3_attention_backend_ttt,
+)
 from verl_speco.models.target.target_head import TargetHead
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 
@@ -57,6 +66,21 @@ _RAW_HIDDEN_METADATA_SOURCE = "raw_hidden_metadata"
 
 class _Eagle3VllmTargetHead(torch.nn.Module):
     """EAGLE3-owned verifier norm and head for raw standalone vLLM residuals."""
+
+    @staticmethod
+    def accepts(training) -> bool:
+        from verl_speco.models.draft_norm import draft_training_mode
+
+        source = (
+            str((training.get("feature_store") or {}).get("type") or "").strip().lower()
+        )
+        expected = (training.get("transfer_queue") or {}).get("expected_feature") or {}
+        return (
+            draft_training_mode(training, default="offline") == "offline"
+            and source in {"tq", "ray_reference"}
+            and not training.get("use_logits", False)
+            and expected.get("payload_kind") == "vllm_reference"
+        )
 
     def __init__(self, head, verifier_norm, clip_value=None):
         super().__init__()
@@ -713,7 +737,33 @@ def _apply_coverage_mask_to_loss_mask(
     return masked_loss_mask
 
 
+def _configure_eagle3_norm(config, training, *, from_checkpoint=True) -> None:
+    before_fc = resolve_draft_norm(
+        training,
+        "eagle3_norm_before_fc",
+        eagle3_norm_before_fc(config),
+        from_checkpoint=from_checkpoint,
+    )
+    config.norm_output = resolve_draft_norm(
+        training,
+        "eagle3_norm_output",
+        getattr(config, "norm_output", None),
+        from_checkpoint=from_checkpoint,
+    )
+    if training.get("eagle3_norm_before_fc") is None:
+        return
+    config.norm_before_fc = before_fc
+    nested = getattr(config, "eagle_config", None)
+    if isinstance(nested, Mapping) and "norm_before_fc" in nested:
+        config.eagle_config = {**nested, "norm_before_fc": before_fc}
+    elif nested is not None and hasattr(nested, "norm_before_fc"):
+        nested.norm_before_fc = before_fc
+
+
 class Eagle3TrainerBackend:
+    # Attention and the per-depth label shift both need the complete sequence.
+    supports_ulysses_sp = False
+
     # Hot-publish contract: which target-seeded drafter tensors this backend owns
     # and therefore has to ship to the rollout engine. The EAGLE-3 draft has its
     # own lm_head over the draft vocabulary, but seeds the embedding from the
@@ -768,13 +818,15 @@ class Eagle3TrainerBackend:
             f"Initializing Eagle3 model with type: {getattr(self.target_model_config, 'model_type', None)}"
         )
         spec_model_path = self.config.rollout.drafter.model_path
-        config_path = os.path.join(spec_model_path, "config.json")
+        from_checkpoint = bool(spec_model_path and os.path.exists(spec_model_path))
         target_hf_config = self._get_target_hf_config()
         training_cfg = self.config.rollout.drafter.training
 
         # 1. Load config
-        if os.path.exists(config_path):
-            drafter_config = AutoDraftModelConfig.from_file(config_path)
+        if from_checkpoint:
+            drafter_config = AutoDraftModelConfig.from_file(
+                os.path.join(spec_model_path, "config.json")
+            )
         else:
             drafter_config = eagle3_draft_config_from_target(
                 target_hf_config,
@@ -788,6 +840,16 @@ class Eagle3TrainerBackend:
             drafter_config.draft_vocab_size = drafter_config.vocab_size
         if not hasattr(drafter_config, "target_hidden_size"):
             drafter_config.target_hidden_size = target_hf_config.hidden_size
+        requested_attention_backend = str(
+            training_cfg.get("eagle3_attention_backend", "auto")
+        )
+        ttt_length = int(training_cfg.get("ttt_length", 1))
+        validate_eagle3_attention_backend_ttt(requested_attention_backend, ttt_length)
+        drafter_config.attention_backend = requested_attention_backend
+
+        _configure_eagle3_norm(
+            drafter_config, training_cfg, from_checkpoint=from_checkpoint
+        )
 
         self.vocab_size = drafter_config.vocab_size
 
@@ -797,7 +859,7 @@ class Eagle3TrainerBackend:
         checkpoint_has_vocab_mapping = False
 
         # Initialize model
-        if spec_model_path and os.path.exists(spec_model_path):
+        if from_checkpoint:
             log_drafter_checkpoint_step(
                 logger, spec_model_path, action="Loading EAGLE3 drafter weights"
             )
@@ -809,6 +871,7 @@ class Eagle3TrainerBackend:
             if isinstance(loaded, tuple):
                 drafter_module, loading_info = loaded
                 missing_keys = set(loading_info.get("missing_keys", []))
+                check_missing_norm_weights(missing_keys)
                 checkpoint_has_vocab_mapping = not {"t2d", "d2t"}.intersection(
                     missing_keys
                 )
@@ -938,17 +1001,7 @@ class Eagle3TrainerBackend:
 
     def _maybe_build_vllm_target_head(self, head, target_model_path):
         training = self.config.rollout.drafter.training
-        if (
-            self.model_type != "eagle3"
-            or training.get("mode") != "offline"
-            or training.get("feature_store", {}).get("type")
-            not in {"tq", "ray_reference"}
-            or training.get("use_logits", False)
-            or training.get("transfer_queue", {})
-            .get("expected_feature", {})
-            .get("payload_kind")
-            != "vllm_reference"
-        ):
+        if self.model_type != "eagle3" or not _Eagle3VllmTargetHead.accepts(training):
             return head
         from verl_speco.trainer.target_feature_replay import load_vllm_final_norm
 
@@ -1001,6 +1054,18 @@ class Eagle3TrainerBackend:
             else:
                 full_h = raw_h.to(device, dtype=torch.bfloat16)
 
+            # Extra blocks would shift the teacher slice to an auxiliary layer.
+            # A logits-only source may omit the final block.
+            if layout == "eagle3_aux_plus_last":
+                expected_width = aux_hidden_size + h_dim
+                if full_h.size(-1) != expected_width and not (
+                    use_logits and full_h.size(-1) == aux_hidden_size
+                ):
+                    raise ValueError(
+                        f"EAGLE3 eagle3_aux_plus_last requires {num_aux_hidden_states} "
+                        f"auxiliary blocks plus the final hidden state of width {h_dim}, "
+                        f"got {full_h.size(-1)} hidden dims"
+                    )
             min_hidden_size = aux_hidden_size if use_logits else aux_hidden_size + h_dim
             if full_h.size(-1) < min_hidden_size:
                 raise ValueError(
@@ -1099,6 +1164,12 @@ class Eagle3TrainerBackend:
         """
         Compute Eagle3 multi-step prediction losses
         """
+        if getattr(self, "use_ulysses_sp", False):
+            raise NotImplementedError(
+                "EAGLE3 requires full sequences for attention and multi-step "
+                "targets. Disable Ulysses SP for the drafter."
+            )
+
         input_ids = batch["input_ids"]
         hidden_states = batch["hidden_states"]
         last_hidden_states = batch.get("last_hidden_states", None)
@@ -1114,14 +1185,7 @@ class Eagle3TrainerBackend:
             training = self.config.rollout.drafter.training
             if (
                 batch.get("hidden_source") != "standalone_vllm_reference"
-                or training.get("mode") != "offline"
-                or training.get("feature_store", {}).get("type")
-                not in {"tq", "ray_reference"}
-                or training.get("use_logits", False)
-                or training.get("transfer_queue", {})
-                .get("expected_feature", {})
-                .get("payload_kind")
-                != "vllm_reference"
+                or not _Eagle3VllmTargetHead.accepts(training)
                 or not isinstance(self.target_model, _Eagle3VllmTargetHead)
             ):
                 raise ValueError(
@@ -1198,6 +1262,7 @@ class Eagle3TrainerBackend:
             loss_mask=loss_mask,
             position_ids=position_ids,
             ttt_length=ttt_length,
+            hidden_states_sanitized=batch.get("eagle3_hidden_states_sanitized") is True,
         )
 
         all_step_logits = outputs["logits"]
@@ -1206,127 +1271,34 @@ class Eagle3TrainerBackend:
         target_topk_logprobs_for_loss = None
         metric_input_ids = input_ids
 
-        # Gather outputs if using Ulysses SP
-        if getattr(self, "use_ulysses_sp", False):
-            from verl.utils.ulysses import gather_outputs_and_unpad
-
-            all_step_logits = [
-                gather_outputs_and_unpad(
-                    logits.squeeze(0),
-                    gather_dim=0,
-                    unpad_dim=0,
-                    padding_size=_current_pad_size,
-                ).unsqueeze(0)
-                for logits in all_step_logits
-            ]
-
-            all_step_position_mask = [
-                gather_outputs_and_unpad(
-                    m.squeeze(0),
-                    gather_dim=0,
-                    unpad_dim=0,
-                    padding_size=_current_pad_size,
-                ).unsqueeze(0)
-                for m in all_step_position_mask
-            ]
-
-            if diagnostics_enabled:
-                metric_input_ids = gather_outputs_and_unpad(
-                    input_ids.squeeze(0),
-                    gather_dim=0,
-                    unpad_dim=0,
-                    padding_size=_current_pad_size,
-                ).unsqueeze(0)
-
-            loss_mask = gather_outputs_and_unpad(
+        if use_logits:
+            target_topk_logprobs = batch["target_logprobs"]
+            _log_topk_draft_vocab_coverage(
+                target_topk_logprobs.squeeze(0),
+                draft_model.t2d,
                 loss_mask.squeeze(0),
-                gather_dim=0,
-                unpad_dim=0,
-                padding_size=_current_pad_size,
-            ).unsqueeze(0)
-
-            if use_logits:
-                target_topk_logprobs = gather_outputs_and_unpad(
-                    batch["target_logprobs"].squeeze(0),
-                    gather_dim=0,
-                    unpad_dim=0,
-                    padding_size=_current_pad_size,
-                ).unsqueeze(0)
-                _log_topk_draft_vocab_coverage(
-                    target_topk_logprobs.squeeze(0),
-                    draft_model.t2d,
-                    loss_mask.squeeze(0),
-                )
-                coverage_mask = _build_topk_draft_vocab_coverage_mask(
-                    target_topk_logprobs.squeeze(0),
-                    draft_model.t2d,
-                    min_hit_mass_ratio=logits_coverage_mask_min_ratio,
-                    require_top1=logits_coverage_mask_require_top1,
-                )
-                loss_mask = _apply_coverage_mask_to_loss_mask(loss_mask, coverage_mask)
-                target_topk_logprobs_for_loss = target_topk_logprobs
-            else:
-                if last_hidden_states is None:
-                    raise ValueError(
-                        "last_hidden_states is required when use_logits=False"
-                    )
-                last_hidden_states = gather_outputs_and_unpad(
-                    last_hidden_states.squeeze(0),
-                    gather_dim=0,
-                    unpad_dim=0,
-                    padding_size=_current_pad_size,
-                ).unsqueeze(0)
-                if torch.is_tensor(target_logz):
-                    target_logz = gather_outputs_and_unpad(
-                        target_logz.squeeze(0),
-                        gather_dim=0,
-                        unpad_dim=0,
-                        padding_size=_current_pad_size,
-                    ).unsqueeze(0)
-                with torch.no_grad():
-                    if raw_target_hidden:
-                        target_scores, bad_target_rows = self.target_model(
-                            last_hidden_states,
-                            hidden_is_raw=True,
-                            hidden_source=batch["hidden_source"],
-                        )
-                        loss_mask = loss_mask.masked_fill(bad_target_rows, 0.0)
-                    else:
-                        target_scores = self.target_model(last_hidden_states)
+            )
+            coverage_mask = _build_topk_draft_vocab_coverage_mask(
+                target_topk_logprobs.squeeze(0),
+                draft_model.t2d,
+                min_hit_mass_ratio=logits_coverage_mask_min_ratio,
+                require_top1=logits_coverage_mask_require_top1,
+            )
+            loss_mask = _apply_coverage_mask_to_loss_mask(loss_mask, coverage_mask)
+            target_topk_logprobs_for_loss = target_topk_logprobs
         else:
-            all_step_logits = all_step_logits
-            all_step_position_mask = all_step_position_mask
-            loss_mask = loss_mask
-            if use_logits:
-                target_topk_logprobs = batch["target_logprobs"]
-                _log_topk_draft_vocab_coverage(
-                    target_topk_logprobs.squeeze(0),
-                    draft_model.t2d,
-                    loss_mask.squeeze(0),
-                )
-                coverage_mask = _build_topk_draft_vocab_coverage_mask(
-                    target_topk_logprobs.squeeze(0),
-                    draft_model.t2d,
-                    min_hit_mass_ratio=logits_coverage_mask_min_ratio,
-                    require_top1=logits_coverage_mask_require_top1,
-                )
-                loss_mask = _apply_coverage_mask_to_loss_mask(loss_mask, coverage_mask)
-                target_topk_logprobs_for_loss = target_topk_logprobs
-            else:
-                if last_hidden_states is None:
-                    raise ValueError(
-                        "last_hidden_states is required when use_logits=False"
+            if last_hidden_states is None:
+                raise ValueError("last_hidden_states is required when use_logits=False")
+            with torch.no_grad():
+                if raw_target_hidden:
+                    target_scores, bad_target_rows = self.target_model(
+                        last_hidden_states,
+                        hidden_is_raw=True,
+                        hidden_source=batch["hidden_source"],
                     )
-                with torch.no_grad():
-                    if raw_target_hidden:
-                        target_scores, bad_target_rows = self.target_model(
-                            last_hidden_states,
-                            hidden_is_raw=True,
-                            hidden_source=batch["hidden_source"],
-                        )
-                        loss_mask = loss_mask.masked_fill(bad_target_rows, 0.0)
-                    else:
-                        target_scores = self.target_model(last_hidden_states)
+                    loss_mask = loss_mask.masked_fill(bad_target_rows, 0.0)
+                else:
+                    target_scores = self.target_model(last_hidden_states)
 
         length = len(all_step_logits)
         if length == 0:

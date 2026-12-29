@@ -21,7 +21,7 @@ from torch import nn
 from transformers import PretrainedConfig
 
 DEFAULT_ROPE_THETA = 10000.0
-_UNSCALED_ROPE_TYPES = frozenset({"default", ""})
+_UNSCALED_ROPE_TYPES = frozenset({"default", "", "mrope"})
 
 
 class DFlashRotaryEmbedding(nn.Module):

@@ -112,6 +112,10 @@ for ((service_index = 0; service_index < service_count; service_index++)); do
     service_port=$((VLLM_BASE_PORT + service_index))
     service_hidden_states_dir="${HIDDEN_STATES_DIR}/service-${service_index}"
     mkdir -p "${service_hidden_states_dir}"
+    # The stock vLLM connector sends tensors without layer identities.
+    layer_ids_file="${service_hidden_states_dir}/speco_capture_layer_ids.json"
+    printf '%s\n' "${VLLM_HIDDEN_STATE_LAYER_IDS}" > "${layer_ids_file}.$$"
+    mv -f "${layer_ids_file}.$$" "${layer_ids_file}"
     start_vllm \
         "${service_devices}" \
         "${service_port}" \

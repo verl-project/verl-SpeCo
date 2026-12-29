@@ -178,7 +178,7 @@ class StandaloneQueueState:
         )
 
     def reserve(
-        self, *, size: int | None = None
+        self, *, size: int | None = None, selected_entries: Sequence[Any] | None = None
     ) -> tuple[PendingStandalonePlan, list[Any]]:
         count = self.batch_size if size is None else size
         if type(count) is not int or count < 1 or count > self.batch_size:
@@ -187,7 +187,18 @@ class StandaloneQueueState:
             raise RuntimeError(
                 "Cannot reserve an incomplete batch or exceed plan capacity"
             )
-        entries = [self.ready.popleft() for _ in range(count)]
+        if selected_entries is None:
+            entries = [self.ready.popleft() for _ in range(count)]
+        else:
+            entries = list(selected_entries)
+            selected_keys = {entry.key for entry in entries}
+            if (
+                len(entries) != count
+                or len(selected_keys) != count
+                or not selected_keys <= {e.key for e in self.ready}
+            ):
+                raise ValueError("Invalid selected ready reservation")
+            self.ready = deque(e for e in self.ready if e.key not in selected_keys)
         keys = tuple(entry.key for entry in entries)
         pending = PendingStandalonePlan(
             self.next_id, keys, DrafterRuntimeState(), tuple(entries)

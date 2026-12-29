@@ -135,6 +135,10 @@ def test_overlay_has_expected_default_drafter_shape() -> None:
     assert drafter.training.eagle3_lk_loss_alpha == 0.0
     assert drafter.training.eagle3_lk_loss_type == "alpha"
     assert drafter.training.eagle3_lk_hybrid_eta == pytest.approx(3.0)
+    assert drafter.training.eagle3_attention_backend == "auto"
+    assert drafter.training.peagle_attention_backend == "auto"
+    for name in ("eagle3_norm_before_fc", "eagle3_norm_output", "peagle_norm_output"):
+        assert drafter.training[name] is None
 
 
 def test_overlay_composes_with_release_upstream_verl(tmp_path: Path) -> None:

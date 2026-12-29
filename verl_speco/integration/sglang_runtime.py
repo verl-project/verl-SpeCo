@@ -1103,6 +1103,11 @@ def _server_args_overrides_from_drafter(
         return {}
 
     algorithm = str(drafter_cfg.get("speculative_algorithm", "") or "").strip().upper()
+    if algorithm == "LILICORR":
+        raise ValueError(
+            "LiLiCorr is vLLM-only (SGLang does not ship a lilicorr speculator); "
+            "use vLLM or the standalone training path instead."
+        )
     if algorithm == "DOMINO":
         # Domino is a DFlash variant, not an engine-level method: engines expose it as
         # "dflash" and enable the causal correction head (prefix_gru + embed_proj) from
@@ -1120,6 +1125,12 @@ def _server_args_overrides_from_drafter(
     rollout_cfg = drafter_cfg.get("rollout") or {}
     training_cfg = drafter_cfg.get("training") or {}
     server_algorithm = drafter_cfg.get("speculative_algorithm")
+    if algorithm == "EAGLE3":
+        from verl_speco.models.draft_norm import validate_online_eagle3_norm
+
+        validate_online_eagle3_norm(
+            drafter_cfg, "sglang", drafter_cfg.get("model_path")
+        )
     if algorithm == "DFLASH2":
         # DFlash2 is a DFlash variant, not a ServerArgs algorithm: SGLang runs
         # it through the DFLASH speculative worker and builds the dynamic
