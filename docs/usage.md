@@ -361,8 +361,17 @@ python -m verl_speco.main --config-name=speco_v1_trainer \
   actor_rollout_ref.model.path=/path/to/target \
   data.train_files=/path/to/train.parquet \
   data.val_files=/path/to/val.parquet \
+  actor_rollout_ref.rollout.name=vllm \
+  actor_rollout_ref.rollout.drafter.model_path=/path/to/vllm-compatible-dspark-drafter \
+  actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1 \
+  actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1 \
+  actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=1 \
   trainer.v1.trainer_mode=sync
 ```
+
+This overlay enables DSpark training by default. Supply a DSpark checkpoint
+compatible with the target and vLLM. Adjust the per-device microbatch sizes
+and parallelism for your hardware before starting a training job.
 
 For every supported V1 mode, online drafter training uses the same
 old-logprob collector, scheduler, feature store, and weight-publication
