@@ -139,13 +139,27 @@ def _normalize_mode(mode):
     return "off" if mode is False or mode is None else str(mode).strip().lower()
 
 
+def _legacy_default(value, default):
+    # Equality alone hides invalid False/0 and float/int aliases before validation.
+    compatible = type(value) is type(default) or (
+        type(default) is float and type(value) is int
+    )
+    return compatible and value == default
+
+
 def _merge_value(options, path, value, alias):
     current = _lookup(options, path)
     if path == ("mode",) and current is not None:
         current = _normalize_mode(current)
     if current is None:
         _assign(options, path, value)
-    elif current != value:
+    elif not (
+        _legacy_default(value, current)
+        or (
+            path in {("first_reject_weight",), ("random_anchor_ratio",)}
+            and _legacy_default(current, value)
+        )
+    ):
         raise ValueError(
             f"Conflicting {alias}={value!r} and rollout_feedback.{'.'.join(path)}={current!r}; "
             "set only rollout_feedback"
@@ -213,6 +227,14 @@ class RolloutFeedbackConfig:
     def overrides_loss_mask(self):
         return self.mode == "opd"
 
+    def require_implemented(self):
+        """Reject reserved objectives at execution boundaries, not during parsing."""
+        if self.mode == "rar":
+            raise ValueError(
+                "rollout_feedback.mode=rar is reserved for rollout anchor replay and is "
+                "not implemented yet"
+            )
+
     @classmethod
     def from_training(cls, training):
         options = _mapping(
@@ -231,6 +253,12 @@ class RolloutFeedbackConfig:
             raise ValueError(f"unknown rollout_feedback options: {sorted(unknown)}")
         legacy = _mapping(_get(training, "drafter_opd"), "drafter_opd")
         spec = _mapping(_get(training, "specopd"), "specopd")
+        unknown_legacy = legacy.keys() - _LEGACY_DEFAULTS.keys()
+        if unknown_legacy:
+            raise ValueError(f"unknown drafter_opd options: {sorted(unknown_legacy)}")
+        for name, old in (("drafter_opd", legacy), ("specopd", spec)):
+            if old.get("enable") is not None and type(old["enable"]) is not bool:
+                raise ValueError(f"{name}.enable must be a boolean")
         if any(value is not None for value in legacy.values()):
             _warn_alias("drafter_opd")
         if any(
@@ -259,20 +287,26 @@ class RolloutFeedbackConfig:
             )
         for key, path in _LEGACY_PATHS.items():
             value = legacy.get(key)
-            if value is not None and value != _LEGACY_DEFAULTS[key]:
+            if value is not None and not _legacy_default(value, _LEGACY_DEFAULTS[key]):
                 _merge_value(options, path, value, f"drafter_opd.{key}")
         for key, value in spec.items():
             if key in {"enable", "first_reject_weight"}:
                 continue
             if key == "anchor_count" and value is None:
                 value = "auto"
-            if value is not None and value != _SPECOPD_DEFAULTS.get(key):
+            if value is not None and not _legacy_default(
+                value, _SPECOPD_DEFAULTS.get(key)
+            ):
                 _merge_value(options, ("specopd", key), value, f"specopd.{key}")
         # Resolve weight AFTER mode. Inactive objective aliases never conflict.
         weight = options.get("first_reject_weight")
         corresponding = legacy if mode == "opd" else spec if mode == "specopd" else {}
         old_weight = corresponding.get("first_reject_weight")
-        if weight is not None and old_weight is not None:
+        if (
+            weight is not None
+            and old_weight is not None
+            and not _legacy_default(old_weight, _LEGACY_DEFAULTS["first_reject_weight"])
+        ):
             _merge_value(
                 options,
                 ("first_reject_weight",),
@@ -298,8 +332,7 @@ class RolloutFeedbackConfig:
             key: value for key, value in options["specopd"].items() if value is not None
         }
         result = cls(**resolved)
-        if result.enabled:
-            result.validate()
+        result.validate()
         return result
 
     def validate(self):
@@ -312,6 +345,7 @@ class RolloutFeedbackConfig:
         def number(value):
             return type(value) in {int, float} and math.isfinite(value)
 
+        require(type(self.capture) is bool, "capture to be a boolean")
         if self.mode in {"opd", "specopd"}:
             require(
                 number(self.first_reject_weight) and self.first_reject_weight > 0,
@@ -319,7 +353,6 @@ class RolloutFeedbackConfig:
             )
         if not self.uses_verify_trace:
             return
-        require(type(self.capture) is bool, "capture to be a boolean")
         require(
             self.anchor_planner in ANCHOR_PLANNERS,
             "anchor_planner=random, trace or mixed",
@@ -368,19 +401,15 @@ def validate_rollout_feedback_config(config):
     drafter = _get(rollout, "drafter") or {}
     training = _get(drafter, "training") or {}
     feedback = resolve_rollout_feedback_config(training)
+    feedback.require_implemented()
     if not feedback.uses_verify_trace:
         return feedback
     label = feedback.label
-    if feedback.mode == "rar":
-        raise ValueError(
-            "rollout_feedback.mode=rar is reserved for rollout anchor replay and is "
-            "not implemented yet"
-        )
     if not _get(drafter, "enable") or not feedback.capture:
         raise ValueError(
             f"{label} requires drafter.enable and rollout_feedback.capture=true"
         )
-    algorithm = str(_get(drafter, "speculative_algorithm") or "").upper()
+    algorithm = str(_get(drafter, "speculative_algorithm") or "").strip().upper()
     if algorithm not in {"DFLASH", "DSPARK"}:
         raise ValueError(f"{label} supports DFLASH and DSPARK")
     is_dflash = algorithm == "DFLASH"

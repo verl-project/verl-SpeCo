@@ -111,6 +111,70 @@ def _drafter(**overrides):
     return config
 
 
+def test_env_specopd_config_is_cached_by_payload_and_temperature(monkeypatch):
+    from verl_speco.specopd_config import SpecOPDConfig
+
+    payload = [{"speculative_algorithm": "DSPARK", "training": {
+        "rollout_feedback": {"mode": "specopd"},
+    }}]
+    monkeypatch.setattr(vllm_runtime, "_ENV_SPECOPD_CONFIG", (None, None, None))
+    monkeypatch.setattr(vllm_runtime, "_load_env_drafter_config", lambda: payload[0])
+    original = SpecOPDConfig.from_drafter
+    calls = []
+
+    def tracked(drafter, **kwargs):
+        calls.append((drafter, kwargs))
+        return original(drafter, **kwargs)
+
+    monkeypatch.setattr(SpecOPDConfig, "from_drafter", tracked)
+    first = vllm_runtime._env_specopd_config(1.0)
+    assert vllm_runtime._env_specopd_config(1.0) is first
+    assert len(calls) == 1
+    assert vllm_runtime._env_specopd_config(0.5).temperature == 0.5
+    assert len(calls) == 2
+    payload[0] = {**payload[0], "training": {"rollout_feedback": {"mode": "off"}}}
+    assert not vllm_runtime._env_specopd_config(0.5).enable
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("mode", ["off", "specopd"])
+def test_env_capture_rejects_quoted_false(monkeypatch, mode):
+    monkeypatch.setattr(vllm_runtime, "_ENV_VERIFY_TRACE_CAPTURE", (None, False))
+    monkeypatch.setattr(vllm_runtime, "_load_env_drafter_config", lambda: {
+        "training": {"rollout_feedback": {"mode": mode, "capture": "false"}},
+    })
+    with pytest.raises(ValueError, match="capture to be a boolean"):
+        vllm_runtime._env_verify_trace_capture()
+
+
+def test_agent_loop_trace_feedback_snapshot_reused_until_config_replaced(monkeypatch):
+    import verl_speco.rollout_feedback_config as feedback_module
+    import verl_speco.integration.verify_trace as trace_module
+    from verl_speco.integration.agent_loop_runtime import _speco_merge_agent_loop_traces
+
+    worker = SimpleNamespace(config={"actor_rollout_ref": {"rollout": {"drafter": {
+        "training": {"rollout_feedback": {"mode": "off"}},
+    }}}})
+    resolve = feedback_module.resolve_rollout_feedback_config
+    calls, needs_trace = [], []
+
+    def tracked(training):
+        calls.append(training)
+        return resolve(training)
+
+    monkeypatch.setattr(feedback_module, "resolve_rollout_feedback_config", tracked)
+    monkeypatch.setattr(trace_module, "merge_turn_traces_for_outputs",
+                        lambda output, *, opd_enabled: needs_trace.append(opd_enabled))
+    for _ in range(4):
+        _speco_merge_agent_loop_traces(worker, [])
+    assert len(calls) == 1 and needs_trace == [False] * 4
+    worker.config = {"actor_rollout_ref": {"rollout": {"drafter": {
+        "training": {"rollout_feedback": {"mode": "opd", "capture": True}},
+    }}}}
+    _speco_merge_agent_loop_traces(worker, [])
+    assert len(calls) == 2 and needs_trace[-1] is True
+
+
 def _lilicorr_drafter(tmp_path: Path, **overrides):
     (tmp_path / "config.json").write_text(
         json.dumps(

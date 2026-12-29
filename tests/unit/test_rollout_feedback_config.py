@@ -55,6 +55,115 @@ def test_shipped_yaml_resolves_to_off_without_deprecation_warning():
     assert not config.enabled and not config.needs_trace and not config.capture
 
 
+@pytest.mark.parametrize("mode", ["off", "opd", "rar", "specopd"])
+@pytest.mark.parametrize("capture", ["false", "0", 0, 1, [], {}])
+def test_capture_rejects_non_booleans_in_every_mode(mode, capture):
+    with pytest.raises(ValueError, match="capture to be a boolean"):
+        resolve(mode=mode, capture=capture)
+
+
+@pytest.mark.parametrize("mode", ["off", "opd", "rar", "specopd"])
+@pytest.mark.parametrize("capture", [False, True])
+def test_capture_booleans_round_trip_including_capture_only(mode, capture):
+    assert resolve(mode=mode, capture=capture).capture is capture
+
+
+@pytest.mark.parametrize("key", ["los", "capture_verify_trac", "anchor_plannner"])
+def test_legacy_opd_rejects_unknown_options(key):
+    with pytest.raises(ValueError, match="unknown drafter_opd options"):
+        resolve_rollout_feedback_config({"drafter_opd": {key: "ce"}})
+    assert resolve_rollout_feedback_config({"drafter_opd": {"loss": "ce"}}).opd_loss == "ce"
+
+
+@pytest.mark.parametrize("mode,alias", [("opd", "drafter_opd"), ("specopd", "specopd")])
+@pytest.mark.parametrize("old_weight", [2, 2.0])
+def test_shipped_legacy_weight_does_not_conflict_with_explicit_weight(mode, alias, old_weight):
+    training = {
+        alias: {"enable": True, "first_reject_weight": old_weight},
+        "rollout_feedback": {"mode": mode, "first_reject_weight": 3.0},
+    }
+    assert resolve_rollout_feedback_config(training).first_reject_weight == 3.0
+    training[alias]["first_reject_weight"] = 3.0
+    training["rollout_feedback"]["first_reject_weight"] = 4.0
+    with pytest.raises(ValueError, match="Conflicting"):
+        resolve_rollout_feedback_config(training)
+
+
+@pytest.mark.parametrize("key,value", [
+    ("max_policy_staleness", False), ("max_drafter_staleness", False),
+    ("max_policy_staleness", 0.0), ("chunk_size", 1024.0),
+])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_opd_legacy_defaults_preserve_invalid_numeric_types(key, value, legacy):
+    options = {"opd": {"chunk_size": value}} if key == "chunk_size" else {key: value}
+    training = (
+        {"drafter_opd": {"enable": True, key: value}}
+        if legacy else {"rollout_feedback": {"mode": "opd", **options}}
+    )
+    with pytest.raises(ValueError, match=key):
+        resolve_rollout_feedback_config(training)
+
+
+@pytest.mark.parametrize("key,value", [
+    ("anchor_count", False), ("microbatch_trajectories", True),
+    ("scoring_token_budget", 9216.0),
+])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_specopd_legacy_defaults_preserve_invalid_numeric_types(key, value, legacy):
+    training = (
+        {"specopd": {"enable": True, key: value}}
+        if legacy else {"rollout_feedback": {"mode": "specopd", "specopd": {key: value}}}
+    )
+    with pytest.raises(ValueError, match=key):
+        SpecOPDConfig.from_training(training, algorithm="DSPARK")
+
+
+def test_genuine_legacy_integer_defaults_still_work():
+    result = resolve_rollout_feedback_config({"drafter_opd": {
+        "enable": True, "max_policy_staleness": 0, "chunk_size": 1024,
+    }})
+    assert type(result.max_policy_staleness) is int and result.max_policy_staleness == 0
+    spec = SpecOPDConfig.from_training({"specopd": {
+        "enable": True, "anchor_count": 0, "microbatch_trajectories": 1,
+    }}, algorithm="DSPARK")
+    assert type(spec.anchor_count) is int and spec.anchor_count == 0
+
+
+@pytest.mark.parametrize("alias,key,bad,default", [
+    ("drafter_opd", "max_policy_staleness", False, 0),
+    ("drafter_opd", "max_policy_staleness", 0.0, 0),
+    ("specopd", "anchor_count", False, 0),
+    ("specopd", "microbatch_trajectories", True, 1),
+])
+def test_explicit_new_defaults_cannot_hide_invalid_alias_types(alias, key, bad, default):
+    mode = "opd" if alias == "drafter_opd" else "specopd"
+    options = {key: default} if mode == "opd" else {"specopd": {key: default}}
+    training = {alias: {"enable": True, key: bad},
+                "rollout_feedback": {"mode": mode, **options}}
+    with pytest.raises(ValueError, match=key):
+        resolve_rollout_feedback_config(training)
+
+
+@pytest.mark.parametrize("value", [False, True, 0, 1, "false"])
+def test_invalid_legacy_capture_is_not_hidden_by_new_value(value):
+    training = {"drafter_opd": {"capture_verify_trace": value},
+                "rollout_feedback": {"mode": "off", "capture": False}}
+    if type(value) is bool and value is False:
+        assert resolve_rollout_feedback_config(training).capture is False
+    else:
+        with pytest.raises(ValueError, match="capture"):
+            resolve_rollout_feedback_config(training)
+
+
+@pytest.mark.parametrize("algorithm,capacity", [(" DSPARK ", 7), ("dflash ", 15)])
+def test_startup_normalizes_algorithm_whitespace(algorithm, capacity):
+    config = full_config(
+        {"rollout_feedback": {"mode": "opd", "capture": True}},
+        speculative_algorithm=algorithm, rollout={"spec_verify_tokens": capacity},
+    )
+    assert validate_rollout_feedback_config(config).mode == "opd"
+
+
 @pytest.mark.parametrize(
     "mode, planner, ratio", [("opd", "mixed", 0.25), ("rar", "trace", 0.0)]
 )

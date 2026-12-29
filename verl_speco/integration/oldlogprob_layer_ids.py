@@ -78,7 +78,9 @@ def _is_dspark_config(config: Any) -> bool:
     )
 
 
-def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> str:
+def resolve_drafter_hidden_states_layout(
+    algorithm: Any, training_cfg: Any, *, feedback=None
+) -> str:
     """Return the hidden-state layout a drafter algorithm expects at training time.
 
     DFlash-family drafters (DFlash, DSpark, Domino) consume the raw aux context
@@ -113,7 +115,7 @@ def resolve_drafter_hidden_states_layout(algorithm: Any, training_cfg: Any) -> s
         return "dflash_aux_plus_last"
     if (
         algorithm in {"DFLASH", "DSPARK"}
-        and resolve_rollout_feedback_config(training_cfg).mode == "opd"
+        and (feedback or resolve_rollout_feedback_config(training_cfg)).mode == "opd"
     ):
         return "dflash_aux_plus_last"
     if algorithm in ("DSPARK", "DSV4_DSPARK"):

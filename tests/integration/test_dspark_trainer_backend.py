@@ -35,6 +35,24 @@ DFlashConfig = dflash_models.DFlashConfig
 DFlashDraftModel = dflash_models.DFlashDraftModel
 
 
+@pytest.mark.parametrize("backend", [dflash_backend.DFlashTrainerBackend, DSparkTrainerBackend])
+def test_backend_constructor_rejects_reserved_rar(backend):
+    cfg = SimpleNamespace(rollout=SimpleNamespace(drafter=SimpleNamespace(training={
+        "rollout_feedback": {"mode": "rar", "capture": True},
+    })))
+    with pytest.raises(ValueError, match="not implemented"):
+        backend(cfg, None)
+
+
+@pytest.mark.parametrize("model", [DFlashTrainingModel, DSparkTrainingModel])
+def test_training_model_constructor_rejects_reserved_rar(model):
+    from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
+
+    feedback = resolve_rollout_feedback_config({"rollout_feedback": {"mode": "rar"}})
+    with pytest.raises(ValueError, match="not implemented"):
+        model(None, rollout_feedback_config=feedback)
+
+
 def opd_config(**options):
     from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
 

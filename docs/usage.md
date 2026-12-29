@@ -1,10 +1,159 @@
 # verl-SpeCo Usage Guide
 
-Last updated: 11/28/2026
+Last updated: 12/29/2026
 
 Use the version and runtime guidance below to install SpeCo and run online co-training or standalone drafter training. For the project overview and architecture, see the [README](../README.md).
 
-[Installation](#installation) · [Runtime compatibility](#runtime-compatibility) · [Online co-training](#quickstart) · [Standalone training](#separate-draft-model-training) · [Testing](#testing)
+[Installation](#installation) · [Runtime compatibility](#runtime-compatibility) · [Online co-training](#quickstart) · [Rollout feedback migration](#rollout-feedback-configuration-and-migration) · [Standalone training](#separate-draft-model-training) · [Testing](#testing)
+
+## Rollout feedback configuration and migration
+
+Configure feedback under `actor_rollout_ref.rollout.drafter.training.rollout_feedback`.
+L1 verification traces and SpecOPD proposals share this configuration entry point;
+their collection, transport and training paths remain separate.
+
+| Mode | Behavior | Resolved defaults |
+| --- | --- | --- |
+| `off` | No feedback objective; independent diagnostic trace capture is allowed | `capture: false` |
+| `opd` | Draft-OPD training with L1 verification traces | `anchor_planner: mixed`, `random_anchor_ratio: 0.25`, `opd.loss: e2e_tv`, `opd.chunk_size: 1024` |
+| `specopd` | SpecOPD proposal supervision, with its existing DSpark/vLLM/V1-sync/FSDP requirements | `specopd.objective: e2e_tv`, `specopd.anchor_count: 0` (proposal-only) |
+| `rar` | **Reserved; training is not implemented and execution entry points reject it** | Reserved planner defaults: `trace`, ratio `0.0`; these do not enable RAR training |
+
+The default mode is `off`. Capture defaults to `false` in every mode; OPD
+requires explicitly enabling it. All capture values must be actual booleans:
+`capture: "false"`, `capture: 0` and `capture: 1` are errors. SpecOPD does not
+require capture and does not inherit OPD's L1 trace, staleness or Ulysses gates.
+Explicit `capture: true` can still collect diagnostic L1 traces with `off` or
+`specopd`.
+
+Shared defaults are `first_reject_weight: 2.0`, `max_policy_staleness: 0`,
+`max_drafter_staleness: 0` and `missing_trace_policy: error`. OPD accepts only
+`missing_trace_policy: error`; `uniform` and `skip_sample` are reserved for RAR.
+SpecOPD retains its dedicated option defaults and validation in
+[`SpecOPDConfig`](../verl_speco/specopd_config.py).
+
+All paths in this migration table are relative to `drafter.training`:
+
+| Deprecated option | New option |
+| --- | --- |
+| `drafter_opd.enable: true` | `rollout_feedback.mode: opd` |
+| `specopd.enable: true` | `rollout_feedback.mode: specopd` |
+| `drafter_opd.capture_verify_trace` | `rollout_feedback.capture` |
+| `drafter_opd.anchor_planner` | `rollout_feedback.anchor_planner` |
+| `drafter_opd.random_anchor_ratio` | `rollout_feedback.random_anchor_ratio` |
+| `drafter_opd.max_policy_staleness` | `rollout_feedback.max_policy_staleness` |
+| `drafter_opd.max_drafter_staleness` | `rollout_feedback.max_drafter_staleness` |
+| `drafter_opd.loss` | `rollout_feedback.opd.loss` |
+| `drafter_opd.chunk_size` | `rollout_feedback.opd.chunk_size` |
+| `drafter_opd.first_reject_weight`, `specopd.first_reject_weight` | `rollout_feedback.first_reject_weight` |
+| Other `specopd.*` options | `rollout_feedback.specopd.*` |
+| Legacy `specopd.anchor_count: null` | `rollout_feedback.specopd.anchor_count: auto` |
+
+Use this order when migrating configuration or a checkpoint's saved settings:
+
+1. Set the new mode and options. New YAML fields set to `null` mean omitted and
+   receive defaults or deprecated aliases; explicit `off`, `false` and `0`
+   retain their meaning.
+2. Nondefault deprecated options fill omitted new fields and emit deprecation
+   warnings. Equal settings are accepted; conflicting new and nondefault old
+   settings raise errors. Shipped old defaults do not conflict with explicit new
+   settings. For example, old reject weight `2.0` and new weight `3.0` resolve to
+   `3.0`, whereas old `3.0` and new `4.0` conflict for the selected objective.
+3. Enabled old objective flags must agree with the new mode. Two enabled legacy
+   objectives, or `drafter_opd.enable: true` with new `mode: off`, are errors.
+4. Without a new reject weight, OPD uses its legacy weight then `2.0`; SpecOPD
+   uses its legacy weight, the old OPD fallback, then `2.0`. Only the selected
+   objective's nondefault legacy weight can conflict with a new weight.
+   Inactive legacy weights are ignored for `off` and `rar`.
+5. Remove deprecated blocks after migration. Unknown keys are errors in both
+   new and old blocks. Booleans are not accepted as integer defaults (for
+   example, legacy `anchor_count: false` and `max_policy_staleness: false`).
+
+`first_reject_weight` belongs only at the top level of `rollout_feedback`, not
+inside `opd` or `specopd`. New `specopd.anchor_count: null` resolves to `0`, while
+the **legacy** null maps to `auto`. `auto` inherits the backend's configured
+anchor budget of `32` or `64`; explicit new `0` keeps proposal-only training.
+
+Draft-OPD example (inside `drafter.training`):
+
+```yaml
+rollout_feedback:
+  mode: opd
+  capture: true
+  anchor_planner: mixed
+  random_anchor_ratio: 0.25
+  first_reject_weight: 2.0
+  opd:
+    loss: e2e_tv
+    chunk_size: 1024
+```
+
+SpecOPD example (inside `drafter.training`):
+
+```yaml
+rollout_feedback:
+  mode: specopd
+  first_reject_weight: 2.0
+  specopd:
+    objective: tv
+    anchor_count: auto
+```
+
+### Anchor sampling behavior and performance
+
+The shared planner keeps a fixed slot budget. `mixed` reserves
+`ceil(budget * random_anchor_ratio)` slots for sampler anchors and the remaining
+quota for trace anchors. An overlapping coordinate appears once, with **random
+priority**: its block stays untruncated and receives no first-rejection weight.
+Trace candidates keep their accepted/visible/rejection metadata. Missing
+candidates leave masked slots; unused quota is not backfilled from the other
+pool. For example, budget `4`, ratio `0.25`, random candidate `{10}` and trace
+candidates `{10, 20, 30}` yield three active slots and one masked slot.
+
+This changes the former Draft-OPD behavior, which could select a coordinate
+through both pools. Effective anchor counts and RNG consumption can change.
+The planner now samples batched random priorities with masked top-k instead of
+per-row permutations. Sampling remains without replacement within each pool;
+exact samples from old seeds are not preserved. Excluded rows stay unchanged
+and consume no randomness.
+
+Feedback resolution and layout selection run once per old-logprob batch.
+Serving caches use the immutable environment payload and rollout temperature;
+agent-loop workers reuse their configuration snapshot. Runtime configuration
+updates must replace the worker config or its training block rather than mutate
+the cached options in place.
+
+Run a synchronized planner comparison against the original PR revision:
+
+```bash
+python tools/benchmark_trace_anchors.py --baseline-ref 873a28d --device cpu
+# On the appropriate accelerator:
+python tools/benchmark_trace_anchors.py --baseline-ref 873a28d --device cuda
+python tools/benchmark_trace_anchors.py --baseline-ref 873a28d --device npu
+```
+
+The benchmark reports median milliseconds and speedups for mixed/trace
+planners across batch sizes and trace lengths, including sampling and packing.
+CPU timings do not establish CUDA/NPU performance; measure on the deployment
+device before drawing accelerator throughput conclusions.
+
+Local CPU comparison (Windows, Python 3.11, PyTorch `2.12.0+cpu`, Intel Family 6
+Model 170, one thread, 32 slots, trace candidates at every fourth coordinate;
+median milliseconds, baseline `873a28d`):
+
+| Batch | Trace length | Mixed before → after | Trace before → after |
+| --- | --- | --- | --- |
+| 1 | 512 | 0.238 → 0.352 | 0.149 → 0.285 |
+| 1 | 4096 | 0.297 → 0.417 | 0.140 → 0.282 |
+| 8 | 512 | 1.773 → 0.405 | 0.897 → 0.287 |
+| 8 | 4096 | 2.331 → 0.960 | 1.144 → 0.655 |
+| 64 | 512 | 19.372 → 1.453 | 7.488 → 0.917 |
+| 64 | 4096 | 22.109 → 6.190 | 10.415 → 3.820 |
+
+Batched sampling reduces large-batch CPU overhead in this workload, while
+single-row CPU calls are slower due to fixed tensor setup costs. These are
+planner microbenchmarks, not training throughput measurements. CUDA and NPU
+comparisons have not been run in this CPU-only validation environment.
 
 ## Installation
 

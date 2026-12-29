@@ -435,9 +435,16 @@ def _speco_merge_agent_loop_traces(worker, output):
         rollout_feedback_training_config,
     )
 
-    feedback = resolve_rollout_feedback_config(
-        rollout_feedback_training_config(getattr(worker, "config", {}))
-    )
+    # Worker configuration is fixed during serving. Replacing the config (or its
+    # training block) invalidates this snapshot; runtime updates must replace it.
+    config = getattr(worker, "config", None)
+    training = rollout_feedback_training_config(config)
+    cached = getattr(worker, "_speco_trace_feedback_cache", None)
+    if cached is None or cached[0] is not config or cached[1] is not training:
+        feedback = resolve_rollout_feedback_config(training)
+        worker._speco_trace_feedback_cache = (config, training, feedback)
+    else:
+        feedback = cached[2]
     merge_turn_traces_for_outputs(output, opd_enabled=feedback.needs_trace)
 
 

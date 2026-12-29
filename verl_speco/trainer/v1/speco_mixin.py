@@ -897,6 +897,7 @@ class SpecoV1Mixin(V1BubbleMixin):
         drafter = config.actor_rollout_ref.rollout.get("drafter", {}) or {}
         training = drafter.get("training", {}) or {}
         feedback = resolve_rollout_feedback_config(training)
+        feedback.require_implemented()
         if not feedback.uses_verify_trace:
             return
         import math
@@ -923,7 +924,7 @@ class SpecoV1Mixin(V1BubbleMixin):
             "enable_drafter_training=true",
         )
         require(feedback.capture, "rollout_feedback.capture=true")
-        algorithm = str(drafter.get("speculative_algorithm", "")).upper()
+        algorithm = str(drafter.get("speculative_algorithm", "")).strip().upper()
         require(
             algorithm in {"DFLASH", "DSPARK"}, "speculative_algorithm=DFLASH or DSPARK"
         )

@@ -157,6 +157,99 @@ def test_plan_rows_mask_leaves_rows_untouched_without_drawing_randomness():
     assert (masked[2][1] == -1).all()
 
 
+def test_mixed_plan_overlap_keeps_random_priority_and_masks_shortfall():
+    anchors = torch.tensor([[10, 11, 12, 13]])
+    keep = torch.tensor([[True, False, False, False]])
+    coords = torch.full((1, 31, 3), -1)
+    coords[0, 10] = torch.tensor([1, 2, 1])
+    coords[0, 20] = torch.tensor([2, 3, 0])
+    coords[0, 30] = torch.tensor([0, 1, 1])
+    result, valid, accepted, visible, reject = plan_trace_anchors(
+        anchors, keep, coords, planner="mixed", random_ratio=0.25
+    )
+    assert valid.tolist() == [[True, True, True, False]]
+    assert result[0, 0] == 10 and accepted[0, 0] == visible[0, 0] == -1
+    assert not reject[0, 0]
+    assert set(result[valid].tolist()) == {10, 20, 30}
+    for slot in (1, 2):
+        expected = coords[0, result[0, slot]]
+        assert accepted[0, slot] == expected[0]
+        assert visible[0, slot] == expected[1]
+        assert reject[0, slot] == expected[2].bool()
+
+
+def test_batched_mixed_plan_packs_different_shortfalls_per_row():
+    anchors = torch.tensor([[10, 11, 12, 13]]).expand(3, -1)
+    keep = torch.tensor([[False, False, False, False],
+                         [True, False, False, False],
+                         [True, True, False, False]])
+    coords = torch.full((3, 31, 3), -1)
+    coords[:, 10] = torch.tensor([1, 2, 1])
+    coords[:, 20] = torch.tensor([2, 3, 0])
+    coords[:, 30] = torch.tensor([0, 1, 1])
+    result, valid, accepted, visible, reject = plan_trace_anchors(
+        anchors, keep, coords, planner="mixed", random_ratio=0.5
+    )
+    assert valid.sum(1).tolist() == [2, 3, 4]
+    for row in range(3):
+        assert valid[row].tolist() == [True] * (row + 2) + [False] * (2 - row)
+        assert set(result[row, :row].tolist()) == set(anchors[row, keep[row]].tolist())
+        assert (accepted[row, :row] == -1).all()
+        assert (visible[row, :row] == -1).all()
+        assert not reject[row, :row].any()
+        trace_slots = valid[row] & (accepted[row] >= 0)
+        selected = result[row, trace_slots]
+        assert selected.unique().numel() == 2
+        assert not torch.isin(selected, result[row, :row]).any()
+        assert torch.equal(accepted[row, trace_slots], coords[row, selected, 0])
+        assert torch.equal(visible[row, trace_slots], coords[row, selected, 1])
+        assert torch.equal(reject[row, trace_slots], coords[row, selected, 2].bool())
+
+
+@pytest.mark.parametrize("planner", ["mixed", "trace"])
+def test_excluded_rows_do_not_advance_rng_and_keep_sparse_sampler(planner):
+    anchors = torch.tensor([[1, 3, 5, 7], [0, 2, 4, 6], [2, 4, 6, 8]])
+    keep = torch.tensor([[True, False, True, False]]).expand(3, -1).clone()
+    coords = torch.full((3, 10, 3), -1)
+    coords[:, [2, 4, 6, 8]] = torch.tensor([1, 2, 1])
+    rows = torch.tensor([True, False, True])
+    torch.manual_seed(13)
+    reference = plan_trace_anchors(
+        anchors[rows], keep[rows], coords[rows], planner=planner, random_ratio=0.25
+    )
+    reference_rng = torch.random.get_rng_state().clone()
+    torch.manual_seed(13)
+    actual = plan_trace_anchors(
+        anchors, keep, coords, planner=planner, random_ratio=0.25, rows=rows
+    )
+    assert torch.equal(torch.random.get_rng_state(), reference_rng)
+    for output, expected in zip(actual, reference, strict=True):
+        assert torch.equal(output[rows], expected)
+    assert torch.equal(actual[0][~rows], anchors[~rows])
+    assert torch.equal(actual[1][~rows], keep[~rows])
+    assert (actual[2][~rows] == -1).all() and (actual[3][~rows] == -1).all()
+    assert not actual[4][~rows].any()
+    before = torch.random.get_rng_state().clone()
+    plan_trace_anchors(
+        anchors, keep, coords, planner=planner, random_ratio=0.25,
+        rows=torch.zeros(3, dtype=torch.bool),
+    )
+    assert torch.equal(torch.random.get_rng_state(), before)
+
+
+@pytest.mark.parametrize("bsz,budget,trace_len", [(0, 4, 8), (2, 0, 8), (2, 4, 0), (2, 4, 1)])
+@pytest.mark.parametrize("planner,ratio", [("trace", 0), ("mixed", 0), ("mixed", 1)])
+def test_batched_planner_handles_empty_pools(bsz, budget, trace_len, planner, ratio):
+    anchors = torch.zeros((bsz, budget), dtype=torch.long)
+    keep = torch.zeros_like(anchors, dtype=torch.bool)
+    coords = torch.full((bsz, trace_len, 3), -1)
+    result = plan_trace_anchors(anchors, keep, coords, planner=planner, random_ratio=ratio)
+    assert all(t.shape == anchors.shape for t in result)
+    assert not result[1].any()
+    assert (result[2] == -1).all() and (result[3] == -1).all()
+    assert not result[4].any()
+
+
 def test_opd_plan_keeps_random_blocks_untruncated():
     objective = DraftOPDObjective(opd_config(), layout="dspark", loss_mode="full_vocab",
                                   per_position_loss_weight="fixed_exp_decay")

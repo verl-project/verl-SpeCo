@@ -1414,6 +1414,22 @@ def _parse_env_drafter_config(raw: str | None) -> dict[str, Any]:
 
 
 _ENV_VERIFY_TRACE_CAPTURE: tuple[Any, bool] = (None, False)
+_ENV_SPECOPD_CONFIG: tuple[Any, Any, Any] = (None, None, None)
+
+
+def _env_specopd_config(rollout_temperature):
+    """Resolve once per immutable env payload and rollout temperature."""
+    from verl_speco.specopd_config import SpecOPDConfig
+
+    global _ENV_SPECOPD_CONFIG
+    drafter = _load_env_drafter_config()
+    cached, temperature, config = _ENV_SPECOPD_CONFIG
+    if cached is not drafter or temperature != rollout_temperature:
+        config = SpecOPDConfig.from_drafter(
+            drafter, rollout_temperature=rollout_temperature
+        )
+        _ENV_SPECOPD_CONFIG = (drafter, rollout_temperature, config)
+    return config
 
 
 def _env_verify_trace_capture() -> bool:
@@ -4768,14 +4784,11 @@ async def _speco_generate_with_request_stats_unblocked(
     if isinstance(sampling_params, dict):
         clean_params = dict(sampling_params)
         specopd_revision = clean_params.pop("_specopd_drafter_revision", None)
-        from verl_speco.specopd_config import SpecOPDConfig
         from verl_speco.integration.specopd_window import make_window
         from verl_speco.integration.specopd_protocol import PLAN_KEY
 
-        drafter_cfg = _load_env_drafter_config()
-        specopd_config = SpecOPDConfig.from_drafter(
-            drafter_cfg,
-            rollout_temperature=_get_nested(self, ("config", "temperature"), 1.0),
+        specopd_config = _env_specopd_config(
+            _get_nested(self, ("config", "temperature"), 1.0)
         )
         specopd_collect = specopd_config.enable and not clean_params.get(
             "_verl_skip_drafter_collection", False
@@ -4841,7 +4854,7 @@ async def _speco_generate_with_request_stats_unblocked(
             )
             # Reuse the existing request-count budget, with an explicit empty
             # bundle for unselected requests so normal old-logprob still runs.
-            training_cfg = drafter_cfg.get("training", {})
+            training_cfg = _load_env_drafter_config().get("training", {})
             epoch = int(self.global_steps)
             if getattr(self, "_specopd_collection_epoch", None) != epoch:
                 self._specopd_collection_epoch = epoch

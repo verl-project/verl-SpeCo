@@ -72,6 +72,8 @@ def plan_trace_anchors(anchors, keep, trace, *, planner, random_ratio, rows=None
     without replacement and never repeat a random anchor. ``random`` returns
     the sampler output. Missing trace slots stay unused rather than backfilled.
     Rows where ``rows`` is False are returned unchanged and draw no randomness.
+    Batched random priorities replace per-row permutations; exact seeded draws
+    differ from the former planner, while sampling remains without replacement.
 
     Returns ``(anchors, keep, accepted, visible, reject)``; ``accepted`` and
     ``visible`` are ``-1`` outside trace slots.
@@ -91,39 +93,67 @@ def plan_trace_anchors(anchors, keep, trace, *, planner, random_ratio, rows=None
     reject = torch.zeros_like(keep)
     if planner == "random":
         return result, result_keep, accepted, visible, reject
+    if budget == 0:
+        return result, result_keep, accepted, visible, reject
+    # Compact selected rows once. No per-row nonzero(), Python loop or tolist()
+    # is needed, and excluded rows never enter a random draw.
     selected_rows = (
-        range(bsz) if rows is None else torch.nonzero(rows).flatten().tolist()
+        torch.arange(bsz, device=anchors.device)
+        if rows is None
+        else torch.nonzero(rows, as_tuple=True)[0]
     )
-    for row in selected_rows:
-        # Upstream samplers sort coordinates; choose the random quota
-        # uniformly from valid slots before packing the trace slots.
-        valid_slots = torch.nonzero(keep[row], as_tuple=True)[0]
-        count = min(random_count, valid_slots.numel())
-        result_keep[row] = False
-        if count:
-            random_slots = valid_slots[
-                torch.randperm(valid_slots.numel(), device=anchors.device)[:count]
-            ]
-            result[row, :count] = anchors[row, random_slots]
-            result_keep[row, :count] = True
-        candidates = torch.nonzero(trace[row, :, 1] > 0, as_tuple=True)[0]
-        if count and candidates.numel():
-            used = torch.zeros(trace.size(1), dtype=torch.bool, device=anchors.device)
-            taken = result[row, :count]
-            used[taken[(taken >= 0) & (taken < used.numel())]] = True
-            candidates = candidates[~used[candidates]]
-        if budget > random_count and candidates.numel():
-            selected = candidates[
-                torch.randperm(candidates.numel(), device=anchors.device)[
-                    : budget - random_count
-                ]
-            ]
-            slots = slice(count, count + selected.numel())
-            result[row, slots] = selected
-            result_keep[row, slots] = True
-            accepted[row, slots] = trace[row, selected, 0]
-            visible[row, slots] = trace[row, selected, 1]
-            reject[row, slots] = trace[row, selected, 2].bool()
+    active_anchors = anchors if rows is None else anchors.index_select(0, selected_rows)
+    active_keep = keep if rows is None else keep.index_select(0, selected_rows)
+    active_trace = trace if rows is None else trace.index_select(0, selected_rows)
+    active_bsz, trace_len = active_trace.shape[:2]
+
+    def sample(mask, count):
+        count = min(count, mask.size(1))
+        if count == 0:
+            return torch.empty((active_bsz, 0), dtype=torch.long, device=anchors.device)
+        priorities = torch.rand(mask.shape, device=anchors.device)
+        return (
+            priorities.masked_fill(~mask, float("inf"))
+            .topk(count, dim=1, largest=False)
+            .indices
+        )
+
+    random_slots = sample(active_keep, random_count)
+    random_valid = active_keep.gather(1, random_slots)
+    taken = active_anchors.gather(1, random_slots)
+    random_counts = random_valid.sum(1, keepdim=True)
+    candidates = active_trace[:, :, 1] > 0
+    if trace_len and random_count:
+        # Use an extra sentinel column for invalid/padded sampler coordinates.
+        used = torch.zeros(
+            (active_bsz, trace_len + 1), dtype=torch.bool, device=anchors.device
+        )
+        in_range = random_valid & (taken >= 0) & (taken < trace_len)
+        used.scatter_(1, torch.where(in_range, taken, trace_len), True)
+        candidates = candidates & ~used[:, :trace_len]
+    trace_slots = sample(candidates, budget - random_count)
+    trace_valid = candidates.gather(1, trace_slots)
+    trace_counts = trace_valid.sum(1, keepdim=True)
+
+    positions = torch.arange(budget, device=anchors.device).expand(active_bsz, -1)
+    is_random = positions < random_counts
+    is_trace = (positions >= random_counts) & (positions < random_counts + trace_counts)
+    planned = active_anchors.clone()
+    if random_count:
+        random_indices = positions.clamp(max=random_count - 1)
+        planned = torch.where(is_random, taken.gather(1, random_indices), planned)
+    if trace_slots.size(1):
+        trace_indices = (positions - random_counts).clamp(
+            min=0, max=trace_slots.size(1) - 1
+        )
+        coordinates = trace_slots.gather(1, trace_indices)
+        planned = torch.where(is_trace, coordinates, planned)
+        metadata = active_trace.gather(1, coordinates.unsqueeze(-1).expand(-1, -1, 3))
+        accepted[selected_rows] = torch.where(is_trace, metadata[:, :, 0], -1)
+        visible[selected_rows] = torch.where(is_trace, metadata[:, :, 1], -1)
+        reject[selected_rows] = is_trace & metadata[:, :, 2].bool()
+    result[selected_rows] = planned
+    result_keep[selected_rows] = is_random | is_trace
     return result, result_keep, accepted, visible, reject
 
 

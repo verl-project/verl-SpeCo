@@ -65,6 +65,19 @@ def config():
     )
 
 
+def test_v1_validator_rejects_reserved_rar_directly():
+    cfg = config()
+    cfg.actor_rollout_ref.rollout.drafter.training.rollout_feedback.mode = "rar"
+    with pytest.raises(ValueError, match="not implemented"):
+        SpecoV1Mixin._speco_validate_v1_training_config(cfg)
+
+
+def test_v1_opd_validator_normalizes_algorithm_whitespace():
+    cfg = config()
+    cfg.actor_rollout_ref.rollout.drafter.speculative_algorithm = " DSPARK "
+    SpecoV1Mixin._speco_validate_v1_drafter_opd_config(cfg)
+
+
 @pytest.mark.parametrize(
     "path,value,match",
     [

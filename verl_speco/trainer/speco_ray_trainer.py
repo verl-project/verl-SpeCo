@@ -4882,11 +4882,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             )
         return temperature
 
-    def _speco_oldlogprob_hidden_layout(self) -> str:
+    def _speco_oldlogprob_hidden_layout(self, *, feedback=None) -> str:
         drafter_cfg = self._speco_drafter_config()
         algorithm = _get_nested(drafter_cfg, ("speculative_algorithm",), "")
         return resolve_drafter_hidden_states_layout(
-            algorithm, self._speco_drafter_training_config()
+            algorithm, self._speco_drafter_training_config(), feedback=feedback
         )
 
     def _speco_oldlogprob_aux_layer_id_space(self) -> str:
@@ -6043,6 +6043,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             len(hidden_refs) if isinstance(hidden_refs, (list, tuple)) else 0,
             max(sample_ref_chunks.keys(), default=-1) + 1,
         )
+        from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
+
+        feedback = resolve_rollout_feedback_config(self._speco_drafter_training_config())
+        hidden_layout = self._speco_oldlogprob_hidden_layout(feedback=feedback)
         for batch_idx in range(item_count):
             if batch_idx >= int(collect_mask.numel()) or not bool(
                 collect_mask[batch_idx].item()
@@ -6104,13 +6108,6 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 payload_bytes += _speco_ref_meta_nbytes(ref_meta)
             owner = int(owner_rank[batch_idx].item())
             prompt_mask = attention_mask[batch_idx, : prompts.size(1)].bool()
-            from verl_speco.rollout_feedback_config import (
-                resolve_rollout_feedback_config,
-            )
-
-            feedback = resolve_rollout_feedback_config(
-                self._speco_drafter_training_config()
-            )
             if feedback.overrides_loss_mask:
                 response_mask = attention_mask[
                     batch_idx, prompts.size(1) : prompts.size(1) + responses.size(1)
@@ -6162,7 +6159,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 "prompts": prompt_ids.unsqueeze(0),
                 "responses": response_ids.unsqueeze(0),
                 "hidden_positions": valid_positions.detach().cpu().unsqueeze(0),
-                "hidden_states_layout": self._speco_oldlogprob_hidden_layout(),
+                "hidden_states_layout": hidden_layout,
                 "hidden_position_start": int(valid_positions[0].item()),
                 "hidden_position_end": int(valid_positions[-1].item()) + 1,
                 "global_step": self.global_steps,

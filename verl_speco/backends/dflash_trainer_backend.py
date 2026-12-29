@@ -47,7 +47,10 @@ from verl_speco.models.dflash import (
 from verl_speco.models.dflash.flex_attention import compile_friendly_create_block_mask
 from verl_speco.models.target.target_head import TargetHead
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
-from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
+from verl_speco.rollout_feedback_config import (
+    resolve_rollout_feedback_config,
+    rollout_feedback_training_config,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -363,6 +366,8 @@ class DFlashTrainingModel(nn.Module):
         vat_layout: str = "dflash",
         rollout_feedback_config=None,
     ):
+        if rollout_feedback_config is not None:
+            rollout_feedback_config.require_implemented()
         super().__init__()
         self.verifier_norm = (
             verifier_norm.eval().requires_grad_(False)
@@ -1379,6 +1384,8 @@ class DFlashTrainerBackend:
     trains_draft_embeddings = False
 
     def __init__(self, config, target_model_config):
+        training = rollout_feedback_training_config({"actor_rollout_ref": config})
+        resolve_rollout_feedback_config(training).require_implemented()
         self.config = config
         self.target_model_config = target_model_config
         self.target_lm_head = None

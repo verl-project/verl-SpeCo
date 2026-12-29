@@ -2021,6 +2021,35 @@ def test_oldlogprob_collection_omits_masked_response_token_from_payload() -> Non
     assert sample["input_ids"].tolist() == [[11, 12, 21, 22, 23]]
 
 
+@pytest.mark.parametrize("bsz", [1, 4])
+def test_oldlogprob_feedback_resolution_is_constant_per_batch(monkeypatch, bsz):
+    import verl_speco.rollout_feedback_config as feedback_module
+    import verl_speco.integration.oldlogprob_layer_ids as layer_ids
+
+    trainer = _oldlogprob_collect_plan_trainer()
+    trainer.config.actor_rollout_ref.rollout.drafter.speculative_algorithm = "DSPARK"
+    batch = SimpleNamespace(batch={
+        "prompts": torch.tensor([[11, 12]]).expand(bsz, -1),
+        "responses": torch.tensor([[21, 22, 23, 24]]).expand(bsz, -1),
+        "attention_mask": torch.ones((bsz, 6), dtype=torch.long),
+        "response_mask": torch.ones((bsz, 4), dtype=torch.long),
+    })
+    plan = trainer._speco_build_oldlogprob_collect_plan(batch)
+    trainer._speco_execute_collection = lambda *_: SimpleNamespace(collected_samples=bsz)
+    calls = []
+    resolve = feedback_module.resolve_rollout_feedback_config
+
+    def tracked(training):
+        calls.append(training)
+        return resolve(training)
+
+    monkeypatch.setattr(feedback_module, "resolve_rollout_feedback_config", tracked)
+    monkeypatch.setattr(layer_ids, "resolve_rollout_feedback_config", tracked)
+    output = {_speco_ray_trainer.OLD_LOGPROB_HIDDEN_STATES_KEY: torch.randn(bsz, 3, 2)}
+    assert trainer._speco_collect_oldlogprob_features(batch, plan, output) == bsz
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize("fields", [{}, {"_speco_verify_trace": [None]}])
 def test_drafter_opd_missing_trace_fails_before_worker_dispatch(fields):
     trainer = _oldlogprob_collect_plan_trainer()
