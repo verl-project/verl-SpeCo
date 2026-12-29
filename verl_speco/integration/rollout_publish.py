@@ -455,6 +455,32 @@ def drafter_speculative_algorithm(config: Any) -> str:
     return str(value or "").upper()
 
 
+def _worker_uses_dspine(worker: Any) -> bool:
+    config = getattr(worker, "config", None)
+    # Legacy verl constructs the Ray actors while the driver hides the
+    # drafter overlay. Only fall back when this worker has no such section.
+    for path in (("rollout", "drafter"), ("actor_rollout_ref", "rollout", "drafter")):
+        drafter = _get_nested(config, path, None)
+        if drafter is not None:
+            return bool(_get_nested(drafter, ("enable",), True)) and (
+                drafter_speculative_algorithm(config) == "DSPINE"
+            )
+    if rollout_backend_name(config) != "vllm":
+        return False
+    from verl_speco.integration.drafter_config_env import get_drafter_config_env
+
+    raw = (
+        getattr(type(worker), "_speco_drafter_config_env", None)
+        or get_drafter_config_env()
+    )
+    payload = json.loads(raw) if raw else {}
+    return (
+        isinstance(payload, dict)
+        and payload.get("enable") is True
+        and str(payload.get("speculative_algorithm")).strip().upper() == "DSPINE"
+    )
+
+
 def install_sglang_runtime_for_worker(worker: Any) -> None:
     """Install SPECO SGLang runtime hooks inside an actor-rollout worker process."""
 
@@ -1730,7 +1756,7 @@ class DraftWeightPublishMixin:
                 len(materialized_weights) if materialized_weights else 0,
             )
         try:
-            await self.rollout.update_draft_weights(
+            receipt = await self.rollout.update_draft_weights(
                 materialized_weights, global_steps=global_steps
             )
         finally:
@@ -1752,12 +1778,15 @@ class DraftWeightPublishMixin:
                     reclaim.get("memory_before"),
                     reclaim.get("memory_after"),
                 )
-        return {
+        ack = {
             "published": True,
             "staged": False,
             "published_version": global_steps,
             "worker_rank": getattr(self, "rank", None),
         }
+        if _worker_uses_dspine(self):
+            ack["dspine"] = receipt
+        return ack
 
     @register(dispatch_mode=getattr(Dispatch, "ONE_TO_ALL", None))
     async def update_draft_weights(
@@ -1852,7 +1881,7 @@ class DraftWeightPublishMixin:
         backend = rollout_backend_name(getattr(self, "config", None))
         rollout = getattr(self, "rollout", None)
         if backend == "vllm":
-            if drafter_speculative_algorithm(self.config) == "DSPINE":
+            if _worker_uses_dspine(self):
                 # The worker may only see actor_rollout_ref, without the root
                 # speco.runtime settings. A generic native session cannot
                 # acknowledge a DSpine revision or refresh its serial tables.

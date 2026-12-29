@@ -2027,7 +2027,11 @@ class DrafterBaseTrainer:
         return self._last_step_metrics
 
     def _reduce_standalone_step_statistics(
-        self, loss_dict: dict[str, Any], *, check_grad_graph: bool = False
+        self,
+        loss_dict: dict[str, Any],
+        *,
+        check_grad_graph: bool = False,
+        pending_diagnostics: dict[str, float] | None = None,
     ):
         loss_values = [
             loss_dict[name].detach()
@@ -2053,7 +2057,8 @@ class DrafterBaseTrainer:
             or diagnostics.device != loss_values.device
         ):
             # Preserve the previous precision and behavior for uncommon dtypes.
-            self._record_dflash_training_metrics(loss_dict)
+            if pending_diagnostics is None:
+                self._record_dflash_training_metrics(loss_dict)
             if not check_grad_graph:
                 return self._reduce_loss_metrics(*loss_values.unbind())
             reduced, world_size = self._reduce_loss_statistics(loss_values)
@@ -2061,12 +2066,15 @@ class DrafterBaseTrainer:
             reduced, world_size = self._reduce_loss_statistics(
                 torch.cat([loss_values, diagnostics])
             )
-            self._training_metric_steps += 1
             diagnostic_values = reduced[len(loss_values) :].cpu().tolist()
-            self._accumulate_training_diagnostics(keys, diagnostic_values)
-            self._last_step_metrics = self._summarize_step_metrics(
-                keys, diagnostic_values
-            )
+            if pending_diagnostics is not None:
+                pending_diagnostics.update(zip(keys, diagnostic_values, strict=True))
+            else:
+                self._training_metric_steps += 1
+                self._accumulate_training_diagnostics(keys, diagnostic_values)
+                self._last_step_metrics = self._summarize_step_metrics(
+                    keys, diagnostic_values
+                )
         if check_grad_graph:
             self._standalone_missing_grad_graph = bool(reduced[3].item())
         return reduced[0], reduced[1], reduced[2], world_size
@@ -9222,7 +9230,8 @@ class DrafterBaseTrainer:
                 self._history_optimizer_metric_start = self._training_metric_sums.copy()
         sample_count = int(batch.get("_speco_sample_count", 0) or 0)
         sample_ids = batch.get("_speco_sample_ids", ())
-        dspine_window = self.backend.model_type == "dspine" and accumulation_steps > 1
+        dspine = self.backend.model_type == "dspine"
+        dspine_window = dspine and accumulation_steps > 1
         if dspine_window:
             if accumulation_index == 0:
                 self._dspine_window_sample_count = 0
@@ -9303,9 +9312,11 @@ class DrafterBaseTrainer:
             self._require_dspark_history_ready(error, "forward")
         assert loss_dict is not None
         step_accuracy: dict[str, Any] = {}
+        # Commit DSpine diagnostics at the same boundary as the per-sequence
+        # loss. A skipped batch must contribute to neither numerator.
         if history:
             step_accuracy = self._record_dflash_training_metrics(history_accuracy) or {}
-        elif not getattr(self, "combine_standalone_metrics", False):
+        elif not dspine and not getattr(self, "combine_standalone_metrics", False):
             step_accuracy = self._record_dflash_training_metrics(loss_dict) or {}
         self.record_training_timing(
             "timing_s/drafter_forward_loss", training_stage_clock(self) - forward_ts
@@ -9318,9 +9329,12 @@ class DrafterBaseTrainer:
             if getattr(self, "_standalone_validate_grad_graph", False)
             else {}
         )
+        pending_diagnostics: dict[str, float] = {}
         if getattr(self, "combine_standalone_metrics", False):
             statistics = self._reduce_standalone_step_statistics(
-                loss_dict, **graph_options
+                loss_dict,
+                pending_diagnostics=pending_diagnostics if dspine else None,
+                **graph_options,
             )
             step_accuracy = getattr(self, "_last_step_metrics", None) or {}
         else:
@@ -9388,6 +9402,20 @@ class DrafterBaseTrainer:
                 raise FloatingPointError("DSpark history loss is non-finite")
             return False
 
+        if dspine:
+            if pending_diagnostics:
+                keys, values = (
+                    list(pending_diagnostics),
+                    list(pending_diagnostics.values()),
+                )
+                self._training_metric_steps += 1
+                self._accumulate_training_diagnostics(keys, values)
+                self._last_step_metrics = step_accuracy = self._summarize_step_metrics(
+                    keys, values
+                )
+            else:
+                step_accuracy = self._record_dflash_training_metrics(loss_dict) or {}
+
         if (
             not history
             and self.backend.model_type
@@ -9408,7 +9436,7 @@ class DrafterBaseTrainer:
             # DSpine normalizes the objective and its components by the total
             # number of real sequences across the updates in this interval.
             loss_key = f"{self.backend.model_type}/loss"
-            if self.backend.model_type == "dspine":
+            if dspine:
                 sequences = float(global_tokens.item())
                 self._training_metric_sums["dspine/loss_sequences"] = (
                     self._training_metric_sums.get("dspine/loss_sequences", 0.0)

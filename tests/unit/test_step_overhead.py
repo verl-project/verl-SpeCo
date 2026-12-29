@@ -78,6 +78,48 @@ def test_combined_statistics_preserve_values_groups_and_precision(dtype, expecte
     assert combined._training_metric_sums == legacy._training_metric_sums
 
 
+@pytest.mark.parametrize("combined", [False, True])
+@pytest.mark.parametrize("skip", ["nan", "empty"])
+def test_dspine_skipped_batch_does_not_pollute_loss_breakdown(combined, skip):
+    trainer, _ = _trainer()
+    trainer.rank = 0
+    trainer.model = torch.nn.Linear(2, 1, bias=False)
+    trainer.optimizer = torch.optim.SGD(trainer.model.parameters(), lr=0.01)
+    trainer.lr_scheduler = None
+    trainer.training_steps = trainer.optimizer_steps_total = 0
+    trainer.combine_standalone_metrics = combined
+    trainer._ulysses_group_context = nullcontext
+    trainer.record_training_timing = lambda *args: None
+    trainer._is_checkpoint_leader = trainer._is_ep_active = lambda: False
+    trainer._block_drafter_metric_prefix = lambda: "dspine"
+
+    def compute_loss(model, batch, pad):
+        bad = batch["bad"]
+        total = model.weight.sum() * 0 + (float("nan") if bad and skip == "nan" else 16.0)
+        return {
+            "total_local_vloss": torch.tensor(0.0),
+            "total_local_ploss": total,
+            "local_num_tokens": torch.tensor(0.0 if bad and skip == "empty" else 4.0),
+            "v_weight": 0.0,
+            "p_weight": 1.0,
+            "diagnostics": {
+                "base_contribution": total.detach() - 4,
+                "alignment_contribution": torch.tensor(1.0),
+                "refinement_contribution": torch.tensor(3.0),
+            },
+        }
+
+    trainer.backend = SimpleNamespace(
+        model_type="dspine", compute_loss=compute_loss, enable_standalone_training_metrics=True
+    )
+    assert asyncio.run(trainer._training_step_on_batch({"bad": False}, 1))
+    before = trainer._training_metric_sums.copy()
+    assert before["dspine/base_contribution"] / before["dspine/loss_sequences"] == 3
+    assert not asyncio.run(trainer._training_step_on_batch({"bad": True}, 2))
+    assert trainer._training_metric_sums == before
+    assert trainer._training_metric_steps == trainer.optimizer_steps_total == 1
+
+
 def test_combined_statistics_preserve_actual_optimizer_update():
     trainers = [_trainer()[0], _trainer()[0]]
     for index, trainer in enumerate(trainers):

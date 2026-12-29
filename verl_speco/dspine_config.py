@@ -15,8 +15,51 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
+from importlib import metadata, util
+from importlib.machinery import PathFinder
 from typing import Any
+
+from packaging.version import InvalidVersion, Version
+
+SHM_TIMEOUT_S = 300
+_SHM_ENV = "VERL_SPECO_VLLM_DRAFT_UPDATE_USE_SHM"
+
+
+def validate_dspine_runtime(*, online: bool) -> None:
+    """Check the driver's runtime without importing the NPU plugin before Ray."""
+    if online:
+        # The older verl server branch can abort requests but cannot close
+        # admission while weights are being replaced.
+        try:
+            installed = Version(metadata.version("vllm"))
+        except (metadata.PackageNotFoundError, InvalidVersion) as exc:
+            raise RuntimeError(
+                "Online DSpine requires identifiable vLLM >= 0.12.0 for pause/resume"
+            ) from exc
+        if installed < Version("0.12.0"):
+            raise ValueError(
+                f"Online DSpine requires vLLM >= 0.12.0 for pause/resume, got {installed}"
+            )
+    spec = util.find_spec("vllm_ascend")
+    roots = (spec.submodule_search_locations if spec else None) or ()
+    for package, module in (("models", "dspine"), ("spec_decode", "dspine_proposer")):
+        name = f"vllm_ascend.{package}.{module}"
+        paths = [os.path.join(root, package) for root in roots]
+        if not paths or PathFinder.find_spec(name, paths) is None:
+            raise RuntimeError(f"DSpine requires the Ascend MRV1 adapter module {name}")
+
+
+def ascend_dspine_types() -> tuple[type[Any], type[Any]]:
+    """Resolve the actual adapter in the engine worker after plugin setup."""
+    from vllm_ascend.models.dspine import DSpineQwen3ForCausalLM
+    from vllm_ascend.spec_decode.dspine_proposer import AscendDSpineProposer
+
+    for method in ("load_weights", "build_dspine_serial_tables"):
+        if not callable(getattr(DSpineQwen3ForCausalLM, method, None)):
+            raise TypeError(f"Missing DSpine adapter method {method}")
+    return DSpineQwen3ForCausalLM, AscendDSpineProposer
 
 
 def _lookup(config: Any, path: str) -> Any:
@@ -88,6 +131,14 @@ def validate_dspine_grpo(config: Any, *, v1_only: bool = False) -> None:
     if model.get("lora_rank") or lora.get("rank") or model.get("lora_adapter_path"):
         raise ValueError("DSpine rollout requires a full actor without LoRA")
     if not online:
+        fixed = drafter.get("training")
+        if fixed is not None:
+            fixed = _require_section(config, f"{draft_path}.training")
+            for key, default in (
+                ("collect_hidden_states_from_old_logprob", False),
+                ("publish_interval_steps", 0),
+            ):
+                _require_value(f"training.{key}", fixed.get(key, default), default)
         return
 
     actor = _require_section(config, "actor_rollout_ref.actor")
@@ -97,6 +148,28 @@ def validate_dspine_grpo(config: Any, *, v1_only: bool = False) -> None:
         "speco.runtime.weight_update_mode", runtime.get("weight_update_mode"), "compat"
     )
     t = _require_section(config, f"{draft_path}.training")
+    _require_value("trainer.resume_mode", trainer.get("resume_mode"), "disable")
+    # Both the driver and the Ray runtime can override draft_update_use_shm.
+    for forced in (
+        os.getenv(_SHM_ENV),
+        _lookup(config, f"ray_kwargs.ray_init.runtime_env.env_vars.{_SHM_ENV}"),
+    ):
+        if forced is not None and str(forced).strip().lower() not in {
+            "1",
+            "true",
+            "on",
+            "yes",
+            "y",
+        }:
+            raise ValueError(f"Online DSpine requires {_SHM_ENV} to be true or unset")
+    timeout = t.get("draft_update_shm_ack_timeout_s")
+    if timeout is not None and (
+        type(timeout) is not int or not 1 <= timeout <= SHM_TIMEOUT_S
+    ):
+        raise ValueError(
+            "DSpine requires training.draft_update_shm_ack_timeout_s "
+            f"to be null or an integer in [1, {SHM_TIMEOUT_S}]"
+        )
     _require_value(
         "training.gradient_accumulation_steps",
         t.get("gradient_accumulation_steps", 1),
@@ -116,6 +189,13 @@ def validate_dspine_grpo(config: Any, *, v1_only: bool = False) -> None:
             raise ValueError(
                 f"DSpine co-training requires a positive integer training.{name}"
             )
+    steps = trainer.get("total_training_steps")
+    if steps is not None and (
+        type(steps) is not int or steps < t["training_interval_steps"]
+    ):
+        raise ValueError(
+            "DSpine requires trainer.total_training_steps >= training.training_interval_steps"
+        )
     window = t.get("hidden_state_window_tokens_per_sample")
     if window is None:
         window = t.get("hidden_state_window_min_rows", 64)
@@ -133,6 +213,7 @@ def validate_dspine_grpo(config: Any, *, v1_only: bool = False) -> None:
     # the same actor step. Deferred work can cross an actor update.
     expected = {
         "mode": "online",
+        "resume_trainer_state_from_checkpoint": False,
         "fsdp_shard_size": -1,
         "dspine_bridge_only": False,
         "dspine_allow_legacy_features": False,

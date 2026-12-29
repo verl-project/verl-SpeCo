@@ -441,9 +441,13 @@ def run(config) -> None:
         and str(_config_get(drafter, "speculative_algorithm")).strip().upper()
         == "DSPINE"
     ):
-        from verl_speco.dspine_config import validate_dspine_grpo
+        from verl_speco.dspine_config import (
+            validate_dspine_grpo,
+            validate_dspine_runtime,
+        )
 
         validate_dspine_grpo(config, v1_only=v1_only)
+        validate_dspine_runtime(online=_config_get(drafter, "enable_drafter_training"))
     if v1_only:
         from omegaconf import OmegaConf
 

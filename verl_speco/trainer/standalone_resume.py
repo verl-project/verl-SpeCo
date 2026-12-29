@@ -47,17 +47,20 @@ _HASH_SAMPLE_COUNT = 6
 
 
 def normalize_standalone_training_plan(plan: Any) -> Any:
-    """Remove the historical startup-only resume setting from a valid recipe."""
+    """Canonicalize behavior-preserving defaults in a valid legacy recipe."""
     if not isinstance(plan, dict):
         return plan
     recipe = plan.get("recipe")
     if not isinstance(recipe, dict) or recipe.get("version") != 1:
         return plan
     settings = recipe.get("settings")
-    if (
-        not isinstance(settings, dict)
-        or "resume_trainer_state_from_checkpoint" not in settings
-    ):
+    if not isinstance(settings, dict):
+        return plan
+    full_draft = (
+        str(plan.get("algorithm", "")).strip().upper() == "DSPINE"
+        and settings.get("dspine_bridge_only") is False
+    )
+    if "resume_trainer_state_from_checkpoint" not in settings and not full_draft:
         return plan
 
     # Validate the original digest before rewriting a legacy recipe. Preserve
@@ -68,7 +71,9 @@ def normalize_standalone_training_plan(plan: Any) -> Any:
     if hashlib.sha256(encoded).hexdigest() != recipe.get("sha256"):
         return plan
     settings = dict(settings)
-    del settings["resume_trainer_state_from_checkpoint"]
+    settings.pop("resume_trainer_state_from_checkpoint", None)
+    if full_draft:
+        del settings["dspine_bridge_only"]
     encoded = json.dumps(
         settings, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode("utf-8")

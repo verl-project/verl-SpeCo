@@ -3074,6 +3074,9 @@ class SpecoWorker(Worker):
             else "sync"
         )
         dspark_history = bool(getattr(self.trainer, "dspark_history_window", 0))
+        sync_dspine = execution_strategy == "sync" and getattr(
+            self.trainer, "_online_dspine", False
+        )
         publish_leader = (
             self.is_drafter_group_leader
             if execution_strategy == "rollout_idle_worker"
@@ -3211,6 +3214,7 @@ class SpecoWorker(Worker):
             rl_insight_labels = self._speco_rl_insight_labels()
             rl_insight_lane = f"drafter_worker_{int(self.rank)}"
             self.trainer.clear_pending_publish_state_dict()
+            round_ready = not sync_dspine
             try:
                 train_loop_ts = time.time()
                 self.trainer.reset_training_metrics()
@@ -3686,7 +3690,29 @@ class SpecoWorker(Worker):
                         int(result.get("drafter/train_sample_draws", 0)),
                         int(result.get("drafter/train_unique_samples", 0)),
                     )
-                if result["successful_steps"] > 0:
+                if sync_dspine:
+                    # A capture error can be local even though every peer skipped
+                    # the batch. Vote before *any* rank enters snapshot collectives,
+                    # including ranks with no progress. Leave Bubble quota rules alone.
+                    round_ready = self.trainer._sync_batch_readiness(
+                        not result["errors"]
+                        and not result.get("error")
+                        and result["successful_steps"] == max_batches
+                    )
+                    if not round_ready:
+                        result["reason"] = result["stop_reason"] = (
+                            "dspine_round_incomplete"
+                        )
+                        logger.error(
+                            "DSpine round rejected: plan=%s rank=%s completed=%s/%s errors=%s",
+                            plan_id,
+                            self.rank,
+                            result["successful_steps"],
+                            max_batches,
+                            result["errors"],
+                        )
+                result["trained"] = round_ready and result["successful_steps"] > 0
+                if result["trained"]:
                     publish_quota_completed = bool(
                         (
                             execution_strategy == "sync"
@@ -3750,7 +3776,8 @@ class SpecoWorker(Worker):
                     self.trainer, "finalize_training_data_reservation", None
                 )
                 completed_plan = bool(
-                    result.get("successful_steps", 0) >= max_batches
+                    round_ready
+                    and result.get("successful_steps", 0) >= max_batches
                     and not result.get("error")
                 )
                 retain_replay_session = bool(
@@ -3852,7 +3879,6 @@ class SpecoWorker(Worker):
                 with self._reclaim_control_lock():
                     self._active_drafter_training_plan_id = None
 
-            result["trained"] = result["successful_steps"] > 0
             if not result["trained"] and not result.get("stop_reason"):
                 result["stop_reason"] = result["reason"] or "no_trainable_batch"
             result["reason"] = (

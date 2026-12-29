@@ -48,6 +48,7 @@ from verl_speco.integration.opd_cotrain import (
     student_policy_batch_keys,
 )
 from verl_speco.integration.rollout_publish import (
+    drafter_speculative_algorithm,
     resolve_drafter_publish_payload,
     target_lm_head_export_metrics,
 )
@@ -8572,6 +8573,11 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
     def _speco_update_rollout_drafter_weights(
         self, payload: Any, global_step: object, asynchronous: bool
     ) -> None:
+        is_dspine = (
+            drafter_speculative_algorithm(getattr(self, "config", None)) == "DSPINE"
+        )
+        if is_dspine and asynchronous:
+            raise RuntimeError("DSpine requires synchronous draft publication.")
         two_phase = bool(
             asynchronous and getattr(self, "_speco_two_phase_publish_active", False)
         )
@@ -8588,13 +8594,24 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             )
             if not asynchronous:
                 acknowledgements = self._ray_get_if_needed(update_result)
-                if self._speco_rollout_idle_worker_enabled():
+                if is_dspine:
+                    from verl_speco.integration.ascend_dspine_update import (
+                        validate_group,
+                    )
+
+                    validate_group(
+                        acknowledgements, global_step, self.actor_rollout_wg.world_size
+                    )
+                elif self._speco_rollout_idle_worker_enabled():
                     self._speco_validate_bubble_publish_acks(
                         acknowledgements, global_step
                     )
                 self._speco_record_published_drafter_weights(payload, global_step)
         except Exception:
-            self._speco_restore_last_published_drafter_weights()
+            # A partial DSpine commit requires a fresh worker group. Replaying
+            # older weights cannot roll back an unknown set of replicas.
+            if not is_dspine:
+                self._speco_restore_last_published_drafter_weights()
             raise
         if asynchronous:
             self._pending_drafter_publish_refs = update_result

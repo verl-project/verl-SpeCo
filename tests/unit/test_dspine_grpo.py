@@ -15,6 +15,8 @@
 
 from pathlib import Path
 import runpy
+import shlex
+import sys
 
 import pytest
 
@@ -27,66 +29,109 @@ RECIPE = runpy.run_path(str(ROOT / "examples/dspine/grpo.py"))
 DRAFT = "actor_rollout_ref.rollout.drafter"
 
 
-def arguments(arm, steps=20):
+def arguments(arm, steps=None, *, smoke=False):
     return RECIPE["arguments"](
         arm,
         steps=steps,
+        smoke=smoke,
         model="/qwen",
-        draft="/dflash" if arm == "dflash" else "/dspine",
+        draft=None if arm == "target" else "/dspine",
         train="/data/train.parquet",
         test="/data/test.parquet",
         output="/output/" + arm,
     )
 
 
-def config(arm, steps=20):
-    common, specific = arguments(arm, steps)
+def config(arm, steps=None, *, smoke=False):
+    common, specific = arguments(arm, steps, smoke=smoke)
     cfg = OmegaConf.load(ROOT / "verl_speco/config/speco_base.yaml")
     return OmegaConf.merge(
         cfg, OmegaConf.from_dotlist([a.lstrip("+") for a in common + specific])
     )
 
 
-@pytest.mark.parametrize("steps", [2, 100])
-def test_online_schedule_independent_of_rl_horizon(steps):
-    cfg = config("cotrain", steps)
-    validate_dspine_grpo(cfg)
-    training = cfg.actor_rollout_ref.rollout.drafter.training
-    assert cfg.trainer.total_training_steps == steps
-    assert training.step == 1
-    assert training.dspine_schedule_steps == 200
-    assert cfg.trainer.resume_mode == "disable"
-    assert training.resume_trainer_state_from_checkpoint is False
+@pytest.mark.parametrize(
+    "steps,smoke,count,interval,frequency",
+    [
+        (None, True, 2, 1, -1),
+        (None, False, 100, 5, 20),
+        (20, False, 20, 5, 20),
+        (45, False, 45, 5, 20),
+    ],
+)
+def test_matched_grpo_runs(steps, smoke, count, interval, frequency):
+    shared, _ = arguments("target", steps, smoke=smoke)
+    for arm in ("target", "fixed", "cotrain"):
+        common, extra = arguments(arm, steps, smoke=smoke)
+        assert common == shared
+        keys = [arg.lstrip("+").split("=", 1)[0] for arg in common + extra]
+        assert len(set(keys)) == len(keys)
+        cfg = config(arm, steps, smoke=smoke)
+        actor = cfg.actor_rollout_ref.actor
+        r = cfg.actor_rollout_ref.rollout
+        assert cfg.trainer.total_training_steps == count
+        assert cfg.trainer.save_freq == cfg.trainer.test_freq == frequency
+        assert not cfg.trainer.val_before_train and not cfg.trainer.use_v1
+        assert cfg.trainer.resume_mode == "disable"
+        assert cfg.trainer.n_gpus_per_node == 4 and r.tensor_model_parallel_size == 1
+        assert cfg.data.train_batch_size == 32 and r.n == 5
+        assert cfg.data.seed == actor.data_loader_seed == actor.fsdp_config.seed == 42
+        assert (
+            cfg.data.max_prompt_length,
+            cfg.data.max_response_length,
+            r.max_model_len,
+        ) == (512, 8192, 8704)
+        assert r.max_num_batched_tokens == 16384 and r.max_num_seqs == 4
+        assert r.gpu_memory_utilization == 0.4 and r.temperature == r.top_p == 1
+        assert r.val_kwargs.n == 1 and not r.val_kwargs.do_sample
+        assert r.val_kwargs.temperature == 0.0
+        assert actor.optim.lr == 1e-6 and actor.ppo_mini_batch_size == 16
+        assert actor.use_kl_loss and actor.kl_loss_coef == 0.001
+        assert actor.use_dynamic_bsz and actor.ppo_max_token_len_per_gpu == 8704
+        assert r.drafter.enable == (arm != "target")
+        assert r.drafter.enable_drafter_training == (arm == "cotrain")
+        if arm != "target":
+            validate_dspine_grpo(cfg)
+            assert r.drafter.model_path == "/dspine"
+        if arm == "cotrain":
+            t = r.drafter.training
+            assert (
+                not t.resume_trainer_state_from_checkpoint and not t.dspine_bridge_only
+            )
+            assert t.lr == 1e-5 and t.lr_warmup_steps == 0
+            assert t.dflash_num_anchors == 32 and t.dspine_anchor_chunk == 0
+            assert (
+                t.dflash_max_window
+                == t.hidden_state_window_tokens_per_sample
+                == t.hidden_state_window_min_rows
+                == 512
+            )
+            assert t.training_interval_steps == t.collect_interval_steps == interval
+            assert t.step == 20 and t.batch_size_per_gpu == 4
+            assert t.dspine_schedule_steps == 400 and t.publish_interval_steps == 1
+            assert not t.publish_async and not t.use_data_buffer
+
+
+def test_step_budget_changes_only_grpo_length():
+    for arm in ("target", "fixed", "cotrain"):
+        full, extra = arguments(arm)
+        prefix, short_extra = arguments(arm, 20)
+        assert extra == short_extra
+        assert set(full) ^ set(prefix) == {
+            "trainer.total_training_steps=100",
+            "trainer.total_training_steps=20",
+        }
+
+
+def test_online_resume_override_keeps_standalone_default():
     base = OmegaConf.load(ROOT / "verl_speco/config/speco_base.yaml")
     assert (
         base.actor_rollout_ref.rollout.drafter.training.resume_trainer_state_from_checkpoint
         is True
     )
-
-
-def test_same_sampling_and_actor_budget():
-    for arm in ("target", "fixed", "cotrain", "dflash"):
-        shared, _ = arguments(arm)
-        assert shared == arguments("target")[0]
-        cfg = config(arm)
-        r = cfg.actor_rollout_ref.rollout
-        assert cfg.data.train_batch_size == 32 and r.n == 4
-        assert cfg.trainer.total_training_steps == 20
-        assert cfg.trainer.n_gpus_per_node == 4 and r.tensor_model_parallel_size == 1
-        assert (
-            cfg.data.max_prompt_length == 1024 and cfg.data.max_response_length == 4096
-        )
-        if arm == "cotrain":
-            assert r.drafter.training.dspine_schedule_steps == 200
-            assert not r.drafter.training.dspine_bridge_only
-        assert r.drafter.enable == (arm != "target")
-        assert r.drafter.enable_drafter_training == (arm in ("cotrain", "dflash"))
-        if arm in ("fixed", "cotrain"):
-            validate_dspine_grpo(cfg)
-            assert r.drafter.model_path == "/dspine"
-        if arm == "dflash":
-            assert r.drafter.speculative_algorithm == "DFLASH"
-            assert not r.drafter.training.dspine_bridge_only
+    assert not config(
+        "cotrain"
+    ).actor_rollout_ref.rollout.drafter.training.resume_trainer_state_from_checkpoint
 
 
 @pytest.mark.parametrize("anchors,chunk", [(2, None), (8, 0), (32, 32), (64, None)])
@@ -115,6 +160,9 @@ def test_train_only_on_current_collection_step(batch, updates, interval):
     "key,value",
     [
         ("trainer.use_v1", True),
+        ("trainer.resume_mode", "auto"),
+        ("trainer.total_training_steps", 4),
+        (f"{DRAFT}.training.resume_trainer_state_from_checkpoint", True),
         ("trainer.nnodes", 2),
         ("trainer.nnodes", True),
         ("speco.runtime.weight_update_mode", "native"),
@@ -242,10 +290,46 @@ def test_both_paths_reject_incompatible_rollout(arm, key, value):
         validate_dspine_grpo(cfg)
 
 
-def test_long_context_cli_dry_run(monkeypatch, capsys):
-    import shlex
-    import sys
+@pytest.mark.parametrize("steps", [True, 20.0, 0, -1, 4])
+def test_reject_invalid_online_length(steps):
+    with pytest.raises(ValueError, match="steps"):
+        arguments("cotrain", steps)
 
+
+@pytest.mark.parametrize(
+    "arm,flags,steps",
+    [
+        ("cotrain", ["--smoke"], 2),
+        ("target", ["--steps", "20"], 20),
+        ("fixed", [], 100),
+    ],
+)
+def test_cli_dry_run(monkeypatch, capsys, arm, flags, steps):
+    args = [
+        "grpo.py",
+        arm,
+        "--model",
+        "/actor",
+        "--train",
+        "/train",
+        "--test",
+        "/test",
+        "--output",
+        "/out",
+        "--dry-run",
+    ]
+    if arm != "target":
+        args += ["--draft", "/draft"]
+    monkeypatch.setattr(sys, "argv", args + flags)
+    RECIPE["main"]()
+    command = shlex.split(capsys.readouterr().out)
+    assert command[:3] == [sys.executable, "-m", "verl_speco.main"]
+    assert f"trainer.total_training_steps={steps}" in command
+    assert "actor_rollout_ref.rollout.max_num_batched_tokens=16384" in command
+    assert "trainer.use_v1=false" in command
+
+
+def test_smoke_and_steps_are_exclusive(monkeypatch):
     args = [
         "grpo.py",
         "cotrain",
@@ -259,118 +343,100 @@ def test_long_context_cli_dry_run(monkeypatch, capsys):
         "/test",
         "--output",
         "/out",
-        "--steps",
-        "100",
-        "--prompt-length",
-        "512",
-        "--response-length",
-        "8192",
         "--dry-run",
     ]
-    monkeypatch.setattr(sys, "argv", args)
-    RECIPE["main"]()
-    command = shlex.split(capsys.readouterr().out)
-    assert "data.max_prompt_length=512" in command
-    assert "data.max_response_length=8192" in command
-    assert "actor_rollout_ref.rollout.max_model_len=8704" in command
-    assert "actor_rollout_ref.rollout.max_num_batched_tokens=8704" in command
-    assert "trainer.total_training_steps=100" in command
+    monkeypatch.setattr(sys, "argv", args + ["--smoke", "--steps", "20"])
+    with pytest.raises(SystemExit) as exc:
+        RECIPE["main"]()
+    assert exc.value.code == 2
 
 
 @pytest.mark.parametrize(
-    "profile,steps,window,anchors,interval",
-    [
-        ("smoke128", 2, 128, 8, 1),
-        ("smoke512", 2, 512, 32, 1),
-        ("long", 100, 512, 32, 5),
-        ("week20-smoke128", 2, 128, 8, 1),
-        ("week20-smoke512", 2, 512, 32, 1),
-        ("week20", 20, 512, 32, 5),
-    ],
+    "key,value",
+    [("collect_hidden_states_from_old_logprob", True), ("publish_interval_steps", 1)],
 )
-def test_long_profiles_match_controls(profile, steps, window, anchors, interval):
-    shared = None
-    for arm in ("cotrain", "fixed", "target"):
-        common, extra = RECIPE["arguments"](
-            arm,
-            profile=profile,
-            model="actor",
-            draft="draft",
-            train="train",
-            test="test",
-            output=arm,
-        )
-        if shared is not None:
-            assert shared == common
-        shared = common
-        overrides = [arg.lstrip("+") for arg in common + extra]
-        assert len({arg.split("=", 1)[0] for arg in overrides}) == len(overrides)
-        cfg = OmegaConf.merge(
-            OmegaConf.load(ROOT / "verl_speco/config/speco_base.yaml"),
-            OmegaConf.from_dotlist(overrides),
-        )
-        actor = cfg.actor_rollout_ref.actor
-        rollout = cfg.actor_rollout_ref.rollout
-        assert (cfg.data.train_batch_size, rollout.n) == (
-            32,
-            5,
-        )
-        assert (
-            cfg.data.max_prompt_length,
-            cfg.data.max_response_length,
-            rollout.max_model_len,
-        ) == (512, 8192, 8704)
-        assert actor.optim.lr == 1e-6 and actor.ppo_mini_batch_size == 16
-        assert actor.use_kl_loss and actor.kl_loss_coef == 0.001
-        assert cfg.trainer.total_training_steps == steps
-        assert (cfg.trainer.save_freq, cfg.trainer.test_freq) == {
-            100: (20, 20),
-            20: (20, 5),
-            2: (-1, -1),
-        }[steps]
-        assert not cfg.trainer.val_before_train
-        assert rollout.val_kwargs.n == 1 and not rollout.val_kwargs.do_sample
-        assert rollout.val_kwargs.temperature == 0.0
-        if arm != "target":
+def test_fixed_rejects_online_training_options(key, value):
+    cfg = config("fixed")
+    OmegaConf.update(cfg, f"{DRAFT}.training.{key}", value)
+    with pytest.raises(ValueError, match=key):
+        validate_dspine_grpo(cfg)
+
+
+def test_online_shm_cannot_be_disabled_in_driver_or_ray(monkeypatch):
+    name = "VERL_SPECO_VLLM_DRAFT_UPDATE_USE_SHM"
+    cfg = config("cotrain")
+    monkeypatch.setenv(name, " OFF ")
+    with pytest.raises(ValueError, match=name):
+        validate_dspine_grpo(cfg)
+    validate_dspine_grpo(config("fixed"))
+    monkeypatch.setenv(name, "yes")
+    validate_dspine_grpo(cfg)
+    OmegaConf.update(
+        cfg, f"ray_kwargs.ray_init.runtime_env.env_vars.{name}", "0", force_add=True
+    )
+    with pytest.raises(ValueError, match=name):
+        validate_dspine_grpo(cfg)
+
+
+@pytest.mark.parametrize("timeout", [None, 1, 300, 0, -1, False, 2.5, 301])
+def test_online_ack_timeout_respects_socket_limit(timeout):
+    cfg = config("cotrain")
+    training = cfg.actor_rollout_ref.rollout.drafter.training
+    training.draft_update_shm_ack_timeout_s = timeout
+    if timeout in (None, 1, 300):
+        validate_dspine_grpo(cfg)
+    else:
+        with pytest.raises(ValueError, match="draft_update_shm_ack_timeout_s"):
             validate_dspine_grpo(cfg)
-        assert rollout.drafter.enable_drafter_training == (arm == "cotrain")
-        if arm == "cotrain":
-            t = rollout.drafter.training
-            assert t.lr == 1e-5 and t.lr_warmup_steps == 0
-            assert t.dflash_num_anchors == anchors and t.dspine_anchor_chunk == 0
-            assert (
-                t.dflash_max_window
-                == t.hidden_state_window_tokens_per_sample
-                == t.hidden_state_window_min_rows
-                == window
-            )
-            assert t.training_interval_steps == t.collect_interval_steps == interval
-            assert t.step == 20 and t.batch_size_per_gpu == 4
-            assert t.dspine_schedule_steps == (
-                80 if profile.startswith("week20") else 400
-            )
-            assert not t.publish_async and not t.use_data_buffer
 
 
-@pytest.mark.parametrize(
-    "conflict",
-    [
-        {"steps": 20},
-        {"prompts": 64},
-        {"samples": 4},
-        {"prompt_length": 1024},
-        {"response_length": 4096},
-    ],
-)
-def test_reject_conflicting_long_budget(conflict):
-    with pytest.raises(ValueError, match="Conflicting budget"):
-        RECIPE["arguments"](
-            "cotrain",
-            profile="long",
-            model="actor",
-            draft="draft",
-            train="train",
-            test="test",
-            output="output",
-            **conflict,
-        )
+def test_runtime_preflight_does_not_import_npu_plugin(monkeypatch, tmp_path):
+    from importlib import invalidate_caches
+    from types import SimpleNamespace
+
+    from verl_speco import dspine_config
+
+    spec = SimpleNamespace(submodule_search_locations=[str(tmp_path)])
+    monkeypatch.setattr(
+        dspine_config, "util", SimpleNamespace(find_spec=lambda _: spec)
+    )
+    monkeypatch.setattr(dspine_config.metadata, "version", lambda _: "0.11.2")
+    with pytest.raises(ValueError, match="pause/resume"):
+        dspine_config.validate_dspine_runtime(online=True)
+    for package, name in (("models", "dspine"), ("spec_decode", "dspine_proposer")):
+        with pytest.raises(RuntimeError, match=f"vllm_ascend.{package}.{name}"):
+            dspine_config.validate_dspine_runtime(online=False)
+        (tmp_path / package).mkdir()
+        (tmp_path / package / f"{name}.py").write_text("raise AssertionError")
+        invalidate_caches()
+    dspine_config.validate_dspine_runtime(online=False)
+    monkeypatch.setattr(dspine_config.metadata, "version", lambda _: "0.12.0")
+    dspine_config.validate_dspine_runtime(online=True)
+    monkeypatch.setattr(dspine_config.metadata, "version", lambda _: "unknown")
+    with pytest.raises(RuntimeError, match="vLLM"):
+        dspine_config.validate_dspine_runtime(online=True)
+
+
+def test_worker_requires_both_dspine_loader_methods(monkeypatch):
+    from types import SimpleNamespace
+
+    from verl_speco.dspine_config import ascend_dspine_types
+
+    class Draft:
+        pass
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.models.dspine",
+        SimpleNamespace(DSpineQwen3ForCausalLM=Draft),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.spec_decode.dspine_proposer",
+        SimpleNamespace(AscendDSpineProposer=object),
+    )
+    for method in ("load_weights", "build_dspine_serial_tables"):
+        with pytest.raises(TypeError, match=method):
+            ascend_dspine_types()
+        setattr(Draft, method, lambda self: None)
+    assert ascend_dspine_types() == (Draft, object)

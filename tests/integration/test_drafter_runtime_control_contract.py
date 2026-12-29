@@ -963,6 +963,28 @@ def test_legacy_skip_compat_leaves_v1_config_untouched() -> None:
     assert trainer.config.trainer.v1.trainer_mode == "separate_async"
 
 
+def test_dspine_partial_ack_aborts_without_blind_rollback() -> None:
+    trainer = _trainer({"publish_interval_steps": 1}, step=8)
+    trainer.config.actor_rollout_ref.rollout.drafter.speculative_algorithm = "DSPINE"
+    trainer.actor_rollout_wg = SimpleNamespace(world_size=2)
+    trainer._speco_last_published_drafter_payload = {"weights": "old"}
+    trainer._speco_last_published_drafter_step = 7
+    calls = []
+
+    def update(payload, global_steps=None):
+        calls.append((payload, global_steps))
+        return [{"published": True, "published_version": 8}]
+
+    trainer._speco_actor_rollout_method = lambda _name: update
+    with pytest.raises(RuntimeError, match="Incomplete DSpine"):
+        trainer._speco_update_rollout_drafter_weights(
+            {"weights": "new"}, global_step=8, asynchronous=False
+        )
+    assert calls == [({"weights": "new"}, 8)]
+    assert trainer._speco_last_published_drafter_step == 7
+    assert trainer._speco_last_published_drafter_payload == {"weights": "old"}
+
+
 def test_sync_publish_failure_restores_last_committed_drafter_payload() -> None:
     trainer = _trainer({"publish_interval_steps": 1}, step=8)
     trainer._speco_last_published_drafter_payload = {"weights": "old"}

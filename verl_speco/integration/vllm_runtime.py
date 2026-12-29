@@ -40,7 +40,7 @@ import time
 import types
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from functools import lru_cache
 from types import SimpleNamespace
 from typing import Any, Iterable, cast
@@ -6315,6 +6315,8 @@ async def speco_vllm_update_draft_weights(
             raise ValueError("DSpine requires a complete, named tensor snapshot.")
         if type(global_steps) is not int or global_steps < 0:
             raise ValueError("DSpine publication requires a nonnegative GRPO step.")
+        _ensure_vllm_server_handle(self)
+        dspine_update.require_server_methods(self.server_handle)
     if (
         getattr(self, "replica_rank", -1) == 0
         and getattr(self, "rollout_rank", -1) == 0
@@ -6353,6 +6355,7 @@ async def speco_vllm_update_draft_weights(
                 if (
                     not isinstance(pause_result, dict)
                     or "error" in pause_result
+                    or pause_result.get("request_ids")
                     or type(pause_result.get("aborted_count")) is not int
                     or pause_result.get("aborted_count") != 0
                 ):
@@ -6428,7 +6431,7 @@ async def speco_vllm_update_draft_weights(
         phase_started = time.perf_counter()
         ack = await future if future is not None else None
         if is_dspine:
-            dspine_update.validate_receipt(ack, global_steps, tensor_count)
+            receipt = dspine_update.validate_receipt(ack, global_steps, tensor_count)
         phase_times["receiver_wait_s"] = time.perf_counter() - phase_started
         phase_started = time.perf_counter()
 
@@ -6445,7 +6448,11 @@ async def speco_vllm_update_draft_weights(
             # Native global_steps identifies the target/actor snapshot. SpecOPD
             # acknowledges its drafter revision separately; a draft-only publish
             # must not relabel target weights (including the initial bootstrap).
-            if global_steps is not None and not spec_opd_enabled(training_cfg):
+            if is_dspine:
+                await dspine_update.confirm_control(
+                    self.server_handle, "set_global_steps", global_steps
+                )
+            elif global_steps is not None and not spec_opd_enabled(training_cfg):
                 await _maybe_call_vllm_server_method(
                     self, "set_global_steps", global_steps
                 )
@@ -6455,7 +6462,12 @@ async def speco_vllm_update_draft_weights(
     finally:
         if generation_paused and update_committed:
             phase_started = time.perf_counter()
-            await _maybe_call_vllm_server_method(self, "resume_generation")
+            if is_dspine:
+                await dspine_update.confirm_control(
+                    self.server_handle, "resume_generation"
+                )
+            else:
+                await _maybe_call_vllm_server_method(self, "resume_generation")
             phase_times["resume_s"] = time.perf_counter() - phase_started
         elif generation_paused:
             logger.error(
@@ -6474,6 +6486,14 @@ async def speco_vllm_update_draft_weights(
             time.time() - start_time,
             phase_times,
         )
+    if is_dspine:
+        return {
+            **receipt,
+            "replica_rank": self.replica_rank,
+            "cache_reset": True,
+            "step_updated": True,
+            "resumed": True,
+        }
 
 
 def attach_update_draft_weights_to_rollout(rollout: Any) -> Any:
@@ -6812,6 +6832,7 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
         require_training: bool = False,
         expected_replica_rank: int | None = None,
         expected_draft_socket: str | None = None,
+        publish_step: int | None = None,
     ) -> bool:
         config = _load_env_drafter_config()
         if _drafter_algorithm(config) != "DSPINE" or not isinstance(
@@ -6835,13 +6856,15 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
             raise RuntimeError(
                 "Draft publisher and engine worker resolved different SHM control sockets."
             )
-        dspine_update.validate_receiver(self)
+        dspine_update.validate_receiver(self, publish_step)
         return True
 
     def update_dspine_weights_from_ipc(self, *, use_shm: bool, publish_step: int):
         if not use_shm:
             raise RuntimeError("DSpine draft publication requires SHM.")
-        self.speco_check_dspine_online_receiver(require_training=True)
+        self.speco_check_dspine_online_receiver(
+            require_training=True, publish_step=publish_step
+        )
         patch_verl_bucketed_weight_transfer_shm_reuse()
         return dspine_update.receive_weights(self, publish_step)
 
@@ -8003,8 +8026,11 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
             return result
         except BaseException:
             if is_dspine:
-                _, proposer = self._speco_resolve_draft_model()
-                proposer._speco_publish_failed = True
+                # Teardown can remove the proposer. Preserve the refresh error.
+                with suppress(Exception):
+                    _, proposer = self._speco_resolve_draft_model()
+                    if proposer is not None:
+                        proposer._speco_publish_failed = True
             raise
         finally:
             if is_npu:

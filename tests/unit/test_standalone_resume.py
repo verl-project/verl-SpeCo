@@ -798,6 +798,36 @@ def test_resume_binds_optimizer_step_and_training_plan(tmp_path):
     _validate_resume_training_plan(metadata, plan)  # legacy sidecar
 
 
+@pytest.mark.parametrize(
+    "legacy_switch", [{}, {"resume_trainer_state_from_checkpoint": True}]
+)
+def test_legacy_dspine_full_draft_plan(legacy_switch):
+    import hashlib
+
+    from verl_speco.trainer.standalone_resume import normalize_standalone_training_plan
+
+    def plan(**extra):
+        settings = {"dspine_objective_version": 2, "lr": 0.01, **extra}
+        encoded = json.dumps(settings, sort_keys=True, separators=(",", ":")).encode()
+        recipe = {
+            "version": 1,
+            "settings": settings,
+            "sha256": hashlib.sha256(encoded).hexdigest(),
+        }
+        return {"algorithm": "DSPINE", "recipe": recipe}
+
+    old = plan(dspine_bridge_only=False, **legacy_switch)
+    assert normalize_standalone_training_plan(old) == plan()
+    assert old["recipe"]["settings"]["dspine_bridge_only"] is False
+    for value in (True, 0, "false", None):
+        changed = plan(dspine_bridge_only=value)
+        assert normalize_standalone_training_plan(changed) != plan()
+    changed = plan(dspine_bridge_only=False, lr=0.02)
+    assert normalize_standalone_training_plan(changed) != plan()
+    old["recipe"]["sha256"] = "0" * 64
+    assert normalize_standalone_training_plan(old) is old
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_resume_switch_can_change_after_saving_checkpoint(tmp_path, legacy):
     import hashlib

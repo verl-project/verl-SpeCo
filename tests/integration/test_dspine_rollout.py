@@ -17,6 +17,7 @@ import asyncio
 import json
 import sys
 from contextlib import nullcontext
+from functools import partial
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock
 
@@ -206,6 +207,42 @@ def test_worker_requires_dspine_publication_protocol(rollout):
         attach(worker)
 
 
+@pytest.mark.parametrize("serialized", [True, False])
+def test_stripped_actor_keeps_dspine_updater_and_receipt(
+    rollout, monkeypatch, serialized
+):
+    from verl_speco.integration.rollout_publish import (
+        DraftWeightPublishMixin,
+        _worker_uses_dspine,
+    )
+
+    drafter = rollout.pop("drafter")
+    raw = json.dumps(drafter)
+    monkeypatch.setenv(rt.SPECO_DRAFTER_CONFIG_ENV, raw)
+    receipt = {"revision": 1, "publish_step": 5}
+
+    async def updater(self, weights, global_steps):
+        assert global_steps == 5
+        return receipt
+
+    monkeypatch.setattr(rt, "speco_vllm_update_draft_weights", updater)
+
+    class Worker(DraftWeightPublishMixin):
+        _speco_drafter_config_env = raw if serialized else ""
+
+    worker = Worker()
+    worker.config = {"rollout": rollout}
+    worker.rollout = NS()
+    ack = asyncio.run(worker.update_draft_weights({"payload": 1}, global_steps=5))
+    assert worker.rollout.update_draft_weights.__func__ is updater
+    assert ack["dspine"] == receipt
+    # An explicit config must win over a serialized payload or stale env.
+    rollout["drafter"] = {**drafter, "enable": False}
+    assert not _worker_uses_dspine(worker)
+    rollout["drafter"] = {**drafter, "speculative_algorithm": "DFLASH"}
+    assert not _worker_uses_dspine(worker)
+
+
 def test_kv_receipt_survives_upstream_bridge(rollout):
     class Server:
         async def generate(self):
@@ -250,40 +287,212 @@ def test_check_receiver_fails_closed(monkeypatch, rollout):
         check(worker)
 
 
-def test_publication_copies_reused_shm_and_commits_only_after_rebuild():
-    torch = pytest.importorskip("torch")
-    weights = {}
-    proposer = NS()
-    proj = NS(weight=torch.zeros(1), bias=torch.zeros(1))
+def test_live_receiver_requires_shared_actor_tensors_and_clean_state(monkeypatch):
+    monkeypatch.setattr(update, "ascend_dspine_types", lambda: (NS, NS))
+    target = NS(lm_head=object(), model=NS(embed_tokens=object()))
     draft = NS(
-        model=NS(
-            selected_prefix_bridge=NS(gate=proj, prev=proj, predecessor_gate=proj)
-        ),
-        load_weights=Mock(side_effect=weights.update),
+        lm_head=target.lm_head,
+        model=NS(embed_tokens=target.model.embed_tokens),
+        _dspine_tg=object(),
+        _dspine_tsv=object(),
+        _speco_dspine_publish_step=3,
+    )
+    proposer = NS()
+    worker = NS(
+        _speco_resolve_draft_model=lambda: (draft, proposer),
+        _speco_resolve_target_model=lambda: target,
+    )
+    update.validate_receiver(worker, 4)
+    for owner, key in (
+        (draft, "lm_head"),
+        (draft.model, "embed_tokens"),
+        (draft, "_dspine_tg"),
+    ):
+        with monkeypatch.context() as m:
+            m.setattr(owner, key, None)
+            with pytest.raises(RuntimeError):
+                update.validate_receiver(worker, 4)
+    with pytest.raises(ValueError, match="Out-of-order"):
+        update.validate_receiver(worker, 3)
+    proposer._speco_publish_failed = True
+    with pytest.raises(RuntimeError, match="Restart"):
+        update.validate_receiver(worker, 4)
+
+
+@pytest.fixture
+def publication():
+    torch = pytest.importorskip("torch")
+    # MRV1 consumes unfused decoder keys, with the bridge's packed weights
+    # and the actor's shared embedding deliberately absent from the source.
+    bridge = torch.nn.Module()
+    for name in ("gate", "prev", "predecessor_gate", "out"):
+        setattr(
+            bridge,
+            name,
+            torch.nn.Linear(1, 1, bias=name == "gate", dtype=torch.bfloat16),
+        )
+    for name in (
+        "codebook",
+        "read_weight",
+        "early_read_weights",
+        "feature_write_weights",
+    ):
+        bridge.register_buffer(name, torch.zeros(1, dtype=torch.bfloat16))
+    for name in ("independent_write_version", "terminal_disabled_version"):
+        bridge.register_buffer(name, torch.zeros((), dtype=torch.int64))
+    bridge.register_buffer("packed_weight", torch.zeros(1), persistent=False)
+    decoder = torch.zeros(1, dtype=torch.bfloat16)
+    layer = NS(input_layernorm=NS(weight=decoder))
+    draft = NS(
+        model=NS(selected_prefix_bridge=bridge, layers=[layer]),
         build_dspine_serial_tables=Mock(),
     )
+    proposer = NS()
+    names = [
+        "fc.weight",
+        "hidden_norm.weight",
+        "norm.weight",
+        "draft_block_causal_version",
+        "last_write_refine_version",
+    ]
+    names.extend(
+        "layers.0." + key + ".weight"
+        for key in (
+            "self_attn.q_proj",
+            "self_attn.k_proj",
+            "self_attn.v_proj",
+            "self_attn.o_proj",
+            "self_attn.q_norm",
+            "self_attn.k_norm",
+            "mlp.gate_proj",
+            "mlp.up_proj",
+            "mlp.down_proj",
+            "input_layernorm",
+            "post_attention_layernorm",
+        )
+    )
+    prefix = "selected_prefix_bridge."
+    names.extend(prefix + key for key in bridge.state_dict() if key != "gate.bias")
 
     def receive(on_bucket_received):
-        shared = torch.ones(1)
-        on_bucket_received([("selected_prefix_bridge.gate.bias", shared)])
-        on_bucket_received([("other", shared.fill_(2))], True)
+        shared = torch.ones(1, dtype=torch.bfloat16)
+        on_bucket_received([("model." + prefix + "gate.bias", shared)])
+        shared.fill_(2)
+        tensors = {key: shared for key in names}
+        for key, dest in bridge.state_dict().items():
+            if prefix + key in tensors:
+                tensors[prefix + key] = shared.view_as(dest)
+        for key in names:
+            if key.endswith("_version"):
+                tensors[key] = torch.tensor(1)
+        tensors[prefix + "out.weight"] = torch.zeros_like(bridge.out.weight)
+        on_bucket_received(tensors.items(), True)
         shared.zero_()
+
+    def load(weights):
+        state = dict(weights)
+        for name, tensor in bridge.state_dict().items():
+            tensor.copy_(state[prefix + name])
+        decoder.copy_(state["layers.0.input_layernorm.weight"])
+
+    draft.load_weights = Mock(side_effect=load)
+    receiver = NS(receive_weights=receive)
 
     def install(step):
         return update.install_online_weights(
-            proposer, draft, NS(receive_weights=receive), step, lambda: None
+            proposer, draft, receiver, step, lambda: None
         )
 
-    assert install(3) == {"revision": 1, "publish_step": 3, "loaded_params": 2}
-    assert [t.item() for t in weights.values()] == [1, 2]
-    draft.load_weights.assert_called_once()
-    draft.build_dspine_serial_tables.assert_called_once()
-    draft.build_dspine_serial_tables.side_effect = ValueError("bad table")
+    return NS(
+        install=install,
+        draft=draft,
+        proposer=proposer,
+        names=names,
+        receiver=receiver,
+        decoder=decoder,
+    )
+
+
+def test_publication_copies_reused_shm_and_commits_only_after_rebuild(publication):
+    p = publication
+    assert p.install(3) == {
+        "revision": 1,
+        "publish_step": 3,
+        "received_tensors": len(p.names) + 1,
+        "weights_verified": True,
+    }
+    assert p.draft.model.selected_prefix_bridge.gate.bias.item() == 1
+    assert p.decoder.item() == 2
+    p.draft.load_weights.assert_called_once()
+    p.draft.build_dspine_serial_tables.assert_called_once()
+    p.draft.build_dspine_serial_tables.side_effect = ValueError("bad table")
     with pytest.raises(ValueError, match="bad table"):
-        install(4)
-    assert proposer._speco_publish_failed
-    assert draft._speco_dspine_published_revision == 1
-    assert draft._speco_dspine_publish_step == 3
+        p.install(4)
+    assert p.proposer._speco_publish_failed
+    assert p.draft._speco_dspine_published_revision == 1
+    assert p.draft._speco_dspine_publish_step == 3
+
+
+def test_old_or_racing_publication_never_writes_or_marks_model_failed(publication):
+    p = publication
+    p.draft._speco_dspine_publish_step = 3
+    receive = p.receiver.receive_weights
+
+    def race(on_bucket_received):
+        receive(on_bucket_received)
+        p.draft._speco_dspine_publish_step = 4
+
+    p.receiver.receive_weights = Mock(side_effect=race)
+    for step in (2, 3, 4):
+        with pytest.raises(ValueError, match="Out-of-order"):
+            p.install(step)
+    p.receiver.receive_weights.assert_called_once()
+    p.draft.load_weights.assert_not_called()
+    assert not hasattr(p.proposer, "_speco_publish_failed")
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "selected_prefix_bridge.gate.bias",
+        "embed_tokens.weight",
+        "layers.0.self_attn.k_proj.weight",
+        "selected_prefix_bridge.codebook",
+        "last_write_refine_version",
+    ],
+)
+def test_reject_duplicate_extra_or_missing_source_weights(publication, key):
+    p = publication
+    if key in p.names:
+        p.names.remove(key)
+    else:
+        p.names.append(key)
+    with pytest.raises(ValueError, match=key):
+        p.install(5)
+    p.draft.load_weights.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["empty", "partial", "noop", "decoder"])
+def test_no_commit_if_loader_skips_or_fails_to_apply_weights(publication, failure):
+    p = publication
+    load = p.draft.load_weights.side_effect
+
+    def broken(weights):
+        if failure == "partial":
+            next(weights)
+        elif failure == "noop":
+            list(weights)
+        else:
+            load(weights)
+            if failure == "empty":
+                return set()
+            p.decoder.zero_()
+
+    p.draft.load_weights.side_effect = broken
+    with pytest.raises(RuntimeError, match="complete snapshot|verification failed"):
+        p.install(5)
+    assert p.proposer._speco_publish_failed
+    assert not hasattr(p.draft, "_speco_dspine_published_revision")
 
 
 def test_no_empty_or_fixed_publication(rollout, monkeypatch):
@@ -303,15 +512,84 @@ def test_no_empty_or_fixed_publication(rollout, monkeypatch):
 
 @pytest.mark.parametrize(
     "bad_field",
-    [{"publish_step": True}, {"revision": -1}, {"loaded_params": True}],
+    [
+        {"publish_step": True},
+        {"publish_step": 2},
+        {"revision": -1},
+        {"received_tensors": True},
+        {"weights_verified": False},
+    ],
 )
 def test_commit_rejects_invalid_counters(bad_field):
-    receipt = {"publish_step": 1, "revision": 1, "loaded_params": 1, **bad_field}
+    receipt = {
+        "publish_step": 1,
+        "revision": 1,
+        "received_tensors": 1,
+        "weights_verified": True,
+        **bad_field,
+    }
     with pytest.raises(RuntimeError, match="acknowledgement"):
         update.validate_receipt([receipt], publish_step=1, tensor_count=1)
 
 
-@pytest.mark.parametrize("failure", ["before", "after", "commit", "send", None])
+def test_publish_group_checks_every_replica_before_recording_success(rollout):
+    from verl_speco.integration.rollout_publish import DraftWeightPublishMixin
+
+    def publish(rank, **changes):
+        receipt = {
+            "replica_rank": rank,
+            "publish_step": 5,
+            "revision": 1,
+            "received_tensors": 27,
+            "weights_verified": True,
+            "cache_reset": True,
+            "step_updated": True,
+            "resumed": True,
+        }
+        receipt.update(changes)
+        worker = NS(
+            config={"rollout": rollout},
+            rank=rank,
+            rollout=NS(update_draft_weights=AsyncMock(return_value=receipt)),
+            _attach_update_draft_weights_to_rollout=Mock(),
+        )
+        return asyncio.run(
+            DraftWeightPublishMixin._update_draft_weights_from_payload(
+                worker, {"payload": 1}, global_steps=5, publish_async=False
+            )
+        )
+
+    a, b = publish(0), publish(1)
+    update.validate_group([b, a], 5, 2)
+    for acks in (
+        [a],
+        [a, a],
+        [a, None],
+        [a, publish(1, revision=2)],
+        [a, publish(1, received_tensors=28)],
+    ):
+        with pytest.raises(RuntimeError, match="DSpine"):
+            update.validate_group(acks, 5, 2)
+    for field in ("weights_verified", "cache_reset", "step_updated", "resumed"):
+        with pytest.raises(RuntimeError, match="DSpine"):
+            update.validate_group([a, publish(1, **{field: False})], 5, 2)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "before",
+        "after",
+        "commit",
+        "send",
+        "busy",
+        "missing_step",
+        "missing_resume",
+        "set_global_steps",
+        "resume_generation",
+        None,
+    ],
+)
 @pytest.mark.parametrize("ack_timeout", [None, 17])
 def test_publisher_resumes_only_after_commit(
     rollout, monkeypatch, failure, ack_timeout
@@ -326,24 +604,36 @@ def test_publisher_resumes_only_after_commit(
     if ack_timeout is not None:
         drafter["training"]["draft_update_shm_ack_timeout_s"] = ack_timeout
 
-    async def control(adapter, method, *args, **kwargs):
+    async def control(method, *args, **kwargs):
         control_calls.append(method)
         if method == "abort_all_requests":
-            return {"aborted_count": 0}
+            return {"aborted_count": int(failure == "busy")}
         if method == "speco_dspine_reset_kv_cache":
             stage = "before" if control_calls.count(method) == 1 else "after"
             return failure != stage
+        if method == "set_global_steps":
+            assert args == (2,)
+        if method == failure:
+            return False if method == "set_global_steps" else {"error": "failed"}
 
     def execute(method, kwargs):
         result = asyncio.get_running_loop().create_future()
         if method == "speco_check_dspine_online_receiver":
+            assert kwargs["publish_step"] == 2
             assert kwargs["expected_draft_socket"] == "worker-draft.sock"
             result.set_result([True])
         else:
             assert method == "update_dspine_weights_from_ipc"
             count = 2 if failure == "commit" else 1
             result.set_result(
-                [{"publish_step": 2, "loaded_params": count, "revision": 1}]
+                [
+                    {
+                        "publish_step": 2,
+                        "received_tensors": count,
+                        "revision": 1,
+                        "weights_verified": True,
+                    }
+                ]
             )
         return result
 
@@ -380,24 +670,48 @@ def test_publisher_resumes_only_after_commit(
         NS(BucketedWeightSender=Sender),
     )
     monkeypatch.setattr(rt, "_load_env_drafter_config", lambda: drafter)
-    monkeypatch.setattr(rt, "_maybe_call_vllm_server_method", control)
+    for method in (
+        "abort_all_requests",
+        "speco_dspine_reset_kv_cache",
+        "set_global_steps",
+        "resume_generation",
+    ):
+        setattr(adapter.server_handle, method, NS(remote=partial(control, method)))
+    if failure == "missing_step":
+        del adapter.server_handle.set_global_steps
+    if failure == "missing_resume":
+        adapter.server_handle.resume_generation.remote = None
     monkeypatch.setattr(
         rt, "patch_verl_bucketed_weight_transfer_shm_reuse", lambda: None
     )
     if failure == "send":
         expected = pytest.raises(zmq.Again)
+    elif failure == "busy":
+        expected = pytest.raises(RuntimeError, match="idle, paused")
+    elif failure in {"missing_step", "missing_resume"}:
+        expected = pytest.raises(RuntimeError, match="Missing required DSpine RPC")
     elif failure:
         expected = pytest.raises(RuntimeError, match="acknowledgement")
     else:
         expected = nullcontext()
     with expected:
-        asyncio.run(
+        result = asyncio.run(
             rt.speco_vllm_update_draft_weights(
                 adapter, {"tensor": torch.ones(1)}, global_steps=2
             )
         )
-    assert ("resume_generation" in control_calls) is (failure is None)
-    assert control_calls.count("send") == int(failure != "before")
+    if failure is None:
+        assert control_calls[-2:] == ["set_global_steps", "resume_generation"]
+        assert result["cache_reset"] and result["step_updated"] and result["resumed"]
+        assert result["replica_rank"] == 0
+    if failure in {"missing_step", "missing_resume"}:
+        assert not control_calls
+    assert ("resume_generation" in control_calls) is (
+        failure in {None, "resume_generation"}
+    )
+    assert control_calls.count("send") == int(
+        failure not in {"before", "missing_step", "missing_resume", "busy"}
+    )
 
 
 def test_target_refresh_rebuilds_draft_tables_and_marks_failed_worker(monkeypatch):
@@ -445,6 +759,9 @@ def test_target_refresh_rebuilds_draft_tables_and_marks_failed_worker(monkeypatc
         worker.update_weights_from_ipc()
     assert proposer._speco_publish_failed
     assert worker._speco_actor_refresh_count == 1
+    worker._speco_resolve_draft_model = lambda: (draft, None)
+    with pytest.raises(ValueError, match="refresh failed"):
+        worker.update_weights_from_ipc()
 
 
 def test_ray_worker_class_retains_dspine_methods_and_mode(rollout):

@@ -856,6 +856,7 @@ def _validate_resume_training_plan(metadata, training_plan: dict[str, Any]) -> N
     # Validate the saved step format before activation, when the actual step is unknown.
     int(metadata.get("optimizer_step", -1))
     saved_plan = normalize_standalone_training_plan(metadata.get("training_plan"))
+    training_plan = normalize_standalone_training_plan(training_plan)
     if (
         isinstance(saved_plan, dict)
         and "tail_policy" not in saved_plan
