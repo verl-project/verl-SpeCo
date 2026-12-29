@@ -882,9 +882,22 @@ default: the scheduler assigns hidden-state references to Consumers. Set
 `speco.draft_training.data_transport=tq` to transfer complete feature tensors
 through TransferQueue while keeping the same Ray Producer/Consumer runtime.
 
-The launcher defaults to Ascend training devices `2,3`. Set `TRAIN_DEVICES`
-to your allocated training devices. For CUDA, also set
-`DEVICE_ENV=CUDA_VISIBLE_DEVICES` and use a compatible GPU runtime.
+The Qwen3-8B DSpark and DFlash2 standalone scripts default to two training
+processes on Ascend devices `2,3`. `TRAIN_DEVICES` controls device visibility.
+The scripts read the process count separately from `TRAIN_GPUS`, even on Ascend.
+For one process per device, set both when changing the number of devices.
+
+For example, to train on devices 2–5 with a local vLLM service on devices 0 and 1,
+set `VLLM_DEVICES=0,1` when starting the service. The service script defaults to
+devices 0–5. Changing `TRAIN_DEVICES` does not move a running service.
+In the training terminal, set these variables before running either script:
+
+```bash
+export TRAIN_DEVICES=2,3,4,5
+export TRAIN_GPUS=4
+```
+
+For CUDA, also set `DEVICE_ENV=CUDA_VISIBLE_DEVICES` and use a compatible GPU runtime.
 
 The standalone `tq` path does not support Mooncake's Ascend transport for the
 vLLM hidden-state handoff. The CPU-only Ray Producer reads and deletes the
