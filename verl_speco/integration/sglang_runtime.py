@@ -1125,6 +1125,12 @@ def _server_args_overrides_from_drafter(
     rollout_cfg = drafter_cfg.get("rollout") or {}
     training_cfg = drafter_cfg.get("training") or {}
     server_algorithm = drafter_cfg.get("speculative_algorithm")
+    if algorithm == "EAGLE3":
+        from verl_speco.models.draft_norm import validate_online_eagle3_norm
+
+        validate_online_eagle3_norm(
+            drafter_cfg, "sglang", drafter_cfg.get("model_path")
+        )
     if algorithm == "DFLASH2":
         # DFlash2 is a DFlash variant, not a ServerArgs algorithm: SGLang runs
         # it through the DFLASH speculative worker and builds the dynamic

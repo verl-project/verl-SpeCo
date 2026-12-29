@@ -56,7 +56,7 @@ from verl.utils.ulysses import (
 from verl_speco.trainer.checkpoint import release_checkpoint_host_memory
 from verl_speco.utils.device import current_stream_sync, is_accelerator_device
 from verl_speco.trainer.feature_store import DraftFeatureSample
-from verl_speco.trainer.standalone_resume import parse_bool_setting
+from verl_speco.trainer.standalone_resume import resolve_resume_trainer_state
 from verl_speco.integration.oldlogprob_layer_ids import (
     resolve_drafter_hidden_states_layout,
 )
@@ -281,13 +281,88 @@ def _clip_dtensor_grad_norm_(
     return total_norm
 
 
-class _DrafterOptimizerState:
-    """DCP Stateful adapter for FSDP1/FSDP2 optimizer state dicts."""
+def _optimizer_load_planner(*, load_ddp_state=False, validate_groups=False):
+    """Prepare checkpoint-backed optimizer state and optional group validation."""
+    from torch.distributed.checkpoint.default_planner import (
+        DefaultLoadPlanner,
+    )
+    from torch.distributed.checkpoint.metadata import (
+        BytesStorageMetadata,
+        TensorStorageMetadata,
+    )
+    from torch.distributed.checkpoint._traverse import set_element
 
-    def __init__(self, model, optimizer, process_group=None):
+    class OptimizerLoadPlanner(DefaultLoadPlanner):
+        def set_up_planner(self, state_dict, metadata=None, is_coordinator=False):
+            if load_ddp_state:
+                if metadata is None or not metadata.planner_data:
+                    raise ValueError(
+                        "DDP drafter optimizer checkpoint is missing DCP planner_data"
+                    )
+                # DDP optimizers allocate moments lazily. The fresh optimizer's
+                # state_dict has no destinations for saved moment tensors, so
+                # the default DCP planner would silently skip them.
+                state_dict["optimizer"]["state"] = {}
+                for key, storage in metadata.state_dict_metadata.items():
+                    if key != "optimizer.state" and not key.startswith(
+                        "optimizer.state."
+                    ):
+                        continue
+                    path = metadata.planner_data.get(key)
+                    if not path or tuple(path[:2]) != ("optimizer", "state"):
+                        raise ValueError(f"Invalid DDP optimizer state path for {key}")
+                    if isinstance(storage, TensorStorageMetadata):
+                        value = torch.empty(
+                            storage.size, dtype=storage.properties.dtype, device="cpu"
+                        )
+                    elif isinstance(storage, BytesStorageMetadata):
+                        value = None
+                    else:
+                        raise ValueError(
+                            f"Unsupported DDP optimizer state storage for {key}"
+                        )
+                    set_element(state_dict, tuple(path), value)
+            super().set_up_planner(state_dict, metadata, is_coordinator)
+
+        def create_local_plan(self):
+            def group_schema(mappings):
+                groups = {}
+                for path in mappings.values():
+                    if len(path) >= 4 and tuple(path[:2]) == (
+                        "optimizer",
+                        "param_groups",
+                    ):
+                        fields = groups.setdefault(path[2], set())
+                        if path[3] in {"betas", "use_muon", "ns_steps"}:
+                            fields.add(path[3])
+                return groups
+
+            if not validate_groups:
+                return super().create_local_plan()
+            if not self.metadata.planner_data:
+                raise ValueError(
+                    "Legacy drafter optimizer checkpoint is missing DCP planner_data; "
+                    "cannot verify optimizer parameter-group compatibility"
+                )
+            if group_schema(self.metadata.planner_data) != group_schema(self.mappings):
+                raise ValueError(
+                    "Legacy drafter optimizer checkpoint algorithm or "
+                    "parameter-group schema does not match the current optimizer"
+                )
+            return super().create_local_plan()
+
+    return OptimizerLoadPlanner()
+
+
+class _DrafterOptimizerState:
+    """DCP Stateful adapter for DDP and FSDP optimizer state dicts."""
+
+    def __init__(self, model, optimizer, process_group=None, *, validate_groups=False):
         self.model = model
         self.optimizer = optimizer
         self.process_group = process_group
+        self.validate_groups = validate_groups
+        self._expected_groups = None
 
     def _is_ddp(self) -> bool:
         return is_ddp_wrapped(self.model)
@@ -299,6 +374,15 @@ class _DrafterOptimizerState:
         return StateDictOptions(full_state_dict=False, cpu_offload=True)
 
     def state_dict(self):
+        state = self._state_dict()
+        if self.validate_groups:
+            self._expected_groups = [
+                (tuple(group["params"]), group.get("use_muon"))
+                for group in state["param_groups"]
+            ]
+        return state
+
+    def _state_dict(self):
         if self._is_ddp():
             # DDP keeps a full optimizer replica on every rank; the DCP
             # optimizer API is only defined for FSDP-wrapped models, so save
@@ -327,8 +411,29 @@ class _DrafterOptimizerState:
         )
 
     def load_state_dict(self, state_dict):
+        if self.validate_groups:
+            saved_groups = [
+                (tuple(group["params"]), group.get("use_muon"))
+                for group in state_dict["param_groups"]
+            ]
+            if saved_groups != self._expected_groups:
+                raise ValueError(
+                    "Legacy drafter optimizer checkpoint parameter groups do not match "
+                    "the current optimizer"
+                )
         if self._is_ddp():
-            self.optimizer.load_state_dict(state_dict)
+            # DCP's nested planner records dictionary keys as strings, but
+            # Optimizer.load_state_dict maps parameter state by its saved IDs.
+            param_ids = {
+                str(param_id): param_id
+                for group in state_dict["param_groups"]
+                for param_id in group["params"]
+            }
+            state = {
+                param_ids.get(key, key): value
+                for key, value in state_dict["state"].items()
+            }
+            self.optimizer.load_state_dict({**state_dict, "state": state})
             return
         if isinstance(self.model, FSDP) and self.process_group is not None:
             from torch.distributed.fsdp import (
@@ -639,10 +744,14 @@ class DrafterBaseTrainer:
     _standalone_retention_delete: bool
     _standalone_retention_run_id: str
     _standalone_retention_protected: tuple[str, ...]
+    _standalone_checkpoint_epoch: int | None
     _standalone_checkpoint_timeout: float
     _standalone_checkpoint_directory_lease: "StandaloneCheckpointDirectoryLease"
     _standalone_input_identity: dict[str, Any] | None
     _standalone_input_fingerprint_provider: Callable[[], dict[str, Any]]
+
+    _rebuild_lr_scheduler_on_resume = False
+    _legacy_standalone_optimizer_resume = False
 
     def __init__(
         self,
@@ -653,8 +762,13 @@ class DrafterBaseTrainer:
         backend,
         training_process_group=None,
         data_parallel_process_group=None,
+        *,
+        rebuild_lr_scheduler_on_resume: bool = False,
     ):
+        if type(rebuild_lr_scheduler_on_resume) is not bool:
+            raise TypeError("rebuild_lr_scheduler_on_resume must be a bool")
         self.config = config
+        self._rebuild_lr_scheduler_on_resume = rebuild_lr_scheduler_on_resume
         self.world_size = world_size
         self.rollout_dp_rank = rollout_dp_rank
         self.backend = backend
@@ -853,9 +967,8 @@ class DrafterBaseTrainer:
         self._last_optimizer_valid_tokens = 0
         self._frozen_param_names = {"model.embed_tokens.weight"}
 
-        # Ulysses Sequence Parallelism configuration. EAGLE3 can slice
-        # token-wise training tensors by the rollout TP size, but DFlash anchor
-        # sampling needs full local sequences and does not implement SP loss yet.
+        # Slicing by rollout TP is only valid for backends that can exchange
+        # context during attention and align supervision across shard boundaries.
         rollout_tp_size = int(self.config.rollout.get("tensor_model_parallel_size", 1))
         if self._is_block_drafter_backend():
             self.ulysses_sequence_parallel_size = 1
@@ -1296,6 +1409,7 @@ class DrafterBaseTrainer:
         return getattr(getattr(self, "backend", None), "model_type", None) in {
             "dflash",
             "dflash2",
+            "dspine",
             "dspark",
             "dsv4_dspark",
             "domino",
@@ -1329,6 +1443,7 @@ class DrafterBaseTrainer:
             "domino",
             "eagle3",
             "dflash2",
+            "dspine",
             "lilicorr",
         }:
             return model_type
@@ -1424,7 +1539,15 @@ class DrafterBaseTrainer:
                 metrics[key] = value
         prefix = self._block_drafter_metric_prefix()
         if f"{prefix}/loss" in sums:
-            metrics[f"{prefix}/loss"] = sums[f"{prefix}/loss"] / steps
+            denominator = sums.get(f"{prefix}/loss_sequences", steps)
+            metrics[f"{prefix}/loss"] = sums[f"{prefix}/loss"] / max(denominator, 1)
+            if prefix == "dspine":
+                for term in ("base", "alignment", "refinement"):
+                    key = f"{prefix}/{term}_contribution"
+                    if key in sums:
+                        metrics[f"{prefix}/{term}_loss"] = sums[key] / max(
+                            denominator, 1
+                        )
         vat_batches = sums.get(f"{prefix}/vat/batch_count", 0.0)
         if vat_batches > 0:
             for key in _VAT_METRIC_KEYS:
@@ -1720,6 +1843,9 @@ class DrafterBaseTrainer:
             "lilicorr_oracle_eal_total": f"{prefix}/lilicorr_oracle_eal_total",
             "lilicorr_supervised_token_count": f"{prefix}/lilicorr_supervised_token_count",
         }
+        if prefix == "dspine":
+            for term in ("base", "alignment", "refinement"):
+                scalar_keys[f"{term}_contribution"] = f"{prefix}/{term}_contribution"
         for key in (*_VAT_METRIC_KEYS, "batch_count"):
             scalar_keys[f"vat/{key}"] = f"{prefix}/vat/{key}"
         for key in (*_OPD_METRIC_KEYS, "batch_count"):
@@ -2203,18 +2329,7 @@ class DrafterBaseTrainer:
 
         resume_metadata = {}
         resume_state = {}
-        resume_setting = drafter_train_config.get(
-            "resume_trainer_state_from_checkpoint", None
-        )
-        if resume_setting is None:
-            resume_setting = drafter_train_config.get(
-                "resume_lr_scheduler_from_checkpoint", True
-            )
-        resume_enabled = (
-            False
-            if resume_setting is None
-            else parse_bool_setting(resume_setting, default=False)
-        )
+        resume_enabled = resolve_resume_trainer_state(drafter_train_config)
         spec_model_path = self.config.rollout.drafter.get("model_path")
         if resume_enabled:
             from verl_speco.trainer.checkpoint import (
@@ -2243,26 +2358,137 @@ class DrafterBaseTrainer:
         with open_dict(drafter_train_config):
             drafter_train_config["_resume_optimizer_steps"] = resume_optimizer_steps
 
+        rebuild_scheduler = self._rebuild_lr_scheduler_on_resume
         self.optimizer = self.backend.setup_optimizer(self.model, drafter_train_config)
         restored_trainer_state = None
         restored_optimizer_lrs = None
+        checkpoint_optimizer_lrs = None
         if resume_enabled and resume_metadata.get("optimizer") is not None:
+            configured_options = None
+            if rebuild_scheduler and self._legacy_standalone_optimizer_resume:
+                overridable_keys = (
+                    "weight_decay",
+                    "betas",
+                    "eps",
+                    "momentum",
+                    "nesterov",
+                    "ns_steps",
+                    "adjust_lr_fn",
+                )
+                configured_options = [
+                    {key: group[key] for key in overridable_keys if key in group}
+                    for group in self.optimizer.param_groups
+                ]
+            configured_base_lrs = (
+                [param_group["lr"] for param_group in self.optimizer.param_groups]
+                if rebuild_scheduler
+                else None
+            )
             restored_trainer_state = self._load_optimizer_checkpoint(
                 spec_model_path, resume_metadata
             )
             restored_optimizer_lrs = [
                 float(param_group["lr"]) for param_group in self.optimizer.param_groups
             ]
-        self.lr_scheduler = self.backend.setup_scheduler(
-            self.optimizer, drafter_train_config
-        )
+            if configured_base_lrs is not None:
+                # Optimizer state also carries LR fields. Keep the configured base
+                # rates while retaining the checkpoint's optimizer accumulators.
+                if len(configured_base_lrs) != len(self.optimizer.param_groups):
+                    raise RuntimeError(
+                        "Drafter optimizer checkpoint parameter-group count does not match the current optimizer"
+                    )
+                for param_group, base_lr in zip(
+                    self.optimizer.param_groups, configured_base_lrs, strict=True
+                ):
+                    param_group["lr"] = base_lr
+                    param_group["initial_lr"] = base_lr
+                if configured_options is not None:
+                    checkpoint_optimizer_lrs = restored_optimizer_lrs
+                restored_optimizer_lrs = configured_base_lrs
+            if configured_options is not None:
+                differences = []
+                for index, (group, options) in enumerate(
+                    zip(self.optimizer.param_groups, configured_options, strict=True)
+                ):
+                    for key, value in options.items():
+                        if key not in group:
+                            differences.append(
+                                f"group {index} {key}: checkpoint=<missing>, current={value!r}"
+                            )
+                        elif (
+                            tuple(group[key]) != tuple(value)
+                            if isinstance(group[key], (tuple, list))
+                            and isinstance(value, (tuple, list))
+                            else group[key] != value
+                        ):
+                            differences.append(
+                                f"group {index} {key}: checkpoint={group[key]!r}, current={value!r}"
+                            )
+                    group.update(options)
+                if differences and self._is_checkpoint_leader():
+                    logger.warning(
+                        "[drafter resume] legacy checkpoint optimizer settings differ; "
+                        "using current values: %s",
+                        ", ".join(differences),
+                    )
         if restored_trainer_state is not None:
-            scheduler_state = restored_trainer_state.get("lr_scheduler")
+            for key, expected in (
+                ("optimizer_steps_total", resume_optimizer_steps),
+                ("training_steps", resume_training_steps),
+            ):
+                restored_value = int(restored_trainer_state.get(key, expected) or 0)
+                if restored_value != expected:
+                    raise RuntimeError(
+                        f"Drafter checkpoint trainer state mismatch for {key}: "
+                        f"metadata={expected} optimizer_checkpoint={restored_value}"
+                    )
+        scheduler_state = (
+            restored_trainer_state.get("lr_scheduler")
+            if restored_trainer_state is not None
+            else None
+        )
+        if rebuild_scheduler:
+            self.lr_scheduler = self._build_resumed_lr_scheduler(
+                drafter_train_config, scheduler_state
+            )
+        else:
+            self.lr_scheduler = self.backend.setup_scheduler(
+                self.optimizer, drafter_train_config
+            )
             if self.lr_scheduler is not None and isinstance(scheduler_state, dict):
                 self.lr_scheduler.load_state_dict(scheduler_state)
+        if restored_trainer_state is not None:
+            if self.lr_scheduler is not None and (
+                rebuild_scheduler or isinstance(scheduler_state, dict)
+            ):
                 restored_optimizer_lrs = [
                     float(lr) for lr in self.lr_scheduler.get_last_lr()
                 ]
+            if checkpoint_optimizer_lrs is not None and self._is_checkpoint_leader():
+                schedule_changes = {}
+                if self.lr_scheduler is not None and isinstance(scheduler_state, dict):
+                    for key in (
+                        "base_lrs",
+                        "decay_steps",
+                        "warmup_steps",
+                        "min_lr_ratio",
+                    ):
+                        if key in scheduler_state and hasattr(self.lr_scheduler, key):
+                            current = getattr(self.lr_scheduler, key)
+                            if scheduler_state[key] != current:
+                                schedule_changes[key] = (scheduler_state[key], current)
+                if (
+                    schedule_changes
+                    or checkpoint_optimizer_lrs != restored_optimizer_lrs
+                ):
+                    logger.warning(
+                        "[drafter resume] legacy checkpoint LR settings differ; "
+                        "schedule changes (checkpoint, current)=%s checkpoint LRs=%s "
+                        "first-step LRs=%s",
+                        schedule_changes,
+                        checkpoint_optimizer_lrs,
+                        restored_optimizer_lrs,
+                    )
             if restored_optimizer_lrs is not None:
                 if len(restored_optimizer_lrs) != len(self.optimizer.param_groups):
                     raise RuntimeError(
@@ -2274,16 +2500,6 @@ class DrafterBaseTrainer:
                     strict=True,
                 ):
                     param_group["lr"] = restored_lr
-            for key, expected in (
-                ("optimizer_steps_total", resume_optimizer_steps),
-                ("training_steps", resume_training_steps),
-            ):
-                restored_value = int(restored_trainer_state.get(key, expected) or 0)
-                if restored_value != expected:
-                    raise RuntimeError(
-                        f"Drafter checkpoint trainer state mismatch for {key}: "
-                        f"metadata={expected} optimizer_checkpoint={restored_value}"
-                    )
         self.optimizer_steps_total = resume_optimizer_steps
         self.training_steps = resume_training_steps
         buffer_state_file = (
@@ -2666,6 +2882,14 @@ class DrafterBaseTrainer:
             if stripped_name is not None:
                 stripped_state_dict[stripped_name] = tensor
 
+        if getattr(getattr(self, "backend", None), "model_type", None) == "dspine":
+            from verl_speco.models.dspine.checkpoint import dspine_runtime_state
+
+            draft, _ = self._get_pretrained_export_model()
+            state = dspine_runtime_state(
+                stripped_state_dict, draft.dspine_runtime_shapes
+            )
+            return {name: value.clone() for name, value in state.items()}
         return stripped_state_dict or full_state_dict
 
     def _is_checkpoint_leader(self) -> bool:
@@ -2684,6 +2908,8 @@ class DrafterBaseTrainer:
         # Save as HuggingFace-compatible PyTorch weights so SGLang and the
         # drafter trainer can load the checkpoint directory directly.
         save_kwargs: dict[str, Any] = {"safe_serialization": False}
+        if getattr(getattr(self, "backend", None), "model_type", None) == "dspine":
+            return {"safe_serialization": True}
         spec_model_path = self.config.rollout.drafter.model_path
         if not spec_model_path or not os.path.isdir(spec_model_path):
             return save_kwargs
@@ -2955,6 +3181,43 @@ class DrafterBaseTrainer:
                 )
         return manifest
 
+    def _build_resumed_lr_scheduler(self, training_config, scheduler_state):
+        """Build the effective LR schedule at the validated optimizer step."""
+        scheduler = self.backend.setup_scheduler(self.optimizer, training_config)
+        if scheduler is not None and isinstance(scheduler_state, dict):
+            restored_epoch = self._restore_lr_scheduler_epoch(scheduler_state)
+            if restored_epoch is not None and restored_epoch != scheduler.last_epoch:
+                raise RuntimeError(
+                    "Drafter checkpoint lr_scheduler.last_epoch does not match "
+                    f"optimizer_steps_total: scheduler={restored_epoch} "
+                    f"expected={scheduler.last_epoch}"
+                )
+        return scheduler
+
+    @staticmethod
+    def _restore_lr_scheduler_epoch(scheduler_state: dict[str, Any]) -> int | None:
+        """Restore only ``last_epoch`` from a checkpointed scheduler state.
+
+        Returns the restored epoch, or ``None`` when the state carries no usable
+        counter (legacy checkpoints). Every other attribute -- ``base_lrs``,
+        ``decay_steps``, ``warmup_steps``, ``min_lr_ratio`` -- stays at the value
+        the *current* run configured; torch's ``load_state_dict`` would overwrite
+        all of them via ``__dict__.update``.
+        """
+        raw_epoch = scheduler_state.get("last_epoch")
+        if raw_epoch is None:
+            return None
+        if type(raw_epoch) is not int:
+            raise RuntimeError(
+                "Drafter checkpoint lr_scheduler.last_epoch is not an integer: "
+                f"{raw_epoch!r}"
+            )
+        if raw_epoch < -1:
+            raise RuntimeError(
+                f"Drafter checkpoint lr_scheduler.last_epoch is out of range: {raw_epoch}"
+            )
+        return raw_epoch
+
     def _load_optimizer_checkpoint(
         self, checkpoint_path: str, metadata: dict[str, Any]
     ) -> dict[str, Any]:
@@ -2984,18 +3247,27 @@ class DrafterBaseTrainer:
                     process_group=self._checkpoint_process_group(),
                 )
 
+            optimizer_state = _DrafterOptimizerState(
+                self.model,
+                self.optimizer,
+                self._checkpoint_process_group()
+                if self._use_replica_local_bubble_group()
+                else None,
+                validate_groups=self._legacy_standalone_optimizer_resume,
+            )
+            optimizer_load_kwargs = {}
+            ddp_optimizer = optimizer_state._is_ddp()
+            if ddp_optimizer or self._legacy_standalone_optimizer_resume:
+                optimizer_load_kwargs["planner"] = _optimizer_load_planner(
+                    load_ddp_state=ddp_optimizer,
+                    validate_groups=self._legacy_standalone_optimizer_resume,
+                )
+
             dcp.load(
-                {
-                    "optimizer": _DrafterOptimizerState(
-                        self.model,
-                        self.optimizer,
-                        self._checkpoint_process_group()
-                        if self._use_replica_local_bubble_group()
-                        else None,
-                    )
-                },
+                {"optimizer": optimizer_state},
                 checkpoint_id=optimizer_path,
                 process_group=self._checkpoint_process_group(),
+                **optimizer_load_kwargs,
             )
             trainer_state_file = metadata["optimizer"]["trainer_state_file"]
             trainer_state_path = os.path.join(optimizer_path, trainer_state_file)
@@ -3066,6 +3338,9 @@ class DrafterBaseTrainer:
         )
 
         save_kwargs = self._infer_pretrained_save_kwargs()
+        from verl_speco.trainer.checkpoint import checkpoint_epoch_from_name
+
+        checkpoint_epoch = checkpoint_epoch_from_name(checkpoint_path)
         metadata_path = os.path.join(checkpoint_path, "metadata.json")
         buffer_state = self._speco_checkpoint_buffer_state()
         buffer_state_file = "buffer_state.pt" if buffer_state is not None else None
@@ -3103,8 +3378,15 @@ class DrafterBaseTrainer:
                 self._atomic_json_dump(
                     {
                         "step": step,
+                        **(
+                            {"epoch": checkpoint_epoch}
+                            if checkpoint_epoch is not None
+                            else {}
+                        ),
                         "format": "pretrained_drafter_checkpoint",
-                        "serialization": "pytorch",
+                        "serialization": "safetensors"
+                        if save_kwargs.get("safe_serialization")
+                        else "pytorch",
                         "complete": not defer_completion,
                         "trainer_state": trainer_state,
                         "optimizer": optimizer_manifest,
@@ -3177,7 +3459,14 @@ class DrafterBaseTrainer:
         if not self.checkpoint_dir:
             return None
 
-        checkpoint_path = os.path.join(self.checkpoint_dir, f"draft_step_{step}")
+        from verl_speco.trainer.checkpoint import standalone_checkpoint_name
+
+        checkpoint_path = os.path.join(
+            self.checkpoint_dir,
+            standalone_checkpoint_name(
+                step, getattr(self, "_standalone_checkpoint_epoch", None)
+            ),
+        )
         return self._save_pretrained_checkpoint_async(
             checkpoint_path,
             step,
@@ -3212,7 +3501,14 @@ class DrafterBaseTrainer:
             return {"saved": False, "reason": "missing_checkpoint_dir"}
 
         checkpoint_started = time.perf_counter()
-        checkpoint_path = os.path.join(self.checkpoint_dir, f"draft_step_{int(step)}")
+        from verl_speco.trainer.checkpoint import standalone_checkpoint_name
+
+        checkpoint_path = os.path.join(
+            self.checkpoint_dir,
+            standalone_checkpoint_name(
+                step, getattr(self, "_standalone_checkpoint_epoch", None)
+            ),
+        )
         # Expert-parallel ranks each hold a disjoint expert slice; dump every
         # rank's slice before the leader-only export so the drafter can be
         # reconstructed completely offline. A slice failure fails the checkpoint
@@ -5542,8 +5838,12 @@ class DrafterBaseTrainer:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         ttt_length = 1
         if getattr(self.backend, "model_type", None) == "eagle3":
-            ttt_length = int(self.config.rollout.drafter.training.get("ttt_length", 1))
-        ttt_length = max(1, ttt_length)
+            from verl_speco.models.eagle_ttt import eagle_ttt_length
+
+            ttt_length = eagle_ttt_length(
+                self.config.rollout.drafter.training.get("ttt_length", 1),
+                single_step=getattr(self.backend, "single_step_prediction", False),
+            )
 
         bad_target_rows = torch.zeros_like(bad_input_rows, dtype=torch.bool)
         seq_len = bad_input_rows.size(1)
@@ -5589,10 +5889,19 @@ class DrafterBaseTrainer:
         hidden_states, bad_input_rows = self._sanitize_sequence_tensor(
             batch["hidden_states"], "hidden_states", clip_value
         )
+        eagle3 = getattr(self.backend, "model_type", None) == "eagle3"
+        if eagle3:
+            # Garbage in padding must not invalidate neighboring real targets.
+            bad_input_rows &= batch["attention_mask"].eq(1)
         batch["hidden_states"] = hidden_states
         batch["loss_mask"], batch["attention_mask"] = self._mask_loss_for_bad_inputs(
             batch["loss_mask"], bad_input_rows, batch["attention_mask"]
         )
+
+        if eagle3:
+            # The staging fast path skips masking before FC. Clear even finite
+            # padding in the private buffer returned by _sanitize_sequence_tensor.
+            hidden_states.masked_fill_(batch["attention_mask"].ne(1).unsqueeze(-1), 0)
 
         for target_key in ("target", "last_hidden_states", "target_last_hidden_states"):
             if target_key not in batch:
@@ -6463,7 +6772,8 @@ class DrafterBaseTrainer:
             self.config.rollout.drafter.training.get("lk_temperature", 1.0) or 1.0
         )
         block_distribution_loss_enabled = (
-            self.backend.model_type in {"dspark", "dsv4_dspark", "dflash", "lilicorr"}
+            self.backend.model_type
+            in {"dspark", "dsv4_dspark", "dflash", "lilicorr", "dspine"}
             and resolve_drafter_hidden_states_layout(
                 self.backend.model_type.upper(), self.config.rollout.drafter.training
             )
@@ -7184,7 +7494,8 @@ class DrafterBaseTrainer:
                 device=dev,
             )
         elif (
-            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark", "lilicorr"}
+            self.backend.model_type
+            in {"dflash", "dspark", "dsv4_dspark", "lilicorr", "dspine"}
             and target_last_hidden_state_chunks
         ):
             batch["target_last_hidden_states"] = target_last_hidden_states
@@ -7215,7 +7526,8 @@ class DrafterBaseTrainer:
             peagle_last_hidden_states = batch["last_hidden_states"]
             peagle_seq_lengths = batch["seq_lengths"]
         elif (
-            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark", "lilicorr"}
+            self.backend.model_type
+            in {"dflash", "dspark", "dsv4_dspark", "lilicorr", "dspine"}
             and "target_last_hidden_states" in batch
         ):
             target_last_hidden_states = batch["target_last_hidden_states"]
@@ -7263,7 +7575,7 @@ class DrafterBaseTrainer:
                             )
                 elif (
                     self.backend.model_type
-                    in {"dflash", "dspark", "dsv4_dspark", "lilicorr"}
+                    in {"dflash", "dspark", "dsv4_dspark", "lilicorr", "dspine"}
                     and "target_last_hidden_states" in batch
                 ):
                     target_last_hidden_states = torch.nn.functional.pad(
@@ -7289,7 +7601,7 @@ class DrafterBaseTrainer:
                         )
             elif (
                 self.backend.model_type
-                in {"dflash", "dspark", "dsv4_dspark", "lilicorr"}
+                in {"dflash", "dspark", "dsv4_dspark", "lilicorr", "dspine"}
                 and "target_last_hidden_states" in batch
             ):
                 target_last_hidden_states = slice_input_tensor(
@@ -7326,7 +7638,8 @@ class DrafterBaseTrainer:
             batch["last_hidden_states"] = peagle_last_hidden_states
             batch["seq_lengths"] = peagle_seq_lengths
         elif (
-            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark", "lilicorr"}
+            self.backend.model_type
+            in {"dflash", "dspark", "dsv4_dspark", "lilicorr", "dspine"}
             and target_last_hidden_state_chunks
         ):
             batch["target_last_hidden_states"] = target_last_hidden_states
@@ -7338,6 +7651,9 @@ class DrafterBaseTrainer:
                 batch["opd_trace"][row, : trace.size(0)] = trace
         if document_ids is not None:
             batch["document_ids"] = document_ids
+        if self.backend.model_type == "eagle3":
+            # This batch was rebuilt from _sanitize_training_batch above.
+            batch["eagle3_hidden_states_sanitized"] = True
         batch["_speco_pad_size"] = pad_size_for_batch
         batch["_speco_sample_count"] = items_used
         batch["_speco_sample_ids"] = tuple(used_sample_ids)
@@ -8297,9 +8613,11 @@ class DrafterBaseTrainer:
     def _stage_standalone_cpu_batch(self, batch: dict[str, Any]) -> dict[str, Any]:
         """Transfer prepared CPU data only; each algorithm owns its target norm."""
         training = self.config.rollout.drafter.training
-        if training.get("mode") != "offline" or training.get("feature_store", {}).get(
-            "type"
-        ) not in {"tq", "ray_reference"}:
+        mode = str(training.get("mode") or "offline").strip().lower()
+        source = (
+            str((training.get("feature_store") or {}).get("type") or "").strip().lower()
+        )
+        if mode != "offline" or source not in {"tq", "ray_reference"}:
             raise ValueError(
                 "File batches require standalone offline file-reference training"
             )
@@ -8317,6 +8635,8 @@ class DrafterBaseTrainer:
                 if key in result:
                     targets[key] = result.pop(key)
         result = self._sanitize_training_batch(result)
+        if self.backend.model_type == "eagle3":
+            result["eagle3_hidden_states_sanitized"] = True
         result.update(targets)
         return result
 
@@ -8737,6 +9057,14 @@ class DrafterBaseTrainer:
             if history and self._is_checkpoint_leader():
                 self._history_optimizer_metric_start = self._training_metric_sums.copy()
         sample_count = int(batch.get("_speco_sample_count", 0) or 0)
+        sample_ids = batch.get("_speco_sample_ids", ())
+        dspine_window = self.backend.model_type == "dspine" and accumulation_steps > 1
+        if dspine_window:
+            if accumulation_index == 0:
+                self._dspine_window_sample_count = 0
+                self._dspine_window_sample_ids: set = set()
+            self._dspine_window_sample_count += sample_count
+            self._dspine_window_sample_ids.update(sample_ids)
 
         # Forward pass.
         from verl_speco.trainer.performance_diagnostics import training_stage_clock
@@ -8760,8 +9088,17 @@ class DrafterBaseTrainer:
                     }
                     if history and not padding_batch:
                         loss_batch["capture_sample_coverage"] = True
+                    loss_options = {}
+                    if (
+                        getattr(type(self.backend), "window_loss_options", None)
+                        is not None
+                    ):
+                        loss_batch["optimizer_step"] = self.optimizer_steps_total
+                        loss_options = self.backend.window_loss_options(
+                            batch, accumulation_steps, self._reduce_loss_statistics
+                        )
                     loss_dict = self.backend.compute_loss(
-                        self.model, loss_batch, pad_size
+                        self.model, loss_batch, pad_size, **loss_options
                     )
             l_v = loss_dict["total_local_vloss"]
             l_p = loss_dict["total_local_ploss"]
@@ -8896,6 +9233,7 @@ class DrafterBaseTrainer:
                 "dspark",
                 "dsv4_dspark",
                 "dflash2",
+                "dspine",
                 "lilicorr",
             }
             and getattr(self.backend, "enable_standalone_training_metrics", False)
@@ -8903,9 +9241,17 @@ class DrafterBaseTrainer:
             # Log the actual globally reduced optimization objective, including
             # the backend's CE/L1 weights and token normalization.
             loss_key = f"{self.backend.model_type}/loss"
-            self._training_metric_sums[loss_key] = self._training_metric_sums.get(
-                loss_key, 0.0
-            ) + float(loss.detach().float().item())
+            value = float(loss.detach().item())
+            if self.backend.model_type == "dspine":
+                sequences = float(global_tokens.item())
+                self._training_metric_sums["dspine/loss_sequences"] = (
+                    self._training_metric_sums.get("dspine/loss_sequences", 0.0)
+                    + sequences
+                )
+                value = float(global_ploss.item())
+            self._training_metric_sums[loss_key] = (
+                self._training_metric_sums.get(loss_key, 0.0) + value
+            )
 
         # Backward on this rank's local loss sums: the metric all-reduce above is
         # outside the autograd graph, so each rank's backward carries only its own
@@ -9004,20 +9350,26 @@ class DrafterBaseTrainer:
         )
 
         self.training_steps += 1
-        successful_sample_ids = batch.get("_speco_sample_ids", ())
         if history_sample_ids is not None:
-            successful_sample_ids = history_sample_ids
+            sample_ids = history_sample_ids
             sample_count = len(history_sample_ids)
             total_tokens = self._current_accumulation_valid_tokens
             ploss = self._current_accumulation_ploss_sum / total_tokens
             vloss = self._current_accumulation_vloss_sum / total_tokens
             loss = loss_dict["v_weight"] * vloss + loss_dict["p_weight"] * ploss
+        elif dspine_window:
+            sample_count = self._dspine_window_sample_count
+            sample_ids = self._dspine_window_sample_ids
+            ploss = (
+                self._current_accumulation_ploss_sum / self._last_optimizer_valid_tokens
+            )
+            loss = ploss
         self._training_sample_draws = (
             getattr(self, "_training_sample_draws", 0) + sample_count
         )
         if not hasattr(self, "_training_unique_sample_ids"):
             self._training_unique_sample_ids = set()
-        self._training_unique_sample_ids.update(successful_sample_ids)
+        self._training_unique_sample_ids.update(sample_ids)
         if self._is_checkpoint_leader():
             if history:
                 keys = list(self._training_metric_sums)

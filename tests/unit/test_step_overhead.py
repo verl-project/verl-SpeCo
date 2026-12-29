@@ -668,3 +668,17 @@ def test_combined_statistics_include_missing_gradient_graph_without_extra_reduct
     assert result[2].item() == 20.0
     assert trainer._standalone_missing_grad_graph is not has_graph
     assert trainer._training_metric_sums["dspark/correct_count"] == 8.0
+
+
+@pytest.mark.parametrize("single_step,steps,expected", [
+    (True, "1", [[1, 0, 1, 1]]), (False, "2", [[1, 0, 0, 1]]),
+])
+def test_eagle_bad_row_masks_prediction_window(single_step, steps, expected):
+    trainer, _ = _trainer()
+    trainer.backend = SimpleNamespace(model_type="eagle3", single_step_prediction=single_step)
+    trainer.config = SimpleNamespace(rollout=SimpleNamespace(
+        drafter=SimpleNamespace(training={"ttt_length": steps})))
+    bad = torch.tensor([[False, True, False, False]])
+    loss, attention = trainer._mask_loss_for_bad_inputs(torch.ones(1, 4), bad, torch.ones(1, 4))
+    assert loss.tolist() == expected
+    assert attention.tolist() == [[1, 0, 1, 1]]

@@ -250,6 +250,9 @@ def validate_reference_tag(tag: Mapping[str, Any]) -> None:
         p < 0 or p >= len(request["input_ids"]) for p in request["feature_positions"]
     ):
         raise ValueError("Hidden reference feature positions are out of range")
+    if tag.get("sample_unavailable"):
+        if tag.get("sample_unavailable") is not True or any(request["loss_mask"]):
+            raise ValueError("Unavailable samples must have zero supervision")
     _validate_plain_metadata(dict(tag))
 
 

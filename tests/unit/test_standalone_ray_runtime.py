@@ -3302,3 +3302,23 @@ def test_single_rank_pinned_topology_checks_live_ip(monkeypatch, live_ip):
     else:
         with pytest.raises(ValueError, match="differs from the plan"):
             loop._verify_live_trainer_topology(config, rank=0, world_size=1, scheduled=True)
+
+
+def test_unavailable_outcomes_release_execution_and_byte_credits(tmp_path):
+    actor, entries = _file_credit_fixture(tmp_path, "failed", (1,))
+    tag = entries[0]["tag"]
+    __import__("pathlib").Path(tag["hidden_states_path"]).unlink()
+    tag["sample_unavailable"] = True
+
+    async def run():
+        await actor._acquire_reference_slot(SimpleNamespace(sequence_no=0))
+        await actor._on_references(entries)
+        assert not actor._execution_pending
+        assert actor._published_file_bytes == 0
+        assert actor._active_references == {"0"}
+        await actor.register_dispatch(actor._incarnation, 0, "failed", ["0"])
+        await actor.release_references(actor._incarnation, 0, "failed", ["0"])
+        assert not actor._active_references
+        assert not actor._active_file_bytes
+
+    asyncio.run(run())

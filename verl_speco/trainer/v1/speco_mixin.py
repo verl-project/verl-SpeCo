@@ -1051,16 +1051,11 @@ class SpecoV1Mixin(V1BubbleMixin):
             )
             drafter = self.config.actor_rollout_ref.rollout.drafter
             training = drafter.get("training") or {}
-            resume_state = training.get("resume_trainer_state_from_checkpoint")
-            if resume_state is None:
-                resume_state = training.get("resume_lr_scheduler_from_checkpoint", True)
-            from verl_speco.trainer.standalone_resume import parse_bool_setting
-
-            resume_enabled = (
-                False
-                if resume_state is None
-                else parse_bool_setting(resume_state, default=False)
+            from verl_speco.trainer.standalone_resume import (
+                resolve_resume_trainer_state,
             )
+
+            resume_enabled = resolve_resume_trainer_state(training)
             if not resume_enabled and self._speco_resume_global_step_hint() is not None:
                 raise ValueError(
                     "V1 Bubble Time requires resume_trainer_state_from_checkpoint=true "
@@ -2739,7 +2734,7 @@ class SpecoV1Mixin(V1BubbleMixin):
             response_to_nested,
         )
         from verl_speco.integration.oldlogprob_runtime import (
-            OLD_LOGPROB_AUX_LAYER_IDS_KEY,
+            assign_oldlogprob_aux_layers,
             OLD_LOGPROB_COLLECT_MASK_KEY,
             OLD_LOGPROB_HIDDEN_CAPTURE_IMPL_KEY,
             OLD_LOGPROB_HIDDEN_LAYOUT_KEY,
@@ -2791,10 +2786,10 @@ class SpecoV1Mixin(V1BubbleMixin):
         control[OLD_LOGPROB_SOURCE_BATCH_INDICES_KEY] = torch.arange(
             len(data_proto), device=control["input_ids"].device
         )
-        tu.assign_non_tensor_data(
+        assign_oldlogprob_aux_layers(
             control,
-            OLD_LOGPROB_AUX_LAYER_IDS_KEY,
             self._speco_oldlogprob_aux_layer_ids(),
+            self.config.actor_rollout_ref.rollout.get("drafter", {}),
         )
         tu.assign_non_tensor_data(
             control,
