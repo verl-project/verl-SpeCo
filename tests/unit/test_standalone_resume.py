@@ -2487,3 +2487,27 @@ def test_non_cosine_resume_keeps_recipe_checks(kind):
         _validate_resume_training_plan(
             {"optimizer_step": 3, "training_plan": plan(1)}, plan(2)
         )
+
+
+def test_resume_eagle3_equivalent_ttt_length():
+    import hashlib
+    import json
+    from verl_speco.trainer.draft_training_loop import _standalone_recipe, _validate_resume_training_plan
+
+    def plan(value):
+        return {"algorithm": "EAGLE3", "recipe": _standalone_recipe(
+            {"ttt_length": value}, None, algorithm="EAGLE3")}
+
+    assert plan("2") == plan(2) == plan("02")
+    legacy = plan(2)
+    recipe = legacy["recipe"]
+    recipe["settings"]["ttt_length"] = "2"
+    encoded = json.dumps(recipe["settings"], sort_keys=True, separators=(",", ":")).encode()
+    recipe["sha256"] = hashlib.sha256(encoded).hexdigest()
+    saved = {"optimizer_step": 1, "training_plan": legacy}
+    _validate_resume_training_plan(saved, plan(2))
+    with pytest.raises(ValueError, match="training plan changed"):
+        _validate_resume_training_plan(saved, plan(3))
+    recipe["sha256"] = "invalid"
+    with pytest.raises(ValueError, match="training plan changed"):
+        _validate_resume_training_plan(saved, plan(2))
