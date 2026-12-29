@@ -5834,8 +5834,12 @@ class DrafterBaseTrainer:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         ttt_length = 1
         if getattr(self.backend, "model_type", None) == "eagle3":
-            ttt_length = int(self.config.rollout.drafter.training.get("ttt_length", 1))
-        ttt_length = max(1, ttt_length)
+            from verl_speco.models.eagle_ttt import eagle_ttt_length
+
+            ttt_length = eagle_ttt_length(
+                self.config.rollout.drafter.training.get("ttt_length", 1),
+                single_step=getattr(self.backend, "single_step_prediction", False),
+            )
 
         bad_target_rows = torch.zeros_like(bad_input_rows, dtype=torch.bool)
         seq_len = bad_input_rows.size(1)
