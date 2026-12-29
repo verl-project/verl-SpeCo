@@ -95,3 +95,44 @@ def test_publish_bucket_plan_bounds_storage_without_consuming_iterator():
     assert _draft_publish_bucket_plan(stream, 128) == (128, -1, -1)
     assert list(stream) == list(weights.items())
     assert _draft_publish_bucket_plan({}, 128) == (1, 0, 0)
+
+
+def test_draft_staging_fences_reuse_and_preserves_layout(monkeypatch):
+    import torch
+
+    from verl_speco.integration.vllm_runtime import _stage_draft_weights
+
+    fences = []
+    stream = types.SimpleNamespace(synchronize=lambda: fences.append(True))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    empty = torch.empty
+    monkeypatch.setattr(
+        torch, "empty", lambda n, dtype, pin_memory: empty(n, dtype=dtype)
+    )
+    items = [
+        ("a", torch.tensor([1], dtype=torch.uint8)),
+        ("b", torch.arange(4.0).view(2, 2).T),
+        ("c", torch.tensor(3)),
+        ("large", torch.zeros(32)),
+    ]
+    actual = [
+        (key, value.clone()) for key, value in _stage_draft_weights(iter(items), 20)
+    ]
+    assert fences == [True]
+    for (key, tensor), (expected_key, expected) in zip(actual, items, strict=True):
+        assert key == expected_key
+        torch.testing.assert_close(tensor, expected)
+
+
+def test_draft_pinning_failure_does_not_drop_weights(monkeypatch):
+    import torch
+
+    from verl_speco.integration.vllm_runtime import _stage_draft_weights
+
+    items = [("a", torch.ones(1)), ("b", torch.ones(1))]
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("pin limit")
+
+    monkeypatch.setattr(torch, "empty", fail)
+    assert list(_stage_draft_weights(iter(items), 16)) == items
