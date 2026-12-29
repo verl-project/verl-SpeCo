@@ -52,6 +52,51 @@ def _hyper_connection_torch(
     return post, comb, collapsed
 
 
+def _mhc_compute_dtype(comb: torch.Tensor, streams: torch.Tensor) -> torch.dtype:
+    compute_dtype = torch.promote_types(comb.dtype, streams.dtype)
+    if compute_dtype in (torch.float16, torch.bfloat16):
+        compute_dtype = torch.float32
+    return compute_dtype
+
+
+class _MhcPostMix(torch.autograd.Function):
+    """FP32/FP64 mHC stream mixture that stays unaffected by AMP autocast.
+
+    Autocast rewrites float32 matmuls (including einsum) to bf16/fp16 in both
+    forward and backward. The contraction runs under a locally disabled
+    autocast context so serving/precision-sensitive gradients remain exact.
+    """
+
+    @staticmethod
+    def forward(ctx, comb: torch.Tensor, streams: torch.Tensor) -> torch.Tensor:
+        compute_dtype = _mhc_compute_dtype(comb, streams)
+        comb_compute = comb.to(dtype=compute_dtype)
+        streams_compute = streams.to(dtype=compute_dtype)
+        ctx.save_for_backward(comb_compute, streams_compute)
+        ctx.comb_dtype = comb.dtype
+        ctx.streams_dtype = streams.dtype
+        with torch.autocast(device_type=streams.device.type, enabled=False):
+            return torch.einsum("...ij,...ih->...jh", comb_compute, streams_compute)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        comb_compute, streams_compute = ctx.saved_tensors
+        compute_dtype = comb_compute.dtype
+        grad_compute = grad_output.to(dtype=compute_dtype)
+        grad_comb = None
+        grad_streams = None
+        with torch.autocast(device_type=grad_output.device.type, enabled=False):
+            if ctx.needs_input_grad[0]:
+                grad_comb = torch.einsum(
+                    "...jh,...ih->...ij", grad_compute, streams_compute
+                ).to(dtype=ctx.comb_dtype)
+            if ctx.needs_input_grad[1]:
+                grad_streams = torch.einsum(
+                    "...ij,...jh->...ih", comb_compute, grad_compute
+                ).to(dtype=ctx.streams_dtype)
+        return grad_comb, grad_streams
+
+
 def place(
     out: torch.Tensor,
     residual_streams: torch.Tensor,
@@ -76,15 +121,11 @@ def place(
     the promoted input precision for float64 inputs, then cast back to the
     stream dtype.
     """
-    placed = post.unsqueeze(-1) * out.unsqueeze(-2)
-    compute_dtype = torch.promote_types(comb.dtype, residual_streams.dtype)
-    if compute_dtype in (torch.float16, torch.bfloat16):
-        compute_dtype = torch.float32
-    mixed = torch.einsum(
-        "...ij,...ih->...jh",
-        comb.to(dtype=compute_dtype),
-        residual_streams.to(dtype=compute_dtype),
-    )
+    compute_dtype = _mhc_compute_dtype(comb, residual_streams)
+    placed = post.to(dtype=compute_dtype).unsqueeze(-1) * out.to(
+        dtype=compute_dtype
+    ).unsqueeze(-2)
+    mixed = _MhcPostMix.apply(comb, residual_streams)
     return (placed + mixed).type_as(out)
 
 

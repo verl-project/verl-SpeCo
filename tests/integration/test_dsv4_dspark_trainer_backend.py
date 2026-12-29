@@ -283,6 +283,90 @@ def test_dsv4_released_config_rejects_invalid_rope_scaling_factor():
         )
 
 
+@pytest.mark.parametrize(
+    ("key", "type_key"),
+    (("rope_scaling", "type"), ("rope_parameters", "rope_type")),
+)
+def test_dsv4_explicit_default_rope_type_disables_scaling(key, type_key):
+    config = DSV4DSparkConfig.from_dsv4_dspark_dict(
+        _released_dsv4_config_dict(
+            **{
+                key: {
+                    type_key: "default",
+                    "rope_theta": 1_000_000.0,
+                    "factor": 8,
+                    "original_max_position_embeddings": 32768,
+                }
+            }
+        )
+    )
+
+    assert config.dsv4_rope_theta == 1_000_000.0
+    assert config.dsv4_rope_factor == 1.0
+    assert config.dsv4_original_seq_len == 0
+
+
+def test_dsv4_absent_rope_type_keeps_legacy_yarn_defaults():
+    config = DSV4DSparkConfig.from_dsv4_dspark_dict(
+        _released_dsv4_config_dict(rope_theta=1_000_000.0)
+    )
+
+    assert config.dsv4_rope_theta == 1_000_000.0
+    assert config.dsv4_rope_factor == 16.0
+    assert config.dsv4_original_seq_len == 65536
+
+
+def test_dsv4_released_config_rejects_unsupported_rope_type():
+    with pytest.raises(ValueError, match="unsupported rope_type"):
+        DSV4DSparkConfig.from_dsv4_dspark_dict(
+            _released_dsv4_config_dict(
+                rope_parameters={"rope_type": "linear", "factor": 2.0}
+            )
+        )
+
+
+def test_dsv4_default_rope_type_produces_unscaled_freqs():
+    from verl_speco.models.dsv4_dspark.backbone.rotary import precompute_freqs_cis
+
+    config = DSV4DSparkConfig.from_dsv4_dspark_dict(
+        _released_dsv4_config_dict(
+            qk_rope_head_dim=64,
+            rope_theta=1_000_000.0,
+            rope_parameters={"rope_type": "default", "rope_theta": 1_000_000.0},
+        )
+    )
+    actual = precompute_freqs_cis(
+        config.dsv4_rope_head_dim,
+        16,
+        config.dsv4_original_seq_len,
+        config.dsv4_rope_theta,
+        config.dsv4_rope_factor,
+        config.dsv4_beta_fast,
+        config.dsv4_beta_slow,
+    )
+    expected = precompute_freqs_cis(
+        config.dsv4_rope_head_dim,
+        16,
+        0,
+        config.dsv4_rope_theta,
+        1.0,
+        config.dsv4_beta_fast,
+        config.dsv4_beta_slow,
+    )
+    torch.testing.assert_close(actual, expected)
+
+    scaled = precompute_freqs_cis(
+        config.dsv4_rope_head_dim,
+        16,
+        32768,
+        config.dsv4_rope_theta,
+        16.0,
+        config.dsv4_beta_fast,
+        config.dsv4_beta_slow,
+    )
+    assert not torch.allclose(actual, scaled)
+
+
 def test_dsv4_model_construction_preserves_config_depth():
     config = _tiny_dsv4_config()
     model = DSV4DSparkDraftModel(config)
@@ -460,6 +544,57 @@ def test_dsv4_normalize_preserves_nested_checkpoint_target_layer_ids():
     normalized = backend._normalize_dflash_config(config, _target_hf_config(), None, "")
 
     assert normalized.target_layer_ids == [0, 1]
+
+
+def test_dsv4_normalize_nested_checkpoint_ids_beat_yaml_default(caplog):
+    import logging as _logging
+
+    training_cfg = _fallback_training_cfg()
+    training_cfg["dsv4_dspark_target_layer_ids"] = [5, 6]
+    backend = _backend(training_cfg)
+    config = _tiny_dsv4_config(target_layer_ids=None)
+    config.dflash_config = {"target_layer_ids": [0, 1]}
+
+    with caplog.at_level(
+        _logging.WARNING, logger="verl_speco.backends.dsv4_dspark_trainer_backend"
+    ):
+        normalized = backend._normalize_dflash_config(
+            config, _target_hf_config(), None, ""
+        )
+
+    assert normalized.target_layer_ids == [0, 1]
+    assert any("ignoring the training override" in record.message for record in caplog.records)
+
+
+def test_dsv4_normalize_nested_checkpoint_ids_bypass_out_of_range_default():
+    training_cfg = _fallback_training_cfg()
+    training_cfg["dsv4_dspark_num_target_layers"] = 3
+    training_cfg["dsv4_dspark_target_layer_ids"] = [40, 41, 42]
+    backend = _backend(training_cfg)
+    target_cfg = _target_hf_config()
+    target_cfg.num_hidden_layers = 40
+    config = _tiny_dsv4_config(
+        target_num_hidden_layers=40,
+        num_context_layers=3,
+        target_layer_ids=None,
+    )
+    config.dflash_config = {"target_layer_ids": [37, 38, 39]}
+
+    normalized = backend._normalize_dflash_config(config, target_cfg, None, "")
+
+    assert normalized.target_layer_ids == [37, 38, 39]
+
+
+def test_dsv4_normalize_dsv4_spark_child_target_layer_ids():
+    training_cfg = _fallback_training_cfg()
+    training_cfg["dsv4_dspark_target_layer_ids"] = [5, 6]
+    backend = _backend(training_cfg)
+    config = _tiny_dsv4_config(target_layer_ids=None)
+    config.dsv4_dspark_config = {"target_layer_ids": [1, 2]}
+
+    normalized = backend._normalize_dflash_config(config, _target_hf_config(), None, "")
+
+    assert normalized.target_layer_ids == [1, 2]
 
 
 def test_dsv4_normalize_does_not_rewrite_explicit_training_target_layer_ids():
@@ -1287,6 +1422,141 @@ def test_dsv4_standalone_export_writes_dsv4_dspark_config(tmp_path):
     # The DSV4 backbone knobs are exported under the ``dsv4_dspark_config`` child.
     assert runtime_config["dsv4_dspark_config"]["dsv4_num_heads"] == 4
     assert runtime_config["dsv4_dspark_config"]["target_layer_ids"] == [40, 41, 42]
+
+
+def test_dsv4_standalone_export_syncs_effective_rope_overrides(tmp_path):
+    from verl_speco.trainer.draft_training_loop import (
+        _rewrite_standalone_block_runtime_config,
+    )
+
+    training_config = DSV4DSparkConfig.from_dsv4_dspark_dict(
+        _released_dsv4_config_dict(
+            rope_parameters={
+                "rope_theta": 1_000_000.0,
+                "rope_type": "yarn",
+                "factor": 8,
+                "original_max_position_embeddings": 32768,
+            },
+            dsv4_rope_theta=2_000_000.0,
+            dsv4_rope_factor=4,
+            dsv4_original_seq_len=1024,
+            dsv4_beta_fast=8,
+            dsv4_beta_slow=0.5,
+        )
+    )
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config.to_dict()), encoding="utf-8"
+    )
+    source_dir = tmp_path / "source_dsv4"
+    source_dir.mkdir()
+    (source_dir / "config.json").write_text(
+        json.dumps(
+            _released_dsv4_config_dict(
+                rope_parameters={
+                    "rope_theta": 1_000_000.0,
+                    "rope_type": "yarn",
+                    "factor": 8,
+                    "original_max_position_embeddings": 32768,
+                },
+                dsv4_rope_theta=1_000_000.0,
+                dsv4_rope_factor=8,
+                dsv4_original_seq_len=32768,
+            )
+        ),
+        encoding="utf-8",
+    )
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type="dsv4_dspark"),
+        config=SimpleNamespace(
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(
+                    model_path=str(source_dir),
+                    training={"dsv4_dspark_target_layer_ids": [6, 7]},
+                )
+            )
+        ),
+    )
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    runtime_config = json.loads(
+        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
+    )
+    assert runtime_config["rope_theta"] == 2_000_000.0
+    for key in ("rope_parameters", "rope_scaling"):
+        scaling = runtime_config[key]
+        assert scaling["rope_type"] == "yarn"
+        assert scaling["factor"] == 4
+        assert scaling["original_max_position_embeddings"] == 1024
+        assert scaling["beta_fast"] == 8
+        assert scaling["beta_slow"] == 0.5
+    assert runtime_config["rope_parameters"]["rope_theta"] == 2_000_000.0
+    assert runtime_config["dsv4_rope_factor"] == 4
+    assert runtime_config["dsv4_dspark_config"]["dsv4_rope_factor"] == 4
+
+    reloaded = DSV4DSparkConfig.from_dsv4_dspark_dict(runtime_config)
+    assert reloaded.dsv4_rope_theta == 2_000_000.0
+    assert reloaded.dsv4_rope_factor == 4
+    assert reloaded.dsv4_original_seq_len == 1024
+    assert reloaded.dsv4_beta_fast == 8
+    assert reloaded.dsv4_beta_slow == 0.5
+
+
+def test_dsv4_standalone_export_preserves_default_rope_type(tmp_path):
+    from verl_speco.trainer.draft_training_loop import (
+        _rewrite_standalone_block_runtime_config,
+    )
+
+    training_config = DSV4DSparkConfig.from_dsv4_dspark_dict(
+        _released_dsv4_config_dict(
+            rope_parameters={"rope_type": "default", "rope_theta": 1_000_000.0}
+        )
+    )
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config.to_dict()), encoding="utf-8"
+    )
+    source_dir = tmp_path / "source_dsv4"
+    source_dir.mkdir()
+    (source_dir / "config.json").write_text(
+        json.dumps(
+            _released_dsv4_config_dict(
+                rope_parameters={
+                    "rope_type": "yarn",
+                    "rope_theta": 1_000_000.0,
+                    "factor": 8,
+                    "original_max_position_embeddings": 32768,
+                }
+            )
+        ),
+        encoding="utf-8",
+    )
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type="dsv4_dspark"),
+        config=SimpleNamespace(
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(
+                    model_path=str(source_dir),
+                    training={"dsv4_dspark_target_layer_ids": [6, 7]},
+                )
+            )
+        ),
+    )
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    runtime_config = json.loads(
+        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
+    )
+    assert "rope_scaling" not in runtime_config
+    assert runtime_config["rope_parameters"]["rope_type"] == "default"
+    assert runtime_config["rope_parameters"]["rope_theta"] == 1_000_000.0
+    reloaded = DSV4DSparkConfig.from_dsv4_dspark_dict(runtime_config)
+    assert reloaded.dsv4_original_seq_len == 0
+    assert reloaded.dsv4_rope_factor == 1.0
 
 
 def test_dsv4_standalone_export_normalizes_null_norm_topk_prob(tmp_path):

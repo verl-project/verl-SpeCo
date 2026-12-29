@@ -91,10 +91,46 @@ def _apply_backbone_defaults(internal_config: dict) -> None:
             if isinstance(candidate, Mapping):
                 rope_scaling = candidate
                 break
+    raw_rope_type = rope_scaling.get("rope_type")
+    if raw_rope_type is None:
+        raw_rope_type = rope_scaling.get("type")
+    if raw_rope_type is None:
+        raw_rope_type = rope_scaling.get("scaling_type")
+    rope_type = (
+        str(raw_rope_type).strip().lower()
+        if raw_rope_type is not None and str(raw_rope_type).strip()
+        else None
+    )
+    if rope_type not in (None, "default", "yarn"):
+        raise ValueError(
+            f"DSV4 config has unsupported rope_type={raw_rope_type!r}; "
+            "the DSV4 rotary implements only yarn scaling or default (unscaled) RoPE."
+        )
     # Preserve DFlashConfig's resolved base when the checkpoint only carries it
     # under the transformers-v5 ``rope_parameters`` spelling.
     if internal_config.get("rope_theta") is None:
         internal_config["rope_theta"] = rope_theta
+    rope_factor: Any
+    original_seq_len: Any
+    beta_fast: Any
+    beta_slow: Any
+    if rope_type == "default":
+        # An explicit ``default`` means unscaled RoPE. Do not fall through to
+        # the YaRN constructor defaults (factor=16, original_seq_len=65536),
+        # which would silently apply scaling to a non-scaled model. Explicit
+        # dsv4_* training overrides still win because only missing keys are
+        # populated below.
+        rope_factor = 1.0
+        original_seq_len = 0
+        beta_fast = None
+        beta_slow = None
+    else:
+        # Undeclared types keep the historical behavior (assume the released
+        # YaRN defaults when fields are absent); ``yarn`` reads the mapping.
+        rope_factor = rope_scaling.get("factor")
+        original_seq_len = rope_scaling.get("original_max_position_embeddings")
+        beta_fast = rope_scaling.get("beta_fast")
+        beta_slow = rope_scaling.get("beta_slow")
     mapping = {
         "dsv4_num_heads": internal_config.get("num_attention_heads"),
         "dsv4_head_dim": internal_config.get("head_dim"),
@@ -103,10 +139,10 @@ def _apply_backbone_defaults(internal_config: dict) -> None:
         "dsv4_o_lora_rank": internal_config.get("o_lora_rank"),
         "dsv4_o_groups": internal_config.get("o_groups"),
         "dsv4_rope_theta": rope_theta,
-        "dsv4_rope_factor": rope_scaling.get("factor"),
-        "dsv4_original_seq_len": rope_scaling.get("original_max_position_embeddings"),
-        "dsv4_beta_fast": rope_scaling.get("beta_fast"),
-        "dsv4_beta_slow": rope_scaling.get("beta_slow"),
+        "dsv4_rope_factor": rope_factor,
+        "dsv4_original_seq_len": original_seq_len,
+        "dsv4_beta_fast": beta_fast,
+        "dsv4_beta_slow": beta_slow,
         "dsv4_n_routed_experts": internal_config.get("dspark_n_routed_experts"),
         "dsv4_n_activated_experts": internal_config.get("dspark_num_experts_per_tok"),
         "dsv4_moe_inter_dim": internal_config.get("moe_intermediate_size"),

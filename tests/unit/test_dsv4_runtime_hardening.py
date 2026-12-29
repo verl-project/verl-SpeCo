@@ -33,9 +33,18 @@ def _ref_mhc_post(
     post: torch.Tensor,
     comb: torch.Tensor,
 ) -> torch.Tensor:
-    mixed = torch.einsum("...ij,...ih->...jh", comb.float(), streams.float())
-    placed = post.float() * out.unsqueeze(-2).float()
-    return (mixed + placed).to(streams.dtype)
+    compute_dtype = torch.promote_types(comb.dtype, streams.dtype)
+    if compute_dtype in (torch.float16, torch.bfloat16):
+        compute_dtype = torch.float32
+    # Independent broadcast-sum reference (no einsum/autocast).
+    comb_ref = comb.to(dtype=compute_dtype).unsqueeze(-1)
+    streams_ref = streams.to(dtype=compute_dtype).unsqueeze(-2)
+    mixed = torch.sum(comb_ref * streams_ref, dim=-3)
+    placed = (
+        post.to(dtype=compute_dtype).unsqueeze(-1)
+        * out.to(dtype=compute_dtype).unsqueeze(-2)
+    )
+    return (mixed + placed).type_as(out)
 
 
 def test_place_matches_serving_post_reference() -> None:
@@ -48,11 +57,11 @@ def test_place_matches_serving_post_reference() -> None:
     assert not torch.allclose(comb, comb.transpose(-1, -2))
 
     placed = place(out, streams, post, comb)
-    reference = _ref_mhc_post(out, streams, post.unsqueeze(-1), comb)
+    reference = _ref_mhc_post(out, streams, post, comb)
     torch.testing.assert_close(placed, reference, atol=1e-5, rtol=1e-5)
 
     placed3 = place(out[0], streams[0], post[0], comb[0])
-    reference3 = _ref_mhc_post(out[0], streams[0], post[0].unsqueeze(-1), comb[0])
+    reference3 = _ref_mhc_post(out[0], streams[0], post[0], comb[0])
     torch.testing.assert_close(placed3, reference3, atol=1e-5, rtol=1e-5)
 
 
@@ -84,10 +93,7 @@ def test_place_backward_matches_serving_reference() -> None:
         grad_out = torch.randn(batch, seq, hc, hidden, dtype=dtype)
 
         placed = place(out, streams, post, comb)
-        ref = (
-            post.unsqueeze(-1) * out.unsqueeze(-2)
-            + torch.sum(comb.unsqueeze(-1) * streams.unsqueeze(-2), dim=2)
-        ).type_as(out)
+        ref = _ref_mhc_post(out, streams, post, comb)
         torch.testing.assert_close(placed, ref, atol=1e-5, rtol=1e-5)
 
         grads = torch.autograd.grad(
@@ -100,6 +106,41 @@ def test_place_backward_matches_serving_reference() -> None:
             torch.testing.assert_close(
                 actual.float(), expected.float(), atol=1e-5, rtol=1e-5
             )
+
+
+@pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16))
+def test_place_matches_broadcast_sum_under_bf16_autocast(dtype) -> None:
+    torch.manual_seed(17)
+    batch, seq, hc, hidden = 2, 3, 4, 16
+    out = torch.randn(batch, seq, hidden, dtype=dtype, requires_grad=True)
+    streams = torch.randn(batch, seq, hc, hidden, dtype=dtype, requires_grad=True)
+    post = torch.rand(batch, seq, hc, requires_grad=True) * 2.0
+    comb = torch.softmax(
+        torch.randn(batch, seq, hc, hc) * 3.0, dim=-1
+    ).requires_grad_(True)
+    grad_out = torch.randn(batch, seq, hc, hidden, dtype=dtype)
+
+    with torch.autocast(
+        device_type=out.device.type, dtype=torch.bfloat16
+    ):
+        placed = place(out, streams, post, comb)
+        grads = torch.autograd.grad(
+            (placed * grad_out).sum(), (out, streams, post, comb)
+        )
+    with torch.autocast(device_type=out.device.type, enabled=False):
+        ref = _ref_mhc_post(out, streams, post, comb)
+    ref_grads = torch.autograd.grad(
+        (ref * grad_out).sum(), (out, streams, post, comb)
+    )
+
+    assert placed.dtype == dtype
+    torch.testing.assert_close(
+        placed.float(), ref.float(), atol=1e-4, rtol=1e-4
+    )
+    for actual, expected in zip(grads, ref_grads):
+        torch.testing.assert_close(
+            actual.float(), expected.float(), atol=1e-4, rtol=1e-4
+        )
 
 
 def test_place_preserves_float64_precision() -> None:

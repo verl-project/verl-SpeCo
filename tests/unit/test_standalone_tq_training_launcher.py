@@ -610,6 +610,111 @@ def test_target_final_layer_id_dsv4_local_config_valid_and_broken(tmp_path) -> N
         _target_final_layer_id(str(missing), (37, 38, 39), algorithm="DSV4_DSPARK")
 
 
+@pytest.mark.parametrize(
+    ("depth", "num_target_layers", "expected_target_ids"),
+    (
+        (40, None, (37, 38, 39)),
+        (43, None, (40, 41, 42)),
+        (43, 2, (41, 42)),
+        (40, 4, (36, 37, 38, 39)),
+    ),
+)
+def test_dsv4_pipeline_defaults_to_last_n_target_layers(
+    tmp_path, depth, num_target_layers, expected_target_ids
+) -> None:
+    model_dir = tmp_path / f"target-{depth}"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        json.dumps({"num_hidden_layers": depth}), encoding="utf-8"
+    )
+    args = [
+        item.replace("Qwen/Qwen3-8B", str(model_dir)) for item in _training_args()
+    ]
+    args.append("actor_rollout_ref.rollout.drafter.speculative_algorithm=DSV4_DSPARK")
+    if num_target_layers is not None:
+        args.append(
+            "actor_rollout_ref.rollout.drafter.training."
+            f"dsv4_dspark_num_target_layers={num_target_layers}"
+        )
+
+    config = resolve_pipeline_config(args, environ={})
+    expected_vllm_ids = tuple(layer_id + 1 for layer_id in expected_target_ids)
+    assert config.target_layer_ids == expected_target_ids
+    assert config.vllm_aux_hidden_state_layer_ids == expected_vllm_ids
+
+    commands = build_pipeline_commands(
+        config,
+        args,
+        ray_address="127.0.0.1:6379",
+        python_executable="python",
+    )
+    encoded = "[" + ",".join(str(layer_id) for layer_id in expected_target_ids) + "]"
+    assert (
+        "actor_rollout_ref.rollout.drafter.training."
+        f"dsv4_dspark_target_layer_ids={encoded}"
+    ) in commands.consumer_overrides
+    speculative = json.loads(
+        commands.vllm[commands.vllm.index("--speculative-config") + 1]
+    )
+    assert speculative["draft_model_config"]["hf_config"][
+        "eagle_aux_hidden_state_layer_ids"
+    ] == list(expected_vllm_ids)
+
+
+def test_dsv4_pipeline_prefers_local_checkpoint_target_layer_ids(tmp_path) -> None:
+    model_dir = tmp_path / "target-43"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        json.dumps({"num_hidden_layers": 43}), encoding="utf-8"
+    )
+    drafter_dir = tmp_path / "drafter"
+    drafter_dir.mkdir()
+    (drafter_dir / "config.json").write_text(
+        json.dumps({"target_layer_ids": [0, 1]}), encoding="utf-8"
+    )
+    args = [
+        item.replace("Qwen/Qwen3-8B", str(model_dir)) for item in _training_args()
+    ]
+    args.extend(
+        [
+            "actor_rollout_ref.rollout.drafter.speculative_algorithm=DSV4_DSPARK",
+            f"actor_rollout_ref.rollout.drafter.model_path={drafter_dir}",
+        ]
+    )
+
+    config = resolve_pipeline_config(args, environ={})
+
+    assert config.target_layer_ids == (0, 1)
+    assert config.vllm_aux_hidden_state_layer_ids == (1, 2)
+
+
+def test_dsv4_pipeline_infers_checkpoint_context_count(tmp_path) -> None:
+    model_dir = tmp_path / "target-40"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        json.dumps({"num_hidden_layers": 40}), encoding="utf-8"
+    )
+    drafter_dir = tmp_path / "drafter"
+    drafter_dir.mkdir()
+    (drafter_dir / "config.json").write_text(
+        json.dumps({"dflash_config": {"num_context_layers": 2}}), encoding="utf-8"
+    )
+    args = [
+        item.replace("Qwen/Qwen3-8B", str(model_dir)) for item in _training_args()
+    ]
+    args.extend(
+        [
+            "actor_rollout_ref.rollout.drafter.speculative_algorithm=DSV4_DSPARK",
+            f"actor_rollout_ref.rollout.drafter.model_path={drafter_dir}",
+        ]
+    )
+
+    config = resolve_pipeline_config(args, environ={})
+
+    assert config.target_layer_ids == (38, 39)
+    assert config.vllm_aux_hidden_state_layer_ids == (39, 40)
+
+
 def test_vllm_capture_layer_ids_appends_missing_final_output() -> None:
     assert _vllm_capture_layer_ids((1, 9, 17, 25, 33), 36) == [
         1,

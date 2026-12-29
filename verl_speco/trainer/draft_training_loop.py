@@ -4108,6 +4108,102 @@ def _resolve_target_model_type(
     )
 
 
+_DSV4_ROPE_EXPORT_KEYS = (
+    "dsv4_rope_theta",
+    "dsv4_rope_factor",
+    "dsv4_original_seq_len",
+    "dsv4_beta_fast",
+    "dsv4_beta_slow",
+)
+
+
+def _sync_dsv4_runtime_rope_config(
+    runtime_config: dict[str, Any],
+    variant_config: dict[str, Any],
+    training_config: dict[str, Any],
+) -> None:
+    """Export the effective DSV4 RoPE parameters into standard serving fields.
+
+    The draft backbone rotates with ``dsv4_rope_*``. Keeping the source
+    target's standard ``rope_parameters`` unchanged would make inference use
+    different phases than training whenever those effective values differ.
+    """
+
+    if not any(training_config.get(key) is not None for key in _DSV4_ROPE_EXPORT_KEYS):
+        return
+    source_scaling: dict[str, Any] = {}
+    for key in ("rope_scaling", "rope_parameters"):
+        candidate = runtime_config.get(key)
+        if isinstance(candidate, dict):
+            source_scaling.update(candidate)
+    theta = training_config.get("dsv4_rope_theta")
+    if theta is not None:
+        theta_value = float(theta)
+    elif runtime_config.get("rope_theta") is not None:
+        theta_value = float(runtime_config["rope_theta"])
+    elif source_scaling.get("rope_theta") is not None:
+        theta_value = float(source_scaling["rope_theta"])
+    else:
+        theta_value = None
+    factor = training_config.get("dsv4_rope_factor")
+    if factor is None:
+        factor = source_scaling.get("factor")
+    raw_original_seq_len = training_config.get("dsv4_original_seq_len")
+    if raw_original_seq_len is None:
+        raw_original_seq_len = source_scaling.get("original_max_position_embeddings")
+    original_seq_len = (
+        int(raw_original_seq_len) if raw_original_seq_len is not None else 0
+    )
+    beta_fast = training_config.get("dsv4_beta_fast")
+    if beta_fast is None:
+        beta_fast = source_scaling.get("beta_fast")
+    beta_slow = training_config.get("dsv4_beta_slow")
+    if beta_slow is None:
+        beta_slow = source_scaling.get("beta_slow")
+    scaling_active = original_seq_len > 0
+
+    scaling = dict(source_scaling)
+    for key in ("type", "scaling_type", "rope_theta", "rope_type"):
+        scaling.pop(key, None)
+    if scaling_active:
+        scaling["rope_type"] = "yarn"
+        if factor is not None:
+            scaling["factor"] = float(factor)
+        scaling["original_max_position_embeddings"] = original_seq_len
+        if beta_fast is not None:
+            scaling["beta_fast"] = float(beta_fast)
+        if beta_slow is not None:
+            scaling["beta_slow"] = float(beta_slow)
+        runtime_config["rope_scaling"] = dict(scaling)
+        rope_parameters = dict(scaling)
+        if theta_value is not None:
+            rope_parameters["rope_theta"] = theta_value
+        runtime_config["rope_parameters"] = rope_parameters
+    else:
+        for key in (
+            "factor",
+            "original_max_position_embeddings",
+            "beta_fast",
+            "beta_slow",
+        ):
+            scaling.pop(key, None)
+        scaling["rope_type"] = "default"
+        runtime_config.pop("rope_scaling", None)
+        if theta_value is not None:
+            scaling["rope_theta"] = theta_value
+        runtime_config["rope_parameters"] = scaling
+    if theta_value is not None:
+        runtime_config["rope_theta"] = theta_value
+
+    # Keep the authoritative training values in both internal spellings too,
+    # so reloading the exported config cannot pick up stale source fields.
+    for key in _DSV4_ROPE_EXPORT_KEYS:
+        value = training_config.get(key)
+        if value is not None:
+            runtime_config[key] = deepcopy(value)
+            variant_config[key] = deepcopy(value)
+
+
 def _rewrite_standalone_block_runtime_config(
     trainer: DrafterBaseTrainer,
     checkpoint_path: str,
@@ -4369,6 +4465,7 @@ def _rewrite_standalone_block_runtime_config(
         runtime_config["norm_topk_prob"] = norm_topk_prob
         if "norm_topk_prob" in variant_config:
             variant_config["norm_topk_prob"] = norm_topk_prob
+        _sync_dsv4_runtime_rope_config(runtime_config, variant_config, training_config)
 
     if training_decoder_layer_ids is not None:
         # Training and runtime configs use zero-based decoder-layer indices.

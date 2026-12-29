@@ -480,24 +480,46 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             # Fill in the training default only when the checkpoint config does
             # not already carry a noise token; the checkpoint's value wins.
             drafter_config.mask_token_id = int(mask_token_id_cfg)
-        checkpoint_provides_target_layer_ids = any(
-            source_cfg.get(key) is not None
-            for key in (
-                "target_layer_ids",
-                "dspark_target_layer_ids",
-                "aux_hidden_state_layer_ids",
+
+        def _source_has_target_layer_ids(config: dict) -> bool:
+            for child_key in ("dflash_config", "dsv4_dspark_config"):
+                child = config.get(child_key)
+                if isinstance(child, dict) and any(
+                    child.get(key) is not None
+                    for key in ("target_layer_ids", "dspark_target_layer_ids")
+                ):
+                    return True
+            return any(
+                config.get(key) is not None
+                for key in (
+                    "target_layer_ids",
+                    "dspark_target_layer_ids",
+                    "aux_hidden_state_layer_ids",
+                )
             )
-        )
+
+        checkpoint_provides_target_layer_ids = _source_has_target_layer_ids(source_cfg)
         target_layer_ids_cfg = training_cfg.get("dsv4_dspark_target_layer_ids", None)
         checkpoint_layer_ids = getattr(drafter_config, "target_layer_ids", None)
+        nested_checkpoint_key: str | None = None
+        if checkpoint_layer_ids is None:
+            # Checkpoint configs may declare the selection in a nested child
+            # instead of the top-level field. Resolve top-level first, then the
+            # nested dflash_config/dsv4_dspark_config spellings, matching
+            # _source_target_layer_ids() in draft_training_loop.py.
+            for child_key in ("dflash_config", "dsv4_dspark_config"):
+                child = getattr(drafter_config, child_key, None)
+                if not isinstance(child, dict):
+                    continue
+                nested_ids = child.get("target_layer_ids")
+                if nested_ids is None:
+                    nested_ids = child.get("dspark_target_layer_ids")
+                if nested_ids is not None:
+                    checkpoint_layer_ids = list(nested_ids)
+                    nested_checkpoint_key = child_key
+                    break
         if checkpoint_layer_ids is not None:
             checkpoint_layer_ids = [int(layer_id) for layer_id in checkpoint_layer_ids]
-        nested_dflash_config = getattr(drafter_config, "dflash_config", None)
-        nested_target_layer_ids = (
-            nested_dflash_config.get("target_layer_ids")
-            if isinstance(nested_dflash_config, dict)
-            else None
-        )
         # Legacy checkpoints may store output-index aux IDs (== target depth)
         # instead of decoder IDs. Migrate a strictly valid legacy selection
         # before comparing it with the training override, so an equivalent
@@ -529,6 +551,15 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
                     )
                     drafter_config.target_layer_ids = migrated
                     checkpoint_layer_ids = migrated
+        if nested_checkpoint_key is not None and checkpoint_layer_ids is not None:
+            # Lift the nested selection to the top-level field so the shared
+            # DFlash normalizer (which only checks dflash_config) sees it.
+            drafter_config.target_layer_ids = list(checkpoint_layer_ids)
+            nested_child = getattr(drafter_config, nested_checkpoint_key, None)
+            if isinstance(nested_child, dict):
+                nested_child["target_layer_ids"] = list(checkpoint_layer_ids)
+                if "dspark_target_layer_ids" in nested_child:
+                    nested_child["dspark_target_layer_ids"] = list(checkpoint_layer_ids)
         if target_layer_ids_cfg is not None and checkpoint_layer_ids is None:
             # Only fill in the default selection when the checkpoint config does
             # not already carry one; a checkpoint's own selection wins. The
@@ -629,11 +660,7 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             normalized_state,
             spec_model_path,
         )
-        if (
-            target_layer_ids_cfg is None
-            and checkpoint_layer_ids is None
-            and nested_target_layer_ids is None
-        ):
+        if target_layer_ids_cfg is None and checkpoint_layer_ids is None:
             target_depth = int(getattr(normalized, "target_num_hidden_layers", 0) or 0)
             num_context_layers = int(getattr(normalized, "num_context_layers", 0) or 0)
             default_target_layer_ids = list(

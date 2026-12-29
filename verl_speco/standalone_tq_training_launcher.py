@@ -127,6 +127,9 @@ _ALGORITHM_BLOCK_SIZE_KEYS = {
     "LILICORR": "actor_rollout_ref.rollout.drafter.training.lilicorr_block_size",
     "DFLASH2": "actor_rollout_ref.rollout.drafter.training.dflash2_block_size",
 }
+_DSV4_NUM_TARGET_LAYERS_KEY = (
+    "actor_rollout_ref.rollout.drafter.training.dsv4_dspark_num_target_layers"
+)
 _MAX_STEPS_KEY = "actor_rollout_ref.rollout.drafter.training.max_steps"
 _BATCH_SIZE_PER_GPU_KEY = (
     "actor_rollout_ref.rollout.drafter.training.batch_size_per_gpu"
@@ -384,6 +387,139 @@ def _parse_layer_ids(
     return result
 
 
+@lru_cache(maxsize=1)
+def _default_dsv4_num_target_layers() -> int:
+    node = OmegaConf.load(_PRODUCER_CONFIG_PATH)
+    value = OmegaConf.select(node, _DSV4_NUM_TARGET_LAYERS_KEY, default=3)
+    if type(value) is not int or value <= 0:
+        raise ValueError(f"{_DSV4_NUM_TARGET_LAYERS_KEY} must be a positive integer")
+    return int(value)
+
+
+def _local_drafter_config(training_args: Sequence[str]) -> dict[str, Any]:
+    """Read a local drafter checkpoint config for layer-ID inheritance hints."""
+
+    raw_path = _find_override(training_args, _DRAFTER_PATH_KEY, normalize_key=True)
+    model_path = _strip_quotes(raw_path or "")
+    if not model_path:
+        return {}
+    config_path = Path(model_path) / "config.json"
+    try:
+        if not config_path.is_file():
+            return {}
+        loaded = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _checkpoint_target_layer_ids(
+    training_args: Sequence[str], num_hidden_layers: int | None
+) -> tuple[int, ...] | None:
+    """Return decoder layer IDs declared by the local drafter checkpoint."""
+
+    config = _local_drafter_config(training_args)
+    if not config:
+        return None
+    candidates: list[Mapping[str, Any]] = [config]
+    for child_key in ("dflash_config", "dsv4_dspark_config"):
+        child = config.get(child_key)
+        if isinstance(child, Mapping):
+            candidates.append(child)
+    raw_ids: Any = None
+    for candidate in candidates:
+        for key in (
+            "target_layer_ids",
+            "dspark_target_layer_ids",
+            "aux_hidden_state_layer_ids",
+        ):
+            value = candidate.get(key)
+            if value is not None:
+                raw_ids = value
+                break
+        if raw_ids is not None:
+            break
+    if raw_ids is None:
+        return None
+    if not isinstance(raw_ids, (list, tuple)):
+        raise ValueError("checkpoint target_layer_ids must be a list of integers")
+    try:
+        layer_ids = [int(layer_id) for layer_id in raw_ids]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "checkpoint target_layer_ids must contain only integers"
+        ) from exc
+    if not layer_ids or any(layer_id < 0 for layer_id in layer_ids):
+        raise ValueError(
+            "checkpoint target_layer_ids must contain non-negative decoder IDs"
+        )
+    # Mirror the DSV4 backend's legacy output-index migration.
+    if (
+        num_hidden_layers is not None
+        and all(1 <= layer_id <= num_hidden_layers for layer_id in layer_ids)
+        and any(layer_id == num_hidden_layers for layer_id in layer_ids)
+    ):
+        layer_ids = [layer_id - 1 for layer_id in layer_ids]
+    return tuple(layer_ids)
+
+
+def _checkpoint_num_context_layers(training_args: Sequence[str]) -> int | None:
+    config = _local_drafter_config(training_args)
+    if not config:
+        return None
+    candidates: list[Mapping[str, Any]] = [config]
+    for child_key in ("dflash_config", "dsv4_dspark_config"):
+        child = config.get(child_key)
+        if isinstance(child, Mapping):
+            candidates.append(child)
+    for candidate in candidates:
+        for key in ("num_context_layers", "dspark_num_target_layers"):
+            value = candidate.get(key)
+            if value is None or isinstance(value, bool):
+                continue
+            try:
+                count = int(value)
+            except (TypeError, ValueError):
+                continue
+            if count > 0:
+                return count
+    return None
+
+
+def _dsv4_default_target_layer_ids(
+    training_args: Sequence[str], num_hidden_layers: int | None
+) -> tuple[int, ...]:
+    checkpoint_ids = _checkpoint_target_layer_ids(training_args, num_hidden_layers)
+    if checkpoint_ids is not None:
+        return checkpoint_ids
+    if num_hidden_layers is None:
+        raise ValueError(
+            "Cannot derive default target_layer_ids for DSV4_DSPARK without the "
+            "target model depth. Provide a local target config.json "
+            "(num_hidden_layers) or set dsv4_dspark_target_layer_ids explicitly."
+        )
+    if (
+        _find_override(training_args, _DSV4_NUM_TARGET_LAYERS_KEY, normalize_key=True)
+        is not None
+    ):
+        num_target_layers = _positive_int_override(
+            training_args,
+            (_DSV4_NUM_TARGET_LAYERS_KEY,),
+            default=_default_dsv4_num_target_layers(),
+        )
+    else:
+        num_target_layers = (
+            _checkpoint_num_context_layers(training_args)
+            or _default_dsv4_num_target_layers()
+        )
+    if num_target_layers > num_hidden_layers:
+        raise ValueError(
+            f"{_DSV4_NUM_TARGET_LAYERS_KEY}={num_target_layers} exceeds the "
+            f"{num_hidden_layers}-layer target depth"
+        )
+    return tuple(range(num_hidden_layers - num_target_layers, num_hidden_layers))
+
+
 def _resolve_layer_ids(
     training_args: Sequence[str],
     algorithm: str,
@@ -427,6 +563,16 @@ def _resolve_layer_ids(
     target_ids = (
         producer_target_ids if producer_target_ids is not None else algorithm_target_ids
     )
+    if (
+        target_ids is None
+        and vllm_ids is None
+        and str(algorithm).strip().upper() == "DSV4_DSPARK"
+    ):
+        # DSV4 DSpark taps the target's last N decoder layers. Unlike the
+        # generic DFlash spread default, this depends on the target depth (and
+        # the checkpoint selection when present), so resolve it before the
+        # shared normalization/consumer override path.
+        target_ids = _dsv4_default_target_layer_ids(training_args, num_hidden_layers)
     normalized_target_ids, normalized_vllm_ids = normalize_standalone_layer_ids(
         algorithm,
         target_ids,
