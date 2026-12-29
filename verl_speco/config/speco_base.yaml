@@ -360,6 +360,8 @@ actor_rollout_ref:
         # Keep drafter state on CPU outside its short training window when NPU
         # capacity is shared with actor and rollout workers.
         is_offload_param: false
+        # Retain CUDA model shards between sync updates when parameter offload is disabled.
+        gpu_keep_drafter_resident: false
         is_offload_optimizer: false
         save_full_drafter_checkpoint: true
         sample_last_n_steps: 20

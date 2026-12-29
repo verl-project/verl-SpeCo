@@ -850,6 +850,9 @@ class DrafterBaseTrainer:
         self.copy_stream = self._create_copy_stream()
 
         self.is_offload_param = bool(training_cfg.get("is_offload_param", False))
+        self._gpu_keep_drafter_resident = bool(
+            training_cfg.get("gpu_keep_drafter_resident", False)
+        )
         self.is_offload_optimizer = bool(
             training_cfg.get("is_offload_optimizer", False)
         )
@@ -9860,7 +9863,14 @@ class DrafterBaseTrainer:
             logger.debug("[Rank %s] Skipped heavy drafter cleanup", self.rank)
             return
 
-        if self.model is not None:
+        # Ordinary cleanup only. Explicit release and Bubble leases have
+        # separate lifetimes. Optimizer and target head still move to CPU.
+        keep_model = (
+            device_name == "cuda"
+            and getattr(self, "_gpu_keep_drafter_resident", False)
+            and not self.is_offload_param
+        )
+        if self.model is not None and not keep_model:
             pooled_offload = False
             try:
                 with self._residency_stage("cleanup", "offload_model"):
