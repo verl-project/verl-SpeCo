@@ -346,6 +346,8 @@ actor_rollout_ref:
         # Shared retained CPU model/optimizer buffer budget per rank; head cache is extra.
         gpu_offload_pool_max_gib: 8
         publish_param_name_patterns: null
+        # Retain one CUDA IPC draft bucket per adapter across successful sends.
+        draft_update_reuse_cuda_bucket: false
         draft_update_use_shm: null
         npu_publish_numpy_transport: false
         draft_update_shm_ack_timeout_s: null

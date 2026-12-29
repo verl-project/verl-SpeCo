@@ -6031,6 +6031,29 @@ class _DraftShmAckSocket:
                     continue
 
 
+def _reusable_draft_sender(base, adapter, device):
+    """Lease a single adapter-local CUDA bucket. Never cache a failed send."""
+    from torch.multiprocessing.reductions import reduce_tensor
+
+    class ReusableDraftSender(base):
+        def _init_buffer(self):
+            key = (self.zmq_handle, device, self.bucket_size)
+            previous = getattr(adapter, "_speco_draft_bucket", None)
+            adapter._speco_draft_bucket = None
+            if previous is None or previous[0] != key:
+                # Keep the original device selection and allocator policy.
+                super()._init_buffer()
+            else:
+                self.buffer = previous[1]
+                self.socket.send_pyobj(reduce_tensor(self.buffer))
+                self.socket.recv()
+            # The base cleanup drops self.buffer before async_send_weights
+            # returns. Keep a private reference through receiver completion.
+            self.draft_lease = (key, self.buffer)
+
+    return ReusableDraftSender
+
+
 async def speco_vllm_update_draft_weights(
     self, weights: Any, *args, global_steps: int | None = None, **kwargs
 ):
@@ -6111,6 +6134,15 @@ async def speco_vllm_update_draft_weights(
         with _ipc_safe_allocator(not use_shm):
             channel = _draft_zmq_handle_from_base(self.zmq_handle)
             sender_cls = BucketedWeightSender
+            reuse_bucket = False
+            if not use_shm and training_cfg.get("draft_update_reuse_cuda_bucket", False):
+                import torch
+
+                if torch.cuda.is_available():
+                    sender_cls = _reusable_draft_sender(
+                        BucketedWeightSender, self, torch.cuda.current_device()
+                    )
+                    reuse_bucket = True
             if use_shm and shm_ack_timeout is not None:
                 timeout_s = shm_ack_timeout
                 # The rolling-window recipe budgets the full send, including
@@ -6161,6 +6193,8 @@ async def speco_vllm_update_draft_weights(
                 )
 
         phase_times["cache_and_step_s"] = time.perf_counter() - phase_started
+        if reuse_bucket:
+            self._speco_draft_bucket = sender.draft_lease
         update_committed = True
     finally:
         if generation_paused and update_committed:
