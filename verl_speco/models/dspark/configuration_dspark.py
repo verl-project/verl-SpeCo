@@ -124,7 +124,7 @@ class DSparkConfig(DFlashConfig):
         ):
             config["target_layer_ids"] = list(self.target_layer_ids)
             config["aux_hidden_state_layer_ids"] = [
-                int(layer_id) + 1 for layer_id in self.target_layer_ids
+                int(layer_id) for layer_id in self.target_layer_ids
             ]
         if getattr(self, "draft_attn", None) == "mla":
             active = super().to_dict()
@@ -150,11 +150,7 @@ class DSparkConfig(DFlashConfig):
                     config[key] = active[key]
             # HF save_pretrained writes the Python training class name into
             # self.architectures. DSparkDraftModel dispatches to DSV4 in vLLM.
-            config["architectures"] = (
-                [MLA_DSPARK.architecture]
-                if self.draft_attn == "mla"
-                else ["DSparkMambaBlockTrainingModel"]
-            )
+            config["architectures"] = [MLA_DSPARK.architecture]
             transformer = config.get("transformer_layer_config")
             if isinstance(transformer, dict):
                 for key in _SPECULATOR_TRANSFORMER_KEYS:
@@ -211,10 +207,6 @@ class DSparkConfig(DFlashConfig):
                 raise ValueError(
                     "Reduced draft_vocab_size requires an unsupported vocabulary mapping"
                 )
-            if internal_config.get("sliding_window") is not None:
-                raise ValueError(
-                    "External sliding_window semantics cannot be mapped to a block-start window"
-                )
             if internal_config.get("is_causal") is True:
                 raise ValueError(
                     "Causal checkpoint attention cannot be mapped to bidirectional draft blocks"
@@ -240,31 +232,26 @@ class DSparkConfig(DFlashConfig):
                 and rope_parameters.get("rope_theta") is not None
             ):
                 internal_config["rope_theta"] = rope_parameters["rope_theta"]
-        # Released speculators checkpoints record the auxiliary context layers
-        # under ``aux_hidden_state_layer_ids`` (EAGLE ``output_hidden_states``
-        # indices). SpeCo target_layer_ids are zero-based decoder indices,
-        # so subtract one; otherwise
-        # ``_normalize_dflash_config`` silently substitutes an evenly spaced set
-        # that does not match the pretrained ``fc`` projection.
+        # Preserve the released DSpark auxiliary layer IDs without shifting.
         aux_layer_ids = internal_config.get("aux_hidden_state_layer_ids")
         if aux_layer_ids and any(
-            type(layer_id) is not int or layer_id <= 0 for layer_id in aux_layer_ids
+            type(layer_id) is not int or layer_id < 0 for layer_id in aux_layer_ids
         ):
             raise ValueError(
-                "Checkpoint auxiliary layers must be positive hidden-state output indices"
+                "Checkpoint auxiliary layers must be nonnegative layer indices"
             )
         if (
             aux_layer_ids
             and internal_config.get("target_layer_ids") is not None
             and list(aux_layer_ids)
-            != [int(layer_id) + 1 for layer_id in internal_config["target_layer_ids"]]
+            != [int(layer_id) for layer_id in internal_config["target_layer_ids"]]
         ):
             raise ValueError(
                 "Checkpoint auxiliary layers disagree with target_layer_ids"
             )
         if internal_config.get("target_layer_ids") is None and aux_layer_ids:
             internal_config["target_layer_ids"] = [
-                int(layer_id) - 1 for layer_id in aux_layer_ids
+                int(layer_id) for layer_id in aux_layer_ids
             ]
         if "enable_confidence_head" not in internal_config:
             internal_config["enable_confidence_head"] = (

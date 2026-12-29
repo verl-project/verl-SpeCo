@@ -79,7 +79,7 @@ def initialize_from_target(
     for source in (config, target):
         for key in ("rope_scaling", "rope_parameters"):
             rope = getattr(source, key, None) or {}
-            if rope.get("rope_type", rope.get("type", "default")) not in {
+            if (rope.get("rope_type") or rope.get("type") or "default") not in {
                 "default",
                 "none",
             }:

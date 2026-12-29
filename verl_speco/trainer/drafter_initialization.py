@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import tempfile
 import uuid
 from pathlib import Path
@@ -95,7 +96,8 @@ def prepare_initial_drafter(config) -> str | None:
     parent.mkdir(parents=True, exist_ok=True)
     destination = parent / uuid.uuid4().hex
     # A temporary sibling is never visible as a usable checkpoint to workers.
-    with tempfile.TemporaryDirectory(prefix=".initializing-", dir=parent) as temporary:
+    temporary = tempfile.mkdtemp(prefix=".initializing-", dir=parent)
+    try:
         with torch.random.fork_rng(devices=[]), torch.device("cpu"):
             torch.random.default_generator.manual_seed(seed)
             model = backend.build_draft_model()
@@ -117,6 +119,9 @@ def prepare_initial_drafter(config) -> str | None:
             if not torch.equal(value, reloaded_state[key]):
                 raise ValueError(f"Initial drafter export changed parameter {key}")
         os.replace(temporary, destination)
+    except BaseException:
+        shutil.rmtree(temporary, ignore_errors=True)
+        raise
     with open_dict(drafter):
         drafter.model_path = str(destination)
     logger.info(

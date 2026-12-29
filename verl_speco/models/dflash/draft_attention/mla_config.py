@@ -114,7 +114,7 @@ class MLAAttentionKind:
             raise ImportError(
                 "Cannot import Transformers MLA implementation; install verl-speco[mla]"
             ) from exc
-        return DFlashMLAAttention(config)
+        return DFlashMLAAttention(config, layer_idx=layer_idx)
 
     def resolve_layer(
         self, profile: TargetAttentionProfile, index: int, *, rank_overrides=None

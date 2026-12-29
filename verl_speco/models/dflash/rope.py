@@ -11,9 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Rotary embeddings shared by GQA and MLA draft attention."""
+"""Rotary embeddings for GQA draft attention."""
 
-import math
 from typing import Optional
 
 import torch
@@ -91,20 +90,6 @@ class DFlashRotaryEmbedding(nn.Module):
             persistent=False,
         )
 
-    def at_positions(self, x: torch.Tensor, positions: torch.Tensor):
-        # Compute only requested absolute positions. This avoids data-dependent
-        # cache resizing and host synchronization inside compiled training.
-        with torch.autocast(device_type=x.device.type, enabled=False):
-            angles = (
-                positions.to(device=x.device, dtype=torch.float32).unsqueeze(-1)
-                * self.inv_freq.float()
-            )
-            angles = torch.cat((angles, angles), dim=-1).unsqueeze(1)
-            return tuple(
-                (value * self.attention_scaling).to(dtype=x.dtype)
-                for value in (angles.cos(), angles.sin())
-            )
-
     def forward(self, x: torch.Tensor, seq_len: int):
         if seq_len > self.max_seq_len_cached:
             self._set_cos_sin_cache(seq_len=seq_len, device=x.device, dtype=x.dtype)
@@ -118,45 +103,3 @@ def rotate_half(x: torch.Tensor) -> torch.Tensor:
     x1 = x[..., : x.shape[-1] // 2]
     x2 = x[..., x.shape[-1] // 2 :]
     return torch.cat((-x2, x1), dim=-1)
-
-
-def _apply_rotary_neox(
-    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
-) -> torch.Tensor:
-    """NeoX-style rotary where the two halves of the last dim are paired."""
-    return (x * cos) + (rotate_half(x) * sin)
-
-
-def _apply_rotary_interleaved(
-    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
-) -> torch.Tensor:
-    """DeepSeek-style rotary where adjacent dims ``(x0, x1), (x2, x3)`` are paired.
-
-    ``cos``/``sin`` are ``cat(freqs, freqs)``; the first half holds the per-pair
-    angle. Computed directly on the even/odd slices, matching upstream.
-    """
-    cos = cos[..., : cos.shape[-1] // 2]
-    sin = sin[..., : sin.shape[-1] // 2]
-    x1, x2 = x[..., 0::2], x[..., 1::2]
-    # Interleave the rotated even/odd pairs back into adjacent channels; a plain
-    # ``cat`` would place all even outputs before all odd ones.
-    return torch.stack([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1).flatten(-2)
-
-
-def _yarn_get_mscale(scale: float = 1.0, mscale: float = 1.0) -> float:
-    if scale <= 1:
-        return 1.0
-    return 0.1 * mscale * math.log(scale) + 1.0
-
-
-def _yarn_apply_mscale(rope_parameters: Optional[dict], base_scale: float) -> float:
-    """Replicate the upstream DeepSeek-V3 YaRN attention scaling."""
-    if not isinstance(rope_parameters, dict):
-        return base_scale
-    if str(rope_parameters.get("rope_type") or "default") in _UNSCALED_ROPE_TYPES:
-        return base_scale
-    factor = float(rope_parameters.get("factor", 1.0))
-    mscale_all_dim = float(rope_parameters.get("mscale_all_dim", 0.0))
-    if mscale_all_dim:
-        base_scale = base_scale * _yarn_get_mscale(factor, mscale_all_dim) ** 2
-    return base_scale

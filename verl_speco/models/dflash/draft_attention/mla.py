@@ -94,11 +94,20 @@ class DFlashMLAAttention(DeepseekV3Attention):
     Parameter names remain compatible with existing SpeCo MLA checkpoints.
     """
 
-    def __init__(self, config: PretrainedConfig):
+    def __init__(self, config: PretrainedConfig, layer_idx: int = 0):
         rope = deepcopy(getattr(config, "rope_parameters", None)) or {
             "rope_type": "default"
         }
-        rope.setdefault("rope_type", "default")
+        if any(isinstance(value, dict) for value in rope.values()):
+            layer_types = getattr(config, "layer_types", None)
+            layer_type = layer_types[layer_idx] if layer_types else "full_attention"
+            selected = rope.get(layer_type)
+            if not isinstance(selected, dict):
+                raise ValueError(
+                    f"Missing MLA rope_parameters for layer type {layer_type!r}"
+                )
+            rope = deepcopy(selected)
+        rope["rope_type"] = rope.get("rope_type") or rope.get("type") or "default"
         rope.setdefault("rope_theta", getattr(config, "rope_theta", None) or 10000.0)
         hf_config = DeepseekV3Config(
             hidden_size=config.hidden_size,
@@ -119,7 +128,7 @@ class DFlashMLAAttention(DeepseekV3Attention):
         if hf_config.v_head_dim > hf_config.qk_head_dim:
             raise ValueError("v_head_dim must not exceed qk_head_dim")
         hf_config._attn_implementation = "speco_mla"
-        super().__init__(hf_config, layer_idx=0)
+        super().__init__(hf_config, layer_idx=layer_idx)
         # HF's attention constructor uses RMSNorm's default epsilon.
         for name in ("q_a_layernorm", "kv_a_layernorm"):
             if hasattr(self, name):

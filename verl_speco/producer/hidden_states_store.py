@@ -617,7 +617,7 @@ class MooncakeHiddenStatesStore(HiddenStatesStore):
         # protocol, which would hide real integrity/timeout errors.
         import inspect
 
-        first_parameter = next(iter(inspect.signature(store.get_sample).parameters))
+        first_parameter = next(iter(inspect.signature(store.get_sample).parameters), None)
         if first_parameter == "key":
             store_reference = reference.get("handle")
             if not isinstance(store_reference, str) or not store_reference:

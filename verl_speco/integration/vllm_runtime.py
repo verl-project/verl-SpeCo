@@ -7173,7 +7173,7 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
             raise RuntimeError(
                 "MLA worker requires recreation or completion of its pending update"
             )
-        if not getattr(model, "_mla_weights_valid", False):
+        if not getattr(model, "_mla_weights_valid", True):
             raise RuntimeError("MLA worker is invalid; recreate it")
         return dict(
             rank=int(getattr(self, "rank", self.local_rank)),
@@ -7185,6 +7185,8 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
         )
 
     def prepare_mla_weights_from_ipc(self, revision, use_shm=True, timeout_s=300):
+        if type(timeout_s) not in (int, float) or not 0 < timeout_s <= 3600:
+            raise ValueError("MLA receive timeout must be within (0, 3600] seconds")
         import torch
         import zmq
         from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import (
@@ -7200,9 +7202,6 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
             raise UnsupportedDraftRuntime(
                 "MLA device publication currently requires CUDA/NPU shared-memory transfer"
             )
-        if not isinstance(timeout_s, (int, float)) or not 0 < timeout_s <= 3600:
-            raise ValueError("MLA receive timeout must be within (0, 3600] seconds")
-
         class Receiver(BucketedWeightReceiver):
             def _init_socket(receiver):
                 super()._init_socket()

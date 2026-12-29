@@ -2433,7 +2433,7 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
                 training_cfg.get("dspark_confidence_loss_alpha", 0.0)
             ),
             l1_chunk_size=int(training_cfg.get("dspark_l1_chunk_size", 0)),
-            loss_chunk_size=int(training_cfg.get("dspark_loss_chunk_size", 256)),
+            loss_chunk_size=int(training_cfg.get("dspark_loss_chunk_size", 0)),
             response_window_sampling=bool(
                 training_cfg.get("dspark_response_window_sampling", False)
             ),
