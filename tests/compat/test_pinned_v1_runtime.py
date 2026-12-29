@@ -120,18 +120,30 @@ def test_v1_hooks_load_with_empty_legacy_trainer_shim(monkeypatch):
         cls.__bases__[0]()
 
 
-def test_sft_worker_initialization_reads_structured_owner_ranks(monkeypatch):
+@pytest.mark.parametrize(
+    ("ranks", "expected"),
+    [
+        ([0, 0, 1, 1], [[0, 3, 5], [2, 4, 6]]),
+        ([0, 2, 1, 2], [[0, 3, 5], [2, 4, 6], []]),
+        ([0, 1, 2, 1], [[0, 3, 5], [], [2, 4, 6]]),
+    ],
+)
+def test_sft_routes_samples_only_to_collecting_owners(monkeypatch, ranks, expected):
+    import torch
     from verl.single_controller import ray as ray_controller
-    from verl.single_controller.base.worker import DispatchInfo
-    from verl_speco.trainer.speco_sft_trainer import SpecoRaySFTRayTrainer
+    from verl.single_controller.base.worker import CollectInfo, DispatchInfo
+
+    from verl_speco.trainer import speco_sft_trainer as sft
 
     group = Mock(world_size=4)
+    mask = [True, False, True, False]
     group._query_dispatch_info.return_value = [
-        DispatchInfo(dp_rank=i // 2, is_mp_src=i % 2 == 0) for i in range(4)
+        DispatchInfo(dp_rank=rank, is_mp_src=True) for rank in ranks
     ]
+    group._query_collect_info.return_value = [CollectInfo(is_collect=v) for v in mask]
     monkeypatch.setattr(ray_controller, "RayWorkerGroup", Mock(return_value=group))
     monkeypatch.setattr(ray_controller, "RayClassWithInitArgs", Mock())
-    trainer = object.__new__(SpecoRaySFTRayTrainer)
+    trainer = object.__new__(sft.SpecoRaySFTRayTrainer)
     trainer.speco_worker_cls = object
     trainer.device_name = "cpu"
     trainer.config = {}
@@ -139,4 +151,29 @@ def test_sft_worker_initialization_reads_structured_owner_ranks(monkeypatch):
     trainer._speco_init_worker_group()
     group.init_model.assert_called_once_with()
     group._query_dispatch_info.assert_called_once_with("drafter_owner_route")
-    assert trainer._speco_owner_count_cache == 2
+    group._query_collect_info.assert_called_once_with("drafter_owner_route")
+
+    monkeypatch.setattr(
+        sft.tu, "get", lambda data, key, default=None: data.get(key, default)
+    )
+    trainer._speco_sft_config = {}
+    trainer.global_steps = 1
+    trainer._speco_oldlogprob_hidden_layout = Mock(return_value="per_sample")
+    trainer._speco_oldlogprob_aux_layer_ids = Mock(return_value=None)
+    batch = {
+        "input_ids": torch.arange(7).unsqueeze(1).expand(-1, 4),
+        "loss_mask": torch.ones(7, 4, dtype=torch.long),
+    }
+    batch["loss_mask"][1] = 0  # Skipped rows should not consume an owner's turn.
+    plan = trainer._speco_build_sft_collect_plan(batch)
+    assert plan["owner_count"] == 2
+    assert plan["dispatch_bucket_count"] == len(expected)
+    output = {sft.OLD_LOGPROB_HIDDEN_STATES_KEY: torch.ones(7, 2, 3)}
+    assert trainer._speco_collect_sft_features(batch, plan, output) == 6
+    group.collect_rollout_features.assert_called_once()
+    buckets = group.collect_rollout_features.call_args.args[0]
+    assert [
+        [s["input_ids"][0, 0].item() for s in bucket] for bucket in buckets
+    ] == expected
+    for rank, bucket in enumerate(buckets):
+        assert all(sample["replica_rank"] == rank for sample in bucket)

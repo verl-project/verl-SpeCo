@@ -48,6 +48,26 @@ def normalize_collect_mask(mesh_name, mapping) -> list[bool]:
     return mask
 
 
+def resolve_owner_buckets(
+    mesh_name, mapping, collect_info, *, world_size: int
+) -> tuple[tuple[int, ...], int]:
+    """Return the ranks that collect samples and the full RPC bucket count."""
+    if mapping is None or collect_info is None:
+        raise ValueError(f"Mesh {mesh_name!r}: missing dispatch or collect metadata")
+    ranks = normalize_dispatch_ranks(mesh_name, mapping)
+    mask = normalize_collect_mask(mesh_name, collect_info)
+    if len(ranks) != world_size or len(mask) != world_size:
+        raise ValueError(
+            f"Mesh {mesh_name!r}: expected {world_size} workers, "
+            f"got {len(ranks)} dispatch ranks and {len(mask)} collect flags"
+        )
+    owners = {ranks[i] for i, collect in enumerate(mask) if collect}
+    if not owners:
+        raise ValueError(f"Mesh {mesh_name!r}: no worker collects samples")
+    # Workers outside the training group still need an empty slot for dispatch.
+    return tuple(sorted(owners)), max(ranks) + 1
+
+
 def _dispatch_nd_compute(
     dp_rank_mapping: list[int], dp_size, worker_group, *args, **kwargs
 ):

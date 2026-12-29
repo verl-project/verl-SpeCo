@@ -274,6 +274,15 @@ def _version_matches_release(version: str | None, allowed_version: str) -> bool:
         return False
 
 
+def validate_specopd_verl_release() -> None:
+    """A V0 compatibility shim can outlive the release supported by SpecOPD."""
+    version = _read_imported_verl_version()
+    if not _version_matches_release(version, "0.9.0"):
+        raise ValueError(
+            f"SpecOPD requires verl release/v0.9.0, found version={version!r}"
+        )
+
+
 def import_optional_verl_module(name: str):
     """A missing dependency inside an installed module is an installation error."""
     try:

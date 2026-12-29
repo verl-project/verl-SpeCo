@@ -244,6 +244,11 @@ def validate_specopd_runner(config, runner_api: str | None = None) -> None:
         raise ValueError("SpecOPD requires trainer.use_v1=true")
     if trainer.get("v1", {}).get("trainer_mode", "sync") != "sync":
         raise ValueError("SpecOPD V1 requires trainer_mode=sync")
+    if runner_api is not None:
+        # Config-only callers can validate a recipe without an installed runner.
+        from verl_speco.integration.compat import validate_specopd_verl_release
+
+        validate_specopd_verl_release()
 
 
 def specopd_loss_weights(training, algorithm):

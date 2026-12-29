@@ -542,3 +542,67 @@ def test_specopd_runner_preflight_does_not_start_ray(
         main.run(config)
     upstream.run_ppo.assert_not_called()
     sys.modules["ray"].remote.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("version", "specopd", "accepted"),
+    [
+        ("0.9.0", True, True),
+        ("0.9.0.dev0+local", True, True),
+        ("0.10.0.dev", True, False),
+        ("0.10.0.dev", False, True),
+        ("0.9.1", True, False),
+        ("invalid", True, False),
+        (None, True, False),
+    ],
+)
+def test_specopd_checks_installed_release_with_v0_shim(
+    runtime_upstream, monkeypatch, version, specopd, accepted
+):
+    _module(monkeypatch, "verl.trainer.main_ppo_v0", TaskRunner=object())
+    monkeypatch.setattr(sys.modules["verl"], "__version__", version, raising=False)
+    # A stale editable-install revision cannot establish the running release.
+    monkeypatch.setattr(
+        compat, "_read_distribution_vcs_info", lambda: (None, "release/v0.9.0")
+    )
+    monkeypatch.setattr(compat, "metadata", SimpleNamespace(version=lambda _: None))
+    monkeypatch.delenv(compat.STRICT_COMPAT_ENV, raising=False)
+    monkeypatch.setattr(compat, "_missing_required_api", lambda *args, **kwargs: ())
+    monkeypatch.setattr(compat, "validate_v1_sync_trainer_api", Mock())
+    adapter = _load_runner(monkeypatch)
+    assert adapter._VERL_TASK_RUNNER_API == "0.9"
+    monkeypatch.setattr(adapter, "_install_vllm_import_compat_for_task_runner", Mock())
+    delegated = Mock()
+    monkeypatch.setattr(adapter.SpecoTaskRunner, "_run_with_v1_trainer", delegated)
+    runtime_upstream.run_ppo = Mock()
+    config = OmegaConf.create(
+        {
+            "trainer": {"use_v1": True, "v1": {"trainer_mode": "sync"}},
+            "actor_rollout_ref": {
+                "model": {"use_remove_padding": False},
+                "rollout": {
+                    "name": "vllm",
+                    "drafter": {
+                        "enable": True,
+                        "enable_drafter_training": True,
+                        "speculative_algorithm": "DSPARK",
+                        "training": {"specopd": {"enable": specopd}},
+                    },
+                },
+            },
+        }
+    )
+
+    if accepted:
+        main.run(config)
+        runtime_upstream.run_ppo.assert_called_once()
+        adapter.SpecoTaskRunner().run(config)
+        delegated.assert_called_once_with(config)
+    else:
+        with pytest.raises(ValueError, match=r"SpecOPD requires verl release/v0\.9\.0"):
+            main.run(config)
+        runtime_upstream.run_ppo.assert_not_called()
+        sys.modules["ray"].remote.assert_not_called()
+        with pytest.raises(ValueError, match=r"SpecOPD requires verl release/v0\.9\.0"):
+            adapter.SpecoTaskRunner().run(config)
+        delegated.assert_not_called()

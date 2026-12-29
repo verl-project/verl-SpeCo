@@ -24,6 +24,7 @@ from verl_speco.workers.dispatch import (
     make_nd_compute_dispatch_fn,
     normalize_collect_mask,
     normalize_dispatch_ranks,
+    resolve_owner_buckets,
 )
 
 
@@ -87,3 +88,29 @@ def test_dispatch_ranks_reject_missing_buckets(ranks, structured):
 def test_collect_flag_reports_invalid_worker(invalid):
     with pytest.raises(ValueError, match="train.*worker 1.*is_collect"):
         normalize_collect_mask("train", [True, invalid])
+
+
+@pytest.mark.parametrize("structured", [False, True])
+def test_owner_buckets_keep_dispatch_slots_without_collectors(structured):
+    ranks = [0, 2, 1, 2]
+    mask = [True, False, True, False]
+    if structured:
+        ranks = [SimpleNamespace(dp_rank=r) for r in ranks]
+        mask = [SimpleNamespace(is_collect=v) for v in mask]
+    assert resolve_owner_buckets("route", ranks, mask, world_size=4) == ((0, 1), 3)
+
+
+@pytest.mark.parametrize(
+    ("ranks", "mask"),
+    [
+        ([0, 1], None),
+        (None, [True, False]),
+        ([0, 1], [True]),
+        ([0], [True, False]),
+        ([0], [True]),
+        ([0, 1], [False, False]),
+    ],
+)
+def test_owner_buckets_reject_invalid_routing(ranks, mask):
+    with pytest.raises(ValueError, match="route"):
+        resolve_owner_buckets("route", ranks, mask, world_size=2)

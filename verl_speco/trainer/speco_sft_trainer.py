@@ -62,7 +62,7 @@ from verl_speco.integration.oldlogprob_runtime import (
     OLD_LOGPROB_OWNER_RANK_KEY,
     OLD_LOGPROB_SAMPLE_INDICES_KEY,
 )
-from verl_speco.workers.dispatch import normalize_dispatch_ranks
+from verl_speco.workers.dispatch import normalize_dispatch_ranks, resolve_owner_buckets
 from verl_speco.workers.speco_worker import DRAFTER_OWNER_ROUTE_MESH, SpecoWorker
 
 logger = logging.getLogger(__name__)
@@ -96,8 +96,8 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
         # SPECO 状态变量（复用 SpecoRayPPOTrainer 的命名）
         self.drafter_wg = None
         self._pending_drafter_checkpoint_refs = []
-        # 缓存真实的 owner_count（从 drafter_wg 的 dispatch mesh 查询）
-        self._speco_owner_count_cache = None
+        self._speco_owner_ranks: tuple[int, ...] = ()
+        self._speco_dispatch_bucket_count = 0
 
         # SFT 专属统计变量
         self._speco_last_sft_collected_samples = 0
@@ -131,13 +131,18 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
             return {}
 
     def attach_speco_worker_group(self, worker_group):
-        """挂载 SpecoWorker group。
-
-        Args:
-            worker_group: SpecoWorker 的 Ray worker group
-        """
+        """Attach a group after init_model has registered its routing metadata."""
+        mesh = DRAFTER_OWNER_ROUTE_MESH
+        owners, bucket_count = resolve_owner_buckets(
+            mesh,
+            worker_group._query_dispatch_info(mesh),
+            worker_group._query_collect_info(mesh),
+            world_size=worker_group.world_size,
+        )
         self.drafter_wg = worker_group
-        logger.info("SpecoWorker group attached")
+        self._speco_owner_ranks = owners
+        self._speco_dispatch_bucket_count = bucket_count
+        logger.info("Drafter owner ranks=%s, dispatch buckets=%s", owners, bucket_count)
 
     def _speco_init_worker_group(self):
         """初始化 SpecoWorker group。
@@ -184,36 +189,15 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
             device_name=device_name,
         )
 
-        self.drafter_wg = RayWorkerGroup(
+        worker_group = RayWorkerGroup(
             resource_pool=drafter_resource_pool,
             ray_cls_with_init=ray_cls_with_init,
             name_prefix="speco_drafter",
             device_name=device_name,
         )
 
-        logger.info(
-            f"SpecoWorker group created: world_size={self.drafter_wg.world_size}"
-        )
-
-        # 初始化模型（注册 dispatch info 在此期间发生）
-        self.drafter_wg.init_model()
-        logger.info("SpecoWorker group initialized successfully")
-
-        # 查询真实的 owner_count（必须在 init_model() 之后，因为 dispatch info
-        # 在 _ensure_training_group_initialized() 中注册，该方法由 init_model() 调用）
-        try:
-            mapping = self.drafter_wg._query_dispatch_info(DRAFTER_OWNER_ROUTE_MESH)
-        except Exception as e:
-            logger.warning(
-                "Failed to query owner_count from drafter_wg: %s, defaulting to 1", e
-            )
-            self._speco_owner_count_cache = 1
-        else:
-            ranks = normalize_dispatch_ranks(DRAFTER_OWNER_ROUTE_MESH, mapping or ())
-            self._speco_owner_count_cache = max(ranks, default=0) + 1
-            logger.info(
-                "Drafter owner_route mesh dp_size=%s", self._speco_owner_count_cache
-            )
+        worker_group.init_model()
+        self.attach_speco_worker_group(worker_group)
 
     def _require_speco_worker_group(self):
         """获取 SpecoWorker group，若未初始化则抛出异常。
@@ -751,30 +735,6 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
         """
         return 0
 
-    def _speco_get_owner_count(self) -> int:
-        """获取 owner bucket 数量（用于多卡分发）。
-
-        优先使用从 drafter_wg dispatch mesh 查询的真实值（与 PPO 一致），
-        仅在 drafter_wg 未初始化时 fallback 到配置推断。
-        """
-        if self._speco_owner_count_cache is not None:
-            return self._speco_owner_count_cache
-        # Fallback: 当 drafter_wg 尚未初始化时（不常见）
-        try:
-            n_gpus = int(self.config.trainer.get("n_gpus_per_node", 1))
-            nnodes = int(self.config.trainer.get("nnodes", 1))
-            return max(n_gpus * nnodes, 1)
-        except Exception:
-            return 1
-
-    def _speco_owner_route_mapping(self):
-        """获取 drafter_wg 的 owner route mapping。
-
-        SFT 模式下不需要 route mapping（用 config 推断 GPU 数），
-        直接返回 None。
-        """
-        return
-
     def _speco_build_sft_collect_plan(self, batch) -> dict[str, Any] | None:
         """构建 SFT 版的 collect plan。
 
@@ -877,12 +837,9 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
             hidden_position_mask = torch.zeros(
                 batch_size, max_hidden_rows, dtype=torch.bool
             )
-            # owner_rank: (batch_size,) long
-            # 用轮转方式分配，确保样本均匀分布到各 drafter worker
-            owner_count = self._speco_get_owner_count()
+            # Rotate over actual owner ranks, skipping non-training buckets.
+            owner_count = len(self._speco_owner_ranks)
             owner_rank = torch.zeros(batch_size, dtype=torch.long)
-            for i in range(batch_size):
-                owner_rank[i] = i % owner_count
 
             # 填充数据
             valid_idx = 0
@@ -892,11 +849,8 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
                     n = min(len(positions), max_hidden_rows)
                     hidden_positions[idx, :n] = positions[:n]
                     hidden_position_mask[idx, :n] = True
-                    # owner_rank 已经在上面通过轮转分配好了
+                    owner_rank[idx] = self._speco_owner_ranks[valid_idx % owner_count]
                     valid_idx += 1
-
-            # 动态获取 owner_count（用于多卡分发）
-            owner_count = self._speco_get_owner_count()
 
             logger.debug(
                 f"SFT collect plan: {valid_count}/{batch_size} samples, "
@@ -909,6 +863,7 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
                 "hidden_position_mask": hidden_position_mask,
                 "owner_rank": owner_rank,
                 "owner_count": owner_count,
+                "dispatch_bucket_count": self._speco_dispatch_bucket_count,
                 "total_samples": valid_count,
             }
 
@@ -992,10 +947,11 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
                     f"[VERIFY-A] MISMATCH! hidden_refs_len ({hidden_refs_len}) != collect_mask_sum ({collect_mask_sum}), 索引可能不对齐"
                 )
 
-            # 构建 bucket（按 owner_count 分发到多卡）
-            owner_count = int(collect_plan.get("owner_count", 1))
-            owner_count = max(owner_count, 1)
-            buckets: list[list[dict[str, Any]]] = [[] for _ in range(owner_count)]
+            # The dispatch RPC expects one slot per DP rank, including empty ones.
+            bucket_count = collect_plan.get(
+                "dispatch_bucket_count", collect_plan.get("owner_count", 1)
+            )
+            buckets: list[list[dict[str, Any]]] = [[] for _ in range(bucket_count)]
             collected_count = 0
 
             # 每个 step 只计算一次 hidden layout 和 target layer ids
@@ -1326,9 +1282,7 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
                                 attention_mask[batch_idx].detach().cpu()
                             )
 
-                    owner = int(owner_rank[batch_idx].item())
-                    owner = min(owner, owner_count - 1)
-                    buckets[owner].append(sample)
+                    buckets[sample["replica_rank"]].append(sample)
                     collected_count += 1
 
             if collected_count > 0:
