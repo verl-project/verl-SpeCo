@@ -46,4 +46,18 @@ def validate_timeout(value: float, name: str) -> None:
         raise ValueError(f"{name} must be a positive finite number")
 
 
-__all__ = ["config_int", "prefetch_depth", "validate_timeout"]
+def validate_dspine_source(
+    algorithm: str, *, streaming: bool, data_source: str = "online"
+) -> None:
+    """DSpine consumes complete file records with verified target metadata."""
+    if algorithm.strip().upper() == "DSPINE" and (
+        streaming or data_source.strip().lower() == "saved_hidden"
+    ):
+        raise ValueError(
+            "DSpine standalone training requires offline features. "
+            "Streaming tq, ray_reference and data_source=saved_hidden are unsupported. "
+            "Use draft_train_launcher with feature_store.type=vllm_safetensors."
+        )
+
+
+__all__ = ["config_int", "prefetch_depth", "validate_dspine_source", "validate_timeout"]

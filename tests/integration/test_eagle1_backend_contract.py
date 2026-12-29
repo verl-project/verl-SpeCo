@@ -88,6 +88,16 @@ def _make_backend(training_overrides=None):
     return Eagle1TrainerBackend(config, OmegaConf.create({}))
 
 
+@pytest.mark.parametrize("value", [0, -1, 2, True, None, "1.7", "2"])
+def test_eagle1_backend_rejects_invalid_prediction_length(monkeypatch, value):
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    backend = _make_backend({"ttt_length": value})
+    monkeypatch.setattr(backend, "_get_target_hf_config", lambda: pytest.fail("loaded target config"))
+    with pytest.raises(ValueError, match="ttt_length"):
+        backend.build_model()
+
+
 def test_eagle1_backend_reports_eagle3_data_plumbing() -> None:
     pytest.importorskip("torch")
     pytest.importorskip("transformers")

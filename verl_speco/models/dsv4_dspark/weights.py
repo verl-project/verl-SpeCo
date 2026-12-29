@@ -15,10 +15,13 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field
 
 import torch
+
+logger = logging.getLogger(__name__)
 
 _HC_SITE = {"hc_attn": "attn_hc", "hc_ffn": "ffn_hc"}
 
@@ -31,8 +34,92 @@ _MISSING_KEY_ALLOWLIST = frozenset({"lm_head.weight"})
 # omits it). Missing these is logged, not fatal; core modules still fail closed.
 _OPTIONAL_MISSING_PREFIXES = ("confidence_head.",)
 
+# Top-level released embedding aliases. ``embed.weight`` is the canonical
+# released spelling; ``embed_tokens.weight`` is accepted as a top-level alias.
+# Never match nested keys by suffix here (e.g. ``mtp.*.embed.weight``).
+_TOP_LEVEL_EMBEDDING_KEYS = ("embed.weight", "embed_tokens.weight")
+_RELEASED_TOP_LEVEL_KEYS = (*_TOP_LEVEL_EMBEDDING_KEYS, "head.weight")
+_TOP_LEVEL_COMPANION_KEYS = frozenset(
+    candidate
+    for base in _RELEASED_TOP_LEVEL_KEYS
+    for candidate in (
+        base.replace(".weight", ".scale"),
+        base + "_scale",
+        base.replace(".weight", ".weight_scale"),
+        base + "_offset",
+    )
+)
+
 # Keys whose absence means the checkpoint is not a usable DSV4 DSpark drafter.
-_ESSENTIAL_LOADED_KEYS = ("fc.weight",)
+# ``embed_tokens.weight`` is essential because the released-load path never
+# calls ``load_embedding`` — the noise/anchor pathway reads ``embed_tokens``
+# (``_create_noise_embed``), so a package without a top-level embedding must
+# fail loudly instead of silently training (and exporting) a random embedding.
+_ESSENTIAL_LOADED_KEYS = ("fc.weight", "embed_tokens.weight")
+
+
+def is_released_drafter_key(key: str) -> bool:
+    """Return whether *key* is a released drafter key handled by this loader."""
+    return key.startswith("mtp.") or key in _RELEASED_TOP_LEVEL_KEYS
+
+
+def check_embedding_alias_conflict(keys) -> None:
+    """Fail closed when a checkpoint carries both top-level embedding aliases."""
+    present = set(keys)
+    if all(alias in present for alias in _TOP_LEVEL_EMBEDDING_KEYS):
+        raise ValueError(
+            "DSV4 DSpark checkpoint contains both top-level 'embed.weight' and "
+            "'embed_tokens.weight'; refusing to guess which embedding to load."
+        )
+
+
+def scan_released_index_shards(
+    model_path: str,
+) -> tuple[dict[str, str], set[str], list[str]] | None:
+    """Scan all ``*.index.json`` files for released drafter keys.
+
+    Returns ``(key -> normalized shard, shards, index_paths)``, or ``None``
+    when no index files exist. Shared by the trainer backend and the released
+    loader so both resolve cross-index keys and conflicts identically.
+    """
+    import glob
+    import json
+    import os
+
+    index_paths = sorted(glob.glob(os.path.join(model_path, "*.index.json")))
+    if not index_paths:
+        return None
+    key_to_shard: dict[str, str] = {}
+    for path in index_paths:
+        try:
+            with open(path, encoding="utf-8") as f:
+                weight_map = json.load(f).get("weight_map", {})
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(
+                f"DSV4 DSpark checkpoint has unreadable index {path!r}: {exc}"
+            ) from exc
+        if not isinstance(weight_map, dict):
+            continue
+        for key in weight_map:
+            if not isinstance(key, str) or not (
+                is_released_drafter_key(key) or key in _TOP_LEVEL_COMPANION_KEYS
+            ):
+                continue
+            shard = os.path.normpath(weight_map[key])
+            previous = key_to_shard.get(key)
+            if previous is not None and previous != shard:
+                # Two indexes disagree about where a drafter tensor lives
+                # (e.g. a bf16 and a quantized index in one directory); the
+                # metadata scan and loader could then read different shard
+                # sets. Fail closed.
+                raise ValueError(
+                    "DSV4 DSpark checkpoint has conflicting index "
+                    f"entries for {key!r}: {previous!r} vs {shard!r} "
+                    f"({path}); remove the stale index or merge them."
+                )
+            key_to_shard[key] = shard
+    check_embedding_alias_conflict(key_to_shard)
+    return key_to_shard, set(key_to_shard.values()), index_paths
 
 
 @dataclass
@@ -58,7 +145,7 @@ def map_released_key(key: str, n_draft_layers: int = 3) -> str | None:
         return None
     if key.startswith("layers."):
         return None
-    if key == "embed.weight":
+    if key in _TOP_LEVEL_EMBEDDING_KEYS:
         return "embed_tokens.weight"
     if key == "head.weight":
         return "lm_head.weight"
@@ -71,19 +158,16 @@ def map_released_key(key: str, n_draft_layers: int = 3) -> str | None:
     if stage >= n_draft_layers:
         # A stage beyond the configured draft depth cannot exist in the model.
         return None
-    if rest in (
-        "embed.weight",
-        "head.weight",
-        "norm.weight",
-        "main_proj.weight",
-        "main_norm.weight",
-    ):
-        if rest == "main_proj.weight":
-            return "fc.weight"
-        if rest == "main_norm.weight":
-            return "hidden_norm.weight"
-        if rest == "norm.weight":
-            return "norm.weight"
+    # The draft model keeps single-instance ``fc``/``hidden_norm``/``norm``/
+    # ``markov_head``/``confidence_head`` modules. vLLM's own drafter loader
+    # maps these keys to model-level params from ANY ``mtp.{i}`` stage, so
+    # mirror that permissiveness here; ``load_released_draft`` resolves any
+    # multi-stage duplicates deterministically (canonical stage first).
+    if rest in ("main_proj.weight", "main_norm.weight"):
+        return "fc.weight" if rest == "main_proj.weight" else "hidden_norm.weight"
+    if rest == "norm.weight":
+        return "norm.weight"
+    if rest in ("embed.weight", "embed_tokens.weight", "head.weight"):
         return None
     if rest.startswith("markov_head."):
         return rest
@@ -106,6 +190,58 @@ def map_released_key(key: str, n_draft_layers: int = 3) -> str | None:
     if rest.startswith(("attn.", "attn_norm.", "ffn_norm.", "ffn.shared_experts.")):
         return f"layers.{stage}.{rest}"
     return None
+
+
+def stage_of_released_key(key: str) -> int:
+    """Return the ``mtp.<stage>`` index, or -1 for non-mtp keys."""
+    m = re.match(r"^mtp\.(\d+)\.", key)
+    return int(m.group(1)) if m else -1
+
+
+def canonical_stage_for_model_key(mapped: str, n_draft_layers: int) -> int:
+    """Return the canonical exporting stage for a single-instance model key."""
+    if mapped in ("fc.weight", "hidden_norm.weight"):
+        return 0
+    if mapped == "norm.weight" or mapped.startswith(
+        ("markov_head.", "confidence_head.", "hc_head.")
+    ):
+        return n_draft_layers - 1
+    return -1
+
+
+def single_instance_key_rank(key: str, mapped: str, n_draft_layers: int) -> tuple:
+    """Rank duplicate released keys for one model parameter deterministically."""
+    canonical = canonical_stage_for_model_key(mapped, n_draft_layers)
+    stage = stage_of_released_key(key)
+    return (0 if stage == canonical else 1, stage, key)
+
+
+def select_confidence_head_stage(keys, n_draft_layers: int) -> int | None:
+    """Select the single stage for confidence-head metadata and weights.
+
+    Prefer the canonical last draft stage among weight-bearing stages (or
+    among all confidence keys when no weight exists), otherwise the lowest
+    stage. Shared by config inference and weight loading so both resolve the
+    same checkpoint stage.
+    """
+    confidence_keys = []
+    for key in keys:
+        if not isinstance(key, str):
+            continue
+        mapped = map_released_key(key, n_draft_layers)
+        if mapped is not None and mapped.startswith("confidence_head."):
+            confidence_keys.append((key, mapped))
+    if not confidence_keys:
+        return None
+    confidence_stages = {stage_of_released_key(key) for key, _mapped in confidence_keys}
+    weight_stages = {
+        stage_of_released_key(key)
+        for key, mapped in confidence_keys
+        if mapped == "confidence_head.proj.weight"
+    }
+    candidate_stages = weight_stages or confidence_stages
+    canonical = n_draft_layers - 1
+    return canonical if canonical in candidate_stages else min(candidate_stages)
 
 
 # FP4 e2m1fn lookup table: 4-bit index → float value
@@ -243,6 +379,7 @@ def load_released_draft(
     target_dtype=None,
     ep_rank: int | None = None,
     experts_per_rank: int | None = None,
+    allow_missing_confidence_head: bool = False,
 ):
     """Load released DSV4 DSpark weights (mtp.* namespace) into our model.
 
@@ -263,10 +400,14 @@ def load_released_draft(
             local slot. If omitted, the ambient ``moe_ep._EP`` context is used;
             the model's local expert count is always validated against it so a
             stale context fails closed instead of mis-routing.
+        allow_missing_confidence_head: allow a model with a confidence head to
+            keep its freshly initialized head when the checkpoint has no head
+            weight (default False; fresh-head training opts in explicitly).
     """
     import json
     import os
     from concurrent.futures import ThreadPoolExecutor, as_completed
+    from contextlib import ExitStack
 
     from safetensors import safe_open
 
@@ -300,31 +441,30 @@ def load_released_draft(
 
     block_size = tuple(quant_cfg.get("weight_block_size", [128, 128]))
 
-    index_path = None
-    for name in (
-        "model.safetensors.index.json",
-        "quant_model_weights.safetensors.index.json",
-    ):
-        p = os.path.join(checkpoint_path, name)
-        if os.path.exists(p):
-            index_path = p
-            break
-
-    if index_path:
-        with open(index_path) as f:
-            index = json.load(f)
-        weight_map = index.get("weight_map", {})
-        mtp_keys = [
-            k
-            for k in weight_map
-            if k.startswith("mtp.") or k in ("embed.weight", "head.weight")
-        ]
-        shards_needed = sorted({weight_map[k] for k in mtp_keys})
-        if not shards_needed:
+    key_to_shard = None
+    scanned = scan_released_index_shards(checkpoint_path)
+    if scanned is not None:
+        key_to_shard, shard_names, _ = scanned
+        if not key_to_shard:
             raise ValueError(
                 f"DSV4 DSpark checkpoint {checkpoint_path} has no mtp.*/embed/head "
                 "weights; refusing to continue with randomly initialized drafter "
                 "parameters."
+            )
+        shards_needed = sorted(shard_names)
+        missing_shards = [
+            shard
+            for shard in shards_needed
+            if not os.path.exists(os.path.join(checkpoint_path, shard))
+        ]
+        if missing_shards:
+            missing_shard = missing_shards[0]
+            assigned_key = next(
+                key for key, shard in key_to_shard.items() if shard == missing_shard
+            )
+            raise FileNotFoundError(
+                f"DSV4 DSpark checkpoint index assigns {assigned_key!r} to missing "
+                f"shard {missing_shard!r} under {checkpoint_path}"
             )
     else:
         st_path = os.path.join(checkpoint_path, "model.safetensors")
@@ -333,7 +473,6 @@ def load_released_draft(
         if not os.path.exists(st_path):
             raise FileNotFoundError(f"No safetensors found in {checkpoint_path}")
         shards_needed = [os.path.basename(st_path)]
-        weight_map = None
         checkpoint_path = os.path.dirname(st_path)
 
     model_state = dict(model.named_parameters())
@@ -353,14 +492,62 @@ def load_released_draft(
         """Load, auto-detect dtype, dequantize all MTP tensors from one shard."""
         shard_path = os.path.join(checkpoint_path, shard_name)
         if not os.path.exists(shard_path):
-            return {}
+            raise FileNotFoundError(
+                f"DSV4 DSpark checkpoint index references missing shard {shard_path}"
+            )
+        expected_shard = os.path.normpath(shard_name)
         results = {}
-        with safe_open(shard_path, framework="pt") as f:
+        with ExitStack() as stack:
+            f = stack.enter_context(safe_open(shard_path, framework="pt"))
             shard_keys = list(f.keys())
+            shard_key_set = set(shard_keys)
+            companion_shards: dict[str, tuple] = {}
+
+            def _companion_tensor(candidate: str):
+                """Read a companion tensor from its index-authoritative shard."""
+                if key_to_shard is None:
+                    return (
+                        f.get_tensor(candidate) if candidate in shard_key_set else None
+                    )
+                if candidate not in key_to_shard:
+                    # Every companion candidate is indexed when an index exists;
+                    # do not fall back to an unindexed local copy.
+                    return None
+                assigned = key_to_shard[candidate]
+                if assigned == expected_shard:
+                    if candidate not in shard_key_set:
+                        raise ValueError(
+                            f"DSV4 DSpark index assigns companion {candidate!r} "
+                            f"to shard {assigned!r}, but the shard lacks that tensor."
+                        )
+                    return f.get_tensor(candidate)
+                if assigned not in companion_shards:
+                    companion_path = os.path.join(checkpoint_path, assigned)
+                    if not os.path.exists(companion_path):
+                        raise ValueError(
+                            f"DSV4 DSpark index assigns companion {candidate!r} "
+                            f"to shard {assigned!r}, but that shard does not exist "
+                            f"under {checkpoint_path}."
+                        )
+                    handle = stack.enter_context(
+                        safe_open(companion_path, framework="pt")
+                    )
+                    companion_shards[assigned] = (handle, set(handle.keys()))
+                handle, keys = companion_shards[assigned]
+                if candidate not in keys:
+                    raise ValueError(
+                        f"DSV4 DSpark index assigns companion {candidate!r} "
+                        f"to shard {assigned!r}, but the shard lacks that tensor."
+                    )
+                return handle.get_tensor(candidate)
+
             for key in shard_keys:
-                if not (
-                    key.startswith("mtp.") or key in ("embed.weight", "head.weight")
-                ):
+                if not is_released_drafter_key(key):
+                    continue
+                if key_to_shard is not None and key_to_shard.get(key) != expected_shard:
+                    # When an index exists, a tensor is authoritative only from
+                    # the shard that index assigns to it. Ignore identically
+                    # named copies in other shards selected for other keys.
                     continue
                 # No blanket ``_scale``/``.scale`` skip here: ``map_released_key``
                 # drops quantization scales while keeping the mHC scale params.
@@ -376,50 +563,48 @@ def load_released_draft(
                 if tensor.dtype == torch.float8_e4m3fn:
                     # FP8 (e4m3fn) weight + e8m0fnu block-wise scale. Probe every
                     # scale-key spelling seen in released checkpoints; fail closed
-                    # rather than silently dropping the scale.
-                    scale_key = next(
-                        (
-                            candidate
-                            for candidate in (
-                                key.replace(".weight", ".scale"),
-                                key + "_scale",
-                                key.replace(".weight", ".weight_scale"),
-                            )
-                            if candidate in shard_keys
-                        ),
-                        None,
-                    )
-                    if scale_key is None:
+                    # rather than silently dropping the scale. Companion tensors
+                    # are resolved through the index so a stale same-named copy in
+                    # the weight's shard cannot shadow the authoritative one.
+                    scale = None
+                    for candidate in (
+                        key.replace(".weight", ".scale"),
+                        key + "_scale",
+                        key.replace(".weight", ".weight_scale"),
+                    ):
+                        scale = _companion_tensor(candidate)
+                        if scale is not None:
+                            break
+                    if scale is None:
                         raise ValueError(
                             f"DSV4 DSpark FP8 weight {key!r} has no companion scale "
                             "tensor; refusing to cast without dequantization."
                         )
-                    scale = f.get_tensor(scale_key)
                     tensor = _dequant_fp8(tensor, scale, target_dtype, block_size)
 
                 elif tensor.dtype == torch.int8:
                     # Detect scale key format: .scale (FP4/FP8 block) vs _scale (W8A8 per-row)
                     fp4_scale_key = key.replace(".weight", ".scale")
-                    w8a8_scale_key = key + "_scale"
-                    if is_expert and fp4_scale_key in shard_keys:
+                    fp4_scale = _companion_tensor(fp4_scale_key) if is_expert else None
+                    if fp4_scale is not None:
                         # FP4-packed int8 + e8m0fnu scale (original checkpoint)
-                        scale = f.get_tensor(fp4_scale_key)
                         fp4_block = (block_size[0], block_size[1] // 2)
                         tensor = _dequant_fp4_packed(
-                            tensor, scale, target_dtype, fp4_block
+                            tensor, fp4_scale, target_dtype, fp4_block
                         )
-                    elif w8a8_scale_key in shard_keys:
-                        # W8A8: int8 + f32 scale/offset
-                        scale = f.get_tensor(w8a8_scale_key)
-                        offset_key = key + "_offset"
-                        offset = (
-                            f.get_tensor(offset_key)
-                            if offset_key in shard_keys
-                            else torch.zeros_like(scale)
-                        )
-                        tensor = _dequant_weight(tensor, scale, offset, target_dtype)
                     else:
-                        tensor = tensor.to(target_dtype)
+                        w8a8_scale = _companion_tensor(key + "_scale")
+                        if w8a8_scale is not None:
+                            # W8A8: int8 + f32 scale/offset
+                            scale = w8a8_scale
+                            offset = _companion_tensor(key + "_offset")
+                            if offset is None:
+                                offset = torch.zeros_like(scale)
+                            tensor = _dequant_weight(
+                                tensor, scale, offset, target_dtype
+                            )
+                        else:
+                            tensor = tensor.to(target_dtype)
 
                 elif tensor.dtype != target_dtype:
                     tensor = tensor.to(target_dtype)
@@ -432,6 +617,68 @@ def load_released_draft(
         all_results = {}
         for future in as_completed(future_to_shard):
             all_results.update(future.result())
+
+    check_embedding_alias_conflict(all_results)
+
+    # Model-level params (fc/hidden_norm/norm/markov_head/confidence_head)
+    # receive keys from any ``mtp.{i}`` stage. If a package carries several
+    # copies, shard iteration order would make the survivor nondeterministic;
+    # resolve deterministically instead: prefer the canonical exporting stage
+    # (main at 0, head-stack at the last stage), else the lowest stage, and log
+    # whatever was dropped.
+    # Resolve the confidence head as one module so weight and bias always come
+    # from the same stage. Prefer the canonical stage among weight-bearing
+    # stages (or among all confidence keys when there is no weight), otherwise
+    # the lowest stage. Dropping biases from other stages lets the biasless
+    # fallback below zero the bias instead of loading a stale earlier-stage one.
+    confidence_keys = [
+        (key, mapped)
+        for key, (mapped, _tensor) in all_results.items()
+        if mapped.startswith("confidence_head.")
+    ]
+    if confidence_keys:
+        selected_stage = select_confidence_head_stage(
+            [key for key, _mapped in confidence_keys], n_draft_layers
+        )
+        assert selected_stage is not None
+        dropped_confidence = [
+            key
+            for key, _mapped in confidence_keys
+            if stage_of_released_key(key) != selected_stage
+        ]
+        for key in dropped_confidence:
+            del all_results[key]
+        if dropped_confidence:
+            logger.warning(
+                "DSV4 DSpark: confidence head selected stage %d; dropped keys "
+                "from other stages: %s.",
+                selected_stage,
+                dropped_confidence,
+            )
+
+    by_target: dict[str, list[str]] = {}
+    for key, (mapped, _tensor) in all_results.items():
+        if "_idx_" in mapped and ".experts." in mapped:
+            continue  # per-expert targets are unique by construction
+        by_target.setdefault(mapped, []).append(key)
+
+    for mapped, keys in by_target.items():
+        if len(keys) == 1:
+            continue
+        ranked = sorted(
+            keys,
+            key=lambda k: single_instance_key_rank(k, mapped, n_draft_layers),
+        )
+        for dropped in ranked[1:]:
+            del all_results[dropped]
+        logger.warning(
+            "DSV4 DSpark: released package carries %d copies of %s; kept %r "
+            "(dropped %s).",
+            len(keys),
+            mapped,
+            ranked[0],
+            ranked[1:],
+        )
 
     # When expert parallelism is active the model holds only its local expert
     # slice, so released experts are routed to their owner rank instead of being
@@ -517,11 +764,48 @@ def load_released_draft(
                 f"DSV4 DSpark weight load did not populate required key "
                 f"{essential!r}; the checkpoint is not a usable DSpark drafter."
             )
+    confidence_proj = getattr(getattr(model, "confidence_head", None), "proj", None)
+    if (
+        confidence_proj is not None
+        and "confidence_head.proj.weight" not in loaded
+        and not allow_missing_confidence_head
+    ):
+        raise ValueError(
+            "DSV4 DSpark checkpoint declares a confidence head but did not provide "
+            "confidence_head.proj.weight; refusing to keep a randomly initialized "
+            "confidence head."
+        )
+    loaded_expert_slots: dict[str, int] = {}
+    for loaded_key in loaded:
+        if not loaded_key.endswith("]"):
+            continue
+        base, sep, slot = loaded_key.rpartition("[")
+        if sep and slot[:-1].isdigit():
+            loaded_expert_slots[base] = loaded_expert_slots.get(base, 0) + 1
+    missing_model_params = []
+    for name, tensor in model.state_dict().items():
+        if name.startswith(_OPTIONAL_MISSING_PREFIXES):
+            continue
+        if name in loaded:
+            continue
+        if name in loaded_expert_slots:
+            expected_slots = int(tensor.shape[0]) if tensor.ndim else 1
+            if loaded_expert_slots[name] >= expected_slots:
+                continue
+        missing_model_params.append(name)
+    if missing_model_params:
+        details = ", ".join(missing_model_params[:5])
+        raise ValueError(
+            f"DSV4 DSpark weight load did not populate {len(missing_model_params)} "
+            f"model parameter(s); the checkpoint is incomplete. First: {details}"
+        )
 
     # The released DSV4 confidence head is bias-less (no ``.bias`` key); zero the
     # model bias so it matches the checkpoint instead of keeping nn.Linear init.
-    if "confidence_head.proj.bias" not in loaded:
-        confidence_proj = getattr(getattr(model, "confidence_head", None), "proj", None)
+    if (
+        "confidence_head.proj.weight" in loaded
+        and "confidence_head.proj.bias" not in loaded
+    ):
         if (
             confidence_proj is not None
             and getattr(confidence_proj, "bias", None) is not None
@@ -530,9 +814,6 @@ def load_released_draft(
                 confidence_proj.bias.zero_()
 
     if verbose:
-        import logging
-
-        logger = logging.getLogger(__name__)
         logger.info(
             "DSV4 DSpark: loaded %d tensors, %d skipped, %d optional missing, "
             "target_dtype=%s",

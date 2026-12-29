@@ -40,6 +40,21 @@ _MAX_BATCH_HOST_BYTES = 0
 logger = logging.getLogger(__name__)
 
 
+def _update_epoch_read_failures(previous, batch, entries):
+    failures = batch.get("_speco_read_failures", 0)
+    count = previous + failures if batch.get("_speco_failed_samples", 0) else 0
+    if failures:
+        policy = next(
+            entry.tag.get("epoch_feature_recovery", {})
+            for entry in entries
+            if "epoch_context_limit" in entry.tag
+        )
+        maximum = int(policy.get("max_consecutive_failures", 20))
+        if maximum > 0 and count >= maximum:
+            raise RuntimeError("Epoch capture reads exceeded consecutive failure limit")
+    return count
+
+
 def _initialize_worker(
     config, options, attempts, cleanup_after_load=True, max_batch_host_bytes=0
 ):
@@ -61,7 +76,13 @@ def _initialize_worker(
 def _prepare_batch(entries):
     started = time.perf_counter()
     batch = retry_io(
-        partial(_STORE.prepare_batch, entries, pin_memory=False, **_OPTIONS),
+        partial(
+            _STORE.prepare_batch,
+            entries,
+            pin_memory=False,
+            defer_epoch_breaker=True,
+            **_OPTIONS,
+        ),
         name="Reference batch preparation",
         attempts=_ATTEMPTS,
     )
@@ -180,6 +201,7 @@ class ReferenceBatchPrefetchIterator(StandalonePrefetchIterator):
         self._active_result: Any = None
         self.defer_cleanup = defer_cleanup
         self._assignments_done = False
+        self._epoch_read_failures = 0
         # Set defaults before spawn imports torch/numpy in the child. Existing
         # user overrides are preserved; only child torch intra-op is forced to 1.
         for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
@@ -358,6 +380,9 @@ class ReferenceBatchPrefetchIterator(StandalonePrefetchIterator):
                             ) from None
                 else:
                     return
+                self._epoch_read_failures = _update_epoch_read_failures(
+                    self._epoch_read_failures, prepared, assignment.file_entries
+                )
                 received_at = time.monotonic()
                 delivery_times = dict(assignment.delivery_times)
                 submitted_at = delivery_times.pop("_worker_submitted_at")
@@ -423,6 +448,14 @@ class ReferenceBatchPrefetchIterator(StandalonePrefetchIterator):
 
             def shutdown_pool():
                 try:
+                    # No more results will be consumed after the collector stops.
+                    # Fence submissions, then cancel cached AsyncResults before
+                    # terminate(): CPython otherwise asserts if its result handler
+                    # has exited while another batch is still outstanding.
+                    self._pool.close()
+                    cache = getattr(self._pool, "_cache", None)
+                    if cache is not None:
+                        cache.clear()
                     self._pool.terminate()
                     self._pool.join()
                 except BaseException as exc:

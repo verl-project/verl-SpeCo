@@ -34,6 +34,11 @@ CUDA_KEYWORD_CHECK_WHITELIST = [
     # Read-only build/allocator metadata; never moves tensors or synchronizes.
     "verl_speco/trainer/performance_diagnostics.py",
     "verl_speco/backends/dflash_trainer_backend.py",
+    # Pure-torch DFlash mask builders extracted from dflash_trainer_backend;
+    # ``device.type == "cuda"`` only selects the FlexAttention block-mask path
+    # vs. the dense mask (no device API call), same boundary as
+    # verl_speco/models/dflash/flex_attention.py below.
+    "verl_speco/backends/dflash_attention_masks.py",
     "verl_speco/backends/domino_trainer_backend.py",
     "verl_speco/backends/dspark_trainer_backend.py",
     "verl_speco/integration/sglang_patch.py",
