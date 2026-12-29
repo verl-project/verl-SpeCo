@@ -120,7 +120,9 @@ def prepare_blocks(
     )
 
 
-def causal_block_visibility(anchors, keep, context_valid, block_size):
+def causal_block_visibility(
+    anchors, keep, context_valid, block_size, sliding_window=None
+):
     """FlexAttention mask predicate. Its indices can also be broadcast into an SDPA mask."""
     context_length = context_valid.shape[1]
     query_length = anchors.shape[1] * block_size
@@ -135,6 +137,12 @@ def causal_block_visibility(anchors, keep, context_valid, block_size):
         draft_key = key - context_length
         same_block = (draft_key >= 0) & (draft_key // block_size == block)
         causal = same_block & (draft_key <= query)
+        if sliding_window is not None:
+            # Context keys are absolute. Draft indices are relative to this
+            # group of blocks. The current query occupies one window slot.
+            position = anchor + query % block_size
+            prefix = prefix & (key > position - sliding_window)
+            causal = causal & (draft_key > query - sliding_window)
         # Excluded rows get a defined softmax on their own token.
         return (query < query_length) & torch.where(
             keep[batch, block], prefix | causal, draft_key == query

@@ -57,13 +57,26 @@ class DSpineConfig(DFlashConfig):
             raise ValueError("DSpine needs at least two slots and one decoder layer")
         if kwargs.get("is_causal") is False:
             raise ValueError("DSpine does not support is_causal=false")
+        layers = kwargs.get("layer_types") or []
         if kwargs.get("use_sliding_window"):
-            raise ValueError("DSpine does not support use_sliding_window=true")
-        if any(t != "full_attention" for t in (kwargs.get("layer_types") or [])):
-            raise ValueError("DSpine requires full_attention in all layer_types")
-        # DFlash defaults to full attention. Converted checkpoints may retain
-        # a window size even when sliding attention is disabled.
-        kwargs["sliding_window"] = None
+            window = kwargs.get("sliding_window")
+            if type(window) is not int or window < 1:
+                raise ValueError("DSpine sliding_window must be a positive integer")
+            if (
+                kwargs["use_sliding_window"] is not True
+                or kwargs.get("is_causal") is not True
+                or list(layers) != ["sliding_attention"] * depth
+                or kwargs.get("is_hybrid_swa")
+            ):
+                raise ValueError(
+                    "DSpine use_sliding_window requires causal, uniformly "
+                    "sliding_attention layer_types and non-hybrid KV"
+                )
+        else:
+            if any(t != "full_attention" for t in layers):
+                raise ValueError("DSpine requires full_attention in all layer_types")
+            # Converted full-attention checkpoints may retain a disabled size.
+            kwargs["sliding_window"] = None
         if (
             spec.get("draft_block_causal") is not True
             or spec.get("selected_prefix_feature_writes") is not True

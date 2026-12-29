@@ -163,7 +163,8 @@ class DSpineDraftModel(DFlashDraftModel):
 
         For unpacked inputs without an explicit attention mask, pass
         context_valid [batch, context length] to exclude padded context keys.
-        Omitting it treats all context rows as valid.
+        Omitting it treats all context rows as valid. Explicit masks must
+        already include the checkpoint's sliding window, if enabled.
 
         replace_masks maps one-based layer numbers to boolean [batch, blocks].
         Exact IDs can be supplied during training. Without replacement, only
@@ -218,9 +219,12 @@ class DSpineDraftModel(DFlashDraftModel):
                 context = context & context_valid[:, None, :].bool()
             same_block = row[:, None] // size == row[None, :] // size
             draft = same_block & (row[:, None] >= row[None, :])
-            dense_attention_mask = torch.cat(
-                (context, draft.expand(batch, -1, -1)), dim=-1
-            )[:, None]
+            draft = draft.expand(batch, -1, -1)
+            if self.config.sliding_window is not None:
+                left = draft_position_ids[..., None] - self.config.sliding_window
+                context = context & (context_position_ids[:, None, :] > left)
+                draft = draft & (draft_position_ids[:, None, :] > left)
+            dense_attention_mask = torch.cat((context, draft), dim=-1)[:, None]
         features = []
         for i, layer in enumerate(self.layers):
             pre_injection = layer(

@@ -632,6 +632,101 @@ def test_dspine_rejects_unsupported_attention_config(model, field, value):
         DSpineConfig.from_dict(config)
 
 
+def _sliding_draft(model, window=6):
+    config = model.config.to_dict()
+    config.update(
+        use_sliding_window=True,
+        sliding_window=window,
+        is_causal=True,
+        layer_types=["sliding_attention"] * config["num_hidden_layers"],
+    )
+    draft = DSpineDraftModel(DSpineConfig.from_dict(config))
+    draft.load_state_dict(model.state_dict())
+    draft.freeze_embedding()
+    return draft
+
+
+def test_dspine_sliding_checkpoint(model, tmp_path):
+    config = model.config.to_dict()
+    config["dflash_config"]["selected_prefix_feature_layers"] = [1, 2, 3, 4, 5]
+    config.update(
+        block_size=16,
+        num_hidden_layers=5,
+        is_causal=True,
+        layer_types=["sliding_attention"] * 5,
+        use_sliding_window=True,
+        sliding_window=8192,
+    )
+    DSpineConfig.from_dict(config).save_pretrained(tmp_path)
+    restored = DSpineConfig.from_pretrained(tmp_path)
+    assert restored.sliding_window == 8192 and restored.use_sliding_window
+    assert restored.layer_types == ["sliding_attention"] * 5
+
+
+@pytest.mark.parametrize("window", [None, 0, -1, True, 1.5, "8192"])
+def test_dspine_invalid_sliding_window(model, window):
+    with pytest.raises(ValueError, match="sliding_window"):
+        _sliding_draft(model, window)
+
+
+def test_dspine_sliding_direct_forward(model):
+    draft = _sliding_draft(model)
+    # Absolute positions are offset, and one context key is padding.
+    positions = torch.tensor([[10, 11, 12, 13, 12, 13, 14, 15]])
+    keys = torch.arange(2, 13)[None]
+    valid = keys != 8
+    context = torch.randn(1, 11, 12, requires_grad=True)
+    ids = torch.tensor([[2, 23, 23, 23, 8, 23, 23, 23]])
+    expected = torch.zeros(1, 1, 8, 19, dtype=torch.bool)
+    for row, pos in enumerate(positions[0].tolist()):
+        start = row // 4 * 4
+        for key in range(pos - 5, positions[0, start].item()):
+            expected[0, 0, row, key - 2] = key != 8
+        expected[0, 0, row, 11 + start : 12 + row] = True
+    actual = draft(ids, context, positions, keys, context_valid=valid)
+    reference = draft(ids, context, positions, keys, dense_attention_mask=expected)
+    torch.testing.assert_close(actual, reference)
+    coeff = torch.randn_like(actual)
+    grad = torch.autograd.grad((actual * coeff).sum(), context)[0]
+    ref_grad = torch.autograd.grad((reference * coeff).sum(), context)[0]
+    torch.testing.assert_close(grad, ref_grad)
+    assert not grad[:, :3].count_nonzero() and grad[:, 3].count_nonzero()
+
+
+@pytest.mark.parametrize("chunk", [0, 1])
+def test_dspine_sliding_training(model, chunk):
+    draft = _sliding_draft(model)
+    wrapper = _training_wrapper(draft, dspine_anchor_chunk=chunk)
+    ids = torch.arange(12)[None]
+    labels = (ids >= 8).float()
+    attention = torch.ones_like(ids)
+    hidden = torch.randn(1, 12, 24)
+    teacher = torch.randn(1, 12, 12)
+    head = torch.randn(24, 12)
+
+    def step(context):
+        wrapper.zero_grad(set_to_none=True)
+        result = wrapper(
+            ids, ids, labels, attention, context, teacher, head, 2, sample_seed=42
+        )
+        loss = result["total_local_ploss"]
+        loss.backward()
+        return loss.detach(), {
+            name: p.grad.clone()
+            for name, p in wrapper.named_parameters() if p.grad is not None
+        }
+
+    # First anchor 8, window 6. Key 2 is invisible even to the first slot.
+    changed = hidden.clone()
+    changed[:, 2] = -hidden[:, 2]
+    loss, grads = step(hidden)
+    assert loss > 0 and any(g.count_nonzero() for g in grads.values())
+    torch.testing.assert_close(step(changed), (loss, grads))
+    changed[:, 7] = -hidden[:, 7]
+    _, other = step(changed)
+    assert any(not torch.allclose(grads[k], other[k]) for k in grads)
+
+
 def test_dspine_ignores_disabled_window_size(model, tmp_path):
     model.config.use_sliding_window = False
     model.config.sliding_window = 4096
