@@ -6056,7 +6056,9 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         )
         from verl_speco.rollout_feedback_config import resolve_rollout_feedback_config
 
-        feedback = resolve_rollout_feedback_config(self._speco_drafter_training_config())
+        feedback = resolve_rollout_feedback_config(
+            self._speco_drafter_training_config()
+        )
         hidden_layout = self._speco_oldlogprob_hidden_layout(feedback=feedback)
         for batch_idx in range(item_count):
             if batch_idx >= int(collect_mask.numel()) or not bool(
