@@ -1,0 +1,46 @@
+--- a/sglang_dspine/models/qwen4_dspine2.py
++++ b/sglang_dspine/models/qwen4_dspine2.py
+@@ -1842,4 +1842,10 @@
+         )
+
++        if getattr(self, "_speco_capture", False):
++            # Pass 1 uses [slots, batch, K], unlike stochastic sampling output.
++            self._speco_inputs = (
++                anc_tok.clone(), h_raw.clone(), e_in_last.clone(),
++                u_spine.clone(), p1_cand_ids.clone(),
++            )
+         is_stoch = sampling_mode == "stochastic"
+         cand_ids_view = ws.cand_ids_out.view(-1)[: c * B * K_cand].view(c, B, K_cand)
+--- a/sglang_dspine/qwen4/worker.py
++++ b/sglang_dspine/qwen4/worker.py
+@@ -14,4 +14,5 @@
+ import inspect
+ import itertools
++import os
+ import logging
+ from pathlib import Path
+@@ -638,4 +639,16 @@
+
+         decode_cfg = get_exec().graph.cuda_graph_config.decode
++        self._speco_writer = None
++        trace_dir = os.getenv("SPECO_DSPINE2_TRACE")
++        if trace_dir:
++            if decode_cfg.backend != Backend.DISABLED:
++                raise ValueError("DSpine2 trace capture requires disabled CUDA graphs")
++            if tp_rank == 0:
++                from verl_speco.producer.dspine2_trace import TraceWriter
++                self._speco_writer = TraceWriter(
++                    trace_dir, get_spec().speculative_draft_model_path,
++                    get_model().model_path, embed_w_full, head_w_full,
++                )
++                self.draft_model._speco_capture = True
+         max_graph_bs = (
+             max(decode_cfg.bs)
+@@ -1782,4 +1795,7 @@
+                 )
+
++        if self._speco_writer is not None:
++            self._speco_writer.write(self.draft_model._speco_inputs, out_tokens, commit_lens)
++            self.draft_model._speco_inputs = None
+         if verify is not None:
+             verify.commit(

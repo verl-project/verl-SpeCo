@@ -69,6 +69,14 @@ def test_inconsistent_block(draft):
         {"architectures": ["DFlash2DraftModel"]},
         {"dspine2_config": {"num_proposals": 8, "block_size": 8}},
         {"dspine2_config": {"block_size": 8}, "dflash_config": {"block_size": 7}},
+        {"dspine2_config": {"target_layer_ids": [18, 22, 26, 30, 34]}},
+        {"dspine2_config": {"qsa_target_layers": [19, 23, 27, 31, 35]}},
+        {"dspine2_config": {"gdn_layer_map": [None, None, 33, 33, 37]}},
+        {
+            "dspine2_config": {},
+            "dflash_config": {"target_layer_ids": [20, 24, 28, 32, 36]},
+        },
+        {"dspine2_config": {}, "aux_hidden_state": "block_input"},
     ],
 )
 def test_bad_checkpoint(tmp_path, draft, config):
@@ -166,6 +174,9 @@ def test_tencent_reference_layout(monkeypatch):
     target = json.loads((root / "target/config.json").read_text(encoding="utf-8"))[
         "text_config"
     ]
+    from verl_speco.integration.dspine2 import validate_local_pair
+
+    validate_local_pair({"model_path": str(path)}, root / "target")
     assert (spec.hidden_size, spec.vocab_size) == (
         target["hidden_size"],
         target["vocab_size"],
