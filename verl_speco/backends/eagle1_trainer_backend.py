@@ -38,6 +38,7 @@ from verl_speco.backends.eagle3_trainer_backend import (
     Eagle3TrainerBackend,
     _masked_soft_cross_entropy,
 )
+from verl_speco.models.eagle_ttt import eagle_ttt_length
 from verl_speco.models.eagle1 import Eagle1Config, LlamaForCausalLMEagle1
 from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 from verl.utils.device import get_device_id, get_device_name
@@ -71,6 +72,7 @@ class Eagle1TrainerBackend(Eagle3TrainerBackend):
     # Ulysses sequence-parallel loss path yet; base_trainer honours this flag and
     # forces ulysses_sequence_parallel_size = 1 instead of aborting mid-run.
     supports_ulysses_sp = False
+    single_step_prediction = True
 
     # Token logits come from the frozen target head (weight tying), so the draft
     # carries no lm_head of its own to publish.
@@ -107,6 +109,9 @@ class Eagle1TrainerBackend(Eagle3TrainerBackend):
         logger.debug(
             "Initializing EAGLE-1/2 draft with target model_type: %s",
             getattr(self.target_model_config, "model_type", None),
+        )
+        eagle_ttt_length(
+            self.config.rollout.drafter.training.get("ttt_length", 1), single_step=True
         )
         if bool(self.config.rollout.drafter.training.get("use_logits", False)):
             raise ValueError(
@@ -158,6 +163,9 @@ class Eagle1TrainerBackend(Eagle3TrainerBackend):
 
     def compute_loss(self, model, batch, _current_pad_size):
         """SmoothL1 feature regression + soft-CE token distillation (EAGLE-1/2)."""
+        eagle_ttt_length(
+            self.config.rollout.drafter.training.get("ttt_length", 1), single_step=True
+        )
         if getattr(self, "use_ulysses_sp", False):
             raise NotImplementedError(
                 "EAGLE-1/2 drafter training does not support Ulysses sequence parallel yet"
