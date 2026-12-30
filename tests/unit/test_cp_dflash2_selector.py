@@ -14,6 +14,11 @@ from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
 from verl_speco.trainer import context_parallel_loss as cp
 
 
+def test_dflash2_rejects_vat_weighting():
+    with pytest.raises(ValueError, match="DFlash2 does not yet support VAT"):
+        DFlash2TrainingModel(per_position_loss_weight="vat")
+
+
 @pytest.mark.parametrize("coverage", ["normal", "full", "none", "uneven"])
 @pytest.mark.parametrize("empty_rank", ["none", "first", "all"])
 @pytest.mark.parametrize("tiny_weight", [False, True])

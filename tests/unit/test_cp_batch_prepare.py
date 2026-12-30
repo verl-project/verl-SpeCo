@@ -33,6 +33,9 @@ def test_packed_shards_preserve_rows_and_labels(tmp_path, algorithm):
         streaming=True,
         windows=(None, 5),
     )
+    assert shards[0]["_speco_token_counts"] == full["_speco_token_counts"]
+    assert all(not any(s["_speco_token_counts"].values()) for s in shards[1:])
+    assert all(s["_speco_failed_samples"] == 0 for s in shards[1:])
     actual = torch.cat([s["preselected_anchor_positions"] for s in shards], dim=1)
     active = torch.cat([s["preselected_anchor_keep_mask"] for s in shards], dim=1)
     # The documents occupy [0,11) and [12,29). Their first tokens are masked.

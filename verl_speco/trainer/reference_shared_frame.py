@@ -471,6 +471,11 @@ def serve_node_batches(
     ):
         listener.bind(_node_address(identity, owner))
         listener.listen(max(1, len(remaining)))
+        if cp and callable(prepare):
+            try:
+                groups = prepare()
+            except Exception as exc:
+                failure = exc
         while remaining:
             try:
                 wait(listener, deadline, remaining)

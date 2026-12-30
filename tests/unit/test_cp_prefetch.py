@@ -18,7 +18,7 @@ from verl_speco.transport.drafter_sample_protocol import SampleMetadata, make_sa
 def _run_rank(rank, port, results, commands):
     with gloo_process_group(rank, f"tcp://127.0.0.1:{port}", timeout=45):
         store = ReferenceFeatureStore(
-            {"run_id": "run", "reference_lifetime": "persistent"}
+            {"run_id": "run", "reference_lifetime": "temporary", "io_timeout_seconds": 0.2}
         )
         queue = Queue()
         for command in commands:
@@ -59,6 +59,8 @@ def _run_rank(rank, port, results, commands):
                             data["context_indices"].flatten().tolist(),
                             data["hidden_states"][0, :, 0].tolist(),
                             data["global_anchor_positions"].tolist(),
+                            data["_speco_token_counts"],
+                            data["_speco_failed_samples"],
                         )
                     )
                 results.put((rank, source._pool is not None, rows))
@@ -95,3 +97,65 @@ def test_cp_prefetch_consumes_dispatch_order(tmp_path):
         assert a[3] == b[3]
         pairs = sorted(zip(a[1] + b[1], a[2] + b[2], strict=True))
         assert pairs == [(i, i * 6) for i in range(8 + 2 * ordinal)]
+
+
+@pytest.mark.skipif(not hasattr(os, "memfd_create"), reason="Linux shared memory")
+def test_cp_prefetch_recovers_failed_sample_on_both_ranks(tmp_path):
+    import fcntl
+    tags = []
+    for index in range(2):
+        tag, _ = _sample(tmp_path, _contract(), index=index, length=8)
+        tag["epoch_context_limit"] = 32
+        tag["epoch_feature_recovery"] = {"retries": 0, "max_consecutive_failures": 3}
+        tags.append(tag)
+    from pathlib import Path
+
+    lock_path = Path(f'{tags[1]["hidden_states_path"]}.lock')
+    keys = [make_sample_key(SampleMetadata.from_dict(tag)) for tag in tags]
+    commands = [{
+        "kind": "batch", "plan_id": 0, "receipt_token": "partial-failure",
+        "global_keys": keys, "global_sequence_nos": [0, 1],
+        "assignments": [[{"key": key, "tag": tag} for key, tag in zip(keys, tags, strict=True)]],
+        "epoch_progress": {"epoch": 1}, "rank_local_batch": [0],
+    }]
+    with lock_path.open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        owner, peer = collect_gloo_workers(
+            _run_rank, lambda rank, port, results: (rank, port, results, commands)
+        )
+    assert owner[2][0][4]["samples"] == 1
+    assert owner[2][0][5] == 1
+    assert not any(peer[2][0][4].values())
+    assert peer[2][0][5] == 0
+
+
+@pytest.mark.skipif(not hasattr(os, "memfd_create"), reason="Linux shared memory")
+def test_cp_prepare_error_notifies_peer_without_timeout():
+    import threading
+    import uuid
+    from verl_speco.trainer.reference_shared_frame import receive_node_batch, serve_node_batches
+
+    binding = {"run_id": "cp-error", "generation": 0, "batch_id": 0, "rank": 0,
+               "receipt_token": uuid.uuid4().hex}
+    errors = []
+
+    def prepare():
+        raise FileNotFoundError("missing capture")
+
+    def owner():
+        try:
+            serve_node_batches({0: True, 1: True}, binding=binding, prepare=prepare,
+                               max_bytes=4096, timeout=5, cp=True)
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=owner)
+    thread.start()
+    try:
+        with pytest.raises(RuntimeError, match="owner could not prepare"):
+            receive_node_batch(binding={**binding, "rank": 1}, owner_rank=0,
+                               max_bytes=4096, timeout=5, cp=True)
+    finally:
+        thread.join(timeout=6)
+    assert not thread.is_alive()
+    assert len(errors) == 1 and isinstance(errors[0], FileNotFoundError)

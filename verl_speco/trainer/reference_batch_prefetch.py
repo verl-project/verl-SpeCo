@@ -109,22 +109,29 @@ def _prepare_cp_group(entries, options, binding, timeout, max_bytes):
     from verl_speco.trainer.standalone_batch_prepare import prepare_cp_batches
 
     started = time.perf_counter()
-    shards = prepare_cp_batches(
-        [entry.tag for entry in entries],
-        _STORE.reference_contract(entries),
-        hidden_states_store=_STORE.hidden_states_store,
-        read_timeout=float(_STORE.config.get("io_timeout_seconds", 30)),
-        **_OPTIONS,
-        **options,
-    )
     owner = binding["rank"]
-    groups = {owner + i: shard for i, shard in enumerate(shards)}
-    if max_bytes and any(_prepared_host_bytes(shard) > max_bytes for shard in shards):
-        raise ValueError("CP shard exceeds consumer_prefetch_batch_bytes")
+    groups = {owner + i: True for i in range(options["size"])}
+
+    def prepare():
+        shards = prepare_cp_batches(
+            [entry.tag for entry in entries],
+            _STORE.reference_contract(entries),
+            hidden_states_store=_STORE.hidden_states_store,
+            read_timeout=float(_STORE.config.get("io_timeout_seconds", 30)),
+            defer_epoch_breaker=True,
+            **_OPTIONS,
+            **options,
+        )
+        if max_bytes and any(
+            _prepared_host_bytes(shard) > max_bytes for shard in shards
+        ):
+            raise ValueError("CP shard exceeds consumer_prefetch_batch_bytes")
+        return {owner + i: shard for i, shard in enumerate(shards)}
+
     batch, _ = serve_node_batches(
         groups,
         binding=binding,
-        prepare=None,
+        prepare=prepare,
         max_bytes=max_bytes or 2**63 - 1,
         timeout=timeout,
         cp=True,
@@ -452,9 +459,10 @@ class ReferenceBatchPrefetchIterator(StandalonePrefetchIterator):
                             ) from None
                 else:
                     return
-                self._epoch_read_failures = _update_epoch_read_failures(
-                    self._epoch_read_failures, prepared, assignment.file_entries
-                )
+                if assignment.file_entries:
+                    self._epoch_read_failures = _update_epoch_read_failures(
+                        self._epoch_read_failures, prepared, assignment.file_entries
+                    )
                 received_at = time.monotonic()
                 delivery_times = dict(assignment.delivery_times)
                 submitted_at = delivery_times.pop("_worker_submitted_at")

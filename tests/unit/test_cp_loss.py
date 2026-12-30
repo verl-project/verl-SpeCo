@@ -19,6 +19,7 @@ from verl_speco.trainer import context_parallel_loss as cp
         ("per_position_loss_weight", "vat"),
         ("opd_objective", object()),
         ("vat_objective", object()),
+        ("response_window_sampling", True),
     ],
 )
 def test_unsupported_cp_loss_modes_are_rejected(field, value):

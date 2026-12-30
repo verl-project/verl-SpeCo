@@ -182,6 +182,11 @@ def prepare_cp_batches(
             preselected_anchor_keep_mask=active,
             block_start=start,
         )
+        if shards:
+            shard["_speco_token_counts"] = {
+                key: 0 for key in batch["_speco_token_counts"]
+            }
+            shard["_speco_failed_samples"] = 0
         if target is not None:
             labels = owned.unsqueeze(-1) + torch.arange(block_size) + shift
             shard["aligned_target_hidden"] = gather_aligned_target_hidden(

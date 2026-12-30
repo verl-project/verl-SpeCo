@@ -21,6 +21,8 @@ def validate_cp_loss_model(model):
         raise ValueError("CP does not yet support OPD")
     if getattr(model, "vat_objective", None) is not None:
         raise ValueError("CP does not yet support VAT")
+    if getattr(model, "response_window_sampling", False):
+        raise ValueError("CP does not yet support response window sampling")
 
 
 def cp_loss_sum(sums, denominators, coefficients, group, *, totals=None):

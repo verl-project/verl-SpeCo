@@ -53,6 +53,8 @@ class DFlash2TrainingModel(DFlashTrainingModel):
     _auxiliary_on_empty = True
 
     def __init__(self, *args, selector_loss_weight: float = 1.0, **kwargs):
+        if str(kwargs.get("per_position_loss_weight", "")).strip().lower() == "vat":
+            raise ValueError("DFlash2 does not yet support VAT loss weighting")
         super().__init__(*args, **kwargs)
         self.selector_loss_weight = float(selector_loss_weight)
         if self.loss_mode != "full_vocab":
