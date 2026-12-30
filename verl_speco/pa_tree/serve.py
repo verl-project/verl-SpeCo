@@ -10,6 +10,8 @@ from pathlib import Path
 
 from .config import TreeOptions
 
+TEMPERATURE = {"dflash2": 1.353506, "dspine": 1.490752}
+
 ENV = "SPECO_PA_TREE"
 EXTENSION = "verl_speco.pa_tree.worker.PATreeWorker"
 KINDS = {
@@ -19,68 +21,51 @@ KINDS = {
 }
 
 
+def method(kind):
+    return "dspark" if kind == "dspark" else "dflash"
+
+
 def command(argv):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--model", required=True)
-    parser.add_argument("--draft-model", required=True)
-    parser.add_argument("--backbone", choices=KINDS, required=True)
+    add = parser.add_argument
+    add("--model", required=True)
+    add("--draft-model", required=True)
+    add("--backbone", choices=KINDS, required=True)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--pa-tree-model", type=Path)
-    mode.add_argument(
-        "--collect-dir",
-        type=Path,
-        help="Collect training traces in eager mode without a calibration bundle",
-    )
-    parser.add_argument(
-        "--enforce-eager",
-        action="store_true",
-        help="Use CPU tensor scoring without ACL graphs",
-    )
-    parser.add_argument(
-        "--check-graphs",
-        action="store_true",
-        help="Require both decode graphs and report their first replay",
-    )
-    parser.add_argument("--draft-temperature", type=float)
-    parser.add_argument(
-        "--other-mass",
-        type=float,
-        help="Use a fixed probability outside Top-K instead of other.npy (ablation only)",
-    )
-    parser.add_argument("--stop-ids", type=int, nargs="+")
+    mode.add_argument("--collect-dir", type=Path, help="Collect traces in eager mode")
+    add("--enforce-eager", action="store_true", help="Use CPU scoring")
+    add("--check-graphs", action="store_true", help="Check capture and replay")
+    add("--draft-temperature", type=float)
+    add("--other-mass", type=float, help="Override probability outside Top-K")
+    add("--stop-ids", type=int, nargs="+")
     TreeOptions.add_args(parser)
     args, extra = parser.parse_known_args(argv)
+    path = (args.collect_dir or args.pa_tree_model).resolve()
+    meta = {}
     if args.collect_dir:
         args.enforce_eager = True
         if args.other_mass is not None:
             parser.error("Collection does not use --other-mass")
+    elif (path / "metadata.json").is_file():
+        meta = json.loads((path / "metadata.json").read_text(encoding="utf8"))
+        if meta.get("kind") != args.backbone:
+            parser.error("Calibration bundle was fitted for a different backbone")
     if args.check_graphs and args.enforce_eager:
-        parser.error("--check-graphs conflicts with --enforce-eager")
-    meta_file = args.pa_tree_model / "metadata.json" if args.pa_tree_model else None
-    meta = (
-        json.loads(meta_file.read_text(encoding="utf8"))
-        if meta_file and meta_file.exists()
-        else {}
-    )
-    if meta and meta["kind"] != args.backbone:
-        parser.error("Calibration bundle was fitted for a different backbone")
+        parser.error("--check-graphs requires graph mode")
     opts = TreeOptions.parse(parser, args, meta)
-    tau = (
-        args.draft_temperature
-        if args.draft_temperature is not None
-        else meta.get("tau")
-    )
+    tau = args.draft_temperature
     if tau is None:
-        tau = {"dflash2": 1.353506, "dspine": 1.490752}.get(args.backbone)
+        tau = meta.get("tau")
+    if tau is None:
+        tau = TEMPERATURE.get(args.backbone)
     if tau is None or not 0 < tau < float("inf"):
         parser.error("provide a positive --draft-temperature (required for DSpark)")
     if args.collect_dir:
-        path = args.collect_dir.resolve()
         path.mkdir(parents=True, exist_ok=True)
     else:
         from .head import load_weights
 
-        path = args.pa_tree_model.resolve(strict=True)
         load_weights(path, args.other_mass, opts.draft_steps)
     cfg = {
         "options": vars(opts),
@@ -94,46 +79,28 @@ def command(argv):
         "other_mass": args.other_mass,
     }
     spec = {
-        "method": "dspark" if args.backbone == "dspark" else "dflash",
+        "method": method(args.backbone),
         "model": args.draft_model,
         "num_speculative_tokens": opts.draft_steps,
         "enforce_eager": args.enforce_eager,
         "use_local_argmax_reduction": False,
     }
-    cmd = [
-        sys.executable,
-        "-m",
-        "vllm.entrypoints.openai.api_server",
-        "--model",
-        args.model,
-        "--dtype",
-        "bfloat16",
-        *(
-            ["--enforce-eager"]
-            if args.enforce_eager
-            else [
-                "--compilation-config",
-                json.dumps({"cudagraph_mode": "FULL_DECODE_ONLY"}),
-            ]
-        ),
-        "--no-enable-prefix-caching",
-        "--no-async-scheduling",
-        "--generation-config",
-        "vllm",
-        "--worker-extension-cls",
-        EXTENSION,
-        "--speculative-config",
-        json.dumps(spec),
-        "--additional-config",
-        json.dumps({"tree_spec_config": {"budget": opts.tree_budget}}),
-    ]
-    fixed = {k for k in cmd if k.startswith("--")} | {
-        "--enable-prefix-caching",
-        "--async-scheduling",
-        "--config",
-        "-cc",
-        "--compilation-config",
-    }
+    tree = {"tree_spec_config": {"budget": opts.tree_budget}}
+    cmd = [sys.executable, "-m", "vllm.entrypoints.openai.api_server"]
+    cmd.extend(
+        ["--model", args.model, "--dtype", "bfloat16", "--generation-config", "vllm"]
+    )
+    cmd.extend(["--no-enable-prefix-caching", "--no-async-scheduling"])
+    cmd.extend(["--worker-extension-cls", EXTENSION])
+    cmd.extend(["--speculative-config", json.dumps(spec)])
+    cmd.extend(["--additional-config", json.dumps(tree)])
+    if args.enforce_eager:
+        cmd.append("--enforce-eager")
+    else:
+        cmd.extend(["--compilation-config", '{"cudagraph_mode":"FULL_DECODE_ONLY"}'])
+    fixed = {k for k in cmd if k.startswith("--")}
+    fixed.update({"--enable-prefix-caching", "--async-scheduling", "--config"})
+    fixed.update({"--enforce-eager", "-cc", "--compilation-config"})
     for arg in extra:
         key = arg.split("=")[0].replace("_", "-")
         if key.split(".")[0] in fixed:
@@ -161,33 +128,26 @@ def validate(tree, config, kind):
     spec = config.speculative_config
     target = config.model_config
     parallel = config.parallel_config
-    if (
-        spec is None
-        or spec.speculator_config.speculator_class.split(".")[-1] != KINDS[kind]
-        or spec.method != ("dspark" if kind == "dspark" else "dflash")
-    ):
-        raise ValueError(
-            f"Expected a {kind} checkpoint with its native MRV2 speculator"
-        )
+    native = getattr(spec, "speculator_config", None)
+    name = (getattr(native, "speculator_class", None) or "").split(".")[-1]
+    if name != KINDS[kind] or spec.method != method(kind):
+        raise ValueError(f"Expected a native {kind} MRV2 draft checkpoint")
+    budget = getattr(tree, "budget", None) or 0
     if (
         "Qwen3_5ForConditionalGeneration" not in target.architectures
         or target.dtype != torch.bfloat16
         or bool(target.enforce_eager) != bool(spec.enforce_eager)
         or config.scheduler_config.async_scheduling
     ):
-        raise ValueError(
-            "PA-Tree requires a BF16 Qwen3.x hybrid target and matching synchronous execution modes"
-        )
+        raise ValueError("Expected BF16 Qwen3.5 with synchronous, matching modes")
     if (
-        not 2 <= spec.num_speculative_tokens <= tree.budget <= 128
+        not 2 <= spec.num_speculative_tokens <= budget <= 128
         or spec.enable_adaptive_verification
         or spec.uses_dynamic_speculative_decoding()
         or spec.prefill_context_kv_only
         or spec.use_local_argmax_reduction
     ):
-        raise ValueError(
-            "PA-Tree requires fixed draft steps <= tree budget <= 128 and global logits"
-        )
+        raise ValueError("Require global logits and fixed steps <= budget <= 128")
     if (
         parallel.pipeline_parallel_size != 1
         or parallel.prefill_context_parallel_size != 1
@@ -203,7 +163,7 @@ def validate(tree, config, kind):
     ).get("block_size")
     if kind == "dspark":
         block = block or getattr(hf, "dspark_block_size", None)
-    width = spec.speculator_config.num_query_tokens
+    width = native.num_query_tokens
     if block and int(block) < width:
         raise ValueError(
             f"Draft checkpoint block size {block} is smaller than query width {width}"

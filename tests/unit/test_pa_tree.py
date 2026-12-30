@@ -100,8 +100,13 @@ def test_launch(bundle, kind):
     validate(NS(budget=15), config, kind)
     with pytest.raises(ValueError):
         validate(NS(budget=6), config, kind)
-    with pytest.raises(SystemExit):
-        command(args + ["--speculative-config.method", "ngram"])
+    for override in (
+        "--speculative-config.method=ngram",
+        "--enforce_eager",
+        "-cc.mode=NONE",
+    ):
+        with pytest.raises(SystemExit):
+            command(args + [override])
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -210,6 +215,7 @@ def test_worker_hook(monkeypatch, bundle):
         json.dumps(
             {
                 "kind": "dspark",
+                "options": {},
                 "tau": 1.2,
                 "checkpoint": str(bundle),
                 "stops": None,
@@ -219,6 +225,7 @@ def test_worker_hook(monkeypatch, bundle):
     )
     cfg = NS(
         parallel_config=NS(worker_extension_cls=""),
+        speculative_config=NS(num_speculative_tokens=7),
         model_config=NS(
             enforce_eager=True,
             get_vocab_size=lambda: 256,
@@ -233,6 +240,9 @@ def test_worker_hook(monkeypatch, bundle):
     assert isinstance(draft, worker.TreeDraft) and isinstance(draft, Native)
     assert draft.spec_tree_parents.shape == (3, 8)
     assert draft.pa_stops == [10]
+    cfg.speculative_config.num_speculative_tokens = 6
+    with pytest.raises(ValueError, match="draft depth"):
+        runner.init_speculator(cfg, "cpu", NS())
 
 
 @pytest.mark.parametrize("size", [64, 192])
@@ -363,3 +373,41 @@ def test_budget_and_overrides(bundle):
     ):
         with pytest.raises(SystemExit):
             command(args + invalid)
+
+
+def test_propose_compaction(monkeypatch):
+    pytest.importorskip("torch")
+    from verl_speco.pa_tree.worker import TreeDraft
+
+    calls = []
+    name = "vllm_ascend.worker.v2.spec_decode.tree_utils.commit"
+    monkeypatch.setitem(
+        sys.modules, name, NS(compact_draft_inputs=lambda *a: calls.append(a))
+    )
+
+    class Native:
+        def propose(self, batch, *args, **kwargs):
+            calls.append("forward")
+            return batch
+
+    class Draft(TreeDraft, Native):
+        def _finish(self, n, requests):
+            calls.append((n, requests))
+
+    draft = Draft()
+    draft.model_state = NS(tree=NS(path="path"))
+    b = NS(num_reqs=2, idx_mapping="mapping")
+    kw = {
+        "attn_metadata": None,
+        "slot_mappings": None,
+        "last_hidden_states": "h",
+        "aux_hidden_states": "aux",
+    }
+    assert draft.propose(b, None, None, "h", "aux") is b
+    draft.propose(b, **kw)
+    assert calls == [(b, "path", "h", "aux"), "forward", (2, "mapping")] * 2
+    calls.clear()
+    draft.propose(b, dummy_run=True, **kw)
+    draft.model_state.tree.path = None
+    draft.propose(b, num_speculative_tokens=0, **kw)
+    assert calls == ["forward", "forward"]
