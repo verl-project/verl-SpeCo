@@ -618,9 +618,6 @@ def _standalone_recipe(
         from verl_speco.backends.dspine_objective import teacher_schedule_steps
 
         selected["dspine_schedule_steps"] = teacher_schedule_steps(training_cfg)
-        # Legacy recipes may explicitly request the default full draft.
-        if selected.get("dspine_bridge_only") is False:
-            selected.pop("dspine_bridge_only")
         # Explicit zero retains the pre-chunk recipe. Distinguish automatic
         # NPU grouping from an explicit request to disable it on resume.
         selected.setdefault("dspine_anchor_chunk", None)
@@ -862,7 +859,6 @@ def _validate_resume_training_plan(metadata, training_plan: dict[str, Any]) -> N
     # Validate the saved step format before activation, when the actual step is unknown.
     int(metadata.get("optimizer_step", -1))
     saved_plan = normalize_standalone_training_plan(metadata.get("training_plan"))
-    training_plan = normalize_standalone_training_plan(training_plan)
     if (
         isinstance(saved_plan, dict)
         and "tail_policy" not in saved_plan

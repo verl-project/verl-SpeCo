@@ -452,7 +452,7 @@ def drafter_speculative_algorithm(config: Any) -> str:
             ("actor_rollout_ref", "rollout", "drafter", "speculative_algorithm"),
             None,
         )
-    return str(value or "").upper()
+    return str(value or "").strip().upper()
 
 
 def _worker_uses_dspine(worker: Any) -> bool:
@@ -1881,30 +1881,16 @@ class DraftWeightPublishMixin:
         backend = rollout_backend_name(getattr(self, "config", None))
         rollout = getattr(self, "rollout", None)
         if backend == "vllm":
-            if _worker_uses_dspine(self):
-                # The worker may only see actor_rollout_ref, without the root
-                # speco.runtime settings. A generic native session cannot
-                # acknowledge a DSpine revision or refresh its serial tables.
-                from verl_speco.integration.vllm_runtime import (
-                    attach_update_draft_weights_to_rollout,
-                    speco_vllm_update_draft_weights,
-                )
-
-                attach_update_draft_weights_to_rollout(rollout)
-                updater = getattr(rollout, "update_draft_weights", None)
-                if (
-                    getattr(updater, "__func__", None)
-                    is not speco_vllm_update_draft_weights
-                ):
-                    raise RuntimeError(
-                        "DSpine requires the SpeCo compatibility updater"
-                    )
-                return
             from verl_speco.integration.native_draft_update import (
                 attach_draft_weight_updater,
             )
 
-            attach_draft_weight_updater(getattr(self, "config", None), rollout)
+            # Native sessions cannot refresh DSpine serial tables or confirm a revision.
+            attach_draft_weight_updater(
+                getattr(self, "config", None),
+                rollout,
+                require_compat=_worker_uses_dspine(self),
+            )
             return
 
         from verl_speco.integration.sglang_runtime import (

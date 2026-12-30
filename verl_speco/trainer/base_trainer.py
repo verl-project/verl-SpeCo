@@ -1017,11 +1017,6 @@ class DrafterBaseTrainer:
         self.use_native_dp_sp = (
             self.training_group_world_size > 1 and self.dp_group_world_size > 1
         )
-        # The mesh is chosen before build_model() initializes the actor snapshot.
-        self._online_dspine = (
-            getattr(self.backend, "model_type", None) == "dspine"
-            and training_cfg.get("mode") == "online"
-        )
         self._fsdp_mesh_reuses_default_group = False
         self.fsdp_device_mesh = self._resolve_drafter_fsdp_device_mesh()
 
@@ -1049,7 +1044,7 @@ class DrafterBaseTrainer:
 
     def _use_flattened_drafter_fsdp_mesh(self) -> bool:
         # All ranks that share a shard group must participate in checkpointing.
-        return getattr(self, "_online_dspine", False) or (
+        return getattr(self.backend, "requires_actor_snapshot", False) or (
             device_name == "npu"
             and self._drafter_strategy() == "veomni"
             and getattr(self.backend, "model_type", None) == "dspark"
@@ -1350,67 +1345,10 @@ class DrafterBaseTrainer:
             mesh_dim_names=("dp", "sp"),
         )
 
-    @staticmethod
-    def _check_dspine_full_draft(draft) -> None:
-        """Reject a frozen decoder or trainable target embedding before sharding."""
-        if draft.embed_tokens.weight.requires_grad:
-            raise RuntimeError("DSpine target embedding must remain frozen")
-        trainable = 0
-        for name, parameter in draft.named_parameters():
-            if parameter is draft.embed_tokens.weight:
-                continue
-            if not parameter.requires_grad:
-                raise RuntimeError(f"Unexpected frozen DSpine draft parameter: {name}")
-            trainable += parameter.numel()
-        logger.info(
-            "DSPINE_FULL_DRAFT_OK trainable=%s decoder_layers=%s",
-            trainable,
-            len(draft.layers),
-        )
-
-    def _check_dspine_shards(self, model) -> None:
-        """Verify FSDP2 placement before allocating the optimizer state."""
-        shard_size = self.fsdp_device_mesh.size()
-        total = local = 0
-        for name, parameter in model.named_parameters():
-            if not parameter.requires_grad:
-                continue
-            placements: tuple[Any, ...] = getattr(parameter, "placements", ())
-            if (
-                len(placements) != 1
-                or not placements[0].is_shard()
-                or parameter.device_mesh != self.fsdp_device_mesh
-            ):
-                raise RuntimeError(f"Expected full DSpine FSDP2 sharding for {name}")
-            total += parameter.numel()
-            local += parameter.to_local().numel()
-        if not local or (shard_size > 1 and local >= total):
-            raise RuntimeError(f"Invalid DSpine trainable shard {local}/{total}")
-        logger.info(
-            "DSPINE_FSDP_OK shard_size=%s rank=%s local_trainable=%s global_trainable=%s",
-            shard_size,
-            dist.get_rank(),
-            local,
-            total,
-        )
-
     def _resolve_drafter_fsdp_device_mesh(self):
         mesh = self.training_device_mesh
-        if getattr(self, "_online_dspine", False):
-            # HSDP on (dp, 1) would shard over the singleton SP dimension.
-            # Use the existing DP group for FSDP2 and leave sample routing
-            # and metric reduction on the original two-dimensional mesh.
-            if (
-                self._drafter_strategy() != "fsdp2"
-                or mesh is None
-                or mesh.mesh_dim_names != ("dp", "sp")
-                or mesh.mesh.tolist()
-                != [[rank] for rank in range(dist.get_world_size())]
-            ):
-                raise ValueError(
-                    "Online DSpine requires FSDP2 and TP1 replicas in rank order"
-                )
-            return mesh["dp"]
+        if getattr(self.backend, "requires_actor_snapshot", False):
+            return self.backend.shard_mesh(mesh, self._drafter_strategy())
         if mesh is None:
             return None
         if self._use_flattened_drafter_fsdp_mesh():
@@ -1942,11 +1880,14 @@ class DrafterBaseTrainer:
 
     def _accumulate_training_diagnostics(
         self, keys: list[str], values: list[float]
-    ) -> None:
+    ) -> dict[str, Any]:
         for key, value in zip(keys, values, strict=True):
             self._training_metric_sums[key] = self._training_metric_sums.get(
                 key, 0.0
             ) + float(value)
+        self._training_metric_steps += 1
+        self._last_step_metrics = self._summarize_step_metrics(keys, values)
+        return self._last_step_metrics
 
     def _summarize_step_metrics(
         self, keys: list[str], values: list[float]
@@ -2017,14 +1958,12 @@ class DrafterBaseTrainer:
         self._last_step_metrics = {}
         if not isinstance(loss_dict.get("diagnostics"), dict):
             return {}
-        self._training_metric_steps += 1
         keys, values = self._pack_training_diagnostics(loss_dict)
         if values is None:
+            self._training_metric_steps += 1
             return {}
         reduced = self._reduce_training_metric(values).cpu().tolist()
-        self._accumulate_training_diagnostics(keys, reduced)
-        self._last_step_metrics = self._summarize_step_metrics(keys, reduced)
-        return self._last_step_metrics
+        return self._accumulate_training_diagnostics(keys, reduced)
 
     def _reduce_standalone_step_statistics(
         self,
@@ -2070,11 +2009,7 @@ class DrafterBaseTrainer:
             if pending_diagnostics is not None:
                 pending_diagnostics.update(zip(keys, diagnostic_values, strict=True))
             else:
-                self._training_metric_steps += 1
                 self._accumulate_training_diagnostics(keys, diagnostic_values)
-                self._last_step_metrics = self._summarize_step_metrics(
-                    keys, diagnostic_values
-                )
         if check_grad_graph:
             self._standalone_missing_grad_graph = bool(reduced[3].item())
         return reduced[0], reduced[1], reduced[2], world_size
@@ -2253,8 +2188,8 @@ class DrafterBaseTrainer:
             if use_skip_loading:
                 delattr(self.backend, "_skip_weight_loading")
 
-        if getattr(self, "_online_dspine", False):
-            self._check_dspine_full_draft(raw_model.draft_model)
+        if getattr(self.backend, "requires_actor_snapshot", False):
+            self.backend.check_full_draft(raw_model.draft_model)
 
         # FSDP2 loads the full state through fsdp2_load_full_state_dict(), which
         # places only rank 0 on the accelerator during the broadcast. Moving the
@@ -2333,8 +2268,8 @@ class DrafterBaseTrainer:
                     raw_model, full_state, self.fsdp_device_mesh, None
                 )
                 del full_state
-                if getattr(self, "_online_dspine", False):
-                    self._check_dspine_shards(raw_model)
+                if getattr(self.backend, "requires_actor_snapshot", False):
+                    self.backend.check_shards(raw_model, self.fsdp_device_mesh)
             self.model = raw_model
         elif (
             self.training_process_group is not None
@@ -2438,9 +2373,6 @@ class DrafterBaseTrainer:
         )
         with open_dict(drafter_train_config):
             drafter_train_config["_resume_optimizer_steps"] = resume_optimizer_steps
-            if getattr(self, "_online_dspine", False):
-                # Avoid a full set of extra AdamW intermediates on every shard.
-                drafter_train_config["_adamw_foreach"] = False
 
         rebuild_scheduler = self._rebuild_lr_scheduler_on_resume
         self.optimizer = self.backend.setup_optimizer(self.model, drafter_train_config)
@@ -3970,38 +3902,20 @@ class DrafterBaseTrainer:
             return {"accepted": False, "applied": False, "reason": "missing_weight"}
 
         versioned_rollout = getattr(self, "_rollout_versioned_heads", False)
-        if getattr(getattr(self, "backend", None), "model_type", None) == "dspine":
-            if versioned_rollout or getattr(self, "_bubble_time_enabled", False):
-                raise ValueError("DSpine requires synchronous old-logprob capture")
-            target_head = self._target_lm_head_module()
-            if (
-                type(global_step) is not int
-                or global_step < 0
-                or row_indices is not None
-                or weight.ndim != 2
-                or not weight.is_floating_point()
-                or (
-                    target_head is not None and weight.shape != target_head.weight.shape
-                )
-                or not isinstance(input_embedding, torch.Tensor)
-                or not input_embedding.is_floating_point()
-                or input_embedding.shape != weight.shape
-                or (
-                    source_vocab_size is not None
-                    and (
-                        type(source_vocab_size) is not int
-                        or source_vocab_size != weight.size(0)
-                    )
-                )
-            ):
-                raise ValueError(
-                    "DSpine requires matching full actor input embedding and LM head snapshots"
-                )
+        if getattr(getattr(self, "backend", None), "requires_actor_snapshot", False):
+            self._pending_dspine_input_embedding = self.backend.stage_embedding(
+                weight,
+                input_embedding,
+                target_head=self._target_lm_head_module(),
+                global_step=global_step,
+                row_indices=row_indices,
+                source_vocab_size=source_vocab_size,
+                synchronous=not (
+                    versioned_rollout or getattr(self, "_bubble_time_enabled", False)
+                ),
+            )
             # Invalidate the old pair until the new head has actually been applied.
             self.backend.actor_input_embedding = None
-            self._pending_dspine_input_embedding = (
-                input_embedding.detach().cpu().contiguous()
-            )
         if versioned_rollout and global_step is not None:
             existing = self._target_lm_head_snapshots.get(int(global_step))
             if (
@@ -4889,7 +4803,7 @@ class DrafterBaseTrainer:
                 self._target_lm_head_weight_step,
                 probe_norms,
             )
-        if getattr(self.backend, "model_type", None) == "dspine":
+        if getattr(self.backend, "requires_actor_snapshot", False):
             self.backend.actor_input_embedding = self._pending_dspine_input_embedding
             self._pending_dspine_input_embedding = None
         self._applied_target_lm_head_weight_step = self._target_lm_head_weight_step
@@ -5652,11 +5566,9 @@ class DrafterBaseTrainer:
                     else None
                 ),
             }
-            if getattr(getattr(self, "backend", None), "model_type", None) == "dspine":
-                data_item["last_hidden_state_norm"] = batch.get(
-                    "last_hidden_state_norm"
-                )
-                data_item["target_layer_ids"] = batch.get("target_layer_ids")
+            for key in ("last_hidden_state_norm", "target_layer_ids"):
+                if key in batch:
+                    data_item[key] = batch[key]
             if data_item[TRACE_KEY] is not None:
                 from verl_speco.integration.verify_trace import align_trace_to_prompt
 
@@ -6037,16 +5949,12 @@ class DrafterBaseTrainer:
                 batch[target_key], target_key, clip_value
             )
             batch[target_key] = target_tensor
+            mask_invalid_labels = getattr(self.backend, "mask_invalid_labels", None)
             if (
                 target_key == "target_last_hidden_states"
-                and getattr(self.backend, "model_type", None) == "dspine"
+                and mask_invalid_labels is not None
             ):
-                # Hidden row p supervises label p+1, including the trailing label.
-                mask_key = "label_mask" if "label_mask" in batch else "loss_mask"
-                mask = batch[mask_key].clone()
-                rows = min(bad_target_rows.size(1), mask.size(1) - 1)
-                mask[:, 1 : rows + 1].masked_fill_(bad_target_rows[:, :rows], 0.0)
-                batch[mask_key] = mask
+                mask_invalid_labels(batch, bad_target_rows)
                 continue
             if logger.isEnabledFor(logging.DEBUG):
                 masked_tokens = int(
@@ -9085,7 +8993,7 @@ class DrafterBaseTrainer:
                     min_sample_step=min_sample_step, max_sample_step=max_sample_step
                 )
             except Exception:
-                if getattr(self, "_online_dspine", False):
+                if getattr(self.backend, "requires_actor_snapshot", False):
                     # Peers are about to vote on readiness. A failed capture
                     # must join that vote before propagating the local error.
                     self._sync_batch_readiness(False)
@@ -9179,29 +9087,17 @@ class DrafterBaseTrainer:
         return torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
 
     def _validate_dspine_snapshot(self, batch, step: int) -> None:
-        """Fail all FSDP ranks before forward if a capture or actor version differs."""
-        captures = batch.get("_speco_dspine_capture_steps")
-        applied = self._applied_target_lm_head_weight_step
-        valid = (
-            applied == step
-            and captures
-            and all(version == applied for version in captures)
-            and self.backend.actor_input_embedding is not None
+        distributed = (
+            self.training_device_mesh is not None and self._get_dp_world_size() > 1
         )
-        # Reduce min(version) and -max(version) together. A missing or stale
-        # local pair contributes -1 so that peers also avoid entering FSDP.
-        version = step if valid else -1
-        bounds = torch.tensor(
-            [version, -version], dtype=torch.int64, device=self.runtime_device
+        self.backend.validate_snapshot(
+            batch,
+            step,
+            applied=self._applied_target_lm_head_weight_step,
+            embedding=self.backend.actor_input_embedding,
+            device=self.runtime_device,
+            group=self._get_dp_group() if distributed else None,
         )
-        if self.training_device_mesh is not None and self._get_dp_world_size() > 1:
-            dist.all_reduce(bounds, op=dist.ReduceOp.MIN, group=self._get_dp_group())
-        minimum, negative_maximum = bounds.tolist()
-        if minimum < 0 or minimum != -negative_maximum:
-            raise RuntimeError(
-                f"DSpine actor snapshot mismatch: step={step}, captures={captures}, applied={applied}, "
-                f"rank range=[{minimum}, {-negative_maximum}]"
-            )
 
     async def _training_step_on_batch(
         self,
@@ -9408,14 +9304,9 @@ class DrafterBaseTrainer:
 
         if dspine:
             if pending_diagnostics:
-                keys, values = (
+                step_accuracy = self._accumulate_training_diagnostics(
                     list(pending_diagnostics),
                     list(pending_diagnostics.values()),
-                )
-                self._training_metric_steps += 1
-                self._accumulate_training_diagnostics(keys, values)
-                self._last_step_metrics = step_accuracy = self._summarize_step_metrics(
-                    keys, values
                 )
             else:
                 step_accuracy = self._record_dflash_training_metrics(loss_dict) or {}
@@ -9434,7 +9325,7 @@ class DrafterBaseTrainer:
             }
             and (
                 getattr(self.backend, "enable_standalone_training_metrics", False)
-                or getattr(self, "_online_dspine", False)
+                or getattr(self.backend, "requires_actor_snapshot", False)
             )
         ):
             # DSpine normalizes the objective and its components by the total

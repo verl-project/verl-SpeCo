@@ -40,7 +40,7 @@ import time
 import types
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 from types import SimpleNamespace
 from typing import Any, Iterable, cast
@@ -247,8 +247,9 @@ def _has_config_field(config: Any, key: str) -> bool:
 def _ensure_child_mapping(container: Any, key: str) -> Any:
     child = _get_nested(container, (key,), None)
     if child is None:
-        child = {}
-        _set_child(container, key, child)
+        _set_child(container, key, {})
+        # OmegaConf wraps the assigned dict. Mutate the attached mapping.
+        child = _get_nested(container, (key,))
     return child
 
 
@@ -1425,6 +1426,21 @@ def _validate_final_vllm_lilicorr_config(
             )
 
 
+def _validate_final_dspine_config(
+    drafter_cfg: dict[str, Any], generated: dict[str, Any], final: dict[str, Any]
+) -> None:
+    """Require an exact match, including the type of the verification width."""
+    if _drafter_algorithm(drafter_cfg) != "DSPINE":
+        return
+    if final.keys() != generated.keys() or any(
+        type(final[key]) is not type(value) or final[key] != value
+        for key, value in generated.items()
+    ):
+        raise ValueError(
+            "engine_kwargs.vllm.speculative_config cannot override the DSpine contract."
+        )
+
+
 def _load_env_drafter_config() -> dict[str, Any]:
     return _parse_env_drafter_config(get_drafter_config_env())
 
@@ -2162,94 +2178,6 @@ def _dspark_dynamic_spec_config_from_rollout(
     return dynamic_config
 
 
-def _dspine_spec(drafter, rollout, path):
-    """Constrain launch to the Ascend eager proposer and full-snapshot receiver."""
-    checkpoint = _load_vllm_dflash_drafter_config(path) or {}
-    if not isinstance(checkpoint, dict):
-        raise ValueError("DSpine config.json must be a JSON object.")
-    block = checkpoint.get("block_size")
-    bridge = _get_nested(checkpoint, ("dflash_config", "selected_prefix_code_bridge"))
-    weights_path = os.path.join(path, "model.safetensors")
-    if (
-        checkpoint.get("architectures") != ["DSpineDraftModel"]
-        or type(block) is not int
-        or block != 16
-        or not isinstance(bridge, dict)
-        or not bridge
-        or not os.path.isfile(weights_path)
-        or os.path.getsize(weights_path) == 0
-    ):
-        raise ValueError(
-            "DSpine requires a local b16 DSpineDraftModel checkpoint with a bridge and nonempty model.safetensors."
-        )
-    width = _get_nested(drafter, ("rollout", "spec_verify_tokens"))
-    if type(width) is not int or width != block - 1:
-        raise ValueError(
-            f"DSpine requires spec_verify_tokens={block - 1} (block_size minus the anchor)."
-        )
-    options = drafter.get("vllm") or {}
-    tp = options.get("draft_tensor_parallel_size")
-    eager = options.get("enforce_eager")
-    if (
-        options.get("draft_sample_method", "greedy") != "greedy"
-        or options.get("speculative_config_overrides")
-        or (tp is not None and (type(tp) is not int or tp != 1))
-        or options.get("max_model_len") is not None
-        or (eager is not None and eager is not True)
-    ):
-        raise ValueError(
-            "DSpine requires greedy proposals, eager TP=1 and the built-in verification configuration."
-        )
-    if _use_vllm_v2_model_runner_hint():
-        raise ValueError("This Ascend DSpine receiver requires model runner V1.")
-    training = drafter.get("training") or {}
-    if _get_nested(training, ("scheduler", "execution", "strategy"), "sync") != "sync":
-        raise ValueError("DSpine requires synchronous rollout scheduling.")
-    if drafter.get("enable_drafter_training"):
-        if training.get("publish_async") or training.get(
-            "publish_trainable_only_export"
-        ):
-            raise ValueError("DSpine requires synchronous full-checkpoint publication.")
-        if not training.get("collect_hidden_states_from_old_logprob"):
-            raise ValueError(
-                "DSpine requires collect_hidden_states_from_old_logprob=true."
-            )
-    if rollout is not None:
-        required = {
-            "tensor_model_parallel_size": 1,
-            "pipeline_model_parallel_size": 1,
-            "data_parallel_size": 1,
-            "dtype": "bfloat16",
-            "quantization": None,
-            "enforce_eager": True,
-            "load_format": "auto",
-            "free_cache_engine": False,
-            "enable_sleep_mode": False,
-            "enable_prefix_caching": False,
-        }
-        engine = _get_nested(rollout, ("engine_kwargs", "vllm"), {}) or {}
-        from verl_speco.dspine_config import _require_value
-
-        for key, expected in required.items():
-            engine_key = key.replace("_model_parallel_size", "_parallel_size")
-            _require_value(key, _get_nested(rollout, (key,)), expected)
-            _require_value(
-                f"{key} (engine_kwargs.vllm.{engine_key})",
-                _get_nested(engine, (engine_key,), expected),
-                expected,
-            )
-        if _get_nested(rollout, ("mtp", "enable")) and _get_nested(
-            rollout, ("mtp", "enable_rollout")
-        ):
-            raise ValueError("Disable MTP when selecting DSpine.")
-    return {
-        "method": "dflash",
-        "model": path,
-        "num_speculative_tokens": width,
-        "draft_sample_method": "greedy",
-    }
-
-
 def _is_dspine_worker(worker):
     architectures = _get_nested(
         worker,
@@ -2274,6 +2202,18 @@ def _configure_initial_weights(server, drafter):
     if server._speco_ascend_dspine_rl:
         if _get_nested(server, ("rollout_mode", "value")) != "hybrid":
             raise ValueError("DSpine requires a synchronous hybrid rollout replica.")
+        # Backports can expose the connector-aware reset independently of the
+        # package version. Check the server's API before allocating the engine.
+        from vllm.v1.engine.async_llm import AsyncLLM
+
+        try:
+            inspect.signature(AsyncLLM.reset_prefix_cache).bind(
+                None, reset_connector=True
+            )
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise RuntimeError(
+                "DSpine requires AsyncLLM.reset_prefix_cache(reset_connector=True)"
+            ) from exc
         # load_format=auto has populated the full bridge already. The generic
         # DFlash reload path cannot reconstruct the serial lookup tables.
         server._speco_initial_draft_weights_required = False
@@ -2324,7 +2264,15 @@ def build_vllm_speculative_config_from_drafter(
         )
 
     if algorithm == "DSPINE":
-        return _dspine_spec(drafter_cfg, rollout_cfg, spec_model_path)
+        from verl_speco.dspine_config import build_dspine_spec
+
+        return build_dspine_spec(
+            drafter_cfg,
+            _plain_container(rollout_cfg),
+            spec_model_path,
+            checkpoint=_load_vllm_dflash_drafter_config(spec_model_path),
+            use_v2=_use_vllm_v2_model_runner_hint(),
+        )
 
     rollout_drafter_cfg = drafter_cfg.get("rollout") or {}
     if method in ("dflash", "dspark"):
@@ -4451,13 +4399,9 @@ def _ensure_vllm_drafter_speculative_config_from_env(rollout_cfg: Any) -> None:
     _validate_final_vllm_lilicorr_config(
         drafter_cfg, merged_speculative_config, engine_kwargs
     )
-    if (
-        _drafter_algorithm(drafter_cfg) == "DSPINE"
-        and merged_speculative_config != speculative_config
-    ):
-        raise ValueError(
-            "engine_kwargs.vllm.speculative_config cannot override the DSpine contract."
-        )
+    _validate_final_dspine_config(
+        drafter_cfg, speculative_config, merged_speculative_config
+    )
     _set_child(engine_kwargs, "speculative_config", merged_speculative_config)
     if bool(merged_speculative_config.get("enforce_eager")):
         _set_child(engine_kwargs, "enforce_eager", True)
@@ -5906,9 +5850,9 @@ def configure_vllm_runtime_from_config(config: Any) -> dict[str, Any]:
         return {}
 
     run_dir = _get_nested(config, ("trainer", "default_local_dir"), None)
-    engine_kwargs = _ensure_nested_mapping(
-        config, ("actor_rollout_ref", "rollout", "engine_kwargs", "vllm")
-    )
+    # The worker can supply a rollout subtree without actor_rollout_ref.
+    # Merge and validate the very same engine arguments the replica receives.
+    engine_kwargs = _ensure_nested_mapping(rollout_cfg, ("engine_kwargs", "vllm"))
     from verl_speco.integration.vllm_rollout_capture import validate_config
 
     validate_config(drafter_cfg, _rollout_config_from_config(config), engine_kwargs)
@@ -5946,9 +5890,7 @@ def configure_vllm_runtime_from_config(config: Any) -> dict[str, Any]:
 
     drafter_env_payload = _vllm_drafter_env_payload(drafter_cfg)
     if run_dir or not sidecar_enabled:
-        runtime_drafter = _ensure_nested_mapping(
-            config, ("actor_rollout_ref", "rollout", "drafter")
-        )
+        runtime_drafter = _ensure_child_mapping(rollout_cfg, "drafter")
         _set_child(runtime_drafter, SPECO_VLLM_SPEC_DECODE_SIDECAR_KEY, sidecar_dir)
         drafter_env_payload[SPECO_VLLM_SPEC_DECODE_SIDECAR_KEY] = sidecar_dir
     drafter_config_env = json.dumps(drafter_env_payload, sort_keys=True)
@@ -6008,13 +5950,9 @@ def configure_vllm_runtime_from_config(config: Any) -> dict[str, Any]:
     _validate_final_vllm_lilicorr_config(
         drafter_cfg, merged_speculative_config, engine_kwargs
     )
-    if (
-        _drafter_algorithm(drafter_cfg) == "DSPINE"
-        and merged_speculative_config != speculative_config
-    ):
-        raise ValueError(
-            "engine_kwargs.vllm.speculative_config cannot override the DSpine contract."
-        )
+    _validate_final_dspine_config(
+        drafter_cfg, speculative_config, merged_speculative_config
+    )
     _set_child(engine_kwargs, "speculative_config", merged_speculative_config)
     if bool(drafter_cfg.get("enable")):
         _set_child(
@@ -6236,15 +6174,28 @@ class _DraftShmAckSocket:
         timeout_s: int,
         *,
         send_deadline=None,
+        publication_deadline=None,
     ):
         self.socket = socket
         self.receiver_future = receiver_future
         self.channel = channel
         self.timeout_s = timeout_s
         self.send_deadline = send_deadline
+        self.publication_deadline = publication_deadline
 
     def __getattr__(self, name):
         return getattr(self.socket, name)
+
+    def send_pyobj(self, *args, **kwargs):
+        # verl calls this synchronous operation even in async_send_weights.
+        if self.publication_deadline is not None:
+            import zmq
+
+            remaining = self.publication_deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"SPECO draft SHM send timed out for {self.channel}")
+            self.socket.setsockopt(zmq.SNDTIMEO, max(1, int(remaining * 1000)))
+        return self.socket.send_pyobj(*args, **kwargs)
 
     def recv(self, flags=0, *args, **kwargs):
         import zmq
@@ -6252,6 +6203,8 @@ class _DraftShmAckSocket:
         deadline = self.send_deadline
         if deadline is None:
             deadline = time.monotonic() + self.timeout_s
+        if self.publication_deadline is not None:
+            deadline = min(deadline, self.publication_deadline)
         while True:
             if self.receiver_future is not None and self.receiver_future.done():
                 self.receiver_future.result()
@@ -6274,11 +6227,9 @@ async def speco_vllm_update_draft_weights(
     del args
     drafter_cfg = _load_env_drafter_config()
     is_dspine = _drafter_algorithm(drafter_cfg) == "DSPINE"
-    if is_dspine and drafter_cfg.get("enable_drafter_training") is not True:
-        raise RuntimeError("Fixed DSpine does not accept draft-weight publication.")
+    if is_dspine:
+        dspine_update.validate_publication(drafter_cfg, weights, global_steps)
     if not weights:
-        if is_dspine:
-            raise ValueError("Empty DSpine weight publication.")
         return
     training_cfg = drafter_cfg.get("training") or {}
     shm_ack_timeout = training_cfg.get("draft_update_shm_ack_timeout_s")
@@ -6300,23 +6251,6 @@ async def speco_vllm_update_draft_weights(
     flush_after = bool(training_cfg.get("draft_update_flush_after", True))
     generation_paused = False
     use_shm = _resolve_vllm_draft_update_use_shm(self, training_cfg)
-    if is_dspine:
-        if not (
-            self.rollout_rank == 0
-            and use_shm
-            and pause_generation
-            and flush_before
-            and flush_after
-        ):
-            raise ValueError(
-                "DSpine requires TP=1, SHM, generation pause and pre/post cache flush."
-            )
-        if tensor_count <= 0:
-            raise ValueError("DSpine requires a complete, named tensor snapshot.")
-        if type(global_steps) is not int or global_steps < 0:
-            raise ValueError("DSpine publication requires a nonnegative GRPO step.")
-        _ensure_vllm_server_handle(self)
-        dspine_update.require_server_methods(self.server_handle)
     if (
         getattr(self, "replica_rank", -1) == 0
         and getattr(self, "rollout_rank", -1) == 0
@@ -6336,6 +6270,53 @@ async def speco_vllm_update_draft_weights(
         BucketedWeightSender,
     )
 
+    def make_sender(channel, future, *, publication_deadline=None):
+        sender_cls = BucketedWeightSender
+        timeout_s = shm_ack_timeout
+        if publication_deadline is not None and timeout_s is None:
+            timeout_s = dspine_update.SHM_TIMEOUT_S
+        if use_shm and timeout_s is not None:
+            # Rolling-window recipes already budget the entire send.
+            send_deadline = (
+                time.monotonic() + timeout_s
+                if training_cfg.get("collect_hidden_states_from_rollout", False)
+                else None
+            )
+            to_future = getattr(future, "future", None)
+            receiver = to_future() if callable(to_future) else None
+
+            class BoundedDraftSender(BucketedWeightSender):
+                def _init_socket(self):
+                    super()._init_socket()
+                    self.socket = _DraftShmAckSocket(
+                        self.socket,
+                        receiver,
+                        channel,
+                        timeout_s,
+                        send_deadline=send_deadline,
+                        publication_deadline=publication_deadline,
+                    )
+
+            sender_cls = BoundedDraftSender
+        return sender_cls(
+            zmq_handle=channel, bucket_size_mb=int(bucket_mb), use_shm=use_shm
+        )
+
+    if is_dspine:
+        _ensure_vllm_server_handle(self)
+        return await dspine_update.publish_online(
+            self,
+            _draft_zmq_handle_from_base(self.zmq_handle),
+            global_steps,
+            _named_weight_iter(weights),
+            tensor_count,
+            make_sender,
+            use_shm=use_shm,
+            pause=pause_generation,
+            flush_before=flush_before,
+            flush_after=flush_after,
+        )
+
     start_time = time.time()
     phase_times: dict[str, float | int] = {
         "configured_bucket_mb": configured_bucket_mb,
@@ -6347,112 +6328,42 @@ async def speco_vllm_update_draft_weights(
     update_committed = False
     try:
         if self.rollout_rank == 0 and pause_generation:
-            pause_result = await _maybe_call_vllm_server_method(
+            await _maybe_call_vllm_server_method(
                 self, "abort_all_requests", reset_prefix_cache=flush_before
             )
             generation_paused = True
-            if is_dspine:
-                if (
-                    not isinstance(pause_result, dict)
-                    or "error" in pause_result
-                    or pause_result.get("request_ids")
-                    or type(pause_result.get("aborted_count")) is not int
-                    or pause_result.get("aborted_count") != 0
-                ):
-                    raise RuntimeError(
-                        f"DSpine update requires an idle, paused rollout: {pause_result!r}"
-                    )
-                if (
-                    await _maybe_call_vllm_server_method(
-                        self, "speco_dspine_reset_kv_cache"
-                    )
-                    is not True
-                ):
-                    raise RuntimeError(
-                        "Missing DSpine KV reset acknowledgement before draft publication."
-                    )
         elif self.rollout_rank == 0 and flush_before:
             await _maybe_call_vllm_server_method(self, "clear_kv_cache")
 
         phase_times["pause_s"] = time.perf_counter() - phase_started
         phase_started = time.perf_counter()
-        if is_dspine:
-            future = await dspine_update.start_publication(
-                self, _draft_zmq_handle_from_base(self.zmq_handle), global_steps
-            )
-        else:
-            future = await self._execute_method(
-                "update_draft_weights_from_ipc",
-                non_block=True,
-                kwargs={**kwargs, "use_shm": use_shm},
-            )
+        future = await self._execute_method(
+            "update_draft_weights_from_ipc",
+            non_block=True,
+            kwargs={**kwargs, "use_shm": use_shm},
+        )
 
         # Only the CUDA-IPC transport shares device allocations; shm stages
         # through host memory and is unaffected by the allocator mode.
         with _ipc_safe_allocator(not use_shm):
             channel = _draft_zmq_handle_from_base(self.zmq_handle)
-            sender_cls = BucketedWeightSender
-            if use_shm and shm_ack_timeout is not None:
-                timeout_s = shm_ack_timeout
-                # The rolling-window recipe budgets the full send, including
-                # host staging before the first acknowledgement.
-                send_deadline = (
-                    time.monotonic() + timeout_s
-                    if training_cfg.get("collect_hidden_states_from_rollout", False)
-                    else None
-                )
-                to_future = getattr(future, "future", None)
-                receiver = to_future() if callable(to_future) else None
-
-                class BoundedDraftSender(BucketedWeightSender):
-                    def _init_socket(self):
-                        super()._init_socket()
-                        self.socket = _DraftShmAckSocket(
-                            self.socket,
-                            receiver,
-                            channel,
-                            timeout_s,
-                            send_deadline=send_deadline,
-                        )
-
-                sender_cls = BoundedDraftSender
-            sender = sender_cls(
-                zmq_handle=channel,
-                bucket_size_mb=int(bucket_mb),
-                use_shm=use_shm,
-            )
-            if is_dspine:
-                # The optional ACK wrapper only bounds recv. Always bound
-                # sends and disable linger on the underlying socket as well.
-                dspine_update.bound_shm_waits(sender)
+            sender = make_sender(channel, future)
             await sender.async_send_weights(_named_weight_iter(weights))
 
         phase_times["send_s"] = time.perf_counter() - phase_started
         phase_started = time.perf_counter()
-        ack = await future if future is not None else None
-        if is_dspine:
-            receipt = dspine_update.validate_receipt(ack, global_steps, tensor_count)
+        if future is not None:
+            await future
         phase_times["receiver_wait_s"] = time.perf_counter() - phase_started
         phase_started = time.perf_counter()
 
         if self.rollout_rank == 0:
             if flush_after:
-                reset = await _maybe_call_vllm_server_method(
-                    self,
-                    "speco_dspine_reset_kv_cache" if is_dspine else "clear_kv_cache",
-                )
-                if is_dspine and reset is not True:
-                    raise RuntimeError(
-                        "Missing DSpine KV reset acknowledgement after draft publication."
-                    )
+                await _maybe_call_vllm_server_method(self, "clear_kv_cache")
             # Native global_steps identifies the target/actor snapshot. SpecOPD
             # acknowledges its drafter revision separately; a draft-only publish
             # must not relabel target weights (including the initial bootstrap).
-            if is_dspine:
-                await dspine_update.confirm_control(
-                    self.server_handle, "set_global_steps", global_steps
-                )
-            elif global_steps is not None and not spec_opd_enabled(training_cfg):
+            if global_steps is not None and not spec_opd_enabled(training_cfg):
                 await _maybe_call_vllm_server_method(
                     self, "set_global_steps", global_steps
                 )
@@ -6462,12 +6373,7 @@ async def speco_vllm_update_draft_weights(
     finally:
         if generation_paused and update_committed:
             phase_started = time.perf_counter()
-            if is_dspine:
-                await dspine_update.confirm_control(
-                    self.server_handle, "resume_generation"
-                )
-            else:
-                await _maybe_call_vllm_server_method(self, "resume_generation")
+            await _maybe_call_vllm_server_method(self, "resume_generation")
             phase_times["resume_s"] = time.perf_counter() - phase_started
         elif generation_paused:
             logger.error(
@@ -6486,14 +6392,6 @@ async def speco_vllm_update_draft_weights(
             time.time() - start_time,
             phase_times,
         )
-    if is_dspine:
-        return {
-            **receipt,
-            "replica_rank": self.replica_rank,
-            "cache_reset": True,
-            "step_updated": True,
-            "resumed": True,
-        }
 
 
 def attach_update_draft_weights_to_rollout(rollout: Any) -> Any:
@@ -6834,30 +6732,14 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
         expected_draft_socket: str | None = None,
         publish_step: int | None = None,
     ) -> bool:
-        config = _load_env_drafter_config()
-        if _drafter_algorithm(config) != "DSPINE" or not isinstance(
-            config.get("enable_drafter_training"), bool
-        ):
-            raise RuntimeError(
-                "Missing DSpine drafter training configuration on the engine worker."
-            )
-        if require_training and not config["enable_drafter_training"]:
-            raise RuntimeError("Fixed DSpine does not accept draft-weight publication.")
-        if expected_replica_rank is not None:
-            rank = int(os.environ.get("VERL_REPLICA_RANK", "0"))
-            if rank != expected_replica_rank:
-                raise RuntimeError(
-                    f"Draft publisher for replica {expected_replica_rank} reached replica {rank}."
-                )
-        if (
-            expected_draft_socket is not None
-            and expected_draft_socket != self._get_speco_draft_zmq_handle()
-        ):
-            raise RuntimeError(
-                "Draft publisher and engine worker resolved different SHM control sockets."
-            )
-        dspine_update.validate_receiver(self, publish_step)
-        return True
+        return dspine_update.check_online_receiver(
+            self,
+            _load_env_drafter_config(),
+            require_training=require_training,
+            expected_replica_rank=expected_replica_rank,
+            expected_draft_socket=expected_draft_socket,
+            publish_step=publish_step,
+        )
 
     def update_dspine_weights_from_ipc(self, *, use_shm: bool, publish_step: int):
         if not use_shm:
@@ -8001,15 +7883,7 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
                     use_shm=use_shm,
                 )
             if is_dspine:
-                # Both fixed and online drafts use a materialized table derived
-                # from the shared target head. Refresh it after every actor sync.
-                import torch
-
-                self.speco_check_dspine_online_receiver()
-                draft, _ = self._speco_resolve_draft_model()
-                draft.build_dspine_serial_tables()
-                torch.npu.synchronize()
-                dspine_update.record_target_refresh(self)
+                dspine_update.refresh_target_tables(self)
                 return result
             # Target synchronization must not roll the online drafter back to
             # its startup checkpoint. DSpark's outer proposal LM head is
@@ -8026,11 +7900,7 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
             return result
         except BaseException:
             if is_dspine:
-                # Teardown can remove the proposer. Preserve the refresh error.
-                with suppress(Exception):
-                    _, proposer = self._speco_resolve_draft_model()
-                    if proposer is not None:
-                        proposer._speco_publish_failed = True
+                dspine_update.mark_failed(self)
             raise
         finally:
             if is_npu:

@@ -159,14 +159,7 @@ def arguments(arm, *, model, draft, train, test, output, steps=None, smoke=False
         f"{d}.checkpoint_path={json.dumps(str(Path(output) / 'draft-checkpoints'))}",
         f"{t}.mode=online",
         f"{t}.scheduler.execution.strategy=sync",
-        f"{t}.collect_hidden_states_from_sgl=false",
-        f"{t}.collect_hidden_states_from_vllm=false",
-        f"{t}.collect_hidden_states_from_rollout=false",
         f"{t}.collect_hidden_states_from_old_logprob=true",
-        f"{t}.old_logprob_hidden_capture_impl=forward_hook",
-        f"{t}.use_logits=false",
-        f"{t}.packing.enable=false",
-        f"{t}.use_data_buffer=false",
         f"{t}.target_lm_head_row_restricted_sync=false",
         f"{t}.collect_interval_steps={interval}",
         f"{t}.training_interval_steps={interval}",
@@ -203,7 +196,6 @@ def arguments(arm, *, model, draft, train, test, output, steps=None, smoke=False
         f"{t}.dflash_loss_mode=full_vocab",
         f"{t}.dflash_loss_decay_gamma=7.0",
         f"{t}.dspine_projection_chunk_size=16",
-        f"{t}.dspine_bridge_only=false",
     ]
     return common, run
 

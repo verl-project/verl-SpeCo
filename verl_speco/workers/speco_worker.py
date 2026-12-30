@@ -1009,7 +1009,9 @@ class SpecoWorker(Worker):
         target_model_path = (
             _config_str(model_cfg.get("path", None)) if model_cfg is not None else ""
         )
-        algorithm = str(self.config.rollout.drafter.speculative_algorithm).upper()
+        algorithm = (
+            str(self.config.rollout.drafter.speculative_algorithm).strip().upper()
+        )
         next_token_ids = None
         next_token_loss_mask = None
         if algorithm == "DSPARK":
@@ -3075,7 +3077,7 @@ class SpecoWorker(Worker):
         )
         dspark_history = bool(getattr(self.trainer, "dspark_history_window", 0))
         sync_dspine = execution_strategy == "sync" and getattr(
-            self.trainer, "_online_dspine", False
+            getattr(self.trainer, "backend", None), "requires_actor_snapshot", False
         )
         publish_leader = (
             self.is_drafter_group_leader

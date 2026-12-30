@@ -870,7 +870,7 @@ def test_sync_dspine_votes_before_snapshot(
     worker, plan, events = _prepared_worker(worker_class)
     plan.update(execution_strategy="sync", max_batches=20, publish_after_success=True)
     trainer = worker.trainer
-    trainer._online_dspine = True
+    trainer.backend = SimpleNamespace(requires_actor_snapshot=True)
 
     async def train(step, **bounds):
         if failure == "empty":

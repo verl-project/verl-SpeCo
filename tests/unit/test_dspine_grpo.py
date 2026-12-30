@@ -17,6 +17,7 @@ from pathlib import Path
 import runpy
 import shlex
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -95,9 +96,8 @@ def test_matched_grpo_runs(steps, smoke, count, interval, frequency):
             assert r.drafter.model_path == "/dspine"
         if arm == "cotrain":
             t = r.drafter.training
-            assert (
-                not t.resume_trainer_state_from_checkpoint and not t.dspine_bridge_only
-            )
+            assert not t.resume_trainer_state_from_checkpoint
+            assert t.get("dspine_bridge_only", False) is False
             assert t.lr == 1e-5 and t.lr_warmup_steps == 0
             assert t.dflash_num_anchors == 32 and t.dspine_anchor_chunk == 0
             assert (
@@ -125,6 +125,7 @@ def test_step_budget_changes_only_grpo_length():
 
 def test_online_resume_override_keeps_standalone_default():
     base = OmegaConf.load(ROOT / "verl_speco/config/speco_base.yaml")
+    assert "dspine_bridge_only" not in base.actor_rollout_ref.rollout.drafter.training
     assert (
         base.actor_rollout_ref.rollout.drafter.training.resume_trainer_state_from_checkpoint
         is True
@@ -212,6 +213,7 @@ def test_train_only_on_current_collection_step(batch, updates, interval):
         (f"{DRAFT}.training.target_lm_head_row_restricted_sync", True),
         (f"{DRAFT}.training.use_data_buffer", True),
         (f"{DRAFT}.training.drafter_opd.enable", True),
+        (f"{DRAFT}.training.specopd.enable", True),
         (f"{DRAFT}.training.publish_trainable_only_export", True),
     ],
 )
@@ -219,6 +221,56 @@ def test_reject_incompatible_run_before_ray(key, value):
     cfg = config("cotrain")
     OmegaConf.update(cfg, key, value)
     with pytest.raises(ValueError, match="DSpine"):
+        validate_dspine_grpo(cfg)
+
+
+@pytest.mark.parametrize("bypass", [True, 1, "false"])
+def test_only_online_dspine_requires_old_logprob_forward(bypass):
+    cfg = config("cotrain")
+    cfg.algorithm.rollout_correction = {"bypass_mode": bypass}
+    with pytest.raises(ValueError, match="algorithm.rollout_correction.bypass_mode"):
+        validate_dspine_grpo(cfg)
+    fixed = config("fixed")
+    fixed.algorithm.rollout_correction = {"bypass_mode": True}
+    validate_dspine_grpo(fixed)
+
+
+@pytest.mark.parametrize("correction", [None, {}, {"bypass_mode": False}])
+def test_old_logprob_forward_enabled(correction):
+    cfg = config("cotrain")
+    cfg.algorithm.rollout_correction = correction
+    validate_dspine_grpo(cfg)
+
+
+@pytest.mark.parametrize("mode", [None, False, "off", "opd", "specopd", "rar"])
+def test_rollout_feedback_with_null_legacy_defaults(mode):
+    cfg = config("cotrain")
+    training = cfg.actor_rollout_ref.rollout.drafter.training
+    training.drafter_opd.enable = training.specopd.enable = None
+    training.rollout_feedback = {"mode": mode, "capture": True}
+    if mode in ("opd", "specopd", "rar"):
+        with pytest.raises(ValueError, match="rollout_feedback.mode=off"):
+            validate_dspine_grpo(cfg)
+    else:
+        validate_dspine_grpo(cfg)
+
+
+def test_shared_feedback_resolver_propagates_conflicts(monkeypatch):
+    cfg = config("cotrain")
+    training = cfg.actor_rollout_ref.rollout.drafter.training
+    training.rollout_feedback = {"mode": "off"}
+    training.specopd.enable = True
+
+    def resolve(value):
+        assert value is training
+        raise ValueError("Conflicting specopd.enable and rollout_feedback.mode")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "verl_speco.rollout_feedback_config",
+        SimpleNamespace(resolve_rollout_feedback_config=resolve),
+    )
+    with pytest.raises(ValueError, match="Conflicting specopd.enable"):
         validate_dspine_grpo(cfg)
 
 
@@ -260,6 +312,19 @@ def test_missing_drafter_in_plain_dict():
     with pytest.raises(ValueError, match="DSpine requires") as exc:
         validate_dspine_grpo({"actor_rollout_ref": {"rollout": {}}})
     assert DRAFT in str(exc.value)
+
+
+@pytest.mark.parametrize("arm", ["fixed", "cotrain"])
+@pytest.mark.parametrize(
+    "section", ["training", "training.drafter_opd", "training.specopd"]
+)
+def test_null_parent_reports_full_path(arm, section):
+    cfg = config(arm)
+    path = f"{DRAFT}.{section}"
+    OmegaConf.update(cfg, path, None)
+    with pytest.raises(ValueError) as exc:
+        validate_dspine_grpo(cfg)
+    assert path in str(exc.value)
 
 
 def test_fixed_does_not_require_training_but_rejects_v1_only():
@@ -418,9 +483,7 @@ def test_runtime_preflight_does_not_import_npu_plugin(monkeypatch, tmp_path):
 
 
 def test_worker_requires_both_dspine_loader_methods(monkeypatch):
-    from types import SimpleNamespace
-
-    from verl_speco.dspine_config import ascend_dspine_types
+    from verl_speco.integration.ascend_dspine_update import ascend_dspine_types
 
     class Draft:
         pass

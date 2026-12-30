@@ -217,7 +217,9 @@ class DraftUpdateDecision:
     reason: str
 
 
-def select_draft_update_strategy(config: Any, rollout: Any) -> DraftUpdateDecision:
+def select_draft_update_strategy(
+    config: Any, rollout: Any, *, require_compat: bool = False
+) -> DraftUpdateDecision:
     """Resolve the draft update path from config and backend capability.
 
     ``auto`` uses the native session when available and otherwise falls back to
@@ -227,6 +229,12 @@ def select_draft_update_strategy(config: Any, rollout: Any) -> DraftUpdateDecisi
 
     backend = resolve_draft_update_backend(config, rollout)
     mode = resolve_weight_update_mode(config)
+    if require_compat:
+        if mode == "native":
+            raise ValueError("This draft protocol requires weight_update_mode=compat")
+        # A worker with a stripped root config defaults to auto even when the
+        # driver explicitly required the compatibility protocol.
+        mode = "compat"
     native_available = (
         native_draft_update_available(rollout, backend=backend)
         if mode != "compat"
@@ -417,26 +425,42 @@ def _default_compat_attacher(rollout: Any) -> None:
     attach_update_draft_weights_to_rollout(rollout)
 
 
-def attach_draft_weight_updater(config: Any, rollout: Any) -> Any:
+def attach_draft_weight_updater(
+    config: Any, rollout: Any, *, require_compat: bool = False
+) -> Any:
     """Attach a draft ``update_draft_weights`` to a vLLM rollout adapter.
 
     Selects the native vLLM draft session or the SPECO compat path based on
     ``speco.runtime.weight_update_mode`` and the backend capability.  The
     decision is logged once; subsequent calls are idempotent so a rollout that
-    already has ``update_draft_weights`` keeps its first attachment.
+    already has ``update_draft_weights`` keeps its first attachment. Protocols
+    that require compat also validate existing bindings before sending weights.
     """
 
-    if rollout is None:
-        return rollout
-    if callable(getattr(rollout, "update_draft_weights", None)):
+    attached = callable(getattr(rollout, "update_draft_weights", None))
+    if not require_compat and (rollout is None or attached):
         return rollout
 
-    decision = select_draft_update_strategy(config, rollout)
-    _log_draft_update_decision(decision)
-    if decision.path == "native":
-        rollout.update_draft_weights = NativeVLLMDraftWeightSyncClient(
-            rollout, decision
-        ).update
-    else:
-        _default_compat_attacher(rollout)
+    decision = select_draft_update_strategy(
+        config, rollout, require_compat=require_compat
+    )
+    if not attached:
+        _log_draft_update_decision(decision)
+        if decision.path == "native":
+            rollout.update_draft_weights = NativeVLLMDraftWeightSyncClient(
+                rollout, decision
+            ).update
+        else:
+            _default_compat_attacher(rollout)
+    if require_compat:
+        from verl_speco.integration.vllm_runtime import speco_vllm_update_draft_weights
+
+        updater = getattr(rollout, "update_draft_weights", None)
+        if (
+            getattr(updater, "__func__", None) is not speco_vllm_update_draft_weights
+            or getattr(updater, "__self__", None) is not rollout
+        ):
+            raise RuntimeError(
+                "Expected the SpeCo compatibility updater for this rollout"
+            )
     return rollout

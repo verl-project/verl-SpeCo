@@ -6603,10 +6603,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         training_cfg = self._speco_drafter_training_config()
         if bool(training_cfg.get("use_logits", False)):
             return None
-        drafter_cfg = self._speco_drafter_config()
-        algorithm = str(
-            _get_nested(drafter_cfg, ("speculative_algorithm",), "") or ""
-        ).upper()
+        algorithm = drafter_speculative_algorithm(self.config)
         if (
             algorithm in {"DSPARK", "DFLASH", "LILICORR", "DSPINE"}
             and resolve_drafter_hidden_states_layout(algorithm, training_cfg)
@@ -7205,12 +7202,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             if self.__dict__.get("_speco_v1_opd_head_version") == int(self.global_steps)
             else None
         )
-        algorithm = _get_nested(
-            self.config,
-            ("actor_rollout_ref", "rollout", "drafter", "speculative_algorithm"),
-            "",
-        )
-        if str(algorithm).strip().upper() == "DSPINE":
+        if drafter_speculative_algorithm(self.config) == "DSPINE":
             if bubble_prefetch or cached_head is not None:
                 raise ValueError("DSpine requires fresh, synchronous actor snapshots")
             reference_kwargs["include_input_embedding"] = True
@@ -8122,6 +8114,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         results = self._speco_get_drafter_scheduler().activate_training_workers()
         if getattr(self, "_speco_ci_result", None) is not None:
             self._speco_ci_result.record_workers(results)
+        if drafter_speculative_algorithm(self.config) == "DSPINE":
+            # A partial DSpine commit requires restarting all replicas. There
+            # is no rollback consumer for the initial snapshot.
+            return
         # Keep the initialized drafter payload as rollback revision zero.  The
         # rollout replicas start from this same checkpoint, so it lets a first
         # online publish restore every replica after a partial failure.
@@ -8573,11 +8569,22 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
     def _speco_update_rollout_drafter_weights(
         self, payload: Any, global_step: object, asynchronous: bool
     ) -> None:
-        is_dspine = (
-            drafter_speculative_algorithm(getattr(self, "config", None)) == "DSPINE"
-        )
-        if is_dspine and asynchronous:
-            raise RuntimeError("DSpine requires synchronous draft publication.")
+        if drafter_speculative_algorithm(getattr(self, "config", None)) == "DSPINE":
+            from verl_speco.integration.ascend_dspine_update import publish_group
+
+            if asynchronous:
+                raise RuntimeError("DSpine requires synchronous draft publication.")
+            # The blocking RPC performs an unbounded ray.get inside verl. Get
+            # refs instead, then wait here before allowing the next rollout.
+            # Partial commits require fresh workers, never a blind rollback.
+            publish_group(
+                self._speco_drafter_publish_method("update_draft_weights_async"),
+                payload,
+                global_step,
+                self.actor_rollout_wg.world_size,
+            )
+            self._speco_record_published_drafter_weights(None, global_step)
+            return
         two_phase = bool(
             asynchronous and getattr(self, "_speco_two_phase_publish_active", False)
         )
@@ -8594,24 +8601,13 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             )
             if not asynchronous:
                 acknowledgements = self._ray_get_if_needed(update_result)
-                if is_dspine:
-                    from verl_speco.integration.ascend_dspine_update import (
-                        validate_group,
-                    )
-
-                    validate_group(
-                        acknowledgements, global_step, self.actor_rollout_wg.world_size
-                    )
-                elif self._speco_rollout_idle_worker_enabled():
+                if self._speco_rollout_idle_worker_enabled():
                     self._speco_validate_bubble_publish_acks(
                         acknowledgements, global_step
                     )
                 self._speco_record_published_drafter_weights(payload, global_step)
         except Exception:
-            # A partial DSpine commit requires a fresh worker group. Replaying
-            # older weights cannot roll back an unknown set of replicas.
-            if not is_dspine:
-                self._speco_restore_last_published_drafter_weights()
+            self._speco_restore_last_published_drafter_weights()
             raise
         if asynchronous:
             self._pending_drafter_publish_refs = update_result

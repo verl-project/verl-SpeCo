@@ -149,6 +149,7 @@ def four_rank_trainer(monkeypatch):
 
     pytest.importorskip("torch.testing._internal.distributed.fake_pg")
     pytest.importorskip("verl")
+    from verl_speco.backends.dspine_trainer_backend import DSpineTrainerBackend
     from verl_speco.trainer import base_trainer
 
     if dist.is_initialized():
@@ -179,7 +180,7 @@ def four_rank_trainer(monkeypatch):
             }
         )
         yield base_trainer.DrafterBaseTrainer(
-            config, 4, 0, mesh, SimpleNamespace(model_type="dspine")
+            config, 4, 0, mesh, DSpineTrainerBackend(config, None)
         )
     finally:
         dist.destroy_process_group()
@@ -197,12 +198,12 @@ def test_online_shards_and_checkpoints_across_tp1_replicas(four_rank_trainer):
     model.weight = torch.nn.Parameter(
         DTensor.from_local(torch.ones(4, 4), mesh, [Shard(0)])
     )
-    trainer._check_dspine_shards(model)
+    trainer.backend.check_shards(model, mesh)
     model.weight = torch.nn.Parameter(
         DTensor.from_local(torch.ones(16, 4), mesh, [Replicate()])
     )
     with pytest.raises(RuntimeError, match="sharding"):
-        trainer._check_dspine_shards(model)
+        trainer.backend.check_shards(model, mesh)
 
     trainer.training_device_mesh = torch.distributed.device_mesh.init_device_mesh(
         "cpu", (2, 2), mesh_dim_names=("dp", "sp")
@@ -211,20 +212,20 @@ def test_online_shards_and_checkpoints_across_tp1_replicas(four_rank_trainer):
         trainer._resolve_drafter_fsdp_device_mesh()
 
 
-def test_frozen_decoder_and_trainable_embedding_are_rejected(four_rank_trainer):
+def test_frozen_decoder_and_trainable_embedding_are_rejected():
+    from verl_speco.backends.dspine_trainer_backend import DSpineTrainerBackend
     from test_dspine_model import make_tiny_draft
 
     draft = make_tiny_draft()
     draft.freeze_embedding()
-    check = four_rank_trainer._check_dspine_full_draft
-    check(draft)
+    DSpineTrainerBackend.check_full_draft(draft)
     draft.layers[0].requires_grad_(False)
     with pytest.raises(RuntimeError, match="Unexpected frozen"):
-        check(draft)
+        DSpineTrainerBackend.check_full_draft(draft)
     draft.layers[0].requires_grad_(True)
     draft.embed_tokens.requires_grad_(True)
     with pytest.raises(RuntimeError, match="embedding"):
-        check(draft)
+        DSpineTrainerBackend.check_full_draft(draft)
 
 
 @pytest.mark.parametrize("peer_version", [-1, 4])

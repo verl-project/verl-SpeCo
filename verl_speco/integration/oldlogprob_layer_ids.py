@@ -64,7 +64,8 @@ def _config_architectures(config: Any) -> list[str]:
 
 
 def _drafter_algorithm(drafter_cfg: Any) -> str:
-    return str(_get_nested(drafter_cfg, ("speculative_algorithm",), "") or "").upper()
+    algorithm = _get_nested(drafter_cfg, ("speculative_algorithm",), "")
+    return str(algorithm or "").strip().upper()
 
 
 def _is_dspark_config(config: Any) -> bool:

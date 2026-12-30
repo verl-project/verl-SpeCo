@@ -39,21 +39,30 @@ def test_standalone_rejects_online_dspine_before_distributed_init():
         run_standalone_draft_training(cfg)
 
 
-def _backend():
+def _backend(mode="online"):
     config = SimpleNamespace(
         rollout=SimpleNamespace(
-            drafter=SimpleNamespace(
-                training={"mode": "online", "publish_dtype": "bf16"}
-            )
+            drafter=SimpleNamespace(training={"mode": mode, "publish_dtype": "bf16"})
         )
     )
     backend = DSpineTrainerBackend(config, None)
-    backend.requires_actor_snapshot = True
     backend.mask_token_id = 23
     backend.target_lm_head = SimpleNamespace(
         fc=torch.nn.Linear(12, 24, bias=False).requires_grad_(False)
     )
     return backend
+
+
+@pytest.mark.parametrize(("mode", "foreach"), [("online", False), ("offline", None)])
+def test_snapshot_and_adamw_policy_before_model_build(mode, foreach):
+    from omegaconf import OmegaConf
+
+    backend = _backend(mode)
+    assert backend.requires_actor_snapshot is (mode == "online")
+    training = OmegaConf.create({"lr": 1e-4})
+    OmegaConf.set_readonly(training, True)
+    optimizer = backend.setup_optimizer(torch.nn.Linear(2, 2), training)
+    assert optimizer.param_groups[0]["foreach"] is foreach
 
 
 def test_fsdp2_finds_decoder_layers_on_training_wrapper():
@@ -94,9 +103,11 @@ def test_live_capture_validates_all_samples():
             backend.preprocess_individual_items(
                 [item, {**item, **changes}], "cpu", config
             )
-    backend.requires_actor_snapshot = False
+    backend.mask_token_id = config.vocab_size
+    with pytest.raises(ValueError, match="mask token ID"):
+        backend.preprocess_individual_items([item], "cpu", config)
     with pytest.raises(ValueError, match="verified target identity"):
-        backend.preprocess_individual_items(
+        _backend("offline").preprocess_individual_items(
             [{**item, "algorithm": "DSPINE"}], "cpu", config
         )
 
@@ -114,8 +125,9 @@ def test_online_actor_rows_match_fully_refreshed_embedding(dtype):
         reference.draft_model.embed_tokens.weight.normal_()
     backend.actor_input_embedding = reference.draft_model.embed_tokens.weight.detach()
     actual = backend.compute_loss(wrapper, batch, 0, sample_seed=71)
-    backend.requires_actor_snapshot = False
-    expected = backend.compute_loss(reference, batch, 0, sample_seed=71)
+    offline = _backend("offline")
+    offline.target_lm_head = backend.target_lm_head
+    expected = offline.compute_loss(reference, batch, 0, sample_seed=71)
     torch.testing.assert_close(
         actual["total_local_ploss"], expected["total_local_ploss"]
     )
@@ -238,7 +250,6 @@ def test_online_loss_is_per_sequence_across_updates(trainer):
     # Restore the real diagnostics collector stubbed out by make_cpu_trainer.
     del trainer._record_dflash_training_metrics
     trainer.training_process_group = trainer.data_parallel_process_group = None
-    trainer._online_dspine = True
     trainer._applied_target_lm_head_weight_step = 5
     trainer.backend.actor_input_embedding = torch.randn(24, 12)
     trainer.reset_training_metrics()
@@ -262,7 +273,9 @@ def test_online_loss_is_per_sequence_across_updates(trainer):
     assert "dspine/loss" not in trainer.get_training_metrics()
 
 
-def test_corrupt_target_row_masks_following_label_including_tail(trainer):
+@pytest.mark.parametrize("mode", ["online", "offline"])
+def test_corrupt_target_row_masks_following_label_including_tail(trainer, mode):
+    trainer.backend = _backend(mode)
     batch = _ragged_inputs(rows=1)
     batch["label_mask"] = torch.ones(1, 7)
     batch["target_last_hidden_states"][0, [2, 5], 0] = torch.nan
@@ -313,17 +326,6 @@ def test_online_auto_chunk_keeps_64_anchors_in_one_forward():
     loss.backward()
     assert torch.isfinite(loss)
     assert query_shapes == [(4, 64 * wrapper.block_size)]
-
-
-def test_bridge_default_preserves_standalone_resume_recipe():
-    pytest.importorskip("verl")
-    from verl_speco.trainer.draft_training_loop import _standalone_recipe
-
-    original = _standalone_recipe({}, None, algorithm="DSPINE")
-    explicit = _standalone_recipe(
-        {"dspine_bridge_only": False}, None, algorithm="DSPINE"
-    )
-    assert explicit["sha256"] == original["sha256"]
 
 
 def test_old_logprob_collection_preserves_layer_order_and_trailing_label(trainer):

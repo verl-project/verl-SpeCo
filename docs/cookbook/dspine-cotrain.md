@@ -1,6 +1,6 @@
 # Synchronous GRPO with a DSpine drafter
 
-Last updated 2026-12-29.
+Last updated 2026-12-30.
 
 The [launcher](../../examples/dspine/grpo.py) uses one GRPO recipe on four Ascend 910B3 NPUs.
 Choose what the rollout workers use while the Qwen3-8B actor learns.
@@ -20,7 +20,9 @@ inside a trusted job. The receiver stages a full CPU copy of the draft on each r
 
 1. Install the legacy verl 0.8 trainer, [vLLM](https://github.com/vllm-project/vllm/commit/dc68bd8c4199b00631fe71eb37313f406cc66ac1)
    and [vLLM-Ascend](https://github.com/vllm-project/vllm-ascend/commit/8214d19f8b505484b839469444887b404db2e3a8).
-   Online updates require vLLM ≥ 0.12 for admission control during weight transfer.
+   Both modes require `AsyncLLM.reset_prefix_cache(reset_connector=True)` to return `True`.
+   The server checks the signature at launch and the result on each reset. Online updates also
+   require vLLM ≥ 0.12 for admission control during weight transfer.
 2. For both DSpine modes, install the **external model runner V1 adapter** on top of those builds.
    Those commits alone lack it. The [public reference](https://github.com/vllm-project/vllm-ascend/pull/19682)
    uses different module paths. The tested backport registers `DSpineDraftModel` through the
@@ -100,6 +102,10 @@ common=(--model "$MODEL" --train "$TRAIN" --test "$TEST")
 python examples/dspine/grpo.py cotrain "${common[@]}" --draft "$DSPINE" --output "$RUN/smoke" --smoke
 ```
 
+Online DSpine needs the actor old-logprob forward pass. Leave
+`algorithm.rollout_correction.bypass_mode` disabled, rollout feedback off and the full draft
+trainable. Fixed DSpine refreshes the shared actor tables without publishing draft weights.
+
 The smoke run uses the same window and batch sizes. It triggers on both steps (40 draft updates)
 with saving and validation off. Before proceeding, check all four replicas for changed bridge
 probes at step 1 and a proposal using that revision during the step 2 training rollout.
@@ -129,15 +135,23 @@ revision use only. A final publication has no subsequent training step.
 
 ## Publication failures
 
-Each replica pauses at an idle boundary and clears its KV cache. The receiver stages BF16
-floating tensors and preserves integer markers. It checks the complete source keys, reloads
-weights, rebuilds serial tables and reads back bridge and decoder probes. A local
-`DSPINE_ASCEND023_DRAFT_COMMITTED` entry confirms only that load. The trainer also requires
-the second cache reset, step update and resume acknowledgements from every replica.
+Each replica pauses at an idle boundary and clears its KV cache. The receiver stages the
+complete CPU snapshot and validates the two top-level int64 version markers. After loading,
+it compares the live TP=1 weights and persistent bridge state to the snapshot in row chunks.
+This includes separate Q/K/V and gate/up slices of the packed projections. Only after
+verification, serial table rebuild and device synchronization does it advance the revision.
 
-Socket operations have a 300-second timeout. `draft_update_shm_ack_timeout_s` accepts 1–300
-seconds per sender ACK. Use an external job deadline for the full publication including RPCs.
-On failure, preserve logs by step, rank and revision. Some replicas may already have resumed.
-Stop the entire job and its workers. Do not retry or manually resume a partial publication.
-Check `npu-smi info` and `df -h /dev/shm`, reclaim only resources owned by the stopped job
-and rerun the smoke check with a fresh output directory.
+A local `DSPINE_ASCEND023_DRAFT_COMMITTED` entry records the source count, including the
+markers, as `verified_source_tensors` and the readback time as `verify_s`. Check that the
+count equals `tensors`. The trainer also checks every replica's revision, second cache reset,
+step update and resume acknowledgement. Use `timing_s/drafter_publish_update_weights` for
+the rollout update cost. Snapshot export is measured separately.
+
+The trainer allows 300 seconds from dispatch until the whole rollout group acknowledges
+the publication. Each replica shares one local budget across its control and transfer phases.
+The optional `draft_update_shm_ack_timeout_s` (1–300 seconds) can shorten each sender wait.
+A timeout stops the trainer from accepting the publication. It cannot undo device writes or
+guarantee cancellation of a blocked worker. Some replicas may already have resumed.
+Preserve the logs by step, rank and revision. Stop the entire job and its workers, without
+retrying or manually resuming a partial publication. Check `npu-smi info` and `df -h /dev/shm`,
+reclaim only resources owned by the stopped job and rerun the smoke check in a fresh directory.

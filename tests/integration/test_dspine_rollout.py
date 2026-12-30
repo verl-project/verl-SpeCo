@@ -18,6 +18,7 @@ import json
 import sys
 from contextlib import nullcontext
 from functools import partial
+from itertools import islice
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock
 
@@ -108,6 +109,17 @@ def test_replica_uses_its_own_drafter_mode(rollout, online):
     assert restored["enable_drafter_training"] is online
 
 
+@pytest.mark.parametrize("engine_kwargs", [None, {}, {"vllm": None}])
+def test_dspine_engine_injection_survives_omegaconf(rollout, engine_kwargs):
+    omega = pytest.importorskip("omegaconf").OmegaConf
+    rollout["engine_kwargs"] = engine_kwargs
+    cfg = omega.create({"actor_rollout_ref": {"rollout": rollout}})
+    expected = rt.configure_vllm_runtime_from_config(cfg)
+    engine = cfg.actor_rollout_ref.rollout.engine_kwargs
+    assert engine.vllm.speculative_config == expected
+    assert rt._DSPINE_ROLLOUT_CONFIG_KEY in engine
+
+
 def test_disabling_drafter_clears_reused_server_snapshot(rollout):
     module = NS(vLLMHttpServer=type("Server", (), {}))
     rt.configure_vllm_runtime_from_config({"rollout": rollout})
@@ -151,13 +163,37 @@ def test_rejects_unsupported_width_publication_and_engine_overrides(rollout):
     rollout["engine_kwargs"] = {"vllm": {"tensor_parallel_size": 2}}
     with pytest.raises(ValueError, match="tensor_model_parallel_size"):
         rt.build_vllm_speculative_config_from_drafter(drafter, rollout)
-    rollout["engine_kwargs"] = {
-        "vllm": {"speculative_config": {"num_speculative_tokens": 3}}
-    }
-    with pytest.raises(ValueError, match="override"):
-        rt.configure_vllm_runtime_from_config(
-            {"actor_rollout_ref": {"rollout": rollout}}
-        )
+
+
+@pytest.mark.parametrize("online", [True, False])
+@pytest.mark.parametrize("worker_config", [True, False])
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"num_speculative_tokens": 15.0},
+        {"num_speculative_tokens": True},
+        {"num_speculative_tokens": 3},
+        {"model": "/wrong/path"},
+        {"extra": None},
+    ],
+)
+def test_final_dspine_config_on_driver_and_server(
+    rollout, online, worker_config, override
+):
+    rollout["drafter"]["enable_drafter_training"] = online
+    engine = {"speculative_config": {"num_speculative_tokens": 15}}
+    rollout["engine_kwargs"] = {"vllm": engine}
+    config = {"rollout": rollout}
+    if not worker_config:
+        config = {"actor_rollout_ref": config}
+    rt.configure_vllm_runtime_from_config(config)
+    assert engine["speculative_config"]["method"] == "dflash"
+    rt._ensure_vllm_drafter_speculative_config_from_env(rollout)
+    engine["speculative_config"].update(override)
+    with pytest.raises(ValueError, match="override the DSpine contract"):
+        rt._ensure_vllm_drafter_speculative_config_from_env(rollout)
+    with pytest.raises(ValueError, match="override the DSpine contract"):
+        rt.configure_vllm_runtime_from_config(config)
 
 
 @pytest.mark.parametrize("online", [True, False])
@@ -243,7 +279,8 @@ def test_stripped_actor_keeps_dspine_updater_and_receipt(
     assert not _worker_uses_dspine(worker)
 
 
-def test_kv_receipt_survives_upstream_bridge(rollout):
+@pytest.mark.parametrize("online", [True, False])
+def test_kv_receipt_survives_upstream_bridge(rollout, monkeypatch, online):
     class Server:
         async def generate(self):
             pass
@@ -257,6 +294,12 @@ def test_kv_receipt_survives_upstream_bridge(rollout):
     server = Server()
     assert asyncio.run(server.clear_kv_cache()) == "upstream"
     server.rollout_mode = NS(value="hybrid")
+    rollout["drafter"]["enable_drafter_training"] = online
+    engine = NS(reset_prefix_cache=lambda self, reset_running_requests=False: True)
+    monkeypatch.setitem(sys.modules, "vllm.v1.engine.async_llm", NS(AsyncLLM=engine))
+    with pytest.raises(RuntimeError, match="reset_connector=True"):
+        rt._configure_initial_weights(server, rollout["drafter"])
+    engine.reset_prefix_cache = lambda self, *, reset_connector: True
     rt._configure_initial_weights(server, rollout["drafter"])
     assert not server._speco_initial_draft_weights_required
     server.engine = NS(reset_prefix_cache=AsyncMock(return_value=None))
@@ -341,59 +384,82 @@ def publication():
     for name in ("independent_write_version", "terminal_disabled_version"):
         bridge.register_buffer(name, torch.zeros((), dtype=torch.int64))
     bridge.register_buffer("packed_weight", torch.zeros(1), persistent=False)
-    decoder = torch.zeros(1, dtype=torch.bfloat16)
-    layer = NS(input_layernorm=NS(weight=decoder))
-    draft = NS(
-        model=NS(selected_prefix_bridge=bridge, layers=[layer]),
-        build_dspine_serial_tables=Mock(),
-    )
-    proposer = NS()
-    names = [
-        "fc.weight",
-        "hidden_norm.weight",
-        "norm.weight",
-        "draft_block_causal_version",
-        "last_write_refine_version",
-    ]
-    names.extend(
-        "layers.0." + key + ".weight"
-        for key in (
-            "self_attn.q_proj",
-            "self_attn.k_proj",
-            "self_attn.v_proj",
-            "self_attn.o_proj",
-            "self_attn.q_norm",
-            "self_attn.k_norm",
-            "mlp.gate_proj",
-            "mlp.up_proj",
-            "mlp.down_proj",
-            "input_layernorm",
-            "post_attention_layernorm",
+
+    def module(**attributes):
+        obj = torch.nn.Module()
+        for name, value in attributes.items():
+            setattr(obj, name, value)
+        return obj
+
+    def weight(*shape):
+        return module(
+            weight=torch.nn.Parameter(torch.zeros(shape, dtype=torch.bfloat16))
         )
+
+    def layer():
+        attn = module(
+            q_size=4,
+            kv_size=1,
+            qkv_proj=weight(6, 2),
+            o_proj=weight(2, 4),
+            q_norm=weight(1),
+            k_norm=weight(1),
+        )
+        mlp = module(gate_up_proj=weight(6, 2), down_proj=weight(2, 3))
+        mlp.gate_up_proj.output_sizes = [3, 3]
+        return module(
+            self_attn=attn,
+            mlp=mlp,
+            input_layernorm=weight(1),
+            post_attention_layernorm=weight(1),
+        )
+
+    model = module(
+        selected_prefix_bridge=bridge,
+        layers=torch.nn.ModuleList([layer(), layer()]),
+        fc=weight(4, 2),
+        hidden_norm=weight(1),
+        norm=weight(1),
     )
+    draft = NS(model=model, build_dspine_serial_tables=Mock())
+    proposer = NS()
+    # Independent source-to-destination map with unequal Q and KV widths.
+    destinations = model.state_dict()
+    for i in range(2):
+        attn = f"layers.{i}.self_attn."
+        qkv = destinations.pop(attn + "qkv_proj.weight")
+        destinations[attn + "q_proj.weight"] = qkv[:4]
+        destinations[attn + "k_proj.weight"] = qkv[4:5]
+        destinations[attn + "v_proj.weight"] = qkv[5:]
+        mlp = f"layers.{i}.mlp."
+        gate_up = destinations.pop(mlp + "gate_up_proj.weight")
+        destinations[mlp + "gate_proj.weight"] = gate_up[:3]
+        destinations[mlp + "up_proj.weight"] = gate_up[3:]
+    source = {
+        key: torch.full_like(tensor, 1 if key.endswith("_version") else i + 3)
+        for i, (key, tensor) in enumerate(destinations.items())
+    }
+    source["draft_block_causal_version"] = torch.tensor(1)
+    source["last_write_refine_version"] = torch.tensor(1)
     prefix = "selected_prefix_bridge."
-    names.extend(prefix + key for key in bridge.state_dict() if key != "gate.bias")
+    source[prefix + "out.weight"].zero_()
+    names = [key for key in source if key != prefix + "gate.bias"]
+    skip = set()
 
     def receive(on_bucket_received):
         shared = torch.ones(1, dtype=torch.bfloat16)
         on_bucket_received([("model." + prefix + "gate.bias", shared)])
         shared.fill_(2)
-        tensors = {key: shared for key in names}
-        for key, dest in bridge.state_dict().items():
-            if prefix + key in tensors:
-                tensors[prefix + key] = shared.view_as(dest)
-        for key in names:
-            if key.endswith("_version"):
-                tensors[key] = torch.tensor(1)
-        tensors[prefix + "out.weight"] = torch.zeros_like(bridge.out.weight)
+        tensors = {key: source.get(key, shared) for key in names}
+        tensors["layers.0.input_layernorm.weight"] = shared
         on_bucket_received(tensors.items(), True)
         shared.zero_()
 
     def load(weights):
         state = dict(weights)
-        for name, tensor in bridge.state_dict().items():
-            tensor.copy_(state[prefix + name])
-        decoder.copy_(state["layers.0.input_layernorm.weight"])
+        for name, dest in destinations.items():
+            if name not in skip:
+                dest.copy_(state[name])
 
     draft.load_weights = Mock(side_effect=load)
     receiver = NS(receive_weights=receive)
@@ -409,7 +475,9 @@ def publication():
         proposer=proposer,
         names=names,
         receiver=receiver,
-        decoder=decoder,
+        decoder=destinations["layers.0.input_layernorm.weight"],
+        source=source,
+        skip=skip,
     )
 
 
@@ -419,6 +487,7 @@ def test_publication_copies_reused_shm_and_commits_only_after_rebuild(publicatio
         "revision": 1,
         "publish_step": 3,
         "received_tensors": len(p.names) + 1,
+        "verified_source_tensors": len(p.names) + 1,
         "weights_verified": True,
     }
     assert p.draft.model.selected_prefix_bridge.gate.bias.item() == 1
@@ -472,25 +541,110 @@ def test_reject_duplicate_extra_or_missing_source_weights(publication, key):
     p.draft.load_weights.assert_not_called()
 
 
-@pytest.mark.parametrize("failure", ["empty", "partial", "noop", "decoder"])
+@pytest.mark.parametrize("failure", ["empty", "subset", "partial", "noop", "decoder"])
 def test_no_commit_if_loader_skips_or_fails_to_apply_weights(publication, failure):
     p = publication
     load = p.draft.load_weights.side_effect
 
     def broken(weights):
         if failure == "partial":
-            next(weights)
+            # Write every live tensor but leave the last format marker unread.
+            load(islice(weights, len(p.source) - 1))
         elif failure == "noop":
             list(weights)
         else:
             load(weights)
             if failure == "empty":
                 return set()
+            if failure == "subset":
+                return {"fc.weight"}
             p.decoder.zero_()
 
     p.draft.load_weights.side_effect = broken
-    with pytest.raises(RuntimeError, match="complete snapshot|verification failed"):
+    error = (
+        "post-load verification failed"
+        if failure in {"noop", "decoder"}
+        else "loader did not consume the complete snapshot"
+    )
+    with pytest.raises(RuntimeError, match=error):
         p.install(5)
+    assert p.proposer._speco_publish_failed
+    assert not hasattr(p.draft, "_speco_dspine_published_revision")
+    p.draft.build_dspine_serial_tables.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "layers.1.self_attn.k_proj.weight",
+        "layers.0.self_attn.v_proj.weight",
+        "layers.1.mlp.up_proj.weight",
+        "layers.1.mlp.down_proj.weight",
+        "selected_prefix_bridge.codebook",
+        "fc.weight",
+    ],
+)
+def test_full_consumption_with_silent_skip_keeps_previous_revision(publication, key):
+    p = publication
+    p.install(2)
+    p.skip.add(key)
+    p.source[key].add_(1)
+    # The loader consumes everything, returns None and writes all old probes.
+    with pytest.raises(RuntimeError, match=f"verification failed for {key}"):
+        p.install(3)
+    assert p.proposer._speco_publish_failed
+    assert p.draft._speco_dspine_published_revision == 1
+    assert p.draft._speco_dspine_publish_step == 2
+    p.draft.build_dspine_serial_tables.assert_called_once()
+
+
+def test_verify_checks_last_chunk_even_if_loader_reports_success(
+    publication, monkeypatch
+):
+    p = publication
+    monkeypatch.setattr(update, "_VERIFY_CHUNK_BYTES", 4)
+    load = p.draft.load_weights.side_effect
+
+    def corrupt(weights):
+        state = dict(weights)
+        load(state.items())
+        p.draft.model.fc.weight.detach()[-1, -1].zero_()
+        return set(state)
+
+    p.draft.load_weights.side_effect = corrupt
+    with pytest.raises(RuntimeError, match="verification failed for fc.weight"):
+        p.install(1)
+    assert p.proposer._speco_publish_failed
+    p.draft.build_dspine_serial_tables.assert_not_called()
+
+
+def test_verify_accepts_unchanged_values_and_rejects_bad_marker(publication):
+    p = publication
+    p.install(1)
+    assert p.install(2)["revision"] == 2
+    p.source["draft_block_causal_version"].zero_()
+    with pytest.raises(ValueError, match="draft_block_causal_version"):
+        p.install(3)
+    assert p.draft.load_weights.call_count == 2
+
+
+@pytest.mark.parametrize("error", ["shape", "dtype"])
+def test_validate_fused_shard_before_write(publication, error):
+    p = publication
+    key = "layers.0.self_attn.k_proj.weight"
+    k = p.source[key]
+    p.source[key] = k.flatten() if error == "shape" else k.float()
+    with pytest.raises(ValueError, match=key):
+        p.install(5)
+    p.draft.load_weights.assert_not_called()
+
+
+def test_failed_sync_does_not_commit_after_full_verification(publication):
+    p = publication
+    sync = Mock(side_effect=RuntimeError("sync failed"))
+    with pytest.raises(RuntimeError, match="sync failed"):
+        update.install_online_weights(p.proposer, p.draft, p.receiver, 5, sync)
+    p.draft.build_dspine_serial_tables.assert_called_once()
     assert p.proposer._speco_publish_failed
     assert not hasattr(p.draft, "_speco_dspine_published_revision")
 
@@ -510,6 +664,16 @@ def test_no_empty_or_fixed_publication(rollout, monkeypatch):
         )
 
 
+def _commit_receipt(step, count):
+    return {
+        "publish_step": step,
+        "revision": 1,
+        "received_tensors": count,
+        "verified_source_tensors": count,
+        "weights_verified": True,
+    }
+
+
 @pytest.mark.parametrize(
     "bad_field",
     [
@@ -517,17 +681,15 @@ def test_no_empty_or_fixed_publication(rollout, monkeypatch):
         {"publish_step": 2},
         {"revision": -1},
         {"received_tensors": True},
+        {"verified_source_tensors": True},
+        {"verified_source_tensors": 0},
+        {"verified_source_tensors": 2},
+        {"verified_source_tensors": None},
         {"weights_verified": False},
     ],
 )
 def test_commit_rejects_invalid_counters(bad_field):
-    receipt = {
-        "publish_step": 1,
-        "revision": 1,
-        "received_tensors": 1,
-        "weights_verified": True,
-        **bad_field,
-    }
+    receipt = {**_commit_receipt(1, 1), **bad_field}
     with pytest.raises(RuntimeError, match="acknowledgement"):
         update.validate_receipt([receipt], publish_step=1, tensor_count=1)
 
@@ -537,16 +699,13 @@ def test_publish_group_checks_every_replica_before_recording_success(rollout):
 
     def publish(rank, **changes):
         receipt = {
+            **_commit_receipt(5, 27),
             "replica_rank": rank,
-            "publish_step": 5,
-            "revision": 1,
-            "received_tensors": 27,
-            "weights_verified": True,
             "cache_reset": True,
             "step_updated": True,
             "resumed": True,
+            **changes,
         }
-        receipt.update(changes)
         worker = NS(
             config={"rollout": rollout},
             rank=rank,
@@ -566,7 +725,8 @@ def test_publish_group_checks_every_replica_before_recording_success(rollout):
         [a, a],
         [a, None],
         [a, publish(1, revision=2)],
-        [a, publish(1, received_tensors=28)],
+        [a, publish(1, verified_source_tensors=26)],
+        [a, publish(1, received_tensors=28, verified_source_tensors=28)],
     ):
         with pytest.raises(RuntimeError, match="DSpine"):
             update.validate_group(acks, 5, 2)
@@ -587,6 +747,9 @@ def test_publish_group_checks_every_replica_before_recording_success(rollout):
         "missing_resume",
         "set_global_steps",
         "resume_generation",
+        "commit_timeout",
+        "resume_timeout",
+        "cumulative_timeout",
         None,
     ],
 )
@@ -603,16 +766,25 @@ def test_publisher_resumes_only_after_commit(
     )
     if ack_timeout is not None:
         drafter["training"]["draft_update_shm_ack_timeout_s"] = ack_timeout
+    if failure in {"commit_timeout", "resume_timeout"}:
+        monkeypatch.setattr(update, "PUBLICATION_TIMEOUT_S", 0.1)
+    if failure == "cumulative_timeout":
+        clock = NS(now=0)
+        monkeypatch.setattr(update, "time", NS(monotonic=lambda: clock.now))
 
     async def control(method, *args, **kwargs):
         control_calls.append(method)
         if method == "abort_all_requests":
+            if failure == "cumulative_timeout":
+                clock.now += 200
             return {"aborted_count": int(failure == "busy")}
         if method == "speco_dspine_reset_kv_cache":
             stage = "before" if control_calls.count(method) == 1 else "after"
             return failure != stage
         if method == "set_global_steps":
             assert args == (2,)
+        if failure == "resume_timeout" and method == "resume_generation":
+            await asyncio.sleep(1)
         if method == failure:
             return False if method == "set_global_steps" else {"error": "failed"}
 
@@ -624,17 +796,13 @@ def test_publisher_resumes_only_after_commit(
             result.set_result([True])
         else:
             assert method == "update_dspine_weights_from_ipc"
+            if failure == "commit_timeout":
+                # No commit after the final SHM ACK. Guard against an unbounded
+                # wait in the test itself if a future change drops the timer.
+                asyncio.get_running_loop().call_later(1, result.cancel)
+                return result
             count = 2 if failure == "commit" else 1
-            result.set_result(
-                [
-                    {
-                        "publish_step": 2,
-                        "received_tensors": count,
-                        "revision": 1,
-                        "weights_verified": True,
-                    }
-                ]
-            )
+            result.set_result([_commit_receipt(2, count)])
         return result
 
     class Sender:
@@ -650,9 +818,13 @@ def test_publisher_resumes_only_after_commit(
                 assert self.socket.getsockopt(zmq.SNDTIMEO) == 300_000
                 assert self.socket.getsockopt(zmq.RCVTIMEO) == 300_000
                 assert self.socket.getsockopt(zmq.LINGER) == 0
+                assert self.socket.publication_deadline is not None
                 if ack_timeout is not None:
                     assert self.socket.timeout_s == ack_timeout
                 control_calls.append("send")
+                if failure == "cumulative_timeout":
+                    assert self.socket.publication_deadline == 300
+                    clock.now += 101
                 if failure == "send":
                     raise zmq.Again()
             finally:
@@ -686,6 +858,13 @@ def test_publisher_resumes_only_after_commit(
     )
     if failure == "send":
         expected = pytest.raises(zmq.Again)
+    elif failure in {"commit_timeout", "resume_timeout", "cumulative_timeout"}:
+        phase = {
+            "commit_timeout": "commit",
+            "resume_timeout": "resume_generation",
+            "cumulative_timeout": "send",
+        }[failure]
+        expected = pytest.raises(TimeoutError, match=f"step=2 replica=0 phase={phase}")
     elif failure == "busy":
         expected = pytest.raises(RuntimeError, match="idle, paused")
     elif failure in {"missing_step", "missing_resume"}:
@@ -706,12 +885,40 @@ def test_publisher_resumes_only_after_commit(
         assert result["replica_rank"] == 0
     if failure in {"missing_step", "missing_resume"}:
         assert not control_calls
+    if failure in {"commit_timeout", "cumulative_timeout"}:
+        assert control_calls[-1] == "send"
     assert ("resume_generation" in control_calls) is (
-        failure in {None, "resume_generation"}
+        failure in {None, "resume_generation", "resume_timeout"}
     )
     assert control_calls.count("send") == int(
         failure not in {"before", "missing_step", "missing_resume", "busy"}
     )
+
+
+def test_shm_operation_uses_shorter_ack_or_publication_budget(monkeypatch):
+    zmq = pytest.importorskip("zmq")
+    clock = NS(now=100)
+    monkeypatch.setattr(rt, "time", NS(monotonic=lambda: clock.now))
+    socket = Mock()
+
+    def busy(milliseconds, flags):
+        assert flags == zmq.POLLIN
+        clock.now += milliseconds / 1000
+        return False
+
+    socket.poll.side_effect = busy
+    bounded = rt._DraftShmAckSocket(socket, None, "draft", 2, publication_deadline=103)
+    with pytest.raises(TimeoutError, match="ACK"):
+        bounded.recv()
+    assert clock.now == 102
+    bounded.send_pyobj({"bucket": 1})
+    socket.setsockopt.assert_called_once_with(zmq.SNDTIMEO, 1000)
+    with pytest.raises(TimeoutError, match="ACK"):
+        bounded.recv()
+    assert clock.now == 103
+    with pytest.raises(TimeoutError, match="send"):
+        bounded.send_pyobj({"bucket": 2})
+    socket.send_pyobj.assert_called_once()
 
 
 def test_target_refresh_rebuilds_draft_tables_and_marks_failed_worker(monkeypatch):
