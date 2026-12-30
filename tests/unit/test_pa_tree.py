@@ -61,6 +61,15 @@ def test_launch(bundle, kind):
         args += ["--draft-temperature", "1.2"]
     cmd, cfg = command(args)
     assert cmd[-2:] == ["--port", "8111"] and cfg["kind"] == kind
+    assert (
+        json.loads(cmd[cmd.index("--compilation-config") + 1])["cudagraph_mode"]
+        == "FULL_DECODE_ONLY"
+    )
+    eager, _ = command(args + ["--enforce-eager"])
+    assert (
+        "--compilation-config" not in eager
+        and json.loads(eager[eager.index("--speculative-config") + 1])["enforce_eager"]
+    )
     spec = NS(**json.loads(cmd[cmd.index("--speculative-config") + 1]))
     assert spec.method == ("dspark" if kind == "dspark" else "dflash")
     width = 7 if kind == "dspark" else 8
@@ -74,7 +83,7 @@ def test_launch(bundle, kind):
         model_config=NS(
             architectures=["Qwen3_5ForConditionalGeneration"],
             dtype=torch.bfloat16,
-            enforce_eager=True,
+            enforce_eager=False,
         ),
         parallel_config=NS(
             pipeline_parallel_size=1,
@@ -126,7 +135,25 @@ def test_batch(monkeypatch, bundle, kind):
         logits_processor=NS(get_top_k_tokens=lambda head, x, k: x.topk(k)[::-1]),
         lm_head=None,
     )
+    draft.pa_window = torch.arange(96, 0, -1)
+    draft.pa_scorer = None
     draft._generate_draft(2)
+    draft._finish(2, torch.tensor([2, 0]))
+    expected = draft.draft_tokens.clone(), draft.spec_tree_parents.clone()
+    from verl_speco.pa_tree.scoring import EdgeScorer
+
+    draft.pa_scorer = EdgeScorer(draft.pa_weights, 256, [], 1.0, "cpu")
+    draft.pa_greedy = torch.tensor(draft._pa_greedy)
+    draft.pa_output = torch.empty(2, 455)
+    draft.draft_tokens.zero_()
+    draft.spec_tree_parents.fill_(-9)
+    draft._generate_draft(2)
+    assert not draft.draft_tokens.any()
+    draft._finish(1, torch.tensor([2]))
+    assert not draft.draft_tokens[1].any()
+    draft._finish(2, torch.tensor([2, 0]))
+    assert torch.equal(expected[0], draft.draft_tokens)
+    assert torch.equal(expected[1], draft.spec_tree_parents)
     assert (draft.spec_tree_parents[1] == -9).all()
     offset = 32 if kind == "dspark" else 0
     for i, req in enumerate((2, 0)):
@@ -135,6 +162,16 @@ def test_batch(monkeypatch, bundle, kind):
         assert len(set(range(1, 8)) - set(parents)) <= 3
         x = draft.draft_tokens[i] - offset
         assert ((x >= 16) & (x < 32)).all() if i == 0 else ((x >= 0) & (x < 16)).all()
+
+    # A later replay has different data and a padded row. Never commit padding.
+    address = draft.pa_output.data_ptr()
+    logits[:7] = logits[:7].flip(1)
+    draft.sample_idx_mapping[7:] = -1
+    draft._generate_draft(2)
+    draft._finish(1, torch.tensor([2]))
+    assert draft.pa_output.data_ptr() == address
+    assert (draft.draft_tokens[0] - offset < 16).all()
+    assert torch.equal(draft.spec_tree_parents[0], expected[1][0])
 
 
 def test_worker_hook(monkeypatch, bundle):
@@ -171,7 +208,11 @@ def test_worker_hook(monkeypatch, bundle):
     )
     cfg = NS(
         parallel_config=NS(worker_extension_cls=""),
-        model_config=NS(get_vocab_size=lambda: 256, hf_text_config=NS(eos_token_id=10)),
+        model_config=NS(
+            enforce_eager=True,
+            get_vocab_size=lambda: 256,
+            hf_text_config=NS(eos_token_id=10),
+        ),
     )
     worker.install()
     worker.install()
@@ -181,3 +222,51 @@ def test_worker_hook(monkeypatch, bundle):
     assert isinstance(draft, worker.TreeDraft) and isinstance(draft, Native)
     assert draft.spec_tree_parents.shape == (3, 8)
     assert draft.pa_stops == [10]
+
+
+@pytest.mark.parametrize("size", [64, 192])
+def test_scores(monkeypatch, size):
+    torch = pytest.importorskip("torch")
+    from verl_speco.pa_tree import head, inference
+    from verl_speco.pa_tree.scoring import EdgeScorer
+
+    rng = np.random.default_rng(73)
+    model = {k: rng.normal(0, 0.12, shape) for k, shape in SHAPES.items()}
+    weights = (
+        model,
+        rng.normal(size=10),
+        rng.uniform(-0.2, 1, (size,) * 3).astype("f"),
+        rng.uniform(0.6, 1.3, 288),
+    )
+    scorer = EdgeScorer(weights, 128, [3, 11], 1.3, "cpu")
+    ids = np.stack([rng.choice(128, 16, replace=False) for _ in range(21)]).reshape(
+        3, 7, 16
+    )
+    logits = np.sort(rng.normal(0, 2, ids.shape), axis=-1)[..., ::-1].copy().astype("f")
+    past = rng.integers(0, 32, (3, 96))
+    past[0, :95] = -1
+    past[1, :60] = -1
+    draws = rng.random((3, 7)).astype("f")
+    greedy = np.array([False, True, False])
+    top, edges = scorer(*map(torch.tensor, (ids, logits, past, draws, greedy)))
+    actual = []
+
+    def capture(ids, prior, prob, *args):
+        actual.append((prior, prob))
+        return inference_solve(ids, prior, prob, *args)
+
+    inference_solve = inference.solve
+    monkeypatch.setattr(inference, "solve", capture)
+    for j in range(3):
+        head.plan(
+            weights,
+            ids[j],
+            logits[j],
+            past[j][past[j] >= 0],
+            None if greedy[j] else draws[j],
+            128,
+            1.3,
+            [3, 11],
+        )
+        np.testing.assert_allclose(top[j], actual[j][0], atol=2e-6)
+        np.testing.assert_allclose(edges[j], actual[j][1], atol=2e-6)

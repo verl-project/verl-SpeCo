@@ -23,6 +23,11 @@ def command(argv):
     parser.add_argument("--draft-model", required=True)
     parser.add_argument("--backbone", choices=KINDS, required=True)
     parser.add_argument("--pa-tree-model", required=True, type=Path)
+    parser.add_argument(
+        "--enforce-eager",
+        action="store_true",
+        help="Use the CPU reference planner without ACL graphs",
+    )
     parser.add_argument("--draft-temperature", type=float)
     parser.add_argument(
         "--other-mass",
@@ -51,7 +56,7 @@ def command(argv):
         "method": "dspark" if args.backbone == "dspark" else "dflash",
         "model": args.draft_model,
         "num_speculative_tokens": 7,
-        "enforce_eager": True,
+        "enforce_eager": args.enforce_eager,
         "use_local_argmax_reduction": False,
     }
     cmd = [
@@ -62,7 +67,14 @@ def command(argv):
         args.model,
         "--dtype",
         "bfloat16",
-        "--enforce-eager",
+        *(
+            ["--enforce-eager"]
+            if args.enforce_eager
+            else [
+                "--compilation-config",
+                json.dumps({"cudagraph_mode": "FULL_DECODE_ONLY"}),
+            ]
+        ),
         "--no-enable-prefix-caching",
         "--no-async-scheduling",
         "--generation-config",
@@ -78,6 +90,8 @@ def command(argv):
         "--enable-prefix-caching",
         "--async-scheduling",
         "--config",
+        "-cc",
+        "--compilation-config",
     }
     for arg in extra:
         key = arg.split("=")[0].replace("_", "-")
@@ -117,11 +131,11 @@ def validate(tree, config, kind):
     if (
         "Qwen3_5ForConditionalGeneration" not in target.architectures
         or target.dtype != torch.bfloat16
-        or not target.enforce_eager
+        or bool(target.enforce_eager) != bool(spec.enforce_eager)
         or config.scheduler_config.async_scheduling
     ):
         raise ValueError(
-            "PA-Tree requires a BF16 Qwen3.x hybrid target and synchronous eager execution"
+            "PA-Tree requires a BF16 Qwen3.x hybrid target and matching synchronous execution modes"
         )
     if (
         tree.budget != 7

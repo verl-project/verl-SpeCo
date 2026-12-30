@@ -70,10 +70,26 @@ tree, commits the accepted path and compacts the next draft context.
 
 ## Compatibility
 
-The launcher selects synchronous eager execution, fixed depth and no prefix
-cache. Do not use PP, CP, ReplaySSM or adaptive verification. Start with
-text-only requests. The CPU NumPy planner synchronizes with the NPU each
-round. This is a functional integration, without graph or throughput tuning.
+The default requests `FULL_DECODE_ONLY` for the target and enables draft
+graphs. Actual replay depends on the Ascend attention backend and batch
+shape. Check the vLLM capture logs for both models and use the NPU profiler
+to verify replay. Prefill and unsupported shapes can still run eagerly.
+
+| Phase | Execution |
+|---|---|
+| Draft forward, LM head, Top-16 and RNG | Draft graph when eligible |
+| Batched history features, token/gap MLPs, CDF and both lookups | Same draft graph, FP32 scores |
+| Three-leaf DP | CPU, once per active request after replay |
+| Tree attention and target forward | Target decode graph when eligible |
+
+The worker reads one packed buffer per batch and returns token IDs and parents
+together. DP still synchronizes the device. Graph capture does not freeze the tree.
+Pass `--enforce-eager` for the original NumPy scoring path and eager model
+execution. Compare both modes with the same model, bundle, prompts and seed.
+Floating-point differences near table boundaries or ties can change a tree.
+
+Use synchronous scheduling, fixed depth and no prefix cache. Do not use PP,
+CP, ReplaySSM or adaptive verification. Start with text-only requests.
 
 The general plugin scopes runtime validation to the PA-Tree worker.
 The worker wraps the MRV2 speculator factory in its own process. The installed

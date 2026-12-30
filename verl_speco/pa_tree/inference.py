@@ -157,13 +157,21 @@ def solve(ids, top, edges, budget=7, stops=()):
         main = state == 3
         row = edges[0 if main else state, d]
         best = {(0, 0): (0.0, ())}
-        for r in np.argsort(-row, kind="stable"):
+        # Ranks >= 2 share the same continuation state. At most three
+        # siblings can fit, so lower scores in each class are dominated.
+        seen = [0, 0]
+        for r in np.argsort(-row, kind="stable").tolist():
             token = int(ids[d, r])
+            terminal = token in stops
+            if r >= 2:
+                if seen[terminal] == 3:
+                    continue
+                seen[terminal] += 1
             keep = main and r == 0
             w = row[r] * (1.3 if d else 1) * (chain[d - 1] if main and d else 1)
             base = w + (0.5 * max(0, prior[d] - w) if keep else 0)
             choices = {(1, 1): (base, ((token,),))}
-            if d + 1 < budget and token not in stops:
+            if d + 1 < budget and not terminal:
                 child = subtree(d + 1, 3 if keep else min(r, 2))
                 for (n, l), (val, paths) in child.items():
                     if n:
