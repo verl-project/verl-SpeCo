@@ -26,7 +26,7 @@ def command(argv):
     parser.add_argument(
         "--enforce-eager",
         action="store_true",
-        help="Use the CPU reference planner without ACL graphs",
+        help="Use CPU tensor scoring without ACL graphs",
     )
     parser.add_argument("--draft-temperature", type=float)
     parser.add_argument(

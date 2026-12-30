@@ -84,7 +84,7 @@ to verify replay. Prefill and unsupported shapes can still run eagerly.
 
 The worker reads one packed buffer per batch and returns token IDs and parents
 together. DP still synchronizes the device. Graph capture does not freeze the tree.
-Pass `--enforce-eager` for the original NumPy scoring path and eager model
+Pass `--enforce-eager` for the same FP32 scorer on CPU and eager model
 execution. Compare both modes with the same model, bundle, prompts and seed.
 Floating-point differences near table boundaries or ties can change a tree.
 

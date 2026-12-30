@@ -6,8 +6,9 @@ from importlib import import_module
 
 import torch
 
-from .head import candidates, load_weights, pack, plan
+from .head import candidates, load_weights, pack
 from .inference import solve
+from .scoring import EdgeScorer
 from .serve import ENV, EXTENSION, KINDS, validate
 
 
@@ -21,14 +22,13 @@ class TreeDraft:
             self._update_draft_decode_metadata(attn_metadata, num_reqs)
 
     def prepare_propose(self, input_batch, num_sampled, num_rejected, sampler):
-        if self.pa_scorer is None:
-            self._pa_greedy = (
-                sampler.sampling_states.temperature.np[input_batch.idx_mapping_np] == 0
-            )
-        else:
-            self.pa_greedy[: input_batch.num_reqs].copy_(
-                sampler.sampling_states.temperature.gpu[input_batch.idx_mapping] == 0
-            )
+        temps = sampler.sampling_states.temperature
+        batch = (
+            temps.np[input_batch.idx_mapping_np]
+            if self.pa_cpu
+            else temps.gpu[input_batch.idx_mapping]
+        )
+        self.pa_greedy[: input_batch.num_reqs].copy_(torch.as_tensor(batch == 0))
         return super().prepare_propose(input_batch, num_sampled, num_rejected, sampler)
 
     def commit_spec_tree(self, input_batch, num_sampled):
@@ -76,8 +76,8 @@ class TreeDraft:
 
         output = self._run_model(*args, **kwargs)
         n = num_reqs
-        ids, values = candidates(self, self.pa["kind"], output, n)
-        if not n or (self.pa_scorer is None and self._pa_dummy):
+        ids, values = candidates(self, self.pa_kind, output, n)
+        if not n or (self.pa_cpu and self._pa_dummy):
             return
         mapping = self.sample_idx_mapping[: n * 7]
         positions = self.sample_pos[: n * 7]
@@ -89,9 +89,8 @@ class TreeDraft:
         past = history[
             requests[:, None], offsets.clamp(0, history.shape[1] - 1)
         ].masked_fill(offsets < 0, -1)
-        if self.pa_scorer is None:
-            self._eager_rows = (ids, values, past, draws)
-            return
+        if self.pa_cpu:
+            ids, values, past, draws = (t.cpu() for t in (ids, values, past, draws))
         top, edges = self.pa_scorer(ids, values, past, draws, self.pa_greedy[:n])
         # Replays write to the same storage. Only active requests are read back.
         out = self.pa_output[:n]
@@ -100,42 +99,14 @@ class TreeDraft:
         out[:, 119:].copy_(edges.reshape(n, 336))
 
     def _finish(self, n, requests):
-        if self.pa_scorer is not None:
-            batch = self.pa_output[:n].cpu().numpy()
-            trees = [
-                pack(
-                    solve(
-                        row[:112].astype(int).reshape(7, 16),
-                        row[112:119],
-                        row[119:].reshape(3, 7, 16),
-                        stops=self.pa_stops,
-                    )
-                )
-                for row in batch
-            ]
-        else:
-            ids, values, past, draws = self._eager_rows
-            self._eager_rows = None
-            rows = zip(*(t.cpu().numpy() for t in (ids, values, past, draws)))
-            trees = [
-                plan(
-                    self.pa_weights,
-                    i,
-                    v,
-                    h[h >= 0],
-                    None if greedy else u,
-                    self.pa_vocab,
-                    self.pa["tau"],
-                    self.pa_stops,
-                )
-                for (i, v, h, u), greedy in zip(rows, self._pa_greedy, strict=True)
-            ]
-        # One host-to-device transfer for the entire batch.
-        packed = torch.tensor(
-            [tokens + parents for tokens, parents in trees],
-            device=self.draft_tokens.device,
-            dtype=torch.int32,
-        )
+        trees = []
+        for row in self.pa_output[:n].cpu().numpy():
+            ids = row[:112].astype(int).reshape(7, 16)
+            edges = row[119:].reshape(3, 7, 16)
+            paths = solve(ids, row[112:119], edges, stops=self.pa_stops)
+            tokens, parents = pack(paths)
+            trees.append(tokens + parents)
+        packed = torch.tensor(trees, device=self.draft_tokens.device, dtype=torch.int32)
         self.draft_tokens[:n].copy_(packed[:, :7])
         self.spec_tree_parents[requests] = packed[:, 7:]
 
@@ -157,32 +128,26 @@ def install():
         module = import_module(f"vllm_ascend.worker.v2.spec_decode.{kind}.speculator")
         base = getattr(module, "Ascend" + KINDS[kind])
         draft = type("PATree" + KINDS[kind], (TreeDraft, base), {})(vllm_config, device)
-        draft.pa = cfg
+        draft.pa_kind = kind
         draft.pa_states = req_states
-        draft.pa_weights = load_weights(cfg["checkpoint"], cfg["other_mass"])
-        draft.pa_vocab = vllm_config.model_config.get_vocab_size()
-        eos = cfg["stops"] or getattr(
-            vllm_config.model_config.hf_text_config, "eos_token_id", None
-        )
+        draft.pa_cpu = vllm_config.model_config.enforce_eager
+        scoring_device = "cpu" if draft.pa_cpu else device
+        target = vllm_config.model_config
+        vocab = target.get_vocab_size()
+        if vocab > 2**24:
+            raise ValueError("Packed float32 candidate IDs require vocab size <= 2**24")
+        eos = cfg["stops"] or getattr(target.hf_text_config, "eos_token_id", None)
         draft.pa_stops = [eos] if isinstance(eos, int) else eos or []
-        draft.pa_scorer = None
+        weights = load_weights(cfg["checkpoint"], cfg["other_mass"])
+        draft.pa_scorer = EdgeScorer(
+            weights, vocab, draft.pa_stops, cfg["tau"], scoring_device
+        )
         draft.pa_window = torch.arange(96, 0, -1, device=device)
-        if not vllm_config.model_config.enforce_eager:
-            from .scoring import EdgeScorer
-
-            if draft.pa_vocab > 2**24:
-                raise ValueError(
-                    "Packed float32 candidate IDs require vocab size <= 2**24"
-                )
-            draft.pa_scorer = EdgeScorer(
-                draft.pa_weights, draft.pa_vocab, draft.pa_stops, cfg["tau"], device
-            )
-            draft.pa_greedy = torch.zeros(
-                draft.max_num_reqs, device=device, dtype=torch.bool
-            )
-            draft.pa_output = torch.empty(
-                (draft.max_num_reqs, 455), device=device, dtype=torch.float32
-            )
+        n = draft.max_num_reqs
+        draft.pa_greedy = torch.zeros(n, device=scoring_device, dtype=torch.bool)
+        draft.pa_output = torch.empty(
+            (n, 455), device=scoring_device, dtype=torch.float32
+        )
         draft.spec_tree_parents = torch.arange(
             -1, 7, dtype=torch.int32, device=device
         ).repeat(draft.max_num_reqs, 1)

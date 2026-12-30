@@ -4,8 +4,6 @@ from pathlib import Path
 
 import numpy as np
 
-from .inference import propose
-
 SHAPES = {
     name + suffix: shape
     for name, n, w in (("token", 29, 48), ("gap", 16, 24))
@@ -92,27 +90,3 @@ def pack(paths):
     if len(tokens) != 7:
         raise ValueError("PA-Tree must fill seven distinct verification nodes")
     return tokens, parents
-
-
-def plan(weights, ids, logits, history, draws, vocab, tau, stops):
-    model, other, grid, parent = weights
-    lp = (logits.astype(float) - logits[:, :1]) / tau
-    lp -= np.log(np.exp(lp).sum(1, keepdims=True))
-    entropy = -(np.exp(lp) * lp).sum(1)
-    z = other[:7] + other[7] * entropy + other[8] * (lp[:, 0] - lp[:, 1]) + other[9]
-    omitted = 1 / (1 + np.exp(-np.clip(z, -30, 30)))
-    return pack(
-        propose(
-            model,
-            ids,
-            logits,
-            history,
-            draws,
-            vocab,
-            omitted,
-            tau,
-            stops,
-            grid=grid,
-            parent=parent,
-        )
-    )

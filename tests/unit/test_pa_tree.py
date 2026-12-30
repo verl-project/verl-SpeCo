@@ -111,12 +111,10 @@ def test_batch(monkeypatch, bundle, kind):
         NS(uniform=lambda seeds, m, p: torch.full_like(p, 0.5, dtype=torch.float32)),
     )
     draft = TreeDraft()
-    draft.pa = {"kind": kind, "tau": 1.0}
-    draft.pa_weights = load_weights(bundle)
-    draft.pa_vocab = 256
+    draft.pa_kind = kind
     draft.pa_stops = []
     draft._pa_dummy = False
-    draft._pa_greedy = [True, False]
+    draft.pa_greedy = torch.tensor([True, False])
     draft.pa_states = NS(all_token_ids=NS(gpu=torch.zeros((3, 128), dtype=torch.long)))
     draft.sample_indices = torch.arange(14)
     draft.sample_idx_mapping = torch.tensor([2] * 7 + [0] * 7)
@@ -136,15 +134,15 @@ def test_batch(monkeypatch, bundle, kind):
         lm_head=None,
     )
     draft.pa_window = torch.arange(96, 0, -1)
-    draft.pa_scorer = None
+    from verl_speco.pa_tree.scoring import EdgeScorer
+
+    draft.pa_scorer = EdgeScorer(load_weights(bundle), 256, [], 1.0, "cpu")
+    draft.pa_output = torch.empty(2, 455)
+    draft.pa_cpu = True
     draft._generate_draft(2)
     draft._finish(2, torch.tensor([2, 0]))
     expected = draft.draft_tokens.clone(), draft.spec_tree_parents.clone()
-    from verl_speco.pa_tree.scoring import EdgeScorer
-
-    draft.pa_scorer = EdgeScorer(draft.pa_weights, 256, [], 1.0, "cpu")
-    draft.pa_greedy = torch.tensor(draft._pa_greedy)
-    draft.pa_output = torch.empty(2, 455)
+    draft.pa_cpu = False
     draft.draft_tokens.zero_()
     draft.spec_tree_parents.fill_(-9)
     draft._generate_draft(2)
@@ -200,6 +198,7 @@ def test_worker_hook(monkeypatch, bundle):
         json.dumps(
             {
                 "kind": "dspark",
+                "tau": 1.2,
                 "checkpoint": str(bundle),
                 "stops": None,
                 "other_mass": None,
@@ -225,9 +224,9 @@ def test_worker_hook(monkeypatch, bundle):
 
 
 @pytest.mark.parametrize("size", [64, 192])
-def test_scores(monkeypatch, size):
+def test_scores(size):
     torch = pytest.importorskip("torch")
-    from verl_speco.pa_tree import head, inference
+    from verl_speco.pa_tree.inference import solve
     from verl_speco.pa_tree.scoring import EdgeScorer
 
     rng = np.random.default_rng(73)
@@ -249,24 +248,26 @@ def test_scores(monkeypatch, size):
     draws = rng.random((3, 7)).astype("f")
     greedy = np.array([False, True, False])
     top, edges = scorer(*map(torch.tensor, (ids, logits, past, draws, greedy)))
-    actual = []
-
-    def capture(ids, prior, prob, *args):
-        actual.append((prior, prob))
-        return inference_solve(ids, prior, prob, *args)
-
-    inference_solve = inference.solve
-    monkeypatch.setattr(inference, "solve", capture)
-    for j in range(3):
-        head.plan(
-            weights,
-            ids[j],
-            logits[j],
-            past[j][past[j] >= 0],
-            None if greedy[j] else draws[j],
-            128,
-            1.3,
-            [3, 11],
-        )
-        np.testing.assert_allclose(top[j], actual[j][0], atol=2e-6)
-        np.testing.assert_allclose(edges[j], actual[j][1], atol=2e-6)
+    # Frozen outputs from the independent NumPy reference at 4c47ea2.
+    totals, tokens = {
+        64: (
+            [72.6716411, 6.0917794, 72.590041],
+            [
+                [125, 68, 92, 105, 92, 106, 92],
+                [12, 79, 38, 21, 79, 50, 79],
+                [17, 124, 103, 36, 92, 2, 13],
+            ],
+        ),
+        192: (
+            [54.7103252, 6.5557875, 53.3303836],
+            [
+                [87, 105, 34, 84, 84, 117, 30],
+                [24, 92, 16, 1, 15, 92, 43],
+                [67, 44, 82, 3, 35, 34, 118],
+            ],
+        ),
+    }[size]
+    np.testing.assert_allclose(edges.double().sum((1, 2, 3)), totals, atol=2e-5)
+    for i in range(3):
+        paths = solve(ids[i], top[i].numpy(), edges[i].numpy(), stops=[3, 11])
+        assert pack(paths)[0] == tokens[i]
