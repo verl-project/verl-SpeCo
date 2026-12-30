@@ -1,0 +1,87 @@
+# PA-Tree on Ascend
+
+SpeCo starts an OpenAI-compatible vLLM service. Choose one draft checkpoint
+per server. This experimental adapter targets a BF16 Qwen3.5 hybrid target
+(`Qwen3_5ForConditionalGeneration`) with a compatible draft and an
+unquantized LM head. Install SpeCo **in the Ascend serving environment**.
+
+```bash
+uv pip install -e '.[pa-tree]'
+verl-speco-serve-pa-tree \
+  --model /models/target --draft-model /models/dflash2 \
+  --backbone dflash2 --pa-tree-model /models/calibration/dflash2 \
+  --tensor-parallel-size 2 --served-model-name pa-tree --port 8000
+```
+
+Pass normal server options such as `--max-model-len` through the launcher.
+For another backbone change both checkpoint paths and the following flags.
+
+| Backbone | Flags | Candidate source before native correction |
+|---|---|---|
+| DFlash2 | `--backbone dflash2` | Global LM head Top-16 before the selector |
+| DSpine | `--backbone dspine` | Global LM head Top-16 before transition scoring |
+| DSpark | `--backbone dspark --draft-temperature "$TAU"` | Draft logits before Markov bias, mapped to target IDs |
+
+Use the temperature fitted with that calibration bundle. The DFlash2 and
+DSpine reference defaults are 1.353506 and 1.490752. DSpark requires an
+explicit value. This scale is separate from request sampling temperature.
+Use `--stop-ids` to override the target EOS IDs for pruning.
+
+## Calibration directory
+
+Supply these files locally on every worker. The repository contains source only.
+
+| Components | Portable files | Original export |
+|---|---|---|
+| Token and gap MLPs | `model.npz` with `tokenW,b,V,c` and `gapW,b,V,c` (prefix each key) | `calibrators.pt`, key `M0O1` |
+| Teacher lookup and parent correction | `tables.npz` with `grid` (64³ or 192³) and `parent` (288,) | `lookup192.npy` and `coef.npy` (row 0) |
+| Outside mass | `other.npy` (10,) | Export the history-independent InvariantOther projection below |
+
+```python
+import numpy as np
+
+# other is the trained InvariantOther layer with history disabled.
+linear = other.project
+np.save("other.npy", np.r_[linear.weight.detach().float().cpu().numpy().ravel(),
+                          linear.bias.detach().float().cpu().numpy()])
+```
+
+The coefficients correspond to seven positions, entropy, top-two logit gap
+and bias. For a smoke test without this layer, explicitly pass e.g.
+`--other-mass 0.1`. This substitutes a constant and changes the experiment.
+
+## Check the service
+
+```bash
+curl http://localhost:8000/v1/completions -H 'Content-Type: application/json' \
+  -d '{"model":"pa-tree","prompt":"Explain a binary tree.","temperature":1,"top_p":1,"seed":42,"max_tokens":64}'
+```
+
+Use plain sampling without penalties, logprobs or logits processors.
+Leave top-k disabled, top-p at 1 and min-p at 0. For greedy requests the
+planner uses estimated token masses and skips draw-conditioned calibration.
+
+The draft emits 7 × 16 candidates. SpeCo estimates 33 CDF bins using the
+last 96 committed tokens and representative parent histories. It matches
+the target RNG by request seed and logical position, applies the lookup
+tables and solves for seven nodes with at most three leaves. Shared prefixes
+occupy one slot. The root occupies a separate slot. Ascend verifies the
+tree, commits the accepted path and compacts the next draft context.
+
+## Compatibility
+
+The launcher selects synchronous eager execution, fixed depth and no prefix
+cache. Do not use PP, CP, ReplaySSM or adaptive verification. Start with
+text-only requests. The CPU NumPy planner synchronizes with the NPU each
+round. This is a functional integration, without graph or throughput tuning.
+
+The general plugin scopes runtime validation to the PA-Tree worker.
+The worker wraps the MRV2 speculator factory in its own process. The installed
+vLLM and vllm-ascend files stay unchanged. These are private interfaces.
+Source references are [Ascend 33c7fdb](https://github.com/vllm-project/vllm-ascend/tree/33c7fdbd70ed4114b0c95dd49009bc2eca83f656/vllm_ascend/worker/v2/spec_decode)
+and [vLLM 2db85e2](https://github.com/vllm-project/vllm/tree/2db85e2172048a5dcba05531a445a87329cad59a/vllm/v1/worker/gpu/spec_decode).
+They have not been qualified together on hardware. Before benchmarking,
+check greedy output against target-only decoding and test mixed-length
+batches, EOS and streaming on each backbone.
+
+Last updated 12/30/2026

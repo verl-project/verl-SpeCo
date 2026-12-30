@@ -1,0 +1,182 @@
+"""Opt-in OpenAI server launcher. The worker imports the adapter before device setup."""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from importlib.metadata import entry_points
+from pathlib import Path
+
+ENV = "SPECO_PA_TREE"
+EXTENSION = "verl_speco.pa_tree.worker.PATreeWorker"
+KINDS = {
+    "dflash2": "DFlash2Speculator",
+    "dspine": "DSpineSpeculator",
+    "dspark": "DSparkSpeculator",
+}
+
+
+def command(argv):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--draft-model", required=True)
+    parser.add_argument("--backbone", choices=KINDS, required=True)
+    parser.add_argument("--pa-tree-model", required=True, type=Path)
+    parser.add_argument("--draft-temperature", type=float)
+    parser.add_argument(
+        "--other-mass",
+        type=float,
+        help="Use a fixed probability outside Top-16 instead of other.npy (ablation only)",
+    )
+    parser.add_argument("--stop-ids", type=int, nargs="+")
+    args, extra = parser.parse_known_args(argv)
+    tau = args.draft_temperature
+    if tau is None:
+        tau = {"dflash2": 1.353506, "dspine": 1.490752}.get(args.backbone)
+    if tau is None or not 0 < tau < float("inf"):
+        parser.error("provide a positive --draft-temperature (required for DSpark)")
+    path = args.pa_tree_model.resolve(strict=True)
+    from .head import load_weights
+
+    load_weights(path, args.other_mass)
+    cfg = {
+        "kind": args.backbone,
+        "checkpoint": str(path),
+        "tau": tau,
+        "stops": args.stop_ids,
+        "other_mass": args.other_mass,
+    }
+    spec = {
+        "method": "dspark" if args.backbone == "dspark" else "dflash",
+        "model": args.draft_model,
+        "num_speculative_tokens": 7,
+        "enforce_eager": True,
+        "use_local_argmax_reduction": False,
+    }
+    cmd = [
+        sys.executable,
+        "-m",
+        "vllm.entrypoints.openai.api_server",
+        "--model",
+        args.model,
+        "--dtype",
+        "bfloat16",
+        "--enforce-eager",
+        "--no-enable-prefix-caching",
+        "--no-async-scheduling",
+        "--generation-config",
+        "vllm",
+        "--worker-extension-cls",
+        EXTENSION,
+        "--speculative-config",
+        json.dumps(spec),
+        "--additional-config",
+        json.dumps({"tree_spec_config": {"budget": 7}}),
+    ]
+    fixed = {k for k in cmd if k.startswith("--")} | {
+        "--enable-prefix-caching",
+        "--async-scheduling",
+        "--config",
+    }
+    for arg in extra:
+        key = arg.split("=")[0].replace("_", "-")
+        if key.split(".")[0] in fixed:
+            parser.error(f"{key} is managed by PA-Tree")
+    return cmd + extra, cfg
+
+
+def main():
+    cmd, cfg = command(sys.argv[1:])
+    if not any(
+        e.value == "verl_speco.pa_tree.serve:register"
+        for e in entry_points(group="vllm.general_plugins")
+    ):
+        raise SystemExit("Reinstall verl-SpeCo with its PA-Tree plugin before serving")
+    env = dict(os.environ, SPECO_PA_TREE=json.dumps(cfg))
+    if "VLLM_PLUGINS" in env and "speco_pa_tree" not in env["VLLM_PLUGINS"].split(","):
+        raise SystemExit("Include speco_pa_tree and the Ascend plugins in VLLM_PLUGINS")
+    return subprocess.call(cmd, env=env)
+
+
+def validate(tree, config, kind):
+    """Enforce the small, synchronous subset supported by our tree adapter."""
+    import torch
+
+    spec = config.speculative_config
+    target = config.model_config
+    parallel = config.parallel_config
+    if (
+        spec is None
+        or spec.speculator_config.speculator_class.split(".")[-1] != KINDS[kind]
+        or spec.method != ("dspark" if kind == "dspark" else "dflash")
+    ):
+        raise ValueError(
+            f"Expected a {kind} checkpoint with its native MRV2 speculator"
+        )
+    if (
+        "Qwen3_5ForConditionalGeneration" not in target.architectures
+        or target.dtype != torch.bfloat16
+        or not target.enforce_eager
+        or config.scheduler_config.async_scheduling
+    ):
+        raise ValueError(
+            "PA-Tree requires a BF16 Qwen3.x hybrid target and synchronous eager execution"
+        )
+    if (
+        tree.budget != 7
+        or spec.num_speculative_tokens != 7
+        or spec.enable_adaptive_verification
+        or spec.uses_dynamic_speculative_decoding()
+        or spec.prefill_context_kv_only
+        or spec.use_local_argmax_reduction
+    ):
+        raise ValueError(
+            "PA-Tree requires seven fixed draft positions and seven verification nodes"
+        )
+    if (
+        parallel.pipeline_parallel_size != 1
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+        or spec.draft_decode_context_parallel_size not in (1, None)
+        or config.cache_config.enable_prefix_caching
+        or getattr(config.cache_config, "use_replayssm", False)
+    ):
+        raise ValueError("PA-Tree does not support PP, CP, prefix caching or ReplaySSM")
+    hf = spec.draft_model_config.hf_config
+    block = getattr(hf, "block_size", None) or (
+        getattr(hf, "dflash_config", None) or {}
+    ).get("block_size")
+    if kind == "dspark":
+        block = block or getattr(hf, "dspark_block_size", None)
+    width = spec.speculator_config.num_query_tokens
+    if block and int(block) < width:
+        raise ValueError(
+            f"Draft checkpoint block size {block} is smaller than query width {width}"
+        )
+
+
+def register():
+    """vLLM general plugin. Leave unrelated engines and their validation untouched."""
+    if not os.environ.get(ENV):
+        return
+    from vllm_ascend.attention.tree_attention.common_tree import TreeSpecConfig
+
+    original = TreeSpecConfig.validate_runtime
+    if getattr(original, "_pa_tree", False):
+        return
+
+    def checked(self, vllm_config):
+        if vllm_config.parallel_config.worker_extension_cls != EXTENSION:
+            return original(self, vllm_config)
+        kind = json.loads(os.environ[ENV])["kind"]
+        validate(self, vllm_config, kind)
+        if kind == "dflash2":
+            original(self, vllm_config)
+
+    checked._pa_tree = True
+    TreeSpecConfig.validate_runtime = checked
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
