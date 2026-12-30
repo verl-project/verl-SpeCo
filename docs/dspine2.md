@@ -178,6 +178,23 @@ back to their original dtype. Small updates can round away in BF16.
 FP32 replay is an experimental training objective. Numerical parity with
 the quantized kernels and changes in acceptance or throughput are unmeasured.
 
+### CUDA kernel parity
+
+`tests/integration/test_dspine2_cuda_kernel_parity.py` calls Tencent's Triton
+implementations directly and compares the fused entry, slot assembly and QSA
+QKV/RoPE kernels with an FP32 reference. The checks run on CUDA only. Point
+`DSPINE2_TENCENT_ROOT` at the DSpine checkout when it is outside the default
+local path.
+
+```bash
+DSPINE2_TENCENT_ROOT=/path/to/DSpine python -m pytest -q \
+    tests/integration/test_dspine2_cuda_kernel_parity.py
+```
+
+The current Windows development host has no CUDA runtime, so these checks are
+expected to be skipped there. A CUDA CI job should run this suite before
+claiming accelerator parity for the complete five-layer replay.
+
 ## CPU reference check
 
 The optional test executes the trusted Tencent configuration reader from
