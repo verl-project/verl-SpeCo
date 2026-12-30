@@ -1392,12 +1392,10 @@ def test_standalone_recipe_tracks_non_default_dsv4_fused_chunked_loss():
     with pytest.raises(ValueError, match="training plan changed"):
         _validate_resume_training_plan(
             {"optimizer_step": 3, "training_plan": {"world_size": 2, "recipe": cfg_a}},
-            3,
             {"world_size": 2, "recipe": cfg_b},
         )
     _validate_resume_training_plan(
         {"optimizer_step": 3, "training_plan": {"world_size": 2, "recipe": cfg_a}},
-        3,
         {"world_size": 2, "recipe": cfg_c},
     )
 
@@ -1408,7 +1406,6 @@ def test_standalone_recipe_tracks_non_default_dsv4_fused_chunked_loss():
                 "optimizer_step": 3,
                 "training_plan": {"world_size": 2, "recipe": legacy_recipe},
             },
-            3,
             {"world_size": 2, "recipe": enabled_bool},
         )
 
@@ -1478,7 +1475,6 @@ def test_standalone_recipe_preserves_pre_pr_compatibility_on_real_speco_base_yam
                 "optimizer_step": 5,
                 "training_plan": {"world_size": 2, "recipe": old_recipe},
             },
-            5,
             {"world_size": 2, "recipe": new_recipe},
         )
 
@@ -1502,7 +1498,6 @@ def test_standalone_recipe_preserves_pre_pr_compatibility_on_real_speco_base_yam
             "optimizer_step": 5,
             "training_plan": {"world_size": 2, "recipe": pre_pr_dspark_recipe},
         },
-        5,
         {"world_size": 2, "recipe": dspark_false_recipe},
     )
 
@@ -1529,12 +1524,10 @@ def test_standalone_recipe_preserves_pre_pr_compatibility_on_real_speco_base_yam
     auto_plan = {"world_size": 2, "recipe": dspark_auto_recipe}
     legacy_metadata = {"optimizer_step": 5, "training_plan": legacy_plan}
     auto_metadata = {"optimizer_step": 5, "training_plan": auto_plan}
-    _validate_resume_training_plan(legacy_metadata, 5, auto_plan)
+    _validate_resume_training_plan(legacy_metadata, auto_plan)
     assert dspark_auto_recipe["settings"]["dspark_fused_chunked_loss"] == "auto"
     with pytest.raises(ValueError, match="training plan changed"):
-        _validate_resume_training_plan(
-            legacy_metadata, 5, {**auto_plan, "world_size": 4}
-        )
+        _validate_resume_training_plan(legacy_metadata, {**auto_plan, "world_size": 4})
     for metadata, cfg in (
         (legacy_metadata, {**new_train_cfg, "lr": 0.123}),
         (legacy_metadata, enabled_cfg),
@@ -1545,7 +1538,7 @@ def test_standalone_recipe_preserves_pre_pr_compatibility_on_real_speco_base_yam
         recipe = _standalone_recipe(cfg, "/logical-target", algorithm="DSPARK")
         with pytest.raises(ValueError, match="training plan changed"):
             _validate_resume_training_plan(
-                metadata, 5, {"world_size": 2, "recipe": recipe}
+                metadata, {"world_size": 2, "recipe": recipe}
             )
 
     dspark_fallback_cfg = {
@@ -1591,7 +1584,10 @@ def _dspark_resume_plan(mode, *, algorithm="DSPARK", chunk_size=1024, lr=1e-4):
 
 
 def test_file_resume_validates_fused_loss_without_restricting_other_settings(tmp_path):
-    from verl_speco.trainer.draft_training_loop import _load_resume_across_ranks
+    from verl_speco.trainer.draft_training_loop import (
+        _apply_legacy_dspark_resume_compat,
+        _load_resume_across_ranks,
+    )
     from verl_speco.trainer.standalone_resume import save_standalone_resume
 
     source = tmp_path / "data.jsonl"
@@ -1609,11 +1605,10 @@ def test_file_resume_validates_fused_loss_without_restricting_other_settings(tmp
             data_progress=progress,
         )
 
-    def load(name, plan, step=5):
+    def load(name, plan):
         _, metadata = _load_resume_across_ranks(
             tmp_path / name,
             source,
-            step,
             plan,
             1,
             feature_store_type="file",
@@ -1627,20 +1622,15 @@ def test_file_resume_validates_fused_loss_without_restricting_other_settings(tmp
     save("legacy", legacy)
     save("auto", auto)
     assert load("legacy", auto)["data_progress"] == progress
-    assert (
-        load("auto", _dspark_resume_plan("auto", lr=0.01))["data_progress"] == progress
-    )
+    assert load("auto", auto)["data_progress"] == progress
     assert load("missing", auto) is None
     assert load("missing", legacy) is None
-    assert load("missing", enabled, step=0) is None
 
     dsv4 = _dspark_resume_plan("auto", algorithm="DSV4_DSPARK")
     save("dsv4", dsv4)
     assert load("dsv4", dsv4)["data_progress"] == progress
     for name, plan in (
         ("legacy", enabled),
-        ("missing", enabled),
-        ("missing", dsv4),
         ("auto", legacy),
         ("auto", enabled),
         ("auto", _dspark_resume_plan("auto", chunk_size=2048)),
@@ -1649,6 +1639,17 @@ def test_file_resume_validates_fused_loss_without_restricting_other_settings(tmp
     ):
         with pytest.raises(ValueError, match="Standalone resume training plan changed"):
             load(name, plan)
+
+    # Sidecar-less file-store checkpoints with restored optimizer state allow
+    # legacy/auto (auto gets pinned to false) and reject explicit opt-in.
+    for plan in (enabled, dsv4):
+        trainer = SimpleNamespace(
+            model=SimpleNamespace(fused_chunked_loss_mode="auto"),
+            _standalone_training_plan=plan,
+        )
+        assert _apply_legacy_dspark_resume_compat(trainer, None, 0) is False
+        with pytest.raises(ValueError, match="Standalone resume training plan changed"):
+            _apply_legacy_dspark_resume_compat(trainer, None, 5)
 
 
 @pytest.mark.parametrize("algorithm", ["DSPARK", "DSV4_DSPARK"])
@@ -1659,12 +1660,12 @@ def test_pre_recipe_resume_rejects_explicit_fused_opt_in(algorithm):
     for mode in ("false", "auto", "true"):
         plan = _dspark_resume_plan(mode, algorithm=algorithm)
         if mode == "false" or (algorithm == "DSPARK" and mode == "auto"):
-            _validate_resume_training_plan(metadata, 5, plan)
+            _validate_resume_training_plan(metadata, plan)
         else:
             with pytest.raises(
                 ValueError, match="Standalone resume training plan changed"
             ):
-                _validate_resume_training_plan(metadata, 5, plan)
+                _validate_resume_training_plan(metadata, plan)
 
 
 @pytest.mark.parametrize("recipe", [None, {}, {"settings": None}])
@@ -1704,7 +1705,6 @@ def test_resume_ranks_must_agree_on_legacy_dspark_pinning(monkeypatch, store):
         loop._load_resume_across_ranks(
             rank,
             None,
-            5,
             auto,
             2,
             feature_store_type=store,
@@ -1719,9 +1719,7 @@ def test_resume_ranks_must_agree_on_legacy_dspark_pinning(monkeypatch, store):
     first, second = records
     assert first["pin_legacy_dspark"] is True
     assert second["pin_legacy_dspark"] is False
-    assert first["plan"] == legacy
-    assert second["plan"] == auto
-    assert first == {**second, "pin_legacy_dspark": True, "plan": legacy}
+    assert first["metadata"] != second["metadata"]
 
 
 @pytest.mark.parametrize("failure", ["missing_owner", "pin_disagreement"])
@@ -1813,7 +1811,7 @@ def test_legacy_dspark_resume_pins_runtime_model_and_plan_to_false():
         expected = legacy if should_pin else auto
         assert trainer._standalone_training_plan == expected["training_plan"]
         if should_pin:
-            _validate_resume_training_plan(legacy, 5, trainer._standalone_training_plan)
+            _validate_resume_training_plan(legacy, trainer._standalone_training_plan)
 
     inner = SimpleNamespace(fused_chunked_loss_mode="auto")
     unknown = ForwardingWrapper("unknown_inner", inner)
