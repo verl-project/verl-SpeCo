@@ -97,14 +97,16 @@ def test_launch(bundle, kind):
         cache_config=NS(enable_prefix_caching=False),
     )
     validate(NS(budget=7), config, kind)
+    validate(NS(budget=15), config, kind)
     with pytest.raises(ValueError):
-        validate(NS(budget=15), config, kind)
+        validate(NS(budget=6), config, kind)
     with pytest.raises(SystemExit):
         command(args + ["--speculative-config.method", "ngram"])
 
 
 @pytest.mark.parametrize("kind", KINDS)
-def test_batch(monkeypatch, bundle, kind):
+@pytest.mark.parametrize("budget,k,history", [(7, 16, 96), (15, 8, 0)])
+def test_batch(monkeypatch, bundle, kind, budget, k, history):
     torch = pytest.importorskip("torch")
     from verl_speco.pa_tree.worker import TreeDraft
 
@@ -113,7 +115,10 @@ def test_batch(monkeypatch, bundle, kind):
         "verl_speco.pa_tree.rng",
         NS(uniform=lambda seeds, m, p: torch.full_like(p, 0.5, dtype=torch.float32)),
     )
+    from verl_speco.pa_tree.config import TreeOptions
+
     draft = TreeDraft()
+    draft.pa = TreeOptions(tree_budget=budget, draft_top_k=k, history_tokens=history)
     draft.pa_kind = kind
     draft.pa_stops = []
     draft._pa_dummy = False
@@ -123,8 +128,8 @@ def test_batch(monkeypatch, bundle, kind):
     draft.sample_idx_mapping = torch.tensor([2] * 7 + [0] * 7)
     draft.sample_pos = torch.arange(1, 15)
     draft.seeds = torch.arange(3)
-    draft.draft_tokens = torch.zeros(2, 7, dtype=torch.long)
-    draft.spec_tree_parents = torch.full((3, 8), -9, dtype=torch.int32)
+    draft.draft_tokens = torch.zeros(2, budget, dtype=torch.long)
+    draft.spec_tree_parents = torch.full((3, budget + 1), -9, dtype=torch.int32)
     logits = torch.arange(32, dtype=torch.float32).repeat(14, 1)
     logits[7:] = logits[7:].flip(1)
     draft._run_model = lambda: (logits, None) if kind == "dspine" else logits
@@ -136,11 +141,11 @@ def test_batch(monkeypatch, bundle, kind):
         logits_processor=NS(get_top_k_tokens=lambda head, x, k: x.topk(k)[::-1]),
         lm_head=None,
     )
-    draft.pa_window = torch.arange(96, 0, -1)
+    draft.pa_window = torch.arange(history, 0, -1)
     from verl_speco.pa_tree.scoring import EdgeScorer
 
-    draft.pa_scorer = EdgeScorer(load_weights(bundle), 256, [], 1.0, "cpu")
-    draft.pa_output = torch.empty(2, 455)
+    draft.pa_scorer = EdgeScorer(load_weights(bundle), 256, [], 1.0, "cpu", draft.pa)
+    draft.pa_output = torch.empty(2, 7 * (4 * k + 1))
     draft.pa_cpu = True
     draft._generate_draft(2)
     draft._finish(2, torch.tensor([2, 0]))
@@ -159,10 +164,14 @@ def test_batch(monkeypatch, bundle, kind):
     offset = 32 if kind == "dspark" else 0
     for i, req in enumerate((2, 0)):
         parents = draft.spec_tree_parents[req].tolist()
-        assert parents[0] == -1 and all(0 <= parents[j] < j for j in range(1, 8))
-        assert len(set(range(1, 8)) - set(parents)) <= 3
+        assert parents[0] == -1 and all(
+            0 <= parents[j] < j for j in range(1, budget + 1)
+        )
+        assert len(set(range(1, budget + 1)) - set(parents)) <= 3
         x = draft.draft_tokens[i] - offset
-        assert ((x >= 16) & (x < 32)).all() if i == 0 else ((x >= 0) & (x < 16)).all()
+        assert (
+            ((x >= 32 - k) & (x < 32)).all() if i == 0 else ((x >= 0) & (x < k)).all()
+        )
 
     # A later replay has different data and a padded row. Never commit padding.
     address = draft.pa_output.data_ptr()
@@ -302,3 +311,55 @@ def test_graph_checks(caplog):
             assert manager.run_fullgraph(3) == 3
             assert manager.run_fullgraph(5) == 5
     assert caplog.text.count("first replay returned") == 2
+
+
+def test_budget_and_overrides(bundle):
+    args = [
+        "--backbone",
+        "dspine",
+        "--model",
+        "target",
+        "--draft-model",
+        "draft",
+        "--pa-tree-model",
+        str(bundle),
+    ]
+    cmd, cfg = command(
+        args
+        + [
+            "--tree-budget",
+            "15",
+            "--draft-top-k",
+            "32",
+            "--history-tokens",
+            "128",
+            "--max-leaves",
+            "4",
+            "--table-blend",
+            "0",
+            "--parent-strength",
+            "0",
+        ]
+    )
+    assert (
+        json.loads(cmd[cmd.index("--speculative-config") + 1])["num_speculative_tokens"]
+        == 7
+    )
+    assert (
+        json.loads(cmd[cmd.index("--additional-config") + 1])["tree_spec_config"][
+            "budget"
+        ]
+        == 15
+    )
+    assert (
+        cfg["options"]["draft_top_k"] == 32 and cfg["options"]["history_tokens"] == 128
+    )
+    assert command(args + ["--tree-budget", "4"])[1]["options"]["draft_steps"] == 4
+    for invalid in (
+        ["--tree-budget", "22"],
+        ["--draft-top-k", "2"],
+        ["--table-blend", "1.1"],
+        ["--tree-budget", "5", "--draft-steps", "7"],
+    ):
+        with pytest.raises(SystemExit):
+            command(args + invalid)

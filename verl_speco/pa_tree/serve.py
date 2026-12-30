@@ -8,6 +8,8 @@ import sys
 from importlib.metadata import entry_points
 from pathlib import Path
 
+from .config import TreeOptions
+
 ENV = "SPECO_PA_TREE"
 EXTENSION = "verl_speco.pa_tree.worker.PATreeWorker"
 KINDS = {
@@ -43,9 +45,10 @@ def command(argv):
     parser.add_argument(
         "--other-mass",
         type=float,
-        help="Use a fixed probability outside Top-16 instead of other.npy (ablation only)",
+        help="Use a fixed probability outside Top-K instead of other.npy (ablation only)",
     )
     parser.add_argument("--stop-ids", type=int, nargs="+")
+    TreeOptions.add_args(parser)
     args, extra = parser.parse_known_args(argv)
     if args.collect_dir:
         args.enforce_eager = True
@@ -61,6 +64,7 @@ def command(argv):
     )
     if meta and meta["kind"] != args.backbone:
         parser.error("Calibration bundle was fitted for a different backbone")
+    opts = TreeOptions.parse(parser, args, meta)
     tau = (
         args.draft_temperature
         if args.draft_temperature is not None
@@ -77,8 +81,9 @@ def command(argv):
         from .head import load_weights
 
         path = args.pa_tree_model.resolve(strict=True)
-        load_weights(path, args.other_mass)
+        load_weights(path, args.other_mass, opts.draft_steps)
     cfg = {
+        "options": vars(opts),
         "kind": args.backbone,
         "check_graphs": args.check_graphs,
         "checkpoint": None if args.collect_dir else str(path),
@@ -91,7 +96,7 @@ def command(argv):
     spec = {
         "method": "dspark" if args.backbone == "dspark" else "dflash",
         "model": args.draft_model,
-        "num_speculative_tokens": 7,
+        "num_speculative_tokens": opts.draft_steps,
         "enforce_eager": args.enforce_eager,
         "use_local_argmax_reduction": False,
     }
@@ -120,7 +125,7 @@ def command(argv):
         "--speculative-config",
         json.dumps(spec),
         "--additional-config",
-        json.dumps({"tree_spec_config": {"budget": 7}}),
+        json.dumps({"tree_spec_config": {"budget": opts.tree_budget}}),
     ]
     fixed = {k for k in cmd if k.startswith("--")} | {
         "--enable-prefix-caching",
@@ -174,15 +179,14 @@ def validate(tree, config, kind):
             "PA-Tree requires a BF16 Qwen3.x hybrid target and matching synchronous execution modes"
         )
     if (
-        tree.budget != 7
-        or spec.num_speculative_tokens != 7
+        not 2 <= spec.num_speculative_tokens <= tree.budget <= 128
         or spec.enable_adaptive_verification
         or spec.uses_dynamic_speculative_decoding()
         or spec.prefill_context_kv_only
         or spec.use_local_argmax_reduction
     ):
         raise ValueError(
-            "PA-Tree requires seven fixed draft positions and seven verification nodes"
+            "PA-Tree requires fixed draft steps <= tree budget <= 128 and global logits"
         )
     if (
         parallel.pipeline_parallel_size != 1

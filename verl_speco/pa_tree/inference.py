@@ -1,15 +1,24 @@
-"""Portable tree builder, with a three-leaf limit and no target calls."""
+"""Portable tree builder, with configurable budgets and no target calls."""
 
 from functools import lru_cache
 
 import numpy as np
 
 
-def solve(ids, top, edges, budget=7, stops=()):
+def solve(
+    ids,
+    top,
+    edges,
+    budget=7,
+    stops=(),
+    max_leaves=3,
+    depth_bonus=1.3,
+    main_protection=0.5,
+):
     """Multiple-choice knapsack over children, indexed by node and leaf budgets."""
-    if not 1 <= budget <= 7:
-        raise ValueError("budget must be 1..7")
-    chain = np.cumprod(edges[0, :, 0] * np.array([1] + [1.3] * 6))
+    if not 1 <= budget <= 128:
+        raise ValueError("budget must be 1..128")
+    chain = np.cumprod(edges[0, :, 0] * np.array([1] + [depth_bonus] * (len(ids) - 1)))
     prior = np.cumprod(top)
 
     @lru_cache(None)
@@ -17,21 +26,21 @@ def solve(ids, top, edges, budget=7, stops=()):
         main = state == 3
         row = edges[0 if main else state, d]
         best = {(0, 0): (0.0, ())}
-        # Ranks >= 2 share the same continuation state. At most three
+        # Ranks >= 2 share the same continuation state. At most max_leaves
         # siblings can fit, so lower scores in each class are dominated.
         seen = [0, 0]
         for r in np.argsort(-row, kind="stable").tolist():
             token = int(ids[d, r])
             terminal = token in stops
             if r >= 2:
-                if seen[terminal] == 3:
+                if seen[terminal] == max_leaves:
                     continue
                 seen[terminal] += 1
             keep = main and r == 0
-            w = row[r] * (1.3 if d else 1) * (chain[d - 1] if main and d else 1)
-            base = w + (0.5 * max(0, prior[d] - w) if keep else 0)
+            w = row[r] * (depth_bonus if d else 1) * (chain[d - 1] if main and d else 1)
+            base = w + (main_protection * max(0, prior[d] - w) if keep else 0)
             choices = {(1, 1): (base, ((token,),))}
-            if d + 1 < budget and not terminal:
+            if d + 1 < min(budget, len(ids)) and not terminal:
                 child = subtree(d + 1, 3 if keep else min(r, 2))
                 for (n, l), (val, paths) in child.items():
                     if n:
@@ -44,7 +53,7 @@ def solve(ids, top, edges, budget=7, stops=()):
                     key = n + m, l + k
                     if (
                         n + m <= budget - d
-                        and l + k <= 3
+                        and l + k <= max_leaves
                         and a + b > best.get(key, (-1, ()))[0]
                     ):
                         best[key] = a + b, paths + extra

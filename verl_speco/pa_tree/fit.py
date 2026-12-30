@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from .config import TreeOptions
 from .head import SHAPES, load_weights
 from .scoring import EdgeScorer
 
@@ -19,17 +20,31 @@ def rows(root):
                 yield json.loads(line)
 
 
+def dimensions(row):
+    return {
+        "draft_steps": len(row["ids"]),
+        "draft_top_k": len(row["ids"][0]),
+        "history_tokens": len(row["past"]),
+    }
+
+
 def batches(root, meta, size):
     it = rows(root)
     while block := list(islice(it, size)):
-        if any(any(row[k] != v for k, v in meta.items()) for row in block):
-            raise ValueError("Mixed backbone, vocabulary, temperature or stop IDs")
+        if any(
+            dimensions(row) != meta["options"]
+            or any(row[k] != meta[k] for k in ("kind", "tau", "vocab", "stops"))
+            for row in block
+        ):
+            raise ValueError(
+                "Mixed backbone, vocabulary, temperature, stop IDs or dimensions"
+            )
         ids, x, h, u, y, r = [
             torch.tensor([row[k] for row in block])
             for k in ("ids", "values", "past", "draws", "labels", "ranks")
         ]
         n = len(block)
-        step = torch.arange(7)
+        step = torch.arange(ids.shape[1])
         prev = torch.nn.functional.pad(r[:, :-1], (1, 0))
         index = (torch.arange(n)[:, None], prev, step)
         # Only supervise the actual representative history, never a fictitious continuation.
@@ -46,7 +61,7 @@ def batches(root, meta, size):
             (prob * (prev == 0))[:, :-1].cumprod(1), (1, 0), value=1
         )
         sampled = torch.tensor(
-            [row["sampled"] + [-1] * (7 - len(row["sampled"])) for row in block]
+            [row["sampled"] + [-1] * (len(step) - len(row["sampled"])) for row in block]
         )
         yield (ids, x.float(), h), u.float(), y.float(), index, reach, sampled
 
@@ -74,14 +89,14 @@ def add_grid(events, pred, target, weight):
             )
     return np.bincount(
         cells.flatten().numpy(),
-        weights=weight.repeat_interleave(16).numpy(),
+        weights=weight.repeat_interleave(lo.shape[-1]).numpy(),
         minlength=k * k,
     )
 
 
 @torch.no_grad()
-def calibrate(net, grid_batches, parent_batches):
-    k = 64
+def calibrate(net, grid_batches, parent_batches, prior):
+    k = len(net.grid)
     events = np.zeros((k * k, k + 1))
     counts = np.zeros(k * k)
     for inputs, _, y, index, reach, _ in grid_batches:
@@ -93,8 +108,8 @@ def calibrate(net, grid_batches, parent_batches):
     table = table.clip(0, 1)
     table[counts == 0] = -1
     net.grid.copy_(torch.tensor(table.reshape(k, k, k)))
-    hits = torch.zeros(288)
-    expected = torch.zeros(288)
+    hits = torch.zeros_like(net.parent)
+    expected = torch.zeros_like(net.parent)
     for inputs, u, _, index, reach, sampled in parent_batches:
         ids = inputs[0]
         _, edges = net(*inputs, u, torch.zeros(len(ids), dtype=torch.bool))
@@ -104,7 +119,7 @@ def calibrate(net, grid_batches, parent_batches):
         expected.scatter_add_(0, key, edges[index][valid].flatten())
     if expected.sum() == 0:
         raise ValueError("No reachable non-root samples for parent calibration")
-    net.parent.copy_(((hits + 30) / (expected + 30)).clamp(0.55, 1.65))
+    net.parent.copy_(((hits + prior) / (expected + prior)).clamp(0.55, 1.65))
 
 
 def main(argv=None):
@@ -114,7 +129,18 @@ def main(argv=None):
     p.add_argument("--epochs", type=int, default=10)
     p.add_argument("--batch", type=int, default=64, help="blocks per update")
     p.add_argument("--lr", type=float, default=0.0015)
+    p.add_argument("--grid-size", type=int, default=64)
+    p.add_argument("--parent-bins", type=int, default=12)
+    p.add_argument("--parent-prior", type=float, default=30)
     a = p.parse_args(argv)
+    if (
+        not 2 <= a.grid_size <= 192
+        or a.parent_bins < 1
+        or not 0 < a.parent_prior < float("inf")
+    ):
+        p.error(
+            "Require grid size 2..192, positive parent bins and positive finite prior"
+        )
     if (
         len({d.resolve() for d in (a.train, a.grid, a.parent)}) != 3
         or min(a.epochs, a.batch, a.lr) <= 0
@@ -126,6 +152,10 @@ def main(argv=None):
     if not first:
         p.error("No training traces")
     meta = {k: first[k] for k in ("kind", "tau", "stops", "vocab")}
+    meta["options"] = dimensions(first)
+    opts = TreeOptions(**meta["options"])
+    if not 2 <= opts.draft_steps <= 128 or not 3 <= opts.draft_top_k <= meta["vocab"]:
+        p.error("Invalid trace dimensions")
     rng = np.random.default_rng(791932)
     model = {
         k: rng.uniform(-(s[0] ** -0.5), s[0] ** -0.5, s)
@@ -133,8 +163,13 @@ def main(argv=None):
         else np.zeros(s)
         for k, s in SHAPES.items()
     }
-    weights = model, np.zeros(10), np.full((64,) * 3, -1.0), np.ones(288)
-    net = EdgeScorer(weights, meta["vocab"], meta["stops"], meta["tau"], "cpu")
+    weights = (
+        model,
+        np.zeros(opts.draft_steps + 3),
+        np.full((a.grid_size,) * 3, -1.0),
+        np.ones(24 * a.parent_bins),
+    )
+    net = EdgeScorer(weights, meta["vocab"], meta["stops"], meta["tau"], "cpu", opts)
     params = [v.requires_grad_() for v in (*net.model.values(), net.other)]
     opt = torch.optim.AdamW(params, lr=a.lr)
     for epoch in range(a.epochs):
@@ -154,7 +189,15 @@ def main(argv=None):
             total += loss.detach().sum().item()
             count += len(loss)
         print(f"epoch={epoch + 1} blocks={count} loss={total / count:.6f}")
-    calibrate(net, batches(a.grid, meta, a.batch), batches(a.parent, meta, a.batch))
+    calibrate(
+        net,
+        batches(a.grid, meta, a.batch),
+        batches(a.parent, meta, a.batch),
+        a.parent_prior,
+    )
+    meta.update(
+        grid_size=a.grid_size, parent_bins=a.parent_bins, parent_prior=a.parent_prior
+    )
     a.output.mkdir(parents=True, exist_ok=True)
     np.savez(
         a.output / "model.npz", **{k: v.detach().numpy() for k, v in net.model.items()}
@@ -162,7 +205,7 @@ def main(argv=None):
     np.save(a.output / "other.npy", net.other.detach().numpy())
     np.savez(a.output / "tables.npz", grid=net.grid.numpy(), parent=net.parent.numpy())
     (a.output / "metadata.json").write_text(json.dumps(meta), encoding="utf8")
-    load_weights(a.output)
+    load_weights(a.output, steps=opts.draft_steps)
 
 
 if __name__ == "__main__":

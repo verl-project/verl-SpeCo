@@ -6,6 +6,7 @@ from importlib import import_module
 
 import torch
 
+from .config import TreeOptions
 from .head import candidates, load_weights, pack
 from .inference import solve
 from .scoring import EdgeScorer
@@ -13,6 +14,7 @@ from .serve import ENV, EXTENSION, KINDS, validate
 
 
 class TreeDraft:
+    pa = TreeOptions()
     collector = None
 
     def _num_graph_context_tokens(self, num_reqs):
@@ -85,39 +87,59 @@ class TreeDraft:
         ids, values = candidates(self, self.pa_kind, output, n)
         if not n or (self.pa_cpu and self._pa_dummy):
             return
-        mapping = self.sample_idx_mapping[: n * 7]
-        positions = self.sample_pos[: n * 7]
-        draws = uniform(self.seeds, mapping, positions).view(n, 7)
-        requests = mapping.view(n, 7)[:, 0].long().clamp_min(0)
+        _, steps, k = ids.shape
+        mapping = self.sample_idx_mapping[: n * steps]
+        positions = self.sample_pos[: n * steps]
+        draws = uniform(self.seeds, mapping, positions).view(n, steps)
+        requests = mapping.view(n, steps)[:, 0].long().clamp_min(0)
         # postprocess_sampled has already appended the newly verified anchor.
         history = self.pa_states.all_token_ids.gpu
-        offsets = positions.view(n, 7)[:, :1] - self.pa_window
+        offsets = positions.view(n, steps)[:, :1] - self.pa_window
         past = history[
             requests[:, None], offsets.clamp(0, history.shape[1] - 1)
         ].masked_fill(offsets < 0, -1)
         if self.pa_cpu:
             ids, values, past, draws = (t.cpu() for t in (ids, values, past, draws))
         if self.collector:
-            self._collect_rows = (ids, values, past, draws, positions.view(n, 7).cpu())
+            self._collect_rows = (
+                ids,
+                values,
+                past,
+                draws,
+                positions.view(n, steps).cpu(),
+            )
             return
         top, edges = self.pa_scorer(ids, values, past, draws, self.pa_greedy[:n])
         # Replays write to the same storage. Only active requests are read back.
         out = self.pa_output[:n]
-        out[:, :112].copy_(ids.reshape(n, 112))
-        out[:, 112:119].copy_(top)
-        out[:, 119:].copy_(edges.reshape(n, 336))
+        size = steps * k
+        out[:, :size].copy_(ids.reshape(n, size))
+        out[:, size : size + steps].copy_(top)
+        out[:, size + steps :].copy_(edges.reshape(n, 3 * size))
 
     def _finish(self, n, requests):
+        o = self.pa
+        steps, k, budget = o.draft_steps, o.draft_top_k, o.tree_budget
+        size = steps * k
         trees = []
         for row in self.pa_output[:n].cpu().numpy():
-            ids = row[:112].astype(int).reshape(7, 16)
-            edges = row[119:].reshape(3, 7, 16)
-            paths = solve(ids, row[112:119], edges, stops=self.pa_stops)
-            tokens, parents = pack(paths)
+            ids = row[:size].astype(int).reshape(steps, k)
+            edges = row[size + steps :].reshape(3, steps, k)
+            paths = solve(
+                ids,
+                row[size : size + steps],
+                edges,
+                budget,
+                self.pa_stops,
+                o.max_leaves,
+                o.depth_bonus,
+                o.main_protection,
+            )
+            tokens, parents = pack(paths, budget)
             trees.append(tokens + parents)
         packed = torch.tensor(trees, device=self.draft_tokens.device, dtype=torch.int32)
-        self.draft_tokens[:n].copy_(packed[:, :7])
-        self.spec_tree_parents[requests] = packed[:, 7:]
+        self.draft_tokens[:n].copy_(packed[:, :budget])
+        self.spec_tree_parents[requests] = packed[:, budget:]
 
 
 def install():
@@ -137,6 +159,11 @@ def install():
         module = import_module(f"vllm_ascend.worker.v2.spec_decode.{kind}.speculator")
         base = getattr(module, "Ascend" + KINDS[kind])
         draft = type("PATree" + KINDS[kind], (TreeDraft, base), {})(vllm_config, device)
+        o = draft.pa = TreeOptions(**cfg.get("options", {}))
+        if o.tree_budget != o.draft_steps:
+            draft.draft_tokens = draft.draft_tokens.new_zeros(
+                (draft.max_num_reqs, o.tree_budget)
+            )
         draft.pa_kind = kind
         draft.pa_states = req_states
         draft.pa_cpu = vllm_config.model_config.enforce_eager
@@ -145,6 +172,8 @@ def install():
         vocab = target.get_vocab_size()
         if cfg.get("vocab") and cfg["vocab"] != vocab:
             raise ValueError("Calibration and target vocabulary sizes differ")
+        if o.draft_top_k > vocab:
+            raise ValueError("Draft Top-K exceeds target vocabulary")
         if vocab > 2**24:
             raise ValueError("Packed float32 candidate IDs require vocab size <= 2**24")
         eos = cfg["stops"] or getattr(target.hf_text_config, "eos_token_id", None)
@@ -154,18 +183,20 @@ def install():
 
             draft.collector = Collector(cfg, vocab, draft.pa_stops)
         else:
-            weights = load_weights(cfg["checkpoint"], cfg["other_mass"])
+            weights = load_weights(cfg["checkpoint"], cfg["other_mass"], o.draft_steps)
             draft.pa_scorer = EdgeScorer(
-                weights, vocab, draft.pa_stops, cfg["tau"], scoring_device
+                weights, vocab, draft.pa_stops, cfg["tau"], scoring_device, o
             )
-        draft.pa_window = torch.arange(96, 0, -1, device=device)
+        draft.pa_window = torch.arange(o.history_tokens, 0, -1, device=device)
         n = draft.max_num_reqs
         draft.pa_greedy = torch.zeros(n, device=scoring_device, dtype=torch.bool)
         draft.pa_output = torch.empty(
-            (n, 455), device=scoring_device, dtype=torch.float32
+            (n, o.draft_steps * (4 * o.draft_top_k + 1)),
+            device=scoring_device,
+            dtype=torch.float32,
         )
         draft.spec_tree_parents = torch.arange(
-            -1, 7, dtype=torch.int32, device=device
+            -1, o.tree_budget, dtype=torch.int32, device=device
         ).repeat(draft.max_num_reqs, 1)
         return draft
 

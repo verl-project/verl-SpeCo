@@ -9,7 +9,7 @@ import torch.nn.functional as F
 
 
 def teacher_bins(logits, ids):
-    """Interleave the 16 token masses and 17 gaps in target vocabulary order."""
+    """Interleave the K token masses and K+1 gaps in target vocabulary order."""
     y = ids.long().sort(-1).values
     if (y[:, 1:] == y[:, :-1]).any() or y.min() < 0 or y.max() >= logits.shape[-1]:
         raise ValueError("Expected distinct target IDs per position")
@@ -34,9 +34,10 @@ class Collector:
         tokens = ids[:, :, 0].clone()
         for i, slot in enumerate(batch.idx_mapping_np):
             pos = int(positions[i, 0])
-            probe = pos % 24
-            ranks = [0] * 7
-            if probe < 12:
+            steps = ids.shape[1]
+            probe = pos % (4 * (steps - 1))
+            ranks = [0] * steps
+            if probe < 2 * (steps - 1):
                 ranks[probe // 2] = 1 + probe % 2
                 tokens[i, probe // 2] = ids[i, probe // 2, ranks[probe // 2]]
             self.pending[int(slot)] = (
@@ -82,7 +83,7 @@ class Collector:
             start, end = cu[i : i + 2]
             if (
                 not pending
-                or end - start != 8
+                or end - start != len(pending[2]) + 1
                 or b.req_ids[i].startswith(
                     ("_warmup", "_context_warmup", "_v2_mixed_warmup")
                 )
@@ -98,13 +99,13 @@ class Collector:
                 continue
             if temps[slot] != 1:
                 raise ValueError("Collect PA-Tree labels with temperature=1")
-            # Row j predicts draft j. The eighth row predicts the bonus token.
+            # Row j predicts draft j. The last row predicts the bonus token.
             row["labels"] = teacher_bins(
-                logits[start : start + 7].float().cpu(),
+                logits[start : end - 1].float().cpu(),
                 torch.tensor(row["ids"], device="cpu"),
             ).tolist()
             row["sampled"] = result.sampled_token_ids[
-                i, : min(7, int(result.num_sampled[i]))
+                i, : min(len(tokens), int(result.num_sampled[i]))
             ].tolist()
             with self.path.open("a", encoding="utf8") as f:
                 f.write(json.dumps({**self.meta, **row}, allow_nan=False) + "\n")

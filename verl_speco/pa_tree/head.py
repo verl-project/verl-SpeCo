@@ -11,8 +11,10 @@ SHAPES = {
 }
 
 
-def load_weights(directory, other_mass=None):
+def load_weights(directory, other_mass=None, steps=None):
     """Read a user-provided reference export or original M0O1 calibration bundle."""
+    truncate = steps is not None
+    steps = 7 if steps is None else steps
     root = Path(directory)
     if (root / "model.npz").exists():
         with np.load(root / "model.npz", allow_pickle=False) as f:
@@ -33,15 +35,19 @@ def load_weights(directory, other_mass=None):
     for key, ref in SHAPES.items():
         if model[key].shape != ref or not np.isfinite(model[key]).all():
             raise ValueError(f"Invalid PA-Tree parameter {key}")
-    # InvariantOther: 7 step coefficients, entropy, top-two gap, bias.
+    # InvariantOther: per-step coefficients, entropy, top-two gap, bias.
     if other_mass is None:
         other = np.load(root / "other.npy", allow_pickle=False)
     elif 0 < other_mass < 1:
-        other = np.r_[np.zeros(9), np.log(other_mass / (1 - other_mass))]
+        other = np.r_[np.zeros(steps + 2), np.log(other_mass / (1 - other_mass))]
     else:
         raise ValueError("--other-mass must be strictly between zero and one")
-    if other.shape != (10,) or not np.isfinite(other).all():
-        raise ValueError("Expected 10 finite InvariantOther coefficients")
+    if truncate and other.ndim == 1 and len(other) > steps + 3:
+        other = np.r_[other[:steps], other[-3:]]
+    if other.shape != (steps + 3,) or not np.isfinite(other).all():
+        raise ValueError(
+            f"Expected {steps + 3} finite InvariantOther coefficients for {steps} draft steps. Check --draft-steps or refit."
+        )
     if (root / "tables.npz").exists():
         with np.load(root / "tables.npz", allow_pickle=False) as f:
             grid, parent = f["grid"], f["parent"]
@@ -49,8 +55,12 @@ def load_weights(directory, other_mass=None):
         grid = np.load(root / "lookup192.npy", mmap_mode="r", allow_pickle=False)
         parent = np.load(root / "coef.npy", allow_pickle=False)[0]
     if (
-        grid.shape not in ((64,) * 3, (192,) * 3)
-        or parent.shape != (288,)
+        grid.ndim != 3
+        or grid.shape != (len(grid),) * 3
+        or not 2 <= len(grid) <= 192
+        or parent.ndim != 1
+        or not parent.size
+        or parent.size % 24
         or not np.isfinite(grid).all()
         or not np.isfinite(parent).all()
         or (parent < 0).any()
@@ -61,22 +71,23 @@ def load_weights(directory, other_mass=None):
 
 def candidates(drafter, kind, output, n):
     """Bypass each native correction head. Keep global token IDs in draft rank order."""
+    steps, k = drafter.pa.draft_steps, drafter.pa.draft_top_k
     hidden = output[0] if kind == "dspine" else output
-    rows = hidden[drafter.sample_indices[: n * 7]]
+    rows = hidden[drafter.sample_indices[: n * steps]]
     model = drafter.model
     if kind == "dspark":
-        values, ids = model.compute_draft_logits(rows).topk(16, dim=-1)
+        values, ids = model.compute_draft_logits(rows).topk(k, dim=-1)
         ids = model.map_draft_to_target(ids)
     elif kind == "dspine":
         ids, values = model.logits_processor.get_top_k_tokens(
-            model.lm_head, drafter.to_head_dtype(rows), 16
+            model.lm_head, drafter.to_head_dtype(rows), k
         )
     else:
-        ids, values = model.compute_candidates(drafter.to_head_dtype(rows), top_k=16)
-    return ids.reshape(n, 7, 16), values.float().reshape(n, 7, 16)
+        ids, values = model.compute_candidates(drafter.to_head_dtype(rows), top_k=k)
+    return ids.reshape(n, steps, k), values.float().reshape(n, steps, k)
 
 
-def pack(paths):
+def pack(paths, budget=7):
     """Index the root at zero. Each prefix gets one slot, always after its parent."""
     index = {(): 0}
     tokens, parents = [], [-1]
@@ -87,6 +98,8 @@ def pack(paths):
                 index[prefix] = len(index)
                 tokens.append(tok)
                 parents.append(index[prefix[:-1]])
-    if len(tokens) != 7:
-        raise ValueError("PA-Tree must fill seven distinct verification nodes")
+    if len(tokens) != budget:
+        raise ValueError(
+            f"Expected {budget} distinct nodes, got {len(tokens)}. Increase Top-K or max leaves, or lower the budget."
+        )
     return tokens, parents
