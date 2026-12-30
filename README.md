@@ -72,6 +72,8 @@ See [runtime compatibility](docs/usage.md#runtime-compatibility) for supported d
 
 ## Getting Started
 
+[Collect, train, calibrate and serve PA-Tree on Ascend with DFlash2, DSpine or DSpark](docs/cookbook/pa-tree.md)
+
 [Full documentation](docs/usage.md)
 
 For packaged installs, the release workflow builds a wheel and a source

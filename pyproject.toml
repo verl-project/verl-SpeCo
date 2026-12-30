@@ -19,6 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+pa-tree = ["numpy>=1.24"]
 transfer-queue = ["TransferQueue==0.1.10"]
 
 [project.urls]
@@ -31,6 +32,11 @@ verl-speco-draft-train = "verl_speco.draft_train_launcher:main"
 verl-speco-inspect-features = "verl_speco.inspect_feature_store:main"
 verl-speco-tq-owner = "verl_speco.tq_owner:main"
 verl-speco-convert-speculators-dflash2 = "verl_speco.convert_speculators_dflash2:main"
+verl-speco-fit-pa-tree = "verl_speco.pa_tree.fit:main"
+verl-speco-serve-pa-tree = "verl_speco.pa_tree.serve:main"
+
+[project.entry-points."vllm.general_plugins"]
+speco_pa_tree = "verl_speco.pa_tree.serve:register"
 
 [tool.setuptools_scm]
 version_file = "verl_speco/_version.py"
