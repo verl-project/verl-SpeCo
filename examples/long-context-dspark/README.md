@@ -56,9 +56,33 @@ The normal NPU training path still loads and projects the full context; this set
 
 For offline `DATA_SOURCE=saved_hidden` training, `reference_owned_windows` samples anchors using the packed batch layout, then loads and trains on one anchor window at a time, accumulating gradients before one optimizer update. With sliding-window attention on every draft layer, this can reduce the context loaded for each part. It may be slower due to repeated reads and forward/backward passes.
 
+Use the [standalone DSpark script](../run_qwen3-8b_drafter_dspark_separate_training.sh)
+directly. It passes Qwen3-8B layer IDs even for saved features. For data captured
+with the [Qwen3.6 service layout](run_qwen3.6-35b_drafter_dspark_vllm.sh), set
+the five auxiliary output IDs in capture order. The default losses also require
+the final hidden state (output 40). Keep it in the capture but out of the
+auxiliary list and count.
+
+```bash
+export DATA_SOURCE=saved_hidden
+export TRAIN_FILE=/path/to/saved_hidden
+export VLLM_AUX_HIDDEN_STATE_LAYER_IDS='[2,10,20,30,37]'
+export DSPARK_NUM_TARGET_LAYERS=5
+```
+
+For a different capture, match both the ordered auxiliary IDs in the metadata
+and their count.
+
+Keep the Qwen3.6 model path, sequence limit and device settings from the
+[online example](run_qwen3.6-35b_drafter_dspark_separate_training.sh).
+The standalone script defaults to DDP and batch size 4 per device. To match the
+wrapper's FSDP2 and batch size 2, set `BATCH_SIZE_PER_GPU=2` and pass the same
+`strategy=fsdp2` and `fsdp_shard_size=4` drafter training overrides.
+
 Add these overrides to the standalone training command:
 
 ```bash
+actor_rollout_ref.rollout.drafter.training.dspark_mask_token_id=248077 \
 actor_rollout_ref.rollout.drafter.training.reference_owned_windows=true \
 actor_rollout_ref.rollout.drafter.training.dspark_sliding_window=2048 \
 actor_rollout_ref.rollout.drafter.training.transfer_queue.consumer_batch_workers=0 \
@@ -67,7 +91,7 @@ actor_rollout_ref.rollout.drafter.training.transfer_queue.consumer_prefetch_host
 actor_rollout_ref.rollout.drafter.training.transfer_queue.consumer_device_prefetch_bytes=0
 ```
 
-Use a saved-hidden dataset directory as `TRAIN_FILE`, keep `DSPARK_MAX_WINDOW=0`, and keep `gradient_accumulation_steps=1`. Owned windows require scheduled file-backed references and a supported DSpark loss configuration. The online wrapper above fixes `DATA_SOURCE=online`; use the standalone training script directly for saved-hidden data. The owned-windows configuration has not been tested in the reported experiment.
+Keep `DSPARK_MAX_WINDOW=0` and `gradient_accumulation_steps=1`. Owned windows require scheduled file-backed references and a supported DSpark loss configuration. The online wrapper forces `DATA_SOURCE=online`. The owned-windows configuration has not been tested in the reported experiment.
 
 ## Experiment and memory use
 
