@@ -69,11 +69,9 @@ def _normalize_checkpoint_layer_ids(
         if any(layer_id < 1 for layer_id in raw_ids):
             raise ValueError(f"checkpoint {field} must contain positive output IDs")
         decoder_ids = tuple(layer_id - 1 for layer_id in raw_ids)
-        legacy_migrated = bool(
-            num_hidden_layers is not None
-            and all(1 <= layer_id <= num_hidden_layers for layer_id in raw_ids)
-            and any(layer_id == num_hidden_layers for layer_id in raw_ids)
-        )
+        # Output-indexed aliases always use one-based indices; containing the
+        # final layer is normal, not a legacy migration.
+        legacy_migrated = False
     else:
         decoder_ids = raw_ids
         legacy_migrated = False

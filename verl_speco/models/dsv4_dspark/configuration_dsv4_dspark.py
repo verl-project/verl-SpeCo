@@ -73,6 +73,18 @@ def _apply_backbone_defaults(internal_config: dict) -> None:
                 f"DSV4 config {key} must be a mapping or null, "
                 f"got {type(value).__name__}: {value!r}"
             )
+        if isinstance(value, Mapping):
+            nested = [
+                nested_key
+                for nested_key in ("main", "compress")
+                if isinstance(value.get(nested_key), Mapping)
+            ]
+            if nested:
+                raise ValueError(
+                    f"DSV4 config {key} has unsupported nested RoPE blocks "
+                    f"{nested}; flatten the selected main/compress parameters "
+                    "before loading."
+                )
     default_theta = internal_config.get("dsv4_rope_theta")
     if default_theta is None:
         default_theta = 10000.0

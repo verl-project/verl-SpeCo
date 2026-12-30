@@ -325,6 +325,26 @@ def test_dsv4_released_config_rejects_unsupported_rope_type():
         )
 
 
+@pytest.mark.parametrize("key", ("rope_scaling", "rope_parameters"))
+def test_dsv4_released_config_rejects_nested_v5_main_compress_rope(key):
+    nested = {
+        "main": {
+            "rope_type": "default",
+            "rope_theta": 10000.0,
+        },
+        "compress": {
+            "rope_type": "yarn",
+            "rope_theta": 1000000.0,
+            "factor": 8,
+            "original_max_position_embeddings": 32768,
+        },
+    }
+    with pytest.raises(ValueError, match="unsupported nested RoPE blocks"):
+        DSV4DSparkConfig.from_dsv4_dspark_dict(
+            _released_dsv4_config_dict(**{key: nested})
+        )
+
+
 def test_dsv4_default_rope_type_produces_unscaled_freqs():
     from verl_speco.models.dsv4_dspark.backbone.rotary import precompute_freqs_cis
 
@@ -657,7 +677,7 @@ def test_dsv4_normalize_rejects_out_of_range_training_default():
 
 @pytest.mark.parametrize(
     "source_key",
-    ("target_layer_ids", "dspark_target_layer_ids", "aux_hidden_state_layer_ids"),
+    ("target_layer_ids", "dspark_target_layer_ids"),
 )
 def test_dsv4_normalize_still_migrates_legacy_checkpoint_target_layer_ids(
     caplog, source_key
@@ -678,6 +698,33 @@ def test_dsv4_normalize_still_migrates_legacy_checkpoint_target_layer_ids(
 
     assert normalized.target_layer_ids == [5, 7]
     assert any(
+        "migrating legacy output-index" in record.message for record in caplog.records
+    )
+
+
+@pytest.mark.parametrize(
+    "source_key",
+    ("aux_hidden_state_layer_ids", "eagle_aux_hidden_state_layer_ids"),
+)
+def test_dsv4_normalize_output_aliases_do_not_warn_legacy_migration(
+    caplog, source_key
+):
+    import logging as _logging
+
+    backend = _backend(_fallback_training_cfg())
+    config = _tiny_dsv4_config()
+    config.target_layer_ids = [6, 8]
+    config._source_checkpoint_config = {source_key: [6, 8]}
+
+    with caplog.at_level(
+        _logging.WARNING, logger="verl_speco.backends.dsv4_dspark_trainer_backend"
+    ):
+        normalized = backend._normalize_dflash_config(
+            config, _target_hf_config(), None, ""
+        )
+
+    assert normalized.target_layer_ids == [5, 7]
+    assert not any(
         "migrating legacy output-index" in record.message for record in caplog.records
     )
 
@@ -1621,6 +1668,53 @@ def test_dsv4_standalone_export_syncs_effective_rope_overrides(tmp_path):
     assert reloaded.dsv4_original_seq_len == 1024
     assert reloaded.dsv4_beta_fast == 8
     assert reloaded.dsv4_beta_slow == 0.5
+
+
+def test_dsv4_standalone_export_rejects_nested_v5_main_compress_rope(tmp_path):
+    from verl_speco.trainer.draft_training_loop import (
+        _rewrite_standalone_block_runtime_config,
+    )
+
+    training_config = _tiny_dsv4_config(
+        num_context_layers=2, target_layer_ids=[1, 5]
+    )
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config.to_dict()), encoding="utf-8"
+    )
+    source_dir = tmp_path / "source_dsv4"
+    source_dir.mkdir()
+    (source_dir / "config.json").write_text(
+        json.dumps(
+            _released_dsv4_config_dict(
+                rope_parameters={
+                    "main": {"rope_type": "default", "rope_theta": 10000.0},
+                    "compress": {
+                        "rope_type": "yarn",
+                        "rope_theta": 1000000.0,
+                        "factor": 8,
+                        "original_max_position_embeddings": 32768,
+                    },
+                }
+            )
+        ),
+        encoding="utf-8",
+    )
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type="dsv4_dspark"),
+        config=SimpleNamespace(
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(
+                    model_path=str(source_dir),
+                    training={"dsv4_dspark_target_layer_ids": [1, 5]},
+                )
+            )
+        ),
+    )
+
+    with pytest.raises(ValueError, match="unsupported nested main/compress"):
+        _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
 
 
 def test_dsv4_standalone_export_preserves_default_rope_type(tmp_path):

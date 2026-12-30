@@ -4031,9 +4031,22 @@ def _assert_standalone_layer_migration(
     _, expected_vllm_ids = normalize_standalone_layer_ids(
         backend_type, launcher_layer_ids, None
     )
+    depth = _target_depth_for_layer_validation(trainer)
+    child_keys = tuple(
+        dict.fromkeys(
+            (
+                "dflash_config",
+                f"{backend_type}_config",
+                "dspark_config",
+                "dsv4_dspark_config",
+                "eagle_config",
+            )
+        )
+    )
     resolved = resolve_checkpoint_layer_ids(
         source_config,
-        num_hidden_layers=_target_depth_for_layer_validation(trainer),
+        num_hidden_layers=depth,
+        child_keys=child_keys,
     )
     if resolved is None:
         return
@@ -4047,9 +4060,13 @@ def _assert_standalone_layer_migration(
         return
     if list(resolved.decoder_ids) == list(launcher_layer_ids):
         return
-    # Without a readable target config, a legacy output-index selection is still
-    # recognizable when its raw IDs equal the launcher's expected vLLM outputs.
-    if list(resolved.raw_ids) == list(expected_vllm_ids):
+    # Only DSV4 has legacy checkpoints whose decoder IDs were stored with
+    # output-index semantics, and only when the target depth is unreadable.
+    if (
+        depth is None
+        and str(backend_type).strip().lower() == "dsv4_dspark"
+        and list(resolved.raw_ids) == list(expected_vllm_ids)
+    ):
         return
     raise ValueError(
         "Cannot safely migrate standalone checkpoint target_layer_ids "
@@ -4167,6 +4184,20 @@ def _sync_dsv4_runtime_rope_config(
 
     if not any(training_config.get(key) is not None for key in _DSV4_ROPE_EXPORT_KEYS):
         return
+    for label, config in (
+        ("runtime", runtime_config),
+        ("training", training_config),
+    ):
+        for key in ("rope_scaling", "rope_parameters"):
+            candidate = config.get(key)
+            if isinstance(candidate, dict) and any(
+                isinstance(candidate.get(nested_key), dict)
+                for nested_key in ("main", "compress")
+            ):
+                raise ValueError(
+                    f"DSV4 {label} config {key} uses unsupported nested "
+                    "main/compress RoPE blocks; flatten before exporting."
+                )
     source_scaling: dict[str, Any] = {}
     for key in ("rope_scaling", "rope_parameters"):
         candidate = runtime_config.get(key)
@@ -4324,11 +4355,28 @@ def _rewrite_standalone_block_runtime_config(
                     f"{launcher_target_layer_ids} imply {expected_vllm_ids}"
                 )
         elif saved_layer_ids not in (None, launcher_target_layer_ids):
+            depth = _target_depth_for_layer_validation(trainer)
+            child_keys = tuple(
+                dict.fromkeys(
+                    (
+                        "dflash_config",
+                        f"{backend_type}_config",
+                        "dspark_config",
+                        "dsv4_dspark_config",
+                        "eagle_config",
+                    )
+                )
+            )
             resolved_saved = resolve_checkpoint_layer_ids(
                 training_config,
-                num_hidden_layers=_target_depth_for_layer_validation(trainer),
+                num_hidden_layers=depth,
+                child_keys=child_keys,
             )
-            legacy_saved_ids = saved_layer_ids == expected_vllm_ids
+            legacy_saved_ids = (
+                depth is None
+                and str(backend_type).strip().lower() == "dsv4_dspark"
+                and saved_layer_ids == expected_vllm_ids
+            )
             if not legacy_saved_ids and (
                 resolved_saved is None
                 or list(resolved_saved.decoder_ids) != launcher_target_layer_ids
