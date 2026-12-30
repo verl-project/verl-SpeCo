@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -246,39 +247,28 @@ def test_ddp_config_helpers_and_validation() -> None:
             normalize_ddp_comm_dtype(bad_dtype)
 
 
-def test_ddp_build_passes_bucket_options_and_bf16_comm_hook(
-    monkeypatch, caplog
-) -> None:
-    import logging
-
+@pytest.fixture
+def ddp_build(monkeypatch):
     import verl_speco.trainer.base_trainer as base_trainer
 
-    def _run_build(
-        training_cfg: dict, *, world_size: int = 2, param_dtype=torch.float32
+    def _prepare_build(
+        training_cfg: dict,
+        *,
+        world_size: int = 2,
+        device="cpu",
+        param_dtype=torch.float32,
     ):
         trainer = _trainer(training=training_cfg)
         trainer.config.rollout.drafter = OmegaConf.create({"training": training_cfg})
         trainer.rollout_dp_rank = 0
         trainer._pending_target_lm_head_weight = None
         trainer.fsdp_device_mesh = object()
-        trainer.runtime_device = torch.device("cpu")
+        trainer.runtime_device = torch.device(device)
         trainer.pad_token_id = 0
-        model = torch.nn.Linear(2, 2).to(dtype=param_dtype)
-        captured: dict = {"wrap_kwargs": None, "hooks": []}
-
-        class _FakeDDP(torch.nn.Module):
-            def __init__(self, inner):
-                super().__init__()
-                self.module = inner
-
-            def register_comm_hook(self, state, hook):
-                captured["hooks"].append((state, hook))
-
-        def wrap_ddp(raw_model, **kwargs):
-            assert raw_model is model
-            captured["wrap_kwargs"] = kwargs
-            return _FakeDDP(raw_model)
-
+        model = torch.nn.Linear(2, 2, dtype=param_dtype)
+        if device != "cpu":
+            monkeypatch.setattr(model, "to", lambda _device: model)
+        wrap_ddp = Mock()
         group = object()
         trainer.backend = SimpleNamespace(
             model_type="dspark",
@@ -303,17 +293,22 @@ def test_ddp_build_passes_bucket_options_and_bf16_comm_hook(
             trainer, "_apply_pending_target_lm_head_weight", lambda: None
         )
 
-        trainer._build_draft_model()
-        return captured, group
+        return trainer, model, wrap_ddp, group
 
-    # Default DDP settings: gradient_as_bucket_view=True, omit bucket_cap_mb, no hook.
-    default_cap, _ = _run_build({"strategy": "ddp"})
-    assert default_cap["wrap_kwargs"]["gradient_as_bucket_view"] is True
-    assert "bucket_cap_mb" not in default_cap["wrap_kwargs"]
-    assert default_cap["hooks"] == []
+    return _prepare_build
 
-    # Custom bucket cap + bf16_compress_hook bound to _full_training_group().
-    bf16_cap, group = _run_build(
+
+def test_ddp_build_passes_bucket_options_and_bf16_comm_hook(ddp_build) -> None:
+    from verl_speco.trainer.base_trainer import ddp_bf16_allreduce_comm_hook
+
+    trainer, model, wrap, _ = ddp_build({"strategy": "ddp"})
+    trainer._build_draft_model()
+    assert wrap.call_args.args == (model,)
+    assert wrap.call_args.kwargs["gradient_as_bucket_view"] is True
+    assert "bucket_cap_mb" not in wrap.call_args.kwargs
+    wrap.return_value.register_comm_hook.assert_not_called()
+
+    trainer, model, wrap, group = ddp_build(
         {
             "strategy": "ddp",
             "ddp_gradient_as_bucket_view": False,
@@ -321,22 +316,142 @@ def test_ddp_build_passes_bucket_options_and_bf16_comm_hook(
             "ddp_comm_dtype": "bf16",
         }
     )
-    assert bf16_cap["wrap_kwargs"]["gradient_as_bucket_view"] is False
-    assert bf16_cap["wrap_kwargs"]["bucket_cap_mb"] == pytest.approx(128.0)
-    assert bf16_cap["hooks"] == [(group, base_trainer.ddp_bf16_allreduce_comm_hook)]
-
-    # Non-FP32 params emit a warning when bf16_compress_hook is requested.
-    with caplog.at_level(logging.WARNING, logger=base_trainer.logger.name):
-        non_fp32_cap, group = _run_build(
-            {"strategy": "ddp", "ddp_comm_dtype": "bf16"},
-            param_dtype=torch.bfloat16,
-        )
-    assert non_fp32_cap["hooks"] == [(group, base_trainer.ddp_bf16_allreduce_comm_hook)]
-    assert any("non-fp32 trainable param" in rec.message for rec in caplog.records)
+    trainer._build_draft_model()
+    assert wrap.call_args.args == (model,)
+    assert wrap.call_args.kwargs["gradient_as_bucket_view"] is False
+    assert wrap.call_args.kwargs["bucket_cap_mb"] == pytest.approx(128.0)
+    wrap.return_value.register_comm_hook.assert_called_once_with(
+        state=group, hook=ddp_bf16_allreduce_comm_hook
+    )
 
     # Invalid DDP config fails fast even when world_size == 1.
+    trainer, _, _, _ = ddp_build(
+        {"strategy": "ddp", "ddp_comm_dtype": "fp8"}, world_size=1
+    )
     with pytest.raises(ValueError, match="ddp_comm_dtype"):
-        _run_build({"strategy": "ddp", "ddp_comm_dtype": "fp8"}, world_size=1)
+        trainer._build_draft_model()
+
+
+@pytest.mark.parametrize(
+    "backend, device, nccl_version, supported",
+    [
+        ("nccl", "cuda", (2, 9, 6), False),
+        ("nccl", "cuda", None, False),
+        ("nccl", "cuda", (), False),
+        ("nccl", "cuda", (2, 10, 0), True),
+        ("cuda:nccl,cpu:gloo", "cuda", (2, 9, 6), False),
+        ("cuda:nccl,cpu:gloo", "cpu", (2, 9, 6), True),
+        ("cuda:nccl,cpu:gloo", "xpu", (2, 9, 6), False),
+        ("hccl", "cpu", None, True),
+        ("gloo", "cpu", None, True),
+        ("gloo", "cuda", None, True),
+        ("xccl", "xpu", None, True),
+        (None, "cuda", (2, 9, 6), False),
+    ],
+)
+def test_ddp_bf16_hook_backend_guard(
+    ddp_build, monkeypatch, backend, device, nccl_version, supported
+) -> None:
+    import verl_speco.trainer.base_trainer as base_trainer
+
+    trainer, _, wrap, group = ddp_build(
+        {"strategy": "ddp", "ddp_comm_dtype": "bf16"}, device=device
+    )
+    monkeypatch.setattr(base_trainer.dist, "get_backend", lambda _group: backend)
+    monkeypatch.setattr(base_trainer.dist, "is_available", lambda: True)
+    monkeypatch.setattr(
+        base_trainer.dist, "is_nccl_available", lambda: nccl_version is not None
+    )
+    monkeypatch.setattr(
+        base_trainer.dist, "all_reduce", Mock(side_effect=AssertionError)
+    )
+    monkeypatch.setattr(torch.version, "cuda", "12.4")
+    version = Mock(return_value=nccl_version)
+    monkeypatch.setattr(torch.cuda.nccl, "version", version)
+
+    if supported:
+        trainer._build_draft_model()
+        wrap.return_value.register_comm_hook.assert_called_once_with(
+            state=group, hook=base_trainer.ddp_bf16_allreduce_comm_hook
+        )
+    else:
+        with pytest.raises(TypeError, match=r"ddp_comm_dtype='bf16'.*NCCL >= 2\.10"):
+            trainer._build_draft_model()
+        wrap.assert_not_called()
+        wrap.return_value.register_comm_hook.assert_not_called()
+    if nccl_version is None or (supported and device == "cpu"):
+        version.assert_not_called()
+
+
+def test_ddp_bf16_nccl_requires_cuda_or_hip(monkeypatch) -> None:
+    import verl_speco.trainer.base_trainer as base_trainer
+
+    monkeypatch.setattr(base_trainer.dist, "get_backend", lambda _group: "nccl")
+    monkeypatch.setattr(base_trainer.dist, "is_available", lambda: True)
+    monkeypatch.setattr(base_trainer.dist, "is_nccl_available", lambda: True)
+    monkeypatch.setattr(torch.cuda.nccl, "version", lambda: (2, 10, 0))
+    monkeypatch.setattr(torch.version, "cuda", None)
+    monkeypatch.setattr(torch.version, "hip", None)
+    with pytest.raises(TypeError, match="CUDA=None, HIP=None"):
+        base_trainer._validate_ddp_bf16_comm_hook_support(object())
+    monkeypatch.setattr(torch.version, "hip", "6.0")
+    base_trainer._validate_ddp_bf16_comm_hook_support(object())
+
+
+def test_ddp_backend_falls_back_to_device_metadata(monkeypatch) -> None:
+    import verl_speco.trainer.base_trainer as base_trainer
+
+    monkeypatch.setattr(base_trainer.dist, "get_backend", Mock(side_effect=ValueError))
+    device = torch.device("cuda")
+    group = SimpleNamespace(
+        _get_backend=Mock(return_value=SimpleNamespace(name=lambda: "gloo"))
+    )
+    assert base_trainer._resolve_ddp_group_backend(group, device) == "gloo"
+    group._get_backend.assert_called_once_with(device)
+
+
+def test_ddp_bf16_hook_rejects_trainable_fp16_before_wrapping(ddp_build) -> None:
+    trainer, _, wrap, _ = ddp_build(
+        {"strategy": "ddp", "ddp_comm_dtype": "bf16"}, param_dtype=torch.float16
+    )
+    with pytest.raises(
+        ValueError, match="trainable FP16.*fp16 -> bf16 -> fp16.*ddp_comm_dtype='fp32'"
+    ):
+        trainer._build_draft_model()
+    wrap.assert_not_called()
+    wrap.return_value.register_comm_hook.assert_not_called()
+
+
+def test_ddp_bf16_hook_ignores_frozen_fp16(ddp_build, caplog) -> None:
+    from verl_speco.trainer.base_trainer import ddp_bf16_allreduce_comm_hook
+
+    trainer, model, wrap, group = ddp_build(
+        {"strategy": "ddp", "ddp_comm_dtype": "bf16"}
+    )
+    model.bias = torch.nn.Parameter(model.bias.half(), requires_grad=False)
+    trainer._build_draft_model()
+    wrap.return_value.register_comm_hook.assert_called_once_with(
+        state=group, hook=ddp_bf16_allreduce_comm_hook
+    )
+    assert "non-fp32 trainable param" not in caplog.text
+
+
+def test_ddp_bf16_hook_warns_for_trainable_bf16(ddp_build, caplog) -> None:
+    import logging
+
+    import verl_speco.trainer.base_trainer as base_trainer
+
+    trainer, _, wrap, group = ddp_build(
+        {"strategy": "ddp", "ddp_comm_dtype": "bf16"}, param_dtype=torch.bfloat16
+    )
+    with caplog.at_level(logging.WARNING, logger=base_trainer.logger.name):
+        trainer._build_draft_model()
+    wrap.return_value.register_comm_hook.assert_called_once_with(
+        state=group, hook=base_trainer.ddp_bf16_allreduce_comm_hook
+    )
+    assert "non-fp32 trainable param" in caplog.text
+    assert "no bandwidth savings" in caplog.text
+    assert "no FP32 accumulation benefit from no_sync()" in caplog.text
 
 
 def test_full_state_dict_uses_fsdp_when_distributed(monkeypatch) -> None:

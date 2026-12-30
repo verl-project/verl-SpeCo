@@ -228,6 +228,69 @@ def normalize_ddp_comm_dtype(value: Any) -> str:
     return normalized
 
 
+def _resolve_ddp_group_backend(
+    process_group: Any, device: torch.device | None = None
+) -> str | None:
+    """Resolve the active backend from local process-group metadata only."""
+    try:
+        backend: Any = dist.get_backend(process_group)
+    except (TypeError, ValueError, RuntimeError):
+        backend = None
+
+    if backend in (None, "", "undefined") and device is not None:
+        get_backend = getattr(process_group, "_get_backend", None)
+        if callable(get_backend):
+            try:
+                backend = get_backend(device)
+                name = getattr(backend, "name", None)
+                if callable(name):
+                    backend = name()
+            except (TypeError, ValueError, RuntimeError):
+                return None
+
+    if not isinstance(backend, str) or backend in ("", "undefined"):
+        return None
+    backend = backend.lower()
+    if ":" not in backend:
+        return backend
+
+    backends = {}
+    for entry in backend.split(","):
+        dev, _, kind = entry.partition(":")
+        if dev and kind:
+            backends[dev.strip()] = kind.strip()
+    if device is not None and device.type in backends:
+        return backends[device.type]
+    # Without a device match, guard NCCL if any configured backend uses it.
+    return "nccl" if "nccl" in backends.values() else backend
+
+
+def _validate_ddp_bf16_comm_hook_support(
+    process_group: Any, device: torch.device | None = None
+) -> None:
+    """Restore DDP's BF16 hook version guard for NCCL without a collective."""
+    backend = _resolve_ddp_group_backend(process_group, device)
+    if backend is None and device is not None and device.type == "cuda":
+        backend = "nccl"
+    if backend != "nccl":
+        return
+
+    cuda_supported = torch.version.cuda is not None or torch.version.hip is not None
+    nccl_available = dist.is_available() and dist.is_nccl_available()
+    nccl_version = torch.cuda.nccl.version() if nccl_available else None
+    nccl_supported = (
+        isinstance(nccl_version, (tuple, list))
+        and bool(nccl_version)
+        and tuple(nccl_version) >= (2, 10)
+    )
+    if not (cuda_supported and nccl_supported):
+        raise TypeError(
+            "ddp_comm_dtype='bf16' on NCCL requires CUDA/HIP and NCCL >= 2.10 "
+            f"(CUDA={torch.version.cuda}, HIP={torch.version.hip}, "
+            f"NCCL available={nccl_available}, NCCL version={nccl_version})"
+        )
+
+
 def ddp_bf16_allreduce_comm_hook(
     process_group: dist.ProcessGroup,
     bucket: dist.GradBucket,
@@ -2278,6 +2341,31 @@ class DrafterBaseTrainer:
             and dist.is_initialized()
         ):
             ddp_group = self._full_training_group()
+            if ddp_comm_dtype == "bf16":
+                _validate_ddp_bf16_comm_hook_support(ddp_group, self.runtime_device)
+                non_fp32_params = []
+                for name, param in raw_model.named_parameters():
+                    if not param.requires_grad or param.dtype == torch.float32:
+                        continue
+                    if param.dtype == torch.float16:
+                        raise ValueError(
+                            "ddp_comm_dtype='bf16' does not support trainable FP16 "
+                            f"parameter {name!r}. bf16_compress_hook converts "
+                            "fp16 -> bf16 -> fp16, losing mantissa precision with "
+                            "no bandwidth savings. Use ddp_comm_dtype='fp32' "
+                            "(native FP16 AllReduce) or FP32 master weights."
+                        )
+                    non_fp32_params.append(name)
+                if non_fp32_params:
+                    logger.warning(
+                        "[drafter-ddp] ddp_comm_dtype='bf16' requested with %s "
+                        "non-fp32 trainable param(s) (first=%s). For BF16 parameters, "
+                        "bf16_compress_hook provides no bandwidth savings and no "
+                        "FP32 accumulation benefit from no_sync(). Both local "
+                        "accumulation and communication remain BF16.",
+                        len(non_fp32_params),
+                        non_fp32_params[0],
+                    )
             ddp_kwargs: dict[str, Any] = {
                 "process_group": ddp_group,
                 "find_unused_parameters": self._drafter_ddp_find_unused_parameters(),
@@ -2299,19 +2387,6 @@ class DrafterBaseTrainer:
                 **ddp_kwargs,
             )
             if ddp_comm_dtype == "bf16":
-                non_fp32_params = [
-                    name
-                    for name, param in raw_model.named_parameters()
-                    if param.requires_grad and param.dtype != torch.float32
-                ]
-                if non_fp32_params:
-                    logger.warning(
-                        "[drafter-ddp] ddp_comm_dtype='bf16' registered on model "
-                        "with %s non-fp32 trainable param(s) (first=%s); "
-                        "bf16_compress_hook is primarily intended for fp32 GradBuckets",
-                        len(non_fp32_params),
-                        non_fp32_params[0],
-                    )
                 self.model.register_comm_hook(
                     state=ddp_group,
                     hook=ddp_bf16_allreduce_comm_hook,

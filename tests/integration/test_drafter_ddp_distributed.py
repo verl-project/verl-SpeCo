@@ -19,6 +19,7 @@ the rollout replicas diverged and makes the `reduce_world_size` loss scaling
 wrong. The trainer state-dict export must also recognize the DDP wrapper
 instead of routing it through the FSDP2 state-dict API.
 """
+
 from __future__ import annotations
 
 import os
@@ -231,7 +232,9 @@ def test_ddp_bucket_view_and_bf16_comm_hook_synchronize() -> None:
     )
 
 
-def _run_bf16_accumulation_no_sync(rank: int, world_size: int, port: int) -> None:
+def _run_bf16_accumulation_no_sync(
+    rank: int, world_size: int, port: int, param_dtype: torch.dtype
+) -> None:
     import asyncio
     from types import MethodType
 
@@ -250,17 +253,18 @@ def _run_bf16_accumulation_no_sync(rank: int, world_size: int, port: int) -> Non
         class _ScaleModel(torch.nn.Module):
             def __init__(self) -> None:
                 super().__init__()
-                self.weight = torch.nn.Parameter(
-                    torch.tensor([0.0], dtype=torch.float32)
-                )
+                self.weight = torch.nn.Parameter(torch.tensor([0.0], dtype=param_dtype))
 
             def forward(self, factor: torch.Tensor) -> torch.Tensor:
                 return (self.weight * factor).sum()
+
+        sync_flags = []
 
         class _Backend:
             model_type = "test"
 
             def compute_loss(self, model, batch, _pad_size):
+                sync_flags.append(model.require_backward_grad_sync)
                 total = model(batch["factor"])
                 return {
                     "total_local_vloss": total * 0.0,
@@ -316,12 +320,18 @@ def _run_bf16_accumulation_no_sync(rank: int, world_size: int, port: int) -> Non
             trainer,
         )
 
-        # Trainer multiplies local_loss by reduce_world_size (=2), so per-microbatch
-        # local gradients are 256.0, 1.0, 1.0. Without DDP.no_sync(), BF16
-        # compression rounds 256+1 -> 256 on micro-batches 1 and 2, giving 256
-        # instead of 258. With no_sync(), FP32 accumulation yields 258 before
-        # one BF16 AllReduce on the final micro-batch.
+        # Loss scaling by world_size gives local gradients 256, 1, 1. no_sync()
+        # defers compression, so FP32 gradients reach 258. BF16 gradients round
+        # 256 + 1 back to 256 twice, even when communication is deferred.
         factors = [128.0, 0.5, 0.5]
+        sums = [256, 257, 258] if param_dtype == torch.float32 else [256, 256, 256]
+        expected_grad = torch.tensor([sums[-1] / 6.0], dtype=param_dtype)
+
+        def check_step_grad(_optimizer, _args, _kwargs):
+            # The trainer divides by six valid tokens and clears grads after SGD.
+            torch.testing.assert_close(raw.weight.grad, expected_grad, rtol=0, atol=0)
+
+        trainer.optimizer.register_step_pre_hook(check_step_grad)
 
         async def _run_accum() -> None:
             for idx, factor in enumerate(factors):
@@ -335,12 +345,18 @@ def _run_bf16_accumulation_no_sync(rank: int, world_size: int, port: int) -> Non
                     accumulation_index=idx,
                 )
                 assert ok is True
+                if idx < len(factors) - 1:
+                    torch.testing.assert_close(
+                        raw.weight.grad,
+                        torch.tensor([sums[idx]], dtype=param_dtype),
+                        rtol=0,
+                        atol=0,
+                    )
 
         asyncio.run(_run_accum())
 
-        # Combined valid tokens = 2 ranks * 3 micro-batches * 1 = 6;
-        # expected step = -258 / 6 = -43.0 (would be -256 / 6 = -42.6667 if rounded).
-        assert raw.weight.item() == pytest.approx(-258.0 / 6.0, abs=1e-6)
+        assert sync_flags == [False, False, True]
+        torch.testing.assert_close(raw.weight, -expected_grad, rtol=0, atol=0)
         assert ddp_model.require_backward_grad_sync is True
     finally:
         dist.destroy_process_group()
@@ -354,7 +370,20 @@ def test_ddp_bf16_hook_gradient_accumulation_uses_no_sync_fp32() -> None:
     port = _free_port()
     mp.spawn(
         _run_bf16_accumulation_no_sync,
-        args=(2, port),
+        args=(2, port, torch.float32),
+        nprocs=2,
+        join=True,
+    )
+
+
+def test_ddp_bf16_hook_bf16_params_accumulate_in_bf16() -> None:
+    if not dist.is_available() or not dist.is_gloo_available():
+        pytest.skip("gloo backend is required for the DDP regression test")
+    import torch.multiprocessing as mp
+
+    mp.spawn(
+        _run_bf16_accumulation_no_sync,
+        args=(2, _free_port(), torch.bfloat16),
         nprocs=2,
         join=True,
     )
