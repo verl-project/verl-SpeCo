@@ -13,6 +13,9 @@
 # limitations under the License.
 from __future__ import annotations
 
+import gc
+import weakref
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -903,6 +906,70 @@ def test_select_chunked_targets_special_values_on_device(dtype, case):
     assert bounded == (case is None)
     torch.testing.assert_close(selected, target[mask], equal_nan=True)
     invalidate_target_head_bound(head)
+
+
+def test_head_abs_max_data_rebind_and_weakref_release_on_accelerator():
+    from verl_speco.backends.target_hidden import _head_abs_max, select_chunked_targets
+
+    device = _require_triton_accelerator()
+    dtype = torch.float16
+    head = torch.nn.Parameter(
+        torch.ones(16, 16, device=device, dtype=dtype), requires_grad=False
+    )
+    target = torch.zeros(2, 16, device=device, dtype=dtype)
+    target[0, 0], target[1, 0] = 1, 256
+    rows = torch.arange(2, device=device)
+    mask = torch.ones(2, device=device, dtype=torch.bool)
+    old_storage = weakref.ref(head.untyped_storage())
+    assert select_chunked_targets(target, mask, rows, head, dtype)[1]
+    assert _head_abs_max(head) is _head_abs_max(head)
+    assert old_storage() is not None
+    assert head._version == 0
+    replacement = torch.zeros_like(head)
+    replacement[:8, 0] = 512
+    replacement[8:, 0] = -512
+    head.data = replacement
+    gc.collect()
+    assert old_storage() is None
+    assert head._version == 0
+    selected, bounded = select_chunked_targets(target, mask, rows, head, dtype)
+    assert not bounded
+    assert _head_abs_max(head).item() == 512
+
+    # The second target now overflows FP16. Its CE still contributes, but
+    # only the first chunk contributes to the L1 denominator.
+    hidden = torch.zeros_like(target, requires_grad=True)
+    args = dict(
+        active_hidden=hidden,
+        markov_in=None,
+        markov_w2_weight=None,
+        lm_head_weight=head,
+        active_target_hidden=selected,
+        ce_targets=rows,
+        active_weights=torch.ones(2, device=device),
+        finite_target_hidden=torch.isfinite(selected).all(-1),
+        ce_loss_alpha=1.0,
+        l1_loss_alpha=1.0,
+        compute_greedy=False,
+        compute_top5=False,
+    )
+    ref = _eager_reference(**args)
+    assert ref[-1].tolist() == [True, False]
+    result = fused_chunked_dspark_vocab_loss(
+        **args,
+        has_target=True,
+        chunk_size=1,
+        check_overflow_ratio=not bounded,
+        validate_labels=False,
+        use_triton=True,
+    )
+    assert torch.equal(result[-1], ref[-1])
+    torch.testing.assert_close(
+        torch.autograd.grad(result[0], hidden)[0],
+        torch.autograd.grad(ref[0], hidden)[0],
+        atol=0,
+        rtol=0,
+    )
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])

@@ -14,6 +14,9 @@
 from __future__ import annotations
 
 import copy
+import gc
+import weakref
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -628,6 +631,81 @@ def test_dspark_training_model_full_parity_legacy_vs_fused_chunked(
         else:
             assert p_f.grad is not None
             torch.testing.assert_close(p_f.grad, p_l.grad, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize(
+    ("source", "counts"), [("labels", [3, 1, 1, 0]), ("target_argmax", [3, 3, 1, 1])]
+)
+def test_legacy_dspark_path_masks_out_of_bounds_labels_consistently(source, counts):
+    backend = pytest.importorskip("verl_speco.backends.dspark_trainer_backend")
+    models = pytest.importorskip("verl_speco.models.dspark")
+
+    torch.manual_seed(42)
+    vocab = 32
+    cfg = models.DSparkConfig(
+        vocab_size=vocab,
+        mask_token_id=vocab - 1,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=8,
+        target_layer_ids=[0, 1],
+        num_context_layers=2,
+        num_target_layers=2,
+        target_hidden_size=16,
+        block_size=4,
+        markov_rank=4,
+    )
+    draft = models.DSparkDraftModel(cfg)
+    # Keep real Markov indexing but give both paths identical, exactly
+    # representable logits so projection rounding cannot obscure mask parity.
+    with torch.no_grad():
+        draft.markov_head.markov_w1.weight.fill_(1)
+        draft.markov_head.markov_w2.weight.zero_()
+        draft.markov_head.markov_w2.weight[2, 0] = 128
+    # Two internal sentinels, a trailing sentinel and an invalid label anchor.
+    # Valid tokens after a sentinel must never restart supervision in the block.
+    labels = torch.tensor(
+        [
+            [1, 2, -100, 3, 4],
+            [1, 2, vocab + 5, 3, 4],
+            [1, 2, 3, 4, -100],
+            [-100, 2, 3, 4, 5],
+        ]
+    ).reshape(1, -1)
+    inputs = dict(
+        input_ids=torch.arange(20).unsqueeze(0),
+        label_ids=labels,
+        loss_mask=torch.ones(1, 20),
+        hidden_states_list=[torch.randn(1, 20, 16) for _ in range(2)],
+        lm_head_weight=torch.zeros(vocab, 16),
+        target_last_hidden_states=torch.randn(1, 20, 16),
+        preselected_anchor_positions=torch.tensor([[0, 5, 10, 15]]),
+        preselected_anchor_keep_mask=torch.ones(1, 4, dtype=torch.bool),
+    )
+
+    def run(mode):
+        model = backend.DSparkTrainingModel(
+            draft_model=draft,
+            block_size=4,
+            num_anchors=4,
+            ce_target_source=source,
+            fused_chunked_loss=mode,
+            distribution_loss_impl="eager",
+        )
+        loss, accuracy, per_loss, per_acc, per_count, diagnostics = model(**inputs)
+        # target_argmax always dispatches to legacy after the shared masking.
+        assert model._logged_fused_chunked_loss == (
+            mode == "true" and source == "labels"
+        )
+        assert per_count.tolist() == counts
+        assert diagnostics["active_target_count"].item() == sum(counts)
+        assert torch.isfinite(loss)
+        return loss, accuracy, per_loss, per_acc, per_count
+
+    torch.testing.assert_close(run("false"), run("true"), atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("conf_mode", ["probabilistic", "greedy"])
@@ -1342,8 +1420,7 @@ def test_standalone_recipe_tracks_non_default_dsv4_fused_chunked_loss():
         )
 
 
-def test_standalone_recipe_real_speco_base_yaml_legacy_compatibility():
-    """Review P2: loading real speco_base.yaml must preserve pre-PR recipe hashes."""
+def test_standalone_recipe_preserves_pre_pr_compatibility_on_real_speco_base_yaml():
     from pathlib import Path
 
     from omegaconf import OmegaConf
@@ -1376,14 +1453,21 @@ def test_standalone_recipe_real_speco_base_yaml_legacy_compatibility():
         assert k in old_train_cfg
         old_train_cfg.pop(k)
 
-    # 1) DSV4, EAGLE3, DFLASH, DOMINO with unmodified speco_base.yaml match pre-PR hashes!
-    for algo in ("DSV4_DSPARK", "EAGLE3", "DFLASH", "DOMINO", "PEAGLE"):
-        old_recipe = _standalone_recipe(
-            old_train_cfg, "/logical-target", algorithm=algo
-        )
-        new_recipe = _standalone_recipe(
-            new_train_cfg, "/logical-target", algorithm=algo
-        )
+    # Shared defaults leave other algorithms and legacy callers unchanged.
+    for algo in (
+        None,
+        "DSV4_DSPARK",
+        "EAGLE3",
+        "DFLASH",
+        "DFLASH2",
+        "DOMINO",
+        "PEAGLE",
+        "DSPINE",
+        "LILICORR",
+    ):
+        target = None if algo == "DSPINE" else "/logical-target"
+        old_recipe = _standalone_recipe(old_train_cfg, target, algorithm=algo)
+        new_recipe = _standalone_recipe(new_train_cfg, target, algorithm=algo)
         assert new_recipe == old_recipe, f"recipe changed for algorithm={algo}"
         assert "dspark_fused_chunked_loss" not in new_recipe["settings"]
         assert "dspark_fused_chunk_size" not in new_recipe["settings"]
@@ -1398,9 +1482,14 @@ def test_standalone_recipe_real_speco_base_yaml_legacy_compatibility():
             {"world_size": 2, "recipe": new_recipe},
         )
 
-    # 2) DSpark explicit legacy (false) matches pre-PR schema (resumes pre-PR checkpoints).
+    enabled_cfg = {**new_train_cfg, "dspark_fused_chunked_loss": "true"}
+    enabled = _standalone_recipe(enabled_cfg, "/logical-target", algorithm=None)
+    assert enabled["settings"]["dspark_fused_chunked_loss"] == "true"
+    assert enabled["settings"]["dspark_fused_chunk_size"] == 1024
+
+    # Explicit false reproduces the pre-PR DSPARK recipe.
     pre_pr_dspark_recipe = _standalone_recipe(
-        old_train_cfg, "/logical-target", algorithm="EAGLE3"
+        old_train_cfg, "/logical-target", algorithm=None
     )
     dspark_false_cfg = {**new_train_cfg, "dspark_fused_chunked_loss": False}
     dspark_false_recipe = _standalone_recipe(
@@ -1429,22 +1518,35 @@ def test_standalone_recipe_real_speco_base_yaml_legacy_compatibility():
         missing_cfg, "/logical-target", algorithm="DSPARK"
     ) == _standalone_recipe(new_train_cfg, "/logical-target", algorithm="DSPARK")
 
-    # 3) DSpark default ("auto") and explicit "true" enter recipe with resolved chunk size.
+    # New runs track auto. Only legacy resumes may ignore its two new fields.
     dspark_auto_recipe = _standalone_recipe(
         new_train_cfg, "/logical-target", algorithm="DSPARK"
     )
     assert dspark_auto_recipe["sha256"] != pre_pr_dspark_recipe["sha256"]
     assert dspark_auto_recipe["settings"]["dspark_fused_chunked_loss"] == "auto"
     assert dspark_auto_recipe["settings"]["dspark_fused_chunk_size"] == 1024
+    legacy_plan = {"world_size": 2, "recipe": pre_pr_dspark_recipe}
+    auto_plan = {"world_size": 2, "recipe": dspark_auto_recipe}
+    legacy_metadata = {"optimizer_step": 5, "training_plan": legacy_plan}
+    auto_metadata = {"optimizer_step": 5, "training_plan": auto_plan}
+    _validate_resume_training_plan(legacy_metadata, 5, auto_plan)
+    assert dspark_auto_recipe["settings"]["dspark_fused_chunked_loss"] == "auto"
     with pytest.raises(ValueError, match="training plan changed"):
         _validate_resume_training_plan(
-            {
-                "optimizer_step": 5,
-                "training_plan": {"world_size": 2, "recipe": pre_pr_dspark_recipe},
-            },
-            5,
-            {"world_size": 2, "recipe": dspark_auto_recipe},
+            legacy_metadata, 5, {**auto_plan, "world_size": 4}
         )
+    for metadata, cfg in (
+        (legacy_metadata, {**new_train_cfg, "lr": 0.123}),
+        (legacy_metadata, enabled_cfg),
+        (auto_metadata, dspark_false_cfg),
+        (auto_metadata, enabled_cfg),
+        (auto_metadata, {**new_train_cfg, "dspark_fused_chunk_size": 2048}),
+    ):
+        recipe = _standalone_recipe(cfg, "/logical-target", algorithm="DSPARK")
+        with pytest.raises(ValueError, match="training plan changed"):
+            _validate_resume_training_plan(
+                metadata, 5, {"world_size": 2, "recipe": recipe}
+            )
 
     dspark_fallback_cfg = {
         **new_train_cfg,
@@ -1458,7 +1560,7 @@ def test_standalone_recipe_real_speco_base_yaml_legacy_compatibility():
     assert dspark_fallback_recipe["settings"]["dspark_fused_chunked_loss"] == "true"
     assert dspark_fallback_recipe["settings"]["dspark_fused_chunk_size"] == 256
 
-    # 4) DSV4 non-default opt-in records only dsv4 keys (still omits dspark_fused_*).
+    # DSV4 opt-in records only the DSV4 keys.
     dsv4_opt_in_cfg = {
         **new_train_cfg,
         "dsv4_dspark_fused_chunked_loss": "auto",
@@ -1471,6 +1573,261 @@ def test_standalone_recipe_real_speco_base_yaml_legacy_compatibility():
     assert "dspark_fused_chunked_loss" not in dsv4_opt_in_recipe["settings"]
     assert dsv4_opt_in_recipe["settings"]["dsv4_dspark_fused_chunked_loss"] == "auto"
     assert dsv4_opt_in_recipe["settings"]["dsv4_dspark_fused_chunk_size"] == 512
+
+
+def _dspark_resume_plan(mode, *, algorithm="DSPARK", chunk_size=1024, lr=1e-4):
+    from verl_speco.trainer.draft_training_loop import _standalone_recipe
+
+    prefix = algorithm.lower()
+    cfg = {
+        "lr": lr,
+        f"{prefix}_fused_chunked_loss": mode,
+        f"{prefix}_fused_chunk_size": chunk_size,
+    }
+    return {
+        "algorithm": algorithm,
+        "recipe": _standalone_recipe(cfg, None, algorithm=algorithm),
+    }
+
+
+def test_file_resume_validates_fused_loss_without_restricting_other_settings(tmp_path):
+    from verl_speco.trainer.draft_training_loop import _load_resume_across_ranks
+    from verl_speco.trainer.standalone_resume import save_standalone_resume
+
+    source = tmp_path / "data.jsonl"
+    source.write_text("{}\n", encoding="utf-8")
+    progress = {"epoch": 0, "batch_index": 2, "read_errors_exact": True}
+
+    def save(name, plan):
+        save_standalone_resume(
+            tmp_path / name,
+            [],
+            optimizer_step=5,
+            input_path=source,
+            training_plan=plan,
+            loader_config={},
+            data_progress=progress,
+        )
+
+    def load(name, plan, step=5):
+        _, metadata = _load_resume_across_ranks(
+            tmp_path / name,
+            source,
+            step,
+            plan,
+            1,
+            feature_store_type="file",
+            file_loader_config={},
+        )
+        return metadata
+
+    legacy = _dspark_resume_plan("false")
+    auto = _dspark_resume_plan("auto")
+    enabled = _dspark_resume_plan("true")
+    save("legacy", legacy)
+    save("auto", auto)
+    assert load("legacy", auto)["data_progress"] == progress
+    assert (
+        load("auto", _dspark_resume_plan("auto", lr=0.01))["data_progress"] == progress
+    )
+    assert load("missing", auto) is None
+    assert load("missing", legacy) is None
+    assert load("missing", enabled, step=0) is None
+
+    dsv4 = _dspark_resume_plan("auto", algorithm="DSV4_DSPARK")
+    save("dsv4", dsv4)
+    assert load("dsv4", dsv4)["data_progress"] == progress
+    for name, plan in (
+        ("legacy", enabled),
+        ("missing", enabled),
+        ("missing", dsv4),
+        ("auto", legacy),
+        ("auto", enabled),
+        ("auto", _dspark_resume_plan("auto", chunk_size=2048)),
+        ("dsv4", _dspark_resume_plan("true", algorithm="DSV4_DSPARK")),
+        ("dsv4", _dspark_resume_plan("auto", algorithm="DSV4_DSPARK", chunk_size=2048)),
+    ):
+        with pytest.raises(ValueError, match="Standalone resume training plan changed"):
+            load(name, plan)
+
+
+@pytest.mark.parametrize("algorithm", ["DSPARK", "DSV4_DSPARK"])
+def test_pre_recipe_resume_rejects_explicit_fused_opt_in(algorithm):
+    from verl_speco.trainer.draft_training_loop import _validate_resume_training_plan
+
+    metadata = {"optimizer_step": 5, "training_plan": {"algorithm": algorithm}}
+    for mode in ("false", "auto", "true"):
+        plan = _dspark_resume_plan(mode, algorithm=algorithm)
+        if mode == "false" or (algorithm == "DSPARK" and mode == "auto"):
+            _validate_resume_training_plan(metadata, 5, plan)
+        else:
+            with pytest.raises(
+                ValueError, match="Standalone resume training plan changed"
+            ):
+                _validate_resume_training_plan(metadata, 5, plan)
+
+
+@pytest.mark.parametrize("recipe", [None, {}, {"settings": None}])
+def test_dspark_resume_rejects_malformed_saved_recipe(recipe):
+    from verl_speco.trainer.draft_training_loop import (
+        _validate_resume_dspark_fused_loss,
+    )
+
+    metadata = {"training_plan": {"recipe": recipe}}
+    with pytest.raises(
+        ValueError, match="Standalone resume training plan recipe is malformed"
+    ):
+        _validate_resume_dspark_fused_loss(metadata, 5, _dspark_resume_plan("auto"))
+
+
+@pytest.mark.parametrize("store", ["file", "tq"])
+def test_resume_ranks_must_agree_on_legacy_dspark_pinning(monkeypatch, store):
+    import verl_speco.trainer.draft_training_loop as loop
+
+    legacy = _dspark_resume_plan("false")
+    auto = _dspark_resume_plan("auto")
+    records = []
+
+    def load_sidecar(path, **kwargs):
+        saved = legacy if path == "rank0" else auto
+        return {0, 1}, {"optimizer_step": 5, "training_plan": saved}
+
+    def gather(local, world_size):
+        records.append(local)
+        # First capture rank 0, then exercise the real agreement check with both.
+        return [records[0], local]
+
+    monkeypatch.setattr(loop, "load_standalone_resume", load_sidecar)
+    monkeypatch.setattr(loop, "_gather_rank_records", gather)
+
+    def load(rank):
+        loop._load_resume_across_ranks(
+            rank,
+            None,
+            5,
+            auto,
+            2,
+            feature_store_type=store,
+            file_loader_config={} if store == "file" else None,
+        )
+
+    load("rank0")
+    with pytest.raises(
+        ValueError, match="Standalone resume differs or failed across ranks"
+    ):
+        load("rank1")
+    first, second = records
+    assert first["pin_legacy_dspark"] is True
+    assert second["pin_legacy_dspark"] is False
+    assert first["plan"] == legacy
+    assert second["plan"] == auto
+    assert first == {**second, "pin_legacy_dspark": True, "plan": legacy}
+
+
+@pytest.mark.parametrize("failure", ["missing_owner", "pin_disagreement"])
+def test_legacy_dspark_resume_coordinates_before_mutating_state(monkeypatch, failure):
+    import verl_speco.trainer.draft_training_loop as loop
+
+    plans = [_dspark_resume_plan("auto") for _ in range(2)]
+    trainers = [
+        SimpleNamespace(
+            model=SimpleNamespace(fused_chunked_loss_mode="auto"),
+            _standalone_training_plan=plan,
+        )
+        for plan in plans
+    ]
+    if failure == "missing_owner":
+        trainers[1].model = SimpleNamespace()
+
+    # Run rank 1 against rank 0's expected success, then give rank 0 the
+    # actual record from rank 1. Both calls use the real agreement check.
+    records = [{"error": None, "pinned": True}, None]
+
+    def gather(local, world_size):
+        assert world_size == 2
+        records[rank] = local
+        return records
+
+    monkeypatch.setattr(loop, "_gather_rank_records", gather)
+    for rank in (1, 0):
+        saved_mode = "auto" if rank == 1 and failure == "pin_disagreement" else "false"
+        metadata = {
+            "optimizer_step": 5,
+            "training_plan": _dspark_resume_plan(saved_mode),
+        }
+        with pytest.raises(
+            ValueError,
+            match="Standalone legacy DSPARK resume compatibility failed or differed across ranks",
+        ):
+            loop._apply_legacy_dspark_resume_compat(
+                trainers[rank], metadata, 5, rank=rank, world_size=2
+            )
+        assert trainers[rank]._standalone_training_plan is plans[rank]
+        assert plans[rank] == _dspark_resume_plan("auto")
+    assert records[0] == {"error": None, "pinned": True}
+    if failure == "missing_owner":
+        assert records[1]["pinned"] is True
+        assert (
+            "RuntimeError: Failed to pin fused_chunked_loss_mode" in records[1]["error"]
+        )
+    else:
+        assert records[1] == {"error": None, "pinned": False}
+    assert trainers[0].model.fused_chunked_loss_mode == "auto"
+
+
+def test_legacy_dspark_resume_pins_runtime_model_and_plan_to_false():
+    from verl_speco.trainer.draft_training_loop import (
+        _apply_legacy_dspark_resume_compat,
+        _validate_resume_training_plan,
+    )
+
+    class ForwardingWrapper:
+        def __init__(self, attr, inner):
+            self.attr = attr
+            setattr(self, attr, inner)
+
+        def __getattr__(self, name):
+            return getattr(vars(self)[self.attr], name)
+
+    legacy = {"optimizer_step": 5, "training_plan": _dspark_resume_plan("false")}
+    auto = {"optimizer_step": 5, "training_plan": _dspark_resume_plan("auto")}
+    for metadata, step, should_pin in (
+        (legacy, 5, True),
+        ({"training_plan": {"algorithm": "DSPARK"}}, 5, True),
+        ({}, 5, True),
+        (None, 5, True),
+        (None, 0, False),
+        (auto, 5, False),
+    ):
+        model = SimpleNamespace(fused_chunked_loss_mode="auto")
+        compiled = ForwardingWrapper("_orig_mod", model)
+        ddp = ForwardingWrapper("module", compiled)
+        fsdp = ForwardingWrapper("_fsdp_wrapped_module", ddp)
+        original = _dspark_resume_plan("auto")
+        trainer = SimpleNamespace(model=fsdp, _standalone_training_plan=original)
+        assert _apply_legacy_dspark_resume_compat(trainer, metadata, step) is should_pin
+        assert model.fused_chunked_loss_mode == ("false" if should_pin else "auto")
+        for wrapper in (ddp, fsdp, compiled):
+            assert "fused_chunked_loss_mode" not in vars(wrapper)
+        assert original == auto["training_plan"]
+        expected = legacy if should_pin else auto
+        assert trainer._standalone_training_plan == expected["training_plan"]
+        if should_pin:
+            _validate_resume_training_plan(legacy, 5, trainer._standalone_training_plan)
+
+    inner = SimpleNamespace(fused_chunked_loss_mode="auto")
+    unknown = ForwardingWrapper("unknown_inner", inner)
+    for unpinnable in (None, SimpleNamespace(), unknown):
+        original = _dspark_resume_plan("auto")
+        trainer = SimpleNamespace(model=unpinnable, _standalone_training_plan=original)
+        with pytest.raises(
+            RuntimeError, match="Failed to pin fused_chunked_loss_mode='false'"
+        ):
+            _apply_legacy_dspark_resume_compat(trainer, legacy, 5)
+        assert trainer._standalone_training_plan is original
+        assert original == auto["training_plan"]
+    assert "fused_chunked_loss_mode" not in vars(unknown)
+    assert inner.fused_chunked_loss_mode == "auto"
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float16])
@@ -2055,6 +2412,79 @@ def test_target_bound_preserves_original_rows_and_order(dtype, unsafe):
     torch.testing.assert_close(selected, target[mask], equal_nan=True)
 
 
+def test_head_abs_max_rebind_weakref_no_retention_and_grad_parity():
+    from verl_speco.backends.target_hidden import (
+        _head_abs_max,
+        _head_bounds,
+        invalidate_target_head_bound,
+        select_chunked_targets,
+    )
+
+    dtype = torch.float16
+    lm_head = torch.nn.Parameter(torch.ones(2, 1, dtype=dtype), requires_grad=False)
+    target = torch.tensor([[1.0], [256.0]], dtype=dtype)
+    mask = torch.ones(2, dtype=torch.bool)
+    rows = torch.arange(2)
+    old_storage = weakref.ref(lm_head.untyped_storage())
+    assert select_chunked_targets(target, mask, rows, lm_head, dtype)[1]
+    assert _head_abs_max(lm_head) is _head_abs_max(lm_head)
+    assert old_storage() is not None
+    assert lm_head._version == 0
+    lm_head.data = torch.tensor([[512.0], [-512.0]], dtype=dtype)
+    gc.collect()
+    assert old_storage() is None  # Check before any lookup can evict the entry.
+    assert lm_head._version == 0
+    selected, bounded = select_chunked_targets(target, mask, rows, lm_head, dtype)
+    assert not bounded
+    assert _head_abs_max(lm_head).item() == 512.0
+
+    # Only the last target overflows. CE uses both rows, L1 only the first.
+    hidden = torch.zeros_like(target, requires_grad=True)
+    logits = F.linear(hidden, lm_head).float()
+    teacher = F.linear(target, lm_head).float()
+    assert torch.isfinite(teacher).all(-1).tolist() == [True, False]
+    ref = (
+        F.cross_entropy(logits, rows)
+        + (logits[:1].softmax(-1) - teacher[:1].softmax(-1)).abs().sum()
+    )
+    loss, *_, valid = fused_chunked_dspark_vocab_loss(
+        active_hidden=hidden,
+        markov_in=None,
+        markov_w2_weight=None,
+        lm_head_weight=lm_head,
+        active_target_hidden=selected,
+        ce_targets=rows,
+        active_weights=torch.ones(2),
+        finite_target_hidden=torch.isfinite(selected).all(-1),
+        ce_loss_alpha=1.0,
+        l1_loss_alpha=1.0,
+        has_target=True,
+        compute_greedy=False,
+        chunk_size=1,
+        check_overflow_ratio=not bounded,
+        validate_labels=False,
+        use_triton=False,
+    )
+    assert valid.tolist() == [True, False]
+    torch.testing.assert_close(
+        torch.autograd.grad(loss, hidden)[0],
+        torch.autograd.grad(ref, hidden)[0],
+        atol=0,
+        rtol=0,
+    )
+
+    # Simulate allocator reuse with every key field identical, including both
+    # pointers, nbytes and _version. Only the storage weakref distinguishes it.
+    key, bound, _ = _head_bounds[lm_head]
+    for stale_ref in (old_storage, weakref.ref(target.untyped_storage())):
+        _head_bounds[lm_head] = (key, torch.zeros_like(bound), stale_ref)
+        assert _head_abs_max(lm_head).item() == 512.0
+    lm_head.data.copy_(torch.full_like(lm_head, 3.0))
+    assert lm_head._version == 0
+    invalidate_target_head_bound(lm_head)
+    assert _head_abs_max(lm_head).item() == 3.0
+
+
 def test_frozen_head_bound_invalidation_and_target_gather_count():
     from torch.utils._python_dispatch import TorchDispatchMode
 
@@ -2235,8 +2665,7 @@ def test_target_head_bound_invalidation_and_empty_inputs():
     assert bounded_empty_cols is False
     assert sel_empty_cols.shape == (1, 0)
 
-    # Explicit invalidation must drop stale bounds even after .data rebinding
-    # or pointer reuse that leaves _version unchanged.
+    # In-place .data.copy_ preserves both storage identity and _version.
     head = torch.nn.Parameter(torch.ones(4, 2), requires_grad=False)
     assert _head_abs_max(head).item() == 1.0
     head.data.copy_(torch.full((4, 2), 1e38))

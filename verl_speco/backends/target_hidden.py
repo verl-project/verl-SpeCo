@@ -2,6 +2,8 @@
 # Licensed under the Apache License, Version 2.0 (the "License");
 """Memory-bounded target feature alignment for block drafters."""
 
+import weakref
+
 import torch
 from torch.utils.weak import WeakTensorKeyDictionary
 
@@ -71,14 +73,18 @@ def normalize_raw_target_hidden(
 
 
 # Keep one device scalar per frozen head. Tensor identity avoids comparing
-# weights by value. In-place actor sync (copy_/index_copy_) bumps _version,
-# and trainer offload/sync paths call invalidate_target_head_bound() to guard
-# against param.data rebinding across caching-allocator pointer reuse.
+# weights by value. Regular copy_/index_copy_ bumps _version. A weakref to
+# storage detects .data rebinding even when the caching allocator reuses a
+# data_ptr, without retaining the old head's HBM after offload.
 _head_bounds = WeakTensorKeyDictionary()
 
 
 def invalidate_target_head_bound(head: torch.Tensor | None = None) -> None:
-    """Drop cached magnitude bound for a specific head tensor or all heads."""
+    """Drop the cached magnitude bound for one head or all heads.
+
+    Call invalidate_target_head_bound(head) after head.data.copy_(), which
+    changes contents without changing _version, storage identity or data_ptr.
+    """
     if head is None:
         _head_bounds.clear()
         return
@@ -99,6 +105,12 @@ def _head_abs_max(head: torch.Tensor) -> torch.Tensor:
         and not torch.compiler.is_compiling()
     )
     if cacheable:
+        storage = head.untyped_storage()
+        try:
+            storage_ref = weakref.ref(storage)
+        except TypeError:
+            cacheable = False
+    if cacheable:
         key = (
             head._version,
             head.device,
@@ -107,14 +119,16 @@ def _head_abs_max(head: torch.Tensor) -> torch.Tensor:
             tuple(head.stride()),
             head.storage_offset(),
             head.data_ptr(),
+            storage.data_ptr(),
+            storage.nbytes(),
         )
         cached = _head_bounds.get(head)
-        if cached is not None and cached[0] == key:
+        if cached is not None and cached[0] == key and cached[2]() is storage:
             return cached[1]
     # Do not allocate a vocabulary-sized abs(head) temporary.
     bound = torch.maximum(head.amax().float().abs(), head.amin().float().abs())
     if cacheable:
-        _head_bounds[head] = (key, bound)
+        _head_bounds[head] = (key, bound, storage_ref)
     return bound
 
 

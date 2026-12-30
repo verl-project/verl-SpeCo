@@ -42,7 +42,8 @@ confidence targets, top-1 predictions, and backward projections into one chunk l
 When every active target projection is known finite, CE and TV use the same
 valid rows, even if draft logits overflow. Otherwise mixed training first
 determines both denominators using the same native projections and row stats.
-No device scalar controls a host branch or a matrix multiplication.
+The trainer hot path (``validate_labels=False``) performs zero D2H syncs.
+Standalone calls default to ``validate_labels=True`` for one eager label-bounds check.
 """
 
 # Triton kernels conventionally use uppercase constexpr names.
@@ -716,6 +717,9 @@ class _ChunkedFusedVocabLossFn(torch.autograd.Function):
             mi = None
             if has_markov:
                 mi = markov_in[sl].detach().to(compute_dtype)
+                # In-place addmm_ in compute_dtype avoids a [C, V] bias buffer.
+                # Rounding order can differ slightly from legacy F.linear + nn.Linear,
+                # as can nn.Linear promotion with mixed dtypes outside autocast.
                 draft.addmm_(mi, mw2.t())
             if count_top5:
                 top_idx = draft.topk(min(5, vocab), dim=-1).indices

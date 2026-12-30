@@ -565,12 +565,13 @@ class DSparkTrainingModel(DFlashTrainingModel):
         prev_token_ids = torch.cat(
             [anchor_token_ids.unsqueeze(-1), target_ids[:, :, :-1]], dim=-1
         )
-        # A bad label also becomes the next Markov / confidence input. Stop
-        # supervision at the first invalid position, just like a masked label.
-        # In target_argmax mode, CE targets come from target_logits.argmax(-1)
-        # rather than target_ids, so only prev_token_ids (fed to embeddings)
-        # require in-range IDs — keeping the trailing slot supervised even if
-        # dataset target_ids carry ignore/pad sentinels.
+        # Both legacy and fused paths mask IDs before loss dispatch. In-range
+        # data is unchanged. For sentinels (-100 or >= vocab), cumprod stops
+        # supervision at the first unsafe embedding, Markov or CE index.
+        # target_argmax gets CE targets from target_logits.argmax(-1) in [0, V),
+        # so only prev_token_ids need checking. A trailing sentinel is unused by standard CE/TV/Markov.
+        # In labels mode the validated anchor_token_ids and the valid prefix
+        # of target_ids together guarantee in-range prev_token_ids.
         if self.ce_target_source == _CE_TARGET_SOURCE_TARGET_ARGMAX:
             eval_mask &= (prev_token_ids >= 0) & (
                 prev_token_ids < self.config.vocab_size

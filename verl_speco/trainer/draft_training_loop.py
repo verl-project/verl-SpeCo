@@ -583,9 +583,8 @@ def _standalone_recipe(
         resolve_dspark_fused_chunked_loss_mode,
     )
 
-    # Only an absent DSPARK key defaults to auto. Explicit null, like false,
-    # preserves the legacy recipe. Older callers without an algorithm only
-    # track explicitly supplied options.
+    # DSPARK tracks its effective mode, including the default auto. Without
+    # an algorithm, ignore the shared YAML baseline (DSPARK auto, DSV4 false).
     for name in ("dspark", "dsv4_dspark"):
         if normalized_algorithm and normalized_algorithm != name.upper():
             continue
@@ -594,13 +593,16 @@ def _standalone_recipe(
         mode = resolve_dspark_fused_chunked_loss_mode(
             training_cfg.get(key, default), key_name=key
         )
-        if mode != "false":
-            selected[key] = mode
-            chunk_key = f"{name}_fused_chunk_size"
-            selected[chunk_key] = resolve_dspark_fused_chunk_size(
-                training_cfg.get(chunk_key, 1024),
-                training_cfg.get(f"{name}_l1_chunk_size", 0),
-            )
+        if mode == "false" or (
+            not normalized_algorithm and name == "dspark" and mode == "auto"
+        ):
+            continue
+        selected[key] = mode
+        chunk_key = f"{name}_fused_chunk_size"
+        selected[chunk_key] = resolve_dspark_fused_chunk_size(
+            training_cfg.get(chunk_key, 1024),
+            training_cfg.get(f"{name}_l1_chunk_size", 0),
+        )
     if is_dspine:
         from verl_speco.backends.dspine_objective import teacher_schedule_steps
 
@@ -725,6 +727,10 @@ def _standalone_recipe(
                 "Target model config changed while fingerprinting its cache"
             )
 
+    return _encode_standalone_recipe(selected)
+
+
+def _encode_standalone_recipe(selected: dict[str, Any]) -> dict[str, Any]:
     def plain(value):
         if OmegaConf.is_config(value):
             return OmegaConf.to_container(value, resolve=True)
@@ -803,9 +809,177 @@ def _standalone_recipe_across_ranks(
     return recipe
 
 
+def _standalone_recipe_settings(plan: Any) -> dict[str, Any] | None:
+    recipe = plan.get("recipe") if isinstance(plan, dict) else None
+    settings = recipe.get("settings") if isinstance(recipe, dict) else None
+    return settings if isinstance(settings, dict) else None
+
+
+def _is_legacy_dspark_fused_compat(saved_plan: Any, current_plan: Any) -> bool:
+    saved = _standalone_recipe_settings(saved_plan)
+    current = _standalone_recipe_settings(current_plan)
+    if saved is None or current is None:
+        return False
+    for plan in (saved_plan, current_plan):
+        algorithm = plan.get("algorithm")
+        if algorithm and str(algorithm).strip().upper() != "DSPARK":
+            return False
+    return (
+        "dspark_fused_chunked_loss" not in saved
+        and "dspark_fused_chunk_size" not in saved
+        and current.get("dspark_fused_chunked_loss") == "auto"
+    )
+
+
+def _strip_dspark_fused_from_training_plan(
+    training_plan: dict[str, Any],
+) -> dict[str, Any]:
+    settings = training_plan["recipe"]["settings"].copy()
+    settings.pop("dspark_fused_chunked_loss", None)
+    settings.pop("dspark_fused_chunk_size", None)
+    return {**training_plan, "recipe": _encode_standalone_recipe(settings)}
+
+
+def _validate_resume_dspark_fused_loss(
+    metadata: Any, optimizer_step: int, training_plan: dict[str, Any]
+) -> None:
+    """Enforce the fused loss recipe even when other file-store settings may change."""
+    if metadata is None and optimizer_step <= 0:
+        return
+    current_settings = _standalone_recipe_settings(training_plan) or {}
+    saved_plan = metadata.get("training_plan") if isinstance(metadata, dict) else None
+    saved_settings = _standalone_recipe_settings(saved_plan)
+    if saved_settings is None:
+        dspark_mode = current_settings.get("dspark_fused_chunked_loss")
+        dsv4_mode = current_settings.get("dsv4_dspark_fused_chunked_loss")
+        if not dspark_mode and not dsv4_mode:
+            return
+        if isinstance(saved_plan, dict) and "recipe" in saved_plan:
+            raise ValueError("Standalone resume training plan recipe is malformed")
+        # Without a saved recipe only the legacy path is reproducible. DSPARK
+        # auto can be pinned to it, but explicit opt-ins must be rejected.
+        if dspark_mode == "true" or dsv4_mode:
+            raise ValueError(
+                "Standalone resume training plan changed: cannot enable fused "
+                "chunked loss without a saved recipe"
+            )
+        return
+    if _is_legacy_dspark_fused_compat(saved_plan, training_plan):
+        return
+    fused_keys = (
+        "dspark_fused_chunked_loss",
+        "dspark_fused_chunk_size",
+        "dsv4_dspark_fused_chunked_loss",
+        "dsv4_dspark_fused_chunk_size",
+    )
+    saved = {key: saved_settings.get(key) for key in fused_keys}
+    current = {key: current_settings.get(key) for key in fused_keys}
+    if saved != current:
+        raise ValueError(
+            "Standalone resume training plan changed: fused chunked loss settings "
+            f"differ: saved={saved}, current={current}"
+        )
+
+
+def _should_pin_legacy_dspark_fused_loss(
+    resume_metadata: Any, optimizer_step: int, training_plan: Any
+) -> bool:
+    if not isinstance(training_plan, dict):
+        return False
+    settings = _standalone_recipe_settings(training_plan) or {}
+    if settings.get("dspark_fused_chunked_loss") != "auto":
+        return False
+    if isinstance(resume_metadata, dict):
+        saved_plan = resume_metadata.get("training_plan")
+        return (
+            not isinstance(saved_plan, dict)
+            or "recipe" not in saved_plan
+            or _is_legacy_dspark_fused_compat(saved_plan, training_plan)
+        )
+    # File-store checkpoints may restore optimizer state without a sidecar.
+    return optimizer_step > 0
+
+
+def _resolve_dspark_fused_mode_owner(trainer) -> Any:
+    # FSDP forwards reads to its wrapped module. Writing to the wrapper would
+    # shadow the mode while forward() continued to use the original value.
+    model = getattr(trainer, "model", None)
+    seen = set()
+    while model is not None and id(model) not in seen:
+        seen.add(id(model))
+        for attr in ("_fsdp_wrapped_module", "module", "_orig_mod"):
+            inner = getattr(model, attr, None)
+            if inner is not None and id(inner) not in seen:
+                model = inner
+                break
+        else:
+            break
+    if (
+        model is None
+        or not hasattr(model, "fused_chunked_loss_mode")
+        or (
+            "fused_chunked_loss_mode" not in getattr(model, "__dict__", {})
+            and not hasattr(type(model), "fused_chunked_loss_mode")
+        )
+    ):
+        raise RuntimeError(
+            "Failed to pin fused_chunked_loss_mode='false' on resumed legacy DSPARK model"
+        )
+    return model
+
+
+def _apply_legacy_dspark_resume_compat(
+    trainer,
+    resume_metadata: Any,
+    optimizer_step: int,
+    *,
+    rank: int = 0,
+    world_size: int = 1,
+) -> bool:
+    """Keep legacy DSPARK computation and subsequent checkpoint recipes in sync."""
+    current_plan = getattr(trainer, "_standalone_training_plan", None)
+    should_pin = isinstance(
+        current_plan, dict
+    ) and _should_pin_legacy_dspark_fused_loss(
+        resume_metadata, optimizer_step, current_plan
+    )
+    local_exc = None
+    error = None
+    if should_pin:
+        try:
+            assert isinstance(current_plan, dict)
+            target_model = _resolve_dspark_fused_mode_owner(trainer)
+            stripped_plan = _strip_dspark_fused_from_training_plan(current_plan)
+        except Exception as exc:  # All ranks must reach the startup collective.
+            local_exc = exc
+            error = f"{type(exc).__name__}: {exc}"
+
+    # Even ranks that keep auto must participate before any rank changes state.
+    if world_size > 1:
+        _require_matching_rank_records(
+            {"error": error, "pinned": should_pin},
+            world_size,
+            "Standalone legacy DSPARK resume compatibility failed or differed across ranks",
+        )
+    elif local_exc is not None:
+        raise local_exc
+    if not should_pin:
+        return False
+
+    target_model.fused_chunked_loss_mode = "false"
+    trainer._standalone_training_plan = stripped_plan
+    logger.info(
+        "[standalone rank=%s] Resumed pre-PR/legacy DSPARK checkpoint; "
+        "pinning fused_chunked_loss_mode='false' to preserve original computation path",
+        rank,
+    )
+    return True
+
+
 def _validate_resume_training_plan(
     metadata, optimizer_step: int, training_plan: dict[str, Any]
 ) -> None:
+    _validate_resume_dspark_fused_loss(metadata, optimizer_step, training_plan)
     if metadata is None:
         return
     if int(metadata.get("optimizer_step", -1)) != optimizer_step:
@@ -840,6 +1014,8 @@ def _validate_resume_training_plan(
             for key, value in training_plan.items()
             if key != "rng_device_type"
         }
+    if _is_legacy_dspark_fused_compat(saved_plan, training_plan):
+        training_plan = _strip_dspark_fused_from_training_plan(training_plan)
     if saved_plan is not None and saved_plan != training_plan:
         raise ValueError(
             f"Standalone resume training plan changed: saved={saved_plan}, current={training_plan}"
@@ -873,13 +1049,22 @@ def _load_resume_across_ranks(
             raise ValueError(
                 "Standalone TQ checkpoint restored optimizer state but has no standalone_resume.json"
             )
-        # Existing file-store trainers validate the loader and cursor only.
-        # DSpine also binds its step-dependent teacher schedule to the plan.
+        # File stores allow unrelated recipe changes, except for DSpine's
+        # step-dependent teacher schedule which requires the full plan check.
+        _validate_resume_dspark_fused_loss(metadata, optimizer_step, training_plan)
         if (
             streaming
             or str(training_plan.get("algorithm", "")).strip().upper() == "DSPINE"
         ):
             _validate_resume_training_plan(metadata, optimizer_step, training_plan)
+        pin_legacy_dspark = _should_pin_legacy_dspark_fused_loss(
+            metadata, optimizer_step, training_plan
+        )
+        effective_plan = (
+            _strip_dspark_fused_from_training_plan(training_plan)
+            if pin_legacy_dspark
+            else training_plan
+        )
         digest = hashlib.sha256()
         for sequence_no in sorted(consumed):
             digest.update(f"{sequence_no},".encode("ascii"))
@@ -887,7 +1072,8 @@ def _load_resume_across_ranks(
             "error": None,
             "progress": digest.hexdigest(),
             "step": optimizer_step,
-            "plan": training_plan,
+            "plan": effective_plan,
+            "pin_legacy_dspark": pin_legacy_dspark,
         }
         if not streaming:
             progress = (metadata or {}).get("data_progress")
@@ -1675,6 +1861,14 @@ async def _run_standalone_draft_training_async(
                 "ignoring the standalone resume sidecar under %s and starting fresh",
                 rank,
                 drafter_cfg.get("model_path"),
+            )
+        if resume_enabled:
+            _apply_legacy_dspark_resume_compat(
+                trainer,
+                resume_metadata,
+                initial_optimizer_step,
+                rank=rank,
+                world_size=world_size,
             )
         if retention_inherit:
             trainer._standalone_retention_run_id = (
