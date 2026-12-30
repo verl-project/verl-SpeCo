@@ -157,6 +157,45 @@ def install():
     model_runner.init_speculator = create
 
 
+def _check_graphs(runner):
+    """Observe these two runner instances only, after non-profiling capture."""
+    from logging import getLogger
+
+    log = getLogger("vllm.pa_tree")
+    capture = runner.capture_model
+
+    def watch(manager, name):
+        log.info("PA-Tree %s captured %d graphs", name, len(manager.graphs))
+        replay = manager.run_fullgraph
+
+        def first(desc):
+            result = replay(desc)
+            log.info("PA-Tree %s first replay returned: %s", name, desc)
+            manager.run_fullgraph = replay
+            return result
+
+        manager.run_fullgraph = first
+
+    def checked(*args, **kwargs):
+        result = capture(*args, **kwargs)
+        if not kwargs.get("profile_only"):
+            if getattr(runner, "spec_tree", None) is None:
+                raise RuntimeError("PA-Tree verifier was not installed")
+            managers = {
+                "target": runner.cudagraph_manager,
+                "draft": runner.speculator.query_cudagraph_manager,
+            }
+            for name, manager in managers.items():
+                if not getattr(manager, "graphs", None):
+                    raise RuntimeError(f"PA-Tree: no {name} FULL graphs captured")
+            for name, manager in managers.items():
+                watch(manager, name)
+            runner.capture_model = capture
+        return result
+
+    runner.capture_model = checked
+
+
 class PATreeWorker:
     def __new__(cls, *args, **kwargs):
         install()
@@ -168,3 +207,5 @@ class PATreeWorker:
             raise TypeError(
                 "PA-Tree requires the Ascend MRV2 tree runner and worker extension"
             )
+        if json.loads(os.environ[ENV]).get("check_graphs"):
+            _check_graphs(runner)

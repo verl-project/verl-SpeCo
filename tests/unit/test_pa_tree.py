@@ -59,7 +59,10 @@ def test_launch(bundle, kind):
         with pytest.raises(SystemExit):
             command(args)
         args += ["--draft-temperature", "1.2"]
-    cmd, cfg = command(args)
+    with pytest.raises(SystemExit):
+        command(args + ["--enforce-eager", "--check-graphs"])
+    cmd, cfg = command(args + ["--check-graphs"])
+    assert cfg["check_graphs"] and "--check-graphs" not in cmd
     assert cmd[-2:] == ["--port", "8111"] and cfg["kind"] == kind
     assert (
         json.loads(cmd[cmd.index("--compilation-config") + 1])["cudagraph_mode"]
@@ -271,3 +274,31 @@ def test_scores(size):
     for i in range(3):
         paths = solve(ids[i], top[i].numpy(), edges[i].numpy(), stops=[3, 11])
         assert pack(paths)[0] == tokens[i]
+
+
+def test_graph_checks(caplog):
+    pytest.importorskip("torch")
+    from verl_speco.pa_tree.worker import _check_graphs
+
+    target = NS(graphs={1: object()}, run_fullgraph=lambda desc: desc)
+    draft = NS(graphs={}, run_fullgraph=lambda desc: desc)
+    runner = NS(
+        spec_tree=None,
+        capture_model=lambda **kw: 17,
+        cudagraph_manager=target,
+        speculator=NS(query_cudagraph_manager=draft),
+    )
+    _check_graphs(runner)
+    assert runner.capture_model(profile_only=True) == 17
+    with pytest.raises(RuntimeError, match="verifier"):
+        runner.capture_model()
+    runner.spec_tree = object()
+    with pytest.raises(RuntimeError, match="draft"):
+        runner.capture_model()
+    draft.graphs[1] = object()
+    with caplog.at_level("INFO", logger="vllm.pa_tree"):
+        assert runner.capture_model() == 17
+        for manager in (target, draft):
+            assert manager.run_fullgraph(3) == 3
+            assert manager.run_fullgraph(5) == 5
+    assert caplog.text.count("first replay returned") == 2

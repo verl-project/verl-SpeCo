@@ -28,6 +28,11 @@ def command(argv):
         action="store_true",
         help="Use CPU tensor scoring without ACL graphs",
     )
+    parser.add_argument(
+        "--check-graphs",
+        action="store_true",
+        help="Require both decode graphs and report their first replay",
+    )
     parser.add_argument("--draft-temperature", type=float)
     parser.add_argument(
         "--other-mass",
@@ -36,6 +41,8 @@ def command(argv):
     )
     parser.add_argument("--stop-ids", type=int, nargs="+")
     args, extra = parser.parse_known_args(argv)
+    if args.check_graphs and args.enforce_eager:
+        parser.error("--check-graphs conflicts with --enforce-eager")
     tau = args.draft_temperature
     if tau is None:
         tau = {"dflash2": 1.353506, "dspine": 1.490752}.get(args.backbone)
@@ -47,6 +54,7 @@ def command(argv):
     load_weights(path, args.other_mass)
     cfg = {
         "kind": args.backbone,
+        "check_graphs": args.check_graphs,
         "checkpoint": str(path),
         "tau": tau,
         "stops": args.stop_ids,

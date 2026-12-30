@@ -72,8 +72,11 @@ tree, commits the accepted path and compacts the next draft context.
 
 The default requests `FULL_DECODE_ONLY` for the target and enables draft
 graphs. Actual replay depends on the Ascend attention backend and batch
-shape. Check the vLLM capture logs for both models and use the NPU profiler
-to verify replay. Prefill and unsupported shapes can still run eagerly.
+shape. Add `--check-graphs` to fail on an empty target or draft graph cache
+after capture. Check the INFO logs for both `target first replay returned`
+and `draft first replay returned`. A warmup can trigger these events.
+They confirm a returned graph call, not which requests used it or when
+asynchronous device work finished. Use the NPU profiler for that. Prefill and unsupported shapes can still run eagerly.
 
 | Phase | Execution |
 |---|---|
