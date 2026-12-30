@@ -863,7 +863,11 @@ To train DFlash2 from saved features, set `DATA_SOURCE=saved_hidden` and point
 IDs from the capture metadata. Both sources use the same Ray scheduler,
 Consumer prefetch and document-aware packing. On file-backed Ray references,
 `REFERENCE_OWNED_WINDOWS=true` enables per-anchor window reads with separate
-normalization for CE and selector loss.
+normalization for CE and selector loss. Within each logical batch, the
+selector is normalized over the total weight of covered positions across
+data-parallel ranks and windows. Backbone CE still uses all valid positions.
+When accumulating distinct microbatches, their relative weights still follow
+the backbone CE mass.
 For a fresh hidden capture against the DFlash2 service above, set
 `INCLUDE_FINAL_HIDDEN=false` in `tools/run_standalone_data_generation.sh`.
 

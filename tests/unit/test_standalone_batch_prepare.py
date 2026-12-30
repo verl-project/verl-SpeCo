@@ -1247,9 +1247,23 @@ def _dflash2_two_rank_worker(rank, port, directory, output):
             trainer.optimizer.step = capture_step
         full = prepare_standalone_cpu_batch([tag], contract, pin_memory=False, streaming=True)
         torch.manual_seed(38)
-        with torch.no_grad(), torch.amp.autocast("cpu", dtype=torch.bfloat16):
-            diagnostics = backend.compute_loss(baseline.model, baseline._stage_standalone_cpu_batch(full), 0)["diagnostics"]
+        # A full local batch and its windows can agree but both give the wrong
+        # weight to a rank with little top-k coverage. Independently pool the
+        # local selector gradients by covered mass, not backbone token mass.
+        reference = deepcopy(baseline_model)
+        local = backend.compute_loss(reference, baseline._stage_standalone_cpu_batch(full), 0)
+        diagnostics = local["diagnostics"]
         coverage = float(diagnostics["selector_weight_count"])
+        mass = diagnostics["selector_weight_count"].clone()
+        torch.distributed.all_reduce(mass)
+        (local["total_local_ploss"] / local["local_num_tokens"]).backward()
+        expected = {}
+        for i, (key, parameter) in enumerate(reference.named_parameters()):
+            if "candidate_selector." in key:
+                grad = parameter.grad * coverage
+                torch.distributed.all_reduce(grad)
+                expected[i] = grad / mass.clamp_min(1e-6)
+        assert any(grad.abs().max() > 0 for grad in expected.values())
         torch.manual_seed(38)
         assert asyncio.run(_reference_training_step_across_ranks(baseline, full, 0, device=torch.device("cpu")))
         torch.manual_seed(38)
@@ -1259,7 +1273,9 @@ def _dflash2_two_rank_worker(rank, port, directory, output):
         grad_difference = max(float((a - b).abs().max())
                               for a, b in zip(captured["owned"], captured["baseline"], strict=True)
                               if a is not None and b is not None)
-        output.put((rank, difference, coverage, grad_difference))
+        error = max(float((grads[i] - grad).abs().max())
+                    for grads in captured.values() for i, grad in expected.items())
+        output.put((rank, difference, coverage, grad_difference, error))
 
 
 def test_dflash2_owned_windows_match_two_rank_training(tmp_path):
@@ -1268,6 +1284,7 @@ def test_dflash2_owned_windows_match_two_rank_training(tmp_path):
     assert all(row[1] < 0.0002 for row in rows)
     assert rows[0][2] != rows[1][2]
     assert all(row[3] < 0.001 for row in rows), rows
+    assert all(row[4] < 1e-5 for row in rows), rows
 
 
 def _owned_file_step_gloo_worker(rank, port, directory, fail, output):
