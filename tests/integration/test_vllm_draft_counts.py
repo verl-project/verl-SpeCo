@@ -168,6 +168,15 @@ def test_log_switch(scheduler, switch, enabled):
     assert [line[1] for line in lines] == [3.0] * enabled
 
 
+def test_positional_arguments(scheduler):
+    scheduler.make_spec_decoding_stats(None, 3, 2, 3)
+    assert scheduler._speco_spec_decode_total_draft_tokens == 3
+    scheduler.make_spec_decoding_stats(
+        None, num_draft_tokens=3, num_accepted_tokens=2, num_verified_tokens=3
+    )
+    assert scheduler._speco_spec_decode_total_draft_tokens == 6
+
+
 def test_older_arguments(monkeypatch):
     class Scheduler:
         def make_spec_decoding_stats(

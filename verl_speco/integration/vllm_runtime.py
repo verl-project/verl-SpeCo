@@ -3043,12 +3043,14 @@ def patch_vllm_spec_decode_acceptance_logging() -> bool:
         return False
     if getattr(original, "_speco_spec_decode_acceptance_logging", False):
         return True
+    # The third count of vLLM 0.35, ``num_verified_tokens``, is not recorded.
+    end = 2 if "num_verified_tokens" in inspect.signature(original).parameters else None
 
     @wraps(original)
     def patched_make_spec_decoding_stats(self, spec_decoding_stats, *args, **kwargs):
         result = original(self, spec_decoding_stats, *args, **kwargs)
         try:
-            _record_vllm_spec_decode_acceptance(self, *args, **kwargs)
+            _record_vllm_spec_decode_acceptance(self, *args[:end], **kwargs)
         except Exception as exc:  # noqa: BLE001
             logger.debug("Failed to log vLLM spec decode acceptance stats: %s", exc)
         return result
