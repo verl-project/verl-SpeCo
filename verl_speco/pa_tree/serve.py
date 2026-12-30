@@ -22,7 +22,13 @@ def command(argv):
     parser.add_argument("--model", required=True)
     parser.add_argument("--draft-model", required=True)
     parser.add_argument("--backbone", choices=KINDS, required=True)
-    parser.add_argument("--pa-tree-model", required=True, type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--pa-tree-model", type=Path)
+    mode.add_argument(
+        "--collect-dir",
+        type=Path,
+        help="Collect training traces in eager mode without a calibration bundle",
+    )
     parser.add_argument(
         "--enforce-eager",
         action="store_true",
@@ -41,23 +47,45 @@ def command(argv):
     )
     parser.add_argument("--stop-ids", type=int, nargs="+")
     args, extra = parser.parse_known_args(argv)
+    if args.collect_dir:
+        args.enforce_eager = True
+        if args.other_mass is not None:
+            parser.error("Collection does not use --other-mass")
     if args.check_graphs and args.enforce_eager:
         parser.error("--check-graphs conflicts with --enforce-eager")
-    tau = args.draft_temperature
+    meta_file = args.pa_tree_model / "metadata.json" if args.pa_tree_model else None
+    meta = (
+        json.loads(meta_file.read_text(encoding="utf8"))
+        if meta_file and meta_file.exists()
+        else {}
+    )
+    if meta and meta["kind"] != args.backbone:
+        parser.error("Calibration bundle was fitted for a different backbone")
+    tau = (
+        args.draft_temperature
+        if args.draft_temperature is not None
+        else meta.get("tau")
+    )
     if tau is None:
         tau = {"dflash2": 1.353506, "dspine": 1.490752}.get(args.backbone)
     if tau is None or not 0 < tau < float("inf"):
         parser.error("provide a positive --draft-temperature (required for DSpark)")
-    path = args.pa_tree_model.resolve(strict=True)
-    from .head import load_weights
+    if args.collect_dir:
+        path = args.collect_dir.resolve()
+        path.mkdir(parents=True, exist_ok=True)
+    else:
+        from .head import load_weights
 
-    load_weights(path, args.other_mass)
+        path = args.pa_tree_model.resolve(strict=True)
+        load_weights(path, args.other_mass)
     cfg = {
         "kind": args.backbone,
         "check_graphs": args.check_graphs,
-        "checkpoint": str(path),
+        "checkpoint": None if args.collect_dir else str(path),
+        "collect": str(path) if args.collect_dir else None,
         "tau": tau,
-        "stops": args.stop_ids,
+        "stops": args.stop_ids or meta.get("stops"),
+        "vocab": meta.get("vocab"),
         "other_mass": args.other_mass,
     }
     spec = {

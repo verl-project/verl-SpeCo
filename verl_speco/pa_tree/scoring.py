@@ -48,7 +48,7 @@ class EdgeScorer:
         h = F.silu(x.flatten(0, -2) @ m[key + "W"] + m[key + "b"])
         return (h @ m[key + "V"][:, None] + m[key + "c"]).reshape(x.shape[:-1])
 
-    def __call__(self, ids, values, past, draws, greedy):
+    def distribution(self, ids, values, past):
         # Shapes are [batch, representative parent state, depth, rank].
         n = ids.shape[0]
         ids = ids.int()
@@ -136,6 +136,11 @@ class EdgeScorer:
         logits[..., 1::2] = (
             v.clamp_min(1e-8).log() + 4 * self._mlp("token", tok).gather(-1, idx).tanh()
         )
+        return logits, idx, p[:, 0, :, 0]
+
+    def __call__(self, ids, values, past, draws, greedy):
+        logits, idx, top = self.distribution(ids, values, past)
+        d = self.depth
         bins = logits.softmax(-1)
         cdf = bins.cumsum(-1)
         lo, hi = cdf[..., :-1:2], cdf[..., 1::2]
@@ -146,11 +151,14 @@ class EdgeScorer:
         hit = self._lookup(mass, (hi + lo) * 0.5, u)
         edge = torch.where((hit >= 0) & (d > 0), 0.5 * (base + hit), base)
         ranked = torch.zeros_like(edge).scatter_(-1, idx, edge)
-        key = (
-            s * 72
-            + ((d >= 3) * 3 + r.clamp_max(2)) * 12
-            + (ranked * 12).floor().clamp(0, 11)
-        )
+        key = self.parent_index(ranked)
         ranked = ranked * torch.where(d > 0, self.parent[key.long()], 1.0)
         raw = torch.zeros_like(mass).scatter_(-1, idx, mass)
-        return p[:, 0, :, 0], torch.where(greedy.view(n, 1, 1, 1), raw, ranked)
+        return top, torch.where(greedy.view(-1, 1, 1, 1), raw, ranked)
+
+    def parent_index(self, ranked):
+        return (
+            self.state * 72
+            + ((self.depth >= 3) * 3 + self.rank.clamp_max(2)) * 12
+            + (ranked * 12).floor().clamp(0, 11)
+        )

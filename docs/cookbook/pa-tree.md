@@ -27,6 +27,45 @@ DSpine reference defaults are 1.353506 and 1.490752. DSpark requires an
 explicit value. This scale is separate from request sampling temperature.
 Use `--stop-ids` to override the target EOS IDs for pruning.
 
+## Collect, train and calibrate
+
+Start a **dedicated** collector without a PA-Tree checkpoint. Use three
+disjoint prompt sets and keep evaluation prompts out of all three. For
+each set, choose a fresh directory and send requests to that server.
+
+```bash
+# Run once per split, changing train to grid and then parent.
+verl-speco-serve-pa-tree --model /models/target --draft-model /models/dflash2 \
+  --backbone dflash2 --collect-dir traces/train --tensor-parallel-size 2 \
+  --served-model-name pa-tree --port 8000
+```
+
+Send plain temperature-1 requests as in the curl example below. Stop the
+collector before fitting. Collection forces eager mode. It uses a seven-token
+Top-1 chain, occasionally probing rank 2 or 3 at one depth. Only complete
+verification blocks matching the same request, position and draft tokens
+are recorded. Each worker group writes JSONL with recent token IDs,
+candidates, scores, draws, sampled tokens and 33 teacher masses per step.
+These traces can contain sensitive text. Keep them private.
+
+```bash
+verl-speco-fit-pa-tree --train traces/train --grid traces/grid \
+  --parent traces/parent --output /models/calibration/dflash2
+```
+
+CPU fitting learns both MLPs and the outside-mass projection together.
+It uses soft cross-entropy plus three times mean squared CDF error,
+weighted by square-root prefix probability within each block. Rows beyond
+the representative parent history or an EOS receive zero weight.
+Defaults are 10 epochs, 64 blocks per update and AdamW at 0.0015.
+The second split fits the 64³ hit-rate grid. The third estimates 288
+smoothed parent factors from reached non-root positions.
+
+The output contains the three portable files below and `metadata.json`.
+Serve it with `--pa-tree-model` as above. Keep the same target, tokenizer,
+draft checkpoint and temperature. This is a compact online collection
+recipe, distinct from the original cluster-specific data pipeline.
+
 ## Calibration directory
 
 Supply these files locally on every worker. The repository contains source only.
