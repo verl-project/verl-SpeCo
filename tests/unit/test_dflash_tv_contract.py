@@ -365,6 +365,33 @@ def test_r8_layout(kind, monkeypatch):
     assert b.collected_data[0]["hidden_states_layout"] == "dflash_aux_plus_last"
 
 
+def _sft_trainer_class():
+    """Load both real trainers without importing the unused multimodal dataset."""
+    import sys
+    from runpy import run_module
+
+    adapter = "verl_speco.trainer.speco_sft_trainer"
+    if adapter in sys.modules:
+        return sys.modules[adapter].SpecoRaySFTRayTrainer
+
+    def unexpected_dataset(*args, **kwargs):
+        pytest.fail("SFT contract tests must not build a dataset")
+
+    # verl 0.8 eagerly imports Qwen2-VL through MultiTurnSFTDataset. Execute
+    # both modules privately so no cached trainer retains the dataset stub.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(
+            sys.modules,
+            "verl.utils.dataset.multiturn_sft_dataset",
+            NS(MultiTurnSFTDataset=unexpected_dataset),
+        )
+        upstream = "verl.trainer.sft_trainer_ray"
+        if upstream not in sys.modules:
+            base = run_module(upstream)["SFTTrainer"]
+            patch.setitem(sys.modules, upstream, NS(SFTTrainer=base))
+        return run_module(adapter)["SpecoRaySFTRayTrainer"]
+
+
 @pytest.mark.parametrize("entry", ["ppo", "sft", "v1", "epoch"])
 @pytest.mark.parametrize("recipe", ["mixed", "pure", "disabled", "vat_zero"])
 def test_r8_initialization(entry, monkeypatch, recipe):
@@ -415,9 +442,7 @@ def test_r8_initialization(entry, monkeypatch, recipe):
                 SpecoRayPPOTrainer as trainer,
             )
         else:
-            from verl_speco.trainer.speco_sft_trainer import (
-                SpecoRaySFTRayTrainer as trainer,
-            )
+            trainer = _sft_trainer_class()
         monkeypatch.setattr(
             trainer.__bases__[0],
             "__init__",
@@ -927,7 +952,6 @@ def test_r8c_launcher_before_capture(algorithm, fields, error):
 def test_r8c_capture_identity(tmp_path, key):
     import torch
     from omegaconf import OmegaConf
-    from verl_speco.trainer.speco_sft_trainer import SpecoRaySFTRayTrainer
     from verl_speco.trainer.speco_ray_trainer import SpecoRayPPOTrainer
     from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainerBackend
     from verl_speco.integration.oldlogprob_layer_ids import resolve_collected_layout
@@ -945,7 +969,7 @@ def test_r8c_capture_identity(tmp_path, key):
     cfg = OmegaConf.create(
         dict(rollout=dict(drafter=drafter), model=dict(num_hidden_layers=16))
     )
-    sft = object.__new__(SpecoRaySFTRayTrainer)
+    sft = object.__new__(_sft_trainer_class())
     sft.config = cfg
     sft._speco_get_num_hidden_layers = lambda: 16
     ppo = object.__new__(SpecoRayPPOTrainer)
@@ -1073,7 +1097,6 @@ def test_sft_tv_selects_only_synced_head_version(monkeypatch, algorithm, case):
     from omegaconf import OmegaConf
     from verl_speco.trainer import base_trainer
     from verl_speco.trainer.data_buffer import DataBuffer
-    from verl_speco.trainer.speco_sft_trainer import SpecoRaySFTRayTrainer
 
     monkeypatch.setattr(ray, "get", lambda value: value)
     monkeypatch.setattr(base_trainer, "device_name", "cpu")
@@ -1138,7 +1161,7 @@ def test_sft_tv_selects_only_synced_head_version(monkeypatch, algorithm, case):
         }
     ]
     wg.train_drafter.return_value = [{"trained": True, "successful_steps": 1}]
-    SpecoRaySFTRayTrainer.speco_train_drafter(trainer)
+    _sft_trainer_class().speco_train_drafter(trainer)
     plan = wg.preflight_drafter_training.call_args.args[0]
     assert plan["required_target_version"] == (5 if tv else None)
     bounds = {key: plan[key] for key in ("min_sample_step", "max_sample_step")}
@@ -1184,7 +1207,6 @@ def test_tv_capture_matches_loaded_model(tmp_path, algorithm, source):
     from verl_speco.models.dflash import DFlashConfig
     from verl_speco.models.dflash2 import DFlash2Config
     from verl_speco.trainer.speco_ray_trainer import SpecoRayPPOTrainer
-    from verl_speco.trainer.speco_sft_trainer import SpecoRaySFTRayTrainer
     from verl_speco.workers.speco_worker import SpecoWorker
 
     drafter = OmegaConf.load(
@@ -1285,7 +1307,7 @@ def test_tv_capture_matches_loaded_model(tmp_path, algorithm, source):
         if source in {"explicit", "checkpoint"}:
             with pytest.raises(ValueError, match="fc.weight"):
                 normalize(32)
-    sft = object.__new__(SpecoRaySFTRayTrainer)
+    sft = object.__new__(_sft_trainer_class())
     sft.config = cfg
     sft._speco_get_num_hidden_layers = lambda: target.num_hidden_layers
     ppo = object.__new__(SpecoRayPPOTrainer)
@@ -1475,7 +1497,6 @@ def test_sft_tv_rejects_idle_worker_before_init(
 ):
     from omegaconf import OmegaConf
     from verl_speco.integration.oldlogprob_layer_ids import validate_online_accumulation
-    from verl_speco.trainer.speco_sft_trainer import SpecoRaySFTRayTrainer
 
     training = {
         field: value,
@@ -1491,15 +1512,16 @@ def test_sft_tv_rejects_idle_worker_before_init(
             speco=dict(sft_specific=dict(enable_drafter_training=True)),
         )
     )
+    trainer = _sft_trainer_class()
     monkeypatch.setattr(
-        SpecoRaySFTRayTrainer.__bases__[0],
+        trainer.__bases__[0],
         "__init__",
         lambda *a, **kw: pytest.fail("started SFT before validation"),
     )
     with pytest.raises(
         ValueError, match="SFT TV requires scheduler.execution.strategy=sync"
     ):
-        SpecoRaySFTRayTrainer(config=config)
+        trainer(config=config)
     validate_online_accumulation(drafter)
     training["scheduler"] = {"execution": {"strategy": "sync"}}
     validate_online_accumulation(drafter, force_sync=True)
