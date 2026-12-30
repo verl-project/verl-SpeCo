@@ -32,6 +32,7 @@ from verl_speco.integration.dspine2 import (
     NUM_PROPOSALS,
     read_config,
     validate_draft_config,
+    is_minimal_spine_config,
 )
 from verl_speco.models.dspine2.backbone import DSpine2Full
 from verl_speco.models.dspine2.modeling_dspine2 import DSpine2Tail, shortlist_loss
@@ -76,15 +77,13 @@ class DSpine2TrainerBackend:
             required = set(model.state_dict())
             missing = required - keys
             if self.full:
-                tables = (
-                    "cluster_token_ids",
-                    "cluster_valid_mask",
-                    "cluster_is_novel",
-                    "core_ids",
+                minimal = is_minimal_spine_config(self.config)
+                tables = ("core_ids",) if minimal else (
+                    "cluster_token_ids", "cluster_valid_mask", "cluster_is_novel", "core_ids"
                 )
-                frozen = {
-                    "bridge." + k for k in (*tables, "centroids_raw", "centroids_unit")
-                }
+                frozen = {"bridge." + k for k in tables}
+                if not minimal:
+                    frozen |= {"bridge.centroids_raw", "bridge.centroids_unit"}
                 missing |= frozen - keys
                 extra = keys - required - frozen
                 if not missing:
@@ -99,7 +98,13 @@ class DSpine2TrainerBackend:
                     f"DSPINE2 {'full' if self.full else 'tail'} mismatch: missing={sorted(missing)}, extra={sorted(extra)}"
                 )
             state = {key: source.get_tensor(key) for key in required}
+            if self.full and is_minimal_spine_config(self.config):
+                state["bridge.core_ids"] = source.get_tensor("bridge.core_ids")
         for name, tensor in state.items():
+            if name == "bridge.core_ids":
+                if tensor.dtype not in (torch.int32, torch.int64):
+                    raise ValueError("Invalid DSPINE2 bridge.core_ids")
+                continue
             if not tensor.is_floating_point() or not torch.isfinite(tensor).all():
                 raise ValueError(f"Invalid DSPINE2 weight {name}")
         model.float().load_state_dict(state, strict=True)
@@ -121,13 +126,14 @@ class DSpine2TrainerBackend:
             outputs = model(trace, vocab, previous.to(device))
             distributed = isinstance(model, DistributedDataParallel)
             draft = model.module if distributed else model
+            target_cluster = getattr(draft.bridge, "target_cluster", None)
             loss, covered, hits = full_loss(
                 outputs,
                 trace["teacher"],
                 labels.to(device),
                 valid.to(device),
                 vocab,
-                draft.bridge.target_cluster,
+                target_cluster,
                 self.config["dspine2_config"]["pass1_topk_cand"],
                 self.training.dspine2_chunk_rows,
                 distributed=distributed,

@@ -77,12 +77,18 @@ verification. It then records raw verifier logits before sampling adjustments
 and the committed prefix. A tail trace or generic hidden-state dump lacks
 these inputs. Recapture to change modes.
 
-The full trainer recomputes the draft from the anchor and frozen prefix.
+The current `drafter-new` export uses the static-gated minimal spine layout.
+It has two QSP hops at layers 3 and 4, injects the spine before each MLP, uses
+top-16 routing over the 8,192-token core and disables tail self-attention and
+LM-head embedding input. The full trainer recomputes the draft from the anchor and frozen prefix.
 The read-only GDN layer and the first updating layer independently read
 layer 34. Both updating layers apply the seven-step delta rule to private
-state. Four QSP hops route through the core vocabulary and selected clusters,
-shift predicted embeddings by one slot and steer the next layer's queries.
-Six immutable cluster tensors are copied unchanged on export.
+state. The current minimal spine routes through the core vocabulary and shifts
+predicted embeddings by one slot. The legacy replay path still supports four
+cluster-routed hops and query steering.
+The immutable `bridge.core_ids` tensor is copied unchanged on export. Legacy
+checkpoints with dynamic cluster metadata remain supported by the old replay
+path, while the current checkpoint loader rejects mixed layouts.
 
 ### Training objective and reuse
 
@@ -100,15 +106,17 @@ of the unmerged branch and uses DSpine2's own QSA/GDN decoder and QSP bridge.
   L1 requires more than 1e-4 teacher probability mass and uses renormalized
   probabilities. Each term has its own global denominator.
 * On sender slots 0 through 5, average cosine distance to the committed
-  token's input embedding across the four hops. Scale by half the detached
-  mean base CE. Add 0.1 times the mean gold-cluster CE to train the discrete
-  routers. These weights are experimental choices. All valid slots are
+  token's input embedding across the configured QSP hops. The legacy path adds
+  gold-cluster CE for its discrete routers. Minimal-spine checkpoints omit
+  cluster CE because their top-16 core routing is differentiable. These weights are
+  experimental choices. All valid slots are
   equally weighted. This is an offline adaptation of the public inference
   model, with no claim to reproduce Tencent's original training recipe.
 
 ### Capture a fixed target
 
-Use a dedicated checkout of [Tencent DSpine 0.3.0](https://github.com/tencent/dspine/tree/63d70e56a381c0e11c648a1a57746f9bbdb273a7).
+Use a dedicated checkout of [Tencent DSpine](https://github.com/tencent/dspine/)
+matching the checkpoint export. The current local reference is `da98bf5`.
 Run from the SpeCo repository with both packages installed in the server's
 environment. Use local target and draft paths as above. Keep the trace
 directory private and choose a fresh path. It contains token IDs, hidden
@@ -194,6 +202,12 @@ DSPINE2_TENCENT_ROOT=/path/to/DSpine python -m pytest -q \
 The current Windows development host has no CUDA runtime, so these checks are
 expected to be skipped there. A CUDA CI job should run this suite before
 claiming accelerator parity for the complete five-layer replay.
+
+The new-weight contract test checks the 181 tensor names and shapes, verifies
+the per-layer QSA/GDN/static-gate layout and rejects a mixed legacy/minimal
+configuration. Set `DSPINE2_LOAD_REAL_CHECKPOINT=1` to additionally construct
+the full model and perform a strict `load_state_dict` against the local
+`drafter-new/model.safetensors`.
 
 ## CPU reference check
 

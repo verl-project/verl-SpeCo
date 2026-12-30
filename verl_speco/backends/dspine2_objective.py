@@ -81,11 +81,14 @@ def full_loss(
     alignment = 1 - F.cosine_similarity(
         predictions[:, send], vocab["embedding"][ids][None], dim=-1
     )
-    route_ce = F.cross_entropy(
-        routers[:, send].flatten(0, 1),
-        clusters[ids].repeat(routers.size(0)),
-        reduction="sum",
-    )
+    if clusters is None:
+        route_ce = ce.new_zeros(())
+    else:
+        route_ce = F.cross_entropy(
+            routers[:, send].flatten(0, 1),
+            clusters[ids].repeat(routers.size(0)),
+            reduction="sum",
+        )
     stats = torch.stack(
         (valid.sum(), covered.sum(), mass_ok.sum(), ce.detach().sum(), send.sum())
     ).float()

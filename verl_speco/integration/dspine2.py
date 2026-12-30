@@ -27,6 +27,17 @@ GDN_MAP = (None, None, 34, 34, 38)
 GDN_MODES = ("none", "none", "readonly", "inblock_wy", "inblock_wy")
 
 
+def is_minimal_spine_config(config: dict[str, Any]) -> bool:
+    """Return whether *config* uses the current drafter-new DSpine2 layout."""
+    spec = config.get("dspine2_config", {})
+    return bool(
+        spec.get("qsp_minimal_spine")
+        and "qsp_hop_layers" in spec
+        and "qsp_num_clusters" not in spec
+        and spec.get("clsm_gate_mode") == "static"
+    )
+
+
 def read_config(path: Path) -> dict[str, Any]:
     file = path / "config.json"
     if not file.is_file():
@@ -66,6 +77,19 @@ def validate_draft_config(config: dict[str, Any]) -> None:
         for key, value in expected.items():
             if key in section and section[key] != value:
                 raise ValueError(f"DSPINE2 b8 requires {key}={value!r}")
+    if is_minimal_spine_config(config):
+        if spec.get("qsp_hop_layers") != [3, 4]:
+            raise ValueError("Current DSpine2 minimal spine requires qsp_hop_layers=[3, 4]")
+        if spec.get("qsp_top_m") != 16:
+            raise ValueError("Current DSpine2 minimal spine requires qsp_top_m=16")
+        if spec.get("qsp_inject_pos") != "pre_mlp":
+            raise ValueError("Current DSpine2 minimal spine requires qsp_inject_pos='pre_mlp'")
+        if spec.get("tail_use_self_attn", True):
+            raise ValueError("Current drafter-new checkpoint requires tail_use_self_attn=false")
+    elif "qsp_minimal_spine" in spec:
+        raise ValueError(
+            "Unsupported DSpine2 qsp_minimal_spine layout. Use the current drafter-new checkpoint."
+        )
 
 
 def validate_target_config(target: dict, draft: dict) -> None:

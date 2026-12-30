@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""FP32 Qwen4 draft decoder following Tencent DSpine 63d70e5.
+"""FP32 Qwen4 draft decoder following the current Tencent DSpine2 export.
 
 See sglang_dspine/models/qwen4_dspine2.py and qwen4/kernels.py. Prefix
 K/V are already RoPE transformed. The temporal state uses [key, value].
@@ -22,6 +22,8 @@ import math
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+from verl_speco.integration.dspine2 import is_minimal_spine_config
 
 
 class SublayerConv(nn.Module):
@@ -184,6 +186,7 @@ class Decoder(nn.Module):
         super().__init__()
         self.index = index
         spec = config["dspine2_config"]
+        self.minimal_spine = is_minimal_spine_config(config)
         h, width = config["hidden_size"], config["intermediate_size"]
         self.ctx_inject_proj = nn.Linear(h, h, bias=False)
         self.ctx_inject_gate = nn.Parameter(torch.ones(h))
@@ -195,17 +198,20 @@ class Decoder(nn.Module):
         if index >= 2:
             self.gdn_reader = GDNReader(config, update=index >= 3)
             gate = self.clsm_gate = nn.Module()
-            rank = h // spec["qsa_num_heads"]
-            gate.h_down = nn.Linear(h, rank, bias=False)
-            gate.s_down = nn.Linear(2 * spec["qsa_num_heads"], rank)
-            gate.gate_up = nn.Linear(rank, h, bias=False)
-            gate.base_scale = nn.Parameter(torch.full((h,), 0.15))
+            gate.base_scale = nn.Parameter(
+                torch.full((h,), spec.get("clsm_gate_base_init", 0.15))
+            )
+            if not self.minimal_spine:
+                rank = h // spec["qsa_num_heads"]
+                gate.h_down = nn.Linear(h, rank, bias=False)
+                gate.s_down = nn.Linear(2 * spec["qsa_num_heads"], rank)
+                gate.gate_up = nn.Linear(rank, h, bias=False)
         self.mlp = nn.Module()
         self.mlp.gate_proj = nn.Linear(h, width, bias=False)
         self.mlp.up_proj = nn.Linear(h, width, bias=False)
         self.mlp.down_proj = nn.Linear(width, h, bias=False)
 
-    def forward(self, h, context, steer, trace):
+    def forward(self, h, context, steer, trace, bridge_fn=None):
         i = self.index
         h = h + (self.ctx_inject_proj(context) * self.ctx_inject_gate)[:, None]
         x = self.input_layernorm(h)
@@ -221,11 +227,18 @@ class Decoder(nn.Module):
                 x, steer, trace["boundary"][:, slot], trace["state"][:, slot]
             )
             gate = self.clsm_gate
-            dynamic = gate.gate_up(F.silu(gate.h_down(x) + gate.s_down(stats)))
-            out = out + gdn * (gate.base_scale + 0.5 * dynamic.tanh())
+            if self.minimal_spine:
+                out = out + gdn * gate.base_scale
+            else:
+                dynamic = gate.gate_up(F.silu(gate.h_down(x) + gate.s_down(stats)))
+                out = out + gdn * (gate.base_scale + 0.5 * dynamic.tanh())
         h = h + self.attn_conv.apply_filter(out, post)
+        bridge_result = None
+        if bridge_fn is not None:
+            h, steer, bridge_result = bridge_fn(h, steer)
         x = self.post_attention_layernorm(h)
         pre, post = self.mlp_conv(x)
         x = self.mlp_conv.apply_filter(x, pre)
         out = self.mlp.down_proj(F.silu(self.mlp.gate_proj(x)) * self.mlp.up_proj(x))
-        return h + self.mlp_conv.apply_filter(out, post)
+        h = h + self.mlp_conv.apply_filter(out, post)
+        return (h, steer, bridge_result) if bridge_result is not None else h

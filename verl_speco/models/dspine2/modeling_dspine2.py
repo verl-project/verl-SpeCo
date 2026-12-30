@@ -27,6 +27,7 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from verl_speco.integration.dspine2 import NUM_PROPOSALS, validate_draft_config
+from verl_speco.integration.dspine2 import is_minimal_spine_config
 
 
 def causal_bias(heads):
@@ -50,42 +51,48 @@ class DSpine2Base(nn.Module):
         if not math.isfinite(eps) or eps <= 0 or self.heads <= 0 or h % self.heads:
             raise ValueError("Invalid DSPINE2 tail geometry or RMSNorm epsilon")
         self.bridge = nn.Module() if bridge is None else bridge
-        self.bridge.innov_norm = nn.RMSNorm(h, eps=eps)
-        self.bridge.spine_norm = nn.RMSNorm(spine, eps=eps)
-        self.bridge.innov_down = nn.Linear(h + spine, rank, bias=False)
-        self.bridge.innov_up = nn.Linear(rank, h, bias=False)
+        self.minimal_spine = is_minimal_spine_config(config)
+        if not self.minimal_spine:
+            self.bridge.innov_norm = nn.RMSNorm(h, eps=eps)
+            self.bridge.spine_norm = nn.RMSNorm(spine, eps=eps)
+            self.bridge.innov_down = nn.Linear(h + spine, rank, bias=False)
+            self.bridge.innov_up = nn.Linear(rank, h, bias=False)
         tail = self.tail_corrector = nn.Module()
-        for name in ("h_norm", "embed_norm", "lm_norm", "pfx_norm"):
+        norm_names = ("h_norm", "embed_norm") if self.minimal_spine else ("h_norm", "embed_norm", "lm_norm", "pfx_norm")
+        for name in norm_names:
             setattr(tail, name, nn.RMSNorm(h, eps=eps))
-        tail.gate_proj = nn.Linear(3 * h, width, bias=False)
-        tail.up_proj = nn.Linear(3 * h, width, bias=False)
+        feature_width = 2 * h if self.minimal_spine else 3 * h
+        tail.gate_proj = nn.Linear(feature_width, width, bias=False)
+        tail.up_proj = nn.Linear(feature_width, width, bias=False)
         tail.down_proj = nn.Linear(width, h, bias=False)
-        for name in ("pfx_q", "pfx_k", "pfx_v", "pfx_o"):
-            setattr(tail, name, nn.Linear(h, h, bias=False))
+        if not self.minimal_spine or spec.get("tail_use_self_attn", True):
+            for name in ("pfx_q", "pfx_k", "pfx_v", "pfx_o"):
+                setattr(tail, name, nn.Linear(h, h, bias=False))
 
         self.register_buffer("bias", causal_bias(self.heads), persistent=False)
 
     def correct(self, hidden, predicted, spine, previous_embed, previous_head):
         bridge, tail = self.bridge, self.tail_corrector
-        innovation = torch.cat(
-            (
-                bridge.innov_norm(previous_embed - predicted),
-                bridge.spine_norm(spine),
-            ),
-            dim=-1,
-        )
-        base = hidden + bridge.innov_up(F.silu(bridge.innov_down(innovation)))
-        features = torch.cat(
-            (
-                tail.h_norm(base),
-                tail.embed_norm(previous_embed),
-                tail.lm_norm(previous_head),
-            ),
-            dim=-1,
-        )
+        if self.minimal_spine:
+            base = hidden
+        else:
+            innovation = torch.cat(
+                (
+                    bridge.innov_norm(previous_embed - predicted),
+                    bridge.spine_norm(spine),
+                ),
+                dim=-1,
+            )
+            base = hidden + bridge.innov_up(F.silu(bridge.innov_down(innovation)))
+        features = [tail.h_norm(base), tail.embed_norm(previous_embed)]
+        if not self.minimal_spine:
+            features.append(tail.lm_norm(previous_head))
+        features = torch.cat(features, dim=-1)
         state = base + tail.down_proj(
             F.silu(tail.gate_proj(features)) * tail.up_proj(features)
         )
+        if self.minimal_spine and not getattr(tail, "pfx_q", None):
+            return state
         normalized = tail.pfx_norm(state)
         b, slots, h = normalized.shape
 

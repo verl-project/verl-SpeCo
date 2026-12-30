@@ -13,7 +13,7 @@
 # limitations under the License.
 """Differentiable five-layer Qwen4 DSpine2 b8 replay.
 
-The parameter names and forward equations follow Tencent DSpine 63d70e5.
+The parameter names and forward equations follow the current Tencent DSpine2 export.
 Only frozen target context crosses a trace boundary. No draft activations
 or candidate IDs from the collector participate in the forward pass.
 """
@@ -27,6 +27,7 @@ from torch.utils.checkpoint import checkpoint
 
 from .decoder import Decoder
 from .modeling_dspine2 import DSpine2Base, causal_bias
+from verl_speco.integration.dspine2 import is_minimal_spine_config
 
 
 class QSPBridge(nn.Module):
@@ -157,13 +158,77 @@ class QSPBridge(nn.Module):
         return hidden, steer, spine, shifted, routers
 
 
+class MinimalQSPBridge(nn.Module):
+    """The two-hop, static top-16 spine used by the current drafter-new export."""
+
+    def __init__(self, config):
+        super().__init__()
+        spec = config["dspine2_config"]
+        h, rank, spine = config["hidden_size"], spec["qsp_translator_rank"], spec["qsp_spine_dim"]
+        self.heads = spec["qsp_num_heads"]
+        self.hops = tuple(spec["qsp_hop_layers"])
+        self.top = spec["qsp_top_m"]
+        self.register_buffer("bias", causal_bias(self.heads), persistent=False)
+        for name in ("pfx_q", "pfx_k", "pfx_v"):
+            setattr(self, name, nn.Linear(h, spine, bias=False))
+        self.read_gate = nn.ModuleList(nn.Linear(h, rank, bias=False) for _ in self.hops)
+        self.read_down = nn.ModuleList(nn.Linear(h, rank, bias=False) for _ in self.hops)
+        self.read_up = nn.ModuleList(nn.Linear(rank, h, bias=False) for _ in self.hops)
+        self.read_norms = nn.ModuleList(nn.RMSNorm(h, eps=config["rms_norm_eps"]) for _ in self.hops)
+        self.emb_norms = nn.ModuleList(nn.RMSNorm(h, eps=config["rms_norm_eps"]) for _ in self.hops)
+        self.state_norms = nn.ModuleList(nn.RMSNorm(h, eps=config["rms_norm_eps"]) for _ in self.hops)
+        self.write_projs = nn.ModuleList(nn.Linear(spine, h, bias=False) for _ in self.hops)
+        self.raw_inv_temp = nn.Parameter(torch.zeros(len(self.hops)))
+        self.read_res_scales = nn.Parameter(torch.ones(len(self.hops)))
+        self.write_scales = nn.Parameter(torch.full((len(self.hops),), 0.02))
+
+    def install_tables(self, tables, config):
+        core = tables["core_ids"].long()
+        expected = (config["dspine2_config"]["qsp_core_k"],)
+        if core.shape != expected or core.min() < 0 or core.max() >= config["vocab_size"]:
+            raise ValueError("Invalid DSPINE2 minimal spine core_ids")
+        self.register_buffer("core_ids", core, persistent=True)
+
+    def forward(self, i, hidden, anchor, previous, vocab):
+        hop = self.hops.index(i)
+        x = self.read_norms[hop](hidden[:, :-1])
+        x = x + self.read_res_scales[hop] * self.read_up[hop](
+            F.silu(self.read_gate[hop](x)) * self.read_down[hop](x)
+        )
+        head, embedding = vocab["head"], vocab["embedding"]
+        logits = F.linear(x, head[self.core_ids])
+        beta = 0.5 + 11.5 * self.raw_inv_temp[hop].sigmoid()
+        probs = (logits * beta).softmax(-1)
+        predicted = probs @ embedding[self.core_ids]
+        shifted = torch.cat((anchor[:, None], predicted), 1)
+        e = self.emb_norms[hop](shifted)
+        state = self.state_norms[hop](hidden)
+
+        def heads(value):
+            return value.unflatten(-1, (self.heads, -1)).transpose(1, 2)
+
+        q, k, v = heads(self.pfx_q(state)), heads(self.pfx_k(e)), heads(self.pfx_v(e))
+        scores = q @ k.transpose(-1, -2) / math.sqrt(q.size(-1)) + self.bias
+        context = (scores.softmax(-1) @ v).transpose(1, 2).flatten(2)
+        spine = context
+        if previous is not None:
+            spine = spine + previous
+        rms = hidden.square().mean(-1, keepdim=True).clamp_min(1e-30).sqrt()
+        hidden = hidden + rms * self.write_scales[hop] * self.write_projs[hop](spine)
+        # The current reference has no query-steer projection. A zero steer keeps
+        # the decoder interface shared with the legacy replay implementation.
+        steer = torch.zeros_like(hidden)
+        return hidden, steer, spine, shifted, logits
+
+
 class DSpine2Full(DSpine2Base):
     """Train every floating-point serving parameter except immutable cluster metadata."""
 
     def __init__(self, config):
         s = config["dspine2_config"]
+        self.minimal_spine = is_minimal_spine_config(config)
         h, eps = config["hidden_size"], config["rms_norm_eps"]
-        for field in (
+        fields = [
             "conv_group_size",
             "qsa_num_heads",
             "qsa_num_kv_heads",
@@ -174,8 +239,10 @@ class DSpine2Full(DSpine2Base):
             "qsp_translator_rank",
             "k_sel",
             "qsp_core_k",
-            "qsp_cluster_cap",
-        ):
+        ]
+        if not self.minimal_spine:
+            fields.append("qsp_cluster_cap")
+        for field in fields:
             if type(s.get(field)) is not int or s[field] < 1:
                 raise ValueError(f"Invalid DSPINE2 {field}")
         if (
@@ -185,7 +252,7 @@ class DSpine2Full(DSpine2Base):
             or s["qsp_spine_dim"] % s["qsp_num_heads"]
             or s["qsa_rotary_dim"] % 2
             or not 0 < s["qsa_rotary_dim"] <= s["qsa_head_dim"]
-            or not 0 < s["qsp_top_clusters"] <= s["qsp_num_clusters"]
+            or (not self.minimal_spine and not 0 < s["qsp_top_clusters"] <= s["qsp_num_clusters"])
             or not 0 < s["pass1_topk_cand"] <= config["vocab_size"]
             or s.get("conv_kernel_size", 2) != 2
         ):
@@ -198,9 +265,10 @@ class DSpine2Full(DSpine2Base):
             "gdn_use_conv_silu",
             "clsm_use_sink_gate",
         ):
-            if not s.get(flag, True):
+            if not self.minimal_spine and not s.get(flag, True):
                 raise ValueError(f"DSPINE2 full replay requires {flag}")
-        super().__init__(config, QSPBridge(config))
+        bridge = MinimalQSPBridge(config) if self.minimal_spine else QSPBridge(config)
+        super().__init__(config, bridge)
         aux = self.aux_fusion = nn.Module()
         aux.norms = nn.ModuleList(nn.RMSNorm(h, eps=eps) for _ in range(5))
         aux.down = nn.Linear(5 * h, s["aux_fusion_rank"], bias=False)
@@ -262,8 +330,20 @@ class DSpine2Full(DSpine2Base):
             return module(*args)
 
         for i, layer in enumerate(self.layers):
+            if self.minimal_spine and i in self.bridge.hops:
+                def bridge_fn(current, current_steer, layer_index=i):
+                    updated, new_steer, new_spine, new_shifted, new_router = self.bridge(
+                        layer_index, current, anchor, spine, vocab
+                    )
+                    return updated, new_steer, (new_spine, new_shifted, new_router)
+
+                h, steer, result = layer(h, ctx[:, i], steer, trace, bridge_fn)
+                spine, shifted, router = result
+                predictions.append(shifted[:, 1:])
+                routers.append(router)
+                continue
             h = run(layer, h, ctx[:, i], steer, trace)
-            if i < 4:
+            if not self.minimal_spine and i < 4:
                 h, steer, spine, shifted, router = run(
                     self.bridge, i, h, anchor, spine, vocab
                 )
