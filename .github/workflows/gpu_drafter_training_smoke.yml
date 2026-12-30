@@ -35,6 +35,21 @@ env:
   SPECO_DEFAULT_TRAINING_SMOKE_LR: ${{ vars.SPECO_TRAINING_SMOKE_LR || '0.0001' }}
 
 jobs:
+  dspine-flex:
+    name: DSpine CUDA FlexAttention parity
+    runs-on: [self-hosted, linux, x64, gpu]
+    environment: speco-gpu-ci
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare chunked GQA and full loss against CPU
+        run: |
+          set -eo pipefail
+          python -m pip install --no-deps -e .
+          python -m pytest -q -rs tests/unit/test_dspine_model.py -k 'chunked_gqa and cuda' \
+            | tee "$RUNNER_TEMP/dspine-flex.log"
+          grep -Eq '(^| )2 passed([ ,]|$)' "$RUNNER_TEMP/dspine-flex.log"
+
   smoke:
     name: GPU ${{ matrix.name }} trainer smoke
     runs-on: [self-hosted, linux, x64, gpu]
