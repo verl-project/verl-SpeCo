@@ -113,6 +113,11 @@ class DFlash2TrainingModel(DFlashTrainingModel):
                 or self.lk_loss_alpha
                 or any(vat_weights)
             ):
+                if selector.rank < 1:
+                    raise ValueError(
+                        "DFlash2 selector-only TV requires selector_rank >= 1, "
+                        f"got {selector.rank}"
+                    )
                 # A zero CE coefficient still produces zero grads, which allow
                 # AdamW decay. Exclude the backbone before wrapping/optimization.
                 selector_params = set(selector.parameters())

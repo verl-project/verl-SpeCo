@@ -2219,3 +2219,71 @@ def test_selector_tv_only_adamw_freezes_backbone(weight_only_vat):
         optimizer.step()
         assert all(torch.equal(p, w) for p, w in backbone.items())
         assert any(not torch.equal(p, w) for p, w in before.items())
+
+
+@pytest.mark.parametrize("source", ["fresh", "flat", "nested"])
+@pytest.mark.parametrize("rank", [0, 1])
+def test_selector_tv_only_effective_rank(tmp_path, source, rank):
+    import json
+
+    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainingModel
+    from verl_speco.models.dflash2 import DFlash2Config, DFlash2DraftModel
+
+    config = _tiny_dflash2_config(selector_rank=rank, selector_top_k=5)
+    if source != "fresh":
+        data = config.to_dict()
+        if source == "nested":
+            del data["selector_rank"]
+        else:
+            del data["dflash_config"]["selector_rank"]
+        (tmp_path / "config.json").write_text(json.dumps(data), encoding="utf-8")
+        config = DFlash2Config.from_dflash2_pretrained(str(tmp_path))
+    draft = DFlash2DraftModel(config)
+    assert draft.candidate_selector.rank == rank
+    options = dict(draft_model=draft, ce_loss_alpha=0, selector_loss_type="tv")
+    if rank == 0:
+        before = [p.requires_grad for p in draft.parameters()]
+        with pytest.raises(ValueError, match="selector_rank"):
+            DFlash2TrainingModel(**options)
+        assert [p.requires_grad for p in draft.parameters()] == before
+    else:
+        model = DFlash2TrainingModel(**options)
+        trainable = {p for p in model.parameters() if p.requires_grad}
+        assert trainable == set(draft.candidate_selector.parameters())
+        assert all(p.numel() > 0 for p in trainable)
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        dict(selector_loss_type="ce"),
+        dict(ce_loss_alpha=1, selector_loss_weight=0),
+        dict(ce_loss_alpha=1),
+        dict(tv_loss_alpha=1),
+        dict(lk_loss_alpha=1),
+        dict(per_position_loss_weight="vat", vat_config={"kd_weight": 1}),
+    ],
+)
+def test_selector_zero_rank_preserves_other_objectives(settings):
+    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainingModel
+    from verl_speco.models.dflash2 import DFlash2DraftModel
+
+    draft = DFlash2DraftModel(_tiny_dflash2_config(selector_rank=0))
+    options = dict(ce_loss_alpha=0, selector_loss_type="tv")
+    options.update(settings)
+    DFlash2TrainingModel(draft_model=draft, **options)
+    assert draft.fc.weight.requires_grad
+
+
+def test_selector_tv_only_zero_rank_with_weight_only_vat():
+    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainingModel
+    from verl_speco.models.dflash2 import DFlash2DraftModel
+
+    with pytest.raises(ValueError, match="selector_rank"):
+        DFlash2TrainingModel(
+            draft_model=DFlash2DraftModel(_tiny_dflash2_config(selector_rank=0)),
+            ce_loss_alpha=0,
+            selector_loss_type="tv",
+            per_position_loss_weight="vat",
+            vat_config={"kd_weight": 0, "accept_head_weight": 0, "self_cov_weight": 0},
+        )
