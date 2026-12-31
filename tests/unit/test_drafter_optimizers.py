@@ -371,6 +371,204 @@ def test_muon_adamw_name_hints_are_configurable() -> None:
     assert len(muon_group["params"]) == 1
 
 
+def _flex_model():
+    model = nn.Module()
+    model.fc = nn.Linear(8, 4)
+    model.mlp = nn.Sequential(nn.Linear(4, 8))
+    model.q_proj = nn.Linear(4, 8, bias=False)
+    model.o_proj = nn.Linear(8, 4, bias=False)
+    model.k_proj = nn.Linear(4, 2, bias=False)
+    return model
+
+
+def _flex_config(**options):
+    return OmegaConf.create({"optimizer": "flex_muon", "lr": 1e-3, "flex_muon": options})
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_flex_muon_includes_mlp_projections(dynamic):
+    model = _flex_model()
+    model.mlp = nn.Module()
+    model.mlp.gate_proj = nn.Linear(4, 12, bias=False)
+    model.mlp.up_proj = nn.Linear(4, 12, bias=False)
+    model.mlp.down_proj = nn.Linear(12, 4, bias=False)
+    cfg = _flex_config(include_mlp=True, dynamic_ns=dynamic, check_interval=1)
+    opt = build_drafter_optimizer(model, cfg)
+    for param in model.parameters():
+        param.grad = torch.ones_like(param)
+    opt.step()
+    assert "exp_avg" in opt.state[model.fc.weight]
+    assert "momentum_buffer" in opt.state[model.q_proj.weight]
+    for param in model.mlp.parameters():
+        assert "momentum_buffer" in opt.state[param]
+    metrics = opt.get_flex_muon_metrics()
+    if dynamic:
+        assert metrics["flex_muon/r_mean/4x12"] == pytest.approx(0.25, abs=1e-5)
+        assert metrics["flex_muon/ns_steps/4x12"] == 5
+    else:
+        assert not metrics
+
+
+def test_flex_muon_rejects_gate_outside_mlp():
+    model = _flex_model()
+    model.mlp = nn.Identity()
+    model.gate_proj = nn.Linear(4, 12)
+    with pytest.raises(ValueError, match="gate_proj"):
+        build_drafter_optimizer(model, _flex_config(include_mlp=True, dynamic_ns=True))
+
+
+def test_flex_muon_static_matches_manual_partition():
+    model = _flex_model()
+    reference = copy.deepcopy(model)
+    flex = build_drafter_optimizer(model, _flex_config())
+    manual = build_drafter_optimizer(
+        reference, OmegaConf.create({"optimizer": "muon", "lr": 1e-3, "muon_adamw_name_hints": ["fc.weight", "mlp."]})
+    )
+    for p, other in zip(model.parameters(), reference.parameters(), strict=True):
+        p.grad = torch.randn_like(p)
+        other.grad = p.grad.clone()
+    flex.step()
+    manual.step()
+    assert not flex.get_flex_muon_metrics()
+    for p, other in zip(model.parameters(), reference.parameters(), strict=True):
+        assert torch.equal(p, other)
+    assert "exp_avg" in flex.state[model.fc.weight]
+    assert "exp_avg" in flex.state[model.mlp[0].weight]
+    assert "momentum_buffer" in flex.state[model.q_proj.weight]
+
+
+@pytest.mark.parametrize("options, field", [
+    (False, "mapping"),
+    (True, "mapping"),
+    (None, "mapping"),
+    ({"dynamic_ns": "false"}, "dynamic_ns"),
+    ({"include_mlp": "false"}, "include_mlp"),
+    ({"dynamic_ns": True, "ratio_thresholds": None}, "ratio_thresholds"),
+    ({"dynamic_ns": True, "ratio_thresholds": 1.5}, "ratio_thresholds"),
+    ({"dynamic_ns": True, "ns_steps": None}, "ns_steps"),
+    ({"dynamic_ns": True, "ns_steps": "543"}, "ns_steps"),
+])
+def test_flex_muon_config_errors(options, field):
+    cfg = _flex_config()
+    cfg.flex_muon = options
+    model = _DraftModel() if field == "dynamic_ns" else _flex_model()
+    with pytest.raises(ValueError, match=field):
+        build_drafter_optimizer(model, cfg)
+
+
+def test_flex_muon_skips_empty_updates_and_uses_warmup_prefix(monkeypatch):
+    from verl_speco.backends.flex_muon import _GramTrace
+
+    model = _flex_model()
+    cfg = _flex_config(dynamic_ns=True, check_interval=1, warmup_samples=1)
+    opt = build_drafter_optimizer(model, cfg)
+    group = next(g for g in opt.param_groups if g["use_muon"])
+    group["gram_step"] = 5
+    group["relative_gram_budgets"] = {"(4, 8)": 4}
+    group["gram_reference_samples"] = {"(4, 8)": [0.2, 0.8, 0.8]}
+    model.fc.weight.grad = torch.ones_like(model.fc.weight)
+    opt.step()
+    assert group["gram_step"] == 5
+    assert group["relative_gram_budgets"] == {"(4, 8)": 4}
+    assert not opt.get_flex_muon_metrics()
+
+    model.q_proj.weight.grad = torch.ones_like(model.q_proj.weight)
+    monkeypatch.setattr(_GramTrace, "means", lambda self, buckets: {(4, 8): 0.8})
+    opt.step()
+    assert group["gram_step"] == 6
+    assert group["relative_gram_budgets"] == {"(4, 8)": 3}
+
+
+@pytest.mark.parametrize("shape", [(), (4,), (2, 2, 2)])
+def test_flex_muon_ignores_non_matrix_division(shape):
+    from verl_speco.backends.flex_muon import _GramTrace
+
+    with _GramTrace() as trace:
+        torch.ones(shape).div_(2)
+        torch.mm(torch.eye(2), torch.eye(2))
+    assert not trace.samples
+
+
+def test_flex_muon_syncs_schedule_on_sampling_steps(monkeypatch):
+    from verl_speco.backends.flex_muon import _GramTrace, dist
+
+    cfg = _flex_config(dynamic_ns=True, check_interval=2, warmup_samples=1)
+    models = [_flex_model(), _flex_model()]
+    opts = [build_drafter_optimizer(model, cfg) for model in models]
+    for model in models:
+        for param in model.parameters():
+            param.grad = torch.ones_like(param)
+
+    # Rank 1 has a different baseline and then misses a sample.
+    samples = iter([{(4, 8): 0.2}, {(4, 8): 0.4}, {(4, 8): 0.8}, {}])
+    monkeypatch.setattr(_GramTrace, "means", lambda self, buckets: next(samples))
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    broadcasts = []
+
+    def broadcast(objects, src):
+        assert src == 0
+        if rank == src:
+            broadcasts.append(copy.deepcopy(objects))
+        else:
+            objects[:] = copy.deepcopy(broadcasts[-1])
+
+    monkeypatch.setattr(dist, "broadcast_object_list", broadcast)
+    for step in range(1, 6):
+        for rank, opt in enumerate(opts):
+            opt.step()
+        assert len(broadcasts) == step // 2
+
+    for opt in opts:
+        group = next(g for g in opt.param_groups if g["use_muon"])
+        assert group["gram_reference_samples"]["(4, 8)"] == [0.2]
+        assert group["relative_gram_budgets"]["(4, 8)"] == 3
+
+
+def test_flex_muon_sampling_and_resume(monkeypatch):
+    from verl_speco.backends.flex_muon import _GramTrace
+
+    model = _flex_model()
+    cfg = _flex_config(dynamic_ns=True, check_interval=2, warmup_samples=3,
+                       ratio_thresholds=[1.5, 3], ns_steps=[6, 4, 2])
+    opt = build_drafter_optimizer(model, cfg)
+    for p in model.parameters():
+        p.grad = torch.ones_like(p)
+    opt.step()
+    assert not opt.get_flex_muon_metrics()
+    opt.step()
+    metrics = opt.get_flex_muon_metrics()
+    assert metrics["flex_muon/r_mean/4x8"] == pytest.approx(0.25, abs=1e-5)
+    assert metrics["flex_muon/r_mean/2x4"] == pytest.approx(0.5, abs=1e-5)
+    assert metrics["flex_muon/ns_steps/4x8"] == 6
+    # Check median baseline, inclusive boundaries, fallback and resume across a switch.
+    samples = iter([{(4, 8): 0.125, (2, 4): 0.25}, {(4, 8): 0.75, (2, 4): 0.75}, {}, {}])
+    monkeypatch.setattr(_GramTrace, "means", lambda self, buckets: next(samples))
+    for step in range(3, 11):
+        if step in (5, 7):
+            state = copy.deepcopy(opt.state_dict())
+            opt = build_drafter_optimizer(model, cfg)
+            opt.load_state_dict(state)
+        opt.step()
+        metrics = opt.get_flex_muon_metrics()
+        if step % 2:
+            assert not metrics
+        elif step == 8:
+            assert metrics["flex_muon/ns_steps/4x8"] == 2
+            assert metrics["flex_muon/ns_steps/2x4"] == 4
+        else:
+            assert metrics["flex_muon/ns_steps/4x8"] == 6
+
+
+@pytest.mark.parametrize("bad", [
+    {"check_interval": 0}, {"warmup_samples": -1}, {"ratio_thresholds": [3, 1]},
+    {"ns_steps": [5, 3]}, {"ns_steps": [5, 4, 0]},
+])
+def test_flex_muon_rejects_invalid_schedule(bad):
+    with pytest.raises(ValueError, match="flex_muon"):
+        build_drafter_optimizer(_flex_model(), _flex_config(dynamic_ns=True, **bad))
+
+
 def test_muon_steps_with_ddp() -> None:
     with _single_process_gloo_group():
         model = torch.nn.parallel.DistributedDataParallel(_DraftModel())
