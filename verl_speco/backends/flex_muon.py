@@ -92,27 +92,32 @@ class _GramTrace(torch.overrides.TorchFunctionMode):
 
 
 class FlexMuon(MuonAdamW):
-    """Use AdamW for MLP and fusion layers and optionally adapt attention NS counts."""
+    """Keep fusion weights on AdamW and optionally include MLP weights in Muon."""
 
     @staticmethod
     def partition(muon_params, adamw_params, config):
         dynamic = _dynamic_enabled(config)
+        include_mlp = config.get("include_mlp", False)
+        if type(include_mlp) is not bool:
+            raise ValueError("flex_muon.include_mlp must be a boolean")
         remaining = []
         for name, param in muon_params:
             parts = name.split(".")
-            if "mlp" in parts or parts[-2:] == ["fc", "weight"]:
+            is_mlp = "mlp" in parts
+            if parts[-2:] == ["fc", "weight"] or (is_mlp and not include_mlp):
                 adamw_params.append((name, param))
-            else:
-                remaining.append((name, param))
-        if dynamic:
-            projections = {"q_proj", "k_proj", "v_proj", "o_proj"}
-            if not remaining or any(
-                name.rpartition(".")[0].split(".")[-1] not in projections
-                for name, _ in remaining
-            ):
-                raise ValueError(
-                    "Dynamic FlexMuon expects Q/K/V/O projections in the Muon group"
+                continue
+            if dynamic:
+                projections = (
+                    {"gate_proj", "up_proj", "down_proj"}
+                    if is_mlp
+                    else {"q_proj", "k_proj", "v_proj", "o_proj"}
                 )
+                if len(parts) < 2 or parts[-2] not in projections:
+                    raise ValueError(f"Dynamic FlexMuon unsupported projection: {name}")
+            remaining.append((name, param))
+        if dynamic and not remaining:
+            raise ValueError("Dynamic FlexMuon requires at least one Muon projection")
         return remaining, adamw_params
 
     def __init__(self, muon_params, adamw_params, *, config, **kwargs):

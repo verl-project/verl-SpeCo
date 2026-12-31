@@ -385,6 +385,38 @@ def _flex_config(**options):
     return OmegaConf.create({"optimizer": "flex_muon", "lr": 1e-3, "flex_muon": options})
 
 
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_flex_muon_includes_mlp_projections(dynamic):
+    model = _flex_model()
+    model.mlp = nn.Module()
+    model.mlp.gate_proj = nn.Linear(4, 12, bias=False)
+    model.mlp.up_proj = nn.Linear(4, 12, bias=False)
+    model.mlp.down_proj = nn.Linear(12, 4, bias=False)
+    cfg = _flex_config(include_mlp=True, dynamic_ns=dynamic, check_interval=1)
+    opt = build_drafter_optimizer(model, cfg)
+    for param in model.parameters():
+        param.grad = torch.ones_like(param)
+    opt.step()
+    assert "exp_avg" in opt.state[model.fc.weight]
+    assert "momentum_buffer" in opt.state[model.q_proj.weight]
+    for param in model.mlp.parameters():
+        assert "momentum_buffer" in opt.state[param]
+    metrics = opt.get_flex_muon_metrics()
+    if dynamic:
+        assert metrics["flex_muon/r_mean/4x12"] == pytest.approx(0.25, abs=1e-5)
+        assert metrics["flex_muon/ns_steps/4x12"] == 5
+    else:
+        assert not metrics
+
+
+def test_flex_muon_rejects_gate_outside_mlp():
+    model = _flex_model()
+    model.mlp = nn.Identity()
+    model.gate_proj = nn.Linear(4, 12)
+    with pytest.raises(ValueError, match="gate_proj"):
+        build_drafter_optimizer(model, _flex_config(include_mlp=True, dynamic_ns=True))
+
+
 def test_flex_muon_static_matches_manual_partition():
     model = _flex_model()
     reference = copy.deepcopy(model)
@@ -410,6 +442,7 @@ def test_flex_muon_static_matches_manual_partition():
     (True, "mapping"),
     (None, "mapping"),
     ({"dynamic_ns": "false"}, "dynamic_ns"),
+    ({"include_mlp": "false"}, "include_mlp"),
     ({"dynamic_ns": True, "ratio_thresholds": None}, "ratio_thresholds"),
     ({"dynamic_ns": True, "ratio_thresholds": 1.5}, "ratio_thresholds"),
     ({"dynamic_ns": True, "ns_steps": None}, "ns_steps"),

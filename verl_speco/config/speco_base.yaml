@@ -383,7 +383,7 @@ actor_rollout_ref:
         # weight matrices and AdamW to the rest (norms, biases, embeddings,
         # and output heads), mirroring speculators.train.optimizers. Muon needs
         # fsdp2 or ddp: FSDP1 shards parameters to 1D and is rejected.
-        # "flex_muon" additionally routes MLP and feature fusion fc weights to AdamW.
+        # "flex_muon" keeps fusion fc weights and, by default, MLP weights on AdamW.
         optimizer: adamw
         weight_decay: 1e-2
         # AdamW (running-momentum) betas for the non-Muon parameter group.
@@ -401,6 +401,7 @@ actor_rollout_ref:
         # the built-in defaults (embeddings, lm_head, codebook, markov_w1/w2).
         muon_adamw_name_hints: null
         flex_muon:
+          include_mlp: false
           dynamic_ns: false
           check_interval: 100
           warmup_samples: 5
