@@ -5890,6 +5890,9 @@ class DrafterBaseTrainer:
             # Garbage in padding must not invalidate neighboring real targets.
             bad_input_rows &= batch["attention_mask"].eq(1)
         batch["hidden_states"] = hidden_states
+        bad_input_rows = bad_input_rows.to(
+            device=batch["loss_mask"].device, non_blocking=True
+        )
         batch["loss_mask"], batch["attention_mask"] = self._mask_loss_for_bad_inputs(
             batch["loss_mask"], bad_input_rows, batch["attention_mask"]
         )
@@ -5906,6 +5909,9 @@ class DrafterBaseTrainer:
                 batch[target_key], target_key, clip_value
             )
             batch[target_key] = target_tensor
+            bad_target_rows = bad_target_rows.to(
+                device=batch["loss_mask"].device, non_blocking=True
+            )
             if logger.isEnabledFor(logging.DEBUG):
                 masked_tokens = int(
                     ((batch["loss_mask"] > 0) & bad_target_rows)
@@ -6174,7 +6180,19 @@ class DrafterBaseTrainer:
         packing_cfg = self.config.rollout.drafter.training.get("packing", {})
         block_size = int(self._block_drafter_config_value("block_size", 16))
         max_packed_len = int(packing_cfg.get("max_packed_len", 0) or 0)
-        dev = hidden_state_chunks[0].device
+        hidden_device = hidden_state_chunks[0].device
+        dev = next(
+            (
+                value.device
+                for key, value in (
+                    ("input_ids", input_id_chunks[0]),
+                    ("loss_mask", loss_mask_chunks[0]),
+                    ("position_ids", position_id_chunks[0]),
+                )
+                if torch.is_tensor(value)
+            ),
+            hidden_device,
+        )
 
         if target_last_hidden_state_chunks and len(
             target_last_hidden_state_chunks
@@ -6295,7 +6313,10 @@ class DrafterBaseTrainer:
                     [
                         hidden,
                         torch.zeros(
-                            pad, hidden.size(-1), dtype=hidden.dtype, device=dev
+                            pad,
+                            hidden.size(-1),
+                            dtype=hidden.dtype,
+                            device=hidden.device,
                         ),
                     ]
                 )
@@ -6331,7 +6352,7 @@ class DrafterBaseTrainer:
                                 pad,
                                 target_hidden.size(-1),
                                 dtype=target_hidden.dtype,
-                                device=dev,
+                                device=target_hidden.device,
                             ),
                         ]
                     )
@@ -7322,6 +7343,7 @@ class DrafterBaseTrainer:
         elif self._is_block_drafter_backend():
             max_train_len = max(chunk.size(0) for chunk in input_id_chunks)
             hidden_dim = hidden_state_chunks[0].size(-1)
+            hidden_device = hidden_state_chunks[0].device
             input_ids = torch.zeros(
                 len(input_id_chunks),
                 max_train_len,
@@ -7339,7 +7361,7 @@ class DrafterBaseTrainer:
                 max_train_len,
                 hidden_dim,
                 dtype=hidden_state_chunks[0].dtype,
-                device=dev,
+                device=hidden_device,
             )
             position_ids = torch.zeros(
                 len(position_id_chunks),
@@ -7411,7 +7433,7 @@ class DrafterBaseTrainer:
                     max_train_len,
                     target_hidden_dim,
                     dtype=target_last_hidden_state_chunks[0].dtype,
-                    device=dev,
+                    device=target_last_hidden_state_chunks[0].device,
                 )
                 for row_idx, target_h_chunk in enumerate(
                     target_last_hidden_state_chunks
@@ -7465,6 +7487,8 @@ class DrafterBaseTrainer:
             "loss_mask": loss_mask,
             "position_ids": position_ids,
         }
+        if preprocessed_lists.get("_speco_host_context") is True:
+            batch["_speco_host_context"] = True
         if self._is_block_drafter_backend() and next_token_ids is not None:
             batch["next_token_ids"] = next_token_ids
             batch["next_token_loss_mask"] = next_token_loss_mask
@@ -7616,6 +7640,8 @@ class DrafterBaseTrainer:
             "loss_mask": loss_mask,
             "position_ids": position_ids,
         }
+        if preprocessed_lists.get("_speco_host_context") is True:
+            batch["_speco_host_context"] = True
         if self._is_block_drafter_backend() and next_token_ids is not None:
             batch["next_token_ids"] = next_token_ids
             batch["next_token_loss_mask"] = next_token_loss_mask
@@ -8617,12 +8643,23 @@ class DrafterBaseTrainer:
             raise ValueError(
                 "File batches require standalone offline file-reference training"
             )
+        host_context = bool(
+            getattr(self.backend, "model_type", None) in {"dflash", "dflash2"}
+            and training.get("dflash_context_cpu_offload", False)
+        )
+        host_resident = {"hidden_states", "target_last_hidden_states"}
         result = {
-            key: value.to(self.runtime_device, non_blocking=True)
+            key: (
+                value
+                if host_context and key in host_resident
+                else value.to(self.runtime_device, non_blocking=True)
+            )
             if torch.is_tensor(value)
             else value
             for key, value in batch.items()
         }
+        if host_context:
+            result["_speco_host_context"] = True
         # Raw targets must reach the algorithm unchanged. Sanitize them only
         # after that model applies its own verifier norm.
         targets = {}
