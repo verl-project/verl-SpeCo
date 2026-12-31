@@ -897,9 +897,15 @@ weighting and accumulation behavior.
 
 A missing or null `dflash2_selector_loss_weight` uses 1.0 regardless of the
 checkpoint. Set it explicitly to 0 to disable selector supervision.
-Selector inputs are detached from the backbone. With selector-only training,
-zero backbone gradients can still allow optimizer updates from weight decay
-or existing momentum. This mode does not freeze backbone weights.
+Selector inputs are detached from the backbone. Enabled selector TV requires
+at least two candidates after limiting the loaded selector's top-k to the
+available vocabulary. When selector TV is the only active loss (CE, backbone
+TV, LK and all VAT supervision off), only selector parameters are trainable.
+VAT position weighting alone does not count as supervision. For older
+selector-TV-only runs, start from full model weights with a fresh optimizer
+because the trainable parameter set has changed. Selector CE retains its
+previous behavior, including possible backbone updates from weight decay
+or momentum when backbone gradients are zero.
 
 DFlash2 always synchronizes the full target vocabulary, even if an older DFlash
 recipe specifies restricted CE. DFlash with restricted CE also synchronizes

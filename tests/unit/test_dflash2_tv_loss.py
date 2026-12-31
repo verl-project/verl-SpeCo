@@ -1996,3 +1996,226 @@ def test_selector_weight_independent_of_checkpoint(weight):
             validate_tv_accumulation("DFLASH2", cfg)
     else:
         validate_tv_accumulation("DFLASH2", cfg)
+
+
+@pytest.mark.parametrize("objective", ["tv", "e2e_tv"])
+@pytest.mark.parametrize("filtered", [False, True])
+@pytest.mark.parametrize("chunk", [0, 3])
+def test_tv_logits_chunk_storage_and_gradients(monkeypatch, objective, filtered, chunk):
+    """Checkpoint inputs must reuse CE logits, even when some rows are invalid."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainingModel
+    from verl_speco.models.dflash2 import DFlash2DraftModel
+
+    torch.manual_seed(37)
+    cfg = _tiny_dflash2_config()
+    model = DFlash2TrainingModel(
+        draft_model=DFlash2DraftModel(cfg),
+        block_size=cfg.block_size,
+        num_anchors=cfg.num_anchors,
+        ce_loss_alpha=0.5,
+        tv_loss_alpha=1.0,
+        tv_loss_type=objective,
+        tv_chunk_size=chunk,
+        distribution_loss_impl="eager",
+        selector_loss_weight=0.0,
+    )
+    target = torch.randn(2, 12, cfg.hidden_size)
+    if filtered:
+        target[0, 2] = torch.nan
+        target[1, 6] = torch.inf
+    batch = dict(
+        input_ids=torch.randint(cfg.vocab_size, (2, 12)),
+        hidden_states_list=[
+            torch.randn(2, 12, cfg.target_hidden_size) for _ in cfg.target_layer_ids
+        ],
+        target_last_hidden_states=target,
+        loss_mask=torch.ones(2, 12),
+        lm_head_weight=torch.randn(cfg.vocab_size, cfg.hidden_size),
+        preselected_anchor_positions=torch.tensor([[1, 5], [2, 6]]),
+        preselected_anchor_keep_mask=torch.ones(2, 2, dtype=torch.bool),
+    )
+    logits = []
+    ce = torch.nn.functional.cross_entropy
+
+    def capture(x, *args, **kwargs):
+        logits.append(x)
+        return ce(x, *args, **kwargs)
+
+    saved = []
+
+    def pack(t):
+        if t.ndim == 2 and t.size(1) == cfg.vocab_size:
+            saved.append(t.untyped_storage().data_ptr())
+        return t
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.nn.functional, "cross_entropy", capture)
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+            loss, *_, metrics = model(**batch)
+    assert len(logits) == 1
+    n = 10 if filtered else 12
+    assert metrics["tv_token_count"].item() == n
+    # CE can save log-softmax outputs. Count only aliases of the original logits.
+    assert saved.count(logits[0].untyped_storage().data_ptr()) == (
+        n + (chunk or n) - 1
+    ) // (chunk or n)
+    actual = torch.autograd.grad(loss, logits[0])[0]
+    with torch.no_grad():
+        torch.testing.assert_close(model(**batch)[0], loss)
+
+    def reference(draft_input, target_hidden, weight, *, use_logits, rows):
+        assert use_logits
+        return model._tv_chunk_from_logits(draft_input[rows], target_hidden, weight)
+
+    monkeypatch.setattr(model, "_tv_values", reference)
+    monkeypatch.setattr(torch.nn.functional, "cross_entropy", capture)
+    expected = model(**batch)[0]
+    torch.testing.assert_close(loss, expected)
+    torch.testing.assert_close(actual, torch.autograd.grad(expected, logits[-1])[0])
+
+
+@pytest.mark.parametrize("k", [0, 1])
+@pytest.mark.parametrize("ce", [0.0, 1.0])
+def test_selector_tv_rejects_degenerate_top_k(k, ce):
+    pytest.importorskip("torch")
+    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainingModel
+    from verl_speco.models.dflash2 import DFlash2DraftModel
+
+    draft = DFlash2DraftModel(_tiny_dflash2_config(selector_top_k=k))
+    with pytest.raises(ValueError, match="selector_top_k >= 2"):
+        DFlash2TrainingModel(
+            draft_model=draft, ce_loss_alpha=ce, selector_loss_type=" TV "
+        )
+
+
+@pytest.mark.parametrize("width", [1, 2])
+def test_selector_tv_effective_candidates(width):
+    torch = pytest.importorskip("torch")
+    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainingModel
+    from verl_speco.models.dflash2 import DFlash2DraftModel
+
+    torch.manual_seed(7)
+    model = DFlash2TrainingModel(
+        draft_model=DFlash2DraftModel(_tiny_dflash2_config(selector_top_k=2)),
+        ce_loss_alpha=0,
+        selector_loss_type="tv",
+    )
+    # Give the teacher and draft opposite rankings for a non-flat TV objective.
+    args = dict(
+        input_ids=torch.tensor([[0, 1]]),
+        safe_label_indices=torch.tensor([[[1]]]),
+        active_mask=torch.tensor([True]),
+        active_hidden=torch.ones(1, 8),
+        active_logits=torch.tensor([[1.0, 0.0]])[:, :width],
+        active_targets=torch.tensor([0]),
+        active_weights=torch.ones(1),
+        active_target_hidden=torch.ones(1, 8),
+        lm_head_weight=torch.tensor([[0.0] * 8, [1.0] * 8])[:width],
+    )
+    if width == 1:
+        with pytest.raises(ValueError, match="selector_top_k >= 2"):
+            model._auxiliary_loss(**args)
+        return
+    loss, _ = model._auxiliary_loss(**args)
+    loss.backward()
+    grad = model.draft_model.candidate_selector.hidden_projection.weight.grad
+    assert torch.isfinite(grad).all() and grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        dict(ce_loss_alpha=1),
+        dict(tv_loss_alpha=1),
+        dict(lk_loss_alpha=1),
+        dict(
+            per_position_loss_weight="vat",
+            vat_config={"kd_weight": None, "accept_head_weight": 0},
+        ),
+        dict(
+            per_position_loss_weight="vat",
+            vat_config={"kd_weight": 0, "accept_head_weight": 1},
+        ),
+        dict(
+            per_position_loss_weight="vat",
+            vat_config={"kd_weight": 0, "accept_head_weight": 0, "self_cov_weight": 1},
+        ),
+        dict(selector_loss_type="ce"),
+        dict(ce_loss_alpha=1, selector_loss_weight=0),
+    ],
+)
+def test_selector_tv_preserves_other_backbones(settings):
+    pytest.importorskip("torch")
+    from verl_speco.backends.dflash2_trainer_backend import DFlash2TrainingModel
+    from verl_speco.models.dflash2 import DFlash2DraftModel
+
+    options = dict(ce_loss_alpha=0, selector_loss_type="tv")
+    options.update(settings)
+    k = (
+        1
+        if options["selector_loss_type"] == "ce"
+        or options.get("selector_loss_weight") == 0
+        else 5
+    )
+    draft = DFlash2DraftModel(_tiny_dflash2_config(selector_top_k=k))
+    draft.freeze_embedding()
+    before = [p.requires_grad for p in draft.parameters()]
+    DFlash2TrainingModel(draft_model=draft, **options)
+    assert draft.fc.weight.requires_grad
+    assert [p.requires_grad for p in draft.parameters()] == before
+
+
+@pytest.mark.parametrize("weight_only_vat", [False, True])
+def test_selector_tv_only_adamw_freezes_backbone(weight_only_vat):
+    torch = pytest.importorskip("torch")
+    from omegaconf import OmegaConf
+    from standalone_test_utils import make_cpu_trainer
+    from verl_speco.trainer.draft_training_loop import _trainable_snapshot_parameters
+
+    torch.manual_seed(37)
+    cfg = dict(dflash2_ce_loss_alpha=0, dflash2_selector_loss_type="tv")
+    if weight_only_vat:
+        cfg.update(
+            dflash2_per_position_loss_weight="vat",
+            vat=dict(kd_weight=0, accept_head_weight=0, self_cov_weight=0),
+        )
+    backend, model = _build_selector_model(cfg)
+    selector = set(model.draft_model.candidate_selector.parameters())
+    backbone = {p: p.detach().clone() for p in model.parameters() if p not in selector}
+    assert backbone and selector
+    assert all(not p.requires_grad for p in backbone)
+    assert set(_trainable_snapshot_parameters(model).values()) == selector
+    optim_cfg = OmegaConf.create(dict(lr=1e-3, weight_decay=0.1))
+    optimizer = backend.setup_optimizer(model, optim_cfg)
+    assert {p for group in optimizer.param_groups for p in group["params"]} == selector
+    # Keep CPU AdamW from probing accelerator kernels. The second step
+    # restores these group options together with the optimizer state.
+    for group in optimizer.param_groups:
+        group.update(foreach=False, fused=False)
+    trainer = make_cpu_trainer(model, lr=1e-3, distributed=False)
+    batch = dict(
+        input_ids=torch.randint(0, 24, (4, 10)),
+        hidden_states=torch.randn(4, 10, 16),
+        target_last_hidden_states=torch.randn(4, 10, 8),
+        loss_mask=torch.ones(4, 10),
+        preselected_anchor_positions=torch.tensor([[1, 5]] * 4),
+        preselected_anchor_keep_mask=torch.ones(4, 2, dtype=torch.bool),
+    )
+    for step in range(2):
+        if step:
+            state = optimizer.state_dict()
+            optimizer = backend.setup_optimizer(model, optim_cfg)
+            optimizer.load_state_dict(state)
+        optimizer.zero_grad(set_to_none=True)
+        before = {p: p.detach().clone() for p in selector}
+        result = backend.compute_loss(model, batch, step)
+        trainer._scale_tv_loss(result)
+        (result["total_local_ploss"] / result["local_num_tokens"]).backward()
+        assert all(p.grad is None for p in backbone)
+        assert all(torch.isfinite(p.grad).all() for p in selector)
+        assert any(p.grad.abs().sum() > 0 for p in selector)
+        optimizer.step()
+        assert all(torch.equal(p, w) for p, w in backbone.items())
+        assert any(not torch.equal(p, w) for p, w in before.items())

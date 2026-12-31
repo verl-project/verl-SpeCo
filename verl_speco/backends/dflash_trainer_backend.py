@@ -380,6 +380,50 @@ class DFlashTrainingModel(nn.Module):
             implementation=self.distribution_loss_impl,
         )
 
+    def _tv_chunk_from_indexed_logits(
+        self, logits, rows, target_hidden, lm_head_weight
+    ):
+        # Gather inside checkpoint so backward saves indices, not a vocab-sized
+        # copy of every chunk. Pass rows explicitly for deterministic recompute.
+        return self._tv_chunk_from_logits(logits[rows], target_hidden, lm_head_weight)
+
+    def _tv_values(
+        self,
+        draft_input: torch.Tensor,
+        target_hidden: torch.Tensor,
+        lm_head_weight: torch.Tensor,
+        *,
+        use_logits: bool,
+        rows: torch.Tensor,
+    ) -> torch.Tensor:
+        """Score nonempty TV rows. Hidden inputs and targets are already filtered."""
+        count = rows.numel()
+        chunk = self.tv_chunk_size or count
+        # nonzero() preserves row order, so equal counts imply identity.
+        filtered = use_logits and count != draft_input.size(0)
+        if filtered:
+            fn = self._tv_chunk_from_indexed_logits
+            parts = rows.split(chunk)
+        else:
+            fn = (
+                self._tv_chunk_from_logits if use_logits else self._tv_chunk_from_hidden
+            )
+            parts = draft_input.split(chunk)
+        values = []
+        for part, target in zip(parts, target_hidden.split(chunk), strict=True):
+            args = (
+                (draft_input, part, target, lm_head_weight)
+                if filtered
+                else (part, target, lm_head_weight)
+            )
+            value = (
+                checkpoint(fn, *args, use_reentrant=False)
+                if torch.is_grad_enabled()
+                else fn(*args)
+            )
+            values.append(value.float())
+        return torch.cat(values, dim=0)
+
     def _tv_chunk_from_hidden(
         self,
         draft_hidden: torch.Tensor,
@@ -981,34 +1025,19 @@ class DFlashTrainingModel(nn.Module):
                     self.loss_mode == "full_vocab" and active_logits is not None
                 )
                 tv_draft_input = (
-                    active_logits[tv_idx]
+                    active_logits
                     if use_logits_input and active_logits is not None
                     else active_hidden[tv_idx]
                 )
                 tv_target_hidden = active_target_hidden[tv_idx]
-            tv_count = int(tv_idx.numel())
-            if tv_count > 0:
-                chunk = self.tv_chunk_size if self.tv_chunk_size > 0 else tv_count
-                tv_chunks = []
-                tv_fn = (
-                    self._tv_chunk_from_logits
-                    if use_logits_input
-                    else self._tv_chunk_from_hidden
+            if tv_idx.numel() > 0:
+                tv_values = self._tv_values(
+                    tv_draft_input,
+                    tv_target_hidden,
+                    lm_head_weight,
+                    use_logits=use_logits_input,
+                    rows=tv_idx,
                 )
-                for start in range(0, tv_count, chunk):
-                    end = min(start + chunk, tv_count)
-                    tv_args = (
-                        tv_draft_input[start:end],
-                        tv_target_hidden[start:end],
-                        lm_head_weight,
-                    )
-                    tv_chunk = (
-                        checkpoint(tv_fn, *tv_args, use_reentrant=False)
-                        if torch.is_grad_enabled()
-                        else tv_fn(*tv_args)
-                    )
-                    tv_chunks.append(tv_chunk.float())
-                tv_values = torch.cat(tv_chunks, dim=0)
                 tv_finite = torch.isfinite(tv_values)
                 tv_values_safe = torch.where(
                     tv_finite, tv_values, torch.zeros_like(tv_values)

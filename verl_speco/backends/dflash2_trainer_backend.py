@@ -76,15 +76,18 @@ class DFlash2TrainingModel(DFlashTrainingModel):
             "ce" if selector_loss_type is None else selector_loss_type,
         )
         vat = self.vat_objective
+        vat_weights = (
+            (vat.kd_weight, vat.accept_weight, vat.cov_weight)
+            if vat is not None
+            else ()
+        )
         validate_dflash2_objectives(
             ce=self.ce_loss_alpha,
             tv=self.tv_loss_alpha,
             lk=self.lk_loss_alpha,
             selector=self.selector_loss_weight,
             selector_type=self.selector_loss_type,
-            vat_weights=(vat.kd_weight, vat.accept_weight, vat.cov_weight)
-            if vat is not None
-            else (),
+            vat_weights=vat_weights,
         )
         if self.opd_objective is not None:
             raise ValueError("DFLASH2 does not support drafter_opd")
@@ -100,6 +103,32 @@ class DFlash2TrainingModel(DFlashTrainingModel):
                 "restricted/sampled vocabulary would make the selector's "
                 "candidate ids meaningless."
             )
+
+        if self.selector_loss_weight > 0 and self.selector_loss_type == "tv":
+            selector = self.draft_model.candidate_selector
+            self._selector_top_k(selector.successor_codebook.num_embeddings)
+            if not (
+                self.ce_loss_alpha
+                or self.tv_loss_alpha
+                or self.lk_loss_alpha
+                or any(vat_weights)
+            ):
+                # A zero CE coefficient still produces zero grads, which allow
+                # AdamW decay. Exclude the backbone before wrapping/optimization.
+                selector_params = set(selector.parameters())
+                for param in self.parameters():
+                    if param not in selector_params:
+                        param.requires_grad_(False)
+
+    def _selector_top_k(self, vocab_size: int) -> int:
+        # A checkpoint can override the fallback config. Also check the actual
+        # logit width before scoring: a one-way softmax has zero derivative.
+        top_k = min(self.draft_model.candidate_selector.top_k, vocab_size)
+        if self.selector_loss_type == "tv" and top_k < 2:
+            raise ValueError(
+                f"DFlash2 selector TV requires effective selector_top_k >= 2, got {top_k}"
+            )
+        return top_k
 
     @property
     def selector_ce_without_backbone_ce(self) -> bool:
@@ -141,7 +170,7 @@ class DFlash2TrainingModel(DFlashTrainingModel):
             active_logits = active_hidden.new_empty(
                 (0, selector.successor_codebook.num_embeddings)
             )
-        top_k = min(selector.top_k, active_logits.shape[-1])
+        top_k = self._selector_top_k(active_logits.shape[-1])
         # Detach the backbone inputs. The selector is an auxiliary head that
         # re-ranks whatever the drafter already produced, so its objective must
         # not reshape the drafter itself: torch.topk passes gradient through the
