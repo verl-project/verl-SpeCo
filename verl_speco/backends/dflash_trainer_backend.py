@@ -447,6 +447,61 @@ class DFlashTrainingModel(nn.Module):
         draft_position_ids = anchor_positions.unsqueeze(-1) + offsets
         return context_position_ids, draft_position_ids.view(bsz, -1)
 
+    def _compact_active_anchors(
+        self,
+        anchor_positions: torch.Tensor,
+        block_keep_mask: torch.Tensor,
+        *auxiliary_block_tensors: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor | None, ...]]:
+        """Drop batch-wide inactive draft blocks while keeping at least one block."""
+        n_blocks = anchor_positions.shape[1]
+        if n_blocks <= 1 or torch.compiler.is_compiling() or torch.jit.is_tracing():
+            return anchor_positions, block_keep_mask, auxiliary_block_tensors
+        # MoE load-balancing routers (e.g. DSV4-DSpark with DSPARK_MOE_BALANCE=1)
+        # accumulate per-expert token counts across all routed tokens; keep the
+        # full block budget so router bias updates stay identical.
+        if self.training and any(
+            bool(getattr(mod, "_balance", False)) for mod in self.draft_model.modules()
+        ):
+            return anchor_positions, block_keep_mask, auxiliary_block_tensors
+        # One tiny D2H transfer (<= num_anchors bools) avoids full-budget
+        # draft QKV, attention, and MLP work when few anchors are active.
+        active_cols = block_keep_mask.bool().any(dim=0).tolist()
+        if all(active_cols):
+            return anchor_positions, block_keep_mask, auxiliary_block_tensors
+        if not any(active_cols):
+            # Retain one dummy block so empty-supervision ranks still execute
+            # the draft backbone and match collective graphs in DDP/FSDP2.
+            return (
+                anchor_positions[:, :1],
+                block_keep_mask[:, :1],
+                tuple(
+                    t[:, :1] if t is not None else None for t in auxiliary_block_tensors
+                ),
+            )
+        active_indices = [idx for idx, keep in enumerate(active_cols) if keep]
+        if len(active_indices) == active_indices[-1] + 1:
+            end = len(active_indices)
+            return (
+                anchor_positions[:, :end],
+                block_keep_mask[:, :end],
+                tuple(
+                    t[:, :end] if t is not None else None
+                    for t in auxiliary_block_tensors
+                ),
+            )
+        idx_tensor = torch.tensor(
+            active_indices, dtype=torch.long, device=anchor_positions.device
+        )
+        return (
+            anchor_positions.index_select(1, idx_tensor),
+            block_keep_mask.index_select(1, idx_tensor),
+            tuple(
+                t.index_select(1, idx_tensor) if t is not None else None
+                for t in auxiliary_block_tensors
+            ),
+        )
+
     def _create_noise_embed(
         self,
         input_ids: torch.Tensor,
@@ -559,6 +614,17 @@ class DFlashTrainingModel(nn.Module):
         # Anchors must point at a real context row (the hidden states may be one
         # row shorter than the label sequence when a trailing label token exists).
         block_keep_mask = block_keep_mask & (anchor_positions < seq_len)
+        orig_n_blocks = anchor_positions.shape[1]
+        if self.opd_objective is not None:
+            anchor_positions, block_keep_mask, (observed, visible, rejected) = (
+                self._compact_active_anchors(
+                    anchor_positions, block_keep_mask, observed, visible, rejected
+                )
+            )
+        else:
+            anchor_positions, block_keep_mask, _ = self._compact_active_anchors(
+                anchor_positions, block_keep_mask
+            )
         n_blocks = anchor_positions.shape[1]
         noise_embedding = self._create_noise_embed(
             input_ids, anchor_positions, block_keep_mask
@@ -1063,7 +1129,10 @@ class DFlashTrainingModel(nn.Module):
                 correct.view(bsz, n_blocks, self.block_size)[:, :, block_drafted],
                 block_scored[:, :, block_drafted],
             )
-            masked_rows = (binary_eval_mask <= 0.5).sum().to(dtype=torch.float32)
+            skipped_rows = (orig_n_blocks - n_blocks) * bsz * self.block_size
+            masked_rows = (binary_eval_mask <= 0.5).sum().to(
+                dtype=torch.float32
+            ) + float(skipped_rows)
             diagnostics = {
                 "correct_count": correct.sum().float(),
                 "eval_token_count": binary_eval_mask.sum().float(),
