@@ -1,5 +1,8 @@
 {
   "examples/bubble_time/run_qwen3-8b_drafter_dspark_vllm.sh": "gpu",
+  "examples/dspine2/run_qwen4-35b-a3b_drafter_dspine2_sglang.sh": "gpu",
+  "examples/dspine2/run_qwen4-35b-a3b_drafter_dspine2_separate_training.sh": "gpu",
+  "examples/dspine2/run_qwen4-35b-a3b_drafter_dspine2_vllm_npu.sh": "npu",
   "examples/dspark_mrv2/run_qwen3-4b_drafter_dspark_colocate_async_vllm.sh": "gpu",
   "examples/dspark_mrv2/run_qwen3-4b_drafter_dspark_separate_async_vllm.sh": "gpu",
   "examples/dspark_mrv2/run_qwen3-4b_drafter_dspark_vllm.sh": "gpu",

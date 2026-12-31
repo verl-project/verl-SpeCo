@@ -1,0 +1,79 @@
+--- a/sglang_dspine/models/qwen4_dspine2.py
++++ b/sglang_dspine/models/qwen4_dspine2.py
+@@ -1842,4 +1842,10 @@
+         )
+
++        if getattr(self, "_speco_capture", False):
++            # Pass 1 uses [slots, batch, K], unlike stochastic sampling output.
++            self._speco_inputs = (
++                anc_tok.clone(), h_raw.clone(), e_in_last.clone(),
++                u_spine.clone(), p1_cand_ids.clone(),
++            )
+         is_stoch = sampling_mode == "stochastic"
+         cand_ids_view = ws.cand_ids_out.view(-1)[: c * B * K_cand].view(c, B, K_cand)
+--- a/sglang_dspine/qwen4/worker.py
++++ b/sglang_dspine/qwen4/worker.py
+@@ -14,4 +14,5 @@
+ import inspect
+ import itertools
++import os
+ import logging
+ from pathlib import Path
+@@ -638,4 +639,19 @@
+
+         decode_cfg = get_exec().graph.cuda_graph_config.decode
++        self._speco_writer = None
++        trace_dir = os.getenv("SPECO_DSPINE2_TRACE")
++        if trace_dir:
++            if decode_cfg.backend != Backend.DISABLED:
++                raise ValueError("DSpine2 trace capture requires disabled CUDA graphs")
++            mode = os.getenv("DSPINE2_MODE", "tail")
++            if mode not in ("tail", "full") or (mode == "full" and tp_size != 1):
++                raise ValueError("Choose tail or full (full capture requires TP=1)")
++            if tp_rank == 0:
++                from verl_speco.producer.dspine2_trace import TraceWriter
++                self._speco_writer = TraceWriter(
++                    trace_dir, get_spec().speculative_draft_model_path,
++                    get_model().model_path, embed_w_full, head_w_full, full=mode == "full",
++                )
++                self.draft_model._speco_capture = mode == "tail"
+         max_graph_bs = (
+             max(decode_cfg.bs)
+@@ -1532,4 +1548,9 @@
+         draft_next = ws.out_toks[:bs]  # [bs, 7] int64
+
++        full_capture = self._speco_writer is not None and self._speco_writer.full
++        if full_capture:
++            from verl_speco.producer.dspine2_trace import snapshot_prefix
++            speco_inputs = snapshot_prefix(self, bs)
++
+         # --- Phase D: Prepare & Run Target Block Verification (`B = 8`) ---
+         block_size = self.block_size
+@@ -1641,5 +1662,5 @@
+             logits_output.next_token_logits
+         ):
+-            if can_skip_logits:
++            if can_skip_logits and not full_capture:
+                 target_predict = target_lp.deferred_argmax(
+                     logits_output.next_token_logits
+@@ -1651,4 +1672,10 @@
+                 )
+
++        if full_capture:
++            # Preserve the raw verifier distribution before sampling adjustments.
++            logits = logits_output.next_token_logits
++            speco_inputs["teacher"] = logits.reshape(bs, block_size, -1)[:, :-1].to(
++                device="cpu", copy=True
++            ).contiguous()
+         verify = None
+         if _TargetVerify is not None:
+@@ -1782,4 +1809,9 @@
+                 )
+
++        if self._speco_writer is not None:
++            if not full_capture:
++                speco_inputs = self.draft_model._speco_inputs
++                self.draft_model._speco_inputs = None
++            self._speco_writer.write(speco_inputs, out_tokens, commit_lens)
+         if verify is not None:
+             verify.commit(
