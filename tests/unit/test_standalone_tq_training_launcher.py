@@ -282,6 +282,89 @@ def test_dsv4_variant_auto_resolved_from_checkpoint_is_forwarded_to_producer(
         "actor_rollout_ref.rollout.drafter.training.dsv4_dspark_variant=v41"
         in commands.producer_overrides
     )
+    assert (
+        "actor_rollout_ref.rollout.drafter.training.dsv4_dspark_variant=v41"
+        in commands.consumer_overrides
+    )
+
+
+def test_dsv4_variant_auto_inferred_from_target_config_reaches_consumer(tmp_path):
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "deepseek_v41",
+                "text_config": {"num_hidden_layers": 40},
+            }
+        )
+    )
+    args = [
+        *_training_args(),
+        "actor_rollout_ref.rollout.drafter.speculative_algorithm=DSV4_DSPARK",
+        f"actor_rollout_ref.model.path={target}",
+        "actor_rollout_ref.rollout.drafter.training.dsv4_dspark_target_layer_ids=[37,38,39]",
+    ]
+    commands = build_pipeline_commands(
+        resolve_pipeline_config(args, environ={}),
+        args,
+        ray_address="10.0.0.1:6379",
+        env={},
+    )
+    expected = "actor_rollout_ref.rollout.drafter.training.dsv4_dspark_variant=v41"
+    assert expected in commands.producer_overrides
+    assert expected in commands.consumer_overrides
+
+
+def test_dsv4_variant_rejects_unknown_override(tmp_path):
+    args = _dsv4_pipeline_args(
+        tmp_path,
+        extra_args=[
+            "actor_rollout_ref.rollout.drafter.training.dsv4_dspark_variant=v41x"
+        ],
+    )
+    with pytest.raises(ValueError, match="Unsupported dsv4_dspark_variant"):
+        resolve_pipeline_config(args, environ={})
+
+
+def test_dsv4_v41_checkpoint_target_layer_ids_at_target_depth_not_migrated(tmp_path):
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "config.json").write_text(json.dumps({"num_hidden_layers": 40}))
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_text(
+        json.dumps(
+            {
+                "text_config": {
+                    "model_type": "deepseek_v41_text",
+                    "dspark_target_layer_ids": [38, 39, 40],
+                }
+            }
+        )
+    )
+    args = [
+        *_training_args(),
+        "actor_rollout_ref.rollout.drafter.speculative_algorithm=DSV4_DSPARK",
+        f"actor_rollout_ref.model.path={target}",
+        f"actor_rollout_ref.rollout.drafter.model_path={ckpt}",
+    ]
+    config = resolve_pipeline_config(args, environ={})
+    assert config.target_layer_ids == (38, 39, 40)
+    assert config.vllm_aux_hidden_state_layer_ids == (38, 39, 40)
+
+    # Explicit variant also drives checkpoint migration when the checkpoint
+    # config itself has no model_type hint.
+    (ckpt / "config.json").write_text(
+        json.dumps({"dspark_target_layer_ids": [38, 39, 40]})
+    )
+    explicit_args = [
+        *args,
+        "actor_rollout_ref.rollout.drafter.training.dsv4_dspark_variant=v41",
+    ]
+    explicit = resolve_pipeline_config(explicit_args, environ={})
+    assert explicit.target_layer_ids == (38, 39, 40)
+    assert explicit.vllm_aux_hidden_state_layer_ids == (38, 39, 40)
 
 
 def test_dsv4_variant_explicit_override_forwarded_and_dspark_unaffected(tmp_path):

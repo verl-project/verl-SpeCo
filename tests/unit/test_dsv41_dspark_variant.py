@@ -21,6 +21,8 @@ touching the V4 path.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -632,8 +634,202 @@ def test_v41_normalize_config_trusts_checkpoint_target_layer_ids():
             "dsv4_dspark_target_layer_ids": [40, 41, 42],
         }
     )
-    config = _tiny_v41_config(dsv4_dspark_variant="v41", target_layer_ids=[38, 39, 40])
+    config = _tiny_v41_config(
+        dsv4_dspark_variant="v41",
+        target_layer_ids=[38, 39, 40],
+        target_num_hidden_layers=40,
+    )
+    config._source_checkpoint_config = {
+        "model_type": "deepseek_v41",
+        "text_config": {"dspark_target_layer_ids": [38, 39, 40]},
+    }
     normalized = backend._normalize_dflash_config(
         config, _v41_target_hf_config(), None, ""
     )
     assert normalized.target_layer_ids == [38, 39, 40]
+
+
+def test_v41_loaded_config_forces_draft_sliding_window_and_sanitizes_to_dict():
+    released = _released_v41_config()
+    released["text_config"]["sliding_window"] = 2048
+    config = DSV4DSparkConfig.from_dsv4_dspark_dict(released)
+    assert config.use_sliding_window is True
+    assert config.sliding_window == 128
+    # Direct construction must enforce the same draft window.
+    direct = _tiny_v41_config(dsv4_dspark_variant="v41", sliding_window=2048)
+    assert direct.use_sliding_window is True
+    assert direct.sliding_window == 128
+
+    dumped = config.to_dict()
+    assert dumped["model_type"] == "dsv4_dspark"
+    assert dumped["architectures"] == ["DSV4DSparkDraftModel"]
+    for target_key in (
+        "text_config",
+        "vision_config",
+        "layer_types",
+        "rope_scaling",
+        "rope_parameters",
+    ):
+        assert target_key not in dumped
+
+
+def test_v41_save_pretrained_does_not_leak_target_config(tmp_path):
+    config = DSV4DSparkConfig.from_dsv4_dspark_dict(_released_v41_config())
+    config.save_pretrained(tmp_path)
+    dumped = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert dumped["model_type"] == "dsv4_dspark"
+    assert dumped["architectures"] == ["DSV4DSparkDraftModel"]
+    assert "text_config" not in dumped
+    assert "vision_config" not in dumped
+    reloaded = DSV4DSparkConfig.from_dict(dumped)
+    assert reloaded.is_v41 is True
+    assert reloaded.architectures == ["DSV4DSparkDraftModel"]
+    assert reloaded.model_type == "dsv4_dspark"
+
+
+def test_v41_rejects_unknown_variant_spelling():
+    with pytest.raises(ValueError, match="Unsupported dsv4_dspark_variant"):
+        _tiny_v41_config(dsv4_dspark_variant="v41x")
+    bad = _released_v41_config()
+    bad["dsv4_dspark_variant"] = "v41x"
+    with pytest.raises(ValueError, match="Unsupported dsv4_dspark_variant"):
+        DSV4DSparkConfig.from_dsv4_dspark_dict(bad)
+
+
+def test_v41_fallback_infers_target_model_type_when_auto():
+    backend = _v41_backend(
+        {
+            "dsv4_dspark_variant": "auto",
+            "dsv4_dspark_num_target_layers": 3,
+            "dsv4_dspark_num_hidden_layers": 3,
+            "dsv4_dspark_block_size": 5,
+            "dsv4_dspark_num_anchors": 4,
+            "dsv4_dspark_markov_rank": 256,
+            "dsv4_dspark_mask_token_id": 128799,
+            "dsv4_dspark_target_layer_ids": [37, 38, 39],
+            "dsv4_dspark_backbone_q_lora_rank": None,
+            "dsv4_dspark_backbone_o_lora_rank": None,
+            "dsv4_dspark_backbone_n_routed_experts": None,
+            "dsv4_dspark_backbone_n_activated_experts": None,
+            "dsv4_dspark_backbone_moe_inter_dim": None,
+        }
+    )
+    config = backend._build_fallback_config(_v41_target_hf_config())
+    assert config.dsv4_dspark_variant == "v41"
+    assert config.is_v41 is True
+    assert config.sliding_window == 128
+    assert config.use_sliding_window is True
+
+    with pytest.raises(ValueError, match="Unsupported dsv4_dspark_variant"):
+        _v41_backend({"dsv4_dspark_variant": "v41x"})._build_fallback_config(
+            _v41_target_hf_config()
+        )
+
+
+def test_v41_mapping_accepts_variant_aliases():
+    assert (
+        map_released_key("mtp.2.markov_head.embed.weight", 3, variant="deepseek_v41")
+        == "markov_head.markov_w1.weight"
+    )
+    assert map_released_key("mtp.2.hc_head_fn", 3, variant="v4.1") is None
+    assert map_released_key("mtp.2.confidence_head.weight", 3, "v4.1") == (
+        "confidence_head.proj.weight"
+    )
+
+
+def test_v41_standalone_export_uses_nested_source_and_serving_identity(tmp_path):
+    from types import SimpleNamespace
+
+    from verl_speco.trainer.draft_training_loop import (
+        _rewrite_standalone_block_runtime_config,
+    )
+
+    config = DSV4DSparkConfig.from_dsv4_dspark_dict(_released_v41_config())
+    config.num_hidden_layers = 3
+    config.num_context_layers = 3
+    config.target_num_hidden_layers = 40
+    config.target_layer_ids = [37, 38, 39]
+    checkpoint_dir = tmp_path / "draft_step_1"
+    checkpoint_dir.mkdir()
+    training_config = config.to_dict()
+    # Force variant resolution to depend on the nested source config below.
+    training_config.pop("dsv4_dspark_variant", None)
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config), encoding="utf-8"
+    )
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source_cfg = _released_v41_config()
+    (source_dir / "config.json").write_text(
+        json.dumps({"text_config": source_cfg["text_config"]}), encoding="utf-8"
+    )
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type="dsv4_dspark"),
+        config=SimpleNamespace(
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(
+                    model_path=str(source_dir),
+                    training={"dsv4_dspark_target_layer_ids": [37, 38, 39]},
+                )
+            )
+        ),
+    )
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    exported = json.loads((checkpoint_dir / "config.json").read_text(encoding="utf-8"))
+    assert exported["model_type"] == "deepseek_v41"
+    assert exported["architectures"] == ["DSparkV41DraftModel"]
+    assert exported["num_nextn_predict_layers"] == 3
+    assert exported["eagle_aux_hidden_state_layer_ids"] == [37, 38, 39]
+    assert exported["target_layer_ids"] == [37, 38, 39]
+    assert exported["dspark_target_layer_ids"] == [37, 38, 39]
+
+
+def test_v41_sink_attention_autocast_matches_fp32():
+    from verl_speco.models.dsv4_dspark.backbone.attention import (
+        _sink_block_attention_torch,
+    )
+
+    torch.manual_seed(23)
+    q0 = torch.randn(1, 2, 3, 8)
+    k0 = torch.randn(1, 4, 8)
+    v0 = torch.randn(1, 4, 8)
+    sink0 = torch.tensor([0.1, -0.2, 0.3])
+    bias0 = torch.randn(1, 2, 4)
+    scale = 8**-0.5
+
+    def make_inputs():
+        return tuple(
+            t.detach().clone().requires_grad_(True) for t in (q0, k0, v0, sink0, bias0)
+        )
+
+    def reference(q, k, v, sink, bias):
+        with torch.autocast(device_type="cpu", enabled=False):
+            s = torch.einsum("nqhd,nkd->nqhk", q.float(), k.float()) * scale
+            s = s + bias.float().unsqueeze(2)
+            sink_h = sink.float().reshape(1, 1, -1, 1)
+            row_max = torch.maximum(s.max(dim=-1, keepdim=True).values, sink_h)
+            e = torch.exp(s - row_max)
+            denom = e.sum(dim=-1, keepdim=True) + torch.exp(sink_h - row_max)
+            p = e / denom
+            return torch.einsum("nqhk,nkd->nqhd", p, v.float()).to(q.dtype)
+
+    q, k, v, sink, bias = make_inputs()
+    with torch.autocast(device_type="cpu", enabled=False):
+        ref = reference(q, k, v, sink, bias)
+        ref_grads = torch.autograd.grad(ref.square().sum(), (q, k, v, sink, bias))
+
+    for use_autocast in (False, True):
+        q, k, v, sink, bias = make_inputs()
+        context = (
+            torch.autocast(device_type="cpu", dtype=torch.bfloat16)
+            if use_autocast
+            else torch.autocast(device_type="cpu", enabled=False)
+        )
+        with context:
+            got = _sink_block_attention_torch(q, k, v, sink, scale, bias)
+            got_grads = torch.autograd.grad(got.square().sum(), (q, k, v, sink, bias))
+        torch.testing.assert_close(got, ref, atol=1e-5, rtol=1e-5)
+        for actual, expected in zip(got_grads, ref_grads):
+            torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)

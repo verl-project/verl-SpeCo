@@ -34,8 +34,10 @@ import re
 from pathlib import Path
 
 from verl_speco.standalone_layer_ids import (
+    canonical_dsv4_variant,
     drafter_layer_id_shift,
     drafter_variant_from_config,
+    flatten_released_config,
 )
 
 _SKIP_PREFIXES = ("verifier_lm_head", "verifier_norm", "target_lm_head")
@@ -56,7 +58,7 @@ def _aux_layer_ids_for_release(target_layer_ids, variant: str) -> list[int]:
 
 def _map_key(key: str, n_layers: int, variant: str = "v4") -> list[str] | None:
     """Map verl-SpeCo internal key → released mtp.* key(s)."""
-    is_v41 = str(variant or "v4").lower() == "v41"
+    is_v41 = canonical_dsv4_variant(variant) == "v41"
     if any(key.startswith(p) for p in _SKIP_PREFIXES) or any(
         kw in key for kw in _SKIP_KEYWORDS
     ):
@@ -274,20 +276,28 @@ def main():
         help=(
             "DSV4 DSpark architecture variant; controls the released key "
             "spelling (v41: markov_head.embed/head, no hc_head). 'auto' reads "
-            "it from config.json (or model_type), which matters for --inspect "
-            "because that mode skips config.json."
+            "it from config.json (or model_type), including during --inspect."
         ),
     )
     ap.add_argument("--inspect", action="store_true", help="dry run: show key mapping")
     args = ap.parse_args()
 
     in_dir = Path(args.inp)
-    # --inspect is a dry run: do not touch config.json (pre-existing behavior).
+    # --inspect is a dry run: do not touch config.json (pre-existing behavior),
+    # but still read it to resolve the variant/layer IDs if present.
     src_cfg = Path(args.config_from) if args.config_from else (in_dir / "config.json")
-    cfg = (
-        json.loads(src_cfg.read_text())
-        if src_cfg.exists() and not args.inspect
-        else None
+    loaded_cfg = None
+    if src_cfg.exists():
+        if args.inspect:
+            try:
+                loaded_cfg = json.loads(src_cfg.read_text())
+            except (OSError, json.JSONDecodeError):
+                loaded_cfg = None
+        else:
+            loaded_cfg = json.loads(src_cfg.read_text())
+    cfg = loaded_cfg if not args.inspect else None
+    flat_loaded_cfg = (
+        flatten_released_config(loaded_cfg) if isinstance(loaded_cfg, dict) else None
     )
 
     sd = _load_state_dict(in_dir)
@@ -296,15 +306,18 @@ def main():
             sd,
             Path(args.ep_experts_dir),
             expected_expert_rows=(
-                int(cfg["dsv4_n_routed_experts"])
-                if cfg and cfg.get("dsv4_n_routed_experts") is not None
+                int(flat_loaded_cfg["dsv4_n_routed_experts"])
+                if flat_loaded_cfg
+                and flat_loaded_cfg.get("dsv4_n_routed_experts") is not None
                 else None
             ),
         )
     n_layers = _n_layers(sd)
     variant = str(args.variant or "auto").lower()
     if variant == "auto":
-        variant = drafter_variant_from_config(cfg) or "v4"
+        variant = drafter_variant_from_config(flat_loaded_cfg) or "v4"
+    else:
+        variant = canonical_dsv4_variant(variant) or variant
     out, skipped, n_unstacked = convert(sd, n_layers, variant)
 
     print(f"Input: {len(sd)} tensors, {n_layers} layers, variant={variant}")
@@ -331,8 +344,9 @@ def main():
 
     if cfg is not None:
         cfg = dict(cfg)
-        tids = cfg.get("dspark_target_layer_ids")
-        if tids and not cfg.get("eagle_aux_hidden_state_layer_ids"):
+        flat_cfg = flatten_released_config(cfg)
+        tids = flat_cfg.get("dspark_target_layer_ids")
+        if tids and not flat_cfg.get("eagle_aux_hidden_state_layer_ids"):
             cfg["eagle_aux_hidden_state_layer_ids"] = _aux_layer_ids_for_release(
                 tids, variant
             )

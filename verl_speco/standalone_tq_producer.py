@@ -68,7 +68,10 @@ from verl_speco.producer.vllm_feature_client import (
     VllmResponse,
     delete_temporary_result,
 )
-from verl_speco.standalone_layer_ids import normalize_standalone_layer_ids
+from verl_speco.standalone_layer_ids import (
+    canonical_dsv4_variant,
+    normalize_standalone_layer_ids,
+)
 from verl_speco.trainer.feature_store import DraftFeatureSample
 from verl_speco.trainer.standalone_resume import (
     build_input_fingerprint,
@@ -528,6 +531,18 @@ def validate_producer_config(config: Any, *, allow_native: bool = False) -> str:
             f"{algorithm} max_feature_length must be 0 or at least {minimum_rows}; "
             f"got {budget}"
         )
+    raw_variant = training_cfg.get("dsv4_dspark_variant")
+    if raw_variant is not None:
+        raw_variant_token = str(raw_variant).strip().lower()
+        if (
+            raw_variant_token
+            and raw_variant_token != "auto"
+            and canonical_dsv4_variant(raw_variant_token) is None
+        ):
+            raise ValueError(
+                f"Unsupported dsv4_dspark_variant={raw_variant!r}; "
+                "expected 'auto', 'v4', or 'v41'."
+            )
     normalize_standalone_layer_ids(
         algorithm,
         producer_cfg.get("target_layer_ids"),
@@ -1270,11 +1285,12 @@ async def run_producer(
 
         algorithm = str(drafter_cfg["speculative_algorithm"]).strip().upper()
         producer_cfg = standalone_token_config(producer_cfg, drafter_cfg)
+        variant = canonical_dsv4_variant(drafter_cfg.get("dsv4_dspark_variant"))
         target_layer_ids, vllm_aux_layer_ids = normalize_standalone_layer_ids(
             algorithm,
             producer_cfg.get("target_layer_ids"),
             producer_cfg.get("vllm_aux_hidden_state_layer_ids"),
-            variant=drafter_cfg.get("dsv4_dspark_variant"),
+            variant=variant,
             num_hidden_layers=resolve_local_num_hidden_layers(
                 producer_cfg.get("target_model_id")
             ),

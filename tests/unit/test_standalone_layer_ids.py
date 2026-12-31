@@ -228,3 +228,24 @@ def test_dsv41_uses_target_layer_ids_verbatim() -> None:
     assert normalize_standalone_layer_ids(
         "DSV4_DSPARK", [37, 38, 39], None, shift=False
     ) == ((37, 38, 39), (37, 38, 39))
+
+
+def test_v41_checkpoint_layer_ids_at_target_depth_are_not_legacy_migrated() -> None:
+    config = {"dspark_target_layer_ids": [38, 39, 40]}
+    v41 = resolve_checkpoint_layer_ids(config, num_hidden_layers=40, variant="v41")
+    assert v41 is not None
+    assert v41.decoder_ids == (38, 39, 40)
+    assert v41.legacy_migrated is False
+
+    alias = resolve_checkpoint_layer_ids(
+        config, num_hidden_layers=40, variant="deepseek_v41"
+    )
+    assert alias is not None
+    assert alias.decoder_ids == (38, 39, 40)
+    assert alias.legacy_migrated is False
+
+    # V4 keeps the historical legacy output-index migration.
+    v4 = resolve_checkpoint_layer_ids(config, num_hidden_layers=40)
+    assert v4 is not None
+    assert v4.decoder_ids == (37, 38, 39)
+    assert v4.legacy_migrated is True

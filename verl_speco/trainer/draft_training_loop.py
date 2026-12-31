@@ -52,6 +52,7 @@ from verl_speco.config import (
 from verl_speco.standalone_layer_ids import (
     drafter_layer_id_shift,
     drafter_variant_from_config,
+    flatten_released_config,
     normalize_standalone_layer_ids,
     resolve_checkpoint_layer_ids,
 )
@@ -4103,12 +4104,17 @@ def _assert_standalone_layer_migration(
     source_config = _load_source_drafter_config(trainer)
     if source_config is None:
         return
+    source_config_for_ids = (
+        flatten_released_config(source_config)
+        if isinstance(source_config, dict)
+        else source_config
+    )
     training_cfg = trainer.config.rollout.drafter.training
     # DeepSeek-V4.1 uses ``dspark_target_layer_ids`` verbatim; the released
     # source config's ``model_type`` is the most authoritative variant signal.
-    variant = drafter_variant_from_config(source_config) or (
-        drafter_variant_from_config(training_cfg)
-    )
+    variant = drafter_variant_from_config(
+        source_config_for_ids
+    ) or drafter_variant_from_config(training_cfg)
     _, expected_vllm_ids = normalize_standalone_layer_ids(
         backend_type,
         launcher_layer_ids,
@@ -4128,9 +4134,10 @@ def _assert_standalone_layer_migration(
         )
     )
     resolved = resolve_checkpoint_layer_ids(
-        source_config,
+        source_config_for_ids,
         num_hidden_layers=depth,
         child_keys=child_keys,
+        variant=variant,
     )
     if resolved is None:
         return
@@ -4405,15 +4412,20 @@ def _rewrite_standalone_block_runtime_config(
         backend_type, (None, ())
     )
     source_runtime_config = _load_source_drafter_config(trainer)
+    source_config_for_ids = (
+        flatten_released_config(source_runtime_config)
+        if isinstance(source_runtime_config, dict)
+        else source_runtime_config
+    )
     # DeepSeek-V4.1 uses ``dspark_target_layer_ids`` verbatim (its vLLM
     # auxiliary IDs equal the decoder IDs); DeepSeek-V4 keeps the +1 offset.
     # Same precedence and canonicalisation as
     # ``_assert_standalone_layer_migration`` (source checkpoint first, then the
     # training config) via the single source of truth — a raw "auto" or an
     # uncanonical spelling must not silently select the v4 offset.
-    variant = drafter_variant_from_config(source_runtime_config) or (
-        drafter_variant_from_config(training_config)
-    )
+    variant = drafter_variant_from_config(
+        source_config_for_ids
+    ) or drafter_variant_from_config(training_config)
     aux_layer_id_offset = 1 if drafter_layer_id_shift(backend_type, variant) else 0
     training_dflash_config = training_config.get("dflash_config")
     training_variant_config = (
@@ -4437,7 +4449,7 @@ def _rewrite_standalone_block_runtime_config(
         expected_vllm_ids = [
             layer_id + aux_layer_id_offset for layer_id in launcher_target_layer_ids
         ]
-        source_vllm_ids = _source_vllm_aux_layer_ids(source_runtime_config)
+        source_vllm_ids = _source_vllm_aux_layer_ids(source_config_for_ids)
         saved_layer_ids = (
             [int(layer_id) for layer_id in training_target_layer_ids]
             if training_target_layer_ids is not None
@@ -4463,10 +4475,16 @@ def _rewrite_standalone_block_runtime_config(
                     )
                 )
             )
+            training_config_for_ids = (
+                flatten_released_config(training_config)
+                if isinstance(training_config, dict)
+                else training_config
+            )
             resolved_saved = resolve_checkpoint_layer_ids(
-                training_config,
+                training_config_for_ids,
                 num_hidden_layers=depth,
                 child_keys=child_keys,
+                variant=variant,
             )
             legacy_saved_ids = (
                 depth is None
@@ -4651,6 +4669,18 @@ def _rewrite_standalone_block_runtime_config(
         if "norm_topk_prob" in variant_config:
             variant_config["norm_topk_prob"] = norm_topk_prob
         _sync_dsv4_runtime_rope_config(runtime_config, variant_config, training_config)
+        if variant == "v41":
+            # Match the vLLM registry identity used by
+            # ``convert_checkpoint.py`` for DeepSeek-V4.1 draft checkpoints.
+            runtime_config["model_type"] = "deepseek_v41"
+            runtime_config["architectures"] = ["DSparkV41DraftModel"]
+            draft_depth = training_config.get("num_hidden_layers")
+            if (
+                isinstance(draft_depth, int)
+                and not isinstance(draft_depth, bool)
+                and draft_depth > 0
+            ):
+                runtime_config["num_nextn_predict_layers"] = draft_depth
 
     if training_decoder_layer_ids is not None:
         # Training and runtime configs use zero-based decoder-layer indices.

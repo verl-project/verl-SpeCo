@@ -59,6 +59,7 @@ from verl_speco.producer.target_config import (
     resolve_strict_local_num_hidden_layers,
 )
 from verl_speco.standalone_layer_ids import (
+    canonical_dsv4_variant,
     drafter_variant_from_config,
     flatten_released_config,
     normalize_standalone_layer_ids,
@@ -434,7 +435,14 @@ def _checkpoint_target_layer_ids(
     config = _local_drafter_config(training_args)
     if not config:
         return None
-    resolved = resolve_checkpoint_layer_ids(config, num_hidden_layers=num_hidden_layers)
+    resolved = resolve_checkpoint_layer_ids(
+        config,
+        num_hidden_layers=num_hidden_layers,
+        variant=(
+            _resolve_drafter_variant(training_args)
+            or drafter_variant_from_config(config)
+        ),
+    )
     return None if resolved is None else resolved.decoder_ids
 
 
@@ -569,8 +577,16 @@ def _resolve_drafter_variant(training_args: Sequence[str]) -> str | None:
     omitted.
     """
     override = _find_override(training_args, _DRAFTER_VARIANT_KEY)
-    if override is not None and str(override).strip().lower() != "auto":
-        return str(override)
+    override_value = _strip_quotes(override) if override is not None else None
+    if override_value is not None and str(override_value).strip().lower() != "auto":
+        token = str(override_value).strip()
+        canonical = canonical_dsv4_variant(token)
+        if canonical is None:
+            raise ValueError(
+                f"Unsupported dsv4_dspark_variant={override_value!r}; "
+                "expected 'auto', 'v4', or 'v41'."
+            )
+        return canonical
     for key in (_DRAFTER_PATH_KEY, _MODEL_PATH_KEY):
         path = _strip_quotes(_find_override(training_args, key) or "")
         if not path:
@@ -588,7 +604,7 @@ def _resolve_drafter_variant(training_args: Sequence[str]) -> str | None:
         detected = drafter_variant_from_config(flatten_released_config(cfg))
         if detected is not None:
             return detected
-    return override
+    return override_value
 
 
 def _parse_vllm_endpoints(env: Mapping[str, str]) -> tuple[str, ...]:
@@ -1974,6 +1990,11 @@ def build_pipeline_commands(
         f"{_RESUME_TRAINER_STATE_KEY}={str(resume_enabled).lower()}",
         *tq_overrides,
     ]
+    if resolved_variant is not None:
+        # Keep the Consumer/trainer variant identical to the Producer; in
+        # particular random-init auto runs must not resolve v41 on one side and
+        # v4 on the other.
+        consumer_internal.append(f"{_DRAFTER_VARIANT_KEY}={resolved_variant}")
     runtime_backend = _strip_quotes(
         _find_override(training_args, _RUNTIME_BACKEND_KEY) or "ray"
     )

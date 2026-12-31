@@ -21,6 +21,8 @@ from dataclasses import dataclass, field
 
 import torch
 
+from verl_speco.standalone_layer_ids import canonical_dsv4_variant
+
 logger = logging.getLogger(__name__)
 
 _HC_SITE = {"hc_attn": "attn_hc", "hc_ffn": "ffn_hc"}
@@ -137,8 +139,7 @@ class ReleasedDraftLoadResult:
 def map_released_key(
     key: str, n_draft_layers: int = 3, variant: str = "v4"
 ) -> str | None:
-    variant = str(variant or "v4").lower()
-    is_v41 = variant == "v41"
+    is_v41 = canonical_dsv4_variant(variant) == "v41"
     if key.endswith(".scale"):
         return None
     if key.endswith("_offset"):
@@ -474,7 +475,7 @@ def load_released_draft(
         with open(config_path) as f:
             cfg = json.load(f)
         quant_cfg = cfg.get("quantization_config") or {}
-        if variant is None:
+        if variant is None or str(variant).strip().lower() == "auto":
             # Flatten exactly like the config path
             # (``DSV4DSparkConfig.from_dsv4_dspark_dict``): DeepSeek-V4.1
             # packages may nest ``model_type`` (and the draft fields) under
@@ -491,6 +492,8 @@ def load_released_draft(
         # No config.json (or no recognizable model_type): keep the historical
         # V4 default so existing plain-DSV4 packages keep loading unchanged.
         variant = "v4"
+    else:
+        variant = canonical_dsv4_variant(variant) or "v4"
 
     block_size = tuple(quant_cfg.get("weight_block_size", [128, 128]))
 

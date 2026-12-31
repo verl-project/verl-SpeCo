@@ -132,6 +132,7 @@ def _normalize_checkpoint_layer_ids(
     field: str,
     output_indexed: bool,
     num_hidden_layers: int | None,
+    variant: str | None = None,
 ) -> ResolvedCheckpointLayerIds:
     if not isinstance(value, (list, tuple)):
         raise ValueError(f"checkpoint {field} must be a list of integers")
@@ -153,8 +154,12 @@ def _normalize_checkpoint_layer_ids(
     else:
         decoder_ids = raw_ids
         legacy_migrated = False
+        # DeepSeek-V4.1 treats decoder-indexed target IDs verbatim (no +1
+        # offset), so the historical output-index migration must not shift
+        # valid V4.1 selections such as [38, 39, 40] on a 40-layer target.
         if (
-            num_hidden_layers is not None
+            canonical_dsv4_variant(variant) != "v41"
+            and num_hidden_layers is not None
             and all(1 <= layer_id <= num_hidden_layers for layer_id in raw_ids)
             and any(layer_id == num_hidden_layers for layer_id in raw_ids)
         ):
@@ -174,6 +179,7 @@ def resolve_checkpoint_layer_ids(
     *,
     num_hidden_layers: int | None = None,
     child_keys: Sequence[str] = _CHECKPOINT_CHILD_KEYS,
+    variant: str | None = None,
 ) -> ResolvedCheckpointLayerIds | None:
     """Resolve checkpoint config layer IDs to zero-based decoder-layer IDs.
 
@@ -182,6 +188,8 @@ def resolve_checkpoint_layer_ids(
     decoder-indexed fields (``target_layer_ids`` /
     ``dspark_target_layer_ids``) are kept as-is except for the legacy
     output-index representation whose last value equals the target depth.
+    For DeepSeek-V4.1 (``variant="v41"``) decoder-indexed values are always
+    kept verbatim because that variant uses no aux-ID offset.
     """
 
     if not isinstance(config, Mapping):
@@ -202,6 +210,7 @@ def resolve_checkpoint_layer_ids(
                         field=f"{prefix}{key}",
                         output_indexed=True,
                         num_hidden_layers=num_hidden_layers,
+                        variant=variant,
                     )
                 )
         for key in _CHECKPOINT_DECODER_LAYER_KEYS:
@@ -213,6 +222,7 @@ def resolve_checkpoint_layer_ids(
                         field=f"{prefix}{key}",
                         output_indexed=False,
                         num_hidden_layers=num_hidden_layers,
+                        variant=variant,
                     )
                 )
     if not resolved_entries:

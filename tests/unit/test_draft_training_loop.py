@@ -1570,6 +1570,32 @@ def test_standalone_layer_migration_accepts_consistent_source_config(tmp_path) -
     )
 
 
+def test_standalone_layer_migration_accepts_nested_v41_ids_at_target_depth(
+    tmp_path,
+) -> None:
+    source = _write_drafter_config(
+        tmp_path / "v41",
+        {
+            "text_config": {
+                "model_type": "deepseek_v41",
+                "dspark_target_layer_ids": [38, 39, 40],
+            }
+        },
+    )
+    target = _write_drafter_config(
+        tmp_path / "target", {"text_config": {"num_hidden_layers": 40}}
+    )
+    _assert_standalone_layer_migration(
+        _migration_trainer(
+            "dsv4_dspark",
+            source,
+            [38, 39, 40],
+            target_model_path=target,
+        ),
+        "dsv4_dspark",
+    )
+
+
 def test_standalone_layer_migration_rejects_mismatched_vllm_ids(tmp_path) -> None:
     source = _write_drafter_config(
         tmp_path / "flipped", {"eagle_aux_hidden_state_layer_ids": [1, 9, 17]}

@@ -71,8 +71,11 @@ def run_delayed_backbone(
     testable directly instead of only through a hand-copied transcription.
     ``DSV4DSparkDraftModel._run_backbone_v41`` is a thin wrapper over this.
     """
+    layer_list = list(layers)
+    if not layer_list:
+        raise ValueError("run_delayed_backbone requires at least one layer")
     x_prev = post = comb = pre = None
-    for layer in layers:
+    for layer in layer_list:
         x_prev, streams, post, comb, pre = layer(
             x_prev,
             streams,
@@ -86,6 +89,8 @@ def run_delayed_backbone(
             checkpointing,
         )
     # Place the last FFN output, then collapse with the last FFN pre-mix.
+    assert x_prev is not None
+    assert post is not None and comb is not None and pre is not None
     streams = place(x_prev, streams, post, comb)
     return hc_collapse(streams, pre)
 
@@ -120,10 +125,9 @@ class MhcDelayedDecoderBlock(nn.Module):
         attn_bias: torch.Tensor | None = None,
         use_checkpoint: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        first = x_prev is None
-
         # --- attention sublayer -------------------------------------------------
-        if not first:
+        if x_prev is not None:
+            assert post is not None and comb is not None
             streams = place(x_prev, streams, post, comb)
         post, comb, li, pre = mhc_pre_delayed(self.attn_hc, streams, pre)
         attn_in = self.attn_norm(li)

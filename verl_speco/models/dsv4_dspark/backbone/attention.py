@@ -24,6 +24,61 @@ from .rotary import apply_rotary_emb
 _SINK_OP = "sink_block_attention"
 
 
+class _SinkBlockAttentionAutograd(torch.autograd.Function):
+    """FP32 sink-block attention with autocast-safe forward and backward."""
+
+    @staticmethod
+    def forward(ctx, q, k, v, sink, scale, attn_bias):
+        q_f = q.float()
+        k_f = k.float()
+        v_f = v.float()
+        sink_f = sink.float()
+        ctx.q_dtype = q.dtype
+        ctx.k_dtype = k.dtype
+        ctx.v_dtype = v.dtype
+        ctx.sink_dtype = sink.dtype
+        ctx.bias_dtype = attn_bias.dtype if attn_bias is not None else None
+        ctx.scale = float(scale)
+        with torch.autocast(device_type=q.device.type, enabled=False):
+            s = torch.einsum("nqhd,nkd->nqhk", q_f, k_f) * scale
+            if attn_bias is not None:
+                s = s + attn_bias.float().unsqueeze(2)
+            sink_h = sink_f.reshape(1, 1, -1, 1)
+            row_max = torch.maximum(s.max(dim=-1, keepdim=True).values, sink_h)
+            e = torch.exp(s - row_max)
+            sink_e = torch.exp(sink_h - row_max)
+            denom = e.sum(dim=-1, keepdim=True) + sink_e
+            p = e / denom
+            p_sink = sink_e / denom
+            out = torch.einsum("nqhk,nkd->nqhd", p, v_f).to(q.dtype)
+        ctx.save_for_backward(q_f, k_f, v_f, p, p_sink)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        q_f, k_f, v_f, p, p_sink = ctx.saved_tensors
+        grad_q = grad_k = grad_v = grad_sink = grad_bias = None
+        with torch.autocast(device_type=grad_output.device.type, enabled=False):
+            grad_out = grad_output.float()
+            grad_p = torch.einsum("nqhd,nkd->nqhk", grad_out, v_f)
+            dot = (grad_p * p).sum(dim=-1, keepdim=True)
+            grad_s = (grad_p - dot) * p
+            gscale = grad_s * ctx.scale
+            if ctx.needs_input_grad[0]:
+                grad_q = torch.einsum("nqhk,nkd->nqhd", gscale, k_f).to(ctx.q_dtype)
+            if ctx.needs_input_grad[1]:
+                grad_k = torch.einsum("nqhk,nqhd->nkd", gscale, q_f).to(ctx.k_dtype)
+            if ctx.needs_input_grad[2]:
+                grad_v = torch.einsum("nqhk,nqhd->nkd", p, grad_out).to(ctx.v_dtype)
+            if ctx.needs_input_grad[3]:
+                grad_sink = (
+                    (-dot * p_sink).squeeze(-1).sum(dim=(0, 1)).to(ctx.sink_dtype)
+                )
+            if ctx.needs_input_grad[5] and ctx.bias_dtype is not None:
+                grad_bias = grad_s.sum(dim=2).to(ctx.bias_dtype)
+        return grad_q, grad_k, grad_v, grad_sink, None, grad_bias
+
+
 @torch_kernel(_SINK_OP)
 def _sink_block_attention_torch(
     q: torch.Tensor,
@@ -44,15 +99,7 @@ def _sink_block_attention_torch(
             "shared-KV sink attention expects k/v [N, Sk, D] (single head); "
             f"got {tuple(k.shape)}"
         )
-    s = torch.einsum("nqhd,nkd->nqhk", q.float(), k.float()) * scale
-    if attn_bias is not None:
-        s = s + attn_bias.float().unsqueeze(2)
-    sink_h = sink.float().reshape(1, 1, -1, 1)
-    row_max = torch.maximum(s.max(dim=-1, keepdim=True).values, sink_h)
-    e = torch.exp(s - row_max)
-    denom = e.sum(dim=-1, keepdim=True) + torch.exp(sink_h - row_max)
-    p = e / denom
-    return torch.einsum("nqhk,nkd->nqhd", p, v.float()).to(q.dtype)
+    return _SinkBlockAttentionAutograd.apply(q, k, v, sink, float(scale), attn_bias)
 
 
 def sink_block_attention(

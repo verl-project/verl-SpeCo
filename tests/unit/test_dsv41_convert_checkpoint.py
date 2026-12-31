@@ -140,3 +140,60 @@ def test_main_writes_variant_aware_aux_layer_ids(tmp_path, monkeypatch):
             assert exported["architectures"] == ["DSparkV41DraftModel"]
             assert exported["model_type"] == "deepseek_v41"
             assert exported["num_nextn_predict_layers"] == 1
+
+
+def test_map_key_accepts_variant_aliases():
+    assert _map_key("markov_head.markov_w1.weight", 3, "deepseek_v41") == [
+        "mtp.2.markov_head.embed.weight"
+    ]
+    assert _map_key("hc_head.hc_fn", 3, "v4.1") is None
+
+
+def test_main_auto_detects_nested_v41_config(tmp_path, monkeypatch):
+    import sys
+
+    safetensors = pytest.importorskip("safetensors.torch")
+    torch = pytest.importorskip("torch")
+
+    from verl_speco.tools import convert_checkpoint
+
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    safetensors.save_file(
+        {
+            "layers.0.ffn.router.weight": torch.zeros(4, 2),
+            "markov_head.markov_w1.weight": torch.zeros(8, 16),
+            "hc_head.hc_fn": torch.zeros(2, 8),
+        },
+        str(in_dir / "model.safetensors"),
+    )
+    (in_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "text_config": {
+                    "model_type": "deepseek_v41_text",
+                    "dspark_target_layer_ids": [37, 38, 39],
+                    "dspark_n_routed_experts": 128,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["convert_checkpoint", "--in", str(in_dir), "--out", str(out_dir)],
+    )
+
+    convert_checkpoint.main()
+
+    converted = safetensors.load_file(str(out_dir / "model.safetensors"))
+    assert "mtp.0.hc_head_fn" not in converted
+    assert "mtp.0.markov_head.embed.weight" in converted
+    assert "mtp.0.markov_head.markov_w1.weight" not in converted
+    exported = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+    assert exported["model_type"] == "deepseek_v41"
+    assert exported["architectures"] == ["DSparkV41DraftModel"]
+    assert exported["eagle_aux_hidden_state_layer_ids"] == [37, 38, 39]
+    assert exported["num_nextn_predict_layers"] == 1

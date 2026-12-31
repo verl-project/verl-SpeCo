@@ -440,6 +440,43 @@ def test_delayed_backbone_matches_reference_chain(n_layers) -> None:
     assert grads and all(g is not None and torch.isfinite(g).all() for g in grads)
 
 
+def test_mhc_pre_delayed_bf16_autocast_matches_fp32_forward_backward() -> None:
+    """AMP autocast must not downcast the mHC pre projection/mixing math."""
+    module, cfg = _random_hc(hc_mult=4)
+    torch.manual_seed(24)
+    streams = torch.randn(2, 3, cfg.hc_mult, cfg.hidden_size, requires_grad=True)
+    pre_mix = torch.rand(2, 3, cfg.hc_mult, requires_grad=True) + 0.5
+    params = (streams, pre_mix, module.fn, module.base, module.scale)
+
+    def loss(outputs):
+        post, comb, layer_input, pre = outputs
+        return (
+            post.square().sum()
+            + comb.square().sum()
+            + layer_input.float().square().sum()
+            + pre.square().sum()
+        )
+
+    with torch.autocast(device_type="cpu", enabled=False):
+        ref_outputs = mhc_pre_delayed(module, streams, pre_mix)
+        ref_loss = loss(ref_outputs)
+    ref_grads = torch.autograd.grad(ref_loss, params)
+
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        got_outputs = mhc_pre_delayed(module, streams, pre_mix)
+        got_loss = loss(got_outputs)
+        got_grads = torch.autograd.grad(got_loss, params)
+
+    for actual, expected in zip(got_outputs, ref_outputs):
+        torch.testing.assert_close(
+            actual.float(), expected.float(), atol=1e-5, rtol=1e-5
+        )
+    for actual, expected in zip(got_grads, ref_grads):
+        torch.testing.assert_close(
+            actual.float(), expected.float(), atol=1e-5, rtol=1e-5
+        )
+
+
 def test_delayed_wiring_is_not_undelayed() -> None:
     """Negative control: collapsing a block input with its OWN freshly produced
     pre-mix (the undelayed V4 behaviour) must give a different result, so the

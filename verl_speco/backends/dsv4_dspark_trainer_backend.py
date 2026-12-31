@@ -50,6 +50,35 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
 
+def _training_variant(training_cfg) -> str | None:
+    """Resolve/validate an explicit DSV4 variant from trainer config."""
+
+    raw = training_cfg.get("dsv4_dspark_variant")
+    if raw is None:
+        return None
+    token = str(raw).strip().lower()
+    if not token or token == "auto":
+        return None
+    canonical = canonical_dsv4_variant(token)
+    if canonical is None:
+        raise ValueError(
+            f"Unsupported dsv4_dspark_variant={raw!r}; expected 'auto', 'v4', or 'v41'."
+        )
+    return canonical
+
+
+def _target_variant(target_hf_config) -> str | None:
+    """Infer the DSV4 variant from a target HF config (including text_config)."""
+
+    canonical = canonical_dsv4_variant(getattr(target_hf_config, "model_type", None))
+    if canonical is not None:
+        return canonical
+    text_config = getattr(target_hf_config, "text_config", None)
+    if text_config is not None and text_config is not target_hf_config:
+        return canonical_dsv4_variant(getattr(text_config, "model_type", None))
+    return None
+
+
 _DRAFT_MODEL_KEY_PREFIXES = (
     "_orig_mod.draft_model.",
     "module.draft_model.",
@@ -508,8 +537,13 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             if isinstance(source_cfg, dict)
             else source_cfg
         )
+        resolved_variant = canonical_dsv4_variant(
+            getattr(drafter_config, "dsv4_dspark_variant", None)
+        ) or drafter_variant_from_config(flattened_source_cfg)
         resolved_source_layer_ids = resolve_checkpoint_layer_ids(
-            flattened_source_cfg, num_hidden_layers=target_depth
+            flattened_source_cfg,
+            num_hidden_layers=target_depth,
+            variant=resolved_variant,
         )
         checkpoint_layer_ids: list[int] | None = None
         nested_checkpoint_key: str | None = None
@@ -690,9 +724,12 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
         training_cfg = self.config.rollout.drafter.training
         target_text_config = getattr(target_hf_config, "text_config", target_hf_config)
         # Architecture variant for the random-init (no checkpoint config) path.
-        # ``auto``/unknown defaults to ``v4`` so existing DeepSeek-V4-Flash runs
-        # are unchanged; DeepSeek-V4.1 requires an explicit ``dsv4_dspark_variant``.
-        variant = drafter_variant_from_config(training_cfg) or "v4"
+        # An explicit training override wins; otherwise infer from the target
+        # config model_type so the fallback agrees with the launcher's
+        # auto-detection. Unknown/undeclared targets keep the V4 default.
+        variant = (
+            _training_variant(training_cfg) or _target_variant(target_hf_config) or "v4"
+        )
         is_v41 = variant == "v41"
         bb = {
             "q_lora_rank": 1280 if is_v41 else 1024,
@@ -986,9 +1023,7 @@ class DSV4DSparkTrainerBackend(DSparkTrainerBackend):
             # override. An explicit override that disagrees with the loaded
             # checkpoint would train v4 math on v41 features (or vice versa)
             # silently — fail closed. "auto"/unset defers to the checkpoint.
-            explicit_variant = canonical_dsv4_variant(
-                training_cfg.get("dsv4_dspark_variant")
-            )
+            explicit_variant = _training_variant(training_cfg)
             checkpoint_variant = canonical_dsv4_variant(
                 getattr(drafter_config, "dsv4_dspark_variant", None)
             )
