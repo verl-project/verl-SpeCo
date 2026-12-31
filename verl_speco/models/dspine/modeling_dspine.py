@@ -117,6 +117,9 @@ class DSpineCodeBridge(nn.Module):
 
 class DSpineDraftModel(DFlashDraftModel):
     config_class: type[DSpineConfig] = DSpineConfig
+    # DSpine overrides ``forward`` with block-causal draft layers and its own
+    # attention mask contract, so it does not accept ``split_attention_spec``.
+    _supports_dflash_split_attention = False
 
     def __init__(self, config: DSpineConfig):
         super().__init__(config)
@@ -143,7 +146,7 @@ class DSpineDraftModel(DFlashDraftModel):
         )
         return self.norm(updated)
 
-    def forward(
+    def forward(  # type: ignore[override]  # Block-causal DSpine forward omits split_attention_spec.
         self,
         draft_input_ids: Tensor | None,
         context_feature: Tensor,

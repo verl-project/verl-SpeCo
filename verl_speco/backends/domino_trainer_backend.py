@@ -52,7 +52,6 @@ from verl_speco.backends.dflash_trainer_backend import (
     DFlashTrainingModel,
     _block_acceptance_counts,
     _resolve_sliding_windows,
-    build_dflash_attention_masks,
     _document_boundary_validity,
 )
 from verl_speco.backends.lr_scheduler import _RESUME_OPTIMIZER_STEPS_KEY
@@ -264,14 +263,15 @@ class DominoTrainingModel(DFlashTrainingModel):
         context_position_ids, draft_position_ids = self._create_position_ids(
             anchor_positions, seq_len
         )
-        block_mask, dense_attention_mask = build_dflash_attention_masks(
-            anchor_positions=anchor_positions,
-            block_keep_mask=block_keep_mask,
-            ctx_len=seq_len,
-            block_size=self.block_size,
-            device=device,
-            windows=_resolve_sliding_windows(self.draft_model.config),
-            document_ids=document_ids,
+        block_mask, dense_attention_mask, extra_model_kwargs = (
+            self._build_draft_attention_inputs(
+                anchor_positions=anchor_positions,
+                block_keep_mask=block_keep_mask,
+                ctx_len=seq_len,
+                device=device,
+                windows=_resolve_sliding_windows(self.draft_model.config),
+                document_ids=document_ids,
+            )
         )
 
         draft_hidden = self.draft_model(
@@ -282,6 +282,7 @@ class DominoTrainingModel(DFlashTrainingModel):
             block_mask=block_mask,
             dense_attention_mask=dense_attention_mask,
             noise_embedding=noise_embedding,
+            **extra_model_kwargs,
         ).view(bsz, n_blocks, self.block_size, -1)
 
         target_ids, prev_token_ids, eval_mask, _ = self._build_label_tensors(

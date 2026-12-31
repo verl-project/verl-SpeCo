@@ -22,6 +22,13 @@ from .modeling_dflash import (
     build_target_layer_ids,
     validate_target_layer_ids,
 )
+from .npu_attention import (
+    DFlashSplitAttentionSpec,
+    build_dflash_split_attention_spec,
+    build_dflash_split_attention_specs,
+    dflash_split_attention,
+    should_use_dflash_split_attention,
+)
 
 __all__ = [
     "DFlashConfig",
@@ -31,7 +38,12 @@ __all__ = [
     "DFlashMLP",
     "DFlashRMSNorm",
     "DFlashRotaryEmbedding",
+    "DFlashSplitAttentionSpec",
+    "build_dflash_split_attention_spec",
+    "build_dflash_split_attention_specs",
     "build_target_layer_ids",
-    "validate_target_layer_ids",
+    "dflash_split_attention",
     "resolve_rope_theta",
+    "should_use_dflash_split_attention",
+    "validate_target_layer_ids",
 ]
