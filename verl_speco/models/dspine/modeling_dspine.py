@@ -152,6 +152,7 @@ class DSpineDraftModel(DFlashDraftModel):
         block_mask=None,
         dense_attention_mask=None,
         noise_embedding: Tensor | None = None,
+        cp_layout=None,
         *,
         context_valid: Tensor | None = None,
         block_token_ids: Tensor | None = None,
@@ -169,6 +170,8 @@ class DSpineDraftModel(DFlashDraftModel):
         Exact IDs can be supplied during training. Without replacement, only
         each block's anchor ID enters the learned bridge.
         """
+        if cp_layout is not None:
+            raise NotImplementedError("DSpine does not support context parallelism")
         batch, slots = draft_position_ids.shape
         size = self.config.block_size
         if slots == 0 or slots % size:

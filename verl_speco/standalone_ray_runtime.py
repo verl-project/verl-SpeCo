@@ -2121,6 +2121,14 @@ class StandaloneRayTrainer:
         self.epoch_pipeline = configure_epoch_pipeline(
             self.producer_config, self.consumer_config, commands.consumer_overrides
         )
+        if (
+            self.epoch_pipeline is not None
+            and "context_parallel" in self.epoch_pipeline.recipe
+            and self.epoch_pipeline.recipe["context_parallel"]["method"] != "ulysses"
+        ):
+            raise NotImplementedError(
+                "Split-KV context parallel attention is not implemented yet"
+            )
         self.worker_group_factory = worker_group_factory
         self.queue_factory = queue_factory
         self.feature_store_factory = feature_store_factory

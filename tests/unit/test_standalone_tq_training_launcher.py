@@ -418,6 +418,7 @@ def test_confidence_only_expected_layout_matches_producer(l1_prefix, confidence_
     "algorithm,lk_key,extra",
     [
         ("DFLASH", "dflash_lk_loss_alpha", []),
+        ("DFLASH2", "dflash_lk_loss_alpha", []),
         (
             "DSPARK",
             "dspark_lk_loss_alpha",
@@ -449,6 +450,13 @@ def test_lk_loss_forwarded_to_producer_and_consumer_layout(
         item.endswith("expected_feature.hidden_states_layout=dflash_aux_plus_last")
         for item in commands.consumer_overrides
     )
+    if algorithm == "DFLASH2":
+        capture = json.loads(commands.vllm[commands.vllm.index("--speculative-config") + 1])
+        layers = capture["draft_model_config"]["hf_config"]["eagle_aux_hidden_state_layer_ids"]
+        assert layers == _vllm_capture_layer_ids(
+            resolve_pipeline_config(args, environ={}).vllm_aux_hidden_state_layer_ids,
+            _target_final_layer_id("Qwen/Qwen3-8B", (1, 9, 17, 25, 33)),
+        )
 
 
 @pytest.mark.parametrize("key", ["dflash_lk_loss_alpha", "dspark_lk_loss_alpha"])

@@ -85,6 +85,7 @@ def test_persistent_lease_checkpoint_provider_is_bound_after_trainer_constructio
         pass
     class Trainer:
         def __init__(self, **kwargs):
+            self.backend = kwargs["backend"]
             assert kwargs["rebuild_lr_scheduler_on_resume"] is True
             self.constructed = True
         def __setattr__(self, name, value):

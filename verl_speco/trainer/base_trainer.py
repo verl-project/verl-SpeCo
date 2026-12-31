@@ -734,6 +734,7 @@ if TYPE_CHECKING:
 
 
 class DrafterBaseTrainer:
+    context_parallel_group: Any
     combine_standalone_metrics: bool = False
     _standalone_lease_snapshot_provider: Callable[[], dict[str, Any]]
     _standalone_resume_format: str
@@ -6769,7 +6770,7 @@ class DrafterBaseTrainer:
         )
         block_distribution_loss_enabled = (
             self.backend.model_type
-            in {"dspark", "dsv4_dspark", "dflash", "lilicorr", "dspine"}
+            in {"dspark", "dsv4_dspark", "dflash", "dflash2", "lilicorr", "dspine"}
             and resolve_drafter_hidden_states_layout(
                 self.backend.model_type.upper(), self.config.rollout.drafter.training
             )
@@ -8630,7 +8631,8 @@ class DrafterBaseTrainer:
             for key in ("last_hidden_states", "target_last_hidden_states"):
                 if key in result:
                     targets[key] = result.pop(key)
-        result = self._sanitize_training_batch(result)
+        if "context_indices" not in result:
+            result = self._sanitize_training_batch(result)
         if self.backend.model_type == "eagle3":
             result["eagle3_hidden_states_sanitized"] = True
         result.update(targets)
@@ -9196,7 +9198,15 @@ class DrafterBaseTrainer:
             global_ploss.detach().float().item()
         )
 
-        denom = global_tokens.clamp(min=1e-6 if history else 1.0)
+        cp_training = getattr(self, "context_parallel_group", None) is not None
+        if cp_training and not history:
+            # CP numerators already account for each loss's clamped global
+            # denominator. Preserve a positive CE mass even below 1e-6 here.
+            denom = torch.where(
+                global_tokens > 0, global_tokens, torch.ones_like(global_tokens)
+            )
+        else:
+            denom = global_tokens.clamp(min=1e-6 if history else 1.0)
         vloss = global_vloss / denom
         ploss = global_ploss / denom
 
@@ -9295,7 +9305,7 @@ class DrafterBaseTrainer:
         if accumulation_steps > 1:
             accumulation_denom = float(
                 self._current_accumulation_valid_tokens
-                if history
+                if history or cp_training
                 else max(self._current_accumulation_valid_tokens, 1)
             )
             for parameter in self.model.parameters():
