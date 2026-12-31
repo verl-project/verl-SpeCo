@@ -322,6 +322,121 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
             "rejected": [] if synced else [sync_result],
         }
 
+    @staticmethod
+    def _summarize_drafter_training_results(
+        training_results: Any,
+        expected_worker_ids: Any,
+    ) -> dict[str, Any]:
+        """Aggregate one SFT drafter-training result across expected workers.
+
+        A call succeeds only when every expected worker returned a valid result
+        with ``trained=True``, the same positive number of successful steps, and
+        no errors. Valid results from workers outside ``expected_worker_ids``
+        (for example, disabled or non-training workers) are ignored. Malformed or
+        duplicate results fail the call because they cannot be safely attributed
+        to an expected worker.
+        """
+        if isinstance(training_results, (list, tuple)):
+            raw_results = list(training_results)
+        elif training_results is None:
+            raw_results = []
+        else:
+            raw_results = [training_results]
+
+        expected = {str(worker_id) for worker_id in expected_worker_ids}
+        by_worker: dict[str, dict[str, Any]] = {}
+        invalid_result_count = 0
+        for result in raw_results:
+            if not isinstance(result, dict):
+                invalid_result_count += 1
+                continue
+            worker_id = result.get("worker_id")
+            if worker_id is None or str(worker_id) == "":
+                invalid_result_count += 1
+                continue
+            worker_key = str(worker_id)
+            if worker_key in by_worker:
+                invalid_result_count += 1
+                continue
+            by_worker[worker_key] = result
+
+        missing_worker_ids = sorted(expected - set(by_worker))
+        failed_worker_ids: list[str] = []
+        worker_failures: list[dict[str, Any]] = []
+        steps_by_worker: dict[str, int] = {}
+        for worker_id in sorted(expected & set(by_worker)):
+            result = by_worker[worker_id]
+            try:
+                successful_steps = int(result.get("successful_steps", 0) or 0)
+            except (TypeError, ValueError):
+                successful_steps = 0
+            steps_by_worker[worker_id] = successful_steps
+            errors = result.get("errors") or []
+            if (
+                result.get("trained") is not True
+                or successful_steps <= 0
+                or bool(errors)
+            ):
+                failed_worker_ids.append(worker_id)
+                worker_failures.append(
+                    {
+                        "worker_id": worker_id,
+                        "reason": result.get("reason"),
+                        "successful_steps": successful_steps,
+                        "errors": errors,
+                    }
+                )
+
+        trained = (
+            bool(expected)
+            and not missing_worker_ids
+            and not failed_worker_ids
+            and invalid_result_count == 0
+            and len(set(steps_by_worker.values())) == 1
+        )
+        successful_steps_min = min(steps_by_worker.values()) if steps_by_worker else 0
+        successful_steps_max = max(steps_by_worker.values()) if steps_by_worker else 0
+        successful_steps_consistent = (
+            bool(expected) and len(set(steps_by_worker.values())) == 1
+        )
+        if trained:
+            successful_steps = successful_steps_min
+            reason = "trained"
+        else:
+            successful_steps = 0
+            reason_parts = []
+            if not expected:
+                reason_parts.append("no_expected_workers")
+            if missing_worker_ids:
+                reason_parts.append("missing_worker_results")
+            if failed_worker_ids:
+                reason_parts.append("worker_training_failed")
+            if invalid_result_count:
+                reason_parts.append("invalid_worker_results")
+            if expected and not successful_steps_consistent:
+                reason_parts.append("successful_steps_inconsistent")
+            if not reason_parts:
+                reason_parts.append("worker_training_failed")
+            reason = ";".join(reason_parts)
+
+        return {
+            "trained": trained,
+            "successful_steps": successful_steps,
+            "reason": reason,
+            "expected_worker_ids": sorted(expected),
+            "successful_worker_ids": (
+                sorted(expected - set(failed_worker_ids)) if trained else []
+            ),
+            "missing_worker_ids": missing_worker_ids,
+            "failed_worker_ids": failed_worker_ids,
+            "worker_failures": worker_failures,
+            "invalid_result_count": invalid_result_count,
+            "successful_steps_consistent": successful_steps_consistent,
+            "successful_steps_min": successful_steps_min,
+            "successful_steps_max": successful_steps_max,
+            "worker_results": raw_results,
+        }
+
     def speco_sync_target_lm_head_weight(self, payload, global_step=None):
         """代理到 SpecoWorker group 的 sync_target_lm_head_weight。"""
         return self._require_speco_worker_group().sync_target_lm_head_weight(
@@ -539,16 +654,21 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
             logger.info(
                 "[speco_train_drafter] No workers with available training data, skipping"
             )
-            return [
-                {
-                    "trained": False,
-                    "triggered": False,
-                    "reason": "no_available_workers",
-                    "successful_steps": 0,
-                    "attempted_steps": 0,
-                    "elapsed_sec": 0.0,
-                }
-            ]
+            return {
+                "trained": False,
+                "successful_steps": 0,
+                "reason": "no_available_workers",
+                "expected_worker_ids": [],
+                "successful_worker_ids": [],
+                "missing_worker_ids": [],
+                "failed_worker_ids": [],
+                "worker_failures": [],
+                "invalid_result_count": 0,
+                "successful_steps_consistent": False,
+                "successful_steps_min": 0,
+                "successful_steps_max": 0,
+                "worker_results": [],
+            }
 
         # 3. 构建 worker_snapshots（每个 rank 的 incarnation/buffer_version/data_version）
         worker_snapshots = {}
@@ -631,16 +751,21 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
                 f"[speco_train_drafter] Preflight not ready, reasons={reasons}, "
                 f"skipping train_drafter. Results: {not_ready}"
             )
-            return [
-                {
-                    "trained": False,
-                    "triggered": False,
-                    "reason": f"preflight_failed:{reasons}",
-                    "successful_steps": 0,
-                    "attempted_steps": 0,
-                    "elapsed_sec": 0.0,
-                }
-            ]
+            return {
+                "trained": False,
+                "successful_steps": 0,
+                "reason": f"preflight_failed:{reasons}",
+                "expected_worker_ids": sorted(worker_snapshots),
+                "successful_worker_ids": [],
+                "missing_worker_ids": [],
+                "failed_worker_ids": [],
+                "worker_failures": [],
+                "invalid_result_count": 0,
+                "successful_steps_consistent": False,
+                "successful_steps_min": 0,
+                "successful_steps_max": 0,
+                "worker_results": [],
+            }
 
         logger.info(
             "[speco_train_drafter] All workers ready, calling train_drafter()..."
@@ -663,26 +788,66 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
 
             logger.info(f"[speco_train_drafter] ray.get() returned: {type(result)}")
 
-            if isinstance(result, dict):
-                for key, value in result.items():
-                    if isinstance(value, (int, float, str, bool)):
-                        logger.info(f"[speco_train_drafter] {key}: {value}")
-            elif isinstance(result, list) and len(result) > 0:
-                logger.info(f"[speco_train_drafter] List result length: {len(result)}")
-                if isinstance(result[0], dict):
-                    for key, value in result[0].items():
-                        if isinstance(value, (int, float, str, bool)):
-                            logger.info(
-                                f"[speco_train_drafter] result[0].{key}: {value}"
-                            )
-
-            return result
+            summary = SpecoRaySFTRayTrainer._summarize_drafter_training_results(
+                result, worker_snapshots.keys()
+            )
+            logger.info(
+                "[speco_train_drafter] Aggregated result: trained=%s "
+                "successful_steps=%s reason=%s",
+                summary["trained"],
+                summary["successful_steps"],
+                summary["reason"],
+            )
+            return summary
         except Exception as e:
             logger.error(f"[speco_train_drafter] ERROR: {e}")
             import traceback
 
             traceback.print_exc()
             raise
+
+    def _speco_run_drafter_training_step(self, global_step: int) -> bool:
+        """Run one SFT drafter-training step and report its validated outcome."""
+        import time
+
+        start_time = time.time()
+        train_result = self.speco_train_drafter()
+        elapsed = time.time() - start_time
+        if not isinstance(train_result, dict):
+            logger.error(
+                "[Drafter Training] Step %s: FAILED in %.2fs; invalid result type=%s",
+                global_step,
+                elapsed,
+                type(train_result).__name__,
+            )
+            return False
+        if train_result.get("trained") is True:
+            logger.info(
+                "[Drafter Training] Step %s: COMPLETED in %.2fs; "
+                "successful_steps=%s workers=%s",
+                global_step,
+                elapsed,
+                train_result.get("successful_steps"),
+                train_result.get("successful_worker_ids"),
+            )
+            return True
+        logger.error(
+            "[Drafter Training] Step %s: FAILED in %.2fs; reason=%s; "
+            "missing_workers=%s; failed_workers=%s; "
+            "invalid_results=%s; steps_min=%s; steps_max=%s; "
+            "steps_consistent=%s; worker_failures=%s",
+            global_step,
+            elapsed,
+            train_result.get("reason"),
+            train_result.get("missing_worker_ids"),
+            train_result.get("failed_worker_ids"),
+            train_result.get("invalid_result_count"),
+            train_result.get("successful_steps_min"),
+            train_result.get("successful_steps_max"),
+            train_result.get("successful_steps_consistent"),
+            train_result.get("worker_failures"),
+        )
+        return False
 
     def speco_activate_drafter_training_model(self):
         """激活 drafter 训练模型。
@@ -1594,6 +1759,7 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
         total_tokens = 0
         total_collected = 0
         total_drafter_train_steps = 0
+        total_drafter_train_failures = 0
 
         for epoch in range(start_epoch, self.config.trainer.total_epochs):
             self.train_sampler.set_epoch(epoch=epoch)
@@ -1925,23 +2091,10 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
                         f"[Drafter Training] Step {global_step}: STARTING (lm_head synced before train_batch)"
                     )
                     logger.info(f"{'=' * 60}")
-                    try:
-                        import time
-
-                        start_time = time.time()
-                        train_result = self.speco_train_drafter()
-                        elapsed = time.time() - start_time
+                    if self._speco_run_drafter_training_step(global_step):
                         total_drafter_train_steps += 1
-                        logger.info(
-                            f"[Drafter Training] Step {global_step}: COMPLETED in {elapsed:.2f}s, Result: {train_result}"
-                        )
-                    except Exception as e:
-                        logger.error(
-                            f"[Drafter Training] Step {global_step}: FAILED: {e}"
-                        )
-                        import traceback
-
-                        traceback.print_exc()
+                    else:
+                        total_drafter_train_failures += 1
 
                 metrics = tu.get(output, "metrics")
                 if should_train_drafter:
@@ -1959,6 +2112,7 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
                 # 添加 SPECO 相关指标
                 metrics["speco/collected_samples"] = total_collected
                 metrics["speco/drafter_train_steps"] = total_drafter_train_steps
+                metrics["speco/drafter_train_failures"] = total_drafter_train_failures
                 metrics["speco/drafter_should_train"] = int(should_train_drafter)
                 if hasattr(self, "_speco_last_sft_payload_mib"):
                     metrics["speco/payload_mib"] = self._speco_last_sft_payload_mib
@@ -2014,6 +2168,9 @@ class SpecoRaySFTRayTrainer(SFTTrainer):
                     logger.info(f"Total collected samples: {total_collected}")
                     logger.info(
                         f"Total drafter train steps: {total_drafter_train_steps}"
+                    )
+                    logger.info(
+                        f"Total drafter train failures: {total_drafter_train_failures}"
                     )
                     logger.info(f"Total time for train steps: {train_time:.2f}s")
                     logger.info(f"Final validation metrics: {last_valid_metric}")

@@ -541,7 +541,14 @@ def test_speco_train_drafter_no_backend_dspark_enforces_same_step(monkeypatch):
         return [{"ready": True, "reason": None}]
 
     def _capture_train(plan):
-        return [{"trained": True, "successful_steps": 1}]
+        return [
+            {
+                "worker_id": "0",
+                "trained": True,
+                "successful_steps": 1,
+                "errors": [],
+            }
+        ]
 
     # 不用 spec=，否则 config（实例属性）无法访问
     trainer = MagicMock()
@@ -581,7 +588,10 @@ def test_speco_train_drafter_no_backend_dspark_enforces_same_step(monkeypatch):
     # 调用真实方法
     result = SpecoRaySFTRayTrainer.speco_train_drafter(trainer)
 
-    assert result[0]["trained"] is True
+    assert result["trained"] is True
+    assert result["successful_steps"] == 1
+    assert result["successful_worker_ids"] == ["0"]
+    assert result["worker_results"][0]["trained"] is True
 
     plan = captured_plan["plan"]
     assert plan["min_sample_step"] == 5
@@ -630,14 +640,412 @@ def test_speco_train_drafter_no_backend_eagle3_does_not_enforce_same_step(monkey
         }
     ]
     wg.preflight_drafter_training.side_effect = _capture_preflight
-    wg.train_drafter.return_value = [{"trained": True, "successful_steps": 1}]
+    wg.train_drafter.return_value = [
+        {
+            "worker_id": "0",
+            "trained": True,
+            "successful_steps": 1,
+            "errors": [],
+        }
+    ]
     trainer._require_speco_worker_group.return_value = wg
     trainer._ray_get_if_needed.side_effect = lambda x: x
     trainer._speco_publish_during_sft.return_value = False
 
     result = SpecoRaySFTRayTrainer.speco_train_drafter(trainer)
-    assert result[0]["trained"] is True
+    assert result["trained"] is True
+    assert result["successful_worker_ids"] == ["0"]
 
     plan = captured_plan["plan"]
     assert plan["min_sample_step"] == 0
     assert plan["max_sample_step"] == 5
+
+
+def test_drafter_training_result_accepts_all_expected_workers():
+    from verl_speco.trainer.speco_sft_trainer import SpecoRaySFTRayTrainer
+
+    summary = SpecoRaySFTRayTrainer._summarize_drafter_training_results(
+        [
+            {
+                "worker_id": "0",
+                "trained": True,
+                "successful_steps": 2,
+                "errors": [],
+            },
+            {
+                "worker_id": "1",
+                "trained": True,
+                "successful_steps": 2,
+                "errors": [],
+            },
+            {
+                "worker_id": "2",
+                "trained": False,
+                "successful_steps": 0,
+                "reason": "disabled",
+                "errors": [],
+            },
+        ],
+        {"0", "1"},
+    )
+
+    assert summary["trained"] is True
+    assert summary["successful_steps"] == 2
+    assert summary["successful_worker_ids"] == ["0", "1"]
+    assert summary["expected_worker_ids"] == ["0", "1"]
+    assert summary["failed_worker_ids"] == []
+    assert summary["missing_worker_ids"] == []
+    assert summary["successful_steps_consistent"] is True
+    assert summary["successful_steps_min"] == 2
+    assert summary["successful_steps_max"] == 2
+
+
+@pytest.mark.parametrize(
+    ("training_results", "expected_worker_ids", "reason_part", "failed", "missing"),
+    [
+        (
+            [
+                {
+                    "worker_id": "0",
+                    "trained": False,
+                    "successful_steps": 0,
+                    "reason": "no_trainable_batch",
+                    "errors": [],
+                }
+            ],
+            {"0"},
+            "worker_training_failed",
+            ["0"],
+            [],
+        ),
+        (
+            [
+                {
+                    "worker_id": "0",
+                    "trained": True,
+                    "successful_steps": 1,
+                    "errors": [],
+                },
+                {
+                    "worker_id": "1",
+                    "trained": False,
+                    "successful_steps": 0,
+                    "reason": "worker_crashed",
+                    "errors": [{"type": "RuntimeError"}],
+                },
+            ],
+            {"0", "1"},
+            "worker_training_failed",
+            ["1"],
+            [],
+        ),
+        (
+            [
+                {
+                    "worker_id": "0",
+                    "trained": True,
+                    "successful_steps": 1,
+                    "errors": [],
+                }
+            ],
+            {"0", "1"},
+            "missing_worker_results",
+            [],
+            ["1"],
+        ),
+        (
+            [
+                {
+                    "worker_id": "0",
+                    "trained": True,
+                    "successful_steps": 1,
+                    "errors": [{"type": "RuntimeError"}],
+                }
+            ],
+            {"0"},
+            "worker_training_failed",
+            ["0"],
+            [],
+        ),
+        (
+            [{"trained": True, "successful_steps": 1}],
+            {"0"},
+            "invalid_worker_results",
+            [],
+            ["0"],
+        ),
+        (
+            [
+                {
+                    "worker_id": "0",
+                    "trained": True,
+                    "successful_steps": 1,
+                    "errors": [],
+                },
+                {
+                    "worker_id": "0",
+                    "trained": True,
+                    "successful_steps": 1,
+                    "errors": [],
+                },
+            ],
+            {"0"},
+            "invalid_worker_results",
+            [],
+            [],
+        ),
+        ([], {"0"}, "missing_worker_results", [], ["0"]),
+    ],
+)
+def test_drafter_training_result_rejects_incomplete_success(
+    training_results,
+    expected_worker_ids,
+    reason_part,
+    failed,
+    missing,
+):
+    from verl_speco.trainer.speco_sft_trainer import SpecoRaySFTRayTrainer
+
+    summary = SpecoRaySFTRayTrainer._summarize_drafter_training_results(
+        training_results,
+        expected_worker_ids,
+    )
+
+    assert summary["trained"] is False
+    assert summary["successful_steps"] == 0
+    assert summary["successful_worker_ids"] == []
+    assert reason_part in summary["reason"]
+    assert summary["failed_worker_ids"] == failed
+    assert summary["missing_worker_ids"] == missing
+
+
+def test_drafter_training_result_rejects_inconsistent_worker_steps():
+    from verl_speco.trainer.speco_sft_trainer import SpecoRaySFTRayTrainer
+
+    summary = SpecoRaySFTRayTrainer._summarize_drafter_training_results(
+        [
+            {
+                "worker_id": "0",
+                "trained": True,
+                "successful_steps": 2,
+                "errors": [],
+            },
+            {
+                "worker_id": "1",
+                "trained": True,
+                "successful_steps": 1,
+                "errors": [],
+            },
+        ],
+        {"0", "1"},
+    )
+
+    assert summary["trained"] is False
+    assert summary["successful_steps"] == 0
+    assert summary["successful_worker_ids"] == []
+    assert summary["failed_worker_ids"] == []
+    assert summary["missing_worker_ids"] == []
+    assert summary["successful_steps_consistent"] is False
+    assert summary["successful_steps_min"] == 1
+    assert summary["successful_steps_max"] == 2
+    assert "successful_steps_inconsistent" in summary["reason"]
+
+
+@pytest.mark.parametrize(
+    ("train_result", "expected"),
+    [
+        (
+            {
+                "trained": True,
+                "successful_steps": 2,
+                "successful_worker_ids": ["0", "1"],
+            },
+            True,
+        ),
+        (
+            {
+                "trained": False,
+                "reason": "worker_training_failed",
+                "missing_worker_ids": [],
+                "failed_worker_ids": ["1"],
+                "invalid_result_count": 0,
+                "successful_steps_min": 1,
+                "successful_steps_max": 2,
+                "successful_steps_consistent": False,
+                "worker_failures": [{"worker_id": "1"}],
+            },
+            False,
+        ),
+        (None, False),
+    ],
+)
+def test_sft_drafter_training_step_uses_validated_outcome(
+    train_result,
+    expected,
+):
+    from verl_speco.trainer.speco_sft_trainer import SpecoRaySFTRayTrainer
+
+    trainer = MagicMock()
+    trainer.speco_train_drafter.return_value = train_result
+
+    assert (
+        SpecoRaySFTRayTrainer._speco_run_drafter_training_step(trainer, 7) is expected
+    )
+
+
+def test_sft_drafter_training_step_propagates_exceptions():
+    from verl_speco.trainer.speco_sft_trainer import SpecoRaySFTRayTrainer
+
+    trainer = MagicMock()
+    trainer.speco_train_drafter.side_effect = RuntimeError("drafter worker failed")
+
+    with pytest.raises(RuntimeError, match="drafter worker failed"):
+        SpecoRaySFTRayTrainer._speco_run_drafter_training_step(trainer, 7)
+
+
+def _make_speco_drafter_trainer(
+    monkeypatch,
+    statuses,
+    *,
+    preflight_results=None,
+    train_results=None,
+    algorithm="dspark",
+):
+    import ray
+    from verl_speco.trainer.speco_sft_trainer import SpecoRaySFTRayTrainer
+
+    monkeypatch.setattr(ray, "get", lambda x: x)
+    trainer = MagicMock()
+    trainer.global_steps = 5
+    trainer.config.rollout.drafter.speculative_algorithm = algorithm
+    trainer.config.rollout.drafter.training = {
+        "sample_last_n_steps": 10,
+        "require_full_batch": False,
+        "step": 10,
+        "min_trainable_batches": 1,
+        "use_logits": False,
+        "allow_cross_step_hidden": False,
+    }
+
+    wg = MagicMock()
+    wg.get_drafter_training_data_status.return_value = statuses
+    if preflight_results is None:
+        wg.preflight_drafter_training.return_value = [
+            {"ready": True, "reason": None} for _ in statuses
+        ]
+    else:
+        wg.preflight_drafter_training.return_value = preflight_results
+    if train_results is not None:
+        wg.train_drafter.return_value = train_results
+    trainer._require_speco_worker_group.return_value = wg
+    trainer._ray_get_if_needed.side_effect = lambda x: x
+    trainer._speco_publish_during_sft.return_value = False
+    return SpecoRaySFTRayTrainer, trainer
+
+
+def _worker_status(rank):
+    return {
+        "available": True,
+        "rank": rank,
+        "worker_incarnation": 1,
+        "buffer_version": 1,
+        "data_version": 1,
+        "trainable_samples": 16,
+        "min_sample_step": 0,
+        "max_sample_step": 5,
+    }
+
+
+def test_speco_train_drafter_no_available_workers_is_failure(monkeypatch):
+    trainer_cls, trainer = _make_speco_drafter_trainer(
+        monkeypatch,
+        [{"available": False, "reason": "disabled"}],
+    )
+
+    result = trainer_cls.speco_train_drafter(trainer)
+
+    assert result["trained"] is False
+    assert result["successful_steps"] == 0
+    assert result["reason"] == "no_available_workers"
+    assert result["successful_steps_consistent"] is False
+    assert result["successful_steps_min"] == 0
+    assert result["successful_steps_max"] == 0
+    assert result["worker_results"] == []
+
+
+def test_speco_train_drafter_preflight_failure_is_failure(monkeypatch):
+    trainer_cls, trainer = _make_speco_drafter_trainer(
+        monkeypatch,
+        [_worker_status(0)],
+        preflight_results=[{"ready": False, "reason": "missing_data"}],
+    )
+
+    result = trainer_cls.speco_train_drafter(trainer)
+
+    assert result["trained"] is False
+    assert result["successful_steps"] == 0
+    assert result["reason"].startswith("preflight_failed:")
+    assert "missing_data" in result["reason"]
+    assert result["successful_worker_ids"] == []
+    assert result["successful_steps_consistent"] is False
+
+
+def test_speco_train_drafter_partial_rank_failure_is_failure(monkeypatch):
+    trainer_cls, trainer = _make_speco_drafter_trainer(
+        monkeypatch,
+        [_worker_status(0), _worker_status(1)],
+        train_results=[
+            {
+                "worker_id": "0",
+                "trained": True,
+                "successful_steps": 1,
+                "errors": [],
+            },
+            {
+                "worker_id": "1",
+                "trained": False,
+                "successful_steps": 0,
+                "reason": "no_trainable_batch",
+                "errors": [],
+            },
+        ],
+    )
+
+    result = trainer_cls.speco_train_drafter(trainer)
+
+    assert result["trained"] is False
+    assert result["successful_steps"] == 0
+    assert result["successful_worker_ids"] == []
+    assert result["failed_worker_ids"] == ["1"]
+    assert len(result["worker_results"]) == 2
+
+
+def test_speco_train_drafter_inconsistent_rank_steps_is_failure(monkeypatch):
+    trainer_cls, trainer = _make_speco_drafter_trainer(
+        monkeypatch,
+        [_worker_status(0), _worker_status(1)],
+        train_results=[
+            {
+                "worker_id": "0",
+                "trained": True,
+                "successful_steps": 2,
+                "errors": [],
+            },
+            {
+                "worker_id": "1",
+                "trained": True,
+                "successful_steps": 1,
+                "errors": [],
+            },
+        ],
+    )
+
+    result = trainer_cls.speco_train_drafter(trainer)
+
+    assert result["trained"] is False
+    assert result["successful_steps"] == 0
+    assert result["successful_worker_ids"] == []
+    assert result["successful_steps_consistent"] is False
+    assert result["successful_steps_min"] == 1
+    assert result["successful_steps_max"] == 2
+    assert "successful_steps_inconsistent" in result["reason"]
