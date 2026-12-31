@@ -2690,3 +2690,99 @@ def test_disabled_vat_does_not_overflow_fp16_hidden_sum(model_type):
             target_last_hidden_states=torch.zeros(1, 6, 8).half())
     assert torch.isfinite(loss)
     loss.backward()
+
+
+@pytest.mark.parametrize(
+    "bad_index,bad_label", [(0, -1), (1, 32), (3, -100), (None, 32)]
+)
+def test_dspark_oob_labels_stop_markov_and_confidence_prefix(bad_index, bad_label):
+    torch.manual_seed(47)
+    model = _small_dspark_training_model(
+        block_size=4,
+        l1_loss_alpha=0.9,
+        enable_confidence_head=True,
+        confidence_head_alpha=1.0,
+        distribution_loss_impl="eager",
+    )
+    model.fused_chunked_loss_mode = "true"
+    ids = torch.randint(0, 31, (1, 12))
+    valid = torch.ones_like(ids, dtype=torch.float32)
+    args = dict(
+        input_ids=ids,
+        hidden_states_list=[torch.randn(1, 12, 8) for _ in range(2)],
+        loss_mask=valid,
+        lm_head_weight=torch.randn(32, 8),
+        target_last_hidden_states=torch.randn(1, 12, 8),
+        preselected_anchor_positions=torch.tensor([[0]]),
+        preselected_anchor_keep_mask=torch.tensor([[True]]),
+    )
+    bad = ids.clone()
+    if bad_index is None:
+        ids[0, 0] = bad_label  # Invalid anchor, before the first label.
+        bad_index = 0
+    else:
+        bad[0, bad_index] = bad_label
+    loss, *_, diag = model(**args, next_token_ids=bad, next_token_loss_mask=valid)
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert diag["active_target_count"] == bad_index
+    assert diag["quality_token_count"] == bad_index
+    assert diag["eval_token_count"] == bad_index
+    assert all(
+        torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None
+    )
+    if bad_index == 0:
+        assert loss == 0
+        assert model.draft_model.markov_head.markov_w2.weight.grad is not None
+    else:
+        prefix_mask = valid.clone()
+        prefix_mask[:, bad_index:] = 0
+        ref, *_, ref_diag = model(
+            **args, next_token_ids=ids, next_token_loss_mask=prefix_mask
+        )
+        torch.testing.assert_close(loss, ref)
+        for key in (
+            "ce_weighted_token_count",
+            "l1_weighted_token_count",
+            "confidence_weighted_token_count",
+        ):
+            torch.testing.assert_close(diag[key], ref_diag[key])
+
+
+def test_dspark_target_argmax_keeps_trailing_slot_with_oob_label():
+    torch.manual_seed(53)
+    model = _small_dspark_training_model(
+        block_size=4,
+        l1_loss_alpha=0.0,
+        ce_target_source="target_argmax",
+        distribution_loss_impl="eager",
+    )
+    ids = torch.randint(0, 31, (1, 12))
+    valid = torch.ones_like(ids, dtype=torch.float32)
+    args = dict(
+        input_ids=ids,
+        hidden_states_list=[torch.randn(1, 12, 8) for _ in range(2)],
+        loss_mask=valid,
+        lm_head_weight=torch.randn(32, 8),
+        target_last_hidden_states=torch.randn(1, 12, 8),
+        preselected_anchor_positions=torch.tensor([[0]]),
+        preselected_anchor_keep_mask=torch.tensor([[True]]),
+    )
+    # Trailing label at slot 3 (index 3) is never embedded into prev_token_ids
+    # and never used as CE target in target_argmax mode.
+    trailing_oob = ids.clone()
+    trailing_oob[0, 3] = -100
+    loss, *_, diag = model(
+        **args, next_token_ids=trailing_oob, next_token_loss_mask=valid
+    )
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert diag["active_target_count"] == 4
+    # An OOB label at index 1 becomes prev_token_ids at slot 2, stopping at 2.
+    mid_oob = ids.clone()
+    mid_oob[0, 1] = -100
+    loss_mid, *_, diag_mid = model(
+        **args, next_token_ids=mid_oob, next_token_loss_mask=valid
+    )
+    assert torch.isfinite(loss_mid)
+    assert diag_mid["active_target_count"] == 2
