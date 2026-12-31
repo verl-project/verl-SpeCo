@@ -410,6 +410,59 @@ def test_dspark_adaptive_hybrid_uses_global_reducer_statistics():
     assert loss_den.item() == pytest.approx(weights.sum().item())
 
 
+def test_dspark_adaptive_hybrid_reduces_empty_active_batch():
+    model = _tiny_dspark_model(
+        l1_loss_alpha=0.0,
+        lk_loss_alpha=1.0,
+        lk_loss_type="adaptive_hybrid",
+        confidence_head_alpha=0.0,
+    )
+    torch.manual_seed(42)
+    batch = _tiny_batch()
+    batch["loss_mask"] = torch.zeros_like(batch["loss_mask"])
+    batch["preselected_anchor_keep_mask"] = torch.zeros_like(
+        batch["preselected_anchor_keep_mask"]
+    )
+    calls = []
+
+    def reducer(stats):
+        calls.append(stats.detach().clone())
+        return stats, 1
+
+    result = model(
+        input_ids=batch["input_ids"],
+        hidden_states_list=batch["hidden_states"],
+        loss_mask=batch["loss_mask"],
+        lm_head_weight=torch.randn(32, 8),
+        target_last_hidden_states=batch["target_last_hidden_states"],
+        preselected_anchor_positions=batch["preselected_anchor_positions"],
+        preselected_anchor_keep_mask=batch["preselected_anchor_keep_mask"],
+        loss_statistics_reducer=reducer,
+    )
+    assert result[-1]["lk_weighted_token_count"].item() == 0.0
+    assert len(calls) == 1
+    torch.testing.assert_close(calls[0], torch.zeros(2))
+
+    calls.clear()
+    batch = _tiny_batch()
+    batch["target_last_hidden_states"] = torch.full_like(
+        batch["target_last_hidden_states"], float("nan")
+    )
+    result = model(
+        input_ids=batch["input_ids"],
+        hidden_states_list=batch["hidden_states"],
+        loss_mask=batch["loss_mask"],
+        lm_head_weight=torch.randn(32, 8),
+        target_last_hidden_states=batch["target_last_hidden_states"],
+        preselected_anchor_positions=batch["preselected_anchor_positions"],
+        preselected_anchor_keep_mask=batch["preselected_anchor_keep_mask"],
+        loss_statistics_reducer=reducer,
+    )
+    assert result[-1]["lk_weighted_token_count"].item() == 0.0
+    assert len(calls) == 1
+    torch.testing.assert_close(calls[0], torch.zeros(2))
+
+
 def test_loss_term_backward_scales_p_weight_and_rejects_unsupported_weights(
     monkeypatch,
 ):

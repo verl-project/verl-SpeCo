@@ -1372,6 +1372,15 @@ class DSparkTrainingModel(DFlashTrainingModel):
         if active_targets.numel() == 0:
             # Preserve zero-gradient paths through the backbone and optional
             # heads so other ranks can safely reduce a nonempty batch.
+            if (
+                self.lk_loss_alpha > 0
+                and self.lk_loss_type == "adaptive_hybrid"
+                and preselected_lk_weight is None
+                and loss_statistics_reducer is not None
+            ):
+                loss_statistics_reducer(
+                    torch.zeros(2, dtype=torch.float32, device=device)
+                )
             dummy_hidden = torch.nan_to_num(
                 flat_hidden[:1], nan=0.0, posinf=0.0, neginf=0.0
             )
@@ -1632,6 +1641,21 @@ class DSparkTrainingModel(DFlashTrainingModel):
                         loss_statistics_reducer=loss_statistics_reducer,
                         loss_statistics_zero=loss_statistics_zero,
                     )
+                else:
+                    if (
+                        self.lk_loss_alpha > 0
+                        and self.lk_loss_type == "adaptive_hybrid"
+                        and preselected_lk_weight is None
+                        and loss_statistics_reducer is not None
+                    ):
+                        # Keep the adaptive-hybrid acceptance collective in
+                        # lockstep on ranks without distribution rows (for
+                        # example padding or all-invalid anchors). The returned
+                        # weight is irrelevant because this rank has zero LK
+                        # numerator and denominator.
+                        loss_statistics_reducer(
+                            torch.zeros(2, dtype=torch.float32, device=device)
+                        )
                 if preselected_ce_scale is None:
                     l1_loss = (
                         local_l1_sum / local_l1_den.clamp(min=1e-6)
