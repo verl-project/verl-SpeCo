@@ -27,16 +27,16 @@ def gloo_process_group(rank, rendezvous, *, timeout, world_size=2):
         dist.destroy_process_group()
 
 
+from tests import free_local_port
+
+
 @contextmanager
 def gloo_workers(context, target, arguments, *, count=2, release=None):
-    import socket
     import torch.distributed as dist
 
     if not dist.is_gloo_available():
         pytest.skip("Gloo is unavailable")
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+    port = free_local_port()
     started = []
     try:
         for rank in range(count):
