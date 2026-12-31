@@ -61,8 +61,9 @@ class _FakeTrainer:
 
 
 def test_persistent_lease_checkpoint_provider_is_bound_after_trainer_construction(monkeypatch):
-    import asyncio
     import sys
+    from contextlib import closing
+
     from verl_speco.trainer import draft_training_loop as loop
 
     config = OmegaConf.create({
@@ -84,6 +85,7 @@ def test_persistent_lease_checkpoint_provider_is_bound_after_trainer_constructio
         pass
     class Trainer:
         def __init__(self, **kwargs):
+            assert kwargs["rebuild_lr_scheduler_on_resume"] is True
             self.constructed = True
         def __setattr__(self, name, value):
             if name == "_standalone_lease_snapshot_provider":
@@ -91,9 +93,12 @@ def test_persistent_lease_checkpoint_provider_is_bound_after_trainer_constructio
                 raise ProviderBound()
             object.__setattr__(self, name, value)
     monkeypatch.setattr(loop, "DrafterBaseTrainer", Trainer)
-    with pytest.raises(ProviderBound):
-        asyncio.run(loop._run_standalone_draft_training_async(
-            config, scheduled_commands=object(), training_events=object(), producer_handle=producer))
+    startup = loop._run_standalone_draft_training_async(
+        config, scheduled_commands=object(), training_events=object(), producer_handle=producer
+    )
+    # Binding happens during synchronous startup, before the first await.
+    with closing(startup), pytest.raises(ProviderBound):
+        startup.send(None)
 
 
 class _FakeTQLoader:
@@ -277,6 +282,20 @@ def test_standalone_dspark_tracking_keeps_only_core_metrics():
     assert "train/ploss_0" not in selected
     assert selected["perf/loader_tq_get_time"] == 1.0
     assert "perf/other_time" not in metrics
+
+
+def test_standalone_dspine_tracking_filters_internal_and_nonfinite_metrics():
+    expected = {
+        "dspine/loss": 4.0, "dspine/base_loss": 1.0,
+        "dspine/alignment_loss": 1.0, "dspine/refinement_loss": 2.0,
+        "train/lr": 1e-5, "perf/step_time": 2.0,
+    }
+    assert _select_standalone_tracking_metrics({
+        **expected,
+        "dspine/base_contribution": 50.0, "dspine/loss_sequences": 50,
+        "dspine/top1_acc": float("nan"), "perf/train_time": float("inf"),
+    }) == expected
+    assert _select_standalone_tracking_metrics({"dspine/base_loss": float("nan")}) == {}
 
 
 def test_standalone_dspark_tracking_skips_missing_and_nonfinite_metrics():
@@ -1501,20 +1520,25 @@ def test_standalone_dflash_checkpoint_rejects_negative_decoder_layer_id(tmp_path
     assert not (checkpoint_dir / "speco_training_config.json").exists()
 
 
-def _migration_trainer(model_type: str, model_path, target_layer_ids=None):
+def _migration_trainer(
+    model_type: str, model_path, target_layer_ids=None, *, target_model_path=None
+):
     """Trainer stand-in carrying the launcher-provided decoder layer IDs."""
     training = (
         {}
         if target_layer_ids is None
         else {f"{model_type}_target_layer_ids": target_layer_ids}
     )
+    config = SimpleNamespace(
+        rollout=SimpleNamespace(
+            drafter=SimpleNamespace(model_path=model_path, training=training)
+        )
+    )
+    if target_model_path is not None:
+        config.model = SimpleNamespace(path=str(target_model_path))
     return SimpleNamespace(
         backend=SimpleNamespace(model_type=model_type),
-        config=SimpleNamespace(
-            rollout=SimpleNamespace(
-                drafter=SimpleNamespace(model_path=model_path, training=training)
-            )
-        ),
+        config=config,
     )
 
 
@@ -1566,6 +1590,152 @@ def test_standalone_layer_migration_rejects_mismatched_decoder_ids(tmp_path) -> 
         _assert_standalone_layer_migration(
             _migration_trainer("dspark", source, [1, 9, 17]), "dspark"
         )
+
+
+@pytest.mark.parametrize(
+    "field", ("aux_hidden_state_layer_ids", "eagle_aux_hidden_state_layer_ids")
+)
+def test_standalone_layer_migration_accepts_output_indexed_checkpoint_ids(
+    tmp_path, field
+) -> None:
+    source = _write_drafter_config(tmp_path / field, {field: [2, 6]})
+
+    _assert_standalone_layer_migration(
+        _migration_trainer("dsv4_dspark", source, [1, 5]), "dsv4_dspark"
+    )
+
+
+@pytest.mark.parametrize("with_target_config", [False, True])
+def test_standalone_layer_migration_accepts_legacy_output_index_target_ids(
+    tmp_path, with_target_config
+) -> None:
+    source = _write_drafter_config(tmp_path / "legacy", {"target_layer_ids": [6, 8]})
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "config.json").write_text(
+        json.dumps({"num_hidden_layers": 8}), encoding="utf-8"
+    )
+    trainer = _migration_trainer(
+        "dsv4_dspark",
+        source,
+        [5, 7],
+        target_model_path=target if with_target_config else None,
+    )
+
+    _assert_standalone_layer_migration(trainer, "dsv4_dspark")
+
+
+def test_standalone_layer_migration_rejects_shifted_dflash_decoder_ids(
+    tmp_path,
+) -> None:
+    source = _write_drafter_config(
+        tmp_path / "dflash",
+        {"target_layer_ids": [1, 9, 17, 25, 33]},
+    )
+
+    with pytest.raises(ValueError, match="Cannot safely migrate"):
+        _assert_standalone_layer_migration(
+            _migration_trainer("dflash", source, [0, 8, 16, 24, 32]), "dflash"
+        )
+
+
+def test_standalone_checkpoint_export_rejects_shifted_dflash_decoder_ids(
+    tmp_path,
+) -> None:
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    source_config = {"target_layer_ids": [1, 9, 17, 25, 33]}
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(source_config), encoding="utf-8"
+    )
+    source_dir = tmp_path / "source_dflash"
+    source_dir.mkdir()
+    (source_dir / "config.json").write_text(
+        json.dumps(source_config), encoding="utf-8"
+    )
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type="dflash"),
+        config=SimpleNamespace(
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(
+                    model_path=str(source_dir),
+                    training={"dflash_target_layer_ids": [0, 8, 16, 24, 32]},
+                )
+            )
+        ),
+    )
+
+    with pytest.raises(ValueError, match="Cannot safely migrate"):
+        _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+
+@pytest.mark.parametrize(
+    ("backend_type", "child_key"),
+    (
+        ("domino", "domino_config"),
+        ("dflash2", "dflash2_config"),
+        ("lilicorr", "lilicorr_config"),
+    ),
+)
+def test_standalone_layer_migration_checks_algorithm_child_config(
+    tmp_path, backend_type, child_key
+) -> None:
+    source = _write_drafter_config(
+        tmp_path / backend_type,
+        {child_key: {"target_layer_ids": [3, 4]}},
+    )
+
+    _assert_standalone_layer_migration(
+        _migration_trainer(backend_type, source, [3, 4]), backend_type
+    )
+    with pytest.raises(ValueError, match="Cannot safely migrate"):
+        _assert_standalone_layer_migration(
+            _migration_trainer(backend_type, source, [10, 20]), backend_type
+        )
+
+
+def test_standalone_checkpoint_export_accepts_legacy_target_layer_ids(tmp_path) -> None:
+    checkpoint_dir = tmp_path / "draft_step_5"
+    checkpoint_dir.mkdir()
+    training_config = {
+        "model_type": "deepseek_v4",
+        "target_layer_ids": [6, 8],
+        "dspark_target_layer_ids": [6, 8],
+    }
+    (checkpoint_dir / "config.json").write_text(
+        json.dumps(training_config), encoding="utf-8"
+    )
+    source_dir = tmp_path / "source_dsv4"
+    source_dir.mkdir()
+    (source_dir / "config.json").write_text(
+        json.dumps(training_config), encoding="utf-8"
+    )
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "config.json").write_text(
+        json.dumps({"num_hidden_layers": 8}), encoding="utf-8"
+    )
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type="dsv4_dspark"),
+        config=SimpleNamespace(
+            model=SimpleNamespace(path=str(target)),
+            rollout=SimpleNamespace(
+                drafter=SimpleNamespace(
+                    model_path=str(source_dir),
+                    training={"dsv4_dspark_target_layer_ids": [5, 7]},
+                )
+            ),
+        ),
+    )
+
+    _rewrite_standalone_block_runtime_config(trainer, str(checkpoint_dir))
+
+    runtime_config = json.loads(
+        (checkpoint_dir / "config.json").read_text(encoding="utf-8")
+    )
+    assert runtime_config["target_layer_ids"] == [5, 7]
+    assert runtime_config["dspark_target_layer_ids"] == [5, 7]
+    assert runtime_config["eagle_aux_hidden_state_layer_ids"] == [6, 8]
 
 
 def test_standalone_checkpoint_export_error_surfaces_in_main_thread(
@@ -1802,11 +1972,11 @@ def test_deterministic_rng_resume_binds_device_type(caplog):
         _standalone_rng_identity(True, SimpleNamespace(type="meta"))
     saved = {"world_size": 2, "deterministic_step_rng": True, "rng_device_type": "cpu"}
     metadata = {"optimizer_step": 4, "training_plan": saved}
-    _validate_resume_training_plan(metadata, 4, dict(saved))
+    _validate_resume_training_plan(metadata, dict(saved))
     with pytest.raises(ValueError, match="training plan changed"):
-        _validate_resume_training_plan(metadata, 4, {**saved, "rng_device_type": "cuda"})
+        _validate_resume_training_plan(metadata, {**saved, "rng_device_type": "cuda"})
     legacy = {key: value for key, value in saved.items() if key != "rng_device_type"}
-    _validate_resume_training_plan({"optimizer_step": 4, "training_plan": legacy}, 4, saved)
+    _validate_resume_training_plan({"optimizer_step": 4, "training_plan": legacy}, saved)
     assert "cannot be verified" in caplog.text
 
 
@@ -1827,18 +1997,314 @@ def test_resume_rank_consensus_reports_failed_or_different_progress(monkeypatch)
     def agree(out, local):
         out[:] = [local, local]
     monkeypatch.setattr(loop.dist, "all_gather_object", agree)
-    assert loop._load_resume_across_ranks("path", None, 3, {"world_size": 2}, 2)[0] == {1, 2}
+    assert loop._load_resume_across_ranks("path", None, {"world_size": 2}, 2)[0] == {1, 2}
     def mismatch(out, local):
         out[:] = [local, {**local, "progress": "different"}]
     monkeypatch.setattr(loop.dist, "all_gather_object", mismatch)
     with pytest.raises(ValueError, match="differs or failed across ranks"):
-        loop._load_resume_across_ranks("path", None, 3, {"world_size": 2}, 2)
+        loop._load_resume_across_ranks("path", None, {"world_size": 2}, 2)
+    def different_recipe(out, local):
+        out[:] = [local, {**local, "metadata": None}]
+    monkeypatch.setattr(loop.dist, "all_gather_object", different_recipe)
+    with pytest.raises(ValueError, match="differs or failed across ranks"):
+        loop._load_resume_across_ranks("path", None, {"world_size": 2}, 2)
     def fail(*args, **kwargs):
         raise OSError("missing checkpoint")
     monkeypatch.setattr(loop, "load_standalone_resume", fail)
     monkeypatch.setattr(loop.dist, "all_gather_object", agree)
     with pytest.raises(ValueError, match="missing checkpoint"):
-        loop._load_resume_across_ranks("path", None, 3, {"world_size": 2}, 2)
+        loop._load_resume_across_ranks("path", None, {"world_size": 2}, 2)
+
+
+@pytest.mark.parametrize("field,value", [("lr", 0.02), ("weight_decay", 0.05)])
+def test_file_store_resume_rejects_recipe_changes_before_activation(monkeypatch, field, value):
+    _check_file_store_resume_startup(monkeypatch, field, value)
+
+
+def test_file_store_resume_after_weights_only_initialization(monkeypatch):
+    _check_file_store_resume_startup(monkeypatch, "resume_trainer_state_from_checkpoint", True)
+
+
+def test_file_store_resume_rejects_remote_activation_failure(monkeypatch):
+    _check_file_store_resume_startup(monkeypatch, "activation_failure", True)
+
+
+@pytest.mark.parametrize("alignment", [8, 16])
+def test_epoch_block_alignment_checked_after_resume_activation(monkeypatch, alignment):
+    _check_file_store_resume_startup(monkeypatch, "epoch_alignment", alignment)
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_local_activation_failure_is_reported_before_raising(monkeypatch, raises):
+    from contextlib import closing
+    from verl_speco.trainer import draft_training_loop as loop
+
+    class Trainer:
+        async def activate_training_model(self):
+            if raises:
+                raise RuntimeError("scheduler mismatch")
+            self.last_activation_error = {"type": "RuntimeError", "message": "scheduler mismatch"}
+            return False
+
+    def gather(local, world_size):
+        assert world_size == 2
+        assert local == {"activated": False, "error": {"type": "RuntimeError", "message": "scheduler mismatch"}}
+        return [local, {"activated": True, "error": None}]
+
+    monkeypatch.setattr(loop, "_gather_rank_records", gather)
+    activation = loop._activate_standalone_across_ranks(Trainer(), 2)
+    with closing(activation), pytest.raises(RuntimeError, match="scheduler mismatch"):
+        activation.send(None)
+
+
+def _check_file_store_resume_startup(monkeypatch, field, value, *, rank=0, real_group=False):
+    from contextlib import closing
+
+    import verl_speco.trainer.base_trainer as base
+    import verl_speco.trainer.draft_training_loop as loop
+    from verl_speco.backends.lr_scheduler import build_drafter_lr_scheduler
+
+    initial_training = {
+        "lr": 0.01,
+        "weight_decay": 0.01,
+        "feature_store": {"type": "torch_shard", "path": "features"},
+        "mode": "offline",
+        "resume_trainer_state_from_checkpoint": field != "resume_trainer_state_from_checkpoint",
+    }
+    current_training = dict(initial_training)
+    if field == "epoch_alignment":
+        from verl_speco.trainer.scheduler import epoch_pipeline
+
+        current_training["_epoch_pipeline"] = {"test": True}
+        monkeypatch.setattr(
+            epoch_pipeline,
+            "EpochReferencePipeline",
+            lambda _: SimpleNamespace(
+                identity="epoch-plan",
+                planner=SimpleNamespace(config=SimpleNamespace(alignment=value)),
+            ),
+        )
+    elif field not in {"activation_failure", "scheduler_failure"}:
+        current_training[field] = value
+    config = OmegaConf.create({
+        "speco": {"draft_training": {}},
+        "actor_rollout_ref": {
+            "model": {"path": "target"},
+            "rollout": {"drafter": {
+                "model_path": "checkpoint",
+                "speculative_algorithm": "EAGLE3",
+                "training": current_training,
+            }},
+        },
+    })
+    trainer = None
+    fingerprint = {"sha256": "fingerprint"}
+    progress = {"epoch": 1, "batch_index": 5, "read_errors_exact": True}
+    cleaned = []
+    startup_events = []
+
+    class DataLoaderReached(Exception):
+        pass
+
+    class Trainer(DrafterBaseTrainer):
+        runtime_device = torch.device("cpu")
+
+        def __init__(self, **kwargs):
+            nonlocal trainer
+            trainer = self
+            if field == "scheduler_failure":
+                self.backend = SimpleNamespace(setup_scheduler=build_drafter_lr_scheduler)
+                self._training_active = False
+                self.model = self.optimizer = None
+                self.is_offload_param = self.is_offload_optimizer = False
+
+        async def activate_training_model(self):
+            if field in {"lr", "weight_decay"}:
+                pytest.fail("Recipe mismatch must be rejected before activation")
+            startup_events.append("activation")
+            if field == "epoch_alignment":
+                self.model_config = SimpleNamespace(block_size=16)
+            if field == "scheduler_failure":
+                return await super().activate_training_model()
+            self.optimizer_steps_total = 3
+            return True
+
+        def _build_draft_model(self):
+            self.model = torch.nn.Linear(2, 2)
+            self.optimizer = torch.optim.SGD(self.model.parameters(), lr=0.01,
+                                             foreach=False, fused=False)
+            self.optimizer_steps_total = 3
+            self.lr_scheduler = self._build_resumed_lr_scheduler(
+                {"lr_scheduler_type": "linear", "lr_decay_steps": 10,
+                 "_resume_optimizer_steps": self.optimizer_steps_total},
+                {"last_epoch": 4 if rank == 0 else 3},
+            )
+
+        def _apply_pending_target_lm_head_weight(self):
+            return False
+
+        def _optimizer_state_on_runtime_device(self):
+            return True
+
+        def _move_target_lm_head(self, device):
+            return False
+
+        def _log_training_memory(self, stage):
+            pass
+
+        async def cleanup_training(self, *, clear_data):
+            assert clear_data
+            cleaned.append(rank)
+
+    def load(path, *, input_path, current_fingerprint):
+        assert path == "checkpoint"
+        assert input_path == "features"
+        assert current_fingerprint == fingerprint
+        startup_events.append("resume")
+        saved_plan = {
+            **trainer._standalone_training_plan,
+            "recipe": loop._standalone_recipe(initial_training, "target"),
+        }
+        return set(), {"optimizer_step": 3, "training_plan": saved_plan, "data_progress": progress}
+
+    def gather(local, world_size):
+        if "activated" in local and field == "activation_failure":
+            return [local, {"activated": False, "error": {"message": "injected scheduler mismatch"}}]
+        if "activated" in local and field == "scheduler_failure":
+            if rank == 0:
+                return [local, {"activated": True, "error": None}]
+            return [{"activated": False, "error": {"type": "RuntimeError",
+                    "message": "Drafter checkpoint lr_scheduler.last_epoch does not match optimizer_steps_total: scheduler=4 expected=3"}}, local]
+        return [local]
+
+    def build_loader(store, loader_config, *, rank, data_progress):
+        assert field in {"resume_trainer_state_from_checkpoint", "epoch_alignment"}
+        assert trainer.optimizer_steps_total == 3
+        assert data_progress == progress
+        raise DataLoaderReached()
+
+    world_size = 2 if field == "scheduler_failure" else 1
+    monkeypatch.setattr(loop, "_init_distributed", lambda: (rank, rank, world_size))
+    if not real_group:
+        monkeypatch.setattr(loop.dist, "is_initialized", lambda: False)
+        monkeypatch.setattr(loop, "_sync_standalone_export_error", lambda *args, **kwargs: False)
+        monkeypatch.setattr(loop, "_gather_rank_records", gather)
+        monkeypatch.setattr(loop, "_validate_checkpoint_retention_across_ranks", lambda *args, **kwargs: None)
+    monkeypatch.setattr(loop, "get_device_name", lambda: "cpu")
+    monkeypatch.setattr(base, "device_name", "cpu")
+    for name in (
+        "_verify_live_trainer_topology",
+        "_verify_rollback_checkpoint_across_ranks",
+        "_disable_standalone_sequence_parallel",
+        "_apply_standalone_fsdp_shard_default",
+        "_configure_device",
+        "_build_training_device_mesh",
+        "_assert_standalone_layer_migration",
+        "_acquire_checkpoint_directory_across_ranks",
+    ):
+        monkeypatch.setattr(loop, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(loop, "_build_backend", lambda _: SimpleNamespace())
+    monkeypatch.setattr(loop, "_build_standalone_tracking", lambda *args, **kwargs: [])
+    monkeypatch.setattr(loop, "_resolve_input_fingerprint", lambda *args, **kwargs: fingerprint)
+    monkeypatch.setattr(loop, "DrafterBaseTrainer", Trainer)
+    monkeypatch.setattr(loop, "load_standalone_resume", load)
+    monkeypatch.setattr(loop, "build_feature_store_from_config", lambda *args, **kwargs: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(loop, "_build_file_feature_data_loader", build_loader)
+
+    startup = loop._run_standalone_draft_training_async(config)
+    with closing(startup):
+        if field == "resume_trainer_state_from_checkpoint":
+            with pytest.raises(DataLoaderReached):
+                startup.send(None)
+        elif field == "activation_failure":
+            with pytest.raises(RuntimeError, match="injected scheduler mismatch"):
+                startup.send(None)
+        elif field == "epoch_alignment":
+            if value == 16:
+                with pytest.raises(DataLoaderReached):
+                    startup.send(None)
+            else:
+                with pytest.raises(ValueError, match="Epoch planner and Consumer block alignment differ"):
+                    startup.send(None)
+            assert startup_events == ["resume", "activation"]
+            assert cleaned == [rank]
+        elif field == "scheduler_failure":
+            with pytest.raises(RuntimeError, match="last_epoch does not match") as error:
+                startup.send(None)
+            assert cleaned == [rank]
+            assert (trainer.last_activation_error is not None) == (rank == 0)
+            assert not loop.dist.is_initialized()
+            return str(error.value)
+        else:
+            with pytest.raises(ValueError, match="Standalone resume training plan changed"):
+                startup.send(None)
+
+
+def _activation_consensus_gloo_worker(rank, port, failure, results):
+    import asyncio
+    import torch.distributed as dist
+    from verl_speco.trainer.draft_training_loop import _activate_standalone_across_ranks
+
+    class Trainer:
+        async def activate_training_model(self):
+            if rank == 0 and failure:
+                self.last_activation_error = {"type": "RuntimeError", "message": "scheduler mismatch"}
+                return False
+            return True
+
+    with gloo_process_group(rank, f"tcp://127.0.0.1:{port}", timeout=10):
+        try:
+            asyncio.run(_activate_standalone_across_ranks(Trainer(), 2))
+            error = None
+        except RuntimeError as exc:
+            error = str(exc)
+        # Both ranks must agree before entering cleanup's reduction.
+        cleanup = torch.tensor(1)
+        dist.all_reduce(cleanup)
+        results.put((rank, error, cleanup.item()))
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_activation_consensus_real_two_rank(failure):
+    rows = collect_gloo_workers(_activation_consensus_gloo_worker,
+                                lambda rank, port, results: (rank, port, failure, results))
+    assert all(count == 2 for _, _, count in rows)
+    if failure:
+        assert rows[0][1] == rows[1][1] and "scheduler mismatch" in rows[0][1]
+    else:
+        assert all(error is None for _, error, _ in rows)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_scheduler_failure_stops_standalone_startup(monkeypatch, rank):
+    _check_file_store_resume_startup(monkeypatch, "scheduler_failure", True, rank=rank)
+
+
+def _standalone_scheduler_failure_gloo_worker(rank, port, results):
+    from datetime import timedelta
+    import torch.distributed as dist
+
+    try:
+        dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}",
+                                rank=rank, world_size=2, timeout=timedelta(seconds=10))
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            error = _check_file_store_resume_startup(
+                monkeypatch, "scheduler_failure", True, rank=rank, real_group=True
+            )
+        results.put((rank, error, True))
+    except BaseException as exc:
+        results.put((rank, f"{type(exc).__name__}: {exc}", False))
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def test_scheduler_failure_cleans_up_real_two_rank_standalone():
+    rows = collect_gloo_workers(_standalone_scheduler_failure_gloo_worker,
+                                lambda rank, port, results: (rank, port, results))
+    assert all(succeeded for _, _, succeeded in rows), rows
+    assert rows[0][1] == rows[1][1]
+    assert "last_epoch does not match" in rows[0][1]
 
 
 def test_new_save_waits_for_previous_finalizer_and_surfaces_error():
@@ -2306,6 +2772,18 @@ def test_standalone_resume_enabled_matches_trainer_setting() -> None:
         is True
     )
     assert _standalone_resume_enabled({"resume_trainer_state_from_checkpoint": 0}) is False
+    for setting in ("", "null", "none", " NONE "):
+        assert _standalone_resume_enabled({
+            "resume_trainer_state_from_checkpoint": setting,
+            "resume_lr_scheduler_from_checkpoint": True,
+        }) is False
+        assert _standalone_resume_enabled({"resume_lr_scheduler_from_checkpoint": setting}) is False
+    assert _standalone_resume_enabled({"resume_trainer_state_from_checkpoint": None}) is True
+    assert _standalone_resume_enabled({
+        "resume_trainer_state_from_checkpoint": None,
+        "resume_lr_scheduler_from_checkpoint": False,
+    }) is False
+    assert _standalone_resume_enabled({"resume_lr_scheduler_from_checkpoint": None}) is False
     with pytest.raises(ValueError, match="boolean setting"):
         _standalone_resume_enabled(
             {"resume_trainer_state_from_checkpoint": "not-a-bool"}
@@ -2370,3 +2848,32 @@ def test_resolve_input_fingerprint_without_dist(monkeypatch, tmp_path) -> None:
     fingerprint = _resolve_input_fingerprint(str(path), rank=0)
 
     assert fingerprint == build_input_fingerprint(path)
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "offset"), [("dspine", 1), ("dflash", 1), ("dspark", 0)]
+)
+def test_position_metrics_preserve_slot_numbers_across_gaps(algorithm, offset, caplog):
+    from verl_speco.trainer.draft_training_loop import _log_standalone_step_metrics, _standalone_step_metrics
+
+    raw = {f"{algorithm}/loss": 7.0}
+    for pos, count, loss, acc in [(offset, 3, 2.0, 0.5), (offset + 2, 1, 6.0, 0.25)]:
+        for name, value in (("count", count), ("loss", loss), ("accuracy", acc)):
+            raw[f"{algorithm}/{name}_per_position/{pos}"] = value
+    trainer = SimpleNamespace(
+        backend=SimpleNamespace(model_type=algorithm), get_training_metrics=lambda: raw
+    )
+    out = _standalone_step_metrics(
+        trainer, successful_steps=1, attempted_batches=1, step_elapsed_sec=0.0
+    )
+    assert out["train/avg_loss"] == 3.0 and out["train/avg_acc"] == 0.4375
+    assert (
+        out["train/acc_0"] == 0.5
+        and out["train/acc_2"] == 0.25
+        and "train/acc_1" not in out
+    )
+    assert out["train/simulated_acc_len"] == 0.5
+    if algorithm == "dspine":
+        with caplog.at_level("INFO"):
+            _log_standalone_step_metrics(out, rank=0)
+        assert "loss=7.0000 avg_loss=3.0000" in caplog.text

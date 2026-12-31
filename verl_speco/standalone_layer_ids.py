@@ -15,11 +15,138 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any, NamedTuple
 
 _DECODER_INDEX_ALGORITHMS = frozenset(
-    {"DFLASH", "DFLASH2", "DSPARK", "DSV4_DSPARK", "DOMINO", "LILICORR"}
+    {"DFLASH", "DFLASH2", "DSPINE", "DSPARK", "DSV4_DSPARK", "DOMINO", "LILICORR"}
 )
+
+_CHECKPOINT_OUTPUT_LAYER_KEYS = (
+    "aux_hidden_state_layer_ids",
+    "eagle_aux_hidden_state_layer_ids",
+)
+_CHECKPOINT_DECODER_LAYER_KEYS = (
+    "target_layer_ids",
+    "dspark_target_layer_ids",
+)
+_CHECKPOINT_CHILD_KEYS = (
+    "dflash_config",
+    "dspark_config",
+    "dsv4_dspark_config",
+    "eagle_config",
+)
+
+
+class ResolvedCheckpointLayerIds(NamedTuple):
+    """Decoder-layer IDs resolved from one checkpoint config field."""
+
+    decoder_ids: tuple[int, ...]
+    field: str
+    raw_ids: tuple[int, ...]
+    output_indexed: bool
+    legacy_migrated: bool
+
+
+def _normalize_checkpoint_layer_ids(
+    value: Any,
+    *,
+    field: str,
+    output_indexed: bool,
+    num_hidden_layers: int | None,
+) -> ResolvedCheckpointLayerIds:
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(f"checkpoint {field} must be a list of integers")
+    try:
+        raw_ids = tuple(int(layer_id) for layer_id in value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"checkpoint {field} must contain only integers") from exc
+    if not raw_ids:
+        raise ValueError(f"checkpoint {field} must not be empty")
+    if any(layer_id < 0 for layer_id in raw_ids):
+        raise ValueError(f"checkpoint {field} must contain non-negative IDs")
+    if output_indexed:
+        if any(layer_id < 1 for layer_id in raw_ids):
+            raise ValueError(f"checkpoint {field} must contain positive output IDs")
+        decoder_ids = tuple(layer_id - 1 for layer_id in raw_ids)
+        # Output-indexed aliases always use one-based indices; containing the
+        # final layer is normal, not a legacy migration.
+        legacy_migrated = False
+    else:
+        decoder_ids = raw_ids
+        legacy_migrated = False
+        if (
+            num_hidden_layers is not None
+            and all(1 <= layer_id <= num_hidden_layers for layer_id in raw_ids)
+            and any(layer_id == num_hidden_layers for layer_id in raw_ids)
+        ):
+            decoder_ids = tuple(layer_id - 1 for layer_id in raw_ids)
+            legacy_migrated = True
+    return ResolvedCheckpointLayerIds(
+        decoder_ids=decoder_ids,
+        field=field,
+        raw_ids=raw_ids,
+        output_indexed=output_indexed,
+        legacy_migrated=legacy_migrated,
+    )
+
+
+def resolve_checkpoint_layer_ids(
+    config: Mapping[str, Any] | None,
+    *,
+    num_hidden_layers: int | None = None,
+    child_keys: Sequence[str] = _CHECKPOINT_CHILD_KEYS,
+) -> ResolvedCheckpointLayerIds | None:
+    """Resolve checkpoint config layer IDs to zero-based decoder-layer IDs.
+
+    Output-indexed aliases (``aux_hidden_state_layer_ids`` /
+    ``eagle_aux_hidden_state_layer_ids``) are converted by subtracting one;
+    decoder-indexed fields (``target_layer_ids`` /
+    ``dspark_target_layer_ids``) are kept as-is except for the legacy
+    output-index representation whose last value equals the target depth.
+    """
+
+    if not isinstance(config, Mapping):
+        return None
+    candidates: list[tuple[str, Mapping[str, Any]]] = [("", config)]
+    for child_key in child_keys:
+        child = config.get(child_key)
+        if isinstance(child, Mapping):
+            candidates.append((f"{child_key}.", child))
+    resolved_entries: list[ResolvedCheckpointLayerIds] = []
+    for prefix, candidate in candidates:
+        for key in _CHECKPOINT_OUTPUT_LAYER_KEYS:
+            value = candidate.get(key)
+            if value is not None:
+                resolved_entries.append(
+                    _normalize_checkpoint_layer_ids(
+                        value,
+                        field=f"{prefix}{key}",
+                        output_indexed=True,
+                        num_hidden_layers=num_hidden_layers,
+                    )
+                )
+        for key in _CHECKPOINT_DECODER_LAYER_KEYS:
+            value = candidate.get(key)
+            if value is not None:
+                resolved_entries.append(
+                    _normalize_checkpoint_layer_ids(
+                        value,
+                        field=f"{prefix}{key}",
+                        output_indexed=False,
+                        num_hidden_layers=num_hidden_layers,
+                    )
+                )
+    if not resolved_entries:
+        return None
+    first = resolved_entries[0]
+    if any(entry.decoder_ids != first.decoder_ids for entry in resolved_entries[1:]):
+        details = ", ".join(
+            f"{entry.field}={list(entry.raw_ids)} -> decoder {list(entry.decoder_ids)}"
+            for entry in resolved_entries
+        )
+        raise ValueError(f"conflicting checkpoint layer IDs: {details}")
+    return first
 
 
 def _reject_duplicate_layer_ids(values: tuple[int, ...], name: str) -> None:
@@ -129,4 +256,8 @@ def normalize_standalone_layer_ids(
     return target_ids, vllm_ids
 
 
-__all__ = ["normalize_standalone_layer_ids"]
+__all__ = [
+    "ResolvedCheckpointLayerIds",
+    "normalize_standalone_layer_ids",
+    "resolve_checkpoint_layer_ids",
+]

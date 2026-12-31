@@ -25,7 +25,6 @@ from torch.utils.checkpoint import checkpoint
 from safetensors import safe_open
 from transformers import AutoConfig
 
-from verl.utils.device import get_device_id, get_device_name
 from verl_speco.backends.dflash_attention_masks import (  # noqa: F401
     _create_dflash_dense_attention_mask,
     _create_dflash_mask_mod,
@@ -40,7 +39,6 @@ from verl_speco.backends.lk_loss import (
     negative_log_acceptance_loss,
     negative_log_overlap_loss,
 )
-from verl_speco.backends.lr_scheduler import build_drafter_lr_scheduler
 from verl_speco.backends.optimizers import build_drafter_optimizer
 from verl_speco.backends.target_hidden import (
     gather_aligned_target_hidden,
@@ -58,8 +56,6 @@ from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
-
-device_name = get_device_name()
 
 
 class _SyncedTargetHead(nn.Module):
@@ -1170,6 +1166,8 @@ class DFlashTrainerBackend:
         return build_drafter_optimizer(drafter_model, drafter_train_config)
 
     def setup_scheduler(self, optimizer, train_cfg):
+        from verl_speco.backends.lr_scheduler import build_drafter_lr_scheduler
+
         return build_drafter_lr_scheduler(optimizer, train_cfg)
 
     def _get_target_hf_config(self):
@@ -1617,6 +1615,9 @@ class DFlashTrainerBackend:
         ), drafter_config
 
     def _build_target_lm_head(self, target_model_path: str, target_hf_config=None):
+        from verl.utils.device import get_device_id, get_device_name
+
+        device_name = get_device_name()
         target_device = (
             torch.device(f"{device_name}:{get_device_id()}")
             if device_name != "cpu"
