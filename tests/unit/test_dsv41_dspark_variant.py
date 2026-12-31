@@ -222,6 +222,49 @@ def test_v4_released_config_stays_v4():
     # V4 keeps the sink-attention / YaRN defaults (sliding window forced off).
     assert config.dsv4_rope_factor == 16.0
     assert config.use_sliding_window is False
+    assert config.sliding_window is None
+    dumped = config.to_dict()
+    assert dumped["use_sliding_window"] is False
+    assert dumped["sliding_window"] is None
+
+
+def test_v4_import_and_export_clear_target_sliding_window(tmp_path):
+    released = _released_v4_config()
+    released.update(
+        {
+            "sliding_window": 128,
+            "use_sliding_window": True,
+            "layer_types": ["sliding_attention"] * released["num_hidden_layers"],
+        }
+    )
+    config = DSV4DSparkConfig.from_dsv4_dspark_dict(released)
+    assert config.use_sliding_window is False
+    assert config.sliding_window is None
+
+    dumped = config.to_dict()
+    assert dumped["use_sliding_window"] is False
+    assert dumped["sliding_window"] is None
+    assert "layer_types" not in dumped
+
+    config.save_pretrained(tmp_path)
+    saved = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert saved["use_sliding_window"] is False
+    assert saved["sliding_window"] is None
+    assert "layer_types" not in saved
+
+    # Direct construction must not let an inherited target option re-enable SWA.
+    direct = DSV4DSparkConfig.from_dict(
+        {
+            **released,
+            "model_type": "dsv4_dspark",
+            "dsv4_dspark_variant": "v4",
+            "architectures": ["DSV4DSparkDraftModel"],
+        }
+    )
+    assert direct.use_sliding_window is False
+    assert direct.sliding_window is None
+    assert direct.to_dict()["use_sliding_window"] is False
+    assert direct.to_dict()["sliding_window"] is None
 
 
 def test_explicit_variant_overrides_autodetect():

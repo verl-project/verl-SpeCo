@@ -270,11 +270,14 @@ class DSV4DSparkConfig(DSparkConfig):
             )
         else:
             self.dsv4_dspark_variant = canonical_variant
-        if self.dsv4_dspark_variant == "v41":
-            # DeepSeek-V4.1 draft layers are pure sliding-window with a fixed
-            # 128-token window; never inherit the target checkpoint's window.
-            self.use_sliding_window = True
-            self.sliding_window = 128
+        is_v41 = self.dsv4_dspark_variant == "v41"
+        # DeepSeek-V4.1 draft layers are pure sliding-window with a fixed
+        # 128-token window; never inherit the target checkpoint's window.
+        # DeepSeek-V4 draft layers are dense sink attention, so drop any target
+        # window inherited through kwargs instead of leaving a misleading
+        # active-looking scalar on the draft config.
+        self.use_sliding_window = is_v41
+        self.sliding_window: int | None = 128 if is_v41 else None
         if not math.isfinite(self.dsv4_rope_theta) or self.dsv4_rope_theta <= 0:
             raise ValueError(
                 f"dsv4_rope_theta must be a finite positive value, got {self.dsv4_rope_theta}"
@@ -317,6 +320,15 @@ class DSV4DSparkConfig(DSparkConfig):
             config.pop(target_key, None)
         config["model_type"] = self.model_type
         config["architectures"] = ["DSV4DSparkDraftModel"]
+        # ``DSparkConfig.to_dict`` merges the raw target config back in, which
+        # can resurrect the target's sliding-window fields over the draft's
+        # effective values. Always emit the normalized draft contract.
+        if self.is_v41:
+            config["use_sliding_window"] = True
+            config["sliding_window"] = 128
+        else:
+            config["use_sliding_window"] = False
+            config["sliding_window"] = None
         for key in (
             "dsv4_num_heads",
             "dsv4_head_dim",
@@ -485,6 +497,7 @@ class DSV4DSparkConfig(DSparkConfig):
             internal_config["sliding_window"] = 128
         else:
             internal_config["use_sliding_window"] = False
+            internal_config["sliding_window"] = None
         loaded = cls.from_dict(internal_config)
         loaded._source_checkpoint_config = source_config
         return loaded
