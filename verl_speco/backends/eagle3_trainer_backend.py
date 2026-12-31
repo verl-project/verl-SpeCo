@@ -866,6 +866,7 @@ class Eagle3TrainerBackend:
             loaded = factory_cls.from_pretrained(
                 spec_model_path,
                 config=drafter_config,
+                torch_dtype=torch.float32,  # bf16 weights would lose most updates
                 output_loading_info=True,
             )
             if isinstance(loaded, tuple):
