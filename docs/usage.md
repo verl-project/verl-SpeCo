@@ -144,6 +144,16 @@ Domino training does not support LK loss. Keep `dflash_lk_loss_alpha` and
 rejected during layout resolution and backend initialization. Use the DFlash
 or DSpark training backend for LK loss.
 
+DSpark's CE, L1, LK and confidence losses are each normalized by their own
+cross-rank global numerator and denominator over the SP/DP mesh. The trainer
+all-reduces the per-term statistics once per micro-batch, and gradient
+accumulation averages each micro-batch's globally normalized objective. This
+matches DeepSpec's per-term global denominator semantics; the standalone
+reference-part path keeps its two-pass global scaling. VAT and Draft-OPD
+objectives retain their existing scaling. Loss curves from earlier releases
+used the CE token mass for every auxiliary term and are not directly
+comparable.
+
 P-EAGLE training is available, but its vLLM parallel-drafting rollout runtime
 is not wired into this overlay yet. Keep rollout drafter serving disabled and
 train or serve the checkpoint separately.

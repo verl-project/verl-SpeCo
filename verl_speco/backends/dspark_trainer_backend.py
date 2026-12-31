@@ -1781,6 +1781,52 @@ class DSparkTrainingModel(DFlashTrainingModel):
                 local_ploss_sum / local_ce_den.clamp_min(1e-6)
             ).detach()
 
+        # Expose additive CE/L1/LK/confidence terms so the trainer can
+        # all-reduce each term's own denominator.  VAT/Draft-OPD and the
+        # two-pass reference-part path keep their existing scaled objective.
+        preselected_scaling = any(
+            value is not None
+            for value in (
+                preselected_lk_weight,
+                preselected_confidence_scale,
+                preselected_l1_scale,
+                preselected_lk_scale,
+                preselected_ce_scale,
+            )
+        )
+        if (
+            self.vat_objective is None
+            and self.opd_objective is None
+            and not preselected_scaling
+        ):
+            empty_active = active_targets.numel() == 0
+            loss_terms: dict[str, dict[str, Any]] = {
+                "ce": {
+                    "numerator": loss if empty_active else local_ploss_sum,
+                    "denominator": local_ce_den.detach(),
+                    "weight": self.ce_loss_alpha,
+                }
+            }
+            if self.l1_loss_alpha > 0:
+                loss_terms["l1"] = {
+                    "numerator": loss if empty_active else local_l1_sum,
+                    "denominator": local_l1_den.detach(),
+                    "weight": self.l1_loss_alpha,
+                }
+            if self.lk_loss_alpha > 0:
+                loss_terms["lk"] = {
+                    "numerator": loss if empty_active else local_lk_sum,
+                    "denominator": local_lk_den.detach(),
+                    "weight": self.lk_loss_alpha,
+                }
+            if self.confidence_loss_enabled:
+                loss_terms["confidence"] = {
+                    "numerator": loss if empty_active else local_conf_sum,
+                    "denominator": local_conf_den.detach(),
+                    "weight": self.confidence_head_alpha,
+                }
+            diagnostics["_loss_terms"] = loss_terms
+
         if capture_sample_coverage:
             with torch.no_grad():
                 rows = torch.arange(bsz, device=device).view(bsz, 1)
@@ -2597,11 +2643,12 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             **anchor_kwargs,
             **target_norm_kwargs,
         )
+        loss_terms = diagnostics.pop("_loss_terms", None)
         local_num_tokens = diagnostics.get("ce_weighted_token_count")
         if not torch.is_tensor(local_num_tokens):
             local_num_tokens = count_pp.sum()
         local_num_tokens = local_num_tokens.to(loss.device, dtype=loss.dtype)
-        return {
+        result = {
             "total_local_vloss": torch.tensor(0.0, device=batch["input_ids"].device),
             "total_local_ploss": loss
             if "preselected_ce_scale" in batch
@@ -2619,3 +2666,6 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
                 for key, value in diagnostics.items()
             },
         }
+        if loss_terms is not None:
+            result["loss_terms"] = loss_terms
+        return result

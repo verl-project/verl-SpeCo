@@ -9050,6 +9050,8 @@ class DrafterBaseTrainer:
             self._current_accumulation_valid_tokens = 0.0
             self._current_accumulation_vloss_sum = 0.0
             self._current_accumulation_ploss_sum = 0.0
+            self._current_accumulation_term_based = None
+            self._current_accumulation_term_loss_sum = 0.0
             if history and self._is_checkpoint_leader():
                 self._history_optimizer_metric_start = self._training_metric_sums.copy()
         sample_count = int(batch.get("_speco_sample_count", 0) or 0)
@@ -9158,6 +9160,70 @@ class DrafterBaseTrainer:
         else:
             statistics = self._reduce_loss_metrics(l_v, l_p, l_n, **graph_options)
         global_vloss, global_ploss, global_tokens, reduce_world_size = statistics
+
+        loss_terms = ()
+        global_term_stats: dict[str, dict[str, torch.Tensor]] = {}
+        term_loss = None
+        term_based = False
+        raw_loss_terms = (
+            None
+            if batch.get("_speco_reference_parts") is True
+            else loss_dict.get("loss_terms")
+        )
+        if raw_loss_terms is not None:
+            from verl_speco.backends.loss_terms import (
+                global_loss_term_objective,
+                loss_term_statistics,
+                normalize_loss_terms,
+                split_global_loss_term_statistics,
+            )
+
+            loss_terms = normalize_loss_terms(raw_loss_terms)
+            if not loss_terms:
+                raise ValueError("loss_terms must contain at least one term")
+            term_statistics = loss_term_statistics(loss_terms)
+            if padding_batch:
+                term_statistics = torch.zeros_like(term_statistics)
+            check_term_grad_graph = bool(graph_options)
+            if check_term_grad_graph:
+                local_term_graph_missing = not any(
+                    term.numerator.requires_grad for term in loss_terms
+                )
+                term_statistics = torch.cat(
+                    [
+                        term_statistics.reshape(-1),
+                        term_statistics.new_tensor(
+                            [float(local_term_graph_missing)]
+                        ),
+                    ]
+                )
+            reduced_term_statistics, term_world_size = self._reduce_loss_statistics(
+                term_statistics
+            )
+            if term_world_size != reduce_world_size:
+                raise RuntimeError(
+                    "loss-term reduction world size differs from loss statistics"
+                )
+            if check_term_grad_graph:
+                term_graph_missing = bool(reduced_term_statistics[-1].item())
+                self._standalone_missing_grad_graph = bool(
+                    getattr(self, "_standalone_missing_grad_graph", False)
+                    or term_graph_missing
+                )
+                reduced_term_statistics = reduced_term_statistics[:-1]
+            global_term_stats = split_global_loss_term_statistics(
+                loss_terms, reduced_term_statistics
+            )
+            term_loss = global_loss_term_objective(loss_terms, global_term_stats)
+            term_based = True
+
+        current_term_based = getattr(self, "_current_accumulation_term_based", None)
+        if current_term_based is None:
+            self._current_accumulation_term_based = term_based
+        elif bool(current_term_based) != term_based:
+            raise RuntimeError(
+                "loss_terms presence changed between accumulation micro-batches"
+            )
         self.record_training_timing(
             "timing_s/drafter_reduce_loss", training_stage_clock(self) - reduce_ts
         )
@@ -9195,10 +9261,17 @@ class DrafterBaseTrainer:
         self._current_accumulation_ploss_sum += float(
             global_ploss.detach().float().item()
         )
+        if term_based:
+            self._current_accumulation_term_loss_sum = float(
+                getattr(self, "_current_accumulation_term_loss_sum", 0.0)
+                + term_loss.detach().float().item()
+            )
 
         denom = global_tokens.clamp(min=1e-6 if history else 1.0)
         vloss = global_vloss / denom
         ploss = global_ploss / denom
+        if term_based:
+            ploss = term_loss
 
         # Global token-mean loss, identical on every rank; used for guards and logging.
         loss = loss_dict["v_weight"] * vloss + loss_dict["p_weight"] * ploss
@@ -9257,14 +9330,29 @@ class DrafterBaseTrainer:
         # micro-batch divides here; accumulated loss-sum gradients divide once
         # by the combined valid-token count immediately before optimizer.step.
         local_loss_sum = loss_dict["v_weight"] * l_v + loss_dict["p_weight"] * l_p
-        # DSpark already normalizes its component losses before producing the
-        # rank-local objective. Preserve that objective and weight it by the
-        # same CE token mass used by its ordinary single-version reduction.
-        local_loss = local_loss_sum * float(reduce_world_size)
-        if accumulation_steps == 1:
-            local_loss = local_loss / denom
-        if local_lattice_loss is not None:
-            local_loss = local_loss + local_lattice_loss * float(reduce_world_size)
+        if term_based:
+            from verl_speco.backends.loss_terms import local_loss_term_backward
+
+            local_loss = local_loss_term_backward(
+                loss_terms,
+                global_term_stats,
+                reduce_world_size=reduce_world_size,
+                scale=1.0 / float(accumulation_steps)
+                if accumulation_steps > 1
+                else 1.0,
+                zero=padding_batch,
+            )
+            if local_lattice_loss is not None:
+                local_loss = local_loss + local_lattice_loss * float(reduce_world_size)
+        else:
+            # DSpark already normalizes its component losses before producing the
+            # rank-local objective. Preserve that objective and weight it by the
+            # same CE token mass used by its ordinary single-version reduction.
+            local_loss = local_loss_sum * float(reduce_world_size)
+            if accumulation_steps == 1:
+                local_loss = local_loss / denom
+            if local_lattice_loss is not None:
+                local_loss = local_loss + local_lattice_loss * float(reduce_world_size)
         backward_ts = training_stage_clock(self)
         local_loss.backward()
         if self._is_ep_active():
@@ -9292,7 +9380,9 @@ class DrafterBaseTrainer:
                 "No finite drafter target tokens in the accumulated batch; skipping optimizer step"
             )
             return False
-        if accumulation_steps > 1:
+        if accumulation_steps > 1 and not bool(
+            getattr(self, "_current_accumulation_term_based", False)
+        ):
             accumulation_denom = float(
                 self._current_accumulation_valid_tokens
                 if history
@@ -9350,8 +9440,13 @@ class DrafterBaseTrainer:
             sample_ids = history_sample_ids
             sample_count = len(history_sample_ids)
             total_tokens = self._current_accumulation_valid_tokens
-            ploss = self._current_accumulation_ploss_sum / total_tokens
             vloss = self._current_accumulation_vloss_sum / total_tokens
+            if bool(getattr(self, "_current_accumulation_term_based", False)):
+                ploss = float(
+                    getattr(self, "_current_accumulation_term_loss_sum", 0.0)
+                ) / float(accumulation_steps)
+            else:
+                ploss = self._current_accumulation_ploss_sum / total_tokens
             loss = loss_dict["v_weight"] * vloss + loss_dict["p_weight"] * ploss
         elif dspine_window:
             sample_count = self._dspine_window_sample_count
