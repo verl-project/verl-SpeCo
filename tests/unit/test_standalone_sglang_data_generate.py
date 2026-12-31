@@ -1614,8 +1614,134 @@ def test_sglang_retry_failover_cleans_orphan_trace_and_short_output_not_retried(
     assert not any(short_trace_dir.iterdir())
 
 
+def _prefill_termination(tmp_path, monkeypatch, meta, *, rows=1, marker=None):
+    cfg = _make_sglang_config(tmp_path, num_rows=rows)
+    cfg["on_error"] = "skip"
+    cfg["sglang"].update(probe_capture_on_start=False, max_retries=2)
+    cfg["sglang"]["sampling"]["ignore_eos"] = False
+    calls = []
+
+    async def handler(request):
+        if request.url.path == "/server_info":
+            return httpx.Response(200, json=_server_info_payload(cfg))
+        body = json.loads(request.content)
+        folder = tmp_path / "traces" / _extract_capture_id(body)
+        calls.append(folder)
+        _write_trace_segment(folder, 0, "prefill", body["input_ids"])
+        if body["input_ids"][0] == 11:
+            import gzip
+
+            _write_trace_segment(folder, 2, "verify", [1, 2, 3, 4])
+            healthy = {
+                "output_ids": [1, 2, 3, 4, 5],
+                "meta_info": {"spec_verify_ct": 1},
+            }
+            return httpx.Response(
+                200,
+                headers={"Content-Encoding": "gzip"},
+                content=gzip.compress(json.dumps(healthy).encode()),
+            )
+        if marker is not None:
+            (folder / "capture_error.json").write_text(marker)
+        output = [1, 2, 3, 4, 5] if meta.get("spec_verify_ct") == 1 else [99]
+        return httpx.Response(200, json={"output_ids": output, "meta_info": meta})
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kw: original(**kw, transport=httpx.MockTransport(handler)),
+    )
+    return cfg, calls
+
+
+@pytest.mark.parametrize("counter", [{}, {"spec_verify_ct": 0}])
+def test_prefill_termination_mixed_batch(tmp_path, monkeypatch, counter):
+    # SGLang omits speculative statistics when the first token ends generation.
+    meta = {
+        "completion_tokens": 1,
+        "finish_reason": {"type": "stop", "matched": 99},
+        **counter,
+    }
+    cfg, calls = _prefill_termination(tmp_path, monkeypatch, meta, rows=2)
+    assert asyncio.run(generation.generate(cfg)) == dict(
+        written=1, filtered=1, failed=0, resumed=0
+    )
+    assert len(calls) == 2
+    assert _read_all_manifest_sample_ids(Path(cfg["output_path"])) == ["train-000001"]
+
+
+@pytest.mark.parametrize("reason", ["stop", "length"])
+def test_prefill_termination_raise(tmp_path, monkeypatch, reason):
+    meta = {"completion_tokens": 1, "finish_reason": {"type": reason}}
+    cfg, calls = _prefill_termination(tmp_path, monkeypatch, meta)
+    cfg["on_error"] = "raise"
+    if reason == "length":
+        cfg["sglang"]["expected_rs_filter"] = None
+        cfg["sglang"]["sampling"].update(max_new_tokens=1, ignore_eos=True)
+    with pytest.raises(input_reader.SampleFilteredError, match="0 verify rounds"):
+        asyncio.run(generation.generate(cfg))
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "override",
+    [{"spec_verify_ct": value} for value in (None, False, -1, 0.0, "0")]
+    + [
+        {"completion_tokens": True},
+        {"completion_tokens": 2},
+        {"finish_reason": "stop"},
+        {"finish_reason": {"type": "abort"}},
+        {"finish_reason": {"type": "length"}},
+    ],
+)
+def test_prefill_termination_invalid_metadata(tmp_path, monkeypatch, override):
+    meta = {"completion_tokens": 1, "finish_reason": {"type": "stop"}, **override}
+    cfg, calls = _prefill_termination(tmp_path, monkeypatch, meta)
+    with pytest.raises(sglang_client.SGLangCaptureError, match="spec_verify_ct"):
+        asyncio.run(generation.generate(cfg))
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "counter,keep,malformed",
+    [
+        ({}, True, False),
+        ({"spec_verify_ct": 0}, False, False),
+        ({"spec_verify_ct": 1}, True, False),
+        ({}, False, True),
+    ],
+)
+def test_prefill_termination_marker_precedes_filter(
+    tmp_path, monkeypatch, counter, keep, malformed
+):
+    meta = counter or {"completion_tokens": 1, "finish_reason": {"type": "stop"}}
+    marker = json.dumps({"code": "nonzero_first_prefix", "prefix_len": 7})
+    cfg, calls = _prefill_termination(
+        tmp_path, monkeypatch, meta, marker="{" if malformed else marker
+    )
+    cfg["sglang"].update(
+        keep_failed_traces=keep, min_verify_rounds=counter.get("spec_verify_ct", 0) + 1
+    )
+    reason = "Invalid .*capture_error.json" if malformed else "prefix_len=7"
+    with pytest.raises(
+        sglang_client.SGLangCaptureError,
+        match=f"endpoint=.*sample_id=.*capture_id=.*{reason}",
+    ):
+        asyncio.run(generation.generate(cfg))
+    assert len(calls) == 1
+    assert (calls[0] / "capture_error.json").exists() is keep
+
+
+@pytest.mark.parametrize(
+    "meta",
+    [
+        {"spec_verify_ct": 0},
+        {"completion_tokens": 1, "finish_reason": {"type": "stop"}},
+    ],
+)
 def test_sglang_rejects_zero_supervised_response_and_preserves_failed_trace(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, meta
 ) -> None:
     cfg = _make_sglang_config(tmp_path, num_rows=1)
     cfg["sglang"]["sampling"]["ignore_eos"] = False
@@ -1634,9 +1760,7 @@ def test_sglang_rejects_zero_supervised_response_and_preserves_failed_trace(
         captured_ids.append(cid)
         # 1-token immediate EOS: only prefill rows exist -> 0 supervised response tokens.
         _write_trace_segment(trace_dir / cid, 0, "prefill", payload["input_ids"])
-        return httpx.Response(
-            200, json={"output_ids": [99], "meta_info": {"spec_verify_ct": 0}}
-        )
+        return httpx.Response(200, json={"output_ids": [99], "meta_info": meta})
 
     original = httpx.AsyncClient
     monkeypatch.setattr(
@@ -2462,7 +2586,21 @@ def test_output_lock_without_fcntl(tmp_path, monkeypatch, caplog):
 
 @pytest.mark.parametrize(
     "failure",
-    ["missing", "prefill", "mixed", "token", "marker", "protocol", "503", "timeout", "400", "input"],
+    [
+        "missing",
+        "prefill",
+        "mixed",
+        "token",
+        "marker",
+        "protocol",
+        "503",
+        "timeout",
+        "400",
+        "input",
+        "307",
+        "gzip",
+        "json",
+    ],
 )
 def test_capture_failure_policy(tmp_path, monkeypatch, failure):
     cfg = _make_sglang_config(tmp_path, num_rows=2 if failure == "mixed" else 1)
@@ -2482,7 +2620,13 @@ def test_capture_failure_policy(tmp_path, monkeypatch, failure):
             await asyncio.wait_for(both_started.wait(), timeout=5)
         if failure == "timeout":
             raise httpx.ReadTimeout("service timeout")
-        if failure in ("400", "503"):
+        if failure == "gzip":
+            return httpx.Response(
+                200, headers={"Content-Encoding": "gzip"}, content=b"broken"
+            )
+        if failure == "json":
+            return httpx.Response(200, content=b"{")
+        if failure in ("400", "503", "307"):
             return httpx.Response(int(failure))
         folder = Path(cfg["sglang"]["trace_dir"]) / _extract_capture_id(body)
         if failure == "prefill" or (failure == "mixed" and body["input_ids"][0] == 10):
@@ -2494,7 +2638,10 @@ def test_capture_failure_policy(tmp_path, monkeypatch, failure):
             (folder / "capture_error.json").write_text(
                 json.dumps({"code": "nonzero_first_prefix", "prefix_len": 3})
             )
-        meta = {} if failure == "protocol" else {"spec_verify_ct": 1}
+        meta = {"spec_verify_ct": 1}
+        if failure == "protocol":
+            # A stop claim cannot justify a missing counter for multiple tokens.
+            meta = {"completion_tokens": 1, "finish_reason": {"type": "stop"}}
         return httpx.Response(200, json={"output_ids": [1, 2, 3, 4, 5], "meta_info": meta})
 
     original = httpx.AsyncClient
@@ -2502,6 +2649,8 @@ def test_capture_failure_policy(tmp_path, monkeypatch, failure):
         httpx, "AsyncClient",
         lambda **kw: original(**kw, transport=httpx.MockTransport(handler)),
     )
+    if failure == "protocol":
+        cfg["sglang"]["sampling"]["ignore_eos"] = False
     if failure in ("400", "input"):
         if failure == "input":
             path = Path(cfg["input_path"])

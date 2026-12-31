@@ -1108,6 +1108,9 @@ Key configuration and operational notes:
   matching `DFlash2Config.from_dflash2_pretrained` and the online vLLM/SGLang
   rollout validators. Standalone capture rejects conflicting declarations of
   all six fields (including types and layer order) before contacting SGLang.
+  For SGLang revisions `e65a541` and `545e98b`, put all four runtime keys
+  under `dflash_config`. The client accepts top-level-only values, but these
+  servers read the nested runtime keys only.
   Omit unused declarations. Explicit JSON `null` is invalid at either level.
   Supply a boolean for `ignore_eos` and finite numbers for temperature and top-p.
   The four runtime keys and block size must be positive integers. Capture requires
@@ -1123,13 +1126,19 @@ Key configuration and operational notes:
   to bypass the probe. If the server does not advertise capture support, this
   bypass logs a warning.
 - **Failure policy**: Even with `on_error=skip`, missing or invalid captures,
-  malformed generation responses (including a missing or invalid nonnegative
-  integer `meta_info.spec_verify_ct`) and exhausted transport or HTTP 5xx
-  retries abort the run. This also applies after a successful probe or partial
-  writes. The final log counts newly committed samples after the writer closes
+  unhandled redirects, malformed responses (including decoding errors) and
+  exhausted transport or HTTP 5xx retries abort the run. This also applies
+  after a successful probe or partial writes. The final log counts newly
+  committed samples after the writer closes
   and lists resumed samples separately. Fix the cause and resume from the same
   store. Valid shards are retained. Per-record input and tokenization errors,
   HTTP 4xx responses and filtered samples remain skippable.
+  A published `capture_error.json` takes precedence over the verify-round filter.
+  `meta_info.spec_verify_ct` must be a nonnegative integer. SGLang can omit
+  it when prefill ends generation. For a single output token with integer
+  `completion_tokens=1`, the client infers zero rounds only for a structured
+  `stop` with EOS enabled or `length` with `max_new_tokens=1`. Explicit nulls
+  remain invalid. Startup probes still require a positive round count.
 - **ID delivery modes**: Use `sglang.trace_id_delivery=custom_params` (default)
   for capture patches reading `sampling_params.custom_params.speco_dflash2_trace_id`,
   or `rid` for legacy hooks matching the request `rid`.

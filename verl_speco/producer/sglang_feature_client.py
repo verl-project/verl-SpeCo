@@ -500,6 +500,30 @@ def _load_segments_once(
     return tensors, observed_filters, total_bytes, visible_verify_ct
 
 
+def _check_capture_error(folder: Path) -> None:
+    marker = folder / "capture_error.json"
+    try:
+        payload = marker.read_bytes()
+    except FileNotFoundError:
+        return  # Older hooks and healthy requests have no failure marker.
+    except OSError as exc:
+        raise SGLangCaptureError(f"Cannot read {marker}: {exc}") from exc
+    try:
+        failure = json.loads(payload)
+    except ValueError as exc:
+        raise SGLangCaptureError(f"Invalid {marker}") from exc
+    if (
+        isinstance(failure, dict)
+        and failure.get("code") == "nonzero_first_prefix"
+        and _is_nonneg_int(failure.get("prefix_len"))
+        and failure["prefix_len"] > 0
+    ):
+        raise SGLangCaptureError(
+            f"Unsupported nonzero_first_prefix: prefix_len={failure['prefix_len']}"
+        )
+    raise SGLangCaptureError(f"Invalid {marker}")
+
+
 def _load_segments_with_wait(
     *,
     folder: Path,
@@ -520,26 +544,7 @@ def _load_segments_with_wait(
     cache: dict[Path, tuple[int, int, int, Any]] = {}
 
     while True:
-        marker = folder / "capture_error.json"
-        try:
-            payload = marker.read_bytes()
-        except FileNotFoundError:
-            pass  # Older hooks and healthy requests have no failure marker.
-        else:
-            try:
-                failure = json.loads(payload)
-            except ValueError as exc:
-                raise SGLangCaptureError(f"Invalid {marker}") from exc
-            if (
-                isinstance(failure, dict)
-                and failure.get("code") == "nonzero_first_prefix"
-                and _is_nonneg_int(failure.get("prefix_len"))
-                and failure["prefix_len"] > 0
-            ):
-                raise SGLangCaptureError(
-                    f"Unsupported nonzero_first_prefix: prefix_len={failure['prefix_len']}"
-                )
-            raise SGLangCaptureError(f"Invalid {marker}")
+        _check_capture_error(folder)
         try:
             tensors, filters, total_bytes, verify_ct = _load_segments_once(
                 folder=folder,
@@ -563,6 +568,21 @@ def _load_segments_with_wait(
             sleep(sleep_for)
             wait_time += perf_counter() - wait_started
             poll = min(poll * 1.5, 0.1)
+
+
+def _prefill_ended_generation(
+    output_ids: list[int], meta_info: Mapping[str, Any], sampling: Mapping[str, Any]
+) -> bool:
+    """SGLang omits speculative stats when prefill produces the only token."""
+    count = meta_info.get("completion_tokens")
+    reason = meta_info.get("finish_reason")
+    if len(output_ids) != 1 or not _is_nonneg_int(count) or count != 1:
+        return False
+    if not isinstance(reason, dict):
+        return False
+    return (reason.get("type") == "stop" and not sampling.get("ignore_eos")) or (
+        reason.get("type") == "length" and sampling.get("max_new_tokens") == 1
+    )
 
 
 async def _finish_probe_work(work: Coroutine[Any, Any, Any]) -> None:
@@ -949,10 +969,8 @@ class SGLangFeatureClientPool:
                         raise ValueError("Invalid /generate JSON response")
                     output_ids = body.get("output_ids")
                     meta_info = body.get("meta_info")
-                    if not isinstance(meta_info, dict) or not _is_nonneg_int(
-                        meta_info.get("spec_verify_ct")
-                    ):
-                        raise ValueError("Missing or invalid meta_info.spec_verify_ct")
+                    if not isinstance(meta_info, dict):
+                        raise ValueError("Invalid meta_info")
                     if (
                         not isinstance(output_ids, list)
                         or not output_ids
@@ -968,8 +986,21 @@ class SGLangFeatureClientPool:
                             f"Expected {sampling['max_new_tokens']} tokens with ignore_eos=true, "
                             f"got {len(output_ids)} for {capture_id}"
                         )
-                    verify_rounds = meta_info["spec_verify_ct"]
+                    if "spec_verify_ct" not in meta_info and _prefill_ended_generation(
+                        output_ids, meta_info, sampling
+                    ):
+                        meta_info = {**meta_info, "spec_verify_ct": 0}
+                    verify_rounds = meta_info.get("spec_verify_ct")
+                    if not _is_nonneg_int(verify_rounds):
+                        raise ValueError("Missing or invalid meta_info.spec_verify_ct")
                     if verify_rounds < self.min_verify_rounds:
+                        # A published failure takes precedence over normal filtering.
+                        if self.trace_dir is not None:
+                            await _finish_probe_work(
+                                asyncio.to_thread(
+                                    _check_capture_error, self.trace_dir / capture_id
+                                )
+                            )
                         # Valid short completion hitting EOS before verification:
                         # filter immediately without pointless HTTP retries.
                         if not self.keep_failed_traces:
@@ -990,7 +1021,7 @@ class SGLangFeatureClientPool:
                     )
                 except SampleFilteredError:
                     raise
-                except (httpx.HTTPError, ValueError) as exc:
+                except (httpx.HTTPError, ValueError, SGLangCaptureError) as exc:
                     service_error = isinstance(exc, httpx.TransportError) or (
                         isinstance(exc, httpx.HTTPStatusError)
                         and exc.response.is_server_error
@@ -999,7 +1030,10 @@ class SGLangFeatureClientPool:
                     if retry or not self.keep_failed_traces:
                         await asyncio.to_thread(self._cleanup_trace_folder, capture_id)
                     if not retry:
-                        if not service_error and isinstance(exc, httpx.HTTPError):
+                        if (
+                            isinstance(exc, httpx.HTTPStatusError)
+                            and exc.response.is_client_error
+                        ):
                             raise
                         raise SGLangCaptureError(
                             f"endpoint={self.endpoints[index]} sample_id={sample_id} "
