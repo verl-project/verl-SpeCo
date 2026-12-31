@@ -2839,3 +2839,59 @@ def test_dsv4_non_mtp_build_allows_explicit_fresh_confidence_head(tmp_path):
     model, _ = backend.build_model()
 
     assert model.draft_model.confidence_head is not None
+
+
+def test_dsv4_variant_override_must_match_checkpoint(tmp_path):
+    # Regression (M1): the model variant derives from the checkpoint config
+    # while the aux layer-ID convention derives from the YAML override. An
+    # explicit override that disagrees with the checkpoint would train v4 math
+    # on v41 features (or vice versa) silently — fail closed instead.
+    training = dict(_fallback_training_cfg())
+    training["dsv4_dspark_variant"] = "v4"
+    backend = _backend(training)
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    # Tiny dims: the config path honours the checkpoint's draft-section values,
+    # so full-size defaults would allocate a production-sized MoE.
+    (ckpt / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "deepseek_v41",
+                "text_config": {
+                    "hidden_size": 64,
+                    "intermediate_size": 128,
+                    "num_hidden_layers": 8,
+                    "num_attention_heads": 4,
+                    "head_dim": 16,
+                    "qk_rope_head_dim": 8,
+                    "q_lora_rank": 16,
+                    "o_lora_rank": 16,
+                    "o_groups": 2,
+                    "rms_norm_eps": 1e-6,
+                    "vocab_size": 128,
+                    "moe_intermediate_size": 32,
+                    "n_routed_experts": 4,
+                    "num_experts_per_tok": 2,
+                    "dspark_target_layer_ids": [5, 6],
+                    "dspark_noise_token_id": 127,
+                    "dspark_n_routed_experts": 4,
+                    "dspark_num_experts_per_tok": 2,
+                },
+            }
+        )
+    )
+    backend.config.rollout.drafter.model_path = str(ckpt)
+    backend._get_target_hf_config = _target_hf_config
+
+    with pytest.raises(ValueError, match="variant mismatch"):
+        backend.build_model()
+
+    # A matching override passes the check (no exception from the comparison).
+    training["dsv4_dspark_variant"] = "v41"
+    backend = _backend(training)
+    backend.config.rollout.drafter.model_path = str(ckpt)
+    backend._get_target_hf_config = _target_hf_config
+    backend._build_target_lm_head = lambda *a, **k: None
+    backend._skip_weight_loading = True
+    _model, drafter_config = backend.build_model()
+    assert drafter_config.is_v41 is True

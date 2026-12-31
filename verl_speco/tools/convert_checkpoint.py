@@ -33,12 +33,32 @@ import json
 import re
 from pathlib import Path
 
+from verl_speco.standalone_layer_ids import (
+    canonical_dsv4_variant,
+    drafter_layer_id_shift,
+    drafter_variant_from_config,
+    flatten_released_config,
+)
+
 _SKIP_PREFIXES = ("verifier_lm_head", "verifier_norm", "target_lm_head")
 _SKIP_KEYWORDS = ("freqs_cis",)
 
 
-def _map_key(key: str, n_layers: int) -> list[str] | None:
+def _aux_layer_ids_for_release(target_layer_ids, variant: str) -> list[int]:
+    """Decoder IDs → vLLM auxiliary output IDs.
+
+    DeepSeek-V4.1 reads ``dspark_target_layer_ids`` verbatim (aux == decoder);
+    DeepSeek-V4 keeps the capture-after +1 convention, mirroring
+    ``_rewrite_standalone_block_runtime_config`` in the training loop.
+    """
+
+    offset = 1 if drafter_layer_id_shift("DSV4_DSPARK", variant) else 0
+    return [int(layer_id) + offset for layer_id in target_layer_ids]
+
+
+def _map_key(key: str, n_layers: int, variant: str = "v4") -> list[str] | None:
     """Map verl-SpeCo internal key → released mtp.* key(s)."""
+    is_v41 = canonical_dsv4_variant(variant) == "v41"
     if any(key.startswith(p) for p in _SKIP_PREFIXES) or any(
         kw in key for kw in _SKIP_KEYWORDS
     ):
@@ -59,11 +79,23 @@ def _map_key(key: str, n_layers: int) -> list[str] | None:
     if key == "norm.weight":
         return [f"mtp.{last}.norm.weight"]
     if key.startswith("markov_head."):
+        if is_v41:
+            # DeepSeek-V4.1 serves the low-rank Markov matrices as
+            # ``markov_head.embed`` / ``markov_head.head`` (vLLM remaps them to
+            # markov_w1/w2 at load time); DeepSeek-V4 keeps markov_w1/w2.
+            leaf = key[len("markov_head.") :]
+            if leaf == "markov_w1.weight":
+                return [f"mtp.{last}.markov_head.embed.weight"]
+            if leaf == "markov_w2.weight":
+                return [f"mtp.{last}.markov_head.head.weight"]
         return [f"mtp.{last}.{key}"]
     if key in ("confidence_head.proj.weight", "confidence_head.proj.bias"):
         return [f"mtp.{last}.{key}"]
     m = re.fullmatch(r"hc_head\.hc_(fn|base|scale)", key)
     if m:
+        # DeepSeek-V4-only; DeepSeek-V4.1 ships no learned hc_head.
+        if is_v41:
+            return None
         return [f"mtp.{last}.hc_head_{m.group(1)}"]
 
     lm = re.fullmatch(r"layers\.(\d+)\.(.*)", key)
@@ -83,13 +115,13 @@ def _map_key(key: str, n_layers: int) -> list[str] | None:
     return [f"mtp.{n}.{rest}"]
 
 
-def convert(state_dict: dict, n_layers: int):
+def convert(state_dict: dict, n_layers: int, variant: str = "v4"):
     """Convert verl-SpeCo state_dict → released mtp.* format."""
     out: dict = {}
     skipped: list[str] = []
     n_unstacked = 0
     for k, v in state_dict.items():
-        tgt = _map_key(k, n_layers)
+        tgt = _map_key(k, n_layers, variant)
         if tgt is None:
             skipped.append(k)
             continue
@@ -237,16 +269,35 @@ def main():
             "stacked expert weights before conversion"
         ),
     )
+    ap.add_argument(
+        "--variant",
+        choices=("auto", "v4", "v41"),
+        default="auto",
+        help=(
+            "DSV4 DSpark architecture variant; controls the released key "
+            "spelling (v41: markov_head.embed/head, no hc_head). 'auto' reads "
+            "it from config.json (or model_type), including during --inspect."
+        ),
+    )
     ap.add_argument("--inspect", action="store_true", help="dry run: show key mapping")
     args = ap.parse_args()
 
     in_dir = Path(args.inp)
-    # --inspect is a dry run: do not touch config.json (pre-existing behavior).
+    # --inspect is a dry run: do not touch config.json (pre-existing behavior),
+    # but still read it to resolve the variant/layer IDs if present.
     src_cfg = Path(args.config_from) if args.config_from else (in_dir / "config.json")
-    cfg = (
-        json.loads(src_cfg.read_text())
-        if src_cfg.exists() and not args.inspect
-        else None
+    loaded_cfg = None
+    if src_cfg.exists():
+        if args.inspect:
+            try:
+                loaded_cfg = json.loads(src_cfg.read_text())
+            except (OSError, json.JSONDecodeError):
+                loaded_cfg = None
+        else:
+            loaded_cfg = json.loads(src_cfg.read_text())
+    cfg = loaded_cfg if not args.inspect else None
+    flat_loaded_cfg = (
+        flatten_released_config(loaded_cfg) if isinstance(loaded_cfg, dict) else None
     )
 
     sd = _load_state_dict(in_dir)
@@ -255,15 +306,21 @@ def main():
             sd,
             Path(args.ep_experts_dir),
             expected_expert_rows=(
-                int(cfg["dsv4_n_routed_experts"])
-                if cfg and cfg.get("dsv4_n_routed_experts") is not None
+                int(flat_loaded_cfg["dsv4_n_routed_experts"])
+                if flat_loaded_cfg
+                and flat_loaded_cfg.get("dsv4_n_routed_experts") is not None
                 else None
             ),
         )
     n_layers = _n_layers(sd)
-    out, skipped, n_unstacked = convert(sd, n_layers)
+    variant = str(args.variant or "auto").lower()
+    if variant == "auto":
+        variant = drafter_variant_from_config(flat_loaded_cfg) or "v4"
+    else:
+        variant = canonical_dsv4_variant(variant) or variant
+    out, skipped, n_unstacked = convert(sd, n_layers, variant)
 
-    print(f"Input: {len(sd)} tensors, {n_layers} layers")
+    print(f"Input: {len(sd)} tensors, {n_layers} layers, variant={variant}")
     print(
         f"Output: {len(out)} tensors ({n_unstacked} stacked→per-expert, {len(skipped)} skipped)"
     )
@@ -287,9 +344,23 @@ def main():
 
     if cfg is not None:
         cfg = dict(cfg)
-        tids = cfg.get("dspark_target_layer_ids")
-        if tids and not cfg.get("eagle_aux_hidden_state_layer_ids"):
-            cfg["eagle_aux_hidden_state_layer_ids"] = tids
+        flat_cfg = flatten_released_config(cfg)
+        tids = flat_cfg.get("dspark_target_layer_ids")
+        if tids and not flat_cfg.get("eagle_aux_hidden_state_layer_ids"):
+            cfg["eagle_aux_hidden_state_layer_ids"] = _aux_layer_ids_for_release(
+                tids, variant
+            )
+        if variant == "v41":
+            # Emit a DeepSeek-V4.1-servable config: model_type/architecture the
+            # vLLM registry recognises plus the draft depth. The registry
+            # binding is pinned by tests/unit/test_dsv41_convert_checkpoint.py:
+            # ``DSparkV41DraftModel`` -> vllm.models.deepseek_v41
+            # (``DSparkDeepseekV4ForCausalLM``) in
+            # vllm/model_executor/models/registry.py; ``deepseek_v41`` selects
+            # the V4.1 drafter config/aux-ID conventions.
+            cfg["model_type"] = "deepseek_v41"
+            cfg["architectures"] = ["DSparkV41DraftModel"]
+            cfg["num_nextn_predict_layers"] = int(n_layers)
         (out_dir / "config.json").write_text(json.dumps(cfg, indent=2))
         print(f"Wrote config.json (from {src_cfg})")
 

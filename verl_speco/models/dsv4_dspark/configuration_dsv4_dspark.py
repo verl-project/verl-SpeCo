@@ -5,10 +5,25 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""DSV4-Flash DSpark configuration.
+"""DSV4 DSpark configuration.
 
-Extends :class:`DSparkConfig` with the DeepSeek-V4-Flash backbone
+Extends :class:`DSparkConfig` with the DeepSeek-V4 / DeepSeek-V4.1 backbone
 hyperparameters (latent attention, MoE and mHC), mirroring the released config.
+
+Two architecture *variants* share this config and the surrounding trainer
+plumbing:
+
+* ``v4``  — DeepSeek-V4-Flash (``model_type="deepseek_v4"``): non-delayed mHC
+  with a learned ``hc_head`` collapse.
+* ``v41`` — DeepSeek-V4.1-Flash (``model_type="deepseek_v41"``): delayed mHC
+  (the reference folds each sublayer's post into the next sublayer's pre and
+  collapses the final streams with the last FFN's pre-mix; there is no learned
+  ``hc_head``).
+
+The variant is selected by ``dsv4_dspark_variant`` (``auto`` | ``v4`` | ``v41``)
+and auto-detected from the checkpoint ``model_type`` when the released config is
+loaded. ``auto`` defaults to ``v4`` so existing DeepSeek-V4-Flash behaviour is
+unchanged.
 """
 
 from __future__ import annotations
@@ -20,7 +35,12 @@ from typing import Any
 
 from verl_speco.models.dspark import DSparkConfig
 from verl_speco.models.rope_config import resolve_rope_config
-from verl_speco.standalone_layer_ids import resolve_checkpoint_layer_ids
+from verl_speco.standalone_layer_ids import (
+    canonical_dsv4_variant,
+    drafter_variant_from_config,
+    flatten_released_config,
+    resolve_checkpoint_layer_ids,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +77,7 @@ def resolve_norm_topk_prob(value: object) -> bool:
     )
 
 
-def _apply_backbone_defaults(internal_config: dict) -> None:
+def _apply_backbone_defaults(internal_config: dict, is_v41: bool = False) -> None:
     """Populate the ``dsv4_*`` backbone fields from a released config.
 
     Only fills keys that are not already set, so an explicit training override
@@ -144,6 +164,17 @@ def _apply_backbone_defaults(internal_config: dict) -> None:
         original_seq_len = rope_scaling.get("original_max_position_embeddings")
         beta_fast = rope_scaling.get("beta_fast")
         beta_slow = rope_scaling.get("beta_slow")
+    if is_v41:
+        # The DeepSeek-V4.1 draft layers are pure sliding-window
+        # (``compress_ratio == 0``): vLLM's ``build_deepseek_v4_rope`` uses PLAIN
+        # RoPE for them (``factor = 1.0``), not the target's YaRN(factor=16).
+        # ``dsv4_rope_factor=1.0`` makes the YaRN ramp an exact identity, so
+        # ``dsv4_original_seq_len`` no longer affects the frequencies; it only
+        # sizes the precomputed RoPE table, so keep it bounded to the checkpoint's
+        # ``original_max_position_embeddings`` (not ``max_position_embeddings``,
+        # which would materialise a ~256 MiB table). ``_rope_at`` grows it on
+        # demand for longer sequences. DeepSeek-V4 keeps the YaRN default.
+        rope_factor = 1.0
     mapping = {
         "dsv4_num_heads": internal_config.get("num_attention_heads"),
         "dsv4_head_dim": internal_config.get("head_dim"),
@@ -180,7 +211,6 @@ class DSV4DSparkConfig(DSparkConfig):
         dsv4_q_lora_rank: int = 1024,
         dsv4_o_lora_rank: int = 1024,
         dsv4_o_groups: int = 8,
-        dsv4_window_size: int = 128,
         dsv4_rope_theta: float = 10000.0,
         dsv4_rope_factor: float = 16.0,
         dsv4_original_seq_len: int = 65536,
@@ -197,6 +227,7 @@ class DSV4DSparkConfig(DSparkConfig):
         dsv4_hc_sinkhorn_iters: int = 20,
         dsv4_hc_eps: float = 1e-6,
         norm_topk_prob: bool | None = None,
+        dsv4_dspark_variant: str = "auto",
         **kwargs,
     ):
         architectures = kwargs.pop("architectures", None) or ["DSV4DSparkDraftModel"]
@@ -210,7 +241,6 @@ class DSV4DSparkConfig(DSparkConfig):
         self.dsv4_q_lora_rank = int(dsv4_q_lora_rank)
         self.dsv4_o_lora_rank = int(dsv4_o_lora_rank)
         self.dsv4_o_groups = int(dsv4_o_groups)
-        self.dsv4_window_size = int(dsv4_window_size)
         self.dsv4_rope_theta = float(dsv4_rope_theta)
         self.dsv4_rope_factor = float(dsv4_rope_factor)
         self.dsv4_original_seq_len = int(dsv4_original_seq_len)
@@ -226,6 +256,28 @@ class DSV4DSparkConfig(DSparkConfig):
         self.dsv4_hc_mult = int(dsv4_hc_mult)
         self.dsv4_hc_sinkhorn_iters = int(dsv4_hc_sinkhorn_iters)
         self.dsv4_hc_eps = float(dsv4_hc_eps)
+        # Canonicalise known spellings (v4.1 / deepseek_v41* -> v41) so
+        # ``is_v41`` and the aux layer-ID convention always agree. Reject
+        # unknown non-auto values instead of silently falling back to v4.
+        variant = str(dsv4_dspark_variant or "auto").strip().lower()
+        canonical_variant = canonical_dsv4_variant(variant)
+        if variant == "auto":
+            self.dsv4_dspark_variant = "auto"
+        elif canonical_variant is None:
+            raise ValueError(
+                f"Unsupported dsv4_dspark_variant={dsv4_dspark_variant!r}; "
+                "expected 'auto', 'v4', or 'v41'."
+            )
+        else:
+            self.dsv4_dspark_variant = canonical_variant
+        is_v41 = self.dsv4_dspark_variant == "v41"
+        # DeepSeek-V4.1 draft layers are pure sliding-window with a fixed
+        # 128-token window; never inherit the target checkpoint's window.
+        # DeepSeek-V4 draft layers are dense sink attention, so drop any target
+        # window inherited through kwargs instead of leaving a misleading
+        # active-looking scalar on the draft config.
+        self.use_sliding_window = is_v41
+        self.sliding_window: int | None = 128 if is_v41 else None
         if not math.isfinite(self.dsv4_rope_theta) or self.dsv4_rope_theta <= 0:
             raise ValueError(
                 f"dsv4_rope_theta must be a finite positive value, got {self.dsv4_rope_theta}"
@@ -247,8 +299,36 @@ class DSV4DSparkConfig(DSparkConfig):
                 f"dsv4_beta_slow must be a finite positive value, got {self.dsv4_beta_slow}"
             )
 
+    @property
+    def is_v41(self) -> bool:
+        """Whether this config uses the DeepSeek-V4.1 delayed-mHC backbone."""
+        return self.dsv4_dspark_variant == "v41"
+
     def to_dict(self) -> dict:
         config = super().to_dict()
+        # ``DSparkConfig.to_dict`` restores raw released fields, including the
+        # target's serving identity and nested text/vision config. Keep those
+        # target-only fields out of the saved drafter config; the draft is
+        # always a standalone DSV4DSparkDraftModel with flattened draft fields.
+        for target_key in (
+            "text_config",
+            "vision_config",
+            "layer_types",
+            "rope_scaling",
+            "rope_parameters",
+        ):
+            config.pop(target_key, None)
+        config["model_type"] = self.model_type
+        config["architectures"] = ["DSV4DSparkDraftModel"]
+        # ``DSparkConfig.to_dict`` merges the raw target config back in, which
+        # can resurrect the target's sliding-window fields over the draft's
+        # effective values. Always emit the normalized draft contract.
+        if self.is_v41:
+            config["use_sliding_window"] = True
+            config["sliding_window"] = 128
+        else:
+            config["use_sliding_window"] = False
+            config["sliding_window"] = None
         for key in (
             "dsv4_num_heads",
             "dsv4_head_dim",
@@ -256,7 +336,6 @@ class DSV4DSparkConfig(DSparkConfig):
             "dsv4_q_lora_rank",
             "dsv4_o_lora_rank",
             "dsv4_o_groups",
-            "dsv4_window_size",
             "dsv4_rope_theta",
             "dsv4_rope_factor",
             "dsv4_original_seq_len",
@@ -273,6 +352,7 @@ class DSV4DSparkConfig(DSparkConfig):
             "dsv4_hc_sinkhorn_iters",
             "dsv4_hc_eps",
             "norm_topk_prob",
+            "dsv4_dspark_variant",
         ):
             config[key] = getattr(self, key)
         return config
@@ -290,7 +370,26 @@ class DSV4DSparkConfig(DSparkConfig):
         from copy import deepcopy
 
         source_config = deepcopy(config)
-        internal_config = deepcopy(config)
+        internal_config = flatten_released_config(config)
+
+        # Validate an explicit variant spelling before resolving; unknown
+        # non-auto values must not silently degrade to V4.
+        raw_variant = internal_config.get("dsv4_dspark_variant")
+        if raw_variant is not None and str(raw_variant).strip():
+            raw_variant_token = str(raw_variant).strip().lower()
+            if (
+                raw_variant_token != "auto"
+                and canonical_dsv4_variant(raw_variant_token) is None
+            ):
+                raise ValueError(
+                    f"Unsupported dsv4_dspark_variant={raw_variant!r}; "
+                    "expected 'auto', 'v4', or 'v41'."
+                )
+        # Resolve the architecture variant (canonical): explicit override wins,
+        # otherwise auto-detect from the released ``model_type`` (DeepSeek-V4 vs
+        # -V4.1). Shared with the launcher and the checkpoint exporter.
+        variant = drafter_variant_from_config(internal_config) or "v4"
+        internal_config["dsv4_dspark_variant"] = variant
         internal_config["model_type"] = cls.model_type
         if (
             "norm_topk_prob" in internal_config
@@ -335,7 +434,9 @@ class DSV4DSparkConfig(DSparkConfig):
         # The released checkpoint is the target config plus a ``dspark_*``/``hc_*``
         # draft section. Consume those draft keys (target_layer_ids must be
         # explicit so a variant selection is not silently replaced by a default).
-        resolved_layer_ids = resolve_checkpoint_layer_ids(internal_config)
+        resolved_layer_ids = resolve_checkpoint_layer_ids(
+            internal_config, variant=variant
+        )
         if (
             internal_config.get("target_layer_ids") is None
             and resolved_layer_ids is not None
@@ -372,7 +473,7 @@ class DSV4DSparkConfig(DSparkConfig):
         # trainer rewrites the draft depth, so drop it and let the single
         # global window apply to every draft layer.
         internal_config.pop("layer_types", None)
-        _apply_backbone_defaults(internal_config)
+        _apply_backbone_defaults(internal_config, is_v41=(variant == "v41"))
         # The draft RoPE is fully driven by the ``dsv4_rope_*`` keys (theta /
         # factor / original seq len / betas, extracted above). The target's raw
         # ``rope_scaling`` / ``rope_parameters`` must NOT reach
@@ -383,11 +484,20 @@ class DSV4DSparkConfig(DSparkConfig):
         internal_config.pop("rope_scaling", None)
         internal_config.pop("rope_parameters", None)
         # The released config is the *target* config, which may declare sliding
-        # window attention (``sliding_window``/``layer_types``). The DSV4 draft
-        # backbone is dense sink attention and only supports a single dense mask,
-        # so force sliding-window off instead of inheriting a mask-list layout
-        # that ``_mask_to_bias`` would reject at forward time.
-        internal_config["use_sliding_window"] = False
+        # window attention (``sliding_window``/``layer_types``). DeepSeek-V4's
+        # draft backbone is dense sink attention and only supports a single
+        # dense mask, so force sliding-window off there instead of inheriting a
+        # mask-list layout that ``_mask_to_bias`` would reject at forward time.
+        # DeepSeek-V4.1's draft layers ARE pure sliding-window (window 128), so
+        # keep a single global window enabled to match serving.
+        if variant == "v41":
+            internal_config["use_sliding_window"] = True
+            # The draft window is fixed at 128; do not trust a target config's
+            # sliding_window value (e.g. 2048) here.
+            internal_config["sliding_window"] = 128
+        else:
+            internal_config["use_sliding_window"] = False
+            internal_config["sliding_window"] = None
         loaded = cls.from_dict(internal_config)
         loaded._source_checkpoint_config = source_config
         return loaded
