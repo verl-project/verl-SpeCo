@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+import math
 import os
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 import torch.nn as nn
@@ -21,9 +22,14 @@ import torch.nn.functional as F
 from huggingface_hub import snapshot_download
 from safetensors import safe_open
 from transformers import PretrainedConfig, PreTrainedModel
+from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
 
 from ..eagle.base import resolve_embedding_key
-from .configuration_dflash import DFlashConfig, resolve_rope_theta
+from .configuration_dflash import (
+    DFlashConfig,
+    resolve_rope_parameters,
+    resolve_rope_theta,
+)
 from .flex_attention import compile_friendly_flex_attention
 
 
@@ -41,41 +47,135 @@ class DFlashRMSNorm(nn.Module):
         return self.weight * hidden_states.to(input_dtype)
 
 
+def _finite_yarn_value(name: str, value: Any, *, allow_zero: bool = False) -> float:
+    qualifier = "non-negative" if allow_zero else "positive"
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"YaRN {name} must be finite and {qualifier}, got {value!r}")
+    if not math.isfinite(value) or value < 0 or (value == 0 and not allow_zero):
+        raise ValueError(f"YaRN {name} must be finite and {qualifier}, got {value!r}")
+    return float(value)
+
+
+def _build_yarn_config(
+    parameters: dict[str, Any], dim: int, base: float, max_positions: int
+) -> PretrainedConfig:
+    if not math.isfinite(base) or base <= 1.0:
+        raise ValueError(
+            f"YaRN rope_theta must be finite and greater than 1, got {base}"
+        )
+    if parameters.get("partial_rotary_factor", 1.0) != 1.0:
+        raise ValueError("DFlash YaRN requires partial_rotary_factor=1.0")
+    if "original_max_position_embeddings" in parameters:
+        original_max = _finite_yarn_value(
+            "original_max_position_embeddings",
+            parameters["original_max_position_embeddings"],
+        )
+    else:
+        # Transformers defaults an omitted pre-training length in legacy
+        # scaling configs to max_position_embeddings; preserve that behavior.
+        original_max = _finite_yarn_value(
+            "original_max_position_embeddings", max_positions
+        )
+    if not original_max.is_integer():
+        raise ValueError("YaRN original_max_position_embeddings must be an integer")
+    factor = parameters.get("factor")
+    factor = max_positions / original_max if factor is None else factor
+    parameters = {
+        **parameters,
+        "rope_theta": base,
+        "factor": _finite_yarn_value("factor", factor),
+        "original_max_position_embeddings": int(original_max),
+    }
+    for name in (
+        "beta_fast",
+        "beta_slow",
+        "mscale",
+        "mscale_all_dim",
+        "attention_factor",
+    ):
+        if parameters.get(name) is not None:
+            parameters[name] = _finite_yarn_value(
+                name, parameters[name], allow_zero=name != "attention_factor"
+            )
+    if (parameters.get("beta_fast") or 32.0) < (parameters.get("beta_slow") or 1.0):
+        raise ValueError("YaRN beta_fast must be greater than or equal to beta_slow")
+
+    # The Transformers initializer only needs the geometry of the rotary head.
+    # Keep its normalization separate from the draft's checkpoint settings.
+    config = PretrainedConfig(
+        hidden_size=dim,
+        num_attention_heads=1,
+        head_dim=dim,
+        max_position_embeddings=max_positions,
+    )
+    config.rope_parameters = parameters
+    return config
+
+
 class DFlashRotaryEmbedding(nn.Module):
     def __init__(
-        self, dim: int, max_position_embeddings: int = 32768, base: float = 10000.0
+        self,
+        dim: int,
+        max_position_embeddings: int = 32768,
+        base: float = 10000.0,
+        *,
+        rope_parameters: Optional[dict[str, Any]] = None,
     ):
         super().__init__()
         self.dim = dim
         self.max_position_embeddings = max_position_embeddings
         self.base = base
-        inv_freq = 1.0 / (
-            self.base ** (torch.arange(0, self.dim, 2).float() / self.dim)
+        self.rope_parameters = dict(rope_parameters or {})
+        self._yarn_config = (
+            _build_yarn_config(self.rope_parameters, dim, base, max_position_embeddings)
+            if self.rope_parameters.get("rope_type") == "yarn"
+            else None
         )
+        inv_freq, self.attention_factor = self._rope_parameters_fp32()
+        if self._yarn_config is not None:
+            _finite_yarn_value("attention_factor", self.attention_factor)
         self.register_buffer("inv_freq", inv_freq, persistent=False)
-        self._set_cos_sin_cache(
-            max_position_embeddings + 20, self.inv_freq.device, torch.float32
-        )
+        self._set_cos_sin_cache(max_position_embeddings + 20, inv_freq, torch.float32)
+
+    def _rope_parameters_fp32(
+        self, device: Optional[torch.device] = None
+    ) -> tuple[torch.Tensor, float]:
+        if self._yarn_config is not None:
+            if device is None:
+                device = torch.empty(0).device
+            # Small CPU and accelerator pow differences become phase errors
+            # at long positions. Derive consistent frequencies before transfer.
+            cpu = torch.device("cpu")
+            with cpu:
+                inv_freq, attention_factor = ROPE_INIT_FUNCTIONS["yarn"](
+                    self._yarn_config, device=cpu
+                )
+            return inv_freq.to(device), attention_factor
+        positions = torch.arange(0, self.dim, 2, device=device, dtype=torch.float32)
+        return 1.0 / (self.base ** (positions / self.dim)), 1.0
 
     def _set_cos_sin_cache(
-        self, seq_len: int, device: torch.device, dtype: torch.dtype
+        self, seq_len: int, inv_freq: torch.Tensor, dtype: torch.dtype
     ):
         self.max_seq_len_cached = seq_len
-        t = torch.arange(
-            self.max_seq_len_cached, device=device, dtype=self.inv_freq.dtype
-        )
-        freqs = torch.einsum("i,j->ij", t, self.inv_freq)
+        t = torch.arange(seq_len, device=inv_freq.device, dtype=inv_freq.dtype)
+        freqs = torch.einsum("i,j->ij", t, inv_freq)
         emb = torch.cat((freqs, freqs), dim=-1)
-        self.register_buffer(
-            "cos_cached", emb.cos()[None, None, :, :].to(dtype), persistent=False
-        )
-        self.register_buffer(
-            "sin_cached", emb.sin()[None, None, :, :].to(dtype), persistent=False
-        )
+        for name, trig in (("cos_cached", torch.cos), ("sin_cached", torch.sin)):
+            table = trig(emb)
+            if self.attention_factor != 1.0:
+                table.mul_(self.attention_factor)
+            self.register_buffer(
+                name, table[None, None, :, :].to(dtype), persistent=False
+            )
 
     def forward(self, x: torch.Tensor, seq_len: int):
         if seq_len > self.max_seq_len_cached:
-            self._set_cos_sin_cache(seq_len=seq_len, device=x.device, dtype=x.dtype)
+            inv_freq = self.inv_freq
+            if self._yarn_config is not None:
+                # Recompute in FP32 so BF16/FP16 cache growth preserves phase.
+                inv_freq, _ = self._rope_parameters_fp32(x.device)
+            self._set_cos_sin_cache(seq_len, inv_freq, x.dtype)
         return (
             self.cos_cached[:, :, :seq_len, ...].to(dtype=x.dtype),
             self.sin_cached[:, :, :seq_len, ...].to(dtype=x.dtype),
@@ -196,7 +296,8 @@ class DFlashAttention(nn.Module):
         self.rotary_emb = DFlashRotaryEmbedding(
             self.head_dim,
             max_position_embeddings=getattr(config, "max_position_embeddings", 32768),
-            base=resolve_rope_theta(config),
+            base=resolve_rope_theta(config, supports_yarn=True),
+            rope_parameters=resolve_rope_parameters(config),
         )
 
     def forward(
