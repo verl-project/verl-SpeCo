@@ -291,6 +291,7 @@ class DSpineTrainingModel(nn.Module):
                 blocks.keep[:, group],
                 context_valid,
                 self.block_size,
+                sliding_window=model.config.sliding_window,
             )
             block_mask = dense = None
             if input_ids.is_cuda:

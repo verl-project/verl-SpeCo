@@ -1,8 +1,25 @@
 # Train a Qwen3-8B DSpine drafter on four Ascend 910Bs
 
-Last updated: 2026-12-24
+Last updated: 2026-12-28
 
 Use a frozen Qwen3-8B to capture features on one NPU, release that device, then train the drafter with four DDP ranks. The integration workflow saves after one optimizer update, resumes for one more update and exports BF16 serving weights. An optional serving check loads that export in a new process. The two updates exercise the training pipeline. Use a fully trained checkpoint for quality or throughput comparisons. [RFC #175](https://github.com/verl-project/verl-SpeCo/issues/175)
+
+## Checkpoint attention layout
+
+The Qwen3-8B example below uses full attention. For a causal DSpine checkpoint
+with sliding attention at every layer, the trainer reads `use_sliding_window`,
+`sliding_window` and `layer_types` from the draft configuration. Do not set
+the DFlash training override. Mixed attention layers are unsupported.
+
+For example, [Qwen3.8-27B-DSpine-b16](https://huggingface.co/tencent/Qwen3.8-27B-DSpine-b16/blob/main/config.json)
+uses five sliding layers with a window of 8,192 positions. A query at position
+8,200 sees positions 9 through 8,200, including itself. The next query drops
+position 9. Padding and other draft blocks stay hidden. The window limits
+visibility, not the size of the dense attention mask.
+
+Use features and embeddings from the matching target. Check the serving
+runtime's support for the exported layout separately. The four-device
+instructions below are specific to Qwen3-8B.
 
 ## Set up
 

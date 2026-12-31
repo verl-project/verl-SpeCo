@@ -71,6 +71,28 @@ def test_attention_never_leaks_future_or_other_blocks():
         assert mask[q].nonzero().flatten().tolist() == expected
 
 
+@pytest.mark.parametrize("width", [2, 8192])
+def test_sliding_visibility_follows_each_query(width):
+    anchor, size = 8200, 16
+    context = torch.ones(1, anchor, dtype=torch.bool)
+    context[0, 8198] = False
+    visible = causal_block_visibility(
+        torch.tensor([[anchor, 0]]), torch.tensor([[True, False]]), context, size,
+        sliding_window=width,
+    )
+    queries = torch.arange(2 * size)[:, None]
+    keys = torch.arange(anchor + 2 * size)[None, :]
+    mask = visible(0, None, queries, keys)
+    for index, row in enumerate(mask):
+        position = anchor + index
+        if index < size:
+            expected = torch.arange(position - width + 1, position + 1)
+            expected = expected[expected != 8198]
+        else:
+            expected = torch.tensor([position])  # inactive block sees only itself
+        assert torch.equal(row.nonzero().flatten(), expected)
+
+
 def test_teacher_replacement_clock():
     schedule = {"peak_probability": 0.5, "hold_fraction": 1 / 6, "zero_fraction": 1 / 3}
     assert [
