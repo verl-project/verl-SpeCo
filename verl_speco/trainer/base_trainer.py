@@ -749,6 +749,7 @@ class DrafterBaseTrainer:
     _standalone_checkpoint_directory_lease: "StandaloneCheckpointDirectoryLease"
     _standalone_input_identity: dict[str, Any] | None
     _standalone_input_fingerprint_provider: Callable[[], dict[str, Any]]
+    _standalone_val_store: Any
 
     _rebuild_lr_scheduler_on_resume = False
     _legacy_standalone_optimizer_resume = False
