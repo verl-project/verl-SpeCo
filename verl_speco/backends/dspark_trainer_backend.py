@@ -74,26 +74,6 @@ def _nested_get(config: Any, path: tuple[str, ...], default: Any = None) -> Any:
     return current
 
 
-def _unwrap_dspark_model(model: Any) -> Any:
-    """Find the inner DSparkTrainingModel through DDP/FSDP/compile wrappers."""
-
-    seen: set[int] = set()
-    while model is not None and id(model) not in seen:
-        seen.add(id(model))
-        inner = getattr(model, "module", None)
-        if inner is None:
-            inner = getattr(model, "_fsdp_wrapped_module", None)
-        if inner is None:
-            inner = getattr(model, "_orig_mod", None)
-        if inner is not None and inner is not model:
-            model = inner
-            continue
-        break
-    if model is not None and hasattr(model, "_last_loss_terms"):
-        return model
-    return None
-
-
 class DSparkTrainingModel(DFlashTrainingModel):
     """Training wrapper around DSparkDraftModel.
 
@@ -2754,7 +2734,21 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
                 anchor_kwargs[key] = batch[key]
         if batch.get("capture_sample_coverage"):
             target_norm_kwargs["capture_sample_coverage"] = True
-        owner = _unwrap_dspark_model(model)
+        owner: Any = model
+        seen: set[int] = set()
+        while owner is not None and id(owner) not in seen:
+            seen.add(id(owner))
+            inner = getattr(owner, "module", None)
+            if inner is None:
+                inner = getattr(owner, "_fsdp_wrapped_module", None)
+            if inner is None:
+                inner = getattr(owner, "_orig_mod", None)
+            if inner is not None and inner is not owner:
+                owner = inner
+                continue
+            break
+        if owner is None or not hasattr(owner, "_last_loss_terms"):
+            owner = None
         reducer_kwargs = {}
         if owner is not None:
             reducer_kwargs = {
