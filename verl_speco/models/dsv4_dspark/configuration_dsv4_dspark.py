@@ -386,7 +386,13 @@ class DSV4DSparkConfig(DSparkConfig):
         # window attention (``sliding_window``/``layer_types``). The DSV4 draft
         # backbone is dense sink attention and only supports a single dense mask,
         # so force sliding-window off instead of inheriting a mask-list layout
-        # that ``_mask_to_bias`` would reject at forward time.
+        # that ``_mask_to_bias`` would reject at forward time. Clear the target's
+        # per-layer sliding fields from the internal training config as well so
+        # DFlashConfig's sliding-capability validation does not reject a
+        # checkpoint that previously loaded; ``source_config`` retains the
+        # original fields for export.
+        internal_config.pop("layer_types", None)
+        internal_config.pop("sliding_window", None)
         internal_config["use_sliding_window"] = False
         loaded = cls.from_dict(internal_config)
         loaded._source_checkpoint_config = source_config

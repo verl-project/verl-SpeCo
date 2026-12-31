@@ -196,6 +196,11 @@ def convert_speculators_dflash2_config(
         raise ValueError(f"speculators DFlash2 config lacks {missing}")
     dflash_config["mask_token_id"] = int(mask_token_id)
     dflash_config["target_layer_ids"] = target_layer_ids
+    if keep_sliding_window:
+        # vLLM derives causal attention for sliding_attention layers unless
+        # dflash_config.causal overrides it; preserve the converted config's
+        # explicit non-causal draft attention in the nested runtime field.
+        dflash_config["causal"] = converted["is_causal"]
     converted["dflash_config"] = dflash_config
     converted["num_target_layers"] = target_num_hidden_layers
     return converted

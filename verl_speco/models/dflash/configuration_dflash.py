@@ -118,6 +118,7 @@ class DFlashConfig(PretrainedConfig):
         sliding_window: Optional[int] = None,
         use_sliding_window: bool = False,
         layer_types: Optional[list[str]] = None,
+        is_causal: Optional[bool] = None,
         tie_word_embeddings: bool = False,
         **kwargs,
     ):
@@ -167,7 +168,56 @@ class DFlashConfig(PretrainedConfig):
                     f"layer_types has {len(layer_types)} entries but "
                     f"num_hidden_layers={num_hidden_layers}"
                 )
+            allowed_layer_types = {"full_attention", "sliding_attention"}
+            invalid = sorted(set(layer_types) - allowed_layer_types)
+            if invalid:
+                raise ValueError(
+                    f"Unsupported layer_types {invalid}; expected a subset of "
+                    f"{sorted(allowed_layer_types)}"
+                )
+            if "sliding_attention" in layer_types and not self.use_sliding_window:
+                raise ValueError(
+                    "layer_types contains sliding_attention but sliding_window is "
+                    "not enabled"
+                )
         self.layer_types = layer_types
+        if is_causal is not None and type(is_causal) is not bool:
+            raise ValueError(f"is_causal must be a bool or None, got {is_causal!r}")
+        self.is_causal = is_causal
+        nested_dflash_config = getattr(self, "dflash_config", None)
+        if isinstance(nested_dflash_config, dict):
+            nested_causal = nested_dflash_config.get("causal")
+        else:
+            nested_causal = getattr(nested_dflash_config, "causal", None)
+        if nested_causal is not None and type(nested_causal) is not bool:
+            raise ValueError(
+                f"dflash_config.causal must be a bool or None, got {nested_causal!r}"
+            )
+        if (
+            is_causal is not None
+            and nested_causal is not None
+            and is_causal != nested_causal
+        ):
+            logger.warning(
+                "DFlash config has conflicting is_causal=%r and "
+                "dflash_config.causal=%r; using the top-level is_causal value.",
+                is_causal,
+                nested_causal,
+            )
+
+    def to_dict(self) -> dict:
+        """Serialize with the explicit causal override mirrored for vLLM."""
+        output = super().to_dict()
+        nested = output.get("dflash_config")
+        nested_causal = nested.get("causal") if isinstance(nested, dict) else None
+        explicit = self.is_causal if self.is_causal is not None else nested_causal
+        if explicit is not None:
+            if type(explicit) is not bool:
+                raise ValueError(f"is_causal must be a bool or None, got {explicit!r}")
+            nested = dict(nested) if isinstance(nested, dict) else {}
+            nested["causal"] = explicit
+            output["dflash_config"] = nested
+        return output
 
     @classmethod
     def from_dflash_pretrained(cls, model_path: str):

@@ -599,6 +599,10 @@ def test_owned_reference_window_respects_cropped_source(tmp_path):
 def tiny_window_config(**kwargs):
     from verl_speco.models.dspark import DSparkConfig
 
+    # Most owned-window equivalence fixtures exercise the legacy non-causal
+    # DSpark SWA contract; causal-mode owned windows have dedicated coverage
+    # below via tiny_window_config(is_causal=True).
+    kwargs.setdefault("is_causal", False)
     return DSparkConfig(hidden_size=2, intermediate_size=8, num_hidden_layers=1,
                         num_attention_heads=1, num_key_value_heads=1, head_dim=2,
                         vocab_size=32, num_target_layers=4, num_context_layers=2,
@@ -673,6 +677,56 @@ def test_owned_reference_window_matches_training_loss_and_gradient(tmp_path):
     torch.testing.assert_close(total["local_num_tokens"], part_tokens)
     total["total_local_ploss"].backward()
     part_loss.backward()
+    for a, b in zip(model.parameters(), local.parameters(), strict=True):
+        assert (a.grad is None) == (b.grad is None)
+        if a.grad is not None:
+            torch.testing.assert_close(a.grad, b.grad, rtol=2e-5, atol=2e-6)
+
+
+def test_owned_causal_window_matches_full_batch_loss_and_gradient(tmp_path):
+    """Explicit causal+SWA owned-window equivalence regression."""
+    from copy import deepcopy
+    from verl_speco.backends.dflash_attention_masks import _resolve_causal_flags
+    from verl_speco.backends.dspark_trainer_backend import DSparkTrainingModel
+    from verl_speco.models.dspark import DSparkDraftModel
+    from verl_speco.trainer.standalone_batch_prepare import prepare_owned_anchor_window
+    torch.manual_seed(23)
+    contract = _contract("DSPARK")
+    tag, _ = _sample(tmp_path, contract, length=12)
+    full = prepare_standalone_cpu_batch([tag], contract, pin_memory=False)
+    part = prepare_owned_anchor_window(
+        tag, contract, start=3, end=9, anchor=6, block_size=2, windows=[3]
+    )
+    config = tiny_window_config(is_causal=True)
+    assert _resolve_causal_flags(config) == [True]
+    model = DSparkTrainingModel(
+        draft_model=DSparkDraftModel(config),
+        block_size=2,
+        num_anchors=3,
+        l1_loss_alpha=0.0,
+        verifier_norm=torch.nn.LayerNorm(2),
+    ).eval()
+    local = deepcopy(model)
+    head = torch.randn(32, 2)
+
+    def run(module, batch, anchor):
+        return module(
+            input_ids=batch["input_ids"],
+            hidden_states_list=list(batch["hidden_states"].split(2, dim=-1)),
+            loss_mask=batch["loss_mask"],
+            lm_head_weight=head,
+            document_ids=torch.zeros_like(batch["input_ids"]),
+            label_ids=batch["label_ids"],
+            label_mask=batch["label_mask"],
+            preselected_anchor_positions=torch.tensor([[anchor]]),
+            preselected_anchor_keep_mask=torch.tensor([[True]]),
+        )
+
+    original = run(model, full, 6)
+    cropped = run(local, part, 3)
+    torch.testing.assert_close(original[0], cropped[0], rtol=2e-5, atol=2e-6)
+    original[0].backward()
+    cropped[0].backward()
     for a, b in zip(model.parameters(), local.parameters(), strict=True):
         assert (a.grad is None) == (b.grad is None)
         if a.grad is not None:

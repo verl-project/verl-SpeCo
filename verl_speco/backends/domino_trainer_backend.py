@@ -51,6 +51,7 @@ from verl_speco.backends.dflash_trainer_backend import (
     DFlashTrainerBackend,
     DFlashTrainingModel,
     _block_acceptance_counts,
+    _resolve_causal_flags,
     _resolve_sliding_windows,
     build_dflash_attention_masks,
     _document_boundary_validity,
@@ -271,6 +272,7 @@ class DominoTrainingModel(DFlashTrainingModel):
             block_size=self.block_size,
             device=device,
             windows=_resolve_sliding_windows(self.draft_model.config),
+            causal=_resolve_causal_flags(self.draft_model.config),
             document_ids=document_ids,
         )
 

@@ -184,10 +184,11 @@ def test_each_anchor_uses_its_own_prefix_and_layer_limit(monkeypatch):
 
     assert torch.isfinite(loss)
     assert len(masks) == 2
-    for mask, window in zip(masks, [512, 2048], strict=True):
+    # The sliding layer derives causal from layer_types (matching vLLM); the
+    # full-attention layer stays non-causal, so its context stays anchor-relative.
+    for mask, window, causal in zip(masks, [512, 2048], [True, False], strict=True):
         visible_context = mask.reshape(-1, mask.shape[-1])[:, :rows]
         for block, anchor in enumerate(positions):
             query = visible_context[block * model.block_size]
-            assert query.nonzero().flatten().tolist() == list(
-                range(anchor - window, anchor)
-            )
+            start = anchor - window + (1 if causal else 0)
+            assert query.nonzero().flatten().tolist() == list(range(start, anchor))
