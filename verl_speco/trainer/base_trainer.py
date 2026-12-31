@@ -6553,6 +6553,33 @@ class DrafterBaseTrainer:
                     "Refusing to reconstruct teacher logits with a different head revision."
                 )
 
+    @staticmethod
+    def _count_packed_loss_tokens(
+        item_loss_mask: torch.Tensor,
+        train_seq_len: int,
+        *,
+        model_type: str,
+        is_block_drafter: bool,
+        uses_shifted_eagle_inputs: bool,
+    ) -> int:
+        """Count trainable loss positions using the backend-specific shift."""
+        if model_type == "peagle":
+            start = 1
+        elif is_block_drafter:
+            start = 0
+        elif uses_shifted_eagle_inputs:
+            start = 2
+        else:
+            start = 1
+        return int(
+            item_loss_mask[start : start + train_seq_len]
+            .detach()
+            .float()
+            .sum()
+            .cpu()
+            .item()
+        )
+
     def _prepare_training_batch(
         self,
         buffer_steps: int = 2,
@@ -6725,6 +6752,12 @@ class DrafterBaseTrainer:
         items_dropped_missing_target = 0
         packed_tokens_before_shift = 0
         packed_loss_tokens = 0
+        # This value is consumed only by alignment-debug logging. Avoid a
+        # per-sample device reduction and host synchronization on the default
+        # training path.
+        collect_packed_loss_tokens = (
+            alignment_debug_enabled() and alignment_debug_rank_selected(self.rank)
+        )
         trailing_label_rows = 0
         packing_enabled = self._packing_enabled()
         if packing_enabled and "opd_trace" in preprocessed_lists:
@@ -6924,36 +6957,13 @@ class DrafterBaseTrainer:
             items_used += 1
             used_sample_ids.append(_training_sample_uid(source_item))
             packed_tokens_before_shift += train_seq_len
-            if self.backend.model_type == "peagle":
-                packed_loss_tokens += int(
-                    item_loss_mask[1 : 1 + train_seq_len]
-                    .detach()
-                    .float()
-                    .sum()
-                    .cpu()
-                    .item()
-                )
-            elif self._is_block_drafter_backend():
-                packed_loss_tokens += int(
-                    item_loss_mask[:train_seq_len].detach().float().sum().cpu().item()
-                )
-            elif uses_shifted_eagle_inputs:
-                packed_loss_tokens += int(
-                    item_loss_mask[2 : 2 + train_seq_len]
-                    .detach()
-                    .float()
-                    .sum()
-                    .cpu()
-                    .item()
-                )
-            else:
-                packed_loss_tokens += int(
-                    item_loss_mask[1 : 1 + train_seq_len]
-                    .detach()
-                    .float()
-                    .sum()
-                    .cpu()
-                    .item()
+            if collect_packed_loss_tokens:
+                packed_loss_tokens += self._count_packed_loss_tokens(
+                    item_loss_mask,
+                    train_seq_len,
+                    model_type=self.backend.model_type,
+                    is_block_drafter=self._is_block_drafter_backend(),
+                    uses_shifted_eagle_inputs=uses_shifted_eagle_inputs,
                 )
 
             if alignment_debug_enabled():
